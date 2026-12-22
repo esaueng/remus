@@ -78,21 +78,28 @@ fn check(t: &Topology, solid: SolidId, mass: f64, moment: Vec3, spherical: f64) 
     );
 }
 
-#[test]
-fn a_complete_cap_inside_a_two_arc_opening() {
-    let mut t = Topology::new();
+fn pocket_and_plane(t: &mut Topology, block: SolidId) -> (SolidId, SolidId) {
     let c = Vec3::new(10., OFFSET, 10.);
-    let block = make_box(&mut t, 20., 20., 20.).unwrap();
-    let ball = make_sphere(&mut t, R, 32).unwrap();
+    let ball = make_sphere(t, R, 32).unwrap();
     let pose = Mat4::translation(c.x(), c.y(), c.z());
-    transform_solid(&mut t, ball, &pose).unwrap();
-    let blank = exact(&mut t, BooleanOp::Cut, block, ball);
-    let tool = make_box(&mut t, 60., 60., 60.).unwrap();
+    transform_solid(t, ball, &pose).unwrap();
+    let blank = exact(t, BooleanOp::Cut, block, ball);
+    let tool = make_box(t, 60., 60., 60.).unwrap();
     let n = Vec3::new(0., 7. / 25., 24. / 25.);
     let turn = Mat4::rotation_x(-n.y().atan2(n.z()));
     let place = pose * turn * Mat4::translation(-30., -30., HEIGHT);
-    transform_solid(&mut t, tool, &place).unwrap();
+    transform_solid(t, tool, &place).unwrap();
 
+    (blank, tool)
+}
+
+#[test]
+fn a_complete_cap_inside_a_two_arc_opening() {
+    let mut t = Topology::new();
+    let block = make_box(&mut t, 20., 20., 20.).unwrap();
+    let (blank, tool) = pocket_and_plane(&mut t, block);
+    let c = Vec3::new(10., OFFSET, 10.);
+    let n = Vec3::new(0., 7. / 25., 24. / 25.);
     // The lower tool plane cuts every vertical column of the block
     // at z = a - b*y. Integrate that linear height over [0,20]².
     let b = n.y() / n.z();
@@ -136,5 +143,69 @@ fn a_complete_cap_inside_a_two_arc_opening() {
             common_m,
             2. * PI * R * (R - HEIGHT),
         );
+    }
+}
+
+#[test]
+fn a_measurable_pocket_does_not_certify_the_rest_of_the_solid() {
+    let mut t = Topology::new();
+    let block = make_box(&mut t, 20., 20., 20.).unwrap();
+    let (blank, tool) = pocket_and_plane(&mut t, block);
+    let cut = exact(&mut t, BooleanOp::Cut, blank, tool);
+
+    // Move a supporting plane away from its own boundary. All face
+    // integrals are individually finite. Their sum is not a volume.
+    let (id, surface) = solid_faces(&t, cut)
+        .unwrap()
+        .into_iter()
+        .find_map(|id| {
+            let FaceSurface::Plane { normal, d } = t.face(id).unwrap().surface() else {
+                return None;
+            };
+            (normal.z().abs() > 0.99).then_some((
+                id,
+                FaceSurface::Plane {
+                    normal: *normal,
+                    d: d + 0.125,
+                },
+            ))
+        })
+        .unwrap();
+    t.face_mut(id).unwrap().set_surface(surface);
+    assert!(matches!(
+        solid_volume(&t, cut, 0.05),
+        Err(remus_operations::OperationsError::Unsupported {
+            operation: "solid_volume",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn the_corner_and_the_pocket_both_contribute_to_the_volume() {
+    let mut t = Topology::new();
+    let block = make_box(&mut t, 20., 20., 20.).unwrap();
+    let ball = make_sphere(&mut t, 1.5, 32).unwrap();
+    let pose = Mat4::translation(-0.375, 19.25, 0.4) * Mat4::rotation_x(3.) * Mat4::rotation_y(1.4);
+    transform_solid(&mut t, ball, &pose).unwrap();
+    let corner = exact(&mut t, BooleanOp::Cut, block, ball);
+    let (blank, tool) = pocket_and_plane(&mut t, corner);
+    let finished = exact(&mut t, BooleanOp::Cut, blank, tool);
+
+    // Independent disk slices at height z above the sphere centre, z >= -0.4.
+    // Put d² = 1.5² - z² and integrate w + min(w, 0.75), w = sqrt(d²-x²),
+    // from x = 0.375 to d for d > 0.375. Simpson integration in sqrt(z_max - z)
+    // on either side of d² = 0.375² + 0.75² agrees at 8192 and 32768 steps.
+    let removed = 2.716_782_379_263_5;
+    let below = 400. * (10. + HEIGHT / 0.96 + (OFFSET - 10.) * 7. / 24.);
+    let void = 4. * PI * R.powi(3) / 3. - cap(OFFSET).0 - cap(HEIGHT).0;
+    for (solid, want) in [
+        (corner, 8000. - removed),
+        (finished, below - void - removed),
+    ] {
+        let volume = solid_volume(&t, solid, 0.01).unwrap();
+        let mass = mass_properties(&t, solid).unwrap().mass;
+        assert!((volume - want).abs() < 1e-8, "volume {volume} vs {want}");
+        assert!((mass - want).abs() < 1e-8, "mass {mass} vs {want}");
     }
 }

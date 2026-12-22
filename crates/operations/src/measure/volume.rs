@@ -1944,6 +1944,7 @@ fn analytic_faces_solid_volume(
     }
 
     let mut has_bored_quadric = false;
+    let mut qualify_shells = false;
     // A sphere cap closed by planes: every face is a plane or an unholed
     // sphere face whose one rim lies on a single latitude (a box top cutting
     // the sphere off). Its tessellated volume chords the cap low — about 6e-5
@@ -2016,8 +2017,17 @@ fn analytic_faces_solid_volume(
                 // its own rims even when the outer one tilts. The legacy
                 // latitude-floor case can also use the face integrator.
                 // Other collars still need the shared whole-solid mesh.
-                if !sphere_band_supported(topo, fid, s)? {
-                    return Ok(None);
+                if !sphere_outer_wire_constant_v(topo, fid, s)? {
+                    if !remus_check::properties::face_integrator::is_circular_sphere_band(
+                        topo, fid,
+                    )? {
+                        return Ok(None);
+                    }
+                    // A collar bounded by a pair of arcs previously went
+                    // through the closed-mesh gate. Its new integral proves
+                    // the patch, not closure elsewhere on this body. Keep
+                    // the one-circle fast path for ordinary tilted bands.
+                    qualify_shells |= topo.wire(face.outer_wire())?.edges().len() > 1;
                 }
                 has_bored_quadric = true;
             }
@@ -2048,6 +2058,17 @@ fn analytic_faces_solid_volume(
     }
     if !(has_bored_quadric || (planes_and_latitude_caps && has_latitude_cap)) {
         return Ok(None);
+    }
+
+    if qualify_shells {
+        // Falling through to an unchecked sum or an open mesh here would
+        // accept the same unqualified boundary by another route.
+        return qualified_face_integral_volume(topo, solid)?
+            .map(Some)
+            .ok_or_else(|| crate::OperationsError::Unsupported {
+                operation: "solid_volume",
+                reason: "the spherical collar is measurable but its solid failed boundary or integral checks".into(),
+            });
     }
 
     let options = remus_check::properties::PropertiesOptions::default();

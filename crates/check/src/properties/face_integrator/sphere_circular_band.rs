@@ -411,7 +411,7 @@ impl Arc {
     }
 }
 
-/// Read at most two contiguous circle runs. Check the actual evaluation
+/// Read at most four contiguous circle runs. Check the actual evaluation
 /// axes, the entire carrier and both ends of each directed native domain in
 /// sphere-local coordinates. A vertex tolerance alone cannot certify a join.
 fn arcs(
@@ -481,13 +481,14 @@ fn arcs(
         if let Some(last) = runs.last_mut().filter(|r| r.same_circle(&arc)) {
             last.sweep += arc.sweep;
         } else {
-            if runs.len() == 3 {
+            if runs.len() == 5 {
                 return None;
             }
             runs.push(arc);
         }
     }
-    if runs.len() == 3 && runs[0].same_circle(&runs[2]) {
+    // The wire's first vertex can be in the middle of any arc.
+    if runs.len() >= 3 && runs[0].same_circle(runs.last()?) {
         let last = runs.pop()?;
         runs[0].start = last.start;
         runs[0].sweep += last.sweep;
@@ -499,6 +500,46 @@ fn arcs(
         }
     }
     Some(runs)
+}
+
+/// A three- or four-sided patch cut out by supporting caps. Check the
+/// complete boundary, including the part of an arc between its vertices.
+/// Two circles have at most two intersections. A left turn at the
+/// shared vertex sends both arcs into each other's cap. If the two far
+/// endpoints are strictly inside, neither arc can leave and enter again.
+/// Opposite sides have no shared vertex, so also check the sole possible
+/// interior minimum of each arc's height in the other cap.
+fn corner_area(sides: &[Arc], roundoff: f64) -> Option<f64> {
+    let margin = 64.0 * roundoff;
+    let mut area = TAU;
+    for (i, a) in sides.iter().enumerate() {
+        let b = &sides[(i + 1) % sides.len()];
+        let p = b.point(0.0);
+        let u = a.axis.cross(p);
+        let v = b.axis.cross(p);
+        let sin = u.cross(v).dot(p);
+        if !(a.sweep < TAU && sin > margin.max(1e-6 * a.radial * b.radial)) {
+            return None;
+        }
+        for j in 2..sides.len() {
+            let cap = &sides[(i + j) % sides.len()];
+            if cap.axis.dot(p) <= cap.height + margin {
+                return None;
+            }
+        }
+        if sides.len() == 4 {
+            let opposite = &sides[(i + 2) % 4];
+            let x = opposite.axis.dot(a.start);
+            let y = opposite.axis.dot(a.axis.cross(a.start));
+            let at = (-y).atan2(-x).rem_euclid(TAU);
+            let minimum = a.height * a.axis.dot(opposite.axis) - a.radial * x.hypot(y);
+            if at <= a.sweep && minimum <= opposite.height + margin {
+                return None;
+            }
+        }
+        area -= sin.atan2(u.dot(v)) + a.height * a.sweep;
+    }
+    Some(area)
 }
 
 /// The hole is the cap on the right of its oriented circle. To keep
@@ -532,7 +573,8 @@ pub(super) fn has_holed_lens(topo: &Topology, face: &Face, sphere: &SphericalSur
 }
 
 /// A complete circle, two transverse circular arcs enclosing a disk
-/// (possibly with a circular hole), or two disjoint nested rings.
+/// (possibly with a circular hole), a corner with three or four arcs,
+/// or two nested rings.
 /// Gauss–Bonnet gives the area of the disk as
 /// 2π less the exterior turns and the integrated geodesic curvature
 /// (height times sweep on each oriented circle). A band has Euler
@@ -563,6 +605,7 @@ fn circular_domain(
                 .or_else(|| cap_difference(b, a, roundoff))?
                 .0
         }
+        ([_, _, _] | [_, _, _, _], []) => corner_area(&boundary, roundoff)?,
         ([a, b], holes) if holes.len() <= 1 => {
             // Two distinct transverse intersections and less than one turn
             // per arc imply a simple loop. Exclude nearly tangent corners.
@@ -628,7 +671,13 @@ fn circular_domain(
     if let [a, b, ..] = boundary.as_slice()
         && !a.full()
     {
-        margin = margin.max(TAU * (1e3 * roundoff / a.radial.min(b.radial)).sqrt());
+        let mut radial = a.radial.min(b.radial);
+        if face.inner_wires().is_empty() {
+            for side in &boundary[2..] {
+                radial = radial.min(side.radial);
+            }
+        }
+        margin = margin.max(TAU * (1e3 * roundoff / radial).sqrt());
     }
     if !(margin..2.0 * TAU - margin).contains(&area) {
         return None;
