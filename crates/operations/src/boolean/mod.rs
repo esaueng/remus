@@ -660,6 +660,8 @@ pub fn boolean_regions(
             let regions = if let Some(p) = &plan
                 && let Some(regions) = p.build(topo, tol, None)?
             {
+                require_region_material(topo, op, solid_a, solid_b, &regions, &drops)?;
+                require_regions_free_of_tangent_contact(topo, op, solid_a, solid_b, &regions)?;
                 regions
             } else {
                 let regions = gfa_regions(topo, op, solid_a, solid_b, &drops, plan.as_ref())?;
@@ -670,8 +672,6 @@ pub fn boolean_regions(
                 }
                 regions
             };
-            require_region_material(topo, op, solid_a, solid_b, &regions, &drops)?;
-            require_regions_free_of_tangent_contact(topo, op, solid_a, solid_b, &regions)?;
             finish_boolean_regions(topo, op, regions, &[solid_a, solid_b])
         })
     })
@@ -684,9 +684,11 @@ fn exact_only_refusal(cause: &str) -> crate::OperationsError {
     }
 }
 
-/// The regions of one exact region boolean of `a` and `b`: none when its
-/// face classification kept no face and the empty result is confirmed (see
-/// [`empty_proof`]), the GFA's error when it failed otherwise.
+/// The regions of one exact region boolean of `a` and `b`, held to the
+/// material and tangent-contact gates: none when its face classification
+/// kept no face and the empty result is confirmed (see [`empty_proof`], whose
+/// proofs answer for whatever the section handling left out), the GFA's
+/// error when it failed otherwise.
 fn gfa_regions(
     topo: &mut Topology,
     op: BooleanOp,
@@ -709,11 +711,13 @@ fn gfa_regions(
     match selection {
         Ok(regions) => {
             attempt.commit(topo);
+            require_region_material(topo, op, a, b, &regions, drops)?;
+            require_regions_free_of_tangent_contact(topo, op, a, b, &regions)?;
             Ok(regions)
         }
         Err(error) => {
             let tol = remus_math::tolerance::Tolerance::new();
-            if empty_proof::confirms_empty(topo, op, a, b, &error, drops, tol) {
+            if empty_proof::confirms_empty(topo, op, a, b, &error, drops, tol, &|| false) {
                 attempt.restore(topo);
                 Ok(Vec::new())
             } else {
@@ -955,8 +959,6 @@ fn boolean_compound_regions_once(
                         }
                         let drops = remus_algo::gfa::SectionDropScope::enter();
                         let pair = gfa_regions(topo, op, solid_a, solid_b, &drops, None)?;
-                        require_region_material(topo, op, solid_a, solid_b, &pair, &drops)?;
-                        require_regions_free_of_tangent_contact(topo, op, solid_a, solid_b, &pair)?;
                         regions.extend(pair);
                     }
                 }
@@ -968,14 +970,6 @@ fn boolean_compound_regions_once(
                     check_history_operands(topo, op, solid_a, members_b[0])?;
                     let drops = remus_algo::gfa::SectionDropScope::enter();
                     let pair = gfa_regions(topo, op, solid_a, members_b[0], &drops, None)?;
-                    require_region_material(topo, op, solid_a, members_b[0], &pair, &drops)?;
-                    require_regions_free_of_tangent_contact(
-                        topo,
-                        op,
-                        solid_a,
-                        members_b[0],
-                        &pair,
-                    )?;
                     regions.extend(pair);
                 }
                 finish_boolean_regions(topo, op, regions, &operands)
@@ -1626,7 +1620,9 @@ fn boolean_with_context_impl(
             // A complete outer bound can still prove that the actual trimmed
             // operands are separated. Preserve their geometry before any
             // classifier-based primitive rebuild or approximate fallback.
-            if certified_solids_clear_gap(topo, a, b, tol.linear) {
+            if certified_solids_clear_gap(topo, a, b, tol.linear)
+                && (op != BooleanOp::Intersect || corners_stay_within(topo, [a, b], tol.linear))
+            {
                 return match op {
                     BooleanOp::Cut => Ok(crate::copy::copy_solid(topo, a)?),
                     BooleanOp::Fuse => {
@@ -1662,7 +1658,9 @@ fn boolean_with_context_impl(
         //   mistake for a real result, breaking volume invariants like
         //   `vol((A-B) ∪ (A∩B)) = vol(A)`.
         // - Cut with B ⊂ A: defer to GFA (produces hollow solid).
-        if op == BooleanOp::Cut && a_in_b && !b_in_a {
+        // The containment reads the stored boundary: where the blank's
+        // carriers meet farther out than that, the pipeline decides.
+        if op == BooleanOp::Cut && a_in_b && !b_in_a && corners_stay_within(topo, [a], tol.linear) {
             return Err(crate::OperationsError::EmptyResult {
                 reason: "Cut with target fully contained in tool".into(),
             });
@@ -1996,6 +1994,11 @@ fn boolean_with_context_impl(
         let bb_b = crate::measure::conservative_solid_bounding_box(topo, b).ok();
         if let Some((a_box, b_box)) = bb_a.zip(bb_b)
             && aabbs_separated(&a_box, &b_box, box_margin)
+            && corners_stay_within(
+                topo,
+                [a, b],
+                0.5 * (aabb_gap(&a_box, &b_box).max(0.0) + tol.linear),
+            )
         {
             return Ok(topo.add_empty_solid());
         }
@@ -2201,6 +2204,13 @@ fn boolean_with_context_impl(
                 opts,
                 used_fallback,
             )?;
+            // The empty solid has no shell the copy could build. Only an
+            // exact empty is carried over: the mesh fallback also reads one
+            // where its deflection is wider than the shared material, and
+            // the copy keeps refusing that.
+            if !*used_fallback && working.is_empty_solid(working_result) {
+                return Ok(topo.add_empty_solid());
+            }
             return crate::copy::copy_solid_between(&working, topo, working_result);
         }
         // Recognising flat NURBS as analytic is an optimisation, not a
@@ -2691,10 +2701,12 @@ fn finish_boolean(
             return Err(crate::OperationsError::Algo(e));
         }
         Err(e) => {
-            // A face classification that kept no face, on a complete
-            // section set, is the empty result once the operands' material
-            // agrees (see `empty_proof`).
-            if empty_proof::confirms_empty(topo, op, a, b, &e, &drops, tol) {
+            // A face classification that kept no face is the empty result
+            // once a proof read from the operands agrees (see
+            // `empty_proof`).
+            if empty_proof::confirms_empty(topo, op, a, b, &e, &drops, tol, &|| {
+                context.check_cancelled().is_err()
+            }) {
                 exact_attempt.restore(topo);
                 log::debug!(
                     "GFA {op:?} kept no face in {:.1}ms: confirmed empty",
@@ -2708,6 +2720,8 @@ fn finish_boolean(
                     })
                 };
             }
+            // A proof the caller cut short is no refusal.
+            context.check_cancelled()?;
             log::warn!(
                 "GFA boolean failed in {:.1}ms ({e}), falling back",
                 timer_elapsed_ms(gfa_start)
@@ -5567,6 +5581,29 @@ fn aabbs_separated(a: &remus_math::aabb::Aabb3, b: &remus_math::aabb::Aabb3, mar
         || b.max.y() < a.min.y() + margin
         || a.max.z() < b.min.z() + margin
         || b.max.z() < a.min.z() + margin
+}
+
+/// The widest gap between two axis-aligned boxes along an axis, negative by
+/// how far they overlap where there is none.
+fn aabb_gap(a: &remus_math::aabb::Aabb3, b: &remus_math::aabb::Aabb3) -> f64 {
+    (0..3)
+        .flat_map(|k| [b.min.0[k] - a.max.0[k], a.min.0[k] - b.max.0[k]])
+        .fold(f64::NEG_INFINITY, f64::max)
+}
+
+/// Whether the corners the solids' own carriers make are certified within
+/// `room` of the stored ones, for a shortcut to an empty result that reads
+/// only those (see `separation::junction`). The browser kernel carries no
+/// certificates, and takes the stored boundary at its word.
+fn corners_stay_within<const N: usize>(topo: &Topology, solids: [SolidId; N], room: f64) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    let within = |&solid: &SolidId| separation::corners_stay_within(topo, solid, room);
+    #[cfg(target_arch = "wasm32")]
+    let within = |_: &SolidId| {
+        let _ = (topo, room);
+        true
+    };
+    solids.iter().all(within)
 }
 
 /// Returns `true` when two axis-aligned boxes have a *clear gap* exceeding
