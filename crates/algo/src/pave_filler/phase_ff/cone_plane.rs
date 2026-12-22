@@ -138,8 +138,16 @@ pub(super) fn section_through_apex(
     // or take its own offset, and as much nearer the apex.
     let rim = v_max * c;
     let dip = rim * (1.0 - ratio.abs());
-    let size = (apex - Point3::new(0.0, 0.0, 0.0)).length() + v_max;
-    let touches = dip.max(0.0) + offset.abs() / across <= 16.0 * f64::EPSILON * size;
+    // What the plane's equation rounds: only the coordinates it reads. Far out
+    // that is no longer nothing beside the rim, and what the plane cuts there
+    // is left to the general section.
+    let read = |n: f64, at: f64| (n * at).abs();
+    let size = read(normal.x(), apex.x())
+        + read(normal.y(), apex.y())
+        + read(normal.z(), apex.z())
+        + v_max;
+    let rounding = (16.0 * f64::EPSILON * size).min(1e-12 * rim);
+    let touches = dip.max(0.0) + offset.abs() / across <= rounding;
     if touches || (dip < 0.0 && reach <= tol) {
         return Some(Vec::new());
     }
@@ -372,6 +380,33 @@ mod tests {
             assert_eq!(read(1.0, tangent, d), None, "{d:e} off a tangent plane");
         }
         assert_eq!(read(1.0, tangent, 0.0), Some(0));
+    }
+
+    /// A cone far out is no reason to read a sliver of it as nothing: not
+    /// along the plane, where the plane's equation does not see how far, nor
+    /// across it, where the equation rounds by more than the sliver is thick
+    /// (re-check of #2927). A plane that touches a cone is still told in a
+    /// part a thousand out.
+    #[test]
+    fn a_sliver_cut_from_a_cone_far_out_is_not_read_as_empty() {
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let read = |to: Vec3, normal: Vec3, off: f64| {
+            let cone = ConicalSurface::new(origin + to, up, std::f64::consts::FRAC_PI_4).unwrap();
+            let d = normal.dot(to) + off;
+            section_through_apex(&cone, normal, d, Some((0.0, 4.0)), 4.0, 1e-7)
+                .map(|found| found.len())
+        };
+        let nearly = Vec3::new(1.0, 0.0, -1.000_000_02);
+        for to in [(0.0, 0.0), (0.0, 1e8), (0.0, -1e6), (1e8, 0.0), (1e8, 1e8)] {
+            let to = Vec3::new(to.0, to.1, 0.0);
+            assert_eq!(read(to, nearly, -5e-8), None, "{to:?}");
+        }
+        let touching = Vec3::new(1.0, 0.0, -1.0);
+        for to in [(0.0, 0.0, 0.0), (1e3, 0.0, -7e2), (0.0, 1e8, 0.0)] {
+            let to = Vec3::new(to.0, to.1, to.2);
+            assert_eq!(read(to, touching, 0.0), Some(0), "{to:?}");
+        }
     }
 
     /// A plane that dips into a cone's rim by more than rounding is no tangent

@@ -381,8 +381,10 @@ impl Circle3D {
             // Where the segment crosses the circle's plane: the unique s with
             // signed distance 0,
             //   h0 + s*(h1 - h0) = 0  →  s = h0 / (h0 - h1)
+            // Read from the signs: the product of two tiny heights is zero.
             let denom = h0 - h1;
-            if h0 * h1 <= 0.0 && denom.abs() >= tol {
+            let one_side = (h0 > 0.0 && h1 > 0.0) || (h0 < 0.0 && h1 < 0.0);
+            if !one_side && denom.abs() >= tol {
                 let p = seg_start + d * (h0 / denom);
                 if on_plane(p) {
                     push_if_unique(p);

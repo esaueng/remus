@@ -179,6 +179,11 @@ fn circle_intersect_segment_ending_on_the_circle_whichever_side_rounding_puts_it
         assert_eq!(unit.intersect_segment(start, end, 1e-7).len(), hits);
         assert_eq!(unit.intersect_segment(end, start, 1e-7).len(), hits);
     }
+    // One whose ends are both above the plane, by heights whose product is
+    // zero (re-check of #2927).
+    let (low, high) = (Point3::new(2.0, 0.0, 1e-170), Point3::new(3.0, 0.0, 2e-170));
+    assert!(unit.intersect_segment(low, high, 1e-172).is_empty());
+    assert!(unit.intersect_segment(high, low, 1e-172).is_empty());
     // One that ends clear of the plane does not reach the circle.
     for lift in [2e-7, 1e-3] {
         let foot = Point3::new(0.0, 6.0, lift);
