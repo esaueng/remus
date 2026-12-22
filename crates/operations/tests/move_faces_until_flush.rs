@@ -667,6 +667,55 @@ fn a_leaning_tread_is_joined_where_the_tops_meet() {
     assert_eq!(part.census(result), (7, 15, 10));
 }
 
+/// A top lowered between two treads on one plane, one either side of it,
+/// joins both or leaves a riser to each: the treads are two faces, though
+/// their plane is one. Level treads lie 2e-5 above the top's new place;
+/// leaning ones meet it within 5.97e-8 on both sides.
+#[test]
+fn a_top_lowered_between_two_treads_keeps_both() {
+    let tee = |tops: [f64; 4]| {
+        move |topo: &mut Topology, s: f64| {
+            let [a, b, c, d] = tops;
+            let outline = [
+                [0.0, 0.0],
+                [12.0, 0.0],
+                [12.0, d],
+                [8.0, c],
+                [8.0, 6.0],
+                [4.0, 6.0],
+                [4.0, b],
+                [0.0, a],
+            ];
+            prism(topo, s, &outline, WIDTH)
+        }
+    };
+    let level = tee([2.0; 4]);
+    let lean = 2.0_f64.powi(-25);
+    let leaning = tee([0.0, 4.0, 8.0, 12.0].map(|x: f64| lean.mul_add(6.0 - x, 2.0)));
+    let cases: [(&str, &dyn Fn(&mut Topology, f64) -> SolidId, f64, _); 4] = [
+        ("level, flush", &level, 0.0, (6, 12, 8)),
+        ("level, 2e-5 past", &level, 2e-5, (10, 24, 16)),
+        ("level, 1e-4 past", &level, 1e-4, (10, 24, 16)),
+        ("leaning", &leaning, 0.0, (8, 18, 12)),
+    ];
+    for (name, build, past, census) in cases {
+        for far in [0.0, 1e3, 1e6] {
+            let place = ("far out", face_move_support::moved_out(far));
+            let mut part = Part::new(name, 1.0, place, build);
+            let face = part.nearest_face([6.0, 6.0, 2.5]);
+            let result = move_faces(&mut part.topo, part.solid, &[face], -4.0 - past)
+                .unwrap_or_else(|error| panic!("{name}, {far:e} out: {error}"));
+            assert_eq!(part.census(result), census, "{name}, {far:e} out");
+            let got = remus_operations::measure::solid_volume(&part.topo, result, 1e-2).unwrap();
+            let want = 20.0_f64.mul_add(-past, 120.0);
+            assert!(
+                (got - want).abs() <= 1e-9 * want + 1e-14 * far,
+                "{name}, {far:e} out: volume {got}, not {want}"
+            );
+        }
+    }
+}
+
 /// A block with a boss across its corner, its top lowered to just under the
 /// boss's cap: the ring left standing between the two is as thin as the
 /// distance says, and the body is built with it or, where the exact boolean
