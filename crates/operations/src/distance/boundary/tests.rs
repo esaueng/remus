@@ -1136,6 +1136,66 @@ fn crease_band_refuses_only_beside_a_sharp_edge_it_cannot_bound() {
     normal(answered[1], up);
     assert_eq!(solid_boundary_normals(&t, &[near], solid).unwrap(), [None]);
 
+    // Within the band of the top's two edges at the corner (0, 0, 2) but
+    // outside the corner's ball: either edge unsettled, the other still
+    // reads the crease, whichever comes first.
+    let corner = Point3::new(0.8 * band, 0.8 * band, 2.0);
+    let side = solid_edges(&t, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&id| {
+            let e = t.edge(id).unwrap();
+            [e.start(), e.end()].iter().all(|&v| {
+                let q = t.vertex(v).unwrap().point();
+                q.x() == 0.0 && q.z() == 2.0
+            })
+        })
+        .unwrap();
+    for forced in [edge, side] {
+        set((Some(forced), true));
+        let read = solid_boundary_normals(&t, &[corner], solid);
+        set((None, false));
+        assert_eq!(read.unwrap(), [None], "{forced:?}");
+    }
+    // Feet tied on the top and front, inside the edge: only the forced edge
+    // could join them, so the tie refuses.
+    let a = 0.3 * band;
+    let tied = Point3::new(1.0, a, 2.0 - a);
+    assert_eq!(solid_boundary_normals(&t, &[tied], solid).unwrap(), [None]);
+    set((Some(edge), true));
+    let read = solid_boundary_normals(&t, &[tied], solid);
+    set((None, false));
+    let err = read.unwrap_err().to_string();
+    assert!(err.contains("crease band"), "{err}");
+
+    // At a three-way tie the other two edges still join all three faces.
+    // Adding the opposite face cannot yield a connected set, even if the
+    // unsettled edge holds. Neither decision depends on that edge.
+    let mut faces: Vec<_> = solid_faces(&t, solid)
+        .unwrap()
+        .into_iter()
+        .filter(|&f| {
+            let ids = face_edges(&t, f).unwrap();
+            ids.contains(&edge) || ids.contains(&side)
+        })
+        .collect();
+    assert_eq!(faces.len(), 3);
+    let triple = Point3::new(0.6 * band, 0.6 * band, 2.0 - 0.6 * band);
+    let mut edges = CreaseEdges::default();
+    set((Some(edge), true));
+    let connected = edges.joined_by_creases(&t, solid, &faces, triple, 0.0);
+    faces.push(
+        solid_faces(&t, solid)
+            .unwrap()
+            .into_iter()
+            .find(|f| !faces.contains(f))
+            .unwrap(),
+    );
+    let separate = edges.joined_by_creases(&t, solid, &faces, triple, 0.0);
+    set((None, false));
+    assert!(connected.unwrap());
+    assert!(!separate.unwrap());
+
     // A smooth edge: the box's top front edge rounded R0.25, whose band meets
     // the top tangentially along y = 0.25. Forced unbounded, it is never
     // measured, so points beside it keep the top's normal.

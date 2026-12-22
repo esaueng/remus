@@ -132,8 +132,9 @@ fn unsupported() -> OperationsError {
 }
 
 /// The crease band's one refusal: a sharp edge whose box holds the query
-/// point (or that has none), whose nearest point cannot be bounded, and for
-/// which the direct test of the band settles neither way.
+/// point (or that has none), whose nearest point cannot be bounded, for
+/// which the direct test of the band settles neither way, and whose answer
+/// could change the query's.
 fn unbounded_crease() -> OperationsError {
     remus_check::CheckError::DistanceFailed(
         "crease band: the distance to a sharp edge near the point is unbounded".into(),
@@ -745,6 +746,8 @@ thread_local! {
     /// whether its direct settle fails too, on this thread (tests).
     static BAND_UNBOUNDED: std::cell::Cell<(Option<EdgeId>, bool)> =
         const { std::cell::Cell::new((None, false)) };
+    /// Direct band tests the crease band ran on this thread (tests).
+    static BAND_SETTLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Point-to-edge projections the crease band has run on this thread.
@@ -765,12 +768,21 @@ impl CreaseEdges {
         p: Point3,
         rounding: f64,
     ) -> Result<bool, OperationsError> {
+        // A sharp edge whose band cannot be settled refuses only when no
+        // other edge settles the question, whatever order the edges come in.
+        let mut unsettled = false;
         for edge_id in face_edges(topo, face)? {
-            if self.holds(topo, solid, edge_id, p, rounding)? {
-                return Ok(true);
+            match self.holds(topo, solid, edge_id, p, rounding)? {
+                Some(true) => return Ok(true),
+                Some(false) => {}
+                None => unsettled = true,
             }
         }
-        Ok(false)
+        if unsettled {
+            Err(unbounded_crease())
+        } else {
+            Ok(false)
+        }
     }
 
     /// Whether the faces whose feet tie at `p` are joined to one another
@@ -798,26 +810,55 @@ impl CreaseEdges {
         }
         // Union-find over the tied faces; at most a handful.
         let mut root: Vec<usize> = (0..faces.len()).collect();
+        let mut unsettled = Vec::new();
         for (i, &face) in faces.iter().enumerate() {
             for edge_id in face_edges(topo, face)? {
-                if !self.holds(topo, solid, edge_id, p, rounding)? {
-                    continue;
-                }
-                let others = self
-                    .faces
-                    .as_ref()
-                    .and_then(|map| map.get(&edge_id))
-                    .map_or(&[][..], Vec::as_slice);
-                for other in others {
-                    if let Some(j) = faces.iter().position(|f| f == other) {
-                        let (a, b) = (find(&mut root, i), find(&mut root, j));
-                        root[a] = b;
-                    }
+                match self.holds(topo, solid, edge_id, p, rounding)? {
+                    Some(true) => self.join(&mut root, faces, i, edge_id, find),
+                    Some(false) => {}
+                    None => unsettled.push((i, edge_id)),
                 }
             }
         }
-        let first = find(&mut root, 0);
-        Ok((1..faces.len()).all(|i| find(&mut root, i) == first))
+        let joined = |root: &mut [usize]| {
+            let first = find(root, 0);
+            (1..faces.len()).all(|i| find(root, i) == first)
+        };
+        if joined(&mut root) {
+            return Ok(true);
+        }
+        // Not joined by the settled edges. Edges whose band could not be
+        // settled refuse only if they could still join the faces.
+        for (i, edge_id) in unsettled.iter().copied() {
+            self.join(&mut root, faces, i, edge_id, find);
+        }
+        if joined(&mut root) {
+            Err(unbounded_crease())
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Joins tied face `i` to the other tied faces `edge` bounds.
+    fn join(
+        &self,
+        root: &mut [usize],
+        faces: &[FaceId],
+        i: usize,
+        edge: EdgeId,
+        find: fn(&mut [usize], usize) -> usize,
+    ) {
+        let others = self
+            .faces
+            .as_ref()
+            .and_then(|map| map.get(&edge))
+            .map_or(&[][..], Vec::as_slice);
+        for other in others {
+            if let Some(j) = faces.iter().position(|f| f == other) {
+                let (a, b) = (find(root, i), find(root, j));
+                root[a] = b;
+            }
+        }
     }
 
     /// Whether `p` lies in the crease band of `edge`, a crease. The band is
@@ -833,11 +874,11 @@ impl CreaseEdges {
     /// then is `p` measured against the curve. Where the curve's nearest
     /// point cannot be bounded, the band is settled on the curve directly
     /// ([`crate::distance::point_within_edge`]); a sharp edge for which that
-    /// too settles neither way refuses the query. That refusal needs a
-    /// sharp edge whose grown box holds `p` (or that has no box): in the
-    /// browser kernel, or for a carrier the direct test does not read
-    /// (lines, circles, hyperbolas, parabolas), it rests on the nearest
-    /// point alone.
+    /// too settles neither way reads `None`, unsettled, and its callers
+    /// refuse only where it could change their answer. It needs a sharp
+    /// edge whose grown box holds `p` (or that has no box): in the browser
+    /// kernel, or for a carrier the direct test does not read (lines,
+    /// circles, hyperbolas, parabolas), the nearest point alone decides.
     fn holds(
         &mut self,
         topo: &Topology,
@@ -845,12 +886,12 @@ impl CreaseEdges {
         edge_id: EdgeId,
         p: Point3,
         rounding: f64,
-    ) -> Result<bool, OperationsError> {
+    ) -> Result<Option<bool>, OperationsError> {
         let edge = topo.edge(edge_id)?;
         // A point-like edge (a cone apex written as an edge) has no two
         // sides; the apex itself reads as singular.
         if edge.start() == edge.end() && matches!(edge.curve(), EdgeCurve::Line) {
-            return Ok(false);
+            return Ok(Some(false));
         }
         let (start, end) = (topo.vertex(edge.start())?, topo.vertex(edge.end())?);
         let band = Tolerance::new()
@@ -873,15 +914,15 @@ impl CreaseEdges {
             #[cfg(test)]
             let bound = bound.filter(|_| BAND_PREFILTER.with(std::cell::Cell::get));
             if bound.is_some_and(|aabb| !aabb.expanded(2.0 * band).contains_point(p)) {
-                return Ok(false);
+                return Ok(Some(false));
             }
         }
         // A smooth edge has no band, so nothing about it can refuse.
         if !self.is_crease(topo, solid, edge_id)? {
-            return Ok(false);
+            return Ok(Some(false));
         }
         if at_vertex {
-            return Ok(true);
+            return Ok(Some(true));
         }
         #[cfg(test)]
         BAND_PROJECTIONS.with(|n| n.set(n.get() + 1));
@@ -896,18 +937,18 @@ impl CreaseEdges {
         };
         // A distance that is not a number is never within the band.
         if let Ok(found) = projected {
-            return Ok(found.distance <= band);
+            return Ok(Some(found.distance <= band));
         }
         // The nearest point could not be bounded (it may be ambiguous far
         // from the band). Whether `p` is within the band is a smaller
         // question: settle it on the curve directly, and refuse only a sharp
         // edge for which neither answer is certified.
-        let settled = if forced.0 == Some(edge_id) && forced.1 {
-            None
-        } else {
-            crate::distance::point_within_edge(topo, p, edge_id, band)?
-        };
-        settled.ok_or_else(unbounded_crease)
+        #[cfg(test)]
+        BAND_SETTLES.with(|n| n.set(n.get() + 1));
+        if forced.0 == Some(edge_id) && forced.1 {
+            return Ok(None);
+        }
+        crate::distance::point_within_edge(topo, p, edge_id, band)
     }
 
     /// Whether the faces either side of `edge` meet at an angle: not G1

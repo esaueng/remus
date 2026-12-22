@@ -669,8 +669,9 @@ mod edge_extrema {
     /// [`minimum`] but without locating the minimum: `Some(true)` from a
     /// piece's end (an attained point) whose certified distance is within
     /// `band`, `Some(false)` once every piece's certified lower bound
-    /// clears it, and `None` when neither is settled within `budget` pieces
-    /// or the carrier has no such net here.
+    /// clears it, and `None` when neither is settled within `budget` pieces,
+    /// the carrier has no such net here, or no piece covers `[lo, hi]`
+    /// (empty, or outside the knot domain).
     pub(super) fn within(
         curve: &EdgeCurve,
         query: Point3,
@@ -681,6 +682,10 @@ mod edge_extrema {
     ) -> Result<Option<bool>, CheckError> {
         if !finite(query) || !band.is_finite() || band < 0.0 {
             return Err(unresolved());
+        }
+        // An empty interval holds no piece to read: nothing is settled.
+        if lo.is_nan() || hi.is_nan() || lo >= hi {
+            return Ok(None);
         }
         let mut stack: Vec<Vec<Control>> = Vec::new();
         match curve {
@@ -706,6 +711,11 @@ mod edge_extrema {
             | EdgeCurve::Circle(_)
             | EdgeCurve::Hyperbola(_)
             | EdgeCurve::Parabola(_) => return Ok(None),
+        }
+        // A trim no knot span covers (outside the curve's domain) reads no
+        // curve at all; "no piece near" would be no proof.
+        if stack.is_empty() {
+            return Ok(None);
         }
         // The certified upper distance of an attained point, a homogeneous
         // control at a piece's end.
@@ -1122,6 +1132,18 @@ mod edge_minimum {
             point_within_edge(&topo, origin, id, 1.0 + 1e-9).unwrap(),
             Some(true)
         );
+        // No piece covers an empty trim or one outside the knot domain, so
+        // nothing is settled, even beside the carrier.
+        let arc = topo.edge(id).unwrap().curve();
+        for (lo, hi) in [(0.5, 0.5), (2.0, 3.0), (-3.0, -2.0), (0.7, 0.3)] {
+            for q in [on, Point3::new(5.0, 5.0, 0.0)] {
+                let read = super::edge_extrema::within(arc, q, lo, hi, band, 4096);
+                assert_eq!(read.unwrap(), None, "[{lo}, {hi}] at {q:?}");
+            }
+        }
+        let read =
+            super::edge_extrema::within(&EdgeCurve::Ellipse(e), center, 1.0, 1.0, band, 4096);
+        assert_eq!(read.unwrap(), None);
         // Lines and circles are not read here.
         let mut topo = Topology::new();
         let a = topo.add_vertex(Vertex::new(origin, 1e-7));
