@@ -245,7 +245,7 @@ fn fuse_with_a_tool_outside_the_ellipse_keeps_the_tool() {
 
 #[test]
 fn intersection_with_a_tool_outside_the_ellipse_is_empty() {
-    exact_or_refused(BooleanOp::Intersect, AIR, false, 0, None);
+    exact_or_refused(BooleanOp::Intersect, AIR, false, 3, None);
 }
 
 #[test]

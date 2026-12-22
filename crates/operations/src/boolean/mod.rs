@@ -2195,6 +2195,13 @@ fn boolean_with_context_impl(
                 opts,
                 used_fallback,
             )?;
+            // The empty solid has no shell the copy could build. Only an
+            // exact empty is carried over: the mesh fallback also reads one
+            // where its deflection is wider than the shared material, and
+            // the copy keeps refusing that.
+            if !*used_fallback && working.is_empty_solid(working_result) {
+                return Ok(topo.add_empty_solid());
+            }
             return crate::copy::copy_solid_between(&working, topo, working_result);
         }
         // Recognising flat NURBS as analytic is an optimisation, not a
