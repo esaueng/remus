@@ -392,7 +392,11 @@ impl Shape {
             return None;
         };
         let v = p - f.centres[0];
-        let radial = unit(v - f.axis * v.dot(f.axis))?;
+        // A long station can dwarf the radius. Subtracting it leaves an
+        // axial error that normalization magnifies, then the support test
+        // counts it over the entire height. Form the radial in the plane
+        // normal to the axis even when the azimuth has rounded.
+        let radial = unit(f.axis.cross(v).cross(f.axis))?;
         unit(radial * f.height - f.axis * (f.radii[1] - f.radii[0]))
     }
 
@@ -503,6 +507,31 @@ fn edge_wall_point(start: Point3, span: Vec3, wall: &Frustum, n: Vec3) -> Option
     let side = wall.axis.cross(n);
     let t = (wall.centres[0] - start).dot(side) / span.dot(side);
     (0.0..=1.0).contains(&t).then(|| start + span * t)
+}
+
+/// A short gap to a rim can lose its direction when the witnesses
+/// are rounded to world coordinates. Form it relative to the rim centre
+/// instead. At an interior edge foot the normal must also be perpendicular
+/// to the edge. Both are only proposals for the global support bound.
+fn rim_normals(p: Point3, edge: Vec3, wall: &Frustum) -> impl Iterator<Item = Vec3> + '_ {
+    (0..2).flat_map(move |i| {
+        let v = p - wall.centres[i];
+        let axis = wall.axis;
+        let tangent = axis.cross(v);
+        let away = if wall.radii[i] == 0.0 {
+            v
+        } else {
+            let radial = unit(tangent.cross(axis)).unwrap_or(wall.x_axis);
+            v - radial * wall.radii[i]
+        };
+        [
+            unit(away),
+            unit(edge.cross(away).cross(edge)),
+            unit(edge.cross(tangent)).map(|n| if n.dot(away) < 0.0 { -n } else { n }),
+        ]
+        .into_iter()
+        .flatten()
+    })
 }
 
 /// Minimize the squared distance to a convex body on a segment. Its
@@ -678,8 +707,16 @@ fn convex_pair(a: &Shape, b: &Shape) -> Option<DistanceResult> {
             .into_iter()
             .flatten()
             .chain(normals.into_iter().flatten().map(facing))
+            .chain(rim_normals(p, axis, wall).map(facing))
             .map(support)
             .fold(lower, f64::max);
+        // The edge can provide the tighter support without providing
+        // the closer pair. Recheck the original witnesses against it.
+        if (pa - pb).length_squared() < (x - y).length_squared()
+            && let Some(hit) = bounded_gap(pa, pb, lower)
+        {
+            return Some(hit);
+        }
         if let Some(hit) = bounded_gap(x, y, lower) {
             return Some(hit);
         }

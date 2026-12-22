@@ -658,3 +658,91 @@ fn nearly_parallel_ruling_beside_a_long_edge() {
         }
     }
 }
+
+// The rod and the box touch parallel support planes a known distance
+// apart. Relative to the thin rod the foot can be many radii from its
+// base. Normalizing a rounded station error then tilts the proposed
+// support plane enough to lose even a well-resolved gap.
+#[test]
+fn a_long_thin_rod_beside_a_box_corner() {
+    let block = Body {
+        frame: frame([0.; 3], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]),
+        shape: Shape::Box([2., 1., 3.]),
+    };
+    let corner = Point3::new(2., 1., 3.);
+    let u = v([1., 1., 1.]).normalize().unwrap();
+    let side = v([0., 0., 1.]).cross(u).normalize().unwrap();
+    for (radius, height) in [(0.01, 6.), (0.25, 20.), (0.0005, 20.)] {
+        for spin in [0_f64, 1.1, 2.] {
+            let z = side * spin.cos() + u.cross(side) * spin.sin();
+            for gap in [0.01, 0.0001] {
+                let rod = Body {
+                    frame: Frame {
+                        origin: corner + u * (gap + radius) - z * (0.8 * height),
+                        x: -u,
+                        y: z.cross(-u),
+                        z,
+                    },
+                    shape: Shape::Cone(radius, radius, height),
+                };
+                check(
+                    block,
+                    rod,
+                    gap,
+                    1e-12,
+                    &format!("rod r={radius} h={height} spin={spin} gap={gap}"),
+                );
+            }
+        }
+    }
+}
+
+// At a small gap far from the origin, subtracting the two rounded
+// witnesses can swing the proposed support outside a rim's normal cone.
+// The leftmost point of the lower circle faces the corner or edge along
+// -u. The entire rod lies beyond the plane through that point.
+#[test]
+fn a_short_gap_to_a_displaced_rim() {
+    let block = Body {
+        frame: frame([0.; 3], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]),
+        shape: Shape::Box([2., 1., 3.]),
+    };
+    let scene = (
+        1.,
+        Mat4::rotation_y(-1.1) * Mat4::rotation_x(0.4),
+        v([30000., 10000., -20000.]),
+    );
+    for (p, n) in [
+        (Point3::new(2., 1., 3.), v([1., 1., 1.])),
+        (Point3::new(2., 1., 1.2), v([1., 1., 0.])),
+    ] {
+        let u = n.normalize().unwrap();
+        let side = v([1., 0., 0.]).cross(u).normalize().unwrap();
+        for tilt in [0.00001_f64, 0.07, 0.72] {
+            let (s, c) = tilt.sin_cos();
+            let x = u * c - side * s;
+            let z = u * s + side * c;
+            for gap in [1.5e-8, 3e-8, 8e-8] {
+                let radius = 0.75;
+                for top in [radius, 0.] {
+                    let rod = Body {
+                        frame: Frame {
+                            origin: p + u * gap + x * radius,
+                            x,
+                            y: z.cross(x),
+                            z,
+                        },
+                        shape: Shape::Cone(radius, top, 1.5),
+                    };
+                    check(
+                        block.scaled(&scene),
+                        rod.scaled(&scene),
+                        gap,
+                        1e-10,
+                        &format!("rim at {p:?} tilt={tilt} gap={gap} top={top}"),
+                    );
+                }
+            }
+        }
+    }
+}
