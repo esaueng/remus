@@ -449,6 +449,171 @@ fn cutting_a_separate_hole_does_not_prove_the_main_cut_was_made() {
     }
 }
 
+#[derive(Clone, Copy)]
+enum OtherCut {
+    RemovePad,
+    TrimGroove,
+    ThroughTube,
+}
+
+// A separate feature can lower the face count even as the uncut blank
+// acquires a split face. A bar crossing the ring is a single connected
+// tool, so counting connected components cannot detect that loss either.
+fn check_combined_cut(s: f64, other: OtherCut) {
+    use remus_operations::boolean::boolean;
+    use remus_operations::classify::{PointClassification, classify_point};
+    use remus_operations::primitives::make_cylinder;
+
+    let mut t = Topology::new();
+    let (r, angle, depth) = match other {
+        OtherCut::ThroughTube => (0.05, 0., 0.025),
+        OtherCut::RemovePad | OtherCut::TrimGroove => (1.25, 0.12, 1.25),
+    };
+    let pose = Mat4::rotation_y(angle) * Mat4::translation(-6. * s, -6. * s, -depth * s);
+    let block = |t: &mut Topology, [x, y, z]: [f64; 3], [a, b, c]: [f64; 3]| {
+        let id = make_box(t, x * s, y * s, z * s).unwrap();
+        transform_solid(t, id, &Mat4::translation(a * s, b * s, c * s)).unwrap();
+        id
+    };
+    let ring = make_torus(&mut t, 3. * s, r * s, 32).unwrap();
+    let mut blank = make_box(&mut t, 12. * s, 12. * s, 12. * s).unwrap();
+    let second = match other {
+        OtherCut::RemovePad => {
+            let pad = block(&mut t, [3., 3., 2.], [4., 4., 11.]);
+            blank = boolean(&mut t, BooleanOp::Fuse, blank, pad).unwrap();
+            block(&mut t, [5., 5., 4.], [3., 3., 12.])
+        }
+        OtherCut::TrimGroove => {
+            let groove = block(&mut t, [0.5, 14., 1.], [10.5, -1., -0.5]);
+            blank = boolean(&mut t, BooleanOp::Cut, blank, groove).unwrap();
+            block(&mut t, [2., 14., 14.], [10.75, -1., -1.])
+        }
+        OtherCut::ThroughTube => block(&mut t, [0.6, 0.6, 40.], [-0.3, 2.7, -20.]),
+    };
+    if !matches!(other, OtherCut::ThroughTube) {
+        transform_solid(&mut t, second, &pose).unwrap();
+    }
+    let mut tool = boolean(&mut t, BooleanOp::Fuse, ring, second).unwrap();
+    if matches!(other, OtherCut::TrimGroove) {
+        let bore = make_cylinder(&mut t, 0.5 * s, 20. * s).unwrap();
+        transform_solid(&mut t, bore, &(pose * Mat4::translation(s, s, -4. * s))).unwrap();
+        tool = boolean(&mut t, BooleanOp::Fuse, tool, bore).unwrap();
+    }
+    transform_solid(&mut t, blank, &pose).unwrap();
+
+    // The negative y extremum of the centre circle lies well inside
+    // both solids, opposite the bar and clear of the other features.
+    let p = Point3::new(0., -3. * s, 0.);
+    let at = |t: &Topology, id| classify_point(t, id, p, 0.001 * s, 1e-7).unwrap();
+    for id in [blank, tool] {
+        assert_eq!(at(&t, id), PointClassification::Inside);
+    }
+    let counts = |t: &Topology| {
+        (
+            t.num_vertices(),
+            t.num_edges(),
+            t.num_faces(),
+            t.num_solids(),
+        )
+    };
+    let before = counts(&t);
+    for policy in [FallbackPolicy::ExactOnly, OperationContext::new().fallback] {
+        let mut arena = t.clone();
+        let ctx = OperationContext::new().with_fallback(policy);
+        match boolean_with_context(&mut arena, BooleanOp::Cut, blank, tool, &ctx) {
+            Ok(out) => {
+                if matches!(policy, FallbackPolicy::ExactOnly) {
+                    assert_eq!(out.quality, BooleanQuality::Exact);
+                }
+                assert!(validate_solid(&arena, out.solid).unwrap().is_valid());
+                assert_eq!(at(&arena, out.solid), PointClassification::Outside);
+            }
+            Err(OperationsError::ExactOnlyUnattainable { .. })
+                if matches!(policy, FallbackPolicy::ExactOnly) =>
+            {
+                assert_eq!(counts(&arena), before);
+            }
+            Err(OperationsError::Unsupported {
+                operation: "boolean",
+                ..
+            }) if s < 1.
+                && matches!(other, OtherCut::ThroughTube)
+                && matches!(policy, FallbackPolicy::AllowApproximate { .. }) =>
+            {
+                assert_eq!(counts(&arena), before);
+                assert_eq!(at(&arena, blank), PointClassification::Inside);
+                assert_eq!(at(&arena, tool), PointClassification::Inside);
+            }
+            Err(e) => panic!("scale {s}, policy {policy:?}: {e:?}"),
+        }
+    }
+}
+
+#[test]
+fn removing_faces_elsewhere_does_not_certify_a_ring_cut() {
+    check_combined_cut(1., OtherCut::RemovePad);
+    check_combined_cut(0.1, OtherCut::TrimGroove);
+}
+
+#[test]
+fn a_bar_through_a_thin_ring_does_not_hide_the_rest_of_the_tube() {
+    for s in [1., 0.1, 0.01] {
+        check_combined_cut(s, OtherCut::ThroughTube);
+    }
+}
+
+// The lower plane of the box cuts a cap from the tube. Its entire
+// centre circle is outside the box. In the thin case two torus faces
+// survived, yet the high point of the cut remained in the material.
+#[test]
+fn a_shallow_oblique_cut_must_reach_the_tube() {
+    use remus_operations::classify::{PointClassification, classify_point};
+
+    let azimuth = 0.37_f64;
+    let (sin, cos) = azimuth.sin_cos();
+    for (r, angle, depth) in [(1.25, 0.12_f64, 0.23), (0.05, 0.03, 0.6)] {
+        for s in [1., 0.01] {
+            let mut t = Topology::new();
+            let tool = make_torus(&mut t, 3. * s, r * s, 32).unwrap();
+            let blank = make_box(&mut t, 12. * s, 12. * s, 12. * s).unwrap();
+            let offset = s * (3. * angle.sin() + (1. - depth) * r);
+            let pose = Mat4::rotation_z(azimuth)
+                * Mat4::rotation_y(angle)
+                * Mat4::translation(-6. * s, -6. * s, offset);
+            transform_solid(&mut t, blank, &pose).unwrap();
+            let probes = [0.3, 0.7].map(|fraction| {
+                let reach = s * (1. - fraction * depth) * r;
+                let radial = 3. * s + reach * angle.sin();
+                Point3::new(radial * cos, radial * sin, reach * angle.cos())
+            });
+            let at = |t: &Topology, id, p| classify_point(t, id, p, r * s * 1e-4, 1e-7).unwrap();
+            for p in probes {
+                assert_eq!(at(&t, blank, p), PointClassification::Inside);
+                assert_eq!(at(&t, tool, p), PointClassification::Inside);
+            }
+            let before = (t.num_faces(), t.num_solids());
+            let ctx = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+            match boolean_with_context(&mut t, BooleanOp::Cut, blank, tool, &ctx) {
+                Ok(out) => {
+                    assert_eq!(out.quality, BooleanQuality::Exact);
+                    assert!(validate_solid(&t, out.solid).unwrap().is_valid());
+                    for p in probes {
+                        assert_eq!(at(&t, out.solid, p), PointClassification::Outside);
+                    }
+                }
+                Err(OperationsError::ExactOnlyUnattainable { .. }) => {
+                    assert_eq!((t.num_faces(), t.num_solids()), before);
+                    for p in probes {
+                        assert_eq!(at(&t, blank, p), PointClassification::Inside);
+                        assert_eq!(at(&t, tool, p), PointClassification::Inside);
+                    }
+                }
+                Err(e) => panic!("radius {r}, scale {s}: {e:?}"),
+            }
+        }
+    }
+}
+
 // A cone touches the top face of this box along one generator. Their
 // interiors are disjoint. The splitter misses a spline on that plane,
 // but selection keeps no faces and the independent separation proof

@@ -1088,6 +1088,34 @@ fn boolean_with_operation_context(
     if remus_algo::gfa::TouchingResults::relaxed_count() != relaxed_before && !*used_fallback {
         touching::require_valid(topo, result)?;
     }
+    // The exact gate can now send a narrow ring cut to the mesh path.
+    // A coarse mesh may miss the tube or stitch a planar hole with the
+    // wrong nesting. Check the final body, after winding normalization.
+    if *used_fallback
+        && op == BooleanOp::Cut
+        && topo
+            .solid(b)
+            .and_then(|solid| topo.shell(solid.outer_shell()))?
+            .faces()
+            .iter()
+            .any(|&id| ring_carrier(topo, id).is_some())
+    {
+        if !crate::validate::validate_solid(topo, result)?.is_valid() {
+            return Err(crate::OperationsError::Unsupported {
+                operation: "boolean",
+                reason: "the approximate ring cut failed solid validation".into(),
+            });
+        }
+        let faces = remus_topology::explorer::solid_faces(topo, result)?;
+        let blank = remus_topology::explorer::solid_faces(topo, a)?;
+        if kept_ring_material(topo, result, b, &faces, &blank, context.tolerance) {
+            return Err(crate::OperationsError::Unsupported {
+                operation: "boolean",
+                reason: "the approximate cut kept material inside the ring tool".into(),
+            });
+        }
+        context.check_cancelled()?;
+    }
     Ok(result)
 }
 
@@ -4325,6 +4353,141 @@ fn xform_from_canonical_z(world_origin: Point3, axis: Vec3) -> remus_math::mat::
     translate * rot
 }
 
+fn ring_carrier(topo: &Topology, id: FaceId) -> Option<&remus_math::surfaces::ToroidalSurface> {
+    let FaceSurface::Torus(t) = topo.face(id).ok()?.surface() else {
+        return None;
+    };
+    (t.major_radius() > t.minor_radius()).then_some(t)
+}
+
+/// A shallow cut can leave the centre circle wholly outside the stock.
+/// The point on that circle farthest into a planar half-space is along
+/// the projection of the inward normal onto the circle's plane. Through
+/// that point the tube reaches another minor radius into the half-space.
+/// Probe halfway from the cutting plane to this support, even when the
+/// result has kept some other patches of the same torus.
+fn ring_cap_probe(
+    topo: &Topology,
+    face: FaceId,
+    t: &remus_math::surfaces::ToroidalSurface,
+) -> Option<(Point3, f64)> {
+    let face = topo.face(face).ok()?;
+    let FaceSurface::Plane { normal, d } = face.surface() else {
+        return None;
+    };
+    let scale = if face.is_reversed() { 1. } else { -1. } / normal.length();
+    let inward = *normal * scale;
+    let axis = t.z_axis();
+    let radial = (inward - axis * inward.dot(axis))
+        .normalize()
+        .unwrap_or_else(|_| t.x_axis());
+    let centre = t.center() + radial * t.major_radius();
+    let gap = *d * scale - inward.dot(centre - Point3::new(0., 0., 0.));
+    let r = t.minor_radius();
+    (gap.abs() < r).then(|| (centre + inward * (0.5 * (gap + r)), r - gap))
+}
+
+/// A second cut can remove faces at the same time as the first one
+/// splits them. Even per-carrier counts can cancel. A narrow ring fused
+/// to a bar can also fit entirely between the overlap grid's probes.
+/// For a ring carrier missing from the result, probe its centre circle
+/// on the tube's own scale, independently of face counts and components.
+/// The carrier supplies candidate points only. Trims, holes and other
+/// parts of both solids still decide whether a point is a contradiction.
+fn kept_ring_material(
+    topo: &Topology,
+    result: SolidId,
+    tool: SolidId,
+    faces: &[FaceId],
+    blank: &[FaceId],
+    tol: remus_math::tolerance::Tolerance,
+) -> bool {
+    use remus_check::classify::{ClassifyOptions, PointClassification, PreparedSolid};
+
+    let Ok(shell) = topo.solid(tool).and_then(|s| topo.shell(s.outer_shell())) else {
+        return false;
+    };
+    let ring = |&id: &FaceId| ring_carrier(topo, id);
+    let key = |t: &remus_math::surfaces::ToroidalSurface| {
+        (
+            t.center().0.map(f64::to_bits),
+            t.z_axis().0.map(f64::to_bits),
+            t.major_radius().to_bits(),
+            t.minor_radius().to_bits(),
+        )
+    };
+    let mut rings = shell.faces().iter().filter_map(ring).peekable();
+    if rings.peek().is_none() {
+        return false;
+    }
+    let present: HashSet<_> = faces.iter().filter_map(ring).map(key).collect();
+    let mut seen = HashSet::default();
+    let mut probes = rings
+        .filter(|t| seen.insert(key(t)))
+        .flat_map(|t| {
+            let r = t.minor_radius();
+            let along = blank.iter().filter_map(move |&id| {
+                ring_cap_probe(topo, id, t).map(|(p, depth)| (p, depth.min(r)))
+            });
+            let around = if present.contains(&key(t)) { 0 } else { 8 };
+            let tube = (0..around).flat_map(move |i| {
+                let (s, c) = (f64::from(i) * std::f64::consts::FRAC_PI_4).sin_cos();
+                let radial = t.x_axis() * c + t.y_axis() * s;
+                let centre = t.center() + radial * t.major_radius();
+                [
+                    centre,
+                    centre + t.z_axis() * (0.5 * r),
+                    centre - t.z_axis() * (0.5 * r),
+                    centre + radial * (0.5 * r),
+                    centre - radial * (0.5 * r),
+                ]
+                .into_iter()
+                .map(move |p| (p, r))
+            });
+            along.chain(tube)
+        })
+        .peekable();
+    if probes.peek().is_none() {
+        return false;
+    }
+    let (Ok(kept), Ok(cutter)) = (
+        PreparedSolid::prepare(topo, result),
+        PreparedSolid::prepare(topo, tool),
+    ) else {
+        return false;
+    };
+    // The ray vote can cross a triangulated opening an odd number
+    // of times even outside the solid. For a polyhedron the boundary
+    // loops span the actual faces, so the signed solid angles give an
+    // independent second reading. A curved face needs its own carrier.
+    let polyhedron = faces
+        .iter()
+        .all(|&f| topo.face(f).is_ok_and(|f| f.surface().is_planar()))
+        && remus_topology::explorer::solid_edges(topo, result).is_ok_and(|edges| {
+            edges.into_iter().all(|e| {
+                topo.edge(e)
+                    .is_ok_and(|e| matches!(e.curve(), EdgeCurve::Line))
+            })
+        });
+    probes.any(|(p, depth)| {
+        let opts = ClassifyOptions {
+            tolerance: tol.linear.max(1e-4 * depth),
+            ..Default::default()
+        };
+        matches!(
+            kept.classify_point(p, &opts),
+            Ok(PointClassification::Inside)
+        ) && matches!(
+            cutter.classify_point(p, &opts),
+            Ok(PointClassification::Inside)
+        ) && (!polyhedron
+            || matches!(
+                remus_check::classify::classify_point_winding(topo, result, p, &opts),
+                Ok(PointClassification::Inside)
+            ))
+    })
+}
+
 /// A cut can split a blank's face, discard an open fragment of the tool
 /// and close the split with both halves of the original face. If the
 /// result has more faces on one of the blank's carriers than the blank
@@ -4462,6 +4625,9 @@ fn operands_are_represented(
             ) else {
                 return true;
             };
+            if kept_ring_material(topo, result, b, &r_faces, &a_faces, tol) {
+                return false;
+            }
             if r_faces.len() != a_faces.len() {
                 return r_faces.len() < a_faces.len()
                     || !split_blank_keeps_tool(topo, result, b, &r_faces, &a_faces, tol);

@@ -36,7 +36,12 @@ repository. The
   blank's surfaces. The check follows the size of the overlap, even
   for a small tool on a large blank. It checks separate tool components
   against the whole result, so a remote bore cannot hide a missed cut.
-  Sampling can miss defects between probes. The operation also refuses
+  If a ring surface vanishes from the result, the cut checks points
+  inside the tube even when other features disappear. Shallow cuts
+  also check the part of the tube just inside a stock plane, even if
+  some faces from the ring survive. An approximate
+  ring cut must also pass solid validation after the final winding
+  correction. Sampling can miss defects between probes. The operation refuses
   an exact result when a plane loses a spline section and assembly
   discards an open shell fragment. The selected fallback policy still
   applies.
