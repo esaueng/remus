@@ -75,7 +75,7 @@ impl Setup {
 
     fn cone(&self, topo: &mut Topology) -> SolidId {
         let (a, top) = (A * self.scale, self.top * self.scale);
-        let height = (A - self.top) / A * H * self.scale;
+        let height = self.height() * self.scale;
         let (solid, lift) = if self.down {
             (make_cone(topo, top, a, height).unwrap(), -height)
         } else {
@@ -96,6 +96,20 @@ impl Setup {
             * Mat4::rotation_y(-(d / H).atan())
             * Mat4::translation(0.0, -TOOL / 2.0, -TOOL / 2.0)
             * Mat4::scale(self.scale.recip(), self.scale.recip(), self.scale.recip());
+        transform_solid(topo, tool, &place).unwrap();
+        tool
+    }
+
+    /// A box from the axis outwards towards `turn`, from `side` on across it,
+    /// between two heights.
+    fn block(&self, topo: &mut Topology, turn: f64, side: f64, [low, high]: [f64; 2]) -> SolidId {
+        let size = TOOL * self.scale;
+        let tool = make_box(topo, size, size, (high - low) * self.scale).unwrap();
+        let shrink = self.scale.recip();
+        let place = self.map()
+            * Mat4::rotation_z(turn)
+            * Mat4::translation(0.0, side, low)
+            * Mat4::scale(shrink, shrink, shrink);
         transform_solid(topo, tool, &place).unwrap();
         tool
     }
@@ -159,19 +173,36 @@ fn kept(chords: &[Chord]) -> [f64; 3] {
     sum
 }
 
-/// Volume and centroid of the cone over a base region, less its missing tip.
-fn over(setup: &Setup, [area, mx, my]: [f64; 3]) -> (f64, Point3) {
+/// Volume and first moments of the cone over a base region between two heights.
+fn layer([area, mx, my]: [f64; 3], heights: [f64; 2]) -> [f64; 4] {
     // Each level is the base region shrunk towards the apex.
-    let k = setup.top / A;
-    let volume = area * H / 3.0 * (1.0 - k.powi(3));
-    let first = |m: f64| m * H / 4.0 * (1.0 - k.powi(4)) / volume;
-    let height = |k: f64| k.powi(3) / 3.0 - k.powi(4) / 4.0;
-    let z = area * H * H * (height(1.0) - height(k)) / volume;
-    let centroid = Point3::new(first(mx), first(my), z);
-    (
-        volume * setup.scale.powi(3),
-        setup.map().mul_point(centroid),
-    )
+    let [low, high] = heights.map(|z| 1.0 - z / H);
+    let power = |n| low.powi(n) - high.powi(n);
+    let (third, fourth) = (power(3) / 3.0, power(4) / 4.0);
+    [
+        area * H * third,
+        mx * H * fourth,
+        my * H * fourth,
+        area * H * H * (third - fourth),
+    ]
+}
+
+impl Setup {
+    /// Height of the unscaled cone.
+    fn height(&self) -> f64 {
+        (A - self.top) / A * H
+    }
+
+    /// The cone over a base region, less its missing tip.
+    fn over(&self, region: [f64; 3]) -> [f64; 4] {
+        layer(region, [0.0, self.height()])
+    }
+
+    /// Volume and centroid as placed.
+    fn placed(&self, [volume, x, y, z]: [f64; 4]) -> (f64, Point3) {
+        let centroid = Point3::new(x / volume, y / volume, z / volume);
+        (volume * self.scale.powi(3), self.map().mul_point(centroid))
+    }
 }
 
 fn mesh_volume(mesh: &TriangleMesh) -> f64 {
@@ -199,9 +230,9 @@ fn exact(
 
 /// The result against its closed form, with its faces, display mesh and the
 /// material at its centroid.
-fn check(label: &str, topo: &Topology, solid: SolidId, setup: &Setup, region: [f64; 3]) {
+fn check(label: &str, topo: &Topology, solid: SolidId, setup: &Setup, held: [f64; 4]) {
     let s = setup.scale;
-    let (volume, centroid) = over(setup, region);
+    let (volume, centroid) = setup.placed(held);
     let report = validate_solid(topo, solid).unwrap();
     assert!(report.is_valid(), "{label}: {:?}", report.issues);
     let measured = solid_volume(topo, solid, 0.05 * s).unwrap();
@@ -301,7 +332,7 @@ fn a_plane_through_the_apex_cuts_a_cone() {
                     let tool = setup.tool(&mut topo, chord);
                     let part = exact(&mut topo, op, cone, tool)
                         .unwrap_or_else(|error| panic!("{label}: {error}"));
-                    check(&label, &topo, part, setup, region);
+                    check(&label, &topo, part, setup, setup.over(region));
                 }
             }
         }
@@ -335,7 +366,7 @@ fn a_part_of_a_cone_is_cut_through_the_apex_again() {
                     part = exact(&mut topo, BooleanOp::Cut, part, tool)
                         .unwrap_or_else(|error| panic!("{label}: {error}"));
                 }
-                check(&label, &topo, part, setup, kept(pair));
+                check(&label, &topo, part, setup, setup.over(kept(pair)));
             }
         }
     }
@@ -365,7 +396,7 @@ fn a_quarter_is_cut_out_of_a_cone() {
                 transform_solid(&mut topo, tool, &place).unwrap();
                 let part = exact(&mut topo, op, cone, tool)
                     .unwrap_or_else(|error| panic!("{label}: {error}"));
-                check(&label, &topo, part, setup, region);
+                check(&label, &topo, part, setup, setup.over(region));
             }
         }
     }
@@ -383,7 +414,8 @@ fn the_parts_of_a_cone_fuse_back() {
             exact(&mut topo, op, cone, tool).unwrap()
         });
         let whole = exact(&mut topo, BooleanOp::Fuse, parts[0], parts[1]).unwrap();
-        check(&format!("{chord:?}"), &topo, whole, &setup, kept(&[]));
+        let held = setup.over(kept(&[]));
+        check(&format!("{chord:?}"), &topo, whole, &setup, held);
     }
 }
 
@@ -413,16 +445,115 @@ fn a_plane_near_the_rim_cuts_right_or_not_at_all() {
                 };
                 let report = validate_solid(&topo, part).unwrap();
                 assert!(report.is_valid(), "{label}: {:?}", report.issues);
-                let (volume, _) = over(setup, region);
+                let (volume, _) = setup.placed(setup.over(region));
                 let measured = solid_volume(&topo, part, 0.05 * setup.scale).unwrap();
                 let mass = mass_properties(&topo, part).unwrap().mass;
                 // The section may stand off by the modelling tolerance.
                 let section = 2.0 * (2.0 * A * depth).sqrt() * A.hypot(H) * setup.scale.powi(2);
-                let slack = 1e-7 * section + 1e-12 * over(setup, disc).0;
+                let slack = 1e-7 * section + 1e-12 * setup.placed(setup.over(disc)).0;
                 for got in [measured, mass] {
                     let off = (got - volume).abs();
                     assert!(off <= slack, "{label}: volume {got}, not {volume}");
                 }
+            }
+        }
+    }
+}
+
+/// A box with square corners takes a step, a shoulder or a groove out of one
+/// side of a cone. The wall that is left still runs once round the apex on its
+/// seam, over a rim that climbs along the rulings: its chart closed that seam
+/// with a straight line, and the wall was measured and drawn whole. Some of
+/// them, all on pointed cones, are refused.
+#[test]
+fn a_notch_is_cut_out_of_one_side_of_a_cone() {
+    let disc = kept(&[]);
+    for (at, setup) in setups().iter().enumerate() {
+        let height = setup.height();
+        // The step stands on the base, the shoulder takes the narrow end.
+        let levels = [[-1.0, 0.6], [0.6, 3.0], [0.25, 0.5]].map(|l| l.map(|z| z * height));
+        for (by, turn) in [0.0, 1.0, FRAC_PI_2, 4.0].into_iter().enumerate() {
+            for (of, [low, high]) in levels.into_iter().enumerate() {
+                if at % PLACEMENTS != 0 && (at + by + of) % 4 != 0 {
+                    continue;
+                }
+                let near = kept(&[(0.0, turn)]);
+                let side = [0, 1, 2].map(|k| disc[k] - near[k]);
+                let taken = layer(side, [low.max(0.0), high.min(height)]);
+                let whole = setup.over(disc);
+                let rest = [0, 1, 2, 3].map(|k| whole[k] - taken[k]);
+                // Every one on a cone cut off short of its apex, and a step on
+                // a pointed one, on the cone's seam and beside it.
+                let builds = at >= PLACEMENTS || (at == 0 && of == 0 && by < 2);
+                for (op, held) in [(BooleanOp::Cut, rest), (BooleanOp::Intersect, taken)] {
+                    let label = format!("{op:?} from {low} to {high} at {turn}, setup {at}");
+                    let mut topo = Topology::new();
+                    let cone = setup.cone(&mut topo);
+                    let tool = setup.block(&mut topo, turn, -TOOL / 2.0, [low, high]);
+                    match exact(&mut topo, op, cone, tool) {
+                        Ok(part) => check(&label, &topo, part, setup, held),
+                        Err(error) => assert!(!builds, "{label}: {error}"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A quarter notch: a box with an edge on the axis that ends partway up. The
+/// two corners it leaves meet at one point of the axis, and the engine may
+/// refuse them, but never return another body.
+#[test]
+fn a_quarter_notch_is_cut_right_or_not_at_all() {
+    let disc = kept(&[]);
+    for (at, setup) in setups().iter().enumerate() {
+        for turn in [0.0, 1.0] {
+            let quarter = kept(&[(0.0, turn + PI), (0.0, turn - FRAC_PI_2)]);
+            let top = 0.6 * setup.height();
+            let taken = layer(quarter, [0.0, top]);
+            let whole = setup.over(disc);
+            let rest = [0, 1, 2, 3].map(|k| whole[k] - taken[k]);
+            for (op, held) in [(BooleanOp::Cut, rest), (BooleanOp::Intersect, taken)] {
+                let label = format!("{op:?} of a quarter at {turn}, setup {at}");
+                let mut topo = Topology::new();
+                let cone = setup.cone(&mut topo);
+                let tool = setup.block(&mut topo, turn, 0.0, [-1.0, top]);
+                match exact(&mut topo, op, cone, tool) {
+                    Ok(part) => check(&label, &topo, part, setup, held),
+                    Err(error) => assert!(turn > 0.0 || at > 0, "{label}: {error}"),
+                }
+            }
+        }
+    }
+}
+
+/// On a cone barely off its plane, a level a tolerance below the apex still
+/// crosses it, in a circle far wider than the tolerance. Such a cut is right
+/// or refused: the plane was once read as touching the apex, and the cone came
+/// back whole. The tip itself, where it is thinner than the tolerance, may
+/// come back as nothing.
+#[test]
+fn a_level_just_under_a_flat_apex_cuts_right_or_not_at_all() {
+    for height in [5e-5, 1.5e-6] {
+        for under in [8e-8, 4e-8, 2e-7] {
+            let whole = PI * A * A * height / 3.0;
+            let tip = whole * (under / height).powi(3);
+            for (op, volume) in [(BooleanOp::Cut, whole - tip), (BooleanOp::Intersect, tip)] {
+                let label = format!("{op:?} {under:e} under an apex {height:e} up");
+                let mut topo = Topology::new();
+                let cone = make_cone(&mut topo, A, 0.0, height).unwrap();
+                let tool = make_box(&mut topo, 20.0, 20.0, 2.0).unwrap();
+                let place = Mat4::translation(-10.0, -10.0, height - under);
+                transform_solid(&mut topo, tool, &place).unwrap();
+                let Ok(part) = exact(&mut topo, op, cone, tool) else {
+                    continue;
+                };
+                let measured = solid_volume(&topo, part, 0.01).unwrap();
+                let nothing = op == BooleanOp::Intersect && under < 1e-7 && measured <= 0.0;
+                assert!(
+                    nothing || (measured - volume).abs() <= 1e-6 * volume,
+                    "{label}: volume {measured}, not {volume}"
+                );
             }
         }
     }

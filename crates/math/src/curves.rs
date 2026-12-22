@@ -398,7 +398,12 @@ impl Circle3D {
                 seg_start.y() + s * d.y(),
                 seg_start.z() + s * d.z(),
             );
-            if on_plane(p) {
+            // Such an end may be off the circle both along the plane and
+            // square to it, by nearly `tol` each.
+            let v = p - self.center;
+            let height = v.dot(self.normal);
+            let across = (v - self.normal * height).length() - self.radius;
+            if on_plane(p) && (h0 * h1 <= tol * tol || height.hypot(across) < tol) {
                 push_if_unique(p);
             }
         }

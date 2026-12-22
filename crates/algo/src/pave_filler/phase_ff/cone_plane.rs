@@ -94,13 +94,19 @@ const TANGENT_BAND: f64 = 1e-9;
 /// splits a face.
 ///
 /// `None` where the plane misses the apex by more than `tol`, as the apex
-/// vertex is not on the plane for the earlier phases either, and for a face
-/// whose generator interval `band` reaches below the apex, which the ruling
-/// splitter leaves alone.
+/// vertex is not on the plane for the earlier phases either; where it passes
+/// nearer, but what it really cuts strays from this reading by more than
+/// `tol` (8e-8 off the apex of a cone 5e-5 high and 6 in radius, it cuts a
+/// circle of radius 1e-2); and for a face whose generator interval `band`
+/// reaches below the apex, which the ruling splitter leaves alone.
 ///
 /// A generator `g(u) = a sin α + cos α (x cos u + y sin u)` lies in the plane
 /// where `n · g(u) = 0`, that is `|p| cos(u − φ) = −(n · a) tan α` with `p`
-/// the part of `n` square to the axis `a` and `φ` its angle.
+/// the part of `n` square to the axis `a` and `φ` its angle. A plane `o` off
+/// the apex meets it at the slant `o / (n · g(u))` instead. That is nearest
+/// the apex on one of the two generators square to the rulings' plane, no
+/// farther than `|o| / (|p| cos α − |n · a| sin α)` from it, and each branch
+/// runs on from there nearer than that to the ruling it stands for.
 pub(super) fn section_through_apex(
     cone: &ConicalSurface,
     normal: Vec3,
@@ -127,13 +133,21 @@ pub(super) fn section_through_apex(
     let radial = normal - axis * along;
     let across = radial.length();
     let (s, c) = cone.half_angle().sin_cos();
+    let reach = offset.abs() / (across * c - along.abs() * s).abs();
     if across * c <= f64::EPSILON {
-        return Some(Vec::new());
+        return (reach <= tol).then(Vec::new);
     }
     let ratio = -(along * s) / (across * c);
-    // The plane passes `ratio` of the rim's radius from the axis there.
-    if ratio.abs() > 1.0 - TANGENT_BAND.min(tol / (v_max * c)) {
+    // The plane passes `ratio` of the rim's radius from the axis there, give
+    // or take its own offset, and as much nearer the apex.
+    let rim = v_max * c;
+    let touch = TANGENT_BAND.min(tol / rim) * rim;
+    let dip = rim * (1.0 - ratio.abs());
+    if dip.max(0.0) + offset.abs() / across <= touch || (dip < 0.0 && reach <= tol) {
         return Some(Vec::new());
+    }
+    if dip <= touch || 2.0 * reach > tol {
+        return None;
     }
     let e1 = radial * (1.0 / across);
     let e2 = axis.cross(e1);
@@ -315,13 +329,53 @@ mod tests {
         assert_eq!(read(tangent - square * 0.01, 0.0, up), Some(0));
         assert_eq!(read(tangent + square * 0.01, 0.0, up), Some(2));
         let along = Vec3::new(1.0, 0.0, 0.0);
-        assert_eq!(read(along, 0.9e-7, up), Some(2));
+        // Off the apex, a plane along the axis cuts a hyperbola whose vertex
+        // is `d / cos α` from it.
+        let near = 1.0_f64.cos() * 0.5e-7;
+        assert_eq!(read(along, 0.99 * near, up), Some(2));
+        assert_eq!(read(along, 1.01 * near, up), None);
         assert_eq!(read(along, 1.1e-7, up), None);
         for band in [(-8.0, 8.0), (-8.0, 0.0), (-8.0, -3.0)] {
             assert_eq!(read(along, 0.0, band), None);
         }
         assert_eq!(read(along, f64::NAN, up), None);
         assert!(section_through_apex(&cone, along, 0.0, Some(up), f64::NAN, 1e-7).is_none());
+    }
+
+    /// A plane that misses the apex by less than the tolerance still cuts a
+    /// real circle from a cone flat enough, or a real strip along the ruling
+    /// it nearly touches (review of #2927). Each is empty only where all of
+    /// the section is within the tolerance of the apex, or of the ruling.
+    #[test]
+    fn a_plane_near_the_apex_of_a_flat_cone_is_not_read_as_empty() {
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let read = |half_angle: f64, normal: Vec3, d: f64| {
+            let cone = ConicalSurface::new(origin, up, half_angle).unwrap();
+            let v_max = 6.0 / half_angle.cos();
+            section_through_apex(&cone, normal, d, Some((0.0, v_max)), v_max, 1e-7)
+                .map(|found| found.len())
+        };
+        for height in [5e-5_f64, 1.5e-6] {
+            let half_angle = (height / 6.0).atan();
+            for d in [8e-8, -8e-8, 1e-12] {
+                assert_eq!(read(half_angle, up, d), None, "{height:e} high, {d:e} off");
+            }
+            assert_eq!(read(half_angle, up, 0.0), Some(0));
+            // The circle stays within the tolerance of the apex.
+            assert_eq!(read(half_angle, up, 0.9e-7 * half_angle.sin()), Some(0));
+        }
+        assert_eq!(read(1.0, up, 8e-8), Some(0));
+        // The plane along the ruling at `u = 0`, moved into the cone and off it.
+        let tangent = ConicalSurface::new(origin, up, 1.0)
+            .unwrap()
+            .normal(0.0, 1.0);
+        for d in [1e-8, -1e-8, 9e-8] {
+            assert_eq!(read(1.0, tangent, d), None, "{d:e} off a tangent plane");
+        }
+        for d in [0.0, 1e-9, -1e-9] {
+            assert_eq!(read(1.0, tangent, d), Some(0));
+        }
     }
 
     /// A plane that dips into a cone's rim by more than the linear tolerance

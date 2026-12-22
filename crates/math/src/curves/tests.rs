@@ -159,6 +159,15 @@ fn circle_intersect_segment_ending_on_the_circle_whichever_side_rounding_puts_it
             assert!((c.evaluate(t) - foot).length() < 1e-7);
         }
     }
+    // One that ends 8e-8 off the plane and 8e-8 outside the circle is
+    // 1.13e-7 from it.
+    let unit = Circle3D::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 1.0).unwrap();
+    for (out, hits) in [(8e-8, 0), (4e-8, 1)] {
+        let foot = Point3::new(1.0 + out, 0.0, 8e-8);
+        let top = Point3::new(1.0 + out, 0.0, 8.0);
+        assert_eq!(unit.intersect_segment(foot, top, 1e-7).len(), hits);
+        assert_eq!(unit.intersect_segment(top, foot, 1e-7).len(), hits);
+    }
     // One that ends clear of the plane does not reach the circle.
     for lift in [2e-7, 1e-3] {
         let foot = Point3::new(0.0, 6.0, lift);
