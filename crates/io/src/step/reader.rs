@@ -5679,11 +5679,21 @@ impl<'a> StepBuilder<'a> {
         // Absolute first, as the classification samples; relative only for a
         // bound the absolute deflection cannot sample within the allowance.
         // Both within the fixed allowance first, so a bound that was read
-        // within it still is, then within the face's.
+        // within it still is, then within the face's if it was the fixed one
+        // that ran out: only then is the face past the former limits, and it
+        // is charged as such from here on.
         let mut absolute_error = None;
+        let mut widen = false;
         for max_points in [FIXED_FACE_BOUND_SAMPLES, MAX_FACE_BOUND_SAMPLES] {
-            if *sampled_points >= max_points && max_points < MAX_FACE_BOUND_SAMPLES {
-                continue;
+            if max_points < MAX_FACE_BOUND_SAMPLES {
+                if *sampled_points >= max_points {
+                    widen = true;
+                    continue;
+                }
+            } else if widen {
+                self.bound_budget.exceed_fixed_limits()?;
+            } else {
+                break;
             }
             for relative in [false, true] {
                 let mut points = *sampled_points;
@@ -5697,13 +5707,14 @@ impl<'a> StepBuilder<'a> {
                 ) {
                     Ok(polygon) => {
                         *sampled_points = points;
-                        if max_points == MAX_FACE_BOUND_SAMPLES {
-                            self.bound_budget.exceed_fixed_limits()?;
-                        }
                         return Ok(PlanarBoundShape::of(&polygon));
                     }
-                    Err(error) if !relative => absolute_error = Some(error),
-                    Err(_) => {}
+                    Err(error) => {
+                        widen |= matches!(error, IoError::LimitExceeded { .. });
+                        if !relative {
+                            absolute_error = Some(error);
+                        }
+                    }
                 }
             }
         }
@@ -6284,7 +6295,11 @@ impl<'a> StepBuilder<'a> {
                 Err(error) => widen_relative = matches!(error, IoError::LimitExceeded { .. }),
             }
         }
-        self.bound_budget.exceed_fixed_limits()?;
+        // A face refused for what it states, not for its size, is no larger
+        // than before: a solid may still be built again without the fault.
+        if widen_absolute || widen_relative {
+            self.bound_budget.exceed_fixed_limits()?;
+        }
         if widen_absolute {
             match sample(false, MAX_FACE_BOUND_SAMPLES) {
                 Ok(sampled) => return Ok(sampled),
@@ -7449,7 +7464,9 @@ impl<'a> StepBuilder<'a> {
     /// [`FACE_BOUND_CLASSIFICATION_DEFLECTION`].
     ///
     /// `repeated` says the file has used this edge so often that sampling it
-    /// again is charged ([`FaceBoundBudget::repeats`]).
+    /// again is charged ([`FaceBoundBudget::repeats`]). A spline of very high
+    /// degree is charged on any face past the former limits
+    /// ([`charged_sample_weight`]).
     fn sample_bound_edge(
         &self,
         edge: &Edge,
@@ -7478,7 +7495,11 @@ impl<'a> StepBuilder<'a> {
 
         let evaluate = |parameter| edge.curve().evaluate_with_endpoints(parameter, start, end);
         let seed_intervals = 8usize;
-        let weight = charged_sample_weight(edge.curve(), repeated);
+        let weight = charged_sample_weight(
+            edge.curve(),
+            repeated,
+            self.bound_budget.is_past_fixed_limits(),
+        );
         self.bound_budget
             .charge_sampling(weight.saturating_mul(seed_intervals + 1))?;
         let affordable = self
@@ -12124,11 +12145,15 @@ const FACE_BOUND_SAMPLES_RESOURCE: &str = "sampled points per STEP ADVANCED_FACE
 
 /// What one sample of `curve` is charged, in samples of a conic.
 ///
-/// Evaluating a spline takes about the square of its order. A sample is free
-/// on an edge the file has not `repeated`, up to what a spline of order 16
-/// costs, or one unit for each of the poles a longer one states: past that a
-/// few poles of a degree no modeler writes would buy hours.
-fn charged_sample_weight(curve: &EdgeCurve, repeated: bool) -> usize {
+/// Evaluating a spline takes about the square of its order. An edge the file
+/// has `repeated` pays for all of it. Otherwise a face within the limits every
+/// face used to have (not `past_fixed_limits`) pays nothing, whatever the
+/// degree: it was sampled just so before there was an allowance. A face past
+/// them samples free up to what a spline of order 16 costs, or one unit for
+/// each of the poles a longer one states, and pays for the rest: it may take
+/// many more samples than it used to, each costing far more than the file
+/// states for it.
+fn charged_sample_weight(curve: &EdgeCurve, repeated: bool, past_fixed_limits: bool) -> usize {
     let (weight, free) = match curve {
         EdgeCurve::NurbsCurve(nurbs) => {
             let order = nurbs.degree().saturating_add(1);
@@ -12142,8 +12167,10 @@ fn charged_sample_weight(curve: &EdgeCurve, repeated: bool) -> usize {
     };
     if repeated {
         weight
-    } else {
+    } else if past_fixed_limits {
         weight.saturating_sub(free)
+    } else {
+        0
     }
 }
 

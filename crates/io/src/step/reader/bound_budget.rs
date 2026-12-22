@@ -11,15 +11,18 @@
 //! - **Sampling** an edge is free for its first [`FREE_EDGE_USES`] uses by
 //!   face bounds: a manifold body uses each edge twice. An edge takes at most
 //!   `MAX_FACE_BOUND_EDGE_SAMPLES` points a pass, so this is linear in the
-//!   edges the file states. Any further use is charged, and so is a spline of
-//!   such a degree that evaluating it costs more than reading its poles.
-//! - **Containment** is free for a face within the limits every face used to
-//!   have ([`MIN_FACE_BOUND_ALLOWANCE`] bounds, [`FIXED_FACE_BOUND_SAMPLES`],
+//!   edges the file states. Any further use is charged. On a face past the
+//!   limits every face used to have, so is a spline of such a degree that
+//!   evaluating it costs more than reading its poles.
+//! - **Containment** is free for a face within those limits
+//!   ([`MIN_FACE_BOUND_ALLOWANCE`] bounds, [`FIXED_FACE_BOUND_SAMPLES`],
 //!   [`FIXED_FACE_BOUND_CONTAINMENT_WORK`]), unless it repeats edges. A face
 //!   past them is charged for all it does, as it does it.
 //!
-//! So no number of ordinary faces spends the budget, and a file that imported
-//! when every face had its own fixed limits is not refused for its size. The
+//! So a face within the former limits that uses no edge a third time is
+//! charged nothing at all, whatever its curves. No number of them spends the
+//! budget, and a file that imported when every face had its own fixed limits
+//! is not refused for its size. The
 //! allowances grow with the entities the file *states*. Entities built from
 //! it do not add to them: listing the same bounds in many faces earns nothing.
 //!
@@ -540,6 +543,156 @@ mod tests {
         }
     }
 
+    /// A closed Bezier curve of `degree` about `(x, y)` as one bound, over the
+    /// entities up to `#{last}`, and the bound. Its poles are evenly spread on
+    /// a circle of `radius`, one turn from the first back to it, so with `w`
+    /// the turn from a pole to the next it is `radius (1 - t + t w)^degree`,
+    /// close to that circle for a high degree.
+    fn bezier_ring([x, y]: [f64; 2], radius: f64, degree: u32, last: usize) -> (String, usize) {
+        let step = std::f64::consts::TAU / f64::from(degree);
+        let (mut data, mut poles, mut id) = (String::new(), Vec::new(), last);
+        for index in 0..=degree {
+            id += 1;
+            let (sin, cos) = (step * f64::from(index % degree)).sin_cos();
+            let (px, py) = (radius.mul_add(cos, x), radius.mul_add(sin, y));
+            writeln!(data, "#{id}=CARTESIAN_POINT('',({px:?},{py:?},0.));").unwrap();
+            poles.push(format!("#{id}"));
+        }
+        let start = last + 1;
+        let [vertex, curve, edge, oriented, edge_loop, bound] = [1, 2, 3, 4, 5, 6].map(|k| id + k);
+        write!(
+            data,
+            "#{vertex}=VERTEX_POINT('',#{start});\n\
+             #{curve}=B_SPLINE_CURVE_WITH_KNOTS('',{degree},({}),.UNSPECIFIED.,.T.,.F.,\
+             ({order},{order}),(0.,1.),.UNSPECIFIED.);\n\
+             #{edge}=EDGE_CURVE('',#{vertex},#{vertex},#{curve},.T.);\n\
+             #{oriented}=ORIENTED_EDGE('',*,*,#{edge},.T.);\n\
+             #{edge_loop}=EDGE_LOOP('',(#{oriented}));\n\
+             #{bound}=FACE_BOUND('',#{edge_loop},.T.);\n",
+            poles.join(","),
+            order = degree + 1,
+        )
+        .unwrap();
+        (data, bound)
+    }
+
+    /// The area inside a [`bezier_ring`] by Green's theorem: with `c` the
+    /// cosine of the turn between poles, the curve sweeps area at the rate
+    /// `radius^2 degree sin / 2 (1 - 2 t (1 - t) (1 - c))^(degree - 1)`.
+    fn bezier_ring_area(radius: f64, degree: u32) -> f64 {
+        let (sin, cos) = (std::f64::consts::TAU / f64::from(degree)).sin_cos();
+        let rate = |t: f64| {
+            (2.0 * t * (1.0 - t))
+                .mul_add(cos - 1.0, 1.0)
+                .powf(f64::from(degree - 1))
+        };
+        let intervals = 1_000;
+        let simpson: f64 = (0..=intervals)
+            .map(|index| {
+                let weight = match index {
+                    0 => 1.0,
+                    _ if index == intervals => 1.0,
+                    _ if index % 2 == 1 => 4.0,
+                    _ => 2.0,
+                };
+                weight * rate(f64::from(index) / f64::from(intervals))
+            })
+            .sum();
+        0.5 * radius * radius * f64::from(degree) * sin * simpson / f64::from(3 * intervals)
+    }
+
+    /// `count` separate washers whose rim and hole are [`bezier_ring`]s of
+    /// `degree`, their faces, and the last entity.
+    fn bezier_washers(count: usize, radii: [f64; 2], degree: u32) -> (String, String, usize) {
+        let (mut data, mut faces, mut last) = (String::new(), Vec::new(), 5);
+        for index in 0..count {
+            let x = 3.0 * radii[0] * index as f64;
+            let bounds = radii.map(|radius| {
+                let (text, bound) = bezier_ring([x, 0.0], radius, degree, last);
+                data.push_str(&text);
+                last = bound;
+                bound
+            });
+            last += 1;
+            let [rim, hole] = bounds;
+            writeln!(data, "#{last}=ADVANCED_FACE('',(#{rim},#{hole}),#5,.T.);").unwrap();
+            faces.push(format!("#{last}"));
+        }
+        (data, faces.join(","), last)
+    }
+
+    /// A curve of high degree costs what it did before there was an import
+    /// allowance: a face within the former limits is not charged for it.
+    #[test]
+    fn high_degree_edges_within_the_former_limits_spend_no_allowance() {
+        let radii = [5.0, 2.0];
+        for degree in [3, 31, 127] {
+            let (data, list, last) = bezier_washers(12, radii, degree);
+            let text = with_shell(&data, last, &list);
+            let mut topo = remus_topology::Topology::new();
+            ALLOWANCE_DIVISOR.with(|cell| cell.set(1 << 20));
+            let read = super::super::read_step_bodies(&text, &mut topo);
+            ALLOWANCE_DIVISOR.with(|cell| cell.set(1));
+            let sheets = read.unwrap().sheets().to_vec();
+            let faces = topo.shell(sheets[0]).unwrap().faces().to_vec();
+            assert_eq!(faces.len(), 12);
+            let [rim, hole] = radii.map(|radius| bezier_ring_area(radius, degree));
+            for face in faces {
+                assert_eq!(topo.face(face).unwrap().inner_wires().len(), 1);
+                let area = remus_operations::measure::face_area(&topo, face, 1e-4).unwrap();
+                // The kernel reads a high-degree boundary as chords.
+                assert!(
+                    (area - (rim - hole)).abs() <= 1e-3 * rim,
+                    "{degree}: {area}, {}",
+                    rim - hole
+                );
+            }
+            let repeated = [list.as_str(); 3].join(",");
+            assert_eq!(
+                refusal(&with_shell(&data, last, &repeated), 1 << 20),
+                Some("STEP face-bound sampling work"),
+                "{degree}"
+            );
+        }
+    }
+
+    /// Past the former limits a face pays for the degree of its curves too,
+    /// whether its bounds or its samples take it there. Up to degree 15 it
+    /// pays for containment alone, which here takes less of its allowance.
+    #[test]
+    fn high_degree_edges_past_the_former_limits_are_charged() {
+        let sampling = Some("STEP face-bound sampling work");
+        let containment = Some("STEP face-bound containment work");
+        let plate = |holes: usize, radius: f64, degree: u32, keyword: &str| {
+            let (mut data, mut last) = (String::new(), 5);
+            let mut bounds = Vec::new();
+            for index in 0..holes {
+                let place = |k: usize| 2.2 * radius * (k as f64 - 5.5);
+                let centre = [place(index % 12), place(index / 12)];
+                let (text, bound) = bezier_ring(centre, radius, degree, last);
+                data.push_str(&text);
+                bounds.push(format!("#{bound}"));
+                last = bound;
+            }
+            let (text, bound) = bezier_ring([0.0; 2], 45.0 * radius, 7, last);
+            data.push_str(&text.replace("FACE_BOUND", keyword));
+            bounds.push(format!("#{bound}"));
+            sheet(&data, bound, &bounds.join(","), 1)
+        };
+        for (degree, refused) in [(15, containment), (63, sampling)] {
+            let many_bounds = plate(128, 1.0, degree, "FACE_BOUND");
+            assert_eq!(refusal(&many_bounds, 1 << 20), refused, "{degree}");
+        }
+        for keyword in ["FACE_BOUND", "FACE_OUTER_BOUND"] {
+            for (degree, refused) in [(15, None), (31, sampling)] {
+                let many_samples = plate(80, 5.0, degree, keyword);
+                let label = format!("{keyword}, {degree}");
+                assert_eq!(refusal(&many_samples, 1), None, "{label}");
+                assert_eq!(refusal(&many_samples, 64), refused, "{label}");
+            }
+        }
+    }
+
     /// `count` squares about the origin, each around the last.
     fn squares(count: usize) -> (String, String, usize) {
         let (mut data, mut bounds, mut id) = (String::new(), String::new(), 5);
@@ -763,9 +916,14 @@ mod tests {
         let huge = FaceBoundBudget::new(3_000_000);
         assert_eq!(huge.remaining_sampling() as u64, MAX_SAMPLING_WORK);
         assert!(huge.containment_allowance() > u64::from(u32::MAX));
+        // The most entities `usize` can count: 2^64 - 1 of them saturate the
+        // allowance, 2^32 - 1 leave it far from overflowing.
+        let most = u128::try_from(usize::MAX).unwrap();
+        let expected =
+            u128::from(CONTAINMENT_BASE_WORK) + u128::from(CONTAINMENT_WORK_PER_ENTITY) * most;
         assert_eq!(
-            FaceBoundBudget::new(usize::MAX).containment_allowance(),
-            u64::MAX
+            u128::from(FaceBoundBudget::new(usize::MAX).containment_allowance()),
+            expected.min(u128::from(u64::MAX))
         );
     }
 }
