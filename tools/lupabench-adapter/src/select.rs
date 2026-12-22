@@ -11,8 +11,9 @@
 //!   [`SMOOTH_ANGLE`] from smooth at the middle of the edge.
 //! - A selector that names nothing, or whose answer is a near tie that
 //!   another kernel could break the other way, is refused at the `select`
-//!   stage. So is one whose answer depends on which of two walls a short
-//!   piece between them belongs to. The adapter never picks for itself.
+//!   stage. So is any selector on a body where a short piece lies on each of
+//!   two walls that are not on each other. The adapter never picks for
+//!   itself.
 //! - A blend carries on along every edge that continues a named one with a
 //!   turn of at most [`SMOOTH_ANGLE`].
 //!
@@ -99,7 +100,6 @@ impl Sets {
 }
 
 /// One edge of the kernel's body, read once.
-#[derive(Clone)]
 struct Piece {
     id: EdgeId,
     /// Its vertices, where parameter `domain.0` and `domain.1` lie.
@@ -388,8 +388,8 @@ impl Lying {
     }
 }
 
-/// The ways to read which faces count as one, given the pairs that go on
-/// from each other across an edge.
+/// The faces that count as one, given the pairs that go on from each other
+/// across an edge.
 ///
 /// Faces are one when the surface of one of them holds them all to [`TIE`].
 /// Their directions at the edge would not tell, since two walls that bend by
@@ -398,15 +398,15 @@ impl Lying {
 /// a long one.
 ///
 /// So each face's surface holds a group, and the largest groups are the
-/// faces the format means. There is one way to read that, unless a short
-/// piece lies on each of two walls that are not on each other. Then the
-/// first reading keeps such a piece apart from both, and the second joins
-/// everything it could belong to. Neither depends on the order of the faces.
-fn readings(
+/// faces the format means, whatever order Remus lists them in. Where two of
+/// those overlap, a short piece lies on each of two walls that are not on
+/// each other. The format does not say which it belongs to, and the edges
+/// and their centres depend on it, so such a body is refused.
+fn one_surface(
     topo: &Topology,
     faces: &[FaceId],
     pairs: &BTreeSet<(usize, usize)>,
-) -> Result<Vec<Sets>, Refusal> {
+) -> Result<Sets, Refusal> {
     let lying = faces
         .iter()
         .map(|&face| Lying::read(topo, face))
@@ -431,38 +431,33 @@ fn readings(
         held.insert(group);
     }
 
-    // The largest groups each face is in.
-    let held: Vec<BTreeSet<usize>> = held.into_iter().collect();
-    let mut holding = vec![Vec::new(); faces.len()];
+    // Largest first, a group is either inside one already taken or new.
+    let mut held: Vec<BTreeSet<usize>> = held.into_iter().collect();
+    held.sort_by_key(|group| std::cmp::Reverse(group.len()));
+    let mut sets = Sets::new(faces.len());
+    let mut taken: Vec<Option<usize>> = vec![None; faces.len()];
     for (number, group) in held.iter().enumerate() {
-        for &face in group {
-            holding[face].push(number);
+        let owners: BTreeSet<Option<usize>> = group.iter().map(|&face| taken[face]).collect();
+        match owners.iter().copied().collect::<Vec<_>>()[..] {
+            [None] => {}
+            // Every face a group has taken is in it, so this one is inside.
+            [Some(_)] => continue,
+            _ => {
+                return Err(refuse(
+                    "ambiguous: a face lies on each of two others that are not on one surface",
+                ));
+            }
+        }
+        let mut members = group.iter().copied();
+        if let Some(first) = members.next() {
+            taken[first] = Some(number);
+            for face in members {
+                taken[face] = Some(number);
+                sets.join(first, face);
+            }
         }
     }
-    let within = |a: usize, b: usize| a != b && held[a].is_subset(&held[b]);
-    let largest: Vec<Vec<usize>> = holding
-        .iter()
-        .map(|groups| {
-            let inside = |a: usize| groups.iter().any(|&b| within(a, b));
-            groups.iter().copied().filter(|&a| !inside(a)).collect()
-        })
-        .collect();
-
-    let mut apart = Sets::new(faces.len());
-    let mut first: BTreeMap<&[usize], usize> = BTreeMap::new();
-    for (face, groups) in largest.iter().enumerate() {
-        apart.join(face, *first.entry(groups).or_insert(face));
-    }
-    if largest.iter().all(|groups| groups.len() == 1) {
-        return Ok(vec![apart]);
-    }
-    let mut together = Sets::new(faces.len());
-    for group in &held {
-        for &face in group {
-            together.join(face, group.first().copied().unwrap_or(face));
-        }
-    }
-    Ok(vec![apart, together])
+    Ok(sets)
 }
 
 /// One sharp edge: the pieces the kernel keeps it in.
@@ -484,8 +479,7 @@ struct Body {
 }
 
 impl Body {
-    /// The body in every way its faces can be read, see [`readings`].
-    fn read(topo: &Topology, solid: SolidId) -> Result<Vec<Self>, Refusal> {
+    fn read(topo: &Topology, solid: SolidId) -> Result<Self, Refusal> {
         let faces = solid_faces(topo, solid).map_err(refuse)?;
         let mut around: BTreeMap<EdgeId, BTreeSet<usize>> = BTreeMap::new();
         for (index, &face) in faces.iter().enumerate() {
@@ -519,21 +513,7 @@ impl Body {
             }
             pieces.push(piece);
         }
-        readings(topo, &faces, &going_on)?
-            .into_iter()
-            .map(|same_surface| Self::with(topo, &faces, &around, pieces.clone(), same_surface))
-            .collect()
-    }
-
-    /// The body when the faces in each set of `same_surface` count as one.
-    /// `around` has the faces beside each edge, by their place in `faces`.
-    fn with(
-        topo: &Topology,
-        faces: &[FaceId],
-        around: &BTreeMap<EdgeId, BTreeSet<usize>>,
-        pieces: Vec<Piece>,
-        mut same_surface: Sets,
-    ) -> Result<Self, Refusal> {
+        let mut same_surface = one_surface(topo, &faces, &going_on)?;
         let mut numbers = BTreeMap::new();
         let mut groups: Vec<Vec<FaceId>> = Vec::new();
         let mut group_of = Vec::with_capacity(faces.len());
@@ -597,7 +577,10 @@ impl Body {
 
         let mut edges = Vec::new();
         for members in whole.into_values() {
-            let (middle, fraction) = middle(&pieces, &members);
+            // Measured in an order of their own, not in the kernel's.
+            let mut ordered = members.clone();
+            ordered.sort_by(|&a, &b| in_order(pieces[a].centre, pieces[b].centre));
+            let (middle, fraction) = middle(topo, &pieces, &ordered)?;
             let piece = &pieces[middle];
             let p = piece.at(topo, fraction)?;
             let beside: Vec<usize> = around[&piece.id].iter().copied().collect();
@@ -608,15 +591,15 @@ impl Body {
             {
                 continue;
             }
-            let length: f64 = members.iter().map(|&m| pieces[m].length).sum();
+            let length: f64 = ordered.iter().map(|&m| pieces[m].length).sum();
             let origin = piece.centre;
-            let moment = members
+            let moment = ordered
                 .iter()
                 .map(|&m| (pieces[m].centre - origin) * pieces[m].length)
                 .fold(Vec3::new(0.0, 0.0, 0.0), |a, b| a + b);
             edges.push(Sharp {
                 centre: origin + moment * (1.0 / length),
-                straight: piece.straight(topo)?,
+                straight: straight(topo, &pieces, &ordered)?,
                 between: between[middle].iter().copied().collect(),
                 pieces: members,
             });
@@ -696,27 +679,6 @@ impl Body {
         Ok(found)
     }
 
-    /// The edges `selectors` name together, with every edge that carries on
-    /// from them.
-    fn selected(&self, topo: &Topology, selectors: &[EdgeSelector]) -> Result<Selection, Refusal> {
-        let mut chosen = BTreeSet::new();
-        for selector in selectors {
-            chosen.extend(self.named(topo, selector)?);
-        }
-        let meeting = self.meeting(topo)?;
-        let chosen = self.carried_on(&meeting, &chosen);
-        Ok(Selection {
-            mitred: meeting
-                .iter()
-                .any(|ends| corner_beside_a_sharp_edge(ends, &chosen)),
-            edges: chosen
-                .iter()
-                .flat_map(|&edge| &self.edges[edge].pieces)
-                .map(|&piece| self.pieces[piece].id)
-                .collect(),
-        })
-    }
-
     /// The ends of sharp edges at each vertex: which edge, and the direction
     /// it leaves in.
     fn meeting(&self, topo: &Topology) -> Result<Vec<Vec<(usize, Vec3)>>, Refusal> {
@@ -775,22 +737,62 @@ fn corner_beside_a_sharp_edge(ends: &[(usize, Vec3)], chosen: &BTreeSet<usize>) 
             .any(|(i, &&(_, a))| blended[i + 1..].iter().any(|&&(_, b)| !carries_on(a, b)))
 }
 
+/// By `x`, then `y`, then `z`.
+fn in_order(a: Point3, b: Point3) -> std::cmp::Ordering {
+    a.x()
+        .total_cmp(&b.x())
+        .then(a.y().total_cmp(&b.y()))
+        .then(a.z().total_cmp(&b.z()))
+}
+
+/// The direction from end to end of the edge made of `members`, when each of
+/// them is straight.
+fn straight(topo: &Topology, pieces: &[Piece], members: &[usize]) -> Result<Option<Vec3>, Refusal> {
+    let mut ends: BTreeMap<VertexId, (usize, Point3)> = BTreeMap::new();
+    for &m in members {
+        let Some(along) = pieces[m].straight(topo)? else {
+            return Ok(None);
+        };
+        if members.len() == 1 {
+            return Ok(Some(along));
+        }
+        let edge = topo.edge(pieces[m].id).map_err(refuse)?;
+        for (vertex, point) in [edge.start(), edge.end()].into_iter().zip(pieces[m].points) {
+            ends.entry(vertex).or_insert((0, point)).0 += 1;
+        }
+    }
+    let open: Vec<Point3> = ends
+        .into_values()
+        .filter_map(|(count, point)| (count == 1).then_some(point))
+        .collect();
+    Ok(match open[..] {
+        [a, b] => (b - a).normalize().ok(),
+        _ => None,
+    })
+}
+
 /// The piece that holds the middle of the edge made of `members`, and how
 /// far along that piece it lies.
-fn middle(pieces: &[Piece], members: &[usize]) -> (usize, f64) {
+fn middle(topo: &Topology, pieces: &[Piece], members: &[usize]) -> Result<(usize, f64), Refusal> {
     let mut ends: BTreeMap<VertexId, usize> = BTreeMap::new();
     for &m in members {
         for end in pieces[m].ends {
             *ends.entry(end).or_default() += 1;
         }
     }
-    // An open edge is walked from one of its ends, a closed one from
-    // anywhere.
-    let mut at = members
-        .iter()
-        .flat_map(|&m| pieces[m].ends)
-        .find(|end| ends[end] == 1)
-        .unwrap_or(pieces[members[0]].ends[0]);
+    // An open edge is walked from one of its ends, a closed one from any
+    // vertex: the first of them in space, so that it is always the same.
+    let open = ends.values().any(|&count| count == 1);
+    let mut starts = Vec::new();
+    for (&vertex, &count) in &ends {
+        if !open || count == 1 {
+            starts.push((topo.vertex(vertex).map_err(refuse)?.point(), vertex));
+        }
+    }
+    let mut at = starts
+        .into_iter()
+        .min_by(|a, b| in_order(a.0, b.0))
+        .map_or(pieces[members[0]].ends[0], |(_, vertex)| vertex);
     let mut left = members.iter().map(|&m| pieces[m].length).sum::<f64>() / 2.0;
     let mut ahead: Vec<usize> = members.to_vec();
     while let Some(position) = ahead.iter().position(|&m| pieces[m].ends.contains(&at)) {
@@ -799,12 +801,12 @@ fn middle(pieces: &[Piece], members: &[usize]) -> (usize, f64) {
         let forward = piece.ends[0] == at;
         if left <= piece.length || ahead.is_empty() {
             let fraction = (left / piece.length).clamp(0.0, 1.0);
-            return (m, if forward { fraction } else { 1.0 - fraction });
+            return Ok((m, if forward { fraction } else { 1.0 - fraction }));
         }
         left -= piece.length;
         at = piece.ends[usize::from(forward)];
     }
-    (members[0], 0.5)
+    Ok((members[0], 0.5))
 }
 
 /// The centroid by area of the faces on one surface.
@@ -905,23 +907,21 @@ pub fn select(
             "the body reaches more than {REACH} mm from the origin, too far to tell its faces apart"
         )));
     }
-    let bodies = Body::read(topo, solid)?;
-    let mut found = Vec::with_capacity(bodies.len());
-    for body in &bodies {
-        found.push(body.selected(topo, selectors)?);
+    let body = Body::read(topo, solid)?;
+    let mut chosen = BTreeSet::new();
+    for selector in selectors {
+        chosen.extend(body.named(topo, selector)?);
     }
-    let same = |a: &Selection, b: &Selection| {
-        let edges = |s: &Selection| s.edges.iter().copied().collect::<BTreeSet<_>>();
-        a.mitred == b.mitred && edges(a) == edges(b)
-    };
-    if found.windows(2).any(|two| !same(&two[0], &two[1])) {
-        return Err(refuse(
-            "ambiguous: a face lies on each of two others that are not on one surface, and the \
-             edges named depend on which of them it belongs to",
-        ));
-    }
-    found
-        .into_iter()
-        .next()
-        .ok_or_else(|| refuse("a body without faces"))
+    let meeting = body.meeting(topo)?;
+    let chosen = body.carried_on(&meeting, &chosen);
+    Ok(Selection {
+        mitred: meeting
+            .iter()
+            .any(|ends| corner_beside_a_sharp_edge(ends, &chosen)),
+        edges: chosen
+            .iter()
+            .flat_map(|&edge| &body.edges[edge].pieces)
+            .map(|&piece| body.pieces[piece].id)
+            .collect(),
+    })
 }

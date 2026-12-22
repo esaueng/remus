@@ -502,55 +502,41 @@ fn through(x: f64, y: f64) -> Value {
 }
 
 #[test]
-fn a_short_piece_does_not_make_one_of_two_walls() {
+fn a_piece_on_each_of_two_walls_is_refused_whatever_is_named() {
     // Two walls that bend at (101, 100), 5e-5 off each other at the ends. A
     // point 1 before or past the bend cuts a piece off one of them that is
     // within 5e-7 of the other too, so it could belong to either.
     let rise = 0.000_049_5 / 99.0;
     let bend = [101.0, 100.0];
     let past = [102.0, 100.0 + rise];
-    for wall in [&[bend][..], &[bend, [100.0, 100.0]], &[past, bend]] {
+    // The long edge without the piece is a different nearest edge than with
+    // it, which other selectors must not hide.
+    let nearest = json!({"type": "nearest", "point": [73, 52, 10]});
+    let outline = |wall: &[[f64; 2]]| {
         let mut outline = vec![[0.0, 0.0], [200.0, 0.0], [200.0, 100.000_049_5]];
         outline.extend(wall);
         outline.push([0.0, 100.0]);
-        for &[x, y] in wall {
-            let length = named_from_anywhere(&outline, &through(x, y));
-            assert_eq!(length, None, "{wall:?} at {x}");
-        }
-        // Where it does not matter which, the piece is no obstacle. What is
-        // named carries on past the bend, which is nearly smooth.
+        outline
+    };
+    for wall in [[bend, [100.0, 100.0]], [past, bend]] {
         for selector in [
+            through(wall[0][0], wall[0][1]),
+            through(wall[1][0], wall[1][1]),
             through(50.0, 100.0),
-            json!({"type": "nearest", "point": [90, 130, 10]}),
+            through(50.0, 0.0),
+            nearest.clone(),
+            json!({"type": "all"}),
         ] {
-            let length = named_from_anywhere(&outline, &selector).unwrap();
-            assert!((length - 200.0).abs() < 1e-9, "{wall:?}: {length}");
+            let length = named_from_anywhere(&outline(&wall), &selector);
+            assert_eq!(length, None, "{wall:?} {selector}");
         }
     }
-}
-
-#[test]
-fn which_of_two_walls_a_piece_is_part_of_can_decide_the_nearest_edge() {
-    // Walls of 100 and 40 that bend by 5e-6 over 40, with 6 between them that
-    // are on both. Read as one, the long edge has its centre at x = 73, 48
-    // from the point. Read as three, the nearest of them is 53 away, and the
-    // edge across the block, at 52, is nearer.
-    let outline = [
-        [0.0, 0.0],
-        [146.0, 0.0],
-        [146.0, 100.000_005],
-        [106.0, 100.0],
-        [100.0, 100.0],
-        [0.0, 100.0],
-    ];
-    assert_eq!(named_from_anywhere(&outline, &through(100.0, 100.0)), None);
-    let nearest = |y: f64| json!({"type": "nearest", "point": [73, y, 10]});
-    assert_eq!(named_from_anywhere(&outline, &nearest(52.0)), None);
-    // Nearer to either side, both readings name the same.
-    for y in [80.0, 20.0] {
-        let length = named_from_anywhere(&outline, &nearest(y)).unwrap();
-        assert!((length - 146.0).abs() < 1e-9, "{y}: {length}");
-    }
+    // Without the piece there are two walls and nothing to doubt but the
+    // bend itself.
+    let two = outline(&[bend]);
+    assert_eq!(named_from_anywhere(&two, &through(101.0, 100.0)), None);
+    let length = named_from_anywhere(&two, &through(50.0, 100.0)).unwrap();
+    assert!((length - 200.0).abs() < 1e-9, "{length}");
 }
 
 #[test]
@@ -564,6 +550,28 @@ fn a_wall_is_one_face_when_any_of_its_pieces_holds_them_all() {
     for [x, y] in wall {
         let length = named_from_anywhere(&outline, &through(x, y)).unwrap();
         assert!((length - 300.0).abs() < 1e-9, "{length}");
+    }
+    // Its direction is that from end to end, wherever its middle falls.
+    for (slope, parallel) in [(0.99e-6, true), (1.01e-6, false)] {
+        let (sin, cos) = f64::sin_cos(slope - 8e-7 / 300.0);
+        let selector = json!({"type": "parallel", "direction": [cos, sin, 0]});
+        let mut plate = outline.clone();
+        plate[0] = [0.0, -100.0];
+        plate[1] = [300.0, -90.0];
+        if parallel {
+            let length = named_from_anywhere(&plate, &selector).unwrap();
+            assert!((length - 600.0).abs() < 1e-9, "{length}");
+        } else {
+            for start in 0..plate.len() {
+                let mut plate = plate.clone();
+                plate.rotate_left(start);
+                let part = json!([extrude(&polygon(&plate), "new", 0.0, 10.0)]);
+                let Err(Refusal::Refused { reason, .. }) = named(&part, &selector) else {
+                    panic!("an edge was named from {start}")
+                };
+                assert!(reason.contains("names no sharp edge"), "{reason}");
+            }
+        }
     }
 }
 
@@ -582,8 +590,6 @@ fn a_piece_as_near_to_one_wall_as_to_another_belongs_to_neither() {
     for x in [0.5, -0.5] {
         assert_eq!(named_from_anywhere(&outline, &through(x, 0.0)), None);
     }
-    let length = named_from_anywhere(&outline, &through(0.0, 0.0)).unwrap();
-    assert!((length - 63.0).abs() < 1e-9, "{length}");
 }
 
 /// The axes turned by 0.2 about `x` and then by 0.7 about `z`.
