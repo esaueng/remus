@@ -7882,10 +7882,9 @@ fn sphere_conic_loop_on_sphere(
         let Some(c) = sphere_boundary_conic(edge.curve()) else {
             return Ok(false);
         };
-        let Ok((a, b)) = edge.strict_domain() else {
-            return Ok(false);
-        };
-        if end != next_start || (b - a).abs() > std::f64::consts::TAU {
+        // strict_domain limits open arcs to one turn and checks numerical
+        // closure for anchored full turns, whose span can round above TAU.
+        if end != next_start || edge.strict_domain().is_err() {
             return Ok(false);
         }
         let d = c.center - sphere.center();

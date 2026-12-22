@@ -25,7 +25,7 @@ use remus_topology::wire::{OrientedEdge, Wire};
 /// Start with the pocket open at y=0. Fill its small cap by hand, sharing
 /// a single exact circle between the new planar floor and the pocket wall.
 /// This construction needs no second Boolean or fitted curves.
-fn pocket(scale: f64, side: f64) -> (Topology, SolidId, Point3) {
+fn pocket(scale: f64, side: f64, trim: (f64, f64)) -> (Topology, SolidId, Point3) {
     let mut t = Topology::new();
     let center = Point3::new(10. * scale, scale, 10. * scale);
     let r = 2. * scale;
@@ -59,11 +59,11 @@ fn pocket(scale: f64, side: f64) -> (Topology, SolidId, Point3) {
     let height = 1.8 * scale;
     let origin = center - normal * height;
     let rim = Circle3D::new(origin, normal, (r * r - height * height).sqrt()).unwrap();
-    let vertex = t.add_vertex(Vertex::new(rim.evaluate(0.), 1e-7));
+    let vertex = t.add_vertex(Vertex::new(rim.evaluate(trim.0), 1e-7));
     let mut edge = Edge::new(vertex, vertex, EdgeCurve::Circle(rim));
-    edge.set_trim(Some((0., TAU)));
+    edge.set_trim(Some(trim));
     let edge = t.add_edge(edge);
-    let wire = t.add_wire(Wire::new(vec![OrientedEdge::new(edge, true)], true).unwrap());
+    let wire = t.add_wire(Wire::new(vec![OrientedEdge::new(edge, trim.1 > trim.0)], true).unwrap());
     let face = t.face(*wall).unwrap();
     assert!(face.is_reversed() && face.inner_wires().is_empty());
     *wall = t.add_face(Face::new_reversed(
@@ -86,10 +86,34 @@ fn pocket(scale: f64, side: f64) -> (Topology, SolidId, Point3) {
 
 #[test]
 fn clipped_pocket_keeps_the_shared_rim_and_faces_the_void() {
+    check_pocket((0., TAU));
+}
+
+#[test]
+fn anchored_turn_keeps_the_rim_in_both_parameter_directions() {
+    // A closed circle anchored at a nonzero phase (as on STEP import)
+    // can subtract to one ULP over a turn. Reverse its use with its trim.
+    let phase = 2.3;
+    let end = phase + TAU;
+    assert_eq!((end - phase).to_bits(), TAU.next_up().to_bits());
+    check_pocket((phase, end));
+    check_pocket((end, phase));
+}
+
+#[test]
+fn a_second_turn_is_not_a_closed_rim() {
+    let (t, s, _) = pocket(1., 1., (2.3, 2.3 + 2. * TAU));
+    assert!(matches!(
+        tessellate_solid_grouped_with_tolerance(&t, s, 0.02, 0.35),
+        Err(remus_operations::OperationsError::InvalidInput { .. })
+    ));
+}
+
+fn check_pocket(trim: (f64, f64)) {
     for scale in [0.05, 1., 10.] {
         for side in [-1., 1.] {
             for placed in [false, true] {
-                let (mut t, s, mut center) = pocket(scale, side);
+                let (mut t, s, mut center) = pocket(scale, side, trim);
                 if placed {
                     let m = Mat4::translation(11. * scale, -23. * scale, 37. * scale)
                         * Mat4::rotation_x(0.7)
