@@ -76,6 +76,11 @@
 //! the prism raised past the selection's plane (the operands overlap where
 //! the candidate's touch), the slab removed whole and each boss's part of
 //! it fused back, or the slab cut in two layers.
+//!
+//! Where a face beside the slab stands nearer the plane the move ends on
+//! than those probes can tell, the candidate also has to show the step
+//! between the two ([`Steps`]): the exact boolean can run such planes
+//! together, and it is the result that says whether it did.
 
 use remus_math::compact_sort::{CollectBTreeSet, CompactSort};
 use remus_math::mat::Mat4;
@@ -88,13 +93,14 @@ use remus_topology::explorer::{face_edges, solid_faces};
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
+use super::super::hull_sweep::FaceHull;
 use super::{
     DECIDE_BANDS, DEFLECTION_REL, Descent, Disagreement, FACE_STEPS, Finish, PROBE_DEFLECTIONS,
     PROBE_FACE_STRIDE, PROBES_PER_BODY, SURFACE_ABS, SURFACE_REL, Side, Slab, SourceReader, Way,
     bodies_agree, cap_samples, connected_like_source, descent, diagonal, disagree, edges_on_faces,
-    face_interior_points, fixed_vertices, left_out_trapezoids, local_box, prepare, prism,
-    read_section, section_corners, side, slab_boundary, slab_boundary_normals, sound,
-    surface_points, touches_only,
+    face_interior_points, face_triangles, fixed_vertices, gap, left_out_trapezoids, local_box,
+    on_carrier, prepare, prism, read_section, rounding_at, section_corners, side, slab_boundary,
+    slab_boundary_normals, sound, surface_points, touches_only, widest_triangle,
 };
 use crate::boolean::{BooleanOp, boolean};
 use crate::tessellate::{TriangleMesh, tessellate_solid};
@@ -114,7 +120,7 @@ const SEAM_CANDIDATES: usize = 16;
 /// A boss the move keeps: the solid cylinder about `axis` through `origin`
 /// of `radius`, between the levels `lo ≤ (x − origin)·axis ≤ hi`.
 #[derive(Debug, Clone)]
-struct Boss {
+pub(super) struct Boss {
     origin: Point3,
     axis: Vec3,
     /// A unit direction square to the axis: the source wall's own frame.
@@ -312,6 +318,7 @@ pub(super) fn rung(
     slab.origin = slab.origin - slab.n * depth;
     let bosses = read_bosses(source, solid, faces, &slab, &section.notches)?;
     left_out_in_bosses(&slab, &section.edges, &bosses)?;
+    let steps = Steps::read(source, solid, faces, &slab)?;
 
     let reach = Reach::read(source, solid, faces, &slab, &bosses)?;
     let fixed = fixed_vertices(source, solid, faces)?;
@@ -336,6 +343,7 @@ pub(super) fn rung(
                 let mut attempt = || -> Result<(Topology, SolidId), Disagreement> {
                     let (topo, body) = finish.finished(&cut_topo, cut, &cut_descents, &fixed)?;
                     connected_like_source(source, solid, &topo, body)?;
+                    steps.kept(&topo, body, &slab)?;
                     matches_reading(source, solid, &topo, body, &slab, &grown, &bosses, seed)?;
                     let mut disagreements = Vec::new();
                     for (index, &witness) in WITNESSES.iter().enumerate() {
@@ -381,6 +389,248 @@ pub(super) fn rung(
         }
     }
     disagree(declines.join(" | "))
+}
+
+/// A plane across the slab's direction: `normal · p = d`, the normal along
+/// that direction, carried `shift` farther along it.
+///
+/// The gap between two of them is read from the difference of the stored
+/// offsets, which far from the origin has none of the rounding that a point
+/// of either plane or the sum `d + shift` has.
+#[derive(Debug, Clone, Copy)]
+struct Level {
+    normal: Vec3,
+    d: f64,
+    shift: f64,
+}
+
+impl Level {
+    /// The plane of `face`; `None` for a face that is not a plane across `n`.
+    fn of(topo: &Topology, face: FaceId, n: Vec3) -> Result<Option<Self>, Disagreement> {
+        let FaceSurface::Plane { normal, d } = *topo.face(face)?.surface() else {
+            return Ok(None);
+        };
+        let along = normal.dot(n);
+        if along.abs() < (1.0 - Tolerance::new().angular) * normal.length() {
+            return Ok(None);
+        }
+        // A unit normal is only turned round, which rounds nothing.
+        let scale = if (along.abs() - 1.0).abs() <= 1e-9 {
+            along.signum()
+        } else {
+            along.recip()
+        };
+        Ok(Some(Self {
+            normal: normal * scale,
+            d: d * scale,
+            shift: 0.0,
+        }))
+    }
+
+    /// How far `other` stands past this plane at `p`, a point near both.
+    fn gap(&self, other: &Self, p: Point3) -> f64 {
+        let lean = (other.normal - self.normal).dot(p - Point3::new(0.0, 0.0, 0.0));
+        (other.d - self.d) + (other.shift - self.shift) - lean
+    }
+
+    /// The farthest `other` stands from this plane over `points`.
+    fn farthest(&self, other: &Self, points: &[Point3]) -> f64 {
+        let gaps = points.iter().map(|&p| self.gap(other, p).abs());
+        gaps.fold(0.0, f64::max)
+    }
+}
+
+/// The plane the move ends on and the planes of the faces beside the slab
+/// that are nearly the same one: apart by more than the linear tolerance
+/// somewhere, but by less than the reading's probes can tell
+/// ([`DECIDE_BANDS`] bands). The exact boolean can run two planes that near
+/// together, and no probe would see the step between them gone, so the
+/// result is asked for it ([`Self::kept`]).
+struct Steps {
+    /// The plane the move ends on, and the points of the slab's section on it.
+    moved: (Level, Vec<Point3>),
+    /// The near faces beside the slab.
+    treads: Vec<Tread>,
+    /// Every point the planes are known at: the section's and the treads'.
+    points: Vec<Point3>,
+    /// The band read: planes farther off are the probes' business.
+    near: f64,
+    /// How far the result's own plane may stand from the one it is.
+    exact: f64,
+}
+
+/// A face beside the slab that the move's end comes near ([`Steps`]).
+struct Tread {
+    plane: Level,
+    /// The ends of its edges.
+    corners: Vec<Point3>,
+    /// A point well inside it. The move empties the slab beside the face and
+    /// nothing else, so the result still has a face of this plane there.
+    inside: Point3,
+}
+
+impl Steps {
+    fn read(
+        topo: &Topology,
+        solid: SolidId,
+        faces: &[FaceId],
+        slab: &Slab,
+    ) -> Result<Self, Disagreement> {
+        let linear = Tolerance::new().linear;
+        let part = diagonal(topo, solid)?;
+        let moved = match faces.first() {
+            Some(&moved) => Level::of(topo, moved, slab.n)?,
+            None => None,
+        };
+        let Some(moved) = moved else {
+            return disagree("the moved face is no plane across the move");
+        };
+        let ends = Level {
+            shift: -slab.distance,
+            ..moved
+        };
+        let section: Vec<Point3> = slab
+            .section
+            .iter()
+            .map(|&[s, t]| slab.world([s, t, 0.0]))
+            .collect();
+        let mut steps = Self {
+            points: section.clone(),
+            moved: (ends, section),
+            treads: Vec::new(),
+            near: DECIDE_BANDS * SURFACE_REL.mul_add(part, SURFACE_ABS),
+            exact: linear + rounding_at(slab.origin, part),
+        };
+        let mut triangles = None;
+        for (face, plane) in steps.beside(topo, solid, slab)? {
+            if faces.contains(&face) {
+                continue;
+            }
+            let mut corners = Vec::new();
+            for edge in face_edges(topo, face)? {
+                let edge = topo.edge(edge)?;
+                for end in [edge.start(), edge.end()] {
+                    corners.push(topo.vertex(end)?.point());
+                }
+            }
+            if ends.farthest(&plane, &steps.moved.1) <= linear
+                && ends.farthest(&plane, &corners) <= linear
+            {
+                continue;
+            }
+            if triangles.is_none() {
+                triangles = Some(face_triangles(topo, solid, part * DEFLECTION_REL)?);
+            }
+            let own = triangles.iter().flatten().find(|(id, _)| *id == face);
+            let Some(inside) = own
+                .and_then(|(_, triangles)| widest_triangle(triangles))
+                .and_then(|(_, centre)| on_carrier(topo.face(face).ok()?.surface(), centre))
+            else {
+                return disagree("a face beside the moved one has no point inside it");
+            };
+            steps.points.extend(&corners);
+            steps.treads.push(Tread {
+                plane,
+                corners,
+                inside,
+            });
+        }
+        Ok(steps)
+    }
+
+    /// The planar faces of `solid` parallel to the slab's floor, within the
+    /// band of it and not beside its section, with their planes.
+    fn beside(
+        &self,
+        topo: &Topology,
+        solid: SolidId,
+        slab: &Slab,
+    ) -> Result<Vec<(FaceId, Level)>, Disagreement> {
+        let mut beside = Vec::new();
+        for face in solid_faces(topo, solid)? {
+            let Some(plane) = Level::of(topo, face, slab.n)? else {
+                continue;
+            };
+            let level = plane.d - plane.normal.dot(slab.origin - Point3::new(0.0, 0.0, 0.0));
+            if level.abs() <= self.near
+                && FaceHull::read(topo, face)
+                    .is_none_or(|hull| gap(&hull, slab, -self.near, self.near) <= slab.on)
+            {
+                beside.push((face, plane));
+            }
+        }
+        Ok(beside)
+    }
+
+    /// Whether `face` holds `point`, a point of its plane; one whose trim
+    /// cannot be read does not.
+    fn holds(&self, topo: &Topology, face: FaceId, point: Point3) -> bool {
+        match remus_check::distance::point_to_face(topo, point, face) {
+            Ok(Some((distance, _))) => distance <= self.exact,
+            // A trim the exact reading does not know, read on its samples.
+            Ok(None) | Err(_) => {
+                remus_check::classify::surface_point_in_face(topo, face, point).unwrap_or(false)
+            }
+        }
+    }
+
+    /// `body` has a face on the plane the move ends on, and each tread's face
+    /// still at its place on its own plane; and where an edge joins faces of
+    /// two of the planes, the two meet there to within the linear tolerance.
+    /// Otherwise the riser between them is missing.
+    ///
+    /// Treads can share a plane, one either side of the moved face, so a
+    /// face on a tread's plane does not say whose it is: its place does.
+    fn kept(&self, topo: &Topology, body: SolidId, slab: &Slab) -> Result<(), Disagreement> {
+        if self.treads.is_empty() {
+            return Ok(());
+        }
+        let mut moved = false;
+        let mut found = vec![false; self.treads.len()];
+        let mut plane_at: std::collections::BTreeMap<usize, Level> =
+            std::collections::BTreeMap::new();
+        for (face, own) in self.beside(topo, body, slab)? {
+            // The plane a face is on is the nearest one, over every point
+            // the planes are known at.
+            let off = |plane: &Level| plane.farthest(&own, &self.points);
+            let tread = self
+                .treads
+                .iter()
+                .min_by(|a, b| off(&a.plane).total_cmp(&off(&b.plane)))
+                .filter(|tread| off(&tread.plane) < off(&self.moved.0));
+            let (plane, points) = tread.map_or((self.moved.0, &self.moved.1), |tread| {
+                (tread.plane, &tread.corners)
+            });
+            if plane.farthest(&own, points) > self.exact {
+                continue;
+            }
+            if tread.is_none() {
+                moved = true;
+            } else {
+                for (tread, found) in self.treads.iter().zip(&mut found) {
+                    if !*found && tread.plane.farthest(&own, &tread.corners) <= self.exact {
+                        *found = self.holds(topo, face, tread.inside);
+                    }
+                }
+            }
+            for edge in face_edges(topo, face)? {
+                let first = *plane_at.entry(edge.index()).or_insert(plane);
+                let data = topo.edge(edge)?;
+                let ends = [
+                    topo.vertex(data.start())?.point(),
+                    topo.vertex(data.end())?.point(),
+                ];
+                if first.farthest(&plane, &ends) > Tolerance::new().linear {
+                    return disagree("the result joins two planes without the step between them");
+                }
+            }
+        }
+        if moved && found.iter().all(|&found| found) {
+            Ok(())
+        } else {
+            disagree("the result loses the step between the moved face and one beside it")
+        }
+    }
 }
 
 /// A witness's body with the [`Descent`] of its faces.
@@ -1029,7 +1279,7 @@ fn left_out_in_bosses(
 
 /// The source cut, in turn, by the prisms of the slab's section between the
 /// levels of each of `layers`, each less every boss, on a private arena.
-fn cut(
+pub(super) fn cut(
     source: &Topology,
     solid: SolidId,
     slab: &Slab,
@@ -1111,7 +1361,7 @@ fn kept_signed(bosses: &[Boss], point: Point3) -> f64 {
 /// The candidate's surface is the boundary of `E`, and its material is
 /// `E`'s, at every sampled point. See the module docs.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-fn matches_reading(
+pub(super) fn matches_reading(
     source: &Topology,
     solid: SolidId,
     topo: &Topology,
@@ -1281,6 +1531,8 @@ fn matches_reading(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
     /// The values a decided or undecided side allows.
@@ -1318,6 +1570,66 @@ mod tests {
                     assert_eq!(reading_side(s, p, c), want, "{s:?} {p:?} {c:?}");
                 }
             }
+        }
+    }
+
+    /// Two treads on one plane are two faces: a body that runs one of them
+    /// together with the moved face has lost a step, though the other still
+    /// has a face on the plane.
+    #[test]
+    fn a_tread_is_looked_for_at_its_own_place() {
+        let body = |tops: [f64; 3]| {
+            let [left, middle, right] = tops;
+            let mut outline = vec![[0.0, 0.0], [12.0, 0.0]];
+            for (top, [from, to]) in [
+                (right, [12.0, 8.0]),
+                (middle, [8.0, 4.0]),
+                (left, [4.0, 0.0]),
+            ] {
+                if outline.last() != Some(&[from, top]) {
+                    outline.push([from, top]);
+                }
+                outline.push([to, top]);
+            }
+            let mut topo = Topology::new();
+            let points: Vec<Point3> = outline
+                .iter()
+                .map(|&[x, y]| Point3::new(x, y, 0.0))
+                .collect();
+            let wire =
+                remus_topology::builder::make_polygon_wire(&mut topo, &points, 1e-7).unwrap();
+            let face =
+                remus_topology::builder::make_planar_face_from_wire(&mut topo, wire).unwrap();
+            let up = Vec3::new(0.0, 0.0, 5.0);
+            let solid = crate::extrude::extrude(&mut topo, face, up, 5.0).unwrap();
+            (topo, solid)
+        };
+        let (source, solid) = body([2.0, 6.0, 2.0]);
+        let top = solid_faces(&source, solid)
+            .unwrap()
+            .into_iter()
+            .find(|&face| {
+                matches!(source.face(face).unwrap().surface(), FaceSurface::Plane { normal, d }
+                    if normal.y() > 0.5 && *d > 5.0)
+            })
+            .unwrap();
+        let depth = 4.0 + 2e-5;
+        let mut slab = read_section(&source, solid, &[top], depth, Way::Inward)
+            .unwrap()
+            .slab;
+        slab.origin = slab.origin - slab.n * depth;
+        let steps = Steps::read(&source, solid, &[top], &slab).unwrap();
+        assert_eq!(steps.treads.len(), 2);
+        let low = 2.0 - 2e-5;
+        for (tops, kept) in [
+            ([2.0, low, 2.0], true),
+            ([low, low, 2.0], false),
+            ([2.0, low, low], false),
+            ([low, low, low], false),
+            ([2.0, 2.0, 2.0], false),
+        ] {
+            let (topo, result) = body(tops);
+            assert_eq!(steps.kept(&topo, result, &slab).is_ok(), kept, "{tops:?}");
         }
     }
 }

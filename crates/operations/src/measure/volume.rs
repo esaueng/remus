@@ -1542,6 +1542,9 @@ fn solid_is_caps_and_full_turn_bands(
 /// round a bend read 5.7e-4 low). The certified reading still has to pass
 /// every guard of [`qualified_face_integral_volume`]; a declined one keeps
 /// the mesh.
+///
+/// A cone's window may run up to its apex. The section there is a point, so
+/// three edges are left: the rim and two rulings, or one ruling used twice.
 fn solid_is_swept_windows(topo: &Topology, solid: SolidId) -> Result<bool, crate::OperationsError> {
     const MAX_FACES: usize = 512;
     let faces = remus_topology::explorer::solid_faces(topo, solid)?;
@@ -1558,9 +1561,11 @@ fn solid_is_swept_windows(topo: &Topology, solid: SolidId) -> Result<bool, crate
             | FaceSurface::Cone(_)
             | FaceSurface::Torus(_)
             | FaceSurface::Nurbs(_) => {
-                if !face.inner_wires().is_empty()
-                    || topo.wire(face.outer_wire())?.edges().len() != 4
-                {
+                let edges = topo.wire(face.outer_wire())?.edges();
+                let window = edges.len() == 4
+                    || matches!(face.surface(), FaceSurface::Cone(cone)
+                        if edges.len() == 3 && ends_at(topo, edges, cone.apex()));
+                if !window || !face.inner_wires().is_empty() {
                     return Ok(false);
                 }
                 curved = true;
@@ -1568,6 +1573,18 @@ fn solid_is_swept_windows(topo: &Topology, solid: SolidId) -> Result<bool, crate
         }
     }
     Ok(curved)
+}
+
+/// Whether an edge of a wire ends within the linear tolerance of `p`.
+fn ends_at(topo: &Topology, edges: &[remus_topology::wire::OrientedEdge], p: Point3) -> bool {
+    let tolerance = remus_math::tolerance::Tolerance::new().linear;
+    let mut ends = edges.iter().filter_map(|oe| topo.edge(oe.edge()).ok());
+    ends.any(|edge| {
+        [edge.start(), edge.end()].into_iter().any(|end| {
+            topo.vertex(end)
+                .is_ok_and(|end| (end.point() - p).length() <= tolerance)
+        })
+    })
 }
 
 /// Distance from `p` to `surface` (infinite when it cannot be measured);
@@ -4989,7 +5006,7 @@ fn planar_wire_signed_area2(
 /// * a rim circle at constant `v` integrates `g` in closed form over its
 ///   sweep.
 ///
-/// Unlike the `[u] × [v]` rectangle [`analytic_cone_signed_volume`] fills,
+/// Unlike the `[u] × [v]` rectangle [`rectangle_cone_signed_volume`] fills,
 /// this follows the face's actual outline, so a rim that steps or a sweep
 /// that differs per rim is integrated as stored. Any other curve (an ellipse,
 /// a NURBS trim, a line that is not a ruling) declines with `None`.
@@ -5137,8 +5154,25 @@ fn cone_volume_carrier(
 /// the outward normal is `n = sin_a*(cos u * ex + sin u * ey) - cos_a * axis`,
 /// and `dA = v * cos_a * du dv`.
 ///
-/// The integrand `P.n * dA` simplifies to closed form over `[u1,u2] x [v1,v2]`.
+/// The integrand `P.n * dA` simplifies to closed form.
+///
+/// As on the cylinder, the rims' own sweeps come first: the rectangle's
+/// angular range is guessed from the widest gap between its vertices, and a
+/// wall of two thirds of a turn leaves a gap at the guess's threshold.
 fn analytic_cone_signed_volume(
+    topo: &Topology,
+    face_id: FaceId,
+    reference: Point3,
+) -> Result<f64, crate::OperationsError> {
+    line_circle_cone_signed_volume(topo, face_id, reference).map_or_else(
+        || rectangle_cone_signed_volume(topo, face_id, reference),
+        Ok,
+    )
+}
+
+/// [`analytic_cone_signed_volume`] over the rectangle `[u1,u2] x [v1,v2]`
+/// that holds the face's vertices.
+fn rectangle_cone_signed_volume(
     topo: &Topology,
     face_id: FaceId,
     reference: Point3,
@@ -5155,7 +5189,7 @@ fn analytic_cone_signed_volume(
         | FaceSurface::Torus(_)
         | FaceSurface::Nurbs(_) => {
             return Err(crate::OperationsError::InvalidInput {
-                reason: "analytic_cone_signed_volume requires a cone face".into(),
+                reason: "a cone wall integral requires a cone face".into(),
             });
         }
     };
@@ -8988,7 +9022,7 @@ mod line_circle_cone_tests {
                 }
                 walls += 1;
                 let chart = line_circle_cone_signed_volume(&topo, face, reference).unwrap();
-                let rectangle = analytic_cone_signed_volume(&topo, face, reference).unwrap();
+                let rectangle = rectangle_cone_signed_volume(&topo, face, reference).unwrap();
                 assert!(
                     (chart - rectangle).abs() <= 1e-9 * rectangle.abs().max(1.0),
                     "r {bottom}..{top}: chart {chart} vs rectangle {rectangle}"
@@ -9165,6 +9199,73 @@ mod line_circle_cone_tests {
         }
     }
 
+    /// Two thirds of a turn of a frustum's wall, its rims cut at the quarter
+    /// turns: the gap it leaves is exactly the third of a turn past which the
+    /// rectangle's guess reads a partial wall, and rounding decided between
+    /// the wall and a whole turn. The rims say which it is.
+    #[test]
+    fn a_wall_of_two_thirds_of_a_turn_is_no_full_turn() {
+        use remus_math::curves::Circle3D;
+        use remus_topology::edge::Edge;
+        use remus_topology::face::Face;
+        use remus_topology::vertex::Vertex;
+        use remus_topology::wire::{OrientedEdge, Wire};
+        use std::f64::consts::{FRAC_PI_2, TAU};
+
+        let (z, apex) = (Vec3::new(0.0, 0.0, 1.0), Point3::new(0.0, 0.0, 4.0));
+        let cone = remus_math::surfaces::ConicalSurface::new(apex, -z, 4.0_f64.atan2(2.0)).unwrap();
+        for turn in 0..12 {
+            let first = f64::from(turn) * TAU / 12.0;
+            let cuts = [0.0, FRAC_PI_2, 2.0 * FRAC_PI_2, TAU / 1.5].map(|u| first + u);
+            let mut topo = Topology::new();
+            let mut rim = |radius: f64, height: f64| {
+                let centre = Point3::new(0.0, 0.0, height);
+                let circle = Circle3D::new(centre, z, radius).unwrap();
+                let vertices = cuts.map(|u| {
+                    let (sin, cos) = u.sin_cos();
+                    let point = Point3::new(radius * cos, radius * sin, height);
+                    topo.add_vertex(Vertex::new(point, 1e-9))
+                });
+                let arcs = [0, 1, 2].map(|i| {
+                    let start = circle.project(topo.vertex(vertices[i]).unwrap().point());
+                    let ends = (vertices[i], vertices[i + 1]);
+                    let mut arc = Edge::new(ends.0, ends.1, EdgeCurve::Circle(circle.clone()));
+                    arc.set_trim(Some((start, start + cuts[i + 1] - cuts[i])));
+                    topo.add_edge(arc)
+                });
+                (vertices, arcs)
+            };
+            let (low, high) = (rim(2.0, 0.0), rim(1.0, 2.0));
+            let up = topo.add_edge(Edge::new(low.0[3], high.0[3], EdgeCurve::Line));
+            let down = topo.add_edge(Edge::new(high.0[0], low.0[0], EdgeCurve::Line));
+            let mut uses: Vec<_> = low.1.map(|arc| OrientedEdge::new(arc, true)).to_vec();
+            uses.push(OrientedEdge::new(up, true));
+            uses.extend(
+                high.1
+                    .iter()
+                    .rev()
+                    .map(|&arc| OrientedEdge::new(arc, false)),
+            );
+            uses.push(OrientedEdge::new(down, true));
+            let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+            let surface = FaceSurface::Cone(cone.clone());
+            let face = topo.add_face(Face::new(wire, vec![], surface));
+            // About the apex every tangent plane of the cone passes through
+            // the reference; `h` further along the axis its distance is
+            // `h cos α` for the slope `cos α = 1/√5`, over the wall's area.
+            let area = TAU / 3.0 * (2.0 + 1.0) * 5.0_f64.sqrt();
+            for h in [0.0, 4.0, -3.0] {
+                let reference = apex - z * h;
+                let got = analytic_cone_signed_volume(&topo, face, reference).unwrap();
+                let want = area * h / 5.0_f64.sqrt() / 3.0;
+                assert!(
+                    (got - want).abs() < 1e-12,
+                    "from {first}: {got}, not {want}"
+                );
+            }
+        }
+    }
+
     /// The re-check's first repro: the quarter wall below its carrier's apex
     /// with one vertex of tolerance 5, larger than the wall's whole reach
     /// from the apex (`|v| ≤ √20`). That tolerance once excused the whole
@@ -9188,7 +9289,7 @@ mod line_circle_cone_tests {
         let reference = Point3::new(0.7, -1.3, 2.9);
         let want = quarter_wall_oracle(reference);
         let chart = line_circle_cone_signed_volume(&topo, face, reference).unwrap();
-        let rectangle = analytic_cone_signed_volume(&topo, face, reference).unwrap();
+        let rectangle = rectangle_cone_signed_volume(&topo, face, reference).unwrap();
         for (path, got) in [("chart", chart), ("rectangle", rectangle)] {
             assert!(
                 (got - want).abs() <= 1e-9 * want.abs(),
@@ -9259,7 +9360,7 @@ mod line_circle_cone_tests {
             );
         }
         let reference = Point3::new(0.7, -1.3, 2.9);
-        let rectangle = analytic_cone_signed_volume(&topo, face, reference);
+        let rectangle = rectangle_cone_signed_volume(&topo, face, reference);
         assert!(
             rectangle
                 .as_ref()
@@ -9295,7 +9396,7 @@ mod line_circle_cone_tests {
             for reference in [Point3::new(0.0, 0.0, 0.0), Point3::new(0.7, -1.3, 2.9)] {
                 let want = quarter_wall_oracle(reference);
                 let chart = line_circle_cone_signed_volume(&topo, face, reference).unwrap();
-                let rectangle = analytic_cone_signed_volume(&topo, face, reference).unwrap();
+                let rectangle = rectangle_cone_signed_volume(&topo, face, reference).unwrap();
                 for (path, got) in [("chart", chart), ("rectangle", rectangle)] {
                     assert!(
                         (got - want).abs() <= 1e-9 * want.abs().max(1.0),

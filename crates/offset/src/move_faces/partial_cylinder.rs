@@ -254,9 +254,13 @@ fn circle_box(
     let mut bounds = FrameBox::EMPTY;
     bounds.include(center, [extent(frame.u), extent(frame.v), extent(frame.w)]);
     // Every point of the circle lies within its radius of the centre, and so
-    // does its projection across the axis.
+    // does its projection across the axis. That projection is an ellipse
+    // whose least radius is the circle's times `|normal · axis|`, so when the
+    // centre is nearer the axis than that, the circle runs round the axis and
+    // stays off it: a stepped shaft's larger rim clears its smaller wall.
     let offset = center[0].hypot(center[1]);
-    bounds.include_radii((offset - radius).max(0.0), offset + radius);
+    let around = radius.mul_add(normal.dot(frame.w).abs(), -offset);
+    bounds.include_radii((offset - radius).max(around).max(0.0), offset + radius);
     bounds
 }
 
@@ -348,6 +352,8 @@ fn edge_box(
 /// - A cylinder's axial coordinate has no critical point on the cylinder,
 ///   so over the face it stays within its boundary's axial range: the face
 ///   lies within the carrier's radius of the axis segment over that range.
+///   Every point of it also lies the carrier's radius from that segment, so
+///   a carrier round the frame's axis keeps the face off that axis.
 /// - A cone's axial coordinate has none either, except at the apex, so the
 ///   face lies within that range widened to the apex, and within the
 ///   greatest radius the cone reaches over it of the axis segment.
@@ -400,6 +406,8 @@ fn curved_face_box(
         }
         Ok((range[0].is_finite() && range[1].is_finite()).then_some(range))
     };
+    // The least distance from the frame's axis a carrier round it leaves.
+    let mut around = 0.0_f64;
     let (bounds, reach) = match face.surface() {
         FaceSurface::Plane { .. } => return Ok(None),
         FaceSurface::Cylinder(cylinder) => {
@@ -407,14 +415,19 @@ fn curved_face_box(
             let Some([lo, hi]) = axial_range(cylinder.origin(), axis, cylinder.x_axis())? else {
                 return Ok(None);
             };
-            (
-                segment_box(
-                    frame,
-                    cylinder.origin() + axis * lo,
-                    cylinder.origin() + axis * hi,
-                ),
-                cylinder.radius(),
-            )
+            let along = segment_box(
+                frame,
+                cylinder.origin() + axis * lo,
+                cylinder.origin() + axis * hi,
+            );
+            // A point of the face is `q + R e`, `q` on the segment and `e`
+            // square to the carrier's axis: across the frame's axis `R e`
+            // keeps at least `R |axis · w|` of its length, and `q` is at
+            // most the segment's greatest distance off.
+            around = cylinder
+                .radius()
+                .mul_add(axis.dot(frame.w).abs(), -along.radius[1]);
+            (along, cylinder.radius())
         }
         FaceSurface::Cone(cone) => {
             let axis = cone.axis().normalize()?;
@@ -461,7 +474,9 @@ fn curved_face_box(
         .iter()
         .chain(bounds.hi.iter())
         .fold(reach, |most, value| most.max(value.abs()));
-    let bounds = bounds.dilated(reach + margin + magnitude * 1e-12);
+    let slack = margin + magnitude * 1e-12;
+    let mut bounds = bounds.dilated(reach + slack);
+    bounds.radius[0] = bounds.radius[0].max(around - slack);
     Ok(bounds.is_finite().then_some(bounds))
 }
 
@@ -1052,6 +1067,34 @@ mod tests {
             box_alone.may_meet_slab(27.0, 31.0, -12.0, 44.0, 1e-7),
             "the turned box alone reaches the sweep"
         );
+    }
+
+    /// A coaxial circle outside the sweep clears it, one inside or on it does
+    /// not; a circle tilted about a diameter comes as near the axis as its
+    /// projection's short radius.
+    #[test]
+    fn a_circle_round_the_axis_stays_off_it() {
+        let mut topo = Topology::new();
+        let clear = circle(&mut topo, [0.0, 0.0, 22.5], 32.0);
+        let off_centre = circle(&mut topo, [0.5, 0.0, 22.5], 32.0);
+        let near = circle(&mut topo, [1.5, 0.0, 22.5], 32.0);
+        let on = circle(&mut topo, [0.0, 0.0, 22.5], 31.0);
+        for step in 0..12 {
+            let turn = f64::from(step) * std::f64::consts::TAU / 12.0;
+            assert!(!may_meet(&topo, clear, turn), "turn {turn}");
+            assert!(!may_meet(&topo, off_centre, turn), "turn {turn}");
+            assert!(may_meet(&topo, near, turn), "turn {turn}");
+            assert!(may_meet(&topo, on, turn), "turn {turn}");
+        }
+        let tilt = std::f64::consts::FRAC_PI_3;
+        let bounds = circle_box(
+            &frame(0.0),
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(tilt.sin(), 0.0, tilt.cos()),
+            32.0,
+        );
+        assert!((bounds.radius[0] - 16.0).abs() < 1e-12);
+        assert!((bounds.radius[1] - 32.0).abs() < 1e-12);
     }
 
     /// Bounds of a planar face, the boxes of its rectangle's four edges

@@ -5,7 +5,9 @@ use remus_math::aabb::Aabb3;
 use remus_math::vec::{Point2, Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::EdgeCurve;
-use remus_topology::face::{FaceId, FaceSurface};
+use remus_topology::face::{Face, FaceId, FaceSurface};
+use remus_topology::vertex::VertexId;
+use remus_topology::wire::OrientedEdge;
 
 use crate::CheckError;
 use remus_math::compact_sort::CompactSort;
@@ -1178,6 +1180,90 @@ pub fn face_aabb(topo: &Topology, face_id: FaceId) -> Result<Aabb3, CheckError> 
         include_vertex(&mut aabb, cone.apex());
     }
     Ok(aabb)
+}
+
+/// The boundary of a cone face that comes to its carrier's apex once, along
+/// one ruling, and leaves it along another: a sector, such as half of a
+/// pointed cone. `None` for every other face.
+///
+/// The outer wire's edges in order, from the ruling that leaves the apex round
+/// to the one that arrives there. An edge that never leaves the apex (a
+/// partial revolve sweeps one from a profile vertex on its axis) is left out.
+///
+/// The apex has no longitude: [`ConicalSurface::project_point`] answers any
+/// angle there. In a sector's chart it is the segment from one ruling to the
+/// other, so a reader that takes the projected angle bends the sector towards
+/// it. A pointed face closed by one doubled ruling is a whole turn instead,
+/// and its seam says where the chart is cut.
+///
+/// [`ConicalSurface::project_point`]: remus_math::surfaces::ConicalSurface::project_point
+///
+/// # Errors
+///
+/// Returns [`CheckError`] if the face or its boundary cannot be read.
+pub fn cone_sector_walk(
+    topo: &Topology,
+    face: &Face,
+) -> Result<Option<Vec<OrientedEdge>>, CheckError> {
+    let FaceSurface::Cone(cone) = face.surface() else {
+        return Ok(None);
+    };
+    let apex = cone.apex();
+    let edges = topo.wire(face.outer_wire())?.edges();
+    // A vertex elsewhere may be loose enough to reach the apex. Only the
+    // nearest can stand there, and any other that is as near.
+    let mut nearest = f64::INFINITY;
+    for oriented in edges {
+        let start = oriented.oriented_start(topo.edge(oriented.edge())?);
+        nearest = nearest.min((topo.vertex(start)?.point() - apex).length());
+    }
+    let near = nearest + remus_math::tolerance::Tolerance::new().linear;
+    let at_apex = |vertex: VertexId| -> Result<bool, CheckError> {
+        let vertex = topo.vertex(vertex)?;
+        Ok((vertex.point() - apex).length() <= near.min(vertex.tolerance()))
+    };
+    let mut walk = Vec::new();
+    // Where the walk leaves the apex, and where it arrives.
+    let (mut leaving, mut arriving) = (None, None);
+    for &oriented in edges {
+        let edge = topo.edge(oriented.edge())?;
+        let ends = (
+            at_apex(oriented.oriented_start(edge))?,
+            at_apex(oriented.oriented_end(edge))?,
+        );
+        if ends == (true, true) {
+            let EdgeCurve::NurbsCurve(curve) = edge.curve() else {
+                return Ok(None);
+            };
+            let mut poles = curve.control_points().iter();
+            if poles.any(|&pole| (pole - apex).length() > near) {
+                return Ok(None);
+            }
+            continue;
+        }
+        if ends != (false, false) {
+            let end = if ends.0 { &mut leaving } else { &mut arriving };
+            if end.replace(walk.len()).is_some() || !matches!(edge.curve(), EdgeCurve::Line) {
+                return Ok(None);
+            }
+        }
+        walk.push(oriented);
+    }
+    let (Some(leaving), Some(arriving)) = (leaving, arriving) else {
+        return Ok(None);
+    };
+    if walk.len() < 3 || (arriving + 1) % walk.len() != leaving {
+        return Ok(None);
+    }
+    walk.rotate_left(leaving);
+    // Rulings from one vertex of the rim are a seam, whether one edge or two.
+    // From two vertices they bound a sector, whose rim says how far it turns:
+    // how near its ends stand says nothing, as the sector or the gap it
+    // leaves may be thinner than any tolerance.
+    let (first, last) = (walk[0], walk[walk.len() - 1]);
+    let out = first.oriented_end(topo.edge(first.edge())?);
+    let back = last.oriented_start(topo.edge(last.edge())?);
+    Ok((out != back).then_some(walk))
 }
 
 /// Whether a cone face may hold its carrier's apex without its boundary

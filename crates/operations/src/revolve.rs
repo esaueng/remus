@@ -487,6 +487,54 @@ fn holds_sphere_meridian(
     Ok(false)
 }
 
+/// Whether the outline of a planar profile has a corner on the axis while the
+/// profile lies on one side of it, so a partial sweep has material on one
+/// side of that corner only. A corner stays put through the sweep only where
+/// its copies would lie within the tolerance of it, so one farther out than
+/// half the tolerance that still counts as on the axis answers no, as does a
+/// hole that reaches the axis.
+fn meets_axis_on_one_side(
+    topo: &Topology,
+    face: FaceId,
+    outline: &[Point3],
+    normal: Vec3,
+    axis_origin: Point3,
+    axis: Vec3,
+) -> Result<bool, crate::OperationsError> {
+    let lin = Tolerance::new().linear;
+    let across = axis.cross(normal);
+    let sides = outline.iter().map(|p| across.dot(*p - axis_origin));
+    let (low, high) = sides.fold((0.0_f64, 0.0_f64), |(low, high), side| {
+        (low.min(side), high.max(side))
+    });
+    if normal.dot(axis).abs() > AXIS_IN_PLANE_DOT_TOL || (low < -lin && high > lin) {
+        return Ok(false);
+    }
+    let data = topo.face(face)?;
+    let mut meets = false;
+    for (index, wire) in std::iter::once(data.outer_wire())
+        .chain(data.inner_wires().iter().copied())
+        .enumerate()
+    {
+        let uses = topo.wire(wire)?.edges();
+        let corners = uses.iter().map(|oe| -> Result<_, crate::OperationsError> {
+            Ok(topo
+                .vertex(oe.oriented_start(topo.edge(oe.edge())?))?
+                .point())
+        });
+        for corner in corners {
+            let (radius, _) = radial_axial(corner?, axis_origin, axis);
+            if radius < lin {
+                if index > 0 || radius > lin / 2.0 {
+                    return Ok(false);
+                }
+                meets = true;
+            }
+        }
+    }
+    Ok(meets)
+}
+
 /// The refusal to sweep a spherical meridian's chord.
 fn sphere_meridian_refusal() -> crate::OperationsError {
     crate::OperationsError::Unsupported {
@@ -735,7 +783,10 @@ fn revolution_band_surface(
     // The radial-outward direction at the band's mid-arc. Both the cylinder and
     // cone faces have a natural radially-outward normal, so they are reversed
     // exactly when this outward direction opposes the consistent band normal.
-    let mid = rotate_point(p0_start, axis_origin, axis, seg_angle / 2.0);
+    // An edge that starts on the axis has no outward direction there: its other
+    // end gives it.
+    let rim = if r0 < tol { p1_start } else { p0_start };
+    let mid = rotate_point(rim, axis_origin, axis, seg_angle / 2.0);
     let mid_radial = mid - (axis_origin + axis * (mid - axis_origin).dot(axis));
     let natural_outward = mid_radial.normalize().unwrap_or(axis);
     let outward_reversed = natural_outward.dot(band_normal) < 0.0;
@@ -2843,13 +2894,17 @@ fn revolve_impl(
         input_normal
     };
 
-    // A partial sweep of a spherical meridian keeps each point on the axis
-    // one vertex, and each edge along the axis one edge, on every ring: a
-    // sphere wedge then meets its pole at a vertex between two meridians,
-    // with no zero-length sweep arc there, and the caps meet along the axis
-    // with no zero-area band between them.
-    let collapse_axis =
-        preserve_meridians && holds_sphere_meridian(topo, face, axis_origin, axis_direction)?;
+    // A partial sweep that meets its axis keeps each point on the axis one
+    // vertex, and each edge along the axis one edge, on every ring: a sphere
+    // wedge or a cone sector then meets its pole or apex at a vertex between
+    // two meridians, with no zero-length sweep arc there, and the caps meet
+    // along the axis with no zero-area band between them.
+    let collapse_axis = (preserve_meridians
+        && holds_sphere_meridian(topo, face, axis_origin, axis_direction)?)
+        || (!is_full
+            && analytic_profile
+            && caps_planar
+            && meets_axis_on_one_side(topo, face, &samples, input_normal, axis_origin, axis)?);
     let (num_segs, seg_angle) = arc_segmentation(angle);
     let num_boundaries = if is_full { num_segs } else { num_segs + 1 };
 
@@ -3749,6 +3804,69 @@ mod tests {
     use crate::test_utils::{assert_euler_genus0, euler_characteristic};
 
     use super::*;
+
+    /// A corner on the axis stays put only for a profile on one side of the
+    /// axis whose holes stay clear of it, and only where the corner lies
+    /// within half the tolerance of the axis. Which way the profile's edges
+    /// are stored has no say in it.
+    #[test]
+    fn a_profile_on_one_side_of_its_axis_keeps_its_corners_there() {
+        let stored = |outline: &[(f64, f64)], hole: &[(f64, f64)], lean: f64, reversed: u32| {
+            let mut topo = Topology::new();
+            let place = |&(r, z): &(f64, f64)| Point3::new(r, lean * z, z);
+            let mut wire = |corners: &[(f64, f64)]| {
+                let ends = corners
+                    .iter()
+                    .map(|corner| Vertex::new(place(corner), 1e-7));
+                let ends: Vec<_> = ends.map(|end| topo.add_vertex(end)).collect();
+                let uses = (0..ends.len()).map(|i| {
+                    let (from, to) = (ends[i], ends[(i + 1) % ends.len()]);
+                    let forward = reversed >> i & 1 == 0;
+                    let (start, end) = if forward { (from, to) } else { (to, from) };
+                    let edge = topo.add_edge(Edge::new(start, end, EdgeCurve::Line));
+                    OrientedEdge::new(edge, forward)
+                });
+                let wire = Wire::new(uses.collect(), true).unwrap();
+                topo.add_wire(wire)
+            };
+            let outer = wire(outline);
+            let holes: Vec<_> = (!hole.is_empty()).then(|| wire(hole)).into_iter().collect();
+            let normal = Vec3::new(0.0, -1.0, lean).normalize().unwrap();
+            let plane = FaceSurface::Plane { normal, d: 0.0 };
+            let face = topo.add_face(Face::new(outer, holes, plane));
+            let samples: Vec<_> = outline.iter().map(place).collect();
+            let (origin, up) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+            meets_axis_on_one_side(&topo, face, &samples, normal, origin, up).unwrap()
+        };
+        let meets = |outline: &[(f64, f64)], hole: &[(f64, f64)], lean: f64| {
+            let answer = stored(outline, hole, lean, 0);
+            for reversed in 1..8 {
+                assert_eq!(stored(outline, hole, lean, reversed), answer, "{outline:?}");
+            }
+            answer
+        };
+        let cone = |foot: f64| [(foot, 0.0), (6.0, 0.0), (0.0, 8.0)];
+        for (foot, kept) in [
+            (0.0, true),
+            (2.0, true),
+            (-2.0, false),
+            (4e-8, true),
+            (8e-8, false),
+        ] {
+            assert_eq!(
+                meets(&cone(foot), &[], 0.0),
+                kept,
+                "foot {foot} from the axis"
+            );
+        }
+        assert!(meets(&[(-6.0, 0.0), (0.0, 0.0), (0.0, 8.0)], &[], 0.0));
+        assert!(!meets(&[(1.0, 0.0), (6.0, 0.0), (1.0, 8.0)], &[], 0.0));
+        assert!(!meets(&cone(0.0), &[], 0.1), "the axis leaves the plane");
+        for (hole, kept) in [(0.5, true), (0.0, false)] {
+            let hole = [(hole, 1.0), (1.0, 2.0), (1.5, 1.0)];
+            assert_eq!(meets(&cone(0.0), &hole, 0.0), kept, "hole {hole:?}");
+        }
+    }
 
     #[test]
     fn resolved_meridian_offset_is_not_a_spherical_cap() {
@@ -5276,21 +5394,23 @@ mod tests {
         let solid_data = topo.solid(solid).unwrap();
         let shell = topo.shell(solid_data.outer_shell()).unwrap();
 
-        // 180° = 2 segments × 4 profile edges + 2 planar end caps = 10 faces.
-        // The unit square revolved about the Y axis has: an axis-parallel edge
-        // (x=1 wall → Cylinder), two perpendicular edges (the z-faces → annular
-        // Plane discs), and an on-axis edge (x=0 → degenerate NURBS).
-        assert_eq!(shell.faces().len(), 10);
+        // 180° = 2 segments × 3 swept profile edges + 2 planar end caps.
+        // The unit square revolved about the Y axis has an axis-parallel edge
+        // (x=1 wall → Cylinder), two perpendicular edges (disc sectors →
+        // Plane) and an edge on the axis, which sweeps nothing: the two caps
+        // share it.
+        assert_eq!(shell.faces().len(), 8);
 
         let mut plane_count = 0;
         let mut cyl_count = 0;
-        let mut nurbs_count = 0;
         for &fid in shell.faces() {
             match topo.face(fid).unwrap().surface() {
                 FaceSurface::Plane { .. } => plane_count += 1,
                 FaceSurface::Cylinder(_) => cyl_count += 1,
-                FaceSurface::Nurbs(_) => nurbs_count += 1,
-                _ => {}
+                FaceSurface::Nurbs(_)
+                | FaceSurface::Cone(_)
+                | FaceSurface::Sphere(_)
+                | FaceSurface::Torus(_) => {}
             }
         }
         // 4 perpendicular-edge disc bands + 2 end caps.
@@ -5298,10 +5418,6 @@ mod tests {
         assert_eq!(
             cyl_count, 2,
             "the axis-parallel wall's 2 bands are cylinders"
-        );
-        assert_eq!(
-            nurbs_count, 2,
-            "only the degenerate on-axis bands stay NURBS"
         );
 
         // Half revolution of a rectangle → genus-0 solid (χ=2).

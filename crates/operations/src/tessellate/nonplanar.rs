@@ -155,12 +155,9 @@ pub(super) fn tessellate_band_face_local(
         by_vertex.entry(sv).or_default().push(j);
         by_vertex.entry(ev).or_default().push(j);
     }
-    // A lone open arc can be a sector rim. The fan checks both rulings
+    // A sector's rim runs from one ruling to another. The fan checks both
     // and their common apex before emitting any triangles.
-    let sector = wire.edges().len() == 3
-        && matches!(face_data.surface(), FaceSurface::Cone(_))
-        && matches!(curved.as_slice(), [(id, a, b)] if a != b
-            && matches!(topo.edge(*id)?.curve(), EdgeCurve::Circle(_)));
+    let sector = remus_check::util::cone_sector_walk(topo, face_data)?.is_some();
     let mut used = vec![false; curved.len()];
     let mut cycles: Vec<Vec<usize>> = Vec::new();
     for start in 0..curved.len() {
@@ -192,7 +189,7 @@ pub(super) fn tessellate_band_face_local(
         }
         cycles.push(cycle);
     }
-    if cycles.len() == 1 && matches!(face_data.surface(), FaceSurface::Cone(_)) {
+    if sector || (cycles.len() == 1 && matches!(face_data.surface(), FaceSurface::Cone(_))) {
         let mut mesh = TriangleMesh::default();
         let mut pool = DetHashMap::default();
         let mut points = PointMergeMap::default();
@@ -906,14 +903,17 @@ pub(super) fn tessellate_cone_apex_fan_shared(
 
     // A connected, monotone full-turn rim can include exact rational
     // side-wall sections. Its generators still fan to the same apex.
-    // A sector has an open circular rim and two distinct rulings to
-    // the same apex. Keep the shared arc order and leave that fan open.
+    // A sector has an open rim and two distinct rulings to the same
+    // apex. Keep the shared rim order, from the one ruling round to the
+    // other, and leave that fan open.
     let wire = topo.wire(face_data.outer_wire())?;
+    let sector_walk = remus_check::util::cone_sector_walk(topo, face_data)?;
+    let sector = sector_walk.is_some();
     let mut seam_edge_indices = Vec::new();
     let mut rim = Vec::new();
-    let mut needs_winding_check = false;
+    let mut needs_winding_check = sector;
     let mut seam_uses = Vec::new();
-    for oe in wire.edges() {
+    for oe in sector_walk.as_deref().unwrap_or_else(|| wire.edges()) {
         let edge = topo.edge(oe.edge())?;
         let rim_chord = matches!(edge.curve(), EdgeCurve::Line)
             && is_cone_rim_chord(
@@ -984,13 +984,8 @@ pub(super) fn tessellate_cone_apex_fan_shared(
         [first, second] => (Some(first), Some(second)),
         _ => return Ok(false),
     };
-    let sector = matches!((first, second), (Some(a), Some(b)) if a.edge() != b.edge());
     if sector {
-        if wire.edges().len() != 3
-            || needs_winding_check
-            || rim.len() < 2
-            || rim.first() == rim.last()
-        {
+        if rim.len() < 2 || rim.first() == rim.last() {
             return Ok(false);
         }
     } else if let (Some(first), Some(second)) = (first, second) {
@@ -1005,7 +1000,7 @@ pub(super) fn tessellate_cone_apex_fan_shared(
     if needs_winding_check {
         let mut winding = 0.0;
         let mut travel = 0.0;
-        for i in 0..rim.len() {
+        for i in 0..rim.len() - usize::from(sector) {
             let a = cone.project_point(merged.positions[rim[i] as usize]).0;
             let b = cone
                 .project_point(merged.positions[rim[(i + 1) % rim.len()] as usize])
@@ -1014,7 +1009,12 @@ pub(super) fn tessellate_cone_apex_fan_shared(
             winding += step;
             travel += step.abs();
         }
-        if (winding.abs() - TAU).abs() > 1e-6 || travel - winding.abs() > 1e-6 {
+        let turns = if sector {
+            winding.abs() < TAU
+        } else {
+            (winding.abs() - TAU).abs() <= 1e-6
+        };
+        if !turns || travel - winding.abs() > 1e-6 {
             return Ok(false);
         }
     }
@@ -4022,6 +4022,10 @@ pub(super) fn tessellate_nonplanar_cdt(
         boundary_uv,
         deflection,
     )?;
+    // The apex of a cone sector (see `cone_sector_walk`) is a segment of its
+    // chart, from the one ruling to the other. Lift the rest of the boundary
+    // on its own, from ruling to ruling; the segment closes it below.
+    let sector_apex = take_sector_apex(topo, face_data, &mut boundary_3d, &mut boundary_uv)?;
 
     // A boundary sample lies on the face, so a chart point that misses it by
     // more than the deflection came from a Newton start in the wrong basin.
@@ -4164,7 +4168,7 @@ pub(super) fn tessellate_nonplanar_cdt(
             let first_u = boundary_uv[0].0;
             let last_u = boundary_uv.last().map_or(first_u, |p| p.0);
             let close_diff = first_u - last_u;
-            if close_diff.abs() > period * 0.5 {
+            if close_diff.abs() > period * 0.5 && sector_apex.is_none() {
                 let u_mid = boundary_uv.iter().map(|p| p.0).sum::<f64>() / boundary_uv.len() as f64;
                 let shift = target_mid - u_mid;
                 for pt in &mut boundary_uv {
@@ -4191,6 +4195,14 @@ pub(super) fn tessellate_nonplanar_cdt(
             }
         }
     }
+
+    if let Some(apex) = sector_apex {
+        for end in [boundary_uv.len() - 1, 0] {
+            boundary_uv.push((boundary_uv[end].0, 0.0));
+            boundary_3d.push(apex);
+        }
+    }
+    let n_boundary = boundary_3d.len();
 
     // A spliced walk is a chart polygon only if its lift closes: the step
     // back from the last sample to the first, read in the unwrapped chart,
@@ -5125,16 +5137,18 @@ pub(super) fn tessellate_nonplanar_cdt(
         };
         // Whether emission keeps a triangle (super-triangle vertices are
         // skipped by `check` itself): not inside a hole.
-        let emitted = |cdt: &Cdt, (i0, i1, i2): (usize, usize, usize)| {
+        let emitted = |cdt: &Cdt, ids: &[Option<u32>], (i0, i1, i2): (usize, usize, usize)| {
             let verts = cdt.vertices();
             let centroid = Point2::new(
                 (verts[i0].x() + verts[i1].x() + verts[i2].x()) / 3.0,
                 (verts[i0].y() + verts[i1].y() + verts[i2].y()) / 3.0,
             );
             let (u, v) = from_cdt(centroid);
-            !hole_uvs
-                .iter()
-                .any(|hole| point_in_polygon_2d(hole, Point2::new(u, v)))
+            // Interior points carry no shared id, and none repeats.
+            let [a, b, c] = [i0, i1, i2].map(|id| ids.get(id).copied().flatten().ok_or(id));
+            let collapsed = sector_apex.is_some() && repeats_vertex([a, b, c]);
+            let in_hole = |hole: &Vec<_>| point_in_polygon_2d(hole, Point2::new(u, v));
+            !collapsed && !hole_uvs.iter().any(in_hole)
         };
         let check =
             |cdt: &Cdt, ids: &[Option<u32>], reuse: &Reuse, tris: &[(usize, usize, usize)]| {
@@ -5144,7 +5158,7 @@ pub(super) fn tessellate_nonplanar_cdt(
                     cdt.vertices(),
                     |id| position(cdt, ids, reuse, id),
                     |id| removable(cdt, ids, reuse, id),
-                    |tri| emitted(cdt, tri),
+                    |tri| emitted(cdt, ids, tri),
                 )
             };
         let (first, first_drop) = check(&cdt, &cdt_to_global, &interior_samples, &triangles);
@@ -5214,7 +5228,7 @@ pub(super) fn tessellate_nonplanar_cdt(
                     && next_triangles
                         .iter()
                         .filter(|&&(i0, i1, i2)| i0 >= 3 && i1 >= 3 && i2 >= 3)
-                        .filter(|&&tri| emitted(&next, tri))
+                        .filter(|&&tri| emitted(&next, &next_ids, tri))
                         .map(|&(i0, i1, i2)| {
                             [i0, i1, i2].map(|id| position(&next, &next_ids, &next_reuse, id))
                         })
@@ -5304,6 +5318,10 @@ pub(super) fn tessellate_nonplanar_cdt(
         {
             continue;
         }
+        // The triangle over a sector's apex segment is that point's own.
+        if sector_apex.is_some() && repeats_vertex([g0, g1, g2]) {
+            continue;
+        }
         emitted_triangles.push([g0, g1, g2]);
     }
 
@@ -5339,6 +5357,53 @@ pub(super) fn tessellate_nonplanar_cdt(
     }
 
     Ok(())
+}
+
+/// Whether two corners of a triangle are one mesh vertex.
+fn repeats_vertex<T: PartialEq>([a, b, c]: [T; 3]) -> bool {
+    a == b || b == c || c == a
+}
+
+/// One boundary sample of a chart mesh: its point, its shared mesh vertex,
+/// its edge, and whether the wire runs that edge forward.
+type BoundarySample = (Point3, u32, remus_topology::edge::EdgeId, bool);
+
+/// Take the apex out of a cone sector's sampled boundary, which is left
+/// running from the ruling that leaves the apex round to the one that arrives
+/// there. `None`, and the boundary untouched, for every other face and for a
+/// boundary whose samples do not visit the apex exactly once.
+fn take_sector_apex(
+    topo: &Topology,
+    face_data: &remus_topology::face::Face,
+    samples: &mut Vec<BoundarySample>,
+    uvs: &mut Vec<(f64, f64)>,
+) -> Result<Option<BoundarySample>, crate::OperationsError> {
+    let FaceSurface::Cone(cone) = face_data.surface() else {
+        return Ok(None);
+    };
+    let Some(walk) = remus_check::util::cone_sector_walk(topo, face_data)? else {
+        return Ok(None);
+    };
+    let from_apex = |point: Point3| (point - cone.apex()).length();
+    let leaving = topo.edge(walk[0].edge())?;
+    let apex = topo.vertex(walk[0].oriented_start(leaving))?.point();
+    let near = from_apex(apex) + remus_math::tolerance::Tolerance::new().linear;
+    let at_apex: Vec<bool> = samples
+        .iter()
+        .map(|sample| from_apex(sample.0) <= near)
+        .collect();
+    let n = samples.len();
+    let mut starts = (0..n).filter(|&i| !at_apex[i] && at_apex[(i + n - 1) % n]);
+    let (Some(start), None) = (starts.next(), starts.next()) else {
+        return Ok(None);
+    };
+    samples.rotate_left(start);
+    uvs.rotate_left(start);
+    let kept = at_apex.iter().filter(|&&apex| !apex).count();
+    let apex = samples[kept];
+    samples.truncate(kept);
+    uvs.truncate(kept);
+    Ok(Some(apex))
 }
 
 /// A cone face's interior CDT points and their surface samples (B289).

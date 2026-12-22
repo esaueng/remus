@@ -320,9 +320,22 @@ fn partial_wall_resize(
     if !matches!(replacement, FaceSurface::Cylinder(_)) || data.is_reversed() {
         return Ok(false);
     }
-    let quarter_shaped =
-        data.inner_wires().is_empty() && topo.wire(data.outer_wire())?.edges().len() == 4;
-    Ok(!quarter_shaped)
+    Ok(!quarter_shaped(topo, face)?)
+}
+
+/// Whether an outward wall is laid out as a quarter sector: one wire of four
+/// different edges. A full-turn wall opened along its seam also has four
+/// edge uses (rim, seam, rim, seam) but only three edges; it takes the
+/// general certificate, whose slab is the full annulus it sweeps.
+fn quarter_shaped(topo: &Topology, face: FaceId) -> Result<bool, OffsetError> {
+    let data = topo.face(face)?;
+    let edges = topo.wire(data.outer_wire())?.edges();
+    Ok(data.inner_wires().is_empty()
+        && edges.len() == 4
+        && edges
+            .iter()
+            .enumerate()
+            .all(|(index, one)| edges[..index].iter().all(|two| one.edge() != two.edge())))
 }
 
 /// [`replace_surface_impl`] after the clearance certificate: the rebuild and
@@ -1919,9 +1932,7 @@ fn validate_replacement_clearance<V: std::ops::Deref<Target = [FaceId]>>(
     {
         // The four-edge quarter sector keeps its sector-exact certificate;
         // every other outward wall takes the general partial-turn one.
-        let quarter_shaped = selected_face.inner_wires().is_empty()
-            && topo.wire(selected_face.outer_wire())?.edges().len() == 4;
-        return if quarter_shaped {
+        return if quarter_shaped(topo, selected)? {
             quarter_cylinder::validate_clearance(topo, selected, cylinder, edge_faces, tolerance)
         } else {
             partial_cylinder::validate_clearance(topo, selected, cylinder, edge_faces, tolerance)

@@ -1439,7 +1439,7 @@ impl RemusKernel {
 
     /// Move faces with construction history.
     ///
-    /// Planar re-limitation and coaxial bore moves include edge and vertex
+    /// Planar re-limitation and coaxial bore and boss moves include edge and vertex
     /// history. Blend moves retain copy-derived history or a complete, unique
     /// boundary correspondence anchored on construction face identities.
     /// Ambiguous reconstructed boundaries retain faces-only history.

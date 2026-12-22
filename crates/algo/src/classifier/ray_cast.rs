@@ -139,6 +139,16 @@ enum FaceGeom {
         v_max: f64,
         u_gap: Option<(f64, f64)>,
     },
+    /// A conical face with holes, or whose outline is not a rectangle in its
+    /// `(u, v)` chart: a frustum's lateral under a label wrapped onto it, or
+    /// that label's cap. Crossings are the exact ray/cone roots inside the
+    /// outer outline and outside every hole. The planar fallback flattened a
+    /// holed lateral into the disc of its rim, and points well inside the
+    /// frustum read as outside.
+    TrimmedCone {
+        surface: remus_math::surfaces::ConicalSurface,
+        outlines: Box<crate::cone_trim::ConeOutlines>,
+    },
     /// A toroidal face covering the full major (u) revolution: either the
     /// whole torus (degenerate fundamental-polygon boundary — previously
     /// dropped from parity counting entirely) or a tube-angle band bounded
@@ -1085,6 +1095,7 @@ fn line_clears_carrier(geom: &FaceGeom, origin: Point3, ray_dir: Vec3) -> bool {
         | FaceGeom::ChartTrimmedCylinder { .. }
         | FaceGeom::RulingCylinder { .. }
         | FaceGeom::FullDomainNurbs(_)
+        | FaceGeom::TrimmedCone { .. }
         | FaceGeom::Cone { .. } => false,
     }
 }
@@ -1213,6 +1224,9 @@ fn geom_kind(geom: &FaceGeom) -> String {
         FaceGeom::RulingCylinder { .. } => "RulingCylinder".into(),
         FaceGeom::FullDomainNurbs(_) => "FullDomainNurbs".into(),
         FaceGeom::Cone { .. } => "Cone".into(),
+        FaceGeom::TrimmedCone { outlines, .. } => {
+            format!("TrimmedCone({} holes)", outlines.hole_count())
+        }
         FaceGeom::Torus { .. } => "Torus".into(),
         FaceGeom::TrimmedTorus { .. } => "TrimmedTorus".into(),
         FaceGeom::TorusBand { .. } => "TorusBand".into(),
@@ -1630,6 +1644,21 @@ fn collect_face_geoms(topo: &Topology, solid: SolidId) -> Result<Vec<FaceGeom>, 
             continue;
         }
 
+        if let remus_topology::face::FaceSurface::Cone(cone) = face.surface()
+            && let Some(outlines) = crate::cone_trim::ConeOutlines::of_trimmed_face(
+                topo,
+                face,
+                cone,
+                Tolerance::default(),
+            )
+        {
+            result.push(FaceGeom::TrimmedCone {
+                surface: cone.clone(),
+                outlines: Box::new(outlines),
+            });
+            continue;
+        }
+
         // Conical faces without inner wires: collect analytically. `v` is the
         // slant distance from the apex, so projecting the boundary polygon
         // yields the patch's `[v_min, v_max]`; a closed circle edge marks a
@@ -1658,7 +1687,9 @@ fn collect_face_geoms(topo: &Topology, solid: SolidId) -> Result<Vec<FaceGeom>, 
                     let (u, v) = cone.project_point(*p);
                     pv_min = pv_min.min(v);
                     pv_max = pv_max.max(v);
-                    u_samples.push(u);
+                    if !is_cone_apex(face.surface(), *p) {
+                        u_samples.push(u);
+                    }
                 }
                 if pv_min.is_finite() && pv_max > pv_min {
                     // As in the cylinder path above: no closed circle edge
@@ -2127,6 +2158,9 @@ fn ray_geom_crossings(
             v_max,
             u_gap,
         } => ray_cone_crossings(origin, ray_dir, surface, (*v_min, *v_max), *u_gap, tol),
+        FaceGeom::TrimmedCone { surface, outlines } => {
+            ray_trimmed_cone_crossings(origin, ray_dir, surface, outlines, tol)
+        }
         FaceGeom::TrimmedTorus { surface, trim } => {
             ray_trimmed_torus_crossings(origin, ray_dir, surface, trim, tol)
         }
@@ -2825,6 +2859,40 @@ fn ray_cone_crossings(
     (crossings, suspicious)
 }
 
+/// Crossings with a [`FaceGeom::TrimmedCone`]: the ray/double-cone roots its
+/// outlines put on the face. A root too near the boundary to decide flags the
+/// ray as suspicious and is not counted.
+fn ray_trimmed_cone_crossings(
+    origin: Point3,
+    ray_dir: Vec3,
+    surface: &remus_math::surfaces::ConicalSurface,
+    outlines: &crate::cone_trim::ConeOutlines,
+    tol: Tolerance,
+) -> (i32, bool) {
+    use crate::cone_trim::Side;
+    let hits = remus_math::ray::ray_cone_with(
+        origin,
+        ray_dir,
+        surface,
+        TangentPolicy::DropRelative {
+            scale: outlines.largest_radius(surface),
+        },
+    );
+    let mut crossings = 0;
+    let mut suspicious = false;
+    for t in hits.iter().map(|hit| hit.t) {
+        if t <= tol.linear {
+            continue;
+        }
+        match outlines.side(surface, origin + ray_dir * t) {
+            Side::Inside => crossings += 1,
+            Side::Outside => {}
+            Side::Unknown => suspicious = true,
+        }
+    }
+    (crossings, suspicious)
+}
+
 /// Whether circumferential parameter `u` lies in the excluded angular gap
 /// `(lo, hi)` (CCW from `lo` to `hi`, possibly wrapping past 2π).
 pub fn u_in_gap(u: f64, gap: (f64, f64)) -> bool {
@@ -2837,6 +2905,14 @@ pub fn u_in_gap(u: f64, gap: (f64, f64)) -> bool {
     } else {
         u > lo + eps || u < hi - eps
     }
+}
+
+/// Whether `p` lies on the apex of a cone, to the linear tolerance. The apex
+/// has no longitude: the one its projection answers is arbitrary, and must not
+/// count among the angles a face's boundary covers.
+pub fn is_cone_apex(surface: &remus_topology::face::FaceSurface, p: Point3) -> bool {
+    matches!(surface, remus_topology::face::FaceSurface::Cone(cone)
+        if (p - cone.apex()).length() <= Tolerance::default().linear)
 }
 
 /// Largest angular gap between sorted circumferential samples — the arc the
@@ -4040,5 +4116,92 @@ mod chart_trim_tests {
             Tolerance::default(),
         );
         assert_eq!(away, (0, false));
+    }
+}
+
+#[cfg(test)]
+mod cone_trim_tests {
+    //! A frustum's lateral with a rectangular hole across its seam: a ray
+    //! from the axis meets it once in every direction but the hole's.
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::cone_trim::ConeOutlines;
+    use crate::cone_trim::fixtures::{cone, face, lift_first_arc, turn_wire};
+
+    #[test]
+    fn a_ray_through_a_frustums_hole_does_not_cross_its_lateral() {
+        let mut topo = Topology::new();
+        let surface = cone(Point3::new(0.0, 0.0, 0.0));
+        // Slant distances 2 to 10; the hole is `u ∈ [-0.4, 0.3]`, `v ∈ [5, 8]`.
+        let outer = turn_wire(&mut topo, &surface, 2.0, 10.0);
+        let id = face(&mut topo, &surface, outer, &[((-0.4, 0.3), (5.0, 8.0))]);
+        let outlines = ConeOutlines::of_trimmed_face(
+            &topo,
+            topo.face(id).unwrap(),
+            &surface,
+            Tolerance::default(),
+        )
+        .unwrap();
+        let radial = |u: f64, v: f64| {
+            let hit = surface.evaluate(u, v);
+            let from = Point3::new(0.0, 0.0, hit.z());
+            let dir = (hit - from).normalize().unwrap();
+            ray_trimmed_cone_crossings(from, dir, &surface, &outlines, Tolerance::default())
+        };
+        for u in [0.1, 6.0] {
+            assert_eq!(radial(u, 6.5), (0, false), "through the hole at {u}");
+            assert_eq!(radial(u, 3.5), (1, false), "below the hole at {u}");
+            assert_eq!(radial(u, 9.0), (1, false), "above the hole at {u}");
+        }
+        for u in [0.6, 3.0, 5.7] {
+            assert_eq!(radial(u, 6.5), (1, false), "beside the hole at {u}");
+        }
+        // Past the rims there is no lateral, and on the hole's edge no answer.
+        assert_eq!(radial(3.0, 11.0), (0, false));
+        assert_eq!(radial(3.0, 1.0), (0, false));
+        assert!(radial(0.3, 6.5).1);
+        assert!(radial(0.1, 5.0).1);
+    }
+
+    /// A hole's rim 5e-8 off a nearly flat cone, inside its vertices' 1e-7:
+    /// rays through the cone a few microns either side of the hole's edge
+    /// (the review of #2910) are counted right or not relied on.
+    #[test]
+    fn a_shallow_cones_hole_is_not_misplaced_by_its_rims_tolerance() {
+        let surface = remus_math::surfaces::ConicalSurface::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            1e-3,
+        )
+        .unwrap();
+        for off in [5e-8, -5e-8] {
+            let mut topo = Topology::new();
+            let outer = turn_wire(&mut topo, &surface, 2.0, 10.0);
+            let id = face(&mut topo, &surface, outer, &[((1.499, 1.501), (5.0, 8.0))]);
+            let hole = topo.face(id).unwrap().inner_wires()[0];
+            lift_first_arc(&mut topo, hole, &surface, off);
+            let outlines = ConeOutlines::of_trimmed_face(
+                &topo,
+                topo.face(id).unwrap(),
+                &surface,
+                Tolerance::default(),
+            )
+            .unwrap();
+            let down = |v: f64| {
+                let hit = surface.evaluate(1.5, v);
+                let from = hit + Vec3::new(0.0, 0.0, 1.0);
+                let dir = Vec3::new(0.0, 0.0, -1.0);
+                // The ray meets the lower nappe as well, off the face.
+                ray_trimmed_cone_crossings(from, dir, &surface, &outlines, Tolerance::default())
+            };
+            for step in [1e-5, 2e-5, 3e-5, 1e-4, 6e-4] {
+                let (hole, wall) = (down(5.0 + step), down(5.0 - step));
+                assert!(hole == (0, false) || hole.1, "{step} in the hole: {hole:?}");
+                assert!(wall == (1, false) || wall.1, "{step} on the wall: {wall:?}");
+            }
+            assert_eq!(down(6.5), (0, false));
+            assert_eq!(down(4.0), (1, false));
+        }
     }
 }

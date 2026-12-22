@@ -84,6 +84,8 @@ mod face_normal_contract_tests;
 #[cfg(test)]
 mod fillet_fail_closed_tests;
 #[cfg(test)]
+mod flush_and_boss_move_tests;
+#[cfg(test)]
 mod gridfinity_tests;
 #[cfg(test)]
 mod growing_holder_volume_tests;

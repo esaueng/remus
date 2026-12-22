@@ -46,6 +46,8 @@ mod cone_green_tests;
 #[cfg(test)]
 mod cone_nappe_tests;
 #[cfg(test)]
+mod cone_sector_tests;
+#[cfg(test)]
 mod cylinder_band_tests;
 mod cylinder_green;
 mod error_control;
@@ -1138,36 +1140,6 @@ fn reads_sampled_region(exact: &FaceContribution, sampled: &FaceContribution) ->
             <= 1e-3 * sampled.volume.abs().max(scale * scale.sqrt())
 }
 
-/// A sector's two rulings arrive at the same apex at distinct longitudes.
-/// Projecting that vertex to a single arbitrary u clips part of the sector
-/// or adds a wedge outside it.
-fn is_cone_sector(topo: &Topology, face: &Face, apex: Point3) -> Result<bool, CheckError> {
-    let edges = topo.wire(face.outer_wire())?.edges();
-    if edges.len() != 3 || !face.inner_wires().is_empty() {
-        return Ok(false);
-    }
-    let mut rulings = 0;
-    for oe in edges {
-        let edge = topo.edge(oe.edge())?;
-        match edge.curve() {
-            EdgeCurve::Line
-                if topo.vertex(edge.start())?.point() == apex
-                    || topo.vertex(edge.end())?.point() == apex =>
-            {
-                rulings += 1;
-            }
-            EdgeCurve::Circle(_) if !edge.is_closed() => {}
-            EdgeCurve::Line
-            | EdgeCurve::Circle(_)
-            | EdgeCurve::Ellipse(_)
-            | EdgeCurve::NurbsCurve(_)
-            | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => return Ok(false),
-        }
-    }
-    Ok(rulings == 2)
-}
-
 /// Whether the face integrator measures a spherical band between native
 /// circles or between a two-arc boundary and a strictly interior circle.
 ///
@@ -1564,11 +1536,31 @@ fn integrate_face_impl(
                     })
                 })
             });
+            let sector = crate::util::cone_sector_walk(topo, face)?;
+            // How far off the apex the ends of a sector's rulings stand there.
+            let mut apex_reach = 0.0_f64;
+            if let Some([first, .., last]) = sector.as_deref() {
+                for vertex in [
+                    first.oriented_start(topo.edge(first.edge())?),
+                    last.oriented_end(topo.edge(last.edge())?),
+                ] {
+                    let distance = (topo.vertex(vertex)?.point() - s.apex()).length();
+                    apex_reach = apex_reach.max(distance);
+                }
+            }
             // Keep the apex as a pole segment in this single chart. A second
             // shortest-step unwrap collapses that segment and integrates the
             // whole rectangular cone band, including the side-wall notch.
-            if polar_notch || is_cone_sector(topo, face, s.apex())? {
-                if let Some(polar) = outline.and_then(|outline| {
+            if polar_notch || sector.is_some() {
+                if let Some(polar) = outline.and_then(|mut outline| {
+                    // Far from the origin the apex vertex projects to it only
+                    // to rounding, which can pass the share of the face's
+                    // size the pole is read within.
+                    for point in &mut outline.points {
+                        if point.1.abs() <= apex_reach {
+                            point.1 = 0.0;
+                        }
+                    }
                     crate::classify::boundary::insert_pole_segments(
                         &outline.points,
                         0.0,
@@ -1593,6 +1585,8 @@ fn integrate_face_impl(
                         .iter()
                         .map(|p| p.x())
                         .fold(f64::NEG_INFINITY, f64::max);
+                    // The window no longer wraps: bring each hole into it.
+                    uv.align_pockets_u((lo, hi));
                     let sampled = by_area_mode!(
                         area_only,
                         AREA_ONLY,

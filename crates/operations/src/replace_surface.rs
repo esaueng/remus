@@ -50,7 +50,54 @@ pub fn replace_surface(
     })
 }
 
+/// [`replace_surface`] with the whole entity map.
+///
+/// A boss wall's rebuild is tried before it runs in the caller's arena
+/// ([`boss_wall_rebuilds`]), so its refusal leaves no retired handle slots.
 pub(crate) fn replace_surface_with_entity_map(
+    topo: &mut Topology,
+    solid: SolidId,
+    face: FaceId,
+    replacement: FaceSurface,
+) -> Result<remus_offset::MoveFacesEntityResult, OperationsError> {
+    if is_full_turn_boss(topo, face) {
+        boss_wall_rebuilds(topo, solid, face, &replacement)?;
+    }
+    rebuild_with_entity_map(topo, solid, face, replacement)
+}
+
+/// Whether `face` is an outward cylindrical wall of a full turn.
+fn is_full_turn_boss(topo: &Topology, face: FaceId) -> bool {
+    topo.face(face).is_ok_and(|data| {
+        !data.is_reversed()
+            && matches!(data.surface(), FaceSurface::Cylinder(cylinder)
+                if crate::push_pull::cylindrical_face_is_full_turn(topo, face, cylinder)
+                    .unwrap_or(false))
+    })
+}
+
+/// The refusal of a boss wall's rebuild, if it refuses, found on private
+/// arenas. An accepted rebuild costs one more on a copy of the solid alone;
+/// only a refused one copies the document, to be named by the caller's own
+/// handles.
+fn boss_wall_rebuilds(
+    topo: &Topology,
+    solid: SolidId,
+    face: FaceId,
+    replacement: &FaceSurface,
+) -> Result<(), OperationsError> {
+    let builds = crate::push_pull::private_copy(topo, solid, face)
+        .and_then(|(mut copy, solid, face)| {
+            rebuild_with_entity_map(&mut copy, solid, face, replacement.clone())
+        })
+        .is_ok();
+    if !builds {
+        rebuild_with_entity_map(&mut topo.clone(), solid, face, replacement.clone())?;
+    }
+    Ok(())
+}
+
+fn rebuild_with_entity_map(
     topo: &mut Topology,
     solid: SolidId,
     face: FaceId,
@@ -278,7 +325,15 @@ pub(crate) fn register_fresh_pcurves_where(
                 // can put their angles a rounding step apart. A sloping UV
                 // segment describes a helix, not a generator. Keep the first
                 // end's branch and use the exact axial direction only for
-                // roundoff-sized drift, bounded in model space as well.
+                // roundoff-sized drift, bounded in model space as well. The
+                // ends carry the rounding of where the part stands, which
+                // far out is more than its radius does.
+                let reach = |radius: f64| {
+                    [start, end]
+                        .iter()
+                        .flat_map(|point| point.0)
+                        .fold(radius, |most, value| most.max(value.abs()))
+                };
                 let curve = if let (
                     FaceSurface::Cylinder(cylinder),
                     remus_topology::edge::EdgeCurve::Line,
@@ -286,10 +341,11 @@ pub(crate) fn register_fresh_pcurves_where(
                 ) = (&surface, edge.curve(), &curve)
                     && line.direction().x() != 0.0
                     && line.direction().x().abs() * (end - start).length()
-                        <= (16.0 * f64::EPSILON)
-                            .min(remus_math::tolerance::Tolerance::new().linear / cylinder.radius())
+                        <= (16.0 * f64::EPSILON * reach(cylinder.radius()))
+                            .min(remus_math::tolerance::Tolerance::new().linear)
+                            / cylinder.radius()
                     && (end - start).cross(cylinder.axis()).length()
-                        <= (16.0 * f64::EPSILON * cylinder.radius())
+                        <= (16.0 * f64::EPSILON * reach(cylinder.radius()))
                             .min(remus_math::tolerance::Tolerance::new().linear)
                 {
                     Curve2D::Line(remus_math::curves2d::Line2D::new(

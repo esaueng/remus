@@ -253,7 +253,8 @@ pub enum UnsupportedMoveCause {
     ReplacementSurfacePair,
     /// The selected carrier no longer matches the cylindrical move plan.
     CylindricalMoveClassificationChanged,
-    /// The radial move route admits only inward-facing bore walls.
+    /// The radial move route admits bore walls, and outward walls only as a
+    /// full turn between two circles square to the axis.
     RadialMoveOutwardWall,
     /// A moved bore wall has inner trim wires.
     BoreInnerTrim,

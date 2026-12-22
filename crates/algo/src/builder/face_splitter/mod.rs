@@ -8099,6 +8099,7 @@ fn split_face_2d_impl(
                 })
                 .collect())
         };
+        let cone_trim = crate::cone_trim::ConeTrim::of_face(face_id, &surface, *tol);
         filtered_sections = Vec::with_capacity(sections.len());
         for s in sections {
             let mut uniform_in_hole = true;
@@ -8107,7 +8108,14 @@ fn split_face_2d_impl(
                 let t = i as f64 / HOLE_PROBE_SAMPLES as f64;
                 let p = evaluate_edge_at_t(&s.curve_3d, s.start, s.end, s.domain(), t);
                 let uv = to_uv(p)?;
-                if !is_inside_any_hole(&uv, &original_inner_wires) {
+                // A hole across a cone's chart seam has its corners on two
+                // turns of the axis, and its polygon takes in the rest of
+                // the turn: a point proved on the face is in no hole.
+                if !is_inside_any_hole(&uv, &original_inner_wires)
+                    || cone_trim
+                        .as_ref()
+                        .is_some_and(|trim| trim.includes(topo, p))
+                {
                     uniform_in_hole = false;
                     break;
                 }
