@@ -1109,3 +1109,124 @@ fn tilted_plane_section_can_touch_a_ring_away_from_the_origin() {
         }
     }
 }
+
+fn dipping_section(s: &CylindricalSurface, h: f64) -> remus_math::curves::Ellipse3D {
+    let (x, z) = (s.x_axis(), s.axis());
+    let major = x * R - z * 4.;
+    remus_math::curves::Ellipse3D::new_with_ref(
+        s.origin() + z * h,
+        z + x * (4. / R),
+        major.length(),
+        R,
+        major,
+    )
+    .unwrap()
+}
+
+fn check_fragmented_band(
+    t: &mut Topology,
+    s: &CylindricalSurface,
+    lower: remus_topology::wire::WireId,
+    mut holes: Vec<remus_topology::wire::WireId>,
+    reverse: bool,
+    expected: Option<f64>,
+) {
+    for i in 0..16 {
+        let v = 0.5 + f64::from(i) * 0.25;
+        holes.push(uv_rect_wire(t, s, (3.2, 4.2), (v, v + 0.125), false));
+    }
+    let f = t.add_face(Face::new(lower, holes, FaceSurface::Cylinder(s.clone())));
+    t.face_mut(f).unwrap().set_reversed(reverse);
+    let area = integrate_face_area(t, f, 8);
+    let reading = integrate_face(t, f, 8);
+    if let Some(want) = expected {
+        assert_close(area.unwrap(), want, want, "band area");
+        let c = reading.unwrap();
+        assert_close(c.area, want, want, "band moments");
+        // Both axes pass through the world origin.
+        let flux = if reverse { -R } else { R } * want / 3.;
+        assert_close(c.volume, flux, want, "band flux");
+    } else {
+        assert!(area.is_err() && reading.is_err());
+    }
+}
+
+#[test]
+fn stepped_rim_checks_the_entire_oblique_arc() {
+    for reverse in [false, true] {
+        let s = if reverse {
+            CylindricalSurface::new(Point3::new(1., 2., 3.), Vec3::new(1., 2., 3.), R).unwrap()
+        } else {
+            cylinder()
+        };
+        for gap in [-1e-5, -1e-9, 1e-6] {
+            let mut t = Topology::new();
+            let lower = section_wire(&mut t, &s, (0., 0.), 0., false, true);
+            let h = 4. + gap;
+            // Replace [2,3] of h - 4 cos(u) with a step up to 9.
+            let e = dipping_section(&s, h);
+            let [a, b, c, d] = [
+                e.evaluate(2.),
+                s.evaluate(2., 9.),
+                s.evaluate(3., 9.),
+                e.evaluate(3.),
+            ]
+            .map(|p| t.add_vertex(Vertex::new(p, TOL)));
+            let mut arc = Edge::new(d, a, EdgeCurve::Ellipse(e));
+            arc.set_trim(Some(if reverse {
+                (3. - TAU, 2.)
+            } else {
+                (3., 2. + TAU)
+            }));
+            let ring = Circle3D::new_with_ref(s.origin() + s.axis() * 9., s.axis(), R, s.x_axis())
+                .unwrap();
+            let mut edges = [
+                t.add_edge(arc),
+                t.add_edge(Edge::new(c, d, EdgeCurve::Line)),
+                circle_edge(&mut t, b, c, ring),
+                t.add_edge(Edge::new(a, b, EdgeCurve::Line)),
+            ]
+            .map(|id| OrientedEdge::new(id, false));
+            if reverse {
+                edges.rotate_left(1);
+            }
+            let upper = t.add_wire(Wire::new(edges.to_vec(), true).unwrap());
+            let area = R * (h * (TAU - 1.) + 4. * (3_f64.sin() - 2_f64.sin()) + 9. - 2.);
+            check_fragmented_band(
+                &mut t,
+                &s,
+                lower,
+                vec![upper],
+                reverse,
+                (gap > 0.).then_some(area),
+            );
+        }
+    }
+}
+
+#[test]
+fn a_pocket_must_clear_the_rim_between_samples() {
+    let s = cylinder();
+    for start in [0., 0.02, 0.0245 - TAU] {
+        for gap in [-1e-3, -1e-5, 1e-5] {
+            let mut t = Topology::new();
+            let lower = ring_wire(&mut t, -3., true);
+            let e = dipping_section(&s, 4.);
+            let v = t.add_vertex(Vertex::new(e.evaluate(start), TOL));
+            let mut arc = Edge::new(v, v, EdgeCurve::Ellipse(e));
+            arc.set_trim(Some((start, start + TAU)));
+            let edge = OrientedEdge::new(t.add_edge(arc), false);
+            let upper = t.add_wire(Wire::new(vec![edge], true).unwrap());
+            let pocket = uv_rect_wire(&mut t, &s, (-0.002, 0.002), (-1., -gap), false);
+            let area = R * (TAU * 7. - 2. - 0.004 * (1. - gap));
+            check_fragmented_band(
+                &mut t,
+                &s,
+                lower,
+                vec![upper, pocket],
+                start < 0.,
+                (gap > 0.).then_some(area),
+            );
+        }
+    }
+}

@@ -407,14 +407,28 @@ struct Section {
 }
 
 impl Section {
-    fn ellipse(e: &remus_math::curves::Ellipse3D) -> Self {
-        Self {
-            center: e.center(),
-            normal: e.normal(),
-            x: e.u_axis(),
-            y: e.v_axis(),
-            major: e.semi_major(),
-            minor: e.semi_minor(),
+    fn read(curve: &EdgeCurve) -> Option<Self> {
+        match curve {
+            EdgeCurve::Circle(c) => Some(Self {
+                center: c.center(),
+                normal: c.normal(),
+                x: c.u_axis(),
+                y: c.v_axis(),
+                major: c.radius(),
+                minor: c.radius(),
+            }),
+            EdgeCurve::Ellipse(e) => Some(Self {
+                center: e.center(),
+                normal: e.normal(),
+                x: e.u_axis(),
+                y: e.v_axis(),
+                major: e.semi_major(),
+                minor: e.semi_minor(),
+            }),
+            EdgeCurve::Line
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => None,
         }
     }
 
@@ -436,7 +450,7 @@ impl Section {
     /// With radial unit vector d at angle u, the axial coordinate is
     /// center height + g.d. Compare both rims in this same frame, even
     /// when their seams, senses and major directions differ.
-    fn harmonic(&self, s: &CylindricalSurface) -> (Vec3, f64) {
+    fn harmonic(&self, s: &CylindricalSurface) -> (Vec3, f64, f64) {
         let z = s.axis();
         let radial = |v: Vec3| v - z * v.dot(z);
         let u = self.x * self.major;
@@ -454,7 +468,14 @@ impl Section {
         let d = self.center - s.origin();
         let rounding = 32. * f64::EPSILON * (d.length() + self.major + r);
         let drift = radial(d).length() + (x.length() - r).abs() + (radial(v) - y).length();
-        (g, rounding + 2. * (drift + rounding) * g.length() / r)
+        let displacement = (drift + rounding) / r;
+        // A chord on the unit circle subtends at most pi/2 times
+        // its length. Enclose both ends of the projected arc too.
+        (
+            g,
+            rounding + 2. * (drift + rounding) * g.length() / r,
+            std::f64::consts::PI * displacement,
+        )
     }
 
     /// Witness the plane of v = base + h (1 - cos(u - phi)). Its
@@ -541,51 +562,19 @@ struct Rim {
 }
 
 impl Rim {
-    /// Require a connected traversal in one physical direction. Check
-    /// both ends against the stored vertices, even across a period jump.
+    /// A full conic section must run in one physical direction.
     fn read(topo: &Topology, s: &CylindricalSurface, wire: WireId, turn: f64) -> Option<Self> {
         let edges = topo.wire(wire).ok()?.edges();
-        let last = edges.last()?;
-        let mut previous = last.oriented_end(topo.edge(last.edge()).ok()?);
         let mut rim: Option<Self> = None;
         for oriented in edges {
             let edge = topo.edge(oriented.edge()).ok()?;
-            let section = match edge.curve() {
-                EdgeCurve::Circle(c) => Section {
-                    center: c.center(),
-                    normal: c.normal(),
-                    x: c.u_axis(),
-                    y: c.v_axis(),
-                    major: c.radius(),
-                    minor: c.radius(),
-                },
-                EdgeCurve::Ellipse(e) => Section::ellipse(e),
-                EdgeCurve::Line
-                | EdgeCurve::NurbsCurve(_)
-                | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_) => return None,
-            };
+            let section = Section::read(edge.curve())?;
             let (a, b) = edge.strict_domain().ok()?;
             let along = section.x.cross(section.y).dot(s.axis()) * (b - a);
-            if !along.is_finite()
-                || along == 0.
-                || previous != oriented.oriented_start(edge)
-                || (along * turn > 0.) != oriented.is_forward()
-            {
+            if !along.is_finite() || along == 0. || (along * turn > 0.) != oriented.is_forward() {
                 return None;
             }
-            previous = oriented.oriented_end(edge);
-            for (t, id) in [(a, edge.start()), (b, edge.end())] {
-                let v = topo.vertex(id).ok()?;
-                let p = edge
-                    .curve()
-                    .evaluate_with_endpoints(t, v.point(), v.point());
-                let distance = (p - v.point()).length();
-                if !distance.is_finite() || distance > edge.effective_tolerance(v.tolerance()) {
-                    return None;
-                }
-            }
-            let (g, error) = section.harmonic(s);
+            let (g, error, _) = section.harmonic(s);
             if let Some(rim) = &mut rim {
                 // Bound the change of height at *every* angle by the
                 // change of intercept plus the norm of the harmonic difference.
@@ -620,59 +609,337 @@ fn nearby(value: f64) -> impl Iterator<Item = f64> {
     }))
 }
 
-/// A polygon can miss a crossing between samples. For every pair of
-/// conic rims require separation over the entire turn before deferring
-/// to the polygon checks. Only a lone pair can qualify by contact.
+/// A periodic angular interval and an enclosure of the height there:
+/// h + g.normal(u) ± error. A ruling carries its entire height range.
+struct Piece {
+    mid: f64,
+    half: f64,
+    // Inner angular half-width guaranteed to be covered by the arc.
+    core: f64,
+    h: f64,
+    g: Vec3,
+    error: f64,
+}
+
+impl Piece {
+    fn read(
+        topo: &Topology,
+        s: &CylindricalSurface,
+        edge: &remus_topology::edge::Edge,
+    ) -> Option<Self> {
+        use std::f64::consts::PI;
+        let (a, b) = edge.strict_domain().ok()?;
+        let z = s.axis();
+        if matches!(edge.curve(), EdgeCurve::Line) {
+            let p = topo.vertex(edge.start()).ok()?.point();
+            let q = topo.vertex(edge.end()).ok()?.point();
+            let (mid, lo) = s.project_point(p);
+            let hi = (q - s.origin()).dot(z);
+            let step = q - p;
+            let drift = (step - z * step.dot(z)).length();
+            let offset = p - s.origin();
+            let radius = (offset - z * lo).length();
+            let noise = 32. * f64::EPSILON * (offset.length() + step.length() + s.radius());
+            if radius <= noise + drift {
+                return None;
+            }
+            return Some(Self {
+                mid,
+                half: PI * (noise + drift) / radius,
+                core: 0.,
+                h: lo.midpoint(hi),
+                g: Vec3::new(0., 0., 0.),
+                error: (hi - lo).abs() * 0.5 + noise,
+            });
+        }
+        let section = Section::read(edge.curve())?;
+        let (g, error, pad) = section.harmonic(s);
+        if !pad.is_finite() || pad >= PI {
+            return None;
+        }
+        let phase = section.x.dot(s.y_axis()).atan2(section.x.dot(s.x_axis()));
+        let sense = section.x.cross(section.y).dot(z).signum();
+        // Reduce the first parameter before adding the span. A large
+        // stored period branch can otherwise swallow the midpoint.
+        let mid = phase + sense * (a.sin().atan2(a.cos()) + (b - a) * 0.5);
+        Some(Self {
+            mid,
+            half: ((b - a).abs() * 0.5 + pad).min(PI),
+            core: (b - a).abs() * 0.5 - pad,
+            h: (section.center - s.origin()).dot(z),
+            g,
+            error,
+        })
+    }
+
+    /// Test all common angular intervals, including the second overlap
+    /// of two long arcs on opposite sides of the seam. On each interval
+    /// the difference is a constant plus a cosine. Its only interior
+    /// extrema are at the phase of the difference and its antipode.
+    fn compare(
+        &self,
+        other: &Self,
+        s: &CylindricalSurface,
+        order: &mut Option<bool>,
+    ) -> Option<()> {
+        use std::f64::consts::{PI, TAU};
+        let shift = super::unwrap_turns(self.mid - other.mid);
+        let gap = self.h - other.h;
+        let error = self.error + other.error;
+        let g = self.g - other.g;
+        let amplitude = g.length();
+        if !gap.is_finite() || !error.is_finite() || !amplitude.is_finite() {
+            return None;
+        }
+        for turn in [shift - 1., shift, shift + 1.] {
+            let mid = other.mid + turn * TAU;
+            let lo = (self.mid - self.half).max(mid - other.half);
+            let hi = (self.mid + self.half).min(mid + other.half);
+            if lo > hi {
+                continue;
+            }
+            let above = if gap.abs() > amplitude + error {
+                gap > 0.
+            } else {
+                let value = |u| gap + g.dot(s.normal(u, 0.));
+                let (a, b) = (value(lo), value(hi));
+                let phase = g.dot(s.y_axis()).atan2(g.dot(s.x_axis()));
+                let contains = |p: f64| {
+                    let u = p + TAU * super::unwrap_turns(lo.midpoint(hi) - p);
+                    lo <= u && u <= hi
+                };
+                let min = if contains(phase + PI) {
+                    gap - amplitude
+                } else {
+                    a.min(b)
+                };
+                let max = if contains(phase) {
+                    gap + amplitude
+                } else {
+                    a.max(b)
+                };
+                if min > error {
+                    true
+                } else if max < -error {
+                    false
+                } else {
+                    return None;
+                }
+            };
+            if order.replace(above).is_some_and(|prior| prior != above) {
+                return None;
+            }
+        }
+        Some(())
+    }
+}
+
+/// Compare each stored arc and ruling independently. For a wrapping
+/// boundary a disjoint pocket must stay on one side for all its pieces.
+/// For two contractible loops only require disjoint boundaries here;
+/// their nesting and winding are checked separately.
+struct Outline {
+    pieces: Vec<Piece>,
+    ruled: bool,
+    fitted: bool,
+}
+
+impl Outline {
+    fn read(topo: &Topology, s: &CylindricalSurface, wire: WireId, wraps: bool) -> Option<Self> {
+        let mut pieces = Vec::new();
+        let mut ruled = false;
+        let edges = topo.wire(wire).ok()?.edges();
+        let last = edges.last()?;
+        let mut previous = last.oriented_end(topo.edge(last.edge()).ok()?);
+        for usage in edges {
+            let edge = topo.edge(usage.edge()).ok()?;
+            if wraps {
+                // Do not let inserting a ruling bypass the connectivity
+                // and endpoint checks on the adjacent conic pieces.
+                if previous != usage.oriented_start(edge) {
+                    return None;
+                }
+                previous = usage.oriented_end(edge);
+                if !matches!(edge.curve(), EdgeCurve::Line) {
+                    let (a, b) = edge.strict_domain().ok()?;
+                    for (t, id) in [(a, edge.start()), (b, edge.end())] {
+                        let v = topo.vertex(id).ok()?;
+                        let p = edge
+                            .curve()
+                            .evaluate_with_endpoints(t, v.point(), v.point());
+                        let distance = (p - v.point()).length();
+                        if !distance.is_finite()
+                            || distance > edge.effective_tolerance(v.tolerance())
+                        {
+                            return None;
+                        }
+                    }
+                }
+            }
+            // Fitted patches retain their existing spline and polygon
+            // checks. A wrapping band needs a height proof for every
+            // edge, so an unsupported piece cannot qualify there.
+            if !wraps && matches!(edge.curve(), EdgeCurve::NurbsCurve(_)) {
+                continue;
+            }
+            ruled |= matches!(edge.curve(), EdgeCurve::Line);
+            let piece = Piece::read(topo, s, edge)?;
+            if !piece.mid.is_finite()
+                || !piece.half.is_finite()
+                || !piece.h.is_finite()
+                || !piece.error.is_finite()
+                || !piece.g.length().is_finite()
+            {
+                return None;
+            }
+            pieces.push(piece);
+        }
+        Some(Self {
+            fitted: pieces.len() != edges.len(),
+            pieces,
+            ruled,
+        })
+    }
+
+    fn above(&self, other: &Self, s: &CylindricalSurface) -> Option<bool> {
+        let mut order = None;
+        for a in &self.pieces {
+            for b in &other.pieces {
+                a.compare(b, s, &mut order)?;
+            }
+        }
+        order
+    }
+
+    /// A pocket can sit entirely between a chord and its arc. After
+    /// proving disjointness, determine nesting from one axial ray
+    /// through the pocket, avoiding uncertain endpoint directions.
+    fn encloses(&self, other: &Self, s: &CylindricalSurface) -> Option<bool> {
+        use std::f64::consts::TAU;
+        // A split on the other outline may coincide with the midpoint.
+        // Each trial must be strictly inside the guaranteed interval.
+        other
+            .pieces
+            .iter()
+            .filter(|p| p.core > 0.)
+            .flat_map(|p| [p.mid, p.mid - 0.5 * p.core, p.mid + 0.5 * p.core].map(|u| (p, u)))
+            .find_map(|(p, u)| {
+                let d = s.normal(u, 0.);
+                let mut inside = false;
+                for arc in &self.pieces {
+                    let diff = u - arc.mid;
+                    let distance = (diff - TAU * super::unwrap_turns(diff)).abs();
+                    if distance > arc.half {
+                        continue;
+                    }
+                    if distance >= arc.core {
+                        return None;
+                    }
+                    let gap = (arc.h - p.h) + (arc.g - p.g).dot(d);
+                    if !gap.is_finite() || gap.abs() <= arc.error + p.error {
+                        return None;
+                    }
+                    inside ^= gap > 0.;
+                }
+                Some(inside)
+            })
+    }
+
+    fn disjoint(&self, other: &Self, s: &CylindricalSurface, outer: bool) -> Option<()> {
+        for a in &self.pieces {
+            for b in &other.pieces {
+                a.compare(b, s, &mut None)?;
+            }
+        }
+        if !self.fitted
+            && !other.fitted
+            && (self.encloses(other, s)? != outer || (!outer && other.encloses(self, s)?))
+        {
+            return None;
+        }
+        Some(())
+    }
+}
+
+/// None refuses the reading. Only a lone, fully qualified pair of
+/// conics can establish contact and bypass the disjoint polygon test.
 fn section_order(
     topo: &Topology,
     face: &Face,
-    outer_turn: f64,
+    outer_turn: Option<f64>,
     bands: &[(WireId, f64)],
+    pockets: &[WireId],
 ) -> Option<bool> {
     let remus_topology::face::FaceSurface::Cylinder(s) = face.surface() else {
         return None;
     };
-    let mut rims: Vec<Rim> = Vec::new();
-    for (wire, turn) in
-        std::iter::once((face.outer_wire(), outer_turn)).chain(bands.iter().copied())
+    let mut rims: Vec<(Outline, Option<Rim>)> = Vec::new();
+    let mut contact = false;
+    for (wire, turn) in outer_turn
+        .map(|t| (face.outer_wire(), t))
+        .into_iter()
+        .chain(bands.iter().copied())
     {
         if (turn.abs() - std::f64::consts::TAU).abs() > super::WRAP_EPS {
-            return Some(false);
+            return None;
         }
-        if topo.wire(wire).is_ok_and(|w| {
-            w.edges().iter().any(|e| {
-                topo.edge(e.edge()).is_ok_and(|e| {
-                    !matches!(e.curve(), EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_))
-                })
-            })
-        }) {
-            continue;
-        }
-        let Some(rim) = Rim::read(topo, s, wire, turn) else {
-            return Some(false);
+        let outline = Outline::read(topo, s, wire, true)?;
+        let rim = if outline.ruled {
+            None
+        } else {
+            Some(Rim::read(topo, s, wire, turn)?)
         };
-        for other in &rims {
-            if bands.len() == 1 {
-                if outer_turn * turn >= 0. {
-                    return Some(false);
-                }
-                return if outer_turn > 0. {
-                    pair_order(s, other, &rim)
+        for (other, section) in &rims {
+            if let (Some(a), Some(b)) = (section, &rim) {
+                if bands.len() == 1 {
+                    if outer_turn? * turn >= 0. {
+                        return None;
+                    }
+                    let result = if turn < 0. {
+                        pair_order(s, a, b)
+                    } else {
+                        pair_order(s, b, a)
+                    };
+                    match result {
+                        Some(false) => return None,
+                        Some(true) => contact = true,
+                        None => (),
+                    }
                 } else {
-                    pair_order(s, &rim, other)
-                };
-            }
-            let gap = (rim.section.center - other.section.center)
-                .dot(s.axis())
-                .abs();
-            let bound = (rim.g - other.g).length() + rim.error + other.error;
-            if !gap.is_finite() || !bound.is_finite() || gap <= bound {
-                return Some(false);
+                    let gap = (a.section.center - b.section.center).dot(s.axis()).abs();
+                    let bound = (a.g - b.g).length() + a.error + b.error;
+                    if !gap.is_finite() || !bound.is_finite() || gap <= bound {
+                        return None;
+                    }
+                }
+            } else {
+                let above = outline.above(other, s)?;
+                if bands.len() == 1 && (outer_turn? * turn >= 0. || above != (turn < 0.)) {
+                    return None;
+                }
             }
         }
-        rims.push(rim);
+        rims.push((outline, rim));
     }
-    None
+    let mut patches = Vec::new();
+    if outer_turn.is_none() {
+        patches.push(Outline::read(topo, s, face.outer_wire(), false)?);
+    }
+    for &wire in pockets {
+        let pocket = Outline::read(topo, s, wire, outer_turn.is_some())?;
+        let mut inside = outer_turn.is_none();
+        for (rim, _) in &rims {
+            inside ^= rim.above(&pocket, s)?;
+        }
+        if !inside {
+            return None;
+        }
+        for (i, other) in patches.iter().enumerate() {
+            other.disjoint(&pocket, s, i == 0 && outer_turn.is_none())?;
+        }
+        patches.push(pocket);
+    }
+    Some(contact)
 }
 
 fn pair_order(s: &CylindricalSurface, low: &Rim, high: &Rim) -> Option<bool> {
@@ -772,14 +1039,23 @@ pub(super) fn valid_pockets(
     face: &Face,
     uv: &super::FaceUv,
     band_windings: &[(WireId, f64)],
+    pocket_wires: &[WireId],
 ) -> bool {
     use std::f64::consts::TAU;
     let winding = uv.boundary.u_winding();
     let wraps = winding.abs() >= TAU - super::WRAP_EPS;
     let rim = wraps.then(|| uv.boundary.clone().oriented_along_u());
+    let Some(contact) = section_order(
+        topo,
+        face,
+        wraps.then_some(winding),
+        band_windings,
+        pocket_wires,
+    ) else {
+        return false;
+    };
     if let Some(rim) = &rim {
-        let valid = section_order(topo, face, winding, band_windings);
-        if !valid.unwrap_or_else(|| valid_bands(rim, winding, &uv.bands, band_windings)) {
+        if !contact && !valid_bands(rim, winding, &uv.bands, band_windings) {
             return false;
         }
     } else if !uv.bands.is_empty() || signed_area(&uv.boundary) <= 0. {

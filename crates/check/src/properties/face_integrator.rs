@@ -4332,6 +4332,7 @@ fn build_face_uv_with_holes(
     let mut bands = Vec::new();
     let mut hole_vs = Vec::new();
     let mut band_windings = Vec::new();
+    let mut pocket_wires = Vec::new();
     let mut align_polar_pockets = false;
     let flat_outer = if matches!(wrapping_holes, WrappingHoles::Polar) {
         let winding = boundary.u_winding();
@@ -4390,6 +4391,9 @@ fn build_face_uv_with_holes(
                 WrappingHoles::Ignore => {}
             }
         } else if loop_.area() > DEGENERATE_UV_AREA {
+            if matches!(wrapping_holes, WrappingHoles::GuardedBands) {
+                pocket_wires.push(wire);
+            }
             pockets.push(loop_);
         } else if matches!(wrapping_holes, WrappingHoles::GuardedBands)
             && !cylinder_green::retraced_ruling(topo, face, wire)?
@@ -4418,7 +4422,7 @@ fn build_face_uv_with_holes(
         seamless_outer,
     };
     if matches!(wrapping_holes, WrappingHoles::GuardedBands)
-        && !cylinder_green::valid_pockets(topo, face, &uv, &band_windings)
+        && !cylinder_green::valid_pockets(topo, face, &uv, &band_windings, &pocket_wires)
     {
         // No qualified replacement for the original grid.
         return Err(trim_budget_error());
