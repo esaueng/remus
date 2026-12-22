@@ -719,15 +719,394 @@ fn bounds_repeating_one_long_loop_are_refused_before_they_are_compared() {
 }
 
 /// Thousands of loops nested in one another all lie over each other, so the
-/// certified reader that checks an explicit outer bound gives up on them. A
-/// face this large is then refused rather than built on an unchecked tag.
+/// certified reader that checks an explicit outer bound gives up on them.
+/// The tag is then held to the classification an untagged face gets.
 #[test]
-fn an_explicit_outer_bound_too_costly_to_check_is_refused() {
-    let loops: Vec<Loop> = (0..3_000)
+fn an_explicit_outer_bound_too_costly_to_certify_is_classified() {
+    let count = 3_000;
+    let loops: Vec<Loop> = (0..count)
         .map(|i| square(f64::from(-1 - i), f64::from(1 + i)))
         .collect();
-    assert_refused(
-        &planar_sheet(&loops, Some(2_999)),
-        "STEP face-bound containment work",
+    let (topo, face) = only_face(&planar_sheet(&loops, Some(loops.len() - 1)));
+    let half = f64::from(count);
+    assert_eq!(outer_box(&topo, face), [-half, -half, half, half]);
+    assert_eq!(
+        topo.face(face).unwrap().inner_wires().len(),
+        loops.len() - 1
     );
+    let reason = refusal(&planar_sheet(&loops, Some(0)));
+    assert!(reason.contains("contains it"), "{reason}");
+}
+
+/// Why `step` is refused, with nothing built.
+fn refusal(step: &str) -> String {
+    let mut topo = Topology::new();
+    let error = read_step_bodies(step, &mut topo).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            IoError::ParseError { .. } | IoError::UnsupportedEntity { .. }
+        ),
+        "{error}"
+    );
+    assert_eq!(topo.num_faces(), 0);
+    assert_eq!(topo.num_edges(), 0);
+    error.to_string()
+}
+
+fn assert_area(topo: &Topology, face: FaceId, expected: f64, label: &str) {
+    let area = face_area(topo, face, 0.05).unwrap();
+    assert!(
+        (area - expected).abs() <= 1e-9 * expected,
+        "{label}: area {area}, closed form {expected}"
+    );
+}
+
+/// What an outline of a test sheet is made of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rim {
+    /// A whole ellipse, semi-axes 60 and 40.
+    Ellipse,
+    /// A rectangle, 120 by 80, whose top is a parabola 10 higher in the
+    /// middle, written as a B-spline.
+    Spline,
+}
+
+impl Rim {
+    const fn area(self) -> f64 {
+        match self {
+            Self::Ellipse => PI * 60.0 * 40.0,
+            Self::Spline => 120.0 * 80.0 + 2.0 / 3.0 * 120.0 * 10.0,
+        }
+    }
+
+    fn uses(self, step: &mut Step) -> Vec<(usize, bool)> {
+        match self {
+            Self::Ellipse => {
+                let vertex = step.vertex([60.0, 0.0, 0.0]);
+                let placement = step.placement([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+                let ellipse = step.add(&format!("ELLIPSE('',#{placement},60.0,40.0)"));
+                vec![(step.edge(vertex, vertex, ellipse), true)]
+            }
+            Self::Spline => {
+                let corners = [
+                    [60.0, 40.0, 0.0],
+                    [-60.0, 40.0, 0.0],
+                    [-60.0, -40.0, 0.0],
+                    [60.0, -40.0, 0.0],
+                ]
+                .map(|p| (step.vertex(p), p));
+                let poles = [corners[0].1, [0.0, 60.0, 0.0], corners[1].1]
+                    .map(|p| step.triple("CARTESIAN_POINT", p));
+                let top = step.add(&format!(
+                    "B_SPLINE_CURVE_WITH_KNOTS('',2,({}),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),\
+                     .UNSPECIFIED.)",
+                    refs(&poles)
+                ));
+                let mut uses = vec![(step.edge(corners[0].0, corners[1].0, top), true)];
+                uses.extend((1..4).map(|k| (step.line(corners[k], corners[(k + 1) % 4]), true)));
+                uses
+            }
+        }
+    }
+}
+
+/// A sheet on `z = 0` within `rim`, with the holes `loops`, each at its own
+/// height; `tagged` names the outer bound, the rim's index being the last.
+fn rimmed_sheet(rim: Rim, loops: &[(Loop, f64)], tagged: Option<usize>) -> String {
+    let mut step = Step::default();
+    let mut bounds = Vec::new();
+    for index in 0..=loops.len() {
+        let uses = match loops.get(index) {
+            Some((points, z)) => step
+                .polygon(points, *z)
+                .into_iter()
+                .map(|edge| (edge, true))
+                .collect(),
+            None => rim.uses(&mut step),
+        };
+        let edge_loop = step.edge_loop(&uses);
+        let keyword = if tagged == Some(index) {
+            OUTER
+        } else {
+            GENERIC
+        };
+        bounds.push(step.bound(keyword, edge_loop, true));
+    }
+    let surface = step.plane([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let face = step.face(&bounds, surface, true);
+    step.sheet(&[face])
+}
+
+/// `count` unit squares in rows of 16, about the origin.
+fn unit_holes(count: u32) -> Vec<(Loop, f64)> {
+    (0..count)
+        .map(|i| {
+            let x = 4.0f64.mul_add(f64::from(i % 16), -32.0);
+            let y = 4.0f64.mul_add(f64::from(i / 16), -16.0);
+            let points = vec![[x, y], [x + 1.0, y], [x + 1.0, y + 1.0], [x, y + 1.0]];
+            (points, 0.0)
+        })
+        .collect()
+}
+
+fn outer_edges(topo: &Topology, face: FaceId) -> Vec<&'static str> {
+    let wire = topo.wire(topo.face(face).unwrap().outer_wire()).unwrap();
+    wire.edges()
+        .iter()
+        .map(|oriented| topo.edge(oriented.edge()).unwrap().curve().type_tag())
+        .collect()
+}
+
+/// A hole named the outer bound of a face with 129 bounds, inside an outline
+/// that is neither lines nor arcs. The outline is certified to contain every
+/// other bound: a whole ellipse, simple as it stands, takes the hole's place;
+/// one that is not certified simple leaves nothing to build the face on.
+#[test]
+fn a_hole_tagged_outer_in_a_large_face_is_never_built_as_its_outline() {
+    let holes = unit_holes(128);
+    for rim in [Rim::Ellipse, Rim::Spline] {
+        // Tagged right, and not at all.
+        for tagged in [Some(128), None] {
+            let label = format!("{rim:?}, {tagged:?}");
+            let (topo, face) = only_face(&rimmed_sheet(rim, &holes, tagged));
+            assert_eq!(topo.face(face).unwrap().inner_wires().len(), 128, "{label}");
+            assert_area(&topo, face, rim.area() - 128.0, &label);
+        }
+    }
+    let (topo, face) = only_face(&rimmed_sheet(Rim::Ellipse, &holes, Some(0)));
+    assert_eq!(outer_edges(&topo, face), ["ellipse"]);
+    assert_eq!(topo.face(face).unwrap().inner_wires().len(), 128);
+    assert_area(&topo, face, Rim::Ellipse.area() - 128.0, "retagged");
+
+    let reason = refusal(&rimmed_sheet(Rim::Spline, &holes, Some(0)));
+    assert!(reason.contains("contains it"), "{reason}");
+}
+
+/// The certified reader does not decide every face: here one hole lies a
+/// little off the plane, two touch, or no bound contains the others. A tag it
+/// could not check stands in a large face only if classifying the bounds
+/// finds the same one.
+#[test]
+fn a_tag_the_certified_reader_cannot_check_is_classified_in_a_large_face() {
+    let holes = unit_holes(128);
+    let mut off_plane = holes.clone();
+    off_plane[5].1 = 1e-5;
+    let mut touching = holes.clone();
+    touching[1].0 = vec![
+        [-31.0, -16.0],
+        [-30.0, -16.0],
+        [-30.0, -15.0],
+        [-31.0, -15.0],
+    ];
+    for (label, loops) in [("off plane", &off_plane), ("touching", &touching)] {
+        for rim in [Rim::Ellipse, Rim::Spline] {
+            let (topo, face) = only_face(&rimmed_sheet(rim, loops, Some(128)));
+            let vertices = outer_edges(&topo, face).len();
+            assert_eq!(vertices, if rim == Rim::Ellipse { 1 } else { 4 });
+            assert_area(&topo, face, rim.area() - 128.0, label);
+            let reason = refusal(&rimmed_sheet(rim, loops, Some(0)));
+            assert!(reason.contains("contains it"), "{label}, {rim:?}: {reason}");
+        }
+    }
+
+    // Two squares side by side, the holes in the one that is tagged.
+    let mut loops: Vec<Loop> = holes.into_iter().map(|(points, _)| points).collect();
+    loops.extend([square(-50.0, 50.0), square(60.0, 160.0)]);
+    let reason = refusal(&planar_sheet(&loops, Some(128)));
+    assert!(reason.contains("one enclosing outer boundary"), "{reason}");
+}
+
+/// The former limit on a face's sampled points held faces with few bounds.
+/// These 71 take about 36,000.
+#[test]
+fn a_hole_tagged_outer_past_the_former_sample_limit_is_refused() {
+    let sheet = |tagged: usize| {
+        let mut step = Step::default();
+        let mut bounds = Vec::new();
+        for index in 0..=70_usize {
+            let uses = if index == 70 {
+                Rim::Spline.uses(&mut step)
+            } else {
+                let (x, y) = ((index % 10) as f64, (index / 10) as f64);
+                let centre = [11.0f64.mul_add(x, -49.5), 11.0f64.mul_add(y, -33.0), 0.0];
+                let vertex = step.vertex([centre[0] + 5.0, centre[1], 0.0]);
+                vec![(step.arc(centre, 5.0, vertex, vertex), true)]
+            };
+            let edge_loop = step.edge_loop(&uses);
+            let keyword = if index == tagged { OUTER } else { GENERIC };
+            bounds.push(step.bound(keyword, edge_loop, true));
+        }
+        let surface = step.plane([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let face = step.face(&bounds, surface, true);
+        step.sheet(&[face])
+    };
+    let (topo, face) = only_face(&sheet(70));
+    assert_eq!(topo.face(face).unwrap().inner_wires().len(), 70);
+    assert_area(&topo, face, Rim::Spline.area() - 70.0 * 25.0 * PI, "tagged");
+    let reason = refusal(&sheet(0));
+    assert!(reason.contains("contains it"), "{reason}");
+}
+
+/// A sheet on the cylinder of radius 50 about `z`, bounded by loops of
+/// rulings and level arcs given in `(angle, z)`.
+fn cylinder_sheet(loops: &[Loop], tagged: Option<usize>) -> String {
+    let radius = 50.0;
+    let mut step = Step::default();
+    let bounds: Vec<usize> = loops
+        .iter()
+        .enumerate()
+        .map(|(index, points)| {
+            let n = points.len();
+            let ends: Vec<(usize, P3)> = points
+                .iter()
+                .map(|&[a, z]| {
+                    let point = [radius * a.cos(), radius * a.sin(), z];
+                    (step.vertex(point), point)
+                })
+                .collect();
+            let uses: Vec<(usize, bool)> = (0..n)
+                .map(|i| {
+                    let j = (i + 1) % n;
+                    let ([a, z], [b, _]) = (points[i], points[j]);
+                    if a == b {
+                        (step.line(ends[i], ends[j]), true)
+                    } else {
+                        let (from, to) = if a < b { (i, j) } else { (j, i) };
+                        let arc = step.arc([0.0, 0.0, z], radius, ends[from].0, ends[to].0);
+                        (arc, a < b)
+                    }
+                })
+                .collect();
+            let edge_loop = step.edge_loop(&uses);
+            let keyword = if tagged == Some(index) {
+                OUTER
+            } else {
+                GENERIC
+            };
+            // The outline, listed last, runs counter-clockwise, and the
+            // holes the other way.
+            step.bound(keyword, edge_loop, index + 1 == loops.len())
+        })
+        .collect();
+    let placement = step.placement([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let surface = step.add(&format!("CYLINDRICAL_SURFACE('',#{placement},{radius:?})"));
+    let face = step.face(&bounds, surface, true);
+    step.sheet(&[face])
+}
+
+fn rectangle([x0, y0]: [f64; 2], [x1, y1]: [f64; 2]) -> Loop {
+    vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+}
+
+/// An outline 100 wide and 100 high with a notch 20 wide down from the middle
+/// of its top to half its height, `count` unit holes along its bottom, and
+/// one hole 60 wide and 10 high whose bottom is at `y`. Widths are multiplied
+/// by `scale`.
+fn notched(count: u32, y: f64, scale: f64) -> Vec<Loop> {
+    let mut loops: Vec<Loop> = (0..count)
+        .map(|i| {
+            let x = 2.0f64.mul_add(f64::from(i % 45), 5.0);
+            let y = 2.0f64.mul_add(f64::from(i / 45), 5.0);
+            rectangle([x, y], [x + 1.0, y + 1.0])
+        })
+        .collect();
+    loops.push(rectangle([20.0, y], [80.0, y + 10.0]));
+    loops.push(vec![
+        [0.0, 0.0],
+        [100.0, 0.0],
+        [100.0, 100.0],
+        [60.0, 100.0],
+        [60.0, 50.0],
+        [40.0, 50.0],
+        [40.0, 100.0],
+        [0.0, 100.0],
+    ]);
+    for points in &mut loops {
+        for point in points {
+            point[0] *= scale;
+        }
+    }
+    loops
+}
+
+/// A hole whose corners all lie inside a concave outline, while one side
+/// spans the notch between them, is not inside it.
+#[test]
+fn a_hole_that_spans_a_notch_of_a_large_face_is_refused() {
+    // The hole's top 1e-3 above the notch's floor crosses it as well.
+    for y in [60.0, 45.0, 40.001] {
+        for tagged in [None, Some(128)] {
+            let reason = refusal(&planar_sheet(&notched(127, y, 1.0), tagged));
+            assert!(
+                reason.contains("one enclosing outer boundary"),
+                "{y}, {tagged:?}: {reason}"
+            );
+        }
+        let reason = refusal(&cylinder_sheet(&notched(127, y, 0.02), None));
+        assert!(
+            reason.contains("one enclosing outer boundary"),
+            "{y}, cylinder: {reason}"
+        );
+    }
+    // Below the notch, 1e-3 from it, and touching it, it is a hole.
+    let expected = 100.0 * 100.0 - 20.0 * 50.0 - 60.0 * 10.0 - 127.0;
+    for y in [30.0, 39.999, 40.0] {
+        for tagged in [None, Some(128)] {
+            let label = format!("{y}, {tagged:?}");
+            let (topo, face) = only_face(&planar_sheet(&notched(127, y, 1.0), tagged));
+            assert_eq!(outer_box(&topo, face), [0.0, 0.0, 100.0, 100.0], "{label}");
+            assert_eq!(topo.face(face).unwrap().inner_wires().len(), 128);
+            assert_area(&topo, face, expected, &label);
+
+            // One radian of arc is 50 long.
+            let (topo, face) = only_face(&cylinder_sheet(&notched(127, y, 0.02), tagged));
+            assert_eq!(outer_edges(&topo, face).len(), 8, "{label}");
+            assert_eq!(topo.face(face).unwrap().inner_wires().len(), 128);
+            assert_area(&topo, face, expected, &label);
+        }
+    }
+}
+
+/// A tag on a cylinder face past the former limits is held to the
+/// classification too, and one on a surface whose bounds nothing classifies
+/// is refused.
+#[test]
+fn a_tag_on_a_large_curved_face_is_checked_or_refused() {
+    let reason = refusal(&cylinder_sheet(&notched(127, 30.0, 0.02), Some(0)));
+    assert!(reason.contains("contains it"), "{reason}");
+
+    let bilinear = |holes: u32, tagged: usize| {
+        let mut step = Step::default();
+        let mut loops: Vec<Loop> = unit_holes(holes).into_iter().map(|(l, _)| l).collect();
+        loops.push(square(-50.0, 50.0));
+        let bounds: Vec<usize> = loops
+            .iter()
+            .enumerate()
+            .map(|(index, points)| {
+                let edges = step.polygon(points, 0.0);
+                let uses: Vec<(usize, bool)> = edges.into_iter().map(|edge| (edge, true)).collect();
+                let edge_loop = step.edge_loop(&uses);
+                step.bound(
+                    if index == tagged { OUTER } else { GENERIC },
+                    edge_loop,
+                    true,
+                )
+            })
+            .collect();
+        let poles = [[-50.0, -50.0], [-50.0, 50.0], [50.0, -50.0], [50.0, 50.0]]
+            .map(|[x, y]| step.triple("CARTESIAN_POINT", [x, y, 0.0]));
+        let surface = step.add(&format!(
+            "B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#{},#{}),(#{},#{})),.UNSPECIFIED.,.F.,.F.,.F.,\
+             (2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.)",
+            poles[0], poles[1], poles[2], poles[3]
+        ));
+        let face = step.face(&bounds, surface, true);
+        step.sheet(&[face])
+    };
+    // Within the former limits the tag is the file's word, as it was.
+    let (topo, face) = only_face(&bilinear(127, 127));
+    assert_eq!(outer_box(&topo, face), [-50.0, -50.0, 50.0, 50.0]);
+    let reason = refusal(&bilinear(128, 128));
+    assert!(reason.contains("cannot be checked"), "{reason}");
 }

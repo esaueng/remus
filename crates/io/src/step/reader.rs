@@ -682,7 +682,7 @@ use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point2, Point3, Vec2, Vec3};
 use remus_operations::heal::merge_split_rim_arcs;
 use remus_operations::measure::{mass_properties, solid_bounding_box, solid_surface_area};
-use remus_operations::validate::{InnerLoopNesting, NestingUndecided, wire_loop_nesting_report};
+use remus_operations::validate::{InnerLoopNesting, wire_loop_nesting_report};
 use remus_topology::coedge::CoedgeId;
 use remus_topology::edge::{Edge, EdgeCurve};
 use remus_topology::face::{Face, FaceSurface};
@@ -3817,6 +3817,19 @@ impl BoundSampling {
     }
 }
 
+/// What is known of the bound a face takes as its outer one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OuterCheck {
+    /// Classified, certified, or the only bound there is.
+    Confirmed,
+    /// Taken from the file's tag, or from a classification within the limits
+    /// every face used to have.
+    Unread,
+    /// Taken from the file's tag, though this bound is certified to contain
+    /// every other.
+    Contradicted(u64),
+}
+
 /// Every generic bound of a planar face, sampled in one pass.
 struct SampledPlanarLoops {
     /// One loop per candidate, in candidate order.
@@ -4340,6 +4353,7 @@ impl<'a> StepBuilder<'a> {
             self.seam_vertices.clear();
             self.band_rims.clear();
             self.repaired_circles.clear();
+            self.bound_budget.begin_root();
             let solid_id = self.build_solid_placing_vertices(brep_id)?;
             solid_ids.push((brep_id, solid_id));
         }
@@ -4377,6 +4391,7 @@ impl<'a> StepBuilder<'a> {
             self.seam_vertices.clear();
             self.band_rims.clear();
             self.repaired_circles.clear();
+            self.bound_budget.begin_root();
 
             let slots = split_attr_slots(&self.get_entity(model_id)?.attrs);
             let shell_refs = match slots.get(1) {
@@ -4994,6 +5009,17 @@ impl<'a> StepBuilder<'a> {
             });
         }
 
+        let mut edge_uses = Vec::with_capacity(boundary_entities);
+        for candidate in &candidates {
+            let built = self.topo.wire(candidate.wire)?.edges().iter();
+            let stated = pending_by_wire.get(&candidate.wire).into_iter().flatten();
+            edge_uses.extend(built.zip(stated).filter_map(|(oriented, use_)| {
+                use_.edge_curve_ref
+                    .map(|edge_curve| (edge_curve, oriented.edge()))
+            }));
+        }
+        self.bound_budget.begin_face(list_refs.len(), edge_uses);
+
         self.validate_pcurve_consumption(face_ref, surface_ref, &pcurve_cursors)?;
         if !vertex_loops.is_empty() {
             self.close_cone_at_apex_vertex(
@@ -5085,8 +5111,13 @@ impl<'a> StepBuilder<'a> {
 
         let (outer, inner_wires, planar_samples) =
             self.resolve_face_bounds(face_ref, &surface, &candidates, &mut pending_by_wire)?;
-        let (outer, inner_wires) = if planar_samples.is_some() {
-            (outer, inner_wires)
+        let (outer, inner_wires, outer_check) = if planar_samples.is_some() {
+            let check = if self.bound_budget.is_past_fixed_limits() {
+                OuterCheck::Confirmed
+            } else {
+                OuterCheck::Unread
+            };
+            (outer, inner_wires, check)
         } else {
             self.check_explicit_planar_outer(
                 face_ref,
@@ -5104,6 +5135,14 @@ impl<'a> StepBuilder<'a> {
             &inner_wires,
             &candidates,
             planar_samples.as_ref(),
+        )?;
+        self.require_checked_outer(
+            face_ref,
+            &surface,
+            outer,
+            outer_check,
+            &candidates,
+            &mut pending_by_wire,
         )?;
         let boundary_wires: Vec<WireId> = std::iter::once(outer)
             .chain(inner_wires.iter().copied())
@@ -5658,6 +5697,9 @@ impl<'a> StepBuilder<'a> {
                 ) {
                     Ok(polygon) => {
                         *sampled_points = points;
+                        if max_points == MAX_FACE_BOUND_SAMPLES {
+                            self.bound_budget.exceed_fixed_limits()?;
+                        }
                         return Ok(PlanarBoundShape::of(&polygon));
                     }
                     Err(error) if !relative => absolute_error = Some(error),
@@ -5905,16 +5947,18 @@ impl<'a> StepBuilder<'a> {
     /// one becomes a hole, and the change is disclosed as
     /// [`StepImportDiagnostic::OuterBoundRetagged`]. Any other answer (the
     /// tag confirmed, loops side by side, touching or crossing, or a nesting
-    /// the reader cannot certify) leaves the tag standing, as before. So do
+    /// the reader cannot certify) leaves the tag standing here. So do
     /// bounds whose extraction would cost too much, bounds not certified in
     /// the face's plane, and a new outer bound not certified simple (see
     /// [`outer_bound`]).
     ///
+    /// The answer comes back with the bounds: a face that is only read since
+    /// the limits on its bounds grew is not built on a tag left standing
+    /// unchecked ([`Self::require_checked_outer`]).
+    ///
     /// # Errors
     ///
-    /// The reader's work is charged to the import. A face of more than
-    /// [`MIN_FACE_BOUND_ALLOWANCE`] bounds it gives up on for its cost is
-    /// refused rather than built on an unchecked tag.
+    /// The reader's work is charged to the import.
     fn check_explicit_planar_outer(
         &mut self,
         face_ref: u64,
@@ -5923,49 +5967,49 @@ impl<'a> StepBuilder<'a> {
         inner_wires: Vec<WireId>,
         candidates: &[FaceBoundCandidate],
         pending_by_wire: &HashMap<WireId, Vec<PendingPcurveUse>>,
-    ) -> Result<(WireId, Vec<WireId>), IoError> {
-        let FaceSurface::Plane { normal, d } = surface else {
-            return Ok((outer, inner_wires));
-        };
-        if inner_wires.is_empty() {
-            return Ok((outer, inner_wires));
+    ) -> Result<(WireId, Vec<WireId>, OuterCheck), IoError> {
+        // One bound is the outer one, and without a tag the bounds were
+        // classified.
+        if inner_wires.is_empty() || !candidates.iter().any(|bound| bound.explicit_outer) {
+            return Ok((outer, inner_wires, OuterCheck::Confirmed));
         }
+        let FaceSurface::Plane { normal, d } = surface else {
+            return Ok((outer, inner_wires, OuterCheck::Unread));
+        };
         let wires: Vec<WireId> = candidates.iter().map(|candidate| candidate.wire).collect();
         let Some(tagged) = wires.iter().position(|&wire| wire == outer) else {
-            return Ok((outer, inner_wires));
+            return Ok((outer, inner_wires, OuterCheck::Unread));
         };
         // What the nesting reader does not certify: its extraction cost,
         // and that the bounds lie in the plane it projects them onto.
         if !outer_bound::bounds_in_budget(self.topo, &wires)
             || !outer_bound::bounds_in_plane(self.topo, &wires, *normal, *d)
         {
-            return Ok((outer, inner_wires));
+            return Ok((outer, inner_wires, OuterCheck::Unread));
         }
         let report = wire_loop_nesting_report(self.topo, &wires, *normal);
         self.bound_budget.containment().charge(report.work)?;
-        if wires.len() > MIN_FACE_BOUND_ALLOWANCE
-            && report.nesting == InnerLoopNesting::Undecided(NestingUndecided::WorkLimit)
-        {
-            // So many loops lie over each other that the tag went unchecked.
-            return Err(IoError::LimitExceeded {
-                resource: "STEP face-bound containment work",
-                actual: report.work.saturating_add(1),
-                limit: report.work,
-            });
-        }
         let (InnerLoopNesting::Nested(_), Some(parents)) = (&report.nesting, &report.parents)
         else {
-            return Ok((outer, inner_wires));
+            return Ok((outer, inner_wires, OuterCheck::Unread));
         };
         // One root contains every other loop, through its parent chain.
         let mut roots = (0..parents.len()).filter(|&index| parents[index].is_none());
         let (Some(root), None) = (roots.next(), roots.next()) else {
-            return Ok((outer, inner_wires));
+            return Ok((outer, inner_wires, OuterCheck::Unread));
         };
+        if root == tagged {
+            return Ok((outer, inner_wires, OuterCheck::Confirmed));
+        }
         // Nor that a loop is apart from itself: the new outer bound must be
-        // a simple closed curve.
-        if root == tagged || !outer_bound::loop_is_simple(self.topo, wires[root], *normal) {
-            return Ok((outer, inner_wires));
+        // a simple closed curve. A whole ellipse is one, but a face within
+        // the former limits keeps the reading it always had.
+        let simple = outer_bound::loop_is_simple(self.topo, wires[root], *normal)
+            || (self.bound_budget.is_past_fixed_limits()
+                && outer_bound::is_whole_ellipse(self.topo, wires[root]));
+        if !simple {
+            let contained_in = candidates[root].bound_ref;
+            return Ok((outer, inner_wires, OuterCheck::Contradicted(contained_in)));
         }
 
         let retagged = candidates[root];
@@ -5984,7 +6028,73 @@ impl<'a> StepBuilder<'a> {
             .into_iter()
             .filter(|&wire| wire != retagged.wire)
             .collect();
-        Ok((retagged.wire, inner))
+        Ok((retagged.wire, inner, OuterCheck::Confirmed))
+    }
+
+    /// Refuses a face past the limits every face used to have unless its
+    /// outer bound was checked, so none is read with a hole for its outline
+    /// that used to be refused.
+    ///
+    /// A tag the certified reader could not check is held to the
+    /// classification an untagged face gets, in the plane or in a periodic
+    /// chart, and must name the bound that finds. No reader classifies the
+    /// bounds of a cone or of an open B-spline surface, so a tag is refused
+    /// there, as those faces are without one. A face within the former limits
+    /// keeps its tag, as before.
+    fn require_checked_outer(
+        &mut self,
+        face_ref: u64,
+        surface: &FaceSurface,
+        outer: WireId,
+        check: OuterCheck,
+        candidates: &[FaceBoundCandidate],
+        pending_by_wire: &mut HashMap<WireId, Vec<PendingPcurveUse>>,
+    ) -> Result<(), IoError> {
+        if check == OuterCheck::Confirmed || !self.bound_budget.is_past_fixed_limits() {
+            return Ok(());
+        }
+        let bound_ref = |wire| {
+            candidates
+                .iter()
+                .find(|candidate| candidate.wire == wire)
+                .map_or(0, |candidate| candidate.bound_ref)
+        };
+        let tagged = bound_ref(outer);
+        let contradicted = |found: u64| IoError::ParseError {
+            reason: format!(
+                "ADVANCED_FACE #{face_ref} names #{tagged} its outer bound, but bound #{found} \
+                 contains it"
+            ),
+        };
+        if let OuterCheck::Contradicted(found) = check {
+            return Err(contradicted(found));
+        }
+        let classified = if let FaceSurface::Plane { normal, d } = surface {
+            self.resolve_generic_planar_bounds(face_ref, candidates, *normal, *d)
+                .map(|(found, ..)| found)
+        } else if periodic_uv_domain(surface).is_some() {
+            self.resolve_generic_periodic_bounds(face_ref, candidates, surface, pending_by_wire)
+                .map(|(found, _)| found)
+        } else {
+            return Err(IoError::UnsupportedEntity {
+                entity: format!(
+                    "ADVANCED_FACE #{face_ref} with {} bounds on a {} surface, whose outer bound \
+                     #{tagged} cannot be checked",
+                    candidates.len(),
+                    surface.type_tag()
+                ),
+            });
+        };
+        match classified {
+            Ok(found) if found == outer => Ok(()),
+            Ok(found) => Err(contradicted(bound_ref(found))),
+            Err(IoError::ParseError { reason }) => Err(IoError::ParseError {
+                reason: format!(
+                    "ADVANCED_FACE #{face_ref} outer bound #{tagged} could not be checked: {reason}"
+                ),
+            }),
+            Err(error) => Err(error),
+        }
     }
 
     fn resolve_generic_planar_bounds(
@@ -6017,6 +6127,7 @@ impl<'a> StepBuilder<'a> {
             edge_samples,
             deflection,
         } = self.sample_generic_planar_bounds(face_ref, candidates, &frame)?;
+        let past_fixed_limits = self.past_fixed_limits_by_containment(&loops)?;
 
         // Every loop's chords lie within `deflection` of its curve.
         let margin = deflection + tol.linear;
@@ -6046,6 +6157,7 @@ impl<'a> StepBuilder<'a> {
                     &mut parent_indexes[parent_index],
                     child,
                     margin,
+                    past_fixed_limits,
                     work,
                 )?;
                 #[cfg(test)]
@@ -6055,6 +6167,7 @@ impl<'a> StepBuilder<'a> {
                     parent_indexes[parent_index].as_ref(),
                     child,
                     margin,
+                    past_fixed_limits,
                 );
                 if contains {
                     possible.push(parent_index);
@@ -6171,6 +6284,7 @@ impl<'a> StepBuilder<'a> {
                 Err(error) => widen_relative = matches!(error, IoError::LimitExceeded { .. }),
             }
         }
+        self.bound_budget.exceed_fixed_limits()?;
         if widen_absolute {
             match sample(false, MAX_FACE_BOUND_SAMPLES) {
                 Ok(sampled) => return Ok(sampled),
@@ -6187,6 +6301,18 @@ impl<'a> StepBuilder<'a> {
         Err(absolute_error.unwrap_or_else(|| IoError::ParseError {
             reason: format!("ADVANCED_FACE #{face_ref} bounds could not be sampled"),
         }))
+    }
+
+    /// Whether the current face, with its bounds sampled as `loops`, exceeds
+    /// the limits every face used to have, the last of them the containment
+    /// work of its loops. Such a face used to be refused.
+    fn past_fixed_limits_by_containment(&self, loops: &[FaceBoundLoop]) -> Result<bool, IoError> {
+        if !self.bound_budget.is_past_fixed_limits()
+            && fixed_containment_work(loops) > FIXED_FACE_BOUND_CONTAINMENT_WORK
+        {
+            self.bound_budget.exceed_fixed_limits()?;
+        }
+        Ok(self.bound_budget.is_past_fixed_limits())
     }
 
     /// One sampling pass over every generic bound of a planar face.
@@ -6401,6 +6527,7 @@ impl<'a> StepBuilder<'a> {
             );
         }
 
+        let past_fixed_limits = self.past_fixed_limits_by_containment(&loops)?;
         let mut parents = vec![None; loops.len()];
         let mut parent_indexes: Vec<Option<IndexedBoundPolygon<'_>>> =
             std::iter::repeat_with(|| None).take(loops.len()).collect();
@@ -6423,11 +6550,18 @@ impl<'a> StepBuilder<'a> {
                     margin,
                     u_period,
                     v_period,
+                    past_fixed_limits,
                     work,
                 )?;
                 #[cfg(test)]
                 tests::audit_periodic_containment(
-                    contains, parent, child, margin, u_period, v_period,
+                    contains,
+                    parent,
+                    child,
+                    margin,
+                    u_period,
+                    v_period,
+                    past_fixed_limits,
                 );
                 if contains {
                     possible.push(parent_index);
@@ -7052,8 +7186,12 @@ impl<'a> StepBuilder<'a> {
                         candidate.bound_ref
                     ),
                 })?;
-            let (mut edge_points, _) = self.sample_bound_edge(edge, false)?;
+            let (mut edge_points, _) =
+                self.sample_bound_edge(edge, false, self.bound_budget.repeats(oriented.edge()))?;
             *sampled_points = sampled_points.saturating_add(edge_points.len());
+            if *sampled_points > FIXED_FACE_BOUND_SAMPLES {
+                self.bound_budget.exceed_fixed_limits()?;
+            }
             ensure_limit(
                 FACE_BOUND_SAMPLES_RESOURCE,
                 *sampled_points,
@@ -7247,8 +7385,11 @@ impl<'a> StepBuilder<'a> {
                         candidate.bound_ref
                     ),
                 })?;
-            let (mut edge_points, edge_deflection) =
-                self.sample_bound_edge(edge, sampling.relative)?;
+            let (mut edge_points, edge_deflection) = self.sample_bound_edge(
+                edge,
+                sampling.relative,
+                self.bound_budget.repeats(oriented.edge()),
+            )?;
             sampling.deflection = sampling.deflection.max(edge_deflection);
             charge_face_bound_samples(sampled_points, edge_points.len(), sampling.max_points)?;
             if let Some(edge_samples) = edge_samples.as_mut() {
@@ -7306,15 +7447,20 @@ impl<'a> StepBuilder<'a> {
     /// of its own extent; the caller must then classify at a margin of at
     /// least the deflection returned. Without it every edge samples to
     /// [`FACE_BOUND_CLASSIFICATION_DEFLECTION`].
+    ///
+    /// `repeated` says the file has used this edge so often that sampling it
+    /// again is charged ([`FaceBoundBudget::repeats`]).
     fn sample_bound_edge(
         &self,
         edge: &Edge,
         relative: bool,
+        repeated: bool,
     ) -> Result<(Vec<Point3>, f64), IoError> {
         let start = self.topo.vertex(edge.start())?.point();
         let end = self.topo.vertex(edge.end())?.point();
         if matches!(edge.curve(), EdgeCurve::Line) {
-            self.bound_budget.charge_sampling(2)?;
+            self.bound_budget
+                .charge_sampling(if repeated { 2 } else { 0 })?;
             return Ok((vec![start, end], FACE_BOUND_CLASSIFICATION_DEFLECTION));
         }
 
@@ -7332,10 +7478,14 @@ impl<'a> StepBuilder<'a> {
 
         let evaluate = |parameter| edge.curve().evaluate_with_endpoints(parameter, start, end);
         let seed_intervals = 8usize;
-        let weight = bound_sample_weight(edge.curve());
+        let weight = charged_sample_weight(edge.curve(), repeated);
         self.bound_budget
             .charge_sampling(weight.saturating_mul(seed_intervals + 1))?;
-        let affordable = self.bound_budget.remaining_sampling() / weight;
+        let affordable = self
+            .bound_budget
+            .remaining_sampling()
+            .checked_div(weight)
+            .unwrap_or(MAX_FACE_BOUND_EDGE_SAMPLES);
         let max_points = affordable.min(MAX_FACE_BOUND_EDGE_SAMPLES);
         let seed_parameter = |seed: usize| {
             #[allow(clippy::cast_precision_loss)]
@@ -11002,6 +11152,8 @@ impl<'a> StepBuilder<'a> {
     /// when that rebuild moves no vertex the original refusal is returned
     /// unchanged. Budgets are not refunded: both attempts draw on the one
     /// import budget, so a hostile file gets no extra work from the retry.
+    /// Only the uses of its edges are counted anew: that the reader builds
+    /// the solid twice does not make its bounds repeated ones.
     fn build_solid_placing_vertices(&mut self, brep_id: u64) -> Result<SolidId, IoError> {
         let snapshot = remus_topology::transaction::RollbackSnapshot::capture(self.topo);
         let diagnostics = self.diagnostics.len();
@@ -11022,6 +11174,7 @@ impl<'a> StepBuilder<'a> {
         self.seam_vertices.clear();
         self.band_rims.clear();
         self.repaired_circles.clear();
+        self.bound_budget.rewind_root();
         let placed = self.vertices_placed;
         self.vertex_incidence = Some(self.solid_vertex_incidence(brep_id)?);
         self.placing_vertices_on_carriers = true;
@@ -11969,19 +12122,28 @@ fn planar_bound_frame(
 
 const FACE_BOUND_SAMPLES_RESOURCE: &str = "sampled points per STEP ADVANCED_FACE";
 
-/// What one sample of `curve` costs, in samples of a conic: evaluating a
-/// spline takes about the square of its order.
-fn bound_sample_weight(curve: &EdgeCurve) -> usize {
-    match curve {
+/// What one sample of `curve` is charged, in samples of a conic.
+///
+/// Evaluating a spline takes about the square of its order. A sample is free
+/// on an edge the file has not `repeated`, up to what a spline of order 16
+/// costs, or one unit for each of the poles a longer one states: past that a
+/// few poles of a degree no modeler writes would buy hours.
+fn charged_sample_weight(curve: &EdgeCurve, repeated: bool) -> usize {
+    let (weight, free) = match curve {
         EdgeCurve::NurbsCurve(nurbs) => {
             let order = nurbs.degree().saturating_add(1);
-            1 + order.saturating_mul(order) / 16
+            (1 + order.saturating_mul(order) / 16, order + 1)
         }
         EdgeCurve::Line
         | EdgeCurve::Circle(_)
         | EdgeCurve::Ellipse(_)
         | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => 1,
+        | EdgeCurve::Parabola(_) => (1, 1),
+    };
+    if repeated {
+        weight
+    } else {
+        weight.saturating_sub(free)
     }
 }
 
@@ -12143,9 +12305,9 @@ impl<'a> IndexedBoundPolygon<'a> {
         low: f64,
         high: f64,
         work: ContainmentWork<'_>,
-        test: impl Fn(Point2, Point2) -> bool,
+        mut test: impl FnMut(Point2, Point2) -> bool,
     ) -> Result<bool, IoError> {
-        let edge = |i: usize| {
+        let mut edge = |i: usize| {
             let a = self.polygon[i];
             test(a, self.polygon[(i + 1) % self.polygon.len()])
         };
@@ -12160,6 +12322,23 @@ impl<'a> IndexedBoundPolygon<'a> {
         }
         work.charge(self.polygon.len())?;
         Ok((0..self.polygon.len()).any(edge))
+    }
+
+    /// Calls `visit` with every edge that reaches into `low..=high` in `y`;
+    /// it may be called with others, and with an edge more than once.
+    fn each_edge_between(
+        &self,
+        low: f64,
+        high: f64,
+        work: ContainmentWork<'_>,
+        visit: impl FnMut(Point2, Point2),
+    ) -> Result<(), IoError> {
+        let mut visit = visit;
+        self.any_edge_between(low, high, work, |a, b| {
+            visit(a, b);
+            false
+        })
+        .map(|_| ())
     }
 
     /// How far from an edge a computed distance can still read `margin`: twice
@@ -12372,12 +12551,17 @@ fn point_in_or_on_polygon(
 ///
 /// A box clear of every edge of `parent` lies wholly inside or outside it,
 /// so its probe answers for every vertex. That is the ordinary hole.
+///
+/// With `edges_too`, neither may an edge of the loop leave `parent` between
+/// two vertices, as one that spans a notch does. Faces within the limits
+/// every face used to have are read without that, as they always were.
 fn polygon_contains_loop(
     parent: &IndexedBoundPolygon<'_>,
     probe: Point2,
     bounds: Aabb2,
-    points: impl IntoIterator<Item = Point2>,
+    points: impl Iterator<Item = Point2> + Clone,
     margin: f64,
+    edges_too: bool,
     work: ContainmentWork<'_>,
 ) -> Result<bool, IoError> {
     let bounds = Aabb2 {
@@ -12391,12 +12575,121 @@ fn polygon_contains_loop(
     if !point_in_or_on_polygon(probe, parent, margin, work)? {
         return Ok(false);
     }
-    for point in points {
+    for point in points.clone() {
         if !point_in_or_on_polygon(point, parent, margin, work)? {
             return Ok(false);
         }
     }
+    Ok(!edges_too || edges_stay_inside(parent, points, margin, work)?)
+}
+
+/// Whether every edge of the closed loop `points` lies inside `parent` or
+/// within twice `margin` of one of its edges.
+///
+/// A vertex lies on its curve, so it can be off the other loop's chords by
+/// one chord's deviation, which `margin` allows. Between vertices both loops
+/// are chords, and touching curves can cross by the deviation of each.
+///
+/// The part of an edge within a distance of a segment is an interval of it.
+/// What the intervals of all of `parent`'s edges leave uncovered meets no
+/// edge, so each gap lies wholly inside `parent` or wholly outside, and one
+/// winding number decides it.
+fn edges_stay_inside(
+    parent: &IndexedBoundPolygon<'_>,
+    points: impl Iterator<Item = Point2> + Clone,
+    margin: f64,
+    work: ContainmentWork<'_>,
+) -> Result<bool, IoError> {
+    let ends = points.clone().skip(1).chain(points.clone().take(1));
+    let mut covered = Vec::new();
+    for (start, end) in points.zip(ends) {
+        let extent = [start.x(), start.y(), end.x(), end.y()]
+            .into_iter()
+            .fold(0.0, |extent: f64, value| extent.max(value.abs()));
+        let reach = parent.reach(margin, extent);
+        covered.clear();
+        parent.each_edge_between(
+            start.y().min(end.y()) - reach,
+            start.y().max(end.y()) + reach,
+            work,
+            |a, b| covered.extend(segment_near_segment(start, end, a, b, reach)),
+        )?;
+        covered.sort_by(|left: &(f64, f64), right| left.0.total_cmp(&right.0));
+        let mut reached = 0.0;
+        for &(from, to) in covered.iter().chain(&[(1.0, 1.0)]) {
+            if from > reached {
+                let gap = start + (end - start) * (0.5 * (reached + from));
+                work.charge(1 + parent.winding_work(gap.y()))?;
+                if parent.winding_number(gap) == 0 {
+                    return Ok(false);
+                }
+            }
+            reached = to.max(reached);
+        }
+    }
     Ok(true)
+}
+
+/// The parameters of `start -> end`, within `0..=1`, at which it lies within
+/// `reach` of the segment `a -> b`: one interval, as those points are convex.
+fn segment_near_segment(
+    start: Point2,
+    end: Point2,
+    a: Point2,
+    b: Point2,
+    reach: f64,
+) -> Option<(f64, f64)> {
+    let apart =
+        |s: f64, e: f64, a: f64, b: f64| s.max(e) + reach < a.min(b) || a.max(b) + reach < s.min(e);
+    if apart(start.x(), end.x(), a.x(), b.x()) || apart(start.y(), end.y(), a.y(), b.y()) {
+        return None;
+    }
+    let along = end - start;
+    let length_sq = along.dot(along);
+    if length_sq <= 0.0 {
+        return (point_segment_distance_2d(start, a, b) <= reach).then_some((0.0, 1.0));
+    }
+    let mut near: Option<(f64, f64)> = None;
+    let mut join = |low: f64, high: f64| {
+        near = Some(near.map_or((low, high), |(from, to)| (from.min(low), to.max(high))));
+    };
+    // Within `reach` of an end.
+    for centre in [a, b] {
+        let closest = (centre - start).dot(along) / length_sq;
+        let off = centre - (start + along * closest);
+        let half_sq = (reach.mul_add(reach, -off.dot(off))) / length_sq;
+        if half_sq >= 0.0 {
+            join(closest - half_sq.sqrt(), closest + half_sq.sqrt());
+        }
+    }
+    // Beside the segment: between the lines square to it at its ends, and
+    // within `reach` of its own.
+    let side = b - a;
+    let side_length = side.length();
+    if side_length > 0.0 {
+        let unit = side * (1.0 / side_length);
+        let from = start - a;
+        let across = |v: Vec2| unit.x().mul_add(v.y(), -(unit.y() * v.x()));
+        let mut span = Some((0.0_f64, 1.0_f64));
+        for (value, slope, low, high) in [
+            (from.dot(unit), along.dot(unit), 0.0, side_length),
+            (across(from), across(along), -reach, reach),
+        ] {
+            span = span.and_then(|(first, last)| {
+                if slope == 0.0 {
+                    return (low <= value && value <= high).then_some((first, last));
+                }
+                let (s, t) = ((low - value) / slope, (high - value) / slope);
+                let (first, last) = (first.max(s.min(t)), last.min(s.max(t)));
+                (first <= last).then_some((first, last))
+            });
+        }
+        if let Some((low, high)) = span {
+            join(low, high);
+        }
+    }
+    near.map(|(low, high)| (low.max(0.0), high.min(1.0)))
+        .filter(|(low, high)| low <= high)
 }
 
 fn bounds_contain(outer: Aabb2, inner: Aabb2, margin: f64) -> bool {
@@ -12444,6 +12737,7 @@ fn planar_loop_contains<'a>(
     parent_index: &mut Option<IndexedBoundPolygon<'a>>,
     child: &FaceBoundLoop,
     margin: f64,
+    edges_too: bool,
     work: ContainmentWork<'_>,
 ) -> Result<bool, IoError> {
     if !bounds_contain(parent.bounds, child.bounds, margin) {
@@ -12460,6 +12754,7 @@ fn planar_loop_contains<'a>(
         child.bounds,
         child.polygon.iter().copied(),
         margin,
+        edges_too,
         work,
     )
 }
@@ -12511,6 +12806,7 @@ fn periodic_axis_alignment(
 ///
 /// `parent_index` caches `parent`'s winding index across the children it is
 /// tested against where it stands; a recentred band is indexed per child.
+#[allow(clippy::too_many_arguments)]
 fn periodic_loop_contains<'a>(
     parent: &'a FaceBoundLoop,
     parent_index: &mut Option<IndexedBoundPolygon<'a>>,
@@ -12518,6 +12814,7 @@ fn periodic_loop_contains<'a>(
     margin: f64,
     u_period: Option<f64>,
     v_period: Option<f64>,
+    edges_too: bool,
     work: ContainmentWork<'_>,
 ) -> Result<bool, IoError> {
     let (parent_u_shift, child_u_shifts) = periodic_axis_alignment(
@@ -12588,6 +12885,7 @@ fn periodic_loop_contains<'a>(
                 .iter()
                 .map(|&point| translated_point(point, child_u_shift, child_v_shift)),
             margin,
+            edges_too,
             work,
         )?;
         successful_lifts += usize::from(contained);
@@ -20922,7 +21220,7 @@ mod tests {
         let error = {
             let builder =
                 StepBuilder::new(&mut topo, &entities, units, ImportLimits::default()).unwrap();
-            builder.sample_bound_edge(&edge, true).unwrap_err()
+            builder.sample_bound_edge(&edge, true, false).unwrap_err()
         };
         assert!(error.to_string().contains("authoritative curve range"));
     }
@@ -25906,8 +26204,12 @@ REPRESENTATION_CONTEXT('','') );\n\
         parent_index: Option<&IndexedBoundPolygon<'_>>,
         child: &FaceBoundLoop,
         margin: f64,
+        edges_too: bool,
     ) {
-        let full_scan = planar_loop_contains_full_scan(parent, child, margin);
+        // The scans read vertices only, so an edge that leaves the parent is
+        // the one thing they may accept that is refused.
+        let full_scan =
+            planar_loop_contains_full_scan(parent, child, margin) && (contains || !edges_too);
         let queried_index = bounds_contain(parent.bounds, child.bounds, margin)
             .then(|| parent_index.is_some_and(IndexedBoundPolygon::is_indexed));
         record_containment(
@@ -25925,8 +26227,10 @@ REPRESENTATION_CONTEXT('','') );\n\
         margin: f64,
         u_period: Option<f64>,
         v_period: Option<f64>,
+        edges_too: bool,
     ) {
-        let full_scan = periodic_loop_contains_full_scan(parent, child, margin, u_period, v_period);
+        let full_scan = periodic_loop_contains_full_scan(parent, child, margin, u_period, v_period)
+            && (contains || !edges_too);
         record_containment(&PERIODIC_CONTAINMENT_AUDIT, contains, full_scan, None);
     }
 
@@ -26378,6 +26682,7 @@ REPRESENTATION_CONTEXT('','') );\n\
                         &mut index,
                         &child,
                         margin,
+                        false,
                         budget.containment(),
                     )
                     .unwrap();
@@ -26414,6 +26719,99 @@ REPRESENTATION_CONTEXT('','') );\n\
             probed += usize::from(sampled_loop(polygon).is_some());
         }
         assert!(probed > 300, "{probed}");
+    }
+
+    /// [`edges_stay_inside`] against dense points of every edge: a loop with
+    /// a point farther outside than the reach is refused, and one whose
+    /// points all lie well within it is not.
+    #[test]
+    fn loop_edges_are_held_inside_their_parent() {
+        let margin = 1e-3;
+        let notched: Vec<Point2> = [
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 10.0),
+            (6.0, 10.0),
+            (6.0, 5.0),
+            (4.0, 5.0),
+            (4.0, 10.0),
+            (0.0, 10.0),
+        ]
+        .map(|(x, y)| Point2::new(x, y))
+        .to_vec();
+        let placed = |shape: &[Point2], scale: f64, by: f64| -> Vec<Point2> {
+            shape
+                .iter()
+                .map(|p| Point2::new(p.x().mul_add(scale, by), p.y().mul_add(scale, by)))
+                .collect()
+        };
+        let parents = [
+            notched,
+            comb_polygon(6, 2.0),
+            placed(&star_polygon(20), 5.0, 5.0),
+            placed(&wavy_polygon(60), 5.0, 5.0),
+        ];
+        let (mut kept, mut refused, mut near) = (0, 0, 0);
+        for polygon in &parents {
+            let parent = sampled_loop(polygon.clone()).unwrap();
+            let index = IndexedBoundPolygon::new(&parent.polygon);
+            let budget = FaceBoundBudget::new(1_000_000);
+            let size = parent.bounds.max - parent.bounds.min;
+            for i in 1..=1_500u32 {
+                let at = |i: u32| {
+                    let on = i as usize * 5 % polygon.len();
+                    let (a, b) = (polygon[on], polygon[(on + 1) % polygon.len()]);
+                    match i % 3 {
+                        // Anywhere, near an edge, or a vertex.
+                        0 => {
+                            parent.bounds.min
+                                + Vec2::new(size.x() * halton(i, 2), size.y() * halton(i, 3))
+                        }
+                        1 => {
+                            a + (b - a) * halton(i, 5)
+                                + Vec2::new(halton(i, 7) - 0.5, halton(i, 11) - 0.5)
+                                    * (6.0 * margin)
+                        }
+                        _ => a,
+                    }
+                };
+                let (start, end) = (at(i), at(i * 7 + i / 3));
+                let farthest = (0..=2_000)
+                    .map(|k| start + (end - start) * (f64::from(k) / 2_000.0))
+                    .filter(|&point| !point_in_polygon(point, polygon))
+                    .map(|point| {
+                        (0..polygon.len())
+                            .map(|k| {
+                                let next = polygon[(k + 1) % polygon.len()];
+                                point_segment_distance_2d(point, polygon[k], next)
+                            })
+                            .fold(f64::INFINITY, f64::min)
+                    })
+                    .fold(0.0, f64::max);
+                let inside = edges_stay_inside(
+                    &index,
+                    [start, end].into_iter(),
+                    margin,
+                    budget.containment(),
+                )
+                .unwrap();
+                // Points 5e-3 apart on a 10-long edge can miss that much.
+                let slack = 1e-3 * (end - start).length();
+                if farthest > 2.0 * margin * (1.0 + 1e-9) {
+                    assert!(!inside, "{start:?} {end:?} is {farthest} outside");
+                    refused += 1;
+                } else if farthest + slack < 2.0 * margin {
+                    assert!(inside, "{start:?} {end:?} is {farthest} outside");
+                    kept += 1;
+                } else {
+                    near += 1;
+                }
+            }
+        }
+        assert!(
+            kept > 200 && refused > 2_000,
+            "{kept} kept, {refused} refused, {near} undecided"
+        );
     }
 
     #[test]

@@ -105,7 +105,8 @@
 //! or a piece-pair visit. Loops are paired by a sweep over their boxes, so
 //! loops side by side cost box comparisons with their neighbours only, and a
 //! loop is probed only against loops whose boxes hold it: `N` separated
-//! hole-and-island pairs cost `O(N)` containment decisions. A face may spend
+//! hole-and-island pairs cost `O(N)` containment decisions. Only the pairs
+//! that nest, or may, are held, up to a fixed number. A face may spend
 //! [`nesting_work_limit`] of its piece count: [`NESTING_BASE_WORK`] plus
 //! [`NESTING_WORK_PER_PIECE`] per piece it reads; past that it is
 //! [`NestingUndecided::WorkLimit`]. Separating two nearly coincident curves
@@ -168,7 +169,7 @@ pub enum NestingUndecided {
     /// certified to be within their tolerances of each other.
     BelowResolution,
     /// The face spent its [`nesting_work_limit`], or more of its loops lie
-    /// over each other than are compared.
+    /// inside one another than are held.
     WorkLimit,
 }
 
@@ -206,11 +207,11 @@ pub const NESTING_BASE_WORK: usize = 1 << 23;
 /// Work a face may spend per piece it reads.
 pub const NESTING_WORK_PER_PIECE: usize = 1 << 12;
 
-/// Pairs of loops with overlapping boxes a face may have: they are held
-/// together while the nesting is decided. Loops nested in one another all
-/// overlap, so about 2,900 of those reach it; the holes of a plate mostly
-/// overlap nothing but its outline.
-const MAX_OVERLAPPING_PAIRS: usize = 1 << 22;
+/// Pairs of a loop and one that contains it, or may, which a face may have:
+/// they are held together while the nesting is decided. About 2,900 loops all
+/// nested in one another reach it. Loops whose boxes merely overlap are
+/// compared as they are found, and none of those is held.
+const MAX_HELD_CONTAINERS: usize = 1 << 22;
 
 /// The work a face whose inner wires read as `pieces` pieces may spend.
 #[must_use]
@@ -648,16 +649,12 @@ fn decide(
     certified_parents: &mut Option<Vec<Option<usize>>>,
 ) -> InnerLoopNesting {
     let n = loops.len();
-    let pairs = match overlapping_pairs(ctx, loops) {
-        Ok(pairs) => pairs,
-        Err(fail) => return undecided(fail),
-    };
-
     // Containment, probed only where the inner loop's points lie in the
     // outer loop's box.
     let mut containers: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut ambiguous = Vec::new();
-    for &(i, j) in &pairs {
+    let mut held = 0usize;
+    let paired = for_overlapping_pairs(ctx, loops, Sweep::Charged, |ctx, i, j| {
         for (inner, outer) in [(i, j), (j, i)] {
             let (inside, holder) = (&loops[inner], &loops[outer]);
             if !box_holds(holder.bounds, inside.points, ctx.margin + inside.err) {
@@ -665,11 +662,19 @@ fn decide(
             }
             match loop_holds(ctx, holder, &inside.probes) {
                 Ok(true) => containers[inner].push(outer),
-                Ok(false) => {}
+                Ok(false) => continue,
                 Err(Fail::Ambiguous) => ambiguous.push((inner, outer)),
-                Err(fail) => return undecided(fail),
+                Err(fail) => return Err(fail),
+            }
+            held += 1;
+            if held > MAX_HELD_CONTAINERS {
+                return Err(Fail::Exhausted);
             }
         }
+        Ok(())
+    });
+    if let Err(fail) = paired {
+        return undecided(fail);
     }
     // A pair no probe could decide is either certified in contact (an
     // invalid face) or undecided: either loop may hold the other.
@@ -724,30 +729,35 @@ fn decide(
     // Disjointness of each loop and its container and of overlapping
     // siblings proves every pair disjoint; without a consistent tree, every
     // overlapping pair is searched for the contact that must exist.
-    let mut checks: Vec<(usize, usize)> = Vec::new();
-    if consistent {
-        for (a, p) in parent.iter().enumerate() {
-            if let Some(p) = *p {
-                checks.push((a, p));
+    let mut verdict = None;
+    let mut check =
+        |ctx: &mut Ctx, i: usize, j: usize| match loops_disjoint(ctx, &loops[i], &loops[j]) {
+            Err(Fail::Ambiguous) => {
+                verdict = Some(Fail::Ambiguous);
+                Ok(())
+            }
+            decided => decided,
+        };
+    let checked = (|| {
+        if consistent {
+            for (a, p) in parent.iter().enumerate() {
+                if let Some(p) = *p {
+                    check(ctx, a, p)?;
+                }
             }
         }
-        checks.extend(
-            pairs
-                .iter()
-                .copied()
-                .filter(|&(i, j)| parent[i] == parent[j]),
-        );
-    } else {
-        checks.extend_from_slice(&pairs);
-    }
-    let mut verdict = None;
-    for (i, j) in checks {
-        match loops_disjoint(ctx, &loops[i], &loops[j]) {
-            Ok(()) => {}
-            Err(Fail::Contact) => return InnerLoopNesting::Invalid,
-            Err(Fail::Ambiguous) => verdict = Some(Fail::Ambiguous),
-            Err(Fail::Exhausted) => return undecided(Fail::Exhausted),
-        }
+        // The pairs were charged when they were first found.
+        for_overlapping_pairs(ctx, loops, Sweep::Repeated, |ctx, i, j| {
+            if consistent && parent[i] != parent[j] {
+                return Ok(());
+            }
+            check(ctx, i, j)
+        })
+    })();
+    match checked {
+        Ok(()) => {}
+        Err(Fail::Contact) => return InnerLoopNesting::Invalid,
+        Err(fail) => return undecided(fail),
     }
     match (consistent, verdict) {
         (true, None) => {
@@ -761,9 +771,24 @@ fn decide(
     }
 }
 
-/// Every pair of loops whose boxes come within the margin of each other, by
-/// a sweep over the boxes' `x` ranges.
-fn overlapping_pairs(ctx: &mut Ctx, loops: &[Loop]) -> Result<Vec<(usize, usize)>, Fail> {
+/// Whether a sweep's own box comparisons are charged.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sweep {
+    Charged,
+    /// The same sweep over the same loops was charged before.
+    Repeated,
+}
+
+/// Calls `visit` with every pair `(i, j)`, `i < j`, of loops whose boxes come
+/// within the margin of each other, by a sweep over the boxes' `x` ranges.
+/// The pairs come in the same order every time. `n` loops lying over each
+/// other make `n²/2` pairs, so they are not collected.
+fn for_overlapping_pairs(
+    ctx: &mut Ctx,
+    loops: &[Loop],
+    sweep: Sweep,
+    mut visit: impl FnMut(&mut Ctx, usize, usize) -> Result<(), Fail>,
+) -> Result<(), Fail> {
     let margin = ctx.margin;
     let mut order: Vec<usize> = (0..loops.len()).collect();
     order.compact_sort_by(|&i, &j| {
@@ -772,22 +797,20 @@ fn overlapping_pairs(ctx: &mut Ctx, loops: &[Loop]) -> Result<Vec<(usize, usize)
             .then(i.cmp(&j))
     });
     let mut active: Vec<usize> = Vec::new();
-    let mut pairs = Vec::new();
     for &i in &order {
         let x0 = loops[i].bounds[0];
-        ctx.spend(active.len().max(1))?;
+        if sweep == Sweep::Charged {
+            ctx.spend(active.len().max(1))?;
+        }
         active.retain(|&j| loops[j].bounds[2] + margin >= x0);
         for &j in &active {
             if boxes_overlap(loops[i].bounds, loops[j].bounds, margin) {
-                if pairs.len() == MAX_OVERLAPPING_PAIRS {
-                    return Err(Fail::Exhausted);
-                }
-                pairs.push((j.min(i), j.max(i)));
+                visit(ctx, j.min(i), j.max(i))?;
             }
         }
         active.push(i);
     }
-    Ok(pairs)
+    Ok(())
 }
 
 // ── Reading ────────────────────────────────────────────────────────────────

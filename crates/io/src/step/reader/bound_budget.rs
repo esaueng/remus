@@ -3,25 +3,36 @@
 //!
 //! Assigning an `ADVANCED_FACE`'s bounds their outer and inner roles samples
 //! every bound edge and tests loops for containment. Both costs are driven by
-//! the file, so both are charged, but against allowances that grow with it:
-//! a board with hundreds of holes is an ordinary part, and what it costs to
-//! read is proportional to what its file states.
+//! the file. What an ordinary file costs is proportional to what it states,
+//! however large it is; a hostile one makes the reader do the same work many
+//! times from few entities, or compare more loops than it can separate. Only
+//! that is charged, to one [`FaceBoundBudget`] per import:
 //!
-//! - **Work** is charged to one [`FaceBoundBudget`] per import, as it is
-//!   done: a point sampled, or an edge or box a containment query visits. The
-//!   allowance is a base plus a fixed amount per entity the file states, up to
-//!   a ceiling. Entities *built* from the file do not add to it: a hostile
-//!   file builds many faces from few entities by listing the same bounds in
-//!   each, where an ordinary one states a face's bounds once.
-//! - **Memory** is what the loops of the face being read hold, bounded by
-//!   [`MAX_FACE_BOUND_SAMPLES`] whatever the file states.
+//! - **Sampling** an edge is free for its first [`FREE_EDGE_USES`] uses by
+//!   face bounds: a manifold body uses each edge twice. An edge takes at most
+//!   `MAX_FACE_BOUND_EDGE_SAMPLES` points a pass, so this is linear in the
+//!   edges the file states. Any further use is charged, and so is a spline of
+//!   such a degree that evaluating it costs more than reading its poles.
+//! - **Containment** is free for a face within the limits every face used to
+//!   have ([`MIN_FACE_BOUND_ALLOWANCE`] bounds, [`FIXED_FACE_BOUND_SAMPLES`],
+//!   [`FIXED_FACE_BOUND_CONTAINMENT_WORK`]), unless it repeats edges. A face
+//!   past them is charged for all it does, as it does it.
+//!
+//! So no number of ordinary faces spends the budget, and a file that imported
+//! when every face had its own fixed limits is not refused for its size. The
+//! allowances grow with the entities the file *states*. Entities built from
+//! it do not add to them: listing the same bounds in many faces earns nothing.
+//!
+//! **Memory** is what the loops of the face being read hold, bounded by
+//! [`MAX_FACE_BOUND_SAMPLES`] whatever the file states.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 
 use remus_math::aabb::Aabb2;
+use remus_topology::edge::EdgeId;
 
 use crate::IoError;
-use crate::limits::ensure_limit;
 
 /// Bounds any `ADVANCED_FACE` may list, however short its file.
 pub(super) const MIN_FACE_BOUND_ALLOWANCE: usize = 128;
@@ -35,50 +46,66 @@ const ENTITIES_PER_BOUND: usize = 3;
 /// their indexes.
 pub(super) const MAX_FACE_BOUND_SAMPLES: usize = 1 << 23;
 
-/// Sampling and containment allowances of the reader before they grew with
+/// Sampling and containment allowances of every face before they grew with
 /// the file. A face within them is still classified exactly as it was then:
 /// see `StepBuilder::sample_generic_planar_bounds`.
 pub(super) const FIXED_FACE_BOUND_SAMPLES: usize = 32_768;
 pub(super) const FIXED_FACE_BOUND_CONTAINMENT_WORK: usize = 8_000_000;
 
-/// Sampling work an import may spend: a base plus an amount per entity, up to
-/// a ceiling. One unit is one point sampled on a line, a conic or a low-degree
-/// spline, about 0.2 microseconds with what is then done with it.
-///
-/// A hole states at least nine entities (circle, placement, vertex, edge, and
-/// a loop and bound on each of two faces) and takes 512 points at a radius of
-/// 5 mm, and 8,192 at most, on each face: under 2,048 an entity at any size.
-/// Real parts take under 100.
-const SAMPLING_BASE_WORK: usize = 1 << 23;
-const SAMPLING_WORK_PER_ENTITY: usize = 1 << 11;
-const MAX_SAMPLING_WORK: usize = 1 << 26;
+/// Uses of one `EDGE_CURVE` by face bounds that are sampled free of charge.
+const FREE_EDGE_USES: u32 = 2;
 
-/// Containment work an import may spend: a base plus an amount per entity, up
-/// to a ceiling. One unit is one polygon edge or one box visited, a few
-/// nanoseconds.
+/// Charged sampling work an import may spend: a base plus an amount per
+/// entity, up to a ceiling. One unit is one point sampled on a line, a conic
+/// or a low-degree spline, about 0.2 microseconds with what is then done with
+/// it. Files repeat few edges more than twice; the ceiling holds one that
+/// repeats millions to seconds.
+const SAMPLING_BASE_WORK: u64 = 1 << 23;
+const SAMPLING_WORK_PER_ENTITY: u64 = 1 << 11;
+const MAX_SAMPLING_WORK: u64 = 1 << 26;
+
+/// Charged containment work an import may spend: a base plus an amount per
+/// entity. One unit is one polygon edge or one box visited, a few
+/// nanoseconds, so an entity buys some microseconds and no ceiling is needed.
 ///
 /// Ten thousand holes in one plate take 40 an entity. Loops nested in one
 /// another, or tall combs the winding index cannot separate, take work that
 /// grows with the square of the file, and meet this allowance.
-const CONTAINMENT_BASE_WORK: usize = 1 << 26;
-const CONTAINMENT_WORK_PER_ENTITY: usize = 1 << 11;
-const MAX_CONTAINMENT_WORK: usize = 1 << 29;
+const CONTAINMENT_BASE_WORK: u64 = 1 << 26;
+const CONTAINMENT_WORK_PER_ENTITY: u64 = 1 << 11;
 
-/// Work one import has spent classifying face bounds.
+/// Work one import has spent classifying face bounds, and the face it is
+/// spending it on. Counted in 64 bits: `usize` has 32 in the browser module.
 #[derive(Debug)]
 pub(super) struct FaceBoundBudget {
     file_entities: usize,
-    sampling: Cell<usize>,
-    containment: Cell<usize>,
+    sampling: Cell<u64>,
+    containment: Cell<u64>,
+    /// Uses of each `EDGE_CURVE` by the bounds of the faces built so far.
+    edge_uses: HashMap<u64, u32>,
+    /// The uses counted since [`Self::begin_root`].
+    root_uses: Vec<u64>,
+    /// Edges of the current face past their free uses.
+    repeated: RefCell<HashSet<EdgeId>>,
+    /// Whether the current face is known to exceed the former limits.
+    past_fixed: Cell<bool>,
+    /// Containment work of a face still within the former limits, which is
+    /// charged only if it turns out to exceed them.
+    uncharged: Cell<Option<u64>>,
 }
 
 impl FaceBoundBudget {
     /// The budget of a file that states `file_entities` entities.
-    pub(super) const fn new(file_entities: usize) -> Self {
+    pub(super) fn new(file_entities: usize) -> Self {
         Self {
             file_entities,
             sampling: Cell::new(0),
             containment: Cell::new(0),
+            edge_uses: HashMap::new(),
+            root_uses: Vec::new(),
+            repeated: RefCell::new(HashSet::new()),
+            past_fixed: Cell::new(false),
+            uncharged: Cell::new(None),
         }
     }
 
@@ -94,65 +121,158 @@ impl FaceBoundBudget {
         self.file_entities.max(FIXED_FACE_BOUND_SAMPLES)
     }
 
-    fn allowance(&self, base: usize, per_entity: usize, ceiling: usize) -> usize {
-        let allowance = base
-            .saturating_add(per_entity.saturating_mul(self.file_entities))
-            .min(ceiling);
-        #[cfg(test)]
-        let allowance = allowance / tests::ALLOWANCE_DIVISOR.with(Cell::get);
-        allowance
+    /// Starts a solid or sheet: [`Self::rewind_root`] goes back to here.
+    pub(super) fn begin_root(&mut self) {
+        self.root_uses.clear();
     }
 
-    fn sampling_allowance(&self) -> usize {
-        self.allowance(
-            SAMPLING_BASE_WORK,
-            SAMPLING_WORK_PER_ENTITY,
-            MAX_SAMPLING_WORK,
+    /// Forgets the edge uses since [`Self::begin_root`]: the root is built
+    /// again from the start, which is the reader's doing, not the file's.
+    /// Work already charged stays charged.
+    pub(super) fn rewind_root(&mut self) {
+        for edge_curve in self.root_uses.drain(..) {
+            if let Some(uses) = self.edge_uses.get_mut(&edge_curve) {
+                *uses = uses.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Starts a face that lists `bounds` bounds, using `edges`: each use's
+    /// `EDGE_CURVE` and the edge built from it.
+    pub(super) fn begin_face(
+        &mut self,
+        bounds: usize,
+        edges: impl IntoIterator<Item = (u64, EdgeId)>,
+    ) {
+        let repeated = self.repeated.get_mut();
+        repeated.clear();
+        for (edge_curve, edge) in edges {
+            let uses = self.edge_uses.entry(edge_curve).or_default();
+            *uses = uses.saturating_add(1);
+            self.root_uses.push(edge_curve);
+            if *uses > FREE_EDGE_USES {
+                repeated.insert(edge);
+            }
+        }
+        let past_fixed = bounds > MIN_FACE_BOUND_ALLOWANCE;
+        let charged = past_fixed || !repeated.is_empty();
+        self.past_fixed.set(past_fixed);
+        self.uncharged.set((!charged).then_some(0));
+    }
+
+    /// Whether the current face exceeds the limits every face used to have:
+    /// it was refused then, and is held to stricter checks now.
+    pub(super) fn is_past_fixed_limits(&self) -> bool {
+        self.past_fixed.get()
+    }
+
+    /// Records that the current face exceeds the former limits, and charges
+    /// the containment work it has done so far.
+    pub(super) fn exceed_fixed_limits(&self) -> Result<(), IoError> {
+        self.past_fixed.set(true);
+        match self.uncharged.take() {
+            Some(spent) => self.charge_containment(spent),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether sampling `edge` for the current face is charged.
+    pub(super) fn repeats(&self, edge: EdgeId) -> bool {
+        self.repeated.borrow().contains(&edge)
+    }
+
+    fn allowance(&self, base: u64, per_entity: u64) -> u64 {
+        let entities = u64::try_from(self.file_entities).unwrap_or(u64::MAX);
+        base.saturating_add(per_entity.saturating_mul(entities))
+    }
+
+    fn sampling_allowance(&self) -> u64 {
+        shrunk(
+            self.allowance(SAMPLING_BASE_WORK, SAMPLING_WORK_PER_ENTITY)
+                .min(MAX_SAMPLING_WORK),
         )
     }
 
+    fn containment_allowance(&self) -> u64 {
+        shrunk(self.allowance(CONTAINMENT_BASE_WORK, CONTAINMENT_WORK_PER_ENTITY))
+    }
+
     pub(super) fn remaining_sampling(&self) -> usize {
-        self.sampling_allowance()
-            .saturating_sub(self.sampling.get())
+        clamped(
+            self.sampling_allowance()
+                .saturating_sub(self.sampling.get()),
+        )
     }
 
     pub(super) fn charge_sampling(&self, amount: usize) -> Result<(), IoError> {
-        self.sampling
-            .set(self.sampling.get().saturating_add(amount));
-        ensure_limit(
+        charge(
             "STEP face-bound sampling work",
-            self.sampling.get(),
+            &self.sampling,
+            u64::try_from(amount).unwrap_or(u64::MAX),
             self.sampling_allowance(),
         )
     }
 
-    pub(super) fn containment(&self) -> ContainmentWork<'_> {
-        ContainmentWork {
-            spent: &self.containment,
-            limit: self.allowance(
-                CONTAINMENT_BASE_WORK,
-                CONTAINMENT_WORK_PER_ENTITY,
-                MAX_CONTAINMENT_WORK,
-            ),
-        }
+    fn charge_containment(&self, amount: u64) -> Result<(), IoError> {
+        charge(
+            "STEP face-bound containment work",
+            &self.containment,
+            amount,
+            self.containment_allowance(),
+        )
+    }
+
+    pub(super) const fn containment(&self) -> ContainmentWork<'_> {
+        ContainmentWork { budget: self }
     }
 }
 
-/// Charges containment work to the import's budget.
+/// Unit tests spend an allowance with a small file.
+fn shrunk(allowance: u64) -> u64 {
+    #[cfg(test)]
+    let allowance = allowance / tests::ALLOWANCE_DIVISOR.with(Cell::get);
+    allowance
+}
+
+/// `count` as the error reports it, in the width of the platform.
+fn clamped(count: u64) -> usize {
+    usize::try_from(count).unwrap_or(usize::MAX)
+}
+
+fn charge(
+    resource: &'static str,
+    spent: &Cell<u64>,
+    amount: u64,
+    limit: u64,
+) -> Result<(), IoError> {
+    spent.set(spent.get().saturating_add(amount));
+    if spent.get() > limit {
+        return Err(IoError::LimitExceeded {
+            resource,
+            limit: clamped(limit),
+            actual: clamped(spent.get()),
+        });
+    }
+    Ok(())
+}
+
+/// Charges the containment work of the current face, which the import's
+/// budget pays for only past the former limits.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ContainmentWork<'a> {
-    spent: &'a Cell<usize>,
-    limit: usize,
+    budget: &'a FaceBoundBudget,
 }
 
 impl ContainmentWork<'_> {
-    pub(super) fn charge(&self, amount: usize) -> Result<(), IoError> {
-        self.spent.set(self.spent.get().saturating_add(amount));
-        ensure_limit(
-            "STEP face-bound containment work",
-            self.spent.get(),
-            self.limit,
-        )
+    pub(super) fn charge(self, amount: usize) -> Result<(), IoError> {
+        let amount = u64::try_from(amount).unwrap_or(u64::MAX);
+        if let Some(spent) = self.budget.uncharged.get() {
+            self.budget
+                .uncharged
+                .set(Some(spent.saturating_add(amount)));
+            return Ok(());
+        }
+        self.budget.charge_containment(amount)
     }
 }
 
@@ -244,30 +364,20 @@ mod tests {
 
     thread_local! {
         /// Shrinks both allowances, so a test can spend one with a small file.
-        pub(super) static ALLOWANCE_DIVISOR: Cell<usize> = const { Cell::new(1) };
+        pub(super) static ALLOWANCE_DIVISOR: Cell<u64> = const { Cell::new(1) };
     }
 
-    /// A sheet whose `faces` faces all list the same `bounds`, over the
-    /// entities `data` states up to `#{last}`, with a plane `z = 0` as `#5`.
-    fn sheet(data: &str, last: usize, bounds: &str, faces: usize) -> String {
-        let mut text = format!(
+    /// A file with a plane `z = 0` as `#5`, what `data` states up to
+    /// `#{last}`, and one sheet of `faces`.
+    fn with_shell(data: &str, last: usize, faces: &str) -> String {
+        let [shell, model, length, angle, solid, context, shape] =
+            [1, 2, 3, 4, 5, 6, 7].map(|k| last + k);
+        format!(
             "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n\
              #1=CARTESIAN_POINT('',(0.,0.,0.));\n#2=DIRECTION('',(0.,0.,1.));\n\
              #3=DIRECTION('',(1.,0.,0.));\n#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
-             #5=PLANE('',#4);\n{data}"
-        );
-        let mut list = String::new();
-        for face in 1..=faces {
-            let id = last + face;
-            writeln!(text, "#{id}=ADVANCED_FACE('',({bounds}),#5,.T.);").unwrap();
-            write!(list, "{}#{id}", if face == 1 { "" } else { "," }).unwrap();
-        }
-        let id = last + faces;
-        let [shell, model, length, angle, solid, context, shape] =
-            [1, 2, 3, 4, 5, 6, 7].map(|k| id + k);
-        write!(
-            text,
-            "#{shell}=OPEN_SHELL('',({list}));\n\
+             #5=PLANE('',#4);\n{data}\
+             #{shell}=OPEN_SHELL('',({faces}));\n\
              #{model}=SHELL_BASED_SURFACE_MODEL('',(#{shell}));\n\
              #{length}=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));\n\
              #{angle}=(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.));\n\
@@ -278,8 +388,18 @@ mod tests {
              #{shape}=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#{model}),#{context});\n\
              ENDSEC;\nEND-ISO-10303-21;\n"
         )
-        .unwrap();
-        text
+    }
+
+    /// A sheet whose `faces` faces all list the same `bounds`, over the
+    /// entities `data` states up to `#{last}`.
+    fn sheet(data: &str, last: usize, bounds: &str, faces: usize) -> String {
+        let mut text = data.to_string();
+        let mut list = Vec::new();
+        for id in last + 1..=last + faces {
+            writeln!(text, "#{id}=ADVANCED_FACE('',({bounds}),#5,.T.);").unwrap();
+            list.push(format!("#{id}"));
+        }
+        with_shell(&text, last + faces, &list.join(","))
     }
 
     /// `count` circles about the origin, each twice as large as the last,
@@ -309,7 +429,7 @@ mod tests {
 
     /// What reading `text` is refused for with allowances `divisor` times
     /// smaller.
-    fn refusal(text: &str, divisor: usize) -> Option<&'static str> {
+    fn refusal(text: &str, divisor: u64) -> Option<&'static str> {
         let mut topo = remus_topology::Topology::new();
         ALLOWANCE_DIVISOR.with(|cell| cell.set(divisor));
         let read = super::super::read_step_bodies(text, &mut topo);
@@ -335,6 +455,89 @@ mod tests {
             refusal(&sheet(&data, last, &bounds, 200), 64),
             Some("STEP face-bound sampling work")
         );
+    }
+
+    /// `count` separate rings on `z = 0`, each a face with its own two circles
+    /// of radii `radius` and `inner`, over the entities up to `#{last}`.
+    fn rings(count: usize, radius: f64, inner: f64) -> (String, String, usize) {
+        let (mut data, mut faces, mut id) = (String::new(), String::new(), 5);
+        for index in 0..count {
+            let x = 3.0 * radius * index as f64;
+            let mut bounds = Vec::new();
+            for r in [radius, inner] {
+                let [
+                    centre,
+                    placement,
+                    point,
+                    vertex,
+                    circle,
+                    edge,
+                    oriented,
+                    edge_loop,
+                    bound,
+                ] = [1, 2, 3, 4, 5, 6, 7, 8, 9].map(|k| id + k);
+                write!(
+                    data,
+                    "#{centre}=CARTESIAN_POINT('',({x:?},0.,0.));\n\
+                     #{placement}=AXIS2_PLACEMENT_3D('',#{centre},#2,#3);\n\
+                     #{point}=CARTESIAN_POINT('',({:?},0.,0.));\n\
+                     #{vertex}=VERTEX_POINT('',#{point});\n\
+                     #{circle}=CIRCLE('',#{placement},{r:?});\n\
+                     #{edge}=EDGE_CURVE('',#{vertex},#{vertex},#{circle},.T.);\n\
+                     #{oriented}=ORIENTED_EDGE('',*,*,#{edge},.T.);\n\
+                     #{edge_loop}=EDGE_LOOP('',(#{oriented}));\n\
+                     #{bound}=FACE_BOUND('',#{edge_loop},.T.);\n",
+                    x + r
+                )
+                .unwrap();
+                bounds.push(format!("#{bound}"));
+                id = bound;
+            }
+            id += 1;
+            writeln!(
+                data,
+                "#{id}=ADVANCED_FACE('',({}),#5,.T.);",
+                bounds.join(",")
+            )
+            .unwrap();
+            write!(faces, "{}#{id}", if index == 0 { "" } else { "," }).unwrap();
+        }
+        (data, faces, id)
+    }
+
+    /// A large file of ordinary faces, each with bounds of its own, spends
+    /// neither allowance, however small: only its size makes it costly.
+    #[test]
+    fn separate_faces_within_the_former_limits_spend_no_allowance() {
+        // Wide rings, and rings so thin that every point of the hole is
+        // compared with the rim.
+        for inner in [20.0, 49.9999] {
+            let (data, list, last) = rings(60, 50.0, inner);
+            let text = with_shell(&data, last, &list);
+            let mut topo = remus_topology::Topology::new();
+            ALLOWANCE_DIVISOR.with(|cell| cell.set(1 << 20));
+            let read = super::super::read_step_bodies(&text, &mut topo);
+            ALLOWANCE_DIVISOR.with(|cell| cell.set(1));
+            let sheets = read.unwrap().sheets().to_vec();
+            let faces = topo.shell(sheets[0]).unwrap().faces().to_vec();
+            assert_eq!(faces.len(), 60);
+            let expected = std::f64::consts::PI * inner.mul_add(-inner, 2_500.0);
+            for face in faces {
+                assert_eq!(topo.face(face).unwrap().inner_wires().len(), 1);
+                let area = remus_operations::measure::face_area(&topo, face, 0.05).unwrap();
+                assert!(
+                    (area - expected).abs() <= 1e-7 * expected,
+                    "{inner}: {area}, {expected}"
+                );
+            }
+            // Listed five times over, the same faces repeat their edges.
+            let repeated = [list.as_str(); 5].join(",");
+            assert_eq!(
+                refusal(&with_shell(&data, last, &repeated), 1 << 20),
+                Some("STEP face-bound sampling work"),
+                "{inner}"
+            );
+        }
     }
 
     /// `count` squares about the origin, each around the last.
@@ -470,7 +673,58 @@ mod tests {
     }
 
     #[test]
-    fn allowances_grow_with_the_file_up_to_a_ceiling() {
+    fn only_repeated_edges_and_faces_past_the_former_limits_are_charged() {
+        let mut topo = remus_topology::Topology::new();
+        let vertex = topo.add_vertex(remus_topology::vertex::Vertex::new(
+            remus_math::vec::Point3::new(0.0, 0.0, 0.0),
+            1e-7,
+        ));
+        let mut edge = || {
+            topo.add_edge(remus_topology::edge::Edge::new(
+                vertex,
+                vertex,
+                remus_topology::edge::EdgeCurve::Line,
+            ))
+        };
+        let (first, second) = (edge(), edge());
+        let mut budget = FaceBoundBudget::new(10);
+        let limit = budget.containment_allowance();
+
+        // Two uses are free, and the containment work of a small face is too.
+        budget.begin_root();
+        for _ in 0..2 {
+            budget.begin_face(128, [(7, first), (8, second)]);
+            assert!(!budget.repeats(first) && !budget.is_past_fixed_limits());
+            budget.containment().charge(usize::MAX).unwrap();
+        }
+        assert_eq!(budget.containment.get(), 0);
+
+        // Building the root again does not count as the file's repetition.
+        budget.rewind_root();
+        for _ in 0..2 {
+            budget.begin_face(1, [(7, first)]);
+            assert!(!budget.repeats(first));
+        }
+        budget.begin_root();
+        budget.begin_face(1, [(7, first), (8, second)]);
+        assert!(budget.repeats(first) && !budget.repeats(second));
+        budget.containment().charge(5).unwrap();
+        assert_eq!(budget.containment.get(), 5);
+
+        // A face found to exceed the limits pays for what it did before.
+        budget.begin_face(1, [(8, second)]);
+        budget.containment().charge(3).unwrap();
+        assert_eq!(budget.containment.get(), 5);
+        budget.exceed_fixed_limits().unwrap();
+        assert!(budget.is_past_fixed_limits());
+        assert_eq!(budget.containment.get(), 8);
+        budget.begin_face(129, []);
+        assert!(budget.is_past_fixed_limits());
+        assert!(budget.containment().charge(clamped(limit)).is_err());
+    }
+
+    #[test]
+    fn allowances_grow_with_the_file() {
         let small = FaceBoundBudget::new(10);
         assert_eq!(small.max_bounds_per_face(), MIN_FACE_BOUND_ALLOWANCE);
         assert_eq!(FaceBoundBudget::new(9_000).max_bounds_per_face(), 3_000);
@@ -482,7 +736,7 @@ mod tests {
 
         let allowance = small.remaining_sampling();
         assert_eq!(
-            allowance,
+            allowance as u64,
             SAMPLING_BASE_WORK + 10 * SAMPLING_WORK_PER_ENTITY
         );
         small.charge_sampling(allowance).unwrap();
@@ -493,19 +747,25 @@ mod tests {
             IoError::LimitExceeded { actual, limit, .. } if actual == limit + 1
         ));
 
-        let work = small.containment();
+        let limit = small.containment_allowance();
         assert_eq!(
-            work.limit,
+            limit,
             CONTAINMENT_BASE_WORK + 10 * CONTAINMENT_WORK_PER_ENTITY
         );
-        work.charge(work.limit).unwrap();
+        let work = small.containment();
+        work.charge(clamped(limit)).unwrap();
         assert!(work.charge(1).is_err());
         // Every meter of an import draws on the one allowance.
         assert!(small.containment().charge(0).is_err());
         assert!(small.containment().charge(usize::MAX).is_err());
 
-        let huge = FaceBoundBudget::new(usize::MAX);
-        assert_eq!(huge.remaining_sampling(), MAX_SAMPLING_WORK);
-        assert_eq!(huge.containment().limit, MAX_CONTAINMENT_WORK);
+        // Counts pass 32 bits, the width of `usize` in the browser module.
+        let huge = FaceBoundBudget::new(3_000_000);
+        assert_eq!(huge.remaining_sampling() as u64, MAX_SAMPLING_WORK);
+        assert!(huge.containment_allowance() > u64::from(u32::MAX));
+        assert_eq!(
+            FaceBoundBudget::new(usize::MAX).containment_allowance(),
+            u64::MAX
+        );
     }
 }
