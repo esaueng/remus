@@ -1806,6 +1806,46 @@ fn a_window_beside_a_corner_or_a_far_arcs_circle_is_kept() {
     let to = Point3::new(0.999_949_998_749_937_5, 0.01, 0.0);
     held(clip(&two, start, end), start, to);
     held(clip(&two, end, start), to, start);
+    // A side nearly straight, on a circle of radius 2e7 whose numbers round by
+    // more than a quarter of the tolerance, 0.02 from the section.
+    let flat = circle(-19_999_999.999_999_974, 0.0, 2e7);
+    let half = std::f64::consts::FRAC_PI_2;
+    let two = [(circle(0.0, 0.0, 1.0), -half, half), (flat, 5e-8, -5e-8)];
+    let (start, end) = (
+        Point3::new(0.02, 0.9997, 0.0),
+        Point3::new(0.03, 0.9997, 0.0),
+    );
+    let to = Point3::new(0.024_493_060_241_626_3, 0.9997, 0.0);
+    held(clip(&two, start, end), start, to);
+    held(clip(&two, end, start), to, start);
+}
+
+/// How far a window's end lies past an arc is known no better than the arc's
+/// own numbers place it: one 1.01e-7 past the rim of a circle of radius 6.4e6
+/// read as 9.97e-8 past it, within the tolerance (re-check of #2924).
+#[test]
+fn a_windows_end_past_a_wide_rim_is_read_with_the_rims_rounding() {
+    use crate::builder::classify_2d::PlanarLoopEdge;
+    use remus_math::vec::Point2;
+    let rim = MaterialLoop {
+        poly: Vec::new(),
+        straight: Vec::new(),
+        line_band: 1e-7,
+        exact: Some(vec![PlanarLoopEdge::Circle {
+            center: Point2::new(6_030_310.936_010_791, 2_096_072.653_392_782_4),
+            radius: 6_384_212.602_449_295,
+            sense: 1.0,
+        }]),
+    };
+    let out = Point2::new(-9.541_200_190_589_808e-8, -3.316_420_830_079_318_4e-8);
+    let on = Point2::new(0.0, 0.0);
+    let inside = Point2::new(0.016_489_801_004_535_78, 0.005_731_681_386_293_682);
+    for (a, b) in [(out, inside), (inside, out)] {
+        assert!(!rim.holds_window(a, b, 1e-15));
+    }
+    for (a, b) in [(on, inside), (inside, on)] {
+        assert!(rim.holds_window(a, b, 1e-15));
+    }
 }
 
 /// A side cut from a circle of radius 1e10 is placed by numbers that round by

@@ -4450,9 +4450,12 @@ impl MaterialLoop {
         let Some(edges) = self.exact.as_ref().filter(|_| slack <= self.line_band) else {
             return false;
         };
+        let reach = self.line_band - slack;
+        let band = EXACT_ARC_BAND_FACTOR * self.line_band + slack;
         // An arc is read from its centre and radius, whose rounding places it:
         // by 2e-6 for a side cut from a circle of radius 1e10. A window is not
-        // held to one placed no better than a quarter of the tolerance.
+        // held to one placed no better than a quarter of the tolerance, unless
+        // it runs clear of that arc.
         let placed = |edge: &PlanarLoopEdge| match edge {
             PlanarLoopEdge::Segment(..) => 0.0,
             PlanarLoopEdge::Arc { center, radius, .. }
@@ -4460,14 +4463,14 @@ impl MaterialLoop {
                 4.0 * f64::EPSILON * (radius + center.x().abs().max(center.y().abs()))
             }
         };
-        if edges
-            .iter()
-            .any(|edge| placed(edge) > 0.25 * self.line_band)
-        {
+        let in_doubt = |edge: &PlanarLoopEdge| {
+            let clear = 2.0f64.mul_add(placed(edge), band);
+            placed(edge) > 0.25 * self.line_band
+                && segment_to_loop_edge_distance(a, b, *edge, clear) <= clear
+        };
+        if edges.iter().any(in_doubt) {
             return false;
         }
-        let reach = self.line_band - slack;
-        let band = EXACT_ARC_BAND_FACTOR * self.line_band + slack;
         // How long a stretch the edge's direction at a crossing is known over:
         // a circle's is read from half the chord it cuts off.
         let extent = |edge: PlanarLoopEdge, sine: f64| match edge {
@@ -4520,10 +4523,12 @@ impl MaterialLoop {
             && [a, b].into_iter().all(|end| {
                 self.exact_side_clear_of(end, reach, reach)
                     .unwrap_or_else(|| {
-                        edges
-                            .iter()
-                            .any(|&edge| point_to_loop_edge_distance(end, edge) <= reach)
-                            || self.side_beside(end, reach, slack) == Some(true)
+                        // Each bound is several times what the numbers really
+                        // move, so the larger covers both.
+                        edges.iter().any(|edge| {
+                            point_to_loop_edge_distance(end, *edge)
+                                <= self.line_band - placed(edge).max(slack)
+                        }) || self.side_beside(end, reach, slack) == Some(true)
                     })
             })
             && edges.iter().all(|&edge| {
