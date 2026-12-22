@@ -944,3 +944,78 @@ fn winding_rims_and_an_independent_disc() {
         assert_eq!(holes, [0, 1], "one disc and one two-rim band");
     }
 }
+
+/// The same mixed section with a third block entirely inside the tube.
+/// Its centre lies on the generating circle and its half-diagonal is
+/// sqrt(3)/4 of the tube radius. Neither remaining piece may be changed.
+#[test]
+fn winding_rims_do_not_restore_a_swallowed_block() {
+    let case = chain_case();
+    let t = case.torus;
+    let at = |x: f64, y: f64, z: f64| Frame {
+        origin: [0, 1, 2].map(|i| t.origin[i] + x * t.x[i] + y * t.y[i] + z * t.z[i]),
+        ..t
+    };
+    let h = case.minor / 4.0;
+    let angle = 65_f64.to_radians();
+    let inside = at(
+        case.major * angle.cos() - h,
+        case.major * angle.sin() - h,
+        -h,
+    );
+    let back = at(-6.0, -4.0, -2.0);
+    let boxes = [(case.boxf, case.size), (back, [2.1, 8.0, 4.0])];
+    let want: f64 = boxes
+        .iter()
+        .map(|&(frame, dims)| {
+            dims.iter().product::<f64>() - torus_in_box(t, case.major, case.minor, frame, dims)
+        })
+        .sum();
+    let exact = OperationContext::new()
+        .with_touching_results(true)
+        .with_fallback(FallbackPolicy::ExactOnly);
+    let mut topo = Topology::new();
+    let [a, b, cube] = [boxes[0], boxes[1], (inside, [2.0 * h; 3])].map(|(frame, [x, y, z])| {
+        let block = make_box(&mut topo, x, y, z).unwrap();
+        transform_solid(&mut topo, block, &frame.matrix()).unwrap();
+        block
+    });
+    let pair = boolean_with_context(&mut topo, BooleanOp::Fuse, a, b, &exact)
+        .unwrap()
+        .solid;
+    let blank = boolean_with_context(&mut topo, BooleanOp::Fuse, pair, cube, &exact)
+        .unwrap()
+        .solid;
+    let tool = make_torus(&mut topo, case.major, case.minor, 32).unwrap();
+    transform_solid(&mut topo, tool, &t.matrix()).unwrap();
+    // No exact containment certificate for the cube in this nonconvex tool.
+    // The permissive path can resolve it, unless its mesh exceeds the limit.
+    let refused = boolean_with_context(&mut topo, BooleanOp::Cut, blank, tool, &exact);
+    assert!(matches!(
+        refused,
+        Err(remus_operations::OperationsError::ExactOnlyUnattainable { .. })
+    ));
+    let fine =
+        OperationContext::new().with_fallback(FallbackPolicy::AllowApproximate { budget: 0.001 });
+    let limited = boolean_with_context(&mut topo, BooleanOp::Cut, blank, tool, &fine);
+    assert!(
+        matches!(&limited, Err(remus_operations::OperationsError::InvalidInput { reason }) if reason.contains("work limit")),
+        "{limited:?}"
+    );
+    let permissive = OperationContext::new();
+    let cut = boolean_with_context(&mut topo, BooleanOp::Cut, blank, tool, &permissive).unwrap();
+    assert!(matches!(
+        cut.quality,
+        remus_operations::boolean::BooleanQuality::Approximate { .. }
+    ));
+    assert!(validate_solid(&topo, cut.solid).unwrap().is_valid());
+    for got in [
+        mass_properties(&topo, cut.solid).unwrap().mass,
+        solid_volume(&topo, cut.solid, 0.01).unwrap(),
+    ] {
+        assert!((got - want).abs() < 5e-4, "{got} for {want}");
+    }
+    assert!(is_watertight(
+        &tessellate_solid(&topo, cut.solid, 0.01).unwrap()
+    ));
+}
