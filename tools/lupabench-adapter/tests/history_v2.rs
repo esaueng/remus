@@ -153,6 +153,20 @@ fn a_turn_starts_at_the_sketch_plane_and_is_right_handed() {
 }
 
 #[test]
+fn an_axis_direction_rounded_from_a_unit_vector_moves_nothing_along_it() {
+    // Far along the axis, a rounding error of the direction would lift the
+    // turned sketch by 1e-5.
+    let mut ring = revolve(&[rect(3.0, 1.0, 5.0, 2.0)], "new", FRAC_PI_2, PI);
+    ring["axis"] = json!({"origin": [0, 0, 10_000], "direction": [0, 0, 1.000_000_000_5]});
+    assert_body(
+        &body(&json!([ring])),
+        4.0 * PI,
+        [-5.0, 0.0, 1.0],
+        [0.0, 5.0, 2.0],
+    );
+}
+
+#[test]
 fn a_full_turn_of_a_half_disc_is_a_ball() {
     let half = json!({"segments": [
         {"type": "arc", "start": [0, -2], "end": [0, 2], "center": [0, 0], "radius": 2, "ccw": true},
@@ -187,6 +201,27 @@ fn a_ring_bulges_past_its_edges_only_where_it_has_material() {
         [-5.0, 0.0, -1.0],
         [5.0, 5.0, 1.0],
     );
+}
+
+#[test]
+fn a_huge_ring_that_barely_tilts_has_the_box_of_its_tilt() {
+    // Tilted 8e-10 rad, a ring 1e7 across still rises 8e-3 at its far side.
+    let (tilt, toward) = (8e-10_f64, PI / 32.0);
+    let level = [toward.cos(), toward.sin()];
+    let axis = [tilt.sin() * level[0], tilt.sin() * level[1], tilt.cos()];
+    let out = [tilt.cos() * level[0], tilt.cos() * level[1], -tilt.sin()];
+    let normal = [level[1], -level[0], 0.0];
+    let mut ring = revolve(&[circle(1e7, 0.0, 10.0)], "new", 0.0, TAU);
+    ring["axis"]["direction"] = json!(axis);
+    ring["profiles"][0]["frame"] = json!({"origin": [0, 0, 0], "x": out, "y": axis, "z": normal});
+    let mut line = request("lupabench.history/2", &json!([ring]));
+    line["options"]["mesh"] = json!(false);
+    let Response::Ok { body } = handle_line(&line.to_string()) else {
+        panic!("no body")
+    };
+    let reach = 1e7_f64.mul_add(tilt.sin(), 10.0);
+    assert!((body.bbox.max[2] - reach).abs() < 1e-8, "{:?}", body.bbox);
+    assert!((body.bbox.min[2] + reach).abs() < 1e-8, "{:?}", body.bbox);
 }
 
 #[test]
@@ -382,6 +417,37 @@ fn an_edge_kept_in_pieces_is_named_by_its_own_centre() {
     );
 }
 
+#[test]
+fn walls_are_one_face_only_as_far_as_they_lie_on_one_surface() {
+    // The outline has a point at (100, 100). On a straight run the two walls
+    // are one, and so are their top edges. Off it by 5e-5 at the far end,
+    // the walls turn by less than any angle told apart at the point itself,
+    // but they are two, and the point names two edges.
+    let part = |end: f64| {
+        json!([extrude(
+            &polygon(&[
+                [0.0, 0.0],
+                [200.0, 0.0],
+                [200.0, end],
+                [100.0, 100.0],
+                [0.0, 100.0]
+            ]),
+            "new",
+            0.0,
+            10.0
+        )])
+    };
+    let point = json!({"type": "through", "point": [100, 100, 10]});
+    let (edges, length) = named(&part(100.0), &point).unwrap();
+    assert_eq!(edges.len(), 2);
+    assert!((length - 200.0).abs() < 1e-9, "{length}");
+    let Err(Refusal::Refused { stage, reason }) = named(&part(100.000_05), &point) else {
+        panic!("a bent wall was read as one face")
+    };
+    assert_eq!(stage, "select");
+    assert!(reason.contains("ambiguous"), "{reason}");
+}
+
 /// A strip 5 high whose top outline turns by `turn` at (10, 10).
 fn bent_strip(turn: f64) -> Value {
     let end = [10.0 + 10.0 * turn.cos(), 10.0 + 10.0 * turn.sin()];
@@ -512,6 +578,20 @@ fn version_1_has_no_version_2_features() {
         handle_line(&line.to_string()),
         Response::Ok { .. }
     ));
+}
+
+#[test]
+fn a_field_a_feature_does_not_have_is_ignored() {
+    let mut plain = block();
+    plain["edges"] = json!([{"type": "future"}]);
+    for format in ["lupabench.history/1", "lupabench.history/2"] {
+        let line = request(format, &json!([plain]));
+        let answer = handle_line(&line.to_string());
+        assert!(matches!(answer, Response::Ok { .. }), "{answer:?}");
+    }
+    let mut round = fillet(1.0, &json!([{"type": "all"}]));
+    round["profiles"] = profiles(&flat(), &[json!({"segments": [{"type": "future"}]})]);
+    assert!(body(&json!([block(), round])).valid);
 }
 
 #[test]

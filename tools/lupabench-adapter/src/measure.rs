@@ -164,24 +164,22 @@ fn turning_points(surface: &FaceSurface, d: Vec3) -> Vec<Point3> {
     match surface {
         FaceSurface::Sphere(s) => vec![s.center() + d * s.radius(), s.center() + d * -s.radius()],
         FaceSurface::Torus(t) => {
-            let across = d - t.z_axis() * d.dot(t.z_axis());
-            let tube = d * t.minor_radius();
-            let on = |outward: Vec3| {
-                let ring = outward * t.major_radius();
-                [ring + tube, ring - tube, tube - ring, -ring - tube].map(|v| t.center() + v)
+            // The part of `d` across the axis. As two products it keeps its
+            // digits when the axis is within rounding of `d`.
+            let across = t.z_axis().cross(d.cross(t.z_axis()));
+            // Along the axis itself the torus is extreme on two whole
+            // circles, and any point of them will do: a face that holds only
+            // part of one has edges across the tube that reach as far.
+            let outward = if across.length() > 0.0 {
+                across * (1.0 / across.length())
+            } else {
+                let (sin, cos) = 1.0_f64.sin_cos();
+                t.x_axis() * cos + t.y_axis() * sin
             };
-            match across.normalize() {
-                Ok(outward) if across.length() > 1e-9 => on(outward).to_vec(),
-                // Along the axis the torus is extreme on two whole circles.
-                // Where a face holds only part of one, edges across the tube
-                // reach as far, so a few points of each circle are enough.
-                _ => (0..32)
-                    .flat_map(|i| {
-                        let (sin, cos) = (TAU * f64::from(i) / 32.0).sin_cos();
-                        on(t.x_axis() * cos + t.y_axis() * sin)
-                    })
-                    .collect(),
-            }
+            let (ring, tube) = (outward * t.major_radius(), d * t.minor_radius());
+            [ring + tube, ring - tube, tube - ring, -ring - tube]
+                .map(|v| t.center() + v)
+                .to_vec()
         }
         FaceSurface::Plane { .. }
         | FaceSurface::Cylinder(_)

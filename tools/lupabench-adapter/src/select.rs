@@ -58,6 +58,9 @@ const SAME_SURFACE: Tolerance = Tolerance {
     angular: 1e-9,
     relative: 1e-10,
 };
+/// Steps along each edge of a face when asking whether it lies on another
+/// face's surface.
+const BOUNDARY_SAMPLES: u32 = 8;
 /// Chords per spline edge for its length and centre (then twice as many, to
 /// extrapolate from).
 const CHORDS: u32 = 512;
@@ -294,25 +297,62 @@ fn carrier(surface: &FaceSurface) -> Option<FaceSurface> {
     }
 }
 
+/// How far `p` lies from `surface`.
+fn off(surface: &FaceSurface, p: Point3) -> f64 {
+    if let FaceSurface::Plane { normal, d } = surface {
+        return (along(p, *normal) - d).abs() / normal.length();
+    }
+    surface
+        .project_point(p)
+        .and_then(|(u, v)| surface.evaluate(u, v))
+        .map_or(f64::INFINITY, |on| (on - p).length())
+}
+
+/// Whether the whole boundary of `face` lies on `surface`.
+fn lies_on(topo: &Topology, face: FaceId, surface: &FaceSurface) -> Result<bool, Refusal> {
+    let face = topo.face(face).map_err(refuse)?;
+    for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+        for used in topo.wire(wire).map_err(refuse)?.edges() {
+            let edge = topo.edge(used.edge()).map_err(refuse)?;
+            let p0 = topo.vertex(edge.start()).map_err(refuse)?.point();
+            let p1 = topo.vertex(edge.end()).map_err(refuse)?.point();
+            let (t0, t1) = edge.domain_with_endpoints(p0, p1);
+            for i in 0..=BOUNDARY_SAMPLES {
+                let t = (t1 - t0).mul_add(f64::from(i) / f64::from(BOUNDARY_SAMPLES), t0);
+                if off(surface, edge.curve().evaluate_with_endpoints(t, p0, p1)) > TIE {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Whether two faces that share the point `p` lie on one surface, facing the
-/// same way.
+/// same way. Nearly the same is not enough: two walls that bend by less than
+/// can be measured at the edge between them still part further along, so each
+/// face must lie on the other's surface as far as it reaches.
 fn one_surface(topo: &Topology, a: FaceId, b: FaceId, p: Point3) -> Result<bool, Refusal> {
     if angle(outward(topo, a, p)?, outward(topo, b, p)?) > PARALLEL {
         return Ok(false);
     }
-    let (a, b) = (
+    let (sa, sb) = (
         topo.face(a).map_err(refuse)?.surface(),
         topo.face(b).map_err(refuse)?.surface(),
     );
-    Ok(match (a, b) {
-        // They share a point and a normal there.
+    if let (FaceSurface::Nurbs(sa), FaceSurface::Nurbs(sb)) = (sa, sb)
+        && sa == sb
+    {
+        return Ok(true);
+    }
+    let (Some(sa), Some(sb)) = (carrier(sa), carrier(sb)) else {
+        return Ok(false);
+    };
+    let alike = match (&sa, &sb) {
         (FaceSurface::Plane { .. }, FaceSurface::Plane { .. }) => true,
-        (FaceSurface::Nurbs(a), FaceSurface::Nurbs(b)) if a == b => true,
-        _ => match (carrier(a), carrier(b)) {
-            (Some(a), Some(b)) => surfaces_equivalent(&a, &b, &SAME_SURFACE),
-            _ => false,
-        },
-    })
+        _ => surfaces_equivalent(&sa, &sb, &SAME_SURFACE),
+    };
+    Ok(alike && lies_on(topo, a, &sb)? && lies_on(topo, b, &sa)?)
 }
 
 /// One sharp edge: the pieces the kernel keeps it in.
@@ -649,7 +689,7 @@ fn position(p: &P3) -> Result<Point3, Refusal> {
 fn unit(d: &P3) -> Result<Vec3, Refusal> {
     let v = Vec3::new(d[0], d[1], d[2]);
     if (v.length() - 1.0).abs() <= PARALLEL {
-        Ok(v)
+        v.normalize().map_err(refuse)
     } else {
         Err(refuse(format!("direction {d:?} is not a unit vector")))
     }

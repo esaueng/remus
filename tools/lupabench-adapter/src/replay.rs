@@ -330,18 +330,22 @@ fn prism(
 }
 
 /// `frame` turned by `angle` about `axis`.
-fn turned(frame: &Frame, axis: &Axis, angle: f64) -> Frame {
+fn turned(frame: &Frame, axis: &Axis, angle: f64) -> Result<Frame, Refusal> {
     let (sin, cos) = angle.sin_cos();
-    let k = vec(axis.direction);
+    // The direction is a unit vector only to rounding, which would shift the
+    // frame along the axis by that much of its distance from the origin.
+    let k = vec(axis.direction)
+        .normalize()
+        .map_err(|e| Refusal::at("revolve", e))?;
     let turn = |v: Vec3| v * cos + k.cross(v) * sin + k * (k.dot(v) * (1.0 - cos));
     let coordinates = |v: Vec3| [v.x(), v.y(), v.z()];
     let centre = vec(axis.origin);
-    Frame {
+    Ok(Frame {
         origin: coordinates(centre + turn(vec(frame.origin) - centre)),
         x: coordinates(turn(vec(frame.x))),
         y: coordinates(turn(vec(frame.y))),
         z: coordinates(turn(vec(frame.z))),
-    }
+    })
 }
 
 /// The turn of one placed profile about `axis`.
@@ -355,7 +359,7 @@ fn turning(
     let frame = if from == 0.0 {
         placed.frame
     } else {
-        turned(&placed.frame, axis, from)
+        turned(&placed.frame, axis, from)?
     };
     let face = sketch(topo, placed, &frame, 0.0)?;
     let [x, y, z]: P3 = axis.origin;

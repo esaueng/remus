@@ -118,6 +118,16 @@ fn unknown_format(format: &str) -> Response {
     }
 }
 
+/// The members of an array, or none for anything else.
+fn items(value: Option<&Value>) -> &[Value] {
+    value.and_then(Value::as_array).map_or(&[], Vec::as_slice)
+}
+
+/// The `type` an object names.
+fn kind(value: &Value) -> Option<&str> {
+    value.get("type").and_then(Value::as_str)
+}
+
 /// The first feature, segment or edge selector `type` in `features` this
 /// adapter does not replay, with what it types; `known` are the feature
 /// types of the history's format. Parts of the history that are not shaped
@@ -125,48 +135,36 @@ fn unknown_format(format: &str) -> Response {
 /// malformed.
 fn unknown_type(features: &[Value], known: &[&str]) -> Option<(&'static str, String)> {
     for feature in features {
-        match feature.get("type").and_then(Value::as_str) {
-            Some(name) if !known.contains(&name) => return Some(("feature", name.to_owned())),
-            _ => {}
-        }
-        for selector in feature
-            .get("edges")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
+        let name = kind(feature);
+        if let Some(name) = name
+            && !known.contains(&name)
         {
-            match selector.get("type").and_then(Value::as_str) {
-                Some("all" | "through" | "nearest" | "parallel" | "extreme" | "face") | None => {}
-                Some(other) => return Some(("edge selector", other.to_owned())),
+            return Some(("feature", name.to_owned()));
+        }
+        // Only the fields a feature has are read: any other is ignored,
+        // whatever it holds.
+        if let Some("fillet" | "chamfer") = name {
+            for selector in items(feature.get("edges")) {
+                match kind(selector) {
+                    Some("all" | "through" | "nearest" | "parallel" | "extreme" | "face")
+                    | None => {}
+                    Some(other) => return Some(("edge selector", other.to_owned())),
+                }
             }
+            continue;
         }
-        for placed in feature
-            .get("profiles")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
+        for placed in items(feature.get("profiles")) {
             let Some(profile) = placed.get("profile") else {
                 continue;
             };
-            let loops = profile.get("outer").into_iter().chain(
-                profile
-                    .get("holes")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten(),
-            );
-            for l in loops {
-                for segment in l
-                    .get("segments")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                {
-                    match segment.get("type").and_then(Value::as_str) {
-                        Some("line" | "arc" | "circle") | None => {}
-                        Some(other) => return Some(("segment", other.to_owned())),
-                    }
+            let loops = profile
+                .get("outer")
+                .into_iter()
+                .chain(items(profile.get("holes")));
+            for segment in loops.flat_map(|l| items(l.get("segments"))) {
+                match kind(segment) {
+                    Some("line" | "arc" | "circle") | None => {}
+                    Some(other) => return Some(("segment", other.to_owned())),
                 }
             }
         }
