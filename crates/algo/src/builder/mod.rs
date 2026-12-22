@@ -1762,7 +1762,11 @@ fn select_fuse_n(
         }
     }
 
+    // As a pairwise fuse does: reversing every hole alike is right only where
+    // the splitter wound them alike, and it can wind each of a frustum's
+    // holes its own way.
     orient_selected_fuse_analytic_holes(topo, &sub_faces, &selected);
+    builder_solid::orient_revolved_face_wires(topo, &selected)?;
     Ok(NwaySelection {
         selected,
         lineage: nway_lineage,

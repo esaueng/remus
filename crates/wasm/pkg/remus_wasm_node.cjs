@@ -6775,8 +6775,10 @@ class RemusKernel {
      * Move a supported face selection through exact neighbor re-limitation.
      *
      * The qualified domain includes coherent planar groups, holed planar
-     * supports with incident analytic fillet bands, and inward coaxial bore
-     * walls. Returns a new solid handle (`u32`).
+     * supports with incident analytic fillet bands, bore walls and full-turn
+     * boss walls (moved radially along their outward normal), and one planar
+     * face moved until it is flush with the face it reaches, which then
+     * become one. Returns a new solid handle (`u32`).
      *
      * # Errors
      *
@@ -6856,7 +6858,7 @@ class RemusKernel {
     /**
      * Move faces with construction history.
      *
-     * Planar re-limitation and coaxial bore moves include edge and vertex
+     * Planar re-limitation and coaxial bore and boss moves include edge and vertex
      * history. Blend moves retain copy-derived history or a complete, unique
      * boundary correspondence anchored on construction face identities.
      * Ambiguous reconstructed boundaries retain faces-only history.

@@ -1689,6 +1689,47 @@ pub fn wire_axial_range(
     Ok((lo, hi))
 }
 
+/// How close the loops of `cap` other than `rim_loop` come to a rim's axis,
+/// when that is nearer than a contact circle of `radius` that has widened the
+/// rim's loop (`widening`), or farther out than one that has shrunk it.
+///
+/// A rim is measured against the cap the caller handed in, and by the time it
+/// is assembled an earlier rim of the same call may have moved another loop of
+/// that cap towards it: two bores whose chamfers each clear the other bore can
+/// still cross each other. Loops that meet to within the vertex tolerance are
+/// left to the checks on the result.
+///
+/// # Errors
+///
+/// Returns [`BlendError`] if a topology lookup fails or an edge has no
+/// parameter range to measure over.
+pub fn crossed_cap_loop(
+    topo: &Topology,
+    cap: FaceId,
+    rim_loop: WireId,
+    (origin, axis): (Point3, Vec3),
+    radius: f64,
+    widening: bool,
+) -> Result<Option<f64>, BlendError> {
+    let linear = remus_math::tolerance::Tolerance::new().linear;
+    let face = topo.face(cap)?;
+    for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+        if wire == rim_loop {
+            continue;
+        }
+        let reach = wire_radial_extremum(topo, wire, origin, axis, widening)?;
+        let crossed = if widening {
+            reach < radius - linear
+        } else {
+            reach > radius + linear
+        };
+        if crossed {
+            return Ok(Some(reach));
+        }
+    }
+    Ok(None)
+}
+
 /// The extremal radial distance from the axis line to a whole wire: the
 /// minimum when `want_min`, otherwise the maximum.
 ///
