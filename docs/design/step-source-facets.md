@@ -26,6 +26,17 @@ entity types determine support independently of the header schema label.
   naming triangulated faces directly. Both ordinary and complex triangulated
   faces use one-based indices. An empty point index list selects direct
   indexing. An explicit list maps local indices into a coordinate list.
+* A bare file may omit product records only for one unambiguous body
+  with no other shape representations. If a product, formation, definition,
+  product shape or product context is declared, the reader requires the
+  complete ownership chain. A single shape definition representation must
+  link the tessellated representation (directly or through a placement-only
+  shape) to a product definition shape. That shape must reference the
+  product definition, whose formation must reference the product. Both
+  ordinary and specified-source formations are supported. Each role has
+  one record, including one product context and one definition context
+  with resolved application contexts. Shape aspects must refer to that
+  same product shape. They cannot stand in for a product definition.
 * Strips alternate winding even across repeated indices. The report counts
   repeated-index strip entries that emit no face. A face consisting entirely
   of such entries is refused. Fans keep their first vertex. Shading normals
@@ -49,6 +60,9 @@ orientation predicates to check intersections beyond shared edges and
 vertices. It stops after four times the entity budget in candidate pairs.
 The indexed mesh preflight also bounds generated topology. Source triangles
 must resolve above the linear tolerance and enclose positive signed volume.
-After insertion, the kernel validates the solid and independently measures
-area and volume. A disagreement beyond the accumulation roundoff budget
+After insertion, the reader validates the solid and walks its shell coedges.
+It projects each triangle's local vector area onto its stored plane normal
+and measures signed volume about the same source vertex used before
+insertion. This keeps large world coordinates out of the area products.
+A disagreement beyond the accumulation roundoff budget
 rolls the import back.

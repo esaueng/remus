@@ -162,10 +162,6 @@ fn auxiliary(name: &str) -> bool {
         name,
         "APPLICATION_CONTEXT"
             | "APPLICATION_PROTOCOL_DEFINITION"
-            | "PRODUCT_CONTEXT"
-            | "PRODUCT_DEFINITION_CONTEXT"
-            | "PRODUCT_DEFINITION_FORMATION"
-            | "PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE"
             | "PRODUCT_CATEGORY"
             | "PRODUCT_CATEGORY_RELATIONSHIP"
             | "PRODUCT_RELATED_PRODUCT_CATEGORY"
@@ -231,7 +227,7 @@ struct Index {
     mapped: HashSet<u64>,
     shapes: Vec<u64>,
     supplemental: HashSet<u64>,
-    products: HashSet<String>,
+    product_records: HashMap<String, u64>,
 }
 
 fn drawing(index: &mut Index, s: &str, limits: ImportLimits) -> Result<()> {
@@ -276,9 +272,17 @@ fn index_entities(map: &Entities<'_>, limits: ImportLimits) -> Result<Index> {
                     drawing(&mut index, rep, limits)?;
                 }
             }
-            "PRODUCT" | "PRODUCT_DEFINITION" | "PRODUCT_DEFINITION_SHAPE" => {
-                if !index.products.insert(name) {
-                    return Err(unsupported("multiple products"));
+            "PRODUCT"
+            | "PRODUCT_DEFINITION"
+            | "PRODUCT_DEFINITION_SHAPE"
+            | "PRODUCT_CONTEXT"
+            | "PRODUCT_DEFINITION_CONTEXT"
+            | "PRODUCT_DEFINITION_FORMATION"
+            | "PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE" => {
+                // Both formation subtypes occupy the same place in the chain.
+                let role = name.trim_end_matches("_WITH_SPECIFIED_SOURCE");
+                if index.product_records.insert(role.to_owned(), id).is_some() {
+                    return Err(unsupported("multiple product records for one role"));
                 }
             }
             "TESSELLATED_SHAPE_REPRESENTATION" => {
@@ -365,6 +369,48 @@ fn annotation_sets(map: &Entities<'_>, index: &mut Index, limits: ImportLimits) 
     Ok(())
 }
 
+// The presence of any product record commits the file to a complete,
+// unique chain. Each hop must reach the record indexed for that role.
+fn product_shape(map: &Entities<'_>, index: &Index) -> Result<Option<u64>> {
+    let records = &index.product_records;
+    if records.is_empty() {
+        return Ok(None);
+    }
+    let &shape = records
+        .get("PRODUCT_DEFINITION_SHAPE")
+        .ok_or_else(|| unsupported("missing product shape"))?;
+    let resolve = |slot: &str, role: &str| {
+        let id = reference(slot)?;
+        if records.get(role) != Some(&id) {
+            return Err(unsupported("unresolved product ownership"));
+        }
+        entity(map, id)
+    };
+    let [_, _, definition] = fields(attrs(entity(map, shape)?))?;
+    let [_, _, formation, context] = fields(attrs(resolve(definition, "PRODUCT_DEFINITION")?))?;
+    let formation = resolve(formation, "PRODUCT_DEFINITION_FORMATION")?;
+    let product = if formation
+        .type_str()
+        .eq_ignore_ascii_case("PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE")
+    {
+        fields::<4>(attrs(formation))?[2]
+    } else {
+        fields::<3>(attrs(formation))?[2]
+    };
+    let [_, _, _, contexts] = fields(attrs(resolve(product, "PRODUCT")?))?;
+    let [product_context] = fields(inner(contexts)?)?;
+    for (slot, role) in [
+        (context, "PRODUCT_DEFINITION_CONTEXT"),
+        (product_context, "PRODUCT_CONTEXT"),
+    ] {
+        let [_, application, _] = fields(attrs(resolve(slot, role)?))?;
+        if kind(entity(map, reference(application)?)?) != "APPLICATION_CONTEXT" {
+            return Err(unsupported("product application context"));
+        }
+    }
+    Ok(Some(shape))
+}
+
 // A shape-aspect property may refer to an auxiliary shell also listed as
 // constructive geometry. A product shape or an occurrence may not use it.
 fn check_shapes(
@@ -374,6 +420,10 @@ fn check_shapes(
     ctx: u64,
     limits: ImportLimits,
 ) -> Result<()> {
+    let owner_shape = product_shape(map, index)?;
+    if owner_shape.is_none() && !index.shapes.is_empty() {
+        return Err(unsupported("additional shapes without a product"));
+    }
     let mut frames = HashSet::new();
     let mut aliases = HashSet::new();
     for &id in &index.shapes {
@@ -394,20 +444,49 @@ fn check_shapes(
         }
     }
     let mut product = None;
+    let mut properties = HashSet::new();
+
     let mut linked = HashSet::new();
     let mut constructive = HashSet::new();
     for e in map.values() {
         match kind(e).as_str() {
+            "SHAPE_ASPECT" => {
+                let [_, _, shape, _] = fields(attrs(e))?;
+                if Some(reference(shape)?) != owner_shape {
+                    return Err(unsupported("unrelated shape aspect"));
+                }
+            }
+            "PRODUCT_RELATED_PRODUCT_CATEGORY" => {
+                let [_, _, members] = fields(attrs(e))?;
+                let [member] = fields(inner(members)?)?;
+                if index.product_records.get("PRODUCT") != Some(&reference(member)?) {
+                    return Err(unsupported("unrelated product category"));
+                }
+            }
             "SHAPE_DEFINITION_REPRESENTATION" => {
                 let [definition, rep] = fields(attrs(e))?;
                 let id = reference(rep)?;
-                let owner = entity(map, reference(definition)?)?;
-                if kind(owner) == "PRODUCT_DEFINITION_SHAPE" {
+                let owner = reference(definition)?;
+                if Some(owner) == owner_shape {
                     if product.replace(id).is_some() {
                         return Err(unsupported("multiple product shapes"));
                     }
-                } else if kind(owner) != "PROPERTY_DEFINITION" || !aliases.contains(&id) {
-                    return Err(unsupported("unresolved shape definition"));
+                } else {
+                    if !aliases.contains(&id) || owner_shape.is_none() {
+                        return Err(unsupported("unresolved shape definition"));
+                    }
+                    // Check shared properties once. The scan checks every
+                    // aspect against the unique product shape separately.
+                    if properties.insert(owner) {
+                        let property = entity(map, owner)?;
+                        if kind(property) != "PROPERTY_DEFINITION" {
+                            return Err(unsupported("shape alias owner"));
+                        }
+                        let [_, _, aspect] = fields(attrs(property))?;
+                        if kind(entity(map, reference(aspect)?)?) != "SHAPE_ASPECT" {
+                            return Err(unsupported("shape alias aspect"));
+                        }
+                    }
                 }
             }
             "SHAPE_REPRESENTATION_RELATIONSHIP" => {
@@ -447,7 +526,7 @@ fn check_shapes(
             _ => {}
         }
     }
-    if (index.products.contains("PRODUCT_DEFINITION_SHAPE") && product.is_none())
+    if (owner_shape.is_some() && product.is_none())
         || product.is_some_and(|p| p != part.representation && !linked.contains(&p))
         || !index.mapped.is_subset(&index.drawing_items)
     {

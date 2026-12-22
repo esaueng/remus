@@ -317,3 +317,186 @@ fn translated_source_and_extreme_scales() {
     refuse(&file().replace(".MILLI.", ".PICO."));
     refuse(&file().replace("2.,0.", "1.E-400,0."));
 }
+
+// Two rings in counterclockwise order as viewed from above.
+fn prism(rings: &[[f64; 3]]) -> String {
+    let n = rings.len() / 2;
+    let coords = rings
+        .iter()
+        .map(|[x, y, z]| format!("({x:?},{y:?},{z:?})"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut facets = Vec::new();
+    for i in 1..=n {
+        let j = i % n + 1;
+        facets.push([i, j, i + n]);
+        facets.push([j, j + n, i + n]);
+        if i > 1 && i < n {
+            facets.push([1, j, i]);
+            facets.push([n + 1, n + i, n + j]);
+        }
+    }
+    let rows = facets
+        .iter()
+        .map(|[a, b, c]| format!("({a},{b},{c})"))
+        .collect::<Vec<_>>()
+        .join(",");
+    file()
+        .replace("',4,((", &format!("',{},((", rings.len()))
+        .replace(COORDS, &coords)
+        .replace(TRIS, &rows)
+}
+
+fn check_prism(rings: &[[f64; 3]], area: f64, volume: f64) {
+    let mut topo = Topology::new();
+    let report =
+        read_step_source_facets(&prism(rings), &mut topo, ImportLimits::default()).unwrap();
+    assert!(validate_solid(&topo, report.solid).unwrap().is_valid());
+    assert!(
+        (report.area - area).abs() <= 1e-11 * area,
+        "{}",
+        report.area
+    );
+    assert!(
+        (report.volume - volume).abs() <= 1e-11 * volume,
+        "{}",
+        report.volume
+    );
+    assert_eq!(topo.num_vertices(), rings.len());
+}
+
+#[test]
+fn cube_at_fractional_offsets() {
+    for [x, y, z] in [
+        [100.1, 200.3, -50.7],
+        [1000.1, 2000.3, 777.7],
+        [100_000.1, 30_000.3, 0.7],
+    ] {
+        let mut points = Vec::new();
+        for h in [z, z + 1.] {
+            points.extend([
+                [x, y, h],
+                [x + 1., y, h],
+                [x + 1., y + 1., h],
+                [x, y + 1., h],
+            ]);
+        }
+        check_prism(&points, 6., 1.);
+    }
+}
+
+#[test]
+fn rotated_thin_plate() {
+    let (s, c) = 1.1_f64.sin_cos();
+    let mut points = Vec::new();
+    for h in [0., 0.1] {
+        for [x, y] in [[0., 0.], [2000., 0.], [2000., 1000.], [0., 1000.]] {
+            let radial = x * s + y * c;
+            points.push([x * c - y * s, radial * c - h * s, radial * s + h * c]);
+        }
+    }
+    check_prism(&points, 4_000_600., 200_000.);
+    // Reverse the cap diagonals by starting at the next corner.
+    for ring in points.chunks_exact_mut(4) {
+        ring.rotate_left(1);
+    }
+    check_prism(&points, 4_000_600., 200_000.);
+}
+
+#[test]
+fn faceted_cylinder_away_from_the_origin() {
+    for n in [8, 24, 64] {
+        let mut points = Vec::new();
+        let step = std::f64::consts::TAU / f64::from(n);
+        for z in [777.7, 778.7] {
+            for i in 0..n {
+                let (s, c) = (f64::from(i) * step).sin_cos();
+                points.push([1000.1 + 5. * c, 2000.3 + 5. * s, z]);
+            }
+        }
+        let base = 12.5 * f64::from(n) * step.sin();
+        let perimeter = 10. * f64::from(n) * (step / 2.).sin();
+        check_prism(&points, 2. * base + perimeter, base);
+    }
+}
+
+const PRODUCT: &str = "#20=PRODUCT_DEFINITION('','',#21,#22);
+    #21=PRODUCT_DEFINITION_FORMATION('','',#23);
+    #22=PRODUCT_DEFINITION_CONTEXT('',#24,'');
+    #23=PRODUCT('','','',(#25));#24=APPLICATION_CONTEXT('');
+    #25=PRODUCT_CONTEXT('',#24,'');";
+const SHAPE: &str = "#7=PRODUCT_DEFINITION_SHAPE('','',#20);
+    #8=SHAPE_DEFINITION_REPRESENTATION(#7,#6);";
+
+#[test]
+fn declared_product_requires_a_shape() {
+    refuse(&extra(PRODUCT));
+    refuse(&extra("#23=PRODUCT('','','',(#25));"));
+    refuse(&extra("#21=PRODUCT_DEFINITION_FORMATION('','',#23);"));
+}
+
+#[test]
+fn dangling_product_shape() {
+    refuse(&extra(&SHAPE.replace("#20", "#999")));
+}
+
+#[test]
+fn feature_is_not_the_owner_of_the_whole_shape() {
+    refuse(&extra(&format!(
+        "{PRODUCT}{}#30=SHAPE_ASPECT('','',#7,.T.);",
+        SHAPE.replace("#20", "#30")
+    )));
+}
+
+#[test]
+fn definition_requires_formation_and_context() {
+    refuse(&extra(&format!(
+        "{SHAPE}#20=PRODUCT_DEFINITION('','',#998,#997);"
+    )));
+    let input = extra(&format!("{PRODUCT}{SHAPE}"));
+    for (from, to) in [
+        ("#21,#22", "#23,#22"),
+        ("#21,#22", "#21,#24"),
+        ("#21,#22", "#21,#999"),
+        ("'',#23)", "'',#24)"),
+        ("(#25)", "(#22)"),
+        ("#24,''", "#999,''"),
+    ] {
+        refuse(&input.replace(from, to));
+    }
+    refuse(&extra(&format!(
+        "{PRODUCT}{SHAPE}#30=PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE('','',#23,.MADE.);"
+    )));
+}
+
+#[test]
+fn product_frame_and_feature_alias_share_the_same_owner() {
+    let chain = PRODUCT.replace(
+        "PRODUCT_DEFINITION_FORMATION('','',#23)",
+        "PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE('','',#23,.MADE.)",
+    );
+    let input = extra(&format!(
+        "{chain}{}#9=SHAPE_REPRESENTATION('',(#10),#2);
+        #10=AXIS2_PLACEMENT_3D('',#11,$,$);#11=CARTESIAN_POINT('',(0.,0.,0.));
+        #12=SHAPE_REPRESENTATION_RELATIONSHIP('','',#6,#9);
+        #13=SHAPE_REPRESENTATION('',(#5),#2);
+        #14=SHAPE_ASPECT('', '',#7,.T.);
+        #15=PROPERTY_DEFINITION('','',#14);
+        #16=SHAPE_DEFINITION_REPRESENTATION(#15,#13);
+        #17=PRODUCT_RELATED_PRODUCT_CATEGORY('', $, (#23));",
+        SHAPE.replace("#7,#6", "#7,#9")
+    ));
+    let mut topo = Topology::new();
+    let source = read_step_source_facets(&input, &mut topo, ImportLimits::default()).unwrap();
+    verify(&topo, source.solid, 1.);
+    for (from, to) in [
+        ("#7,.T.", "#20,.T."),
+        ("#14);", "#20);"),
+        ("#23,.MADE.", "#22,.MADE."),
+        ("(#23)", "(#20)"),
+        ("#6,#9", "#6,#13"),
+    ] {
+        refuse(&input.replace(from, to));
+    }
+    refuse(&extra("#7=SHAPE_REPRESENTATION('',(#5),#2);"));
+}

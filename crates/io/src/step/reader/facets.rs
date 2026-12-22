@@ -5,11 +5,8 @@ mod representation;
 
 use std::collections::HashMap;
 
-use remus_math::{tolerance::Tolerance, vec::Point3};
-use remus_operations::{
-    measure::{solid_surface_area, solid_volume},
-    validate::validate_solid,
-};
+use remus_math::{predicates::orient3d, tolerance::Tolerance, vec::Point3};
+use remus_operations::validate::validate_solid;
 use remus_topology::{
     FaceId, SolidId, Topology, shell::Shell, solid::Solid, transaction::run_append_only,
     vertex::Vertex,
@@ -86,6 +83,8 @@ struct Boundary {
 /// Import one closed, outward AP242 tessellated body as planar B-rep faces.
 ///
 /// This opt-in path requires a tessellated shape representation and SI lengths.
+/// A lone shape needs no product metadata. With product records present,
+/// the representation must resolve to a single product through its definition.
 /// It never recovers missing geometry from surfaces, welds nearby coordinates,
 /// flips winding or substitutes a tessellation for an analytic body. The normal
 /// STEP readers never call it. As with those readers, entities determine
@@ -121,9 +120,7 @@ fn read_observed(
         if !validate_solid(topo, solid)?.is_valid() {
             return Err(invalid("solid validation failed"));
         }
-        let linear = Tolerance::new().linear;
-        let measured_area = solid_surface_area(topo, solid, linear)?;
-        let measured_volume = solid_volume(topo, solid, linear)?;
+        let (measured_area, measured_volume) = shell_measures(topo, solid, boundary.points[0])?;
         // Compare independent integrations. These are roundoff budgets,
         // never distances used for merging points or changing topology.
         let relative = 64.0 * f64::EPSILON * faces.len() as f64;
@@ -145,6 +142,38 @@ fn read_observed(
         })
     })
     .map(|(result, _)| result)
+}
+
+// Integrate the constructed shell through its directed coedges. Project
+// each triangle's vector area onto the stored outward plane normal, using
+// its first corner as the local origin. World-coordinate polygon sums
+// lose small areas in the difference of large products. For signed volume
+// use the same local tetrahedron apex as the source integration.
+fn shell_measures(topo: &Topology, solid: SolidId, origin: Point3) -> Result<(f64, f64)> {
+    let shell = topo.shell(topo.solid(solid)?.outer_shell())?;
+    let (mut area, mut volume) = (0., 0.);
+    for &id in shell.faces() {
+        let normal = topo
+            .face(id)?
+            .effective_plane_normal()
+            .ok_or_else(|| invalid("expected planar face"))?;
+        let edges = topo.face_oriented_edges(id)?;
+        let [first, second, third] = edges.as_slice() else {
+            return Err(invalid("expected triangular face"));
+        };
+        let corner = |edge: &remus_topology::wire::OrientedEdge| -> Result<Point3> {
+            let vertex = edge.oriented_start(topo.edge(edge.edge())?);
+            Ok(topo.vertex(vertex)?.point())
+        };
+        let (a, b, c) = (corner(first)?, corner(second)?, corner(third)?);
+        let projected = normal.dot((b - a).cross(c - a));
+        if projected <= 0. {
+            return Err(invalid("inconsistent plane orientation"));
+        }
+        area += 0.5 * projected;
+        volume += orient3d(a, b, c, origin) / 6.;
+    }
+    Ok((area, volume))
 }
 
 impl Boundary {
@@ -221,7 +250,7 @@ fn attrs<'a>(e: &'a StepEntity<'_>) -> &'a str {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use remus_operations::primitives::make_box;
+    use remus_operations::{measure::solid_volume, primitives::make_box};
     use remus_topology::attributes::EntityAttributes;
 
     #[test]
