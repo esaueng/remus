@@ -467,7 +467,8 @@ struct Sharp {
     /// The faces it lies between, as indices of face groups.
     between: Vec<usize>,
     centre: Point3,
-    straight: Option<Vec3>,
+    /// The directions it runs in, see [`directions`].
+    directions: Vec<Vec3>,
 }
 
 /// A body's faces and sharp edges, as selectors see them.
@@ -599,7 +600,7 @@ impl Body {
                 .fold(Vec3::new(0.0, 0.0, 0.0), |a, b| a + b);
             edges.push(Sharp {
                 centre: origin + moment * (1.0 / length),
-                straight: straight(topo, &pieces, &ordered)?,
+                directions: directions(topo, &pieces, &ordered)?,
                 between: between[middle].iter().copied().collect(),
                 pieces: members,
             });
@@ -638,15 +639,20 @@ impl Body {
             }
             EdgeSelector::Parallel { direction } => {
                 let d = unit(direction)?;
-                self.edges
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, edge)| {
-                        edge.straight
-                            .is_some_and(|along| along.cross(d).length() <= PARALLEL)
-                    })
-                    .map(|(index, _)| index)
-                    .collect()
+                let mut found = BTreeSet::new();
+                for (index, edge) in self.edges.iter().enumerate() {
+                    let along = |run: &&Vec3| run.cross(d).length() <= PARALLEL;
+                    let count = edge.directions.iter().filter(along).count();
+                    if count > 0 && count < edge.directions.len() {
+                        return Err(refuse(
+                            "ambiguous: an edge in pieces is parallel to the direction only in part",
+                        ));
+                    }
+                    if count > 0 {
+                        found.insert(index);
+                    }
+                }
+                found
             }
             EdgeSelector::Extreme { direction } => {
                 let d = unit(direction)?;
@@ -745,30 +751,39 @@ fn in_order(a: Point3, b: Point3) -> std::cmp::Ordering {
         .then(a.z().total_cmp(&b.z()))
 }
 
-/// The direction from end to end of the edge made of `members`, when each of
-/// them is straight.
-fn straight(topo: &Topology, pieces: &[Piece], members: &[usize]) -> Result<Option<Vec3>, Refusal> {
+/// The directions in which the edge made of `members` runs: none when any of
+/// them is curved, and one when all lie on the line from end to end to
+/// [`TIE`]. Otherwise it is a chain with slight bends, which runs in the
+/// direction of each of them and in that from end to end.
+fn directions(topo: &Topology, pieces: &[Piece], members: &[usize]) -> Result<Vec<Vec3>, Refusal> {
+    let mut runs = Vec::with_capacity(members.len() + 1);
     let mut ends: BTreeMap<VertexId, (usize, Point3)> = BTreeMap::new();
     for &m in members {
         let Some(along) = pieces[m].straight(topo)? else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
-        if members.len() == 1 {
-            return Ok(Some(along));
-        }
+        runs.push(along);
         let edge = topo.edge(pieces[m].id).map_err(refuse)?;
         for (vertex, point) in [edge.start(), edge.end()].into_iter().zip(pieces[m].points) {
             ends.entry(vertex).or_insert((0, point)).0 += 1;
         }
     }
+    if members.len() == 1 {
+        return Ok(runs);
+    }
     let open: Vec<Point3> = ends
-        .into_values()
-        .filter_map(|(count, point)| (count == 1).then_some(point))
+        .values()
+        .filter_map(|&(count, point)| (count == 1).then_some(point))
         .collect();
-    Ok(match open[..] {
-        [a, b] => (b - a).normalize().ok(),
-        _ => None,
-    })
+    if let [a, b] = open[..] {
+        let whole = (b - a).normalize().map_err(refuse)?;
+        let on_it = |&(_, p): &(usize, Point3)| (p - a).cross(whole).length() <= TIE;
+        if ends.values().all(on_it) {
+            return Ok(vec![whole]);
+        }
+        runs.push(whole);
+    }
+    Ok(runs)
 }
 
 /// The piece that holds the middle of the edge made of `members`, and how

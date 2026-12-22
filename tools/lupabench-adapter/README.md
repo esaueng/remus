@@ -30,10 +30,14 @@ lupabench's `docs/protocol.md`.
   names nothing, or that another kernel could read differently, is refused.
   So is any selector on a body where a short piece lies on each of two walls
   that are not on each other, since the format does not say which of them it
-  belongs to.
-  So is any selector on a body whose box, as the adapter reports it, reaches
-  more than 1 km from the origin along an axis: much farther out, rounding
-  makes a flat wall and a slightly bent one the same.
+  belongs to. And so is any selector on a body whose box, as the adapter
+  reports it, reaches more than 1 km from the origin along an axis: much
+  farther out, rounding makes a flat wall and a slightly bent one the same.
+- **`parallel`** takes an edge that Remus keeps in straight pieces to run
+  from end to end when they all lie on that line to 1e-6 mm. When they do
+  not, the edge is named if every piece runs along the direction, passed
+  over if neither a piece nor that line does, and otherwise the selector is
+  refused.
 - **Fillet** calls `fillet_cascade`. Where two runs meet beside an edge that
   stays sharp, the format has both run on until they meet, so
   `fillet_mitered` is called instead. A fillet that Remus would run on past

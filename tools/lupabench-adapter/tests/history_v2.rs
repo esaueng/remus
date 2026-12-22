@@ -551,28 +551,99 @@ fn a_wall_is_one_face_when_any_of_its_pieces_holds_them_all() {
         let length = named_from_anywhere(&outline, &through(x, y)).unwrap();
         assert!((length - 300.0).abs() < 1e-9, "{length}");
     }
-    // Its direction is that from end to end, wherever its middle falls.
-    for (slope, parallel) in [(0.99e-6, true), (1.01e-6, false)] {
-        let (sin, cos) = f64::sin_cos(slope - 8e-7 / 300.0);
+}
+
+/// An outline whose upper wall runs through `wall`, from right to left, and
+/// whose lower one is not parallel to anything.
+fn under(wall: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    let (right, left) = (wall[0][0], wall[wall.len() - 1][0]);
+    let mut outline = vec![[left, -2.0 * right], [right, -right]];
+    outline.extend(wall);
+    outline
+}
+
+#[test]
+fn an_edge_in_pieces_is_parallel_to_what_all_of_it_is_parallel_to() {
+    // All on the line from end to end to 1e-6: that line decides, however
+    // the short piece in the middle runs, here at 9e-6.
+    let straight = under(&[[300.0, 0.0], [100.1, 9e-7], [100.0, 0.0], [0.0, 0.0]]);
+    // Off that line by 1.5e-6, each piece within 7.1e-7 rad of it.
+    let bowed = under(&[
+        [300.0, 0.0],
+        [200.0, 0.0],
+        [101.0, -9e-7],
+        [100.0, -2e-7],
+        [0.0, 8e-7],
+    ]);
+    // Off it by 1.5e-6 too, each piece more than 1e-6 rad from it.
+    let bent = under(&[
+        [0.6, 0.0],
+        [0.45, 1.5e-6],
+        [0.3, 0.5e-6],
+        [0.1, 0.25e-6],
+        [0.0, 0.0],
+    ]);
+    for (outline, slope, expected) in [
+        (&straight, 0.0, Some(600.0)),
+        (&straight, 0.99e-6, Some(600.0)),
+        (&bowed, 0.0, Some(600.0)),
+        // Some of the pieces, and not the others.
+        (&bowed, 0.995e-6, None),
+        // None of the pieces, and yet the line from end to end.
+        (&bent, 0.0, None),
+    ] {
+        let (sin, cos) = f64::sin_cos(slope);
         let selector = json!({"type": "parallel", "direction": [cos, sin, 0]});
-        let mut plate = outline.clone();
-        plate[0] = [0.0, -100.0];
-        plate[1] = [300.0, -90.0];
-        if parallel {
-            let length = named_from_anywhere(&plate, &selector).unwrap();
-            assert!((length - 600.0).abs() < 1e-9, "{length}");
-        } else {
-            for start in 0..plate.len() {
-                let mut plate = plate.clone();
-                plate.rotate_left(start);
-                let part = json!([extrude(&polygon(&plate), "new", 0.0, 10.0)]);
+        let length = named_from_anywhere(outline, &selector);
+        match (length, expected) {
+            (Some(a), Some(b)) => assert!((a - b).abs() < 1e-9, "{outline:?} {slope}: {a}"),
+            _ => assert_eq!(length, expected, "{outline:?} {slope}"),
+        }
+    }
+    // Neither the line nor, off it, any piece.
+    for (outline, slope) in [(&straight, 1.01e-6), (&bowed, 2e-6), (&bent, -5e-5)] {
+        let (sin, cos) = f64::sin_cos(slope);
+        let selector = json!({"type": "parallel", "direction": [cos, sin, 0]});
+        for back in [false, true] {
+            for start in 0..outline.len() {
+                let mut outline = outline.clone();
+                outline.rotate_left(start);
+                if back {
+                    outline.reverse();
+                }
+                let part = json!([extrude(&polygon(&outline), "new", 0.0, 10.0)]);
                 let Err(Refusal::Refused { reason, .. }) = named(&part, &selector) else {
-                    panic!("an edge was named from {start}")
+                    panic!("an edge was named from {start} at {slope}")
                 };
-                assert!(reason.contains("names no sharp edge"), "{reason}");
+                assert!(reason.contains("names no sharp edge"), "{slope}: {reason}");
             }
         }
     }
+}
+
+#[test]
+fn a_selector_in_doubt_is_not_hidden_by_others() {
+    // The plate has walls of 100 and 40 with a piece of 6 on both. The two
+    // points name both edges that could be the nearest.
+    let plate = polygon(&[
+        [0.0, 0.0],
+        [146.0, 0.0],
+        [146.0, 100.000_005],
+        [106.0, 100.0],
+        [100.0, 100.0],
+        [0.0, 100.0],
+    ]);
+    let edges = json!([
+        {"type": "nearest", "point": [73, 52, 10]},
+        through(73.0, 0.0),
+        through(50.0, 100.0),
+    ]);
+    let (stage, reason) = refused(&json!([
+        extrude(&plate, "new", 0.0, 10.0),
+        chamfer(1.0, &edges)
+    ]));
+    assert_eq!(stage, "select");
+    assert!(reason.contains("ambiguous"), "{reason}");
 }
 
 #[test]
