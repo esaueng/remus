@@ -291,12 +291,22 @@ fn fitted(topo: &Topology, solid: SolidId) -> bool {
             .any(|&edge| matches!(topo.edge(edge).unwrap().curve(), EdgeCurve::NurbsCurve(_)))
 }
 
+/// Whether the stricter of the two validators finds no error.
+fn strictly_valid(topo: &Topology, solid: SolidId) -> bool {
+    let options = remus_check::validate::ValidateOptions::default();
+    remus_check::validate::validate_solid(topo, solid, &options)
+        .unwrap()
+        .is_valid()
+}
+
 /// Valid, on analytic carriers, with a closed and consistently wound mesh.
 fn assert_sound(topo: &Topology, solid: SolidId, label: &str, scale: f64) {
+    assert!(strictly_valid(topo, solid), "{label}: not strictly valid");
+    assert_closed(topo, solid, label, scale);
+}
+
+fn assert_closed(topo: &Topology, solid: SolidId, label: &str, scale: f64) {
     let report = validate_solid(topo, solid).unwrap();
-    assert!(report.is_valid(), "{label}: {:?}", report.issues);
-    let options = remus_check::validate::ValidateOptions::default();
-    let report = remus_check::validate::validate_solid(topo, solid, &options).unwrap();
     assert!(report.is_valid(), "{label}: {:?}", report.issues);
     assert!(!fitted(topo, solid), "{label}: fitted geometry");
     let mesh = tessellate_solid(topo, solid, 0.01 * scale).unwrap();
@@ -1023,6 +1033,9 @@ fn a_bead_with_its_seams_in_it_is_read_whole() {
 fn refused_or_filled(topo: &mut Topology, solid: SolidId, builds: bool, label: &str) {
     let edge = edge_at(topo, solid, Point3::new(0.0, 7.5, 4.0));
     let source = mass_properties(topo, solid).unwrap().mass;
+    // The strict validator reads a band's ring of three arcs or more as
+    // crossing its own seam, before any fillet.
+    let strict = strictly_valid(topo, solid);
     let before = live_state(topo);
     let result = fillet_cascade(topo, solid, &[edge], 2.0);
     assert_eq!(result.is_ok(), builds, "{label}");
@@ -1030,7 +1043,8 @@ fn refused_or_filled(topo: &mut Topology, solid: SolidId, builds: bool, label: &
         assert_eq!(live_state(topo), before, "{label}: changed");
         return;
     };
-    assert_sound(topo, result.solid, label, 1.0);
+    assert_closed(topo, result.solid, label, 1.0);
+    assert_eq!(strictly_valid(topo, result.solid), strict, "{label}");
     let (outline, _) = overhung(8.5);
     let turned = |segs: &[Seg]| segs.iter().map(Seg::turned).sum::<f64>();
     let expected = source + turned(&foot_rounded(&outline)) - turned(&outline);
@@ -1054,17 +1068,165 @@ fn a_tab_beside_a_ridden_ball_stops_it_only_from_inside() {
     ] {
         for turn in [0.0, 40.0] {
             let mut topo = Topology::new();
-            let mut roof = overhung(8.5).0;
-            roof[4] = line((7.5, 8.5), (12.0, 8.5));
-            roof[5] = line((12.0, 8.5), (12.0, 10.0));
-            roof[6] = line((12.0, 10.0), (0.0, 10.0));
-            let base = built(&mut topo, &[roof], Kind::Turned, 1.0);
+            let base = built(&mut topo, &[roofed()], Kind::Turned, 1.0);
             let tab = make_box(&mut topo, 0.2, 0.4, 1.5).unwrap();
             let spin = rotation_degrees(Vec3::new(0.0, 0.0, 1.0), turn, Point3::new(0.0, 0.0, 0.0));
             let place = spin.unwrap() * Mat4::translation(x, -0.2, 7.3);
             transform_solid(&mut topo, tab, &place).unwrap();
             let solid = boolean(&mut topo, BooleanOp::Fuse, base, tab).unwrap();
             refused_or_filled(&mut topo, solid, builds, &format!("tab at {x}, {turn}°"));
+        }
+    }
+}
+
+/// The overhung ledge with its roof run out to `x = 12`.
+fn roofed() -> Vec<Seg> {
+    let mut roof = overhung(8.5).0;
+    roof[4] = line((7.5, 8.5), (12.0, 8.5));
+    roof[5] = line((12.0, 8.5), (12.0, 10.0));
+    roof[6] = line((12.0, 10.0), (0.0, 10.0));
+    roof
+}
+
+/// A square cover over the part, wider than the ball's ring: its top is
+/// centred on the axis and its underside runs round it, and neither lies to
+/// one side of the ball. Only their height clears it.
+#[test]
+fn a_cover_across_the_axis_above_a_ridden_ball_changes_nothing() {
+    // The ball reaches up to 7.9365.
+    for (x, low, builds) in [
+        (0.0, 9.5, true),
+        (0.0, 7.95, true),
+        (0.0, 7.9, false),
+        (14.0, 9.5, true),
+        (3.0, 9.5, true),
+    ] {
+        for turn in [0.0, 25.0] {
+            let mut topo = Topology::new();
+            let base = built(&mut topo, &[roofed()], Kind::Turned, 1.0);
+            let cover = make_box(&mut topo, 26.0, 26.0, 12.5 - low).unwrap();
+            let spin = rotation_degrees(Vec3::new(0.0, 0.0, 1.0), turn, Point3::new(0.0, 0.0, 0.0));
+            let place = spin.unwrap() * Mat4::translation(x - 13.0, -13.0, low);
+            transform_solid(&mut topo, cover, &place).unwrap();
+            // The wide one off the axis hangs past the ball's far side.
+            let trimmed = if x > 13.0 {
+                let bore = make_cylinder(&mut topo, 11.75, 20.0).unwrap();
+                boolean(&mut topo, BooleanOp::Cut, cover, bore).unwrap()
+            } else {
+                cover
+            };
+            let solid = boolean(&mut topo, BooleanOp::Fuse, base, trimmed).unwrap();
+            refused_or_filled(
+                &mut topo,
+                solid,
+                builds,
+                &format!("cover at {x}, {low}, {turn}°"),
+            );
+        }
+    }
+}
+
+/// `solid` with every whole circle at `at` of its section, or everywhere,
+/// split into `parts` arcs.
+fn rings_split(topo: &mut Topology, solid: SolidId, at: Option<P>, parts: u32) -> u32 {
+    let mut split = 0;
+    let rings: Vec<(EdgeId, Circle3D)> = solid_edges(topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter_map(|id| {
+            let edge = topo.edge(id).unwrap();
+            let EdgeCurve::Circle(circle) = edge.curve() else {
+                return None;
+            };
+            let here = (circle.radius(), circle.center().z());
+            let on = at.is_none_or(|at| (here.0 - at.0).hypot(here.1 - at.1) < 1e-6);
+            let about = circle.center().x().hypot(circle.center().y()) < 1e-9;
+            (edge.is_closed() && on && about && circle.normal().z().abs() > 0.5)
+                .then(|| (id, circle.clone()))
+        })
+        .collect();
+    for (id, circle) in rings {
+        let edge = topo.edge(id).unwrap();
+        let (first, (t0, t1)) = (edge.start(), edge.strict_domain().unwrap());
+        let step = (t1 - t0) / f64::from(parts);
+        let mut from = first;
+        let mut pieces = Vec::new();
+        for i in 0..parts {
+            let end = f64::from(i + 1).mul_add(step, t0);
+            let to = if i + 1 == parts {
+                first
+            } else {
+                topo.add_vertex(Vertex::new(circle.evaluate(end), 1e-7))
+            };
+            let mut arc = Edge::new(from, to, EdgeCurve::Circle(circle.clone()));
+            arc.set_trim(Some((f64::from(i).mul_add(step, t0), end)));
+            pieces.push(topo.add_edge(arc));
+            from = to;
+        }
+        for face in solid_faces(topo, solid).unwrap() {
+            for wire in face_wires(topo, face).unwrap() {
+                let uses = topo.wire(wire).unwrap().edges().to_vec();
+                if uses.iter().all(|use_| use_.edge() != id) {
+                    continue;
+                }
+                let uses = uses
+                    .into_iter()
+                    .flat_map(|use_| {
+                        if use_.edge() != id {
+                            return vec![use_];
+                        }
+                        let ahead = use_.is_forward();
+                        let mut own: Vec<_> = pieces
+                            .iter()
+                            .map(|&piece| OrientedEdge::new(piece, ahead))
+                            .collect();
+                        if !ahead {
+                            own.reverse();
+                        }
+                        own
+                    })
+                    .collect();
+                topo.replace_boundary_wire(wire, Wire::new(uses, true).unwrap())
+                    .unwrap();
+            }
+        }
+        split += 1;
+    }
+    split
+}
+
+/// A ring is where a face ends whether it is one edge or several arcs that
+/// go round once: beads clear of the ball stop nothing and beads in it stop
+/// it, with either ring of the bead split, or every ring but the named one.
+#[test]
+fn a_ring_split_into_arcs_still_ends_a_face() {
+    let neck = |centre: P, side: f64| {
+        let open = 10.0_f64.to_radians();
+        (
+            (0.5 * side).mul_add(open.sin(), centre.0),
+            0.5_f64.mul_add(open.cos(), centre.1),
+        )
+    };
+    for (z, builds) in [(8.2, true), (8.066_051_49, false)] {
+        for x in [8.2, 10.8] {
+            let centre = (x, z);
+            let (inner, outer) = (neck(centre, -1.0), neck(centre, 1.0));
+            for (rings, parts) in [
+                (vec![outer], 2),
+                (vec![inner], 3),
+                (vec![inner, outer], 2),
+                (vec![(9.0, 0.0), (7.5, 8.8), inner, outer, (12.0, 8.8)], 5),
+            ] {
+                let mut topo = Topology::new();
+                let solid = built(&mut topo, &[beaded(centre, None).0], Kind::Turned, 1.0);
+                for &ring in &rings {
+                    assert_eq!(rings_split(&mut topo, solid, Some(ring), parts), 1);
+                }
+                let report = validate_solid(&topo, solid).unwrap();
+                assert!(report.is_valid(), "{:?}", report.issues);
+                let label = format!("bead at {centre:?}, {} rings in {parts}", rings.len());
+                refused_or_filled(&mut topo, solid, builds, &label);
+            }
         }
     }
 }

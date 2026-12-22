@@ -123,6 +123,25 @@ pub(super) mod work {
     }
 }
 
+/// A circle about a turned section's axis where a face ends.
+struct Ring {
+    at: Vec2,
+    /// The circle, or one arc of it.
+    edge: EdgeId,
+    /// Whether it is one edge.
+    whole: bool,
+}
+
+/// An arc of a circle about a turned section's axis, as a face's boundary
+/// walks it.
+struct Arc {
+    at: Vec2,
+    edge: EdgeId,
+    to: VertexId,
+    /// How far it turns about the axis, signed.
+    turned: f64,
+}
+
 pub(super) struct Body<'a> {
     pub(super) topo: &'a Topology,
     pub(super) edges: AdjacencyIndex,
@@ -365,13 +384,12 @@ impl<'a> Body<'a> {
                 let straight = (self.stand.flat(end) - at).length() <= self.linear;
                 (level && straight).then_some((at, start))
             }
-            (Stand::Turned { .. }, EdgeCurve::Circle(circle)) => {
+            (Stand::Turned { .. }, EdgeCurve::Circle(_)) => {
                 let whole = data.is_closed()
                     && data
                         .strict_domain()
                         .is_ok_and(|(a, b)| ((b - a).abs() - std::f64::consts::TAU).abs() <= 1e-9);
-                let on = (at.x() - circle.radius()).abs() <= self.linear;
-                (whole && on && self.along(circle.center(), circle.normal())).then_some((at, start))
+                whole.then(|| self.about_axis(edge)).flatten()
             }
             (
                 Stand::Upright { .. } | Stand::Turned { .. },
@@ -383,6 +401,129 @@ impl<'a> Body<'a> {
                 | EdgeCurve::Parabola(_),
             ) => None,
         }
+    }
+
+    /// Where a circle about a turned section's axis, or an arc of one, stands
+    /// in the section, and the point of space it starts at.
+    pub(super) fn about_axis(&self, edge: EdgeId) -> Option<(Vec2, Point3)> {
+        let data = self.topo.edge(edge).ok()?;
+        let (Stand::Turned { .. }, EdgeCurve::Circle(circle)) = (self.stand, data.curve()) else {
+            return None;
+        };
+        for vertex in [data.start(), data.end()] {
+            let point = self.topo.vertex(vertex).ok()?.point();
+            placed_within(point, self.linear).then_some(())?;
+        }
+        let start = self.topo.vertex(data.start()).ok()?.point();
+        let at = self.stand.flat(start);
+        let on = (at.x() - circle.radius()).abs() <= self.linear;
+        (on && self.along(circle.center(), circle.normal())).then_some((at, start))
+    }
+
+    /// The rings among the boundary `uses` of a face of a turned section:
+    /// each a whole circle about the axis, or arcs of one that follow each
+    /// other round it once. An edge used twice is a seam within the face and
+    /// bounds nothing.
+    fn rings(&self, uses: &[OrientedEdge], times: &DetHashMap<EdgeId, u32>) -> Option<Vec<Ring>> {
+        let Stand::Turned { up, .. } = self.stand else {
+            return None;
+        };
+        let mut rings = Vec::new();
+        // The arcs, each under the vertex it is walked from.
+        let mut arcs: DetHashMap<VertexId, Arc> = DetHashMap::default();
+        let mut order = Vec::new();
+        for use_ in uses {
+            let edge = use_.edge();
+            if times.get(&edge) != Some(&1) {
+                continue;
+            }
+            if let Some((at, _)) = self.boundary(edge) {
+                rings.push(Ring {
+                    at,
+                    edge,
+                    whole: true,
+                });
+                continue;
+            }
+            let Some((at, _)) = self.about_axis(edge) else {
+                continue;
+            };
+            let data = self.topo.edge(edge).ok()?;
+            let EdgeCurve::Circle(circle) = data.curve() else {
+                continue;
+            };
+            let (t0, t1) = data.strict_domain().ok()?;
+            let ahead = use_.is_forward();
+            let (from, to) = if ahead {
+                (data.start(), data.end())
+            } else {
+                (data.end(), data.start())
+            };
+            let turned = (t1 - t0) * circle.normal().dot(up).signum();
+            let arc = Arc {
+                at,
+                edge,
+                to,
+                turned: if ahead { turned } else { -turned },
+            };
+            arcs.insert(from, arc);
+            order.push(from);
+        }
+        for first in order {
+            let Some(start) = arcs.remove(&first) else {
+                continue;
+            };
+            let (mut to, mut turned) = (start.to, start.turned);
+            while to != first {
+                let Some(next) = arcs.remove(&to) else {
+                    break;
+                };
+                if (next.at - start.at).length() > self.linear
+                    || next.turned.signum() != start.turned.signum()
+                {
+                    break;
+                }
+                turned += next.turned;
+                to = next.to;
+            }
+            // The arcs meet at their vertices, so together they turn a whole
+            // number of times, but for what the vertices leave between them.
+            if to == first && (turned.abs() - std::f64::consts::TAU).abs() <= 1e-3 {
+                rings.push(Ring {
+                    at: start.at,
+                    edge: start.edge,
+                    whole: false,
+                });
+            }
+        }
+        Some(rings)
+    }
+
+    /// The uses that bound `face`, and how often each edge is used.
+    fn uses_of(&self, face: FaceId) -> Option<(Vec<OrientedEdge>, DetHashMap<EdgeId, u32>)> {
+        let mut times: DetHashMap<EdgeId, u32> = DetHashMap::default();
+        let mut own = Vec::new();
+        for wire in face_wires(self.topo, face).ok()? {
+            let uses = self.topo.wire(wire).ok()?.edges();
+            work::read(uses.len());
+            for use_ in uses {
+                *times.entry(use_.edge()).or_insert(0) += 1;
+                own.push(*use_);
+            }
+        }
+        Some((own, times))
+    }
+
+    /// What `face` of a turned section holds of it: from one ring that ends
+    /// it to the other or to the axis. Whatever else bounds the face lies
+    /// between.
+    pub(super) fn across(&self, face: FaceId) -> Option<Piece> {
+        let (uses, times) = self.uses_of(face)?;
+        // A face about the axis has two ends at most.
+        self.rings(&uses, &times)?
+            .into_iter()
+            .take(2)
+            .find_map(|ring| Some(self.side(face, ring.edge)?.piece))
     }
 
     /// The one use of `edge` in the boundary of `face`, with the uses either
@@ -520,7 +661,7 @@ impl<'a> Body<'a> {
         (piece.leaves()?.dot(leaving.way) > 0.5).then_some(piece)
     }
 
-    /// The side of `face` between two whole circles, or to the axis.
+    /// The side of `face` between two rings, or to the axis.
     fn turned_side(&self, leaving: &Leaving, over: EdgeId) -> Option<Side> {
         let face = leaving.face;
         self.use_of(face, over)?;
@@ -562,39 +703,27 @@ impl<'a> Body<'a> {
             }
         };
         // The boundary is read once, however many holes the face has.
-        let mut times: DetHashMap<EdgeId, u32> = DetHashMap::default();
-        let mut own = Vec::new();
-        for wire in face_wires(self.topo, face).ok()? {
-            let uses = self.topo.wire(wire).ok()?.edges();
-            work::read(uses.len());
-            for use_ in uses {
-                let count = times.entry(use_.edge()).or_insert(0);
-                if *count == 0 {
-                    own.push(use_.edge());
-                }
-                *count += 1;
-            }
-        }
+        let (uses, times) = self.uses_of(face)?;
+        let rings = self.rings(&uses, &times)?;
         let mut nearest: Option<(f64, EdgeId)> = None;
-        let mut plain = true;
-        let mut circles = 0;
-        for id in own {
-            if let Some((at, _)) = self.boundary(id) {
-                circles += 1;
-                let walked = whole.walk(at);
-                // A circle used twice is a seam within the face, not its end.
-                if id != over
-                    && times.get(&id) == Some(&1)
-                    && walked > self.linear
-                    && nearest.is_none_or(|(near, _)| walked < near)
-                {
-                    nearest = Some((walked, id));
-                }
-            } else if id != over && times.get(&id) == Some(&1) {
-                // Only a seam is used twice.
-                plain = false;
+        for ring in &rings {
+            let walked = whole.walk(ring.at);
+            if ring.edge != over
+                && walked > self.linear
+                && nearest.is_none_or(|(near, _)| walked < near)
+            {
+                nearest = Some((walked, ring.edge));
             }
         }
+        // Nothing else bounds a side that is taken whole, but a seam.
+        let plain = rings.len() == 2
+            && rings.iter().all(|ring| ring.whole)
+            && uses.iter().all(|use_| {
+                let edge = use_.edge();
+                let seam = times.get(&edge) != Some(&1);
+                seam != rings.iter().any(|ring| ring.edge == edge)
+                    && !(seam && self.about_axis(edge).is_some())
+            });
         let piece = nearest.map_or(whole, |(walked, _)| whole.first(walked));
         if let Some((_, far)) = nearest {
             // The face comes back from its other end toward this one.
@@ -614,9 +743,7 @@ impl<'a> Body<'a> {
             from: over,
             // A side that holds more than its two circles and its seam can
             // be shortened but not taken whole.
-            to: nearest
-                .filter(|_| plain && circles == 2)
-                .map(|(_, edge)| edge),
+            to: nearest.filter(|_| plain).map(|(_, edge)| edge),
             piece,
         })
     }
@@ -635,7 +762,8 @@ impl Section for Body<'_> {
     }
 
     fn leaving(&self, face: FaceId, over: EdgeId) -> Option<Leaving> {
-        let (at, point) = self.boundary(over)?;
+        // An arc of a circle about the axis is left as the circle is.
+        let (at, point) = self.boundary(over).or_else(|| self.about_axis(over))?;
         let (use_, _, _) = self.use_of(face, over)?;
         let data = self.topo.edge(over).ok()?;
         let start = self.topo.vertex(data.start()).ok()?.point();

@@ -114,14 +114,14 @@ fn ball_clears(body: &Body<'_>, face: FaceId, ball: &Ball) -> Option<()> {
             let (low, high) = spread(hull.points.iter().map(|&at| (at - origin).dot(up)));
             low >= length - body.linear
                 || high <= body.linear
-                || parted(&flattened(body, &hull.points), ball.centre, least).is_some()
+                || parts(&flattened(body, &hull.points), ball.centre, least, |_| true)
         }
         Stand::Turned { origin, up } => {
             // On the axis's side of the ball: the distance from the axis is
             // convex, so against a way that leans to the axis the hull is
             // nearest at one of its points.
             let turned = flattened(body, &hull.points);
-            let within = parted(&turned, ball.centre, least).is_some_and(|way| way.x() <= 0.0);
+            let within = parts(&turned, ball.centre, least, |way| way.x() <= 0.0);
             // On the far side: no point is nearer the axis than it is along
             // one level way from it.
             let sum = hull
@@ -135,7 +135,7 @@ fn ball_clears(body: &Body<'_>, face: FaceId, ball: &Ball) -> Option<()> {
                         .iter()
                         .map(|&at| Vec2::new((at - origin).dot(level), (at - origin).dot(up)))
                         .collect();
-                    parted(&beyond, ball.centre, least).is_some_and(|way| way.x() >= 0.0)
+                    parts(&beyond, ball.centre, least, |way| way.x() >= 0.0)
                 })
         }
     };
@@ -192,30 +192,59 @@ fn within_stretch(body: &Body<'_>, face: FaceId) -> Option<Vec<Piece>> {
     }])
 }
 
-/// The unit way out from `centre` along which every one of `points` lies
-/// `radius` or more from it, if one is found: a line square to it parts their
-/// hull from the circle. The way is refined toward the hull's nearest point.
-fn parted(points: &[Vec2], centre: Vec2, radius: f64) -> Option<Vec2> {
-    let &first = points.first()?;
-    let mut near = first - centre;
-    for _ in 0..64 {
-        let way = near.normalize().ok()?;
-        let lowest = points
+/// Whether every one of `points` lies `radius` or more from `centre` along
+/// one unit way out from it that is `allowed`: a line square to it parts
+/// their hull from the circle.
+///
+/// The four ways along the section's own axes are tried first. The way to
+/// the hull's nearest point clears the most, so where that is not allowed,
+/// the best of those that lean to one side of the axis only is level with it
+/// and is one of the four.
+fn parts(points: &[Vec2], centre: Vec2, radius: f64, allowed: impl Fn(Vec2) -> bool) -> bool {
+    let lowest = |way: Vec2| {
+        points
             .iter()
             .map(|&at| at - centre)
-            .min_by(|a, b| a.dot(way).total_cmp(&b.dot(way)))?;
-        if lowest.dot(way) >= radius {
-            return Some(way);
-        }
-        // The point of the segment to `lowest` nearest the centre.
-        let step = lowest - near;
-        let square = step.dot(step);
-        if square <= 0.0 {
-            return None;
-        }
-        near = near + step * (-near.dot(step) / square).clamp(0.0, 1.0);
+            .min_by(|a, b| a.dot(way).total_cmp(&b.dot(way)))
+    };
+    let clears =
+        |way: Vec2| allowed(way) && lowest(way).is_some_and(|lowest| lowest.dot(way) >= radius);
+    if [(0.0, 1.0), (0.0, -1.0), (1.0, 0.0), (-1.0, 0.0)]
+        .into_iter()
+        .any(|(x, y)| clears(Vec2::new(x, y)))
+    {
+        return true;
     }
-    None
+    // The point of the segment from `a` to `b` nearest the centre.
+    let nearest = |a: Vec2, b: Vec2| {
+        let step = b - a;
+        let square = step.dot(step);
+        if square > 0.0 {
+            a + step * (-a.dot(step) / square).clamp(0.0, 1.0)
+        } else {
+            a
+        }
+    };
+    let Some(&first) = points.first() else {
+        return false;
+    };
+    // The side of the hull found so far that is nearest the centre.
+    let mut side = [first - centre; 2];
+    for _ in 0..64 {
+        let near = nearest(side[0], side[1]);
+        let Ok(way) = near.normalize() else {
+            return false;
+        };
+        if clears(way) {
+            return true;
+        }
+        let Some(next) = lowest(way) else {
+            return false;
+        };
+        let [a, b] = side.map(|end| nearest(end, next));
+        side[usize::from(a.length() <= b.length())] = next;
+    }
+    false
 }
 
 /// The least and greatest of `values`.
@@ -244,6 +273,7 @@ fn rest_of_side(body: &Body<'_>, side: &super::plan::Side, walked: f64) -> Optio
                 || Some(id) == side.to
                 || body
                     .boundary(id)
+                    .or_else(|| body.about_axis(id))
                     .is_some_and(|(at, _)| side.piece.walk(at) > walked + body.linear),
         )
     };
@@ -493,15 +523,10 @@ fn face_clears(body: &Body<'_>, face: FaceId, region: &Region) -> Option<()> {
 /// carrier runs along an upright section or about a turned one's axis.
 fn traces(body: &Body<'_>, face: FaceId) -> Option<Vec<Piece>> {
     let topo = body.topo;
-    let edges = body.edges_of(face)?;
     if matches!(body.stand, Stand::Turned { .. }) {
-        return edges
-            .into_iter()
-            .filter(|&id| body.boundary(id).is_some())
-            // From one circle to the nearest other or to the axis: whatever
-            // else bounds the face lies between.
-            .find_map(|id| Some(vec![body.side(face, id)?.piece]));
+        return body.across(face).map(|piece| vec![piece]);
     }
+    let edges = body.edges_of(face)?;
     let Stand::Upright { up, length, .. } = body.stand else {
         return None;
     };
