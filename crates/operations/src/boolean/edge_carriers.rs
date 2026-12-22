@@ -18,9 +18,9 @@ use std::cell::OnceCell;
 use std::f64::consts::TAU;
 use std::mem::discriminant;
 
-use remus_geometry::extrema::{point_to_circle, point_to_curve};
 use remus_math::aabb::Aabb3;
 use remus_math::bvh::Bvh;
+use remus_math::curves::Ellipse3D;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::Point3;
 use remus_topology::Topology;
@@ -44,6 +44,9 @@ pub(super) struct OperandEdges<'a> {
 struct Stray {
     curve: EdgeCurve,
     ends: [Point3; 2],
+    /// The stretch of its curve that the edge covers, from the lower
+    /// parameter to the higher.
+    trim: (f64, f64),
     surface: FaceSurface,
     /// The points read, and what the edge and its ends state.
     points: Vec<Point3>,
@@ -118,41 +121,90 @@ impl Stray {
             && self.distance(point) <= reach
     }
 
-    /// The distance to the edge; a whole circle or ellipse stands for an arc
-    /// of it.
+    /// How far the edge lies from `point`, over its own stretch alone. Round
+    /// an ellipse it may come out too large for a point well off it, never
+    /// too small.
     fn distance(&self, point: Point3) -> f64 {
-        match &self.curve {
-            EdgeCurve::Circle(c) => point_to_circle(point, c).distance,
-            EdgeCurve::Ellipse(c) => point_to_curve(point, c, 0.0, TAU).distance,
+        let to_end = self
+            .ends
+            .iter()
+            .map(|&end| (point - end).length())
+            .fold(f64::INFINITY, f64::min);
+        let angle = match &self.curve {
+            EdgeCurve::Circle(c) => c.project(point),
+            EdgeCurve::Ellipse(c) => nearest_angle(c, point),
             EdgeCurve::Line
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Hyperbola(_)
             | EdgeCurve::Parabola(_) => {
                 let [from, to] = self.ends;
                 let run = to - from;
-                let along = (point - from).dot(run) / run.length_squared();
-                let share = if along.is_finite() {
-                    along.clamp(0.0, 1.0)
+                let share = (point - from).dot(run) / run.length_squared();
+                return if share > 0.0 && share < 1.0 {
+                    (point - (from + run * share)).length()
                 } else {
-                    0.0
+                    to_end
                 };
-                (point - (from + run * share)).length()
             }
+        };
+        let (low, high) = self.trim;
+        let angle = ((low - angle) / TAU).ceil().mul_add(TAU, angle);
+        if angle <= high {
+            to_end.min((point - self.at(angle)).length())
+        } else {
+            to_end
         }
     }
 
-    /// A box round what [`Self::distance`] measures to.
+    fn at(&self, parameter: f64) -> Point3 {
+        self.curve
+            .evaluate_with_endpoints(parameter, self.ends[0], self.ends[1])
+    }
+
+    /// A box round the edge: round points of it, wider by what an arc can
+    /// bow between two of them.
     fn bounds(&self) -> Aabb3 {
-        let (center, out) = match &self.curve {
-            EdgeCurve::Circle(c) => (c.center(), c.radius()),
-            EdgeCurve::Ellipse(c) => (c.center(), c.semi_major()),
+        let radius = match &self.curve {
+            EdgeCurve::Circle(c) => c.radius(),
+            EdgeCurve::Ellipse(c) => c.semi_major().max(c.semi_minor()),
             EdgeCurve::Line
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Hyperbola(_)
             | EdgeCurve::Parabola(_) => return Aabb3::from_points(self.ends),
         };
-        Aabb3::from_points([center]).expanded(out)
+        let (low, high) = self.trim;
+        let step = (high - low) / f64::from(SAMPLES);
+        Aabb3::from_points((0..=SAMPLES).map(|i| self.at(step.mul_add(f64::from(i), low))))
+            .expanded(radius * step * step / 8.0)
     }
+}
+
+/// The angle at which an ellipse comes nearest to a point beside it. It is
+/// exact for a point on the ellipse, however flat that is.
+fn nearest_angle(ellipse: &Ellipse3D, point: Point3) -> f64 {
+    let from = point - ellipse.center();
+    let (x, y) = (from.dot(ellipse.u_axis()), from.dot(ellipse.v_axis()));
+    let (a, b) = (ellipse.semi_major(), ellipse.semi_minor());
+    let mut angle = ellipse.project(point);
+    let mut best = (f64::INFINITY, angle);
+    for _ in 0..8 {
+        let (sine, cosine) = angle.sin_cos();
+        let (off_x, off_y) = (x - a * cosine, y - b * sine);
+        let away = off_x.hypot(off_y);
+        if away >= best.0 {
+            break;
+        }
+        best = (away, angle);
+        let slope = (off_x * a).mul_add(sine, -(off_y * b * cosine));
+        let bend = (a * sine).mul_add(a * sine, (b * cosine).powi(2))
+            + (off_x * a).mul_add(cosine, off_y * b * sine);
+        let step = slope / bend;
+        if !step.is_finite() {
+            break;
+        }
+        angle -= step;
+    }
+    best.1
 }
 
 /// The edges of `solid` that leave the surface of a face they bound by more
@@ -220,6 +272,7 @@ fn stray(
     Ok((!points.is_empty()).then(|| Stray {
         curve: edge.curve().clone(),
         ends,
+        trim: (trim.0.min(trim.1), trim.0.max(trim.1)),
         surface: surface.clone(),
         points,
         stated,
@@ -276,10 +329,18 @@ mod tests {
 
     use std::cell::Cell;
 
+    use std::f64::consts::PI;
+
+    use remus_math::curves::Circle3D;
     use remus_math::mat::Mat4;
     use remus_math::surfaces::ToroidalSurface;
+    use remus_math::vec::Vec3;
+    use remus_topology::face::Face;
+    use remus_topology::vertex::Vertex;
+    use remus_topology::wire::{OrientedEdge, Wire};
 
     use super::*;
+    use crate::extrude::extrude;
     use crate::primitives::make_cylinder;
     use crate::transform::transform_solid;
 
@@ -295,17 +356,115 @@ mod tests {
                 let solid = make_cylinder(topo, 1.0, 2.0).unwrap();
                 let place = Mat4::translation(3.0 * f64::from(i), 0.0, 0.0);
                 transform_solid(topo, solid, &place).unwrap();
-                for face in solid_faces(topo, solid).unwrap() {
-                    let face = topo.face_mut(face).unwrap();
-                    if let FaceSurface::Plane { normal, d } = *face.surface()
-                        && normal.z() > 0.5
-                    {
-                        face.set_surface(FaceSurface::Plane { normal, d: d + by });
-                    }
-                }
+                lift_cap(topo, solid, by);
                 solid
             })
             .collect()
+    }
+
+    /// Moves the plane of the upper cap `by` over its rim.
+    fn lift_cap(topo: &mut Topology, solid: SolidId, by: f64) {
+        for face in solid_faces(topo, solid).unwrap() {
+            let face = topo.face_mut(face).unwrap();
+            if let FaceSurface::Plane { normal, d } = *face.surface()
+                && normal.z() > 0.5
+            {
+                face.set_surface(FaceSurface::Plane { normal, d: d + by });
+            }
+        }
+    }
+
+    /// A prism 2 high over the arcs of a circle or an ellipse between
+    /// `cuts`, closed by a chord where they do not go once round, with its
+    /// upper cap's plane 1e-5 over its rim.
+    fn loose_prism(topo: &mut Topology, curve: &EdgeCurve, cuts: &[f64]) -> SolidId {
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let round = (cuts[cuts.len() - 1] - cuts[0] - TAU).abs() < 1e-12;
+        let mut corners: Vec<_> = cuts
+            .iter()
+            .map(|&t| {
+                let point = curve.evaluate_with_endpoints(t, origin, origin);
+                topo.add_vertex(Vertex::new(point, 1e-7))
+            })
+            .collect();
+        if round {
+            let last = corners.len() - 1;
+            corners[last] = corners[0];
+        }
+        let mut uses: Vec<OrientedEdge> = Vec::new();
+        for (ends, trim) in corners.windows(2).zip(cuts.windows(2)) {
+            let mut edge = Edge::new(ends[0], ends[1], curve.clone());
+            edge.set_trim(Some((trim[0], trim[1])));
+            uses.push(OrientedEdge::new(topo.add_edge(edge), true));
+        }
+        if !round {
+            let chord = Edge::new(corners[corners.len() - 1], corners[0], EdgeCurve::Line);
+            uses.push(OrientedEdge::new(topo.add_edge(chord), true));
+        }
+        let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let base = topo.add_face(Face::new(
+            wire,
+            Vec::new(),
+            FaceSurface::Plane { normal: up, d: 0.0 },
+        ));
+        let solid = extrude(topo, base, up, 2.0).unwrap();
+        lift_cap(topo, solid, 1e-5);
+        solid
+    }
+
+    fn unit_circle() -> EdgeCurve {
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        EdgeCurve::Circle(Circle3D::new(Point3::new(0.0, 0.0, 0.0), up, 1.0).unwrap())
+    }
+
+    /// The other half of the same circle is not the edge the result carries.
+    #[test]
+    fn an_arc_excuses_only_its_own_stretch() {
+        let mut topo = Topology::new();
+        let circle = unit_circle();
+        let near = loose_prism(&mut topo, &circle, &[0.0, PI]);
+        let far = loose_prism(&mut topo, &circle, &[PI, TAU]);
+        let part = loose_prism(&mut topo, &circle, &[0.5, 2.0]);
+        let whole = loose_prism(&mut topo, &circle, &[-1.0, 2.0, TAU - 1.0]);
+        let admits = |operand: SolidId, result: SolidId| {
+            OperandEdges::new(&[operand], Tolerance::new()).admit(&topo, result)
+        };
+        assert!(admits(near, near) && admits(far, far) && admits(whole, whole));
+        assert!(!admits(far, near) && !admits(near, far) && !admits(part, near));
+        assert!(!admits(near, whole));
+        // Both halves together hold the whole rim, wherever that is cut; the
+        // chords they were cut along are no edges of it.
+        assert!(OperandEdges::new(&[near, far], Tolerance::new()).admit(&topo, whole));
+    }
+
+    /// An ellipse a thousand times as long as it is wide, cut beside its tip.
+    #[test]
+    fn a_flat_ellipse_excuses_itself() {
+        let (origin, up) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        for (cut, wide) in [(-0.035, 0.01), (0.0, 0.01), (1.3, 0.01), (-0.035, 1e-3)] {
+            let ellipse = EdgeCurve::Ellipse(Ellipse3D::new(origin, up, 10.0, wide).unwrap());
+            let mut topo = Topology::new();
+            let solid = loose_prism(&mut topo, &ellipse, &[cut, cut + PI, cut + TAU]);
+            let half = loose_prism(&mut topo, &ellipse, &[cut, cut + PI]);
+            let admits = |operand: SolidId, result: SolidId| {
+                OperandEdges::new(&[operand], Tolerance::new()).admit(&topo, result)
+            };
+            assert!(admits(solid, solid), "{cut} {wide}");
+            assert!(!admits(half, solid), "{cut} {wide}");
+        }
+    }
+
+    #[test]
+    fn scaling_a_rim_in_many_arcs_is_read_arc_by_arc() {
+        let mut topo = Topology::new();
+        let cuts: Vec<f64> = (0..=1024).map(|i| TAU * f64::from(i) / 1024.0).collect();
+        let solid = loose_prism(&mut topo, &unit_circle(), &cuts);
+        COMPARED.with(|n| n.set(0));
+        assert!(OperandEdges::new(&[solid], Tolerance::new()).admit(&topo, solid));
+        // Its own arc and those beside it, at each point read.
+        let compared = COMPARED.with(Cell::get);
+        assert!(compared <= 1024 * 4 * (SAMPLES as usize + 1), "{compared}");
     }
 
     #[test]
