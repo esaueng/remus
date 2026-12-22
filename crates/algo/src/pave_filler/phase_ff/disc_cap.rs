@@ -27,8 +27,9 @@
 use std::f64::consts::{PI, TAU};
 
 use remus_math::curves::Circle3D;
+use remus_math::surfaces::{CylindricalSurface, SphericalSurface};
 use remus_math::tolerance::Tolerance;
-use remus_math::vec::Point3;
+use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::EdgeCurve;
 use remus_topology::face::FaceId;
@@ -39,11 +40,18 @@ use crate::section_tolerance::SectionTolerance;
 /// The section circle may still run through the corners of the disc's box.
 /// By convexity the farthest point is on the rim. Maximise the squared
 /// distance there directly, without constructing the section near a pole.
-pub(super) fn inside_ball(
-    disc: &Circle3D,
-    sphere: &remus_math::surfaces::SphericalSurface,
-    tol: Tolerance,
-) -> bool {
+pub(super) fn inside_ball(disc: &Circle3D, sphere: &SphericalSurface, tol: Tolerance) -> bool {
+    let origin = Point3::new(0., 0., 0.);
+    let scale = (disc.center() - origin).length()
+        + (sphere.center() - origin).length()
+        + disc.radius()
+        + sphere.radius();
+    // closed_disc allows the rim to sit up to tol.linear off the plane.
+    let band = SectionTolerance::at(tol.linear, scale).band;
+    farthest_distance(disc, sphere) + tol.linear + band < sphere.radius()
+}
+
+fn farthest_distance(disc: &Circle3D, sphere: &SphericalSurface) -> f64 {
     let d = disc.center() - sphere.center();
     let r = disc.radius();
     let (u, v) = (disc.u_axis(), disc.v_axis());
@@ -51,15 +59,103 @@ pub(super) fn inside_ball(
     // The qualified disc frame is orthonormal up to rounding. Bound
     // |u cos t + v sin t|² using |2 cos t sin t| <= 1.
     let stretch = u.dot(u).max(v.dot(v)) + u.dot(v).abs();
-    let far = (d.dot(d) + r * r * stretch + 2.0 * r * radial).sqrt();
+    (d.dot(d) + r * r * stretch + 2.0 * r * radial).sqrt()
+}
+
+/// The outer wire of a perforated hemisphere can still rule out a
+/// section on the opposite side. The equator certificate proves a
+/// single directed turn, so the first arc gives the exact pole side.
+pub(super) fn holed_hemisphere_axis(
+    topo: &Topology,
+    fid: FaceId,
+    sphere: &SphericalSurface,
+    cyl: &CylindricalSurface,
+    tol: Tolerance,
+) -> Option<Vec3> {
+    let face = topo.face(fid).ok()?;
+    let wire = topo.wire(face.outer_wire()).ok()?;
+    let edges = wire.edges();
+    if face.inner_wires().is_empty()
+        || !wire.is_closed()
+        || !remus_topology::sphere_trim::circular_sphere_equator_partition(
+            topo, sphere, edges, tol.linear,
+        )
+    {
+        return None;
+    }
+    let first = edges.first()?;
+    let edge = topo.edge(first.edge()).ok()?;
+    let EdgeCurve::Circle(equator) = edge.curve() else {
+        return None;
+    };
+    let normal = equator.normal();
+    // Project the equator onto the drill's normal plane. Its minor
+    // radius must clear the whole tool, including the axis offset the
+    // coaxial solver allows. Otherwise a true branch may cross the seam.
+    let axis = cyl.axis().normalize().ok()?;
+    let distance = (sphere.center() - cyl.origin()).cross(axis).length();
     let origin = Point3::new(0., 0., 0.);
-    let scale = (disc.center() - origin).length()
-        + (sphere.center() - origin).length()
-        + r
-        + sphere.radius();
+    let scale =
+        (sphere.center() - origin).length() + (cyl.origin() - origin).length() + sphere.radius();
     let band = SectionTolerance::at(tol.linear, scale).band;
-    // closed_disc allows the rim to sit up to tol.linear off the plane.
-    far + tol.linear + band < sphere.radius()
+    if sphere.radius() * axis.dot(normal).abs() <= cyl.radius() + distance + band {
+        return None;
+    }
+    let (a, b) = edge.strict_domain().ok()?;
+    let forward = first.is_forward() == (b > a);
+    Some(if forward == super::sphere_face_left(fid)? {
+        normal
+    } else {
+        -normal
+    })
+}
+
+/// The coaxial solver returns both circles on the infinite cylinder.
+/// If a rim lies strictly inside the ball, the branch beyond it cannot
+/// cut the finite wall. Check the entire parallel, since the solver can
+/// also return circles for an axis slightly off the sphere centre.
+pub(super) fn past_cylinder_rim(
+    section: &Circle3D,
+    sphere: &SphericalSurface,
+    cyl: &CylindricalSurface,
+    (lo, hi): (f64, f64),
+    tol: Tolerance,
+) -> bool {
+    let axis = cyl.axis();
+    let height = |p: Point3| (p - cyl.origin()).dot(axis);
+    let v = height(section.center());
+    let spread = section.radius() * axis.dot(section.u_axis()).hypot(axis.dot(section.v_axis()));
+    // Include the full height uncertainty of a qualified rim and the
+    // rounding of axial coordinates, even for a distant stored origin.
+    let origin = Point3::new(0., 0., 0.);
+    let scale = (cyl.origin() - origin).length()
+        + (sphere.center() - origin).length()
+        + sphere.radius()
+        + lo.abs()
+        + hi.abs();
+    let band = SectionTolerance::at(tol.linear, scale).band;
+    let reach = spread + tol.linear + band;
+    let centre = height(sphere.center());
+    let end = if v + reach < lo && lo + band < centre {
+        lo
+    } else if v - reach > hi && hi - band > centre {
+        hi
+    } else {
+        return false;
+    };
+    // cylinder_limits qualifies two full rims and bounds their axial
+    // excursion by tol.linear. Use the actual cylinder radius, not the
+    // distance inferred from the nominal section circle.
+    let Ok(rim) = Circle3D::with_axes(
+        cyl.origin() + axis * end,
+        axis,
+        cyl.radius(),
+        cyl.x_axis(),
+        cyl.y_axis(),
+    ) else {
+        return false;
+    };
+    farthest_distance(&rim, sphere) + tol.linear + band < sphere.radius()
 }
 
 /// A disc cap against a section circle in its plane, where the circle
@@ -301,6 +397,47 @@ mod tests {
             // The section fits entirely inside the disc.
             assert!(!super::inside_ball(&circle((x, 0.0), 4.0), &sphere, tol));
         }
+    }
+
+    #[test]
+    fn a_sphere_section_must_clear_the_finite_wall_and_the_whole_rim() {
+        use remus_math::surfaces::{CylindricalSurface, SphericalSurface};
+
+        // Radius three meets a radius-five ball at heights ±4. A
+        // slight axis offset can bring a real branch back onto a rim
+        // even when the nominal circle alone appears clear.
+        let origin = Point3::new(0., 0., 0.);
+        let cyl = CylindricalSurface::new(origin, Z, 3.).unwrap();
+        let tol = Tolerance::new();
+        for sign in [-1., 1.] {
+            let section = Circle3D::new(Point3::new(0., 0., sign * 4.), Z, 3.).unwrap();
+            let misses = |gap: f64, offset| {
+                let ball = SphericalSurface::new(Point3::new(offset, 0., 0.), 5.).unwrap();
+                let end = 4. - gap;
+                super::past_cylinder_rim(&section, &ball, &cyl, (-end, end), tol)
+            };
+            assert!(misses(3e-7, 0.));
+            assert!(!misses(3e-7, 1e-7));
+            assert!(!misses(0., 0.));
+            assert!(!misses(tol.linear, 0.));
+            assert!(!misses(-1e-6, 0.));
+        }
+
+        // Near the equator the same offset brings part of the actual
+        // branch onto the wall despite an apparent axial clearance.
+        let radius = 24_f64.sqrt();
+        let cyl = CylindricalSurface::new(origin, Z, radius).unwrap();
+        let section = Circle3D::new(Point3::new(0., 0., 1.), Z, radius).unwrap();
+        let ball = SphericalSurface::new(Point3::new(1e-7, 0., 0.), 5.).unwrap();
+        let end = 1. - 3e-7;
+        assert!((radius + 1e-7).hypot(end) > 5.);
+        assert!(!super::past_cylinder_rim(
+            &section,
+            &ball,
+            &cyl,
+            (-end, end),
+            tol
+        ));
     }
 
     /// A ⌀6 hole centred on the ⌀16 cap's rim. It crosses the rim at

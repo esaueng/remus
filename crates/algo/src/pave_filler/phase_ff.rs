@@ -3884,14 +3884,36 @@ fn restrict_curves_to_faces(
     // Prove complete exclusion before the sampled mutual-extent filter. Using
     // the smaller patch in that filter would incorrectly discard narrow but
     // real sections between its fixed sample points.
+    let mut raw_curves = raw_curves;
     let mut sphere_patches = Vec::new();
-    for (fid, surface, other) in [(fa, surf_a, fb), (fb, surf_b, fa)] {
+    for (fid, surface, other, partner) in [(fa, surf_a, fb, surf_b), (fb, surf_b, fa, surf_a)] {
         if let FaceSurface::Sphere(sphere) = surface {
             if !raw_curves.is_empty()
                 && let Some(disc) = circular_cap_clip::closed_disc(topo, other, tol)
                 && disc_cap::inside_ball(&disc, sphere, tol)
             {
                 return Ok(Vec::new());
+            }
+            if let FaceSurface::Cylinder(cyl) = partner
+                && raw_curves
+                    .iter()
+                    .any(|raw| matches!(raw.curve, EdgeCurve::Circle(_)))
+                && let Some(limits) = circular_cap_clip::cylinder_limits(topo, other, cyl, tol)
+            {
+                let before = raw_curves.len();
+                raw_curves.retain(|raw| {
+                    !matches!(&raw.curve, EdgeCurve::Circle(circle)
+                        if disc_cap::past_cylinder_rim(circle, sphere, cyl, limits, tol))
+                });
+                // The surviving parallel can lie in both hemispheres'
+                // boxes after rotation. A pocket opening adds an inner
+                // wire, but its outer equator still bounds the face.
+                if raw_curves.len() < before
+                    && !raw_curves.is_empty()
+                    && let Some(axis) = disc_cap::holed_hemisphere_axis(topo, fid, sphere, cyl, tol)
+                {
+                    sphere_patches.push((sphere.center(), vec![axis]));
+                }
             }
             if let Some(normals) = convex_spherical_patch_normals(topo, fid, sphere, tol)? {
                 sphere_patches.push((sphere.center(), normals));

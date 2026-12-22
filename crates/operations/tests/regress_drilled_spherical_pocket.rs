@@ -78,3 +78,106 @@ fn blind_drill_exits_through_the_pocket_wall() {
         }
     }
 }
+
+// The lower root is just beyond the finite side wall, inside the box
+// padding used by the broad phase. Only the upper root cuts the stock.
+fn check_rim(gap: f64, scale: f64, placement: Mat4, tilt: f64) {
+    use remus_check::classify::{
+        ClassifyOptions,
+        PointClassification::{Inside, Outside},
+        classify_point,
+    };
+    use remus_math::vec::Point3;
+
+    // Set the farthest point of the starting rim exactly gap inside
+    // the ball. Gaps are model lengths, independent of part scale.
+    let along = (1.0 + HEIGHT) * tilt.cos();
+    let offset = (1.0 + HEIGHT) * tilt.sin().abs();
+    let radius = ((BALL - gap / scale).powi(2) - along * along).sqrt() - offset;
+    let mut topo = Topology::new();
+    let stock = make_box(&mut topo, 12.0 * scale, 12.0 * scale, 12.0 * scale).unwrap();
+    let ball = make_sphere(&mut topo, BALL * scale, 32).unwrap();
+    let at = |z| placement * Mat4::translation(6.0 * scale, 6.0 * scale, z * scale);
+    transform_solid(&mut topo, stock, &placement).unwrap();
+    transform_solid(&mut topo, ball, &at(HEIGHT)).unwrap();
+    let pocket = cut(&mut topo, stock, ball);
+    let drill = make_cylinder(&mut topo, radius * scale, LENGTH * scale).unwrap();
+    transform_solid(&mut topo, drill, &(at(-1.0) * Mat4::rotation_x(tilt))).unwrap();
+
+    let remaining = 12_f64.powi(3) - drilled_volume(radius, tilt.cos());
+    let union = remaining + PI * radius.powi(2) * LENGTH;
+    for fallback in [
+        FallbackPolicy::ExactOnly,
+        FallbackPolicy::AllowApproximate {
+            budget: 0.01 * scale,
+        },
+    ] {
+        let context = OperationContext::new().with_fallback(fallback);
+        for (op, a, b, expected, in_drill) in [
+            (BooleanOp::Cut, pocket, drill, remaining, Outside),
+            (BooleanOp::Fuse, pocket, drill, union, Inside),
+            (BooleanOp::Fuse, drill, pocket, union, Inside),
+        ] {
+            let mut t = topo.clone();
+            let result = boolean_with_context(&mut t, op, a, b, &context).unwrap();
+            let solid = result.solid;
+            assert!(matches!(result.quality, BooleanQuality::Exact));
+            assert!(validate_solid(&t, solid).unwrap().is_valid());
+            for volume in [
+                solid_volume(&t, solid, 0.05 * scale).unwrap(),
+                mass_properties(&t, solid).unwrap().mass,
+            ] {
+                let actual = volume / scale.powi(3);
+                assert!(
+                    (actual - expected).abs() < 1e-6,
+                    "{op:?} gap {gap} scale {scale} tilt {tilt}: {actual} vs {expected}"
+                );
+            }
+            for (x, z, material) in [
+                (6.0, -0.5, in_drill),
+                (6.0, 3.0, in_drill),
+                (7.5, 0.7, Outside),
+                (6.0, 4.0, Inside),
+            ] {
+                let point = placement.mul_point(Point3::new(x * scale, 6.0 * scale, z * scale));
+                assert_eq!(
+                    classify_point(&t, solid, point, &ClassifyOptions::default()).unwrap(),
+                    material,
+                    "{op:?} gap {gap} scale {scale} x {x} z {z}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn near_rim_clearance_keeps_only_the_upper_section() {
+    for gap in [
+        2.01e-7, 2.1e-7, 2.5e-7, 3e-7, 4e-7, 6e-7, 8e-7, 9e-7, 1e-6, 1.1e-6,
+    ] {
+        check_rim(gap, 1.0, Mat4::identity(), 0.0);
+    }
+}
+
+#[test]
+fn near_rim_clearance_in_other_frames() {
+    // Both hemisphere boxes contain the upper parallel in this frame.
+    let placement = Mat4::rotation_x(0.7) * Mat4::rotation_z(1.1);
+    for scale in [0.01, 1.0, 100.0] {
+        for gap in [3e-7, 1e-3] {
+            check_rim(gap, scale, placement, 0.0);
+        }
+    }
+    check_rim(
+        3e-7,
+        1.0,
+        Mat4::rotation_y(0.7) * Mat4::rotation_x(1.1),
+        0.0,
+    );
+    for scale in [0.01, 100.0] {
+        check_rim(3e-7, scale, Mat4::rotation_x(PI / 2.0), 0.0);
+    }
+    for tilt in [1e-8, 1e-7, 1e-3] {
+        check_rim(3e-7, 1.0, Mat4::identity(), tilt);
+    }
+}
