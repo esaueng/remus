@@ -153,6 +153,50 @@ fn segments_meet(p0: (f64, f64), p1: (f64, f64), q0: (f64, f64), q1: (f64, f64))
     d1 * d2 <= 0.0 && d3 * d4 <= 0.0
 }
 
+/// Shift the inner rim by the unique whole turn of `u` that encloses the
+/// material. The wires keep material on the left in `(u, v)`, regardless of
+/// the face reversal applied to the final triangles. In `(v, u)` the disc
+/// therefore has negative signed area. Its magnitude is ∮ u dv: the two slit
+/// integrals cancel, and shifting the second rim by `du` subtracts
+/// `period * du`. The complement differs by one full chart area.
+fn material_shift(outer: &[(f64, f64)], inner: &[(f64, f64)], period: f64) -> Option<f64> {
+    let integral = |rim: &[(f64, f64)], winding: f64| {
+        let end = (rim[0].0 + winding, rim[0].1);
+        rim.iter()
+            .zip(rim.iter().skip(1).chain([&end]))
+            .map(|(a, b)| (b.0 - a.0) * (a.1 + b.1) * 0.5)
+            .sum::<f64>()
+    };
+    let area = integral(outer, period) + integral(inner, -period);
+    let full = TAU * TAU;
+    let shift = period * (area / full).floor();
+    let enclosed = area - period * shift;
+    (enclosed > 0.0 && enclosed < full).then_some(shift)
+}
+
+/// Bisect each interior diagonal between shared rim vertices. Adjacent faces
+/// can otherwise generate the very same chord, giving it four triangle uses.
+/// Rotating the triangle puts the first split on AB. Its midpoint divides the
+/// triangle into two, each with at most one remaining edge to split.
+fn split_diagonals(out: &mut Vec<[u32; 3]>, tri: [u32; 3], mids: [Option<u32>; 3]) {
+    let Some((k, m)) = mids
+        .iter()
+        .enumerate()
+        .find_map(|(k, &mid)| mid.map(|m| (k, m)))
+    else {
+        out.push(tri);
+        return;
+    };
+    let [a, b, c] = [tri[k], tri[(k + 1) % 3], tri[(k + 2) % 3]];
+    for (x, y, mid) in [(b, c, mids[(k + 1) % 3]), (c, a, mids[(k + 2) % 3])] {
+        if let Some(n) = mid {
+            out.extend([[m, x, n], [m, n, y]]);
+        } else {
+            out.push([m, x, y]);
+        }
+    }
+}
+
 /// Mesh the band bounded by `rims` (the outer wire's, then the inner wire's
 /// shared samples, each in wire order, closed without repeating its first
 /// sample), pushing its triangles onto `merged` wound coherently. `false`,
@@ -208,6 +252,9 @@ fn tessellate_torus_folded_band(
         return Ok(false);
     }
     let period = windings[0].0.signum() * TAU;
+    let Some(du) = material_shift(&lifted[0], &lifted[1], period) else {
+        return Ok(false);
+    };
     // Chart lengths: `v` on the tube's radius, `u` on the ring's.
     let chart = |(v, u): (f64, f64)| (v * minor, u * major);
     // Every rim chord, lifted and repeated one period of `v` either way, for
@@ -251,7 +298,6 @@ fn tessellate_torus_folded_band(
         if step * period <= 0.0 || rim_folds_near(&uv[0], i) {
             continue;
         }
-        let side = -step.signum();
         let a = lifted[0][i];
         // Inner samples by their chart distance from `a`, the inner rim moved
         // whole periods to lie across the band on `a`'s material side.
@@ -259,10 +305,6 @@ fn tessellate_torus_folded_band(
             .map(|j| {
                 let b = lifted[1][j];
                 let dv = ((a.0 - b.0) / TAU).round() * TAU;
-                // `u` moved by whole turns to lie on `a`'s material side,
-                // less than a turn on.
-                let gap = (b.1 - a.1) * side;
-                let du = side * (gap.rem_euclid(TAU) - gap);
                 let moved = (b.0 + dv, b.1 + du);
                 let (pa, pb) = (chart(a), chart(moved));
                 ((pa.0 - pb.0).hypot(pa.1 - pb.1), j, (dv, du))
@@ -304,7 +346,10 @@ fn tessellate_torus_folded_band(
         .abs()
         .max(((b.1 - a.1) / step_u).abs())
         .ceil() as usize)
-        .max(1);
+        .max(2);
+    // Keep at least one sample inside the slit so it is never a direct
+    // rim-to-rim chord, even at a coarse deflection.
+    super::validate_interior_point_count(slit_steps - 1)?;
     let slit_points: Vec<(f64, f64)> = (1..slit_steps)
         .map(|k| {
             let t = k as f64 / slit_steps as f64;
@@ -314,16 +359,18 @@ fn tessellate_torus_folded_band(
     let mut slit_gids = Vec::with_capacity(slit_points.len());
     let positions_save = merged.positions.len();
     let indices_save = merged.indices.len();
-    for &(v, u) in &slit_points {
+    let surface_vertex = |u, v, merged: &mut TriangleMesh, point_to_global: &mut PointMergeMap| {
         let p = torus.evaluate(u, v);
         let key = point_merge_key(p, MERGE_GRID);
-        let gid = *point_to_global.entry(key).or_insert_with(|| {
+        *point_to_global.entry(key).or_insert_with(|| {
             let id = merged.positions.len() as u32;
             merged.positions.push(p);
             merged.normals.push(torus.normal(u, v));
             id
-        });
-        slit_gids.push(gid);
+        })
+    };
+    for &(v, u) in &slit_points {
+        slit_gids.push(surface_vertex(u, v, merged, point_to_global));
     }
     // The disc's boundary: the outer rim from `i` round to `i` a period on,
     // the slit across, the inner rim round from `j` a period on back to `j`,
@@ -405,7 +452,10 @@ fn tessellate_torus_folded_band(
         ((hi.0 - lo.0) / cell_v).ceil() as usize,
         ((hi.1 - lo.1) / cell_u).ceil() as usize,
     );
-    validate_interior_grid_size(count_v, count_u)?;
+    if let Err(error) = validate_interior_grid_size(count_v, count_u) {
+        restore(merged, point_to_global);
+        return Err(error);
+    }
     let near_boundary = |p: (f64, f64)| {
         (0..chart_polygon.len()).any(|k| {
             let (s, e) = (
@@ -443,22 +493,60 @@ fn tessellate_torus_folded_band(
             return *g;
         }
         let (v, u) = (vertices[k].x() / minor, vertices[k].y() / major);
-        let p = torus.evaluate(u, v);
-        let key = point_merge_key(p, MERGE_GRID);
-        *point_to_global.entry(key).or_insert_with(|| {
-            let id = merged.positions.len() as u32;
-            merged.positions.push(p);
-            merged.normals.push(torus.normal(u, v));
-            id
-        })
+        surface_vertex(u, v, merged, point_to_global)
     };
+    let mut rim_chords = std::collections::BTreeSet::new();
+    for rim in rims {
+        for k in 0..rim.len() {
+            let (p, q) = (rim[k], rim[(k + 1) % rim.len()]);
+            rim_chords.insert((p.min(q), p.max(q)));
+        }
+    }
     let mut triangles = Vec::new();
     for (p, q, r) in cdt.triangles() {
-        triangles.push([
+        let tri = [
             gid_of(p, merged, point_to_global),
             gid_of(q, merged, point_to_global),
             gid_of(r, merged, point_to_global),
-        ]);
+        ];
+        // Evaluate the midpoint in the same lift as its triangle. The two
+        // triangles evaluate the same sum and use the same merge key.
+        let ids = [p, q, r];
+        let mids = [0, 1, 2].map(|i| {
+            let j = (i + 1) % 3;
+            let (a, b) = (tri[i], tri[j]);
+            // Only vertices from the shared pool can be reused by a wall.
+            if a as usize >= positions_save
+                || b as usize >= positions_save
+                || rim_chords.contains(&(a.min(b), a.max(b)))
+            {
+                return None;
+            }
+            let (s, t) = (vertices[ids[i]], vertices[ids[j]]);
+            let (u, v) = (
+                (s.y() + t.y()) / (2.0 * major),
+                (s.x() + t.x()) / (2.0 * minor),
+            );
+            Some(surface_vertex(u, v, merged, point_to_global))
+        });
+        // A midpoint snapped onto the shared pool would not separate the
+        // diagonal. Decline instead of accepting a coincident edge.
+        if mids
+            .iter()
+            .flatten()
+            .any(|&m| (m as usize) < positions_save)
+        {
+            restore(merged, point_to_global);
+            return Ok(false);
+        }
+        // At most one new vertex per interior chord, linear in the rim
+        // samples. Charge those vertices and the slit to the same budget.
+        let added = merged.positions.len() - positions_save;
+        if let Err(error) = super::validate_interior_point_count(added) {
+            restore(merged, point_to_global);
+            return Err(error);
+        }
+        split_diagonals(&mut triangles, tri, mids);
     }
     // Every rim chord bounds exactly one triangle, every other edge two (the
     // slit's included): the band closes on its neighbours and on itself.
@@ -471,13 +559,6 @@ fn tessellate_torus_folded_band(
                 return Ok(false);
             }
             *uses.entry((p.min(q), p.max(q))).or_default() += 1;
-        }
-    }
-    let mut rim_chords = std::collections::BTreeSet::new();
-    for rim in rims {
-        for k in 0..rim.len() {
-            let (p, q) = (rim[k], rim[(k + 1) % rim.len()]);
-            rim_chords.insert((p.min(q), p.max(q)));
         }
     }
     let sound = rim_chords.iter().all(|edge| uses.get(edge) == Some(&1))
@@ -505,4 +586,74 @@ fn rim_folds_near(uv: &[(f64, f64)], i: usize) -> bool {
         })
         .collect();
     steps.windows(2).any(|pair| pair[0] * pair[1] <= 0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use remus_math::vec::Point3;
+
+    /// Leant rims of constant separation. Reversing both walks takes the
+    /// complementary side. Moving either start through the tube seam or
+    /// interchanging the walks changes neither the area nor the side.
+    #[test]
+    fn tilted_rims_select_the_material_by_winding() {
+        let (major, minor, width) = (5.0, 1.0, 5.5);
+        let torus = ToroidalSurface::new(Point3::new(0.0, 0.0, 0.0), major, minor).unwrap();
+        for shift in [0, 17, 43] {
+            for reverse in [false, true] {
+                for swap in [false, true] {
+                    let mut mesh = TriangleMesh::default();
+                    let mut map = PointMergeMap::default();
+                    let mut rims = [Vec::new(), Vec::new()];
+                    for (rim, offset) in rims.iter_mut().zip([0.0, -width]) {
+                        for i in 0..64_u32 {
+                            let v = TAU * f64::from(i) / 64.0;
+                            let u = offset + 0.5 * v.cos();
+                            let p = torus.evaluate(u, v);
+                            let gid = u32::try_from(mesh.positions.len()).unwrap();
+                            map.insert(point_merge_key(p, MERGE_GRID), gid);
+                            mesh.positions.push(p);
+                            mesh.normals.push(torus.normal(u, v));
+                            rim.push(gid);
+                        }
+                    }
+                    rims[0].rotate_left(shift);
+                    rims[1].rotate_left(63 - shift);
+                    rims[usize::from(!reverse)].reverse();
+                    if swap {
+                        rims.swap(0, 1);
+                    }
+                    assert!(
+                        tessellate_torus_folded_band(
+                            &torus,
+                            [&rims[0], &rims[1]],
+                            0.01,
+                            0.0,
+                            &mut mesh,
+                            &mut map
+                        )
+                        .unwrap()
+                    );
+                    // The area element r(R + r cos v) integrates to 2πRr
+                    // per unit of u, independent of the rims' common lean.
+                    let want = TAU * major * minor * if reverse { TAU - width } else { width };
+                    let area: f64 = mesh
+                        .indices
+                        .chunks_exact(3)
+                        .map(|t| {
+                            let [a, b, c] = [0, 1, 2].map(|k| mesh.positions[t[k] as usize]);
+                            (b - a).cross(c - a).length() * 0.5
+                        })
+                        .sum();
+                    assert!(
+                        (area - want).abs() < 0.02 * want,
+                        "{shift} {reverse} {swap}: {area} for {want}"
+                    );
+                }
+            }
+        }
+    }
 }

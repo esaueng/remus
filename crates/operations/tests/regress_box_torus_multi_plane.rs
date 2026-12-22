@@ -723,3 +723,81 @@ fn pocket_kept_after_a_far_move() {
         );
     }
 }
+
+/// Two oblique boxes. On the thick tube a short slit used to enclose the
+/// complement. On the other tube an interior diagonal coincided with a
+/// triangulation edge on the neighbouring wall.
+#[test]
+fn rotated_boxes_keep_the_right_band_and_share_only_the_rims() {
+    let mut failures = Vec::new();
+    for case in [
+        Case {
+            name: "leaning rims".into(),
+            major: 1.4035887615798173,
+            minor: 1.2162140667022345,
+            size: [3.0967343598654757, 1.3887246289313129, 9.0],
+            boxf: Frame {
+                origin: [0.702218647067776, 2.6211923555036414, -1.6553532649207332],
+                x: [0.9488233568777541, 0.2913224481419294, 0.12192402819716516],
+                y: [-0.3098832336912282, 0.9332693031509546, 0.18160613776301562],
+                z: [
+                    -0.06088200818220335,
+                    -0.21009435738430637,
+                    0.975783655363717,
+                ],
+            },
+            ..chain_case()
+        },
+        Case {
+            name: "shared diagonal".into(),
+            minor: 1.3317863942278425,
+            boxf: Frame {
+                origin: [0.5504220088187766, 1.182132325465733, -5.140474326385046],
+                x: [0.9291506449676413, 0.20191141842759933, -0.3096947821077567],
+                y: [-0.174936696783731, 0.9780923493076682, 0.1128384169695915],
+                z: [0.3256934618235572, -0.05066690571133535, 0.9441168537797775],
+            },
+            ..chain_case()
+        },
+    ] {
+        let common = torus_in_box(case.torus, case.major, case.minor, case.boxf, case.size);
+        let outside = torus_volume(case.major, case.minor) - common;
+        let vb = case.size.iter().product::<f64>();
+        let mut ctx = OperationContext::new();
+        ctx.fallback = FallbackPolicy::ExactOnly;
+        for (op, want) in [(BooleanOp::Cut, outside), (BooleanOp::Fuse, vb + outside)] {
+            let mut topo = Topology::new();
+            let b = make_box(&mut topo, case.size[0], case.size[1], case.size[2]).unwrap();
+            transform_solid(&mut topo, b, &case.boxf.matrix()).unwrap();
+            let t = make_torus(&mut topo, case.major, case.minor, 32).unwrap();
+            transform_solid(&mut topo, t, &case.torus.matrix()).unwrap();
+            let (x, y) = if op == BooleanOp::Cut { (t, b) } else { (b, t) };
+            let out = boolean_with_context(&mut topo, op, x, y, &ctx)
+                .unwrap()
+                .solid;
+            assert!(validate_solid(&topo, out).unwrap().is_valid());
+            let mass = mass_properties(&topo, out).unwrap().mass;
+            eprintln!("{} {op:?} mass {mass} want {want}", case.name);
+            assert!((mass - want).abs() <= VOLUME_TOL * want);
+            for d in [0.3, 0.1, 0.05, 0.02, 0.01, 0.005] {
+                let mesh = tessellate_solid(&topo, out, d).unwrap();
+                let value = mesh_volume(&mesh);
+                let closed = is_watertight(&mesh);
+                let label = format!(
+                    "{} {op:?} at {d} got {value} for {want} closed {closed} non-manifold {}",
+                    case.name,
+                    remus_operations::tessellate::non_manifold_edge_count(&mesh)
+                );
+                eprintln!("{label}");
+                // Scale mesh error with chord deflection relative to the
+                // tube radius. Only the exposed tube is curved, so a large
+                // box cannot hide a missing band in the union.
+                let allowance = outside * (d / case.minor).min(0.25);
+                if !closed || !value.is_finite() || (value - want).abs() > allowance {
+                    failures.push(label);
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}

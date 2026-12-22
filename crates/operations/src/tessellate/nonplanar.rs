@@ -5382,7 +5382,11 @@ pub(super) fn validate_interior_grid_size(
     n_v: usize,
 ) -> Result<(), crate::OperationsError> {
     let candidates = n_u.saturating_sub(1).checked_mul(n_v.saturating_sub(1));
-    if candidates.is_none_or(|count| count > MAX_INTERIOR_GRID_POINTS) {
+    validate_interior_point_count(candidates.unwrap_or(usize::MAX))
+}
+
+fn validate_interior_point_count(count: usize) -> Result<(), crate::OperationsError> {
+    if count > MAX_INTERIOR_GRID_POINTS {
         return Err(crate::OperationsError::InvalidInput {
             reason: format!(
                 "non-planar face tessellation grid exceeds the {MAX_INTERIOR_GRID_POINTS}-point work limit"
