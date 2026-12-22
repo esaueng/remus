@@ -4539,7 +4539,11 @@ fn ring_crossing_probes(
                 }
                 let normal = match surface {
                     FaceSurface::Plane { normal, .. } => *normal,
-                    _ => match surface.project_point(p) {
+                    FaceSurface::Cylinder(_)
+                    | FaceSurface::Cone(_)
+                    | FaceSurface::Sphere(_)
+                    | FaceSurface::Torus(_)
+                    | FaceSurface::Nurbs(_) => match surface.project_point(p) {
                         Some((a, b)) => surface.normal(a, b),
                         None => continue,
                     },
