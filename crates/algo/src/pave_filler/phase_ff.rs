@@ -38,6 +38,7 @@ mod plane_line_holes;
 mod plane_section_certificate;
 mod revolved_rims;
 mod torus_extent;
+mod torus_oval;
 pub use torus_extent::torus_section_winding;
 
 /// Default number of samples for NURBS intersection.
@@ -9968,7 +9969,7 @@ fn compute_raw_curves_banded(
                     &analytic,
                     bbox_b,
                     v_range_b.is_some_and(|(v0, _)| v0.abs() <= context.tolerance.linear),
-                    context.tolerance,
+                    context,
                 )
             } else {
                 Ok(Vec::new())
@@ -9983,7 +9984,7 @@ fn compute_raw_curves_banded(
                     &analytic,
                     bbox_a,
                     v_range_a.is_some_and(|(v0, _)| v0.abs() <= context.tolerance.linear),
-                    context.tolerance,
+                    context,
                 )
             } else {
                 Ok(Vec::new())
@@ -10584,8 +10585,9 @@ fn plane_analytic_intersection(
     analytic: &analytic_intersection::AnalyticSurface<'_>,
     analytic_bbox: &Aabb3,
     includes_apex: bool,
-    tolerance: Tolerance,
+    context: &OperationContext,
 ) -> Result<Vec<RawCurve>, AlgoError> {
+    let tolerance = context.tolerance;
     let cone_v_max = match analytic {
         analytic_intersection::AnalyticSurface::Cone(cone) => {
             let apex = cone.apex();
@@ -10621,6 +10623,13 @@ fn plane_analytic_intersection(
     let exact_curves =
         analytic_intersection::exact_plane_analytic_bounded(*analytic, normal, d, cone_v_max)?;
 
+    if let analytic_intersection::AnalyticSurface::Torus(ring) = analytic
+        && let [analytic_intersection::ExactIntersectionCurve::Points(points)] =
+            exact_curves.as_slice()
+        && let Some(oval) = torus_oval::fit(ring, normal, d, points, context)?
+    {
+        return Ok(vec![oval]);
+    }
     let mut results = Vec::new();
     for exact in exact_curves {
         match exact {

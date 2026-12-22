@@ -754,11 +754,11 @@ pub fn qualified_face_integral_volume(
     // so every order (and the refinement pass) shares one reading of it.
     #[cfg(target_arch = "wasm32")]
     {
-        read_face_integral_volume(topo, solid)
+        read_face_integral_volume(topo, solid, None)
     }
     #[cfg(not(target_arch = "wasm32"))]
     remus_check::properties::face_integrator::with_fitted_edge_readings(|| {
-        read_face_integral_volume(topo, solid)
+        read_face_integral_volume(topo, solid, None)
     })
 }
 
@@ -829,19 +829,82 @@ fn single_rim_volume_floor(topo: &Topology, solid: SolidId, faces: &[FaceId]) ->
     (floor.is_finite() && floor > 0.0).then_some(floor)
 }
 
+/// A closed cubic section shared by a plane and a ring torus. This only
+/// selects a candidate. The torus must supply a converged fitted-boundary
+/// reading in the shell check, including the flux and span disagreement.
+fn planar_torus_oval(topo: &Topology, faces: &[FaceId]) -> Option<(FaceId, f64)> {
+    let mut tori = faces.iter().filter_map(|&fid| {
+        let face = topo.face(fid).ok()?;
+        let FaceSurface::Torus(t) = face.surface() else {
+            return None;
+        };
+        Some((fid, face, t))
+    });
+    let (fid, face, t) = tori.next()?;
+    if tori.next().is_some() || t.major_radius() <= t.minor_radius() {
+        return None;
+    }
+    let rim = match face.inner_wires() {
+        [] => face.outer_wire(),
+        [hole] => *hole,
+        _ => return None,
+    };
+    let [oe] = topo.wire(rim).ok()?.edges() else {
+        return None;
+    };
+    let edge = topo.edge(oe.edge()).ok()?;
+    let EdgeCurve::NurbsCurve(c) = edge.curve() else {
+        return None;
+    };
+    if !edge.is_closed() || c.degree() != 3 || !(4..=4096).contains(&c.control_points().len()) {
+        return None;
+    }
+    for &other in faces {
+        let plane = topo.face(other).ok()?;
+        let FaceSurface::Plane { normal, d } = plane.surface() else {
+            continue;
+        };
+        for wid in std::iter::once(plane.outer_wire()).chain(plane.inner_wires().iter().copied()) {
+            let [other_use] = topo.wire(wid).ok()?.edges() else {
+                continue;
+            };
+            if other_use.edge() != oe.edge() {
+                continue;
+            }
+            let tol = normal.length() * (t.minor_radius() * 1e-8).min(1e-7);
+            if c.control_points()
+                .iter()
+                .all(|p| (normal.dot(*p - Point3::new(0., 0., 0.)) - *d).abs() <= tol)
+            {
+                return Some((fid, 2. * (t.major_radius() + t.minor_radius())));
+            }
+        }
+    }
+    None
+}
+
 fn read_face_integral_volume(
     topo: &Topology,
     solid: SolidId,
+    oval: Option<(FaceId, f64)>,
 ) -> Result<Option<f64>, crate::OperationsError> {
     let faces = remus_topology::explorer::solid_faces(topo, solid)?;
     for &fid in &faces {
+        if oval.is_some_and(|(id, _)| id == fid) {
+            continue;
+        }
         if let Some(class) = gauss_unqualified_face(topo, fid)? {
             vol_trace(|| format!("face integrals declined: face {} is a {class}", fid.index()));
             return Ok(None);
         }
     }
-    let Some(floor) =
-        negligible_volume(topo, solid).or_else(|| single_rim_volume_floor(topo, solid, &faces))
+    let Some(floor) = negligible_volume(topo, solid)
+        .or_else(|| single_rim_volume_floor(topo, solid, &faces))
+        // A disk closed by a plane can have just one vertex at its seam.
+        .or_else(|| {
+            oval.filter(|_| faces.len() == 2)
+                .map(|(_, diameter)| 1e-9 * diameter.powi(3))
+        })
     else {
         return Ok(None);
     };
@@ -864,7 +927,7 @@ fn read_face_integral_volume(
         // whichever shell comes first.
         let mut refused = None;
         for &shell in &shells {
-            match qualified_shell_reading(topo, shell, order, refine)? {
+            match qualified_shell_reading(topo, shell, order, refine, oval.map(|(id, _)| id))? {
                 ShellReading::Read(signed, shell_disagreement) => {
                     total += signed;
                     disagreement += shell_disagreement;
@@ -918,7 +981,7 @@ fn qualified_shell_volume(
     order: usize,
     refine: bool,
 ) -> Result<Option<(f64, f64)>, crate::OperationsError> {
-    match qualified_shell_reading(topo, shell, order, refine)? {
+    match qualified_shell_reading(topo, shell, order, refine, None)? {
         ShellReading::Read(volume, disagreement) => Ok(Some((volume, disagreement))),
         ShellReading::Declined => Ok(None),
         ShellReading::Refused(error) => Err(error.into()),
@@ -981,6 +1044,7 @@ fn qualified_shell_reading(
     shell: remus_topology::shell::ShellId,
     order: usize,
     refine: bool,
+    oval: Option<FaceId>,
 ) -> Result<ShellReading, crate::OperationsError> {
     let faces = topo.shell(shell)?.faces().to_vec();
     let Some(reference) = shell_reference(topo, &faces)? else {
@@ -1021,6 +1085,9 @@ fn qualified_shell_reading(
             });
             return Ok(ShellReading::Declined);
         };
+        if oval == Some(fid) && term.fitted_boundary.is_none() {
+            return Ok(ShellReading::Declined);
+        }
         if let Some(fitted_reading) = term.fitted_boundary {
             area += term.area;
             vector_area += n;
@@ -3377,25 +3444,29 @@ fn solid_volume_uncached(
     // A triangular Bézier face can occupy a full parameter rectangle:
     // the fourth side collapses to its tip. Prefer the qualified
     // integrals for these turns before the mesh chords their meridians.
-    let has_turn = remus_topology::explorer::solid_faces(topo, solid)?
-        .into_iter()
-        .any(|id| {
-            let Ok(face) = topo.face(id) else {
-                return false;
-            };
-            let FaceSurface::Nurbs(s) = face.surface() else {
-                return false;
-            };
-            let net = s.control_points();
-            s.degree_u() == 2
-                && s.degree_v() == 2
-                && net.len() == 3
-                && net[0].len() == 3
-                && net.iter().all(|row| row[2] == net[0][2])
-                && topo
-                    .wire(face.outer_wire())
-                    .is_ok_and(|w| w.edges().len() == 3)
-        });
+    let faces = remus_topology::explorer::solid_faces(topo, solid)?;
+    if let Some(oval) = planar_torus_oval(topo, &faces)
+        && let Ok(Some(volume)) = read_face_integral_volume(topo, solid, Some(oval))
+    {
+        return Ok(volume);
+    }
+    let has_turn = faces.into_iter().any(|id| {
+        let Ok(face) = topo.face(id) else {
+            return false;
+        };
+        let FaceSurface::Nurbs(s) = face.surface() else {
+            return false;
+        };
+        let net = s.control_points();
+        s.degree_u() == 2
+            && s.degree_v() == 2
+            && net.len() == 3
+            && net[0].len() == 3
+            && net.iter().all(|row| row[2] == net[0][2])
+            && topo
+                .wire(face.outer_wire())
+                .is_ok_and(|w| w.edges().len() == 3)
+    });
     // A collapsed side alone does not identify a fillet. An imported
     // triangle can share a body with a face over the quadrature work
     // cap. This optional probe must leave the usual dispatch (including

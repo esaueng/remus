@@ -84,6 +84,7 @@ mod sphere_iso_trim;
 mod sphere_latitude;
 mod torus_band_rims;
 mod torus_folded_band;
+mod torus_green;
 
 pub use fan_bound::PlanarFanBound;
 use loop_index::{IntervalIndex, winding_number_over};
@@ -135,7 +136,7 @@ struct IntegrationRule<'a> {
     cone_apex: Option<Point3>,
     /// Where a fixed-rule path that collects the vector area records the
     /// certificate of a reading it took on a fitted boundary
-    /// (`cylinder_green`, `cone_green`), or on a planar face's chord polygon.
+    /// (`cylinder_green`, `cone_green`, `torus_green`), or on a planar face's chord polygon.
     boundary: Option<&'a Cell<Option<ReadingCertificate>>>,
 }
 
@@ -143,7 +144,7 @@ struct IntegrationRule<'a> {
 /// with, where the order comparison cannot.
 #[derive(Debug, Clone, Copy)]
 enum ReadingCertificate {
-    /// A cylinder or cone face read on its fitted boundary.
+    /// A cylinder, cone or torus face read on its fitted boundary.
     Fitted(FittedBoundaryReading),
     /// A planar face read by its chord polygon: how far that reading may be
     /// from the face's (see `fan_bound`).
@@ -204,8 +205,8 @@ impl<'a> IntegrationRule<'a> {
     }
 }
 
-/// What certifies a cylinder or cone face's reading on its own fitted
-/// (NURBS) boundary (`cylinder_green`, `cone_green`).
+/// What certifies a cylinder, cone or torus face's reading on its own fitted
+/// (NURBS) boundary (`cylinder_green`, `cone_green`, `torus_green`).
 ///
 /// It is for a caller that qualifies the reading it is handed, such as the
 /// shell-closure and convergence certificates of `solid_volume`.
@@ -893,6 +894,9 @@ pub fn integrate_face_area(
 /// `cone_green`) where a sampled or flux-collecting reading chords the trim.
 /// Unreadable wires and edges answer `false`; the integrator reports them.
 pub(crate) fn has_fitted_curved_trim(face: &Face, topo: &Topology) -> bool {
+    if matches!(face.surface(), FaceSurface::Torus(_)) {
+        return torus_green::has_oval_trim(topo, face);
+    }
     if !matches!(
         face.surface(),
         FaceSurface::Cylinder(_) | FaceSurface::Cone(_)
@@ -1117,17 +1121,28 @@ fn cone_boundary_or_sampled<const AREA_ONLY: bool>(
     if rule.requested_refinement().is_none()
         && let Some(reading) = cone_green::integrate::<AREA_ONLY>(topo, face, cone, &rule, sign)?
     {
-        let exact = reading.contribution;
-        let scale = sampled.area.max(f64::MIN_POSITIVE);
-        let agrees = (exact.area - sampled.area).abs() <= 1e-3 * scale
-            && (exact.volume - sampled.volume).abs()
-                <= 1e-3 * sampled.volume.abs().max(scale * scale.sqrt());
-        if agrees {
-            rule.record_boundary_reading(reading.flux, reading.fitted);
-            return Ok(exact);
-        }
+        return Ok(qualified_boundary_reading(rule, reading, &sampled).unwrap_or(sampled));
     }
     Ok(sampled)
+}
+
+/// Keep the established trimmed region when the boundary integral
+/// disagrees with it by more than the sampling error.
+fn qualified_boundary_reading(
+    rule: IntegrationRule<'_>,
+    reading: cylinder_green::GreenReading,
+    sampled: &FaceContribution,
+) -> Option<FaceContribution> {
+    let exact = reading.contribution;
+    let scale = sampled.area.max(f64::MIN_POSITIVE);
+    let agrees = (exact.area - sampled.area).abs() <= 1e-3 * scale
+        && (exact.volume - sampled.volume).abs()
+            <= 1e-3 * sampled.volume.abs().max(scale * scale.sqrt());
+    if agrees {
+        rule.record_boundary_reading(reading.flux, reading.fitted);
+        return Some(exact);
+    }
+    None
 }
 
 /// A sector's two rulings arrive at the same apex at distinct longitudes.
@@ -1736,6 +1751,18 @@ fn integrate_face_impl(
             if let Some(band) = integrate_torus_tube_band(area_only, topo, face_id, s, rule, sign)?
             {
                 return Ok(band);
+            }
+            // Check the disk selected by the ordinary trim reader. Its
+            // default grid suffices as a region check when the boundary
+            // integral agrees. Otherwise keep the original fine-grid path.
+            if !area_only
+                && rule.requested_refinement().is_none()
+                && torus_green::has_oval_trim(topo, face)
+                && let Some(reading) = torus_green::integrate(topo, face, s, rule, sign)?
+                && let Ok(sampled) = integrate_torus_trim(false, topo, face_id, s, rule, sign, None)
+                && let Some(exact) = qualified_boundary_reading(rule, reading, &sampled)
+            {
+                return Ok(exact);
             }
             // The finest level of trim samples the point budget allows, down
             // to the default reading (see [`torus_trim_samples`]).

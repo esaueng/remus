@@ -17,7 +17,9 @@ fn shared_and_fresh_agree(topo: &Topology, solid: SolidId, label: &str) -> f64 {
     let shared = qualified_face_integral_volume(topo, solid)
         .unwrap()
         .unwrap_or_else(|| panic!("{label}: the face integrals declined"));
-    let fresh = read_face_integral_volume(topo, solid).unwrap().unwrap();
+    let fresh = read_face_integral_volume(topo, solid, None)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         shared.to_bits(),
         fresh.to_bits(),

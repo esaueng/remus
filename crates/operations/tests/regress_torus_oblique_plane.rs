@@ -1,0 +1,183 @@
+//! The bottom of an inclined box cuts a single disk out of the tube of
+//! a ring torus. Integrate the solid independently in radial half-planes
+//! through its axis. Each meridian cuts an ordinary circle segment, with
+//! no fitted curve, surface trim or tessellation in the reference.
+
+#![allow(clippy::unwrap_used)]
+
+use remus_math::context::{FallbackPolicy, OperationContext};
+use remus_math::mat::Mat4;
+use remus_math::quadrature::gauss_legendre_points;
+use remus_operations::boolean::{BooleanOp, BooleanQuality, boolean_with_context};
+use remus_operations::measure::{mass_properties, solid_surface_area, solid_volume};
+use remus_operations::primitives::{make_box, make_torus};
+use remus_operations::transform::transform_solid;
+use remus_operations::validate::validate_solid;
+use remus_topology::Topology;
+use std::f64::consts::PI;
+
+const BIG: f64 = 3.;
+const SMALL: f64 = 1.25;
+
+// ∫ (1, x, z, x², y², z², xz) dV. Odd y moments vanish by symmetry.
+type Moments = [f64; 7];
+
+fn plus(a: Moments, b: Moments, sign: f64) -> Moments {
+    std::array::from_fn(|i| a[i] + sign * b[i])
+}
+
+/// Volume moments, cut area and curved area on the side outside the box.
+fn segment(tilt: f64, height: f64, panels: u32) -> (Moments, f64, f64) {
+    let (s, c) = tilt.sin_cos();
+    // In the meridian at azimuth u the projected unit normal (g,b)
+    // measures the offset q from the tube centre towards the box.
+    let project = |u: f64| {
+        let x = s * u.cos();
+        let length = c.hypot(x);
+        ((-height - BIG * x) / length, x / length, c / length, length)
+    };
+    let (mut start, mut end) = (0., PI);
+    assert!(project(start).0 < -SMALL && project(end).0.abs() < SMALL);
+    for _ in 0..64 {
+        let u = f64::midpoint(start, end);
+        if project(u).0 < -SMALL {
+            start = u;
+        } else {
+            end = u;
+        }
+    }
+    let mut out = [0.; 7];
+    let (mut disk, mut skin) = (0., 0.);
+    let strips = (0..panels).flat_map(|i| gauss_legendre_points(20).iter().map(move |p| (i, p)));
+    for (i, p) in strips {
+        // Square the distance to first contact to remove the square root
+        // there. Double for the reflected half of the tube.
+        let t = (f64::from(i) + f64::midpoint(1., p.x)) / f64::from(panels);
+        let u = end + (PI - end) * t * t;
+        let w = 2. * (PI - end) * t * p.w / f64::from(panels);
+        let (q0, g, b, length) = project(u);
+        let theta = (-q0 / SMALL).acos();
+        disk += w * 2. * (BIG + g * q0) * SMALL * theta.sin() / length;
+        skin += w * 2. * SMALL * (BIG * theta - g * SMALL * theta.sin());
+        for node in gauss_legendre_points(20) {
+            let a = theta * (1. + node.x) / 2.;
+            let q = -SMALL * a.cos();
+            let half = SMALL * a.sin();
+            // The radial Jacobian times a second moment is at most
+            // cubic along the chord, exactly integrated by two nodes.
+            for chord in gauss_legendre_points(2) {
+                let y = half * chord.x;
+                let rho = BIG + g * q - b * y;
+                let z = b * q + g * y;
+                let x = rho * u.cos();
+                let sy = rho * u.sin();
+                let weight = w * theta * 0.5 * node.w * half * half * rho * chord.w;
+                out = plus(out, [1., x, z, x * x, sy * sy, z * z, x * z], weight);
+            }
+        }
+    }
+    (out, disk, skin)
+}
+
+fn reference(tilt: f64, h: f64, op: BooleanOp, ring_first: bool, panels: u32) -> [f64; 11] {
+    let (cap, disk, skin) = segment(tilt, h, panels);
+    let v = 2. * PI * PI * BIG * SMALL.powi(2);
+    let xx = v * (BIG.powi(2) + 0.75 * SMALL.powi(2)) / 2.;
+    let ring = [v, 0., 0., xx, xx, v * SMALL.powi(2) / 4., 0.];
+    let rest = plus(ring, cap, -1.);
+    let ring_area = 4. * PI * PI * BIG * SMALL;
+    let x = tilt.sin() * (6. - h);
+    let z = tilt.cos() * (6. - h);
+    let blank = [1., x, z, 12. + x * x, 12., 12. + z * z, x * z].map(|m| m * 12_f64.powi(3));
+    let (moments, area) = match op {
+        BooleanOp::Cut if ring_first => (cap, disk + skin),
+        BooleanOp::Cut => (plus(blank, rest, -1.), 864. - disk + ring_area - skin),
+        BooleanOp::Fuse => (plus(blank, cap, 1.), 864. - disk + skin),
+        BooleanOp::Intersect => (rest, disk + ring_area - skin),
+    };
+    let [mass, mx, mz, xx, yy, zz, xz] = moments;
+    let (cx, cz) = (mx / mass, mz / mass);
+    let (xx, zz, xz) = (xx - cx * mx, zz - cz * mz, xz - cx * mz);
+    [
+        mass,
+        area,
+        cx,
+        0.,
+        cz,
+        yy + zz,
+        xx + zz,
+        xx + yy,
+        0.,
+        xz,
+        0.,
+    ]
+}
+
+fn check(tilt: f64, h: f64, scale: f64, op: BooleanOp, ring_first: bool) {
+    let expected = reference(tilt, h, op, ring_first, 4);
+    let coarse = reference(tilt, h, op, ring_first, 2);
+    for (a, b) in expected.into_iter().zip(coarse) {
+        assert!(
+            (a - b).abs() < 1e-9 * a.abs().max(1.),
+            "meridian reference: {a} vs {b}"
+        );
+    }
+    let mut topo = Topology::new();
+    let ring = make_torus(&mut topo, BIG * scale, SMALL * scale, 32).unwrap();
+    let blank = make_box(&mut topo, 12. * scale, 12. * scale, 12. * scale).unwrap();
+    let pose = Mat4::rotation_y(tilt) * Mat4::translation(-6. * scale, -6. * scale, -h * scale);
+    transform_solid(&mut topo, blank, &pose).unwrap();
+    let (a, b) = if ring_first {
+        (ring, blank)
+    } else {
+        (blank, ring)
+    };
+    let context = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+    let result = boolean_with_context(&mut topo, op, a, b, &context).unwrap();
+    assert_eq!(result.quality, BooleanQuality::Exact);
+    let solid = result.solid;
+    assert!(validate_solid(&topo, solid).unwrap().is_valid());
+    let tag = format!("{op:?}, ring first {ring_first}, tilt {tilt}, scale {scale}");
+    let compare = |value: f64, idx: usize| {
+        let want = expected[idx];
+        assert!(
+            (value - want).abs() < 1e-7 * want.abs().max(1.),
+            "{tag}, field {idx}: {value} vs {want}"
+        );
+    };
+    let props = mass_properties(&topo, solid).unwrap();
+    compare(props.mass / scale.powi(3), 0);
+    for (i, x) in props.center.0.into_iter().enumerate() {
+        compare(x / scale, i + 2);
+    }
+    for (i, tensor) in props.inertia.into_iter().enumerate() {
+        compare(tensor / scale.powi(5), i + 5);
+    }
+    for delta in [0.05, 0.01] {
+        compare(
+            solid_volume(&topo, solid, delta * scale).unwrap() / scale.powi(3),
+            0,
+        );
+        compare(
+            solid_surface_area(&topo, solid, delta * scale).unwrap() / scale.powi(2),
+            1,
+        );
+    }
+}
+
+#[test]
+fn oblique_ring_section_measures_both_sides_in_either_order() {
+    for first in [true, false] {
+        for op in [BooleanOp::Cut, BooleanOp::Intersect, BooleanOp::Fuse] {
+            check(0.18, 0.75, 1., op, first);
+        }
+    }
+}
+
+#[test]
+fn oblique_ring_section_measures_the_small_cap_and_its_complement_at_scale() {
+    for s in [0.05, 10.] {
+        check(0.06, 1.25, s, BooleanOp::Cut, true);
+        check(0.36, 0.25, s, BooleanOp::Intersect, false);
+    }
+}

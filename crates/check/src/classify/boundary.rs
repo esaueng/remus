@@ -253,8 +253,20 @@ pub fn paired_horn_seams(
     torus: &remus_math::surfaces::ToroidalSurface,
     wire: &remus_topology::wire::Wire,
 ) -> Result<bool, CheckError> {
+    if torus_pole(torus).is_none() {
+        return Ok(false);
+    }
+    paired_torus_seams(topo, torus, wire)
+}
+
+/// A complete torus chart, with both seams traversed in each direction.
+pub fn paired_torus_seams(
+    topo: &Topology,
+    torus: &remus_math::surfaces::ToroidalSurface,
+    wire: &remus_topology::wire::Wire,
+) -> Result<bool, CheckError> {
     let edges = wire.edges();
-    if torus_pole(torus).is_none() || !wire.is_closed() || edges.len() < 4 {
+    if !wire.is_closed() || edges.len() < 4 {
         return Ok(false);
     }
     let EdgeCurve::Circle(first) = topo.edge(edges[0].edge())?.curve() else {
