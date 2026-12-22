@@ -19,7 +19,7 @@ use remus_math::surfaces::CylindricalSurface;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::{extrude, offset_v2, transform};
 use remus_topology::Topology;
-use remus_topology::edge::{EdgeCurve, EdgeId};
+use remus_topology::edge::EdgeCurve;
 use remus_topology::explorer::{solid_edges, solid_faces, solid_vertices};
 use remus_topology::face::{Face, FaceSurface};
 use remus_topology::solid::SolidId;
@@ -513,37 +513,97 @@ fn a_carrier_off_its_edges_refuses() {
     grows(grown(&hole(1e-9, 1e-9)));
 }
 
-/// An edge of the upper cap stored as a spline of degree one is the line it
-/// draws. The outline is read from the lower one, on lines and arcs only.
+/// An L-shaped prism 3 high whose upper edge along `y = 0` is the spline
+/// `curve` draws between the edge's own ends.
+fn ell_with_upper_spline(
+    topo: &mut Topology,
+    placement: &Mat4,
+    curve: &dyn Fn(Point3, Point3) -> NurbsCurve,
+) -> SolidId {
+    let source = ell(6.0, 5.0, 2.0, 1.5, 3.0).solid(topo, placement);
+    let [near, far] = [0.0, 6.0].map(|x| placement.mul_point(Point3::new(x, 0.0, 3.0)));
+    let id = solid_edges(topo, source)
+        .unwrap()
+        .into_iter()
+        .find(|&id| {
+            let edge = topo.edge(id).unwrap();
+            let ends = [edge.start(), edge.end()].map(|v| topo.vertex(v).unwrap().point());
+            let has = |p: Point3| ends.iter().any(|&q| (q - p).length() < 1e-6);
+            has(near) && has(far)
+        })
+        .unwrap();
+    let edge = topo.edge(id).unwrap();
+    let [a, b] = [edge.start(), edge.end()].map(|v| topo.vertex(v).unwrap().point());
+    let edge = topo.edge_mut(id).unwrap();
+    edge.set_curve(EdgeCurve::NurbsCurve(curve(a, b)));
+    edge.set_trim(Some((0.0, 1.0)));
+    source
+}
+
+/// A cap's straight edge stored as a spline (a STEP file writes them so) is
+/// the straight edge, whether its carrier ends there or runs on: here 1000 to
+/// the side, over a cap that leans 5e-11, which is nothing over the prism.
 #[test]
 fn a_straight_spline_on_a_cap_changes_nothing() {
-    let p = ell(6.0, 5.0, 2.0, 1.5, 3.0);
+    let expected = ell(6.0, 5.0, 2.0, 1.5, 3.0).grown_volume(0.6);
     let up = Vec3::new(0.0, 0.0, 1.0);
     let turned = transform::rotation_degrees(up, 30.0, Point3::new(0.0, 0.0, 0.0)).unwrap()
         * Mat4::translation(20.0, -7.0, 3.0);
+    let side = Vec3::new(600.0, 800.0, 0.0);
+    let short = |a: Point3, b: Point3| {
+        NurbsCurve::new(1, vec![0.0, 0.0, 1.0, 1.0], vec![a, b], vec![1.0; 2]).unwrap()
+    };
+    let long = |a: Point3, b: Point3| {
+        let knots = vec![0.0, 0.0, 1.0, 2.0, 2.0];
+        NurbsCurve::new(1, knots, vec![a, b, b + side], vec![1.0; 3]).unwrap()
+    };
+    let curves: [&dyn Fn(Point3, Point3) -> NurbsCurve; 2] = [&short, &long];
     for placement in [Mat4::identity(), turned] {
+        for curve in curves {
+            let mut topo = Topology::new();
+            let source = ell_with_upper_spline(&mut topo, &placement, curve);
+            let on = placement.mul_point(Point3::new(0.0, 0.0, 3.0));
+            let mut leaned = 0;
+            for face in solid_faces(&topo, source).unwrap() {
+                let FaceSurface::Plane { normal, d } = *topo.face(face).unwrap().surface() else {
+                    continue;
+                };
+                if normal.z().abs() < 0.5 || (d * normal.z() - on.z()).abs() > 1e-6 {
+                    continue;
+                }
+                let normal = (normal + side * 5e-14).normalize().unwrap();
+                let d = normal.dot(on - Point3::new(0.0, 0.0, 0.0));
+                let surface = FaceSurface::Plane { normal, d };
+                topo.face_mut(face).unwrap().set_surface(surface);
+                leaned += 1;
+            }
+            assert_eq!(leaned, 1);
+            let grown =
+                offset_v2::grow_solid(&mut topo, source, 0.6).unwrap_or_else(|e| panic!("{e}"));
+            assert_close(volume(&topo, grown), expected, 1e-9);
+        }
+    }
+}
+
+/// A spline that swings 0.29 to either side of its wall lies on the cap but
+/// not on the wall, though its ends and its middle do.
+#[test]
+fn a_spline_that_leaves_its_wall_refuses() {
+    for swing in [1.0, 1e-3, 1e-7] {
         let mut topo = Topology::new();
-        let source = p.solid(&mut topo, &placement);
-        let upper = placement.mul_point(Point3::new(0.0, 0.0, 3.0)).z();
-        let on_level = |topo: &Topology, id: EdgeId| {
-            let edge = topo.edge(id).unwrap();
-            [edge.start(), edge.end()]
-                .iter()
-                .all(|&v| (topo.vertex(v).unwrap().point().z() - upper).abs() < 1e-6)
+        let curve = |a: Point3, b: Point3| {
+            let along = b - a;
+            let across = Vec3::new(0.0, swing, 0.0);
+            let points = vec![
+                a,
+                a + along * (1.0 / 3.0) - across,
+                a + along * (2.0 / 3.0) + across,
+                b,
+            ];
+            let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+            NurbsCurve::new(3, knots, points, vec![1.0; 4]).unwrap()
         };
-        let id = solid_edges(&topo, source)
-            .unwrap()
-            .into_iter()
-            .find(|&id| on_level(&topo, id))
-            .unwrap();
-        let edge = topo.edge(id).unwrap();
-        let ends = [edge.start(), edge.end()].map(|v| topo.vertex(v).unwrap().point());
-        let line =
-            NurbsCurve::new(1, vec![0.0, 0.0, 1.0, 1.0], ends.to_vec(), vec![1.0, 1.0]).unwrap();
-        let edge = topo.edge_mut(id).unwrap();
-        edge.set_curve(EdgeCurve::NurbsCurve(line));
-        edge.set_trim(Some((0.0, 1.0)));
-        let grown = offset_v2::grow_solid(&mut topo, source, 0.6).unwrap_or_else(|e| panic!("{e}"));
-        assert_close(volume(&topo, grown), p.grown_volume(0.6), 1e-9);
+        let source = ell_with_upper_spline(&mut topo, &Mat4::identity(), &curve);
+        assert_refused(&mut topo, source, 0.6);
     }
 }

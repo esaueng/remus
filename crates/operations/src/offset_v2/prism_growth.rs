@@ -31,7 +31,7 @@ use remus_topology::explorer::solid_faces;
 use remus_topology::face::{Face, FaceId, FaceSurface};
 use remus_topology::shell::Shell;
 use remus_topology::solid::{Solid, SolidId};
-use remus_topology::vertex::VertexId;
+use remus_topology::vertex::{Vertex, VertexId};
 use remus_topology::wire::{OrientedEdge, Wire};
 
 use super::bands::{Axis, add_face, arc_edge, full_turn, reversed, vertex};
@@ -224,15 +224,18 @@ fn read(
                         return None;
                     }
                 }
-                // An arc that shares its ends with the wall may still bulge
-                // off it.
-                if let EdgeCurve::Circle(circle) = edge.curve() {
-                    let (t0, t1) = edge.strict_domain().ok()?;
-                    for part in [0.25, 0.5, 0.75] {
-                        let p = circle.evaluate((t1 - t0).mul_add(part, t0));
-                        if stray(face.surface(), p)? > READ {
-                            return None;
-                        }
+                // An edge that shares its ends with the wall may still bulge
+                // off it, or cut across it.
+                let (t0, t1) = edge.strict_domain().ok()?;
+                let ends = [edge.start(), edge.end()].map(|v| topo.vertex(v).map(Vertex::point));
+                let [Ok(from), Ok(to)] = ends else {
+                    return None;
+                };
+                for part in [0.25, 0.5, 0.75] {
+                    let t = (t1 - t0).mul_add(part, t0);
+                    let p = edge.curve().evaluate_with_endpoints(t, from, to);
+                    if stray(face.surface(), p)? > READ {
+                        return None;
                     }
                 }
             }

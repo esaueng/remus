@@ -7,13 +7,19 @@
 
 use std::f64::consts::PI;
 
+use remus_math::nurbs::curve::NurbsCurve;
+use remus_math::nurbs::knot_ops::curve_split;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::{EdgeCurve, EdgeId};
+use remus_topology::vertex::Vertex;
+
+/// How far a spline that stands for a straight edge may lie off it.
+const STRAIGHT: f64 = 5e-9;
 
 /// The largest `|(p - on) . along|` over the points `p` of an edge: exact for
-/// a line and an arc of a circle or an ellipse, the control hull's for a
-/// spline, `None` for any other curve.
+/// a line, an arc of a circle or an ellipse, and a spline that draws the
+/// straight line between its ends; `None` for any other curve.
 pub(super) fn edge_reach(topo: &Topology, id: EdgeId, on: Point3, along: Vec3) -> Option<f64> {
     let edge = topo.edge(id).ok()?;
     let height = |p: Point3| (p - on).dot(along);
@@ -37,15 +43,53 @@ pub(super) fn edge_reach(topo: &Topology, id: EdgeId, on: Point3, along: Vec3) -
             Some(reach.max(turns))
         }
         EdgeCurve::NurbsCurve(curve) => {
-            let weights = curve.weights();
-            if !weights.iter().all(|&w| w.is_finite() && w > 0.0) {
+            let points = [edge.start(), edge.end()].map(|v| topo.vertex(v).map(Vertex::point));
+            let [Ok(from), Ok(to)] = points else {
                 return None;
-            }
-            let hull = curve.control_points().iter().map(|&p| height(p).abs());
-            Some(hull.fold(reach, f64::max))
+            };
+            is_segment(curve, edge.strict_domain().ok()?, from, to).then_some(reach)
         }
         EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => None,
     }
+}
+
+/// Whether the part of a spline its trim keeps is the segment from `from` to
+/// `to`: every control point of that part lies on it. What the trim leaves
+/// out draws nothing, wherever its control points are.
+fn is_segment(curve: &NurbsCurve, (t0, t1): (f64, f64), from: Point3, to: Point3) -> bool {
+    let (low, high) = (t0.min(t1), t0.max(t1));
+    let (first, last) = curve.domain();
+    let trimmed = first <= low && low < high && high <= last;
+    let weighted = curve.weights().iter().all(|&w| w.is_finite() && w > 0.0);
+    if !(trimmed && weighted) {
+        return false;
+    }
+    // A parameter the split takes for the domain's own end cuts nothing off.
+    let slack = 1e-9 * (last - first);
+    let mut kept = curve.clone();
+    if high < last - slack {
+        let Ok((head, _)) = curve_split(&kept, high) else {
+            return false;
+        };
+        kept = head;
+    }
+    if low > first + slack {
+        let Ok((_, tail)) = curve_split(&kept, low) else {
+            return false;
+        };
+        kept = tail;
+    }
+    let run = to - from;
+    let length = run.length();
+    if length <= STRAIGHT {
+        return false;
+    }
+    let along = run * (1.0 / length);
+    kept.control_points().iter().all(|&p| {
+        let at = (p - from).dot(along);
+        (-STRAIGHT..=length + STRAIGHT).contains(&at)
+            && (p - from - along * at).length() <= STRAIGHT
+    })
 }
 
 /// The largest `|middle + u cos t + v sin t|` for `t` between `t0` and `t1`.
@@ -105,9 +149,7 @@ mod tests {
     use std::f64::consts::{FRAC_PI_2, TAU};
 
     use remus_math::curves::{Circle3D, Ellipse3D};
-    use remus_math::nurbs::curve::NurbsCurve;
     use remus_topology::edge::Edge;
-    use remus_topology::vertex::Vertex;
 
     use super::*;
 
@@ -190,7 +232,7 @@ mod tests {
     }
 
     #[test]
-    fn an_ellipse_and_a_spline_reach_as_far_as_their_samples() {
+    fn an_ellipse_reaches_as_far_as_its_samples() {
         let mut topo = Topology::new();
         let on = Point3::new(0.1, 0.2, 0.3);
         let along = Vec3::new(0.2, -0.5, 0.7);
@@ -220,25 +262,55 @@ mod tests {
                 "{trim:?}: {reach}, sampled {sampled}"
             );
         }
-        let points = vec![
-            Point3::new(0.0, 0.0, 0.0),
-            Point3::new(1.0, 4.0, -2.0),
-            Point3::new(3.0, 0.0, 1.0),
-        ];
-        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
-        let spline = |weight: f64| {
-            NurbsCurve::new(2, knots.clone(), points.clone(), vec![1.0, weight, 1.0]).unwrap()
+    }
+
+    /// A spline counts as the straight edge it draws, whatever control points
+    /// its trim leaves out; one that bulges off it is not read.
+    #[test]
+    fn a_spline_is_read_only_as_the_segment_it_draws() {
+        let on = Point3::new(0.1, 0.2, 0.3);
+        let along = Vec3::new(0.2, -0.5, 0.7);
+        let (a, b) = (Point3::new(0.0, 0.0, 0.0), Point3::new(3.0, 0.0, 1.0));
+        let part = |t: f64| a + (b - a) * t;
+        let off = |p: Point3, by: f64| p + Vec3::new(0.0, by, 0.0);
+        let read = |points: Vec<Point3>, knots: Vec<f64>, weight: f64, trim: (f64, f64)| {
+            let mut weights = vec![1.0; points.len()];
+            weights[1] = weight;
+            let degree = knots.len() - points.len() - 1;
+            let curve = NurbsCurve::new(degree, knots, points, weights).unwrap();
+            let mut topo = Topology::new();
+            let [from, to] =
+                [trim.0, trim.1].map(|t| topo.add_vertex(Vertex::new(curve.evaluate(t), 1e-7)));
+            let mut edge = Edge::new(from, to, EdgeCurve::NurbsCurve(curve));
+            edge.set_trim(Some(trim));
+            let id = topo.add_edge(edge);
+            edge_reach(&topo, id, on, along)
         };
-        let ends = [points[0], points[2]].map(|p| topo.add_vertex(Vertex::new(p, 1e-7)));
-        let mut edge = Edge::new(ends[0], ends[1], EdgeCurve::NurbsCurve(spline(2.0)));
-        edge.set_trim(Some((0.0, 1.0)));
-        let id = topo.add_edge(edge);
-        let reach = edge_reach(&topo, id, on, along).unwrap();
-        let hull = points
-            .iter()
-            .map(|&p| (p - on).dot(along).abs())
+        let ends = [a, b]
+            .map(|p| (p - on).dot(along).abs())
+            .into_iter()
             .fold(0.0, f64::max);
-        assert!((reach - hull).abs() < 1e-15);
+        let whole = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let is = |found: Option<f64>| (found.unwrap() - ends).abs() < 1e-14;
+        for weight in [1.0, 7.0] {
+            for trim in [(0.0, 1.0), (1.0, 0.0)] {
+                assert!(is(read(vec![a, part(0.3), b], whole.clone(), weight, trim)));
+                for middle in [off(part(0.5), 1e-3), part(1.4), part(-0.4)] {
+                    let bent = read(vec![a, middle, b], whole.clone(), weight, trim);
+                    assert_eq!(bent, None);
+                }
+            }
+        }
+        // The rest of the carrier turns off 1000 to the side, past the trim.
+        let far = off(b, 1000.0);
+        let knots = vec![0.0, 0.0, 1.0, 2.0, 2.0];
+        for trim in [(0.0, 1.0), (1.0, 0.0)] {
+            assert!(is(read(vec![a, b, far], knots.clone(), 1.0, trim)));
+        }
+        for trim in [(1.0, 2.0), (2.0, 1.0)] {
+            assert!(is(read(vec![far, a, b], knots.clone(), 1.0, trim)));
+        }
+        assert_eq!(read(vec![a, b, far], knots, 1.0, (0.0, 1.5)), None);
     }
 
     #[test]
