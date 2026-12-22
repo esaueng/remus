@@ -13,7 +13,10 @@ name = "remus-lupabench-adapter"
 path = "src/main.rs"
 
 [dependencies]
+remus-blend.workspace = true
 remus-check.workspace = true
+remus-geometry.workspace = true
+remus-heal.workspace = true
 remus-io.workspace = true
 remus-math.workspace = true
 remus-operations.workspace = true

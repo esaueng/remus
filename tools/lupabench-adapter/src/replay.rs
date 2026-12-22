@@ -1,9 +1,10 @@
-//! Replay a `lupabench.history/1` history in Remus.
+//! Replay a `lupabench.history/1` or `/2` history in Remus.
 //!
 //! Each extrude feature places its profiles on their sketch planes at the
 //! start offset, extrudes each along the plane normal, fuses them, and
 //! combines the result with the body so far: `new` and `join` fuse, `cut`
-//! subtracts, `intersect` intersects. A history's separate new bodies are
+//! subtracts, `intersect` intersects. A revolve feature does the same with
+//! its profiles turned to the start angle and revolved from there. A history's separate new bodies are
 //! fused into one body (DeepCAD's own reconstruction does the same); a body
 //! that falls apart is measured lump by lump (see [`crate::lumps`]). Every
 //! boolean is exact-only: a result Remus cannot build exactly is a refusal,
@@ -14,25 +15,42 @@
 //! lie on one circle within it, and only segments no longer than it (an
 //! arc measured along itself) are dropped. Anything else is refused at the
 //! `profile` stage rather than built as another profile.
+//!
+//! A fillet or chamfer changes the body so far on the edges its selectors
+//! name (see [`crate::select`]), all in one step. A blend Remus would leave
+//! part of undone, or run on past where the history ends it, is refused.
 
+use remus_blend::g1_chain::expand_g1_chain;
 use remus_math::curves::Circle3D;
+use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
+use remus_operations::OperationsError;
+use remus_operations::blend_ops::{
+    BlendResult, blend_failure_code, chamfer_v2, fillet_cascade, fillet_mitered,
+};
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::extrude::extrude;
+use remus_operations::revolve::revolve;
 use remus_topology::Topology;
 use remus_topology::builder::make_circle_edge_with_ref;
 use remus_topology::edge::{Edge, EdgeCurve};
-use remus_topology::face::{Face, FaceSurface};
+use remus_topology::face::{Face, FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 use remus_topology::vertex::Vertex;
 use remus_topology::wire::{OrientedEdge, Wire, WireId};
 
 use crate::protocol::{
-    Feature, Frame, History, Loop, Operation, P2, Response, Segment, SketchProfile,
+    Axis, EdgeSelector, Feature, Frame, History, Loop, Operation, P2, P3, Response, Segment,
+    SketchProfile,
 };
+use crate::select::{Selection, select};
 
 /// Vertex and edge tolerance of the sketch, millimetres.
 pub const SKETCH_TOLERANCE: f64 = 1e-7;
+
+/// How far past a full turn a revolve's angles may span and still mean one,
+/// radians: rounding of a full turn written as two angles.
+const TURN_TOLERANCE: f64 = 1e-9;
 
 /// The reason given when a body ends with no material.
 pub const EMPTY_RESULT: &str =
@@ -43,10 +61,11 @@ pub const EMPTY_RESULT: &str =
 pub enum Refusal {
     /// Remus refused an operation.
     Refused {
-        /// Where: `profile`, `extrude`, `boolean:fuse-profiles` (the
-        /// profiles of one feature), `boolean:fuse-new` (a new body with
-        /// the body so far), `boolean:fuse`, `boolean:cut`,
-        /// `boolean:intersect`.
+        /// Where: `profile`, `extrude`, `revolve`, `boolean:fuse-profiles`
+        /// (the profiles of one feature), `boolean:fuse-new` (a new body
+        /// with the body so far), `boolean:fuse`, `boolean:cut`,
+        /// `boolean:intersect`, `select` (the edges of a blend), `fillet`,
+        /// `chamfer`.
         stage: String,
         /// The kernel's message.
         reason: String,
@@ -56,7 +75,7 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    fn at(stage: &str, error: impl std::fmt::Display) -> Self {
+    pub(crate) fn at(stage: &str, error: impl std::fmt::Display) -> Self {
         Self::Refused {
             stage: stage.to_owned(),
             reason: error.to_string(),
@@ -280,6 +299,25 @@ fn wire(topo: &mut Topology, frame: &Frame, l: &Loop, h: f64) -> Result<WireId, 
     Ok(topo.add_wire(Wire::new(oriented, true).map_err(|e| Refusal::at("profile", e))?))
 }
 
+/// The planar face of one placed profile, on `frame` at offset `h`.
+fn sketch(
+    topo: &mut Topology,
+    placed: &SketchProfile,
+    frame: &Frame,
+    h: f64,
+) -> Result<FaceId, Refusal> {
+    let outer = wire(topo, frame, &placed.profile.outer, h)?;
+    let holes = placed
+        .profile
+        .holes
+        .iter()
+        .map(|l| wire(topo, frame, l, h))
+        .collect::<Result<Vec<_>, _>>()?;
+    let normal = vec(frame.z);
+    let d = normal.dot(point(frame, [0.0, 0.0], h) - Point3::new(0.0, 0.0, 0.0));
+    Ok(topo.add_face(Face::new(outer, holes, FaceSurface::Plane { normal, d })))
+}
+
 /// The prism of one placed profile.
 fn prism(
     topo: &mut Topology,
@@ -287,18 +325,135 @@ fn prism(
     from: f64,
     to: f64,
 ) -> Result<SolidId, Refusal> {
-    let frame = &placed.frame;
-    let outer = wire(topo, frame, &placed.profile.outer, from)?;
-    let holes = placed
-        .profile
-        .holes
-        .iter()
-        .map(|l| wire(topo, frame, l, from))
-        .collect::<Result<Vec<_>, _>>()?;
-    let normal = vec(frame.z);
-    let d = normal.dot(point(frame, [0.0, 0.0], from) - Point3::new(0.0, 0.0, 0.0));
-    let face = topo.add_face(Face::new(outer, holes, FaceSurface::Plane { normal, d }));
-    extrude(topo, face, normal, to - from).map_err(|e| Refusal::at("extrude", e))
+    let face = sketch(topo, placed, &placed.frame, from)?;
+    extrude(topo, face, vec(placed.frame.z), to - from).map_err(|e| Refusal::at("extrude", e))
+}
+
+/// `frame` turned by `angle` about `axis`.
+fn turned(frame: &Frame, axis: &Axis, angle: f64) -> Result<Frame, Refusal> {
+    let (sin, cos) = angle.sin_cos();
+    // The direction is a unit vector only to rounding, which would shift the
+    // frame along the axis by that much of its distance from the origin.
+    let k = vec(axis.direction)
+        .normalize()
+        .map_err(|e| Refusal::at("revolve", e))?;
+    let turn = |v: Vec3| v * cos + k.cross(v) * sin + k * (k.dot(v) * (1.0 - cos));
+    let coordinates = |v: Vec3| [v.x(), v.y(), v.z()];
+    let centre = vec(axis.origin);
+    Ok(Frame {
+        origin: coordinates(centre + turn(vec(frame.origin) - centre)),
+        x: coordinates(turn(vec(frame.x))),
+        y: coordinates(turn(vec(frame.y))),
+        z: coordinates(turn(vec(frame.z))),
+    })
+}
+
+/// The turn of one placed profile about `axis`.
+fn turning(
+    topo: &mut Topology,
+    placed: &SketchProfile,
+    axis: &Axis,
+    from: f64,
+    to: f64,
+) -> Result<SolidId, Refusal> {
+    let frame = if from == 0.0 {
+        placed.frame
+    } else {
+        turned(&placed.frame, axis, from)?
+    };
+    let face = sketch(topo, placed, &frame, 0.0)?;
+    let [x, y, z]: P3 = axis.origin;
+    revolve(
+        topo,
+        face,
+        Point3::new(x, y, z),
+        vec(axis.direction),
+        (to - from).min(std::f64::consts::TAU),
+    )
+    .map_err(|e| Refusal::at("revolve", e))
+}
+
+/// The tool body of an extrude or revolve feature: its swept profiles,
+/// united.
+fn tool(
+    topo: &mut Topology,
+    profiles: &[SketchProfile],
+    stage: &str,
+    (from, to): (f64, f64),
+    mut sweep: impl FnMut(&mut Topology, &SketchProfile) -> Result<SolidId, Refusal>,
+) -> Result<SolidId, Refusal> {
+    if from.is_nan() || to.is_nan() || to <= from {
+        return Err(Refusal::at(stage, format!("empty extent {from}..{to}")));
+    }
+    let mut tool: Option<SolidId> = None;
+    for placed in profiles {
+        let next = sweep(topo, placed)?;
+        tool = Some(match tool {
+            None => next,
+            Some(so_far) => combine(topo, BooleanOp::Fuse, so_far, next, "boolean:fuse-profiles")?,
+        });
+    }
+    tool.ok_or_else(|| Refusal::Unsupported(format!("{stage} with no profile")))
+}
+
+/// The body a blend made, when it did all it was asked.
+fn blended(result: Result<BlendResult, OperationsError>, stage: &str) -> Result<SolidId, Refusal> {
+    let result =
+        result.map_err(|e| Refusal::at(stage, format!("{}: {e}", blend_failure_code(&e))))?;
+    let undone = result.failed.len() + result.skipped.len();
+    if result.is_partial || undone > 0 {
+        return Err(Refusal::at(
+            stage,
+            format!("{undone} of the selected edges were left as they were"),
+        ));
+    }
+    Ok(result.solid)
+}
+
+/// Round the selected edges of `body`.
+fn fillet(
+    topo: &mut Topology,
+    body: SolidId,
+    radius: f64,
+    selectors: &[EdgeSelector],
+) -> Result<SolidId, Refusal> {
+    let Selection { edges, mitred } = select(topo, body, selectors)?;
+    // Remus carries a fillet on past turns the history calls corners.
+    let run = expand_g1_chain(topo, body, &edges, Tolerance::new())
+        .map_err(|e| Refusal::at("fillet", e))?;
+    if run.len() > edges.len() {
+        return Err(Refusal::at(
+            "fillet",
+            format!(
+                "the fillet would run on over {} edges past a turn that ends it",
+                run.len() - edges.len()
+            ),
+        ));
+    }
+    // Remus's usual fillet rounds a corner between two runs like a ball even
+    // beside an edge that stays sharp, where the history has them run on
+    // until they meet. That is another fillet, which Remus builds for some
+    // corners only.
+    let result = if mitred {
+        fillet_mitered(topo, body, &edges, radius)
+    } else {
+        fillet_cascade(topo, body, &edges, radius)
+    };
+    blended(result, "fillet")
+}
+
+/// Bevel the selected edges of `body`.
+fn chamfer(
+    topo: &mut Topology,
+    body: SolidId,
+    distance: f64,
+    selectors: &[EdgeSelector],
+) -> Result<SolidId, Refusal> {
+    let Selection { edges, .. } = select(topo, body, selectors)?;
+    blended(
+        chamfer_v2(topo, body, &edges, distance, distance),
+        "chamfer",
+    )
 }
 
 fn combine(
@@ -337,6 +492,41 @@ fn step(
     })
 }
 
+/// Combine the body so far with a feature's `tool`.
+fn combined(
+    topo: &mut Topology,
+    state: State,
+    operation: Operation,
+    tool: SolidId,
+) -> Result<State, Refusal> {
+    match (state, operation) {
+        (State::Nothing, Operation::Cut | Operation::Intersect) => Err(Refusal::Unsupported(
+            "cut or intersect before any body".to_owned(),
+        )),
+        (State::Nothing | State::Empty(_), Operation::New | Operation::Join) => {
+            Ok(State::Body(tool))
+        }
+        (State::Empty(stage), Operation::Cut | Operation::Intersect) => Ok(State::Empty(stage)),
+        (State::Body(b), Operation::New) => {
+            step(topo, BooleanOp::Fuse, b, tool, "boolean:fuse-new")
+        }
+        (State::Body(b), Operation::Join) => step(topo, BooleanOp::Fuse, b, tool, "boolean:fuse"),
+        (State::Body(b), Operation::Cut) => step(topo, BooleanOp::Cut, b, tool, "boolean:cut"),
+        (State::Body(b), Operation::Intersect) => {
+            step(topo, BooleanOp::Intersect, b, tool, "boolean:intersect")
+        }
+    }
+}
+
+/// The body a blend is made on.
+fn body_to_blend(state: &State, kind: &str) -> Result<SolidId, Refusal> {
+    match state {
+        State::Body(body) => Ok(*body),
+        State::Nothing => Err(Refusal::Unsupported(format!("{kind} before any body"))),
+        State::Empty(_) => Err(Refusal::at("select", "the body is empty: it has no edges")),
+    }
+}
+
 /// Replay `history` into `topo`, returning the final body.
 ///
 /// A boolean that leaves no material (an intersection of disjoint bodies,
@@ -350,48 +540,55 @@ fn step(
 pub fn replay(topo: &mut Topology, history: &History) -> Result<SolidId, Refusal> {
     let mut state = State::Nothing;
     for feature in &history.features {
-        let Feature::Extrude {
-            profiles,
-            operation,
-            from,
-            to,
-            ..
-        } = feature;
-        if from.is_nan() || to.is_nan() || to <= from {
-            return Err(Refusal::at("extrude", format!("empty extent {from}..{to}")));
-        }
-        let mut tool: Option<SolidId> = None;
-        for placed in profiles {
-            let next = prism(topo, placed, *from, *to)?;
-            tool = Some(match tool {
-                None => next,
-                Some(so_far) => {
-                    combine(topo, BooleanOp::Fuse, so_far, next, "boolean:fuse-profiles")?
+        state = match feature {
+            Feature::Extrude {
+                profiles,
+                operation,
+                from,
+                to,
+                ..
+            } => {
+                let tool = tool(
+                    topo,
+                    profiles,
+                    feature.kind(),
+                    (*from, *to),
+                    |topo, placed| prism(topo, placed, *from, *to),
+                )?;
+                combined(topo, state, *operation, tool)?
+            }
+            Feature::Revolve {
+                profiles,
+                operation,
+                axis,
+                from,
+                to,
+                ..
+            } => {
+                if to - from > std::f64::consts::TAU + TURN_TOLERANCE {
+                    return Err(Refusal::at(
+                        "revolve",
+                        format!("angles {from}..{to} span more than a full turn"),
+                    ));
                 }
-            });
-        }
-        let Some(tool) = tool else {
-            return Err(Refusal::Unsupported("extrude with no profile".to_owned()));
-        };
-        state = match (state, operation) {
-            (State::Nothing, Operation::Cut | Operation::Intersect) => {
-                return Err(Refusal::Unsupported(
-                    "cut or intersect before any body".to_owned(),
-                ));
+                let tool = tool(
+                    topo,
+                    profiles,
+                    feature.kind(),
+                    (*from, *to),
+                    |topo, placed| turning(topo, placed, axis, *from, *to),
+                )?;
+                combined(topo, state, *operation, tool)?
             }
-            (State::Nothing | State::Empty(_), Operation::New | Operation::Join) => {
-                State::Body(tool)
+            Feature::Fillet { radius, edges, .. } => {
+                let body = body_to_blend(&state, feature.kind())?;
+                State::Body(fillet(topo, body, *radius, edges)?)
             }
-            (State::Empty(stage), Operation::Cut | Operation::Intersect) => State::Empty(stage),
-            (State::Body(b), Operation::New) => {
-                step(topo, BooleanOp::Fuse, b, tool, "boolean:fuse-new")?
-            }
-            (State::Body(b), Operation::Join) => {
-                step(topo, BooleanOp::Fuse, b, tool, "boolean:fuse")?
-            }
-            (State::Body(b), Operation::Cut) => step(topo, BooleanOp::Cut, b, tool, "boolean:cut")?,
-            (State::Body(b), Operation::Intersect) => {
-                step(topo, BooleanOp::Intersect, b, tool, "boolean:intersect")?
+            Feature::Chamfer {
+                distance, edges, ..
+            } => {
+                let body = body_to_blend(&state, feature.kind())?;
+                State::Body(chamfer(topo, body, *distance, edges)?)
             }
         };
     }

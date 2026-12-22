@@ -255,8 +255,24 @@ pub(super) fn boundary_edges_to_pcurve_with_images(
         if edge.strict_domain().is_err() {
             continue;
         }
-        let traversal_domain =
-            reconstruct_structural_sampling_domain(edge.curve(), start_3d, end_3d);
+        // Opposite points on a cylinder admit two semicircles. Taking
+        // the shorter sweep can choose the same sign for both rims,
+        // putting a reversed rim on the other half of the wall. Its
+        // section endpoint then falls outside the unwrapped interval.
+        let traversal_domain = if matches!(surface, FaceSurface::Cylinder(_))
+            && let remus_topology::edge::EdgeCurve::Circle(c) = edge.curve()
+            && let Some((a, b)) = edge.trim()
+            && ((b - a).abs() - std::f64::consts::PI).abs() * c.radius() <= linear_tolerance
+            // Only resolve the ambiguity at an attached corner. A
+            // separate short arc may still share one angular wire node.
+            && anchors.iter().any(|p| *p == start_3d || *p == end_3d)
+            && (c.evaluate(if forward { a } else { b }) - start_3d).length() <= linear_tolerance
+            && (c.evaluate(if forward { b } else { a }) - end_3d).length() <= linear_tolerance
+        {
+            if forward { (a, b) } else { (b, a) }
+        } else {
+            reconstruct_structural_sampling_domain(edge.curve(), start_3d, end_3d)
+        };
 
         let pcurve = compute_pcurve_on_surface_in_domain(
             edge.curve(),

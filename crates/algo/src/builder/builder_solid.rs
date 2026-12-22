@@ -90,12 +90,44 @@ pub fn clean_selected_faces(
     cap_planes: &[CapPlane],
     lineage: &mut super::split_types::EdgeLineageLog,
 ) -> Result<(Vec<FaceId>, Vec<Option<FaceId>>), AlgoError> {
-    let (faces, sources, _) = clean_selected_faces_tracked(topo, selected, cap_planes, lineage)?;
+    let (faces, sources, checks) =
+        clean_selected_faces_tracked(topo, selected, cap_planes, lineage)?;
+    checks.check_carriers(topo, &faces)?;
     Ok((faces, sources))
 }
 
-/// Cleaned faces, their sources, and the declined conic × NURBS edges.
-type TrackedCleanFaces = (Vec<FaceId>, Vec<Option<FaceId>>, Vec<EdgeId>);
+/// Cleaned faces, their sources, and outstanding edge checks.
+type TrackedCleanFaces = (Vec<FaceId>, Vec<Option<FaceId>>, MergeChecks);
+
+#[derive(Default)]
+struct MergeChecks {
+    declined: Vec<EdgeId>,
+    provisional: Vec<EdgeId>,
+}
+
+impl MergeChecks {
+    // Shell assembly discards open slivers. Only a use on one of those
+    // discarded faces may fall off its carrier. Check every surviving use,
+    // including copies made by the intervening cleanup passes.
+    fn check_carriers(&self, topo: &Topology, faces: &[FaceId]) -> Result<(), AlgoError> {
+        if self.provisional.is_empty() {
+            return Ok(());
+        }
+        let watched: DetHashSet<_> = self.provisional.iter().copied().collect();
+        for &id in faces {
+            let face = topo.face(id)?;
+            for edge in remus_topology::explorer::face_edges(topo, id)? {
+                if watched.contains(&edge) && !fits_carrier(topo, topo.edge(edge)?, face.surface())?
+                {
+                    return Err(AlgoError::AssemblyFailed(format!(
+                        "merged edge {edge:?} off incident surface {id:?}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
 
 /// [`clean_selected_faces`], also returning the edges of conic × NURBS pairs
 /// the duplicate-edge merge declined to unify (their fitted-copy bound was not
@@ -173,7 +205,7 @@ fn clean_selected_faces_tracked(
         }
     }
     if face_ids.is_empty() {
-        return Ok((whole_tori, whole_tori_sources, Vec::new()));
+        return Ok((whole_tori, whole_tori_sources, MergeChecks::default()));
     }
 
     // BK_FACES=3 dumps after EVERY assembly step (sliver, zero-len, weld,
@@ -247,7 +279,7 @@ fn clean_selected_faces_tracked(
     // same geometric boundary. Merge them by quantized endpoint position so that
     // the BuilderSolid's connectivity flood-fill sees shared edges.
     // This is operation-safe: only operates on BOP-selected faces.
-    let declined = merge_duplicate_edges(topo, &mut face_ids)?;
+    let checks = merge_duplicate_edges(topo, &mut face_ids)?;
     // BK_FACES=1 dumps the selected faces' wires after the merge (edge IDs +
     // curve kinds + endpoints) for diagnosing lost/shared-edge defects.
     // BK_FACES=2 dumps the same AFTER spur-excise + normalize (the result
@@ -305,7 +337,7 @@ fn clean_selected_faces_tracked(
 
     face_ids.extend(whole_tori);
     sources.extend(whole_tori_sources);
-    Ok((face_ids, sources, declined))
+    Ok((face_ids, sources, checks))
 }
 
 /// Refuse assembly when an edge of a declined conic × NURBS pair is left
@@ -362,10 +394,10 @@ pub fn build_solids_with_origins(
     cap_planes: &[CapPlane],
     lineage: &mut super::split_types::EdgeLineageLog,
 ) -> Result<(Vec<SolidId>, FaceProvenance), AlgoError> {
-    let (face_ids, sources, declined) =
+    let (face_ids, sources, checks) =
         clean_selected_faces_tracked(topo, selected, cap_planes, lineage)?;
     reject_endless_cylinder_faces(topo, &face_ids)?;
-    reject_free_declined_edges(topo, &face_ids, &declined)?;
+    reject_free_declined_edges(topo, &face_ids, &checks.declined)?;
 
     // Snapshot provenance now that face_ids / sources are final and parallel:
     // map each result-bound face to the input face it derives from (None for a
@@ -460,8 +492,10 @@ pub fn build_solids_with_origins(
     let solids = assemble_regions(topo, growth, holes, &face_source)?;
     let mut origins = Vec::new();
     for &solid in &solids {
+        let faces = remus_topology::explorer::solid_faces(topo, solid)?;
+        checks.check_carriers(topo, &faces)?;
         origins.extend(
-            remus_topology::explorer::solid_faces(topo, solid)?
+            faces
                 .into_iter()
                 .map(|face| (face, face_source.get(&face).copied().flatten())),
         );
@@ -6453,6 +6487,102 @@ fn same_merge_family(a: &EdgeCurve, b: &EdgeCurve) -> bool {
     )
 }
 
+/// A short rim split may already represent the same edge as a line
+/// within the merge tolerance. Bound the distance point-for-point by
+/// the endpoint error plus the linear interpolation remainder, using
+/// the major radius as a bound on the second derivative of the arc.
+fn arc_matches_line(
+    topo: &Topology,
+    line: &remus_topology::edge::Edge,
+    arc: &remus_topology::edge::Edge,
+) -> Result<bool, AlgoError> {
+    let Ok((lo, hi)) = arc.strict_domain() else {
+        return Ok(false);
+    };
+    let (radius, start, end) = match arc.curve() {
+        EdgeCurve::Circle(c) => (c.radius(), c.evaluate(lo), c.evaluate(hi)),
+        EdgeCurve::Ellipse(c) => (c.semi_major(), c.evaluate(lo), c.evaluate(hi)),
+        EdgeCurve::Line
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::NurbsCurve(_) => return Ok(false),
+    };
+    let a = topo.vertex(line.start())?.point();
+    let b = topo.vertex(line.end())?.point();
+    let error = |p: Point3, q: Point3| (p - start).length().max((q - end).length());
+    Ok(error(a, b).min(error(b, a)) + radius * (hi - lo).powi(2) / 8. <= MERGE_TOL)
+}
+
+/// A shared chord and an arc may have the same endpoints and no common
+/// wire (the intervening lens was lost). Before substituting one for the
+/// other, certify the replacement over its whole length on both faces.
+fn fits_carrier(
+    topo: &Topology,
+    edge: &remus_topology::edge::Edge,
+    surface: &FaceSurface,
+) -> Result<bool, AlgoError> {
+    let tol = edge.effective_tolerance(MERGE_TOL);
+    let conic = |center: Point3, u: Vec3, v: Vec3| match surface {
+        FaceSurface::Plane { normal, d } => {
+            let offset = normal.dot(center - Point3::new(0., 0., 0.)) - d;
+            offset.abs() + normal.dot(u).hypot(normal.dot(v)) <= tol
+        }
+        FaceSurface::Cylinder(c) => {
+            // Project the two axes perpendicular to the ruling. The
+            // squared radius about the projected centre has just a
+            // constant and a double-angle harmonic. Bound the entire
+            // conic, charging the centre offset by triangle inequality.
+            let radial = |p: Vec3| p - c.axis() * p.dot(c.axis());
+            let (a, b) = (radial(u), radial(v));
+            let mean = 0.5 * (a.dot(a) + b.dot(b));
+            let amplitude = (0.5 * (a.dot(a) - b.dot(b))).hypot(a.dot(b));
+            let budget = tol - radial(center - c.origin()).length();
+            (mean - amplitude).sqrt() >= c.radius() - budget
+                && (mean + amplitude).sqrt() <= c.radius() + budget
+        }
+        FaceSurface::Cone(_)
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_)
+        | FaceSurface::Nurbs(_) => true,
+    };
+    Ok(match edge.curve() {
+        EdgeCurve::Line => {
+            let a = topo.vertex(edge.start())?.point();
+            let b = topo.vertex(edge.end())?.point();
+            match surface {
+                FaceSurface::Plane { normal, d } => [a, b]
+                    .iter()
+                    .all(|&p| (normal.dot(p - Point3::new(0., 0., 0.)) - d).abs() <= tol),
+                FaceSurface::Cylinder(c) => {
+                    // The furthest point is an endpoint. The nearest is
+                    // the foot on the projected segment, clamped to it.
+                    let radial = |p: Vec3| p - c.axis() * p.dot(c.axis());
+                    let (p, q) = (radial(a - c.origin()), radial(b - c.origin()));
+                    let delta = q - p;
+                    let t = if delta.dot(delta) > 0. {
+                        (-p.dot(delta) / delta.dot(delta)).clamp(0., 1.)
+                    } else {
+                        0.
+                    };
+                    p.length().max(q.length()) <= c.radius() + tol
+                        && (p + delta * t).length() >= c.radius() - tol
+                }
+                FaceSurface::Cone(_)
+                | FaceSurface::Sphere(_)
+                | FaceSurface::Torus(_)
+                | FaceSurface::Nurbs(_) => true,
+            }
+        }
+        EdgeCurve::Circle(c) => conic(c.center(), c.u_axis() * c.radius(), c.v_axis() * c.radius()),
+        EdgeCurve::Ellipse(c) => conic(
+            c.center(),
+            c.u_axis() * c.semi_major(),
+            c.v_axis() * c.semi_minor(),
+        ),
+        EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) | EdgeCurve::NurbsCurve(_) => true,
+    })
+}
+
 /// Whether unifying `dup` into `canonical` in [`merge_duplicate_edges`]
 /// must flip the duplicate's forward flag when rebuilding wires: true when
 /// the duplicate's vertex order runs opposite to the canonical's. For open
@@ -6655,18 +6785,17 @@ fn merge_arc_midpoint(
 /// picks one canonical edge and rebuilds the other faces' wires to reference it.
 /// Uses snapshot-then-allocate to satisfy the borrow checker.
 #[allow(clippy::too_many_lines)]
-/// Returns the edges of conic × NURBS pairs that were left apart because
-/// their fitted-copy bound was not proven.
+/// Returns declined conic × NURBS pairs and chords to check after assembly.
 fn merge_duplicate_edges(
     topo: &mut Topology,
     face_ids: &mut [FaceId],
-) -> Result<Vec<EdgeId>, AlgoError> {
+) -> Result<MergeChecks, AlgoError> {
     use remus_topology::edge::EdgeId;
 
     let tol = MERGE_TOL;
 
     let mut entries: Vec<EdgeEntry> = Vec::new();
-    let mut declined: Vec<EdgeId> = Vec::new();
+    let mut checks = MergeChecks::default();
 
     for (fi, &fid) in face_ids.iter().enumerate() {
         let face = topo.face(fid)?;
@@ -6689,9 +6818,9 @@ fn merge_duplicate_edges(
     }
 
     // Find groups where multiple DIFFERENT EdgeIds share the same qpair.
-    let mut groups: DetHashMap<QPosEdge, Vec<EdgeId>> = DetHashMap::default();
+    let mut groups: DetHashMap<QPosEdge, Vec<&EdgeEntry>> = DetHashMap::default();
     for entry in &entries {
-        groups.entry(entry.qpair).or_default().push(entry.edge_id);
+        groups.entry(entry.qpair).or_default().push(entry);
     }
 
     // Build edge replacement map: duplicate EdgeId → (canonical EdgeId, needs_flip).
@@ -6703,12 +6832,13 @@ fn merge_duplicate_edges(
     // conic and NURBS pairs). Phase 2 absorbs leftover cross-kind edges
     // (chord/arc lenses, converted-rim twins) into the lowest-index canonical
     // unless the unification would collapse a face loop to a single repeated
-    // edge (B68). Groups are edge-disjoint, so group order cannot affect the
+    // edge (B68) or substitute a curve off an incident analytic carrier.
+    // Groups are edge-disjoint, so group order cannot affect the
     // replacement set.
     let mut replacements: DetHashMap<EdgeId, (EdgeId, bool)> = DetHashMap::default();
-    for edge_ids in groups.values() {
-        // Deduplicate edge IDs (same edge may appear multiple times from different faces)
-        let mut unique: Vec<EdgeId> = edge_ids.clone();
+    for group in groups.values() {
+        // Keep face uses for the carrier test, but merge each edge only once.
+        let mut unique: Vec<EdgeId> = group.iter().map(|e| e.edge_id).collect();
         // hot: 65,536+ calls in one criterion --test + native perf pass.
         // Equal handles are the same edge, so the shared unstable sort leaves
         // the vector as the stable sort did.
@@ -6843,8 +6973,7 @@ fn merge_duplicate_edges(
         // exact chord/arc lens co-bounding one wire (B68's bottom segment
         // patch `[chord, arc]`) would degenerate to a doubled edge — deleted
         // by the spur step — while the neighbor face keeps the wrong curve.
-        // Refusing that pair preserves both curves. Every other cross-kind
-        // pair keeps the historical merge. A line/NURBS pair may also bound
+        // Refusing that pair preserves both curves. A line/NURBS pair may also bound
         // a real lens; preserve it unless its control net certifies a
         // line-like fitted carrier.
         // Line-like fitted seams still unify for closure.
@@ -6927,7 +7056,7 @@ fn merge_duplicate_edges(
                         };
                         let certified = nurbs_is_conic_like(conic, spline);
                         if !certified {
-                            declined.extend([canonical, dup]);
+                            checks.declined.extend([canonical, dup]);
                         }
                         certified
                     } else {
@@ -6937,6 +7066,64 @@ fn merge_duplicate_edges(
                         continue;
                     }
                 }
+                // A seam vertex can bend a split line out of its plane
+                // even when both pieces are close to the rim. Check the
+                // actual segment on every carrier when the line wins.
+                // For a retained short arc, use its interpolation bound
+                // instead of testing the entire supporting conic.
+                let same_arc = mixed_line_conic
+                    && !matches!(canon_edge.curve(), EdgeCurve::Line)
+                    && arc_matches_line(topo, dup_edge, canon_edge)?;
+                if (mixed_line_conic && !same_arc) || mixed_circle_ellipse {
+                    // Include the faces of same-kind aliases absorbed in
+                    // phase one, as well as both original uses.
+                    let mut fits = true;
+                    let mut fitting_uses = 0;
+                    let mut shared_face = false;
+                    let mut previous = None;
+                    for entry in group {
+                        let mut id = entry.edge_id;
+                        while let Some(&(target, _)) = replacements.get(&id) {
+                            id = target;
+                        }
+                        if id != canonical && id != dup {
+                            continue;
+                        }
+                        shared_face |= previous
+                            .is_some_and(|(face, edge)| face == entry.face_idx && edge != id);
+                        previous = Some((entry.face_idx, id));
+                        if fits_carrier(
+                            topo,
+                            canon_edge,
+                            topo.face(face_ids[entry.face_idx])?.surface(),
+                        )? {
+                            fitting_uses += 1;
+                        } else {
+                            fits = false;
+                        }
+                    }
+                    if !fits {
+                        // Entries are grouped by face. If both sides of a
+                        // lens still occur on one face, retain them both.
+                        if shared_face {
+                            continue;
+                        }
+                        // Two legitimate uses of a chord can have a third
+                        // neighbour on an open wall fragment. Let assembly
+                        // separate it, then check all surviving uses.
+                        if fitting_uses < 2
+                            || !matches!(
+                                (canon_edge.curve(), dup_edge.curve()),
+                                (EdgeCurve::Line, EdgeCurve::Circle(_))
+                            )
+                        {
+                            return Err(AlgoError::AssemblyFailed(format!(
+                                "cannot replace {dup:?} with {canonical:?} off an incident surface"
+                            )));
+                        }
+                        checks.provisional.push(canonical);
+                    }
+                }
                 let needs_flip = merge_needs_flip(topo, canonical, dup, tol)?;
                 replacements.insert(dup, (canonical, needs_flip));
             }
@@ -6944,7 +7131,7 @@ fn merge_duplicate_edges(
     }
 
     if replacements.is_empty() {
-        return Ok(declined);
+        return Ok(checks);
     }
 
     // Flatten chains: phase 2 may redirect a phase-1 canonical (which already
@@ -7121,8 +7308,8 @@ fn merge_duplicate_edges(
         }
         closed_nurbs.compact_sort_unstable();
         log::debug!("MERGENURBS [{}]", closed_nurbs.join(" | "));
-        for (qpair, edge_ids) in &groups {
-            let mut unique: Vec<EdgeId> = edge_ids.clone();
+        for (qpair, group) in &groups {
+            let mut unique: Vec<EdgeId> = group.iter().map(|e| e.edge_id).collect();
             unique.compact_sort_by_key(|e| e.index());
             unique.dedup();
             if unique.len() < 2 {
@@ -7152,7 +7339,7 @@ fn merge_duplicate_edges(
         }
     }
 
-    Ok(declined)
+    Ok(checks)
 }
 
 /// Remove doubled faces: two or more selected faces whose outer wires reference
@@ -10594,6 +10781,54 @@ mod tests {
     }
 
     #[test]
+    fn mixed_edge_replacement_checks_interiors_on_each_carrier() {
+        use remus_math::curves::Circle3D;
+        use remus_math::surfaces::CylindricalSurface;
+        use remus_topology::{edge::Edge, vertex::Vertex};
+
+        let mut topo = Topology::new();
+        let origin = Point3::new(0., 0., 0.);
+        let axis = Vec3::new(0., 0., 1.);
+        let wall = FaceSurface::Cylinder(CylindricalSurface::new(origin, axis, 1.).unwrap());
+        let cap = FaceSurface::Plane {
+            normal: axis,
+            d: 0.,
+        };
+        let a = topo.add_vertex(Vertex::new(Point3::new(1., 0., 0.), MERGE_TOL));
+        let b = topo.add_vertex(Vertex::new(Point3::new(-1., 0., 0.), MERGE_TOL));
+        let c = topo.add_vertex(Vertex::new(Point3::new(1., 0., 1.), MERGE_TOL));
+        let chord = Edge::new(a, b, EdgeCurve::Line);
+        let ruling = Edge::new(a, c, EdgeCurve::Line);
+        assert!(fits_carrier(&topo, &chord, &cap).unwrap());
+        assert!(!fits_carrier(&topo, &chord, &wall).unwrap());
+        assert!(!fits_carrier(&topo, &ruling, &cap).unwrap());
+        assert!(fits_carrier(&topo, &ruling, &wall).unwrap());
+
+        // A small arc can be indistinguishable from its chord, even
+        // though extrapolating its full circle would not be.
+        let circle = Circle3D::new(origin, axis, 1.).unwrap();
+        let p = topo.add_vertex(Vertex::new(circle.evaluate(0.), MERGE_TOL));
+        for (angle, same) in [(1e-5, true), (0.1, false)] {
+            let q = topo.add_vertex(Vertex::new(circle.evaluate(angle), MERGE_TOL));
+            let mut arc = Edge::new(p, q, EdgeCurve::Circle(circle.clone()));
+            arc.set_trim(Some((0., angle)));
+            assert_eq!(
+                arc_matches_line(&topo, &Edge::new(q, p, EdgeCurve::Line), &arc).unwrap(),
+                same
+            );
+        }
+
+        // Both semicircles have the same endpoints on both carriers.
+        for (normal, fits) in [(axis, true), (Vec3::new(0., 1., 0.), false)] {
+            let circle = Circle3D::new(origin, normal, 1.).unwrap();
+            let arc = Edge::new(a, b, EdgeCurve::Circle(circle));
+            for surface in [&wall, &cap] {
+                assert_eq!(fits_carrier(&topo, &arc, surface).unwrap(), fits);
+            }
+        }
+    }
+
+    #[test]
     fn duplicate_edge_merge_detects_lens_through_same_family_alias() {
         use remus_math::curves::Circle3D;
         use remus_topology::{edge::Edge, face::Face, vertex::Vertex, wire::Wire};
@@ -10909,12 +11144,12 @@ mod tests {
             },
         ));
         let mut faces = [face];
-        let declined = merge_duplicate_edges(&mut topo, &mut faces).unwrap();
+        let checks = merge_duplicate_edges(&mut topo, &mut faces).unwrap();
         let result = topo
             .wire(topo.face(faces[0]).unwrap().outer_wire())
             .unwrap();
         let merged = result.edges()[0].edge() == result.edges()[1].edge();
-        (merged, !declined.is_empty())
+        (merged, !checks.declined.is_empty())
     }
 
     /// Rational quadratic spans of the circle `|p| = r` in the xy plane

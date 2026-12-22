@@ -5149,28 +5149,7 @@ fn non_convex_face_survives_subsequent_cut() {
     assert_volume_near(&topo, result, 2.8125, 0.025);
 }
 
-/// Reproducer: fuse a shelled rounded-rect box with a planar socket loft.
-///
-/// This mimics the gridfinity bin pipeline: extruded rounded-rect box → shell
-/// (remove top face) → fuse with a simple lofted socket shape. The box has
-/// cylindrical barrel faces at the 4 rounded corners. The socket loft has only
-/// planar faces. The analytic boolean handles this fuse (both are "analytic"
-/// surface types: plane + cylinder).
-///
-/// Expected: watertight manifold solid (hole-aware euler 2 — the shelled
-/// box's top rim is a genuine annulus face, so naive V−E+F is 2+1), every
-/// edge used exactly twice, cylinder barrel faces preserved, and volume equal
-/// to the operand sum (the interiors are disjoint, meeting only at z=0).
-///
-/// Regression coverage: the socket wall facets meet the box bottom plane
-/// exactly along their top chords, so every plane×plane FF section line is
-/// COLLINEAR with a clip-polygon edge — `clip_line_to_polygon`'s absolute
-/// parallel epsilon read those as crossings of roundoff residues and emitted
-/// a nondeterministic subset of partial sections (18/36, some sliver-length),
-/// leaving the bottom face partition inconsistent (euler 12, 9 over-shared
-/// edges, mesh fallback at the operations gate).
-#[test]
-fn fuse_shelled_box_with_socket_loft() {
+fn shelled_box_and_socket() -> (Topology, SolidId, SolidId) {
     use remus_math::curves::Circle3D;
 
     // Helper: create a rounded-rect profile with Circle arc edges at corners.
@@ -5360,10 +5339,6 @@ fn fuse_shelled_box_with_socket_loft() {
     assert_eq!(top_faces.len(), 1, "should have exactly 1 top face");
     let shelled = crate::shell_op::shell(&mut topo, box_solid, 1.2, &top_faces).unwrap();
 
-    let shelled_vol = crate::measure::solid_volume(&topo, shelled, 0.01).unwrap();
-    eprintln!("shelled volume: {shelled_vol:.1}");
-    assert!(shelled_vol > 0.0);
-
     // Step 3: Create a simple 2-section socket loft (polygon edges, no arcs).
     let socket_top = make_rr_profile_poly(&mut topo, hw, hd, r, 0.0, nq);
     let socket_bot = make_rr_profile_poly(
@@ -5375,6 +5350,36 @@ fn fuse_shelled_box_with_socket_loft() {
         nq,
     );
     let socket = crate::loft::loft(&mut topo, &[socket_bot, socket_top]).unwrap();
+
+    (topo, shelled, socket)
+}
+
+/// Reproducer: fuse a shelled rounded-rect box with a planar socket loft.
+///
+/// This mimics the gridfinity bin pipeline: extruded rounded-rect box → shell
+/// (remove top face) → fuse with a simple lofted socket shape. The box has
+/// cylindrical barrel faces at the 4 rounded corners. The socket loft has only
+/// planar faces. The analytic boolean handles this fuse (both are "analytic"
+/// surface types: plane + cylinder).
+///
+/// Expected: watertight manifold solid (hole-aware euler 2 — the shelled
+/// box's top rim is a genuine annulus face, so naive V−E+F is 2+1), every
+/// edge used exactly twice, cylinder barrel faces preserved, and volume equal
+/// to the operand sum (the interiors are disjoint, meeting only at z=0).
+///
+/// Regression coverage: the socket wall facets meet the box bottom plane
+/// exactly along their top chords, so every plane×plane FF section line is
+/// COLLINEAR with a clip-polygon edge — `clip_line_to_polygon`'s absolute
+/// parallel epsilon read those as crossings of roundoff residues and emitted
+/// a nondeterministic subset of partial sections (18/36, some sliver-length),
+/// leaving the bottom face partition inconsistent (euler 12, 9 over-shared
+/// edges, mesh fallback at the operations gate).
+#[test]
+fn fuse_shelled_box_with_socket_loft() {
+    let (mut topo, shelled, socket) = shelled_box_and_socket();
+    let shelled_vol = crate::measure::solid_volume(&topo, shelled, 0.01).unwrap();
+    eprintln!("shelled volume: {shelled_vol:.1}");
+    assert!(shelled_vol > 0.0);
 
     let socket_vol = crate::measure::solid_volume(&topo, socket, 0.01).unwrap();
     eprintln!("socket volume: {socket_vol:.1}");
@@ -5455,6 +5460,87 @@ fn fuse_shelled_box_with_socket_loft() {
         euler - inner_wire_count
     );
     assert!(is_manifold, "fused solid should be manifold");
+}
+
+#[test]
+fn socket_chords_leave_the_corner_lenses_on_the_box() {
+    use std::f64::consts::PI;
+
+    // The square between the corner centres stays fixed. The shell adds
+    // four strips and four quarter circles. The socket replaces the latter
+    // by 32 triangles of angle π/16. Its radius varies linearly from 2 to
+    // 4, so the mean radius is 3 and the mean squared radius is 28/3.
+    let side = 33.5;
+    let strips = |r: f64| side * side + 4.0 * side * r;
+    let rounded = |r: f64| strips(r) + PI * r * r;
+    let shell = 16.0 * rounded(4.0) - 14.8 * rounded(2.8);
+    let loft = 5.0 * (strips(3.0) + 16.0 * (PI / 16.0).sin() * (28.0 / 3.0));
+    let tol = Tolerance::new().linear;
+
+    let (base, box_shell, socket) = shelled_box_and_socket();
+    for (a, b) in [(box_shell, socket), (socket, box_shell)] {
+        let mut topo = base.clone();
+        let fused = boolean(&mut topo, BooleanOp::Fuse, a, b).unwrap();
+        let report = crate::validate::validate_solid(&topo, fused).unwrap();
+        assert!(report.is_valid(), "{:?}", report.issues);
+        let volume = crate::measure::mass_properties(&topo, fused).unwrap().mass;
+        assert!((volume - (shell + loft)).abs() < 1e-8, "volume {volume}");
+
+        let mut lenses = 0;
+        for fid in remus_topology::explorer::solid_faces(&topo, fused).unwrap() {
+            let face = topo.face(fid).unwrap();
+            let outer = topo.wire(face.outer_wire()).unwrap();
+            if let FaceSurface::Plane { normal, d } = face.surface()
+                && normal.z().abs() > 1.0 - tol
+                && d.abs() < tol
+                && let [first, second] = outer.edges()
+            {
+                assert!(matches!(
+                    (
+                        topo.edge(first.edge()).unwrap().curve(),
+                        topo.edge(second.edge()).unwrap().curve()
+                    ),
+                    (EdgeCurve::Circle(_), EdgeCurve::Line)
+                        | (EdgeCurve::Line, EdgeCurve::Circle(_))
+                ));
+                lenses += 1;
+            }
+            for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied())
+            {
+                for oe in topo.wire(wid).unwrap().edges() {
+                    let edge = topo.edge(oe.edge()).unwrap();
+                    let p = topo.vertex(edge.start()).unwrap().point();
+                    let q = topo.vertex(edge.end()).unwrap().point();
+                    let (lo, hi) = edge.strict_domain().unwrap();
+                    let mid = edge
+                        .curve()
+                        .evaluate_with_endpoints(f64::midpoint(lo, hi), p, q);
+                    let distance = match face.surface() {
+                        FaceSurface::Plane { normal, d } => {
+                            (normal.dot(mid - Point3::new(0., 0., 0.)) - d).abs()
+                        }
+                        FaceSurface::Cylinder(c) => {
+                            let v = mid - c.origin();
+                            ((v - c.axis() * v.dot(c.axis())).length() - c.radius()).abs()
+                        }
+                        FaceSurface::Cone(_)
+                        | FaceSurface::Sphere(_)
+                        | FaceSurface::Torus(_)
+                        | FaceSurface::Nurbs(_) => panic!("unexpected socket carrier"),
+                    };
+                    assert!(
+                        distance <= tol,
+                        "{fid:?} {:?} off carrier by {distance}",
+                        oe.edge()
+                    );
+                }
+            }
+        }
+        assert_eq!(lenses, 32);
+        let mesh = crate::tessellate::tessellate_solid(&topo, fused, 0.01).unwrap();
+        let quality = crate::tessellate::welded_mesh_quality(&mesh);
+        assert!(quality.is_watertight(), "{quality:?}");
+    }
 }
 
 /// Coincident rounded-rect cap fuse where one solid is a tapered frustum
