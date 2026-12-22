@@ -324,26 +324,26 @@ fn cavity_rim_only_fills_the_exact_cap() {
 }
 
 #[test]
-fn tiny_corner_is_measured_down_to_rounding() {
+fn tiny_corner_cannot_be_a_certified_miss() {
     let mut topo = Topology::new();
     let body = make_box(&mut topo, 1.0, 1.0, 1.0).unwrap();
     let n = Vec3::new(1.0, 1.0, 1.0);
     for direction in [n, -n] {
-        // A corner 1e-8 deep is a triangle, measured as one.
-        let p = O + X * 1e-8;
-        let expected = 0.5 * 3_f64.sqrt() * 1e-16;
-        let area = solid_section_area(&topo, body, p, direction).unwrap();
-        assert!((area - expected).abs() <= 1e-6 * expected, "{area:e}");
-        let pieces = solid_section_curves(&topo, body, p, direction, 0.001).unwrap();
-        assert_eq!(pieces.len(), 3);
-        // Both displaced origins define a cut 1e-16 deep, 1e-32 in area. In
-        // the second ordering the dot product can round all the way to zero.
-        // The corner is on the plane as far as its storage can tell.
-        for p in [Point3::new(1., -1., 1e-16), Point3::new(1., 1e-16, -1.)] {
-            match solid_section_area(&topo, body, p, direction) {
-                Ok(area) => assert!(area.abs() <= 1e-30, "{area:e}"),
-                Err(e) => assert!(matches!(e, OperationsError::Unsupported { .. })),
-            }
+        // Both displaced origins define the same tiny cut. In the
+        // second ordering the dot product can round all the way to zero.
+        for p in [
+            O + X * 1e-8,
+            Point3::new(1., -1., 1e-16),
+            Point3::new(1., 1e-16, -1.),
+        ] {
+            assert!(matches!(
+                solid_section_area(&topo, body, p, direction),
+                Err(OperationsError::Unsupported { .. })
+            ));
+            assert!(matches!(
+                solid_section_curves(&topo, body, p, direction, 0.001),
+                Err(OperationsError::Unsupported { .. })
+            ));
         }
     }
     check(&topo, body, O, n, 0.0);
@@ -1252,12 +1252,13 @@ fn open_conic_clear_of_a_coaxial_shoulder() {
         6. * (9. - x * x).sqrt() + 4. * hyperbola
     };
     check(&topo, body, O + X * 1.2, X, expected(1.2));
-    // Touching the upper rim, and either side of the shoulder's rim.
-    for x in [1., 1.75 - 1e-9, 1.75, 1.75 + 1e-9] {
-        match solid_section_area(&topo, body, O + X * x, X) {
-            Ok(area) => assert!((area - expected(x)).abs() <= 1e-9 * area),
-            Err(e) => assert!(matches!(e, OperationsError::Unsupported { .. })),
-        }
+    // Either side of the shoulder's rim, and touching it or the upper rim.
+    for x in [1.75 - 1e-9, 1.75 + 1e-9] {
+        check(&topo, body, O + X * x, X, expected(x));
+    }
+    for x in [1., 1.75] {
+        assert!(solid_section_area(&topo, body, O + X * x, X).is_err());
+        assert!(solid_section_curves(&topo, body, O + X * x, X, 0.001).is_err());
     }
 }
 

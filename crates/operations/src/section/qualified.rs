@@ -49,7 +49,8 @@ fn unsupported(reason: &str) -> OperationsError {
 /// Returns an error for invalid input or an unqualified cut, including
 /// unsupported carriers or trims and ambiguous or open section boundaries:
 /// a freeform face or a torus without a hole that meets the plane, a plane
-/// touching a face or a curved edge, and a boundary its faces contradict.
+/// touching a face or a curved edge, one so close to touching that rounding
+/// decides the area, and a boundary its faces contradict.
 pub fn solid_section_area(
     topo: &Topology,
     solid: SolidId,

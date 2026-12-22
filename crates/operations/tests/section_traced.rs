@@ -292,6 +292,10 @@ fn simpson(f: &impl Fn(f64) -> f64, a: f64, b: f64, [fa, fm, fb]: [f64; 3], dept
 
 const REACH: f64 = 12.;
 
+/// What the slice integral itself may be off: its first panels can step over
+/// a section smaller than them.
+const ORACLE: f64 = 1e-7;
+
 struct Placement {
     scale: f64,
     matrix: Mat4,
@@ -484,15 +488,15 @@ fn right_or_refused(
             let truth = *truths
                 .entry(offset.to_bits())
                 .or_insert_with(|| shape.slice(at + n * offset, n));
-            if (area - truth).abs() > 1e-7 * truth.max(1.) {
+            if (area - truth).abs() > 1e-7 * truth + ORACLE {
                 // Either limit is right within rounding of the special plane.
                 let blur = 4e-14 * (1. + place.far());
                 let near = [-blur, blur]
                     .map(|h| shape.slice(at + n * (offset + h), n))
                     .into_iter()
-                    .map(|truth| (area - truth).abs() / truth.max(1.))
+                    .map(|truth| (area - truth).abs() - 1e-7 * truth)
                     .fold(f64::INFINITY, f64::min);
-                assert!(near <= 1e-7, "offset {offset}: {area} is {near} off");
+                assert!(near <= ORACLE, "offset {offset}: {area} is {near} off");
             }
             match solid_section_curves(&topo, solid, o, m, 1e-3 * place.scale) {
                 Ok(pieces) if chained(&pieces) => check_outline(
@@ -1036,6 +1040,150 @@ fn contradictory_boundaries_stay_refused() {
         for bad in [&flipped, &moved] {
             let e = solid_section_area(bad, solid, at, n).unwrap_err();
             assert!(matches!(e, OperationsError::Unsupported { .. }), "{e}");
+        }
+    }
+}
+
+/// A rod on z and a block beside it, in one shell, with the rod's carrier
+/// stored `far` along its own axis.
+fn rod_and_block(topo: &mut Topology, far: f64) -> SolidId {
+    let rod = make_cylinder(topo, 1., 40.).unwrap();
+    let block = make_box(topo, 2., 2., 20.).unwrap();
+    transform_solid(topo, block, &Mat4::translation(0., 2., 0.)).unwrap();
+    let mut faces = Vec::new();
+    for solid in [rod, block] {
+        let shell = topo.solid(solid).unwrap().outer_shell();
+        faces.extend(topo.shell(shell).unwrap().faces().to_vec());
+    }
+    for &face in &faces {
+        if let FaceSurface::Cylinder(s) = topo.face(face).unwrap().surface().clone() {
+            let slid = s.translated(s.axis() * far);
+            topo.face_mut(face)
+                .unwrap()
+                .set_surface(FaceSurface::Cylinder(slid));
+        }
+    }
+    let shell = topo.add_shell(Shell::new(faces).unwrap());
+    topo.add_solid(Solid::new(shell, Vec::new()))
+}
+
+fn from_segment(q: Point3, a: Point3, b: Point3) -> f64 {
+    let along = b - a;
+    let t = ((q - a).dot(along) / along.dot(along)).clamp(0., 1.);
+    (q - (a + along * t)).length()
+}
+
+/// A plane a hair inside the rod's wall and leaning a hair along it cuts
+/// curves, not rulings, wherever the wall's carrier is stored.
+#[test]
+fn leaning_cuts_beside_a_rods_wall_hold_their_deflection() {
+    let mut curves = 0;
+    let mut same = std::collections::BTreeMap::new();
+    for far in [0., 1e3, -1e6, 1e6, 1e8] {
+        let mut topo = Topology::new();
+        let solid = rod_and_block(&mut topo, far);
+        for depth in [4e-9, 1e-7, 1e-5] {
+            for lean in [0., 1e-15, 1e-13, 4e-13, 4e-11, 2e-9] {
+                let depth = 1. - (1. - depth);
+                let (at, n) = (p(1. - depth, 0., 0.), v(1., 0., -lean));
+                for tolerance in [5e-8, 1e-6] {
+                    let pieces = match solid_section_curves(&topo, solid, at, n, tolerance) {
+                        Ok(pieces) => pieces,
+                        Err(e) => {
+                            assert!(matches!(e, OperationsError::Unsupported { .. }), "{e}");
+                            continue;
+                        }
+                    };
+                    curves += 1;
+                    for i in 0..=40 {
+                        let z = f64::from(i);
+                        let gap = depth - lean * z;
+                        if gap <= 0. {
+                            continue;
+                        }
+                        for side in [-1., 1.] {
+                            let y = side * (gap * (2. - gap)).sqrt();
+                            let q = p(1. - gap, y, z);
+                            let off = pieces
+                                .iter()
+                                .flat_map(|piece| piece.windows(2))
+                                .map(|w| from_segment(q, w[0], w[1]))
+                                .fold(f64::INFINITY, f64::min);
+                            assert!(
+                                off <= tolerance,
+                                "{far:e} {depth:e} {lean:e}: {off:e} past {tolerance:e} at {z}"
+                            );
+                        }
+                    }
+                }
+                // Where the carrier is stored changes nothing.
+                let area = solid_section_area(&topo, solid, at, n).ok();
+                let key = (depth.to_bits(), lean.to_bits());
+                let first: Option<f64> = *same.entry(key).or_insert(area);
+                match (first, area) {
+                    (Some(a), Some(b)) => assert!((a - b).abs() <= 2e-7 * a, "{far:e}"),
+                    (None, None) => {}
+                    _ => panic!("{far:e} {depth:e} {lean:e}: {first:?} or {area:?}"),
+                }
+            }
+        }
+    }
+    assert!(curves >= 120, "{curves}");
+}
+
+/// A cut 2e-8 inside the outer equator of a ring 1.6e6 wide: its area hangs
+/// on digits the offset from the ring's centre has lost.
+#[test]
+fn cut_barely_inside_a_wide_ring_is_exact_or_refused() {
+    let mut topo = Topology::new();
+    let ring = make_torus(&mut topo, 600_000., 200_000., 32).unwrap();
+    for depth in [2e-8, 1e-6, 1e-4, 1e-2, 1.] {
+        let at = 800_000. - depth;
+        let depth = 800_000. - at;
+        // Near the equator the section is an ellipse, to first order in the
+        // depth: semi-axes √(2·800000·d) and √(2·200000·d).
+        let ellipse = PI * 2. * depth * (800_000_f64 * 200_000.).sqrt();
+        match solid_section_area(&topo, ring, p(at, 0., 0.), v(1., 0., 0.)) {
+            Ok(area) => {
+                let off = (area / ellipse - 1.).abs();
+                assert!(off <= 1e-7 + depth / 200_000., "{depth:e}: {off:e}");
+            }
+            Err(e) => {
+                assert!(matches!(e, OperationsError::Unsupported { .. }), "{e}");
+                assert!(depth < 0.1, "{depth}");
+            }
+        }
+    }
+}
+
+/// The same body turned and moved, with its wall's carrier stored far along
+/// the axis: ordinary cuts are answered as if it lay beside the wall.
+#[test]
+fn a_carrier_stored_far_away_reads_like_one_beside_its_face() {
+    for far in [1e3, -1e5, 1e6, 1e7] {
+        for place in placements() {
+            let areas = [0., far].map(|far| {
+                let mut topo = Topology::new();
+                let solid = rod_and_block(&mut topo, far);
+                transform_solid(&mut topo, solid, &place.matrix).unwrap();
+                [
+                    (p(0.3, 0., 20.), v(1., 0.2, 0.1)),
+                    (p(0.3, 0.2, 7.), v(0.1, 0.2, 1.)),
+                    (p(0.2, 0., 0.), v(1., 0.4, 0.)),
+                ]
+                .map(|(at, n)| {
+                    let (o, m) = place.plane(at, n);
+                    let tolerance = 1e-3 * place.scale;
+                    solid_section_curves(&topo, solid, o, m, tolerance)
+                        .unwrap_or_else(|e| panic!("{far:e} {}: {e}", place.far()));
+                    solid_section_area(&topo, solid, o, m).unwrap()
+                })
+            });
+            for (a, b) in areas[0].iter().zip(areas[1]) {
+                // Storing the turned origin moves the axis by a rounding of it.
+                let blur = 1e-9 + 1e-15 * far.abs();
+                assert!((a - b).abs() <= blur * a, "{far:e}: {a} or {b}");
+            }
         }
     }
 }

@@ -2,6 +2,8 @@
 //! rational quadratics, and monotone arcs of a torus section. Each knows the
 //! area between itself and its chord, and its own chord approximation.
 
+use std::f64::consts::FRAC_PI_2;
+
 use remus_math::chord::MAX_CHORD_SEGMENTS;
 
 use super::super::analytic::half_torus::{Arc, Chart};
@@ -57,6 +59,31 @@ impl Seg<'_> {
         }
     }
 
+    /// Points along a curved stretch, its ends included, and the middle of a
+    /// straight one, along which its face does not turn.
+    pub fn spread(&self) -> Vec<Point3> {
+        const STEPS: u32 = 16;
+        let inner = (1..STEPS).map(|i| f64::from(i) / f64::from(STEPS));
+        let mut points = vec![self.start()];
+        match self {
+            Self::Line(..) => return vec![self.middle()],
+            Self::Conic(c) => points.extend(inner.map(|t| {
+                let [a, m, b] = [(1. - t) * (1. - t), 2. * t * (1. - t) * c.w, t * t];
+                c.a + ((c.mid - c.a) * m + (c.b - c.a) * b) * (1. / (a + m + b))
+            })),
+            Self::Torus { chart, arc, turned } => {
+                let (a, b) = (arc.a.v, arc.b.v);
+                points.extend(inner.map(|t| {
+                    let t = if *turned { 1. - t } else { t };
+                    let v = a + (b - a) * (FRAC_PI_2 * t).sin().powi(2);
+                    chart.at(v, arc.sign)
+                }));
+            }
+        }
+        points.push(self.end());
+        points
+    }
+
     pub fn reversed(self) -> Self {
         match self {
             Self::Line(a, b) => Self::Line(b, a),
@@ -70,17 +97,18 @@ impl Seg<'_> {
     }
 
     /// The area between the stretch and its chord, positive where the
-    /// stretch and then the chord back turn counter-clockwise about `n`.
-    pub fn bulge(&self, n: Vec3) -> Result<f64> {
+    /// stretch and then the chord back turn counter-clockwise about `n`, and
+    /// how far its quadrature is uncertain.
+    pub fn bulge(&self, n: Vec3) -> Result<(f64, f64)> {
         match self {
-            Self::Line(..) => Ok(0.),
+            Self::Line(..) => Ok((0., 0.)),
             Self::Conic(c) => {
                 let triangle = 0.5 * (c.mid - c.a).cross(c.b - c.a).dot(n);
-                Ok(triangle * fullness(c.w))
+                Ok((triangle * fullness(c.w), 0.))
             }
             Self::Torus { chart, arc, turned } => {
-                let value = chart.chord_area(arc)?;
-                Ok(if *turned { -value } else { value })
+                let (value, spread) = chart.chord_area(arc)?;
+                Ok((if *turned { -value } else { value }, spread))
             }
         }
     }

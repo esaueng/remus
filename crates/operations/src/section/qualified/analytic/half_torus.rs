@@ -521,15 +521,24 @@ impl Chart {
 
     // The area between an arc run with `v` increasing and its chord,
     // counter-clockwise about the cut normal positive: Green's y dw with
-    // w the in-plane coordinate across y, whose rate is dz/s.
-    pub(in super::super) fn chord_area(&self, arc: &Arc) -> Result<f64> {
+    // w the in-plane coordinate across y, whose rate is dz/s. With it, how far
+    // the embedded rules of the quadrature part.
+    pub(in super::super) fn chord_area(&self, arc: &Arc) -> Result<(f64, f64)> {
         let across = self.z * self.s - self.x * self.c;
         let [(ya, wa), (yb, wb)] = [arc.a.point, arc.b.point].map(|p| {
             let d = p - self.origin;
             (d.dot(self.y), d.dot(across))
         });
-        let run = self.integrate(arc.a.v, arc.b.v, 0., PI, 0)?;
-        Ok(arc.sign * run + 0.5 * (ya + yb) * (wa - wb))
+        let (run, spread) = self.integrate_spread(arc.a.v, arc.b.v, 0., PI, 0)?;
+        Ok((arc.sign * run + 0.5 * (ya + yb) * (wa - wb), spread))
+    }
+
+    // The tube angles where the cut's distance from the torus, along the
+    // meridians it is symmetric about, is stationary. It can only touch the
+    // torus there, and runs flattest to it there or at a fold.
+    pub(in super::super) fn flats(&self) -> [f64; 4] {
+        let (out, back) = (self.c.atan2(self.s), self.c.atan2(-self.s));
+        [out, out + PI, back, back + PI].map(|v| v.rem_euclid(TAU))
     }
 
     pub(in super::super) fn tube(&self) -> f64 {
@@ -723,6 +732,11 @@ impl Chart {
     // v = a + (b-a) sin²(u/2) removes the square-root endpoint
     // singularities. Require agreement of the embedded Gauss rule.
     fn integrate(&self, a: f64, b: f64, lo: f64, hi: f64, depth: u8) -> Result<f64> {
+        Ok(self.integrate_spread(a, b, lo, hi, depth)?.0)
+    }
+
+    // The same, with the sum of the rules' disagreements.
+    fn integrate_spread(&self, a: f64, b: f64, lo: f64, hi: f64, depth: u8) -> Result<(f64, f64)> {
         let rule = remus_math::quadrature::gauss_kronrod_points(12);
         let mid = lo.midpoint(hi);
         let width = (hi - lo) * 0.5;
@@ -742,12 +756,14 @@ impl Chart {
             }
         }
         if (fine - coarse).abs() <= 1e-13 * self.r * self.big * width {
-            return Ok(fine);
+            return Ok((fine, (fine - coarse).abs()));
         }
         if depth >= 12 {
             return Err(refuse());
         }
-        Ok(self.integrate(a, b, lo, mid, depth + 1)? + self.integrate(a, b, mid, hi, depth + 1)?)
+        let (left, near) = self.integrate_spread(a, b, lo, mid, depth + 1)?;
+        let (right, far) = self.integrate_spread(a, b, mid, hi, depth + 1)?;
+        Ok((left + right, near + far))
     }
 
     pub(in super::super) fn subdivide(

@@ -118,9 +118,55 @@ pub(super) struct Branch {
     origin: Point3,
     along: Vec3,
     pub kind: Kind,
+    /// How far rounding, and what the closed form leaves out, move the
+    /// carrier against the plane, along the plane's normal.
+    pub blur: f64,
 }
 
 impl Branch {
+    /// Where the carrier runs flattest to the plane `n` along the branch, so
+    /// that the least error in height moves the section farthest.
+    pub fn flats(&self, n: Vec3) -> Vec<Point3> {
+        let points = match &self.kind {
+            Kind::Line | Kind::Apex(_) => Vec::new(),
+            Kind::Open(frame, _) | Kind::Closed(frame) => {
+                let u = n.dot(frame.y).atan2(n.dot(frame.x));
+                [u, u + PI]
+                    .into_iter()
+                    .filter(|&u| {
+                        frame.cone.is_none_or(|(_, side, _, _, height)| {
+                            -height * side * frame.weight(u) > 0.
+                        })
+                    })
+                    .map(|u| frame.at(u))
+                    .collect()
+            }
+            Kind::Winding(chart, sign) => chart.flats().map(|v| chart.at(v, *sign)).to_vec(),
+            Kind::Loop(chart, folds) => folds
+                .iter()
+                .map(|fold| fold.point)
+                .chain(
+                    chart
+                        .flats()
+                        .into_iter()
+                        .flat_map(|v| [-1., 1.].map(|sign| chart.at(v, sign))),
+                )
+                .collect(),
+        };
+        // A torus section has no point at some tube angles.
+        let found = |p: &Point3| p.0.into_iter().all(f64::is_finite);
+        points.into_iter().filter(found).collect()
+    }
+
+    /// Whether the key of `p` lies between those of `a` and `b`.
+    pub fn passes(&self, a: Point3, b: Point3, p: Point3) -> bool {
+        let [a, b, p] = [a, b, p].map(|p| self.key(p));
+        match self.period() {
+            None => a <= p && p <= b,
+            Some(period) => (p - a).rem_euclid(period) <= (b - a).rem_euclid(period),
+        }
+    }
+
     /// The key's period, on a closed branch.
     pub fn period(&self) -> Option<f64> {
         match &self.kind {
@@ -335,16 +381,18 @@ fn torus(chart: &Chart, a: Event, b: Event, sign: f64, turned: bool) -> Seg<'_> 
     }
 }
 
-fn line(origin: Point3, along: Vec3) -> Branch {
+fn line(origin: Point3, along: Vec3, blur: f64) -> Branch {
     Branch {
         origin,
         along,
+        blur,
         kind: Kind::Line,
     }
 }
 
-fn closed(frame: Frame) -> Branch {
+fn closed(frame: Frame, blur: f64) -> Branch {
     Branch {
+        blur,
         origin: frame.c,
         along: frame.x,
         kind: Kind::Closed(frame),
@@ -357,13 +405,13 @@ pub(super) fn plane(cut: &Plane, m: Vec3) -> Result<Branch> {
     if along.length() < 1e-9 {
         return Err(unsupported("unresolved near-parallel section face"));
     }
-    Ok(line(cut.base, along.normalize()?))
+    Ok(line(cut.base, along.normalize()?, cut.blur_at(cut.base)))
 }
 
 /// The circle of radius `radius` about `center` in the cutting plane.
-fn circle(cut: &Plane, center: Point3, radius: f64) -> Result<Branch> {
+fn circle(cut: &Plane, center: Point3, radius: f64, blur: f64) -> Result<Branch> {
     let frame = remus_math::frame::Frame3::from_normal(center, cut.normal)?;
-    Ok(closed(Frame {
+    let frame = Frame {
         c: center,
         x: frame.x,
         y: frame.y,
@@ -371,7 +419,8 @@ fn circle(cut: &Plane, center: Point3, radius: f64) -> Result<Branch> {
         e: [frame.x * radius, frame.y * radius],
         w: [1., 0., 0.],
         cone: None,
-    }))
+    };
+    Ok(closed(frame, blur))
 }
 
 /// Half the chord a line `offset` from the centre cuts from a circle, or
@@ -388,18 +437,38 @@ pub(super) fn sphere(cut: &Plane, s: &SphericalSurface) -> Result<Vec<Branch>> {
     let h = cut.height(s.center());
     let band = cut.band_at(s.center());
     Ok(match half_chord(s.radius(), h, band)? {
-        Some(radius) => vec![circle(cut, s.center() - cut.normal * h, radius)?],
+        Some(radius) => vec![circle(
+            cut,
+            s.center() - cut.normal * h,
+            radius,
+            cut.blur_at(s.center()),
+        )?],
         None => Vec::new(),
     })
 }
 
+/// The point of a cylinder's axis beside `p`, however far away along it the
+/// origin is stored. Each coordinate is rounded once, near its own size: a
+/// rounded step along the axis only slides the point along the axis.
+pub(super) fn axis_point(s: &CylindricalSurface, p: Point3) -> Point3 {
+    let (o, a) = (s.origin(), s.axis());
+    let run = (p - o).dot(a);
+    Point3::new(
+        a.x().mul_add(run, o.x()),
+        a.y().mul_add(run, o.y()),
+        a.z().mul_add(run, o.z()),
+    )
+}
+
 pub(super) fn cylinder(cut: &Plane, s: &CylindricalSurface) -> Result<Vec<Branch>> {
     let (n, a, r) = (cut.normal, s.axis(), s.radius());
-    // The axis point beside the body: a stored origin can lie far away.
-    let o = s.origin() + a * (cut.base - s.origin()).dot(a);
-    let band = cut.band_at(s.origin());
+    let o = axis_point(s, cut.base);
+    let (band, blur) = (cut.band_at(o), cut.blur_at(o));
     let (h, rise) = (cut.height(o), n.dot(a));
-    if rise.abs() * cut.size <= band {
+    // Straight rulings leave out how far the axis leans over the body. A lean
+    // of a few roundings cannot order the ends of the ellipse it makes.
+    let lean = rise.abs() * cut.size;
+    if lean <= 16. * band {
         let across = n - a * rise;
         let m = across.normalize()?;
         let foot = -h / across.length();
@@ -409,11 +478,11 @@ pub(super) fn cylinder(cut: &Plane, s: &CylindricalSurface) -> Result<Vec<Branch
         let side = a.cross(m);
         return Ok([-1., 1.]
             .into_iter()
-            .map(|sign| line(o + m * foot + side * (sign * half), a))
+            .map(|sign| line(o + m * foot + side * (sign * half), a, blur + lean))
             .collect());
     }
     let (x, y) = (s.x_axis(), s.y_axis());
-    Ok(vec![closed(Frame {
+    let frame = Frame {
         c: o,
         x,
         y,
@@ -421,7 +490,8 @@ pub(super) fn cylinder(cut: &Plane, s: &CylindricalSurface) -> Result<Vec<Branch
         e: [x, y].map(|d| (d - a * (n.dot(d) / rise)) * r),
         w: [1., 0., 0.],
         cone: None,
-    })])
+    };
+    Ok(vec![closed(frame, blur)])
 }
 
 /// The section of the nappe on the `side` of the apex along the axis.
@@ -434,6 +504,7 @@ pub(super) fn cone(cut: &Plane, s: &ConicalSurface, side: f64) -> Result<Option<
     let swing = w[1].hypot(w[2]);
     // Across the plane of symmetry every open branch runs one way.
     let across = n.cross(a);
+    let blur = cut.blur_at(apex);
     let through = h.abs() <= cut.band_at(apex);
     if through {
         if (w[0].abs() - swing).abs() <= 1e-9 {
@@ -445,6 +516,7 @@ pub(super) fn cone(cut: &Plane, s: &ConicalSurface, side: f64) -> Result<Option<
         return Ok(Some(Branch {
             origin: apex,
             along: across.normalize()?,
+            blur: blur + h.abs(),
             kind: Kind::Apex(apex),
         }));
     }
@@ -459,7 +531,7 @@ pub(super) fn cone(cut: &Plane, s: &ConicalSurface, side: f64) -> Result<Option<
     };
     if w[0].abs() > swing * (1. + 1e-12) {
         // One closed ellipse, on the nappe where v = -h / w.
-        return Ok((-h * w[0] * side > 0.).then(|| closed(frame)));
+        return Ok((-h * w[0] * side > 0.).then(|| closed(frame, blur)));
     }
     let along = across.normalize()?;
     // The nappe holds the angles where the weight has the sign of -h·side.
@@ -473,6 +545,7 @@ pub(super) fn cone(cut: &Plane, s: &ConicalSurface, side: f64) -> Result<Option<
     Ok(Some(Branch {
         origin: apex,
         along,
+        blur,
         kind: Kind::Open(frame, turns),
     }))
 }
@@ -481,7 +554,7 @@ pub(super) fn torus_sections(cut: &Plane, t: &ToroidalSurface) -> Result<Vec<Bra
     let (n, z, o) = (cut.normal, t.z_axis(), t.center());
     let (big, r) = (t.major_radius(), t.minor_radius());
     let h = -cut.height(o);
-    let band = cut.band_at(o);
+    let (band, blur) = (cut.band_at(o), cut.blur_at(o));
     let (s, c) = (z.cross(n).length(), z.dot(n));
     if h.abs() > big * s + r + band {
         return Ok(Vec::new());
@@ -489,13 +562,15 @@ pub(super) fn torus_sections(cut: &Plane, t: &ToroidalSurface) -> Result<Vec<Bra
     if big - r <= 1e-6 * r {
         return Err(unsupported("section of a torus without a hole"));
     }
-    if s * (big + r) <= band {
+    // Level circles leave out how far the ring leans.
+    let lean = s * (big + r);
+    if lean <= band {
         let Some(width) = half_chord(r, h, band)? else {
             return Ok(Vec::new());
         };
         return [big - width, big + width]
             .into_iter()
-            .map(|radius| circle(cut, o + n * h, radius))
+            .map(|radius| circle(cut, o + n * h, radius, blur + lean))
             .collect();
     }
     let chart = || Chart::new(o, z, n, big, r, s, c, h, band, 1e-6);
@@ -509,6 +584,7 @@ pub(super) fn torus_sections(cut: &Plane, t: &ToroidalSurface) -> Result<Vec<Bra
                     Ok(Branch {
                         origin: o,
                         along: n,
+                        blur,
                         kind: Kind::Winding(chart()?, sign),
                     })
                 })
@@ -533,6 +609,7 @@ pub(super) fn torus_sections(cut: &Plane, t: &ToroidalSurface) -> Result<Vec<Bra
             loops.push(Branch {
                 origin: o,
                 along: n,
+                blur,
                 kind: Kind::Loop(chart()?, [a, b]),
             });
         }

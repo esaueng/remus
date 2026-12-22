@@ -20,11 +20,19 @@
 //! below: the two limits of a cut moved off the vertex. They must give the
 //! same section. Anything else is refused: a tangency, a curved edge or a
 //! torn boundary in the plane, a carrier without a closed-form section.
+//!
+//! Near a tangency the least error in height moves the section far. Every
+//! stretch is charged the height its carrier may be off, over the slope
+//! between carrier and plane; an area or a deflection that cannot bear the
+//! charge is refused.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+use remus_math::surfaces::CylindricalSurface;
 use remus_topology::edge::EdgeId;
 use remus_topology::vertex::{Vertex, VertexId};
+use remus_topology::wire::WireId;
 
 use super::{
     BodyClass, CompactSort, Cut, EdgeCurve, FaceId, FaceSurface, LoopOutline, Point3, Result,
@@ -43,6 +51,9 @@ use roots::{Crossings, Ends};
 
 /// The boundary samples read to place the stretches of one section.
 const MAX_WORK: usize = 1 << 26;
+
+/// The largest error of an answered area, over the area.
+const AREA_ERROR: f64 = 1e-7;
 
 /// The cutting plane, measured from a vertex of the body.
 struct Plane {
@@ -63,14 +74,22 @@ impl Plane {
     /// The band around zero in which the height of a carrier's own point is
     /// not certain, for a point that may lie far from the body.
     fn band_at(&self, p: Point3) -> f64 {
-        4. * (self.noise + 4. * f64::EPSILON * (p - self.base).length())
+        4. * self.blur_at(p)
+    }
+
+    /// How far rounding moves the height of such a point.
+    fn blur_at(&self, p: Point3) -> f64 {
+        self.noise + 4. * f64::EPSILON * (p - self.base).length()
     }
 }
 
 /// Faces on one carrier with one outward side: a face split by a seam or an
 /// imprint is one patch, and the edges inside it bound nothing.
 struct Patch<'a> {
-    surface: &'a FaceSurface,
+    /// The carrier as its first face stores it.
+    stored: &'a FaceSurface,
+    /// The same, a cylinder's origin moved along its axis to the face.
+    surface: Cow<'a, FaceSurface>,
     faces: Vec<FaceId>,
     /// Whether the material normal is opposite to the carrier's.
     reversed: bool,
@@ -93,6 +112,16 @@ struct EdgeUse {
     forward: bool,
 }
 
+/// What the uncertain heights of the carriers do to a section.
+#[derive(Clone, Copy, Default)]
+struct Drift {
+    /// The area swept as every carrier moves against the plane by its blur,
+    /// and every node by its error.
+    area: f64,
+    /// The farthest a point of the section moves.
+    side: f64,
+}
+
 struct Piece<'a> {
     from: usize,
     to: usize,
@@ -106,6 +135,7 @@ struct Traced<'a> {
     /// The largest position error of a node.
     error: f64,
     noise: f64,
+    drift: Drift,
 }
 
 fn distance_and_normal(surface: &FaceSurface, p: Point3) -> Option<(f64, Vec3)> {
@@ -205,6 +235,29 @@ fn same_carrier(a: &FaceSurface, b: &FaceSurface) -> bool {
     }
 }
 
+/// A carrier read from beside its face. A cylinder's origin can be stored
+/// anywhere along its axis, and every distance from there rounds by its size.
+fn beside<'a>(
+    topo: &Topology,
+    wire: WireId,
+    surface: &'a FaceSurface,
+) -> Result<Cow<'a, FaceSurface>> {
+    let FaceSurface::Cylinder(s) = surface else {
+        return Ok(Cow::Borrowed(surface));
+    };
+    let Some(first) = topo.wire(wire)?.edges().first() else {
+        return Err(unsupported("open section trim"));
+    };
+    let p = topo.vertex(topo.edge(first.edge())?.start())?.point();
+    let near = CylindricalSurface::with_ref_dir(
+        branch::axis_point(s, p),
+        s.axis(),
+        s.radius(),
+        s.x_axis(),
+    )?;
+    Ok(Cow::Owned(FaceSurface::Cylinder(near)))
+}
+
 /// The body as the trace reads it: patches, the edges between them, and the
 /// vertices with their heights.
 struct Body<'a> {
@@ -230,20 +283,21 @@ impl<'a> Body<'a> {
             }
             for &id in shell.faces() {
                 let face = topo.face(id)?;
-                let patch = patches
-                    .iter()
-                    .position(|p| {
-                        p.reversed == face.is_reversed() && same_carrier(p.surface, face.surface())
-                    })
-                    .unwrap_or_else(|| {
-                        patches.push(Patch {
-                            surface: face.surface(),
-                            faces: Vec::new(),
-                            reversed: face.is_reversed(),
-                            nodes: Vec::new(),
-                        });
-                        patches.len() - 1
+                let known = patches.iter().position(|p| {
+                    p.reversed == face.is_reversed() && same_carrier(p.stored, face.surface())
+                });
+                let patch = if let Some(patch) = known {
+                    patch
+                } else {
+                    patches.push(Patch {
+                        stored: face.surface(),
+                        surface: beside(topo, face.outer_wire(), face.surface())?,
+                        faces: Vec::new(),
+                        reversed: face.is_reversed(),
+                        nodes: Vec::new(),
                     });
+                    patches.len() - 1
+                };
                 patches[patch].faces.push(id);
                 for wire in
                     std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied())
@@ -355,7 +409,7 @@ impl<'a> Body<'a> {
                 .collect::<Vec<_>>();
             for (p, t, rises) in crossings {
                 let tangent = edge.curve().tangent_with_endpoints(t, points[0], points[1]);
-                let surfaces = [0, 1].map(|i| self.patches[pair[i].patch].surface);
+                let surfaces = [0, 1].map(|i| &*self.patches[pair[i].patch].surface);
                 nodes.push(self.node(p, tangent, surfaces)?);
                 for side in pair {
                     // The patch is left of its boundary. Along n × m it is
@@ -482,7 +536,7 @@ fn measure(
     }
     // A closed carrier can reach past every edge.
     for patch in patches {
-        let (center, radius) = match patch.surface {
+        let (center, radius) = match &*patch.surface {
             FaceSurface::Sphere(s) => (s.center(), s.radius()),
             FaceSurface::Torus(s) => (s.center(), s.major_radius() + s.minor_radius()),
             FaceSurface::Plane { .. }
@@ -516,7 +570,7 @@ fn measure(
     for (&id, pair) in edges {
         let edge = topo.edge(id)?;
         if pair[0].patch != pair[1].patch {
-            let surfaces = [0, 1].map(|i| patches[pair[i].patch].surface);
+            let surfaces = [0, 1].map(|i| &*patches[pair[i].patch].surface);
             let stray = 4. * stray(topo, id, surfaces, size)?;
             for v in [edge.start(), edge.end()] {
                 let entry = gaps.entry(v).or_default();
@@ -597,7 +651,7 @@ impl Patch<'_> {
     }
 
     fn normal(&self, p: Point3) -> Result<Vec3> {
-        distance_and_normal(self.surface, p)
+        distance_and_normal(&self.surface, p)
             .map(|(_, n)| self.outward(n))
             .ok_or_else(|| unsupported("unresolved section face normal"))
     }
@@ -623,7 +677,7 @@ impl Patch<'_> {
     /// Every curve the plane cuts from the carrier.
     fn branches(&self, body: &Body<'_>) -> Result<Vec<Branch>> {
         let cut = &body.plane;
-        Ok(match self.surface {
+        Ok(match &*self.surface {
             FaceSurface::Plane { normal, .. } => {
                 // No node means no crossing: a line leaves every face.
                 if self.nodes.is_empty() {
@@ -892,6 +946,7 @@ enum Stop {
 
 /// One branch of one patch with its nodes.
 struct Tracer<'b, 'c> {
+    normal: Vec3,
     branch: &'b Branch,
     nodes: &'c [Node],
     rims: &'c Rims<'c, 'c>,
@@ -973,7 +1028,54 @@ impl<'b> Tracer<'b, '_> {
         Ok(stops)
     }
 
-    fn piece(&self, from: usize, to: usize) -> Result<Piece<'b>> {
+    /// How far the stretch may be off. A carrier `blur` higher moves the
+    /// section by `blur` over the slope between carrier and plane, which is
+    /// without bound as the plane comes to touch the carrier.
+    fn drift(&self, segs: &[Seg<'_>], ends: Option<[usize; 2]>, total: &mut Drift) -> Result<()> {
+        let blur = 2. * self.branch.blur;
+        let shift = |p: Point3| -> Result<f64> {
+            let m = self.rims.patch.normal(p)?;
+            let shift = blur * m.dot(self.normal).abs() / m.cross(self.normal).length();
+            if shift.is_finite() {
+                Ok(shift)
+            } else {
+                Err(unsupported("cutting plane touches a section carrier"))
+            }
+        };
+        let mut length = 0.;
+        for seg in segs {
+            let points = seg.spread();
+            let shifts = points
+                .iter()
+                .map(|p| shift(*p))
+                .collect::<Result<Vec<_>>>()?;
+            total.side = shifts.iter().copied().fold(total.side, f64::max);
+            if let Seg::Line(a, b) = seg {
+                let step = (*b - *a).length();
+                length += step;
+                total.area += step * shifts.iter().sum::<f64>();
+            }
+            for (p, s) in points.windows(2).zip(shifts.windows(2)) {
+                let step = (p[1] - p[0]).length();
+                length += step;
+                total.area += step * s[0].max(s[1]);
+            }
+        }
+        for p in self.branch.flats(self.normal) {
+            let on =
+                ends.is_none_or(|[a, b]| self.branch.passes(self.nodes[a].p, self.nodes[b].p, p));
+            if on {
+                total.side = total.side.max(shift(p)?);
+            }
+        }
+        if let Some(ends) = ends {
+            // An end that moves turns the stretch about the other.
+            total.area += ends.map(|i| self.nodes[i].error).iter().sum::<f64>() * 0.5 * length;
+        }
+        Ok(())
+    }
+
+    fn piece(&self, from: usize, to: usize, drift: &mut Drift) -> Result<Piece<'b>> {
         let (a, b) = (self.nodes[from].p, self.nodes[to].p);
         let segs = self.branch.between(a, b, self.reach)?;
         // A second reading of a long stretch, independent of the windings.
@@ -982,6 +1084,7 @@ impl<'b> Tracer<'b, '_> {
         {
             return Err(unsupported("section stretch off its face"));
         }
+        self.drift(&segs, Some([from, to]), drift)?;
         Ok(self.turned(Piece { from, to, segs }))
     }
 
@@ -996,7 +1099,12 @@ impl<'b> Tracer<'b, '_> {
         }
     }
 
-    fn run(&self, on: &[(usize, bool)], pieces: &mut Vec<Piece<'b>>) -> Result<()> {
+    fn run(
+        &self,
+        on: &[(usize, bool)],
+        pieces: &mut Vec<Piece<'b>>,
+        drift: &mut Drift,
+    ) -> Result<()> {
         let broken = || unsupported("section crossings do not alternate");
         let stops = self.stops(on)?;
         let closed = self.branch.period().is_some();
@@ -1034,7 +1142,7 @@ impl<'b> Tracer<'b, '_> {
             };
             if let Some(leaves) = leaves {
                 match open.take() {
-                    Some(from) => pieces.push(self.piece(from, leaves)?),
+                    Some(from) => pieces.push(self.piece(from, leaves, drift)?),
                     None => last = Some(leaves),
                 }
             }
@@ -1044,7 +1152,7 @@ impl<'b> Tracer<'b, '_> {
         match (open, last) {
             (None, None) => Ok(()),
             (Some(from), Some(to)) if closed => {
-                pieces.push(self.piece(from, to)?);
+                pieces.push(self.piece(from, to, drift)?);
                 Ok(())
             }
             _ => Err(broken()),
@@ -1068,6 +1176,7 @@ fn trace<T>(
     let mut pieces = Vec::new();
     let mut loops: Vec<Vec<Seg<'_>>> = Vec::new();
     let mut work = 0;
+    let mut drift = Drift::default();
     for (index, (patch, branches)) in body.patches.iter().zip(&branches).enumerate() {
         let before = pieces.len() + loops.len();
         if branches.is_empty() {
@@ -1120,6 +1229,7 @@ fn trace<T>(
             }
             let ahead = left_of(body, patch, branch, sample.chain(spread))?;
             let tracer = Tracer {
+                normal: body.plane.normal,
                 branch,
                 nodes: &nodes,
                 rims: &rims,
@@ -1127,11 +1237,12 @@ fn trace<T>(
                 ahead,
             };
             if !on.is_empty() {
-                tracer.run(on, &mut pieces)?;
+                tracer.run(on, &mut pieces, &mut drift)?;
                 continue;
             }
             if rims.holds(branch)? {
                 let mut whole = branch.whole()?;
+                tracer.drift(&whole, None, &mut drift)?;
                 if !ahead {
                     whole = whole.into_iter().rev().map(Seg::reversed).collect();
                 }
@@ -1148,6 +1259,7 @@ fn trace<T>(
         normal: body.plane.normal,
         error: nodes.iter().map(|n| n.error).fold(0., f64::max),
         noise: body.plane.noise,
+        drift,
     })
 }
 
@@ -1210,15 +1322,33 @@ fn join<'a>(pieces: Vec<Piece<'a>>, count: usize, loops: &mut Vec<Vec<Seg<'a>>>)
 }
 
 impl Traced<'_> {
+    /// The signed area of every loop, unchecked.
+    fn sum(&self) -> Result<f64> {
+        let mut total = 0.;
+        for segs in &self.loops {
+            let origin = segs.first().map_or(Point3::new(0., 0., 0.), Seg::start);
+            for seg in segs {
+                let (a, b) = (seg.start() - origin, seg.end() - origin);
+                total += 0.5 * a.cross(b).dot(self.normal) + seg.bulge(self.normal)?.0;
+            }
+        }
+        Ok(total)
+    }
+
     fn area(&self) -> Result<f64> {
         let mut total = 0.;
         let (mut length, mut values) = (0., Vec::with_capacity(self.loops.len()));
+        // What the carriers' heights, the quadrature and the sums may be off.
+        let mut off = self.drift.area;
         for segs in &self.loops {
             let origin = segs.first().map_or(Point3::new(0., 0., 0.), Seg::start);
             let mut value = 0.;
             for seg in segs {
                 let (a, b) = (seg.start() - origin, seg.end() - origin);
-                value += 0.5 * a.cross(b).dot(self.normal) + seg.bulge(self.normal)?;
+                let chord = 0.5 * a.cross(b).dot(self.normal);
+                let (bulge, spread) = seg.bulge(self.normal)?;
+                value += chord + bulge;
+                off += spread + 8. * f64::EPSILON * (a.length() * b.length() + bulge.abs());
                 length += seg.reach();
             }
             values.push(value);
@@ -1227,11 +1357,7 @@ impl Traced<'_> {
         if self.loops.is_empty() {
             return Ok(0.);
         }
-        // A node moves its two stretches by its error at most. What rounding
-        // alone moves is not the section's fault; the rest must stay small.
-        if !(total.is_finite() && total > 0.)
-            || self.error * length > 1e-7 * total + 64. * self.noise * length
-        {
+        if !(total.is_finite() && total > 0. && off <= AREA_ERROR * total) {
             return Err(unsupported("unresolved section area"));
         }
         self.nested(&values, length)?;
@@ -1285,7 +1411,7 @@ impl Traced<'_> {
     /// One polyline per straight stretch or run of curved ones.
     fn sample(&self, tolerance: f64) -> Result<Vec<Vec<Point3>>> {
         // The nodes' error is charged once at each end.
-        let budget = tolerance - 2. * self.error - 16. * self.noise;
+        let budget = tolerance - 2. * self.error - 16. * self.noise - self.drift.side;
         if budget.is_nan() || budget <= 0. {
             return Err(unsupported("section join exceeds deflection budget"));
         }
@@ -1334,15 +1460,22 @@ impl Cut {
         if !on {
             return trace(&mut body, true, read);
         }
-        // Both limits must leave the same outline, stretch by stretch.
+        // A vertex within rounding of the plane, but off it, has a section of
+        // its own: too small to measure, it is no certified miss either.
+        let off = body
+            .heights
+            .values()
+            .any(|(h, band)| h.abs() <= *band && *h != 0.);
+        // Both limits must leave the same outline, stretch by stretch, and
+        // what is too short to compare must not count.
         let blur = 1e-9 * body.plane.size + 64. * body.plane.noise;
         let marked = |t: &Traced<'_>| {
             let blur = blur + 4. * t.error;
-            Ok((t.marks(blur), blur))
+            Ok((t.marks(blur), blur, t.sum()?))
         };
-        let (below, wide) = trace(&mut body, false, |t| marked(t))?;
+        let (below, wide, under) = trace(&mut body, false, |t| marked(t))?;
         trace(&mut body, true, |t| {
-            let (above, blur) = marked(t)?;
+            let (above, blur, over) = marked(t)?;
             let blur = blur.max(wide);
             let mut free: Vec<bool> = vec![true; below.len()];
             let same = above.len() == below.len()
@@ -1352,7 +1485,9 @@ impl Cut {
                     });
                     twin.is_some_and(|i| std::mem::replace(&mut free[i], false))
                 });
-            if !same {
+            let agree =
+                (over - under).abs() <= AREA_ERROR * over.min(under) && !(off && over == 0.);
+            if !(same && agree) {
                 return Err(unsupported("section differs either side of the plane"));
             }
             read(t)
