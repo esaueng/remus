@@ -477,3 +477,64 @@ fn shallow_rational_cap_retains_curvature_after_translation() {
         );
     }
 }
+
+/// A sharp NURBS rim whose nearest point is forced unresolved is read by the
+/// direct band test: half the band off on either face is the crease, three
+/// bands off each face keeps that face's normal.
+#[test]
+fn unresolved_rim_projection_is_settled_on_the_curve() {
+    use super::super::{BAND_PREFILTER, BAND_SETTLES, BAND_UNBOUNDED, edge_box};
+    let band = Tolerance::new().linear;
+    let (t, s) = prism(false);
+    let rim = solid_edges(&t, s)
+        .unwrap()
+        .into_iter()
+        .find(|&id| {
+            let e = t.edge(id).unwrap();
+            matches!(e.curve(), EdgeCurve::NurbsCurve(_))
+                && t.vertex(e.start()).unwrap().point().z() == 0.
+        })
+        .unwrap();
+    // On the rim; the cap's material lies towards the arc's centre (1, 1).
+    let r = Point3::new(0.4, 0.2, 0.);
+    let into_cap = Vec3::new(0.6, 0.8, 0.);
+    let up_wall = Vec3::new(0., 0., 1.);
+    let points = [
+        r + into_cap * (0.5 * band),
+        r + up_wall * (0.5 * band),
+        r + into_cap * (3. * band),
+        r + up_wall * (3. * band),
+    ];
+    // Three bands up the wall clears the rim's box grown by two bands.
+    // Check the normal both with the box and with all four probes sent
+    // through the direct test.
+    let grown = edge_box(&t, rim).unwrap().unwrap().expanded(2. * band);
+    assert_eq!(
+        points.map(|p| grown.contains_point(p)),
+        [true, true, true, false]
+    );
+    BAND_UNBOUNDED.with(|f| f.set((Some(rim), false)));
+    let before = BAND_SETTLES.with(std::cell::Cell::get);
+    let read = solid_boundary_normals(&t, &points, s);
+    let settles = BAND_SETTLES.with(std::cell::Cell::get) - before;
+    BAND_PREFILTER.with(|on| on.set(false));
+    let before = BAND_SETTLES.with(std::cell::Cell::get);
+    let unfiltered = solid_boundary_normals(&t, &points, s);
+    let all = BAND_SETTLES.with(std::cell::Cell::get) - before;
+    BAND_PREFILTER.with(|on| on.set(true));
+    BAND_UNBOUNDED.with(|f| f.set((None, false)));
+    let read = read.unwrap();
+    assert_eq!((settles, all), (3, 4));
+    assert_eq!(unfiltered.unwrap(), read);
+    assert_eq!(read[..2], [None, None]);
+    assert!(
+        (read[2].unwrap() - Vec3::new(0., 0., -1.)).length() < 1e-12,
+        "{read:?}"
+    );
+    assert!(
+        (read[3].unwrap() - Vec3::new(-0.6, -0.8, 0.)).length() < 1e-12,
+        "{read:?}"
+    );
+    // Read alike with the projection left to resolve.
+    assert_eq!(solid_boundary_normals(&t, &points, s).unwrap(), read);
+}
