@@ -13,6 +13,8 @@ use remus_topology::solid::SolidId;
 #[cfg(not(target_arch = "wasm32"))]
 mod cavity;
 #[cfg(not(target_arch = "wasm32"))]
+mod certified;
+#[cfg(not(target_arch = "wasm32"))]
 mod convex;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod interference;
@@ -42,6 +44,12 @@ fn common(point: Point3) -> DistanceResult {
 /// A shared point (including a point in both interiors) witnesses zero.
 /// A separated pair returns the boundary minimum after excluding containment.
 ///
+/// Pairs without a closed form are searched on native builds: the answer is
+/// a proven pair of points no more than 2.5e-8 (a quarter of the linear
+/// tolerance) above a lower bound over both whole boundaries, plus how far
+/// the stored edges stray from their faces, at most 1e-7 on each body.
+/// Bodies whose edges stray farther keep the refusal.
+///
 /// # Errors
 /// Refuses unsupported global minima or unresolved containment. A failed
 /// interior search never establishes separation.
@@ -61,6 +69,14 @@ pub fn material_distance(
         && let Ok(Some(p)) = prism::shared_interior(topo, (solid_a, &a), (solid_b, &b))
     {
         return Ok(common(p));
+    }
+    // Any other pair: a global bound over both trimmed boundaries, met by a
+    // proven pair of points. A pair it leaves open keeps the refusal too.
+    #[cfg(not(target_arch = "wasm32"))]
+    if result.is_err()
+        && let Ok(Some(hit)) = certified::pair(topo, solid_a, solid_b)
+    {
+        return Ok(hit);
     }
     result
 }

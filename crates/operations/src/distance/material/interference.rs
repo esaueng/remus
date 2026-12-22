@@ -70,7 +70,15 @@ pub fn direct_interference(
             return Ok(Some((0.0, 0.0)));
         }
     } else {
-        let gap = prepared_distance(topo, a, b, &left, &right)?.distance;
+        let gap = match prepared_distance(topo, a, b, &left, &right) {
+            Ok(hit) => hit.distance,
+            // Only a certified gap settles the pair here: contact and overlap
+            // without a closed form stay refused.
+            Err(error) => match super::certified::pair(topo, a, b) {
+                Ok(Some(hit)) if hit.distance > 0.0 => hit.distance,
+                Ok(_) | Err(_) => return Err(error),
+            },
+        };
         if gap > 0.0 {
             return Ok(Some((0.0, gap)));
         }

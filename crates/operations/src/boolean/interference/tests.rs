@@ -166,13 +166,20 @@ fn curved_intersection_uses_the_trimmed_wall() {
 }
 
 #[test]
-fn unsupported_minimum_and_empty_body_fail() {
+fn a_far_ring_reads_its_gap_and_an_empty_body_fails() {
     let mut t = Topology::new();
     let ring = make_torus(&mut t, 6., 1., 32).unwrap();
     let far = block(&mut t, [1.; 3], [50.; 3]);
     let empty = t.add_empty_solid();
     let before = t.cache_identity();
-    for (a, b) in [(far, ring), (ring, far), (empty, empty), (empty, far)] {
+    // The block's near corner against the ring's centre circle.
+    let gap = (50. * 2_f64.sqrt() - 6.).hypot(50.) - 1.;
+    for (a, b) in [(far, ring), (ring, far)] {
+        let (volume, read) = solid_interference(&t, a, b).unwrap();
+        assert_eq!(volume, 0.);
+        assert!((read - gap).abs() < 2.6e-8, "{read} against {gap}");
+    }
+    for (a, b) in [(empty, empty), (empty, far)] {
         assert!(solid_interference(&t, a, b).is_err());
     }
     assert_eq!(t.cache_identity(), before);
