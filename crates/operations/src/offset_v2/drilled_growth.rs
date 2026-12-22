@@ -24,10 +24,10 @@
 //! through shared circle edges. The result's measured volume is held to the
 //! closed form before it is returned.
 //!
-//! Only `r > d` is built here. A hole the growth closes (`r ≤ d`) leaves a
-//! pit whose floor is a spindle-torus apex on the hole axis, which the
-//! kernel's torus faces do not represent; it keeps the engine's refusal, as
-//! does a hole whose radius is within 1000 linear tolerances of `d`.
+//! Only `r > d` is built here. A hole the growth closes (`r < d`) leaves a
+//! pit at each cap; [`super::prism_growth`] builds those, and blocks this
+//! module does not recognize. A hole whose radius is within 1000 linear
+//! tolerances of `d` is refused by both.
 //! The same clearance margin applies to the block dimensions and to
 //! separation of the original holes from each other and the sides.
 

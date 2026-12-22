@@ -269,10 +269,11 @@ fn several_holes_and_a_placed_block() {
 }
 
 #[test]
-fn growth_past_the_holes_or_on_other_parts_keeps_its_refusals() {
+fn growth_at_the_holes_radius_or_on_other_parts_refuses() {
     let mut topo = Topology::new();
-    // Crossing, reaching or approaching closure within the recognition margin.
-    for (r, d) in [(0.6, 1.1), (1.0, 1.0), (1.0, 1.0 - 5e-5)] {
+    // Reaching closure, or within the margin of it from either side. Past it
+    // the hole closes: see `grow_prism.rs`.
+    for (r, d) in [(1.0, 1.0 + 5e-5), (1.0, 1.0), (1.0, 1.0 - 5e-5)] {
         let part = Drilled {
             size: [5.0, 5.0, 4.0],
             holes: vec![(2.5, 2.5, r)],
