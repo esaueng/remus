@@ -3,6 +3,8 @@
 //! material search also proves separation using whole support functions.
 
 #[cfg(not(target_arch = "wasm32"))]
+mod facets;
+#[cfg(not(target_arch = "wasm32"))]
 mod material;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) use material::{
@@ -303,7 +305,9 @@ pub(super) fn planar_upper(
     n: Vec3,
     envelope: f64,
 ) -> Option<f64> {
-    let (bound, uses) = planar_junctions(topo, solid)?;
+    let Some((bound, uses)) = planar_junctions(topo, solid) else {
+        return facets::upper(topo, solid, apex, n, envelope);
+    };
     if bound > envelope {
         return None;
     }

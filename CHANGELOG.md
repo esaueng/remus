@@ -26,7 +26,11 @@ repository. The
   contact. At a corner on the supporting plane, errors within that plane
   do not count as motion along its normal. A sideways translation can
   no longer hide a locally resolved penetration in that band after an
-  empty face selection.
+  empty face selection. A triangulated planar side can also establish
+  contact when its triangles are exactly coplanar and all independent
+  corner intersections are bounded. If the centre has coarser spacing
+  than the plane and the disk falls below an already lowered apex,
+  nominal contact can still be refused.
   The exact engine may still refuse to build a thin wedge or to certify
   contact when placement prevents the cone from being classified.
 

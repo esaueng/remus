@@ -604,3 +604,63 @@ fn sloping_prism_sides_do_not_move_the_supporting_plane() {
         }
     }
 }
+
+#[test]
+fn triangulating_a_trapezoidal_side_keeps_the_level_support() {
+    use remus_math::vec::Point3;
+    use remus_operations::primitives::make_convex_hull;
+    let exact = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+    // Each side consists of two triangles on one geometric plane.
+    // Their separately normalized carrier normals can differ by an ulp.
+    let moved = turn_normal() * Mat4::translation(100.1, 50.2, -41.3);
+    for (y, ratio, pose, depth) in [
+        (6., 1.5, Mat4::identity(), 1e-9),
+        (5., 1.5, moved, 1e-12),
+        (5., 1.2, Mat4::identity(), 1e-12),
+    ] {
+        for gap in [0., 1e-9, -depth] {
+            let mut t = Topology::new();
+            let corners = [(6., -y), (6., y), (-6., y), (-6., -y)];
+            let points: Vec<_> = corners
+                .into_iter()
+                .flat_map(|(x, y)| {
+                    [
+                        Point3::new(x, y, 0.),
+                        Point3::new(ratio * x, ratio * y, -2.),
+                    ]
+                })
+                .collect();
+            let p = make_convex_hull(&mut t, &points).unwrap();
+            let c = make_cone(&mut t, 3., 0., 4.).unwrap();
+            transform_solid(&mut t, p, &pose).unwrap();
+            let place = Mat4::translation(-4.5, -4., -2.) * tilt(1., gap);
+            transform_solid(&mut t, c, &(pose * place)).unwrap();
+            if gap < 0. {
+                require_material_or_refusal(&mut t, p, c);
+            } else {
+                assert_empty(&mut t, p, c, &exact);
+                assert_empty(&mut t, p, c, &OperationContext::new());
+            }
+        }
+    }
+}
+
+#[test]
+fn coarser_centre_spacing_can_hide_a_two_step_penetration() {
+    let shift = 63.795_f64;
+    let h = 0.2;
+    let d = shift + h;
+    let centre = shift + (h + 0.12);
+    let step = d - d.next_down();
+    assert_eq!((centre.next_up() - centre).to_bits(), (2. * step).to_bits());
+    // The nominal composition and an explicitly lowered placement
+    // produce exactly the same translation. The disk is below the tip.
+    assert_eq!(centre.to_bits(), (d - 2. * step + 0.12).to_bits());
+    assert_eq!((centre - 0.12).to_bits(), d.next_down().to_bits());
+    assert!(centre - d - 0.8 * 0.15 < -step);
+    for turn in [Mat4::identity(), turn_normal()] {
+        let pose = turn * Mat4::translation(-45., 26.1, shift);
+        let (mut t, p, c) = on_plate(0.05, h, h, pose);
+        require_material_or_refusal(&mut t, p, c);
+    }
+}
