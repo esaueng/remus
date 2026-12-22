@@ -374,6 +374,7 @@ fn point_to_face_validated(
         }
     };
     let mut best = if let Some((distance, closest)) = projection {
+        let mut contact = None;
         let inside = match face.surface() {
             FaceSurface::Plane { normal, .. } => {
                 plane_point_in_face(topo, face_id, closest, *normal)?
@@ -393,14 +394,29 @@ fn point_to_face_validated(
                     crate::classify::surface_point_in_face(topo, face_id, closest)?
                 }
             }
-            FaceSurface::Cylinder(_)
-            | FaceSurface::Cone(_)
-            | FaceSurface::Sphere(_)
-            | FaceSurface::Torus(_) => {
+            FaceSurface::Cylinder(_) | FaceSurface::Cone(_) | FaceSurface::Sphere(_) => {
                 crate::classify::surface_point_in_face(topo, face_id, closest)?
             }
+            FaceSurface::Torus(_) => {
+                match crate::classify::surface_point_in_face(topo, face_id, closest) {
+                    Ok(inside) => inside,
+                    Err(error) => {
+                        // A foot on the trim cannot certify a carrier candidate.
+                        // Keep the actual edge witness and still compete all edges.
+                        let q = crate::classify::boundary::torus_trim_contact(
+                            topo,
+                            face_id,
+                            closest,
+                            options.projection_tolerance,
+                            error,
+                        )?;
+                        contact = Some(((point - q).length(), q));
+                        false
+                    }
+                }
+            }
         };
-        inside.then_some((distance, closest))
+        inside.then_some((distance, closest)).or(contact)
     } else {
         None
     };

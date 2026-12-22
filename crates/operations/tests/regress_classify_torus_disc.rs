@@ -118,3 +118,85 @@ fn torus_cut_disc_and_hole_across_the_seams() {
         }
     }
 }
+
+#[test]
+fn section_points_and_normal_offsets() {
+    use remus_check::classify::{ClassificationCache, is_point_on_boundary};
+    use remus_check::distance::{DistanceScratch, PreparedDistanceSolid, point_to_solid};
+    use remus_operations::{classify, distance};
+    use remus_topology::{edge::EdgeCurve, explorer::solid_edges};
+
+    let mut ctx = OperationContext::new().with_touching_results(true);
+    ctx.fallback = FallbackPolicy::ExactOnly;
+    for swap in [false, true] {
+        let mut topo = Topology::new();
+        let a = make_torus(&mut topo, 4., 1., 32).unwrap();
+        let b = make_torus(&mut topo, 4., 1., 32).unwrap();
+        let shift = Mat4([
+            [1., 0., 0., 8.5],
+            [0., 1., 0., 0.],
+            [0., 0., 1., 0.],
+            [0., 0., 0., 1.],
+        ]);
+        transform_solid(&mut topo, b, &shift).unwrap();
+        let (a, b, x) = if swap { (b, a, 8.5) } else { (a, b, 0.) };
+        let solid = boolean_with_context(&mut topo, BooleanOp::Cut, a, b, &ctx)
+            .unwrap()
+            .solid;
+        let mut cache = ClassificationCache::default();
+        let prepared = PreparedSolid::prepare(&topo, solid).unwrap();
+        let distances = PreparedDistanceSolid::prepare(&topo, solid).unwrap();
+        let mut scratch = DistanceScratch::new();
+        let opts = ClassifyOptions {
+            tolerance: 1e-7,
+            ..ClassifyOptions::default()
+        };
+        let mut sections = 0;
+        for id in solid_edges(&topo, solid).unwrap() {
+            let edge = topo.edge(id).unwrap();
+            let EdgeCurve::NurbsCurve(curve) = edge.curve() else {
+                continue;
+            };
+            sections += 1;
+            let vertex = topo.vertex(edge.start()).unwrap().point();
+            let (lo, hi) = curve.domain();
+            for p in std::iter::once(vertex).chain(
+                (0..8).map(|i| curve.evaluate(lo + (hi - lo) * ((f64::from(i) + 0.37) / 8.))),
+            ) {
+                assert!(is_point_on_boundary(&topo, solid, p, opts.tolerance).unwrap());
+                assert!(prepared.is_point_on_boundary(p, opts.tolerance).unwrap());
+                for result in [
+                    classify_point(&topo, solid, p, &opts),
+                    prepared.classify_point(p, &opts),
+                    cache.classify_point(&topo, solid, p, &opts),
+                ] {
+                    assert_eq!(result.unwrap(), PointClassification::OnBoundary);
+                }
+                assert_eq!(
+                    classify::classify_point_robust(&topo, solid, p, 0.05, opts.tolerance).unwrap(),
+                    classify::PointClassification::OnBoundary
+                );
+
+                // The outward tube normal has its foot on the section.
+                // Every point of the cut is in the first torus, so the
+                // distance to that torus is also a lower bound.
+                let k = 4. / (p.x() - x).hypot(p.y());
+                let centre = Point3::new(x + k * (p.x() - x), k * p.y(), 0.);
+                let q = centre + (p - centre) * 1.5;
+                assert!(!prepared.is_point_on_boundary(q, opts.tolerance).unwrap());
+                for (query, want) in [(p, 0.), (q, 0.5)] {
+                    for value in [
+                        point_to_solid(&topo, query, solid).unwrap().distance,
+                        distances.query(query, &mut scratch).unwrap().distance,
+                        distance::point_to_solid_distance(&topo, query, solid)
+                            .unwrap()
+                            .distance,
+                    ] {
+                        assert!((value - want).abs() < 1e-6, "at {query:?}: {value}");
+                    }
+                }
+            }
+        }
+        assert_eq!(sections, 1);
+    }
+}

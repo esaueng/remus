@@ -403,6 +403,21 @@ pub(crate) fn face_trim_contains(
     Ok(trim_contains_point(trim, point))
 }
 
+// A ray vote can abstain on a trim graze. For the boundary pre-check
+// accept it only with a 3D witness within the query's own tolerance.
+fn on_face_trim(
+    topo: &Topology,
+    fid: FaceId,
+    trim: &boundary::FaceTrimData,
+    cache: Option<&boundary::FaceCache>,
+    point: Point3,
+    tolerance: f64,
+) -> Result<bool, CheckError> {
+    face_trim_contains(topo, fid, trim, cache, point).or_else(|error| {
+        boundary::torus_trim_contact(topo, fid, point, tolerance, error).map(|_| true)
+    })
+}
+
 /// Whether a face's boundary trim is decided in its own `(u, v)` by
 /// [`face_trim_contains`] rather than by the projected polygon.
 pub(crate) const fn trim_is_uv_decided(surface: &FaceSurface) -> bool {
@@ -443,7 +458,7 @@ fn is_on_boundary(
             }
             if trim_is_uv_decided(surface) || matches!(surface, FaceSurface::Sphere(_)) {
                 let trim = boundary::FaceTrimData::build(topo, fid)?;
-                if face_trim_contains(topo, fid, &trim, None, point)? {
+                if on_face_trim(topo, fid, &trim, None, point, tolerance)? {
                     return Ok(true);
                 }
                 continue;

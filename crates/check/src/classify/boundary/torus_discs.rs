@@ -252,8 +252,8 @@ impl Trim {
             work = work.checked_sub(n * p.pow(3)).ok_or_else(unresolved)?;
             curve.validate()?;
             let knots = curve.knots();
-            // A continuous spline over its full clamped domain. Its end
-            // poles are its endpoint values, including for rational curves.
+            // Continuous on the full domain. The active windows used by
+            // blossom extraction also cover unclamped periodic splines.
             let (lo, hi) = curve.domain();
             #[expect(
                 clippy::float_cmp,
@@ -262,10 +262,8 @@ impl Trim {
             if (a.min(b), a.max(b)) != (lo, hi)
                 || !(hi - lo).is_finite()
                 || knots.windows(2).any(|w| w[0] > w[1])
-                || knots[0] != lo
-                || knots[n + p] != hi
-                || knots[p + 1] == lo
-                || knots[n - 1] == hi
+                || !(knots[n + p] - knots[0]).is_finite()
+                || knots.windows(p + 2).any(|w| w[0] == w[p + 1])
                 || knots[p + 1..n].windows(p + 1).any(|w| w[0] == w[p])
             {
                 return Err(unresolved());
@@ -278,9 +276,15 @@ impl Trim {
             }
             let poles = curve.control_points();
             let anchor = vertex.point() - t.center();
-            let gap = (poles[0] - vertex.point())
-                .length()
-                .max((poles[n - 1] - vertex.point()).length());
+            // End poles need not lie on an unclamped spline. Read the
+            // one-sided values with the same blossom as the first and
+            // last spans, before joining either to the stored vertex.
+            let indices: Vec<_> = (p..n).filter(|&k| knots[k] < knots[k + 1]).collect();
+            let first = *indices.first().ok_or_else(unresolved)?;
+            let last = *indices.last().ok_or_else(unresolved)?;
+            let start = extract(curve, t.center(), first, lo, lo)?[0].point;
+            let end = extract(curve, t.center(), last, hi, hi)?[0].point;
+            let gap = (start - anchor).length().max((end - anchor).length());
             let scale = t
                 .center()
                 .0
@@ -302,7 +306,6 @@ impl Trim {
                 return Err(unresolved());
             }
             let error = rounding + gap + tol;
-            let indices: Vec<_> = (p..n).filter(|&k| knots[k] < knots[k + 1]).collect();
             let section = Section {
                 t,
                 curve,
@@ -395,4 +398,99 @@ pub(super) fn count(
         })?);
     }
     Ok(Some(count))
+}
+
+// Only a point on the original edge (or its vertex) is a witness. The
+// chart's uncertainty includes sewing and projection errors and can be
+// much wider than the caller's distance tolerance. A miss or an exhausted
+// search therefore leaves the graze unresolved.
+fn nearby_point(
+    curve: &NurbsCurve,
+    point: Point3,
+    tolerance: f64,
+    left: &mut usize,
+) -> Option<Point3> {
+    let p = curve.degree();
+    let knots = curve.knots();
+    let poles = curve.control_points();
+    for k in p..poles.len() {
+        let (a, b) = (knots[k], knots[k + 1]);
+        if a >= b {
+            continue;
+        }
+        // Positive weights keep each span inside its active pole box.
+        let window = &poles[k - p..=k];
+        if (0..3).any(|i| {
+            window.iter().all(|q| q.0[i] - point.0[i] > tolerance)
+                || window.iter().all(|q| point.0[i] - q.0[i] > tolerance)
+        }) {
+            continue;
+        }
+        let controls = extract(curve, point, k, a, b).ok()?;
+        let mut stack = vec![(a, b, controls, 0)];
+        while let Some((lo, hi, net, depth)) = stack.pop() {
+            let start = net[0].point;
+            let radius = net
+                .iter()
+                .map(|c| (c.point - start).length())
+                .fold(0., f64::max);
+            if start.length() > radius + tolerance {
+                continue;
+            }
+            let mid = lo.midpoint(hi);
+            let candidate = curve.evaluate(mid);
+            if (candidate - point).length() < tolerance {
+                return Some(candidate);
+            }
+            if depth < MAX_BISECTIONS && lo < mid && mid < hi {
+                *left = left.checked_sub(1)?;
+                let (first, mut second) = bisect_controls(&net)?;
+                second.reverse();
+                stack.push((mid, hi, second, depth + 1));
+                stack.push((lo, mid, first, depth + 1));
+            }
+        }
+    }
+    None
+}
+
+/// Recover a qualified trim graze for a boundary or distance query. Ray
+/// parity and direct trim membership still abstain on the same contact.
+pub fn contact(
+    topo: &Topology,
+    id: FaceId,
+    point: Point3,
+    tolerance: f64,
+    error: CheckError,
+) -> Result<Point3, CheckError> {
+    if !matches!(&error, CheckError::ClassificationFailed(s) if s == crate::classify::TORUS_TRIM_GRAZE)
+    {
+        return Err(error);
+    }
+    // Trim::read has already checked the full domains, positive weights,
+    // total pole count and extraction cost for these discs.
+    let face = topo.face(id)?;
+    let outer = [face.outer_wire()];
+    let wires = if face.inner_wires().is_empty() {
+        &outer[..]
+    } else {
+        face.inner_wires()
+    };
+    let mut left = MAX_SPLITS;
+    for &wire in wires {
+        let [oe] = topo.wire(wire)?.edges() else {
+            return Err(error);
+        };
+        let edge = topo.edge(oe.edge())?;
+        let vertex = topo.vertex(edge.start())?.point();
+        if (point - vertex).length() < tolerance {
+            return Ok(vertex);
+        }
+        if let EdgeCurve::NurbsCurve(curve) = edge.curve()
+            && let Some(q) = nearby_point(curve, point, tolerance, &mut left)
+        {
+            return Ok(q);
+        }
+    }
+    Err(error)
 }

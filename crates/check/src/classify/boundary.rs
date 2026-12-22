@@ -1627,6 +1627,7 @@ mod cylinder_cap_band;
 pub(super) mod ray_distances;
 mod torus_discs;
 pub(super) use cylinder_cap_band::{EllipticTrim, elliptic_trim_modes};
+pub use torus_discs::contact as torus_trim_contact;
 /// Outward arithmetic for the qualified great-circle trim predicate.
 /// Unknown/overflowed arithmetic never decides a containment sign.
 mod sphere_arcs;
