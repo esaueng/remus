@@ -765,3 +765,346 @@ fn wide_caps_do_not_fuse_to_their_complement() {
         remus_check::classify::PointClassification::Inside
     );
 }
+
+/// Pins from the independent review. The two primitive spheres have
+/// separate longitude seams and poles even when they carry the same ball.
+fn framed_caps(
+    topo: &mut Topology,
+    [alpha, beta, theta]: [f64; 3],
+    [tilt_a, azimuth]: [f64; 2],
+    frame_a: [f64; 3],
+    frame_b: [f64; 3],
+) -> (SolidId, SolidId) {
+    let place = |[p, q, r]: [f64; 3]| Placement {
+        frame: Mat4::rotation_z(p) * Mat4::rotation_y(q) * Mat4::rotation_z(r),
+        ..placements()[0].1
+    };
+    let a = box_cap(topo, place(frame_a), (tilt_a, azimuth), alpha).unwrap();
+    let b = box_cap(topo, place(frame_b), (tilt_a + theta, azimuth), beta).unwrap();
+    (a, b)
+}
+
+#[test]
+fn nested_caps_with_a_wide_outer_cap() {
+    // 696 and 1005 lost exact unions. 1116 returned more than a ball
+    // despite passing validation. 318 has a shared frame. 3 measured
+    // 2.672_213 for a 2.422_564 cut. 300 lost the intersection.
+    // Case 9 preserves a holed hemisphere. In 12, the very same
+    // base disc was returned alongside a spurious extra circular hole.
+    for (id, angles, axis, fa, fb) in [
+        (
+            9,
+            [
+                1.920_844_257_781_587_4,
+                0.605_332_422_788_874_8,
+                0.259_524_020_932_095_53,
+            ],
+            [0.014_504_504_189_150_391, 0.514_235_171_220_466],
+            [
+                5.290_761_414_142_421_5,
+                0.062_506_335_858_293_13,
+                5.095_077_377_881_950_5,
+            ],
+            [
+                5.290_761_414_142_421_5,
+                0.062_506_335_858_293_13,
+                5.095_077_377_881_950_5,
+            ],
+        ),
+        (
+            12,
+            [
+                2.307_951_489_629_804,
+                0.585_463_017_036_403_7,
+                1.071_910_468_120_946_4,
+            ],
+            [2.879_788_289_969_140_7, 2.820_493_773_442_596],
+            [
+                1.100_598_254_221_421_7,
+                0.397_087_624_803_525_33,
+                2.197_508_228_297_319_3,
+            ],
+            [
+                4.174_229_379_499_593,
+                1.303_374_743_934_397_5,
+                3.255_771_957_088_328_3,
+            ],
+        ),
+        (
+            696,
+            [
+                2.280_887_338_409_567_4,
+                0.918_535_145_614_276_4,
+                1.197_119_013_844_158_5,
+            ],
+            [2.968_050_032_578_128_5, 1.280_474_784_247_889_9],
+            [
+                3.120_273_724_277_469_6,
+                1.590_568_152_704_566_5,
+                5.083_607_706_827_841,
+            ],
+            [
+                3.469_822_070_314_525_5,
+                2.356_742_068_699_491,
+                5.422_222_711_703_634,
+            ],
+        ),
+        (
+            1005,
+            [
+                2.331_019_477_273_589,
+                1.405_607_510_851_672_3,
+                0.602_510_964_513_299,
+            ],
+            [0.859_845_645_707_147_9, 3.282_959_876_593_179_3],
+            [
+                0.424_423_962_877_572_1,
+                0.165_731_359_923_879_44,
+                4.538_449_621_190_82,
+            ],
+            [
+                3.443_907_886_542_918_5,
+                1.667_771_660_641_390_6,
+                2.947_989_293_815_459_7,
+            ],
+        ),
+        (
+            1116,
+            [
+                2.105_709_408_725_942_5,
+                1.473_725_332_163_832_4,
+                0.240_606_775_302_870_22,
+            ],
+            [2.819_319_897_080_348_4, 2.054_138_312_119_561_3],
+            [
+                0.485_539_322_943_836_3,
+                0.790_596_592_127_902,
+                0.316_512_805_188_018_4,
+            ],
+            [
+                0.080_304_164_303_710_35,
+                1.295_344_650_728_819_8,
+                4.238_171_025_105_492,
+            ],
+        ),
+        (
+            318,
+            [
+                1.905_604_500_752_753_3,
+                0.664_654_950_190_845_9,
+                0.845_932_002_805_720_2,
+            ],
+            [1.856_414_147_462_900_6, 0.831_332_992_333_853_9],
+            [
+                1.410_388_410_410_742_3,
+                2.124_787_139_548_311,
+                3.922_362_156_313_849_5,
+            ],
+            [
+                1.410_388_410_410_742_3,
+                2.124_787_139_548_311,
+                3.922_362_156_313_849_5,
+            ],
+        ),
+        (
+            3,
+            [
+                1.698_796_903_561_140_3,
+                0.562_358_520_189_502_5,
+                0.601_434_792_204_120_2,
+            ],
+            [0.405_361_971_471_398_85, 0.445_010_639_512_813_06],
+            [
+                3.664_929_479_646_345_6,
+                1.324_674_420_105_971_3,
+                0.114_477_381_647_627_66,
+            ],
+            [
+                2.849_858_544_193_127_2,
+                1.063_877_876_909_913_3,
+                3.331_524_785_327_943,
+            ],
+        ),
+        (
+            300,
+            [
+                1.984_810_508_740_667_8,
+                1.187_506_373_858_827_8,
+                0.278_125_156_462_745_1,
+            ],
+            [2.845_865_137_489_238, 3.822_071_805_217_337_5],
+            [
+                4.902_058_144_298_731,
+                2.798_445_761_594_093,
+                1.589_176_646_375_327_4,
+            ],
+            [
+                5.045_218_245_646_746,
+                2.037_562_453_872_913_3,
+                0.047_244_761_620_419_684,
+            ],
+        ),
+    ] {
+        let mut topo = Topology::new();
+        let (a, b) = framed_caps(&mut topo, angles, axis, fa, fb);
+        let [alpha, beta, theta] = angles;
+        assert!(alpha > FRAC_PI_2 && theta + beta < alpha);
+        let (va, vb) = (cap_volume(1.0, alpha), cap_volume(1.0, beta));
+        for (op, want) in [
+            (BooleanOp::Fuse, va),
+            (BooleanOp::Intersect, vb),
+            (BooleanOp::Cut, va - vb),
+        ] {
+            let result = boolean(&mut topo, op, a, b);
+            // The two verified hemisphere differences must survive.
+            // Unsupported partial patches and the two unproved unions
+            // may return only the kernel's explicit exact refusal.
+            let must_answer = match op {
+                BooleanOp::Cut => matches!(id, 9 | 300),
+                BooleanOp::Fuse => !matches!(id, 12 | 300),
+                BooleanOp::Intersect => true,
+            };
+            if !must_answer && matches!(result, Err(OperationsError::ExactOnlyUnattainable { .. }))
+            {
+                continue;
+            }
+            if let Ok(solid) = &result {
+                use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
+                let da = direction(tilt(axis[0], axis[1]));
+                let db = direction(tilt(axis[0] + theta, axis[1]));
+                // Probe both poles, the centre and the axis of each cap
+                // just inside its curved face. A closed shell can select
+                // the complementary spherical trim.
+                for v in [da * 0.99, -da * 0.99, db * 0.99, -db * 0.99, da * 0.0] {
+                    let in_a = v.dot(da) > alpha.cos();
+                    let in_b = v.dot(db) > beta.cos();
+                    let inside = match op {
+                        BooleanOp::Fuse => in_a || in_b,
+                        BooleanOp::Intersect => in_a && in_b,
+                        BooleanOp::Cut => in_a && !in_b,
+                    };
+                    let p = Point3::new(0., 0., 0.) + v;
+                    let expected = if inside {
+                        PointClassification::Inside
+                    } else {
+                        PointClassification::Outside
+                    };
+                    assert_eq!(
+                        classify_point(&topo, *solid, p, &ClassifyOptions::default()).unwrap(),
+                        expected,
+                        "case {id} {op:?} at {p:?}"
+                    );
+                }
+            }
+            let (verdict, note, mass) = judge(&mut topo, result, want, 1.0, None, 1);
+            assert_eq!(verdict, Verdict::Right, "case {id} {op:?}: {note}");
+            assert!(
+                (mass.unwrap() - want).abs() < 1e-8,
+                "case {id} {op:?}: {note}"
+            );
+        }
+    }
+}
+
+#[test]
+fn crossing_intersections_survive_same_domain_healing() {
+    for (id, angles, axis, fa, fb) in [
+        (
+            365,
+            [
+                1.505_059_109_613_038_3,
+                0.682_101_668_212_917_2,
+                1.085_068_857_336_607_4,
+            ],
+            [1.677_366_854_186_677_5, 3.235_525_484_912_155_7],
+            [
+                2.256_770_939_623_181,
+                2.466_989_245_188_928_6,
+                2.868_659_332_445_284_7,
+            ],
+            [
+                2.256_770_939_623_181,
+                2.466_989_245_188_928_6,
+                2.868_659_332_445_284_7,
+            ],
+        ),
+        (
+            1175,
+            [
+                1.433_194_968_384_248_2,
+                2.169_178_750_539_089,
+                1.285_831_655_357_886_8,
+            ],
+            [2.940_440_177_890_341, 5.853_752_333_112_598],
+            [
+                2.908_754_334_647_065,
+                1.187_144_304_965_305_7,
+                4.123_919_497_973_669,
+            ],
+            [
+                2.637_528_991_213_046_4,
+                0.879_191_042_687_411_8,
+                0.782_636_859_831_802_5,
+            ],
+        ),
+    ] {
+        let mut topo = Topology::new();
+        let (a, b) = framed_caps(&mut topo, angles, axis, fa, fb);
+        // The triangle between the two poles and a rim crossing gives
+        // the two disc half-angles and the angle between their normals
+        // on the sphere. Gauss-Bonnet gives the unit-sphere lens area.
+        // Integrate x·n/3 over it and the two circular segments.
+        let [alpha, beta, theta] = angles;
+        let (sa, ca) = alpha.sin_cos();
+        let (sb, cb) = beta.sin_cos();
+        let (st, ct) = theta.sin_cos();
+        let aa = ((cb - ct * ca) / (st * sa)).acos();
+        let ab = ((ca - ct * cb) / (st * sb)).acos();
+        let ac = ((ct - ca * cb) / (sa * sb)).acos();
+        let patch = 2.0 * (PI - ac - aa * ca - ab * cb);
+        let segment = |a: f64| a - a.sin() * a.cos();
+        let want = (patch - ca * sa * sa * segment(aa) - cb * sb * sb * segment(ab)) / 3.0;
+        let chord = 2.0 * sa * aa.sin();
+        let result = boolean(&mut topo, BooleanOp::Intersect, a, b);
+        let (verdict, note, mass) = judge(&mut topo, result, want, 1.0, Some((chord, theta)), 1);
+        assert_eq!(verdict, Verdict::Right, "case {id}: {note}");
+        assert!((mass.unwrap() - want).abs() < 1e-8, "case {id}: {note}");
+    }
+}
+
+/// A small cap cut by a much wider, disjoint cap kept the complement
+/// of its trim even though both the blank and result validated.
+#[test]
+fn separated_caps_preserve_the_small_blank() {
+    let (_, angles, axis, fa, fb) = (
+        265,
+        [
+            0.763_566_419_566_944_7,
+            2.046_695_031_840_535_7,
+            2.942_816_327_607_696,
+        ],
+        [0.326_375_786_066_515_74, 5.747_852_535_502_719_5],
+        [
+            5.284_655_805_417_049,
+            2.596_811_237_231_367_6,
+            0.775_852_407_309_336,
+        ],
+        [
+            1.002_229_032_696_753_6,
+            1.810_237_473_448_294_9,
+            1.176_845_240_821_787_8,
+        ],
+    );
+    let mut topo = Topology::new();
+    let (a, b) = framed_caps(&mut topo, angles, axis, fa, fb);
+    let [alpha, beta, theta] = angles;
+    assert!(theta > alpha + beta);
+    let cut = boolean(&mut topo, BooleanOp::Cut, a, b).unwrap();
+    let want = cap_volume(1.0, alpha);
+    assert!((mass_properties(&topo, cut).unwrap().mass - want).abs() < 1e-9);
+    assert!(
+        remus_operations::validate::validate_solid(&topo, cut)
+            .unwrap()
+            .is_valid()
+    );
+}

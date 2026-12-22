@@ -25,7 +25,7 @@ pub mod pcurve_compute;
 pub mod plane_frame;
 mod rotation_system;
 pub mod same_domain;
-mod sphere_cap;
+pub mod sphere_cap;
 pub mod split_types;
 pub mod wire_builder;
 
@@ -797,7 +797,15 @@ impl Builder {
     ///
     /// Returns [`AlgoError`] if face selection produces no faces or
     /// assembly fails.
-    pub fn build_result(mut self, op: BooleanOp) -> Result<(Topology, SolidId), AlgoError> {
+    pub fn build_result(self, op: BooleanOp) -> Result<(Topology, SolidId), AlgoError> {
+        self.build_candidate(op, false)
+    }
+
+    pub(crate) fn build_candidate(
+        mut self,
+        op: BooleanOp,
+        heal: bool,
+    ) -> Result<(Topology, SolidId), AlgoError> {
         let _phase = crate::perf::phase(crate::perf::PhaseKind::Assemble);
         let selected = bop::select_faces(
             &self.sub_faces,
@@ -812,14 +820,24 @@ impl Builder {
         log_subfaces_in_box(&self.topo, &self.sub_faces, &selected)?;
         log_source_face_partition(&self.topo, &self.sub_faces, &selected);
         let cap_planes = self.partial_overlap_cap_planes(&selected);
-        let chord = sphere_cap::chord(&self.topo, self.solid_a, self.solid_b, self.tol);
         let solid_id = assemble::assemble_solid(
             &mut self.topo,
             &selected,
             &cap_planes,
             &mut self.edge_lineage,
         )?;
-        sphere_cap::verify(&self.topo, &[solid_id], chord, self.tol)?;
+        sphere_cap::verify_nested(
+            &self.topo,
+            self.solid_a,
+            self.solid_b,
+            solid_id,
+            op,
+            self.tol,
+        )?;
+        if !heal {
+            let chord = sphere_cap::chord(&self.topo, self.solid_a, self.solid_b, self.tol);
+            sphere_cap::verify(&self.topo, &[solid_id], chord, self.tol)?;
+        }
         Ok((self.topo, solid_id))
     }
 

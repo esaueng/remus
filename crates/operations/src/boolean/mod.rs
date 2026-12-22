@@ -1290,6 +1290,7 @@ fn boolean_with_context_impl(
     opts: &BooleanOptions,
     used_fallback: &mut bool,
 ) -> Result<SolidId, crate::OperationsError> {
+    use remus_algo::CapRelation;
     let tol = context.tolerance;
     if let remus_math::context::FallbackPolicy::ApproximateOnly { budget } = context.fallback {
         *used_fallback = true;
@@ -1307,6 +1308,33 @@ fn boolean_with_context_impl(
     // `holds_unreached_cone_apex`): the relation below refuses it or
     // discloses the fallback, so none of the routes before it may run.
     let unreached_apex = holds_unreached_cone_apex(topo, a) || holds_unreached_cone_apex(topo, b);
+
+    let cap_pair = remus_algo::cap_relation(topo, a, b, tol);
+    // With strict clearance the other rim cannot cut the blank, even
+    // where a sphere seam splits the blank's base circle into several arcs.
+    if cap_pair == Some(CapRelation::Separate) && op == BooleanOp::Cut {
+        return crate::copy::copy_solid(topo, a);
+    }
+    let contained = match cap_pair {
+        Some(CapRelation::AInsideB) => Some((a, b)),
+        Some(CapRelation::BInsideA) => Some((b, a)),
+        _ => None,
+    };
+    if let Some((inner, outer)) = contained {
+        // Containment is strict at the discs. A single cap without any
+        // inner trims can be reused directly, without changing its seams.
+        let keep = match op {
+            BooleanOp::Fuse => Some(outer),
+            BooleanOp::Intersect => Some(inner),
+            BooleanOp::Cut if inner == a => return Ok(topo.add_empty_solid()),
+            BooleanOp::Cut => None,
+        };
+        if let Some(keep) = keep
+            && solid_inner_wire_count(topo, keep)? == 0
+        {
+            return crate::copy::copy_solid(topo, keep);
+        }
+    }
 
     // A straight drilled hole — through two parallel planar faces, or blind
     // into one — clear of the rest of the blank, is built by local surgery
@@ -1896,12 +1924,13 @@ fn finish_boolean(
     let candidate = clipped.map_or_else(
         || {
             crate::performance::bump_boolean_route(crate::performance::BooleanRoute::GeneralGfa);
-            remus_algo::gfa::boolean_with_context(topo, algo_op, a, b, context)
+            remus_algo::gfa::boolean_for_healing(topo, algo_op, a, b, context)
+                .map(|(solid, check)| (solid, Some(check)))
         },
-        Ok,
+        |solid| Ok((solid, None)),
     );
     match candidate {
-        Ok(result) => {
+        Ok((result, check)) => {
             if let Err(error) = require_chart_certificates(&drops) {
                 // Reject and rewind the uncertified EXACT candidate. The
                 // caller's disclosed mesh policy remains available; neither
@@ -1945,6 +1974,9 @@ fn finish_boolean(
             // material both operands hold either.
             if op == BooleanOp::Intersect
                 && result_faces == 0
+                && check
+                    .as_ref()
+                    .is_none_or(|c| c.verify(topo, result).is_ok())
                 && material.agree(topo, op, a, b, &[], tol)
             {
                 log::info!(
@@ -2122,6 +2154,15 @@ fn finish_boolean(
                 } else {
                     inner_wire_count_pre
                 };
+                // A holed hemisphere can admit a second lump inside its
+                // missing cap. Require the complete solid to pass the
+                // overlap check too, not just each shell separately.
+                let caps_ok = check.is_none_or(|c| c.verify(topo, result).is_ok())
+                    && (op != BooleanOp::Fuse
+                        || inner_wire_count == 0
+                        || remus_algo::cap_relation(topo, a, b, tol)
+                            != Some(remus_algo::CapRelation::Separate)
+                        || crate::validate::validate_solid(topo, result)?.is_valid());
                 // `is_closed_manifold` walks every face/edge of the result; the
                 // hollow gate, the genus-acceptance gate, and the multi-region
                 // gate below all need it on the same (post-unify) topology, so
@@ -2154,7 +2195,8 @@ fn finish_boolean(
                     && ((euler_eff == 2 && inner_wire_count == 0)
                         || (euler_balanced(euler_eff, inner_wire_count, 1) && closed_manifold));
                 let material_ok = |topo: &Topology| material.agree(topo, op, a, b, &[result], tol);
-                if euler_ok
+                if caps_ok
+                    && euler_ok
                     && open_shell_ok
                     && operands_are_represented(topo, op, result, a, b, tol)
                     && result_within_operand_bounds(topo, op, result, a, b, tol)
@@ -2247,7 +2289,7 @@ fn finish_boolean(
                 // Intersect joins for the same reason: clipping a multi-piece
                 // operand (the lite void against a divider-column prism)
                 // legitimately yields N disjoint chunks.
-                if matches!(op, BooleanOp::Cut | BooleanOp::Fuse | BooleanOp::Intersect)
+                if caps_ok && matches!(op, BooleanOp::Cut | BooleanOp::Fuse | BooleanOp::Intersect)
                     && components >= 2
                     && euler_balanced(
                         euler_components - inner_shell_surplus,

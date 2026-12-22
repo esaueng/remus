@@ -657,6 +657,12 @@ fn perform_seeded(
     crate::classifier::sphere_face_windings(topo, solid_a, &mut windings)?;
     crate::classifier::sphere_face_windings(topo, solid_b, &mut windings)?;
     let _windings = SphereWindingScope::enter(windings);
+    // An off-patch section can still be required by a neighbouring
+    // coincident patch. Only omit it on externally separated caps.
+    let separated_caps = matches!(
+        crate::cap_relation(topo, solid_a, solid_b, tol),
+        Some(crate::CapRelation::Separate | crate::CapRelation::ExternalContact)
+    );
 
     // Pre-compute face AABBs for rejection. A face of `a` whose conservative
     // box misses every face of `b` keeps that box instead: every pair it
@@ -1514,7 +1520,8 @@ fn perform_seeded(
                             } else {
                                 None
                             };
-                        if let Some((fid, sphere)) = sphere_face
+                        if separated_caps
+                            && let Some((fid, sphere)) = sphere_face
                             && sphere_section::outside(topo, fid, sphere, circle, tol)?
                         {
                             continue;

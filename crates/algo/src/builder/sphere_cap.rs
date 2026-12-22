@@ -1,23 +1,26 @@
-//! Two caps of one ball with crossing rims must meet along the chord of
+//! Material relations and assembly witnesses for caps of one ball.
+//! Caps with crossing rims must meet along the chord of
 //! their two base discs. The lens can be too thin to classify its pieces:
 //! keeping the whole blank, or selecting a disc from only one of the two
 //! operands, then passes closure but loses the cut.
 
 use remus_math::compact_sort::CompactSort;
 use remus_math::curves::Circle3D;
+use remus_math::det_hash::DetHashSet;
 use remus_math::surfaces::SphericalSurface;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::adjacency::AdjacencyIndex;
 use remus_topology::edge::EdgeCurve;
-use remus_topology::face::FaceSurface;
+use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
 use crate::error::AlgoError;
 
 struct Cap<'a> {
     rim: &'a Circle3D,
+    axis: Vec3,
     sphere: &'a SphericalSurface,
 }
 
@@ -27,14 +30,18 @@ fn cap(topo: &Topology, solid: SolidId, tol: Tolerance) -> Option<Cap<'_>> {
     if !solid.inner_shells().is_empty() {
         return None;
     }
+    cap_faces(topo, topo.shell(solid.outer_shell()).ok()?.faces(), tol)
+}
+
+fn cap_faces<'a>(topo: &'a Topology, faces: &[FaceId], tol: Tolerance) -> Option<Cap<'a>> {
     let mut disc = None;
     let mut sphere: Option<&SphericalSurface> = None;
-    for &fid in topo.shell(solid.outer_shell()).ok()?.faces() {
+    for &fid in faces {
         let face = topo.face(fid).ok()?;
         match face.surface() {
             FaceSurface::Plane { .. } if disc.is_none() => disc = Some(fid),
             FaceSurface::Sphere(s) => {
-                if sphere.is_some_and(|other| !same_ball(s, other, tol)) {
+                if face.is_reversed() || sphere.is_some_and(|other| !same_ball(s, other, tol)) {
                     return None;
                 }
                 sphere = Some(s);
@@ -52,6 +59,20 @@ fn cap(topo: &Topology, solid: SolidId, tol: Tolerance) -> Option<Cap<'_>> {
     if !face.inner_wires().is_empty() {
         return None;
     }
+    let rim = disc_circle(topo, face, sphere, tol)?;
+    let axis = -face.effective_plane_normal()?;
+    if axis.cross(rim.normal()).length() > tol.angular {
+        return None;
+    }
+    Some(Cap { rim, axis, sphere })
+}
+
+fn disc_circle<'a>(
+    topo: &'a Topology,
+    face: &remus_topology::face::Face,
+    sphere: &SphericalSurface,
+    tol: Tolerance,
+) -> Option<&'a Circle3D> {
     let mut rim: Option<&Circle3D> = None;
     let mut turn = 0.0;
     for oe in topo.wire(face.outer_wire()).ok()?.edges() {
@@ -80,7 +101,7 @@ fn cap(topo: &Topology, solid: SolidId, tol: Tolerance) -> Option<Cap<'_>> {
     {
         return None;
     }
-    Some(Cap { rim, sphere })
+    Some(rim)
 }
 
 fn same_ball(a: &SphericalSurface, b: &SphericalSurface, tol: Tolerance) -> bool {
@@ -88,14 +109,273 @@ fn same_ball(a: &SphericalSurface, b: &SphericalSurface, tol: Tolerance) -> bool
         && (a.radius() - b.radius()).abs() <= tol.linear
 }
 
-pub(super) struct Chord {
+impl Cap<'_> {
+    fn angle(&self) -> f64 {
+        let height = self.height(self.axis);
+        self.rim.radius().atan2(height)
+    }
+
+    fn height(&self, axis: Vec3) -> f64 {
+        let radius = self.sphere.radius();
+        let h = (self.rim.center() - self.sphere.center()).dot(axis);
+        let r = self.rim.radius();
+        if h.abs() > 0.5 * radius && r < radius {
+            ((radius - r) * (radius + r)).sqrt().copysign(h)
+        } else {
+            h
+        }
+    }
+}
+
+/// Relative material regions of two caps cut from the same ball.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapRelation {
+    /// A clear gap between the caps.
+    Separate,
+    /// The two rims can touch externally, or lie within the caller's tolerance.
+    ExternalContact,
+    /// A is strictly inside B, sharing only the spherical carrier.
+    AInsideB,
+    /// B is strictly inside A, sharing only the spherical carrier.
+    BInsideA,
+}
+
+/// Classify full caps independently of the number and frames of the patches.
+///
+/// Angular radii and axis separation determine the relation of full
+/// spherical caps.
+/// Never infer a material relation just from the absence of a crossing on
+/// one such patch.
+#[must_use]
+pub fn cap_relation(
+    topo: &Topology,
+    a: SolidId,
+    b: SolidId,
+    tol: Tolerance,
+) -> Option<CapRelation> {
+    let left = components(topo, a, tol)?;
+    let right = components(topo, b, tol)?;
+    if let ([a], [b]) = (left.as_slice(), right.as_slice()) {
+        return relation(a, b, tol);
+    }
+    // The single-solid API also packs a union of separate caps into
+    // one shell. A foreign rim must miss every connected component.
+    left.iter()
+        .all(|a| {
+            right
+                .iter()
+                .all(|b| relation(a, b, tol) == Some(CapRelation::Separate))
+        })
+        .then_some(CapRelation::Separate)
+}
+
+fn components(topo: &Topology, id: SolidId, tol: Tolerance) -> Option<Vec<Cap<'_>>> {
+    let solid = topo.solid(id).ok()?;
+    let faces = topo.shell(solid.outer_shell()).ok()?.faces();
+    if !solid.inner_shells().is_empty() {
+        return None;
+    }
+    let mut has_sphere = false;
+    let mut has_plane = false;
+    for &face in faces {
+        match topo.face(face).ok()?.surface() {
+            FaceSurface::Sphere(_) => has_sphere = true,
+            FaceSurface::Plane { .. } => has_plane = true,
+            FaceSurface::Cylinder(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Torus(_)
+            | FaceSurface::Nurbs(_) => return None,
+        }
+    }
+    if !has_sphere || !has_plane {
+        return None;
+    }
+    let index = AdjacencyIndex::build_from_faces(topo, faces).ok()?;
+    if !index.is_manifold() || !super::builder_solid::shell_orientation_is_consistent(topo, faces) {
+        return None;
+    }
+    let mut seen = DetHashSet::default();
+    let mut caps = Vec::new();
+    for &seed in faces {
+        if !seen.insert(seed) {
+            continue;
+        }
+        let mut component = vec![seed];
+        let mut i = 0;
+        while i < component.len() {
+            for neighbor in index.neighbors_of_face(component[i]) {
+                if seen.insert(*neighbor) {
+                    component.push(*neighbor);
+                }
+            }
+            i += 1;
+        }
+        caps.push(cap_faces(topo, &component, tol)?);
+    }
+    Some(caps)
+}
+
+fn relation(a: &Cap<'_>, b: &Cap<'_>, tol: Tolerance) -> Option<CapRelation> {
+    let radius = a.sphere.radius();
+    if a.sphere.center() != b.sphere.center()
+        || (radius - b.sphere.radius()).abs() > (16.0 * f64::EPSILON * radius).min(tol.linear)
+    {
+        return None;
+    }
+    let theta = a.axis.cross(b.axis).length().atan2(a.axis.dot(b.axis));
+    let round = (16.0 * f64::EPSILON)
+        .min(tol.angular)
+        .min(tol.linear / radius);
+    let (alpha, beta) = (a.angle(), b.angle());
+    let gap = theta - (alpha + beta);
+    let margin = tol.angular.max(tol.linear / radius);
+    if gap > margin {
+        Some(CapRelation::Separate)
+    } else if gap >= -round {
+        Some(CapRelation::ExternalContact)
+    } else if theta + alpha + margin < beta {
+        Some(CapRelation::AInsideB)
+    } else if theta + beta + margin < alpha {
+        Some(CapRelation::BInsideA)
+    } else {
+        None
+    }
+}
+
+/// A nested difference needs both complete discs, one reversed. A
+/// spherical patch trimmed by a partial equator with an extra inner
+/// circle is not a supported collar: its integration domain is ambiguous.
+/// Keep a single annulus about the native pole, or two hemispheres with
+/// their shared equator intact, each carrying exactly one disc as a hole.
+fn nested_cut(
+    topo: &Topology,
+    solid: SolidId,
+    outer: &Cap<'_>,
+    inner: &Cap<'_>,
+    tol: Tolerance,
+) -> Option<()> {
+    let faces = remus_topology::explorer::solid_faces(topo, solid).ok()?;
+    if !AdjacencyIndex::build_from_faces(topo, &faces)
+        .ok()?
+        .is_manifold()
+        || !super::builder_solid::shell_orientation_is_consistent(topo, &faces)
+    {
+        return None;
+    }
+    let mut patches = Vec::new();
+    let mut bases = [false; 2];
+    for id in faces {
+        let face = topo.face(id).ok()?;
+        match face.surface() {
+            FaceSurface::Sphere(s)
+                if !face.is_reversed()
+                    && same_ball(s, outer.sphere, tol)
+                    && face.inner_wires().len() == 1 =>
+            {
+                patches.push((face, s));
+            }
+            FaceSurface::Plane { .. } if face.inner_wires().is_empty() => {
+                let n = face.effective_plane_normal()?;
+                let rim = disc_circle(topo, face, outer.sphere, tol)?;
+                let idx = [(outer, -outer.axis), (inner, inner.axis)]
+                    .iter()
+                    .position(|(cap, normal)| {
+                        (n - *normal).length() <= tol.angular
+                            && (rim.center() - cap.rim.center()).length() <= tol.linear
+                            && (rim.radius() - cap.rim.radius()).abs() <= tol.linear
+                    })?;
+                if bases[idx] {
+                    return None;
+                }
+                bases[idx] = true;
+            }
+            FaceSurface::Sphere(_)
+            | FaceSurface::Plane { .. }
+            | FaceSurface::Cylinder(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Torus(_)
+            | FaceSurface::Nurbs(_) => return None,
+        }
+    }
+    if bases != [true, true] {
+        return None;
+    }
+    match patches.as_slice() {
+        [(_, s)]
+            if outer.axis.cross(s.z_axis()).length() <= tol.angular
+                && outer.angle() <= std::f64::consts::FRAC_PI_2 =>
+        {
+            Some(())
+        }
+        [_, _]
+            if patches.iter().all(|(face, s)| {
+                topo.wire(face.outer_wire()).is_ok_and(|w| {
+                    remus_topology::sphere_trim::circular_sphere_equator_partition(
+                        topo,
+                        s,
+                        w.edges(),
+                        tol.linear,
+                    )
+                })
+            }) =>
+        {
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn verify_nested(
+    topo: &Topology,
+    a: SolidId,
+    b: SolidId,
+    result: SolidId,
+    op: crate::bop::BooleanOp,
+    tol: Tolerance,
+) -> Result<(), AlgoError> {
+    use crate::bop::BooleanOp;
+    let (Some(left), Some(right)) = (cap(topo, a, tol), cap(topo, b, tol)) else {
+        return Ok(());
+    };
+    let (outer, inner, cut_outer) = match relation(&left, &right, tol) {
+        Some(CapRelation::BInsideA) => (&left, &right, true),
+        Some(CapRelation::AInsideB) => (&right, &left, false),
+        _ => return Ok(()),
+    };
+    let verified = match op {
+        BooleanOp::Cut if cut_outer => nested_cut(topo, result, outer, inner, tol).is_some(),
+        BooleanOp::Cut => topo.is_empty_solid(result),
+        BooleanOp::Fuse | BooleanOp::Intersect => {
+            let expected = if op == BooleanOp::Fuse { outer } else { inner };
+            components(topo, result, tol).is_some_and(|pieces| {
+                let [got] = pieces.as_slice() else {
+                    return false;
+                };
+                same_ball(got.sphere, expected.sphere, tol)
+                    && (got.axis - expected.axis).length() <= tol.angular
+                    && (got.rim.center() - expected.rim.center()).length() <= tol.linear
+                    && (got.rim.radius() - expected.rim.radius()).abs() <= tol.linear
+            })
+        }
+    };
+    if verified {
+        Ok(())
+    } else {
+        Err(AlgoError::FaceSplitFailed(
+            "nested spherical caps lost a complete oriented disc or its supporting patch".into(),
+        ))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Chord {
     ends: [Point3; 2],
     normals: [Vec3; 2],
 }
 
 /// All four booleans need both sides of the same chord whenever the two
 /// rims cross. A coincident rim, a touch or a nested cap needs no chord.
-pub(super) fn chord(topo: &Topology, a: SolidId, b: SolidId, tol: Tolerance) -> Option<Chord> {
+pub fn chord(topo: &Topology, a: SolidId, b: SolidId, tol: Tolerance) -> Option<Chord> {
     let (a, b) = (cap(topo, a, tol)?, cap(topo, b, tol)?);
     if !same_ball(a.sphere, b.sphere, tol) {
         return None;
@@ -105,21 +385,12 @@ pub(super) fn chord(topo: &Topology, a: SolidId, b: SolidId, tol: Tolerance) -> 
     // from the equator the radius gives a well-conditioned signed height.
     // At the equator use the stored offset directly.
     let radius = a.sphere.radius();
-    let height = |rim: &Circle3D| {
-        let h = (rim.center() - a.sphere.center()).dot(rim.normal());
-        let r = rim.radius();
-        if h.abs() > 0.5 * radius && r < radius {
-            ((radius - r) * (radius + r)).sqrt().copysign(h)
-        } else {
-            h
-        }
-    };
     let c = a.rim;
     let n = b.rim.normal();
     let x = n.dot(c.u_axis());
     let y = n.dot(c.v_axis());
     let amplitude = c.radius() * x.hypot(y);
-    let offset = height(b.rim) - height(c) * n.dot(c.normal());
+    let offset = b.height(n) - a.height(c.normal()) * n.dot(c.normal());
     let round = (16.0 * f64::EPSILON * radius)
         .min(tol.angular * radius)
         .min(tol.linear);
@@ -142,7 +413,7 @@ pub(super) fn chord(topo: &Topology, a: SolidId, b: SolidId, tol: Tolerance) -> 
 }
 
 /// Check the assembled faces: cleanup can still remove a selected sliver.
-pub(super) fn verify(
+pub fn verify(
     topo: &Topology,
     solids: &[SolidId],
     chord: Option<Chord>,
@@ -162,12 +433,12 @@ pub(super) fn verify(
         // A shell can carry the entire chord but the complementary
         // sphere patch. Its rim uses then agree with the disc uses.
         let faces = remus_topology::explorer::solid_faces(topo, solid)?;
+        let index = AdjacencyIndex::build_from_faces(topo, &faces)?;
         if !super::builder_solid::shell_orientation_is_consistent(topo, &faces) {
             return Err(AlgoError::FaceSplitFailed(
                 "crossing spherical caps have inconsistent rim orientations".into(),
             ));
         }
-        let index = AdjacencyIndex::build_from_faces(topo, &faces)?;
         for (id, faces) in index.edge_faces_iter() {
             let [fa, fb] = faces else { continue };
             let e = topo.edge(id)?;

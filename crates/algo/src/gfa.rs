@@ -665,7 +665,7 @@ pub fn boolean_with_context(
     context: &OperationContext,
 ) -> Result<SolidId, AlgoError> {
     remus_topology::transaction::run_transacted(topo, |topo| {
-        boolean_with_context_impl(topo, op, solid_a, solid_b, context)
+        boolean_with_context_impl(topo, op, solid_a, solid_b, context, false)
     })
 }
 
@@ -690,12 +690,50 @@ pub fn boolean_with_tolerance(
     boolean_with_context(topo, op, solid_a, solid_b, &context)
 }
 
+/// Final assembly check for a candidate undergoing same-domain healing.
+///
+/// The raw intersection can still have overlapping sphere faces sharing
+/// a rim three ways. Check the chord and orientations on the healed shell.
+#[must_use]
+pub struct AssemblyCheck {
+    chord: Option<crate::builder::sphere_cap::Chord>,
+    tol: Tolerance,
+}
+
+impl AssemblyCheck {
+    /// # Errors
+    /// Refuses crossing caps whose final shell lost the chord or its orientation.
+    pub fn verify(&self, topo: &Topology, solid: SolidId) -> Result<(), AlgoError> {
+        crate::builder::sphere_cap::verify(topo, &[solid], self.chord, self.tol)
+    }
+}
+
+/// Return the GFA candidate together with its required post-healing check.
+///
+/// # Errors
+/// Propagates failures of the intersection, splitting and assembly stages.
+pub fn boolean_for_healing(
+    topo: &mut Topology,
+    op: BooleanOp,
+    solid_a: SolidId,
+    solid_b: SolidId,
+    context: &OperationContext,
+) -> Result<(SolidId, AssemblyCheck), AlgoError> {
+    remus_topology::transaction::run_transacted(topo, |topo| {
+        let tol = context.tolerance;
+        let chord = crate::builder::sphere_cap::chord(topo, solid_a, solid_b, tol);
+        let result = boolean_with_context_impl(topo, op, solid_a, solid_b, context, true)?;
+        Ok((result, AssemblyCheck { chord, tol }))
+    })
+}
+
 fn boolean_with_context_impl(
     topo: &mut Topology,
     op: BooleanOp,
     solid_a: SolidId,
     solid_b: SolidId,
     context: &OperationContext,
+    heal: bool,
 ) -> Result<SolidId, AlgoError> {
     context.check_cancelled()?;
     let _touching = TouchingResults::enter_if(context);
@@ -737,7 +775,11 @@ fn boolean_with_context_impl(
 
     // Stage 3: BOP selection + assembly
     context.check_cancelled()?;
-    let (store_topo, store_result) = builder.build_result(op)?;
+    let (store_topo, store_result) = if heal && op == BooleanOp::Intersect {
+        builder.build_candidate(op, true)?
+    } else {
+        builder.build_result(op)?
+    };
     store.topo = store_topo;
 
     // Export result solid back to the caller's topology

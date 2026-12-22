@@ -50,6 +50,7 @@ pub use builder::pcurve_compute::{
     compute_pcurve_on_surface, compute_pcurve_on_surface_in_domain, wall_chart, wall_chart_uv,
 };
 pub use builder::plane_frame::PlaneFrame;
+pub use builder::sphere_cap::{CapRelation, cap_relation};
 pub use builder::split_types::sub_trim;
 pub use pave_filler::curved_section_clip::discovery::{
     RuledFaceSection, RuledSurfaceTrace, discover_ruled_face_section,
