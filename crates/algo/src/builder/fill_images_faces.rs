@@ -4408,14 +4408,18 @@ impl MaterialLoop {
 
     /// Whether the window `a..b` of a section lies inside the loop from end
     /// to end, read on the loop's own lines and arcs: its midpoint is decided
-    /// inside, neither end is decided outside, and no edge crosses it farther
-    /// than the linear tolerance from both its ends. The midpoint alone does
-    /// not speak for the window: a crossing the caller's search missed (one
-    /// 2e-10 round from the end of a radius-1e6 arc) left a window that ran
-    /// 22 units past the rim. `slack` is how far the caller's arithmetic may
-    /// have moved the points; past the linear tolerance it would excuse a
-    /// crossing that far from an end, so nothing is held (2^35 out, a window
-    /// ran 2.5e-6 past the rim).
+    /// inside, neither end is decided outside, and no crossing with an edge is
+    /// computed farther than the linear tolerance from both its ends. The
+    /// midpoint alone does not speak for the window: a crossing the caller's
+    /// search missed (one 2e-10 round from the end of a radius-1e6 arc) left
+    /// a window that ran 22 units past the rim. Where the section grazes an
+    /// arc, a crossing's place along it is known no better than the rounding
+    /// of a coordinate over the grazing angle (3.7e-5 for one spacing at 1e6
+    /// and an angle of 3.2e-6), so an end may lie that far from the crossing
+    /// along the section, but on the rim to that rounding. `slack` is how far
+    /// the caller's arithmetic may have moved the points; past the linear
+    /// tolerance it would excuse a crossing that far from an end, so nothing
+    /// is held (2^35 out, a window ran 2.5e-6 past the rim).
     fn holds_window(
         &self,
         a: remus_math::vec::Point2,

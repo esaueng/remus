@@ -1543,6 +1543,40 @@ fn a_window_that_runs_past_an_unseen_rim_crossing_is_not_kept() {
     }
 }
 
+/// Where a section grazes the rim, the end of its window is on the rim to the
+/// rounding of its coordinates, though not to the tolerance along the section
+/// (re-check of #2924): this one meets a radius-1e6 rim at 3.2e-6 of a
+/// radian, so one spacing of a coordinate moves the crossing 3.7e-5 along it,
+/// and an end 2e-11 past the rim lies 6.8e-6 before the crossing.
+#[test]
+fn a_grazing_window_ends_on_the_rim_to_its_coordinates_rounding() {
+    let radius = 1e6_f64;
+    let tol = 1e-7;
+    for height in [0.0, 5_030_000.0] {
+        let center = Point3::new(0.0, 0.0, height);
+        let mut topo = Topology::new();
+        let cap = disc(&mut topo, center, radius, None);
+        let start = Point3::new(999_998.507_288_843_2, 1_727.836_822_618_883, height);
+        let end = Point3::new(999_998.495_793_584_2, 1_734.477_635_756_079, height);
+        // The exact chord, from the foot of the centre on the section's line.
+        let along = (end - start).normalize().unwrap();
+        let foot = start + along * (center - start).dot(along);
+        let depth = radius - (foot - center).length();
+        let half = (depth * (2.0 * radius - depth)).sqrt();
+        assert!((half - 3.162).abs() < 1e-3, "{half}");
+        let windows = clip_line_to_face_extent(&topo, cap, start, end, tol, false);
+        let windows = windows.expect("the section cuts the disc");
+        let [(from, to)] = windows[..] else {
+            panic!("at {height:e}: {windows:?}");
+        };
+        for p in [from, to] {
+            let out = (p - center).length() - radius;
+            assert!(out < 1e-9, "at {height:e}: {out:e} past the rim");
+        }
+        assert!(((to - from).length() - 2.0 * half).abs() < 1e-3);
+    }
+}
+
 /// A point between a chord of a wire's polygon and its arc is read on the
 /// arc: inside a convex outline (a D of a semicircle and its diameter,
 /// traversed either way), and inside a round hole, where the polygon alone
