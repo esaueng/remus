@@ -414,7 +414,7 @@ fn on_face_trim(
     tolerance: f64,
 ) -> Result<bool, CheckError> {
     face_trim_contains(topo, fid, trim, cache, point).or_else(|error| {
-        boundary::torus_trim_contact(topo, fid, point, tolerance, error).map(|_| true)
+        boundary::torus_trim_contact(topo, fid, point, point, tolerance, error).map(|_| true)
     })
 }
 

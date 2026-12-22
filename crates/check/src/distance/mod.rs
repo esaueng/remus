@@ -407,6 +407,7 @@ fn point_to_face_validated(
                             topo,
                             face_id,
                             closest,
+                            point,
                             options.projection_tolerance,
                             error,
                         )?;

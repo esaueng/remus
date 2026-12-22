@@ -208,6 +208,36 @@ impl Span {
     }
 }
 
+// The basis recurrence divides by knot differences. A positive
+// interval and its reciprocal must both be representable normally.
+// Repeated knots do not contribute an interval.
+fn check_intervals(curve: &NurbsCurve) -> Result<(), CheckError> {
+    for pair in curve.knots().windows(2) {
+        let width = pair[1] - pair[0];
+        if width != 0. && (!width.is_normal() || !width.recip().is_normal()) {
+            return Err(unresolved());
+        }
+    }
+    Ok(())
+}
+
+// Polygon and graze samples can land exactly on the start of a tiny
+// interval before a query reaches the disc winding test.
+pub fn check_sampling(topo: &Topology, id: FaceId) -> Result<(), CheckError> {
+    let face = topo.face(id)?;
+    if matches!(face.surface(), super::FaceSurface::Torus(t) if t.major_radius() > t.minor_radius())
+    {
+        for &wid in std::iter::once(&face.outer_wire()).chain(face.inner_wires()) {
+            if let [oe] = topo.wire(wid)?.edges()
+                && let EdgeCurve::NurbsCurve(curve) = topo.edge(oe.edge())?.curve()
+            {
+                check_intervals(curve)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Trim {
     fn read(topo: &Topology, id: FaceId, t: &ToroidalSurface) -> Result<Option<Self>, CheckError> {
         let face = topo.face(id)?;
@@ -251,6 +281,7 @@ impl Trim {
             poles_left = poles_left.checked_sub(n).ok_or_else(unresolved)?;
             work = work.checked_sub(n * p.pow(3)).ok_or_else(unresolved)?;
             curve.validate()?;
+            check_intervals(curve)?;
             let knots = curve.knots();
             // Continuous on the full domain. The active windows used by
             // blossom extraction also cover unclamped periodic splines.
@@ -426,9 +457,19 @@ fn nearby_point(
         }) {
             continue;
         }
+        // Evaluate the original span relative to the query. In world
+        // coordinates blending two different poles can round exactly
+        // onto the query. Charge the same convex-blend roundoff as in
+        // preparation, now at the scale of the query-relative poles.
+        let scale = window
+            .iter()
+            .map(|q| (*q - point).length())
+            .fold(0., f64::max);
+        let levels = (MAX_BISECTIONS + 1) * u32::try_from(p).ok()?;
+        let rounding = (128. + 8. * f64::from(levels)) * f64::EPSILON * scale;
         let controls = extract(curve, point, k, a, b).ok()?;
-        let mut stack = vec![(a, b, controls, 0)];
-        while let Some((lo, hi, net, depth)) = stack.pop() {
+        let mut stack = vec![(controls, 0)];
+        while let Some((net, depth)) = stack.pop() {
             let start = net[0].point;
             let radius = net
                 .iter()
@@ -437,18 +478,18 @@ fn nearby_point(
             if start.length() > radius + tolerance {
                 continue;
             }
-            let mid = lo.midpoint(hi);
-            let candidate = curve.evaluate(mid);
-            if (candidate - point).length() < tolerance {
-                return Some(candidate);
+            if depth >= MAX_BISECTIONS {
+                continue;
             }
-            if depth < MAX_BISECTIONS && lo < mid && mid < hi {
-                *left = left.checked_sub(1)?;
-                let (first, mut second) = bisect_controls(&net)?;
-                second.reverse();
-                stack.push((mid, hi, second, depth + 1));
-                stack.push((lo, mid, first, depth + 1));
+            *left = left.checked_sub(1)?;
+            let (first, mut second) = bisect_controls(&net)?;
+            let offset = first.last()?.point;
+            if offset.length() + rounding < tolerance {
+                return Some(point + offset);
             }
+            second.reverse();
+            stack.push((second, depth + 1));
+            stack.push((first, depth + 1));
         }
     }
     None
@@ -460,6 +501,7 @@ pub fn contact(
     topo: &Topology,
     id: FaceId,
     point: Point3,
+    query: Point3,
     tolerance: f64,
     error: CheckError,
 ) -> Result<Point3, CheckError> {
@@ -467,6 +509,18 @@ pub fn contact(
     {
         return Err(error);
     }
+    // Returning a world point costs up to half a spacing per axis.
+    // Two epsilons at its coordinate scale cover that reconstruction
+    // and the carrier foot's storage. Charge subtraction and the norm
+    // at the displacement scale, including an off-surface distance.
+    let magnitude = point.0.into_iter().map(f64::abs).fold(0., f64::max);
+    let rounding = 2. * f64::EPSILON * magnitude
+        + 16. * f64::EPSILON * ((query - point).length() + tolerance)
+        + f64::MIN_POSITIVE.sqrt();
+    if !rounding.is_finite() || rounding >= tolerance {
+        return Err(error);
+    }
+    let tolerance = tolerance - rounding;
     // Trim::read has already checked the full domains, positive weights,
     // total pole count and extraction cost for these discs.
     let face = topo.face(id)?;

@@ -110,6 +110,7 @@ impl BoundarySkeleton {
     pub fn build(topo: &Topology, faces: &[FaceId]) -> Result<Self, CheckError> {
         let mut ids: Vec<EdgeId> = Vec::new();
         for &fid in faces {
+            super::boundary::check_torus_sampling(topo, fid)?;
             let face = topo.face(fid)?;
             for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied())
             {

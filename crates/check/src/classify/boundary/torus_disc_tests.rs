@@ -171,3 +171,102 @@ fn unclamped_periodic_disc_checks_the_actual_endpoints() {
         }
     }
 }
+
+// Exercise a single trimmed face through the boundary pre-check and
+// distance APIs. The shell only collects the face. No parity vote on an
+// open shell can establish containment.
+fn check_contact(torus: &ToroidalSurface, curve: NurbsCurve, tol: f64, accepted: bool) {
+    use crate::classify::{PreparedSolid, is_point_on_boundary};
+    use crate::distance::{DistanceOptions, point_to_face_with_options};
+    use remus_topology::{shell::Shell, solid::Solid};
+
+    let q = torus.evaluate(0., 0.);
+    let mut topo = Topology::new();
+    let vertex = topo.add_vertex(Vertex::new(curve.control_points()[0], 1e-7));
+    let domain = curve.domain();
+    let mut edge = Edge::new(vertex, vertex, EdgeCurve::NurbsCurve(curve));
+    edge.set_trim(Some(domain));
+    let edge = topo.add_edge(edge);
+    for forward in [true, false] {
+        let wire = topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, forward)], true).unwrap());
+        let id = topo.add_face(Face::new(wire, vec![], FaceSurface::Torus(torus.clone())));
+        let shell = topo.add_shell(Shell::new(vec![id]).unwrap());
+        let solid = topo.add_solid(Solid::new(shell, vec![]));
+        assert!(surface_point_in_face(&topo, id, q).is_err());
+        let one_shot = is_point_on_boundary(&topo, solid, q, tol);
+        let prepared =
+            PreparedSolid::prepare(&topo, solid).and_then(|s| s.is_point_on_boundary(q, tol));
+        let options = DistanceOptions {
+            projection_tolerance: tol,
+        };
+        let distance = point_to_face_with_options(&topo, q, id, options);
+        if accepted {
+            assert!(one_shot.unwrap());
+            assert!(prepared.unwrap());
+            let (d, witness) = distance.unwrap().unwrap();
+            assert!(d < tol && (witness - q).length() < tol);
+        } else {
+            assert!(one_shot.is_err(), "{one_shot:?}");
+            assert!(prepared.is_err(), "{prepared:?}");
+            assert!(distance.is_err(), "{distance:?}");
+        }
+    }
+}
+
+#[test]
+fn a_world_midpoint_that_rounds_onto_the_query_is_not_proof_of_contact() {
+    let tol = 1e-9;
+    for (centre, spacing, accepted) in [
+        (0., 2_f64.powi(-32), true),
+        (2_f64.powi(20), 2_f64.powi(-32), true),
+        (2_f64.powi(30), 2_f64.powi(-22), false),
+    ] {
+        let t = ToroidalSurface::new(Point3::new(centre, centre, centre), 4., 1.).unwrap();
+        let q = t.evaluate(0., 0.);
+        let start = t.evaluate(0.0002, 0.);
+        let poles = vec![
+            start,
+            Point3::new(q.x(), centre + spacing, centre),
+            Point3::new(q.x(), centre, centre + spacing),
+            t.evaluate(0., 0.0002),
+            t.evaluate(0.0002, 0.0002),
+            start,
+        ];
+        // Relative y + z >= spacing on every segment. The midpoint of
+        // the second segment attains the lower bound spacing / sqrt(2).
+        for p in &poles {
+            let d = *p - q;
+            assert!(d.y() + d.z() >= spacing);
+        }
+        assert_eq!(spacing / std::f64::consts::SQRT_2 < tol, accepted);
+        let curve =
+            NurbsCurve::new(1, vec![0., 0., 1., 2., 3., 4., 5., 5.], poles, vec![1.; 6]).unwrap();
+        check_contact(&t, curve, tol, accepted);
+    }
+}
+
+#[test]
+fn contact_on_a_tiny_span_requires_a_normal_width_and_reciprocal() {
+    let t = ToroidalSurface::new(Point3::new(0., 0., 0.), 4., 1.).unwrap();
+    let start = t.evaluate(-0.0002, 0.0002);
+    let poles = vec![
+        start,
+        t.evaluate(-1e-4, 0.),
+        t.evaluate(1e-4, 0.),
+        t.evaluate(0.0002, 0.0002),
+        t.evaluate(0., 0.0003),
+        start,
+    ];
+    // The segment passes within 2.51e-8 of the query regardless of
+    // parametrization. The basis recurrence overflows on 1e-310.
+    for width in [1e-310, f64::MIN_POSITIVE, 1e-300, 1e-180, 1e-60] {
+        let curve = NurbsCurve::new(
+            1,
+            vec![-1., -1., 0., width, 1., 2., 3., 3.],
+            poles.clone(),
+            vec![1.; 6],
+        )
+        .unwrap();
+        check_contact(&t, curve, 1e-7, width.is_normal());
+    }
+}
