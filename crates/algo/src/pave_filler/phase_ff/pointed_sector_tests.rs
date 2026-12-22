@@ -281,6 +281,59 @@ fn weights_too_small_to_blend_prove_nothing() {
     assert!(clear > 0);
 }
 
+/// The start of a trim may stand by the end of a long span whose weights fall
+/// off along it. The blend that cuts it there rounds the light end's weight
+/// away or keeps it, and the start moves up to a quarter turn. A wall is
+/// clear of nothing where that is in doubt, and read as ever where it is not.
+#[test]
+fn weights_that_differ_too_much_to_blend_prove_nothing() {
+    use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_4, FRAC_PI_8, SQRT_2};
+    let q = FRAC_1_SQRT_2;
+    let poles = [
+        (1.0, 0.0),
+        (1.0, 1.0),
+        (0.0, 1.0),
+        (-1.0, 1.0),
+        (-1.0, 0.0),
+        (-1.0, -1.0),
+        (0.0, -1.0),
+        (SQRT_2 - 1.0, -1.0),
+        (q, -q),
+    ]
+    .map(|(x, y)| Point3::new(x, y, 0.0));
+    let step = 2_f64.powi(-48);
+    let trim = (-step, 63.0 * step);
+    let mut clear = 0;
+    for (spread, blends) in [(1.0, true), (1e3, true), (1e16, false), (1e40, false)] {
+        let mut knots = vec![-128.0; 3];
+        knots.extend([0.0, 21.0 * step, 42.0 * step].iter().flat_map(|&u| [u, u]));
+        knots.extend([trim.1; 3]);
+        let mut weights = vec![spread, q];
+        weights.extend([1.0, q, 1.0, q, 1.0, FRAC_PI_8.cos(), 1.0].map(|w| w / spread));
+        let rim = NurbsCurve::new(2, knots, poles.to_vec(), weights).unwrap();
+        for i in 0..64 {
+            let on = rim.evaluate(-128.0 + 2.0 * f64::from(i)) - Point3::new(0.0, 0.0, 0.0);
+            assert!((on.length() - 1.0).abs() < 1e-12, "no circle at {spread:e}");
+        }
+        let first = rim.evaluate(trim.0);
+        let from = first.y().atan2(first.x());
+        let (mut topo, _, wall) = pointed_sector(from, 7.0 * FRAC_PI_4 - from, 1, 0.0);
+        let trimmed = with_spline_rim(&mut topo, wall, &rim, trim);
+        for i in 0..40 {
+            let along = f64::from(i) / 40.0;
+            let got = proven(&topo, trimmed, along);
+            let want = if blends {
+                proven(&topo, wall, along)
+            } else {
+                [false; 3]
+            };
+            assert_eq!(got, want, "spread {spread:e}, at {along}");
+            clear += u32::from(got[0]);
+        }
+    }
+    assert!(clear > 0);
+}
+
 /// So far out that the coordinates are whole numbers, a wall of radius 5
 /// that runs all the way round has samples at a few angles only. The gap they
 /// seem to leave holds wall, so nothing is clear of it.

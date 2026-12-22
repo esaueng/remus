@@ -3429,21 +3429,22 @@ fn edges_leave_gap_free(
         | FaceSurface::Torus(_) => return false,
     };
     let zero = Point3::new(0.0, 0.0, 0.0);
-    // The angle of a point, unless its rounding could turn it noticeably.
-    let angle = |p: Point3| {
+    // The angle of a point known to within `off`, unless that and its
+    // rounding could turn it noticeably.
+    let angle = |p: Point3, off: f64| {
         let arm = p - origin;
         let from_axis = (arm - axis * arm.dot(axis)).length();
-        let rounding = 8.0 * f64::EPSILON * ((p - zero).length() + (origin - zero).length());
+        let rounding = 8.0 * f64::EPSILON * ((p - zero).length() + (origin - zero).length()) + off;
         (rounding < 1e-5 * from_axis).then(|| surface.project_point(p).map(|(u, _)| u))?
     };
     let free = (gap.1 - gap.0).rem_euclid(TAU);
-    let stays_out = |poles: &[Point3]| {
-        let Some(first) = poles.first().and_then(|&p| angle(p)) else {
+    let stays_out = |poles: &[Point3], off: f64| {
+        let Some(first) = poles.first().and_then(|&p| angle(p, off)) else {
             return false;
         };
         let (mut low, mut high) = (0.0_f64, 0.0_f64);
         for &pole in poles {
-            let Some(u) = angle(pole) else {
+            let Some(u) = angle(pole, off) else {
                 return false;
             };
             let turn = (u - first + PI).rem_euclid(TAU) - PI;
@@ -3457,7 +3458,7 @@ fn edges_leave_gap_free(
     let certain = |vertex| {
         topo.vertex(vertex).is_ok_and(|vertex| {
             let p = vertex.point();
-            crate::classifier::is_cone_apex(surface, p) || angle(p).is_some()
+            crate::classifier::is_cone_apex(surface, p) || angle(p, 0.0).is_some()
         })
     };
     let leaves_free = |edge| {
@@ -3467,13 +3468,26 @@ fn edges_leave_gap_free(
                 // Cutting the trim out blends poles by their weights, and
                 // weights at the ends of the number range round it off the
                 // curve.
-                let blends = |w: &f64| (1e-100..1e100).contains(w);
+                let weights = n.weights().iter();
+                let (light, heavy) = weights.fold((f64::INFINITY, 0.0_f64), |(low, high), &w| {
+                    (low.min(w), high.max(w))
+                });
+                if !(light > 1e-100 && heavy < 1e100) {
+                    return false;
+                }
+                // Up to twice the degree of blends follow one another. Each
+                // rounds by a few parts of the heaviest pole, which counts in
+                // full where the lightest is what is left.
+                let far = |p: &Point3| (*p - zero).length();
+                let far = n.control_points().iter().map(far).fold(0.0, f64::max);
+                let blends = 32 * n.degree();
+                #[allow(clippy::cast_precision_loss)]
+                let off = blends as f64 * f64::EPSILON * (heavy / light) * far;
                 let range = edge.strict_domain().ok();
-                let range = range.filter(|_| n.weights().iter().all(blends));
                 let kept = range.and_then(|range| crate::chart_trim::nurbs_span(n, range));
                 kept.is_some_and(|kept| {
                     let mut spans = kept.control_points().windows(kept.degree() + 1);
-                    spans.all(stays_out)
+                    spans.all(|poles| stays_out(poles, off))
                 })
             }
             EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => false,
