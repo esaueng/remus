@@ -4327,9 +4327,9 @@ fn xform_from_canonical_z(world_origin: Point3, axis: Vec3) -> remus_math::mat::
 
 /// A cut can split a blank's face, discard an open fragment of the tool
 /// and close the split with both halves of the original face. If the
-/// result has gained faces but its surfaces all look like copies of the
-/// blank's, test the material it kept. An unchanged bore or fillet on
-/// another side of the blank must not disable the test.
+/// result has more faces on one of the blank's carriers than the blank
+/// had, test the material it kept. A distant bore in the blank, or another
+/// component of the tool that cut its own hole, cannot vouch for this split.
 fn split_blank_keeps_tool(
     topo: &Topology,
     result: SolidId,
@@ -4338,6 +4338,8 @@ fn split_blank_keeps_tool(
     blank: &[FaceId],
     tol: remus_math::tolerance::Tolerance,
 ) -> bool {
+    use remus_check::classify::{ClassifyOptions, PointClassification, PreparedSolid};
+
     // A split copies the carrier. A short key keeps the scan linear even
     // on large blanks. A collision can only request an extra material
     // test, never establish either equality or overlap on its own.
@@ -4354,11 +4356,21 @@ fn split_blank_keeps_tool(
         };
         Some((std::mem::discriminant(s), key.map(f64::to_bits)))
     };
-    let carriers: HashSet<_> = blank.iter().filter_map(hint).collect();
-    if !faces
-        .iter()
-        .all(|id| hint(id).is_some_and(|p| carriers.contains(&p)))
-    {
+    let mut remaining = HashMap::default();
+    for key in blank.iter().filter_map(hint) {
+        *remaining.entry(key).or_insert(0_usize) += 1;
+    }
+    let mut split = false;
+    for key in faces.iter().filter_map(hint) {
+        if let Some(n) = remaining.get_mut(&key) {
+            if *n == 0 {
+                split = true;
+                break;
+            }
+            *n -= 1;
+        }
+    }
+    if !split {
         return false;
     }
     let (Ok(r_box), Ok(b_box)) = (
@@ -4369,7 +4381,45 @@ fn split_blank_keeps_tool(
     };
     // Test the result itself. Removing one of two separate parts can
     // legitimately leave only faces on planes of the original blank.
-    overlap_grid_witnesses_material(topo, result, tool, r_box, b_box, tol)
+    if overlap_grid_witnesses_material(topo, result, tool, r_box, b_box, tol) {
+        return true;
+    }
+    // A remote drill can space every probe in the combined box outside
+    // the piece that was dropped. Probe each piece on its own scale,
+    // against both complete solids (including their cavities). Prepare
+    // once per solid and avoid meshing a large assembly at a small
+    // component's deflection.
+    let parts = assembly::face_components(topo, tool);
+    if parts.len() < 2 {
+        return false;
+    }
+    let (Ok(kept), Ok(cutter)) = (
+        PreparedSolid::prepare(topo, result),
+        PreparedSolid::prepare(topo, tool),
+    ) else {
+        return false;
+    };
+    parts.iter().any(|faces| {
+        let Ok(part) = crate::measure::face_set_bounding_box(topo, faces) else {
+            return false;
+        };
+        let Some((step, mut points)) = overlap_grid(r_box, part, tol) else {
+            return false;
+        };
+        let opts = ClassifyOptions {
+            tolerance: 2. * step,
+            ..Default::default()
+        };
+        points.any(|p| {
+            matches!(
+                cutter.classify_point(p, &opts),
+                Ok(PointClassification::Inside)
+            ) && matches!(
+                kept.classify_point(p, &opts),
+                Ok(PointClassification::Inside)
+            )
+        })
+    })
 }
 
 /// Whether a GFA result still accounts for both operands.
@@ -4539,6 +4589,40 @@ fn overlap_grid_witnesses_material(
     b_box: remus_math::aabb::Aabb3,
     tol: remus_math::tolerance::Tolerance,
 ) -> bool {
+    let Some((deflection, mut points)) = overlap_grid(a_box, b_box, tol) else {
+        return false;
+    };
+    // Switch to the prepared ray classifier if this would need a mesh
+    // finer than one part in 1024 of a solid's diagonal. This caps mesh
+    // refinement even for a tiny overlap with a large curved solid.
+    let classifier = |solid, bounds: remus_math::aabb::Aabb3| {
+        let analytic = deflection < (bounds.max - bounds.min).length() / 1024.;
+        let mut probe =
+            crate::classify::RobustClassifier::new(topo, solid, deflection, 2. * deflection);
+        move |p| {
+            if analytic {
+                probe.fallback_ray_cast(p)
+            } else {
+                probe.classify(p)
+            }
+        }
+    };
+    let mut in_a = classifier(a, a_box);
+    let mut in_b = classifier(b, b_box);
+    points.any(|p| {
+        matches!(in_b(p), Ok(crate::classify::PointClassification::Inside))
+            && matches!(in_a(p), Ok(crate::classify::PointClassification::Inside))
+    })
+}
+
+/// Deflection and probe points in the overlap. The witnesses are spaced
+/// over this region. Both margins must follow that spacing, or a large
+/// blank hides an entire small tool.
+fn overlap_grid(
+    a_box: remus_math::aabb::Aabb3,
+    b_box: remus_math::aabb::Aabb3,
+    tol: remus_math::tolerance::Tolerance,
+) -> Option<(f64, impl Iterator<Item = Point3>)> {
     let lo = Point3::new(
         a_box.min.x().max(b_box.min.x()),
         a_box.min.y().max(b_box.min.y()),
@@ -4551,42 +4635,20 @@ fn overlap_grid_witnesses_material(
     );
     let extent = hi - lo;
     if extent.x() <= tol.linear || extent.y() <= tol.linear || extent.z() <= tol.linear {
-        return false;
+        return None;
     }
-    // A fixed 0.1 mesh can put an entire small tool inside the two-chord
-    // boundary margin. Limit each deflection by that solid's own size,
-    // so a tiny overlap does not force a fine mesh over a large blank.
-    let usual = probe_deflection(extent.length());
-    let classifier = |solid, bounds: remus_math::aabb::Aabb3| {
-        let size = (bounds.max - bounds.min).length();
-        let deflection = usual.min(size / 128.).max(tol.linear);
-        crate::classify::RobustClassifier::new(topo, solid, deflection, 2. * deflection)
-    };
-    let mut in_a = classifier(a, a_box);
-    let mut in_b = classifier(b, b_box);
-    #[allow(clippy::cast_precision_loss)]
-    let at = |i: usize| (i as f64 + 0.5) / OVERLAP_GRID as f64;
-    for i in 0..OVERLAP_GRID {
-        for j in 0..OVERLAP_GRID {
-            for k in 0..OVERLAP_GRID {
-                let p = Point3::new(
-                    extent.x().mul_add(at(i), lo.x()),
-                    extent.y().mul_add(at(j), lo.y()),
-                    extent.z().mul_add(at(k), lo.z()),
-                );
-                if matches!(
-                    in_b.classify(p),
-                    Ok(crate::classify::PointClassification::Inside)
-                ) && matches!(
-                    in_a.classify(p),
-                    Ok(crate::classify::PointClassification::Inside)
-                ) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    let span = extent.length();
+    let deflection = probe_deflection(span).min(span / 128.).max(tol.linear);
+    let points = (0..OVERLAP_GRID.pow(3)).map(move |index| {
+        #[allow(clippy::cast_precision_loss)]
+        let at = |n: usize| ((n % OVERLAP_GRID) as f64 + 0.5) / OVERLAP_GRID as f64;
+        Point3::new(
+            extent.x().mul_add(at(index / OVERLAP_GRID.pow(2)), lo.x()),
+            extent.y().mul_add(at(index / OVERLAP_GRID), lo.y()),
+            extent.z().mul_add(at(index), lo.z()),
+        )
+    });
+    Some((deflection, points))
 }
 
 /// Whether a GFA result stays inside the space its operands allow it.

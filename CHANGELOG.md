@@ -33,11 +33,13 @@ repository. The
   also split the box face and silently leave the whole box intact. The
   exact path now checks trims on periodic spline walls and looks for
   retained tool material when a cut adds faces that appear to reuse the
-  blank's surfaces. The check also runs on small parts and blanks with
-  unrelated holes. Sampling can miss defects between probes. The
-  operation also refuses an exact result when a plane loses a spline
-  section and assembly discards an open shell fragment. The selected
-  fallback policy still applies.
+  blank's surfaces. The check follows the size of the overlap, even
+  for a small tool on a large blank. It checks separate tool components
+  against the whole result, so a remote bore cannot hide a missed cut.
+  Sampling can miss defects between probes. The operation also refuses
+  an exact result when a plane loses a spline section and assembly
+  discards an open shell fragment. The selected fallback policy still
+  applies.
 
 * **Box and sphere cuts (#2305).** When a sphere cuts through the sides
   of a box just below its top, the exact cut now keeps the four small
