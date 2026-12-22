@@ -14,7 +14,7 @@ use remus_topology::face::FaceId;
 use remus_topology::vertex::Vertex;
 use remus_topology::wire::{OrientedEdge, Wire};
 
-use super::build_boundary_plan;
+use super::{OpenArcEnds, build_boundary_plan, compare_places};
 use crate::tessellate::mesh_audit::audit_display_mesh;
 use crate::tessellate::pool_index::test_hooks::with_fallback;
 
@@ -153,6 +153,104 @@ fn a_contact_that_rounds_onto_the_end_stays_before_it() {
                 assert_eq!(points[points.len() - 2..], [near, end]);
             }
         }
+    }
+}
+
+/// Points within the rounding of an angle of a radius 5e10 arc's end. Their
+/// angles cannot tell which side of the vertex they lie on, up to 1e-4 away,
+/// but their positions can. Keep exactly the ones on the arc, beside that end,
+/// whichever order the pool holds them in and either way round. The angular
+/// deduplication still keeps one of two such contacts, always the same one.
+#[test]
+fn contacts_within_the_rounding_of_an_end_are_placed_by_position() {
+    let radius = 5e10;
+    let almost_full = 6.283_185_307_179_582;
+    // Start, end, points at these angles, the one kept, whether at the start.
+    let cases: [(f64, f64, &[f64], Option<f64>, bool); 5] = [
+        (0., 2., &[-2e-15, 4e-15], Some(4e-15), true),
+        (-2., 0., &[2e-15], None, false),
+        (0., almost_full, &[-1e-15], None, false),
+        (0., almost_full, &[-1e-15, 2e-15], Some(2e-15), true),
+        (-2., 0., &[-4e-17, -9e-17, 1e-15], Some(-9e-17), false),
+    ];
+    for (start, end, extra, kept, at_start) in cases {
+        for (mirror, backwards) in [(1., false), (1., true), (-1., false), (-1., true)] {
+            let mut t = Topology::new();
+            let c = Circle3D::new(Point3::new(0., 0., 0.), Vec3::new(0., 0., 1.), radius).unwrap();
+            let mut add = |p| t.add_vertex(Vertex::new(p, 1e-7));
+            let [first, last] = [start, end].map(|u| add(c.evaluate(mirror * u)));
+            let hub = add(Point3::new(0.3 * radius, 0.3 * radius, 0.));
+            let mut extra: Vec<_> = extra.iter().map(|u| add(c.evaluate(mirror * u))).collect();
+            if backwards {
+                extra.reverse();
+            }
+            let kept = kept.map(|u| c.evaluate(mirror * u));
+            let mut arc = Edge::new(first, last, EdgeCurve::Circle(c));
+            arc.set_trim(Some((mirror * start, mirror * end)));
+            let arc = t.add_edge(arc).index();
+            let mut edges = vec![arc];
+            for v in extra {
+                edges.push(t.add_edge(Edge::new(v, hub, EdgeCurve::Line)).index());
+            }
+            for scan in [false, true] {
+                let (plan, _) = with_fallback(Some(scan), || {
+                    build_boundary_plan(
+                        &t,
+                        &BTreeMap::<usize, Vec<FaceId>>::new(),
+                        &[],
+                        &edges,
+                        None,
+                        0.01 * radius,
+                        0.35,
+                        false,
+                        None,
+                    )
+                    .unwrap()
+                });
+                let points: Vec<_> = plan
+                    .ordered_chain(arc, true)
+                    .unwrap()
+                    .iter()
+                    .map(|&i| plan.merged.positions[i as usize])
+                    .collect();
+                let tag = format!("{start}..{end} mirror {mirror} backwards {backwards}");
+                let sampled = plan.edge_points[&arc].len();
+                assert_eq!(points.len(), sampled + usize::from(kept.is_some()), "{tag}");
+                if let Some(kept) = kept {
+                    let at = if at_start { 1 } else { points.len() - 2 };
+                    assert_eq!(points[at], kept, "{tag}");
+                }
+            }
+        }
+    }
+}
+
+/// A contact and a seam split just before the end keep their order along the
+/// arc though both angles round onto the end, and so do two past the start.
+#[test]
+fn places_beside_an_end_keep_their_order_along_the_arc() {
+    let c = Circle3D::new(Point3::new(0., 0., 0.), Vec3::new(0., 0., 1.), 5e10).unwrap();
+    for sign in [1., -1.] {
+        let ends = |start: f64, end: f64| OpenArcEnds {
+            start: (c.evaluate(sign * start), c.tangent(sign * start) * sign),
+            end: (c.evaluate(sign * end), c.tangent(sign * end) * sign),
+            span: end - start,
+        };
+        let point = |length: f64| c.evaluate(sign * length / 5e10);
+        let arc = ends(-2., 0.);
+        let [contact, seam] = [-5.4e-6, -4e-6].map(|s| arc.place(2., point(s)).unwrap());
+        assert!(compare_places(contact, seam).is_lt());
+        assert!(compare_places(arc.place(1.9, point(-5e9)).unwrap(), contact).is_lt());
+        assert_eq!(arc.place(2., point(1e-4)), None);
+        let arc = ends(0., 2.);
+        let [near, far] = [2e-6, 5e-6].map(|s| arc.place(0., point(s)).unwrap());
+        assert!(compare_places(near, far).is_lt());
+        assert_eq!(arc.place(0., point(-1e-4)), None);
+        // An arc shorter than the rounding holds only what lies between its
+        // vertices.
+        let arc = ends(0., 1e-15);
+        let inside = [-1e-5, 2e-5, 6e-5].map(|s| arc.place(0., point(s)).is_some());
+        assert_eq!(inside, [false, true, false]);
     }
 }
 

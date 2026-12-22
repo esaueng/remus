@@ -2064,6 +2064,11 @@ fn build_boundary_plan(
             };
             let progress =
                 |angle: f64| ((angle - phase) * span.signum()).rem_euclid(std::f64::consts::TAU);
+            let ends = OpenArcEnds {
+                start: (start_pos, circle.tangent(start) * span.signum()),
+                end: (end_pos, circle.tangent(end) * span.signum()),
+                span: span.abs(),
+            };
             let range = (!is_closed).then_some((
                 phase.min(phase + span) - 1e-8,
                 phase.max(phase + span) + 1e-8,
@@ -2077,7 +2082,7 @@ fn build_boundary_plan(
             #[allow(clippy::cast_possible_truncation)]
             let candidates: Vec<u32> =
                 candidates.unwrap_or_else(|| (0..plan.merged.positions.len() as u32).collect());
-            let mut insertions: Vec<(f64, u32)> = Vec::new();
+            let mut insertions: Vec<(ArcPlace, u32)> = Vec::new();
             #[cfg(test)]
             SCAN_VISITS.with(|visits| visits.set(visits.get() + candidates.len()));
             for gid32 in candidates {
@@ -2098,24 +2103,14 @@ fn build_boundary_plan(
                     continue;
                 }
                 let key = if is_closed {
-                    t
-                } else {
+                    (t, 0.0)
+                } else if let Some(place) = ends.place(progress(t), *pos) {
                     // Only split the interior. The angular padding on the
                     // index walk can reach past a vertex by more than the
-                    // linear weld tolerance on a large circle. The angle
-                    // itself rounds by a few units. When those exceed the
-                    // endpoint exclusion above, the angle cannot place a
-                    // contact on either side of the vertex. Keep it then,
-                    // next to that end.
-                    let rounding = 4.0 * f64::EPSILON * std::f64::consts::TAU;
-                    let offset = progress(t);
-                    if offset <= span.abs() + rounding {
-                        offset.min(span.abs())
-                    } else if offset >= std::f64::consts::TAU - rounding {
-                        0.0
-                    } else {
-                        continue;
-                    }
+                    // linear weld tolerance on a large circle.
+                    place
+                } else {
+                    continue;
                 };
                 if !circle_owners.apart(edge_idx, gid32, dist, tol_linear) {
                     insertions.push((key, gid32));
@@ -2126,8 +2121,8 @@ fn build_boundary_plan(
                 continue;
             }
 
-            insertions.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
-            insertions.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-8);
+            insertions.compact_sort_by(|a, b| compare_places(a.0, b.0));
+            insertions.dedup_by(|a, b| (a.0.0 - b.0.0).abs() < 1e-8);
 
             plan.metrics.contact_circle_insertions += insertions.len();
             if !is_closed {
@@ -2138,13 +2133,19 @@ fn build_boundary_plan(
                 let mut refined = Vec::with_capacity(existing_gids_vec.len() + insertions.len());
                 let mut contacts = insertions.into_iter().peekable();
                 for (i, &gid) in existing_gids_vec.iter().enumerate() {
-                    let offset = params[i].map_or_else(
-                        || progress(circle.project(plan.merged.positions[gid as usize])),
-                        |t| (t - start).abs(),
+                    let place = params[i].map_or_else(
+                        || {
+                            let pos = plan.merged.positions[gid as usize];
+                            let offset = progress(circle.project(pos));
+                            ends.place(offset, pos).unwrap_or((offset, 0.0))
+                        },
+                        |t| ((t - start).abs(), 0.0),
                     );
                     // Nothing follows the end vertex.
                     let at_end = i > 0 && i + 1 == existing_gids_vec.len();
-                    while let Some((_, id)) = contacts.next_if(|&(at, _)| at_end || at < offset) {
+                    while let Some((_, id)) =
+                        contacts.next_if(|&(at, _)| at_end || compare_places(at, place).is_lt())
+                    {
                         refined.push(id);
                     }
                     refined.push(gid);
@@ -2161,7 +2162,7 @@ fn build_boundary_plan(
                     (circle.project(pos), gid)
                 })
                 .collect();
-            all_with_t.extend(insertions);
+            all_with_t.extend(insertions.into_iter().map(|((t, _), gid)| (t, gid)));
             all_with_t.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut seen_gids = DetHashSet::default();
             all_with_t.retain(|(_, gid)| seen_gids.insert(*gid));
@@ -2172,6 +2173,55 @@ fn build_boundary_plan(
     }
 
     Ok(plan)
+}
+
+/// Where a point lies along an open arc: its angular progress from the
+/// start, then, where that rounds onto an end, its signed length from the
+/// end's vertex along the arc.
+type ArcPlace = (f64, f64);
+
+fn compare_places(a: ArcPlace, b: ArcPlace) -> std::cmp::Ordering {
+    a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
+}
+
+/// The vertices of a directed open arc, each with the unit tangent there
+/// in the direction of travel, and the angle between them.
+struct OpenArcEnds {
+    start: (Point3, Vec3),
+    end: (Point3, Vec3),
+    span: f64,
+}
+
+impl OpenArcEnds {
+    /// Place a point on the arc's circle at angular progress `offset`, or
+    /// `None` when it lies outside the arc.
+    ///
+    /// An angle rounds by a few units in the last place, 1e-4 on a radius of
+    /// 5e10, so within that of a vertex it cannot say on which side of it the
+    /// point lies. The difference of two nearby points can.
+    fn place(&self, offset: f64, pos: Point3) -> Option<ArcPlace> {
+        use std::f64::consts::{PI, TAU};
+        let rounding = 4.0 * f64::EPSILON * TAU;
+        let at_start = offset <= rounding || offset >= TAU - rounding;
+        let at_end = (offset - self.span).abs() <= rounding;
+        let past_start = (pos - self.start.0).dot(self.start.1);
+        let past_end = (pos - self.end.0).dot(self.end.1);
+        let (after, before) = (past_start > 0.0, past_end < 0.0);
+        let inside = match (at_start, at_end) {
+            (false, false) => return (offset < self.span).then_some((offset, 0.0)),
+            (true, false) => after,
+            (false, true) => before,
+            // The ends meet across the gap of an almost full turn, or
+            // across the arc itself when it is shorter than the rounding.
+            (true, true) if self.span > PI => after || before,
+            (true, true) => after && before,
+        };
+        inside.then_some(if at_end && before {
+            (self.span, past_end)
+        } else {
+            (0.0, past_start)
+        })
+    }
 }
 
 /// The circle edges each pool sample was sampled on, so the contact
