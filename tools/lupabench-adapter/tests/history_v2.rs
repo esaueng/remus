@@ -492,15 +492,19 @@ fn a_flat_wall_far_from_the_origin_is_still_one_face() {
 #[test]
 fn a_bend_is_no_less_a_bend_far_from_the_origin() {
     // Far out along the walls, or along the edge between them, nothing is
-    // rounded across them. Far out across them a coordinate is rounded by
-    // 5e-7, a tenth of the bend.
-    let bent = polygon(&[
-        [0.0, 0.0],
-        [200.0, 0.0],
-        [200.0, 100.000_005],
-        [100.0, 100.0],
-        [0.0, 100.0],
-    ]);
+    // rounded across them. Far out across them neighbouring coordinates are
+    // 4.8e-7 apart, too little to straighten either bend: the short piece's
+    // end is 7.4e-7 off the line through the other two.
+    let bent = |at: f64, end: f64| {
+        polygon(&[
+            [0.0, 0.0],
+            [200.0, 0.0],
+            [200.0, end],
+            [at, 100.0],
+            [0.0, 100.0],
+        ])
+    };
+    let (even, uneven) = (bent(100.0, 100.000_005), bent(10.0, 100.000_015));
     // Two arcs that carry on from each other at (0, 0), of radii 8e-7 apart:
     // 1.4e-6 apart by the end of the arc.
     let radii = [100.0, 100.000_000_8];
@@ -518,9 +522,10 @@ fn a_bend_is_no_less_a_bend_far_from_the_origin() {
     let far = 4e9;
     let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     for (outer, at, origin) in [
-        (&bent, [100.0, 100.0], [far, 0.0, 0.0]),
-        (&bent, [100.0, 100.0], [0.0, far, 0.0]),
-        (&bent, [100.0, 100.0], [0.0, 0.0, far]),
+        (&even, [100.0, 100.0], [far, 0.0, 0.0]),
+        (&even, [100.0, 100.0], [0.0, far, 0.0]),
+        (&even, [100.0, 100.0], [0.0, 0.0, far]),
+        (&uneven, [10.0, 100.0], [0.0, far, 0.0]),
         (&round, [0.0, 0.0], [0.0, 0.0, far]),
     ] {
         let point = [origin[0] + at[0], origin[1] + at[1], origin[2] + 10.0];

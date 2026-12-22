@@ -301,8 +301,8 @@ fn carrier(surface: &FaceSurface) -> Option<FaceSurface> {
     }
 }
 
-/// How far `q` lies from `surface`, which passes through `p`, and how much of
-/// that one rounding of the coordinates of `q` can account for.
+/// How far `q` lies from `surface`, which passes through `p`, and how far
+/// apart the neighbouring values of its coordinates put points there.
 fn off(surface: &FaceSurface, p: Point3, q: Point3) -> Option<(f64, f64)> {
     let (on, normal) = if let FaceSurface::Plane { normal, .. } = surface {
         // From a point of the plane and not from the origin, whose distance
@@ -320,8 +320,9 @@ fn off(surface: &FaceSurface, p: Point3, q: Point3) -> Option<(f64, f64)> {
         (normal.y(), q.y()),
         (normal.z(), q.z()),
     ];
-    let rounding: f64 = across.iter().map(|(n, c)| (n * c).abs()).sum();
-    Some(((q - on).dot(normal).abs(), f64::EPSILON * rounding))
+    let step = |c: f64| c.abs().next_up() - c.abs();
+    let spacing = across.iter().map(|&(n, c)| n.abs() * step(c)).sum();
+    Some(((q - on).dot(normal).abs(), spacing))
 }
 
 /// Points along the whole boundary of `face`.
@@ -378,12 +379,14 @@ fn one_surface(topo: &Topology, a: FaceId, b: FaceId, piece: &Piece) -> Result<b
     let along = piece.tangent(topo, 0.5)?;
     let away = |q: Point3| (q - p).cross(along).length();
     let lies_on = |face: &[Point3], surface: &FaceSurface, own: &[Point3]| {
-        // One rounding of the point, and one of the surface, which grows as
-        // the surface is carried on past the face it was made for.
+        // Every point is rounded by up to half the spacing: `q`, and the two
+        // that set the slope of the surface, whose share grows as it is
+        // carried on past the face it was made for. More than that no
+        // rounding of one flat wall can explain.
         let width = own.iter().map(|&q| away(q)).fold(TIE, f64::max);
         face.iter().all(|&q| {
             off(surface, p, q)
-                .is_some_and(|(off, rounding)| off <= rounding.mul_add(1.0 + away(q) / width, TIE))
+                .is_some_and(|(off, spacing)| off <= spacing.mul_add(1.0 + away(q) / width, TIE))
         })
     };
     Ok(lies_on(&qa, &sb, &qb) && lies_on(&qb, &sa, &qa))
