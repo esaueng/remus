@@ -107,6 +107,7 @@ fn certified_empty(topo: &Topology, op: BooleanOp, a: SolidId, b: SolidId, tol: 
     match op {
         BooleanOp::Intersect => {
             super::separation::interiors_meet_within_rounding(topo, a, b, envelope)
+                && !generator::crosses_coordinate_face(topo, a, b, tol)
         }
         BooleanOp::Cut => super::separation::inside_within_rounding(topo, a, b, envelope),
         BooleanOp::Fuse => false,

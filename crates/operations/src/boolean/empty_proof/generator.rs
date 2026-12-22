@@ -2,8 +2,9 @@
 //! On this contact the splitter can select spurious faces. No evidence
 //! from that selection (or its failure) enters the proof.
 use remus_algo::classifier::AnalyticClassifier;
+use remus_math::curves::Circle3D;
 use remus_math::tolerance::Tolerance;
-use remus_math::vec::Point3;
+use remus_math::vec::{Point3, Vec3};
 use remus_topology::edge::EdgeCurve;
 use remus_topology::explorer::{solid_edges, solid_faces, solid_vertices};
 use remus_topology::face::FaceSurface;
@@ -24,80 +25,159 @@ pub(in crate::boolean) fn assess(
     [a, b]: [SolidId; 2],
     [ca, cb]: [Option<&AnalyticClassifier>; 2],
     tol: Tolerance,
-    probe: bool,
 ) -> Support {
     use AnalyticClassifier::{Box, ConvexAnalytic, ConvexPolyhedron};
     let (poly, cone, cp, cc) = match (ca, cb) {
-        (Some(p @ (Box { .. } | ConvexPolyhedron { .. })), Some(c @ ConvexAnalytic { .. })) => {
-            (a, b, p, c)
-        }
-        (Some(c @ ConvexAnalytic { .. }), Some(p @ (Box { .. } | ConvexPolyhedron { .. }))) => {
-            (b, a, p, c)
-        }
+        (
+            Some(p @ (Box { .. } | ConvexPolyhedron { .. })),
+            c @ (Some(ConvexAnalytic { .. }) | None),
+        ) => (a, b, p, c),
+        (
+            c @ (Some(ConvexAnalytic { .. }) | None),
+            Some(p @ (Box { .. } | ConvexPolyhedron { .. })),
+        ) => (b, a, p, c),
         _ => return Support::Other,
     };
-    // The pointed cone's classifier has a single cap. Require the actual
-    // full turn, doubled generator, apex and cap on the carrier, and a
-    // closed all-line planar operand. Neither classifier is itself a bound.
-    let ConvexAnalytic {
-        planes,
-        cylinders,
-        cones,
-    } = cc
-    else {
+    // Withhold the box contact margin independently of qualification.
+    // The classifier can decline a cone placed far along a coordinate
+    // axis. That must not turn a possible thin wedge into an empty result.
+    let Some(near) = near_box_generator(topo, cone, tol.linear) else {
         return Support::Other;
     };
-    if planes.len() != 1 || !cylinders.is_empty() || cones.len() != 1 {
-        return Support::Other;
-    }
-    // Custom budgets and cancellation retain the pipeline's resource
-    // checks, including on a shallow overlap inside the box margin.
-    if !probe
-        || !qualified_convex_container(topo, cone, cc)
-        || !qualified_convex_container(topo, poly, cp)
+    // Only a qualified cone can prove emptiness. Require the actual full
+    // turn, doubled generator, apex and cap on the carrier, and a closed
+    // all-line planar operand. Neither classifier is itself a bound.
+    if cc.is_some_and(|c| qualified_convex_container(topo, cone, c))
+        && qualified_convex_container(topo, poly, cp)
+        && generator_plane(topo, poly, cone, tol) == Some(true)
     {
-        return Support::Unresolved;
-    }
-    match generator_plane(topo, poly, cone, tol) {
-        Some(Support::Other) => Support::Other,
-        Some(Support::Empty)
-            if separation::interiors_meet_within_rounding(
-                topo,
-                poly,
-                cone,
-                super::ENVELOPE * tol.linear,
-            ) =>
-        {
-            Support::Empty
-        }
-        _ => Support::Unresolved,
+        Support::Empty
+    } else if near {
+        Support::Unresolved
+    } else {
+        Support::Other
     }
 }
 
-fn generator_plane(
+/// For withholding a shortcut only. These two faces alone cannot qualify
+/// the trim, shell or any positive proof of separation.
+fn apex_and_rim(topo: &Topology, solid: SolidId) -> Option<(Point3, &Circle3D)> {
+    let shell = topo.shell(topo.solid(solid).ok()?.outer_shell()).ok()?;
+    let &[a, b] = shell.faces() else {
+        return None;
+    };
+    let (a, b) = (topo.face(a).ok()?, topo.face(b).ok()?);
+    let (wall, cap) = match (a.surface(), b.surface()) {
+        (FaceSurface::Cone(w), FaceSurface::Plane { .. }) => (w, b),
+        (FaceSurface::Plane { .. }, FaceSurface::Cone(w)) => (w, a),
+        _ => return None,
+    };
+    let [edge] = topo.wire(cap.outer_wire()).ok()?.edges() else {
+        return None;
+    };
+    let EdgeCurve::Circle(rim) = topo.edge(edge.edge()).ok()?.curve() else {
+        return None;
+    };
+    Some((wall.apex(), rim))
+}
+
+/// If the apex and a disk extreme both fit in the box contact band,
+/// their projections differ by at most twice its width. Read the actual
+/// rim, including the rounding of its placement.
+fn near_box_generator(topo: &Topology, solid: SolidId, linear: f64) -> Option<bool> {
+    let (apex, rim) = apex_and_rim(topo, solid)?;
+    let offset = rim.center() - apex;
+    let world = (apex - Point3::new(0., 0., 0.)).length();
+    let margin = 2. * linear + 32. * f64::EPSILON * (world + offset.length() + rim.radius());
+    Some((0..3).any(|i| {
+        let radial = rim.u_axis().0[i].hypot(rim.v_axis().0[i]);
+        let rise = offset.0[i].abs() - rim.radius() * radial;
+        !rise.is_finite() || rise.abs() <= margin
+    }))
+}
+
+/// Even after an empty face selection, a sideways translation must not
+/// let the general certificate's world-coordinate rounding hide a locally
+/// resolved penetration. Only veto a reading near a coordinate face where
+/// both ends of the generator are in the contact band.
+pub(super) fn crosses_coordinate_face(
     topo: &Topology,
-    poly: SolidId,
-    cone: SolidId,
+    a: SolidId,
+    b: SolidId,
     tol: Tolerance,
-) -> Option<Support> {
+) -> bool {
+    [(a, b), (b, a)]
+        .into_iter()
+        .any(|(cone, poly)| coordinate_intrusion(topo, cone, poly, tol) == Some(true))
+}
+
+fn coordinate_intrusion(
+    topo: &Topology,
+    cone: SolidId,
+    poly: SolidId,
+    tol: Tolerance,
+) -> Option<bool> {
+    use remus_algo::classifier::try_build_analytic_classifier_with_tolerance;
+    let (apex, rim) = apex_and_rim(topo, cone)?;
+    if !matches!(
+        try_build_analytic_classifier_with_tolerance(topo, poly, tol)?,
+        AnalyticClassifier::Box { .. } | AnalyticClassifier::ConvexPolyhedron { .. }
+    ) {
+        return None;
+    }
+    let offset = rim.center() - apex;
+    let local = 8. * f64::EPSILON * offset.length().hypot(rim.radius());
+    for id in solid_faces(topo, poly).ok()? {
+        let FaceSurface::Plane { normal: n, d } = topo.face(id).ok()?.surface() else {
+            return None;
+        };
+        if coordinate_axis(*n) {
+            let tip = n.dot(apex - Point3::new(0., 0., 0.)) - d;
+            let disk = tip + rim_rise(*n, offset, rim);
+            if tip.abs() <= tol.linear && disk.abs() <= tol.linear && tip.min(disk) < -local {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
+}
+
+fn rim_rise(n: Vec3, offset: Vec3, rim: &Circle3D) -> f64 {
+    n.dot(offset) - rim.radius() * n.dot(rim.u_axis()).hypot(n.dot(rim.v_axis()))
+}
+
+/// Validate domains and report whether an edge has a loose stated tolerance.
+fn check_edges(topo: &Topology, solid: SolidId, tol: Tolerance) -> Option<bool> {
+    let mut loose = false;
+    for id in solid_edges(topo, solid).ok()? {
+        let e = topo.edge(id).ok()?;
+        e.strict_domain().ok()?;
+        // Stated edge uncertainty does not move an endpoint. As in
+        // the material certificate, charge actual displacement, never
+        // add the stated value to the contact band. Decline edges at
+        // visualization-grade tolerance or worse.
+        if !(0.0..Tolerance::loose().linear).contains(&e.tolerance().unwrap_or(0.)) {
+            return None;
+        }
+        loose |= e.tolerance().unwrap_or(0.) > tol.linear;
+        for v in [e.start(), e.end()] {
+            if !(0.0..=tol.linear).contains(&topo.vertex(v).ok()?.tolerance()) {
+                return None;
+            }
+        }
+    }
+    Some(loose)
+}
+
+// No coupled solve, marching, or vertex-pair search: the work budgets
+// do not count these support evaluations. The enclosing transaction
+// polls cancellation before and after, as for other analytic shortcuts.
+fn generator_plane(topo: &Topology, poly: SolidId, cone: SolidId, tol: Tolerance) -> Option<bool> {
+    let mut loose = false;
     let mut wall = None;
     let mut rim = None;
     for solid in [cone, poly] {
-        for id in solid_edges(topo, solid).ok()? {
-            let e = topo.edge(id).ok()?;
-            let (start, end) = e.strict_domain().ok()?;
-            if !(0.0..=tol.linear).contains(&e.tolerance().unwrap_or(0.)) {
-                return None;
-            }
-            for v in [e.start(), e.end()] {
-                if !(0.0..=tol.linear).contains(&topo.vertex(v).ok()?.tolerance()) {
-                    return None;
-                }
-            }
-            if let EdgeCurve::Circle(c) = e.curve() {
-                rim = Some((c, start, end, topo.vertex(e.start()).ok()?.point()));
-            }
-        }
+        loose |= check_edges(topo, solid, tol)?;
         for id in solid_faces(topo, solid).ok()? {
             let face = topo.face(id).ok()?;
             validate_face_loops(topo, id).ok()?;
@@ -107,7 +187,13 @@ fn generator_plane(
             }
         }
     }
-
+    for id in solid_edges(topo, cone).ok()? {
+        let edge = topo.edge(id).ok()?;
+        if let EdgeCurve::Circle(c) = edge.curve() {
+            let (start, end) = edge.strict_domain().ok()?;
+            rim = Some((c, start, end, topo.vertex(edge.start()).ok()?.point()));
+        }
+    }
     let wall = wall?;
     let (rim, start, end, anchor) = rim?;
     let apex = wall.apex();
@@ -115,10 +201,6 @@ fn generator_plane(
     let (sin, cos) = wall.half_angle().sin_cos();
     let offset = rim.center() - apex;
     let slant = offset.length().hypot(rim.radius());
-    // Narrow the general support certificate to the rounding of placing
-    // these endpoints: two translated points and the local projections
-    // across a slant. This is only a filter. The support certificate in
-    // assess charges measured deviations and caps total rounding.
     let origin = Point3::new(0., 0., 0.);
     let world = (apex - origin).length();
     let round = f64::EPSILON * (8. * slant + 2. * world);
@@ -129,7 +211,9 @@ fn generator_plane(
     {
         return None;
     }
+
     let vertices = solid_vertices(topo, poly).ok()?;
+    let mut trials = 0;
     for id in solid_faces(topo, poly).ok()? {
         let FaceSurface::Plane { normal: n, d } = topo.face(id).ok()?.surface() else {
             return None;
@@ -137,35 +221,69 @@ fn generator_plane(
         // A unit generator has minimum projection sin(a) n.k - cos(a)
         // |n x k|. Check the stored rim too, using its own two axes.
         let slope = sin * n.dot(k) - cos * n.cross(k).length();
-        let rise = n.dot(offset) - rim.radius() * n.dot(rim.u_axis()).hypot(n.dot(rim.v_axis()));
-        if slope.abs() > 16. * f64::EPSILON {
-            continue;
-        }
+        let rise = rim_rise(*n, offset, rim);
         if !((n.length_squared() - 1.).abs() <= 16. * f64::EPSILON
-            && slope.is_finite()
+            && slope.abs() <= 16. * f64::EPSILON
             && rise.abs() <= round
             && n.dot(apex - origin) - d >= -round)
         {
+            continue;
+        }
+        // Several planes can be parallel to generators. Only one needs
+        // to support the operands. Bound the number of whole hull scans.
+        trials += 1;
+        if trials > 32 || vertices.is_empty() {
             return None;
         }
-        // The entire cone is the hull of the apex and disk. Every point
-        // of the other operand lies in the hull of its line endpoints.
-        // Try one candidate only, keeping this scan linear in the boundary.
-        let limit = rise.min(0.).min(slope * slant) + round;
-        return Some(
-            if !vertices.is_empty()
-                && vertices.iter().all(|&v| {
+        let mut high = f64::NEG_INFINITY;
+        for &v in &vertices {
+            let h = n.dot(topo.vertex(v).ok()?.point() - apex);
+            if !h.is_finite() {
+                return None;
+            }
+            high = high.max(h);
+        }
+        if high > rise.min(0.).min(slope * slant) + round {
+            continue;
+        }
+        // On a coordinate axis, translation perpendicular to the normal
+        // contributes nothing to the projection error. Use only that
+        // coordinate, including the displacement of planar junctions.
+        // The wall is ruled from the apex to the cap. Bound its slant
+        // by the entire rim's maximum axial distance divided by sin(a).
+        if coordinate_axis(*n) {
+            let local = 8. * f64::EPSILON * slant;
+            let max_slant = (offset.length() + rim.radius()) / sin;
+            let low = rise.min(0.).min(slope * max_slant);
+            let upper = high + separation::planar_deviation(topo, poly)?;
+            if max_slant.is_finite()
+                && max_slant > 0.
+                && n.dot(apex - origin) - d >= -local
+                && upper <= low + local
+                && solid_vertices(topo, cone).ok()?.iter().all(|&v| {
                     topo.vertex(v)
-                        .is_ok_and(|p| n.dot(p.point() - apex) <= limit)
+                        .is_ok_and(|p| n.dot(p.point() - apex) + local >= upper)
                 })
             {
-                Support::Empty
-            } else {
-                Support::Unresolved
-            },
-        );
+                return Some(true);
+            }
+            continue;
+        }
+        if loose {
+            continue;
+        }
+        return Some(separation::interiors_meet_within_rounding(
+            topo,
+            poly,
+            cone,
+            super::ENVELOPE * tol.linear,
+        ));
     }
-    Some(Support::Other)
+    Some(false)
+}
+
+fn coordinate_axis(n: Vec3) -> bool {
+    n.0.iter().filter(|&&x| x == 0.).count() == 2 && (n.0.contains(&1.) || n.0.contains(&-1.))
 }
 
 #[cfg(test)]
@@ -189,13 +307,7 @@ mod tests {
         let certified = |t: &Topology| {
             let cp = try_build_analytic_classifier(t, p);
             let cc = try_build_analytic_classifier(t, c);
-            assess(
-                t,
-                [p, c],
-                [cp.as_ref(), cc.as_ref()],
-                Tolerance::new(),
-                true,
-            ) == Support::Empty
+            assess(t, [p, c], [cp.as_ref(), cc.as_ref()], Tolerance::new()) == Support::Empty
         };
         assert!(certified(&t));
         let rim = solid_edges(&t, c)

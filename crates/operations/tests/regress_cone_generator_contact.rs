@@ -150,3 +150,174 @@ fn the_world_box_margin_must_not_swallow_a_wedge() {
         }
     }
 }
+
+fn assert_empty(t: &mut Topology, p: SolidId, c: SolidId, ctx: &OperationContext) {
+    for (a, b) in [(p, c), (c, p)] {
+        let out = boolean_with_context(t, Intersect, a, b, ctx).unwrap();
+        assert_eq!(out.quality, BooleanQuality::Exact);
+        assert!(t.is_empty_solid(out.solid));
+    }
+}
+
+#[test]
+fn both_parallel_faces_are_considered_for_a_45_degree_cone() {
+    use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4};
+    // A second generator is parallel to a side face. Place the cone
+    // on each of the cube's six faces in turn, rotating about its centre.
+    let ctx = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+    for face in [
+        Mat4::identity(),
+        Mat4::rotation_x(FRAC_PI_2),
+        Mat4::rotation_x(-FRAC_PI_2),
+        Mat4::rotation_x(2. * FRAC_PI_2),
+        Mat4::rotation_y(FRAC_PI_2),
+        Mat4::rotation_y(-FRAC_PI_2),
+    ] {
+        for pose in [Mat4::identity(), placement(1., 0.28)] {
+            for az in 0..4 {
+                let mut t = Topology::new();
+                let p = make_box(&mut t, 10., 10., 10.).unwrap();
+                let c = make_cone(&mut t, 3., 0., 3.).unwrap();
+                let contact = pose
+                    * Mat4::translation(5., 5., 5.)
+                    * face
+                    * Mat4::rotation_z(f64::from(az) * FRAC_PI_2)
+                    * Mat4::translation(0., 0., 5. + 3. * FRAC_1_SQRT_2)
+                    * Mat4::rotation_y(3. * FRAC_PI_4);
+                transform_solid(&mut t, p, &pose).unwrap();
+                transform_solid(&mut t, c, &contact).unwrap();
+                assert_empty(&mut t, p, c, &ctx);
+            }
+        }
+    }
+}
+
+fn tipped(depth: f64, angle: f64) -> (Topology, SolidId, SolidId) {
+    let mut t = Topology::new();
+    let p = make_box(&mut t, 10., 8., 2.).unwrap();
+    let c = make_cone(&mut t, 3., 0., 4.).unwrap();
+    // Pivot through the middle of the generator. At least one end
+    // stays at or below the pivot, for either sign of the tilt.
+    let m = Mat4::translation(4.5, 4., 2. - depth)
+        * Mat4::rotation_y(angle)
+        * Mat4::translation(-4.5, -4., depth - 2.)
+        * tilt(1., -depth);
+    transform_solid(&mut t, c, &m).unwrap();
+    (t, p, c)
+}
+
+#[test]
+fn a_tiny_tilt_cannot_restore_the_box_margin() {
+    let ctx = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+    for (depth, angle) in [(1e-9, 4e-15), (5e-8, -1e-12), (9e-8, 1e-9)] {
+        let (mut t, p, c) = tipped(depth, angle);
+        for (a, b) in [(p, c), (c, p)] {
+            match boolean_with_context(&mut t, Intersect, a, b, &ctx) {
+                Ok(out) => assert!(!t.is_empty_solid(out.solid), "{depth} {angle}"),
+                Err(OperationsError::ExactOnlyUnattainable { .. }) => {}
+                Err(e) => panic!("{depth} {angle}: {e:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn cancellation_and_budgets_apply_to_the_work_actually_done() {
+    use remus_math::context::{CancellationToken, WorkBudgets};
+    let token = CancellationToken::new();
+    let ctx = OperationContext::new()
+        .with_fallback(FallbackPolicy::ExactOnly)
+        .with_cancellation(token.clone())
+        .with_budgets(WorkBudgets::new().with_vertex_pairs(0));
+    let (mut t, p, c) = tipped(0., 0.);
+    assert_empty(&mut t, p, c, &ctx);
+
+    let (mut u, block, cone) = tipped(1e-8, 1e-10);
+    for (a, b) in [(block, cone), (cone, block)] {
+        let before = u.allocated_slot_count();
+        let err = boolean_with_context(&mut u, Intersect, a, b, &ctx).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OperationsError::Algo(remus_algo::error::AlgoError::ResourceLimitExceeded {
+                    resource: "GFA vertex pairs",
+                    limit: 0,
+                    ..
+                })
+            ),
+            "{err:?}"
+        );
+        assert_eq!(u.allocated_slot_count(), before);
+    }
+    token.cancel();
+    let before = t.allocated_slot_count();
+    for (a, b) in [(p, c), (c, p)] {
+        assert!(matches!(
+            boolean_with_context(&mut t, Intersect, a, b, &ctx),
+            Err(OperationsError::Math(remus_math::MathError::Cancelled))
+        ));
+        assert_eq!(t.allocated_slot_count(), before);
+    }
+}
+
+#[test]
+fn coordinate_support_is_local_and_does_not_spend_edge_tolerance() {
+    use remus_topology::explorer::solid_edges;
+    let ctx = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+    for depth in [0., 1e-9] {
+        let (mut t, p, c) = tipped(depth, 0.);
+        for solid in [p, c] {
+            for id in solid_edges(&t, solid).unwrap() {
+                t.edge_mut(id).unwrap().set_tolerance(Some(1e-6)).unwrap();
+            }
+            transform_solid(&mut t, solid, &Mat4::translation(1e6, 0., 0.)).unwrap();
+        }
+        if depth == 0. {
+            assert_empty(&mut t, p, c, &ctx);
+        } else {
+            for (a, b) in [(p, c), (c, p)] {
+                match boolean_with_context(&mut t, Intersect, a, b, &ctx) {
+                    Ok(out) => assert!(!t.is_empty_solid(out.solid)),
+                    Err(OperationsError::ExactOnlyUnattainable { .. }) => {}
+                    Err(e) => panic!("{e:?}"),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn sideways_translation_cannot_hide_a_resolved_wedge() {
+    // At 1e4 an empty face selection used the world-coordinate rounding
+    // to confirm contact cone-first. Farther out, the classifier loses
+    // the cone. Neither affects the resolution of the penetration in z.
+    let ctx = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+    for (shift, depth) in [(1e4, 1e-10), (1e7, 1e-9), (1e8, 1e-9)] {
+        let (mut t, p, c) = tipped(depth, 0.);
+        for solid in [p, c] {
+            transform_solid(&mut t, solid, &Mat4::translation(shift, 0., 0.)).unwrap();
+        }
+        for (a, b) in [(p, c), (c, p)] {
+            match boolean_with_context(&mut t, Intersect, a, b, &ctx) {
+                Ok(out) => assert!(!t.is_empty_solid(out.solid), "{shift}"),
+                Err(OperationsError::ExactOnlyUnattainable { .. }) => {}
+                Err(e) => panic!("{shift}: {e:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_standing_cone_has_no_generator_in_the_box_contact_band() {
+    let ctx = OperationContext::new()
+        .with_fallback(FallbackPolicy::ExactOnly)
+        .with_cancellation(remus_math::context::CancellationToken::new());
+    for bottom in [0., 1.] {
+        let mut t = Topology::new();
+        let p = make_box(&mut t, 6., 6., 1.).unwrap();
+        let c = make_cone(&mut t, bottom, 1. - bottom, 2.).unwrap();
+        transform_solid(&mut t, p, &Mat4::translation(1e6, 0., 0.)).unwrap();
+        transform_solid(&mut t, c, &Mat4::translation(1e6 + 3., 3., 1.)).unwrap();
+        assert_empty(&mut t, p, c, &ctx);
+    }
+}

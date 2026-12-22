@@ -13,10 +13,14 @@ repository. The
   previously fail shell assembly. The check uses the apex, the entire base
   disk and all vertices of the planar solid, subject to the existing
   rounding limits. Region and history calls report `EmptyResult` for this
-  contact without recording an operation. Where the generator cuts into
-  the solid by less than the linear tolerance, the bounding box margin
-  alone can no longer erase the overlap. The exact engine may still
-  refuse to build that thin wedge.
+  contact without recording an operation. Several faces can be parallel
+  to generators of the same cone. The check continues past faces that
+  do not support it. When a whole generator could lie within the contact
+  margin of a world-aligned box face, the box test alone now requires
+  a strict gap. A sideways translation can no longer hide a locally
+  resolved penetration in that band after an empty face selection.
+  The exact engine may still refuse to build a thin wedge or to certify
+  contact when placement prevents the cone from being classified.
 
 * **Behavior change for boundary normals (`solid_boundary_normals`,
   `nearest_boundary_curvatures`).** A point within the linear tolerance

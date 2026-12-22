@@ -1591,13 +1591,7 @@ fn boolean_with_context_impl(
         #[cfg(not(target_arch = "wasm32"))]
         if op == BooleanOp::Intersect {
             use empty_proof::generator::{Support, assess};
-            match assess(
-                topo,
-                [a, b],
-                [ca.as_ref(), cb.as_ref()],
-                tol,
-                probe_separation,
-            ) {
+            match assess(topo, [a, b], [ca.as_ref(), cb.as_ref()], tol) {
                 Support::Empty => return Ok(topo.add_empty_solid()),
                 // An axis-aligned generator can hide a real wedge inside
                 // the box contact margin. Require a strict gap instead.
@@ -6323,7 +6317,7 @@ pub(crate) fn check_history_operands(
     } else {
         #[cfg(not(target_arch = "wasm32"))]
         if op == BooleanOp::Intersect
-            && empty_proof::generator::assess(topo, [a, b], [ca.as_ref(), cb.as_ref()], tol, true)
+            && empty_proof::generator::assess(topo, [a, b], [ca.as_ref(), cb.as_ref()], tol)
                 == empty_proof::generator::Support::Empty
         {
             return Err(crate::OperationsError::EmptyResult {
