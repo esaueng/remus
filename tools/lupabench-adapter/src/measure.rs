@@ -1,11 +1,19 @@
 //! Measure bodies for the judge.
+//!
+//! The box of a body is the box of its edges, grown by the faces that can
+//! bulge past them. A plane, cylinder or cone cannot: along any direction it
+//! is extreme on its boundary. A sphere or torus can, but only at the few
+//! points whose normal is that direction, so each is tested against the
+//! face's trims. The extremes of a spline face are searched for.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;
 use std::time::Instant;
 
+use remus_check::classify::PreparedFaceTrim;
+use remus_math::nurbs::surface::NurbsSurface;
 use remus_math::vec::{Point3, Vec3};
-use remus_operations::measure::{solid_surface_area, solid_volume};
+use remus_operations::measure::{solid_bounding_box, solid_surface_area, solid_volume};
 use remus_operations::tessellate::tessellate_solid;
 use remus_topology::Topology;
 use remus_topology::edge::EdgeCurve;
@@ -17,7 +25,30 @@ use crate::lumps::Lumps;
 use crate::protocol::{Aabb, Body, Mesh, Options, Response};
 
 /// Samples per edge for curves with no closed-form extremes.
-const CURVE_SAMPLES: usize = 512;
+const CURVE_SAMPLES: u32 = 512;
+
+/// Thirds dropped from the two samples around a curve's extreme: enough to
+/// place it to a billionth of the curve.
+const CLIMBS: u32 = 40;
+/// The directions a box is measured along.
+const AXES: [Vec3; 3] = [
+    Vec3::new(1.0, 0.0, 0.0),
+    Vec3::new(0.0, 1.0, 0.0),
+    Vec3::new(0.0, 0.0, 1.0),
+];
+/// Cells across a spline surface, each way, in the search for its extremes.
+const SURFACE_CELLS: u32 = 24;
+/// Steps up or halvings of the step from a cell of a spline surface to the
+/// top beside it.
+const SURFACE_CLIMBS: u32 = 100;
+
+/// Whether `p` lies outside `b`.
+fn outside(b: &Aabb, p: Point3) -> bool {
+    [p.x(), p.y(), p.z()]
+        .into_iter()
+        .enumerate()
+        .any(|(k, c)| c < b.min[k] || c > b.max[k])
+}
 
 /// Include `p` in `b`.
 fn include(b: &mut Aabb, p: Point3) {
@@ -47,8 +78,41 @@ fn include_conic(b: &mut Aabb, centre: Point3, a: Vec3, bv: Vec3, t0: f64, t1: f
     }
 }
 
+/// Include the extremes of a curve over `0..1`: its samples, and the top of
+/// each coordinate's highest and lowest sample, climbed to.
+fn include_curve(b: &mut Aabb, at: impl Fn(f64) -> Point3) {
+    let step = 1.0 / f64::from(CURVE_SAMPLES);
+    let samples: Vec<Point3> = (0..=CURVE_SAMPLES)
+        .map(|i| at(f64::from(i) * step))
+        .collect();
+    for &p in &samples {
+        include(b, p);
+    }
+    for d in AXES.into_iter().flat_map(|d| [d, -d]) {
+        let height = |p: Point3| (p - Point3::new(0.0, 0.0, 0.0)).dot(d);
+        let Some((_, top)) = samples
+            .iter()
+            .zip(0..)
+            .map(|(&p, i)| (height(p), f64::from(i) * step))
+            .max_by(|a: &(f64, f64), b| a.0.total_cmp(&b.0))
+        else {
+            continue;
+        };
+        let (mut lo, mut hi) = ((top - step).max(0.0), (top + step).min(1.0));
+        for _ in 0..CLIMBS {
+            let third = (hi - lo) / 3.0;
+            if height(at(lo + third)) >= height(at(hi - third)) {
+                hi -= third;
+            } else {
+                lo += third;
+            }
+        }
+        include(b, at(f64::midpoint(lo, hi)));
+    }
+}
+
 /// The box of a solid's edges: exact for lines, circles and ellipses,
-/// sampled for other curves.
+/// searched for other curves.
 fn edge_box(topo: &Topology, solid: SolidId, b: &mut Aabb) -> Result<(), String> {
     for edge_id in solid_edges(topo, solid).map_err(|e| e.to_string())? {
         let edge = topo.edge(edge_id).map_err(|e| e.to_string())?;
@@ -85,10 +149,120 @@ fn edge_box(topo: &Topology, solid: SolidId, b: &mut Aabb) -> Result<(), String>
             curve @ (EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Hyperbola(_)
             | EdgeCurve::Parabola(_)) => {
-                for i in 0..=CURVE_SAMPLES {
-                    #[allow(clippy::cast_precision_loss)]
-                    let t = (t1 - t0).mul_add(i as f64 / CURVE_SAMPLES as f64, t0);
-                    include(b, curve.evaluate_with_endpoints(t, p0, p1));
+                include_curve(b, |fraction| {
+                    curve.evaluate_with_endpoints((t1 - t0).mul_add(fraction, t0), p0, p1)
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The points of a sphere or torus where it is extreme along `d` (unit):
+/// where its normal is `d`, either way.
+fn turning_points(surface: &FaceSurface, d: Vec3) -> Vec<Point3> {
+    match surface {
+        FaceSurface::Sphere(s) => vec![s.center() + d * s.radius(), s.center() + d * -s.radius()],
+        FaceSurface::Torus(t) => {
+            let across = d - t.z_axis() * d.dot(t.z_axis());
+            let tube = d * t.minor_radius();
+            let on = |outward: Vec3| {
+                let ring = outward * t.major_radius();
+                [ring + tube, ring - tube, tube - ring, -ring - tube].map(|v| t.center() + v)
+            };
+            match across.normalize() {
+                Ok(outward) if across.length() > 1e-9 => on(outward).to_vec(),
+                // Along the axis the torus is extreme on two whole circles.
+                // Where a face holds only part of one, edges across the tube
+                // reach as far, so a few points of each circle are enough.
+                _ => (0..32)
+                    .flat_map(|i| {
+                        let (sin, cos) = (TAU * f64::from(i) / 32.0).sin_cos();
+                        on(t.x_axis() * cos + t.y_axis() * sin)
+                    })
+                    .collect(),
+            }
+        }
+        FaceSurface::Plane { .. }
+        | FaceSurface::Cylinder(_)
+        | FaceSurface::Cone(_)
+        | FaceSurface::Nurbs(_) => Vec::new(),
+    }
+}
+
+/// Points inside a spline surface where it may be extreme along `d`: the
+/// peaks of a grid over it, each climbed to its top.
+fn spline_peaks(surface: &NurbsSurface, d: Vec3) -> Vec<Point3> {
+    let ((u0, u1), (v0, v1)) = (surface.domain_u(), surface.domain_v());
+    let at =
+        |[u, v]: [f64; 2]| surface.evaluate((u1 - u0).mul_add(u, u0), (v1 - v0).mul_add(v, v0));
+    let height = |uv: [f64; 2]| (at(uv) - Point3::new(0.0, 0.0, 0.0)).dot(d);
+    let cell = 1.0 / f64::from(SURFACE_CELLS);
+    let around = |[u, v]: [f64; 2], step: f64| {
+        [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)].map(|(du, dv)| {
+            [
+                f64::mul_add(du, step, u).clamp(0.0, 1.0),
+                f64::mul_add(dv, step, v).clamp(0.0, 1.0),
+            ]
+        })
+    };
+    let mut peaks = Vec::new();
+    for i in 0..=SURFACE_CELLS {
+        for j in 0..=SURFACE_CELLS {
+            let mut top = [f64::from(i) * cell, f64::from(j) * cell];
+            let mut best = height(top);
+            if around(top, cell).iter().any(|&next| height(next) > best) {
+                continue;
+            }
+            let mut step = cell;
+            for _ in 0..SURFACE_CLIMBS {
+                let next = around(top, step)
+                    .into_iter()
+                    .map(|next| (height(next), next))
+                    .max_by(|a, b| a.0.total_cmp(&b.0));
+                match next {
+                    Some((higher, next)) if higher > best => (best, top) = (higher, next),
+                    _ => step /= 2.0,
+                }
+            }
+            peaks.push(at(top));
+        }
+    }
+    peaks
+}
+
+/// Grow `b`, the box of a solid's edges, by its faces that bulge past them.
+fn face_box(topo: &Topology, solid: SolidId, b: &mut Aabb) -> Result<(), String> {
+    for id in solid_faces(topo, solid).map_err(|e| e.to_string())? {
+        let surface = topo.face(id).map_err(|e| e.to_string())?.surface();
+        let mut points: Vec<Point3> = match surface {
+            FaceSurface::Nurbs(spline) => AXES
+                .into_iter()
+                .flat_map(|d| [d, -d])
+                .flat_map(|d| spline_peaks(spline, d))
+                .collect(),
+            _ => AXES
+                .into_iter()
+                .flat_map(|d| turning_points(surface, d))
+                .collect(),
+        };
+        // A point already in the box adds nothing, so its trims need no look.
+        points.retain(|&p| outside(b, p));
+        if points.is_empty() {
+            continue;
+        }
+        let trim = PreparedFaceTrim::new(topo, id).map_err(|e| e.to_string())?;
+        for p in points {
+            match trim.contains(p) {
+                Ok(true) => include(b, p),
+                Ok(false) => {}
+                Err(_) => {
+                    // Remus cannot say whether the face reaches this point,
+                    // so its own bound of the solid stands in.
+                    let bound = solid_bounding_box(topo, solid).map_err(|e| e.to_string())?;
+                    include(b, bound.min);
+                    include(b, bound.max);
+                    return Ok(());
                 }
             }
         }
@@ -249,6 +423,7 @@ pub fn measure(
         area += solid_surface_area(topo, solid, deflection)
             .map_err(|e| fail("measure:area", e.to_string()))?;
         edge_box(topo, solid, &mut bbox).map_err(|e| fail("measure:box", e))?;
+        face_box(topo, solid, &mut bbox).map_err(|e| fail("measure:box", e))?;
         let face_ids =
             solid_faces(topo, solid).map_err(|e| fail("measure:topology", e.to_string()))?;
         for face in face_ids {

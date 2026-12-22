@@ -15,8 +15,29 @@ lupabench's `docs/protocol.md`.
 | Request | What Remus does |
 |---|---|
 | `hello` | Names the kernel and its capabilities |
-| `replay` | Builds a `lupabench.history/1` history: each extrude feature's profiles (lines, arcs, circles) become planar faces, extruded along the sketch normal, united, and combined with the body so far by exact-only booleans (`new`/`join` fuse, `cut`, `intersect`); then measures the body |
+| `replay` | Builds a `lupabench.history/1` or `/2` history: each extrude or revolve feature's profiles (lines, arcs, circles) become planar faces, swept along the sketch normal or about the axis, united, and combined with the body so far by exact-only booleans (`new`/`join` fuse, `cut`, `intersect`); each fillet or chamfer changes the edges it names in one step; then measures the body |
 | `reference` | Reads STEP files with `remus_io::step::reader::read_step` and measures their solids together |
+
+## Version 2 features
+
+- **Revolve** turns the sketch to the start angle and calls
+  `remus_operations::revolve::revolve` from there.
+- **Edges** are named by geometry (`src/select.rs`), read as the format
+  describes the body and not as Remus stores it: adjoining faces on one
+  surface count as one face, and adjoining edges between the same two faces
+  as one edge. Only edges more than 0.1 rad from smooth can be named. A
+  selector that names nothing, or that another kernel could read
+  differently, is refused.
+- **Fillet** calls `fillet_cascade`. Where two runs meet beside an edge that
+  stays sharp, the format has both run on until they meet, so
+  `fillet_mitered` is called instead. A fillet that Remus would run on past
+  a turn that ends it (Remus follows turns of up to about 10 degrees, the
+  format up to 0.1 rad) is refused.
+- **Chamfer** calls `chamfer_v2` with the same distance on both faces.
+
+A blend that leaves any named edge undone is refused.
+
+## Measuring
 
 Each solid is first validated whole by `remus_operations::validate`, the
 validator that reads how the pieces of one shell lie against each other
@@ -34,21 +55,28 @@ emptied it, since the protocol has no empty body, and a number that is not
 finite is never written.
 
 Each lump is measured with `solid_volume` and `solid_surface_area` at the
-requested deflection; its box from its edges (exact for lines, circles and
-ellipses, 512 samples per other curve); faces by surface kind;
-`remus_check::validate`; and a display mesh from `tessellate_solid`. Face,
-edge and vertex counts count each entity once.
+requested deflection; its box from its edges and the faces that bulge past
+them (exact for all but splines, whose extremes are searched for); faces by
+surface kind; `remus_check::validate`; and a display mesh from
+`tessellate_solid`. Face, edge and vertex counts count each entity once.
 
-Refusals name their stage: `profile`, `extrude`,
+## Refusals
+
+Refusals name their stage: `profile`, `extrude`, `revolve`,
 `boolean:fuse-profiles` (the profiles of one feature), `boolean:fuse-new`
 (a new body with the body so far), `boolean:fuse`, `boolean:cut`,
-`boolean:intersect`, `import`, `measure:*`. A sketch loop is built only as
-written: segments that do not meet within the sketch tolerance (1e-7 mm),
-an arc whose ends are not on one circle, or an arc of nearly a full turn
-whose ends coincide are refused at `profile`. A replay with a well-formed
-envelope whose history uses a `type` the adapter does not know (`revolve`,
-`fillet`, a spline segment) is `unsupported`, naming the type; a malformed
-request is an `error` whatever types it names.
+`boolean:intersect`, `select` (the edges of a blend), `fillet`, `chamfer`,
+`import`, `measure:*`.
+
+A sketch loop is built only as written: segments that do not meet within the
+sketch tolerance (1e-7 mm), an arc whose ends are not on one circle, or an
+arc of nearly a full turn whose ends coincide are refused at `profile`.
+
+A replay with a well-formed envelope whose history uses a `type` the adapter
+does not know (`shell`, a spline segment, a new edge selector) is
+`unsupported`, naming the type, wherever in the history it stands. A version 2
+feature in a `lupabench.history/1` history is such a type. A malformed request
+is an `error` whatever types it names.
 
 ## Running
 

@@ -1,0 +1,729 @@
+//! Find the edges a fillet or chamfer names.
+//!
+//! A history names edges by geometry, never by a kernel's own order or
+//! handles, so the adapter reads the body the way `lupabench.history/2`
+//! describes it:
+//!
+//! - Adjoining faces on one surface count as one face, and adjoining edges
+//!   on one curve between the same faces as one edge, however a boolean
+//!   split them. A seam is therefore never an edge.
+//! - Only sharp edges can be named: those whose two faces meet more than
+//!   [`SMOOTH_ANGLE`] from smooth at the middle of the edge.
+//! - A selector that names nothing, or whose answer is a near tie that
+//!   another kernel could break the other way, is refused at the `select`
+//!   stage. The adapter never picks for itself.
+//! - A blend carries on along every edge that continues a named one with a
+//!   turn of at most [`SMOOTH_ANGLE`].
+//!
+//! Lines and circles are measured to rounding; the length and centre of any
+//! other edge come from an extrapolated polyline. Two spline faces count as
+//! one surface when they are equal or Remus recognizes both as the same
+//! plane, cylinder, cone, sphere or torus. Pieces cut from a free-form
+//! spline stay apart.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use remus_check::distance::point_to_edge;
+use remus_check::properties::PropertiesOptions;
+use remus_check::properties::face_integrator::integrate_face;
+use remus_geometry::convert::{RecognizedSurface, recognize_surface};
+use remus_heal::analysis::surface::surfaces_equivalent;
+use remus_math::surfaces::{ConicalSurface, CylindricalSurface, SphericalSurface, ToroidalSurface};
+use remus_math::tolerance::Tolerance;
+use remus_math::vec::{Point3, Vec3};
+use remus_topology::Topology;
+use remus_topology::edge::{EdgeCurve, EdgeId};
+use remus_topology::explorer::{solid_edges, solid_faces};
+use remus_topology::face::{FaceId, FaceSurface};
+use remus_topology::solid::SolidId;
+use remus_topology::vertex::VertexId;
+
+use crate::protocol::{EdgeSelector, P3};
+use crate::replay::{Refusal, SKETCH_TOLERANCE};
+
+/// Faces meeting, or edges turning, by no more than this are smooth,
+/// radians.
+pub const SMOOTH_ANGLE: f64 = 0.1;
+/// Lengths that differ by no more than this are a tie, millimetres.
+const TIE: f64 = 1e-6;
+/// A candidate behind the best by more than [`TIE`] but less than this could
+/// be ordered differently by another kernel, millimetres.
+const CLEAR: f64 = 1e-4;
+/// Directions within this of each other are one, radians.
+const PARALLEL: f64 = 1e-6;
+/// How close two surfaces must be to count as one. Looser than the kernel's
+/// default because a recognized spline's axis and angle are fitted.
+const SAME_SURFACE: Tolerance = Tolerance {
+    linear: 1e-6,
+    angular: 1e-9,
+    relative: 1e-10,
+};
+/// Chords per spline edge for its length and centre (then twice as many, to
+/// extrapolate from).
+const CHORDS: u32 = 512;
+
+fn refuse(error: impl std::fmt::Display) -> Refusal {
+    Refusal::at("select", error)
+}
+
+/// The sets of a disjoint-set forest over `0..n`.
+struct Sets(Vec<usize>);
+
+impl Sets {
+    fn new(n: usize) -> Self {
+        Self((0..n).collect())
+    }
+
+    fn root(&mut self, mut i: usize) -> usize {
+        while self.0[i] != i {
+            self.0[i] = self.0[self.0[i]];
+            i = self.0[i];
+        }
+        i
+    }
+
+    fn join(&mut self, a: usize, b: usize) {
+        let (a, b) = (self.root(a), self.root(b));
+        self.0[a.max(b)] = a.min(b);
+    }
+}
+
+/// One edge of the kernel's body, read once.
+struct Piece {
+    id: EdgeId,
+    /// Its vertices, where parameter `domain.0` and `domain.1` lie.
+    ends: [VertexId; 2],
+    points: [Point3; 2],
+    domain: (f64, f64),
+    length: f64,
+    centre: Point3,
+}
+
+impl Piece {
+    fn read(topo: &Topology, id: EdgeId) -> Result<Self, Refusal> {
+        let edge = topo.edge(id).map_err(refuse)?;
+        let (start, end) = (edge.start(), edge.end());
+        let p0 = topo.vertex(start).map_err(refuse)?.point();
+        let p1 = topo.vertex(end).map_err(refuse)?.point();
+        let domain = edge.domain_with_endpoints(p0, p1);
+        let at = |t: f64| edge.curve().evaluate_with_endpoints(t, p0, p1);
+        let (length, centre) = match edge.curve() {
+            EdgeCurve::Line => ((p1 - p0).length(), p0 + (p1 - p0) * 0.5),
+            EdgeCurve::Circle(c) => {
+                // An arc's centroid lies on its bisector, at sin(h)/h of the
+                // radius for a half-angle h.
+                let half = (domain.1 - domain.0).abs() / 2.0;
+                let ratio = if half < 1e-8 { 1.0 } else { half.sin() / half };
+                let middle = at(f64::midpoint(domain.0, domain.1));
+                (
+                    2.0 * half * c.radius(),
+                    c.center() + (middle - c.center()) * ratio,
+                )
+            }
+            EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::NurbsCurve(_) => {
+                let chords = |n: u32| {
+                    let (mut length, mut moment) = (0.0, Vec3::new(0.0, 0.0, 0.0));
+                    let mut last = at(domain.0);
+                    for i in 1..=n {
+                        let t =
+                            (domain.1 - domain.0).mul_add(f64::from(i) / f64::from(n), domain.0);
+                        let next = at(t);
+                        let chord = (next - last).length();
+                        length += chord;
+                        moment += ((last - p0) + (next - p0)) * (0.5 * chord);
+                        last = next;
+                    }
+                    (length, moment)
+                };
+                // The error of a polyline falls with the square of its
+                // chords, so two of them give the limit.
+                let ((l1, m1), (l2, m2)) = (chords(CHORDS), chords(2 * CHORDS));
+                let length = (4.0 * l2 - l1) / 3.0;
+                (length, p0 + (m2 * 4.0 - m1) * (1.0 / (3.0 * length)))
+            }
+        };
+        // A curve may run against its edge.
+        let forward = (at(domain.0) - p0).length() <= (at(domain.0) - p1).length();
+        let ends = if forward { [start, end] } else { [end, start] };
+        Ok(Self {
+            id,
+            ends,
+            points: [p0, p1],
+            domain,
+            length,
+            centre,
+        })
+    }
+
+    fn curve<'a>(&self, topo: &'a Topology) -> Result<&'a EdgeCurve, Refusal> {
+        Ok(topo.edge(self.id).map_err(refuse)?.curve())
+    }
+
+    /// The point a `fraction` of the way along, by parameter.
+    fn at(&self, topo: &Topology, fraction: f64) -> Result<Point3, Refusal> {
+        let t = (self.domain.1 - self.domain.0).mul_add(fraction, self.domain.0);
+        let [p0, p1] = self.points;
+        Ok(self.curve(topo)?.evaluate_with_endpoints(t, p0, p1))
+    }
+
+    /// The unit direction in which the edge leaves its end `side`.
+    fn leaving(&self, topo: &Topology, side: usize) -> Result<Vec3, Refusal> {
+        let t = [self.domain.0, self.domain.1][side];
+        let [p0, p1] = self.points;
+        let tangent = self
+            .curve(topo)?
+            .tangent_with_endpoints(t, p0, p1)
+            .normalize()
+            .map_err(refuse)?;
+        let along = if self.domain.1 >= self.domain.0 {
+            tangent
+        } else {
+            -tangent
+        };
+        Ok(if side == 0 { along } else { -along })
+    }
+
+    /// Its direction when it is straight.
+    fn straight(&self, topo: &Topology) -> Result<Option<Vec3>, Refusal> {
+        let span = self.points[1] - self.points[0];
+        let straight = match self.curve(topo)? {
+            EdgeCurve::Line => true,
+            EdgeCurve::NurbsCurve(c) => span.normalize().is_ok_and(|d| {
+                c.control_points()
+                    .iter()
+                    .all(|p| (*p - self.points[0]).cross(d).length() <= SKETCH_TOLERANCE)
+            }),
+            EdgeCurve::Circle(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => false,
+        };
+        Ok(if straight {
+            span.normalize().ok()
+        } else {
+            None
+        })
+    }
+
+    /// The distance from `p`.
+    fn distance(&self, topo: &Topology, p: Point3) -> Result<f64, Refusal> {
+        // Exact for lines and circles; other curves are searched.
+        if let Ok((distance, _)) = point_to_edge(topo, p, self.id) {
+            return Ok(distance);
+        }
+        let gap = |fraction: f64| Ok::<_, Refusal>((self.at(topo, fraction)? - p).length());
+        let step = 1.0 / f64::from(CHORDS);
+        let mut best = (f64::INFINITY, 0.0);
+        for i in 0..=CHORDS {
+            let fraction = f64::from(i) * step;
+            let distance = gap(fraction)?;
+            if distance < best.0 {
+                best = (distance, fraction);
+            }
+        }
+        let (mut lo, mut hi) = ((best.1 - step).max(0.0), (best.1 + step).min(1.0));
+        for _ in 0..80 {
+            let third = (hi - lo) / 3.0;
+            if gap(lo + third)? <= gap(hi - third)? {
+                hi -= third;
+            } else {
+                lo += third;
+            }
+        }
+        Ok(gap(f64::midpoint(lo, hi))?.min(best.0))
+    }
+}
+
+/// The outward unit normal of `face` at `p`, a point on it.
+fn outward(topo: &Topology, face: FaceId, p: Point3) -> Result<Vec3, Refusal> {
+    let face = topo.face(face).map_err(refuse)?;
+    let normal = match face.surface() {
+        FaceSurface::Plane { normal, .. } => *normal,
+        surface => {
+            let (u, v) = surface
+                .project_point(p)
+                .ok_or_else(|| refuse("a point of an edge does not project onto its face"))?;
+            surface.normal(u, v)
+        }
+    };
+    let normal = normal.normalize().map_err(refuse)?;
+    Ok(if face.is_reversed() { -normal } else { normal })
+}
+
+fn angle(a: Vec3, b: Vec3) -> f64 {
+    a.cross(b).length().atan2(a.dot(b))
+}
+
+/// The surface a spline face really lies on, when it is one of the simple
+/// ones: a revolve by part of a turn, for one, keeps its cones as splines.
+fn carrier(surface: &FaceSurface) -> Option<FaceSurface> {
+    let FaceSurface::Nurbs(spline) = surface else {
+        return Some(surface.clone());
+    };
+    match recognize_surface(spline, SKETCH_TOLERANCE) {
+        RecognizedSurface::Plane { normal, d } => Some(FaceSurface::Plane { normal, d }),
+        RecognizedSurface::Cylinder {
+            origin,
+            axis,
+            radius,
+        } => CylindricalSurface::new(origin, axis, radius)
+            .ok()
+            .map(FaceSurface::Cylinder),
+        RecognizedSurface::Sphere { center, radius } => SphericalSurface::new(center, radius)
+            .ok()
+            .map(FaceSurface::Sphere),
+        RecognizedSurface::Cone {
+            apex,
+            axis,
+            half_angle,
+        } => ConicalSurface::new(apex, axis, half_angle)
+            .ok()
+            .map(FaceSurface::Cone),
+        RecognizedSurface::Torus {
+            center,
+            axis,
+            major_radius,
+            minor_radius,
+        } => ToroidalSurface::with_axis(center, major_radius, minor_radius, axis)
+            .ok()
+            .map(FaceSurface::Torus),
+        RecognizedSurface::NotRecognized => None,
+    }
+}
+
+/// Whether two faces that share the point `p` lie on one surface, facing the
+/// same way.
+fn one_surface(topo: &Topology, a: FaceId, b: FaceId, p: Point3) -> Result<bool, Refusal> {
+    if angle(outward(topo, a, p)?, outward(topo, b, p)?) > PARALLEL {
+        return Ok(false);
+    }
+    let (a, b) = (
+        topo.face(a).map_err(refuse)?.surface(),
+        topo.face(b).map_err(refuse)?.surface(),
+    );
+    Ok(match (a, b) {
+        // They share a point and a normal there.
+        (FaceSurface::Plane { .. }, FaceSurface::Plane { .. }) => true,
+        (FaceSurface::Nurbs(a), FaceSurface::Nurbs(b)) if a == b => true,
+        _ => match (carrier(a), carrier(b)) {
+            (Some(a), Some(b)) => surfaces_equivalent(&a, &b, &SAME_SURFACE),
+            _ => false,
+        },
+    })
+}
+
+/// One sharp edge: the pieces the kernel keeps it in.
+struct Sharp {
+    /// Indices into [`Body::pieces`].
+    pieces: Vec<usize>,
+    /// The faces it lies between, as indices of face groups.
+    between: Vec<usize>,
+    centre: Point3,
+    straight: Option<Vec3>,
+}
+
+/// A body's faces and sharp edges, as selectors see them.
+struct Body {
+    pieces: Vec<Piece>,
+    /// The faces on each surface.
+    groups: Vec<Vec<FaceId>>,
+    edges: Vec<Sharp>,
+}
+
+impl Body {
+    fn read(topo: &Topology, solid: SolidId) -> Result<Self, Refusal> {
+        let faces = solid_faces(topo, solid).map_err(refuse)?;
+        let mut around: BTreeMap<EdgeId, BTreeSet<usize>> = BTreeMap::new();
+        for (index, &face) in faces.iter().enumerate() {
+            let face = topo.face(face).map_err(refuse)?;
+            for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied())
+            {
+                for used in topo.wire(wire).map_err(refuse)?.edges() {
+                    around.entry(used.edge()).or_default().insert(index);
+                }
+            }
+        }
+
+        // Faces on one surface are one face.
+        let mut pieces = Vec::new();
+        let mut same_surface = Sets::new(faces.len());
+        for id in solid_edges(topo, solid).map_err(refuse)? {
+            let piece = Piece::read(topo, id)?;
+            // A pole or apex kept as an edge has no length and no middle.
+            if piece.length <= SKETCH_TOLERANCE {
+                continue;
+            }
+            let beside: Vec<usize> = around.get(&id).into_iter().flatten().copied().collect();
+            for (i, &a) in beside.iter().enumerate() {
+                for &b in &beside[i + 1..] {
+                    if one_surface(topo, faces[a], faces[b], piece.at(topo, 0.5)?)? {
+                        same_surface.join(a, b);
+                    }
+                }
+            }
+            pieces.push(piece);
+        }
+        let mut numbers = BTreeMap::new();
+        let mut groups: Vec<Vec<FaceId>> = Vec::new();
+        let mut group_of = Vec::with_capacity(faces.len());
+        for (index, &face) in faces.iter().enumerate() {
+            let number = *numbers.entry(same_surface.root(index)).or_insert_with(|| {
+                groups.push(Vec::new());
+                groups.len() - 1
+            });
+            groups[number].push(face);
+            group_of.push(number);
+        }
+
+        // Edges on one curve between the same faces are one edge. Two
+        // surfaces that cross meet along a single smooth curve near any
+        // point of it, so edges between the same two that carry on from each
+        // other lie on one curve, whatever form the kernel keeps them in.
+        let between: Vec<BTreeSet<usize>> = pieces
+            .iter()
+            .map(|piece| {
+                around
+                    .get(&piece.id)
+                    .into_iter()
+                    .flatten()
+                    .map(|&face| group_of[face])
+                    .collect()
+            })
+            .collect();
+        let mut meeting: BTreeMap<VertexId, Vec<(usize, usize)>> = BTreeMap::new();
+        for (index, piece) in pieces.iter().enumerate() {
+            if between[index].len() > 1 {
+                for side in 0..2 {
+                    meeting
+                        .entry(piece.ends[side])
+                        .or_default()
+                        .push((index, side));
+                }
+            }
+        }
+        let mut same_edge = Sets::new(pieces.len());
+        for ends in meeting.values() {
+            for (i, &(a, side_a)) in ends.iter().enumerate() {
+                for &(b, side_b) in &ends[i + 1..] {
+                    if a != b
+                        && between[a] == between[b]
+                        && angle(
+                            pieces[a].leaving(topo, side_a)?,
+                            -pieces[b].leaving(topo, side_b)?,
+                        ) <= SMOOTH_ANGLE
+                    {
+                        same_edge.join(a, b);
+                    }
+                }
+            }
+        }
+        let mut whole: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for index in 0..pieces.len() {
+            if between[index].len() > 1 {
+                whole.entry(same_edge.root(index)).or_default().push(index);
+            }
+        }
+
+        let mut edges = Vec::new();
+        for members in whole.into_values() {
+            let (middle, fraction) = middle(&pieces, &members);
+            let piece = &pieces[middle];
+            let p = piece.at(topo, fraction)?;
+            let beside: Vec<usize> = around[&piece.id].iter().copied().collect();
+            // Where more than two faces meet the body pinches itself: never
+            // smooth.
+            if let [a, b] = beside[..]
+                && angle(outward(topo, faces[a], p)?, outward(topo, faces[b], p)?) <= SMOOTH_ANGLE
+            {
+                continue;
+            }
+            let length: f64 = members.iter().map(|&m| pieces[m].length).sum();
+            let origin = piece.centre;
+            let moment = members
+                .iter()
+                .map(|&m| (pieces[m].centre - origin) * pieces[m].length)
+                .fold(Vec3::new(0.0, 0.0, 0.0), |a, b| a + b);
+            edges.push(Sharp {
+                centre: origin + moment * (1.0 / length),
+                straight: piece.straight(topo)?,
+                between: between[middle].iter().copied().collect(),
+                pieces: members,
+            });
+        }
+        Ok(Self {
+            pieces,
+            groups,
+            edges,
+        })
+    }
+
+    /// The edges one selector names.
+    fn named(&self, topo: &Topology, selector: &EdgeSelector) -> Result<BTreeSet<usize>, Refusal> {
+        let found: BTreeSet<usize> = match selector {
+            EdgeSelector::All => (0..self.edges.len()).collect(),
+            EdgeSelector::Through { point } => {
+                let p = position(point)?;
+                let mut found = BTreeSet::new();
+                for (index, edge) in self.edges.iter().enumerate() {
+                    for &piece in &edge.pieces {
+                        if self.pieces[piece].distance(topo, p)? <= TIE {
+                            found.insert(index);
+                        }
+                    }
+                }
+                only_one(found)?
+            }
+            EdgeSelector::Nearest { point } => {
+                let p = position(point)?;
+                let reach: Vec<f64> = self
+                    .edges
+                    .iter()
+                    .map(|edge| -(edge.centre - p).length())
+                    .collect();
+                only_one(farthest(&reach)?)?
+            }
+            EdgeSelector::Parallel { direction } => {
+                let d = unit(direction)?;
+                self.edges
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, edge)| {
+                        edge.straight
+                            .is_some_and(|along| along.cross(d).length() <= PARALLEL)
+                    })
+                    .map(|(index, _)| index)
+                    .collect()
+            }
+            EdgeSelector::Extreme { direction } => {
+                let d = unit(direction)?;
+                let reach: Vec<f64> = self
+                    .edges
+                    .iter()
+                    .map(|edge| along(edge.centre, d))
+                    .collect();
+                farthest(&reach)?
+            }
+            EdgeSelector::Face { direction } => {
+                let d = unit(direction)?;
+                let reach = self
+                    .groups
+                    .iter()
+                    .map(|group| Ok(along(face_centre(topo, group)?, d)))
+                    .collect::<Result<Vec<_>, Refusal>>()?;
+                let faces = farthest(&reach)?;
+                self.edges
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, edge)| edge.between.iter().any(|face| faces.contains(face)))
+                    .map(|(index, _)| index)
+                    .collect()
+            }
+        };
+        if found.is_empty() {
+            return Err(refuse(format!("{selector:?} names no sharp edge")));
+        }
+        Ok(found)
+    }
+
+    /// The ends of sharp edges at each vertex: which edge, and the direction
+    /// it leaves in.
+    fn meeting(&self, topo: &Topology) -> Result<Vec<Vec<(usize, Vec3)>>, Refusal> {
+        let mut meeting: BTreeMap<VertexId, Vec<(usize, Vec3)>> = BTreeMap::new();
+        for (index, edge) in self.edges.iter().enumerate() {
+            for &piece in &edge.pieces {
+                for side in 0..2 {
+                    meeting
+                        .entry(self.pieces[piece].ends[side])
+                        .or_default()
+                        .push((index, self.pieces[piece].leaving(topo, side)?));
+                }
+            }
+        }
+        Ok(meeting.into_values().collect())
+    }
+
+    /// `chosen` and every sharp edge that carries on from one of them.
+    fn carried_on(
+        &self,
+        meeting: &[Vec<(usize, Vec3)>],
+        chosen: &BTreeSet<usize>,
+    ) -> BTreeSet<usize> {
+        let mut runs = Sets::new(self.edges.len());
+        for ends in meeting {
+            for (i, &(a, da)) in ends.iter().enumerate() {
+                for &(b, db) in &ends[i + 1..] {
+                    if carries_on(da, db) {
+                        runs.join(a, b);
+                    }
+                }
+            }
+        }
+        let roots: BTreeSet<usize> = chosen.iter().map(|&edge| runs.root(edge)).collect();
+        (0..self.edges.len())
+            .filter(|&edge| roots.contains(&runs.root(edge)))
+            .collect()
+    }
+}
+
+/// Whether edges that leave a vertex in the directions `a` and `b` are one
+/// run through it.
+fn carries_on(a: Vec3, b: Vec3) -> bool {
+    angle(a, -b) <= SMOOTH_ANGLE
+}
+
+/// Whether two of the `chosen` edges turn a corner at a vertex where another
+/// sharp edge stays as it is.
+fn corner_beside_a_sharp_edge(ends: &[(usize, Vec3)], chosen: &BTreeSet<usize>) -> bool {
+    let (blended, sharp): (Vec<_>, Vec<_>) =
+        ends.iter().partition(|(edge, _)| chosen.contains(edge));
+    !sharp.is_empty()
+        && blended
+            .iter()
+            .enumerate()
+            .any(|(i, &&(_, a))| blended[i + 1..].iter().any(|&&(_, b)| !carries_on(a, b)))
+}
+
+/// The piece that holds the middle of the edge made of `members`, and how
+/// far along that piece it lies.
+fn middle(pieces: &[Piece], members: &[usize]) -> (usize, f64) {
+    let mut ends: BTreeMap<VertexId, usize> = BTreeMap::new();
+    for &m in members {
+        for end in pieces[m].ends {
+            *ends.entry(end).or_default() += 1;
+        }
+    }
+    // An open edge is walked from one of its ends, a closed one from
+    // anywhere.
+    let mut at = members
+        .iter()
+        .flat_map(|&m| pieces[m].ends)
+        .find(|end| ends[end] == 1)
+        .unwrap_or(pieces[members[0]].ends[0]);
+    let mut left = members.iter().map(|&m| pieces[m].length).sum::<f64>() / 2.0;
+    let mut ahead: Vec<usize> = members.to_vec();
+    while let Some(position) = ahead.iter().position(|&m| pieces[m].ends.contains(&at)) {
+        let m = ahead.remove(position);
+        let piece = &pieces[m];
+        let forward = piece.ends[0] == at;
+        if left <= piece.length || ahead.is_empty() {
+            let fraction = (left / piece.length).clamp(0.0, 1.0);
+            return (m, if forward { fraction } else { 1.0 - fraction });
+        }
+        left -= piece.length;
+        at = piece.ends[usize::from(forward)];
+    }
+    (members[0], 0.5)
+}
+
+/// The centroid by area of the faces on one surface.
+fn face_centre(topo: &Topology, faces: &[FaceId]) -> Result<Point3, Refusal> {
+    let order = PropertiesOptions::default().gauss_order;
+    let (mut area, mut moment) = (0.0, Vec3::new(0.0, 0.0, 0.0));
+    for &face in faces {
+        let part = integrate_face(topo, face, order).map_err(refuse)?;
+        area += part.area;
+        moment += Vec3::new(part.centroid_x, part.centroid_y, part.centroid_z);
+    }
+    if area.is_finite() && area > 0.0 {
+        Ok(Point3::new(0.0, 0.0, 0.0) + moment * (1.0 / area))
+    } else {
+        Err(refuse(format!("a face of area {area}")))
+    }
+}
+
+fn along(p: Point3, d: Vec3) -> f64 {
+    (p - Point3::new(0.0, 0.0, 0.0)).dot(d)
+}
+
+fn position(p: &P3) -> Result<Point3, Refusal> {
+    if p.iter().all(|c| c.is_finite()) {
+        Ok(Point3::new(p[0], p[1], p[2]))
+    } else {
+        Err(refuse("a point that is not finite"))
+    }
+}
+
+fn unit(d: &P3) -> Result<Vec3, Refusal> {
+    let v = Vec3::new(d[0], d[1], d[2]);
+    if (v.length() - 1.0).abs() <= PARALLEL {
+        Ok(v)
+    } else {
+        Err(refuse(format!("direction {d:?} is not a unit vector")))
+    }
+}
+
+/// The indices of the greatest values, ties included.
+fn farthest(reach: &[f64]) -> Result<BTreeSet<usize>, Refusal> {
+    let best = reach.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mut found = BTreeSet::new();
+    for (index, value) in reach.iter().enumerate() {
+        let behind = best - value;
+        if behind <= TIE {
+            found.insert(index);
+        } else if behind < CLEAR {
+            return Err(refuse(format!(
+                "ambiguous: a candidate is only {behind:e} mm behind the best"
+            )));
+        }
+    }
+    Ok(found)
+}
+
+fn only_one(found: BTreeSet<usize>) -> Result<BTreeSet<usize>, Refusal> {
+    if found.len() > 1 {
+        Err(refuse(format!(
+            "ambiguous: the point names {} edges",
+            found.len()
+        )))
+    } else {
+        Ok(found)
+    }
+}
+
+/// The edges a blend is made on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selection {
+    /// The kernel's edges.
+    pub edges: Vec<EdgeId>,
+    /// Whether two runs of the blend meet at a corner whose other edge stays
+    /// sharp. Both then run on until they meet, with no rounding between
+    /// them.
+    pub mitred: bool,
+}
+
+/// The edges of `solid` that `selectors` name together, with every edge that
+/// carries on from them.
+///
+/// # Errors
+///
+/// A refusal at the `select` stage when a selector names nothing or could
+/// be read two ways, or when the body cannot be measured.
+pub fn select(
+    topo: &Topology,
+    solid: SolidId,
+    selectors: &[EdgeSelector],
+) -> Result<Selection, Refusal> {
+    if selectors.is_empty() {
+        return Err(refuse("no edges are selected"));
+    }
+    let body = Body::read(topo, solid)?;
+    let mut chosen = BTreeSet::new();
+    for selector in selectors {
+        chosen.extend(body.named(topo, selector)?);
+    }
+    let meeting = body.meeting(topo)?;
+    let chosen = body.carried_on(&meeting, &chosen);
+    Ok(Selection {
+        mitred: meeting
+            .iter()
+            .any(|ends| corner_beside_a_sharp_edge(ends, &chosen)),
+        edges: chosen
+            .iter()
+            .flat_map(|&edge| &body.edges[edge].pieces)
+            .map(|&piece| body.pieces[piece].id)
+            .collect(),
+    })
+}
