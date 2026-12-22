@@ -390,13 +390,18 @@ impl Ring {
 
     /// The box of the ring's whole turn. A circle about the axis reaches out by
     /// its radius times the sine of the axis's angle to a coordinate, so the
-    /// box is no taller than the ring where the axis runs along one.
+    /// box is no taller than the ring where the axis runs along one. That sine
+    /// is read across the axis: taken from the cosine along it, it would round
+    /// to nothing for an axis that is all but upright.
     fn bound(&self) -> Aabb3 {
         let (_, out) = self.range(0);
         let (low, high) = self.range(1);
-        let Frame { origin, axis, .. } = self.frame;
-        let reach = |a: f64| out * (1.0 - a * a).max(0.0).sqrt();
-        let reach = Vec3::new(reach(axis.x()), reach(axis.y()), reach(axis.z()));
+        let Frame { origin, axis, x, y } = self.frame;
+        let reach = Vec3::new(
+            out * x.x().hypot(y.x()),
+            out * x.y().hypot(y.y()),
+            out * x.z().hypot(y.z()),
+        );
         Aabb3::from_points(
             [low, high]
                 .map(|s| origin + axis * s)
@@ -640,6 +645,52 @@ mod tests {
             .collect();
         found.sort_by(|a, b| a.0.total_cmp(&b.0));
         found
+    }
+
+    /// The box is a first look that drops faces unread, so it may not lose any
+    /// of the ring. Tilted by 1e-8, an axis has a component that rounds to one
+    /// while the ring still leaves its plane by a hundred-millionth of its
+    /// radius.
+    #[test]
+    fn the_box_of_a_ring_holds_its_whole_turn() {
+        let (inner, outer, deep) = (2e5, 5e5, -3.0);
+        for tilt in [0.0, 1e-12, 1e-9, 1e-8, 2e-8, 1e-6, 1e-3, 0.7, 1.5, PI] {
+            let (sin, cos) = f64::sin_cos(tilt);
+            // The z axis tilted in the xz plane, then the same for the others.
+            for turn in 0..3 {
+                let place = |[a, b, c]: [f64; 3]| match turn {
+                    0 => Vec3::new(a, b, c),
+                    1 => Vec3::new(c, a, b),
+                    _ => Vec3::new(b, c, a),
+                };
+                let (axis, x) = (place([sin, 0.0, cos]), place([cos, 0.0, -sin]));
+                let ring = Ring {
+                    frame: Frame {
+                        origin: Point3::new(3.0, -4.0, 5.0),
+                        axis,
+                        x,
+                        y: axis.cross(x),
+                    },
+                    corners: [[inner, 0.0], [outer, 0.0], [inner, deep]],
+                    ball: None,
+                    sweep: None,
+                    wide: true,
+                };
+                let bound = ring.bound();
+                let points = ring.corners.into_iter().flat_map(|corner| {
+                    let ring = &ring;
+                    (0..64).map(move |i| ring.point(corner, TAU * f64::from(i) / 64.0))
+                });
+                let reached = Aabb3::from_points(points);
+                // Rounding at this radius, a millionth of the ring's depth.
+                let slack = 1e-9;
+                assert!(
+                    bound.expanded(slack).contains_point(reached.min)
+                        && bound.expanded(slack).contains_point(reached.max),
+                    "tilt {tilt}, turn {turn}: {bound:?} does not hold {reached:?}"
+                );
+            }
+        }
     }
 
     #[test]

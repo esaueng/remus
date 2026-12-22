@@ -670,6 +670,53 @@ fn a_shallow_wide_chamfer_is_measured_by_its_depth() {
     }
 }
 
+/// The third review's case: a hole so nearly upright that its axis's z rounds
+/// to one. The plate still climbs by 0.005 out to the band's edge, which is
+/// where the pocket lies.
+#[test]
+fn a_barely_tilted_rim_is_searched_as_high_as_it_climbs() {
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    // The wide band at a tilt whose cosine is one and at one whose is not,
+    // then a band far narrower than the hole's radius.
+    for (tilt, size, inner) in [
+        (1e-8_f64, 300_000.0, -290_000.0),
+        (2e-8, 300_000.0, -290_000.0),
+        (1e-8, 3.0, -200_001.8),
+    ] {
+        let mut topo = Topology::new();
+        let plate = block(&mut topo, [-2e6, -2e6, -9.0], [2e6, 2e6, 0.0]);
+        let drill = rod(&mut topo, 200_000.0, -10.0, 1.0);
+        let plate = cut(&mut topo, plate, drill);
+        let turned = rotation_degrees(Vec3::new(0.0, 1.0, 0.0), tilt.to_degrees(), origin);
+        transform_solid(&mut topo, plate, &turned.unwrap()).unwrap();
+        let mill = block(&mut topo, [-2.2e6, -1e5, 0.0005], [inner, 1e5, 0.001]);
+        let solid = cut(&mut topo, plate, mill);
+        let rim: Vec<EdgeId> = solid_edges(&topo, solid)
+            .unwrap()
+            .into_iter()
+            .filter(|&edge| {
+                matches!(topo.edge(edge).unwrap().curve(), EdgeCurve::Circle(c)
+                    if c.center().z().abs() < 1e-6)
+            })
+            .collect();
+        assert_eq!(rim.len(), 1);
+        let adjacency = topo.build_adjacency(solid).unwrap();
+        let first = adjacency.faces_for_edge(rim[0])[0];
+        let plate_first = matches!(
+            topo.face(first).unwrap().surface(),
+            FaceSurface::Plane { .. }
+        );
+        let (d1, d2) = if plate_first {
+            (size, 3.0)
+        } else {
+            (3.0, size)
+        };
+        assert_refused(&mut topo, &format!("{size} x 3 tilted {tilt}"), |topo| {
+            chamfer_v2(topo, solid, &rim, d1, d2)
+        });
+    }
+}
+
 /// A shelf over a post's foot stands in a fillet's way as a pocket does.
 #[test]
 fn a_foot_fillet_does_not_run_through_a_shelf() {
