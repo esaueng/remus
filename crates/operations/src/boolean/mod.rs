@@ -643,20 +643,16 @@ pub fn boolean_regions(
             check_history_operands(topo, op, solid_a, solid_b)?;
             if solid_a == solid_b && (op == BooleanOp::Cut || is_sound_whole(topo, solid_a)?) {
                 let pieces = assembly::face_components(topo, solid_a);
-                // One piece keeps its cavities. Which of several pieces a
-                // cavity belongs to is left to the engine.
                 if op == BooleanOp::Cut || pieces.len() == 1 {
                     let whole = identity_copy(topo, op, solid_a)?;
                     return finish_boolean_regions(topo, op, vec![whole], &[solid_a]);
                 }
-                if topo.solid(solid_a)?.inner_shells().is_empty() {
-                    let mut regions = Vec::new();
-                    for faces in pieces {
-                        let component = cap_regions::shell_solid(topo, faces)?;
-                        regions.push(identity_copy(topo, op, component)?);
-                    }
-                    return finish_boolean_regions(topo, op, regions, &[solid_a]);
+                let mut regions = Vec::new();
+                for faces in pieces {
+                    let component = cap_regions::shell_solid(topo, faces)?;
+                    regions.push(identity_copy(topo, op, component)?);
                 }
+                return finish_boolean_regions(topo, op, regions, &[solid_a]);
             }
             let drops = remus_algo::gfa::SectionDropScope::enter();
             let tol = remus_math::tolerance::Tolerance::new();
@@ -798,12 +794,13 @@ fn finish_boolean_regions(
 }
 
 /// Whether a copy of `solid` may stand for its union or intersection with
-/// itself on a route that publishes entity lineage: it validates strictly and
-/// every cavity is proven to lie in its material. Any other solid goes through
-/// the engine, whose own gates accept or refuse it.
+/// itself on a route that publishes entity lineage: it has no cavity and
+/// validates strictly. Validation does not say whether a stored cavity lies in
+/// the material, so a solid with one goes through the engine like any other,
+/// whose own gates accept or refuse it.
 fn is_sound_whole(topo: &Topology, solid: SolidId) -> Result<bool, crate::OperationsError> {
-    Ok(crate::validate::validate_solid(topo, solid)?.is_valid()
-        && crate::validate::island::cavities_lie_inside(topo, solid)?)
+    Ok(topo.solid(solid)?.inner_shells().is_empty()
+        && crate::validate::validate_solid(topo, solid)?.is_valid())
 }
 
 /// The copy that is `solid` combined with itself, with its lineage.

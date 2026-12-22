@@ -69,48 +69,7 @@ pub fn triangles_enclose_points(triangles: &[[Point3; 3]], points: &[Point3]) ->
 /// Whether `inner`, one closed component of a solid's outer shell, is a
 /// separate lump standing in air: apart from every other closed surface of
 /// the solid (`others`: the outer shell's other components and every cavity
-/// shell), and enclosed by an even number of them ([`enclosures`]).
-///
-/// An even count is air (the block and its cavity; or also a hollow piece and
-/// its own cavity), an odd one material (a piece buried in a block, or in
-/// another piece floating in a cavity).
-pub fn stands_in_air(topo: &Topology, inner: &[FaceId], others: &[&[FaceId]]) -> bool {
-    enclosures(topo, inner, others).is_some_and(|count| count.is_multiple_of(2))
-}
-
-/// Whether every cavity shell of `solid` is proven to lie in the material its
-/// outer shell bounds, clear of that shell and of the other cavities: each is
-/// apart from all of them and enclosed by exactly one ([`enclosures`]). That
-/// one is the outer shell. Were it another cavity, following the chain of
-/// enclosing cavities would end at one the outer shell encloses, and the
-/// cavities inside that one would be enclosed twice.
-///
-/// `true` for a solid with no cavity, `false` where nothing is proven.
-pub fn cavities_lie_inside(
-    topo: &Topology,
-    solid: remus_topology::solid::SolidId,
-) -> Result<bool, crate::OperationsError> {
-    let data = topo.solid(solid)?;
-    if data.inner_shells().is_empty() {
-        return Ok(true);
-    }
-    let shells = std::iter::once(data.outer_shell())
-        .chain(data.inner_shells().iter().copied())
-        .map(|shell| Ok(topo.shell(shell)?.faces()))
-        .collect::<Result<Vec<_>, crate::OperationsError>>()?;
-    Ok((1..shells.len()).all(|cavity| {
-        let others: Vec<&[FaceId]> = shells
-            .iter()
-            .enumerate()
-            .filter(|&(k, _)| k != cavity)
-            .map(|(_, &faces)| faces)
-            .collect();
-        enclosures(topo, shells[cavity], &others) == Some(1)
-    }))
-}
-
-/// How many of the closed surfaces `others` enclose the closed surface
-/// `inner`, or `None` unless `inner` is shown apart from every one of them.
+/// shell), and enclosed by an even number of them.
 ///
 /// Every surface of `others` whose box meets `inner`'s is meshed, as `inner`
 /// is, at a chord error of a two-hundredth of its own box's diagonal (no
@@ -120,10 +79,13 @@ pub fn cavities_lie_inside(
 /// of each, touching none. A first reading that cannot show this is read once
 /// more at a quarter of the chord errors. A vertex of `inner` clear of every
 /// mesh by more than its chord error is then read by ray parity against all
-/// of them, which counts the surfaces around it. A surface whose box misses
-/// `inner`'s cannot enclose it. A mesh that cannot be built, a pair not shown
-/// apart, or no clear probe answers `None`.
-fn enclosures(topo: &Topology, inner: &[FaceId], others: &[&[FaceId]]) -> Option<usize> {
+/// of them: `inner` stands in air when the probe is enclosed an even number
+/// of times (the block and its cavity; or also a hollow piece and its own
+/// cavity), and in material when odd (a piece buried in a block, or in
+/// another piece floating in a cavity). A surface whose box misses `inner`'s
+/// cannot enclose it. A mesh that cannot be built, a pair not shown apart, or
+/// no clear probe answers `false`.
+pub fn stands_in_air(topo: &Topology, inner: &[FaceId], others: &[&[FaceId]]) -> bool {
     let eps = COMPONENT_OVERLAP_MARGIN_MM;
     let bounds = |faces: &[FaceId]| {
         crate::measure::conservative_face_set_bounding_box(topo, faces)
@@ -145,10 +107,14 @@ fn enclosures(topo: &Topology, inner: &[FaceId], others: &[&[FaceId]]) -> Option
             && a.0.z() <= b.1.z() + eps
             && a.1.z() + eps >= b.0.z()
     };
-    let inner_box = bounds(inner)?;
+    let Some(inner_box) = bounds(inner) else {
+        return false;
+    };
     let mut near: Vec<(&[FaceId], (Point3, Point3))> = Vec::new();
     for &other in others {
-        let other_box = bounds(other)?;
+        let Some(other_box) = bounds(other) else {
+            return false;
+        };
         if meets(other_box, inner_box) {
             near.push((other, other_box));
         }
@@ -156,15 +122,19 @@ fn enclosures(topo: &Topology, inner: &[FaceId], others: &[&[FaceId]]) -> Option
     let usable = |d: f64| d.is_finite() && d > 0.0;
     let inner_base = deflection_for(inner_box);
     if !usable(inner_base) || near.iter().any(|&(_, b)| !usable(deflection_for(b))) {
-        return None;
+        return false;
     }
     'levels: for refinement in [1.0, 4.0] {
         let inner_deflection = inner_base / refinement;
-        let inner_triangles = component_triangles(topo, inner, inner_deflection)?;
+        let Some(inner_triangles) = component_triangles(topo, inner, inner_deflection) else {
+            return false;
+        };
         let mut surfaces: Vec<(Vec<[Point3; 3]>, f64)> = Vec::with_capacity(near.len());
         for &(faces, faces_box) in &near {
             let deflection = deflection_for(faces_box) / refinement;
-            let triangles = component_triangles(topo, faces, deflection)?;
+            let Some(triangles) = component_triangles(topo, faces, deflection) else {
+                return false;
+            };
             if !meshes_apart(
                 &inner_triangles,
                 &triangles,
@@ -182,22 +152,24 @@ fn enclosures(topo: &Topology, inner: &[FaceId], others: &[&[FaceId]]) -> Option
         };
         // Any vertex of `inner` will do once it is clear: `inner` lies apart
         // from every surface read here, so all of it is in one region.
-        let probe = component_vertices(topo, inner).into_iter().find(|&p| {
+        let Some(probe) = component_vertices(topo, inner).into_iter().find(|&p| {
             surfaces
                 .iter()
                 .all(|(mesh, deflection)| clear_of(p, mesh, *deflection))
-        })?;
+        }) else {
+            return false;
+        };
         let mut enclosures = 0usize;
         for (mesh, _) in &surfaces {
             match triangles_enclose_points(mesh, &[probe]).as_deref() {
                 Some([true]) => enclosures += 1,
                 Some([false]) => {}
-                _ => return None,
+                _ => return false,
             }
         }
-        return Some(enclosures);
+        return enclosures.is_multiple_of(2);
     }
-    None
+    false
 }
 
 /// The vertices of the outer wires of `faces`, in wire order.

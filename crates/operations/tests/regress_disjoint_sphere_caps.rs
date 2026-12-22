@@ -2958,9 +2958,14 @@ fn packed_self_boolean_names_each_face_once() {
     }
 }
 
-/// A cavity stays with its cap when the cap is combined with itself.
+/// A cavity stays with its cap when the cap is combined with itself. The
+/// routes that place cavities leave a hollow solid to the engine, which has no
+/// answer for this one and refuses it.
 #[test]
-fn hollow_cap_combined_with_itself_keeps_its_cavity() {
+fn hollow_cap_combined_with_itself_keeps_its_cavity_or_is_refused() {
+    use remus_operations::boolean::{
+        boolean_regions, boolean_with_entity_evolution, boolean_with_evolution,
+    };
     let mut t = Topology::new();
     let at = placements()[0].1;
     let cap = dome(&mut t, at, (0., 0.), 0.7, 2.1);
@@ -2977,11 +2982,17 @@ fn hollow_cap_combined_with_itself_keeps_its_cavity() {
     let a = t.add_solid(remus_topology::solid::Solid::new(outer, cavity));
     let want = cap_volume(1., 0.7) - 0.001;
     for op in [BooleanOp::Fuse, BooleanOp::Intersect] {
-        check_packed_routes(&mut t, op, a, a, want);
-        let regions = remus_operations::boolean::boolean_regions(&mut t, op, a, a).unwrap();
-        assert_eq!(regions.regions.len(), 1);
-        let whole = t.solid(regions.regions[0].solid).unwrap();
-        assert_eq!(whole.inner_shells().len(), 1);
+        let plain = boolean(&mut t, op, a, a).unwrap();
+        let (traced, _) = boolean_with_evolution(&mut t, op, a, a).unwrap();
+        for copy in [plain, traced] {
+            assert_eq!(t.solid(copy).unwrap().inner_shells().len(), 1);
+            let volume = mass_properties(&t, copy).unwrap().mass;
+            assert!((volume - want).abs() < 1e-10, "{op:?}: {volume} vs {want}");
+        }
+        let before = remus_topology::topology::live_state(&t);
+        assert!(boolean_with_entity_evolution(&mut t, op, a, a).is_err());
+        assert!(boolean_regions(&mut t, op, a, a).is_err());
+        assert_eq!(remus_topology::topology::live_state(&t), before);
     }
     check_packed_routes(&mut t, BooleanOp::Cut, a, a, 0.);
 }
@@ -3020,9 +3031,29 @@ fn a_cavity_outside_its_body_is_not_copied_into_a_region() {
     transform_solid(&mut t, corner, &Mat4::translation(1., 1., -0.5)).unwrap();
     let notched = boolean(&mut t, BooleanOp::Cut, blank, corner).unwrap();
     let in_notch = with_cube_cavity(&mut t, notched, 0.4, (1.3, 1.3, 0.8));
+    // One cavity shell of two cubes: one in the material, one in the notch.
+    let real = with_cube_cavity(&mut t, notched, 0.4, (0.3, 0.3, 0.8));
+    let [real_faces, stray_faces] = [real, in_notch].map(|body| {
+        let shell = t.solid(body).unwrap().inner_shells()[0];
+        t.shell(shell).unwrap().faces().to_vec()
+    });
+    let half_real = [
+        [real_faces.clone(), stray_faces.clone()].concat(),
+        [stray_faces, real_faces].concat(),
+    ]
+    .map(|faces| {
+        let cavity = t.add_shell(remus_topology::shell::Shell::new(faces).unwrap());
+        let outer = t.solid(notched).unwrap().outer_shell();
+        t.add_solid(remus_topology::solid::Solid::new(outer, vec![cavity]))
+    });
     let before = remus_topology::topology::live_state(&t);
     for op in [BooleanOp::Fuse, BooleanOp::Intersect] {
-        for (name, body) in [("beside", beside), ("in the notch", in_notch)] {
+        for (name, body) in [
+            ("beside", beside),
+            ("in the notch", in_notch),
+            ("half in the notch", half_real[0]),
+            ("half in the notch, stated first", half_real[1]),
+        ] {
             let regions = boolean_regions(&mut t, op, body, body);
             assert!(regions.is_err(), "{op:?} {name}");
             let entities = boolean_with_entity_evolution(&mut t, op, body, body);
