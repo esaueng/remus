@@ -376,8 +376,17 @@ fn the_rim_rounds_at_the_height_of_the_plate() {
 
 fn require_material_or_refusal(t: &mut Topology, p: SolidId, c: SolidId) {
     let ctx = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+    require_material_or_refusal_with_context(t, p, c, &ctx);
+}
+
+fn require_material_or_refusal_with_context(
+    t: &mut Topology,
+    p: SolidId,
+    c: SolidId,
+    ctx: &OperationContext,
+) {
     for (a, b) in [(p, c), (c, p)] {
-        match boolean_with_context(t, Intersect, a, b, &ctx) {
+        match boolean_with_context(t, Intersect, a, b, ctx) {
             Ok(out) => assert!(!t.is_empty_solid(out.solid)),
             Err(OperationsError::ExactOnlyUnattainable { .. }) => {}
             Err(e) => panic!("{e:?}"),
@@ -672,8 +681,7 @@ fn horizontal_cone(t: &mut Topology, z: f64) -> SolidId {
     c
 }
 
-#[test]
-fn a_step_clear_of_the_generator_does_not_hide_a_wedge() {
+fn stepped_block() -> (Topology, SolidId) {
     use remus_operations::boolean::{BooleanOp::Cut, boolean};
     let mut t = Topology::new();
     let block = make_box(&mut t, 12., 10., 2.).unwrap();
@@ -681,6 +689,12 @@ fn a_step_clear_of_the_generator_does_not_hide_a_wedge() {
     let tool = make_box(&mut t, 3., 20., 1.).unwrap();
     transform_solid(&mut t, tool, &Mat4::translation(4.5, -10., -1.)).unwrap();
     let p = boolean(&mut t, Cut, block, tool).unwrap();
+    (t, p)
+}
+
+#[test]
+fn a_step_clear_of_the_generator_does_not_hide_a_wedge() {
+    let (mut t, p) = stepped_block();
     assert!(remus_algo::classifier::try_build_analytic_classifier(&t, p).is_none());
     for gap in [0., 1e-9, -1e-12, -9e-8] {
         let c = horizontal_cone(&mut t, gap);
@@ -698,6 +712,30 @@ fn a_step_clear_of_the_generator_does_not_hide_a_wedge() {
                     boolean_regions(&mut t, Intersect, a, b),
                     Err(OperationsError::EmptyResult { .. })
                 ));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_rotated_step_keeps_its_separating_plane() {
+    let (mut t, p) = stepped_block();
+    // The step stays beyond the generator. The rotation puts the top
+    // corners 5e-8 above and below it in the world box.
+    let rotation = Mat4::rotation_x(1e-8);
+    transform_solid(&mut t, p, &rotation).unwrap();
+    assert!(remus_algo::classifier::try_build_analytic_classifier(&t, p).is_none());
+    for gap in [1e-12, 1e-9, 0., -1e-12, -1e-9, -9e-8] {
+        let c = horizontal_cone(&mut t, gap);
+        transform_solid(&mut t, c, &rotation).unwrap();
+        for touching in [false, true] {
+            let ctx = OperationContext::new()
+                .with_fallback(FallbackPolicy::ExactOnly)
+                .with_touching_results(touching);
+            if gap >= 0. {
+                assert_empty(&mut t, p, c, &ctx);
+            } else {
+                require_material_or_refusal_with_context(&mut t, p, c, &ctx);
             }
         }
     }

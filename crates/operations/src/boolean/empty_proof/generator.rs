@@ -41,7 +41,7 @@ pub(in crate::boolean) fn assess(
         }
         // A convex classifier may decline either a stepped block or a
         // very shallow ridge. Withhold the box margin in both cases.
-        // Only the independent cap bound below can qualify such a shell.
+        // Such a shell needs an independent polygonal support bound.
         if cc.is_some_and(|c| qualified_convex_container(topo, cone, c))
             && (!classified || cp.is_some_and(|p| qualified_convex_container(topo, poly, p)))
             && generator_plane(topo, poly, cone, tol, near, classified) == Some(true)
@@ -401,15 +401,34 @@ fn generator_plane(
             }
             continue;
         }
-        if classified
-            && !loose
-            && separation::interiors_meet_within_rounding(
-                topo,
-                poly,
-                cone,
-                super::ENVELOPE * tol.linear,
-            )
-        {
+        if loose {
+            continue;
+        }
+        let envelope = super::ENVELOPE * tol.linear;
+        if !classified {
+            // A step can prevent convex classification even when a face
+            // supports the entire solid. Require the actual polygonal
+            // boundary and its displaced junctions to clear the apex,
+            // disk and ruled wall. Keep the local arithmetic limit here:
+            // a large tangential translation buys no extra penetration.
+            let local = 8. * f64::EPSILON * slant;
+            let max_slant = (offset.length() + rim.radius()) / sin;
+            let Some(upper) = separation::oblique_upper(topo, poly, apex, *n, envelope) else {
+                continue;
+            };
+            if !(max_slant.is_finite()
+                && max_slant > 0.
+                && tip >= -local
+                && upper <= local
+                && upper <= rise + local
+                && upper <= slope * max_slant + local)
+            {
+                continue;
+            }
+        }
+        // The general certificate bounds both complete carriers and
+        // charges the measured trim displacement even at nominal contact.
+        if separation::interiors_meet_within_rounding(topo, poly, cone, envelope) {
             return Some(true);
         }
     }

@@ -32,8 +32,13 @@ repository. The
   level cap at each vertex can establish support even with sloping
   side facets or a step away from the contact. A shallow ridge or
   step that prevents convex classification no longer restores the box
-  contact margin. If the centre has coarser spacing
-  than the plane and the disk falls below an already lowered apex,
+  contact margin. A slightly tilted step can also establish support
+  when its complete boundary clears the cone within local rounding
+  and the general carrier check agrees. At a level face, an inward
+  offset within the existing arithmetic allowance (eight times machine
+  epsilon times the slant length at the tip) can read as contact.
+  If the centre has coarser spacing than the plane and the disk
+  falls below an already lowered apex,
   nominal contact can still be refused.
   The exact engine may still refuse to build a thin wedge or to certify
   contact when placement prevents the cone from being classified.

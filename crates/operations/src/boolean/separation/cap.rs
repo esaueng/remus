@@ -1,4 +1,4 @@
-//! Support perpendicular to flat caps of a polygonal shell. A side
+//! Projected support of a closed polygonal shell. A side
 //! diagonal can be a genuine fold. No two side planes are identified.
 
 use remus_math::compact_sort::CompactSort;
@@ -25,6 +25,34 @@ pub(in crate::boolean) fn upper(
     n: Vec3,
     envelope: f64,
 ) -> Option<f64> {
+    projected_upper(topo, solid, apex, n, envelope, None)
+}
+
+/// For an oblique support there need not be a level cap at every
+/// vertex. Bound the full displacement of every pair and triple of
+/// incident planes instead. Decline unresolved junctions.
+pub(in crate::boolean) fn oblique_upper(
+    topo: &Topology,
+    solid: SolidId,
+    apex: Point3,
+    n: Vec3,
+    envelope: f64,
+) -> Option<f64> {
+    let bound = super::planar_deviation(topo, solid)?;
+    if bound > envelope {
+        return None;
+    }
+    projected_upper(topo, solid, apex, n, envelope, Some(bound))
+}
+
+fn projected_upper(
+    topo: &Topology,
+    solid: SolidId,
+    apex: Point3,
+    n: Vec3,
+    envelope: f64,
+    displacement: Option<f64>,
+) -> Option<f64> {
     let body = topo.solid(solid).ok()?;
     let shell = topo.shell(body.outer_shell()).ok()?;
     if !body.inner_shells().is_empty() || shell.faces().len() < 4 {
@@ -45,7 +73,7 @@ pub(in crate::boolean) fn upper(
         {
             return None;
         }
-        let cap = normal.cross(n).0.iter().all(|&x| x == 0.);
+        let cap = displacement.is_none() && normal.cross(n).0.iter().all(|&x| x == 0.);
         let mut first = None;
         let mut last = None;
         let mut area = Vec3::new(0., 0., 0.);
@@ -103,9 +131,21 @@ pub(in crate::boolean) fn upper(
     corners.compact_sort_by(|a, b| a.0.cmp(&b.0));
     let mut upper = f64::NEG_INFINITY;
     for group in corners.chunk_by(|a, b| a.0 == b.0) {
-        let residual = group.iter().filter_map(|c| c.1).reduce(f64::max)?;
-        let p = topo.vertex(group[0].0).ok()?.point();
-        let projected = n.dot(p - apex) + residual;
+        let delta = topo.vertex(group[0].0).ok()?.point() - apex;
+        let charge = if let Some(bound) = displacement {
+            // Each projected term undergoes one subtraction, one
+            // multiplication and at most two additions. Charge their
+            // absolute sum so cancellation cannot hide a raised corner.
+            let scale =
+                n.0.iter()
+                    .zip(delta.0)
+                    .map(|(a, b)| (a * b).abs())
+                    .sum::<f64>();
+            bound * (1. + ROUNDING) + 4. * f64::EPSILON * scale
+        } else {
+            group.iter().filter_map(|c| c.1).reduce(f64::max)?
+        };
+        let projected = n.dot(delta) + charge;
         if !projected.is_finite() {
             return None;
         }
