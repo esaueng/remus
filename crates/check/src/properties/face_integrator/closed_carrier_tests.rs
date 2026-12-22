@@ -356,3 +356,132 @@ fn a_ring_patch_across_both_seams_measures_its_closed_form() {
         }
     }
 }
+
+/// A square prism's walls as one spline closed round it, whose first side
+/// takes most of the period: a straight edge along that side spans more than
+/// half of it, with no sample between its ends. The seam stands at a corner,
+/// or halfway along the side, where the edge crosses it.
+#[test]
+fn a_straight_edge_over_most_of_a_period_keeps_its_own_side() {
+    let square = [(0.0, 1.0), (10.0, 1.0), (10.0, 11.0), (0.0, 11.0)];
+    let at_a_corner = (
+        [square[0], square[1], square[2], square[3], square[0]].to_vec(),
+        vec![3.0, 3.8, 3.86, 3.93, 4.0],
+    );
+    let halfway = (
+        [
+            (5.0, 1.0),
+            square[1],
+            square[2],
+            square[3],
+            square[0],
+            (5.0, 1.0),
+        ]
+        .to_vec(),
+        vec![3.0, 3.4, 3.5, 3.6, 3.7, 4.0],
+    );
+    for (corners, breaks) in [at_a_corner, halfway] {
+        let row = |z: f64| -> Vec<Point3> {
+            let up = |&(x, y): &(f64, f64)| Point3::new(x, y, z);
+            corners.iter().map(up).collect()
+        };
+        let knots = [&breaks[..1], &breaks[..], &breaks[breaks.len() - 1..]].concat();
+        let surface = NurbsSurface::new(
+            1,
+            1,
+            vec![2.0, 2.0, 4.0, 4.0],
+            knots,
+            vec![row(0.0), row(2.0)],
+            vec![vec![1.0; corners.len()]; 2],
+        )
+        .unwrap();
+        for transpose in [false, true] {
+            let surface = if transpose {
+                restated(&surface, 1.0, true)
+            } else {
+                surface.clone()
+            };
+            for (from, to) in [(1.25, 9.0), (0.5, 9.5), (4.0, 9.75), (0.25, 5.5)] {
+                let at = |x: f64, z: f64| Point3::new(x, 1.0, z);
+                // The rising edges are splines, so the outline is sampled.
+                let edge = |(x, z): (f64, f64), (w, y): (f64, f64)| {
+                    if x != w {
+                        return (EdgeCurve::Line, None);
+                    }
+                    let poles = [z, f64::midpoint(z, y), y].map(|z| at(x, z)).to_vec();
+                    let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+                    let curve =
+                        remus_math::nurbs::curve::NurbsCurve::new(2, knots, poles, vec![1.0; 3]);
+                    (EdgeCurve::NurbsCurve(curve.unwrap()), Some((0.0, 1.0)))
+                };
+                for start in 0..4 {
+                    let mut drawing = Drawing {
+                        topo: Topology::new(),
+                        at: &at,
+                        edge: &edge,
+                        vertices: vec![],
+                        edges: vec![],
+                    };
+                    let mut corners = vec![(from, 0.4), (to, 0.4), (to, 1.4), (from, 1.4)];
+                    corners.rotate_left(start);
+                    let wire = drawing.wire(&corners);
+                    let mut topo = drawing.topo;
+                    let face =
+                        topo.add_face(Face::new(wire, vec![], FaceSurface::Nurbs(surface.clone())));
+                    let what = format!("{from} to {to}, transposed {transpose}, start {start}");
+                    holds(&topo, face, to - from, (to - from) / 3.0, &what);
+                }
+            }
+        }
+    }
+}
+
+/// Knots that start 2^25 from zero leave a patch across the seam its area:
+/// the products of such parameters round the patch's own away.
+#[test]
+fn a_patch_across_the_seam_of_far_knots_measures_its_closed_form() {
+    let far = f64::from(1 << 25);
+    let pole = |x: f64, y: f64, z: f64| Point3::new(RADIUS * x, RADIUS * y, z);
+    let surface = NurbsSurface::new(
+        2,
+        1,
+        quarters().iter().map(|k| far + k).collect(),
+        vec![far, far, far + 1.0, far + 1.0],
+        ROUND
+            .map(|(x, y, _)| vec![pole(x, y, 0.0), pole(x, y, HEIGHT)])
+            .to_vec(),
+        ROUND.map(|(.., w)| vec![w; 2]).to_vec(),
+    )
+    .unwrap();
+    let at = |a: f64, z: f64| Point3::new(RADIUS * a.cos(), RADIUS * a.sin(), z);
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let edge = |(a, z): (f64, f64), (b, _): (f64, f64)| {
+        if a == b {
+            return (EdgeCurve::Line, None);
+        }
+        let rim = circle(
+            Point3::new(0.0, 0.0, z),
+            up,
+            RADIUS,
+            Vec3::new(1.0, 0.0, 0.0),
+        );
+        (rim, Some((a, b)))
+    };
+    let mut drawing = Drawing {
+        topo: Topology::new(),
+        at: &at,
+        edge: &edge,
+        vertices: vec![],
+        edges: vec![],
+    };
+    let wire = drawing.wire(&[(-0.13, 1.0), (0.16, 1.0), (0.16, 3.0), (-0.13, 3.0)]);
+    let mut topo = drawing.topo;
+    let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Nurbs(surface)));
+    // The parameters themselves are spaced 7.5e-9 apart there.
+    for order in [3, 5, 8] {
+        let read = integrate_face(&topo, face, order).unwrap();
+        assert!((read.area - 1.16).abs() < 1e-6, "{}", read.area);
+        let volume = 1.16 * RADIUS / 3.0;
+        assert!((read.volume.abs() - volume).abs() < 1e-6, "{}", read.volume);
+    }
+}

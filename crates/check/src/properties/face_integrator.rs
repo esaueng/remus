@@ -1941,7 +1941,15 @@ fn integrate_face_impl(
             };
             let lifted = match (closed, &outline) {
                 (Some(closed), Some(outline)) => {
-                    LiftedNurbsTrim::new(topo, face_id, outline, &project, closed, full)?
+                    // Points of a chord are off the carrier by its sagitta,
+                    // so they are no part of the audit.
+                    let halfway = std::cell::OnceCell::new();
+                    let between = |a: (f64, f64), b: (f64, f64)| {
+                        let projector = halfway.get_or_init(|| NurbsTrimProjector::new(s));
+                        let (p, q) = (s.evaluate(a.0, a.1), s.evaluate(b.0, b.1));
+                        nurbs_trim_projection(projector)(p + (q - p) * 0.5)
+                    };
+                    LiftedNurbsTrim::new(topo, face_id, outline, &project, &between, closed, full)?
                 }
                 _ => None,
             };

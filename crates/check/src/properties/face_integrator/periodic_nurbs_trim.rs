@@ -96,49 +96,128 @@ struct LiftedLoop {
     moved: bool,
 }
 
-/// Lift neighbouring samples by the carrier's periods. `None` unless every
-/// step is shorter than half a period, and the loop closes on its first
-/// sample without going round the carrier and spans at most one turn, so each
-/// slice represents the face once.
-fn lift(samples: &[(f64, f64)], period: [Option<f64>; 2], domain: UvBounds) -> Option<LiftedLoop> {
-    if samples.len() < 3 {
+/// Chart parameters of the point halfway along the chord between two boundary
+/// samples, given by theirs.
+type Between<'a> = &'a dyn Fn((f64, f64), (f64, f64)) -> (f64, f64);
+
+/// How far the boundary runs along one parameter between neighbouring
+/// samples, in periods: the seam is met on the way, or the longer way round
+/// is the true one, where the samples between say so. A straight edge has
+/// none of its own, and may span most of a period. `spent` counts the points
+/// read.
+struct Way<'a> {
+    axis: usize,
+    period: f64,
+    between: Between<'a>,
+    spent: &'a std::cell::Cell<usize>,
+}
+
+/// The most points read between the samples of one face.
+const MOST_BETWEEN: usize = 8192;
+
+impl Way<'_> {
+    fn along(&self, from: (f64, f64), to: (f64, f64)) -> f64 {
+        let read = |p: (f64, f64)| if self.axis == 0 { p.0 } else { p.1 };
+        let step = (read(to) - read(from)) / self.period;
+        step - step.round()
+    }
+
+    /// The way from `from` to `to`, halved until no part spans more than an
+    /// eighth of the period, and at least `levels` times.
+    fn traced(&self, from: (f64, f64), to: (f64, f64), levels: u32, depth: u32) -> Option<f64> {
+        if depth == 0 || self.spent.get() >= MOST_BETWEEN {
+            return None;
+        }
+        self.spent.set(self.spent.get() + 1);
+        let middle = (self.between)(from, to);
+        let halves = [self.along(from, middle), self.along(middle, to)];
+        if halves.iter().any(|half| !half.is_finite()) {
+            return None;
+        }
+        if levels <= 1 && halves.iter().all(|half| half.abs() <= 0.125) {
+            return Some(halves[0] + halves[1]);
+        }
+        let first = self.traced(from, middle, levels.saturating_sub(1), depth - 1)?;
+        let second = self.traced(middle, to, levels.saturating_sub(1), depth - 1)?;
+        Some(first + second)
+    }
+
+    /// The whole periods to take off the plain difference of two samples. An
+    /// edge with no sample between its ends is read at three points at least.
+    fn turns(&self, from: (f64, f64), to: (f64, f64), whole_edge: bool) -> Option<f64> {
+        let read = |p: (f64, f64)| if self.axis == 0 { p.0 } else { p.1 };
+        let plain = (read(to) - read(from)) / self.period;
+        if !whole_edge && plain.abs() <= 0.125 {
+            return Some(0.0);
+        }
+        let traced = self.traced(from, to, if whole_edge { 2 } else { 1 }, 12)?;
+        Some((plain - traced).round())
+    }
+}
+
+/// Lift neighbouring samples by the carrier's periods. `None` unless the way
+/// between each two is told, and the loop closes on its first sample without
+/// going round the carrier and spans at most one turn, so each slice
+/// represents the face once. `junctions` are the samples edges start at.
+fn lift(
+    samples: &[(f64, f64)],
+    junctions: &[usize],
+    period: [Option<f64>; 2],
+    domain: UvBounds,
+    between: Between<'_>,
+) -> Option<LiftedLoop> {
+    let count = samples.len();
+    if count < 3 {
         return None;
     }
+    let mut starts = vec![false; count];
+    for &at in junctions {
+        *starts.get_mut(at)? = true;
+    }
+    let spent = std::cell::Cell::new(0);
     let mut points: Vec<[f64; 2]> = samples.iter().map(|&(u, v)| [u, v]).collect();
     let mut moved = false;
     let mut bounds = [(0.0, 0.0); 2];
     for (axis, range) in [domain.0, domain.1].into_iter().enumerate() {
         let first = points[0][axis];
-        let (mut turns, mut previous) = (0.0, first);
-        let mut extent = (first, first);
-        for point in &mut points {
-            let read = point[axis];
-            if !read.is_finite() {
-                return None;
-            }
-            if let Some(period) = period[axis] {
-                if !(range.0 <= read && read <= range.1) {
-                    return None;
-                }
-                let step = (read - previous) / period;
-                let turn = step.round();
-                if (step - turn).abs() >= 0.5 {
-                    return None;
-                }
-                turns -= turn;
-                moved |= turns != 0.0;
-                previous = read;
-                point[axis] = f64::mul_add(turns, period, read);
-            }
-            extent = (extent.0.min(point[axis]), extent.1.max(point[axis]));
+        if !points.iter().all(|point| point[axis].is_finite()) {
+            return None;
         }
+        let mut extent = (first, first);
         if let Some(period) = period[axis] {
-            let last = points[points.len() - 1][axis];
-            if (last - first).abs() >= period * 0.5
-                || extent.1 - extent.0 > period * (1.0 + ISO_EDGE_PARAMETER_TOLERANCE)
+            if !points
+                .iter()
+                .all(|point| (range.0..=range.1).contains(&point[axis]))
             {
                 return None;
             }
+            let way = Way {
+                axis,
+                period,
+                between,
+                spent: &spent,
+            };
+            let step = |i: usize| {
+                let next = (i + 1) % count;
+                way.turns(samples[i], samples[next], starts[i] && starts[next])
+            };
+            let mut turns = 0.0;
+            for i in 1..count {
+                turns -= step(i - 1)?;
+                moved |= turns != 0.0;
+                points[i][axis] = f64::mul_add(turns, period, points[i][axis]);
+            }
+            if turns - step(count - 1)? != 0.0 {
+                return None;
+            }
+        }
+        for point in &points {
+            extent = (extent.0.min(point[axis]), extent.1.max(point[axis]));
+        }
+        if let Some(period) = period[axis]
+            && extent.1 - extent.0 > period * (1.0 + ISO_EDGE_PARAMETER_TOLERANCE)
+        {
+            return None;
         }
         bounds[axis] = extent;
     }
@@ -147,6 +226,22 @@ fn lift(samples: &[(f64, f64)], period: [Option<f64>; 2], domain: UvBounds) -> O
         bounds: (bounds[0], bounds[1]),
         moved,
     })
+}
+
+/// The area a lifted loop encloses, read about its first point: products of
+/// parameters 2^25 from zero round a small loop away.
+fn area(points: &[Point2]) -> f64 {
+    let Some(&first) = points.first() else {
+        return 0.0;
+    };
+    let twice: f64 = points
+        .windows(2)
+        .map(|pair| {
+            let (a, b) = (pair[0] - first, pair[1] - first);
+            a.x() * b.y() - b.x() * a.y()
+        })
+        .sum();
+    0.5 * twice.abs()
 }
 
 pub(super) struct LiftedNurbsTrim {
@@ -170,18 +265,20 @@ impl LiftedNurbsTrim {
         face: FaceId,
         outline: &Outline,
         project: &dyn Fn(Point3) -> (f64, f64),
+        between: Between<'_>,
         carrier: ClosedCarrier,
         domain: UvBounds,
     ) -> Result<Option<Self>, CheckError> {
         let period = carrier.period;
-        let Some(outer) = lift(&outline.points, period, domain).filter(|outer| outer.moved) else {
+        let outer = lift(&outline.points, &outline.junctions, period, domain, between);
+        let Some(outer) = outer.filter(|outer| outer.moved) else {
             return Ok(None);
         };
-        let mut bounds = outer.bounds;
-        let mut boundary = UvLoop::new(outer.points, false, false);
-        if boundary.area() <= DEGENERATE_UV_AREA {
+        if area(&outer.points) <= DEGENERATE_UV_AREA {
             return Ok(None);
         }
+        let mut bounds = outer.bounds;
+        let mut boundary = UvLoop::new(outer.points, false, false);
         boundary.mark_junctions(&outline.junctions);
         let mut pockets = Vec::new();
         for (_, (hole, junctions)) in crate::util::face_hole_polygons_curve_sampled_with_junctions(
@@ -191,7 +288,7 @@ impl LiftedNurbsTrim {
             TRIM_SAMPLES,
         )? {
             let samples: Vec<_> = hole.into_iter().map(project).collect();
-            let Some(hole) = lift(&samples, period, domain) else {
+            let Some(hole) = lift(&samples, &junctions, period, domain, between) else {
                 return Ok(None);
             };
             // The one image of the hole that lies in the region's window.
