@@ -15,6 +15,8 @@ mod facets;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod junction;
 #[cfg(not(target_arch = "wasm32"))]
+pub(super) use junction::corners_stay_within;
+#[cfg(not(target_arch = "wasm32"))]
 mod material;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) use material::{
@@ -139,6 +141,17 @@ fn plane_offset(n: Vec3, d: f64, p: Point3) -> Option<f64> {
     if !(0.5..=2.).contains(&length) {
         return None;
     }
+    let (residual, terms) = plane_residual(n, d, p);
+    let distance = residual.abs() / length;
+    // Six low parts, four local additions per coordinate at most. Include
+    // normal length, division and the final rounding of the bound.
+    let error = 64. * f64::EPSILON * f64::EPSILON * terms / length;
+    let bound = distance * (1. + ROUNDING) + error + f64::MIN_POSITIVE;
+    bound.is_finite().then_some(bound)
+}
+
+/// `n.p - d` with its terms' low parts, and the sum of the terms' sizes.
+fn plane_residual(n: Vec3, d: f64, p: Point3) -> (f64, f64) {
     let mut sum = -d;
     let mut correction = 0.;
     let mut terms = d.abs();
@@ -151,12 +164,7 @@ fn plane_offset(n: Vec3, d: f64, p: Point3) -> Option<f64> {
         correction += low + remus_math::fma::fma(a, b, -product);
         sum = next;
     }
-    let distance = (sum + correction).abs() / length;
-    // Six low parts, four local additions per coordinate at most. Include
-    // normal length, division and the final rounding of the bound.
-    let error = 64. * f64::EPSILON * f64::EPSILON * terms / length;
-    let bound = distance * (1. + ROUNDING) + error + f64::MIN_POSITIVE;
-    bound.is_finite().then_some(bound)
+    (sum + correction, terms)
 }
 
 /// How far the face's stored boundary lies from its carrier, as an upper

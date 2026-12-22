@@ -15,9 +15,9 @@ use remus_topology::face::FaceSurface;
 use remus_topology::solid::SolidId;
 use remus_topology::vertex::VertexId;
 
-use crate::boolean::separation::junction::{self, JUNCTION, SMOOTH, edge_deviation};
+use crate::boolean::separation::junction::{self, JUNCTION, edge_deviation, flat_joints_merged};
 use crate::boolean::separation::{
-    PlaneUse, ROUNDING, cone_face_reaches_apex, distance_to_carrier, face_deviation, magnitude,
+    ROUNDING, cone_face_reaches_apex, distance_to_carrier, face_deviation, magnitude,
     plane_junctions,
 };
 use crate::distance::exact_trim::{
@@ -244,7 +244,7 @@ impl<'a> Body<'a> {
         let mut corner = 0.0;
         plane_junctions(&mut corners, &mut corner)?;
         // Curved carriers' corners likewise, where they are certified.
-        let curved = junction::charge(topo, solid, 4.0 * extent)?.moved;
+        let curved = junction::charge(topo, solid, 4.0 * extent, 0.0)?.moved;
         let measured = corner.max(curved).max(JUNCTION * measured);
         body.slack = stated + measured + missed + 4.0 * frame.error + PAD * extent;
         // An empty box would hold no point, and read everything outside it.
@@ -384,39 +384,6 @@ impl<'a> Body<'a> {
         }
         Some(count)
     }
-}
-
-/// The planes at each vertex, those that run on as one through it read as
-/// one, as a swept wall does from a straight run into a bend.
-///
-/// Turned by no more than [`SMOOTH`], and facing out of the solid the
-/// same way, such planes make no corner: where exactly they cross is rounding,
-/// but wherever it is, either lies off the other by no more than their
-/// distances at the vertex and the turn over the solid's `reach`. Facing
-/// opposite ways they are the sides of a blade, whose edge may lie anywhere.
-pub(super) fn flat_joints_merged(
-    corners: &[PlaneUse],
-    outward: &[f64],
-    reach: f64,
-) -> Vec<PlaneUse> {
-    let mut kept: Vec<PlaneUse> = Vec::with_capacity(corners.len());
-    let mut at: DetHashMap<VertexId, Vec<(usize, Vec3)>> = DetHashMap::default();
-    for (&(vertex, normal, off), &sense) in corners.iter().zip(outward) {
-        let out = normal * sense;
-        let known = at.entry(vertex).or_default();
-        let turn = |n: Vec3| n.cross(out).length() + 128.0 * f64::EPSILON;
-        let along = known
-            .iter()
-            .find(|&&(_, n)| n != out && n.dot(out) > 0.0 && turn(n) <= SMOOTH);
-        if let Some(&(i, n)) = along {
-            let first = kept[i].1;
-            kept.push((vertex, first, off + turn(n) * reach));
-        } else {
-            known.push((kept.len(), out));
-            kept.push((vertex, normal, off));
-        }
-    }
-    kept
 }
 
 /// Whether every piece `body` has among `pieces` is proven clear of the

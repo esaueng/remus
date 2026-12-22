@@ -22,11 +22,12 @@
 //! segment's crossings with the boundary, itself proven clear of everything
 //! it does not cross.
 //!
-//! That last charge is a fixed multiple of the measured distance, so it is
-//! made only where the carriers are certified to cross steeply enough for it
-//! along the whole of every edge and at every vertex, or to run on smoothly
-//! through it (see `separation::junction`). A solid with any other corner,
-//! or with a spline face, whose corners nothing certifies, is not read.
+//! A corner is charged the measured distances over the least sine its
+//! carriers are certified to cross at, whatever the size of the distances
+//! (see `separation::junction`). Only strips, read piece by piece, count a
+//! fixed multiple of theirs, and only along edges certified to keep the
+//! sine that multiple needs. A solid with a corner not certified, or with a
+//! spline face, whose corners nothing certifies, is not read.
 //!
 //! The proof reads nothing of the boolean's sections, so it holds whatever
 //! the section handling left out. Operands that touch, or come within those

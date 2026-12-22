@@ -1620,7 +1620,9 @@ fn boolean_with_context_impl(
             // A complete outer bound can still prove that the actual trimmed
             // operands are separated. Preserve their geometry before any
             // classifier-based primitive rebuild or approximate fallback.
-            if certified_solids_clear_gap(topo, a, b, tol.linear) {
+            if certified_solids_clear_gap(topo, a, b, tol.linear)
+                && (op != BooleanOp::Intersect || corners_stay_within(topo, [a, b], tol.linear))
+            {
                 return match op {
                     BooleanOp::Cut => Ok(crate::copy::copy_solid(topo, a)?),
                     BooleanOp::Fuse => {
@@ -1656,7 +1658,9 @@ fn boolean_with_context_impl(
         //   mistake for a real result, breaking volume invariants like
         //   `vol((A-B) ∪ (A∩B)) = vol(A)`.
         // - Cut with B ⊂ A: defer to GFA (produces hollow solid).
-        if op == BooleanOp::Cut && a_in_b && !b_in_a {
+        // The containment reads the stored boundary: where the blank's
+        // carriers meet farther out than that, the pipeline decides.
+        if op == BooleanOp::Cut && a_in_b && !b_in_a && corners_stay_within(topo, [a], tol.linear) {
             return Err(crate::OperationsError::EmptyResult {
                 reason: "Cut with target fully contained in tool".into(),
             });
@@ -1990,6 +1994,11 @@ fn boolean_with_context_impl(
         let bb_b = crate::measure::conservative_solid_bounding_box(topo, b).ok();
         if let Some((a_box, b_box)) = bb_a.zip(bb_b)
             && aabbs_separated(&a_box, &b_box, box_margin)
+            && corners_stay_within(
+                topo,
+                [a, b],
+                0.5 * (aabb_gap(&a_box, &b_box).max(0.0) + tol.linear),
+            )
         {
             return Ok(topo.add_empty_solid());
         }
@@ -5572,6 +5581,29 @@ fn aabbs_separated(a: &remus_math::aabb::Aabb3, b: &remus_math::aabb::Aabb3, mar
         || b.max.y() < a.min.y() + margin
         || a.max.z() < b.min.z() + margin
         || b.max.z() < a.min.z() + margin
+}
+
+/// The widest gap between two axis-aligned boxes along an axis, negative by
+/// how far they overlap where there is none.
+fn aabb_gap(a: &remus_math::aabb::Aabb3, b: &remus_math::aabb::Aabb3) -> f64 {
+    (0..3)
+        .flat_map(|k| [b.min.0[k] - a.max.0[k], a.min.0[k] - b.max.0[k]])
+        .fold(f64::NEG_INFINITY, f64::max)
+}
+
+/// Whether the corners the solids' own carriers make are certified within
+/// `room` of the stored ones, for a shortcut to an empty result that reads
+/// only those (see `separation::junction`). The browser kernel carries no
+/// certificates, and takes the stored boundary at its word.
+fn corners_stay_within<const N: usize>(topo: &Topology, solids: [SolidId; N], room: f64) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    let within = |&solid: &SolidId| separation::corners_stay_within(topo, solid, room);
+    #[cfg(target_arch = "wasm32")]
+    let within = |_: &SolidId| {
+        let _ = (topo, room);
+        true
+    };
+    solids.iter().all(within)
 }
 
 /// Returns `true` when two axis-aligned boxes have a *clear gap* exceeding

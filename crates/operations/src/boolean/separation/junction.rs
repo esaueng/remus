@@ -1,39 +1,49 @@
 //! Where the carriers of a boundary meet, against the edges stored for it.
 //!
 //! A solid's stored edges and vertices lie off its faces' carriers by what
-//! their tolerances allow. Where two carriers cross at a small angle, the
-//! corner they make themselves lies much farther from the stored edge than
-//! either carrier does: by up to the sum of both distances over the sine of
-//! the angle. A certificate that reads the stored edges has to charge that
-//! corner.
+//! their tolerances allow, and by the rounding of their numbers. Where two
+//! carriers cross at a small angle, the corner they make themselves lies much
+//! farther from the stored edge than either carrier does: by up to the sum of
+//! both distances over the sine of the angle. However small the distance, it
+//! says nothing about the corner without that angle, so no certificate that
+//! reads the stored edges may pass over it as rounding: it has to charge the
+//! corner itself.
 //!
-//! [`charge`] charges [`JUNCTION`] times the distance, and only where that is
-//! proven enough: along the whole of every edge, and at every vertex, all
-//! carriers there must cross at an angle whose sine stays above
-//! [`LEAST_SINE`] everywhere the corner may lie. Otherwise there is no
-//! charge, and no certificate. The one exception is a smooth joint, where the
-//! carriers' outward normals agree along the whole edge: neither face bounds
-//! any material past the other there, so it has no corner, and wherever the
-//! carriers cross, either lies off the other by no more than their distances
-//! at the edge and the turn between them.
+//! [`charge`] charges the distances over the least sine the carriers are
+//! proven to cross at, along the whole of every edge and between all carriers
+//! at every vertex, everywhere the corner may then lie. Where no such sine is
+//! proven there is no charge, and no certificate. The one exception is a
+//! smooth joint, where the carriers' outward normals agree along the whole
+//! edge: neither face bounds any material past the other there, so it has no
+//! corner, and wherever the carriers cross, either lies off the other by no
+//! more than their distances at the edge and the turn between them. Those are
+//! charged in full, so nothing is divided by the small angle either.
 //!
-//! Corners of planes alone are not read here: `plane_junctions` bounds their
-//! displacement from the planes themselves.
+//! A distance read from world coordinates carries their rounding, which a
+//! small angle multiplies as well. [`read_nearby`] reads a copy moved next to
+//! the origin, which keeps the distances and drops that rounding.
+//!
+//! Corners of planes alone have a closed form of their own, their distances
+//! over the volume the normals span: see [`plane_corners`].
 
 use remus_math::det_hash::DetHashMap;
+use remus_math::mat::Mat4;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
-use remus_topology::explorer::{solid_faces, solid_vertices};
+use remus_topology::explorer::{face_edges, solid_faces, solid_vertices};
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 use remus_topology::vertex::VertexId;
 
-use super::{ROUNDING, across, distance_to_carrier, edges_deviation, magnitude};
+use super::{
+    PlaneUse, ROUNDING, across, distance_to_carrier, edges_deviation, magnitude, plane_junctions,
+    plane_offset, plane_residual,
+};
 use crate::distance::exact_trim::{Frame, edge_pieces, halve, projected};
 
 /// How many times farther than either is off their common edge the corner of
-/// two or three carriers may lie.
+/// two carriers may lie, where their distance from it is read piece by piece.
 pub(in crate::boolean) const JUNCTION: f64 = 16.0;
 
 /// The least sine of two carriers' angle, about 7 degrees, for which
@@ -42,15 +52,13 @@ pub(in crate::boolean) const JUNCTION: f64 = 16.0;
 /// Let both signed distances be at most `d` at a point of the edge. Following
 /// the least step that lowers both in proportion moves by at most `sqrt(2) d`
 /// over the lesser singular value of the two unit normals, which is at least
-/// `s / sqrt(2)` for a sine of `s`: `2 d / s` in all, within `16 d`.
+/// `s / sqrt(2)` for a sine of `s`: `2 d / s` in all, within `16 d`. Three
+/// carriers whose normals span the volume `v` take `3 d / v` by Cramer's
+/// rule.
 const LEAST_SINE: f64 = 2.0 / JUNCTION;
 
-/// The least volume three unit normals may span. By Cramer's rule the same
-/// step for three carriers is at most `3 d` over it.
-const LEAST_VOLUME: f64 = 3.0 / JUNCTION;
-
 /// The most the outward normals of a smooth joint may differ.
-pub(in crate::boolean) const SMOOTH: f64 = 1e-7;
+const SMOOTH: f64 = 1e-7;
 
 /// Pieces of edges read for one solid.
 const MAX_PIECES: usize = 1 << 16;
@@ -376,20 +384,198 @@ impl<'a> Side<'a> {
 /// How far the carriers' own corners lie from the solid's stored edges and
 /// vertices at most; `None` unless every corner a curved carrier makes is
 /// certified. `reach` is no less than the solid's size, whatever point of it
-/// distances are read from.
-pub(in crate::boolean) fn charge(topo: &Topology, solid: SolidId, reach: f64) -> Option<Corners> {
-    read(topo, solid, reach, false)
+/// distances are read from, and each distance is widened by `lost`.
+pub(in crate::boolean) fn charge(
+    topo: &Topology,
+    solid: SolidId,
+    reach: f64,
+    lost: f64,
+) -> Option<Corners> {
+    read(topo, solid, reach, lost, false)
 }
 
 /// [`charge`] for a reader that holds sphere and torus carriers whole: a
 /// corner either of them makes lies on it, so only those of planes,
 /// cylinders and cones are read.
-pub(super) fn charge_walls(topo: &Topology, solid: SolidId, reach: f64) -> Option<f64> {
-    let corners = read(topo, solid, reach, true)?;
+pub(super) fn charge_walls(
+    topo: &Topology,
+    solid: SolidId,
+    reach: f64,
+    enough: f64,
+) -> Option<f64> {
+    let corners = read_closely(topo, solid, reach, enough, true)?;
     (!corners.loose).then_some(corners.moved)
 }
 
-fn read(topo: &Topology, solid: SolidId, reach: f64, walls: bool) -> Option<Corners> {
+/// Every corner; when they come to more than `enough`, or to nothing
+/// certified, the world coordinates' own rounding may be to blame, and they
+/// are read again nearby.
+fn read_closely(
+    topo: &Topology,
+    solid: SolidId,
+    reach: f64,
+    enough: f64,
+    walls: bool,
+) -> Option<Corners> {
+    let world = read(topo, solid, reach, 0.0, walls);
+    if world.is_some_and(|corners| corners.moved <= enough) {
+        return world;
+    }
+    let nearby = read_nearby(topo, solid, |topo, solid, lost| {
+        read(topo, solid, reach, lost, walls)
+    });
+    match (world, nearby) {
+        (Some(world), Some(nearby)) => Some(if nearby.moved < world.moved {
+            nearby
+        } else {
+            world
+        }),
+        (one, other) => one.or(other),
+    }
+}
+
+/// Whether the corners a solid's carriers make are certified to lie within
+/// `room` of the ones stored for it, so that a reading of the stored boundary
+/// alone holds the material to that.
+///
+/// For the shortcuts that take the stored boundary at its word. They keep
+/// doing so where nothing measures it: a solid with a spline face is not
+/// read, and an edge whose distance from a carrier has no closed form is only
+/// held to its angle, at which its corner lies within [`JUNCTION`] times that
+/// distance.
+pub(in crate::boolean) fn corners_stay_within(topo: &Topology, solid: SolidId, room: f64) -> bool {
+    let read = || {
+        for face in solid_faces(topo, solid).ok()? {
+            if matches!(topo.face(face).ok()?.surface(), FaceSurface::Nurbs(_)) {
+                return Some(0.0);
+            }
+        }
+        let bounds = crate::measure::conservative_solid_bounding_box(topo, solid).ok()?;
+        let reach = (bounds.max - bounds.min).length();
+        let curved = read_closely(topo, solid, reach, room, false)?.moved;
+        Some(curved.max(plane_corners(topo, solid, reach)?))
+    };
+    read().is_some_and(|moved| moved <= room)
+}
+
+/// Read a copy of the solid moved next to the origin. `lost` bounds what the
+/// move itself changed of any distance between its numbers.
+pub(super) fn read_nearby<T>(
+    topo: &Topology,
+    solid: SolidId,
+    read: impl FnOnce(&Topology, SolidId, f64) -> Option<T>,
+) -> Option<T> {
+    let first = *solid_vertices(topo, solid).ok()?.first()?;
+    let mut copy = Topology::new();
+    let (moved, lost) = nearby(topo, &mut copy, solid, topo.vertex(first).ok()?.point())?;
+    read(&copy, moved, lost)
+}
+
+/// Copy a solid into `target` with `o` moved to the origin, and bound what
+/// that changed of any distance between its numbers.
+///
+/// Every coordinate is one rounded difference, so it is off by its own
+/// rounding there, not by that of the world's. A transform reads a plane's
+/// offset again from one of its vertices, which would hide how far that lies
+/// off the plane: the offsets are moved exactly instead.
+pub(super) fn nearby(
+    source: &Topology,
+    target: &mut Topology,
+    solid: SolidId,
+    o: Point3,
+) -> Option<(SolidId, f64)> {
+    let solid = crate::copy::copy_solid_between(source, target, solid).ok()?;
+    let mut planes = Vec::new();
+    let mut lost = 0.0_f64;
+    for face in solid_faces(target, solid).ok()? {
+        if let FaceSurface::Plane { normal, d } = *target.face(face).ok()?.surface() {
+            let length = normal.length();
+            if !(0.5..=2.0).contains(&length) {
+                return None;
+            }
+            let (residual, terms) = plane_residual(normal, d, o);
+            let error = 64.0 * f64::EPSILON * f64::EPSILON * terms;
+            lost = lost.max((4.0 * f64::EPSILON * residual.abs() + error) / length);
+            let surface = FaceSurface::Plane {
+                normal,
+                d: -residual,
+            };
+            planes.push((face, surface));
+        }
+    }
+    let back = Mat4::translation(-o.x(), -o.y(), -o.z());
+    crate::transform::transform_solid(target, solid, &back).ok()?;
+    for (face, surface) in planes {
+        target.face_mut(face).ok()?.set_surface(surface);
+    }
+    let mut size = 0.0_f64;
+    for vertex in solid_vertices(target, solid).ok()? {
+        size = size.max(magnitude(target.vertex(vertex).ok()?.point()));
+    }
+    let lost = lost + 4.0 * f64::EPSILON * size;
+    lost.is_finite().then_some((solid, lost))
+}
+
+/// How far the corners planes alone make lie from the vertices stored for
+/// them at most: what each is off the vertex, read exactly, over the volume
+/// their normals span. `None` where that is not resolved.
+pub(super) fn plane_corners(topo: &Topology, solid: SolidId, reach: f64) -> Option<f64> {
+    let (mut uses, mut outward) = (Vec::new(), Vec::new());
+    for id in solid_faces(topo, solid).ok()? {
+        let face = topo.face(id).ok()?;
+        let FaceSurface::Plane { normal, d } = *face.surface() else {
+            continue;
+        };
+        let unit = normal.normalize().ok()?;
+        for edge in face_edges(topo, id).ok()? {
+            let edge = topo.edge(edge).ok()?;
+            for vertex in [edge.start(), edge.end()] {
+                let off = plane_offset(normal, d, topo.vertex(vertex).ok()?.point())?;
+                uses.push((vertex, unit, off));
+                outward.push(if face.is_reversed() { -1.0 } else { 1.0 });
+            }
+        }
+    }
+    let mut bound = 0.0;
+    plane_junctions(&mut flat_joints_merged(&uses, &outward, reach), &mut bound)?;
+    Some(bound)
+}
+
+/// The planes at each vertex, those that run on as one through it read as
+/// one, as a swept wall does from a straight run into a bend.
+///
+/// Turned by no more than [`SMOOTH`], and facing out of the solid the
+/// same way, such planes make no corner: where exactly they cross is rounding,
+/// but wherever it is, either lies off the other by no more than their
+/// distances at the vertex and the turn over the solid's `reach`. Facing
+/// opposite ways they are the sides of a blade, whose edge may lie anywhere.
+pub(in crate::boolean) fn flat_joints_merged(
+    corners: &[PlaneUse],
+    outward: &[f64],
+    reach: f64,
+) -> Vec<PlaneUse> {
+    let mut kept: Vec<PlaneUse> = Vec::with_capacity(corners.len());
+    let mut at: DetHashMap<VertexId, Vec<(usize, Vec3)>> = DetHashMap::default();
+    for (&(vertex, normal, off), &sense) in corners.iter().zip(outward) {
+        let out = normal * sense;
+        let known = at.entry(vertex).or_default();
+        let turn = |n: Vec3| n.cross(out).length() + 128.0 * f64::EPSILON;
+        let along = known
+            .iter()
+            .find(|&&(_, n)| n != out && n.dot(out) > 0.0 && turn(n) <= SMOOTH);
+        if let Some(&(i, n)) = along {
+            let first = kept[i].1;
+            kept.push((vertex, first, off + turn(n) * reach));
+        } else {
+            known.push((kept.len(), out));
+            kept.push((vertex, normal, off));
+        }
+    }
+    kept
+}
+
+/// Read every corner, each distance widened by `lost`.
+fn read(topo: &Topology, solid: SolidId, reach: f64, lost: f64, walls: bool) -> Option<Corners> {
     let mut uses: DetHashMap<EdgeId, Vec<Use>> = DetHashMap::default();
     let mut order = Vec::new();
     let mut at: DetHashMap<VertexId, Vec<FaceId>> = DetHashMap::default();
@@ -442,11 +628,14 @@ fn read(topo: &Topology, solid: SolidId, reach: f64, walls: bool) -> Option<Corn
             }
             continue;
         }
-        at_edge(topo, id, sides, opposite, reach, &mut work, &mut corners)?;
+        let measure = [reach, lost];
+        at_edge(topo, id, sides, opposite, measure, &mut work, &mut corners)?;
     }
     for id in solid_vertices(topo, solid).ok()? {
         let p = topo.vertex(id).ok()?.point();
-        corners.moved = corners.moved.max(at_vertex(topo, p, at.get(&id)?, walls)?);
+        corners.moved = corners
+            .moved
+            .max(at_vertex(topo, p, at.get(&id)?, lost, walls)?);
     }
     corners.moved.is_finite().then_some(corners)
 }
@@ -457,7 +646,7 @@ fn at_edge(
     id: EdgeId,
     sides: [Side<'_>; 2],
     opposite: bool,
-    reach: f64,
+    [reach, lost]: [f64; 2],
     work: &mut usize,
     corners: &mut Corners,
 ) -> Option<()> {
@@ -465,11 +654,16 @@ fn at_edge(
     let off = |side: &Side<'_>| edge_deviation(topo, id, side.surface);
     let known = off(&sides[0])
         .zip(off(&sides[1]))
-        .map(|(a, b)| JUNCTION * a.max(b));
-    if let Some(moved) = known {
+        .map(|(a, b)| a.max(b) + lost);
+    if let Some(off) = known {
+        let along = evenly(topo, edge, sides, opposite, off)?;
+        let moved = match along {
+            Along::Smooth(turn) => 2.0 * off + turn * reach,
+            Along::Corner(moved) => moved,
+            Along::Uneven => JUNCTION * off,
+        };
         corners.moved = corners.moved.max(moved);
-        if let Some(smooth) = evenly(topo, edge, sides, opposite, moved)? {
-            corners.moved = corners.moved.max(moved + smooth * reach);
+        if !matches!(along, Along::Uneven) {
             return Some(());
         }
     } else {
@@ -490,8 +684,8 @@ fn at_edge(
             + frame.error;
         let middle = frame.global(middle);
         let read = || {
-            let off = sides[0].off(middle)?.max(sides[1].off(middle)?) + radius;
-            let ball = radius + known.unwrap_or(JUNCTION * off);
+            let off = sides[0].off(middle)?.max(sides[1].off(middle)?) + radius + lost;
+            let ball = radius + JUNCTION * known.unwrap_or(off);
             let (a, turn_a) = sides[0].outward(middle, ball)?;
             let (b, turn_b) = sides[1].outward(middle, ball)?;
             Some((a.cross(b).length(), turn_a + turn_b + ROUNDING))
@@ -513,23 +707,47 @@ fn at_edge(
     Some(())
 }
 
-/// The corner of two carriers along an edge that keeps their angle:
-/// `Some(Some(turn))` once certified, with the turn of a smooth joint and
-/// zero for a corner, `Some(None)` when their angle is not kept, `None` when
-/// it is and is too small.
-#[allow(clippy::option_option)]
+/// What two carriers make along an edge.
+#[derive(Clone, Copy)]
+enum Along {
+    /// A joint with no corner: how much their normals differ at most.
+    Smooth(f64),
+    /// A corner, within this distance of the edge.
+    Corner(f64),
+    /// Nothing in closed form.
+    Uneven,
+}
+
+/// A radius `r` with `need(r) <= r`, close to the least, where `need` bounds
+/// how far a corner lies provided it lies within the radius given.
+fn settled(need: impl Fn(f64) -> Option<f64>) -> Option<f64> {
+    let least = need(0.0)?;
+    [1.0625, 1.5, 4.0]
+        .into_iter()
+        .map(|grown| grown * least)
+        .find(|&radius| radius.is_finite() && need(radius).is_some_and(|need| need <= radius))
+}
+
+/// `share` times `off` over a sine or volume no less than `size - lost`.
+fn over(share: f64, off: f64, size: f64, lost: f64) -> Option<f64> {
+    let least = size - lost - ROUNDING;
+    (least > 0.0).then(|| share * off * (1.0 + ROUNDING) / least)
+}
+
+/// What two carriers, each within `off` of an edge, make along it, where it
+/// keeps their angle; `None` when it does and that is not resolved.
 fn evenly(
     topo: &Topology,
     edge: &Edge,
     sides: [Side<'_>; 2],
     opposite: bool,
-    moved: f64,
-) -> Option<Option<f64>> {
+    off: f64,
+) -> Option<Along> {
     let start = topo.vertex(edge.start()).ok()?.point();
     let end = topo.vertex(edge.end()).ok()?.point();
     let uneven = |side: &Side<'_>| uneven(side.surface, edge.curve(), [start, end]);
     let Some((a, b)) = uneven(&sides[0]).zip(uneven(&sides[1])) else {
-        return Some(None);
+        return Some(Along::Uneven);
     };
     // A vertex lies near its edge's curve, not on it.
     let astray = if let EdgeCurve::Circle(circle) = edge.curve() {
@@ -547,15 +765,15 @@ fn evenly(
     let (na, nb, turn) = read(0.0)?;
     let turn = (na - nb).length() + turn;
     if opposite && turn <= SMOOTH {
-        return Some(Some(turn));
+        return Some(Along::Smooth(turn));
     }
-    let (_, _, turn) = read(moved)?;
-    (na.cross(nb).length() - turn - ROUNDING >= LEAST_SINE).then_some(Some(0.0))
+    let sine = na.cross(nb).length();
+    settled(|radius| over(2.0, off, sine, read(radius)?.2)).map(Along::Corner)
 }
 
 /// How far the corner of all the carriers at a vertex may lie from it, once
-/// certified.
-fn at_vertex(topo: &Topology, p: Point3, faces: &[FaceId], walls: bool) -> Option<f64> {
+/// certified, each distance widened by `lost`.
+fn at_vertex(topo: &Topology, p: Point3, faces: &[FaceId], lost: f64, walls: bool) -> Option<f64> {
     if faces.len() > MAX_AT_VERTEX {
         return None;
     }
@@ -576,44 +794,45 @@ fn at_vertex(topo: &Topology, p: Point3, faces: &[FaceId], walls: bool) -> Optio
     }
     let mut off = 0.0_f64;
     for side in &sides {
-        off = off.max(side.off(p)?);
+        off = off.max(side.off(p)? + lost);
     }
-    let moved = JUNCTION * off;
-    // Carriers that run on as one through the vertex count once.
-    let mut kept: Vec<(Vec3, f64)> = Vec::new();
-    for side in &sides {
-        let (n, _) = side.outward(p, 0.0)?;
-        let (_, turn) = side.outward(p, moved)?;
-        if let Some((_, most)) = kept
-            .iter_mut()
-            .find(|(other, _)| (*other - n).length() <= SMOOTH)
-        {
-            *most = most.max(turn + SMOOTH);
-        } else {
-            kept.push((n, turn));
-        }
-    }
-    for (i, &(a, ta)) in kept.iter().enumerate() {
-        for (j, &(b, tb)) in kept[..i].iter().enumerate() {
-            let cross = a.cross(b);
-            if cross.length() - ta - tb - ROUNDING < LEAST_SINE {
-                return None;
+    settled(|radius| {
+        // Carriers that run on as one through the vertex count once.
+        let mut kept: Vec<(Vec3, f64)> = Vec::new();
+        for side in &sides {
+            let (n, _) = side.outward(p, 0.0)?;
+            let (_, turn) = side.outward(p, radius)?;
+            if let Some((_, most)) = kept
+                .iter_mut()
+                .find(|(other, _)| (*other - n).length() <= SMOOTH)
+            {
+                *most = most.max(turn + SMOOTH);
+            } else {
+                kept.push((n, turn));
             }
-            for &(c, tc) in &kept[..j] {
-                if cross.dot(c).abs() - ta - tb - tc - ROUNDING < LEAST_VOLUME {
-                    return None;
+        }
+        let mut moved = 2.0 * off;
+        for (i, &(a, ta)) in kept.iter().enumerate() {
+            for (j, &(b, tb)) in kept[..i].iter().enumerate() {
+                let cross = a.cross(b);
+                moved = moved.max(over(2.0, off, cross.length(), ta + tb)?);
+                for &(c, tc) in &kept[..j] {
+                    moved = moved.max(over(3.0, off, cross.dot(c).abs(), ta + tb + tc)?);
                 }
             }
         }
-    }
-    Some(moved)
+        Some(moved)
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
-
-    use remus_math::mat::Mat4;
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::float_cmp
+    )]
 
     use super::*;
     use crate::boolean::{BooleanOp, boolean};
@@ -654,7 +873,7 @@ mod tests {
             bodies.push(rounded.unwrap());
             for solid in bodies {
                 at(topo, solid, &by);
-                let corners = charge(topo, solid, 10.0).unwrap();
+                let corners = charge(topo, solid, 10.0, 0.0).unwrap();
                 assert!(!corners.loose && corners.moved < 2e-7, "{corners:?}");
             }
         }
@@ -680,48 +899,137 @@ mod tests {
                     * Mat4::translation(-0.5 * size, -0.5 * size, 0.0)),
             );
             let cut = boolean(&mut topo, BooleanOp::Cut, rod, tool).unwrap();
-            assert_eq!(charge(&topo, cut, 10.0).is_some(), certified, "sine {sine}");
+            assert_eq!(
+                charge(&topo, cut, 10.0, 0.0).is_some(),
+                certified,
+                "sine {sine}"
+            );
         }
     }
 
-    /// Cones whose base meets the wall too flat, or whose half angle does,
-    /// have no certified corner.
-    #[test]
-    fn a_flat_or_steep_cone_is_not_certified() {
-        let mut topo = Topology::new();
-        for (height, certified) in [(1.0, true), (0.3, true), (0.2, false), (1e-3, false)] {
-            let cone = make_cone(&mut topo, 2.0, 0.0, height).unwrap();
-            assert_eq!(charge(&topo, cone, 10.0).is_some(), certified, "{height}");
-        }
-    }
-
-    /// The least-step bound against the corners themselves: wherever a plane
-    /// or wall stored off its edge meets the other, it lies within the
-    /// charge.
-    #[test]
-    fn the_charge_holds_the_carriers_corner() {
-        let mut topo = Topology::new();
-        for sine in [0.13_f64, 0.2, 0.5, 0.9, 1.0] {
-            let angle = sine.asin();
-            for off in [1e-9, 1e-6, 1e-3] {
-                // A cone about z and the plane of its rim, `off` below it.
-                let corner = if angle < 1.5 { off / angle.tan() } else { 0.0 };
-                assert!(corner.hypot(off) <= JUNCTION * off, "{sine}");
-                // Both off by as much, one each way.
-                assert!(2.0 * off / sine <= JUNCTION * off, "{sine}");
-            }
-        }
-        let cone = make_cone(&mut topo, 2.0, 0.0, 2.0).unwrap();
-        for id in solid_faces(&topo, cone).unwrap() {
+    /// Move the planes of `solid` facing down by `by`.
+    fn lowered(topo: &mut Topology, solid: SolidId, by: f64) {
+        for id in solid_faces(topo, solid).unwrap() {
             if let FaceSurface::Plane { normal, d } = *topo.face(id).unwrap().surface() {
-                let moved = FaceSurface::Plane {
-                    normal,
-                    d: d + 1e-4,
-                };
+                let d = d - by * normal.z();
+                let moved = FaceSurface::Plane { normal, d };
                 topo.face_mut(id).unwrap().set_surface(moved);
             }
         }
-        let moved = charge(&topo, cone, 10.0).unwrap().moved;
-        assert!((16e-4..17e-4).contains(&moved), "{moved}");
+    }
+
+    /// A cone however flat is charged where it really meets the plane of its
+    /// rim, and not much more: a plane off by less than the rounding of the
+    /// world coordinates too, and next to nothing for a plane that is not off.
+    #[test]
+    fn a_flat_cone_is_charged_by_its_angle() {
+        for at in [0.0, 1e2, 1e4, 1e6] {
+            for height in [2.0, 0.2, 1e-2, 1e-3, 1e-4] {
+                for by in [0.0, 1e-12, 1e-10, 1e-8] {
+                    let mut topo = Topology::new();
+                    let cone = make_cone(&mut topo, 2.0, 0.0, height).unwrap();
+                    at_x(&mut topo, cone, at);
+                    lowered(&mut topo, cone, by);
+                    let corner = (2.0 * by / height).hypot(by);
+                    let charged = charge_walls(&topo, cone, 10.0, 0.0);
+                    let label = format!("height {height}, {by} off, at {at}: {charged:?}");
+                    // Out by as much as the cone is high, it is not read.
+                    if charged.is_none() && 3.0 * corner > height {
+                        continue;
+                    }
+                    let charged = charged.expect(&label);
+                    let rounding = 1e-12 / height;
+                    assert!(charged >= corner, "{label}");
+                    assert!(charged <= 2.5 * corner + rounding, "{label}");
+                }
+            }
+        }
+    }
+
+    fn at_x(topo: &mut Topology, solid: SolidId, x: f64) {
+        at(topo, solid, &Mat4::translation(x, 0.0, 0.0));
+    }
+
+    /// A copy moved next to the origin keeps how far each plane lies off the
+    /// vertices stored for it, which a transform alone would not.
+    #[test]
+    fn the_nearby_copy_keeps_the_deviation() {
+        let mut topo = Topology::new();
+        let block = make_box(&mut topo, 1.0, 2.0, 3.0).unwrap();
+        let out = Mat4::translation(3e5, -2e5, 1e5) * Mat4::rotation_x(0.7);
+        at(&mut topo, block, &(out * Mat4::rotation_z(1.9)));
+        let off = |topo: &Topology, solid| plane_corners(topo, solid, 10.0).unwrap();
+        let before = off(&topo, block);
+        for id in solid_faces(&topo, block).unwrap() {
+            let FaceSurface::Plane { normal, d } = *topo.face(id).unwrap().surface() else {
+                panic!("a box has planar faces");
+            };
+            let d = d + 1e-9;
+            let moved = FaceSurface::Plane { normal, d };
+            topo.face_mut(id).unwrap().set_surface(moved);
+        }
+        let stored = off(&topo, block);
+        assert!(before < 5e-10 && stored > 2.5e-9, "{before} {stored}");
+        let nearby = read_nearby(&topo, block, |topo, solid, lost| {
+            assert!(lost < 1e-13, "{lost}");
+            Some(off(topo, solid))
+        });
+        assert!((nearby.unwrap() - stored).abs() < 1e-13);
+    }
+
+    /// Planes that meet at a thousandth of a radian are charged by it.
+    #[test]
+    fn a_shallow_roof_is_charged_by_its_angle() {
+        let mut topo = Topology::new();
+        let points = [
+            (0.0, 0.0),
+            (0.0, 1.0),
+            (2.0, 0.0),
+            (2.0, 1.0),
+            (1.0, 0.0),
+            (1.0, 1.0),
+        ];
+        let roof: Vec<Point3> = points
+            .iter()
+            .flat_map(|&(x, y)| {
+                let height = 1.0 + if x == 1.0 { 1e-3 } else { 0.0 };
+                [Point3::new(x, y, 0.0), Point3::new(x, y, height)]
+            })
+            .filter(|p| !(p.x() == 1.0 && p.z() == 0.0))
+            .collect();
+        let solid = crate::primitives::make_convex_hull(&mut topo, &roof).unwrap();
+        assert!(plane_corners(&topo, solid, 10.0).unwrap() < 1e-11);
+        for id in solid_faces(&topo, solid).unwrap() {
+            if let FaceSurface::Plane { normal, d } = *topo.face(id).unwrap().surface()
+                && normal.z().abs() > 0.9
+                && normal.x() > 1e-6
+            {
+                let d = d + 1e-9;
+                let moved = FaceSurface::Plane { normal, d };
+                topo.face_mut(id).unwrap().set_surface(moved);
+            }
+        }
+        // One pitch raised by 1e-9: the ridge moves by that over 2e-3.
+        let moved = plane_corners(&topo, solid, 10.0).unwrap();
+        assert!((4.9e-7..1.5e-6).contains(&moved), "{moved}");
+    }
+
+    /// The charge against the corner itself, whatever the angle.
+    #[test]
+    fn the_charge_holds_the_carriers_corner() {
+        for angle in [1e-3_f64, 0.05, 0.5, 1.2] {
+            for by in [1e-9, 1e-7] {
+                let mut topo = Topology::new();
+                let cone = make_cone(&mut topo, 2.0, 0.0, 2.0 * angle.tan()).unwrap();
+                lowered(&mut topo, cone, by);
+                let corner = (by / angle.tan()).hypot(by);
+                let moved = charge(&topo, cone, 10.0, 0.0).unwrap().moved;
+                assert!(moved >= corner, "{angle} {by}: {moved}");
+                assert!(
+                    moved <= 2.3 * by / angle.sin() + 1e-11 / angle,
+                    "{angle} {by}: {moved}"
+                );
+            }
+        }
     }
 }

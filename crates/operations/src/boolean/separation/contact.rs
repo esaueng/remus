@@ -20,9 +20,8 @@
 //! Everything measured is charged against it: how far the stored boundaries
 //! lie from their carriers, how much farther the carriers' own corners may
 //! lie from the stored ones (see [`junction`]; a corner not certified leaves
-//! nothing certified), and how far moving a plane shifted it.
+//! nothing certified), and what the move changed.
 
-use remus_math::mat::Mat4;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::explorer::{solid_faces, solid_vertices};
@@ -31,7 +30,7 @@ use remus_topology::solid::SolidId;
 
 use super::junction;
 use super::material::{Atom, Hull, separated_by_a_plane};
-use super::{ROUNDING, across, plane_offset};
+use super::{ROUNDING, across};
 
 /// Rounding of placed coordinates allowed for, relative to the largest: a
 /// rigid placement rounds a point by up to three units in the last place of
@@ -66,34 +65,26 @@ impl Pair {
         let o = source.vertex(first).ok()?.point();
         let size = |p: Point3| p.0.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
         let mut largest = size(o);
-        // Moving a plane reads its offset again from one of its own
-        // vertices: it shifts by no more than they lie off it.
-        let mut shift = 0.0_f64;
         for solid in [a, b] {
             for vertex in solid_vertices(source, solid).ok()? {
                 largest = largest.max(size(source.vertex(vertex).ok()?.point()));
             }
-            for face in solid_faces(source, solid).ok()? {
-                let surface = source.face(face).ok()?.surface();
-                if let FaceSurface::Plane { normal, d } = surface {
-                    for edge in remus_topology::explorer::face_edges(source, face).ok()? {
-                        let start = source.edge(edge).ok()?.start();
-                        let p = source.vertex(start).ok()?.point();
-                        shift = shift.max(plane_offset(*normal, *d, p)?);
-                    }
-                }
-            }
         }
         let limit = LEAST_OVERLAP * linear;
-        if !(PLACED * largest <= limit && shift <= limit) {
+        let affordable = PLACED * largest <= limit;
+        if !affordable {
             return None;
         }
         let mut topo = Topology::new();
-        let back = Mat4::translation(-o.x(), -o.y(), -o.z());
         let mut moved = [a, b];
-        for solid in &mut moved {
-            *solid = crate::copy::copy_solid_between(source, &mut topo, *solid).ok()?;
-            crate::transform::transform_solid(&mut topo, *solid, &back).ok()?;
+        let mut planar = [0.0; 2];
+        let mut lost = 0.0_f64;
+        for (solid, corners) in moved.iter_mut().zip(&mut planar) {
+            // The planes' own corners, where the numbers are as stored.
+            *corners = junction::plane_corners(source, *solid, 4.0 * largest)?;
+            let (copy, changed) = junction::nearby(source, &mut topo, *solid, o)?;
+            *solid = copy;
+            lost = lost.max(changed);
         }
         let [a, b] = moved;
         let (hull_a, hull_b) = (Hull::of(&topo, a)?, Hull::of(&topo, b)?);
@@ -101,12 +92,10 @@ impl Pair {
         let rounding = ROUNDING * (hull_a.extent(origin) + hull_b.extent(origin));
         // The carriers' own corners, too, which the hulls do not hold.
         let corner = |solid: SolidId, hull: &Hull| {
-            let corners = junction::charge(&topo, solid, 2.0 * hull.extent(origin))?;
-            (!corners.loose).then_some(corners.moved)
+            let corners = junction::charge(&topo, solid, 2.0 * hull.extent(origin), lost)?;
+            (!corners.loose).then_some(corners.moved.max(hull.measured) + lost)
         };
-        let measured = hull_a.measured.max(corner(a, &hull_a)?)
-            + hull_b.measured.max(corner(b, &hull_b)?)
-            + shift;
+        let measured = corner(a, &hull_a)?.max(planar[0]) + corner(b, &hull_b)?.max(planar[1]);
         // Numbers off by what was measured place a contact no better.
         let allowed = PLACED * largest + 2.0 * (rounding + measured);
         (allowed + rounding <= limit && measured.is_finite()).then_some(Self {

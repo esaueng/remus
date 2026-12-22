@@ -36,9 +36,33 @@
 //! decided points tell which. It runs last, for it takes the most work; that
 //! work is bounded, and ends when the caller cancels.
 //!
-//! Each proof charges the stored boundary's measured deviation from its
-//! carriers. Shared material past the rounding, however thin, is never read
-//! as a contact.
+//! Shared material past the rounding, however thin, is never read as a
+//! contact. Each proof charges how far the stored boundary was measured to
+//! lie off its carriers, and how far that lets the carriers' own corners lie
+//! from the stored ones. A distance says nothing of the second without the
+//! angle the carriers meet at: `1e-10`, less than coordinates `1e4` from the
+//! origin round to in a reading, moves the rim of a cone `1e-4` high by
+//! `2e-6`. No proof passes over such a distance as rounding:
+//!
+//! - planes' corners are charged the distances over the volume the planes'
+//!   normals span, both read exactly (`separation::plane_junctions`), in
+//!   every certificate. The supports `generator` reads of polyhedra do so
+//!   too, or read heights that the level plane of a cap alone fixes;
+//! - corners of cylinder, cone, sphere and torus faces are charged the
+//!   distances over the least sine, or volume, certified along the whole edge
+//!   (`separation::junction`): by the two certificates of `separation` that
+//!   confirm a contact, by both of `separation::contact`, and by [`clear`].
+//!   Of a sphere or torus, the hulls of the first hold the whole carrier, on
+//!   which any corner it makes lies;
+//! - smooth joints have no corner. They are charged the distances and the
+//!   whole turn between the carriers over the size of the part, so nothing
+//!   small is left out there;
+//! - where no angle is certified nothing is charged, and nothing proven.
+//!
+//! The shortcuts to an empty result the plain boolean takes before the
+//! engine runs read the stored boundary alone. They are held to the same
+//! corners (`separation::corners_stay_within`), but for solids with spline
+//! faces, which nothing certifies and which they take at their boundary.
 //!
 //! Anything else keeps its refusal, and the certificates are native only, so
 //! the browser kernel refuses these as before.

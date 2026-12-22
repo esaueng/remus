@@ -16,9 +16,10 @@ use remus_topology::face::FaceSurface;
 use remus_topology::solid::SolidId;
 use remus_topology::vertex::Vertex;
 
-use super::body::{Body, flat_joints_merged};
+use super::body::Body;
 use super::pieces::{Tree, Work, apart};
 use super::{Relation, holds, relation};
+use crate::boolean::separation::junction::flat_joints_merged;
 use crate::boolean::separation::plane_junctions;
 use crate::boolean::{BooleanOp, boolean};
 use crate::distance::exact_trim::{Frame, homogeneous};

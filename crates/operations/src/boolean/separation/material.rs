@@ -24,7 +24,9 @@
 //! the largest tolerance any of its vertices or edges states, or the largest
 //! measured deviation of the stored boundary from its face's
 //! carrier (including joint displacement at plane intersections), whichever is greater: a vertex stored `5e-5` below its plane with
-//! a `1e-4` tolerance widens its operand by `1e-4`. Operands that touch, or
+//! a `1e-4` tolerance widens its operand by `1e-4`. Where a wall meets a
+//! plane or another wall, the deviation is charged over the sine of their
+//! angle, whatever its size (see `widening`). Operands that touch, or
 //! come within that clearance, are never certified, whatever their stored
 //! numbers say: a touch within tolerance cannot be told from an overlap of
 //! the same size. Anything the certificates cannot read (NURBS faces,
@@ -667,21 +669,20 @@ pub(in crate::boolean) fn cone_face_reaches_apex(
     turns.abs() >= 1e-6
 }
 
-/// How much farther than its atoms' hull and `measured` the corners of a
-/// solid's own carriers may reach, which its stored edges do not show where
-/// a wall meets a plane or another wall at an angle; `None` when nothing
-/// bounds it (see [`junction`](super::junction)).
+/// How far past its atoms' hull a solid's material may reach: what its
+/// boundary was measured to be off its carriers, or how far the corners of
+/// those lie from the stored ones where a wall meets a plane or another wall
+/// at an angle, whichever is more; `None` when nothing bounds the corners
+/// (see [`junction`](super::junction)).
 ///
-/// A boundary off its carriers by rounding alone (a few units in the last
-/// place past what [`Hull::measured`] charges every reading), as every exact
-/// body's is, is charged none of it: the rounding a certificate allows is
-/// for that. Of spheres and tori the hull holds the whole carrier, and with
-/// it their corners.
-fn corners(topo: &Topology, solid: SolidId, hull: &Hull) -> Option<f64> {
-    if hull.measured <= 1.25 * ROUNDING * hull.world {
-        return Some(0.0);
-    }
-    super::junction::charge_walls(topo, solid, 2.0 * hull.extent(hull.middle()))
+/// Corners are read whatever the size of the deviation: one no larger than
+/// the rounding of the world coordinates moves a flat enough corner past any
+/// tolerance. Planes' corners are in [`Hull::measured`] already. Of spheres
+/// and tori the hull holds the whole carrier, and with it their corners.
+fn widening(topo: &Topology, solid: SolidId, hull: &Hull) -> Option<f64> {
+    let reach = 2.0 * hull.extent(hull.middle());
+    let corners = super::junction::charge_walls(topo, solid, reach, hull.measured)?;
+    Some(corners.max(hull.measured))
 }
 
 /// Whether `a` and `b` are certified apart by more than `margin` (the
@@ -701,7 +702,16 @@ pub(in crate::boolean) fn interiors_disjoint(
         return false;
     };
     let clearance = margin + hull_a.uncertainty + hull_b.uncertainty;
-    clearance.is_finite() && holds_apart(topo, [(a, &hull_a), (b, &hull_b)], clearance)
+    let pair = [(a, &hull_a), (b, &hull_b)];
+    // The corners last: most operands are not apart to begin with.
+    clearance.is_finite()
+        && holds_apart(topo, pair, clearance)
+        && widening(topo, a, &hull_a)
+            .zip(widening(topo, b, &hull_b))
+            .is_some_and(|(in_a, in_b)| {
+                let wider = margin + hull_a.uncertainty.max(in_a) + hull_b.uncertainty.max(in_b);
+                wider <= clearance || holds_apart(topo, pair, wider)
+            })
 }
 
 /// Whether a plane, a torus's hole or a spherical cavity holds the operands
@@ -729,10 +739,10 @@ fn holds_apart(
 /// interiors. The rounding allowed is `ROUNDING` times the configuration's
 /// extent and its distance from the world origin, which bounds how far
 /// placing the operands rounded a contact into them. The stored boundaries
-/// are charged their measured deviation from their carriers, and what the
-/// [`corners`] of those add to it, but not the tolerances their entities
-/// state: a stated tolerance permits a contact to be read within it, it does
-/// not move the carriers. Shared material past the rounding allowed, which
+/// are charged their measured deviation from their carriers, or how far that
+/// moves the corners of those (see [`widening`]), but not the tolerances
+/// their entities state: a stated tolerance permits a contact to be read
+/// within it, it does not move the carriers. Shared material past the rounding allowed, which
 /// is at most `envelope` (a slab `5e-9` deep on a unit part at the origin, a
 /// ball sunk `1e-6` into a box), is never
 /// certified, and nothing is where the rounding allowed passes
@@ -763,11 +773,11 @@ pub(in crate::boolean) fn interiors_meet_within_rounding(
     let pair = [(a, &hull_a), (b, &hull_b)];
     // The corners last: most operands are not apart to begin with.
     holds_apart(topo, pair, clearance)
-        && corners(topo, a, &hull_a)
-            .zip(corners(topo, b, &hull_b))
+        && widening(topo, a, &hull_a)
+            .zip(widening(topo, b, &hull_b))
             .is_some_and(|(in_a, in_b)| {
-                let more = in_a + in_b;
-                more <= 0.0 || holds_apart(topo, pair, clearance + more)
+                let wider = in_a + in_b - permitted;
+                wider <= clearance || holds_apart(topo, pair, wider)
             })
 }
 
@@ -777,9 +787,9 @@ pub(in crate::boolean) fn interiors_meet_within_rounding(
 /// (within the rounding and its measured deviation), so its material is
 /// exactly the intersection of those half-spaces. A closed solid whose
 /// boundary lies in that convex set and on its planes is the whole set.
-/// `a`'s hull, widened by its measured deviation and the [`corners`] of its
-/// carriers, must then reach past no plane by more than the rounding, and
-/// that rounding must stay within `envelope`. A ball touching a box face from inside is certified; one
+/// `a`'s hull, widened by its measured deviation or how far that moves the
+/// corners of its carriers (see [`widening`]), must then reach past no plane
+/// by more than the rounding, and that rounding must stay within `envelope`. A ball touching a box face from inside is certified; one
 /// poking `5e-9` out of it is not, nor a box poking `1e-6` out of another
 /// `10¹⁰` from the origin, where the rounding passes the envelope.
 pub(in crate::boolean) fn inside_within_rounding(
@@ -831,33 +841,36 @@ pub(in crate::boolean) fn inside_within_rounding(
     if planes.is_empty() || !(rounding.is_finite() && 2.0 * rounding <= envelope) {
         return false;
     }
-    let Some(corners) = corners(topo, a, &hull_a) else {
-        return false;
-    };
     let origin = Point3::new(0.0, 0.0, 0.0);
-    planes.into_iter().all(|(n, d)| {
-        let length = n.length();
-        if !(length.is_finite() && (0.5..=2.0).contains(&length)) {
-            return false;
-        }
-        // The plane's offset from the local origin.
-        let c = d - n.dot(o - origin);
-        let reach = rounding + ROUNDING * d.abs();
-        // Each plane's allowance, as a distance, stays within the envelope.
-        if reach.is_nan() || reach > envelope * length {
-            return false;
-        }
-        // `b`'s whole boundary on the face's inner side, within the
-        // rounding and its own deviation of the plane; and `b` not flat
-        // along `n` within that band, where the face's orientation alone
-        // would decide which side is material.
-        let within_b = reach + hull_b.measured * length;
-        if !(hull_b.support(n, o) - c <= within_b && hull_b.support(-n, o) + c > within_b) {
-            return false;
-        }
-        let past = (hull_a.support(n, o) - c) / length;
-        past.is_finite() && past + hull_a.measured + corners <= reach / length
-    })
+    let holds = |widened: f64| {
+        planes.iter().all(|&(n, d)| {
+            let length = n.length();
+            if !(length.is_finite() && (0.5..=2.0).contains(&length)) {
+                return false;
+            }
+            // The plane's offset from the local origin.
+            let c = d - n.dot(o - origin);
+            let reach = rounding + ROUNDING * d.abs();
+            // Each plane's allowance, as a distance, stays within the envelope.
+            if reach.is_nan() || reach > envelope * length {
+                return false;
+            }
+            // `b`'s whole boundary on the face's inner side, within the
+            // rounding and its own deviation of the plane; and `b` not flat
+            // along `n` within that band, where the face's orientation alone
+            // would decide which side is material.
+            let within_b = reach + hull_b.measured * length;
+            if !(hull_b.support(n, o) - c <= within_b && hull_b.support(-n, o) + c > within_b) {
+                return false;
+            }
+            let past = (hull_a.support(n, o) - c) / length;
+            past.is_finite() && past + widened <= reach / length
+        })
+    };
+    // The corners last: most operands do not lie inside to begin with.
+    holds(hull_a.measured)
+        && widening(topo, a, &hull_a)
+            .is_some_and(|widened| widened <= hull_a.measured || holds(widened))
 }
 
 /// What a direction `n` proves beyond `clearance`: the gap

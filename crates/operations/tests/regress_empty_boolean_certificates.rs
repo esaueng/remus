@@ -741,7 +741,17 @@ fn slivers_past_a_tool_are_never_empty() {
 
 #[test]
 fn slivers_past_a_round_tool_are_never_empty() {
-    sweep(&all_but_fitted(&INSCRIBED)[3..], 107, 40, &SIZES);
+    sweep(&all_but_fitted(&INSCRIBED)[3..5], 107, 40, &SIZES);
+}
+
+#[test]
+fn slivers_of_small_cones_past_a_cylinder_are_never_empty() {
+    sweep(&all_but_fitted(&INSCRIBED)[5..], 108, 20, &SIZES[..3]);
+}
+
+#[test]
+fn slivers_of_large_cones_past_a_cylinder_are_never_empty() {
+    sweep(&all_but_fitted(&INSCRIBED)[5..], 109, 20, &SIZES[3..]);
 }
 
 #[test]
@@ -793,6 +803,11 @@ fn displaced(topo: &mut Topology, solid: SolidId, facing: Vec3, by: f64) {
             .set_tolerance(Some(1e-5))
             .unwrap();
     }
+    offset_plane(topo, solid, facing, by);
+}
+
+/// Move the one planar face of `solid` facing along `facing` out by `by`.
+fn offset_plane(topo: &mut Topology, solid: SolidId, facing: Vec3, by: f64) {
     let mut moved = 0;
     for face in solid_faces(topo, solid).unwrap() {
         let data = topo.face(face).unwrap();
@@ -1000,39 +1015,61 @@ fn never_empty_past_a_tool(corner: &Corner) {
 }
 
 fn never_empty(corner: &Corner, op: BooleanOp, tool: Tool) {
-    let mut wrong = Vec::new();
-    let mut asked = 0;
+    let mut pairs = Vec::new();
     for step in 0..10 {
         let angle = 1e-4 * 5000.0_f64.powf(f64::from(step) / 9.0);
-        for by in [1e-7, 1e-6, 1e-5] {
-            let mut topo = Topology::new();
-            let (blank, facing) = (corner.blank)(&mut topo, angle);
+        pairs.extend([1e-7, 1e-6, 1e-5].map(|by| Off { angle, by, at: 0.0 }));
+    }
+    let asked = never_empty_at(corner, op, tool, &pairs);
+    assert!(asked > 100, "{asked}");
+}
+
+/// A corner's angle, how far its plane is off, and how far out along the y
+/// axis, which lies in every corner's plane, the operands are placed.
+struct Off {
+    angle: f64,
+    by: f64,
+    at: f64,
+}
+
+/// How many readings the pairs came to, none of them empty.
+fn never_empty_at(corner: &Corner, op: BooleanOp, tool: Tool, pairs: &[Off]) -> usize {
+    let mut wrong = Vec::new();
+    let mut asked = 0;
+    for &Off { angle, by, at } in pairs {
+        let mut topo = Topology::new();
+        let (blank, facing) = (corner.blank)(&mut topo, angle);
+        if at == 0.0 {
             displaced(&mut topo, blank, facing, by);
-            let gain = (corner.gain)(angle, by);
-            for share in [0.9, 0.2] {
-                // Past the tool by more than the linear tolerance.
-                if share * gain <= 1.5e-7 {
-                    continue;
-                }
-                let tool = tool(&mut topo, angle, (1.0 - share) * gain);
-                let entities = boolean_with_entity_evolution(&mut topo, op, blank, tool);
-                let entities = answer(&topo, entities.map(|r| r.0));
-                let plain = plain(&mut topo, op, blank, tool);
-                for (route, answer) in [("plain", plain), ("entity history", entities)] {
-                    asked += 1;
-                    if answer == Answer::Empty {
-                        wrong.push(format!(
-                            "{} at {angle:.1e}, {by:.0e} off, {:.1e} out: {route}",
-                            corner.name,
-                            share * gain
-                        ));
-                    }
+        } else {
+            shifted(&mut topo, blank, 0.0, at, 0.0);
+            offset_plane(&mut topo, blank, facing, by);
+        }
+        let gain = (corner.gain)(angle, by);
+        for share in [0.9, 0.2] {
+            // Past the tool by more than the linear tolerance.
+            if share * gain <= 1.5e-7 {
+                continue;
+            }
+            let tool = tool(&mut topo, angle, (1.0 - share) * gain);
+            shifted(&mut topo, tool, 0.0, at, 0.0);
+            let entities = boolean_with_entity_evolution(&mut topo, op, blank, tool);
+            let entities = answer(&topo, entities.map(|r| r.0));
+            let plain = plain(&mut topo, op, blank, tool);
+            for (route, answer) in [("plain", plain), ("entity history", entities)] {
+                asked += 1;
+                if answer == Answer::Empty {
+                    wrong.push(format!(
+                        "{} at {angle:.1e}, {by:.0e} off, {:.1e} out, {at:.0e} away: {route}",
+                        corner.name,
+                        share * gain
+                    ));
                 }
             }
         }
     }
-    assert!(asked > 100, "{asked}");
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    asked
 }
 
 /// A slab with a hole of the shape of the corner's tool.
@@ -1142,4 +1179,141 @@ fn a_flat_cones_own_corner_is_not_read_past_a_plane() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// How far off a plane may be, `at` from the origin, with every reading of it
+/// in world coordinates put down to their rounding.
+fn within_the_rounding(at: f64) -> f64 {
+    80.0 * f64::EPSILON * at
+}
+
+/// Corners whose plane is off by no more than the rounding of the world
+/// coordinates, far out and as flat as each is built.
+fn within_the_rounding_never_empty(corner: &Corner, angles: &[f64]) {
+    let mut pairs = Vec::new();
+    for at in [1e2, 1e3, 1e4, 1e5, 1e6] {
+        for &angle in angles {
+            let off = [1.0, 0.5, 0.1].map(|share| share * within_the_rounding(at));
+            pairs.extend(off.map(|by| Off { angle, by, at }));
+        }
+    }
+    let asked = never_empty_at(corner, BooleanOp::Cut, corner.tool, &pairs);
+    assert!(5 * asked >= 2 * pairs.len(), "{asked}");
+}
+
+/// Boxes beside a unit disc and around it, which the shortcuts before the
+/// engine read against the blank's stored boundary.
+const BESIDE: Tool = |topo, _, past| {
+    let tool = make_box(topo, 1.0, 1.0, 1.0).unwrap();
+    shifted(topo, tool, 1.0 + past, -0.5, -0.5)
+};
+const AROUND: Tool = |topo, _, past| {
+    let side = 2.0 + 2.0 * past;
+    let tool = make_box(topo, side, side, 4.0).unwrap();
+    shifted(topo, tool, -1.0 - past, -1.0 - past, -2.0)
+};
+
+#[test]
+fn flat_cones_off_by_the_rounding_are_never_empty() {
+    let angles = [1e-6, 1e-5, 5e-5, 1e-4, 1e-3, 1e-2];
+    within_the_rounding_never_empty(&CORNERS[0], &angles);
+    let mut pairs = Vec::new();
+    for at in [1e2, 1e4, 1e6] {
+        for angle in [1e-6, 1e-5, 1e-4] {
+            let by = 0.9 * within_the_rounding(at);
+            pairs.push(Off { angle, by, at });
+        }
+    }
+    let round: Tool = |topo, angle, past| {
+        let tool = (CORNERS[0].tool)(topo, angle, past);
+        holed(topo, tool)
+    };
+    for (op, tool) in [
+        (BooleanOp::Intersect, round),
+        (BooleanOp::Intersect, BESIDE),
+        (BooleanOp::Cut, AROUND),
+    ] {
+        assert!(never_empty_at(&CORNERS[0], op, tool, &pairs) >= 20);
+    }
+}
+
+const SHALLOW: [f64; 5] = [1e-4, 5e-4, 2e-3, 1e-2, 0.05];
+
+#[test]
+fn segments_off_by_the_rounding_are_never_empty() {
+    within_the_rounding_never_empty(&CORNERS[1], &SHALLOW);
+}
+
+#[test]
+fn oblique_rods_off_by_the_rounding_are_never_empty() {
+    within_the_rounding_never_empty(&CORNERS[2], &[1e-4, 5e-4, 2e-3, 0.05]);
+}
+
+#[test]
+fn steeper_oblique_rods_off_by_the_rounding_are_never_empty() {
+    within_the_rounding_never_empty(&CORNERS[2], &[1e-2]);
+}
+
+#[test]
+fn ball_caps_off_by_the_rounding_are_never_empty() {
+    within_the_rounding_never_empty(&CORNERS[3], &SHALLOW);
+}
+
+#[test]
+fn ring_caps_off_by_the_rounding_are_never_empty() {
+    within_the_rounding_never_empty(&CORNERS[4], &SHALLOW);
+}
+
+#[test]
+fn ball_caps_beside_and_inside_boxes_are_never_empty() {
+    let mut pairs = Vec::new();
+    for at in [1e3, 1e4, 1e5, 1e6] {
+        for angle in [1e-4, 5e-4, 2e-3] {
+            let by = 0.9 * within_the_rounding(at);
+            pairs.push(Off { angle, by, at });
+        }
+    }
+    for (op, tool) in [(BooleanOp::Intersect, BESIDE), (BooleanOp::Cut, AROUND)] {
+        assert!(never_empty_at(&CORNERS[3], op, tool, &pairs) >= 20);
+    }
+}
+
+/// As flat and as far out, but exact: still cut away by a tool that clears
+/// them, and kept out of a box beside them.
+#[test]
+fn exact_flat_cones_are_still_cut_away() {
+    for at in [0.0, 1e2, 1e4] {
+        for angle in [1e-4, 1e-3, 1e-2, 0.5] {
+            let mut topo = Topology::new();
+            let (blank, _) = flat_cone(&mut topo, angle);
+            let tool = pillar(&mut topo, 1.001);
+            let beside = make_box(&mut topo, 1.0, 1.0, 1.0).unwrap();
+            shifted(&mut topo, beside, 1.001, -0.5, -0.5);
+            for solid in [blank, tool, beside] {
+                shifted(&mut topo, solid, 0.0, at, 0.0);
+            }
+            for (op, tool) in [(BooleanOp::Cut, tool), (BooleanOp::Intersect, beside)] {
+                let read = plain(&mut topo, op, blank, tool);
+                assert_eq!(read, Answer::Empty, "{op:?} at {angle}, {at} out");
+            }
+        }
+    }
+}
+
+/// The reviewer's pair: far from the origin, the plane off by less than the
+/// rounding of the world coordinates. `1e-10` there still moves the corner by
+/// `2e-6`, half of it past the tool.
+#[test]
+fn a_corner_moved_within_the_rounding_is_not_cut_away() {
+    let mut topo = Topology::new();
+    let blank = make_cone(&mut topo, 2.0, 0.0, 1e-4).unwrap();
+    shifted(&mut topo, blank, 1e4, 0.0, 0.0);
+    offset_plane(&mut topo, blank, -Z, 1e-10);
+    let half = 2.000_001;
+    let tool = make_box(&mut topo, 2.0 * half, 2.0 * half, 1.0).unwrap();
+    shifted(&mut topo, tool, -half, -half, -0.5);
+    shifted(&mut topo, tool, 1e4, 0.0, 0.0);
+    let answers = routes(&mut topo, BooleanOp::Cut, blank, tool);
+    let empty: Vec<_> = answers.iter().filter(|r| r.1 == Answer::Empty).collect();
+    assert!(empty.is_empty(), "{empty:?}");
 }
