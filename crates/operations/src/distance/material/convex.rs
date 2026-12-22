@@ -161,9 +161,9 @@ impl Polytope {
         }))
     }
 
-    /// A ball's centre and its foot on a long edge can round a little
-    /// apart along that edge. Even a tiny tilt in the proposed direction
-    /// can cost the support bound the tilt times the whole edge length.
+    /// A witness pair can round a little apart along a long edge.
+    /// Even a tiny tilt in the proposed direction can cost the support
+    /// bound the tilt times the whole edge length.
     /// Try the normal component too. Proximity to the line only selects
     /// directions to try; the support of the whole body still decides.
     fn edge_normals(&self, foot: Point3, radial: Vec3) -> impl Iterator<Item = Vec3> + '_ {
@@ -471,6 +471,39 @@ fn ball_torus(centre: Point3, radius: f64, t: &ToroidalSurface) -> Option<(Point
 /// meet at a shallow angle.
 const ROUNDS: usize = 256;
 
+/// Minimize the squared distance to a convex body on a segment. Its
+/// derivative at `p = start + t * span` is twice the dot product of the
+/// displacement from the nearest point with `span`. This is monotone,
+/// so bisect its sign or use a segment end. The resulting pair is a
+/// candidate only, subject to the same global support and membership
+/// checks as the alternating projections.
+fn edge_pair(start: Point3, end: Point3, other: &Shape) -> (Point3, Point3) {
+    let span = end - start;
+    let q = other.nearest(start);
+    if (start - q).dot(span) >= 0.0 {
+        return (start, q);
+    }
+    let q = other.nearest(end);
+    if (end - q).dot(span) <= 0.0 {
+        return (end, q);
+    }
+    let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+    for _ in 0..60 {
+        let t = lo.midpoint(hi);
+        if t <= lo || t >= hi {
+            break;
+        }
+        let p = start + span * t;
+        if (p - other.nearest(p)).dot(span) > 0.0 {
+            hi = t;
+        } else {
+            lo = t;
+        }
+    }
+    let p = start + span * lo.midpoint(hi);
+    (p, other.nearest(p))
+}
+
 /// Witnesses from the nearest-point maps, then the support-function bound.
 fn convex_pair(a: &Shape, b: &Shape) -> Option<DistanceResult> {
     let band = ROUNDING * (a.scale() + b.scale());
@@ -554,35 +587,62 @@ fn convex_pair(a: &Shape, b: &Shape) -> Option<DistanceResult> {
             }
         }
     }
-    let (upper, pa, pb) = found
+    let certify = |pa: Point3, pb: Point3, bound: f64| {
+        let allowance = reading(pa).max(reading(pb));
+        let error = ((pb - pa).length() - bound).abs();
+        if !above(bound, allowance)
+            || !error.is_finite()
+            || above(error, 2.0 * allowance)
+            || above(allowance, limit)
+            || !a.holds(pa, allowance)
+            || !b.holds(pb, allowance)
+        {
+            return None;
+        }
+        witnessed(pa, pb).ok()
+    };
+    let (_, pa, pb) = found
         .into_iter()
         .map(|(pa, pb)| ((pb - pa).length(), pa, pb))
         .filter(|(d, _, _)| d.is_finite())
         .min_by(|x, y| x.0.total_cmp(&y.0))?;
-    let allowance = reading(pa).max(reading(pb));
-    if allowance.is_nan()
-        || above(allowance, limit)
-        || !a.holds(pa, allowance)
-        || !b.holds(pb, allowance)
-    {
-        return None;
+    if let Some(hit) = certify(pa, pb, lower) {
+        return Some(hit);
     }
-    if upper - lower > 2.0 * allowance || lower <= allowance {
-        let normals = match (a, b) {
-            (Shape::Polytope(poly), Shape::Ball { centre, .. }) => {
-                Some(poly.edge_normals(pa, pa - *centre))
-            }
-            (Shape::Ball { centre, .. }, Shape::Polytope(poly)) => {
-                Some(poly.edge_normals(pb, *centre - pb))
-            }
-            _ => None,
-        };
-        if let Some(normals) = normals {
-            lower = normals.map(support).fold(lower, f64::max);
+    let (poly, other, foot, direction, swap) = match (a, b) {
+        (Shape::Polytope(poly), Shape::Ball { centre, .. }) => (poly, b, pa, pa - *centre, false),
+        (Shape::Ball { centre, .. }, Shape::Polytope(poly)) => (poly, a, pb, *centre - pb, true),
+        (Shape::Polytope(poly), Shape::Frustum(_)) => (poly, b, pa, pa - pb, false),
+        (Shape::Frustum(_), Shape::Polytope(poly)) => (poly, a, pb, pa - pb, true),
+        _ => return None,
+    };
+    lower = poly
+        .edge_normals(foot, direction)
+        .map(support)
+        .fold(lower, f64::max);
+    let hit = certify(pa, pb, lower);
+    if hit.is_some() || !matches!(other, Shape::Frustum(_)) {
+        return hit;
+    }
+    // Near a rim, alternating projections can creep along an edge.
+    // Search the edge itself only when that pair could not prove a gap.
+    for &(start, end) in &poly.edges {
+        let (p, q) = edge_pair(start, end, other);
+        let (x, y) = if swap { (q, p) } else { (p, q) };
+        let axis = end - start;
+        let directions = [
+            unit(x - y),
+            unit(axis.cross(x - y).cross(axis)),
+            other.wall_normal(q).map(|n| if swap { -n } else { n }),
+        ];
+        lower = directions
+            .into_iter()
+            .flatten()
+            .map(support)
+            .fold(lower, f64::max);
+        if let Some(hit) = certify(x, y, lower) {
+            return Some(hit);
         }
     }
-    if !above(lower, allowance) || above((upper - lower).abs(), 2.0 * allowance) {
-        return None;
-    }
-    witnessed(pa, pb).ok()
+    None
 }

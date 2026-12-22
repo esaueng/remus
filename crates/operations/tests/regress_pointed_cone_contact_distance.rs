@@ -28,7 +28,7 @@
 use remus_math::mat::Mat4;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::distance::material_distance;
-use remus_operations::primitives::{make_box, make_cone, make_sphere};
+use remus_operations::primitives::{make_box, make_cone, make_cylinder, make_sphere};
 use remus_operations::transform::transform_solid;
 use remus_topology::Topology;
 use remus_topology::solid::SolidId;
@@ -118,6 +118,9 @@ impl Body {
 
     fn build(&self, topo: &mut Topology) -> SolidId {
         let solid = match self.shape {
+            Shape::Cone(r0, r1, h) if r0.to_bits() == r1.to_bits() => {
+                make_cylinder(topo, r0, h).unwrap()
+            }
             Shape::Cone(r0, r1, h) => make_cone(topo, r0, r1, h).unwrap(),
             Shape::Box(d) => make_box(topo, d[0], d[1], d[2]).unwrap(),
             Shape::Ball(r) => make_sphere(topo, r, 32).unwrap(),
@@ -556,6 +559,53 @@ fn small_ball_beside_a_long_rotated_edge() {
                     1e-12,
                     &format!("height {height}, radius {radius}, along {along}, gap {distance}"),
                 );
+            }
+        }
+    }
+}
+
+// The box ends at (2, 1, z) along u. The lower rim starts exactly
+// `gap` farther along u and the upper rim lies strictly beyond it.
+// Turning the cylinder axis around u preserves those supporting planes
+// while changing the convergence of alternating projections.
+#[test]
+fn tilted_rim_beside_a_long_edge() {
+    let q = std::f64::consts::FRAC_1_SQRT_2;
+    let u = Vec3::new(q, q, 0.);
+    let turn = Mat4::rotation_z(0.1) * Mat4::rotation_y(-1.1) * Mat4::rotation_x(0.4);
+    let (s, c) = 0.6_f64.sin_cos();
+    let radius = 0.05;
+    let block = Body {
+        frame: frame([0.; 3], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]),
+        shape: Shape::Box([2., 1., 10.]),
+    };
+    for side in [
+        Vec3::new(0., 0., 1.),
+        Vec3::new(-q * 0.12_f64.cos(), q * 0.12_f64.cos(), 0.12_f64.sin()),
+    ] {
+        let x = u * s - side * c;
+        let z = u * c + side * s;
+        for top in [radius, 0.5 * radius] {
+            for gap in [0.001, 1e-6] {
+                let rim = Body {
+                    frame: Frame {
+                        origin: Point3::new(2., 1., 5.) + u * gap + x * radius,
+                        x,
+                        y: side.cross(u),
+                        z,
+                    },
+                    shape: Shape::Cone(radius, top, 1.),
+                };
+                for rotation in [turn, Mat4::identity()] {
+                    let scene = (1., rotation, Vec3::new(0., 0., 0.));
+                    check(
+                        block.scaled(&scene),
+                        rim.scaled(&scene),
+                        gap,
+                        1e-12,
+                        &format!("side {side:?}, upper radius {top}, gap {gap}, turn {rotation:?}"),
+                    );
+                }
             }
         }
     }
