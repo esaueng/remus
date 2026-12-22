@@ -278,7 +278,15 @@ pub(crate) fn register_fresh_pcurves_where(
                 // can put their angles a rounding step apart. A sloping UV
                 // segment describes a helix, not a generator. Keep the first
                 // end's branch and use the exact axial direction only for
-                // roundoff-sized drift, bounded in model space as well.
+                // roundoff-sized drift, bounded in model space as well. The
+                // ends carry the rounding of where the part stands, which
+                // far out is more than its radius does.
+                let reach = |radius: f64| {
+                    [start, end]
+                        .iter()
+                        .flat_map(|point| point.0)
+                        .fold(radius, |most, value| most.max(value.abs()))
+                };
                 let curve = if let (
                     FaceSurface::Cylinder(cylinder),
                     remus_topology::edge::EdgeCurve::Line,
@@ -286,10 +294,11 @@ pub(crate) fn register_fresh_pcurves_where(
                 ) = (&surface, edge.curve(), &curve)
                     && line.direction().x() != 0.0
                     && line.direction().x().abs() * (end - start).length()
-                        <= (16.0 * f64::EPSILON)
-                            .min(remus_math::tolerance::Tolerance::new().linear / cylinder.radius())
+                        <= (16.0 * f64::EPSILON * reach(cylinder.radius()))
+                            .min(remus_math::tolerance::Tolerance::new().linear)
+                            / cylinder.radius()
                     && (end - start).cross(cylinder.axis()).length()
-                        <= (16.0 * f64::EPSILON * cylinder.radius())
+                        <= (16.0 * f64::EPSILON * reach(cylinder.radius()))
                             .min(remus_math::tolerance::Tolerance::new().linear)
                 {
                     Curve2D::Line(remus_math::curves2d::Line2D::new(

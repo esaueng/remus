@@ -88,11 +88,12 @@ use remus_topology::explorer::{face_edges, solid_faces};
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
+use super::super::hull_sweep::FaceHull;
 use super::{
     DECIDE_BANDS, DEFLECTION_REL, Descent, Disagreement, FACE_STEPS, Finish, PROBE_DEFLECTIONS,
     PROBE_FACE_STRIDE, PROBES_PER_BODY, SURFACE_ABS, SURFACE_REL, Side, Slab, SourceReader, Way,
     bodies_agree, cap_samples, connected_like_source, descent, diagonal, disagree, edges_on_faces,
-    face_interior_points, fixed_vertices, left_out_trapezoids, local_box, prepare, prism,
+    face_interior_points, fixed_vertices, gap, left_out_trapezoids, local_box, prepare, prism,
     read_section, section_corners, side, slab_boundary, slab_boundary_normals, sound,
     surface_points, touches_only,
 };
@@ -114,7 +115,7 @@ const SEAM_CANDIDATES: usize = 16;
 /// A boss the move keeps: the solid cylinder about `axis` through `origin`
 /// of `radius`, between the levels `lo ≤ (x − origin)·axis ≤ hi`.
 #[derive(Debug, Clone)]
-struct Boss {
+pub(super) struct Boss {
     origin: Point3,
     axis: Vec3,
     /// A unit direction square to the axis: the source wall's own frame.
@@ -312,6 +313,7 @@ pub(super) fn rung(
     slab.origin = slab.origin - slab.n * depth;
     let bosses = read_bosses(source, solid, faces, &slab, &section.notches)?;
     left_out_in_bosses(&slab, &section.edges, &bosses)?;
+    ends_apart(source, solid, faces, &slab)?;
 
     let reach = Reach::read(source, solid, faces, &slab, &bosses)?;
     let fixed = fixed_vertices(source, solid, faces)?;
@@ -381,6 +383,39 @@ pub(super) fn rung(
         }
     }
     disagree(declines.join(" | "))
+}
+
+/// No face beside the slab lies on a plane that is off the one the move ends
+/// on by more than the tolerance and by less than the rung can tell apart
+/// from it ([`DECIDE_BANDS`] bands): the cut would run the two together, and
+/// the step between them would be lost. A face within the tolerance is
+/// [`super::flush`]'s.
+fn ends_apart(
+    topo: &Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+    slab: &Slab,
+) -> Result<(), Disagreement> {
+    let band = SURFACE_REL.mul_add(diagonal(topo, solid)?, SURFACE_ABS);
+    for face in solid_faces(topo, solid)? {
+        if faces.contains(&face) || !topo.face(face)?.surface().is_planar() {
+            continue;
+        }
+        let Some(hull) = FaceHull::read(topo, face) else {
+            continue;
+        };
+        if !hull
+            .normal()
+            .is_some_and(|normal| normal.dot(slab.n).abs() >= 1.0 - Tolerance::new().angular)
+        {
+            continue;
+        }
+        let near = DECIDE_BANDS * band;
+        if gap(&hull, slab, -near, near) <= slab.on && gap(&hull, slab, -slab.on, slab.on) > 0.0 {
+            return disagree("the move ends too near a face beside it to keep them apart");
+        }
+    }
+    Ok(())
 }
 
 /// A witness's body with the [`Descent`] of its faces.
@@ -1029,7 +1064,7 @@ fn left_out_in_bosses(
 
 /// The source cut, in turn, by the prisms of the slab's section between the
 /// levels of each of `layers`, each less every boss, on a private arena.
-fn cut(
+pub(super) fn cut(
     source: &Topology,
     solid: SolidId,
     slab: &Slab,
@@ -1111,7 +1146,7 @@ fn kept_signed(bosses: &[Boss], point: Point3) -> f64 {
 /// The candidate's surface is the boundary of `E`, and its material is
 /// `E`'s, at every sampled point. See the module docs.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-fn matches_reading(
+pub(super) fn matches_reading(
     source: &Topology,
     solid: SolidId,
     topo: &Topology,

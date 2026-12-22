@@ -702,7 +702,9 @@ fn move_refuses_contact_with_nonadjacent_geometry() {
         topo.num_solids(),
     );
 
-    let error = move_faces(&mut topo, source, &[lower_top], 10.0)
+    // Into the upper box. Moved 10 up, onto its underside, the two become
+    // one: see `move_faces_until_flush.rs`.
+    let error = move_faces(&mut topo, source, &[lower_top], 11.0)
         .expect_err("move must stop at nonadjacent face");
     assert!(
         matches!(
@@ -748,19 +750,20 @@ fn invalid_selections_return_specific_move_face_errors() {
         OperationsError::Offset(OffsetError::FaceNotInSolid { .. })
     ));
 
-    let cylinder = make_cylinder(&mut topo, 2.0, 5.0).expect("cylinder");
-    let curved = solid_faces(&topo, cylinder)
-        .expect("cylinder faces")
+    // A bore's or boss's cylinder moves; a cone's wall does not.
+    let cone = make_cone(&mut topo, 2.0, 1.0, 5.0).expect("cone");
+    let curved = solid_faces(&topo, cone)
+        .expect("cone faces")
         .into_iter()
         .find(|&face| {
             matches!(
-                topo.face(face).expect("cylinder face").surface(),
-                FaceSurface::Cylinder(_)
+                topo.face(face).expect("cone face").surface(),
+                FaceSurface::Cone(_)
             )
         })
         .expect("curved face");
-    let unsupported = move_faces(&mut topo, cylinder, &[curved], 1.0)
-        .expect_err("outward-facing cylinders are not bore moves");
+    let unsupported =
+        move_faces(&mut topo, cone, &[curved], 1.0).expect_err("a cone's wall has no radial move");
     assert!(matches!(
         unsupported,
         OperationsError::Offset(OffsetError::UnsupportedMoveFace { .. })
