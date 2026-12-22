@@ -30,28 +30,32 @@ use crate::IoError;
 /// less the curve's own reach that way. It is exact for a planar curve, and
 /// otherwise at most that reach too long, which the unbounded surface it
 /// stands for allows.
+///
+/// A patch is rebuilt only where its rounding stays well inside the linear
+/// tolerance. Past that (a wall or an unused part of its curve some 1e7 mm
+/// off) it could carry its face no better than the one built.
 pub(super) fn over_boundary(
     topo: &Topology,
     patch: &NurbsSurface,
     offset: Vec3,
     wires: impl IntoIterator<Item = WireId>,
 ) -> Result<Option<NurbsSurface>, IoError> {
+    let origin = patch.control_points()[0][0];
     let direction = level_direction(patch, offset);
-    let along = |point: Point3| height(point, direction);
     let mut boundary = Reach::EMPTY;
     for wire in wires {
         for oriented in topo.wire(wire)?.edges() {
             let edge = topo.edge(oriented.edge())?;
             let start = topo.vertex(edge.start())?.point();
             let end = topo.vertex(edge.end())?.point();
-            boundary.include(along(start));
-            boundary.include(along(end));
+            boundary.include(start - origin, direction);
+            boundary.include(end - origin, direction);
             // Without the stretch an edge runs along there is no bound.
             let Ok((first, last)) = edge.strict_domain() else {
                 return Ok(None);
             };
             let trim = (first.min(last), first.max(last));
-            include_interior(&mut boundary, edge.curve(), trim, direction, |t| {
+            include_interior(&mut boundary, edge.curve(), trim, origin, direction, |t| {
                 edge.curve().evaluate_with_endpoints(t, start, end)
             });
         }
@@ -59,7 +63,20 @@ pub(super) fn over_boundary(
     let profile = profile_reach(patch, direction);
     let (low, high) = (boundary.low - profile.high, boundary.high - profile.low);
     let length = offset.length();
-    let slack = Tolerance::new().linear / length;
+    let tolerance = Tolerance::new().linear;
+    // The largest numbers the stretch is read from and the patch evaluated
+    // at. A reading along a direction leaning off the sweep magnifies their
+    // rounding by its lean.
+    let size = origin.0.iter().fold(0.0_f64, |most, x| most.max(x.abs()))
+        + boundary.farthest
+        + profile.farthest
+        + low.abs().max(high.abs()) * length;
+    let lean = direction.length() * length;
+    let resolved = 16.0 * f64::EPSILON * size * lean <= tolerance;
+    if !resolved {
+        return Ok(None);
+    }
+    let slack = tolerance / length;
     // Also leaves the patch alone when there is no boundary to read.
     let reaches_past = low < -slack || high > 1.0 + slack;
     if !reaches_past || (high - low) * length <= SWEEP_LENGTH_EPS {
@@ -85,15 +102,13 @@ pub(super) fn over_boundary(
     })
 }
 
-fn height(point: Point3, direction: Vec3) -> f64 {
-    Vec3::new(point.x(), point.y(), point.z()).dot(direction)
-}
-
-/// How far the swept curve reaches along `direction`, by its control points.
+/// How far the swept curve reaches along `direction` from its first control
+/// point, by all of them.
 fn profile_reach(patch: &NurbsSurface, direction: Vec3) -> Reach {
+    let origin = patch.control_points()[0][0];
     let mut reach = Reach::EMPTY;
     for column in patch.control_points() {
-        reach.include(height(column[0], direction));
+        reach.include(column[0] - origin, direction);
     }
     reach
 }
@@ -131,21 +146,26 @@ fn level_direction(patch: &NurbsSurface, offset: Vec3) -> Vec3 {
     best
 }
 
-/// The range a set of values spans.
+/// The range a set of points spans along a direction, and how far they lie
+/// from the origin they are read from.
 struct Reach {
     low: f64,
     high: f64,
+    farthest: f64,
 }
 
 impl Reach {
     const EMPTY: Self = Self {
         low: f64::INFINITY,
         high: f64::NEG_INFINITY,
+        farthest: 0.0,
     };
 
-    fn include(&mut self, value: f64) {
-        self.low = self.low.min(value);
-        self.high = self.high.max(value);
+    fn include(&mut self, arm: Vec3, direction: Vec3) {
+        let height = arm.dot(direction);
+        self.low = self.low.min(height);
+        self.high = self.high.max(height);
+        self.farthest = self.farthest.max(arm.length());
     }
 
     fn length(&self) -> f64 {
@@ -158,12 +178,13 @@ fn include_interior(
     reach: &mut Reach,
     curve: &EdgeCurve,
     (first, last): (f64, f64),
+    origin: Point3,
     direction: Vec3,
     evaluate: impl Fn(f64) -> Point3,
 ) {
     let mut turn = |t: f64| {
         if t > first && t < last {
-            reach.include(height(evaluate(t), direction));
+            reach.include(evaluate(t) - origin, direction);
         }
     };
     let mut round = |cos: f64, sin: f64| {
@@ -199,7 +220,7 @@ fn include_interior(
         }
         EdgeCurve::NurbsCurve(curve) => {
             for point in reached_control_points(curve, first, last) {
-                reach.include(height(point, direction));
+                reach.include(point - origin, direction);
             }
         }
     }
@@ -235,4 +256,90 @@ fn reached_control_points(
         .enumerate()
         .filter(move |&(i, _)| knots[i] <= last && knots[i + span] >= first)
         .map(|(_, &point)| point)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use remus_topology::builder::make_polygon_wire;
+
+    use super::*;
+
+    /// The sweep by `offset` of the polyline through `poles` over `v` in
+    /// `[0, 1]`, and what its rectangle from `low` to `high` along the first
+    /// 4 mm of it is rebuilt to.
+    fn rebuilt(poles: &[Point3], offset: Vec3, [low, high]: [f64; 2]) -> Option<NurbsSurface> {
+        let count = poles.len();
+        let mut knots = vec![0.0];
+        knots.extend((0..count).map(|i| i as f64));
+        knots.push((count - 1) as f64);
+        let patch = NurbsSurface::new(
+            1,
+            1,
+            knots,
+            vec![0.0, 0.0, 1.0, 1.0],
+            poles
+                .iter()
+                .map(|&pole| vec![pole, pole + offset])
+                .collect(),
+            vec![vec![1.0; 2]; count],
+        )
+        .unwrap();
+        let corners =
+            [(0.0, low), (4.0, low), (4.0, high), (0.0, high)].map(|(x, z)| Point3::new(x, 0.0, z));
+        let mut topo = Topology::new();
+        let wire = make_polygon_wire(&mut topo, &corners, 1e-7).unwrap();
+        over_boundary(&topo, &patch, offset, [wire]).unwrap()
+    }
+
+    fn segment(z: f64) -> [Point3; 2] {
+        [Point3::new(0.0, 0.0, z), Point3::new(4.0, 0.0, z)]
+    }
+
+    #[test]
+    fn a_wall_far_along_its_sweep_is_read_from_its_curve() {
+        for level in [0.0, 1e3, -1e6, 5e6] {
+            let step = 0.09375;
+            let patch = rebuilt(&segment(level), Vec3::new(0.0, 0.0, step), [-1.0, 1.0]).unwrap();
+            for z in [-1.0, 0.25, 1.0] {
+                let got = patch.evaluate(0.5, (z - level) / step);
+                let off = (got - Point3::new(2.0, 0.0, z)).length();
+                assert!(off < 1e-7 / 4.0, "level {level}, z {z}: {off:e} off");
+            }
+        }
+    }
+
+    /// At 1e10 mm one rounding of a coordinate is 2e-6 mm. Knots 1e308 apart
+    /// overflow when the patch is evaluated between them.
+    #[test]
+    fn a_stretch_past_the_tolerance_leaves_the_patch_as_built() {
+        let step = Vec3::new(0.0, 0.0, 0.09375);
+        assert!(rebuilt(&segment(1e10), step, [0.0, 1.0]).is_none());
+        for far in [1e10, 1.2e299] {
+            let step = Vec3::new(0.0, 0.0, 1.1e-9);
+            assert!(rebuilt(&segment(0.0), step, [-far, far]).is_none());
+        }
+    }
+
+    /// The face uses the first segment alone. The rest only bounds how much
+    /// longer than its wall the patch may be.
+    #[test]
+    fn an_unused_part_of_the_curve_never_costs_the_wall_its_accuracy() {
+        let step = Vec3::new(0.0, 0.0, 1.0);
+        for (far, moved) in [(1e3, true), (1e6, true), (1e9, false), (1e18, false)] {
+            let mut poles = segment(0.0).to_vec();
+            poles.extend([
+                Point3::new(4.0, 2.0, far),
+                Point3::new(0.0, 2.0, -far),
+                Point3::new(0.0, 0.0, far),
+            ]);
+            let patch = rebuilt(&poles, step, [0.0, 1.0]);
+            assert_eq!(patch.is_some(), moved, "{far:e}");
+            if let Some(patch) = patch {
+                let off = (patch.evaluate(0.5, 1.0) - Point3::new(2.0, 0.0, 1.0)).length();
+                assert!(off < 1e-9, "{far:e}: {off:e} off");
+            }
+        }
+    }
 }
