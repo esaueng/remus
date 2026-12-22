@@ -1443,6 +1443,12 @@ fn boolean_with_context_impl(
             };
         }
 
+        if let Some(result) =
+            local_cut::try_section(topo, op, [a, b], [ca.as_ref(), cb.as_ref()], tol)?
+        {
+            return Ok(result);
+        }
+
         // Coaxial-cylinder merge shortcut: when both A and B are simple
         // cylinder solids (cylinder + 2 planar caps) with the same axis,
         // origin and radius, fuse/intersect collapse to a single cylinder
