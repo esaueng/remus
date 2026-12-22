@@ -114,8 +114,8 @@ pub fn build_wire_loops_with_winding(
     for (idx, edge) in edges.iter().enumerate() {
         let start_key = quantize_uv_periodic(edge.start_uv, tol, u_period, v_period);
         let end_key = quantize_uv_periodic(edge.end_uv, tol, u_period, v_period);
-        let angle_out = edge_angle_at_vertex_periodic(edge, true, u_period, v_period);
-        let angle_in = edge_angle_at_vertex_periodic(edge, false, u_period, v_period);
+        let angle_out = edge_angle_at_vertex_periodic(edge, true, u_period, v_period, tol);
+        let angle_in = edge_angle_at_vertex_periodic(edge, false, u_period, v_period, tol);
         adj.entry(start_key).or_default().push(VertexEntry {
             edge_idx: idx,
             outgoing: true,
@@ -165,7 +165,7 @@ pub fn build_wire_loops_with_winding(
 
             // Incoming angle at the end vertex.
             let incoming_angle =
-                edge_angle_at_vertex_periodic(current_edge, false, u_period, v_period);
+                edge_angle_at_vertex_periodic(current_edge, false, u_period, v_period, tol);
             let arriving_start =
                 quantize_uv_periodic(current_edge.start_uv, tol, u_period, v_period);
 
@@ -347,7 +347,7 @@ pub fn build_wire_loops_dcel(
     // broken by index for a strict, deterministic order).
     let mut node_out: DetHashMap<(i64, i64), Vec<(f64, usize)>> = DetHashMap::default();
     for (i, h) in halves.iter().enumerate() {
-        let ang = edge_angle_at_vertex_periodic(h, true, u_period, v_period);
+        let ang = edge_angle_at_vertex_periodic(h, true, u_period, v_period, tol);
         node_out
             .entry(key_of(h.start_uv))
             .or_default()
@@ -635,12 +635,6 @@ fn quantize_coord(val: f64, resolution: f64, period: Option<f64>) -> i64 {
 ///
 /// - `at_start = true`: outgoing direction (start -> end).
 /// - `at_start = false`: incoming direction (end -> start, pointing back along the edge).
-#[allow(dead_code)]
-fn edge_angle_at_vertex(edge: &OrientedPCurveEdge, at_start: bool) -> f64 {
-    edge_angle_at_vertex_periodic(edge, at_start, None, None)
-}
-
-/// Compute the outgoing angle of an edge at a vertex, with periodic wrapping.
 ///
 /// For curved edges (NURBS pcurve), evaluates the pcurve near the endpoint
 /// to get the true tangent direction. For straight edges, uses the chord.
@@ -652,8 +646,10 @@ fn edge_angle_at_vertex_periodic(
     at_start: bool,
     u_period: Option<f64>,
     v_period: Option<f64>,
+    tol: f64,
 ) -> f64 {
-    let (mut dx, mut dy) = pcurve_tangent_at_endpoint(edge, at_start);
+    let chart_tol = (u_period.is_none() && v_period.is_none()).then_some(tol);
+    let (mut dx, mut dy) = pcurve_tangent_at_endpoint(edge, at_start, chart_tol);
     if let Some(period) = u_period {
         let half = period * 0.5;
         if dx.abs() > half {
@@ -676,7 +672,11 @@ fn edge_angle_at_vertex_periodic(
 /// For `NurbsCurve2D` pcurves, evaluates the pcurve near the endpoint
 /// to approximate the true tangent -- important for half-circle arcs where
 /// the chord direction can be perpendicular to the actual tangent.
-fn pcurve_tangent_at_endpoint(edge: &OrientedPCurveEdge, at_start: bool) -> (f64, f64) {
+fn pcurve_tangent_at_endpoint(
+    edge: &OrientedPCurveEdge,
+    at_start: bool,
+    chart_tol: Option<f64>,
+) -> (f64, f64) {
     use remus_math::curves2d::Curve2D;
 
     // For NURBS pcurves, sample near the endpoint for tangent direction.
@@ -699,8 +699,27 @@ fn pcurve_tangent_at_endpoint(edge: &OrientedPCurveEdge, at_start: bool) -> (f64
             let p_t0 = nurbs.evaluate(t0_raw);
             let p_tn = nurbs.evaluate(tn_raw);
             let d = |a: Point2, b: Point2| (a.x() - b.x()).hypot(a.y() - b.y());
-            let t0_at_start = d(p_t0, edge.start_uv) + d(p_tn, edge.end_uv)
-                <= d(p_tn, edge.start_uv) + d(p_t0, edge.end_uv);
+            // A partial band unwraps its UV vertices into one chart. The
+            // fitted pcurve can still be a whole turn away. When both
+            // ends lie on one rim, the sums of endpoint distances then
+            // tie in either direction. Match the directed displacements
+            // instead when a single translation accounts for both ends.
+            // Keep the endpoint rule on glued seams, unresolved chords
+            // and curves whose ends do not share a translation.
+            let chord = edge.end_uv - edge.start_uv;
+            let span = p_tn - p_t0;
+            let t0_at_start = if let Some(tol) = chart_tol
+                && chord.length_squared() > tol * tol
+                && (span - chord)
+                    .length_squared()
+                    .min((span + chord).length_squared())
+                    <= tol * tol
+            {
+                span.dot(chord) > 0.0
+            } else {
+                d(p_t0, edge.start_uv) + d(p_tn, edge.end_uv)
+                    <= d(p_tn, edge.start_uv) + d(p_t0, edge.end_uv)
+            };
             let (t_start, t_end) = if t0_at_start {
                 (t0_raw, tn_raw)
             } else {
@@ -1009,15 +1028,56 @@ mod tests {
     }
 
     #[test]
+    fn section_twins_keep_opposite_orientations_after_unwrapping() {
+        use remus_math::curves2d::NurbsCurve2D;
+
+        // A section bows above a rim. Its reverse use starts at the right
+        // end, even when both UV vertices are a turn from the fitted curve.
+        let pcurve = NurbsCurve2D::new(
+            2,
+            vec![0., 0., 0., 1., 1., 1.],
+            vec![
+                Point2::new(0., 0.),
+                Point2::new(1., 2.),
+                Point2::new(2., 0.),
+            ],
+            vec![1.; 3],
+        )
+        .unwrap();
+        for shift in [0., TAU, -TAU] {
+            let left = Point2::new(shift, 0.);
+            let right = Point2::new(shift + 2., 0.);
+            let mut section = make_section_edge(left, right, 0);
+            section.pcurve = Curve2D::Nurbs(pcurve.clone());
+            let mut twin = section.clone();
+            twin.forward = false;
+            std::mem::swap(&mut twin.start_uv, &mut twin.end_uv);
+            std::mem::swap(&mut twin.start_3d, &mut twin.end_3d);
+            let angle =
+                |edge, at_start| edge_angle_at_vertex_periodic(edge, at_start, None, None, 1e-7);
+            assert!(angle(&section, true) < TAU / 4.);
+            assert!(angle(&twin, true) > TAU / 4.);
+            assert_eq!(
+                angle(&section, false).to_bits(),
+                angle(&twin, true).to_bits()
+            );
+            assert_eq!(
+                angle(&section, true).to_bits(),
+                angle(&twin, false).to_bits()
+            );
+        }
+    }
+
+    #[test]
     fn edge_angle_periodic_wraps_large_du() {
         let edge = make_line_edge(Point2::new(6.0, 0.0), Point2::new(0.3, 0.0));
-        let angle = edge_angle_at_vertex_periodic(&edge, true, Some(TAU), None);
+        let angle = edge_angle_at_vertex_periodic(&edge, true, Some(TAU), None, 1e-7);
         assert!(
             !(0.5..=TAU - 0.5).contains(&angle),
             "angle should be near 0 (rightward), got {angle}"
         );
 
-        let angle_raw = edge_angle_at_vertex(&edge, true);
+        let angle_raw = edge_angle_at_vertex_periodic(&edge, true, None, None, 1e-7);
         assert!(
             (angle_raw - std::f64::consts::PI).abs() < 0.5,
             "non-periodic angle should be near pi, got {angle_raw}"

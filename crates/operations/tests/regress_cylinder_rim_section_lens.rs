@@ -300,3 +300,114 @@ fn major_wedge_control() {
         });
     }
 }
+
+/// A half-cylinder wall on an extruded slot uses one unwrapped chart.
+/// Clip its left end by 4x + 3z >= -2 (unit coordinates). Both ends
+/// of the section ellipse land on the same rim at z = 0.
+fn clipped_slot(scale: f64, origin: [f64; 3], angle: f64, swap: bool) {
+    use remus_math::curves::Circle3D;
+    use remus_math::tolerance::Tolerance;
+    use remus_math::vec::Vec3;
+    use remus_operations::extrude::extrude_preserving_curves;
+    use remus_topology::builder::{make_planar_face_from_wire, make_polygon_wire};
+    use remus_topology::edge::EdgeCurve;
+    use remus_topology::explorer::solid_faces;
+    use remus_topology::face::FaceSurface;
+    use std::f64::consts::{FRAC_PI_2, PI};
+
+    let mut topo = Topology::new();
+    let (s, c) = angle.sin_cos();
+    let x = Vec3::new(c, s, 0.);
+    let y = Vec3::new(-s, c, 0.);
+    let z = Vec3::new(0., 0., 1.);
+    let at = |u: f64, v: f64, w: f64| {
+        Point3::new(origin[0], origin[1], origin[2])
+            + x * (scale * u)
+            + y * (scale * v)
+            + z * (scale * w)
+    };
+    let corners = [
+        at(0., -1., 0.),
+        at(2., -1., 0.),
+        at(2., 1., 0.),
+        at(0., 1., 0.),
+    ];
+    let wire = make_polygon_wire(&mut topo, &corners, Tolerance::new().linear).unwrap();
+    for (i, u, t) in [(1, 2., -FRAC_PI_2), (3, 0., FRAC_PI_2)] {
+        let circle = Circle3D::with_axes(at(u, 0., 0.), z, scale, x, y).unwrap();
+        let id = topo.wire(wire).unwrap().edges()[i].edge();
+        let edge = topo.edge_mut(id).unwrap();
+        edge.set_curve(EdgeCurve::Circle(circle));
+        edge.set_trim(Some((t, t + PI)));
+    }
+    let face = make_planar_face_from_wire(&mut topo, wire).unwrap();
+    let slot = extrude_preserving_curves(&mut topo, face, z, 3. * scale).unwrap();
+    let side = 10. * scale;
+    let cube = make_box(&mut topo, side, side, side).unwrap();
+    let o = at(2.5, -5., -4.);
+    place(
+        &mut topo,
+        cube,
+        [o.x(), o.y(), o.z()],
+        [0.8 * c, 0.8 * s, 0.6],
+        [-s, c, 0.],
+        [-0.6 * c, -0.6 * s, 0.8],
+    );
+    let (a, b) = if swap { (cube, slot) } else { (slot, cube) };
+    let out = boolean_with_context(&mut topo, BooleanOp::Intersect, a, b, &exact_only()).unwrap();
+    assert!(matches!(out.quality, BooleanQuality::Exact));
+    assert!(validate_solid(&topo, out.solid).unwrap().is_valid());
+
+    // A shell can validate even with the flat chord on its cylindrical wall.
+    // Require the wall and the two-edge planar lens to share the ellipse.
+    let mut wall = None;
+    let mut lens = None;
+    for id in solid_faces(&topo, out.solid).unwrap() {
+        let face = topo.face(id).unwrap();
+        let edges = topo.wire(face.outer_wire()).unwrap().edges();
+        for oe in edges {
+            if matches!(topo.edge(oe.edge()).unwrap().curve(), EdgeCurve::Ellipse(_)) {
+                match face.surface() {
+                    FaceSurface::Cylinder(_) => wall = Some(oe.edge()),
+                    FaceSurface::Plane { .. } if edges.len() == 2 => lens = Some(oe.edge()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(
+        wall.is_some() && wall == lens,
+        "wall {wall:?}, lens {lens:?}"
+    );
+
+    // Removed height = 4/3 (-x - 1/2) over the unit disc segment x < -1/2.
+    let moment = 3_f64.sqrt() / 4.;
+    let area = PI / 3. - moment;
+    let expected = 3. * (4. + PI) - (4. / 3.) * (moment - 0.5 * area);
+    let volume = mass_properties(&topo, out.solid).unwrap().mass / scale.powi(3);
+    assert!((volume - expected).abs() < 1e-9, "{volume} vs {expected}");
+    for (h, side) in [
+        (0.1, PointClassification::Outside),
+        (0.6, PointClassification::Inside),
+    ] {
+        assert_eq!(
+            classify_point(
+                &topo,
+                out.solid,
+                at(-0.75, 0., h),
+                &ClassifyOptions::default()
+            )
+            .unwrap(),
+            side
+        );
+    }
+}
+
+#[test]
+fn slot_wall_keeps_the_elliptic_section_across_chart_translations() {
+    for swap in [false, true] {
+        clipped_slot(0.1, [7., 21., -5.], 0., swap);
+        clipped_slot(1., [0.; 3], 0., swap);
+        clipped_slot(10., [7., 21., -5.], 1.2, swap);
+    }
+}
