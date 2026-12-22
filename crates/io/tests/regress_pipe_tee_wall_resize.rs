@@ -1549,3 +1549,29 @@ fn source_check_holds_face_handles() {
         "the source check passed a copy with other handles"
     );
 }
+
+/// #2826: a clean strict verdict can still hide a run wall cut in half.
+#[test]
+fn unify_preserves_the_branch_opening() {
+    for fixture in FIXTURES {
+        let (mut topo, solid) = load(fixture);
+        let report = remus_operations::heal::unify_faces_checked(&mut topo, solid).unwrap();
+        assert_eq!(report.input_errors, 0);
+        assert_eq!(report.result_errors, 0);
+        if matches!(fixture, Fixture::RemusExport) {
+            // Four run patches merge into one on each of the two walls.
+            assert_eq!(report.faces_merged, 6);
+        }
+        let label = format!("{fixture:?} {report:?}");
+        let volume = solid_volume(&topo, solid, 0.01).unwrap();
+        let target = Tee::SOURCE.volume();
+        assert!(
+            (volume - target).abs() < VOLUME_RELATIVE * target,
+            "{label}: volume {volume} vs oracle {target}"
+        );
+        let quality = welded_mesh_quality(&tessellate_solid(&topo, solid, 0.02).unwrap());
+        assert!(quality.is_watertight(), "{label}: {quality:?}");
+        assert_eq!(quality.euler_characteristic, -2, "{label}");
+        assert_material(&topo, solid, Tee::SOURCE, &label);
+    }
+}

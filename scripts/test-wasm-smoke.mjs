@@ -1986,7 +1986,7 @@ part(() => runCylindricalOcclusionPackaged({ RemusKernel }));
 part(() => runNextKernelCorrectnessPackaged({ RemusKernel }));
 part(() => runMaximumDistancePackaged({ RemusKernel }));
 part(() => runDraftAnalysisPackaged({ RemusKernel }));
-part(() => runFeatureModelPackaged({ RemusKernel }));
+part(() => runFeatureModelPackaged({ RemusKernel, RemusIo }));
 
 part(() => runKernelCorrectnessPackaged({ RemusKernel }));
 part(() => runOpseqF5Packaged({ RemusKernel }));

@@ -737,3 +737,54 @@ fn a_bounded_round_joins_its_group_and_removal_refuses_it() {
     );
     assert_eq!(topo.allocated_slot_count(), before);
 }
+
+#[test]
+fn cylinder_proof_checks_the_net_and_uses_current_handles() {
+    let (topo, solid, face, origin, axis) = nurbs_round(0.0, FRAC_1_SQRT_2);
+    let reading = recognize_blend_face(&topo, solid, face).unwrap().unwrap();
+    let FaceSurface::Nurbs(surface) = topo.face(face).unwrap().surface() else {
+        unreachable!()
+    };
+    let cylinder = |radius| Support {
+        carrier: Carrier::Cylinder {
+            origin,
+            axis,
+            radius,
+        },
+        sign: 1.0,
+    };
+    let mut band = Band {
+        surface,
+        layout: Layout {
+            section_is_u: true,
+            faces: reading.supports.clone(),
+            supports: [cylinder(15.0), cylinder(12.0)],
+        },
+    };
+    let key = |band: &Band<'_>| cylinder_proof::key(band, false, 2.0).unwrap();
+    let original = key(&band);
+    cylinder_proof::remember(original.clone(), &reading);
+    let next = reading.supports[0][0];
+    let supports = [vec![face], vec![reading.supports[1][0]]];
+    let hit = cylinder_proof::find(&original, next, &supports).unwrap();
+    assert_eq!(hit.face, next);
+    assert_eq!(hit.supports, supports);
+    assert_eq!(hit.bound().to_bits(), reading.bound().to_bits());
+    assert_ne!(original, cylinder_proof::key(&band, true, 2.0).unwrap());
+    assert_ne!(original, cylinder_proof::key(&band, false, 2.1).unwrap());
+    band.layout.supports[0] = cylinder(15.0_f64.next_up());
+    assert_ne!(original, key(&band));
+    band.layout.supports[0] = cylinder(15.0);
+    band.layout.supports[1].sign = -1.0;
+    assert_ne!(original, key(&band));
+    band.layout.supports[1].sign = 1.0;
+    band.layout.section_is_u = false;
+    assert_ne!(original, key(&band));
+    band.layout.section_is_u = true;
+    let mut points = surface.control_points().to_vec();
+    let p = points[1][0];
+    points[1][0] = Point3::new(p.x().next_up(), p.y(), p.z());
+    let changed = surface.with_control_points(points).unwrap();
+    band.surface = &changed;
+    assert_ne!(original, key(&band));
+}

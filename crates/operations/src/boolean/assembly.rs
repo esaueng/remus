@@ -2440,6 +2440,12 @@ fn is_closed_two_face_shell(
     };
     if !(admissible(a.surface()) && admissible(b.surface()))
         || (a.surface().is_planar() && b.surface().is_planar())
+        // A plane cannot close both ends of a finite cylinder. A ruling
+        // meets it at most once (or lies in it). Opposite uses of one
+        // shared rim can balance the edge counts with no wall span.
+        || matches!((a.surface(),b.surface()),
+            (FaceSurface::Plane {..},FaceSurface::Cylinder(_)) |
+            (FaceSurface::Cylinder(_),FaceSurface::Plane {..}))
     {
         return Ok(false);
     }

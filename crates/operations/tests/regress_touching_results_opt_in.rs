@@ -950,3 +950,21 @@ fn reversed_faces_at_a_split_edge_pair_by_material() {
         );
     }
 }
+
+#[test]
+fn edge_interval_connects_the_closed_union_without_a_tunnel() {
+    for z in [0., 1., 3.] {
+        let mut topo = Topology::new();
+        let a = primitives::make_box(&mut topo, 3., 2., 4.).unwrap();
+        let b = primitives::make_box(&mut topo, 2., 1., 4.).unwrap();
+        let b = copy_and_transform_solid(&mut topo, b, &Mat4::translation(3., 2., z)).unwrap();
+        let union = boolean_with_context(&mut topo, BooleanOp::Fuse, a, b, &context(true)).unwrap();
+        assert!(matches!(union.quality, BooleanQuality::Exact));
+        assert_eq!(
+            remus_operations::validate::solid_betti_numbers(&topo, union.solid).unwrap(),
+            [1, 0, 0],
+            "edge overlap {}",
+            4. - z
+        );
+    }
+}
