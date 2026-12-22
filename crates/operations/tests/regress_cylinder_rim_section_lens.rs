@@ -357,7 +357,7 @@ fn clipped_slot(scale: f64, origin: [f64; 3], angle: f64, swap: bool) {
     assert!(matches!(out.quality, BooleanQuality::Exact));
     assert!(validate_solid(&topo, out.solid).unwrap().is_valid());
 
-    assert_shared_ellipse(&topo, out.solid, false);
+    assert_shared_ellipse(&topo, out.solid, false, 2);
 
     // Removed height = 4/3 (-x - 1/2) over the unit disc segment x < -1/2.
     let moment = 3_f64.sqrt() / 4.;
@@ -391,9 +391,9 @@ fn slot_wall_keeps_the_elliptic_section_across_chart_translations() {
     }
 }
 
-fn assert_shared_ellipse(topo: &Topology, solid: SolidId, plane_hole: bool) {
+fn assert_shared_ellipse(topo: &Topology, solid: SolidId, plane_hole: bool, lens_edges: usize) {
     // A shell can validate even with the flat chord on its cylindrical wall.
-    // Require the wall and the two-edge planar lens to share the ellipse.
+    // Require the wall and the cutting plane to share the ellipse.
     let mut wall = None;
     let mut lens = None;
     for id in solid_faces(topo, solid).unwrap() {
@@ -410,7 +410,9 @@ fn assert_shared_ellipse(topo: &Topology, solid: SolidId, plane_hole: bool) {
                 if matches!(topo.edge(oe.edge()).unwrap().curve(), EdgeCurve::Ellipse(_)) {
                     match face.surface() {
                         FaceSurface::Cylinder(_) => wall = Some(oe.edge()),
-                        FaceSurface::Plane { .. } if edges.len() == 2 => lens = Some(oe.edge()),
+                        FaceSurface::Plane { .. } if edges.len() == lens_edges => {
+                            lens = Some(oe.edge());
+                        }
                         _ => {}
                     }
                 }
@@ -423,60 +425,89 @@ fn assert_shared_ellipse(topo: &Topology, solid: SolidId, plane_hole: bool) {
     );
 }
 
-/// Extrude a 120-degree circular segment. A plane inclined at 30 degrees
-/// cuts a wedge off the top, one end of the chord near the wall corner.
-fn corner_wedge(radius: f64, gap: f64) {
-    use std::f64::consts::{FRAC_PI_3, FRAC_PI_6};
+/// A tilted plane cuts a wedge at the end of a circular extrusion.
+/// Angles run from -a to a. Positive gaps put the crossing inside
+/// the arc, negative ones just beyond its end on the straight side.
+#[derive(Clone, Copy, Debug)]
+enum Rim {
+    Segment,
+    HalfDisc { tilt: f64, far: f64 },
+    BottomSegment { tilt: f64 },
+    BottomSector,
+}
 
+fn corner_wedge(radius: f64, gap: f64, rim: Rim, translation: [f64; 3]) {
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_6};
+    let bottom = matches!(rim, Rim::BottomSegment { .. } | Rim::BottomSector);
+    let sector = matches!(rim, Rim::BottomSector);
+    let (a, height, tilt, rotation) = match rim {
+        Rim::Segment => (FRAC_PI_3, 1., FRAC_PI_6, 1.1_f64),
+        Rim::HalfDisc { tilt, .. } => (FRAC_PI_2, 0.5, tilt.to_radians(), 1.),
+        Rim::BottomSegment { tilt } => (FRAC_PI_3, 3., tilt.to_radians(), 1.1),
+        Rim::BottomSector => (FRAC_PI_3, 1., 5_f64.to_radians(), 1.1),
+    };
     let mut topo = Topology::new();
-    let (s, c) = 1.1_f64.sin_cos();
+    let (s, c) = rotation.sin_cos();
     let x = Vec3::new(c, s, 0.);
     let y = Vec3::new(-s, c, 0.);
     let z = Vec3::new(0., 0., 1.);
-    let origin = Point3::new(0., 0., 0.);
-    let a = FRAC_PI_3;
+    let [tx, ty, tz] = translation;
+    let origin = Point3::new(tx, ty, tz);
     let centre = origin + x * (radius * a.cos());
+    let third = if sector { origin } else { centre };
     let half = y * (radius * a.sin());
     let tol = Tolerance::new().linear;
-    let wire = make_polygon_wire(&mut topo, &[centre - half, centre + half, centre], tol).unwrap();
+    let wire = make_polygon_wire(&mut topo, &[centre - half, centre + half, third], tol).unwrap();
     let id = topo.wire(wire).unwrap().edges()[0].edge();
     let edge = topo.edge_mut(id).unwrap();
     let circle = Circle3D::with_axes(origin, z, radius, x, y).unwrap();
     edge.set_curve(EdgeCurve::Circle(circle));
     edge.set_trim(Some((-a, a)));
     let face = make_planar_face_from_wire(&mut topo, wire).unwrap();
-    let segment = extrude_preserving_curves(&mut topo, face, z, radius).unwrap();
+    let segment = extrude_preserving_curves(&mut topo, face, z, height * radius).unwrap();
 
-    let beta = 0.14_f64;
+    let near = a - gap / radius;
+    let far = match rim {
+        Rim::Segment => 0.28 - near,
+        Rim::HalfDisc { far, .. } => far,
+        Rim::BottomSegment { .. } => near - 1.,
+        Rim::BottomSector => 1.1e-7 / radius - a,
+    };
+    let beta = if bottom { -1. } else { 1. } * f64::midpoint(near, far);
     let axis = x * beta.cos() + y * beta.sin();
-    let alpha = a - gap / radius - beta;
-    let (sin, cos) = FRAC_PI_6.sin_cos();
-    let normal = axis * sin + z * cos;
-    let along = z.cross(axis);
+    let alpha = 0.5 * (near - far);
+    let (sin, cos) = tilt.sin_cos();
+    let normal = axis * (if bottom { -sin } else { sin }) + z * cos;
+    let along = z.cross(if bottom { -axis } else { axis });
     let up = normal.cross(along);
     let side = 10. * radius;
-    let corner = origin + axis * (radius * alpha.cos()) + z * radius - (along + up) * (0.5 * side);
+    let level = if bottom { 0. } else { height };
+    let corner =
+        origin + axis * (radius * alpha.cos()) + z * (level * radius) - (along + up) * (0.5 * side);
     let cube = make_box(&mut topo, side, side, side).unwrap();
     let xyz = |v: Vec3| [v.x(), v.y(), v.z()];
     place(
         &mut topo,
         cube,
-        xyz(corner - origin),
+        xyz(corner - Point3::new(0., 0., 0.)),
         xyz(along),
         xyz(up),
         xyz(normal),
     );
 
-    // Unit disc segment above the plane: integrate the height
-    // tan(30°) * (projection onto axis - cos(alpha)) over its footprint.
+    // Integrate tan(tilt) * (projection onto axis - cos(alpha)).
+    // For a crossing just past the corner the omitted strip has
+    // width and height O(gap/radius), below the volume tolerance.
     let area = alpha - alpha.sin() * alpha.cos();
-    let wedge = FRAC_PI_6.tan() * (2. / 3. * alpha.sin().powi(3) - alpha.cos() * area);
-    let rest = a - a.cos() * a.sin() - wedge;
+    let wedge = tilt.tan() * (2. / 3. * alpha.sin().powi(3) - alpha.cos() * area);
+    let total = height * if sector { a } else { a - a.cos() * a.sin() };
+    let common = if bottom { total - wedge } else { wedge };
+    let rest = total - common;
     for (op, lhs, rhs, expected) in [
         (BooleanOp::Cut, segment, cube, rest),
-        (BooleanOp::Intersect, segment, cube, wedge),
-        (BooleanOp::Intersect, cube, segment, wedge),
-        (BooleanOp::Cut, cube, segment, 1000. - wedge),
+        (BooleanOp::Intersect, segment, cube, common),
+        (BooleanOp::Intersect, cube, segment, common),
+        (BooleanOp::Cut, cube, segment, 1000. - common),
         (BooleanOp::Fuse, segment, cube, 1000. + rest),
         (BooleanOp::Fuse, cube, segment, 1000. + rest),
     ] {
@@ -492,8 +523,33 @@ fn corner_wedge(radius: f64, gap: f64) {
         );
         // Where the cube remains, the lens bounds a hole in its bottom.
         let plane_hole = op == BooleanOp::Fuse || (op == BooleanOp::Cut && lhs == cube);
-        assert_shared_ellipse(&t, out.solid, plane_hole);
+        // A cut extending onto the flat side also leaves the short
+        // straight piece between the crossing and the wall corner.
+        // At x = 0 the chord meets the diameter at y = cos(alpha) / sin(beta).
+        let side_piece = matches!(rim, Rim::HalfDisc { .. })
+            && radius * (1. - alpha.cos() / beta.sin()) > tol
+            && (op == BooleanOp::Fuse || (op == BooleanOp::Cut && lhs == segment));
+        assert_shared_ellipse(&t, out.solid, plane_hole, if side_piece { 3 } else { 2 });
         if op == BooleanOp::Intersect {
+            let middle = 0.5 * (1. + alpha.cos());
+            let depth = 0.5 * tilt.tan() * (middle - alpha.cos());
+            for (h, inside) in [(depth, !bottom), (3. * depth, bottom)] {
+                let p = origin
+                    + axis * (radius * middle)
+                    + z * (radius * if bottom { h } else { height - h });
+                assert_eq!(
+                    classify_point(&t, out.solid, p, &ClassifyOptions::default()).unwrap(),
+                    if inside {
+                        PointClassification::Inside
+                    } else {
+                        PointClassification::Outside
+                    }
+                );
+            }
+        }
+        if (op == BooleanOp::Intersect && !bottom)
+            || (bottom && op == BooleanOp::Cut && lhs == segment)
+        {
             // No extra arc sewn into the plane at a discarded split point.
             let faces = solid_faces(&t, out.solid).unwrap();
             assert_eq!(faces.len(), 3);
@@ -518,7 +574,41 @@ fn partial_wall_keeps_the_wedge_at_a_welded_rim_corner() {
         // The rim crossing can be farther from the corner than the
         // cutting plane. Also check a fully separated crossing.
         for gap in [9e-8, 1.1e-7, 2e-7, 1e-3] {
-            corner_wedge(radius, gap);
+            corner_wedge(radius, gap, Rim::Segment, [0.; 3]);
         }
     }
+}
+
+#[test]
+fn half_disc_leaving_through_the_flat_side() {
+    for (radius, gap, tilt, far) in [
+        (0.01, -7e-8, 30., -0.6),
+        (0.01, -9e-8, 45., -0.2),
+        (0.002, -5e-8, 20., -0.2),
+    ] {
+        corner_wedge(radius, gap, Rim::HalfDisc { tilt, far }, [0.; 3]);
+    }
+}
+
+#[test]
+fn segment_cut_at_the_bottom_rim_corner() {
+    for origin in [[0.; 3], [0.5, -1., 2.]] {
+        for gap in [9e-8, 0., 5e-8, 1e-3] {
+            corner_wedge(0.1, gap, Rim::BottomSegment { tilt: 60. }, origin);
+        }
+    }
+}
+
+#[test]
+fn sector_with_both_ends_close_to_rim_corners() {
+    for origin in [[0.; 3], [0.5, -1., 2.]] {
+        for gap in [9e-8, 0.] {
+            corner_wedge(0.1, gap, Rim::BottomSector, origin);
+        }
+    }
+}
+
+#[test]
+fn small_segment_leaving_through_the_flat_side() {
+    corner_wedge(0.01, -5e-8, Rim::BottomSegment { tilt: 45. }, [0.; 3]);
 }

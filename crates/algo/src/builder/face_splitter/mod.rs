@@ -8834,6 +8834,25 @@ fn split_face_2d_impl(
             let mut moved = false;
             for pick_start in [true, false] {
                 let p = if pick_start { s.start } else { s.end };
+                // When a chord runs between two near-corner splits,
+                // keep the exact circle anchors. Welding to a second
+                // corner strands the intervening arc on just one face.
+                let other = if pick_start { s.end } else { s.start };
+                if sections.len() == 1
+                    && matches!(s.curve_3d, EdgeCurve::Line)
+                    && boundary_edges.iter().any(|e| {
+                        matches!(e.curve_3d, EdgeCurve::Line)
+                            && ((other - e.start_3d).length() <= weld
+                                || (other - e.end_3d).length() <= weld)
+                    })
+                    && boundary_edges.iter().any(|e| {
+                        matches!(e.curve_3d, EdgeCurve::Circle(_))
+                            && ((p - e.start_3d).length() <= 1e-12
+                                || (p - e.end_3d).length() <= 1e-12)
+                    })
+                {
+                    continue;
+                }
                 let snapped = anchors
                     .iter()
                     .find(|a| {

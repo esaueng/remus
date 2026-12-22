@@ -11,6 +11,7 @@ use std::f64::consts::TAU;
 
 use remus_math::det_hash::DetHashMap;
 use remus_math::vec::Point2;
+use remus_topology::edge::EdgeCurve;
 
 use super::split_types::OrientedPCurveEdge;
 
@@ -247,7 +248,17 @@ pub fn build_wire_loops_with_winding(
                     // Check if this is truly the reverse edge (same line, opposite direction).
                     let angle_diff = (entry.angle - incoming_angle).abs();
                     let is_reverse = angle_diff < 0.1 || (angle_diff - TAU).abs() < 0.1;
-                    if is_reverse {
+                    // On a small partial cylinder a rim arc and an oblique
+                    // section can have nearly parallel UV tangents. They
+                    // close a lens even then: neither reverses the other.
+                    let distinct = metric.cylinder_radius.is_some()
+                        && !u_periodic
+                        && matches!(
+                            (&current_edge.curve_3d, &candidate.curve_3d),
+                            (EdgeCurve::Circle(_), EdgeCurve::Ellipse(_))
+                                | (EdgeCurve::Ellipse(_), EdgeCurve::Circle(_))
+                        );
+                    if is_reverse && !distinct {
                         continue;
                     }
                 }
