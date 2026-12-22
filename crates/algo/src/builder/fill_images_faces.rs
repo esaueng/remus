@@ -4452,6 +4452,14 @@ impl MaterialLoop {
         };
         let reach = self.line_band - slack;
         let band = EXACT_ARC_BAND_FACTOR * self.line_band + slack;
+        // How long a stretch the edge's direction at a crossing is known over:
+        // a circle's is read from half the chord it cuts off.
+        let extent = |edge: PlanarLoopEdge, sine: f64| match edge {
+            PlanarLoopEdge::Segment(p, q) => (q - p).length(),
+            PlanarLoopEdge::Arc { radius, .. } | PlanarLoopEdge::Circle { radius, .. } => {
+                radius * sine
+            }
+        };
         let at_an_end = |edge, (q, sine): (remus_math::vec::Point2, f64)| {
             let corners = match edge {
                 PlanarLoopEdge::Segment(p, q) => [Some(p), Some(q)],
@@ -4461,13 +4469,16 @@ impl MaterialLoop {
             [(a, b), (b, a)].into_iter().any(|(end, other)| {
                 let along = (q - end).length();
                 let grazes = (along - reach) * sine <= 2.0 * slack && along * sine <= reach;
-                // As far along the section as the crossing may lie.
-                let farthest = 2.0_f64.mul_add(slack / sine, along);
+                // As far along the section as the crossing may lie, at the
+                // smallest angle the points' own places allow.
+                let inward = other - end;
+                let least = sine - 2.0 * slack * (1.0 / inward.length() + 1.0 / extent(edge, sine));
+                let farthest = 2.0_f64.mul_add(slack / least, along);
                 let on_the_way = |corner: remus_math::vec::Point2| {
-                    let from_end = corner - end;
-                    from_end.dot(other - end) > 0.0
-                        && from_end.length() > reach
-                        && from_end.length() <= 2.0 * farthest
+                    let ahead = (corner - end).dot(inward) / inward.length();
+                    ahead > 0.0
+                        && (corner - end).length() > reach
+                        && (least <= 0.0 || ahead <= farthest)
                 };
                 (along <= reach || grazes) && !corners.into_iter().flatten().any(on_the_way)
             })
@@ -4479,6 +4490,7 @@ impl MaterialLoop {
                         edges
                             .iter()
                             .any(|&edge| point_to_loop_edge_distance(end, edge) <= reach)
+                            || self.side_beside(end, reach, slack) == Some(true)
                     })
             })
             && edges.iter().all(|&edge| {
@@ -4486,6 +4498,22 @@ impl MaterialLoop {
                     .into_iter()
                     .flatten()
                     .all(|crossing| at_an_end(edge, crossing))
+            })
+    }
+
+    /// The side of the loop at a point farther than `reach` from every edge,
+    /// which [`MaterialLoop::exact_side_clear_of`] leaves undecided beside the
+    /// circle an arc is cut from, past the arc's end, or beside its chord. No
+    /// edge crosses the disc of that radius about the point, so any point in
+    /// it that is clear of those speaks for all of it.
+    fn side_beside(&self, p: remus_math::vec::Point2, reach: f64, slack: f64) -> Option<bool> {
+        let band = slack.max(0.125 * reach);
+        [(1.0, 0.0), (0.0, 1.0), (0.7, 0.7), (0.7, -0.7)]
+            .into_iter()
+            .flat_map(|(x, y)| [(x, y), (-x, -y)])
+            .find_map(|(x, y)| {
+                let aside = remus_math::vec::Vec2::new(x, y) * (0.5 * reach);
+                self.exact_side_clear_of(p + aside, band, band)
             })
     }
 
