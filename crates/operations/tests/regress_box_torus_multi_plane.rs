@@ -940,7 +940,7 @@ fn winding_rims_and_an_independent_disc() {
                     .then_some(f.inner_wires().len())
             })
             .collect();
-        holes.sort_unstable();
+        holes.compact_sort_unstable();
         assert_eq!(holes, [0, 1], "one disc and one two-rim band");
     }
 }
