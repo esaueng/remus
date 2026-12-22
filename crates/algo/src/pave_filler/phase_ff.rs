@@ -3404,11 +3404,13 @@ fn torus_v_in_band(v: f64, (lo, hi): (f64, f64)) -> bool {
 /// Whether the outer edges of a cylinder or cone wall are proven to stay out
 /// of `gap`, the stretch round its axis that samples along them found free.
 ///
-/// The samples miss nothing of a ruling or a circle. A spline can run round
-/// half a turn between two of them, so it is read by its control points: each
-/// span lies between the angles of its own, where those face one side of the
-/// axis. An edge may reach half a thousandth of a radian into the gap, half of
-/// what [`FaceExtent::clear_round_the_axis`] keeps a section clear of its ends.
+/// The samples miss nothing of a ruling or a circle, unless the coordinates
+/// round them noticeably round the axis. A spline can run round half a turn
+/// between two of them, so it is read by the control points of what its trim
+/// keeps: each span lies between the angles of its own, where those face one
+/// side of the axis. An edge may reach half a thousandth of a radian into the
+/// gap, half of what [`FaceExtent::clear_round_the_axis`] keeps a section
+/// clear of its ends.
 fn edges_leave_gap_free(
     topo: &Topology,
     face: FaceId,
@@ -3451,12 +3453,23 @@ fn edges_leave_gap_free(
         let end = start + (high - low);
         high - low < 0.9 * PI && (end <= REACH || (start >= free - REACH && end <= TAU + REACH))
     };
+    // The apex has no angle, and no sample was taken there.
+    let certain = |vertex| {
+        topo.vertex(vertex).is_ok_and(|vertex| {
+            let p = vertex.point();
+            crate::classifier::is_cone_apex(surface, p) || angle(p).is_some()
+        })
+    };
     let leaves_free = |edge| {
         topo.edge(edge).is_ok_and(|edge| match edge.curve() {
-            EdgeCurve::Line | EdgeCurve::Circle(_) => true,
+            EdgeCurve::Line | EdgeCurve::Circle(_) => certain(edge.start()) && certain(edge.end()),
             EdgeCurve::NurbsCurve(n) => {
-                n.weights().iter().all(|&w| w > 0.0)
-                    && n.control_points().windows(n.degree() + 1).all(stays_out)
+                let range = edge.strict_domain().ok();
+                let kept = range.and_then(|range| crate::chart_trim::nurbs_span(n, range));
+                kept.is_some_and(|kept| {
+                    let mut spans = kept.control_points().windows(kept.degree() + 1);
+                    spans.all(stays_out)
+                })
             }
             EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => false,
         })

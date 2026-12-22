@@ -10,9 +10,14 @@ use std::f64::consts::TAU;
 use remus_math::curves::{Circle3D, Ellipse3D};
 use remus_math::nurbs::curve::NurbsCurve;
 
-use super::{EdgeCurve, FaceExtent, Point3, Tolerance, Vec3, face_circumferential_u_gap};
+use super::{
+    EdgeCurve, FaceExtent, FaceId, FaceSurface, Point3, Tolerance, Topology, Vec3,
+    face_circumferential_u_gap,
+};
+use remus_math::surfaces::ConicalSurface;
 use remus_topology::edge::Edge;
 use remus_topology::face::Face;
+use remus_topology::vertex::Vertex;
 use remus_topology::wire::{OrientedEdge, Wire};
 
 use crate::classifier::pointed_sector_tests::{layouts, pointed_sector};
@@ -114,51 +119,78 @@ fn only_a_section_off_the_wall_is_clear_of_it() {
     assert!(clear > 1000 && kept > 1000, "{clear} clear, {kept} kept");
 }
 
+/// `wall` with its one rim arc drawn as `rim` over `trim`.
+fn with_spline_rim(
+    topo: &mut Topology,
+    wall: FaceId,
+    rim: &NurbsCurve,
+    trim: (f64, f64),
+) -> FaceId {
+    let data = topo.face(wall).unwrap().clone();
+    let edges = topo.wire(data.outer_wire()).unwrap().edges().to_vec();
+    let uses = edges
+        .iter()
+        .map(|oe| {
+            let edge = topo.edge(oe.edge()).unwrap().clone();
+            if matches!(edge.curve(), EdgeCurve::Line) {
+                return *oe;
+            }
+            let curve = EdgeCurve::NurbsCurve(rim.clone());
+            let mut spline = Edge::new(edge.start(), edge.end(), curve);
+            spline.set_trim(Some(trim));
+            OrientedEdge::new(topo.add_edge(spline), oe.is_forward())
+        })
+        .collect();
+    let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+    topo.add_face(Face::new(wire, vec![], data.surface().clone()))
+}
+
+/// The unit circle in quarters from longitude 0, its spans between `inner`.
+fn quarters(count: usize, inner: &[f64]) -> NurbsCurve {
+    let ring = [
+        (1, 0),
+        (1, 1),
+        (0, 1),
+        (-1, 1),
+        (-1, 0),
+        (-1, -1),
+        (0, -1),
+        (1, -1),
+    ];
+    let poles = (0..=2 * count)
+        .map(|i| {
+            let (x, y) = ring[i % 8];
+            Point3::new(f64::from(x), f64::from(y), 0.0)
+        })
+        .collect();
+    let weights = (0..=2 * count)
+        .map(|i| [1.0, std::f64::consts::FRAC_1_SQRT_2][i % 2])
+        .collect();
+    let mut knots = vec![0.0; 3];
+    knots.extend(inner.iter().flat_map(|&u| [u, u]));
+    knots.extend([1.0; 3]);
+    NurbsCurve::new(2, knots, poles, weights).unwrap()
+}
+
+/// Whether outlines at `along` turns are proven clear of `face`.
+fn proven(topo: &Topology, face: FaceId, along: f64) -> [bool; 3] {
+    let tol = Tolerance::default();
+    let surface = topo.face(face).unwrap().surface();
+    let extent = FaceExtent::new(topo, face, surface, Some((0.0, 1.5)), tol);
+    let extent = extent.unwrap().unwrap();
+    outlines(along * TAU, 0.1).map(|curve| extent.clear_round_the_axis(topo, face, &curve, tol))
+}
+
 /// A rim that runs round half a turn in the first thousandth of its parameter
 /// hides that half between two samples, so the stretch the wall seems to leave
 /// free holds wall. A section there is never read as clear of it. The same rim
 /// run evenly, as a partial revolve writes it, clears what the circle does.
 #[test]
 fn a_spline_rim_clears_only_what_it_leaves_free() {
-    let tol = Tolerance::default();
-    let sweep = 0.75 * TAU;
-    let (mut topo, _, wall) = pointed_sector(0.0, sweep, 1, 0.0);
-    let data = topo.face(wall).unwrap().clone();
-    let edges = topo.wire(data.outer_wire()).unwrap().edges().to_vec();
-    let corner = std::f64::consts::FRAC_1_SQRT_2;
-    let at = |x: f64, y: f64| Point3::new(x, y, 0.0);
-    let poles = vec![
-        at(1.0, 0.0),
-        at(1.0, 1.0),
-        at(0.0, 1.0),
-        at(-1.0, 1.0),
-        at(-1.0, 0.0),
-        at(-1.0, -1.0),
-        at(0.0, -1.0),
-    ];
-    let weights = vec![1.0, corner, 1.0, corner, 1.0, corner, 1.0];
-    let surface = data.surface().clone();
-    let mut splined = |[a, b]: [f64; 2]| {
-        let knots = vec![0.0, 0.0, 0.0, a, a, b, b, 1.0, 1.0, 1.0];
-        let rim = NurbsCurve::new(2, knots, poles.clone(), weights.clone()).unwrap();
-        let uses = edges
-            .iter()
-            .map(|oe| {
-                let edge = topo.edge(oe.edge()).unwrap().clone();
-                if matches!(edge.curve(), EdgeCurve::Line) {
-                    return *oe;
-                }
-                let curve = EdgeCurve::NurbsCurve(rim.clone());
-                let mut spline = Edge::new(edge.start(), edge.end(), curve);
-                spline.set_trim(Some((0.0, 1.0)));
-                OrientedEdge::new(topo.add_edge(spline), oe.is_forward())
-            })
-            .collect();
-        let wire = topo.add_wire(Wire::new(uses, true).unwrap());
-        topo.add_face(Face::new(wire, vec![], surface.clone()))
-    };
-    let even = splined([1.0 / 3.0, 2.0 / 3.0]);
-    let uneven = splined([5e-4, 1e-3]);
+    let (mut topo, _, wall) = pointed_sector(0.0, 0.75 * TAU, 1, 0.0);
+    let mut splined = |inner| with_spline_rim(&mut topo, wall, &quarters(3, inner), (0.0, 1.0));
+    let even = splined(&[1.0 / 3.0, 2.0 / 3.0]);
+    let uneven = splined(&[5e-4, 1e-3]);
     // The ruling at a quarter turn lies in the half the samples miss, the one
     // at seven eighths in the quarter the cone has lost.
     for (face, along, clear) in [
@@ -169,11 +201,70 @@ fn a_spline_rim_clears_only_what_it_leaves_free() {
         (uneven, 0.25, false),
         (uneven, 0.875, false),
     ] {
-        let extent = FaceExtent::new(&topo, face, &surface, Some((0.0, 1.5)), tol);
-        let extent = extent.unwrap().unwrap();
-        for curve in outlines(along * TAU, 0.1) {
-            let proven = extent.clear_round_the_axis(&topo, face, &curve, tol);
-            assert_eq!(proven, clear, "{} at {along}", curve.type_tag());
+        assert_eq!(proven(&topo, face, along), [clear; 3], "at {along}");
+    }
+}
+
+/// A rim may be a stretch of a longer spline, a whole circle's: what the trim
+/// leaves out is no part of the wall, wherever it ends in a span.
+#[test]
+fn a_trimmed_spline_rim_is_read_over_its_trim() {
+    let whole = quarters(4, &[0.25, 0.5, 0.75]);
+    for end in [0.2, 0.25, 0.375, 0.5, 0.6, 0.75, 0.8] {
+        let last = whole.evaluate(end);
+        let sweep = last.y().atan2(last.x()).rem_euclid(TAU);
+        let (mut topo, _, wall) = pointed_sector(0.0, sweep, 1, 0.0);
+        let trimmed = with_spline_rim(&mut topo, wall, &whole, (0.0, end));
+        for i in 0..40 {
+            let along = f64::from(i) / 40.0;
+            let got = proven(&topo, trimmed, along);
+            assert_eq!(got, proven(&topo, wall, along), "to {end}, at {along}");
+            if along * TAU > sweep + 0.12 && along * TAU < TAU - 0.12 {
+                assert_eq!(got, [true; 3], "to {end}, at {along}: kept");
+            }
         }
     }
+}
+
+/// So far out that the coordinates are whole numbers, a wall of radius 5
+/// that runs all the way round has samples at a few angles only. The gap they
+/// seem to leave holds wall, so nothing is clear of it.
+#[test]
+fn rounded_samples_leave_no_gap() {
+    let tol = Tolerance::default();
+    let mut gaps = 0;
+    for far in [1e6, 2_f64.powi(48), 2_f64.powi(50), 2_f64.powi(52)] {
+        let mut topo = Topology::new();
+        let base = Point3::new(far, 0.0, 0.0);
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let circle = Circle3D::new(base, up, 5.0).unwrap();
+        let foot = topo.add_vertex(Vertex::new(circle.evaluate(0.0), 1e-7));
+        let tip = base + up * 5.0;
+        let apex = topo.add_vertex(Vertex::new(tip, 1e-7));
+        let mut rim = Edge::new(foot, foot, EdgeCurve::Circle(circle));
+        rim.set_trim(Some((0.0, TAU)));
+        let rim = topo.add_edge(rim);
+        let seam = topo.add_edge(Edge::new(foot, apex, EdgeCurve::Line));
+        let uses = [(rim, true), (seam, true), (seam, false)];
+        let uses = uses.map(|(edge, on)| OrientedEdge::new(edge, on));
+        let wire = topo.add_wire(Wire::new(uses.to_vec(), true).unwrap());
+        let cone = ConicalSurface::new(tip, -up, std::f64::consts::FRAC_PI_4).unwrap();
+        let surface = FaceSurface::Cone(cone);
+        let wall = topo.add_face(Face::new(wire, vec![], surface.clone()));
+        gaps += u32::from(
+            face_circumferential_u_gap(&topo, wall, &surface)
+                .unwrap()
+                .is_some(),
+        );
+        let extent = FaceExtent::new(&topo, wall, &surface, Some((0.0, 8.0)), tol);
+        let extent = extent.unwrap().unwrap();
+        for i in 0..360 {
+            let turn = f64::from(i).to_radians();
+            let out = Vec3::new(turn.cos(), turn.sin(), 0.0);
+            let hole = Circle3D::new(base + up * 2.5 + out * 2.5, out, 0.05).unwrap();
+            let proven = extent.clear_round_the_axis(&topo, wall, &EdgeCurve::Circle(hole), tol);
+            assert!(!proven, "{far:e} out, at {i} degrees: dropped");
+        }
+    }
+    assert!(gaps > 0, "no placement leaves a seeming gap");
 }
