@@ -11,8 +11,16 @@
 //! exactly, so one that leaves the surface of a face it bounds was never its
 //! boundary. A fitted section may stand off its faces by its fit. Bodies read
 //! from a file may have such edges themselves, off by more than they state;
-//! an edge of the result is held to twice what its operands' own stray by.
+//! a result's edge may leave a face where an operand's own edge runs through
+//! the same points, as far off a surface of the same kind.
 
+use std::cell::OnceCell;
+use std::f64::consts::TAU;
+use std::mem::discriminant;
+
+use remus_geometry::extrema::{point_to_circle, point_to_curve};
+use remus_math::aabb::Aabb3;
+use remus_math::bvh::Bvh;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::Point3;
 use remus_topology::Topology;
@@ -24,39 +32,139 @@ use remus_topology::solid::SolidId;
 /// How many points of an edge are read.
 const SAMPLES: u32 = 8;
 
-/// Whether every line, circle and ellipse in the boundary of `result` keeps
-/// to the surfaces of the faces it bounds, as its operands' edges do to
-/// theirs: within ten linear tolerances past what the edge and its vertices
-/// state. A result that cannot be read counts as keeping to them.
-pub(super) fn edges_keep_to_their_faces(
-    topo: &Topology,
-    operands: &[SolidId],
-    result: SolidId,
-    tol: Tolerance,
-) -> bool {
-    let limit = 10.0 * tol.linear;
-    let Ok(Some(off)) = farthest_off(topo, result, limit) else {
-        return true;
-    };
-    let stray = operands
-        .iter()
-        .filter_map(|&operand| farthest_off(topo, operand, limit).ok().flatten())
-        .fold(0.0, f64::max);
-    if off <= 2.0 * stray {
-        return true;
-    }
-    log::debug!("a boolean result bounds a face by an edge {off:.3e} off its surface");
-    false
+/// The operands of a boolean, and the edges of theirs that leave a face they
+/// bound: read once, and only when a result has such an edge.
+pub(super) struct OperandEdges<'a> {
+    operands: &'a [SolidId],
+    limit: f64,
+    stray: OnceCell<(Vec<Stray>, Bvh)>,
 }
 
-/// How far the edge farthest off the surface of a face it bounds is, where
-/// that is more than `limit` past the tolerances it states.
-fn farthest_off(
+/// An edge off the surface of a face it bounds, at some of its points.
+struct Stray {
+    curve: EdgeCurve,
+    ends: [Point3; 2],
+    surface: FaceSurface,
+    /// The points read, and what the edge and its ends state.
+    points: Vec<Point3>,
+    stated: f64,
+}
+
+impl<'a> OperandEdges<'a> {
+    pub(super) const fn new(operands: &'a [SolidId], tol: Tolerance) -> Self {
+        Self {
+            operands,
+            limit: 10.0 * tol.linear,
+            stray: OnceCell::new(),
+        }
+    }
+
+    /// Whether every line, circle and ellipse in the boundary of `result`
+    /// keeps to the surfaces of the faces it bounds, within ten linear
+    /// tolerances past what the edge and its vertices state, or leaves them
+    /// where an operand's edge does. A result that cannot be read counts as
+    /// keeping to them.
+    pub(super) fn admit(&self, topo: &Topology, result: SolidId) -> bool {
+        let Ok(strays) = strays(topo, result, self.limit, true) else {
+            return true;
+        };
+        if strays.is_empty() {
+            return true;
+        }
+        let (own, tree) = self.stray.get_or_init(|| self.read(topo));
+        let mut near = Vec::new();
+        strays.iter().all(|stray| {
+            stray.points.iter().all(|&point| {
+                let reach = self.limit + stray.stated + rounding(point);
+                let around = Aabb3::from_points([point]).expanded(reach);
+                tree.query_overlap_into(&around, &mut near);
+                let taken = near
+                    .iter()
+                    .any(|&i| own[i].runs_through(point, &stray.surface, reach));
+                if !taken {
+                    log::debug!("a boolean result bounds a face by an edge off it");
+                }
+                taken
+            })
+        })
+    }
+
+    /// The operands' own edges that leave their faces, whatever they state: a
+    /// result need not carry the tolerance over.
+    fn read(&self, topo: &Topology) -> (Vec<Stray>, Bvh) {
+        let own: Vec<Stray> = self
+            .operands
+            .iter()
+            .filter_map(|&operand| strays(topo, operand, self.limit, false).ok())
+            .flatten()
+            .collect();
+        let boxes: Vec<(usize, Aabb3)> = own.iter().map(Stray::bounds).enumerate().collect();
+        let tree = Bvh::build(&boxes);
+        (own, tree)
+    }
+}
+
+impl Stray {
+    /// Whether the edge comes within `reach` of a point off `surface`, and its
+    /// own surface, of the same kind, lies as far from there.
+    fn runs_through(&self, point: Point3, surface: &FaceSurface, reach: f64) -> bool {
+        #[cfg(test)]
+        tests::COMPARED.with(|n| n.set(n.get() + 1));
+        let [off, own] = [surface, &self.surface].map(|s| distance_to_surface(s, point));
+        discriminant(surface) == discriminant(&self.surface)
+            && off
+                .zip(own)
+                .is_some_and(|(off, own)| (off - own).abs() <= reach)
+            && self.distance(point) <= reach
+    }
+
+    /// The distance to the edge; a whole circle or ellipse stands for an arc
+    /// of it.
+    fn distance(&self, point: Point3) -> f64 {
+        match &self.curve {
+            EdgeCurve::Circle(c) => point_to_circle(point, c).distance,
+            EdgeCurve::Ellipse(c) => point_to_curve(point, c, 0.0, TAU).distance,
+            EdgeCurve::Line
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => {
+                let [from, to] = self.ends;
+                let run = to - from;
+                let along = (point - from).dot(run) / run.length_squared();
+                let share = if along.is_finite() {
+                    along.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                (point - (from + run * share)).length()
+            }
+        }
+    }
+
+    /// A box round what [`Self::distance`] measures to.
+    fn bounds(&self) -> Aabb3 {
+        let (center, out) = match &self.curve {
+            EdgeCurve::Circle(c) => (c.center(), c.radius()),
+            EdgeCurve::Ellipse(c) => (c.center(), c.semi_major()),
+            EdgeCurve::Line
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => return Aabb3::from_points(self.ends),
+        };
+        Aabb3::from_points([center]).expanded(out)
+    }
+}
+
+/// The edges of `solid` that leave the surface of a face they bound by more
+/// than `limit`, past the tolerances they state where `stated` says so, each
+/// with the points where it does.
+fn strays(
     topo: &Topology,
     solid: SolidId,
     limit: f64,
-) -> Result<Option<f64>, crate::OperationsError> {
-    let mut worst: Option<f64> = None;
+    stated: bool,
+) -> Result<Vec<Stray>, crate::OperationsError> {
+    let mut found = Vec::new();
     for face in solid_faces(topo, solid)? {
         let face = topo.face(face)?;
         if matches!(face.surface(), FaceSurface::Nurbs(_)) {
@@ -65,29 +173,28 @@ fn farthest_off(
         for &wire in std::iter::once(&face.outer_wire()).chain(face.inner_wires()) {
             for oriented in topo.wire(wire)?.edges() {
                 let edge = topo.edge(oriented.edge())?;
-                if let Some(off) = distance_off(topo, edge, face.surface(), limit)? {
-                    worst = Some(worst.map_or(off, |most| most.max(off)));
-                }
+                found.extend(stray(topo, edge, face.surface(), limit, stated)?);
             }
         }
     }
-    Ok(worst)
+    Ok(found)
 }
 
-/// How far `edge` leaves `surface` where that is more than it may.
-fn distance_off(
+/// Where `edge` leaves `surface` by more than it may.
+fn stray(
     topo: &Topology,
     edge: &Edge,
     surface: &FaceSurface,
     limit: f64,
-) -> Result<Option<f64>, crate::OperationsError> {
+    allow_stated: bool,
+) -> Result<Option<Stray>, crate::OperationsError> {
     if !matches!(
         edge.curve(),
         EdgeCurve::Line | EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_)
     ) {
         return Ok(None);
     }
-    let (Ok((from, to)), start, end) = (
+    let (Ok(trim), start, end) = (
         edge.strict_domain(),
         topo.vertex(edge.start())?,
         topo.vertex(edge.end())?,
@@ -99,23 +206,29 @@ fn distance_off(
         .unwrap_or(0.0)
         .max(start.tolerance())
         .max(end.tolerance());
-    let mut worst: Option<f64> = None;
-    for i in 0..=SAMPLES {
-        let t = (to - from).mul_add(f64::from(i) / f64::from(SAMPLES), from);
-        let point = edge
-            .curve()
-            .evaluate_with_endpoints(t, start.point(), end.point());
-        let Some(off) = distance_to_surface(surface, point) else {
-            continue;
-        };
-        let reach = point.x().abs().max(point.y().abs()).max(point.z().abs());
-        if off > 64.0f64.mul_add(f64::EPSILON * reach, limit + stated)
-            && worst.is_none_or(|most| off > most)
-        {
-            worst = Some(off);
-        }
-    }
-    Ok(worst)
+    let allowed = limit + if allow_stated { stated } else { 0.0 };
+    let ends = [start.point(), end.point()];
+    let points: Vec<Point3> = (0..=SAMPLES)
+        .map(|i| {
+            let t = (trim.1 - trim.0).mul_add(f64::from(i) / f64::from(SAMPLES), trim.0);
+            edge.curve().evaluate_with_endpoints(t, ends[0], ends[1])
+        })
+        .filter(|&point| {
+            distance_to_surface(surface, point).is_some_and(|off| off > allowed + rounding(point))
+        })
+        .collect();
+    Ok((!points.is_empty()).then(|| Stray {
+        curve: edge.curve().clone(),
+        ends,
+        surface: surface.clone(),
+        points,
+        stated,
+    }))
+}
+
+/// What a point's own coordinates round by, with room for the arithmetic.
+fn rounding(point: Point3) -> f64 {
+    64.0 * f64::EPSILON * point.x().abs().max(point.y().abs()).max(point.z().abs())
 }
 
 /// The distance from `point` to the whole surface a face is cut from; `None`
@@ -146,9 +259,101 @@ fn distance_to_surface(surface: &FaceSurface, point: Point3) -> Option<f64> {
             let from = point - s.center();
             let along = from.dot(axis);
             let out = (from - axis * along).length();
-            ((out - s.major_radius()).hypot(along) - s.minor_radius()).abs()
+            // The tube's section on this side of the axis, and the one on the
+            // other side, which reaches over it where the tube is thicker
+            // than the ring.
+            let to = |ring: f64| (ring.hypot(along) - s.minor_radius()).abs();
+            to(out - s.major_radius()).min(to(out + s.major_radius()))
         }
         FaceSurface::Nurbs(_) => return None,
     };
     off.is_finite().then_some(off)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::cell::Cell;
+
+    use remus_math::mat::Mat4;
+    use remus_math::surfaces::ToroidalSurface;
+
+    use super::*;
+    use crate::primitives::make_cylinder;
+    use crate::transform::transform_solid;
+
+    thread_local! {
+        /// How many operand edges the test's thread has held a point to.
+        pub(super) static COMPARED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Unit cylinders 3 apart, each upper cap's plane `by` over its rim.
+    fn row_of_cylinders(topo: &mut Topology, count: u32, by: f64) -> Vec<SolidId> {
+        (0..count)
+            .map(|i| {
+                let solid = make_cylinder(topo, 1.0, 2.0).unwrap();
+                let place = Mat4::translation(3.0 * f64::from(i), 0.0, 0.0);
+                transform_solid(topo, solid, &place).unwrap();
+                for face in solid_faces(topo, solid).unwrap() {
+                    let face = topo.face_mut(face).unwrap();
+                    if let FaceSurface::Plane { normal, d } = *face.surface()
+                        && normal.z() > 0.5
+                    {
+                        face.set_surface(FaceSurface::Plane { normal, d: d + by });
+                    }
+                }
+                solid
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_edge_may_leave_its_face_only_as_an_operand_edge_does() {
+        let mut topo = Topology::new();
+        let loose = row_of_cylinders(&mut topo, 1, 0.01)[0];
+        let looser = row_of_cylinders(&mut topo, 1, 0.02)[0];
+        let exact = row_of_cylinders(&mut topo, 1, 0.0)[0];
+        let admits = |operand: SolidId, result: SolidId| {
+            OperandEdges::new(&[operand], Tolerance::new()).admit(&topo, result)
+        };
+        assert!(admits(exact, exact) && admits(loose, exact) && admits(loose, loose));
+        assert!(!admits(exact, loose));
+        // Off by as much elsewhere, or by another distance, is no excuse.
+        assert!(!admits(looser, loose) && !admits(loose, looser));
+        let aside = row_of_cylinders(&mut topo, 2, 0.01)[1];
+        assert!(!OperandEdges::new(&[aside], Tolerance::new()).admit(&topo, loose));
+    }
+
+    #[test]
+    fn scaling_operand_edges_are_read_once_for_all_results() {
+        let mut topo = Topology::new();
+        let all = row_of_cylinders(&mut topo, 128, 1e-5);
+        COMPARED.with(|n| n.set(0));
+        let operands = OperandEdges::new(&all, Tolerance::new());
+        assert!(all.iter().all(|&solid| operands.admit(&topo, solid)));
+        // Each cylinder's own rim, at each point read of it.
+        let compared = COMPARED.with(Cell::get);
+        assert!(compared <= 128 * 2 * (SAMPLES as usize + 1), "{compared}");
+    }
+
+    /// A tube thicker than its ring crosses the axis: the circle it draws on
+    /// the far side is on the surface, with either sense of the radius.
+    #[test]
+    fn a_spindle_torus_is_read_on_both_its_sheets() {
+        let origin = Point3::new(1.0, -2.0, 0.5);
+        let torus = ToroidalSurface::new(origin, 0.3, 2.0).unwrap();
+        for u in [0.0, 1.1, 4.0] {
+            for v in [0.0, 1.0, 2.0, std::f64::consts::PI, 4.5] {
+                let point = torus.evaluate(u, v);
+                let off = distance_to_surface(&FaceSurface::Torus(torus.clone()), point).unwrap();
+                assert!(off < 1e-14, "{u} {v}: {off}");
+            }
+        }
+        let ring = FaceSurface::Torus(ToroidalSurface::new(origin, 3.0, 1.0).unwrap());
+        for (x, off) in [(0.0, 2.0), (3.0, 1.0), (3.5, 0.5), (5.0, 1.0)] {
+            let point = Point3::new(origin.x() + x, origin.y(), origin.z());
+            assert!((distance_to_surface(&ring, point).unwrap() - off).abs() < 1e-14);
+        }
+    }
 }

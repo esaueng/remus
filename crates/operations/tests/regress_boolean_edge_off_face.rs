@@ -17,11 +17,15 @@ use std::f64::consts::{PI, TAU};
 use remus_math::context::{FallbackPolicy, OperationContext};
 use remus_math::mat::Mat4;
 use remus_math::vec::{Point3, Vec3};
-use remus_operations::boolean::{BooleanOp, boolean_with_context};
+use remus_operations::boolean::{BooleanOp, boolean_compound_regions, boolean_with_context};
 use remus_operations::measure::mass_properties;
 use remus_operations::primitives::make_cylinder;
 use remus_operations::transform::transform_solid;
 use remus_topology::Topology;
+use remus_topology::compound::Compound;
+use remus_topology::explorer::solid_faces;
+use remus_topology::face::FaceSurface;
+use remus_topology::solid::SolidId;
 
 const BAR: f64 = 5.660_586_579_401_595_5;
 const DRILL: f64 = 5.949_168_582_838_243;
@@ -81,31 +85,46 @@ fn overlap(back: f64) -> f64 {
     sum
 }
 
+/// The bar and the drill pulled back by `back`.
+fn operands(topo: &mut Topology, back: f64) -> [SolidId; 2] {
+    let a = make_cylinder(topo, BAR, LENGTH).unwrap();
+    transform_solid(topo, a, &Mat4::translation(0.0, 0.0, -0.5 * LENGTH)).unwrap();
+    let b = make_cylinder(topo, DRILL, LENGTH).unwrap();
+    let (o, [x, y, z]) = frame(back);
+    let place = Mat4([
+        [x.x(), y.x(), z.x(), o.x()],
+        [x.y(), y.y(), z.y(), o.y()],
+        [x.z(), y.z(), z.z(), o.z()],
+        [0.0, 0.0, 0.0, 1.0],
+    ]);
+    transform_solid(topo, b, &place).unwrap();
+    [a, b]
+}
+
+/// The exact result's volume, or `None` where the boolean refuses.
+fn exact_volume(topo: &mut Topology, op: BooleanOp, [a, b]: [SolidId; 2]) -> Option<f64> {
+    let exact = OperationContext::default().with_fallback(FallbackPolicy::ExactOnly);
+    let result = boolean_with_context(topo, op, a, b, &exact).ok()?;
+    Some(mass_properties(topo, result.solid).unwrap().mass)
+}
+
 #[test]
 fn a_drill_whose_end_cap_grazes_the_bar_is_cut_right_or_refused() {
     let (bar, drill) = (PI * BAR * BAR * LENGTH, PI * DRILL * DRILL * LENGTH);
-    for step in -8..=8 {
-        // How far the drill is pulled back along its axis.
-        let back = 0.004 * f64::from(step);
+    let mut built = 0;
+    // How far the drill is pulled back along its axis: past the graze on both
+    // sides, then through the depths where the cut lost its lens.
+    let wide = (-8..=8).map(|step| 0.04 * f64::from(step));
+    let grazing = (-1..=7).map(|step| 0.005 * f64::from(step));
+    for back in wide.chain(grazing) {
         let shared = overlap(back);
         for op in [BooleanOp::Cut, BooleanOp::Fuse, BooleanOp::Intersect] {
             let mut topo = Topology::new();
-            let a = make_cylinder(&mut topo, BAR, LENGTH).unwrap();
-            transform_solid(&mut topo, a, &Mat4::translation(0.0, 0.0, -0.5 * LENGTH)).unwrap();
-            let b = make_cylinder(&mut topo, DRILL, LENGTH).unwrap();
-            let (o, [x, y, z]) = frame(back);
-            let place = Mat4([
-                [x.x(), y.x(), z.x(), o.x()],
-                [x.y(), y.y(), z.y(), o.y()],
-                [x.z(), y.z(), z.z(), o.z()],
-                [0.0, 0.0, 0.0, 1.0],
-            ]);
-            transform_solid(&mut topo, b, &place).unwrap();
-            let exact = OperationContext::default().with_fallback(FallbackPolicy::ExactOnly);
-            let Ok(result) = boolean_with_context(&mut topo, op, a, b, &exact) else {
+            let pair = operands(&mut topo, back);
+            let Some(got) = exact_volume(&mut topo, op, pair) else {
                 continue;
             };
-            let got = mass_properties(&topo, result.solid).unwrap().mass;
+            built += 1;
             let want = match op {
                 BooleanOp::Cut => bar - shared,
                 BooleanOp::Fuse => bar + drill - shared,
@@ -117,4 +136,64 @@ fn a_drill_whose_end_cap_grazes_the_bar_is_cut_right_or_refused() {
             );
         }
     }
+    // Clear of the graze the booleans are built, so the readings above are.
+    assert!(built >= 30, "only {built} of 78 built");
+}
+
+/// Edges of an operand's that leave their own faces, as a file's may, excuse
+/// no other edge: here the drill's far cap, clear of the bar, lies 0.01 off
+/// its rim, which states nearly as much (review of #2937).
+#[test]
+fn an_operand_loose_elsewhere_excuses_nothing() {
+    let mut topo = Topology::new();
+    let [bar, drill] = operands(&mut topo, 0.0);
+    let (origin, [.., axis]) = frame(0.0);
+    let far = origin + axis * LENGTH;
+    for id in solid_faces(&topo, drill).unwrap() {
+        let face = topo.face(id).unwrap();
+        let FaceSurface::Plane { normal, d } = *face.surface() else {
+            continue;
+        };
+        if (normal.dot(far - Point3::new(0.0, 0.0, 0.0)) - d).abs() > 1e-6 {
+            continue;
+        }
+        let rim = topo.wire(face.outer_wire()).unwrap().edges().to_vec();
+        for edge in rim {
+            let edge = topo.edge_mut(edge.edge()).unwrap();
+            edge.set_tolerance(Some(0.009_998)).unwrap();
+        }
+        let surface = FaceSurface::Plane {
+            normal,
+            d: d + 0.01,
+        };
+        topo.face_mut(id).unwrap().set_surface(surface);
+    }
+    let want = PI * BAR * BAR * LENGTH - overlap(0.0);
+    if let Some(got) = exact_volume(&mut topo, BooleanOp::Cut, [bar, drill]) {
+        assert!((got - want).abs() < 2e-3, "{got}, not {want}");
+    }
+}
+
+/// Bodies whose caps lie off their rims, as a file's may, still combine: the
+/// result's edges leave their faces only as their own do.
+#[test]
+fn loose_caps_carried_over_are_let_through() {
+    let mut topo = Topology::new();
+    let mut members = [Vec::new(), Vec::new()];
+    for i in 0..8 {
+        let solid = make_cylinder(&mut topo, 1.0, 2.0).unwrap();
+        let place = Mat4::translation(3.0 * f64::from(i), 0.0, 0.0);
+        transform_solid(&mut topo, solid, &place).unwrap();
+        for id in solid_faces(&topo, solid).unwrap() {
+            let face = topo.face_mut(id).unwrap();
+            if let FaceSurface::Plane { normal, d } = *face.surface() {
+                let d = d + 1e-5;
+                face.set_surface(FaceSurface::Plane { normal, d });
+            }
+        }
+        members[usize::try_from(i % 2).unwrap()].push(solid);
+    }
+    let [a, b] = members.map(|solids| topo.add_compound(Compound::new(solids)));
+    let fused = boolean_compound_regions(&mut topo, BooleanOp::Fuse, a, b).unwrap();
+    assert_eq!(fused.regions.len(), 8);
 }
