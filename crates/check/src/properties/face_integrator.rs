@@ -4364,7 +4364,7 @@ fn build_face_uv_with_holes(
             match wrapping_holes {
                 WrappingHoles::Bands | WrappingHoles::GuardedBands => {
                     if matches!(wrapping_holes, WrappingHoles::GuardedBands) {
-                        band_windings.push(winding);
+                        band_windings.push((wire, winding));
                     }
                     bands.push(loop_.oriented_along_u());
                 }
@@ -4391,19 +4391,12 @@ fn build_face_uv_with_holes(
             }
         } else if loop_.area() > DEGENERATE_UV_AREA {
             pockets.push(loop_);
-        } else if matches!(wrapping_holes, WrappingHoles::GuardedBands) {
-            // A unified boss wall can store its seam as a zero-area slit.
-            // check_sections already proved the line is a ruling. Only two
-            // opposite uses of that same edge cancel identically.
-            let edges = topo.wire(wire)?.edges();
-            if !matches!(edges, [a, b] if a.edge() == b.edge()
-                && a.is_forward() != b.is_forward()
-                && matches!(topo.edge(a.edge())?.curve(), EdgeCurve::Line))
-            {
-                return Err(CheckError::IntegrationFailed(
-                    "cannot qualify collapsed cylinder pocket".into(),
-                ));
-            }
+        } else if matches!(wrapping_holes, WrappingHoles::GuardedBands)
+            && !cylinder_green::retraced_ruling(topo, wire)?
+        {
+            return Err(CheckError::IntegrationFailed(
+                "cannot qualify collapsed cylinder pocket".into(),
+            ));
         }
     }
     // A face is its outer wire minus its holes; keeping the face's own wires
@@ -4425,7 +4418,7 @@ fn build_face_uv_with_holes(
         seamless_outer,
     };
     if matches!(wrapping_holes, WrappingHoles::GuardedBands)
-        && !cylinder_green::valid_pockets(&uv, &band_windings)
+        && !cylinder_green::valid_pockets(topo, face, &uv, &band_windings)
     {
         // No qualified replacement for the original grid.
         return Err(trim_budget_error());

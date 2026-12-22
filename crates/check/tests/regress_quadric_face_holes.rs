@@ -653,28 +653,110 @@ fn fragmented_wall_distinguishes_a_doubled_ruling_from_a_collapsed_hole() {
     let (a, b) = (seam(outer), seam(far));
     let line = topo.add_edge(Edge::new(a, b, EdgeCurve::Line));
     let other = topo.add_edge(Edge::new(a, b, EdgeCurve::Line));
-    for back in [line, other] {
-        let slit = topo.add_wire(
-            Wire::new(
-                vec![
-                    OrientedEdge::new(line, true),
-                    OrientedEdge::new(back, false),
-                ],
-                true,
-            )
-            .unwrap(),
-        );
+    let middle = || Vertex::new(s.evaluate(0., 4.), TOL);
+    let m = topo.add_vertex(middle());
+    let duplicate = topo.add_vertex(middle());
+    let p = topo.add_edge(Edge::new(a, m, EdgeCurve::Line));
+    let q = topo.add_edge(Edge::new(m, b, EdgeCurve::Line));
+    let gap = topo.add_edge(Edge::new(duplicate, b, EdgeCurve::Line));
+    // A radial jog below each segment's drift limit is not one straight seam.
+    let jog = topo.add_vertex(Vertex::new(s.evaluate(0., 4.) + s.x_axis() * 1e-10, TOL));
+    let r = topo.add_edge(Edge::new(a, jog, EdgeCurve::Line));
+    let t = topo.add_edge(Edge::new(jog, b, EdgeCurve::Line));
+    let out = |e| OrientedEdge::new(e, true);
+    let back = |e| OrientedEdge::new(e, false);
+    for (uses, valid) in [
+        (vec![out(line), back(line)], true),
+        (vec![out(line), back(other)], false),
+        (vec![out(p), out(q), back(q), back(p)], true),
+        (vec![out(q), back(q), back(p), out(p)], true),
+        (vec![out(p), out(gap), back(gap), back(p)], false),
+        (vec![out(p), out(q), back(line)], false),
+        (vec![out(line), back(q), out(q), back(line)], false),
+        (vec![out(r), out(t), back(t), back(r)], false),
+    ] {
+        let slit = topo.add_wire(Wire::new(uses, true).unwrap());
         let mut holes = topo.face(face).unwrap().inner_wires().to_vec();
         holes.extend([far, slit]);
         let wall = topo.add_face(Face::new(outer, holes, FaceSurface::Cylinder(s.clone())));
         let result = integrate_face(&topo, wall, 8);
-        if back == line {
+        if valid {
             let area = R * (TAU * 10. - 4.);
             let reading = result.unwrap();
             assert_close(reading.area, area, area, "slit");
             assert_close(reading.volume, area * R / 3., area, "slit flux");
+            assert_close(
+                integrate_face_area(&topo, wall, 8).unwrap(),
+                area,
+                area,
+                "slit area",
+            );
         } else {
             assert!(result.is_err());
+            assert!(integrate_face_area(&topo, wall, 8).is_err());
+        }
+    }
+}
+
+#[test]
+fn fragmented_wall_separates_tangent_rims_from_crossing_rims() {
+    let s = cylinder();
+    let (x, z) = (s.x_axis(), s.axis());
+    // The upper rim has height h - 4 cos(u). Move its seam so a
+    // small crossing can lie wholly between guard samples.
+    for (h, base, start, shared) in [
+        (4., 0., 0., true),
+        (4., 0., 0., false),
+        (4_f64.next_up(), 0., 0.01, false),
+        (4_f64.next_down(), 0., 0.01, false),
+        (4. - 1e-9, 0., 0.01, false),
+        (3.9, 0., 0., false),
+        // The center difference rounds to exactly four despite a crossing.
+        (4., 1e-16, 0.01, false),
+    ] {
+        let mut topo = Topology::new();
+        let outer = ring_wire(&mut topo, base, true);
+        let ellipse = remus_math::curves::Ellipse3D::new_with_ref(
+            Point3::new(0., 0., h),
+            x * (4. / R) + z,
+            R.hypot(4.),
+            R,
+            x * R - z * 4.,
+        )
+        .unwrap();
+        let seam = if shared {
+            topo.edge(topo.wire(outer).unwrap().edges()[0].edge())
+                .unwrap()
+                .start()
+        } else {
+            topo.add_vertex(Vertex::new(ellipse.evaluate(start), TOL))
+        };
+        let mut edge = Edge::new(seam, seam, EdgeCurve::Ellipse(ellipse));
+        edge.set_trim(Some((start, start + TAU)));
+        let top = topo.add_edge(edge);
+        let rim = topo.add_wire(Wire::new(vec![OrientedEdge::new(top, false)], true).unwrap());
+        let mut holes = vec![rim];
+        for i in 0..16 {
+            let v = 0.5 + f64::from(i) * 0.3;
+            holes.push(uv_rect_wire(
+                &mut topo,
+                &s,
+                (2.6, 3.6),
+                (v, v + 0.25),
+                false,
+            ));
+        }
+        let wall = topo.add_face(Face::new(outer, holes, FaceSurface::Cylinder(s.clone())));
+        let result = integrate_face(&topo, wall, 8);
+        let area = integrate_face_area(&topo, wall, 8);
+        if h < 4. || base > 0. {
+            assert!(result.is_err() && area.is_err(), "crossing at {h}");
+        } else {
+            let expected = R * (TAU * h - 4.);
+            let reading = result.unwrap();
+            assert_close(reading.area, expected, expected, "tangent rims");
+            assert_close(reading.volume, expected * R / 3., expected, "rim flux");
+            assert_close(area.unwrap(), expected, expected, "rim area");
         }
     }
 }

@@ -63,6 +63,7 @@ use remus_math::vec::{Point2, Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::EdgeCurve;
 use remus_topology::face::Face;
+use remus_topology::wire::WireId;
 
 use super::{Accumulator, FaceContribution, FittedBoundaryReading, IntegrationRule};
 use crate::CheckError;
@@ -325,17 +326,171 @@ pub(super) fn check_sections(
     Ok(project_sections)
 }
 
+/// A collapsed seam may be split at intermediate vertices. Start at a
+/// turnaround (which need not be the wire's start). One half must be a
+/// connected, straight, monotone chain of qualified rulings. The other
+/// half must retrace those very edges, so every boundary term cancels.
+pub(super) fn retraced_ruling(topo: &Topology, wire: WireId) -> Result<bool, CheckError> {
+    let uses = topo.wire(wire)?.edges();
+    let n = uses.len();
+    if !n.is_multiple_of(2) {
+        return Ok(false);
+    }
+    let Some(turn) = (0..n).find(|&i| uses[i].edge() == uses[(i + n - 1) % n].edge()) else {
+        return Ok(false);
+    };
+    let first = uses[turn];
+    let edge = topo.edge(first.edge())?;
+    let mut vertex = first.oriented_start(edge);
+    let origin = topo.vertex(vertex)?.point();
+    let next = topo.vertex(first.oriented_end(edge))?.point();
+    for i in 0..n / 2 {
+        let out = uses[(turn + i) % n];
+        let back = uses[(turn + n - 1 - i) % n];
+        let edge = topo.edge(out.edge())?;
+        if out.edge() != back.edge()
+            || out.is_forward() == back.is_forward()
+            || !matches!(edge.curve(), EdgeCurve::Line)
+            || out.oriented_start(edge) != vertex
+        {
+            return Ok(false);
+        }
+        let start = topo.vertex(vertex)?.point();
+        vertex = out.oriented_end(edge);
+        let end = topo.vertex(vertex)?.point();
+        if i > 0 {
+            if (end - start).dot(next - origin) <= 0. {
+                return Ok(false);
+            }
+            for (j, k) in [(0, 1), (0, 2), (1, 2)] {
+                let project = |p: Point3| Point2::new(p.0[j], p.0[k]);
+                if remus_math::predicates::orient2d(project(origin), project(next), project(end))
+                    != 0.
+                {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Two full sections can bound a band even at an isolated tangency.
+/// Test their complete axial ranges: the guard chords alone can also
+/// miss two crossings close to the extremum. Return None for other
+/// pairs, which still have to pass the disjoint polygon test.
+fn section_order(
+    topo: &Topology,
+    face: &Face,
+    outer_turn: f64,
+    inner: WireId,
+    inner_turn: f64,
+) -> Option<bool> {
+    let remus_topology::face::FaceSurface::Cylinder(s) = face.surface() else {
+        return None;
+    };
+    let single = |wire| {
+        let [oriented] = topo.wire(wire).ok()?.edges() else {
+            return None;
+        };
+        let edge = topo.edge(oriented.edge()).ok()?;
+        edge.is_closed().then_some(edge)
+    };
+    let edges = [single(face.outer_wire())?, single(inner)?];
+    let (c, e, turn) = match edges[0].curve() {
+        EdgeCurve::Circle(c) => {
+            let EdgeCurve::Ellipse(e) = edges[1].curve() else {
+                return None;
+            };
+            (c, e, outer_turn)
+        }
+        EdgeCurve::Ellipse(e) => {
+            let EdgeCurve::Circle(c) = edges[1].curve() else {
+                return None;
+            };
+            (c, e, inner_turn)
+        }
+        EdgeCurve::Line
+        | EdgeCurve::NurbsCurve(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::Hyperbola(_) => return None,
+    };
+    let axis = s.axis();
+    let direction = turn.signum();
+    let gap = (e.center() - c.center()).dot(axis) * direction;
+    let height = (e.u_axis().dot(axis) * e.semi_major()).abs();
+    let side = (e.v_axis().dot(axis) * e.semi_minor()).abs();
+    // In a coordinate direction with a transverse minor axis, monotonic
+    // multiplication in Ellipse3D::evaluate bounds every axial excursion
+    // by the value at |cos(t)| = 1. Compare the center separation before
+    // adding the excursion to a possibly distant center. No contact band.
+    if let Some(k) = axis
+        .0
+        .iter()
+        .position(|x| x.abs().to_bits() == 1_f64.to_bits())
+        && axis.0.iter().filter(|&&x| x != 0.).count() == 1
+        && c.u_axis().dot(axis) == 0.
+        && c.v_axis().dot(axis) == 0.
+        && e.v_axis().dot(axis) == 0.
+        && height > 0.
+    {
+        if gap.to_bits() != height.to_bits() {
+            return (gap < height).then_some(false);
+        }
+        let a = e.center().0[k] * axis.0[k] * direction;
+        let b = c.center().0[k] * axis.0[k] * direction;
+        // FastTwoSum residual of a - b when its rounded value equals
+        // the excursion. A negative residual means a genuine crossing.
+        let tail = if a.abs() >= b.abs() {
+            (a - gap) - b
+        } else {
+            a - (gap + b)
+        };
+        let full = edges.iter().all(|edge| {
+            edge.strict_domain()
+                .is_ok_and(|(a, b)| (b - a).abs().to_bits() == std::f64::consts::TAU.to_bits())
+        });
+        return Some(full && outer_turn * inner_turn < 0. && tail >= 0.);
+    }
+    // A tilted frame can leave axial components in the transverse
+    // directions. Refuse unresolved close approaches to a level circle.
+    // Include both axial excursions and roundoff in the differences,
+    // three-component dots, norms and final comparison.
+    if c.normal() == axis || c.normal() == -axis {
+        let tilt = c.u_axis().dot(axis).hypot(c.v_axis().dot(axis)) * c.radius();
+        let scale = (e.center() - c.center()).length() + s.radius() + e.semi_major();
+        if gap <= height.hypot(side) + tilt + 16. * f64::EPSILON * scale {
+            return Some(false);
+        }
+    }
+    None
+}
+
 /// The whole-face area check cannot distinguish a tiny extra subtraction.
 /// Check the guard polygons themselves. Once their boundaries are disjoint,
 /// one point per pocket suffices to check containment and nesting. A wrapping
 /// rim separates bands instead of enclosing a planar polygon.
-pub(super) fn valid_pockets(uv: &super::FaceUv, band_windings: &[f64]) -> bool {
+pub(super) fn valid_pockets(
+    topo: &Topology,
+    face: &Face,
+    uv: &super::FaceUv,
+    band_windings: &[(WireId, f64)],
+) -> bool {
     use std::f64::consts::TAU;
     let winding = uv.boundary.u_winding();
     let wraps = winding.abs() >= TAU - super::WRAP_EPS;
     let rim = wraps.then(|| uv.boundary.clone().oriented_along_u());
     if let Some(rim) = &rim {
-        if !valid_bands(rim, winding, &uv.bands, band_windings) {
+        let valid = match band_windings {
+            [(wire, turn)]
+                if (winding.abs() - TAU).abs() <= super::WRAP_EPS
+                    && (turn.abs() - TAU).abs() <= super::WRAP_EPS =>
+            {
+                section_order(topo, face, winding, *wire, *turn)
+            }
+            _ => None,
+        };
+        if !valid.unwrap_or_else(|| valid_bands(rim, winding, &uv.bands, band_windings)) {
             return false;
         }
     } else if !uv.bands.is_empty() || signed_area(&uv.boundary) <= 0. {
@@ -397,7 +552,7 @@ fn valid_bands(
     rim: &super::UvLoop,
     winding: f64,
     bands: &[super::UvLoop],
-    windings: &[f64],
+    windings: &[(WireId, f64)],
 ) -> bool {
     use std::f64::consts::TAU;
     if bands.len().is_multiple_of(2) {
@@ -405,7 +560,7 @@ fn valid_bands(
     }
     let rims = || std::iter::once(rim).chain(bands);
     for (i, (band, turn)) in rims()
-        .zip(std::iter::once(winding).chain(windings.iter().copied()))
+        .zip(std::iter::once(winding).chain(windings.iter().map(|&(_, turn)| turn)))
         .enumerate()
     {
         if (turn.abs() - TAU).abs() > super::WRAP_EPS {
