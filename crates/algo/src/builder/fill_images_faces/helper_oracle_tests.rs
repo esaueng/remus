@@ -1846,6 +1846,56 @@ fn a_windows_end_past_a_wide_rim_is_read_with_the_rims_rounding() {
     for (a, b) in [(on, inside), (inside, on)] {
         assert!(rim.holds_window(a, b, 1e-15));
     }
+    // One 9.9e-8 past a rim of radius 1e6 is within it.
+    let rim = MaterialLoop {
+        exact: Some(vec![PlanarLoopEdge::Circle {
+            center: Point2::new(-1e6, 0.0),
+            radius: 1e6,
+            sense: 1.0,
+        }]),
+        ..rim
+    };
+    let (past, inside) = (Point2::new(9.9e-8, 0.0), Point2::new(-200.0, 0.0));
+    for (a, b) in [(past, inside), (inside, past)] {
+        assert!(rim.holds_window(a, b, 2.4e-10));
+    }
+}
+
+/// A side cut from a circle of radius 1e10 bulges 1e-7 over its 91 units, less
+/// than its numbers round, and its middle reads on the wrong side of its
+/// chord: taken for the rest of the circle, it made the outside of the face
+/// its material (re-check of #2924).
+#[test]
+fn a_side_flatter_than_its_rounding_does_not_turn_its_face_inside_out() {
+    let (tol, radius) = (1e-7, 1e10);
+    let out = remus_math::vec::Vec3::new(0.6, 0.8, 0.0);
+    let center = Point3::new(-6e9, -8e9, 0.0);
+    let circle = Circle3D::new_with_ref(center, Z, radius, out).unwrap();
+    let trim = (1.3e-9, -7.8e-9);
+    let ends = [trim.0, trim.1].map(|t| circle.evaluate(t));
+    let corners = [ends[0], ends[1], ends[1] - out * 10.0, ends[0] - out * 10.0];
+    let mut topo = Topology::new();
+    let v = corners.map(|p| topo.add_vertex(Vertex::new(p, tol)));
+    let mut side = Edge::with_tolerance(v[0], v[1], EdgeCurve::Circle(circle), None);
+    side.set_trim(Some(trim));
+    let mut uses = vec![OrientedEdge::new(topo.add_edge(side), true)];
+    for (from, to) in [(1, 2), (2, 3), (3, 0)] {
+        let edge = Edge::new(v[from], v[to], EdgeCurve::Line);
+        uses.push(OrientedEdge::new(topo.add_edge(edge), true));
+    }
+    let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+    let face = topo.add_face(Face::new(wire, vec![], z_plane(0.0)));
+    let middle = ends[0] + (ends[1] - ends[0]) * 0.5;
+    let (near, far) = (middle - out * 5.0, middle - out * 20.0);
+    for (start, end) in [(near, far), (far, near)] {
+        let windows = clip_line_to_face_extent(&topo, face, start, end, tol, false);
+        for (from, to) in windows.into_iter().flatten() {
+            for p in [from, to] {
+                let deep = (middle - p).dot(out);
+                assert!((4.9..10.1).contains(&deep), "{deep} deep");
+            }
+        }
+    }
 }
 
 /// A side cut from a circle of radius 1e10 is placed by numbers that round by
