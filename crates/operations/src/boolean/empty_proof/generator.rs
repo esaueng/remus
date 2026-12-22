@@ -41,7 +41,7 @@ pub(in crate::boolean) fn assess(
     // Withhold the box contact margin independently of qualification.
     // The classifier can decline a cone placed far along a coordinate
     // axis. That must not turn a possible thin wedge into an empty result.
-    let Some(near) = near_box_generator(topo, cone, tol.linear) else {
+    let Some(near) = near_box_axes(topo, cone, tol.linear) else {
         return Support::Other;
     };
     // Only a qualified cone can prove emptiness. Require the actual full
@@ -49,10 +49,10 @@ pub(in crate::boolean) fn assess(
     // all-line planar operand. Neither classifier is itself a bound.
     if cc.is_some_and(|c| qualified_convex_container(topo, cone, c))
         && qualified_convex_container(topo, poly, cp)
-        && generator_plane(topo, poly, cone, tol) == Some(true)
+        && generator_plane(topo, poly, cone, tol, near) == Some(true)
     {
         Support::Empty
-    } else if near {
+    } else if near.contains(&true) {
         Support::Unresolved
     } else {
         Support::Other
@@ -66,30 +66,36 @@ fn apex_and_rim(topo: &Topology, solid: SolidId) -> Option<(Point3, &Circle3D)> 
     let &[a, b] = shell.faces() else {
         return None;
     };
-    let (a, b) = (topo.face(a).ok()?, topo.face(b).ok()?);
-    let (wall, cap) = match (a.surface(), b.surface()) {
-        (FaceSurface::Cone(w), FaceSurface::Plane { .. }) => (w, b),
-        (FaceSurface::Plane { .. }, FaceSurface::Cone(w)) => (w, a),
-        _ => return None,
-    };
-    let [edge] = topo.wire(cap.outer_wire()).ok()?.edges() else {
+    let (mut apex, mut cap) = (None, None);
+    for id in [a, b] {
+        let face = topo.face(id).ok()?;
+        match face.surface() {
+            FaceSurface::Cone(wall) => apex = Some(wall.apex()),
+            FaceSurface::Plane { .. } => cap = Some(face.outer_wire()),
+            FaceSurface::Cylinder(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_)
+            | FaceSurface::Nurbs(_) => return None,
+        }
+    }
+    let [edge] = topo.wire(cap?).ok()?.edges() else {
         return None;
     };
     let EdgeCurve::Circle(rim) = topo.edge(edge.edge()).ok()?.curve() else {
         return None;
     };
-    Some((wall.apex(), rim))
+    Some((apex?, rim))
 }
 
 /// If the apex and a disk extreme both fit in the box contact band,
 /// their projections differ by at most twice its width. Read the actual
 /// rim, including the rounding of its placement.
-fn near_box_generator(topo: &Topology, solid: SolidId, linear: f64) -> Option<bool> {
+fn near_box_axes(topo: &Topology, solid: SolidId, linear: f64) -> Option<[bool; 3]> {
     let (apex, rim) = apex_and_rim(topo, solid)?;
     let offset = rim.center() - apex;
     let world = (apex - Point3::new(0., 0., 0.)).length();
     let margin = 2. * linear + 32. * f64::EPSILON * (world + offset.length() + rim.radius());
-    Some((0..3).any(|i| {
+    Some(std::array::from_fn(|i| {
         let radial = rim.u_axis().0[i].hypot(rim.v_axis().0[i]);
         let rise = offset.0[i].abs() - rim.radius() * radial;
         !rise.is_finite() || rise.abs() <= margin
@@ -126,15 +132,19 @@ fn coordinate_intrusion(
         return None;
     }
     let offset = rim.center() - apex;
-    let local = 8. * f64::EPSILON * offset.length().hypot(rim.radius());
+    let slant = offset.length().hypot(rim.radius());
     for id in solid_faces(topo, poly).ok()? {
         let FaceSurface::Plane { normal: n, d } = topo.face(id).ok()?.surface() else {
             return None;
         };
-        if coordinate_axis(*n) {
+        if let Some(i) = coordinate_axis(*n) {
+            let (local, placed) = coordinate_rounding(slant, rim, i);
             let tip = n.dot(apex - Point3::new(0., 0., 0.)) - d;
             let disk = tip + rim_rise(*n, offset, rim);
-            if tip.abs() <= tol.linear && disk.abs() <= tol.linear && tip.min(disk) < -local {
+            if tip.abs() <= tol.linear
+                && disk.abs() <= tol.linear
+                && (tip < -local || disk < -placed)
+            {
                 return Some(true);
             }
         }
@@ -144,6 +154,17 @@ fn coordinate_intrusion(
 
 fn rim_rise(n: Vec3, offset: Vec3, rim: &Circle3D) -> f64 {
     n.dot(offset) - rim.radius() * n.dot(rim.u_axis()).hypot(n.dot(rim.v_axis()))
+}
+
+/// The apex and the plane are compared directly. The disk extremum also
+/// uses a centre stored one radial reach away from the contact. Its last
+/// placement can round that coordinate by half a spacing (take the larger
+/// spacing at a binade boundary). Charge this only on the disk side, and
+/// only along the separating axis. Tangential coordinates do not contribute.
+fn coordinate_rounding(slant: f64, rim: &Circle3D, axis: usize) -> (f64, f64) {
+    let local = 8. * f64::EPSILON * slant;
+    let c = rim.center().0[axis].abs();
+    (local, local + 0.5 * (c.next_up() - c))
 }
 
 /// Validate domains and report whether an edge has a loose stated tolerance.
@@ -172,7 +193,13 @@ fn check_edges(topo: &Topology, solid: SolidId, tol: Tolerance) -> Option<bool> 
 // No coupled solve, marching, or vertex-pair search: the work budgets
 // do not count these support evaluations. The enclosing transaction
 // polls cancellation before and after, as for other analytic shortcuts.
-fn generator_plane(topo: &Topology, poly: SolidId, cone: SolidId, tol: Tolerance) -> Option<bool> {
+fn generator_plane(
+    topo: &Topology,
+    poly: SolidId,
+    cone: SolidId,
+    tol: Tolerance,
+    near: [bool; 3],
+) -> Option<bool> {
     let mut loose = false;
     let mut wall = None;
     let mut rim = None;
@@ -222,10 +249,18 @@ fn generator_plane(topo: &Topology, poly: SolidId, cone: SolidId, tol: Tolerance
         // |n x k|. Check the stored rim too, using its own two axes.
         let slope = sin * n.dot(k) - cos * n.cross(k).length();
         let rise = rim_rise(*n, offset, rim);
+        let tip = n.dot(apex - origin) - d;
+        let axis = coordinate_axis(*n);
+        // A generator parallel to one box face says nothing about a
+        // different axis. Test that face for support at either endpoint
+        // before withholding the box margin, with the same qualifications.
+        let endpoint = near.contains(&true)
+            && axis.is_some_and(|i| !near[i])
+            && (tip + rise.min(0.)).abs() <= round;
+        let parallel = slope.abs() <= 16. * f64::EPSILON && rise.abs() <= round;
         if !((n.length_squared() - 1.).abs() <= 16. * f64::EPSILON
-            && slope.abs() <= 16. * f64::EPSILON
-            && rise.abs() <= round
-            && n.dot(apex - origin) - d >= -round)
+            && (parallel || endpoint)
+            && tip >= -round)
         {
             continue;
         }
@@ -251,21 +286,35 @@ fn generator_plane(topo: &Topology, poly: SolidId, cone: SolidId, tol: Tolerance
         // coordinate, including the displacement of planar junctions.
         // The wall is ruled from the apex to the cap. Bound its slant
         // by the entire rim's maximum axial distance divided by sin(a).
-        if coordinate_axis(*n) {
-            let local = 8. * f64::EPSILON * slant;
+        if let Some(i) = axis {
+            let (local, placed) = coordinate_rounding(slant, rim, i);
             let max_slant = (offset.length() + rim.radius()) / sin;
-            let low = rise.min(0.).min(slope * max_slant);
             let upper = high + separation::planar_deviation(topo, poly)?;
             if max_slant.is_finite()
                 && max_slant > 0.
-                && n.dot(apex - origin) - d >= -local
-                && upper <= low + local
+                && placed <= super::ENVELOPE * tol.linear
+                && tip >= -local
+                && upper <= local
+                && upper <= rise + placed
+                && (endpoint || upper <= slope * max_slant + local)
                 && solid_vertices(topo, cone).ok()?.iter().all(|&v| {
                     topo.vertex(v)
                         .is_ok_and(|p| n.dot(p.point() - apex) + local >= upper)
                 })
             {
-                return Some(true);
+                if !endpoint {
+                    return Some(true);
+                }
+                // At a lone rim or apex contact the wall slope need
+                // not vanish. Require the full carrier certificate too.
+                if separation::interiors_meet_within_rounding(
+                    topo,
+                    poly,
+                    cone,
+                    super::ENVELOPE * tol.linear,
+                ) {
+                    return Some(true);
+                }
             }
             continue;
         }
@@ -282,8 +331,12 @@ fn generator_plane(topo: &Topology, poly: SolidId, cone: SolidId, tol: Tolerance
     Some(false)
 }
 
-fn coordinate_axis(n: Vec3) -> bool {
-    n.0.iter().filter(|&&x| x == 0.).count() == 2 && (n.0.contains(&1.) || n.0.contains(&-1.))
+fn coordinate_axis(n: Vec3) -> Option<usize> {
+    if n.0.iter().filter(|&&x| x == 0.).count() != 2 {
+        return None;
+    }
+    n.0.iter()
+        .position(|x| x.abs().to_bits() == 1.0_f64.to_bits())
 }
 
 #[cfg(test)]

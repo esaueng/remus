@@ -321,3 +321,157 @@ fn a_standing_cone_has_no_generator_in_the_box_contact_band() {
         assert_empty(&mut t, p, c, &ctx);
     }
 }
+
+/// Centre the five-unit generator on (10,10,height), scaling its length
+/// independently of the height. The centre of the base is 2.4s above
+/// the plate, the apex and the lowest point of the rim exactly on it.
+fn on_plate(scale: f64, height: f64, level: f64, pose: Mat4) -> (Topology, SolidId, SolidId) {
+    let mut t = Topology::new();
+    let p = make_box(&mut t, 20., 20., height).unwrap();
+    let c = make_cone(&mut t, 3. * scale, 0., 4. * scale).unwrap();
+    let m = Mat4([
+        [0., 0.6, 0.8, 10. - 0.7 * scale],
+        [1., 0., 0., 10.],
+        [0., 0.8, -0.6, level + 2.4 * scale],
+        [0., 0., 0., 1.],
+    ]);
+    transform_solid(&mut t, p, &pose).unwrap();
+    transform_solid(&mut t, c, &(pose * m)).unwrap();
+    (t, p, c)
+}
+
+#[test]
+fn the_rim_rounds_at_the_height_of_the_plate() {
+    let exact = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+    for (s, h) in [
+        (0.01, 9.05),
+        (0.1, 20.1),
+        (0.1, 25.4),
+        (0.1, 30.3),
+        (1., 1000.1),
+    ] {
+        for pose in [
+            Mat4::identity(),
+            // Turn the normal onto -x without trigonometric residuals.
+            Mat4([
+                [0., 0., -1., 0.],
+                [0., 1., 0., 0.],
+                [1., 0., 0., 0.],
+                [0., 0., 0., 1.],
+            ]),
+            Mat4::rotation_x(0.37) * Mat4::rotation_y(0.37),
+        ] {
+            let (mut t, p, c) = on_plate(s, h, h, pose);
+            assert_empty(&mut t, p, c, &exact);
+            assert_empty(&mut t, p, c, &OperationContext::new());
+            for (a, b) in [(p, c), (c, p)] {
+                assert!(matches!(
+                    boolean_regions(&mut t, Intersect, a, b),
+                    Err(OperationsError::EmptyResult { .. })
+                ));
+            }
+        }
+    }
+}
+
+fn require_material_or_refusal(t: &mut Topology, p: SolidId, c: SolidId) {
+    let ctx = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+    for (a, b) in [(p, c), (c, p)] {
+        match boolean_with_context(t, Intersect, a, b, &ctx) {
+            Ok(out) => assert!(!t.is_empty_solid(out.solid)),
+            Err(OperationsError::ExactOnlyUnattainable { .. }) => {}
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+}
+
+#[test]
+fn one_stored_step_into_the_plate_is_outside_the_rim_allowance() {
+    for (s, h) in [(0.1, 25.4_f64), (1., 1000.1)] {
+        // The centre and the plate are in the same binade. A whole
+        // spacing exceeds half a spacing plus the local arithmetic.
+        assert!(h - h.next_down() > 0.5 * (h.next_up() - h) + 8. * f64::EPSILON * 5. * s);
+        let (mut t, p, c) = on_plate(s, h, h.next_down(), Mat4::identity());
+        require_material_or_refusal(&mut t, p, c);
+    }
+}
+
+#[test]
+fn a_block_beside_the_rim_can_separate_on_another_axis() {
+    let ctx = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+    // The generator runs from (2,4,2) to (7,4,2). The block rises
+    // from its level on the left, meeting only the rim at x=2.
+    for shift in [0., 0.3] {
+        for penetration in [0., 1e-9] {
+            let mut t = Topology::new();
+            let p = make_box(&mut t, 4., 20., 2.).unwrap();
+            let c = make_cone(&mut t, 3., 0., 4.).unwrap();
+            let common = Mat4::translation(shift, shift, shift);
+            transform_solid(
+                &mut t,
+                p,
+                &(common * Mat4::translation(-2. + penetration, -6., 2.)),
+            )
+            .unwrap();
+            transform_solid(&mut t, c, &(common * tilt(1., 0.))).unwrap();
+            if penetration == 0. {
+                assert_empty(&mut t, p, c, &ctx);
+                for (a, b) in [(p, c), (c, p)] {
+                    assert!(matches!(
+                        boolean_regions(&mut t, Intersect, a, b),
+                        Err(OperationsError::EmptyResult { .. })
+                    ));
+                }
+            } else {
+                require_material_or_refusal(&mut t, p, c);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_tilt_about_the_apex_can_put_only_the_disk_past_the_budget() {
+    use remus_topology::{
+        edge::EdgeCurve, explorer::solid_edges, explorer::solid_faces, face::FaceSurface,
+    };
+    let h = 25.4_f64;
+    let spacing = h.next_up() - h;
+    let mut t = Topology::new();
+    let p = make_box(&mut t, 20., 20., h).unwrap();
+    let c = make_cone(&mut t, 0.3, 0., 0.4).unwrap();
+    // The generator starts at the origin and reaches x=-0.5. Rotate
+    // about the apex by enough to sink the foot by about one spacing.
+    let axis = Mat4([
+        [0., 0.6, 0.8, -0.32],
+        [1., 0., 0., 0.],
+        [0., 0.8, -0.6, 0.24],
+        [0., 0., 0., 1.],
+    ]);
+    let pose = Mat4::translation(10., 10., h) * (Mat4::rotation_y(-1.1 * spacing / 0.5) * axis);
+    transform_solid(&mut t, c, &pose).unwrap();
+    let apex = solid_faces(&t, c)
+        .unwrap()
+        .into_iter()
+        .find_map(|id| match t.face(id).unwrap().surface() {
+            FaceSurface::Cone(wall) => Some(wall.apex()),
+            _ => None,
+        })
+        .unwrap();
+    let rim = solid_edges(&t, c)
+        .unwrap()
+        .into_iter()
+        .find_map(|id| match t.edge(id).unwrap().curve() {
+            EdgeCurve::Circle(rim) => Some(rim),
+            _ => None,
+        })
+        .unwrap();
+    // Read the stored placement, independent of the construction.
+    let depth = rim.radius() * rim.u_axis().z().hypot(rim.v_axis().z()) - (rim.center().z() - h);
+    let bound = 8. * f64::EPSILON * 0.5 + 0.5 * spacing;
+    assert_eq!(apex.z().to_bits(), h.to_bits());
+    assert!(
+        depth > bound && depth < 1.2 * bound,
+        "{depth:e} vs {bound:e}"
+    );
+    require_material_or_refusal(&mut t, p, c);
+}
