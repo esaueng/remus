@@ -2959,10 +2959,11 @@ fn packed_self_boolean_names_each_face_once() {
 }
 
 /// A cavity stays with its cap when the cap is combined with itself. The
-/// routes that place cavities leave a hollow solid to the engine, which has no
-/// answer for this one and refuses it.
+/// routes that place cavities leave a hollow solid to the engine, which files
+/// the cavity by the box of the cap around it. The dome of this one rises past
+/// its vertices, which all lie on the rim.
 #[test]
-fn hollow_cap_combined_with_itself_keeps_its_cavity_or_is_refused() {
+fn hollow_cap_combined_with_itself_keeps_its_cavity() {
     use remus_operations::boolean::{
         boolean_regions, boolean_with_entity_evolution, boolean_with_evolution,
     };
@@ -2982,17 +2983,15 @@ fn hollow_cap_combined_with_itself_keeps_its_cavity_or_is_refused() {
     let a = t.add_solid(remus_topology::solid::Solid::new(outer, cavity));
     let want = cap_volume(1., 0.7) - 0.001;
     for op in [BooleanOp::Fuse, BooleanOp::Intersect] {
+        check_packed_routes(&mut t, op, a, a, want);
         let plain = boolean(&mut t, op, a, a).unwrap();
         let (traced, _) = boolean_with_evolution(&mut t, op, a, a).unwrap();
-        for copy in [plain, traced] {
+        let (named, _) = boolean_with_entity_evolution(&mut t, op, a, a).unwrap();
+        let regions = boolean_regions(&mut t, op, a, a).unwrap().regions;
+        assert_eq!(regions.len(), 1);
+        for copy in [plain, traced, named, regions[0].solid] {
             assert_eq!(t.solid(copy).unwrap().inner_shells().len(), 1);
-            let volume = mass_properties(&t, copy).unwrap().mass;
-            assert!((volume - want).abs() < 1e-10, "{op:?}: {volume} vs {want}");
         }
-        let before = remus_topology::topology::live_state(&t);
-        assert!(boolean_with_entity_evolution(&mut t, op, a, a).is_err());
-        assert!(boolean_regions(&mut t, op, a, a).is_err());
-        assert_eq!(remus_topology::topology::live_state(&t), before);
     }
     check_packed_routes(&mut t, BooleanOp::Cut, a, a, 0.);
 }

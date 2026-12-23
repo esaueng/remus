@@ -862,7 +862,7 @@ fn torus_patch_domain(
         if uses_an_edge_twice(wire) {
             return Some(true);
         }
-        let left = body.told_side(topo, face_id).ok()??;
+        let left = body.told_left(topo, face_id).ok()??;
         goes_round_the_face(topo, wire, left, true, |v| v, &project)
     });
     match round_the_face {
@@ -911,7 +911,7 @@ fn sphere_patch_domain(
     let mut u = arc_covered(&us);
     let mut left = true;
     if u.1 - u.0 < TAU - 1e-12 {
-        if let Ok(Some(told)) = body.told_side(topo, face_id) {
+        if let Ok(Some(told)) = body.told_left(topo, face_id) {
             left = told;
         } else {
             u = arc_covered_closed(topo, face_id, &us, &|p| project(p).0);
