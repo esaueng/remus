@@ -46,12 +46,43 @@ fn refused(message: &str) -> CheckError {
 /// cubic or higher degree trimmed by lines and splines lying on them, as
 /// spline profiles are extruded and cut. Includes all cavity shells.
 ///
+/// Where one of these is missing, native builds try certified enclosures of
+/// every face and edge instead. Those read any carrier, spline patches
+/// trimmed inside their domain included, and answer only when every crossing
+/// is isolated, lies surely on or off its face, and the crossings enter and
+/// leave the material in turn. A hit is then good to 1e-7, touches are left
+/// out, and a point on an edge or a vertex is listed once.
+///
 /// # Errors
 ///
 /// Refuses the batch on invalid topology, non-finite or zero directions,
-/// non-finite origins, unsupported surfaces or trims,
-/// overlaps and unresolved root or trim decisions.
+/// non-finite origins, and with the first refusal where neither way decides:
+/// unsupported surfaces or trims, overlaps and unresolved root or trim
+/// decisions.
 pub fn solid_ray_distances(
+    topo: &Topology,
+    solid: SolidId,
+    rays: &[(Point3, Vec3)],
+) -> Result<Vec<Vec<f64>>, CheckError> {
+    let refusal = match closed_ray_distances(topo, solid, rays) {
+        Err(refusal @ CheckError::Topology(_)) => return Err(refusal),
+        Err(refusal) => refusal,
+        answer => return answer,
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        for &(origin, direction) in rays {
+            Ray::new(origin, direction)?;
+        }
+        if let Ok(distances) = crate::certified::rays::distances(topo, solid, rays)? {
+            return Ok(distances);
+        }
+    }
+    Err(refusal)
+}
+
+/// The same from the faces whose crossings and trims have a closed form.
+fn closed_ray_distances(
     topo: &Topology,
     solid: SolidId,
     rays: &[(Point3, Vec3)],

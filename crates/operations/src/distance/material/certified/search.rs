@@ -13,8 +13,10 @@
 //! left bounds the distance from below by no less than its length minus the
 //! accuracy.
 
-use super::model::{Id, Model, axis};
-use super::shape::{Axis, Carrier, Curve, NONE, PARALLEL, Piece, Span, State, Surface, Vec2, ZERO};
+use remus_check::certified::model::{Id, Model, axis};
+use remus_check::certified::shape::{
+    Axis, Carrier, Curve, NONE, PARALLEL, Piece, Span, State, Surface, Vec2, ZERO,
+};
 use remus_math::vec::Vec3;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -151,7 +153,7 @@ impl Gap {
                 offer(span.z);
             }
             if (!apart || span.er == 0.0)
-                && let Some(n) = super::shape::unit(span.a.cross(span.b))
+                && let Some(n) = remus_check::certified::shape::unit(span.a.cross(span.b))
             {
                 offer(n);
             }
@@ -216,7 +218,7 @@ fn coaxial(a: Axis, b: Axis, size: f64) -> Option<f64> {
 
 fn line(piece: &Piece) -> Option<Vec3> {
     match &piece.carrier {
-        Carrier::Curve(Curve::Line(p, q)) => super::shape::unit(*q - *p),
+        Carrier::Curve(Curve::Line(p, q)) => remus_check::certified::shape::unit(*q - *p),
         Carrier::Curve(_) | Carrier::Surface(_) => None,
     }
 }
@@ -336,9 +338,10 @@ fn spine(piece: &Piece) -> Option<(Spine, f64)> {
             Some((Spine::Circle(frame.o, frame.z, *big), *small))
         }
         Carrier::Curve(Curve::Point(p)) => Some((Spine::Point(*p), 0.0)),
-        Carrier::Curve(Curve::Line(p, q)) => {
-            Some((Spine::Line(*p, super::shape::unit(*q - *p)?), 0.0))
-        }
+        Carrier::Curve(Curve::Line(p, q)) => Some((
+            Spine::Line(*p, remus_check::certified::shape::unit(*q - *p)?),
+            0.0,
+        )),
         Carrier::Curve(Curve::Ellipse { frame, a, b }) if a == b => {
             Some((Spine::Circle(frame.o, frame.z, *a), 0.0))
         }
