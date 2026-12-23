@@ -50,7 +50,9 @@
 //! four more such octants, each with one circle 1e-9 off the sphere's centre
 //! in the file, which the exact polygon declines and the 128-chord trim had
 //! read with its corner cut off. They now meet the same closed form, and an
-//! independent reading of their stored curves (checked below). The probe sits
+//! independent reading of their stored curves (checked below). It was
+//! re-recorded again (50 245.228 189 240 92 before, 1e-11 of it higher) when
+//! trimmed NURBS faces began reading their own boundary (#2966). The probe sits
 //! 1.6e-7 below the converged 50 245.236 12.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -78,7 +80,7 @@ const FIXTURES: [(&str, &str, usize, f64); 4] = [
         "hammer holder",
         include_str!("data/shapr3d_hammer_holder.step"),
         160,
-        50_245.228_189_240_92,
+        50_245.228_189_744_46,
     ),
     (
         "bored plate",

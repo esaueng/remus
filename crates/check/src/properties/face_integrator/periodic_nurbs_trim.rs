@@ -22,7 +22,7 @@ use remus_topology::edge::EdgeCurve;
 /// The carrier's period along each parameter it is closed in, and what the
 /// face's boundary states.
 pub(super) struct ClosedCarrier {
-    period: [Option<f64>; 2],
+    pub(super) period: [Option<f64>; 2],
     /// The largest tolerance of any vertex or edge.
     pub(super) stated: f64,
     gaps: Vec<Gap>,
@@ -185,6 +185,11 @@ pub(super) fn closed_carrier(
 /// A closed boundary with each sample lifted beside the one before it.
 struct LiftedLoop {
     points: Vec<Point2>,
+    /// The sample each point is, `None` for one laid down at a pole or on the
+    /// near side of a gap.
+    samples: Vec<Option<usize>>,
+    /// The poles it comes to: the parameter round one, and the other's value.
+    poles: Vec<(usize, f64)>,
     junctions: Vec<usize>,
     bounds: UvBounds,
     /// Whether any sample was moved off the parameters it was projected to.
@@ -591,6 +596,8 @@ struct Corner<'a> {
     straight: bool,
     /// The gap it is on the near side of.
     gap: Option<&'a Gap>,
+    /// The sample it is, but for the near side of a gap.
+    sample: Option<usize>,
 }
 
 /// Where a loop comes to a pole its samples stop short of: the one at `at` of
@@ -725,6 +732,7 @@ impl<'a> Rounds<'a> {
                     starts: true,
                     straight: false,
                     gap: Some(gap),
+                    sample: None,
                 });
             }
             corners.push(Corner {
@@ -732,6 +740,7 @@ impl<'a> Rounds<'a> {
                 starts: starts[i],
                 straight: straight[i],
                 gap: None,
+                sample: Some(i),
             });
         }
         corners
@@ -961,6 +970,7 @@ impl<'a> Rounds<'a> {
         extra: f64,
     ) -> Option<LiftedLoop> {
         let mut points: Vec<[f64; 2]> = Vec::with_capacity(kept.len() + 2 * tips.len() + 2);
+        let mut samples = Vec::with_capacity(points.capacity());
         let mut starts = Vec::new();
         let mut moved = closing.is_some() || !tips.is_empty();
         let mut turns = [0.0; 2];
@@ -979,6 +989,7 @@ impl<'a> Rounds<'a> {
             }
             let here = lifted(i, &turns);
             points.push(here);
+            samples.push(corners[i].sample);
             let Some(&next) = kept.get(k + 1) else {
                 break;
             };
@@ -996,6 +1007,7 @@ impl<'a> Rounds<'a> {
                     starts.push(points.len());
                     points.push([u, v]);
                 }
+                samples.resize(points.len(), None);
             }
         }
         if let Some((axis, at)) = closing {
@@ -1006,6 +1018,7 @@ impl<'a> Rounds<'a> {
                 points.push([u, v]);
             }
         }
+        samples.resize(points.len(), None);
         let mut bounds = [(0.0, 0.0); 2];
         for (axis, extent) in bounds.iter_mut().enumerate() {
             let along = points.iter().map(|p| p[axis]);
@@ -1020,6 +1033,12 @@ impl<'a> Rounds<'a> {
         }
         Some(LiftedLoop {
             points: points.into_iter().map(|[u, v]| Point2::new(u, v)).collect(),
+            samples,
+            poles: tips
+                .iter()
+                .map(|tip| (tip.axis, tip.at))
+                .chain(closing)
+                .collect(),
             junctions: starts,
             bounds: (bounds[0], bounds[1]),
             moved,
@@ -1042,6 +1061,37 @@ fn signed_area(points: &[Point2]) -> f64 {
         })
         .sum();
     0.5 * twice
+}
+
+/// A lifted loop's points and the poles it comes to, as a `Trace` holds them.
+pub(super) type StationedLoop = (Vec<super::nurbs_green::Station>, Vec<(usize, f64)>);
+
+/// A face's loops as they lie on a closed carrier, the outer one first, each
+/// of `samples` a wire's projected samples with where its edges start and
+/// which of them run along a side of the carrier. `None` where a loop cannot be
+/// lifted.
+pub(super) fn lifted_stations(
+    surface: &NurbsSurface,
+    carrier: &ClosedCarrier,
+    project: &dyn Fn(Point3) -> Chart,
+    between: Between<'_>,
+    samples: &[(&[Chart], &[usize], &[usize])],
+) -> Option<Vec<StationedLoop>> {
+    let domain = (surface.domain_u(), surface.domain_v());
+    let rounds = Rounds::new(surface, carrier, domain, project, between);
+    samples
+        .iter()
+        .enumerate()
+        .map(|(wire, (samples, junctions, sides))| {
+            let lifted = rounds.lift(wire, samples, junctions, sides)?;
+            let stations = lifted.points.iter().zip(lifted.samples);
+            let stations = stations.map(|(p, sample)| super::nurbs_green::Station {
+                at: [p.x(), p.y()],
+                sample,
+            });
+            Some((stations.collect(), lifted.poles))
+        })
+        .collect()
 }
 
 pub(super) struct LiftedNurbsTrim {

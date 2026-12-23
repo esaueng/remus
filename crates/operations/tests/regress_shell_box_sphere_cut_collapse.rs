@@ -24,6 +24,12 @@
 //! outer and inner, so the remover must not see open cups). No weld-tolerance
 //! or coincident-triangle change; B71's wrong-side-blend refusal is untouched.
 //!
+//! The thin walls hollow exactly since the cavity is built as the body with
+//! every face moved in (`shell_op/moved_skin.rs`), whose arcs lie on both of
+//! their moved carriers: each is held to its volume by slices, to its
+//! carriers, and to a closed mesh. The walls meet at 0.5, and from there on
+//! the shell refuses as before. What follows is the state before that.
+//!
 //! Bounded exact domain, revised by the shell-correctness campaign (tolerance
 //! contract, not wall fraction): the oblique plane–sphere cut carries an
 //! off-carrier inner sphere at EVERY thickness (0.0009 at 0.05 through 0.096
@@ -50,29 +56,22 @@
     clippy::print_stderr
 )]
 
-use std::f64::consts::FRAC_PI_4;
-
 use remus_math::mat::Mat4;
-use remus_operations::boolean::{BooleanOp, boolean};
+use remus_math::vec::{Point3, Vec3};
 use remus_operations::measure::{mass_properties, solid_bounding_box, solid_volume};
-use remus_operations::primitives::{make_box, make_sphere};
 use remus_operations::shell_op::shell;
 use remus_operations::tessellate::{
     boundary_edge_count, non_manifold_edge_count, tessellate_solid,
 };
 use remus_operations::transform::transform_solid;
-use remus_operations::validate::validate_solid_relaxed;
+use remus_operations::validate::{validate_solid, validate_solid_relaxed};
 use remus_topology::Topology;
 use remus_topology::explorer;
+use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
-fn base_body(topo: &mut Topology) -> SolidId {
-    let stock = make_box(topo, 1.0, 1.5, 1.5).unwrap();
-    let tool = make_sphere(topo, 1.5, 13).unwrap();
-    let place = Mat4::translation(1.5, 2.5, -0.5) * Mat4::rotation_y(FRAC_PI_4);
-    transform_solid(topo, tool, &place).unwrap();
-    boolean(topo, BooleanOp::Cut, stock, tool).unwrap()
-}
+mod dimpled_box;
+use dimpled_box::{dimpled, dimpled_box as base_body};
 
 /// The exact fuzz input body, before any shell: valid, watertight, and
 /// measured consistently by both volume routes. Recorded separately from the
@@ -147,47 +146,69 @@ fn closed_shell_at_0_5_refuses_with_rollback() {
     );
 }
 
-fn assert_thin_wall_refuses(thickness: f64) {
-    // Campaign narrowing: every wall on this oblique mixed lump refuses —
-    // the inner sphere misses its carrier by 0.0009 at 0.05 through 0.048 at
-    // 0.4 (1.8–11.9% of the wall, all indexed+welded shut pre-campaign yet
-    // thousands of tolerance lengths off). Grouped attribution is the refusal
-    // itself: it names the off-carrier sphere face, carrier, miss, and bound.
-    let mut topo = Topology::new();
-    let body = base_body(&mut topo);
-    let before = remus_io::arena_io::serialize_solid(&topo, body).unwrap();
-    let err = shell(&mut topo, body, thickness, &[]).expect_err(&format!(
-        "thin wall {thickness} must refuse as off-carrier, not ship Exact"
-    ));
-    assert!(
-        matches!(err, remus_operations::OperationsError::Unsupported { .. }),
-        "thin {thickness}: typed refusal expected, got {err}"
-    );
-    let msg = format!("{err}");
-    assert!(
-        msg.contains("misses its carrier") && msg.contains("sphere"),
-        "thin {thickness}: off-carrier sphere reason expected, got: {msg}"
-    );
-    assert_eq!(
-        remus_io::arena_io::serialize_solid(&topo, body).unwrap(),
-        before,
-        "thin {thickness}: refusal must roll back"
-    );
-}
-
-#[test]
-fn thin_walls_refuse_as_off_carrier() {
-    for t in [0.05, 0.1, 0.2, 0.3, 0.4] {
-        assert_thin_wall_refuses(t);
+/// A thin wall on a body `scale` times the size: valid, of the volume of the
+/// body less its cavity, every edge on the faces it bounds, and closed at
+/// three deflections.
+fn assert_thin_wall_is_exact(
+    topo: &mut Topology,
+    body: SolidId,
+    thickness: f64,
+    open: &[FaceId],
+    scale: f64,
+) {
+    let hollow = shell(topo, body, thickness * scale, open)
+        .unwrap_or_else(|e| panic!("wall {thickness}, scale {scale}: {e}"));
+    let report = validate_solid(topo, hollow).unwrap();
+    assert!(report.is_valid(), "wall {thickness}: {:?}", report.issues);
+    let volume = scale.powi(3) * (dimpled(0.0, false) - dimpled(thickness, !open.is_empty()));
+    for read in [
+        mass_properties(topo, hollow).unwrap().mass,
+        solid_volume(topo, hollow, 1e-3 * scale).unwrap(),
+    ] {
+        assert!(
+            (read / volume - 1.0).abs() < 1e-9,
+            "wall {thickness}, scale {scale}: {read} for {volume}"
+        );
+    }
+    let mut worst = 0.0_f64;
+    for (edge, faces) in explorer::edge_to_face_map(topo, hollow).unwrap() {
+        let edge = topo.edge(topo.edge_id_from_index(edge).unwrap()).unwrap();
+        let ends = [edge.start(), edge.end()].map(|v| topo.vertex(v).unwrap().point());
+        let (a, b) = edge.strict_domain().unwrap();
+        for k in 0..=16 {
+            let t = (b - a).mul_add(f64::from(k) / 16.0, a);
+            let p = edge.curve().evaluate_with_endpoints(t, ends[0], ends[1]);
+            for &face in &faces {
+                worst = worst.max(match topo.face(face).unwrap().surface() {
+                    FaceSurface::Plane { normal, d } => {
+                        (normal.dot(p - Point3::new(0.0, 0.0, 0.0)) - d).abs()
+                    }
+                    FaceSurface::Sphere(s) => ((p - s.center()).length() - s.radius()).abs(),
+                    other => panic!("unexpected carrier {}", other.type_tag()),
+                });
+            }
+        }
+    }
+    assert!(worst < 1e-9 * scale.max(1.0), "wall {thickness}: {worst:e}");
+    for deflection in [0.1, 0.01, 0.002] {
+        let mesh = tessellate_solid(topo, hollow, deflection * scale).unwrap();
+        assert_eq!(boundary_edge_count(&mesh), 0, "wall {thickness}");
+        assert_eq!(non_manifold_edge_count(&mesh), 0, "wall {thickness}");
     }
 }
 
-/// The previously pinned open-top thin hollow (single annulus rim) also
-/// refuses: its inner sphere carries the same off-carrier boundary as the
-/// closed thin walls. Valid planar cups (box open-top) still hollow — pinned
-/// in the bounded-domain regression, not here.
 #[test]
-fn open_top_at_thin_wall_refuses_as_off_carrier() {
+fn thin_walls_are_exact() {
+    for t in [0.05, 0.1, 0.2, 0.3, 0.4] {
+        let mut topo = Topology::new();
+        let body = base_body(&mut topo);
+        assert_thin_wall_is_exact(&mut topo, body, t, &[], 1.0);
+    }
+}
+
+/// Open on top, its rim one annulus.
+#[test]
+fn open_top_at_thin_wall_is_exact() {
     let mut topo = Topology::new();
     let body = base_body(&mut topo);
     let faces = explorer::solid_faces(&topo, body).unwrap();
@@ -195,62 +216,39 @@ fn open_top_at_thin_wall_refuses_as_off_carrier() {
         .iter()
         .filter(|fid| {
             let f = topo.face(**fid).unwrap();
-            matches!(f.surface(), remus_topology::face::FaceSurface::Plane { normal, d } if (*normal - remus_math::vec::Vec3::new(0.0, 0.0, 1.0)).length() < 1e-9 && (*d - 1.5).abs() < 1e-9)
+            matches!(f.surface(), FaceSurface::Plane { normal, d } if (*normal - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-9 && (*d - 1.5).abs() < 1e-9)
         })
         .copied()
         .collect();
     assert_eq!(open.len(), 1);
-    let before = remus_io::arena_io::serialize_solid(&topo, body).unwrap();
-    let err = shell(&mut topo, body, 0.1, &open).expect_err("open thin must refuse");
-    assert!(matches!(
-        err,
-        remus_operations::OperationsError::Unsupported { .. }
-    ));
-    assert!(format!("{err}").contains("misses its carrier"));
-    assert_eq!(
-        remus_io::arena_io::serialize_solid(&topo, body).unwrap(),
-        before
-    );
+    assert_thin_wall_is_exact(&mut topo, body, 0.1, &open, 1.0);
 }
 
-/// Scale: the same thin wall at 1000× refuses (carrier miss scales with the
-/// wall, tolerance bound with the extent — the ratio never closes).
 #[test]
-fn scaled_thin_wall_refuses() {
+fn scaled_thin_wall_is_exact() {
     let mut topo = Topology::new();
     let body = base_body(&mut topo);
     transform_solid(&mut topo, body, &Mat4::scale(1000.0, 1000.0, 1000.0)).unwrap();
+    assert_thin_wall_is_exact(&mut topo, body, 0.1, &[], 1000.0);
+}
+
+/// Rigid placement keeps both outcomes: the thin wall and the refusal, with
+/// rollback, of one the walls meet in.
+#[test]
+fn rigid_placement_preserves_outcome() {
+    let place = Mat4::translation(10.0, -20.0, 30.0);
+    let mut topo = Topology::new();
+    let body = base_body(&mut topo);
+    transform_solid(&mut topo, body, &place).unwrap();
+    assert_thin_wall_is_exact(&mut topo, body, 0.1, &[], 1.0);
     let before = remus_io::arena_io::serialize_solid(&topo, body).unwrap();
-    let err = shell(&mut topo, body, 0.1 * 1000.0, &[]).expect_err("scaled thin must refuse");
+    let err = shell(&mut topo, body, 0.6, &[]).expect_err("placed 0.6 must refuse");
     assert!(matches!(
         err,
         remus_operations::OperationsError::Unsupported { .. }
     ));
-    assert!(format!("{err}").contains("misses its carrier"));
     assert_eq!(
         remus_io::arena_io::serialize_solid(&topo, body).unwrap(),
         before
     );
-}
-
-/// Rigid placement: translating the base body preserves the refusal at thin
-/// and thick alike, with rollback.
-#[test]
-fn rigid_placement_preserves_outcome() {
-    let place = Mat4::translation(10.0, -20.0, 30.0);
-    for t in [0.1, 0.6] {
-        let mut topo = Topology::new();
-        let body = base_body(&mut topo);
-        transform_solid(&mut topo, body, &place).unwrap();
-        let before = remus_io::arena_io::serialize_solid(&topo, body).unwrap();
-        let err = shell(&mut topo, body, t, &[]).expect_err(&format!("placed {t} must refuse"));
-        assert!(matches!(
-            err,
-            remus_operations::OperationsError::Unsupported { .. }
-        ));
-        assert_eq!(
-            remus_io::arena_io::serialize_solid(&topo, body).unwrap(),
-            before
-        );
-    }
 }
