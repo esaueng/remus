@@ -4340,10 +4340,10 @@ fn chamfer_v2_normalized(
     ) {
         return Err(refusal);
     }
-    // The additive cutter routes qualify cavity-free bodies. The outline
-    // chamfer proves its clearance from every face, a cavity's included.
+    // The additive cutter routes qualify cavity-free bodies. The section
+    // chamfers prove their clearance from every face, a cavity's included.
     if has_cavity_shells(topo, solid)? {
-        return outline_chamfer(topo, solid, edges, d1, d2).or(Err(refusal));
+        return section_chamfer(topo, solid, edges, d1, d2).or(Err(refusal));
     }
     match transactional(topo, |t| {
         chamfer_by_feature(t, solid, edges, d1, d2)?.ok_or_else(|| OperationsError::Unsupported {
@@ -4376,38 +4376,77 @@ fn chamfer_v2_normalized(
             Err(error) => log::debug!("analytic chamfer cutter refused: {error}"),
         }
     }
-    outline_chamfer(topo, solid, edges, d1, d2).or(Err(refusal))
+    section_chamfer(topo, solid, edges, d1, d2).or(Err(refusal))
 }
 
-/// The chamfer along whole smooth outlines ([`crate::chamfer::outline_rim`])
-/// under the guards every engine's result passes.
-pub(crate) fn outline_chamfer(
+/// The chamfers worked out in closed form from the body's own section: along
+/// whole smooth outlines ([`crate::chamfer::outline_rim`]), else along edges
+/// with one constant section each
+/// ([`crate::fillet::section_round::section_chamfer`]). Either is under the
+/// guards every engine's result passes.
+pub(crate) fn section_chamfer(
     topo: &mut Topology,
     solid: SolidId,
     edges: &[EdgeId],
     d1: f64,
     d2: f64,
 ) -> Result<BlendResult, OperationsError> {
-    // A cancelled or spent run gets no further attempt.
-    remus_blend::governor::checkpoint()?;
-    let edges = dedup_seed_edges(edges);
-    transactional(topo, |topo| {
-        let result = crate::chamfer::outline_rim::try_chamfer(topo, solid, &edges, (d1, d2))
-            .ok_or_else(|| OperationsError::Unsupported {
-                operation: "chamfer",
-                reason: "the edges are no smooth outline of a cap with walls square to it".into(),
+    let attempts: [SectionAttempt; 2] = [
+        crate::chamfer::outline_rim::try_chamfer,
+        crate::fillet::section_round::section_chamfer,
+    ];
+    first_sound_section(topo, solid, &dedup_seed_edges(edges), (d1, d2), &attempts)
+}
+
+/// One way to work a chamfer out of the body's own section: `None` when it
+/// does not fit, whatever it has built by then.
+type SectionAttempt = fn(&mut Topology, SolidId, &[EdgeId], (f64, f64)) -> Option<BlendResult>;
+
+/// The first of `attempts` whose result passes the guards. Each runs in its
+/// own transaction, and one that gives up or fails a guard is rolled back.
+fn first_sound_section(
+    topo: &mut Topology,
+    solid: SolidId,
+    edges: &[EdgeId],
+    (d1, d2): (f64, f64),
+    attempts: &[SectionAttempt],
+) -> Result<BlendResult, OperationsError> {
+    let unfit = || OperationsError::Unsupported {
+        operation: "chamfer",
+        reason: "the edges are no smooth outline of a cap with walls square to it, and have no \
+                 constant section that holds the cut"
+            .into(),
+    };
+    let mut refusal = unfit();
+    for attempt in attempts {
+        // A cancelled or spent run gets no further attempt.
+        remus_blend::governor::checkpoint()?;
+        // An attempt that gives up has said nothing about the edges, so its
+        // refusal does not replace an earlier guard's.
+        let mut gave_up = false;
+        let made = transactional(topo, |topo| {
+            let result = attempt(topo, solid, edges, (d1, d2)).ok_or_else(|| {
+                gave_up = true;
+                unfit()
             })?;
-        reject_open_shell(topo, result.solid)?;
-        validate_complete_blend(
-            topo,
-            "chamfer",
-            solid,
-            &result,
-            &result.succeeded,
-            BlendSize::Chamfer { d1, d2 },
-        )?;
-        Ok(result)
-    })
+            reject_open_shell(topo, result.solid)?;
+            validate_complete_blend(
+                topo,
+                "chamfer",
+                solid,
+                &result,
+                &result.succeeded,
+                BlendSize::Chamfer { d1, d2 },
+            )?;
+            Ok(result)
+        });
+        match made {
+            Ok(result) => return Ok(result),
+            Err(error) if !gave_up => refusal = error,
+            Err(_) => {}
+        }
+    }
+    Err(refusal)
 }
 
 /// Chamfer a chain of edges with equal setback on both faces.
@@ -4966,6 +5005,74 @@ pub fn chamfer_with_evolution(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
+
+    /// Every way an attempt at a section chamfer can stop after it has built
+    /// something: it gives up, its shell is open, or an edge stays sharp.
+    #[test]
+    fn a_refused_section_attempt_leaves_nothing_behind() {
+        use super::{SectionAttempt, first_sound_section};
+        use crate::OperationsError;
+        use remus_blend::BlendResult;
+        use remus_topology::{
+            Topology, explorer::solid_edges, shell::Shell, solid::Solid, topology::live_state,
+        };
+
+        fn blend(solid: super::SolidId, edges: &[super::EdgeId]) -> BlendResult {
+            BlendResult {
+                solid,
+                succeeded: edges.to_vec(),
+                failed: Vec::new(),
+                face_origins: None,
+                is_partial: false,
+                skipped: Vec::new(),
+                engine: remus_blend::BlendEngine::Walking,
+            }
+        }
+        const GIVES_UP: SectionAttempt = |topo, solid, _, _| {
+            crate::copy::copy_solid(topo, solid).unwrap();
+            None
+        };
+        const OPEN: SectionAttempt = |topo, solid, edges, _| {
+            let copy = crate::copy::copy_solid(topo, solid).unwrap();
+            let shell = topo.solid(copy).unwrap().outer_shell();
+            let faces = topo.shell(shell).unwrap().faces()[1..].to_vec();
+            let shell = topo.add_shell(Shell::new(faces).unwrap());
+            Some(blend(topo.add_solid(Solid::new(shell, Vec::new())), edges))
+        };
+        const SHARP: SectionAttempt = |topo, solid, edges, _| {
+            Some(blend(crate::copy::copy_solid(topo, solid).unwrap(), edges))
+        };
+
+        let mut topo = Topology::new();
+        let solid = crate::primitives::make_box(&mut topo, 4.0, 3.0, 2.0).unwrap();
+        let edges = solid_edges(&topo, solid).unwrap()[..1].to_vec();
+        let seen = |topo: &Topology| {
+            (
+                topo.num_faces(),
+                topo.num_edges(),
+                topo.num_vertices(),
+                topo.num_solids(),
+                live_state(topo),
+            )
+        };
+        let before = seen(&topo);
+        let mut refuse = |attempts: &[SectionAttempt]| {
+            let error = first_sound_section(&mut topo, solid, &edges, (0.5, 0.5), attempts)
+                .err()
+                .unwrap();
+            assert!(seen(&topo) == before, "{error}: left something behind");
+            error
+        };
+        let unfit = refuse(&[GIVES_UP]);
+        assert!(matches!(unfit, OperationsError::Unsupported { .. }));
+        let open = refuse(&[OPEN]).to_string();
+        assert!(open.contains("open shell"), "{open}");
+        let sharp = refuse(&[SHARP]).to_string();
+        assert!(sharp != open && sharp != unfit.to_string(), "{sharp}");
+        // Giving up says nothing about the edges: a guard's reason stands.
+        assert_eq!(refuse(&[OPEN, GIVES_UP]).to_string(), open);
+        assert_eq!(refuse(&[GIVES_UP, SHARP]).to_string(), sharp);
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
