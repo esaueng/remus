@@ -144,7 +144,15 @@ fn common_basis(a: &NurbsCurve, b: &NurbsCurve) -> Result<(NurbsCurve, NurbsCurv
     Ok((a, b))
 }
 
-fn ruled_surface(a: &NurbsCurve, b: &NurbsCurve) -> Result<NurbsSurface, BlendError> {
+/// The exact ruled surface joining two curves on one parameter domain.
+///
+/// The straight line between their points at each parameter lies on it, `u`
+/// running from `a` to `b`.
+///
+/// # Errors
+/// Refuses a rational curve whose end weights differ: its last ruling would
+/// not run evenly.
+pub fn ruled_surface(a: &NurbsCurve, b: &NurbsCurve) -> Result<NurbsSurface, BlendError> {
     let (a, b) = common_basis(a, b)?;
     let weights = |curve: &NurbsCurve| {
         curve

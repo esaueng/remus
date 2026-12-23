@@ -40,6 +40,7 @@ pub(crate) mod analytic_tools;
 mod curved_corner;
 pub(crate) use curved_corner::same_curve;
 mod orthogonal;
+pub(crate) mod outline_rim;
 
 /// Operation name carried by [`OperationsError::Unsupported`] refusals.
 const OP: &str = "chamfer";
@@ -102,14 +103,22 @@ fn has_directed_segment(spec: &FaceSpec, from: Point3, to: Point3, eps: f64) -> 
 /// The whole call runs in a topology transaction: on any error the arena and
 /// the input solid are restored exactly, so a refused chamfer is a true no-op.
 ///
+/// The whole smooth closed outline, no circle, of a flat face whose walls
+/// stand square on it — the rim of an elliptic or spline prism, the mouth of
+/// such a hole, or the foot of such a boss, which gains material instead — is
+/// cut straight in every plane square to it: by planes, cones and ruled
+/// surfaces. Every edge of the outline has to be named; no other is cut. This
+/// is tried once nothing above has a construction.
+///
 /// # Errors
 ///
 /// Returns [`OperationsError::InvalidInput`] if `distance` is zero or
 /// negative, no edges are given, none of them is shared by exactly two faces,
 /// or a setback does not fit on the face it slides across.
 ///
-/// Returns [`OperationsError::Unsupported`] when the bevel has no exact
-/// construction here — a target edge on a curved face or on a hole's rim, a
+/// Returns [`OperationsError::Unsupported`] when the bevel has no
+/// construction here — a target edge on a curved face or on a hole's rim that
+/// is no such outline, or whose cut is not proven clear of the rest of the body, a
 /// corner of a bevelled edge that also lies on an unqualified curved face or
 /// on a hole's rim, a rebuilt boundary carrying a curved edge outside the
 /// qualified isolated orthogonal ridge or complete corner, a bevel that would cut into
@@ -121,7 +130,10 @@ pub fn chamfer(
     edges: &[EdgeId],
     distance: f64,
 ) -> Result<SolidId, crate::OperationsError> {
-    Ok(chamfer_with_origins(topo, solid, edges, distance)?.0)
+    match chamfer_with_origins(topo, solid, edges, distance) {
+        Ok((result, _)) => Ok(result),
+        Err(refusal) => whole_outlines(topo, solid, edges, (distance, distance), refusal),
+    }
 }
 
 /// [`chamfer`] with construction-derived face provenance.
@@ -240,7 +252,8 @@ pub fn chamfer_distances(
 /// Each target edge is replaced by a flat bevel face. Unlike [`chamfer()`],
 /// the two adjacent faces can have different setback distances, producing
 /// a non-symmetric bevel. Faces, holes and orientation are preserved exactly
-/// as described for [`chamfer()`], and the result passes the same gates.
+/// as described for [`chamfer()`], and the result passes the same gates. A
+/// whole smooth outline is cut here too.
 ///
 /// # Errors
 ///
@@ -257,7 +270,10 @@ pub fn chamfer_asymmetric(
     d1: f64,
     d2: f64,
 ) -> Result<SolidId, crate::OperationsError> {
-    Ok(chamfer_asymmetric_with_origins(topo, solid, edges, d1, d2)?.0)
+    match chamfer_asymmetric_with_origins(topo, solid, edges, d1, d2) {
+        Ok((result, _)) => Ok(result),
+        Err(refusal) => whole_outlines(topo, solid, edges, (d1, d2), refusal),
+    }
 }
 
 /// [`chamfer_asymmetric`] with construction-derived face provenance.
@@ -288,6 +304,20 @@ pub(crate) fn chamfer_asymmetric_with_origins(
             planar
         }
     })
+}
+
+/// Chamfer the whole smooth outlines the edges make up ([`outline_rim`]), or
+/// return `refusal`.
+fn whole_outlines(
+    topo: &mut Topology,
+    solid: SolidId,
+    edges: &[EdgeId],
+    (d1, d2): (f64, f64),
+    refusal: OperationsError,
+) -> Result<SolidId, OperationsError> {
+    crate::blend_ops::outline_chamfer(topo, solid, edges, d1, d2)
+        .map(|result| result.solid)
+        .or(Err(refusal))
 }
 
 /// Run `chamfer`, then refuse its result, with the arena restored, when it
