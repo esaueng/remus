@@ -666,14 +666,14 @@ fn a_tiny_face_keeps_its_relative_accuracy() {
 }
 
 #[test]
-fn fitted_edges_are_read_at_their_projection_with_a_certificate() {
+fn fitted_edges_are_read_at_their_projection_with_an_error_bound() {
     let mut caps = hexagon();
     caps.push((-unit(0.1, 0.05, 0.9), -0.98));
     let mut scene = Scene::unit(caps);
     scene.radius = 7.0;
     let about = Point3::new(0.5, 0.0, 0.0);
     let cut = Storage { cuts: 3, ..PLAIN };
-    for (storage, certified) in [
+    for (storage, bounded) in [
         (cut, false),
         (
             Storage {
@@ -710,23 +710,23 @@ fn fitted_edges_are_read_at_their_projection_with_a_certificate() {
         check(&scene, storage, 0, false, about, 1e-10);
         let (topo, face) = scene.face(storage, 0, false);
         let mut cache = FaceIntegralCache::new();
-        // A certificate holds about the reference it was read about, so a
+        // A bound holds about the reference it was read about, so a
         // cached reading of one reference never answers for another.
         for about in [about, ORIGIN, about] {
             let read = integrate_face_fixed_flux_with_boundary_about(&topo, face, 5, about, true);
-            let certificate = read.unwrap().fitted_boundary;
-            assert_eq!(certificate.is_some(), certified);
+            let bound = read.unwrap().fitted_boundary;
+            assert_eq!(bound.is_some(), bounded);
             let term = cache.integrate_face_volume_about(&topo, face, 5, about);
             let term = term.unwrap();
-            assert_eq!(certificate, term.fitted_boundary);
-            let Some(certificate) = certificate else {
+            assert_eq!(bound, term.fitted_boundary);
+            let Some(bound) = bound else {
                 continue;
             };
-            assert!(certificate.span_disagreement < 1e-9);
+            assert!(bound.span_disagreement < 1e-9);
             // The stored boundary is the face's, scaled about the centre.
             let flux = term.vector_area.unwrap().length();
             let moved = flux * ((1.0 + storage.lift).powi(2) - 1.0).abs();
-            let allowance = certificate.closure_allowance;
+            let allowance = bound.closure_allowance;
             assert!(allowance >= moved, "{allowance:e} {moved:e}");
             assert!(allowance <= 100.0 * moved + 1e-9, "{allowance:e} {moved:e}");
         }
@@ -758,18 +758,69 @@ fn backwards(topo: &mut Topology, wire: WireId) -> WireId {
     topo.add_wire(Wire::new(edges, true).unwrap())
 }
 
+/// The whole unit sphere's terms about its centre, less `patch`'s.
+fn ball_without(patch: &FaceContribution) -> FaceContribution {
+    let second = 2.0 * TAU / 15.0;
+    FaceContribution {
+        area: 2.0 * TAU - patch.area,
+        volume: 2.0 * TAU / 3.0 - patch.volume,
+        volume_moment_x: -patch.volume_moment_x,
+        volume_moment_y: -patch.volume_moment_y,
+        volume_moment_z: -patch.volume_moment_z,
+        volume_second_x: second - patch.volume_second_x,
+        volume_second_y: second - patch.volume_second_y,
+        volume_second_z: second - patch.volume_second_z,
+        volume_product_xy: -patch.volume_product_xy,
+        volume_product_xz: -patch.volume_product_xz,
+        volume_product_yz: -patch.volume_product_yz,
+        centroid_x: -patch.centroid_x,
+        centroid_y: -patch.centroid_y,
+        centroid_z: -patch.centroid_z,
+    }
+}
+
 #[test]
-fn a_lone_loop_whose_direction_alone_tells_its_side_keeps_the_sampled_path() {
-    // Run backwards, its left is everything but the patch, both poles
-    // included. The sampled path reads the patch.
-    let mut scene = Scene::unit(hexagon());
-    scene.frame = Vec3::new(1.0, 0.0, 0.0);
-    let (mut topo, face) = scene.face(PLAIN, 0, false);
-    let data = topo.face(face).unwrap().clone();
-    let wire = backwards(&mut topo, data.outer_wire());
-    let wrong = topo.add_face(Face::new(wire, vec![], data.surface().clone()));
-    assert!(green(&topo, face, ORIGIN).is_some());
-    assert!(green(&topo, wrong, ORIGIN).is_none());
+fn a_ball_with_one_small_notch_is_not_read_as_the_notch() {
+    // As with the flat below: both stored poles lie on the ball, so only the
+    // direction of its one loop, here several circles, tells it from the notch.
+    let mut notches = vec![hexagon()];
+    for size in [0.3f64, 1e-1, 1e-2, 1e-3, 1e-4, 1e-6, 1e-7, 1e-8] {
+        let middle = unit(0.1, 0.7, 0.4);
+        let (u, v) = Scene::axes(middle);
+        notches.push(
+            (0..3)
+                .map(|i| {
+                    let a = f64::from(i) * TAU / 3.0 + 0.4;
+                    let side = u * a.cos() + v * a.sin();
+                    (side * size.cos() + middle * size.sin(), 0.0)
+                })
+                .collect(),
+        );
+    }
+    for caps in notches {
+        let mut scene = Scene::unit(caps);
+        scene.frame = Vec3::new(1.0, 0.0, 0.0);
+        let expected = ball_without(&scene.reference(ORIGIN, false).0);
+        let split = Storage { cuts: 3, ..PLAIN };
+        let rational = Storage {
+            rational: true,
+            ..split
+        };
+        for storage in [PLAIN, split, rational] {
+            let (mut topo, notch) = scene.face(storage, 0, false);
+            let data = topo.face(notch).unwrap().clone();
+            let rim = backwards(&mut topo, data.outer_wire());
+            let ball = topo.add_face(Face::new(rim, vec![], data.surface().clone()));
+            let got = integrate_face_fixed_about(&topo, ball, 8, ORIGIN).unwrap();
+            assert!(
+                worst(&got, &expected, 1.0) < 1e-11,
+                "{}: {got:?} against {expected:?}",
+                scene.caps[0].0.dot(unit(0.1, 0.7, 0.4)),
+            );
+            let area = integrate_face_area(&topo, ball, 5).unwrap();
+            assert!((area - expected.area).abs() < 1e-11);
+        }
+    }
 }
 
 #[test]
@@ -989,6 +1040,243 @@ fn the_sampled_path_keeps_the_fold_of_a_rim_round_the_pole() {
             .collect();
         for area in &areas {
             assert!((area - areas[0]).abs() < 1e-8, "{outline:?} {areas:?}");
+        }
+    }
+}
+
+/// The terms of the cap of depth `depth` about `axis` on the unit sphere,
+/// read over its own depth and azimuth, and the farthest the cap reaches from
+/// `about` along each axis.
+fn cap_terms(axis: Vec3, depth: f64, about: Point3) -> (FaceContribution, [f64; 3]) {
+    let (u, v) = Scene::axes(axis);
+    let base = (ORIGIN - about) + axis;
+    let mut acc = Accumulator::default();
+    let mut reach = [0.0f64; 3];
+    for g in gauss_legendre_points(12) {
+        let t = 0.5 * depth * (g.x + 1.0);
+        let rho = (t * (2.0 - t)).sqrt();
+        for k in 0..16 {
+            let (s, c) = (TAU * f64::from(k) / 16.0).sin_cos();
+            let d = (u * c + v * s) * rho - axis * t;
+            let p = base + d;
+            for (reach, x) in reach.iter_mut().zip(p.0) {
+                *reach = reach.max(x.abs());
+            }
+            let w = TAU / 16.0 * 0.5 * depth * g.w;
+            acc.add_normal_sample::<false>(ORIGIN + p, axis + d, 1.0, w, ORIGIN);
+        }
+    }
+    (acc.finish(1.0), reach)
+}
+
+#[test]
+fn a_shallow_cap_keeps_its_second_moments_about_any_point() {
+    // Expanded about the sphere's centre they drown in its own rounding: at a
+    // depth of 1e-6 the term along the axis came out 5e7 times too large.
+    let top = Vec3::new(0.0, 0.0, 1.0);
+    for axis in [top, unit(0.3, -0.5, 0.7)] {
+        for depth in [
+            1.0, 0.3, 0.03, 0.019, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 8e-8, 1e-8,
+        ] {
+            // The depth the stored height has.
+            let depth: f64 = 1.0 - (1.0 - depth);
+            let rim = (2.0 * depth).sqrt();
+            let mut scene = Scene::unit(vec![(axis, 1.0 - depth)]);
+            scene.frame = Vec3::new(1.0, 0.0, 0.0);
+            for storage in [PLAIN, Storage { cuts: 4, ..PLAIN }] {
+                let (topo, face) = scene.face(storage, 0, false);
+                for about in [
+                    ORIGIN + axis,
+                    ORIGIN + axis * (1.0 - depth),
+                    ORIGIN + axis + Vec3::new(rim, -0.5 * rim, 0.0),
+                    ORIGIN,
+                    ORIGIN - axis,
+                    Point3::new(30.0, -20.0, 50.0),
+                ] {
+                    let (expected, [x, y, z]) = cap_terms(axis, depth, about);
+                    let got = integrate_face_fixed_about(&topo, face, 8, about).unwrap();
+                    let area = TAU * depth;
+                    // A coordinate is known to the rounding of the sphere's.
+                    let slack = 32.0 * f64::EPSILON * (1.0 + (about - ORIGIN).length());
+                    let near = |a: f64, b: f64, reach: &[f64], normal: f64| {
+                        let size = reach.iter().product::<f64>() * normal * area;
+                        let least = reach.iter().copied().fold(rim, f64::min);
+                        let within = size * (1e-11 + 6.0 * slack / least);
+                        assert!(
+                            (a - b).abs() <= within,
+                            "{depth:e} {about:?}: {a:e} against {b:e}, {:e}",
+                            (a - b).abs() / within
+                        );
+                    };
+                    let [nx, ny, nz] = axis.0.map(|n| (n.abs() + rim).min(1.0));
+                    let (g, e) = (&got, &expected);
+                    near(g.area, e.area, &[], 1.0);
+                    near(g.volume_second_x, e.volume_second_x, &[x, x, x], nx);
+                    near(g.volume_second_y, e.volume_second_y, &[y, y, y], ny);
+                    near(g.volume_second_z, e.volume_second_z, &[z, z, z], nz);
+                    near(g.volume_product_xy, e.volume_product_xy, &[x, x, y], nx);
+                    near(g.volume_product_xz, e.volume_product_xz, &[x, x, z], nx);
+                    near(g.volume_product_yz, e.volume_product_yz, &[y, y, z], ny);
+                    near(g.volume_moment_x, e.volume_moment_x, &[x, x], nx);
+                    near(g.volume_moment_y, e.volume_moment_y, &[y, y], ny);
+                    near(g.volume_moment_z, e.volume_moment_z, &[z, z], nz);
+                    near(g.centroid_z, e.centroid_z, &[z], 1.0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_ball_with_one_small_flat_is_not_read_as_the_flat() {
+    // The stored axis runs along the flat, so both poles lie on the ball and
+    // only the rim's direction says that the ball is meant.
+    let fitted = Storage {
+        cuts: 4,
+        rational: true,
+        ..PLAIN
+    };
+    let lifted = Storage {
+        lift: 1e-7,
+        ..PLAIN
+    };
+    for axis in [Vec3::new(0.0, 0.0, 1.0), unit(0.0, 0.4, 0.8)] {
+        for depth in [
+            0.9, 0.5, 0.1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 5e-8, 1e-8, 1e-10, 1e-13,
+        ] {
+            let mut scene = Scene::unit(vec![(axis, depth - 1.0)]);
+            scene.frame = Vec3::new(1.0, 0.0, 0.0);
+            let expected = TAU * (2.0 - depth);
+            for storage in [PLAIN, Storage { cuts: 4, ..PLAIN }, fitted, lifted] {
+                if depth < 1e-9 && (storage.rational || storage.lift > 0.0) {
+                    continue;
+                }
+                for reversed in [false, true] {
+                    let (topo, face) = scene.face(storage, 0, reversed);
+                    let got = integrate_face_fixed_about(&topo, face, 8, ORIGIN).unwrap();
+                    let area = integrate_face_area(&topo, face, 5).unwrap();
+                    let sign = if reversed { -3.0 } else { 3.0 };
+                    for area in [got.area, area, sign * got.volume] {
+                        assert!(
+                            (area - expected).abs() < 1e-11,
+                            "{depth:e} {} {}: {area} against {expected}",
+                            storage.cuts,
+                            storage.lift
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `scene`'s face with a hole of angular radius `rho` cut about each of
+/// `centres`, whatever it meets.
+fn perforated(scene: &Scene, centres: &[Vec3], rho: f64, storage: Storage) -> (Topology, FaceId) {
+    let (mut topo, face) = scene.face(PLAIN, 0, false);
+    let holes = centres
+        .iter()
+        .map(|&k| {
+            let hole = Scene::unit(vec![(-k, -rho.cos())]);
+            hole.wire(&mut topo, hole.pieces(), storage)
+        })
+        .collect();
+    let data = topo.face(face).unwrap().clone();
+    let face = Face::new(data.outer_wire(), holes, data.surface().clone());
+    let face = topo.add_face(face);
+    (topo, face)
+}
+
+#[test]
+fn overlapping_holes_are_not_taken_away_twice() {
+    let scene = Scene::unit(vec![(Vec3::new(0.0, 0.0, 1.0), 0.2)]);
+    let hole = |angle: f64| unit(angle.sin(), 0.0, angle.cos());
+    let fitted = Storage {
+        cuts: 4,
+        rational: true,
+        ..PLAIN
+    };
+    // Half the distance of the holes' centres; they touch at 0.15.
+    for (half, apart) in [
+        (0.1, false),
+        (0.14, false),
+        (0.149, false),
+        (0.149_999, false),
+        (0.150_000_01, true),
+        (0.16, true),
+    ] {
+        let centres = [hole(0.6 - half), hole(0.6 + half)];
+        for storage in [PLAIN, Storage { cuts: 4, ..PLAIN }, fitted] {
+            let (topo, face) = perforated(&scene, &centres, 0.15, storage);
+            // A fitted hole is told apart by the reach of its chords only.
+            if !(storage.rational && (half - 0.15).abs() < 1e-3) {
+                assert_eq!(green(&topo, face, ORIGIN).is_some(), apart, "{half}");
+            }
+            if storage.rational {
+                continue;
+            }
+            let mut union = Scene::unit(scene.caps.clone());
+            union.caps.extend(centres.map(|k| (-k, -0.15f64.cos())));
+            let expected = union.reference(ORIGIN, false).0.area;
+            let got = integrate_face_area(&topo, face, 8).unwrap();
+            assert!((got - expected).abs() < 2e-5, "{half}: {got} {expected}");
+        }
+    }
+}
+
+#[test]
+fn a_loop_across_itself_is_declined() {
+    // Two circles through each other, run as one figure of eight: the common
+    // lens would be counted twice.
+    let k = |a: f64| unit(a.sin(), 0.1, a.cos());
+    let pair = Scene::unit(vec![(k(-0.299), 0.3f64.cos()), (k(0.299), 0.3f64.cos())]);
+    let lens = pair.pieces();
+    let mut topo = Topology::new();
+    let whole = |i: usize| Piece {
+        cap: lens[i].cap,
+        from: lens[i].from,
+        to: lens[i].from + TAU,
+    };
+    // Each full circle starts at one of the two crossings; use the same one.
+    let start = pair.on(lens[0].cap, lens[0].from);
+    let second = {
+        let (u, v) = Scene::axes(pair.caps[lens[1].cap].0);
+        let from = start.dot(v).atan2(start.dot(u));
+        Piece {
+            cap: lens[1].cap,
+            from,
+            to: from + TAU,
+        }
+    };
+    let wire = pair.wire(
+        &mut topo,
+        vec![whole(0), second],
+        Storage { cuts: 3, ..PLAIN },
+    );
+    let sphere = SphericalSurface::with_axis(ORIGIN, 1.0, unit(0.0, 0.0, 1.0)).unwrap();
+    let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Sphere(sphere)));
+    assert!(green(&topo, face, ORIGIN).is_none());
+}
+
+#[test]
+fn a_face_past_the_guards_budget_is_refused_before_its_loops_are_compared() {
+    let scene = Scene::unit(vec![(Vec3::new(0.0, 0.0, 1.0), -0.5)]);
+    for (count, compared) in [(4096, 0), (900, 900)] {
+        let centres: Vec<_> = (0..count)
+            .map(|i| {
+                let a = TAU * f64::from(i) / f64::from(count);
+                unit(0.6 * a.cos(), 0.6 * a.sin(), 0.8)
+            })
+            .collect();
+        let (topo, face) = perforated(&scene, &centres, 0.0004, PLAIN);
+        COMPARED.set(0);
+        let area = integrate_face_area(&topo, face, 8);
+        assert_eq!(COMPARED.get(), compared * (compared + 1), "{count}");
+        if count == 4096 {
+            assert!(area.is_err());
+        } else {
+            let removed = f64::from(count) * 2.0 * TAU * 0.0002f64.sin().powi(2);
+            assert!((area.unwrap() - (1.5 * TAU - removed)).abs() < 1e-11);
         }
     }
 }

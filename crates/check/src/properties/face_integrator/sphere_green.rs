@@ -23,10 +23,11 @@
 //!   boolean can leave a hole so) is read reversed.
 //! - Every loop must then lie on the left of every other one, or the face is
 //!   declined. With `q` outside the outer loop the solid angles add up.
-//! - One loop alone bounds two regions, told apart by its direction only.
-//!   The sampled path trusts it where the loop winds its polar axis, and
-//!   otherwise reads the side without the poles. A loop is read here only
-//!   where its direction says the same: one of those poles lies on its right.
+//! - One loop alone bounds two regions, told apart by its direction only:
+//!   the face is the one on its left, as the closed forms and the sampled
+//!   path take it wherever the loop winds the polar axis. Where it does not,
+//!   that path takes the side without the poles, so all but a small part of
+//!   the sphere used to measure as that part.
 //!
 //! Circles on the sphere to rounding are read in closed form. Any other
 //! conic, and a fitted (NURBS) edge, is read at its projection onto the
@@ -36,8 +37,10 @@
 //! path.
 //!
 //! The crossing of two loops, or of a loop with itself, shows in none of
-//! this. The sampled trimmed quadrature stays the guard for it, on an outline
-//! refined only as far as its comparison needs (see [`Boundary::guarded`]).
+//! this. Loops that cross or touch are found on their arcs (`crossing`) and
+//! leave the face to the sampled path. The sampled trimmed quadrature stays
+//! the guard over all of it, on an outline refined only as far as its
+//! comparison needs (see [`Boundary::guarded`]).
 
 use std::f64::consts::{PI, TAU};
 
@@ -54,11 +57,12 @@ use super::cylinder_green::{
     pieces, velocity,
 };
 use super::sphere_circular_band::{
-    Arc, boundary_moments, conormal_sums, patch_terms, placement_roundoff,
+    Arc, boundary_moments, conormal_sums, near_middle, near_terms, patch_terms, placement_roundoff,
 };
 use super::sphere_latitude::PartitionSamples;
 use super::{Accumulator, IntegrationRule, MAX_TRIM_POINTS, MomentRequest};
 
+mod crossing;
 #[cfg(test)]
 mod tests;
 
@@ -73,12 +77,20 @@ const MAX_GAP: f64 = 1e-4;
 /// the halved spans may show. The sampled outline is off by more.
 const MAX_ERROR: f64 = 1e-7;
 
+/// Largest relative difference between the closed forms and [`near_angle`] on
+/// several loops: both then mean one region, and the latter reads it closer.
+const MAX_REGION_ERROR: f64 = 1e-4;
+
 /// Largest error of a fitted edge's boundary sums on the unit sphere.
 const FITTED_AGREEMENT: f64 = 1e-9;
 
 /// The guard's allowed area error, relative to the face, from the finest
 /// outline to the coarsest one tried to stay within the point budget.
 const GUARD_LEVELS: [f64; 3] = [1e-3, 8e-3, 6e-2];
+
+/// Halvings every run's outline takes at least, so a run is `2^OUTLINE_DEPTH`
+/// points or more of the guard's budget.
+const OUTLINE_DEPTH: usize = 2;
 
 /// A boundary point and its conormal times the arc length it stands for.
 type Sample = (Vec3, Vec3);
@@ -149,22 +161,12 @@ fn arc_turn(arc: &Arc, q: Vec3) -> Turn {
     }
 }
 
-/// [`Arc::samples`] with each conormal exact relative to the circle's
-/// radius, however small the circle.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn arc_samples(arc: &Arc) -> impl Iterator<Item = Sample> + '_ {
-    let count = (arc.sweep / (0.5 * PI)).ceil() as usize;
-    pieces(0.0, arc.sweep, count).flat_map(move |(from, to)| {
-        let half = 0.5 * (to - from);
-        let across = arc.axis.cross(arc.start);
-        gauss_legendre_points(12).iter().map(move |g| {
-            let (s, c) = half.mul_add(g.x, from + half).sin_cos();
-            let out = arc.start * c + across * s;
-            let n = arc.axis * arc.height + out * arc.radial;
-            let inward = arc.axis * arc.radial - out * arc.height;
-            (n, inward * (arc.radial * g.w * half))
-        })
-    })
+/// A sample's term of the integral about `q`, and its `1 − q·n`: with
+/// `n·w = 0` both are exact relative to themselves, however near `q` is.
+fn turn_term(q: Vec3, (n, w): Sample) -> (f64, f64) {
+    let off = q - n;
+    let gap = 0.5 * off.dot(off);
+    (-off.dot(w) / gap, gap)
 }
 
 /// The great-circle arc between two nearby points, `None` where they
@@ -261,9 +263,9 @@ impl Fitted {
         let sum = |samples: &[Sample]| {
             samples
                 .iter()
-                .fold((0.0, f64::INFINITY), |(sum, least), (n, w)| {
-                    let gap = 1.0 - q.dot(*n);
-                    (sum - q.dot(*w) / gap, gap.min(least))
+                .fold((0.0, f64::INFINITY), |(sum, least), &sample| {
+                    let (term, gap) = turn_term(q, sample);
+                    (sum + term, gap.min(least))
                 })
         };
         let ((rough, _), (value, clearance)) = (sum(&self.coarse), sum(&self.fine));
@@ -331,7 +333,7 @@ impl Run {
 
     fn samples(&self) -> Box<dyn Iterator<Item = Sample> + '_> {
         match self {
-            Self::Exact(arc) => Box::new(arc_samples(arc)),
+            Self::Exact(arc) => Box::new(arc.fine_samples()),
             Self::Fitted(edge) => Box::new(edge.fine.iter().copied()),
         }
     }
@@ -355,7 +357,7 @@ impl Run {
         let [(u0, v0), (u1, v1)] = [from, to].map(|n| chart.project_point(centre + n));
         let turn = (u1 - u0 + PI).rem_euclid(TAU) - PI;
         let chord = chart.normal(0.5f64.mul_add(turn, u0), 0.5 * (v0 + v1));
-        if depth < 2 || (depth < 26 && (chord - mid).length() > sag) {
+        if depth < OUTLINE_DEPTH || (depth < 26 && (chord - mid).length() > sag) {
             self.outline(chart, (t.0, middle), depth + 1, sag, out);
             self.outline(chart, (middle, t.1), depth + 1, sag, out);
         } else {
@@ -513,30 +515,63 @@ impl Loop {
     }
 }
 
-/// The clearest point outside the outer loop, among the poles of `frame`,
-/// and for a holed face also other directions, some just beside the loop.
-fn outside(loops: &[Loop], frame: &SphericalSurface) -> Option<Vec3> {
-    let z = frame.z_axis();
-    let mut candidates = vec![z, -z];
-    if loops.len() > 1 {
-        let (x, y) = (frame.x_axis(), frame.y_axis());
-        candidates.extend([x, -x, y, -y]);
-        let outer = &loops[0];
-        let step = outer.runs.len().div_ceil(8);
-        let middles = || outer.runs.iter().step_by(step).map(Run::middle);
-        let mean = middles().fold(Vec3::new(0.0, 0.0, 0.0), |sum, (n, _)| sum + n);
-        candidates.extend([mean, -mean]);
-        for (n, inward) in middles() {
-            let Ok(inward) = (inward * outer.sense).normalize() else {
-                continue;
-            };
-            candidates.extend([1.0, 0.1, 0.01, 0.001].map(|step| n - inward * step));
+/// Twice the vector area left of the boundary `samples` run along.
+fn flux(samples: impl Iterator<Item = Sample>) -> Vec3 {
+    samples.fold(Vec3::new(0.0, 0.0, 0.0), |sum, (_, w)| sum + w)
+}
+
+/// The solid angle of a face a small part of the sphere, or all but such a
+/// part, and that part's middle.
+///
+/// The closed forms take the angle from whole turns and so lose it to their
+/// rounding. About the part's own middle every term is as small as the part,
+/// and the side its boundary's vector area faces says which of the two the
+/// face is, at any size.
+fn near_angle(loops: &[Loop]) -> Option<(Vec3, f64)> {
+    let mut samples: Vec<Sample> = loops.iter().flat_map(Loop::samples).collect();
+    let part = |samples: &[Sample]| {
+        let middle = near_middle(samples)?;
+        let angle = samples.iter().fold(0.0, |sum, (n, w)| {
+            sum + middle.dot(*w) / (1.0 + middle.dot(*n))
+        });
+        Some((middle, angle))
+    };
+    part(&samples).or_else(|| {
+        for (_, w) in &mut samples {
+            *w = -*w;
         }
+        part(&samples).map(|(middle, angle)| (middle, SPHERE - angle))
+    })
+}
+
+/// The clearest point outside the outer loop, among the axes of `frame` and
+/// some directions beside the loop. `left` is the solid angle on that loop's
+/// left where it is known already.
+fn outside(loops: &[Loop], frame: &SphericalSurface, left: Option<f64>) -> Option<Vec3> {
+    let mut candidates = Vec::new();
+    for axis in [frame.z_axis(), frame.x_axis(), frame.y_axis()] {
+        candidates.extend([axis, -axis]);
+    }
+    let outer = &loops[0];
+    // The middle of what the outer loop leaves out, however small, and of its
+    // other side.
+    let flux = flux(outer.samples());
+    candidates.extend([-flux, flux]);
+    let step = outer.runs.len().div_ceil(8);
+    for (n, inward) in outer.runs.iter().step_by(step).map(Run::middle) {
+        let Ok(inward) = (inward * outer.sense).normalize() else {
+            continue;
+        };
+        candidates.extend([1.0, 0.1, 0.01, 0.001].map(|step| n - inward * step));
     }
     let mut best: Option<(f64, Vec3)> = None;
     for q in candidates.into_iter().filter_map(|q| q.normalize().ok()) {
         let outer = loops[0].turn(q);
-        if !(outer.value > outer.error && outer.value < SPHERE - outer.error) {
+        let within = |angle: f64| angle > outer.error && angle < SPHERE - outer.error;
+        if !left.map_or_else(
+            || within(outer.value),
+            |left| outer.holds(left) == Some(false),
+        ) {
             continue;
         }
         let clearance = loops[1..].iter().fold(outer.clearance, |least, hole| {
@@ -549,6 +584,12 @@ fn outside(loops: &[Loop], frame: &SphericalSurface) -> Option<Vec3> {
     best.map(|(_, q)| q)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Pairs of loops [`mutually_left`] has compared on this thread.
+    static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether every loop lies left of every other.
 fn mutually_left(loops: &[Loop], left: &[f64]) -> bool {
     loops.iter().enumerate().all(|(j, other)| {
@@ -557,6 +598,8 @@ fn mutually_left(loops: &[Loop], left: &[f64]) -> bool {
             .zip(left)
             .enumerate()
             .all(|(i, (this, &left))| {
+                #[cfg(test)]
+                COMPARED.set(COMPARED.get() + usize::from(i != j));
                 i == j || this.turn_at(other).and_then(|turn| turn.holds(left)) == Some(true)
             })
     })
@@ -569,6 +612,16 @@ struct Boundary {
     q: Vec3,
     /// The face's solid angle.
     omega: f64,
+    /// The outline the guard reads the face on.
+    outline: Outline,
+}
+
+/// The guard's outline of a face, on the unit sphere.
+struct Outline {
+    chart: SphericalSurface,
+    samples: PartitionSamples,
+    /// The area error it allows, relative to the face.
+    level: f64,
 }
 
 impl Boundary {
@@ -579,8 +632,17 @@ impl Boundary {
         frame: &SphericalSurface,
         reference: Point3,
     ) -> Option<Self> {
-        let mut loops = std::iter::once(face.outer_wire())
-            .chain(face.inner_wires().iter().copied())
+        let wires = || std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied());
+        // Comparing the loops takes the square of their number, so a face the
+        // guard has no budget for must not come that far.
+        let edges: usize = wires()
+            .filter_map(|wire| topo.wire(wire).ok())
+            .map(|wire| wire.edges().len())
+            .sum();
+        if edges > MAX_TRIM_POINTS >> OUTLINE_DEPTH {
+            return None;
+        }
+        let mut loops = wires()
             .map(|wire| {
                 let runs = read_loop(topo, wire, sphere, reference)?;
                 Some(Loop { runs, sense: 1.0 })
@@ -591,44 +653,46 @@ impl Boundary {
                 loops[i].sense = -1.0;
             }
         }
-        let q = outside(&loops, frame)?;
+        let near = near_angle(&loops);
+        // Beside a loop too small for the closed forms no point is clear of
+        // it to them. The middle of what it leaves out is.
+        let lone = near.filter(|_| loops.len() == 1);
+        let q = outside(&loops, frame, lone.map(|(_, angle)| angle))
+            .or_else(|| lone.map(|(middle, _)| middle))?;
         let turns: Vec<Turn> = loops.iter().map(|this| this.turn(q)).collect();
-        let (omega, error) = turns.iter().fold((0.0, 0.0), |(sum, error), turn| {
+        let (mut omega, mut error) = turns.iter().fold((0.0, 0.0), |(sum, error), turn| {
             (sum + turn.value, error + turn.error)
         });
+        if let Some((_, angle)) = near
+            && (lone.is_some() || (angle - omega).abs() <= MAX_REGION_ERROR * omega)
+        {
+            (omega, error) = (angle, 0.0);
+        }
         if !(omega > 0.0 && error <= MAX_ERROR * omega)
             || turns[1..].iter().any(|turn| turn.value >= -turn.error)
         {
             return None;
         }
+        let outline = Outline::new(&loops, q, omega, sphere.radius())?;
         let left: Vec<f64> = turns.into_iter().map(Turn::left).collect();
-        if !mutually_left(&loops, &left) {
+        if !mutually_left(&loops, &left) || crossing::any(&loops) {
             return None;
         }
         let within = FITTED_AGREEMENT.min(MAX_ERROR * omega);
-        let this = Self { loops, q, omega };
+        let this = Self {
+            loops,
+            q,
+            omega,
+            outline,
+        };
         if !this.fitted().all(|edge| edge.converged(within)) {
             return None;
         }
-        let omega = this.compact().unwrap_or(omega);
-        Some(Self { omega, ..this })
+        Some(this)
     }
 
-    /// The solid angle of a face a small part of the sphere, read about the
-    /// point opposite its middle. The closed form takes it from whole turns
-    /// and so loses it to their rounding; here every term is as small as the
-    /// face.
-    fn compact(&self) -> Option<f64> {
-        let samples = || self.loops.iter().flat_map(Loop::samples);
-        let middle = samples()
-            .fold(Vec3::new(0.0, 0.0, 0.0), |sum, (_, w)| sum + w)
-            .normalize()
-            .ok()?;
-        let omega = samples().try_fold(0.0, |sum, (n, w)| {
-            let near = middle.dot(n);
-            (near > 0.98).then(|| sum + middle.dot(w) / (1.0 + near))
-        })?;
-        ((omega - self.omega).abs() <= MAX_ERROR * self.omega).then_some(omega)
+    fn samples(&self) -> impl Iterator<Item = Sample> {
+        self.loops.iter().flat_map(Loop::samples)
     }
 
     /// Whether every edge is a latitude of `frame`, which the sampled path
@@ -653,36 +717,55 @@ impl Boundary {
 
     /// Whether the sampled trimmed quadrature reads the same region.
     ///
-    /// It reads one loop in `frame`, and a holed face about the point outside
-    /// its outer loop, where that path's polar reading holds whatever poles
-    /// the face has. Each run is split until its chords keep a sagitta that
-    /// allows the whole outline an area error well inside the comparison's
-    /// tolerance, coarser only where the point budget asks for it. The
-    /// comparison is about the sphere's centre, where the volume repeats the
-    /// area, so neither the caller's reference nor its order or request
+    /// The comparison is about the sphere's centre, where the volume repeats
+    /// the area, so neither the caller's reference nor its order or request
     /// decides which path measures the face.
-    fn guarded(
-        &self,
-        topo: &Topology,
-        face_id: FaceId,
-        sphere: &SphericalSurface,
-        frame: &SphericalSurface,
-        flux: Vec3,
-    ) -> bool {
-        let axis = if self.loops.len() > 1 {
-            self.q
-        } else {
-            frame.z_axis()
+    fn guarded(&self, topo: &Topology, face_id: FaceId, flux: Vec3) -> bool {
+        let Outline {
+            chart,
+            samples,
+            level,
+        } = &self.outline;
+        let vector = std::cell::Cell::new(None);
+        let rule = IntegrationRule {
+            order: 5,
+            adaptive: None,
+            knots: None,
+            reference: chart.center(),
+            moments: MomentRequest::VolumeAreaAndFlux,
+            ruled_guard: false,
+            flux: Some(&vector),
+            cone_apex: None,
+            boundary: None,
         };
+        let sampled =
+            super::integrate_sphere_trim(false, topo, face_id, chart, rule, 1.0, Some(samples));
+        let allowed = level * self.omega;
+        sampled.is_ok_and(|sampled| (sampled.area - self.omega).abs() <= allowed)
+            && vector
+                .get()
+                .is_some_and(|sampled| (sampled - flux).length() <= allowed)
+    }
+}
+
+impl Outline {
+    /// The outline of `loops`, `None` where the point budget does not hold it.
+    ///
+    /// `axis` is the point outside the outer loop, about which the sampled
+    /// path's polar reading holds whatever poles the face has. Each run is
+    /// split until its chords keep a sagitta that allows the whole outline an
+    /// area error well inside the comparison's tolerance, coarser only where
+    /// the point budget asks for it.
+    fn new(loops: &[Loop], axis: Vec3, omega: f64, radius: f64) -> Option<Self> {
         let origin = Point3::new(0.0, 0.0, 0.0);
-        let Ok(chart) = SphericalSurface::with_axis(origin, 1.0, axis) else {
-            return false;
-        };
-        let length: f64 = self.runs().map(|run| run.length(sphere.radius())).sum();
+        let chart = SphericalSurface::with_axis(origin, 1.0, axis).ok()?;
+        let runs = || loops.iter().flat_map(|this| &this.runs);
+        let length: f64 = runs().map(|run| run.length(radius)).sum();
         for level in GUARD_LEVELS {
-            let sag = 0.5 * level * self.omega / length;
+            let sag = 0.5 * level * omega / length;
             let mut total = 0;
-            let mut outlines = self.loops.iter().map(|this| {
+            let mut outlines = Vec::with_capacity(loops.len());
+            for this in loops {
                 let (mut points, mut junctions) = (Vec::new(), Vec::with_capacity(this.runs.len()));
                 for run in &this.runs {
                     junctions.push(points.len());
@@ -698,50 +781,29 @@ impl Boundary {
                     }
                 }
                 total += points.len();
+                if total > MAX_TRIM_POINTS {
+                    break;
+                }
                 let points: Vec<_> = points.into_iter().map(|n| origin + n).collect();
-                (points, junctions)
-            });
-            let Some((outer, outer_junctions)) = outlines.next() else {
-                return false;
-            };
+                outlines.push((points, junctions));
+            }
+            if total > MAX_TRIM_POINTS {
+                continue;
+            }
+            let mut outlines = outlines.into_iter();
+            let (outer, outer_junctions) = outlines.next()?;
             let samples = PartitionSamples {
                 outer,
                 outer_junctions,
                 holes: outlines.collect(),
             };
-            if total > MAX_TRIM_POINTS {
-                continue;
-            }
-            let vector = std::cell::Cell::new(None);
-            let rule = IntegrationRule {
-                order: 5,
-                adaptive: None,
-                knots: None,
-                reference: chart.center(),
-                moments: MomentRequest::VolumeAreaAndFlux,
-                ruled_guard: false,
-                flux: Some(&vector),
-                cone_apex: None,
-                boundary: None,
-            };
-            let Ok(sampled) = super::integrate_sphere_trim(
-                false,
-                topo,
-                face_id,
-                &chart,
-                rule,
-                1.0,
-                Some(&samples),
-            ) else {
-                return false;
-            };
-            let allowed = level * self.omega;
-            return (sampled.area - self.omega).abs() <= allowed
-                && vector
-                    .get()
-                    .is_some_and(|sampled| (sampled - flux).length() <= allowed);
+            return Some(Self {
+                chart,
+                samples,
+                level,
+            });
         }
-        false
+        None
     }
 }
 
@@ -764,24 +826,20 @@ pub(super) fn integrate(
         return None;
     }
     let radius = sphere.radius();
-    let moments = boundary_moments(
-        boundary.loops.iter().flat_map(Loop::samples),
-        boundary.omega,
-    );
-    if !boundary.guarded(topo, face_id, sphere, frame, moments[0][0]) {
+    let samples: Vec<_> = boundary.samples().collect();
+    let moments = boundary_moments(samples.iter().copied(), boundary.omega);
+    if !boundary.guarded(topo, face_id, moments[0][0]) {
         return None;
     }
     let offset = sphere.center() - rule.reference;
     let mut fitted = FittedEdges::default();
     for edge in boundary.fitted() {
         let terms = [(&edge.coarse, 0), (&edge.fine, 1)].map(|(samples, level)| {
-            let (turn, flux) =
-                samples
-                    .iter()
-                    .fold((0.0, Vec3::new(0.0, 0.0, 0.0)), |(turn, flux), (n, w)| {
-                        let q = boundary.q;
-                        (turn - q.dot(*w) / (1.0 - q.dot(*n)), flux + *w)
-                    });
+            let (turn, flux) = samples
+                .iter()
+                .fold((0.0, Vec3::new(0.0, 0.0, 0.0)), |(turn, flux), &sample| {
+                    (turn + turn_term(boundary.q, sample).0, flux + sample.1)
+                });
             let vol = radius.mul_add(turn, 0.5 * offset.dot(flux)) * radius * radius / 3.0;
             (unit_accumulator(vol), edge.measures[level])
         });
@@ -793,7 +851,8 @@ pub(super) fn integrate(
         return None;
     }
     let flux = moments[0][0] * (radius * radius);
-    let terms = patch_terms(sphere, rule, boundary.omega, flux, &moments);
+    let terms = near_terms(sphere, rule, &samples)
+        .unwrap_or_else(|| patch_terms(sphere, rule, boundary.omega, flux, &moments));
     Some(GreenReading {
         contribution: terms.finish(sign),
         flux: flux * sign,

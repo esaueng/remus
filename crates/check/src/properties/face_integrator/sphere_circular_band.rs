@@ -15,6 +15,7 @@ use remus_topology::edge::EdgeCurve;
 use remus_topology::face::Face;
 use remus_topology::wire::WireId;
 
+use super::cylinder_green::pieces;
 use super::{Accumulator, FaceContribution, IntegrationRule, MomentRequest};
 use crate::CheckError;
 
@@ -472,6 +473,25 @@ impl Arc {
     }
 }
 
+impl Arc {
+    /// [`Self::samples`] with each conormal exact relative to the circle's
+    /// radius, however small the circle.
+    pub(super) fn fine_samples(&self) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
+        let count = (self.sweep / (0.5 * PI)).ceil() as usize;
+        pieces(0.0, self.sweep, count).flat_map(move |(from, to)| {
+            let half = 0.5 * (to - from);
+            let across = self.axis.cross(self.start);
+            gauss_legendre_points(12).iter().map(move |g| {
+                let (s, c) = half.mul_add(g.x, from + half).sin_cos();
+                let out = self.start * c + across * s;
+                let n = self.axis * self.height + out * self.radial;
+                let inward = self.axis * self.radial - out * self.height;
+                (n, inward * (self.radial * g.w * half))
+            })
+        })
+    }
+}
+
 /// The rounding of a sphere's stored placement, in units of its radius: at
 /// least 32 roundings, also where `f64::EPSILON * radius` underflows.
 pub(super) fn placement_roundoff(sphere: &SphericalSurface) -> f64 {
@@ -757,10 +777,18 @@ fn misfit_corner(
 /// sphere a cap of height h has solid angle TAU*h and volume PI*h²*(1-h/3).
 /// The direction of a short rim is sensitive to position errors divided by
 /// its radius. Keep that noise three orders below h², or defer to the
-/// existing local integration frame. Use the same screen for the
-/// complementary patch and area queries.
+/// existing local integration frame. Use the same screen for area queries and,
+/// but for a single rim, the complementary patch.
 fn well_conditioned(boundary: &[Arc], area: f64, roundoff: f64) -> bool {
     let mut margin = (1e5 * roundoff).max(1e-6);
+    if let [rim] = boundary
+        && rim.full()
+        && area > TAU
+    {
+        // All but a small cap: one height, with nothing to cancel. Read any
+        // other way, the rim's direction would be lost and the cap returned.
+        return area < 2.0 * TAU;
+    }
     if let [a, b, sides @ ..] = boundary
         && !a.full()
     {
@@ -800,7 +828,79 @@ pub(super) fn circular_patch(
         moments[0][0] * (sphere.radius() * sphere.radius())
     };
     rule.record_flux(flux * sign);
-    Some(patch_terms(sphere, rule, area, flux, &moments).finish(sign))
+    let samples: Vec<_> = boundary.iter().flat_map(Arc::fine_samples).collect();
+    let mut acc = near_terms(sphere, rule, &samples)
+        .unwrap_or_else(|| patch_terms(sphere, rule, area, flux, &moments));
+    acc.area = area * sphere.radius() * sphere.radius();
+    Some(acc.finish(sign))
+}
+
+/// The least cosine between a face's points and its middle at which
+/// [`near_terms`] reads it.
+const NEAR: f64 = 0.98;
+
+/// The middle of the boundary `samples` run along, where all of them lie
+/// [`NEAR`] it and it is a small part of the sphere they bound.
+///
+/// The direction of their vector area would do too, but for a gap between two
+/// edges, which turns it by the gap over the size of the part: as a mean, the
+/// middle only moves by the gap, and that area still says which side is meant.
+pub(super) fn near_middle(samples: &[(Vec3, Vec3)]) -> Option<Vec3> {
+    let zero = Vec3::new(0.0, 0.0, 0.0);
+    let (mean, area) = samples.iter().fold((zero, zero), |(mean, area), (n, w)| {
+        (mean + *n * w.length(), area + *w)
+    });
+    let middle = mean.normalize().ok()?;
+    (area.dot(middle) > 0.0 && samples.iter().all(|(n, _)| middle.dot(*n) > NEAR)).then_some(middle)
+}
+
+/// The terms of a face a small part of the sphere, read about its own middle.
+///
+/// [`patch_terms`] expands them about the sphere's centre, where a face of
+/// size `δ` radii leaves differences of terms of order one: near the face its
+/// second moments are of order `δ⁶` and less, and rounding buries them. Here
+/// the face is a fan from its middle `m` to the boundary. In the azimuth `φ`
+/// about `m` and the depth `ζ = 1 − m·n` below it the area element is
+/// `dφ dζ`, with `dφ = m·(n × dn) / (ζ(2 − ζ))` on the boundary, so
+///
+/// `∫ f dS = ∮ m·(n × dn) / (2 − ζ) ∫₀¹ f(φ, ζt) dt`,
+///
+/// smooth in `√t`. Every sampled point is `m` plus a displacement exact
+/// relative to `δ`, and `f` is the integrand the sampled rules take, about
+/// the caller's reference. `None` for a face that is not small.
+pub(super) fn near_terms(
+    sphere: &SphericalSurface,
+    rule: IntegrationRule<'_>,
+    samples: &[(Vec3, Vec3)],
+) -> Option<Accumulator> {
+    let middle = near_middle(samples)?;
+    let radius = sphere.radius();
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let base = origin + ((sphere.center() - rule.reference) + middle * radius);
+    let mut acc = Accumulator {
+        moments: rule.moments,
+        ..Accumulator::default()
+    };
+    for &(n, w) in samples {
+        let off = n - middle;
+        let depth = 0.5 * off.dot(off);
+        let across = off + middle * depth;
+        let weight = middle.dot(w) / (2.0 - depth) * radius * radius;
+        for g in gauss_legendre_points(8) {
+            // `t = s²` along the fan.
+            let s = 0.5 * (g.x + 1.0);
+            let below = depth * s * s;
+            let d = across * (s * ((2.0 - below) / (2.0 - depth)).sqrt()) - middle * below;
+            acc.add_normal_sample::<false>(
+                base + d * radius,
+                middle + d,
+                1.0,
+                weight * g.w * s,
+                origin,
+            );
+        }
+    }
+    Some(acc)
 }
 
 /// A patch's terms about the caller's reference, from its solid angle, its
