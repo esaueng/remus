@@ -2365,6 +2365,54 @@ fn a_whole_ball_with_straight_rims_meshes_as_the_ball() {
     }
 }
 
+/// Straight-rimmed balls the analytic grid does not suit stay with the region
+/// fill: corners it would not read a full turn from, and a ball so small that
+/// the grid's vertices about the poles merge.
+#[test]
+fn straight_rims_the_analytic_grid_cannot_sweep_mesh_whole() {
+    let mut topo = Topology::new();
+    let corners = [0.0, 5e-8, TAU / 3.0 + 1e-8, 3.3, 4.3, 5.3];
+    let uneven = halves_meeting_at(&mut topo, 6.0, &corners);
+    let tiny = make_sphere(&mut topo, 6e-5, 8).unwrap();
+    let turn = rotation_degrees(Vec3::new(1.0, 2.0, 3.0), 75.0, ORIGIN).unwrap();
+    transform_solid(&mut topo, tiny, &turn).unwrap();
+    straighten(&mut topo, tiny);
+    for (what, ball, deflection) in [("uneven", uneven, 0.0024), ("tiny", tiny, 2.4e-8)] {
+        let mesh = tessellate_solid(&topo, ball, deflection).unwrap();
+        assert!(is_watertight(&mesh), "{what}");
+    }
+}
+
+/// A ball of two halves that meet in straight edges between the corners at
+/// these azimuths of its equator.
+fn halves_meeting_at(topo: &mut Topology, radius: f64, azimuths: &[f64]) -> SolidId {
+    let at = |t: f64| ORIGIN + Vec3::new(t.cos(), t.sin(), 0.0) * radius;
+    let corners: Vec<VertexId> = azimuths
+        .iter()
+        .map(|&t| topo.add_vertex(Vertex::new(at(t), 1e-7)))
+        .collect();
+    let next = corners.iter().cycle().skip(1);
+    let edges: Vec<EdgeId> = corners
+        .iter()
+        .zip(next)
+        .map(|(&from, &to)| topo.add_edge(Edge::new(from, to, EdgeCurve::Line)))
+        .collect();
+    let sphere = SphericalSurface::new(ORIGIN, radius).unwrap();
+    let faces = [true, false].map(|forward| {
+        let mut run: Vec<OrientedEdge> = edges
+            .iter()
+            .map(|&edge| OrientedEdge::new(edge, forward))
+            .collect();
+        if !forward {
+            run.reverse();
+        }
+        let wire = topo.add_wire(Wire::new(run, true).unwrap());
+        topo.add_face(Face::new(wire, vec![], FaceSurface::Sphere(sphere.clone())))
+    });
+    let shell = topo.add_shell(Shell::new(faces.to_vec()).unwrap());
+    topo.add_solid(Solid::new(shell, vec![]))
+}
+
 /// A straight edge between points of the sphere sags past a fine deflection
 /// however the face beside it is meshed. Its triangles are let off by as much,
 /// and the ones beside them step by step less, where refinement used to go on

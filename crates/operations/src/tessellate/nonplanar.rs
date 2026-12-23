@@ -7076,9 +7076,9 @@ pub(super) fn analytic_sphere_equator_direction(
 ///
 /// The edges miss the equator they stand for, so this says nothing of what
 /// lies across them: only another half of the same ball may be meshed along
-/// the equator instead. The analytic sweep reads the hemisphere and its full
-/// turn off the wire's corners, so they must stand close enough together for
-/// that and be stored one way round.
+/// the equator instead. The analytic sweep reads the hemisphere off the order
+/// of the edges' stored starts, so they must be stored one way round, and its
+/// turn off the corners, which it must read as the full one.
 pub(super) fn has_straight_sphere_equator(
     topo: &Topology,
     face: &remus_topology::face::Face,
@@ -7115,23 +7115,18 @@ pub(super) fn has_straight_sphere_equator(
         ends.push((start, end));
         corners.push(corner);
     }
-    #[allow(clippy::cast_precision_loss)]
-    let widest = (2.5 * TAU / corners.len() as f64).min(TAU / 3.0);
     let mut turn = 0.0;
     for i in 0..corners.len() {
         let next = (i + 1) % corners.len();
         let (a, b) = (corners[i], corners[next]);
         let step = a.cross(b).dot(sphere.z_axis()).atan2(a.dot(b));
-        if ends[i].1 != ends[next].0
-            || step == 0.0
-            || step * turn < 0.0
-            || step.abs() >= widest * (1.0 - 1e-9)
-        {
+        if ends[i].1 != ends[next].0 || step == 0.0 || step * turn < 0.0 {
             return Ok(false);
         }
         turn += step;
     }
-    Ok((turn.abs() - TAU).abs() <= 1e-9)
+    let (from, to) = super::nurbs::compute_angular_range(topo, face, |p| sphere.project_point(p))?;
+    Ok((turn.abs() - TAU).abs() <= 1e-9 && to - from >= TAU - 1e-9)
 }
 
 /// The new chart selection is confined to native great-circle partitions.
