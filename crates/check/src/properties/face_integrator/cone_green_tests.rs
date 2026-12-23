@@ -647,6 +647,179 @@ fn a_thin_band_across_a_steep_cone_keeps_its_second_moments() {
     }
 }
 
+/// A stretch of a cone between two plane sections, over the angles `turn` from
+/// `t̂`, each section stored as so many arcs.
+struct Window<'a> {
+    sections: [&'a Section; 2],
+    turn: (f64, f64),
+    arcs: [usize; 2],
+}
+
+impl Window<'_> {
+    /// The direction of the generator at `angle`.
+    fn along(section: &Section, angle: f64) -> Vec3 {
+        let (sin_a, cos_a) = section.a.sin_cos();
+        let round =
+            section.tilt_dir * angle.cos() + section.axis.cross(section.tilt_dir) * angle.sin();
+        round * cos_a + section.axis * sin_a
+    }
+
+    /// How far from the apex the generator at `angle` meets `section`.
+    fn reach(section: &Section, angle: f64) -> f64 {
+        section.d / section.normal().dot(Self::along(section, angle))
+    }
+
+    /// The boundary, the stretch on its left.
+    fn wire(&self, topo: &mut Topology) -> Vec<OrientedEdge> {
+        let (from, to) = self.turn;
+        let ends = [0, 1].map(|i| {
+            let (section, arcs) = (self.sections[i], self.arcs[i]);
+            let (centre, major, long, short) = section.ellipse();
+            let normal = section.normal();
+            let (curve, x, y) = if section.theta.abs() > 0.0 {
+                let e = Ellipse3D::new_with_ref(centre, normal, long, short, major).unwrap();
+                let axes = (e.u_axis(), e.v_axis());
+                (EdgeCurve::Ellipse(e), axes.0, axes.1)
+            } else {
+                let c = Circle3D::new(centre, normal, long).unwrap();
+                let axes = (c.u_axis(), c.v_axis());
+                (EdgeCurve::Circle(c), axes.0, axes.1)
+            };
+            let stops: Vec<_> = (0..=arcs)
+                .map(|k| {
+                    let angle = (to - from).mul_add(k as f64 / arcs as f64, from);
+                    let reach = Self::reach(section, angle);
+                    let offset = Self::along(section, angle) * reach;
+                    let out = offset - (centre - section.apex);
+                    let t = (out.dot(y) / short).atan2(out.dot(x) / long);
+                    (topo.add_vertex(Vertex::new(section.apex + offset, 1e-7)), t)
+                })
+                .collect();
+            let edges: Vec<_> = stops
+                .windows(2)
+                .map(|pair| {
+                    let (t0, t1) = (pair[0].1, pair[1].1);
+                    let t1 = t0 + (t1 - t0).rem_euclid(std::f64::consts::TAU);
+                    let mut edge = Edge::new(pair[0].0, pair[1].0, curve.clone());
+                    edge.set_trim(Some((t0, t1)));
+                    topo.add_edge(edge)
+                })
+                .collect();
+            (edges, stops[0].0, stops[arcs].0)
+        });
+        let mut side = |a, b| topo.add_edge(Edge::new(a, b, EdgeCurve::Line));
+        let (left, right) = (side(ends[0].1, ends[1].1), side(ends[0].2, ends[1].2));
+        let low = ends[0].0.iter().map(|&edge| (edge, true));
+        let high = ends[1].0.iter().rev().map(|&edge| (edge, false));
+        low.chain([(right, true)])
+            .chain(high)
+            .chain([(left, false)])
+            .map(|(edge, way)| OrientedEdge::new(edge, way))
+            .collect()
+    }
+
+    /// The face of this stretch without `hole`.
+    fn face(&self, topo: &mut Topology, hole: Option<&Self>) -> FaceId {
+        let outer = self.wire(topo);
+        let outer = topo.add_wire(Wire::new(outer, true).unwrap());
+        let inner = hole.map(|hole| {
+            let mut uses = hole.wire(topo);
+            uses.reverse();
+            let uses = uses
+                .iter()
+                .map(|u| OrientedEdge::new(u.edge(), !u.is_forward()));
+            topo.add_wire(Wire::new(uses.collect(), true).unwrap())
+        });
+        let cone = FaceSurface::Cone(self.sections[0].cone());
+        topo.add_face(Face::new(outer, inner.into_iter().collect(), cone))
+    }
+
+    /// Its area and `∫ ⅓ p³ n dA` along each axis, a ruling at a time.
+    fn terms(&self, reference: Point3) -> [f64; 4] {
+        let section = self.sections[0];
+        let (sin_a, cos_a) = section.a.sin_cos();
+        let from = section.apex - reference;
+        let mut terms = [0.0; 4];
+        let cells = 16;
+        let half = (self.turn.1 - self.turn.0) / f64::from(2 * cells);
+        for cell in 0..cells {
+            let middle = half.mul_add(f64::from(2 * cell + 1), self.turn.0);
+            for node in gauss_legendre_points(16) {
+                let along = Self::along(section, half.mul_add(node.x, middle));
+                let out = (along - section.axis * sin_a) * (sin_a / cos_a) - section.axis * cos_a;
+                let rates = self.sections.map(|s| s.normal().dot(along));
+                let start = self.sections[0].d / rates[0];
+                // Over parallel sections the difference is not one of two reaches.
+                let run = (self.sections[1].d - self.sections[0].d) / rates[1]
+                    + self.sections[0].d * (rates[0] - rates[1]) / (rates[0] * rates[1]);
+                for step in gauss_legendre_points(4) {
+                    let v = run.mul_add(0.5 * (step.x + 1.0), start);
+                    let at = from + along * v;
+                    let share = node.w * half * step.w * 0.5 * run * cos_a * v;
+                    terms[0] += share;
+                    for (term, (p, n)) in terms[1..].iter_mut().zip([
+                        (at.x(), out.x()),
+                        (at.y(), out.y()),
+                        (at.z(), out.z()),
+                    ]) {
+                        *term += share * p.powi(3) * n / 3.0;
+                    }
+                }
+            }
+        }
+        terms
+    }
+}
+
+/// The slanted end of a window in a thin band: its plane runs away from the
+/// band to either side, and the band's own arcs are each no longer than it is.
+#[test]
+fn a_slanted_window_in_a_thin_band_keeps_its_second_moments() {
+    let apex = Point3::new(1e9, 3.31e8, 0.0);
+    let axis = Vec3::new(0.0, 0.0, 1.0);
+    let at = |theta: f64, v: f64| {
+        let level = Section {
+            apex,
+            axis,
+            tilt_dir: Vec3::new(1.0, 0.0, 0.0),
+            a: 0.8,
+            theta,
+            d: 1.0,
+        };
+        // The distance that has the generator toward `t̂` meet it at `v`.
+        let d = v * level.normal().dot(Window::along(&level, 0.0));
+        Section { d, ..level }
+    };
+    let rims = [at(0.0, 100.0), at(0.0, 100.1)];
+    let ends = [at(0.102_642_496_508, 100.01), at(0.0, 100.08)];
+    let band = Window {
+        sections: [&rims[0], &rims[1]],
+        turn: (-1.0, 1.0),
+        arcs: [10, 10],
+    };
+    let hole = Window {
+        sections: [&ends[0], &ends[1]],
+        turn: (-0.11, 0.11),
+        arcs: [1, 2],
+    };
+    let mut topo = Topology::new();
+    let face = band.face(&mut topo, Some(&hole));
+    let reference = apex + axis * (100.0 * 0.8_f64.sin());
+    let (whole, less) = (band.terms(reference), hole.terms(reference));
+    for order in [3, 5, 8] {
+        let read = integrate_face_fixed_about(&topo, face, order, reference).unwrap();
+        for (got, i) in [(read.area, 0), (read.volume_second_z, 3)] {
+            let exact = whole[i] - less[i];
+            // The band's corners round by 6e-8 of its 0.1.
+            assert!(
+                (got / exact - 1.0).abs() < 2e-6,
+                "order {order}: {got} vs {exact}, {:e} off",
+                got / exact - 1.0
+            );
+        }
+    }
+}
+
 /// An ellipse stored beside the cone is not read on it.
 #[test]
 fn an_ellipse_off_the_cone_keeps_the_sampled_reading() {
