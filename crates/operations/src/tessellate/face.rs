@@ -276,7 +276,7 @@ pub fn tessellate_with_uvs_a(
     deflection: f64,
     angular_tol: f64,
 ) -> Result<TriangleMeshUV, crate::OperationsError> {
-    tessellate_with_uvs_floor(topo, face, deflection, angular_tol, false)
+    tessellate_with_uvs_floor(topo, face, deflection, angular_tol, false, true)
 }
 
 /// A face's mesh for reading where its material's boundary lies (strict
@@ -393,12 +393,16 @@ fn within_trim(
 /// surfaces; the mesh-boolean path passes `true` (its co-refinement
 /// robustness and fallback volume accuracy depend on the density), display
 /// and export callers pass `false` (the chord formula already bounds sag).
+///
+/// `sphere_regions` lets the general fill take trimmed sphere faces; see
+/// `tessellate_sphere_cap_shared`.
 pub(super) fn tessellate_with_uvs_floor(
     topo: &Topology,
     face: FaceId,
     deflection: f64,
     angular_tol: f64,
     curvature_floor: bool,
+    sphere_regions: bool,
 ) -> Result<TriangleMeshUV, crate::OperationsError> {
     // A cone wall below its carrier's apex is charted on the reversed-axis
     // carrier (see `cone_chart`); every other face is borrowed unchanged.
@@ -684,6 +688,7 @@ pub(super) fn tessellate_with_uvs_floor(
                 angular_tol * ang_shrink,
                 !full_turn,
                 equator_direction.is_some(),
+                sphere_regions,
             );
             if let Some(result) = trimmed {
                 Ok(result)

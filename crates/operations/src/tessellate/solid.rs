@@ -4031,6 +4031,7 @@ pub(super) fn tessellate_face_with_shared_edges(
             || (matches!(face_data.surface(), FaceSurface::Sphere(_))
                 && tessellate_sphere_cap_shared(
                     topo,
+                    Some(face_id),
                     face_data,
                     deflection,
                     angular_tol,

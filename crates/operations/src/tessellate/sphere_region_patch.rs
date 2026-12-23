@@ -14,24 +14,39 @@
 //! normal, inner wires too, so a point is off the face exactly when some loop
 //! runs counter-clockwise in the chart projected from it; with one such loop,
 //! that loop is the region's outer polygon and the others are its holes.
+//! A shell may wind every one of its wires the other way round, and its faces'
+//! loops are then turned first ([`is_stored_turned`]). Several loops bound one
+//! region only, so loops that disagree about it are no such shell's: the face
+//! is wrong, and closing it would hide that.
 //!
 //! All loops are constrained with the shared edge-pool vertices verbatim, and
 //! only face-local interior points are added, on rings about the point
 //! opposite the projection point. Those are evenly spaced on the sphere
 //! however far out in the chart they lie, so a face that covers all but a
-//! small hole costs no more points than its area calls for. The result is
-//! kept only when its triangles use every boundary segment once in the wire's
-//! direction and every other edge once each way, all face outward, and cover
-//! the solid angle the loops themselves bound.
+//! small hole costs no more points than its area calls for.
+//!
+//! A straight segment of the chart is not the great-circle arc between its
+//! ends: beside a neck narrower than the difference, the segments of two loops
+//! can cross in the chart where the loops keep apart on the sphere. Such a
+//! face is charted again with the segments bent off it past their arcs, and
+//! the bends are taken out of the triangulation on the sphere itself.
+//!
+//! The result is kept only when its triangles use every boundary segment once
+//! in the wire's direction and every other edge once each way, all face
+//! outward, cover the solid angle the loops themselves bound, and stay within
+//! the deflection of the sphere, or no farther from it than their own boundary
+//! segments, whose samples are not the face's to add to.
 
 use remus_math::compact_sort::CompactSort;
 use remus_math::det_hash::{DetHashMap, DetHashSet};
 use remus_math::surfaces::SphericalSurface;
 use remus_math::vec::{Point2, Point3, Vec3};
+use remus_topology::Topology;
+use remus_topology::face::FaceId;
 
 use super::edge_sampling::segments_for_chord_deviation_a;
 use super::nonplanar::{MAX_INTERIOR_GRID_POINTS, point_in_polygon_2d};
-use super::sphere_pole_patch::{PoleChart, triangulate_charted_loops};
+use super::sphere_pole_patch::{ChartMesh, ChartVertex, PoleChart};
 use super::{PointMergeMap, TriangleMesh};
 
 /// A boundary sample or chord this close to the polar axis (in radians, or in
@@ -50,8 +65,17 @@ const MAX_PROJECTIONS: usize = 6;
 /// Segments of one loop beside which projection points are looked for.
 const PROBES_PER_LOOP: usize = 8;
 
-/// Most projection points considered for one face.
+/// Most projection points considered for one face, and fewest: as many as keep
+/// their distances to every segment within [`CANDIDATE_WORK`].
 const MAX_CANDIDATES: usize = 512;
+const MIN_CANDIDATES: usize = 24;
+const CANDIDATE_WORK: usize = 400_000;
+
+/// Most passes of [`refine`].
+const MAX_REFINEMENTS: usize = 10;
+
+/// Most triangles round a tip: a bent segment sees only what lies beside it.
+const MAX_FAN: usize = 160;
 
 /// Interior points nearer a boundary chord than this fraction of the ring
 /// spacing are left out: they would squash a triangle onto the chord.
@@ -97,6 +121,30 @@ pub(super) fn holds_a_pole(
     )
 }
 
+/// Whether a face's loops are stored with the face on their right: nothing
+/// fixes how a shell winds its wires, only that all its faces' run alike. Loops
+/// that claim to hold more than one region, or a lone one that claims more than
+/// a hemisphere, are read against the face's neighbours.
+pub(super) fn is_stored_turned(
+    topo: &Topology,
+    face: FaceId,
+    sphere: &SphericalSurface,
+    loops: &[Vec<u32>],
+    positions: &[Point3],
+) -> bool {
+    let doubtful = match loops {
+        [] => false,
+        [boundary] => bounds_wide_side(sphere, boundary, positions),
+        _ => loop_directions(sphere, loops, positions)
+            .is_some_and(|directions| runs_left(loops, &directions) == Some(false)),
+    };
+    doubtful
+        && matches!(
+            remus_check::classify::shell_winds_left(topo, face),
+            Ok(Some(false))
+        )
+}
+
 /// Whether the face left of a single loop is clearly more than a hemisphere.
 pub(super) fn bounds_wide_side(
     sphere: &SphericalSurface,
@@ -132,9 +180,11 @@ pub(super) fn bounds_wide_side(
 /// stored traversal of its wire. Triangles are wound along the carrier's
 /// outward normal; the caller flips them for a reversed face.
 ///
-/// Returns `false`, with the mesh and the merge map as they were, when no
-/// point clear of every loop lies off the face, or the triangulation from none
-/// of the points tried passes the checks above.
+/// Returns `false`, with the mesh and the merge map as they were, when the
+/// face needs more points than the work limit, its loops run round no common
+/// region, no point clear of every loop
+/// lies off the face, or the triangulation from none of the points tried
+/// passes the checks above.
 pub(super) fn fill_sphere_region_patch(
     sphere: &SphericalSurface,
     loops: &[Vec<u32>],
@@ -164,89 +214,434 @@ pub(super) fn fill_sphere_region_patch(
     if !spacing.is_finite() || spacing <= 0.0 {
         return false;
     }
+    if runs_left(loops, &directions) != Some(true) {
+        return false;
+    }
+    // A point of the lattice stands for a cell's area.
+    #[allow(clippy::cast_precision_loss)]
+    if bounded_angle(&directions) > MAX_INTERIOR_GRID_POINTS as f64 * spacing * spacing {
+        return false;
+    }
 
+    let region = Region {
+        sphere,
+        loops,
+        directions: &directions,
+        spacing,
+        deflection,
+    };
     let saved = (
         merged.positions.len(),
         merged.normals.len(),
         merged.indices.len(),
     );
     for from in projection_points(&directions) {
-        if fill_from(
-            sphere,
-            loops,
-            &directions,
-            from,
-            spacing,
-            merged,
-            point_to_global,
-        ) {
-            return true;
+        for bent in [false, true] {
+            if region.fill_from(from, bent, merged, point_to_global) {
+                return true;
+            }
+            if merged.positions.len() > saved.0 {
+                merged.positions.truncate(saved.0);
+                merged.normals.truncate(saved.1);
+                #[allow(clippy::cast_possible_truncation)]
+                point_to_global.retain(|_, gid| *gid < saved.0 as u32);
+            }
+            merged.indices.truncate(saved.2);
         }
-        if merged.positions.len() > saved.0 {
-            merged.positions.truncate(saved.0);
-            merged.normals.truncate(saved.1);
-            #[allow(clippy::cast_possible_truncation)]
-            point_to_global.retain(|_, gid| *gid < saved.0 as u32);
-        }
-        merged.indices.truncate(saved.2);
     }
     false
 }
 
-/// One attempt of [`fill_sphere_region_patch`], projecting from `from`.
-fn fill_from(
-    sphere: &SphericalSurface,
-    loops: &[Vec<u32>],
-    directions: &[Vec<Vec3>],
-    from: Vec3,
-    spacing: f64,
-    merged: &mut TriangleMesh,
-    point_to_global: &mut PointMergeMap,
-) -> bool {
-    let Some(chart) = chart_from(from) else {
-        return false;
-    };
-    let Some(mut charted) = chart_loops(&chart, directions) else {
-        return false;
-    };
-    let Outer::One(outer) = outer_loop(&charted) else {
-        return false;
-    };
-    let Some(interior) = ring_points(&chart, directions, &charted, spacing) else {
-        return false;
-    };
-    let (mut low, mut high) = (Point2::new(0.0, 0.0), Point2::new(0.0, 0.0));
-    for p in charted.iter().flatten() {
-        low = Point2::new(low.x().min(p.x()), low.y().min(p.y()));
-        high = Point2::new(high.x().max(p.x()), high.y().max(p.y()));
+/// Whether every one of several loops runs with the others on its left, as
+/// loops of one region must; `Some(false)` when every one has them on its
+/// right, `None` when they disagree or one holds every sample of the next.
+/// A loop alone runs as it is stored.
+fn runs_left(loops: &[Vec<u32>], directions: &[Vec<Vec3>]) -> Option<bool> {
+    let count = loops.len();
+    let mut all = None;
+    for i in 0..count {
+        let other = (i + 1) % count;
+        if other == i {
+            return Some(true);
+        }
+        // Seen from a point of another loop, the region holds the far point.
+        let held: DetHashSet<u32> = loops[i].iter().copied().collect();
+        let from = loops[other].iter().position(|gid| !held.contains(gid))?;
+        let chart = chart_from(directions[other][from])?;
+        let charted = chart_loops(&chart, std::slice::from_ref(&directions[i]))?;
+        let left = twice_area(&charted[0]) < 0.0;
+        if all.is_some_and(|others| others != left) {
+            return None;
+        }
+        all = Some(left);
     }
-    let mut input = vec![(std::mem::take(&mut charted[outer]), loops[outer].as_slice())];
-    input.extend(
-        charted
-            .into_iter()
-            .zip(loops)
-            .enumerate()
-            .filter(|&(i, _)| i != outer)
-            .map(|(_, (points, ids))| (points, ids.as_slice())),
-    );
-    let Some(region) = triangulate_charted_loops(&input, &interior, (low, high)) else {
-        return false;
+    all
+}
+
+/// The solid angle left of every loop.
+fn bounded_angle(directions: &[Vec<Vec3>]) -> f64 {
+    let from = directions[0][0];
+    let angle: f64 = directions
+        .iter()
+        .flat_map(|ring| segments(ring))
+        .map(|(a, b)| solid_angle(from, a, b))
+        .sum();
+    let whole = 2.0 * std::f64::consts::TAU;
+    let angle = angle.rem_euclid(whole);
+    // Rounding below nothing is nothing, not all.
+    if angle > whole - 1e-9 { 0.0 } else { angle }
+}
+
+/// A face to fill, its loops run with it on their left.
+struct Region<'a> {
+    sphere: &'a SphericalSurface,
+    loops: &'a [Vec<u32>],
+    directions: &'a [Vec<Vec3>],
+    spacing: f64,
+    deflection: f64,
+}
+
+impl Region<'_> {
+    /// One attempt of [`fill_sphere_region_patch`], projecting from `from`,
+    /// with the boundary's segments straight in the chart or `bent` off the
+    /// face.
+    fn fill_from(
+        &self,
+        from: Vec3,
+        bent: bool,
+        merged: &mut TriangleMesh,
+        point_to_global: &mut PointMergeMap,
+    ) -> bool {
+        let Some(chart) = chart_from(from) else {
+            return false;
+        };
+        let Some(charted) = chart_loops(&chart, self.directions) else {
+            return false;
+        };
+        if !matches!(outer_loop(&charted), Outer::One) {
+            return false;
+        }
+        let outline: Vec<(Vec<Point2>, Vec<ChartVertex>)> = charted
+            .iter()
+            .zip(self.directions)
+            .zip(self.loops)
+            .map(|((points, ring), ids)| outline(&chart, points, ring, ids, bent))
+            .collect();
+        if bent
+            && !outline
+                .iter()
+                .any(|(_, roles)| roles.contains(&ChartVertex::Tip))
+        {
+            return false;
+        }
+        let (mut low, mut high) = (Point2::new(0.0, 0.0), Point2::new(0.0, 0.0));
+        for p in outline.iter().flat_map(|(points, _)| points) {
+            if !p.x().is_finite() || !p.y().is_finite() {
+                return false;
+            }
+            low = Point2::new(low.x().min(p.x()), low.y().min(p.y()));
+            high = Point2::new(high.x().max(p.x()), high.y().max(p.y()));
+        }
+        // The boundary first: loops that cross here cost no more than that.
+        let Some(mut mesh) = ChartMesh::new(&outline, (low, high), 0) else {
+            return false;
+        };
+        let Some(interior) = ring_points(&chart, self.directions, &charted, self.spacing) else {
+            return false;
+        };
+        if mesh.add_interior(&interior).is_none() {
+            return false;
+        }
+        let Some(triangles) = self.refine(&chart, &mut mesh, &merged.positions) else {
+            return false;
+        };
+        let (own, first) = (merged.positions.len(), merged.indices.len());
+        mesh.emit(
+            &triangles,
+            &chart,
+            self.sphere.center(),
+            self.sphere.radius(),
+            merged,
+            point_to_global,
+        );
+        covers_region(
+            self.sphere.center(),
+            -from,
+            self.loops,
+            &merged.positions,
+            own,
+            &merged.indices[first..],
+        )
+    }
+
+    /// The region's triangles, its tips taken out, with points added on the
+    /// longest side inside the face of every triangle that sags past the
+    /// deflection. `None` when some still does, by more than its own boundary
+    /// segments do.
+    fn refine(
+        &self,
+        chart: &PoleChart,
+        mesh: &mut ChartMesh,
+        positions: &[Point3],
+    ) -> Option<Vec<[usize; 3]>> {
+        let (center, radius) = (self.sphere.center(), self.sphere.radius());
+        let mut points: Vec<Point3> = Vec::new();
+        let mut boundary: DetHashSet<(usize, usize)> = DetHashSet::default();
+        // The boundary's segments between shared samples, tips passed over.
+        let shared = |mesh: &ChartMesh, v: usize| mesh.role(v) != ChartVertex::Tip;
+        let after: DetHashMap<usize, usize> = mesh
+            .boundary
+            .iter()
+            .filter(|&&(tip, _)| !shared(mesh, tip))
+            .copied()
+            .collect();
+        for &(a, b) in &mesh.boundary {
+            if shared(mesh, a) {
+                boundary.insert((a, after.get(&b).copied().unwrap_or(b)));
+            }
+        }
+        // A sample may stand off the sphere by its edge's own fit.
+        let mut within = self.deflection;
+        for ring in self.loops {
+            for &gid in ring {
+                let off = (positions[gid as usize] - center).length() - radius;
+                within = within.max(self.deflection + off.abs());
+            }
+        }
+        within += 1e-12 * radius;
+        for _ in 0..MAX_REFINEMENTS {
+            for v in points.len()..mesh.vertices().len() {
+                points.push(match mesh.role(v) {
+                    ChartVertex::Shared(gid) => positions[gid as usize],
+                    ChartVertex::Interior | ChartVertex::Tip => {
+                        center + chart.direction(mesh.vertices()[v]) * radius
+                    }
+                });
+            }
+            let triangles = without_tips(mesh, mesh.triangles(), &points, center)?;
+            if triangles.is_empty() {
+                return None;
+            }
+            let mut split: DetHashSet<(usize, usize)> = DetHashSet::default();
+            for t in &triangles {
+                let corners = t.map(|v| points[v] - center);
+                if radius - nearest_to_origin(corners) <= within {
+                    continue;
+                }
+                let mut allowed = within;
+                let mut longest: Option<(f64, (usize, usize))> = None;
+                for i in 0..3 {
+                    let (a, b) = (t[i], t[(i + 1) % 3]);
+                    let (pa, pb) = (corners[i], corners[(i + 1) % 3]);
+                    if boundary.contains(&(a, b)) {
+                        let sag = radius - ((pa + pb) * 0.5).length();
+                        allowed = allowed.max(sag * (1.0 + 1e-9));
+                    } else {
+                        let length = (pb - pa).length_squared();
+                        if longest.is_none_or(|(most, _)| length > most) {
+                            longest = Some((length, (a.min(b), a.max(b))));
+                        }
+                    }
+                }
+                if radius - nearest_to_origin(corners) > allowed {
+                    split.insert(longest?.1);
+                }
+            }
+            if split.is_empty() {
+                return Some(triangles);
+            }
+            let vertices = mesh.vertices();
+            let added: Vec<Point2> = split
+                .iter()
+                .map(|&(a, b)| {
+                    // As far from either end on the sphere.
+                    let (a, b) = (vertices[a], vertices[b]);
+                    let stretch = |p: Point2| p.x().mul_add(p.x(), p.y().mul_add(p.y(), 1.0));
+                    let (sa, sb) = (stretch(a).sqrt(), stretch(b).sqrt());
+                    a + (b - a) * (sa / (sa + sb))
+                })
+                .collect();
+            if vertices.len() + added.len() > 2 * MAX_INTERIOR_GRID_POINTS {
+                return None;
+            }
+            mesh.add_interior(&added)?;
+        }
+        None
+    }
+}
+
+/// A loop as the chart's triangulation takes it: its samples, and where `bent`
+/// a tip between two of them wherever their great-circle arc runs off the face
+/// side of their chord. The tip stands where the arc's tangents at both ends
+/// meet, so nothing on the arc or its face side lies past the bend.
+fn outline(
+    chart: &PoleChart,
+    points: &[Point2],
+    ring: &[Vec3],
+    ids: &[u32],
+    bent: bool,
+) -> (Vec<Point2>, Vec<ChartVertex>) {
+    let mut outline = Vec::with_capacity(points.len() * 2);
+    let mut roles = Vec::with_capacity(points.len() * 2);
+    for (i, ((a, b), (da, db))) in segments(points).zip(segments(ring)).enumerate() {
+        outline.push(a);
+        roles.push(ChartVertex::Shared(ids[i]));
+        if !bent {
+            continue;
+        }
+        let along = b - a;
+        let tangent = chart.push(da, db - da * da.dot(db));
+        let turn =
+            (along.x().mul_add(tangent.y(), -(along.y() * tangent.x()))).atan2(along.dot(tangent));
+        // Negative: to the right, away from the face.
+        let rise = -0.5 * turn.tan();
+        if turn > -1.5 && rise * along.length() > MIN_CLEARANCE {
+            let middle = a + along * 0.5;
+            outline.push(Point2::new(
+                along.y().mul_add(rise, middle.x()),
+                along.x().mul_add(-rise, middle.y()),
+            ));
+            roles.push(ChartVertex::Tip);
+        }
+    }
+    (outline, roles)
+}
+
+/// `triangles` with every tip taken out: the triangles round each make way for
+/// ones between the corners they leave, cut off on the sphere itself. `None`
+/// when a tip is not where it was put or the corners do not triangulate.
+fn without_tips(
+    mesh: &ChartMesh,
+    triangles: Vec<[usize; 3]>,
+    points: &[Point3],
+    center: Point3,
+) -> Option<Vec<[usize; 3]>> {
+    let is_tip = |v: usize| mesh.role(v) == ChartVertex::Tip;
+    let tips: Vec<(usize, usize, usize)> = segments(&mesh.boundary)
+        .filter(|&((_, v), (w, _))| v == w && is_tip(v))
+        .map(|((from, tip), (_, to))| (from, tip, to))
+        .collect();
+    if tips.is_empty() {
+        return Some(triangles);
+    }
+    let (mut round, mut kept): (Vec<_>, Vec<_>) = triangles
+        .into_iter()
+        .partition(|t| t.iter().any(|&v| is_tip(v)));
+    let mut uses: DetHashMap<usize, Vec<usize>> = DetHashMap::default();
+    let file = |uses: &mut DetHashMap<usize, Vec<usize>>, i: usize, t: [usize; 3]| {
+        for v in t.into_iter().filter(|&v| is_tip(v)) {
+            uses.entry(v).or_default().push(i);
+        }
     };
-    let first = merged.indices.len();
-    region.emit(
-        &chart,
-        sphere.center(),
-        sphere.radius(),
-        merged,
-        point_to_global,
-    );
-    covers_region(
-        sphere.center(),
-        -from,
-        loops,
-        &merged.positions,
-        &merged.indices[first..],
-    )
+    for (i, &t) in round.iter().enumerate() {
+        file(&mut uses, i, t);
+    }
+    let mut gone: DetHashSet<usize> = DetHashSet::default();
+    for (from, tip, to) in tips {
+        // The corners round the tip, from the segment's end back to its start.
+        let mut next: DetHashMap<usize, usize> = DetHashMap::default();
+        for i in uses.remove(&tip)? {
+            let t = round[i];
+            if t.iter().any(|v| gone.contains(v)) {
+                continue;
+            }
+            let k = t.iter().position(|&v| v == tip)?;
+            next.insert(t[(k + 1) % 3], t[(k + 2) % 3]);
+        }
+        let mut corners = vec![to];
+        let mut at = to;
+        while at != from {
+            at = next.remove(&at)?;
+            corners.push(at);
+            if corners.len() > MAX_FAN {
+                return None;
+            }
+        }
+        if !next.is_empty() {
+            return None;
+        }
+        gone.insert(tip);
+        // Alone on its segment, its one triangle was all it cut off.
+        if corners.len() == 2 {
+            continue;
+        }
+        for t in cut_ears(corners, points, center)? {
+            if t.iter().any(|&v| is_tip(v)) {
+                file(&mut uses, round.len(), t);
+                round.push(t);
+            } else {
+                kept.push(t);
+            }
+        }
+    }
+    Some(kept)
+}
+
+/// Triangles between the corners of a polygon on the sphere run with its
+/// inside on the left, cut off one ear at a time, the one with the smallest
+/// circumcircle first.
+fn cut_ears(mut corners: Vec<usize>, points: &[Point3], center: Point3) -> Option<Vec<[usize; 3]>> {
+    let left = |a: usize, b: usize, c: usize| {
+        remus_math::filtered::filtered_orient3d(points[a], points[b], points[c], center) > 0.0
+    };
+    let mut triangles = Vec::with_capacity(corners.len());
+    while corners.len() > 3 {
+        let n = corners.len();
+        let mut best: Option<(f64, usize)> = None;
+        for i in 0..n {
+            let [a, b, c] = [corners[(i + n - 1) % n], corners[i], corners[(i + 1) % n]];
+            if !left(a, b, c) {
+                continue;
+            }
+            let (ab, bc, ca) = (
+                points[b] - points[a],
+                points[c] - points[b],
+                points[a] - points[c],
+            );
+            let size = ab.length_squared() * bc.length_squared() * ca.length_squared()
+                / ab.cross(bc).length_squared();
+            if best.is_some_and(|(least, _)| least <= size) {
+                continue;
+            }
+            let holds = |v: usize| {
+                ![a, b, c].contains(&v) && !left(b, a, v) && !left(c, b, v) && !left(a, c, v)
+            };
+            if !corners.iter().any(|&v| holds(v)) {
+                best = Some((size, i));
+            }
+        }
+        let (_, i) = best?;
+        triangles.push([corners[(i + n - 1) % n], corners[i], corners[(i + 1) % n]]);
+        corners.remove(i);
+    }
+    triangles.push([corners[0], corners[1], corners[2]]);
+    Some(triangles)
+}
+
+/// Distance of the origin from the triangle with the given corners.
+fn nearest_to_origin([a, b, c]: [Vec3; 3]) -> f64 {
+    let normal = (b - a).cross(c - a);
+    let area_sq = normal.length_squared();
+    if area_sq > 0.0 {
+        let foot = normal * (normal.dot(a) / area_sq);
+        let inside = |p: Vec3, q: Vec3| (q - p).cross(foot - p).dot(normal) >= 0.0;
+        if inside(a, b) && inside(b, c) && inside(c, a) {
+            return foot.length();
+        }
+    }
+    [(a, b), (b, c), (c, a)]
+        .into_iter()
+        .map(|(p, q)| {
+            let along = q - p;
+            let length_sq = along.length_squared();
+            let t = if length_sq > 0.0 {
+                (-p.dot(along) / length_sq).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (p + along * t).length()
+        })
+        .fold(f64::INFINITY, f64::min)
 }
 
 /// The chart projected from the unit direction `from`.
@@ -309,31 +704,28 @@ fn chart_loops(chart: &PoleChart, directions: &[Vec<Vec3>]) -> Option<Vec<Vec<Po
 enum Outer {
     /// The projection point is on the face.
     None,
-    One(usize),
+    One,
     /// No region lies left of every loop, as seen from here.
     Several,
 }
 
 fn outer_loop(charted: &[Vec<Point2>]) -> Outer {
-    let mut outer = Outer::None;
-    for (i, ring) in charted.iter().enumerate() {
-        // About the loop's own first sample, so a small loop far out in the
-        // chart keeps its digits.
-        let base = ring[0];
-        let twice_area: f64 = segments(ring)
-            .map(|(a, b)| {
-                let (a, b) = (a - base, b - base);
-                a.x().mul_add(b.y(), -(a.y() * b.x()))
-            })
-            .sum();
-        if twice_area > 0.0 {
-            match outer {
-                Outer::None => outer = Outer::One(i),
-                Outer::One(_) | Outer::Several => return Outer::Several,
-            }
-        }
+    match charted.iter().filter(|ring| twice_area(ring) > 0.0).count() {
+        0 => Outer::None,
+        1 => Outer::One,
+        _ => Outer::Several,
     }
-    outer
+}
+
+/// Twice a charted loop's signed area, about its own first sample, so a small
+/// loop far out in the chart keeps its digits.
+fn twice_area(ring: &[Point2]) -> f64 {
+    segments(ring)
+        .map(|(a, b)| {
+            let (a, b) = (a - ring[0], b - ring[0]);
+            a.x().mul_add(b.y(), -(a.y() * b.x()))
+        })
+        .sum()
 }
 
 /// Points off the face to project from, clearest of the loops first.
@@ -343,7 +735,9 @@ fn outer_loop(charted: &[Vec<Point2>]) -> Outer {
 /// in each point's chart, so a candidate that landed on the face is dropped.
 fn projection_points(directions: &[Vec<Vec3>]) -> Vec<Vec3> {
     let mut candidates: Vec<Vec3> = Vec::new();
-    let probes = (MAX_CANDIDATES / directions.len().max(1)).clamp(1, PROBES_PER_LOOP);
+    let samples: usize = directions.iter().map(Vec::len).sum();
+    let most = (CANDIDATE_WORK / samples.max(1)).clamp(MIN_CANDIDATES, MAX_CANDIDATES);
+    let probes = (most / directions.len().max(1)).clamp(1, PROBES_PER_LOOP);
     for ring in directions {
         let area = segments(ring).fold(Vec3::new(0.0, 0.0, 0.0), |sum, (a, b)| sum + a.cross(b));
         if let Ok(left) = area.normalize() {
@@ -365,10 +759,12 @@ fn projection_points(directions: &[Vec<Vec3>]) -> Vec<Vec3> {
                 }
             }
         }
-        if candidates.len() >= MAX_CANDIDATES {
+        if candidates.len() >= most {
             break;
         }
     }
+    #[cfg(test)]
+    test_hooks::spend(candidates.len() * samples);
     let mut clear: Vec<(f64, Vec3)> = candidates
         .into_iter()
         .filter_map(|point| {
@@ -387,7 +783,7 @@ fn projection_points(directions: &[Vec<Vec3>]) -> Vec<Vec3> {
         .filter(|&point| {
             chart_from(point)
                 .and_then(|chart| chart_loops(&chart, directions))
-                .is_some_and(|charted| matches!(outer_loop(&charted), Outer::One(_)))
+                .is_some_and(|charted| matches!(outer_loop(&charted), Outer::One))
         })
         .take(MAX_PROJECTIONS)
         .collect()
@@ -507,6 +903,8 @@ fn ring_points(
         .map(|ring| ring.iter().map(|p| (p.x(), p.y())).collect())
         .collect();
     let on_face = |p: Point2| {
+        #[cfg(test)]
+        test_hooks::spend(charted.iter().map(Vec::len).sum());
         // Holes run clockwise, so the even-odd count over all loops reads
         // the region between them.
         polygons
@@ -624,15 +1022,16 @@ impl NearChords {
 /// boundary segment used once, in the loop's direction, every other edge once
 /// each way, every triangle facing out from `center`, and their solid angles
 /// adding up to the one the loops bound as seen from `inside`, the direction
-/// opposite the point the region was projected from.
+/// opposite the point the region was projected from. The region's own points
+/// are the ones from `own` on.
 fn covers_region(
     center: Point3,
     inside: Vec3,
     loops: &[Vec<u32>],
     positions: &[Point3],
+    own: usize,
     triangles: &[u32],
 ) -> bool {
-    let mut open: DetHashSet<(u32, u32)> = DetHashSet::default();
     let mut covered = 0.0;
     for t in triangles.chunks_exact(3) {
         let [a, b, c] = [t[0], t[1], t[2]].map(|id| positions[id as usize]);
@@ -641,20 +1040,16 @@ fn covers_region(
             return false;
         }
         covered += solid_angle(a - center, b - center, c - center);
-        for edge in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
-            if !open.insert(edge) {
-                return false;
-            }
-        }
+    }
+    // Closing each segment from the far side pairs it like any other edge.
+    let mut edges: Vec<(u32, u32)> = Vec::with_capacity(triangles.len());
+    for t in triangles.chunks_exact(3) {
+        edges.extend([(t[0], t[1]), (t[1], t[2]), (t[2], t[0])]);
     }
     let mut bounded = 0.0;
     for ring in loops {
         for (a, b) in segments(ring) {
-            // Closing the segment from the far side pairs it like any other
-            // edge.
-            if !open.insert((b, a)) {
-                return false;
-            }
+            edges.push((b, a));
             bounded += solid_angle(
                 inside,
                 positions[a as usize] - center,
@@ -662,8 +1057,48 @@ fn covers_region(
             );
         }
     }
-    open.iter().all(|&(a, b)| open.contains(&(b, a)))
+    pairs_up(&edges, own, positions.len())
         && (covered - bounded).abs() <= 1e-6 * bounded.abs() + 1e-12
+}
+
+/// Whether every directed edge appears once and its opposite once too, among
+/// `points` points, most of them from `own` on.
+fn pairs_up(edges: &[(u32, u32)], own: usize, points: usize) -> bool {
+    // Edges filed by their start: the own points in place, the few others
+    // after them as they come.
+    let mut others: DetHashMap<u32, usize> = DetHashMap::default();
+    let mut slot = |id: u32| {
+        let at = id as usize;
+        if at >= own {
+            at - own
+        } else {
+            let next = points - own + others.len();
+            *others.entry(id).or_insert(next)
+        }
+    };
+    let filed: Vec<(usize, usize)> = edges.iter().map(|&(a, b)| (slot(a), slot(b))).collect();
+    let mut first = vec![0_usize; points - own + others.len() + 1];
+    for &(a, _) in &filed {
+        first[a + 1] += 1;
+    }
+    for i in 1..first.len() {
+        first[i] += first[i - 1];
+    }
+    let mut free = first.clone();
+    let mut ends = vec![0_usize; filed.len()];
+    for &(a, b) in &filed {
+        ends[free[a]] = b;
+        free[a] += 1;
+    }
+    let count = |a: usize, b: usize| {
+        ends[first[a]..first[a + 1]]
+            .iter()
+            .filter(|&&end| end == b)
+            .count()
+    };
+    filed
+        .iter()
+        .all(|&(a, b)| count(a, b) == 1 && count(b, a) == 1)
 }
 
 /// Signed solid angle of the triangle with corners along `a`, `b` and `c`,
@@ -682,6 +1117,19 @@ pub(super) mod test_hooks {
     thread_local! {
         static OFF: Cell<bool> = const { Cell::new(false) };
         static REACHED: Cell<usize> = const { Cell::new(0) };
+        static SPENT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Count tests of a point against boundary segments.
+    pub(super) fn spend(tests: usize) {
+        SPENT.set(SPENT.get() + tests);
+    }
+
+    /// Run `f` and count the segments its points were tested against.
+    pub(in crate::tessellate) fn spending<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        let before = SPENT.get();
+        let result = f();
+        (result, SPENT.get() - before)
     }
 
     pub(super) fn enter() -> bool {

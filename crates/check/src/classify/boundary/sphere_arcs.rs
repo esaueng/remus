@@ -79,18 +79,19 @@ impl SphereArcTrim {
 }
 
 /// Whether faces around `face_id` lie left of their stored loops looking down
-/// their stored surface normals, read off the first planar face that shares
-/// an edge with it: its stored loop's Newell normal points along its stored
-/// plane normal exactly when an outer loop winds the face on its left (an
-/// inner loop the other way). The stored normal, not the effective one: a
-/// reversed plane traverses its loop the other way too (see the module
-/// documentation). With no such face, read off any planar face of the shell,
-/// else off its corners, and on the left in a shell without either; `None`
-/// for a face of no shell.
-pub(super) fn shell_winds_left(
-    topo: &Topology,
-    face_id: FaceId,
-) -> Result<Option<bool>, CheckError> {
+/// their stored surface normals.
+///
+/// Read off the first planar face that shares an edge with it: its stored
+/// loop's Newell normal points along its stored plane normal exactly when an
+/// outer loop winds the face on its left (an inner loop the other way). The
+/// stored normal, not the effective one: a reversed plane traverses its loop
+/// the other way too (see the module documentation). With no such face, read
+/// off any planar face of the shell, else off its corners, and on the left in
+/// a shell without either; `None` for a face of no shell.
+///
+/// # Errors
+/// Returns an error when a topology lookup fails.
+pub fn shell_winds_left(topo: &Topology, face_id: FaceId) -> Result<Option<bool>, CheckError> {
     let face = topo.face(face_id)?;
     let mut edges = Vec::new();
     for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {

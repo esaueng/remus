@@ -684,6 +684,31 @@ pub(super) fn face_key(
     // (both in world coordinates).
     let mut outer_circle = false;
 
+    // Which side of its loops such a face lies on may be read off its
+    // neighbours, which nothing else here records.
+    if let FaceSurface::Sphere(sphere) = face.surface() {
+        let mut loops: Vec<Vec<u32>> = Vec::with_capacity(1 + face.inner_wires().len());
+        for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+            let mut ring: Vec<u32> = Vec::new();
+            for oriented in topo.wire(wire)?.edges() {
+                let chain = edge_chains
+                    .get(&oriented.edge().index())
+                    .map_or(&[][..], Vec::as_slice);
+                // One sample of the two at a junction, as the fill takes them.
+                let kept = chain.len().saturating_sub(1);
+                if oriented.is_forward() {
+                    ring.extend(&chain[..kept]);
+                } else {
+                    ring.extend(chain.iter().rev().take(kept));
+                }
+            }
+            loops.push(ring);
+        }
+        b.flag(super::sphere_region_patch::is_stored_turned(
+            topo, face_id, sphere, &loops, positions,
+        ));
+    }
+
     let wires: Vec<_> = std::iter::once(face.outer_wire())
         .chain(face.inner_wires().iter().copied())
         .collect();

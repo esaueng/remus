@@ -14,7 +14,9 @@ use std::f64::consts::TAU;
 use super::PointMergeMap;
 use super::edge_sampling::{sample_edge, segments_for_chord_deviation_a};
 use super::rim_chain::collect_full_turn_rim_cycles;
-use super::sphere_region_patch::{bounds_wide_side, fill_sphere_region_patch, holds_a_pole};
+use super::sphere_region_patch::{
+    bounds_wide_side, fill_sphere_region_patch, holds_a_pole, is_stored_turned,
+};
 use super::{MERGE_GRID, TriangleMesh, point_merge_key};
 
 /// Maps a 3D point to its `(u, v)` surface parameters.
@@ -8421,6 +8423,7 @@ fn tessellate_sphere_holed_hemisphere_shared(
 #[allow(clippy::too_many_arguments)]
 fn tessellate_sphere_region_shared(
     topo: &Topology,
+    face_id: FaceId,
     face: &remus_topology::face::Face,
     sphere: &remus_math::surfaces::SphericalSurface,
     deflection: f64,
@@ -8442,6 +8445,11 @@ fn tessellate_sphere_region_shared(
                 merged,
                 point_to_global,
             )?);
+        }
+        if is_stored_turned(topo, face_id, sphere, &loops, &merged.positions) {
+            for ring in &mut loops {
+                ring.reverse();
+            }
         }
         Ok(fill_sphere_region_patch(
             sphere,
@@ -8477,11 +8485,17 @@ fn tessellate_sphere_region_shared(
 /// A complete or clipped equator with qualified disjoint inner loops uses the
 /// bounded hemisphere chart above. Other inner-wire faces defer unchanged.
 ///
+/// `region` names the face when the general fill over its own loops may take
+/// it. A mesh whose rims are sampled apart from the solid's shared samples must
+/// not come from that fill: it would close over a face the shared samples left
+/// open, with nothing to tell the caller.
+///
 /// Returns `Ok(true)` when the face was tessellated here;
 /// `Ok(false)` defers to the CDT/snap path.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn tessellate_sphere_cap_shared(
     topo: &Topology,
+    region: Option<FaceId>,
     face_data: &remus_topology::face::Face,
     deflection: f64,
     angular_tol: f64,
@@ -8504,16 +8518,20 @@ pub(super) fn tessellate_sphere_cap_shared(
             edge_global_indices,
             merged,
             point_to_global,
-        )? || tessellate_sphere_region_shared(
-            topo,
-            face_data,
-            sphere,
-            deflection,
-            angular_tol,
-            edge_global_indices,
-            merged,
-            point_to_global,
-        )?);
+        )? || match region {
+            Some(face) => tessellate_sphere_region_shared(
+                topo,
+                face,
+                face_data,
+                sphere,
+                deflection,
+                angular_tol,
+                edge_global_indices,
+                merged,
+                point_to_global,
+            )?,
+            None => false,
+        });
     }
 
     let wire = topo.wire(face_data.outer_wire())?;
@@ -8600,41 +8618,62 @@ pub(super) fn tessellate_sphere_cap_shared(
         .transpose()?;
     // The web and the hemisphere patch fill the side of the loop that fits a
     // hemisphere, whichever way the wire runs: a face on the other side goes
-    // to the fillers that follow the wire.
-    let wide = bounds_wide_side(sphere, &boundary, &merged.positions);
+    // to the fillers that follow the wire first.
+    let mut rings = [boundary.clone()];
+    if region.is_some_and(|face| is_stored_turned(topo, face, sphere, &rings, &merged.positions)) {
+        rings[0].reverse();
+    }
+    let ring = &rings[0];
+    let wide = region.is_some() && bounds_wide_side(sphere, ring, &merged.positions);
+    // The same for a face that holds both poles, or meets one.
+    let holds_pole =
+        region.is_some() && holds_a_pole(sphere, ring, &merged.positions).unwrap_or(wide);
+    let past_a_cap = wide
+        && sphere_cap_rim(
+            sphere.center(),
+            sphere.radius(),
+            &boundary,
+            &merged.positions,
+        )
+        .is_some();
     let fill_region = |merged: &mut TriangleMesh, map: &mut PointMergeMap| {
-        let loops = std::slice::from_ref(&boundary);
-        fill_sphere_region_patch(sphere, loops, deflection, angular_tol, merged, map)
+        fill_sphere_region_patch(sphere, &rings, deflection, angular_tol, merged, map)
+    };
+    // A patch whose loop winds once around the carrier's polar axis
+    // holds a pole: the parametric CDT below closes its unwrapped loop
+    // with a chord and meshes the complementary lens instead (B40).
+    let fill_pole = |merged: &mut TriangleMesh, map: &mut PointMergeMap| {
+        super::sphere_pole_patch::fill_sphere_pole_winding_patch(
+            sphere,
+            ring,
+            deflection,
+            angular_tol,
+            merged,
+            map,
+        )
     };
     if ((allow_latitude_cap || circular_rim)
         && fill_sphere_latitude_cap(
             latitude_sphere.as_ref().unwrap_or(sphere),
-            &boundary,
+            ring,
             deflection,
             angular_tol,
             merged,
             point_to_global,
         ))
         || (wide
-            && sphere_cap_rim(
-                sphere.center(),
-                sphere.radius(),
-                &boundary,
-                &merged.positions,
-            )
-            .is_some()
-            && fill_region(merged, point_to_global))
-        || (!wide
-            && fill_sphere_cap_web(
-                sphere.center(),
-                sphere.radius(),
-                &boundary,
-                deflection,
-                angular_tol,
-                merged,
-                point_to_global,
-            ))
-        || match hemisphere_sphere.as_ref().filter(|_| !wide) {
+            && ((!past_a_cap && fill_pole(merged, point_to_global))
+                || ((past_a_cap || holds_pole) && fill_region(merged, point_to_global))))
+        || fill_sphere_cap_web(
+            sphere.center(),
+            sphere.radius(),
+            &boundary,
+            deflection,
+            angular_tol,
+            merged,
+            point_to_global,
+        )
+        || match hemisphere_sphere.as_ref() {
             Some(chart) => fill_sphere_hemisphere_patch(
                 chart,
                 &boundary,
@@ -8645,20 +8684,8 @@ pub(super) fn tessellate_sphere_cap_shared(
             )?,
             None => false,
         }
-        // A patch whose loop winds once around the carrier's polar axis
-        // holds a pole: the parametric CDT below closes its unwrapped loop
-        // with a chord and meshes the complementary lens instead (B40).
-        || super::sphere_pole_patch::fill_sphere_pole_winding_patch(
-            sphere,
-            &boundary,
-            deflection,
-            angular_tol,
-            merged,
-            point_to_global,
-        )
-        // The same for a face that holds both poles, or meets one.
-        || (holds_a_pole(sphere, &boundary, &merged.positions).unwrap_or(wide)
-            && fill_region(merged, point_to_global))
+        || fill_pole(merged, point_to_global)
+        || (!wide && holds_pole && fill_region(merged, point_to_global))
     {
         Ok(true)
     } else {
@@ -8695,6 +8722,7 @@ pub(super) fn tessellate_trimmed_sphere_uvs(
     angular_tol: f64,
     try_cdt: bool,
     allow_analytic_hemisphere: bool,
+    allow_region: bool,
 ) -> Option<super::TriangleMeshUV> {
     let empty_pool: DetHashMap<usize, Vec<u32>> = DetHashMap::default();
     let mut merged = TriangleMesh::default();
@@ -8702,6 +8730,7 @@ pub(super) fn tessellate_trimmed_sphere_uvs(
 
     let web_ok = tessellate_sphere_cap_shared(
         topo,
+        allow_region.then_some(face_id),
         face_data,
         deflection,
         angular_tol,
@@ -9174,6 +9203,7 @@ pub(super) fn tessellate_nonplanar_snap(
             deflection,
             angular_tol,
             circle_floor,
+            false,
         )?
         .mesh
     };

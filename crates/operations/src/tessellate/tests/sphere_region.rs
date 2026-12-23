@@ -4,6 +4,7 @@
 //! segments and triangles on the planes).
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
 
 use remus_math::curves::Circle3D;
@@ -322,17 +323,60 @@ fn bitten(ball: Ball, bites: &[Bite], reversed: bool) -> Bitten {
     }
 }
 
-/// Area of the mesh of the body's sphere faces.
-fn sphere_mesh_area(topo: &Topology, solid: SolidId, deflection: f64) -> f64 {
+/// Area of the mesh of the body's sphere faces, and how far its triangles
+/// sag from the sphere (see [`sag`]).
+fn sphere_mesh(topo: &Topology, solid: SolidId, deflection: f64) -> (f64, f64) {
     let (mesh, offsets) =
         tessellate_solid_grouped_with_tolerance(topo, solid, deflection, ANGULAR).unwrap();
-    solid_faces(topo, solid)
-        .unwrap()
-        .into_iter()
-        .enumerate()
-        .filter(|&(_, face)| is_sphere(topo, face))
-        .map(|(i, _)| mesh_area(&mesh, offsets[i] as usize..offsets[i + 1] as usize))
-        .sum()
+    let mut found: (f64, f64) = (0.0, 0.0);
+    for (i, face) in solid_faces(topo, solid).unwrap().into_iter().enumerate() {
+        if let FaceSurface::Sphere(sphere) = topo.face(face).unwrap().surface() {
+            let range = offsets[i] as usize..offsets[i + 1] as usize;
+            found.0 += mesh_area(&mesh, range.clone());
+            found.1 = found.1.max(sag(&mesh, range, sphere, deflection));
+        }
+    }
+    found
+}
+
+/// How far inside the sphere the triangles reach at most, over `deflection`
+/// or, where that is more, over what their own sides on the boundary do.
+fn sag(
+    mesh: &TriangleMesh,
+    range: std::ops::Range<usize>,
+    sphere: &SphericalSurface,
+    deflection: f64,
+) -> f64 {
+    let at = |i: u32| mesh.positions[i as usize] - sphere.center();
+    let below = |p: Vec3| sphere.radius() - p.length();
+    let triangles = || mesh.indices[range.clone()].chunks_exact(3);
+    let sides = |t: &[u32]| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])];
+    let used: HashSet<(u32, u32)> = triangles().flat_map(sides).collect();
+    triangles()
+        .map(|t| {
+            let [a, b, c] = [t[0], t[1], t[2]].map(at);
+            // The nearest point of the plane when the triangle holds it, of a
+            // side otherwise.
+            let (ab, ac) = (b - a, c - a);
+            let normal = ab.cross(ac);
+            let area = normal.length_squared();
+            let v = -a.cross(ac).dot(normal) / area;
+            let w = a.cross(ab).dot(normal) / area;
+            let middles = sides(t).map(|(p, q)| ((p, q), below((at(p) + at(q)) * 0.5)));
+            let own = middles
+                .iter()
+                .filter(|&&((p, q), _)| !used.contains(&(q, p)))
+                .fold(deflection, |most, &(_, sag)| most.max(sag));
+            let most = if v >= 0.0 && w >= 0.0 && v + w <= 1.0 {
+                sphere.radius() - normal.dot(a).abs() / area.sqrt()
+            } else {
+                middles
+                    .iter()
+                    .fold(0.0_f64, |most, &(_, sag)| most.max(sag))
+            };
+            most / own
+        })
+        .fold(0.0, f64::max)
 }
 
 fn is_sphere(topo: &Topology, face: FaceId) -> bool {
@@ -360,7 +404,13 @@ fn volume_about(mesh: &TriangleMesh, center: Point3) -> f64 {
 }
 
 /// The solid's mesh closed, manifold, wound outward and of its volume, and
-/// the sphere's share of it, in the solid's mesh and on its own, of its area.
+/// the sphere's share of it, in the solid's mesh and on its own, of its area
+/// and as near the sphere as the deflection, or the shared samples of its own
+/// boundary, allow.
+///
+/// The structured fillers that take some of these faces before the region
+/// fill does place their rows by their own rules and may sag a little farther,
+/// so in the solid's mesh the sag is held where the region fill was reached.
 ///
 /// Facets inscribed in a sphere fall short of its area by twice the
 /// deflection over the radius, and pass it only beside the boundary, whose
@@ -375,9 +425,22 @@ fn check(body: &Bitten, deflection: f64) -> Result<(), String> {
             .unwrap();
     // About the ball's centre: about a far origin rounding swamps a small ball.
     let volume = volume_about(&mesh, body.center);
-    let shared = sphere_mesh_area(&body.topo, body.solid, deflection);
-    let alone = tessellate_with_tolerance(&body.topo, body.sphere, deflection, ANGULAR)
-        .map_or(f64::NAN, |mesh| mesh_area(&mesh, 0..mesh.indices.len()));
+    let ((shared, shared_sag), filled) =
+        test_hooks::counting(|| sphere_mesh(&body.topo, body.solid, deflection));
+    let FaceSurface::Sphere(sphere) = body.topo.face(body.sphere).unwrap().surface() else {
+        unreachable!();
+    };
+    let (alone, alone_sag) =
+        tessellate_with_tolerance(&body.topo, body.sphere, deflection, ANGULAR).map_or(
+            (f64::NAN, f64::NAN),
+            |mesh| {
+                let all = 0..mesh.indices.len();
+                (
+                    mesh_area(&mesh, all.clone()),
+                    sag(&mesh, all, sphere, deflection),
+                )
+            },
+        );
     if (
         audit.boundary_edges,
         audit.non_manifold_edges,
@@ -386,11 +449,13 @@ fn check(body: &Bitten, deflection: f64) -> Result<(), String> {
         && (volume - body.volume).abs() <= deflection * audit.area
         && bounds.contains(&shared)
         && bounds.contains(&alone)
+        && (filled == 0 || shared_sag <= 1.0 + 1e-6)
+        && alone_sag <= 1.0 + 1e-6
     {
         return Ok(());
     }
     Err(format!(
-        "area {shared} in the solid, {alone} alone, expected {}; volume {volume}, expected {}: {audit:?}",
+        "area {shared} in the solid, {alone} alone, expected {}; volume {volume}, expected {}; sag {shared_sag} and {alone_sag} times the allowed: {audit:?}",
         body.sphere_area, body.volume
     ))
 }
@@ -495,10 +560,16 @@ fn holed_faces_mesh_whole_wherever_the_pole_lies() {
                     found.is_ok() && reached > 0,
                     "{layout}, pole {pole}, {ball:?}, deflection {deflection}, reached {reached}: {found:?}"
                 );
+                // Declined, the solid's mesh is not made up for by the fill on
+                // samples of the face's own: `check` meshes the solid three
+                // times and the face once, and each asks for the fill once.
+                let (found, reached) =
+                    test_hooks::counting(|| test_hooks::without_fill(|| check(&body, deflection)));
                 assert!(
-                    test_hooks::without_fill(|| check(&body, deflection)).is_err(),
+                    found.is_err(),
                     "{layout}, pole {pole}: sound without the fill"
                 );
+                assert!(reached <= 4, "{layout}, pole {pole}: reached {reached}");
             }
             k += 1;
         }
@@ -667,8 +738,243 @@ fn a_holed_patch_clear_of_the_poles_meshes_whole() {
     }
 }
 
-/// Loops that bound no region, and a patch with no room to project from,
-/// leave the mesh and the merge map as they were.
+/// Two round bites with a neck of the sphere between them, narrower than the
+/// distance their segments' chart images stand off their arcs.
+#[test]
+fn a_neck_between_two_bites_meshes_whole() {
+    let a = aslant();
+    let side = a.cross(Vec3::new(0.0, 0.0, 1.0)).normalize().unwrap();
+    for neck in [5e-4_f64, 1e-2, 1e-3, 1e-4, 1e-5] {
+        let apart = 0.55 + neck;
+        let bites = [
+            Bite::round(a, 0.35),
+            Bite::round(a * apart.cos() + side * apart.sin(), 0.20),
+        ];
+        for k in 0..6 {
+            let (center, radius) = placement(k);
+            let ball = Ball {
+                center,
+                radius,
+                axis: bites[0].direction(0.2, 0.4),
+            };
+            let body = bitten(ball, &bites, k % 2 == 1);
+            for relative in DEFLECTIONS {
+                let found = check(&body, relative * radius);
+                assert!(found.is_ok(), "{neck}, {ball:?}, {relative}: {found:?}");
+            }
+        }
+    }
+}
+
+/// A round bite with twelve round it, each a hair from the next.
+#[test]
+fn bites_packed_to_a_hair_mesh_whole() {
+    for neck in [1e-2, 1e-4, 1e-5] {
+        // Twelve equal caps about the corners of an icosahedron.
+        let golden = 0.5 * (1.0 + 5.0_f64.sqrt());
+        let reach = 0.5
+            * (golden / (1.0 + golden * golden).sqrt())
+                .acos()
+                .mul_add(2.0, -neck);
+        let mut bites = Vec::new();
+        for (x, y) in [
+            (1.0, golden),
+            (1.0, -golden),
+            (-1.0, golden),
+            (-1.0, -golden),
+        ] {
+            for axis in [
+                Vec3::new(0.0, x, y),
+                Vec3::new(x, y, 0.0),
+                Vec3::new(y, 0.0, x),
+            ] {
+                bites.push(Bite::round(axis, reach));
+            }
+        }
+        for (k, relative) in [0.05, 0.01, 0.002, 0.1, 0.06].into_iter().enumerate() {
+            let (center, radius) = placement(k);
+            let ball = Ball {
+                center,
+                radius,
+                axis: aslant(),
+            };
+            let found = check(&bitten(ball, &bites, false), relative * radius);
+            assert!(found.is_ok(), "{neck}, {relative}: {found:?}");
+        }
+    }
+}
+
+/// Six to thirty-five bites of up to 0.23 rad, each 0.1 to 1e-5 rad from one
+/// before it.
+fn packed_bites(rng: &mut Rng) -> Vec<Bite> {
+    let want = 6 + rng.below(30);
+    let mut bites: Vec<Bite> = Vec::new();
+    for _ in 0..want * 40 {
+        if bites.len() >= want {
+            break;
+        }
+        let reach = 0.2_f64.mul_add(rng.next(), 0.03);
+        let neck = 10f64.powf(4.0_f64.mul_add(-rng.next(), -1.0));
+        let axis = if bites.is_empty() {
+            rng.direction()
+        } else {
+            let to = &bites[rng.below(bites.len())];
+            to.direction(to.reach() + reach + neck, TAU * rng.next())
+        };
+        let apart = |b: &Bite| {
+            let along = b.axis.normalize().unwrap().dot(axis);
+            along.clamp(-1.0, 1.0).acos() - b.reach() - reach
+        };
+        if bites.iter().any(|b| apart(b) < 0.999 * neck) {
+            continue;
+        }
+        let mut bite = Bite::round(axis, reach);
+        bite.pieces = 1 + rng.below(4);
+        if rng.below(3) == 0 {
+            bite.corners = vec![reach; 3 + rng.below(6)];
+            bite.phase = rng.next();
+        }
+        bites.push(bite);
+    }
+    bites
+}
+
+/// Coarse rims a hair apart: some of the bent segments cut off no more than
+/// one triangle.
+#[test]
+fn random_packed_bites_mesh_whole() {
+    for seed in [300_261_u64, 300_373, 301_165, 5, 17, 29] {
+        let mut rng = Rng(seed.wrapping_mul(7_777_777));
+        let bites = packed_bites(&mut rng);
+        let (center, radius) = placement(rng.below(6));
+        let ball = Ball {
+            center,
+            radius,
+            axis: rng.direction(),
+        };
+        let relative = 10f64.powf(2.5_f64.mul_add(-rng.next(), -1.0));
+        let body = bitten(ball, &bites, rng.below(2) == 0);
+        let found = check(&body, relative * radius);
+        assert!(found.is_ok(), "{seed}, {ball:?}, {relative}: {found:?}");
+    }
+}
+
+/// The band two nearly parallel planes leave, narrower than a facet: the
+/// samples of its rims alone make triangles that sag past the deflection.
+#[test]
+fn a_band_narrower_than_a_facet_keeps_to_the_deflection() {
+    let a = aslant();
+    let side = a.cross(Vec3::new(0.0, 0.0, 1.0)).normalize().unwrap();
+    for (angle, tilt) in [(1.603_645_32, 0.003_162_28_f64), (1.55, 0.01), (1.62, 1e-3)] {
+        let bites = [
+            Bite::round(a, 1.5),
+            Bite::round(-a * tilt.cos() + side * tilt.sin(), angle),
+        ];
+        for axis in [Vec3::new(0.0, 0.0, 1.0), a, side] {
+            let ball = Ball {
+                center: ORIGIN,
+                radius: 1.0,
+                axis,
+            };
+            let body = bitten(ball, &bites, false);
+            for deflection in [0.05, 0.01, 0.001, 1e-4] {
+                let found = check(&body, deflection);
+                assert!(
+                    found.is_ok(),
+                    "{angle}, {tilt}, {axis:?}, {deflection}: {found:?}"
+                );
+            }
+        }
+    }
+}
+
+/// `count` equal bites spread evenly over the sphere.
+fn even_bites(count: u32, angle: f64) -> Vec<Bite> {
+    (0..count)
+        .map(|i| {
+            let z = 1.0 - (2.0 * f64::from(i) + 1.0) / f64::from(count);
+            let turn = f64::from(i) * PI * (3.0 - 5.0_f64.sqrt());
+            let s = (1.0 - z * z).sqrt();
+            Bite::round(Vec3::new(s * turn.cos(), s * turn.sin(), z), angle)
+        })
+        .collect()
+}
+
+/// Telling the face from its holes takes one pass over the triangles, not one
+/// over every loop's segments for each of them.
+#[test]
+fn scaling_many_holes_are_told_from_the_face_in_one_pass() {
+    for (count, angle) in [(6, 0.13), (48, 0.13), (200, 0.08)] {
+        let ball = Ball {
+            center: ORIGIN,
+            radius: 100.0,
+            axis: aslant(),
+        };
+        let body = bitten(ball, &even_bites(count, angle), false);
+        let (mesh, spent) = test_hooks::spending(|| {
+            tessellate_with_tolerance(&body.topo, body.sphere, 0.015, ANGULAR).unwrap()
+        });
+        let facets = mesh.indices.len() / 3;
+        assert!(
+            facets > 200_000 && spent <= 10 * facets,
+            "{count}: {spent} for {facets}"
+        );
+    }
+}
+
+/// The same bodies with every wire run the other way: the face is still the
+/// side its neighbours leave it.
+#[test]
+fn a_shell_that_winds_its_wires_the_other_way_meshes_alike() {
+    for bites in [
+        // One loop round less than a hemisphere, stored as if round the rest.
+        vec![Bite::round(aslant(), 2.0)],
+        vec![Bite::arcs(aslant(), 2.2, 6)],
+        layouts()[2].1.clone(),
+        layouts()[3].1.clone(),
+    ] {
+        let ball = Ball {
+            center: ORIGIN,
+            radius: 1.0,
+            axis: bites[0].direction(2.6, 0.7),
+        };
+        let mut body = bitten(ball, &bites, false);
+        // Edges and all: a neighbour is a face that shares one.
+        let mut copies: HashMap<EdgeId, EdgeId> = HashMap::new();
+        let mut faces = Vec::new();
+        for face in solid_faces(&body.topo, body.solid).unwrap() {
+            let data = body.topo.face(face).unwrap().clone();
+            let mut turned = Vec::new();
+            for &wire in std::iter::once(&data.outer_wire()).chain(data.inner_wires()) {
+                let mut uses = body.topo.wire(wire).unwrap().edges().to_vec();
+                uses.reverse();
+                for use_ in &mut uses {
+                    let edge = *copies.entry(use_.edge()).or_insert_with(|| {
+                        let edge = body.topo.edge(use_.edge()).unwrap().clone();
+                        body.topo.add_edge(edge)
+                    });
+                    *use_ = OrientedEdge::new(edge, !use_.is_forward());
+                }
+                turned.push(body.topo.add_wire(Wire::new(uses, true).unwrap()));
+            }
+            let inner = turned.split_off(1);
+            let copy = Face::new(turned[0], inner, data.surface().clone());
+            faces.push(body.topo.add_face(copy));
+            if face == body.sphere {
+                body.sphere = *faces.last().unwrap();
+            }
+        }
+        let shell = body.topo.add_shell(Shell::new(faces).unwrap());
+        body.solid = body.topo.add_solid(Solid::new(shell, vec![]));
+        for deflection in DEFLECTIONS {
+            let found = check(&body, deflection);
+            assert!(found.is_ok(), "{bites:?}, {deflection}: {found:?}");
+        }
+    }
+}
+
+/// Loops that bound no region, a patch with no room to project from, and one
+/// past the work limit leave the mesh and the merge map as they were.
 #[test]
 fn a_declined_fill_leaves_the_mesh_as_it_was() {
     let sphere = SphericalSurface::new(ORIGIN, 1.0).unwrap();
@@ -685,17 +991,30 @@ fn a_declined_fill_leaves_the_mesh_as_it_was() {
     let b = Bite::round(-aslant(), 0.5);
     let crossing = Bite::round(a.direction(0.5, 1.0), 0.5);
     let pinhole = Bite::round(aslant(), 1e-7);
-    for (what, rings) in [
+    let within = Bite::round(aslant(), 0.2);
+    for (what, rings, deflection) in [
         (
-            "both wound the other way",
-            vec![ring(&a, true), ring(&b, true)],
+            "one inside another inside a third",
+            vec![ring(&b, false), ring(&a, false), ring(&within, false)],
+            0.01,
         ),
         (
-            "one wound the other way",
+            "crossing",
+            vec![ring(&a, false), ring(&crossing, false)],
+            0.01,
+        ),
+        // Closing over it would hide that the face is wrong.
+        (
+            "one of two the wrong way round",
             vec![ring(&a, false), ring(&b, true)],
+            0.01,
         ),
-        ("crossing", vec![ring(&a, false), ring(&crossing, false)]),
-        ("no room off the face", vec![ring(&pinhole, false)]),
+        ("no room off the face", vec![ring(&pinhole, false)], 0.01),
+        (
+            "past the work limit",
+            vec![ring(&a, false), ring(&b, false)],
+            1e-7,
+        ),
     ] {
         let mut mesh = TriangleMesh::default();
         let mut map = PointMergeMap::default();
@@ -713,10 +1032,12 @@ fn a_declined_fill_leaves_the_mesh_as_it_was() {
         }
         mesh.indices.extend_from_slice(&[0, 1, 2]);
         let before = (mesh.positions.len(), mesh.normals.len(), map.len());
-        assert!(
-            !fill_sphere_region_patch(&sphere, &loops, 0.01, ANGULAR, &mut mesh, &mut map),
-            "{what}: filled"
-        );
+        let (filled, spent) = test_hooks::spending(|| {
+            fill_sphere_region_patch(&sphere, &loops, deflection, ANGULAR, &mut mesh, &mut map)
+        });
+        assert!(!filled, "{what}: filled");
+        // Turned away on its area, before anything is looked at.
+        assert!(what != "past the work limit" || spent == 0, "{spent}");
         assert_eq!(
             (mesh.positions.len(), mesh.normals.len(), map.len()),
             before,
@@ -789,20 +1110,23 @@ fn drilled_ball(degrees: f64) -> Cut {
 }
 
 fn sound_cut(cut: &Cut, deflection: f64) -> bool {
-    let area = sphere_mesh_area(&cut.topo, cut.solid, deflection);
+    let (area, sag) = sphere_mesh(&cut.topo, cut.solid, deflection);
     let beside = deflection * cut.boundary;
     audit_display_mesh(&cut.topo, cut.solid, deflection, ANGULAR).sound(deflection, cut.volume)
         && area <= cut.sphere_area + beside
         && area >= cut.sphere_area * (1.0 - 2.0 * deflection) - beside
+        && sag <= 1.0 + 1e-6
 }
 
 /// A cube hollowed by a turned ball that breaks through its six sides, the
-/// ball's halves unified into one reversed face with six holes.
+/// ball's halves merged into one reversed face with six holes. Merged without
+/// the validation that would undo it: that check reads the winding of a
+/// sphere's loops in longitude and latitude, where a loop round a pole has none.
 #[test]
 fn a_unified_ball_face_with_six_holes_meshes_whole() {
     for degrees in [7.0, 20.0, 75.0] {
         let mut cut = ball_and_cube(BooleanOp::Cut, degrees);
-        crate::heal::unify_faces(&mut cut.topo, cut.solid).unwrap();
+        crate::heal::unify_faces_with_history_impl(&mut cut.topo, cut.solid).unwrap();
         let spheres: Vec<FaceId> = solid_faces(&cut.topo, cut.solid)
             .unwrap()
             .into_iter()
