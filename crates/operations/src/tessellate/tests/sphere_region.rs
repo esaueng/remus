@@ -2332,46 +2332,69 @@ fn straighten(topo: &mut Topology, solid: SolidId) {
     }
 }
 
+/// A ball whose halves meet in straight edges keeps the analytic mesh of one
+/// whose halves meet in arcs: the edges would cut a flat facet each into both
+/// halves, and the fill takes several times the triangles.
+#[test]
+fn a_whole_ball_with_straight_rims_meshes_as_the_ball() {
+    for count in [4, 5, 8, 32] {
+        for degrees in [0.0, 75.0] {
+            let mesh = |straight: bool| {
+                let mut topo = Topology::new();
+                let ball = make_sphere(&mut topo, 6.0, count).unwrap();
+                let turn = rotation_degrees(Vec3::new(1.0, 2.0, 3.0), degrees, ORIGIN).unwrap();
+                transform_solid(&mut topo, ball, &turn).unwrap();
+                if straight {
+                    straighten(&mut topo, ball);
+                }
+                let (mesh, reached) =
+                    test_hooks::counting(|| tessellate_solid(&topo, ball, 0.0024).unwrap());
+                assert_eq!(reached, 0, "{count}, {degrees}, {straight}");
+                assert!(is_watertight(&mesh), "{count}, {degrees}, {straight}");
+                (mesh.positions, mesh.indices)
+            };
+            let (arcs, straight) = (mesh(false), mesh(true));
+            assert_eq!(arcs.1, straight.1, "{count}, {degrees}");
+            let apart = arcs.0.iter().zip(&straight.0);
+            assert!(
+                arcs.0.len() == straight.0.len()
+                    && apart.map(|(&p, &q)| (p - q).length()).fold(0.0, f64::max) < 1e-9,
+                "{count}, {degrees}"
+            );
+        }
+    }
+}
+
 /// A straight edge between points of the sphere sags past a fine deflection
 /// however the face beside it is meshed. Its triangles are let off by as much,
 /// and the ones beside them step by step less, where refinement used to go on
 /// to its limit from every projection point and leave the face, holes and all,
 /// to the mesh that ignores holes.
 #[test]
-fn a_ball_with_straight_rims_meshes_whole_in_a_few_passes() {
+fn a_drilled_ball_with_straight_rims_meshes_whole_in_a_few_passes() {
     let (radius, drill_radius) = (6.0, 1.0);
-    for (what, tilt) in [
-        ("whole", None),
-        ("drilled aslant", Some(30.0)),
-        ("drilled steeply", Some(60.0)),
-    ] {
+    let across = f64::sqrt(radius * radius - drill_radius * drill_radius);
+    let volume = 4.0 / 3.0 * PI * across.powi(3);
+    for degrees in [30.0, 60.0] {
         let mut topo = Topology::new();
         let ball = make_sphere(&mut topo, radius, 32).unwrap();
         straighten(&mut topo, ball);
-        let (solid, across) = match tilt {
-            None => (ball, radius),
-            Some(degrees) => {
-                let drill = make_cylinder(&mut topo, drill_radius, 20.0).unwrap();
-                transform_solid(&mut topo, drill, &Mat4::translation(0.0, 0.0, -10.0)).unwrap();
-                let turn = rotation_degrees(Vec3::new(1.0, 0.0, 0.0), degrees, ORIGIN).unwrap();
-                transform_solid(&mut topo, drill, &turn).unwrap();
-                let half = drill_radius.mul_add(-drill_radius, radius * radius).sqrt();
-                let solid = boolean(&mut topo, BooleanOp::Cut, ball, drill).unwrap();
-                (solid, half)
-            }
-        };
-        let volume = 4.0 / 3.0 * PI * across.powi(3);
+        let drill = make_cylinder(&mut topo, drill_radius, 20.0).unwrap();
+        transform_solid(&mut topo, drill, &Mat4::translation(0.0, 0.0, -10.0)).unwrap();
+        let turn = rotation_degrees(Vec3::new(1.0, 0.0, 0.0), degrees, ORIGIN).unwrap();
+        transform_solid(&mut topo, drill, &turn).unwrap();
+        let solid = boolean(&mut topo, BooleanOp::Cut, ball, drill).unwrap();
         for deflection in [0.1, 0.01, 0.0024] {
             let ((audit, passes), faces) = test_hooks::counting(|| {
                 test_hooks::refining(|| audit_display_mesh(&topo, solid, deflection, ANGULAR))
             });
             assert!(
                 audit.sound(deflection, volume),
-                "{what}, {deflection}: {audit:?}"
+                "{degrees}, {deflection}: {audit:?}"
             );
             assert!(
                 faces > 0 && passes <= 4 * faces,
-                "{what}, {deflection}: {passes} passes for {faces} faces"
+                "{degrees}, {deflection}: {passes} passes for {faces} faces"
             );
         }
     }
