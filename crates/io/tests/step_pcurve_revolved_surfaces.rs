@@ -34,7 +34,7 @@ use remus_topology::Topology;
 use remus_topology::explorer::solid_faces;
 use remus_topology::face::FaceSurface;
 use remus_topology::solid::SolidId;
-use step_text::Step;
+use step_text::{Step, geometry_items};
 
 const HEIGHT: f64 = 1.0;
 
@@ -178,7 +178,7 @@ impl Profile {
 enum Form {
     /// None at all.
     Absent,
-    /// A `LINE`.
+    /// A `LINE` from far before its edge.
     Line,
     /// A `LINE` trimmed to its use.
     Trimmed,
@@ -186,6 +186,9 @@ enum Form {
     Spline,
     /// The same, longer than its edge at both ends unless that is closed.
     LongSpline,
+    /// The same, trimmed to its edge, and turning off across the wall's
+    /// parameters after it.
+    Tail,
 }
 
 /// A wall that is no revolved profile but its bottom ring, extruded.
@@ -302,13 +305,13 @@ fn turned_solid(turned: Turned) -> String {
         let along = [to[0] - from[0], to[1] - from[1]];
         let length = along[0].hypot(along[1]);
         let unit = along.map(|a| a / length);
-        // A line does not start at its edge.
-        let off = [from[0] - 0.1 * along[0], from[1] - 0.1 * along[1]];
+        let at = |t: f64| [0, 1].map(|i| t.mul_add(along[i], from[i]));
+        // A line does not start at its edge, nor a whole number of turns off.
         let item = match turned.form {
             Form::Absent => return None,
-            Form::Line => step.line(&off, &unit),
+            Form::Line => step.line(&at(-100.3), &unit),
             Form::Trimmed => {
-                let line = step.line(&off, &unit);
+                let line = step.line(&at(-0.1), &unit);
                 step.add(&format!(
                     "TRIMMED_CURVE('',#{line},(PARAMETER_VALUE({:?})),(PARAMETER_VALUE({:?})),.T.,.PARAMETER.)",
                     0.1 * length,
@@ -321,11 +324,22 @@ fn turned_solid(turned: Turned) -> String {
                 } else {
                     0.05
                 };
-                let at = |t: f64| [0, 1].map(|i| t.mul_add(along[i], from[i]));
                 let poles = [-more, 1.0 + more].map(|t| step.point(&at(t)));
                 step.add(&format!(
                     "B_SPLINE_CURVE_WITH_KNOTS('',1,({}),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,{length:?}),.UNSPECIFIED.)",
                     Step::refs(&poles)
+                ))
+            }
+            Form::Tail => {
+                let [u, v] = to;
+                let poles = [from, to, [u + 0.4, v + 0.3]].map(|at| step.point(&at));
+                let spline = step.add(&format!(
+                    "B_SPLINE_CURVE_WITH_KNOTS('',1,({}),.UNSPECIFIED.,.F.,.F.,(2,1,2),(0.,{length:?},{:?}),.UNSPECIFIED.)",
+                    Step::refs(&poles),
+                    2.0 * length
+                ));
+                step.add(&format!(
+                    "TRIMMED_CURVE('',#{spline},(PARAMETER_VALUE(0.)),(PARAMETER_VALUE({length:?})),.T.,.PARAMETER.)"
                 ))
             }
         };
@@ -551,7 +565,13 @@ fn assert_round_trip(turned: Turned) {
     assert_volume(&again, reread, volume);
 }
 
-const FORMS: [Form; 4] = [Form::Line, Form::Trimmed, Form::Spline, Form::LongSpline];
+const FORMS: [Form; 5] = [
+    Form::Line,
+    Form::Trimmed,
+    Form::Spline,
+    Form::LongSpline,
+    Form::Tail,
+];
 
 /// Every profile, both ways round where it has a way, over parts of a turn
 /// that start or end at the seam, on it from either side, and whole turns.
@@ -584,7 +604,7 @@ fn pcurves_on_a_revolved_wall_are_read_in_its_own_parameters() {
                 to,
                 down: (i + j) % 2 == 1,
                 degrees: (i + j) % 3 == 1,
-                form: FORMS[(i + j) % 4],
+                form: FORMS[(i + j) % 5],
                 extruded: None,
             });
         }
@@ -615,7 +635,13 @@ fn pcurves_on_an_extruded_ellipse_are_read_in_its_own_angle() {
         backwards: false,
         before: 0.0,
     };
-    let parts = [(0.3, 2.9), (-1.6, 0.0), (TAU, TAU + 1.6), (0.0, TAU)];
+    let parts = [
+        (0.3, 2.9),
+        (-1.6, 0.0),
+        (TAU, TAU + 1.6),
+        (0.0, TAU),
+        (-2.1, -0.4),
+    ];
     for (i, (from, to)) in parts.into_iter().enumerate() {
         assert_round_trip(Turned {
             profile,
@@ -689,6 +715,90 @@ fn a_swept_wall_faces_the_way_the_file_says() {
             });
         }
     }
+}
+
+/// `step` with its swept curve wrapped in a trim against that curve's
+/// direction, which turns the wall's normal, and the wall's sense turned with
+/// it: the same solid.
+fn against_its_profile(step: &str) -> String {
+    let line = |start: &str| {
+        let has = |line: &&str| line.contains(start);
+        let line = step.lines().find(has).unwrap();
+        (line, line[1..].split('=').next().unwrap().trim())
+    };
+    let (sweep, wall) = line("SURFACE_OF_");
+    let swept = sweep.split('#').nth(2).unwrap().split(',').next().unwrap();
+    let wrapped = sweep.replacen(&format!("('',#{swept},"), "('',#9001,", 1);
+    let trim = format!(
+        "#9001=TRIMMED_CURVE('',#{swept},(PARAMETER_VALUE(1.)),(PARAMETER_VALUE(0.)),.F.,.PARAMETER.);"
+    );
+    let face = |sense: &str| format!("#{wall},.{sense}.)");
+    let faces = ["T", "F"].map(|sense| step.matches(&face(sense)).count());
+    assert_eq!(faces[0] + faces[1], 1);
+    let [from, to] = if faces[0] == 1 {
+        ["T", "F"]
+    } else {
+        ["F", "T"]
+    };
+    step.replace(sweep, &format!("{trim}\n{wrapped}"))
+        .replace(&face(from), &face(to))
+}
+
+/// A trim may run against its curve. The surface swept from it then faces the
+/// other way, also where it is kept as an exact B-spline.
+#[test]
+fn a_wall_swept_from_a_reversed_trim_faces_the_way_the_file_says() {
+    let line = |bottom, top| Profile::Line {
+        bottom,
+        top,
+        backwards: false,
+        before: 0.0,
+    };
+    let ellipse = Some(Extruded {
+        against: false,
+        squash: 0.6,
+    });
+    for (profile, extruded) in [
+        // Both sheets of a torus that crosses itself.
+        (Profile::circle(0.5, 1.5, 0.7, false), None),
+        (Profile::circle(-0.6, 1.5, 0.3, false), None),
+        (Profile::circle(-0.6, 1.5, 0.3, true), None),
+        (line(1.0, 1.6), None),
+        (Profile::Spline, None),
+        (line(1.4, 1.4), ellipse),
+    ] {
+        let turned = Turned {
+            profile,
+            from: 0.0,
+            to: 1.6,
+            down: false,
+            degrees: false,
+            form: Form::Absent,
+            extruded,
+        };
+        println!("{turned:?}");
+        let (topo, solid) = import(&against_its_profile(&turned_solid(turned)));
+        assert_volume(&topo, solid, volume(&turned));
+        assert_watertight(&topo, solid);
+    }
+}
+
+/// The exact surface that stands in for the inner sheet of a torus costs the
+/// import's geometry budget no more than the torus does.
+#[test]
+fn the_inner_sheet_of_a_torus_costs_no_more_geometry() {
+    let [outer, inner] = [0.5, -0.6].map(|across| {
+        geometry_items(&turned_solid(Turned {
+            profile: Profile::circle(across, 1.5, 0.3, false),
+            from: 0.0,
+            to: TAU,
+            down: false,
+            degrees: false,
+            form: Form::Absent,
+            extruded: None,
+        }))
+    });
+    assert_eq!(outer, inner);
 }
 
 /// What the reader says to `turned` with `from` replaced by `to` in its text.

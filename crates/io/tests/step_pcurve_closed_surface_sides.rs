@@ -20,9 +20,8 @@ mod step_text;
 
 use std::f64::consts::{PI, TAU};
 
-use remus_io::limits::ImportLimits;
+use remus_io::step::read_step_with_report;
 use remus_io::step::writer::write_step;
-use remus_io::step::{read_step_with_limits, read_step_with_report};
 use remus_math::mat::Mat4;
 use remus_operations::measure::solid_volume;
 use remus_operations::tessellate::{
@@ -33,7 +32,7 @@ use remus_topology::Topology;
 use remus_topology::explorer::solid_faces;
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
-use step_text::Step;
+use step_text::{Step, geometry_items};
 
 const HEIGHT: f64 = 2.0;
 /// Height of the profile's control polygon: each half, a cubic over
@@ -325,19 +324,6 @@ fn a_closed_spline_wall_binds_each_use_on_its_own_side() {
         assert_wall_joins(&again, reread, None);
         assert_solid(&again, reread, volume);
     }
-}
-
-/// The fewest geometry items a budget has to allow for `step` to import.
-fn geometry_items(step: &str) -> usize {
-    (1..2000)
-        .find(|&max_model_entities| {
-            let limits = ImportLimits {
-                max_model_entities,
-                ..ImportLimits::default()
-            };
-            read_step_with_limits(step, &mut Topology::new(), limits).is_ok()
-        })
-        .unwrap()
 }
 
 /// Giving a seam's two uses each other's pcurves builds nothing: a file that

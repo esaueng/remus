@@ -3,6 +3,7 @@
 use std::f64::consts::{PI, TAU};
 
 use remus_math::curves2d::{Circle2D, Curve2D, Ellipse2D, Line2D, NurbsCurve2D};
+use remus_math::nurbs::NurbsSurface;
 use remus_math::surfaces::ConicalSurface;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point2, Point3, Vec2, Vec3};
@@ -59,6 +60,59 @@ impl ConicArcs {
     }
 }
 
+/// How far `surface` moves at most per unit of `u` and of `v`, from its
+/// control net.
+///
+/// A B-spline `Σ Nᵢ wᵢ Pᵢ / w` moves by `Σ Nᵢ' (wᵢ (Pᵢ - S)) / w`: each leg
+/// of the net adds its own length, and its weights' difference times the
+/// distance to the surface, over the leg's knots.
+pub(super) fn surface_speeds(surface: &NurbsSurface) -> (f64, f64) {
+    let (net, weights) = (surface.control_points(), surface.weights());
+    let far = |axis: usize| {
+        let values = net.iter().flatten().map(|point| point.0[axis]);
+        let ends = values.fold((f64::INFINITY, f64::NEG_INFINITY), |ends, value| {
+            (ends.0.min(value), ends.1.max(value))
+        });
+        ends.1 - ends.0
+    };
+    let across = far(0).hypot(far(1)).hypot(far(2));
+    let lightest = weights
+        .iter()
+        .flatten()
+        .fold(f64::INFINITY, |least, &weight| least.min(weight));
+    let leg = |(i, j): (usize, usize), (k, l): (usize, usize)| {
+        let (from, to) = (weights[i][j], weights[k][l]);
+        let length = (net[k][l] - net[i][j]).length();
+        ((to - from).abs().mul_add(across, to * length)) / lightest
+    };
+    let speed = |knots: &[f64], degree: usize, at: usize, leg: f64| {
+        let span = knots[at + degree + 1] - knots[at + 1];
+        if span > 0.0 {
+            degree as f64 * leg / span
+        } else {
+            0.0
+        }
+    };
+    let mut speeds = (0.0_f64, 0.0_f64);
+    for (i, row) in net.iter().enumerate() {
+        for j in 0..row.len() {
+            if i + 1 < net.len() {
+                let leg = leg((i, j), (i + 1, j));
+                speeds.0 = speeds
+                    .0
+                    .max(speed(surface.knots_u(), surface.degree_u(), i, leg));
+            }
+            if j + 1 < row.len() {
+                let leg = leg((i, j), (i, j + 1));
+                speeds.1 = speeds
+                    .1
+                    .max(speed(surface.knots_v(), surface.degree_v(), j, leg));
+            }
+        }
+    }
+    speeds
+}
+
 /// The parameters of a swept B-spline surface that are angles in the file
 /// and [`ConicArcs`] in the kernel: the turn of a revolved curve, and the
 /// parameter of a swept conic.
@@ -72,12 +126,18 @@ pub(super) struct ConicTurns {
     pub(super) angle: f64,
     /// For `u` and `v`, `None` for a parameter the two share.
     pub(super) arcs: (Option<ConicArcs>, Option<ConicArcs>),
+    /// How far `u` and `v` may move, in the kernel's parameters, before the
+    /// surface can move by the kernel's tolerance: a pcurve that strays from
+    /// a parameter line by no more is on it.
+    pub(super) still: (f64, f64),
+    /// The largest `u` and `v` of the surface, either sign, as the file
+    /// states them.
+    pub(super) extent: (f64, f64),
 }
 
 impl ConicTurns {
-    /// How far a file may stray from a parameter line, or from a whole
-    /// turn, and be on it: the rounding of its text, as a share of the
-    /// value's own size where that is over one.
+    /// How far a value may be off a whole turn and be on it: the rounding of
+    /// the file's text.
     const FLAT: f64 = 1e-12;
 
     fn parameter(self, value: f64, arcs: Option<ConicArcs>) -> f64 {
@@ -101,6 +161,9 @@ impl ConicTurns {
     }
 
     /// `curve` over its declared `range` on the kernel's parameters.
+    ///
+    /// Only the part inside a declared range has to run along a parameter:
+    /// a file may trim a longer spline.
     pub(super) fn curve(
         self,
         curve: &Curve2D,
@@ -116,14 +179,13 @@ impl ConicTurns {
         let invalid = |error| IoError::ParseError {
             reason: format!("PCURVE #{pcurve_ref} on a swept surface: {error}"),
         };
-        // The parameter a curve runs along: it moves by `along` and starts
-        // at `from`.
-        let runs_along_u = |along: Vec2, from: Point2| {
-            let still = |along: f64, from: f64| along.abs() <= Self::FLAT * from.abs().max(1.0);
-            match (still(along.x(), from.x()), still(along.y(), from.y())) {
-                (false, true) => Some(true),
-                (true, false) => Some(false),
-                _ => None,
+        // Whether the kernel's `at` is on the parameter line through `from`.
+        let on_line = |at: Point2, from: Point2, along_u: bool| {
+            let off = at - from;
+            if along_u {
+                off.y().abs() <= self.still.1
+            } else {
+                off.x().abs() <= self.still.0
             }
         };
         let is_turn = |along_u: bool| {
@@ -135,13 +197,22 @@ impl ConicTurns {
         };
         match curve {
             Curve2D::Line(line) => {
-                let along_u =
-                    runs_along_u(line.direction(), Point2::new(0.0, 0.0)).ok_or_else(refuse)?;
-                let ahead = if along_u {
-                    line.direction().x().signum()
+                let toward = line.direction();
+                let along_u = toward.x().abs() > toward.y().abs();
+                let (ahead, reach) = if along_u {
+                    (toward.x(), line.origin().x().abs() + self.extent.0)
                 } else {
-                    line.direction().y().signum()
+                    (toward.y(), line.origin().y().abs() + self.extent.1)
                 };
+                let ahead = ahead.signum();
+                // From wherever the line starts to either end of the surface.
+                let from = self.point(line.origin());
+                if ![-reach, reach]
+                    .iter()
+                    .all(|&t| on_line(self.point(line.evaluate(t)), from, along_u))
+                {
+                    return Err(refuse());
+                }
                 let direction = if along_u {
                     Vec2::new(ahead, 0.0)
                 } else {
@@ -160,22 +231,39 @@ impl ConicTurns {
                 Ok((Curve2D::Line(line), range))
             }
             Curve2D::Nurbs(spline) => {
+                let (first, last) = spline.domain();
+                let used = range.map_or((first, last), |(from, to)| {
+                    (from.min(to).max(first), from.max(to).min(last))
+                });
+                // The poles that shape the used part, and so hold it.
+                let (degree, knots) = (spline.degree(), spline.knots());
                 let points = spline.control_points();
-                let across = points.iter().fold((0.0_f64, 0.0_f64), |across, at| {
-                    let off = *at - points[0];
+                let poles: Vec<_> = (0..points.len())
+                    .filter(|&i| knots[i] < used.1 && knots[i + degree + 1] > used.0)
+                    .map(|i| points[i])
+                    .collect();
+                let across = poles.iter().fold((0.0_f64, 0.0_f64), |across, at| {
+                    let off = *at - poles[0];
                     (across.0.max(off.x().abs()), across.1.max(off.y().abs()))
                 });
-                let along_u =
-                    runs_along_u(Vec2::new(across.0, across.1), points[0]).ok_or_else(refuse)?;
+                let along_u = across.0 > across.1;
+                let ends = [used.0, used.1].map(|t| self.point(spline.evaluate(t)));
+                if poles.is_empty()
+                    || !poles
+                        .iter()
+                        .all(|&at| on_line(self.point(at), ends[0], along_u))
+                {
+                    return Err(refuse());
+                }
                 if !is_turn(along_u) {
                     let points = points.iter().map(|at| self.point(*at)).collect();
-                    let (knots, weights) = (spline.knots().to_vec(), spline.weights().to_vec());
-                    let spline = NurbsCurve2D::new(spline.degree(), knots, points, weights)
-                        .map_err(invalid)?;
+                    let (knots, weights) = (knots.to_vec(), spline.weights().to_vec());
+                    let spline =
+                        NurbsCurve2D::new(degree, knots, points, weights).map_err(invalid)?;
                     return Ok((Curve2D::Nurbs(spline), range));
                 }
                 // One that turns back would trace more than its ends' line.
-                let ahead = points.windows(2).fold((true, true), |ahead, pair| {
+                let ahead = poles.windows(2).fold((true, true), |ahead, pair| {
                     let step = pair[1] - pair[0];
                     let step = if along_u { step.x() } else { step.y() };
                     (ahead.0 && step >= 0.0, ahead.1 && step <= 0.0)
@@ -183,14 +271,12 @@ impl ConicTurns {
                 if !(ahead.0 || ahead.1) {
                     return Err(refuse());
                 }
-                // A line keeps the spline's ends: an edge may use a part of
+                // A line keeps the used part's ends: an edge may use less of
                 // it, never more.
-                let (first, last) = spline.domain();
-                let ends = [first, last].map(|t| self.point(spline.evaluate(t)));
                 let length = (ends[1] - ends[0]).length();
-                let range = range.map(|(first, last)| {
+                let range = range.map(|(from, to)| {
                     let at = |t| (self.point(spline.evaluate(t)) - ends[0]).length();
-                    (at(first), at(last))
+                    (at(from), at(to))
                 });
                 let knots = vec![0.0, 0.0, length, length];
                 let line =
@@ -686,5 +772,132 @@ mod tests {
         let trace = AffineTrace::of(&line, (0.0, 1.0)).unwrap();
         assert_eq!(trace.construction(), None);
         assert!(matches!(trace.into_curve(), Some(Curve2D::Line(_))));
+    }
+
+    /// From the axis out and back.
+    const ARCH: [(f64, f64, f64); 3] = [(0.0, 0.0, 1.0), (30.0, 2.0, 0.5), (0.0, 3.0, 1.0)];
+
+    /// A quadratic profile, turned: its poles as radius, height and weight.
+    fn turned(profile: [(f64, f64, f64); 3]) -> NurbsSurface {
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let ring = [
+            (1.0, 0.0),
+            (1.0, 1.0),
+            (0.0, 1.0),
+            (-1.0, 1.0),
+            (-1.0, 0.0),
+            (-1.0, -1.0),
+            (0.0, -1.0),
+            (1.0, -1.0),
+            (1.0, 0.0),
+        ];
+        let poles = ring.map(|(x, y)| profile.map(|(r, z, _)| Point3::new(r * x, r * y, z)));
+        let weights = [1.0, half, 1.0, half, 1.0, half, 1.0, half, 1.0];
+        NurbsSurface::new(
+            2,
+            2,
+            vec![
+                0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+            ],
+            vec![0.0, 0.0, 0.0, 2.0, 2.0, 2.0],
+            poles.iter().map(|row| row.to_vec()).collect(),
+            weights
+                .iter()
+                .map(|w| profile.iter().map(|at| w * at.2).collect())
+                .collect(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_surface_is_nowhere_faster_than_its_net_says() {
+        for profile in [
+            ARCH,
+            // Pulled towards its middle pole, it leaves it at its end faster
+            // than the net's legs are long.
+            [(30.0, 2.0, 1.0), (30.0, 2.5, 8.0), (0.0, 3.0, 1.0)],
+        ] {
+            let surface = turned(profile);
+            let speeds = surface_speeds(&surface);
+            let mut fastest = (0.0_f64, 0.0_f64);
+            for i in 0..200 {
+                for j in 0..=50 {
+                    let (u, v) = (f64::from(i) / 200.0, f64::from(j) / 25.0);
+                    let at = surface.evaluate(u, v);
+                    let speed = |to: Point3| (to - at).length() / 1e-6;
+                    fastest.0 = fastest.0.max(speed(surface.evaluate(u + 1e-6, v)));
+                    let v = if j == 50 { v - 1e-6 } else { v + 1e-6 };
+                    fastest.1 = fastest.1.max(speed(surface.evaluate(u, v)));
+                }
+            }
+            // A bound, and not a useless one.
+            for (fastest, bound) in [(fastest.0, speeds.0), (fastest.1, speeds.1)] {
+                assert!(
+                    fastest <= bound && bound <= 100.0 * fastest,
+                    "{fastest} {bound}"
+                );
+            }
+        }
+    }
+
+    /// What counts as on a parameter line is a distance on the surface: not
+    /// a share of the number, which whole turns make as large as they like,
+    /// and not measured where the surface does not move, as on the axis.
+    #[test]
+    fn a_pcurve_off_a_parameter_line_has_no_counterpart() {
+        let speeds = surface_speeds(&turned(ARCH));
+        let turns = |count: f64| ConicTurns {
+            angle: 1.0,
+            arcs: (
+                Some(ConicArcs {
+                    start: count * TAU,
+                    step: 0.5 * PI,
+                }),
+                None,
+            ),
+            still: (1e-7 / speeds.0, 1e-7 / speeds.1),
+            extent: ((count.abs() + 1.0) * TAU, 2.0),
+        };
+        let bent = |u: f64, off: f64, last: f64| {
+            let poles = vec![
+                Point2::new(u, 0.0),
+                Point2::new(u + off, 1.0),
+                Point2::new(u + last, 2.0),
+            ];
+            let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+            Curve2D::Nurbs(NurbsCurve2D::new(2, knots, poles, vec![1.0; 3]).unwrap())
+        };
+        for count in [0.0, 1e6] {
+            let turns = turns(count);
+            let u = count * TAU + 0.5;
+            assert!(turns.curve(&bent(u, 0.0, 0.0), None, 1).is_ok());
+            assert!(turns.curve(&bent(u, 5e-6, 0.0), None, 1).is_err());
+            // From the axis to the axis.
+            assert!(turns.curve(&bent(u, 0.5, 1.0), None, 1).is_err());
+        }
+        // As far off as the surface moves by the tolerance, and no farther.
+        let turns_0 = turns(0.0);
+        let parallel = |off: f64| {
+            let poles = [(0.1, 1.0), (0.6, 1.0 + off), (1.1, 1.0)];
+            let poles = poles.map(|(u, v)| Point2::new(u, v)).to_vec();
+            let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+            Curve2D::Nurbs(NurbsCurve2D::new(2, knots, poles, vec![1.0; 3]).unwrap())
+        };
+        for (share, on) in [(0.9, true), (1.1, false)] {
+            let off = parallel(share * turns_0.still.1);
+            assert_eq!(turns_0.curve(&off, None, 1).is_ok(), on);
+        }
+        // A radian is less than one of the kernel's parameter, and more than
+        // a tenth.
+        for (share, on) in [(1.0, true), (10.0, false)] {
+            let off = bent(0.5, share * turns_0.still.0, 0.0);
+            assert_eq!(turns_0.curve(&off, None, 1).is_ok(), on);
+        }
+        // Noise of a file's text on a line, near its start and far from it.
+        for (v, on) in [(-1.0, true), (-1e9, false)] {
+            let toward = Vec2::new(1e-14, 1.0);
+            let line = Curve2D::Line(Line2D::new(Point2::new(0.5, v), toward).unwrap());
+            assert_eq!(turns_0.curve(&line, None, 1).is_ok(), on);
+        }
     }
 }

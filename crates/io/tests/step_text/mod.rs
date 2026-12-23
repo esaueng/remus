@@ -4,6 +4,10 @@
 
 use std::fmt::Write as _;
 
+use remus_io::limits::ImportLimits;
+use remus_io::step::read_step_with_limits;
+use remus_topology::Topology;
+
 const fn flag(on: bool) -> &'static str {
     if on { ".T." } else { ".F." }
 }
@@ -165,4 +169,17 @@ FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n{}ENDSEC;\nEND-ISO-10303-21
             self.data
         )
     }
+}
+
+/// The fewest geometry items a budget has to allow for `step` to import.
+pub fn geometry_items(step: &str) -> usize {
+    (1..2000)
+        .find(|&max_model_entities| {
+            let limits = ImportLimits {
+                max_model_entities,
+                ..ImportLimits::default()
+            };
+            read_step_with_limits(step, &mut Topology::new(), limits).is_ok()
+        })
+        .unwrap()
 }

@@ -36,7 +36,8 @@ mod derived_pcurve;
 mod extrusion_extent;
 use super::pcurve_chart::{
     AffineTrace, ConicArcs, ConicTurns, PcurveTransform, affine_pcurve_line,
-    cone_line_follows_edge, cone_offset, cone_uv, cone_vertex_uvs, transform_curve2d,
+    cone_line_follows_edge, cone_offset, cone_uv, cone_vertex_uvs, surface_speeds,
+    transform_curve2d,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod facets;
@@ -8098,17 +8099,6 @@ impl<'a> StepBuilder<'a> {
             return Ok(surface);
         }
 
-        self.revolve_exactly(profile, axis_pt, axis, surface_ref)
-    }
-
-    /// The exact B-spline surface a bounded profile sweeps round the axis.
-    fn revolve_exactly(
-        &self,
-        profile: SweptProfile,
-        axis_pt: Point3,
-        axis: Vec3,
-        surface_ref: u64,
-    ) -> Result<FaceSurface, IoError> {
         let generatrix = profile
             .into_nurbs()
             .map_err(|e| IoError::ParseError {
@@ -8709,15 +8699,17 @@ impl<'a> StepBuilder<'a> {
         if !matches!(
             self.get_entity(surface_ref)?.kind,
             EntityKind::SurfaceOfRevolution | EntityKind::SurfaceOfLinearExtrusion
-        ) || !matches!(
-            surface,
-            FaceSurface::Cylinder(_) | FaceSurface::Cone(_) | FaceSurface::Torus(_)
-        ) {
+        ) || matches!(surface, FaceSurface::Sphere(_) | FaceSurface::Plane { .. })
+        {
             return Ok(false);
         }
         let Some((basis, reversed)) = self.swept_basis(surface_ref)? else {
             return Ok(false);
         };
+        // The exact surface runs along the profile's basis curve.
+        if matches!(surface, FaceSurface::Nurbs(_)) {
+            return Ok(reversed);
+        }
         // No other profile sweeps an analytic surface, and these two cost
         // none of the geometry budget to read again.
         if !matches!(self.get_entity(basis)?.kind.as_str(), "LINE" | "CIRCLE") {
@@ -8749,6 +8741,9 @@ impl<'a> StepBuilder<'a> {
                         })
                         .sum();
                     if nearer_inner > SWEEP_LENGTH_EPS {
+                        // Nine by nine poles, and one a face at most, so the
+                        // file's own faces bound it: like the torus it stands
+                        // in for, it is not charged to the geometry budget.
                         let (out, normal) = (torus.x_axis(), circle.normal());
                         let sheet = spindle_meridian(
                             circle.center(),
@@ -8756,12 +8751,12 @@ impl<'a> StepBuilder<'a> {
                             minor,
                             spindle_sheet(major, minor, false),
                         )
+                        .and_then(|sheet| revolve_nurbs(&sheet, center, axis))
                         .map_err(|e| IoError::ParseError {
                             reason: format!("SURFACE_OF_REVOLUTION #{surface_ref}: {e}"),
                         })?;
-                        let profile = SweptProfile::Nurbs(sheet);
-                        *surface = self.revolve_exactly(profile, center, axis, surface_ref)?;
-                        return Ok(false);
+                        *surface = FaceSurface::Nurbs(sheet);
+                        return Ok(reversed);
                     }
                 }
                 circle.normal().dot(torus.x_axis().cross(torus.z_axis()))
@@ -8783,8 +8778,6 @@ impl<'a> StepBuilder<'a> {
         face_id: remus_topology::face::FaceId,
         refs: impl Iterator<Item = u64>,
     ) -> Result<Option<ConicTurns>, IoError> {
-        /// How far along a line of unknown extent to look, in radians.
-        const AHEAD: f64 = 1e-3;
         let kind = self.get_entity(surface_ref)?.kind;
         let revolved = kind == EntityKind::SurfaceOfRevolution;
         let FaceSurface::Nurbs(nurbs) = self.topo.face(face_id)?.surface() else {
@@ -8837,10 +8830,12 @@ impl<'a> StepBuilder<'a> {
         let angle = self.units.angle;
         let none = (f64::INFINITY, f64::NEG_INFINITY);
         let mut spans = (none, none);
-        let mut see = |at: Point2| {
-            let grow = |span: &mut (f64, f64), at: f64| *span = (span.0.min(at), span.1.max(at));
-            grow(&mut spans.0, at.x());
-            grow(&mut spans.1, at.y());
+        let mut see = |u: Option<f64>, v: Option<f64>| {
+            let grow = |span: &mut (f64, f64), at: Option<f64>| {
+                *span = at.map_or(*span, |at| (span.0.min(at), span.1.max(at)));
+            };
+            grow(&mut spans.0, u);
+            grow(&mut spans.1, v);
         };
         let spent = (
             self.constructed_geometry_items.get(),
@@ -8850,19 +8845,28 @@ impl<'a> StepBuilder<'a> {
             let raw = self.build_curve2d_at(self.pcurve_item(pcurve_ref, surface_ref)?, 0)?;
             match (&raw.curve, raw.range, raw.anchors) {
                 (_, _, Some((start, end))) => {
-                    see(start);
-                    see(end);
+                    see(Some(start.x()), Some(start.y()));
+                    see(Some(end.x()), Some(end.y()));
                 }
                 (curve, Some((first, last)), None) => {
-                    see(curve.evaluate(first));
-                    see(curve.evaluate(last));
+                    for at in [first, last].map(|t| curve.evaluate(t)) {
+                        see(Some(at.x()), Some(at.y()));
+                    }
                 }
+                // It goes on for ever, and starts anywhere: only the value it
+                // keeps tells where the face is.
                 (Curve2D::Line(line), None, None) => {
-                    see(line.origin());
-                    see(line.evaluate(AHEAD / angle));
+                    let (toward, at) = (line.direction(), line.origin());
+                    if toward.x().abs() > toward.y().abs() {
+                        see(None, Some(at.y()));
+                    } else {
+                        see(Some(at.x()), None);
+                    }
                 }
                 (Curve2D::Nurbs(spline), None, None) => {
-                    spline.control_points().iter().copied().for_each(&mut see);
+                    for at in spline.control_points() {
+                        see(Some(at.x()), Some(at.y()));
+                    }
                 }
                 (Curve2D::Circle(_) | Curve2D::Ellipse(_), None, None) => {}
             }
@@ -8884,11 +8888,25 @@ impl<'a> StepBuilder<'a> {
                 ..arcs
             }
         };
+        let arcs = (
+            arcs.0.map(|arcs| around(arcs, spans.0)),
+            arcs.1.map(|arcs| around(arcs, spans.1)),
+        );
+        let speeds = surface_speeds(nurbs);
+        let still = |speed: f64| Tolerance::new().linear / speed;
+        let extent = |arcs: Option<ConicArcs>, (low, high): (f64, f64)| {
+            arcs.map_or_else(
+                || low.abs().max(high.abs()),
+                |arcs| (arcs.start.abs() + 4.0 * arcs.step) / angle,
+            )
+        };
         Ok(Some(ConicTurns {
             angle,
-            arcs: (
-                arcs.0.map(|arcs| around(arcs, spans.0)),
-                arcs.1.map(|arcs| around(arcs, spans.1)),
+            arcs,
+            still: (still(speeds.0), still(speeds.1)),
+            extent: (
+                extent(arcs.0, nurbs.domain_u()),
+                extent(arcs.1, nurbs.domain_v()),
             ),
         }))
     }
