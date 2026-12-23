@@ -4607,7 +4607,9 @@ fn wall_angular_run(
                 if !edge_is_iso_v_parallel(topo, edge, surface) {
                     return None;
                 }
-                turn_between(angle(from), angle(to), edge.strict_domain().ok()?, |t| {
+                let vertices = (angle(from), angle(to));
+                let apart = linear / from.length();
+                turn_between(vertices, edge.strict_domain().ok()?, apart, |t| {
                     angle(across(edge.curve().evaluate_with_endpoints(t, start, end)))
                 })?
             }

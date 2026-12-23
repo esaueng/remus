@@ -459,32 +459,37 @@ fn sample_edge_curve(
     }
 }
 
-/// How far an edge turns about an axis, signed, on its way from the angle
-/// `from` to the angle `to`. The edge runs over `domain`, never turns back and
-/// makes less than one turn. `None` where its ends are so close together that
-/// they do not tell a short arc from nearly a whole turn.
+/// How far an edge turns about an axis, signed, between the angles of its two
+/// `vertices`. The edge runs over `domain`, never turns back and makes less
+/// than one turn. `None` where its ends are within `apart` of each other, so
+/// that they do not tell a short arc from nearly a whole turn.
 ///
 /// The ends leave only the way round open. They part the turn into two arcs,
 /// and any point between them lies on the one the edge takes. Where the middle
 /// is still at an end, because the speed is uneven, the search goes on in the
 /// half that has the rest of the run. So the cost does not grow with the knots.
+///
+/// The way round comes from the curve alone. A vertex may be a tolerance off
+/// the end of its curve, and a short edge's middle is then not between them.
 pub(super) fn turn_between(
-    from: f64,
-    to: f64,
+    vertices: (f64, f64),
     domain: (f64, f64),
+    apart: f64,
     mut angle_at: impl FnMut(f64) -> f64,
 ) -> Option<f64> {
     use std::f64::consts::TAU;
     /// Halvings that take any domain down to neighbouring numbers.
     const HALVINGS: u32 = 64;
-    const APART: f64 = 1e-9;
-    let ahead = (to - from).rem_euclid(TAU);
-    // Far enough from both ends to be on neither, whatever the rounding.
-    let margin = ahead.min(TAU - ahead) / 4.0;
-    if margin.is_nan() || margin < APART {
+    let (mut near, mut far) = domain;
+    let from = angle_at(near);
+    let ahead = (angle_at(far) - from).rem_euclid(TAU);
+    let shorter = ahead.min(TAU - ahead);
+    if shorter.is_nan() || shorter < apart {
         return None;
     }
-    let (mut near, mut far) = domain;
+    // Far enough from both ends to be on neither, whatever the rounding.
+    let margin = shorter / 4.0;
+    let mut turn = None;
     for _ in 0..HALVINGS {
         let middle = f64::midpoint(near, far);
         let turned = (angle_at(middle) - from).rem_euclid(TAU);
@@ -492,15 +497,17 @@ pub(super) fn turn_between(
             near = middle;
         } else if (turned - ahead).abs() < margin {
             far = middle;
-        } else if turned < ahead {
-            return Some(ahead);
-        } else if turned > ahead {
-            return Some(ahead - TAU);
         } else {
-            return None; // not a number
+            if turned < ahead {
+                turn = Some(ahead);
+            } else if turned > ahead {
+                turn = Some(ahead - TAU);
+            }
+            break;
         }
     }
-    None
+    let between = vertices.1 - vertices.0;
+    turn.map(|turn| ((turn - between) / TAU).round().mul_add(TAU, between))
 }
 
 /// Compute the angular range `(u_start, u_end)` from a set of projected u values.
@@ -697,13 +704,38 @@ mod tests {
                         let angle = |s: f64| (start.to_radians() + run * s).rem_euclid(TAU);
                         for domain in [(0.0, 1.0), (5.0, 2.0)] {
                             let mut read = 0;
-                            let got = turn_between(angle(0.0), angle(1.0), domain, |t| {
+                            let got = turn_between((angle(0.0), angle(1.0)), domain, 1e-9, |t| {
                                 read += 1;
                                 angle(pace((t - domain.0) / (domain.1 - domain.0)))
                             });
                             let what = format!("pace {at}, {turn} from {start}, {sign}: {got:?}");
                             assert!(got.is_some_and(|got| (got - run).abs() < 1e-12), "{what}");
-                            assert!(read <= *most, "{what} took {read} points");
+                            assert!(read <= *most + 2, "{what} took {read} points");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A vertex may be a tolerance off its curve. On an arc not much longer
+    /// than that, the curve's middle is then not between its vertices.
+    #[test]
+    fn a_short_arc_keeps_its_way_round_with_its_vertices_off_its_ends() {
+        for radius in [1.0_f64, 10.0, 1e3, 1e6] {
+            let tolerance = 1e-7 / radius;
+            for length in [1.5, 2.5, 10.0] {
+                for sign in [1.0, -1.0] {
+                    let run = sign * length * tolerance;
+                    for gap in [run, run - sign * TAU] {
+                        for (a, b) in [(0.0, 0.0), (0.9, -0.5), (0.9, 0.9), (-0.9, 0.9)] {
+                            let vertices = (a * tolerance, run + b * tolerance);
+                            let got = turn_between(vertices, (0.0, 1.0), tolerance, |t| {
+                                (gap * t).rem_euclid(TAU)
+                            });
+                            let want = gap + (b - a) * tolerance;
+                            let what = format!("{gap} at {radius}, {a} and {b} off: {got:?}");
+                            assert!(got.is_some_and(|got| (got - want).abs() < 1e-14), "{what}");
                         }
                     }
                 }
@@ -714,9 +746,12 @@ mod tests {
     /// Ends that meet do not tell a point from a whole turn.
     #[test]
     fn a_turn_between_ends_that_meet_is_not_read() {
-        assert_eq!(turn_between(1.0, 1.0, (0.0, 1.0), |t| 1.0 + t * TAU), None);
-        assert_eq!(turn_between(1.0, 1.0 + 1e-12, (0.0, 1.0), |_| 1.0), None);
-        assert_eq!(turn_between(1.0, f64::NAN, (0.0, 1.0), |t| t), None);
-        assert_eq!(turn_between(1.0, 2.0, (0.0, 1.0), |_| f64::NAN), None);
+        let read = |angle: fn(f64) -> f64| turn_between((1.0, 1.0), (0.0, 1.0), 1e-9, angle);
+        assert_eq!(read(|_| 1.0), None);
+        assert_eq!(read(|t| 1.0 + t * TAU), None);
+        assert_eq!(read(|t| 1.0 + t * (TAU - 1e-12)), None);
+        assert_eq!(read(|_| f64::NAN), None);
+        let broken = |t: f64| if t > 0.0 && t < 1.0 { f64::NAN } else { t };
+        assert_eq!(read(broken), None);
     }
 }
