@@ -104,6 +104,8 @@ struct Sum {
     /// How far out the numbers reach that the points come from.
     reach: f64,
     doubt: f64,
+    /// How many spans of splines were read in halves.
+    halvings: usize,
 }
 
 impl Sum {
@@ -115,6 +117,7 @@ impl Sum {
             length: 0.0,
             reach: 0.0,
             doubt: 0.0,
+            halvings: 0,
         }
     }
 
@@ -167,9 +170,9 @@ impl Sum {
 
     /// The spans of a spline from `t0` to `t1`; its length there.
     ///
-    /// A span the rule does not read to the loop's own tolerance is read in
-    /// halves: weights far apart crowd most of an arc into a little of its
-    /// parameter.
+    /// A span the rule does not read to the loop's own tolerance, or as far as
+    /// its numbers tell, is read in halves: weights far apart crowd most of an
+    /// arc into a little of its parameter.
     fn along_spline(&mut self, spline: &NurbsCurve, t0: f64, t1: f64) -> f64 {
         let (low, high) = (t0.min(t1), t0.max(t1));
         let mut stops = vec![low];
@@ -184,9 +187,10 @@ impl Sum {
         }
         let rule = gauss_kronrod_points(7);
         let spans = stops.windows(2).rev();
-        let mut left: Vec<_> = spans.map(|span| (span[0], span[1], 0)).collect();
+        let mut left: Vec<_> = spans.map(|span| (span[0], span[1])).collect();
+        let most = self.halvings + MOST_HALVINGS;
         let mut length = 0.0;
-        while let Some((start, end, halved)) = left.pop() {
+        while let Some((start, end)) = left.pop() {
             let (half, middle) = (0.5 * (end - start), 0.5 * (start + end));
             let from = spline.evaluate(start) - ORIGIN;
             let (mut fine, mut coarse, mut run) = (NOTHING, NOTHING, 0.0);
@@ -200,9 +204,10 @@ impl Sum {
                 run += along.length() * half.abs() * node.w;
             }
             let doubt = 0.5 * (fine - coarse).length();
-            if doubt > Tolerance::new().linear * run && halved < MOST_HALVINGS {
-                left.push((middle, end, halved + 1));
-                left.push((start, middle, halved + 1));
+            if doubt > self.slack(from.length()) * run && self.halvings < most {
+                self.halvings += 1;
+                left.push((middle, end));
+                left.push((start, middle));
                 continue;
             }
             self.go_to(spline.evaluate(end));
@@ -213,18 +218,23 @@ impl Sum {
         length
     }
 
+    /// How far off a curve may be whose numbers reach `reach`.
+    fn slack(&self, reach: f64) -> f64 {
+        let reach = self.reach.max(reach);
+        16.0f64.mul_add(f64::EPSILON * reach, Tolerance::new().linear)
+    }
+
     fn close(self) -> LoopArea {
-        let off = 16.0f64.mul_add(f64::EPSILON * self.reach, Tolerance::new().linear);
         LoopArea {
             vector: self.twice * 0.5,
-            doubt: self.length.mul_add(off, self.doubt),
+            doubt: self.length.mul_add(self.slack(0.0), self.doubt),
         }
     }
 }
 
-/// How often a span of a spline is halved to read its area: enough for one
-/// whose weights leave all of its arc in a thousandth of it.
-const MOST_HALVINGS: u32 = 16;
+/// How many spans of one spline are halved at most to read its area. An arc
+/// whose ends weigh a hundred million to one needs 14.
+const MOST_HALVINGS: usize = 64;
 
 const ORIGIN: Point3 = Point3::new(0.0, 0.0, 0.0);
 const NOTHING: Vec3 = Vec3::new(0.0, 0.0, 0.0);
@@ -500,6 +510,33 @@ mod tests {
                 assert!((along - want).abs() < 1e-3, "{heavy}: {along} for {want}");
                 assert!(area.doubt < 1e-2, "{heavy}: {}", area.doubt);
                 assert_eq!(area.turns_left_about(UP), Some(!back), "{heavy}");
+            }
+        }
+    }
+
+    /// An arc is halved only for its weights: where it lies far out, its spans
+    /// disagree by their rounding, and no halving mends that.
+    #[test]
+    fn an_arc_is_halved_for_its_weights_and_not_for_its_place() {
+        let [from, to] = [-1.2_f64, 1.0];
+        let far = Vec3::new(2e10, -1.46e10, 3.4e9);
+        for reach in [0.0, 1e-4, 1e-2, 1.0] {
+            for (heavy, most) in [(1.0, 1), (16.0, 4), (1e8, 16)] {
+                let EdgeCurve::NurbsCurve(arc) = heavy_arc(1000.0, from, to, heavy) else {
+                    unreachable!()
+                };
+                let poles = arc.control_points().iter().map(|p| *p + far * reach);
+                let arc = NurbsCurve::new(
+                    2,
+                    arc.knots().to_vec(),
+                    poles.collect(),
+                    arc.weights().to_vec(),
+                )
+                .unwrap();
+                let mut sum = Sum::new();
+                sum.go_to(arc.evaluate(0.0));
+                sum.along_spline(&arc, 0.0, 1.0);
+                assert!(sum.halvings <= most, "{reach}, {heavy}: {}", sum.halvings);
             }
         }
     }
