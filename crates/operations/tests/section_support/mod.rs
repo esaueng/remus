@@ -400,11 +400,23 @@ pub fn probes(case: &Case) -> Vec<(P, f64, bool)> {
     probes
 }
 
+/// How densely [`check_blend`] reads the material of its results.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Probing {
+    /// Every probe at every scale and placement, against a fine mesh.
+    Dense,
+    /// Every probe on the part as drawn and every ninth elsewhere, against a
+    /// mesh five times coarser: a quarter of the probes' clearance. For
+    /// families that build each case through several calls.
+    Thinned,
+}
+
 /// Hold `blend` to the outline worked out by hand, at three scales and every
 /// placement: volume, material, soundness, the input and the face record.
 /// `blend` is given the scale and the placement, `left_out` its name.
 pub fn check_blend(
     case: &Case,
+    probing: Probing,
     blend: impl Fn(
         &mut Topology,
         SolidId,
@@ -458,15 +470,17 @@ pub fn check_blend(
                 (volume - expected).abs() <= loose * size,
                 "{label}: volume {volume} against {expected}"
             );
-            // Every probe on the part as drawn, and every ninth elsewhere.
             let drawn = scale.to_bits() == 1.0_f64.to_bits() && place == "as drawn";
-            let step = if drawn { 1 } else { 9 };
+            let (step, mesh) = match probing {
+                Probing::Dense => (1, 1e-3),
+                Probing::Thinned => (if drawn { 1 } else { 9 }, 5e-3),
+            };
             let probes: Vec<_> = probes.iter().step_by(step).collect();
             let points: Vec<Point3> = probes
                 .iter()
                 .map(|&&(p, turn, _)| matrix.mul_point(lifted(case.kind, p, scale, 0.61, turn)))
                 .collect();
-            let read = classify_points(&topo, result.solid, &points, 5e-3 * scale, 1e-9).unwrap();
+            let read = classify_points(&topo, result.solid, &points, mesh * scale, 1e-9).unwrap();
             for ((read, &&(_, _, held)), p) in read.iter().zip(&probes).zip(points) {
                 let want = if held {
                     PointClassification::Inside

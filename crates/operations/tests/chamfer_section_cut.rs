@@ -33,7 +33,7 @@ use remus_topology::solid::SolidId;
 use remus_topology::topology::live_state;
 
 use section_support::{
-    Case, Kind, P, Seg, arc, assert_sound, built, check_blend, edge_at, lifted, line, on,
+    Case, Kind, P, Probing, Seg, arc, assert_sound, built, check_blend, edge_at, lifted, line, on,
     placements, polygon,
 };
 
@@ -112,6 +112,7 @@ fn check(name: &'static str, kind: Kind, before: &[Vec<Seg>], index: usize, span
         };
         check_blend(
             &case,
+            Probing::Thinned,
             |topo, base, picks, (scale, matrix)| {
                 let near = matrix.mul_point(lifted(kind, beside, scale, 0.37, 1.1));
                 let spans = ordered(topo, base, picks[0], near, spans);
@@ -179,6 +180,7 @@ fn a_half_cylinders_edges_are_cut_by_straight_distances() {
             picks: vec![(4.0, 0.0), (-4.0, 0.0)],
             after: vec![after],
         },
+        Probing::Thinned,
         |topo, base, picks, (scale, _)| chamfer_both(topo, base, picks, (1.5, 1.5), scale),
         |_, _, _| false,
     );

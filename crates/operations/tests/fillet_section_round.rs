@@ -37,14 +37,15 @@ use remus_topology::vertex::Vertex;
 use remus_topology::wire::{OrientedEdge, Wire};
 
 use section_support::{
-    Case, HEIGHT, Kind, P, Seg, arc, assert_closed, assert_sound, built, check_blend, edge_at,
-    fitted, lifted, line, placements, polygon, strictly_valid, toward,
+    Case, HEIGHT, Kind, P, Probing, Seg, arc, assert_closed, assert_sound, built, check_blend,
+    edge_at, fitted, lifted, line, placements, polygon, strictly_valid, toward,
 };
 
 /// [`check_blend`] with the case's edges rounded at `radius`.
 fn check(radius: f64, case: &Case) {
     check_blend(
         case,
+        Probing::Dense,
         |topo, base, picks, (scale, _)| fillet_cascade(topo, base, picks, radius * scale),
         // The walker rounds a cusp itself on some placements.
         |topo, solid, place| case.name == "cusp" && place != "as drawn" && fitted(topo, solid),
