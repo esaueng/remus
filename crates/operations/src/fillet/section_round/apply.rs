@@ -1,4 +1,4 @@
-//! Rebuild a body with planned rounds in its section.
+//! Rebuild a body with planned rounds or chamfer cuts in its section.
 //!
 //! Every face a round shortens or takes is known from the plan, so the body
 //! is rewritten boundary by boundary: a boundary the round moves is replaced
@@ -11,8 +11,8 @@ use remus_blend::BlendFaceOrigins;
 use remus_math::compact_sort::CompactSort;
 use remus_math::curves::Circle3D;
 use remus_math::det_hash::{DetHashMap, DetHashSet};
-use remus_math::surfaces::{CylindricalSurface, ToroidalSurface};
-use remus_math::vec::{Vec2, Vec3};
+use remus_math::surfaces::{ConicalSurface, CylindricalSurface, ToroidalSurface};
+use remus_math::vec::{Point3, Vec2, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
 use remus_topology::explorer::{edge_to_face_map, face_wires, solid_faces};
@@ -22,7 +22,7 @@ use remus_topology::solid::{Solid, SolidId};
 use remus_topology::vertex::{Vertex, VertexId};
 use remus_topology::wire::{OrientedEdge, Wire};
 
-use super::body::{Body, Stand};
+use super::body::{Body, Stand, normal_at};
 use super::outline::Piece;
 use super::plan::{Round, Section};
 
@@ -153,6 +153,19 @@ fn seam_direction(
 }
 
 impl Round {
+    /// The unit normal out of the material of a straight cut: toward the
+    /// corner it takes, or away from the one it fills.
+    fn cut_out(&self) -> Option<Vec2> {
+        let along = self.arc.leaves()?;
+        let square = Vec2::new(-along.y(), along.x());
+        let corner = self.sides[0].first()?.piece.from() - self.arc.from();
+        Some(if (square.dot(corner) > 0.0) == self.convex {
+            square
+        } else {
+            -square
+        })
+    }
+
     /// The farthest the round reaches from the section's origin line.
     fn outline_reach(&self) -> f64 {
         self.outline()
@@ -450,7 +463,7 @@ fn outward_sense(topo: &Topology, face: FaceId, edge: EdgeId) -> Option<bool> {
     })
 }
 
-/// The cylinder band of a round along a straight edge.
+/// The cylinder band of a round along a straight edge, or the plane of a cut.
 fn upright_band(
     topo: &mut Topology,
     stand: Stand,
@@ -470,9 +483,6 @@ fn upright_band(
     };
     let linear = remus_math::tolerance::Tolerance::new().linear;
     let round = &order.round;
-    let Piece::Arc { radius, sweep, .. } = round.arc else {
-        return None;
-    };
     // The rulings either side of the band, each from the first cap to the
     // second as its corners list them.
     let mut rulings = Vec::with_capacity(2);
@@ -516,34 +526,43 @@ fn upright_band(
         rulings.push(ruling);
         corners.push(new);
     }
-    // Positive turns run counter-clockwise about `up`.
-    let turning = if sweep > 0.0 { up } else { -up };
-    let from = round.arc.from() - round.centre;
-    let reference = across * from.x() + over * from.y();
     let mut arcs = Vec::with_capacity(2);
-    for (which, height) in [0.0, length].into_iter().enumerate() {
-        let circle = Circle3D::new_with_ref(
-            stand.lifted(round.centre, height)?,
-            turning,
-            radius,
-            reference,
-        )
-        .ok()?;
-        let arc = curved_edge(
-            topo,
-            corners[0][which],
-            corners[1][which],
-            circle,
-            (0.0, sweep.abs()),
-        )?;
-        work.arcs.push((caps[which], arc));
-        arcs.push(arc);
-    }
-    let surface =
-        CylindricalSurface::with_ref_dir(stand.lifted(round.centre, 0.0)?, up, radius, reference)
+    let (surface, reversed) = if let Piece::Arc { radius, sweep, .. } = round.arc {
+        // Positive turns run counter-clockwise about `up`.
+        let turning = if sweep > 0.0 { up } else { -up };
+        let from = round.arc.from() - round.centre;
+        let reference = across * from.x() + over * from.y();
+        for (which, height) in [0.0, length].into_iter().enumerate() {
+            let circle = Circle3D::new_with_ref(
+                stand.lifted(round.centre, height)?,
+                turning,
+                radius,
+                reference,
+            )
             .ok()?;
+            arcs.push(curved_edge(
+                topo,
+                corners[0][which],
+                corners[1][which],
+                circle,
+                (0.0, sweep.abs()),
+            )?);
+        }
+        let origin = stand.lifted(round.centre, 0.0)?;
+        let surface = CylindricalSurface::with_ref_dir(origin, up, radius, reference).ok()?;
+        (FaceSurface::Cylinder(surface), !round.convex)
+    } else {
+        for which in 0..2 {
+            let line = Edge::new(corners[0][which], corners[1][which], EdgeCurve::Line);
+            arcs.push(topo.add_edge(line));
+        }
+        let out = round.cut_out()?;
+        let normal = (across * out.x() + over * out.y()).normalize().ok()?;
+        let d = (stand.lifted(round.centre, 0.0)? - Point3::new(0.0, 0.0, 0.0)).dot(normal);
+        (FaceSurface::Plane { normal, d }, false)
+    };
+    work.arcs.extend(caps.into_iter().zip(arcs.iter().copied()));
     // Each neighbour runs the other way along what it shares with the band.
-    let reversed = !round.convex;
     let sense = |topo: &Topology, which: usize| -> Option<bool> {
         let landing = &order.landings[which];
         let edge = topo.edge(rulings[which]).ok()?;
@@ -574,14 +593,7 @@ fn upright_band(
         ]
     };
     let wire = topo.add_wire(Wire::new(uses, true).ok()?);
-    add_band(
-        topo,
-        wire,
-        FaceSurface::Cylinder(surface),
-        reversed,
-        order,
-        work,
-    );
+    add_band(topo, wire, surface, reversed, order, work);
     Some(())
 }
 
@@ -593,7 +605,22 @@ fn add_band(
     order: &Order,
     work: &mut Rebuild,
 ) {
-    let mut band = Face::new(wire, Vec::new(), surface);
+    push_band(
+        topo,
+        Face::new(wire, Vec::new(), surface),
+        reversed,
+        order,
+        work,
+    );
+}
+
+fn push_band(
+    topo: &mut Topology,
+    mut band: Face,
+    reversed: bool,
+    order: &Order,
+    work: &mut Rebuild,
+) {
     band.set_reversed(reversed);
     let band = topo.add_face(band);
     work.bands.push((
@@ -621,7 +648,8 @@ fn curved_edge(
     Some(topo.add_edge(edge))
 }
 
-/// The torus band of a round about a whole circle.
+/// The torus band of a round about a whole circle, or the cone, cylinder or
+/// plane of a cut.
 fn turned_band(topo: &mut Topology, stand: Stand, order: &Order, work: &mut Rebuild) -> Option<()> {
     let Stand::Turned { origin, up } = stand else {
         return None;
@@ -629,9 +657,6 @@ fn turned_band(topo: &mut Topology, stand: Stand, order: &Order, work: &mut Rebu
     let linear = remus_math::tolerance::Tolerance::new().linear;
     let round = &order.round;
     let radial = order.radial?;
-    let Piece::Arc { radius, sweep, .. } = round.arc else {
-        return None;
-    };
     let mut rings = Vec::with_capacity(2);
     let mut corners = Vec::with_capacity(2);
     for (landing, ends) in order.landings.iter().zip(order.ends) {
@@ -662,46 +687,111 @@ fn turned_band(topo: &mut Topology, stand: Stand, order: &Order, work: &mut Rebu
         rings.push(ring);
         corners.push(vertex);
     }
-    let centre = origin + radial * round.centre.x() + up * round.centre.y();
-    // In the half plane of `radial` and `up` a counter-clockwise turn is one
-    // about their cross product.
-    let turning = if sweep > 0.0 {
-        radial.cross(up)
+    let (surface, reversed, seam) = if let Piece::Arc { radius, sweep, .. } = round.arc {
+        let centre = origin + radial * round.centre.x() + up * round.centre.y();
+        // In the half plane of `radial` and `up` a counter-clockwise turn is
+        // one about their cross product.
+        let turning = if sweep > 0.0 {
+            radial.cross(up)
+        } else {
+            up.cross(radial)
+        };
+        let from = round.arc.from() - round.centre;
+        let seam =
+            Circle3D::new_with_ref(centre, turning, radius, radial * from.x() + up * from.y())
+                .ok()?;
+        let seam = curved_edge(topo, corners[0], corners[1], seam, (0.0, sweep.abs()))?;
+        let torus = ToroidalSurface::with_axis_and_ref_dir(
+            origin + up * round.centre.y(),
+            round.centre.x(),
+            radius,
+            up,
+            radial,
+        )
+        .ok()?;
+        (FaceSurface::Torus(torus), !round.convex, Some(seam))
     } else {
-        up.cross(radial)
+        let (surface, reversed) = turned_cut(round, origin, up, radial, linear)?;
+        for &corner in &corners {
+            let at = topo.vertex(corner).ok()?.point();
+            let (_, foot) = normal_at(&surface, at)?;
+            ((foot - at).length() <= linear).then_some(())?;
+        }
+        // A flat ring needs no seam between its two circles.
+        let seam = (!matches!(surface, FaceSurface::Plane { .. }))
+            .then(|| topo.add_edge(Edge::new(corners[0], corners[1], EdgeCurve::Line)));
+        (surface, reversed, seam)
     };
-    let from = round.arc.from() - round.centre;
-    let seam =
-        Circle3D::new_with_ref(centre, turning, radius, radial * from.x() + up * from.y()).ok()?;
-    let seam = curved_edge(topo, corners[0], corners[1], seam, (0.0, sweep.abs()))?;
-    let torus = ToroidalSurface::with_axis_and_ref_dir(
-        origin + up * round.centre.y(),
-        round.centre.x(),
-        radius,
-        up,
-        radial,
-    )
-    .ok()?;
-    let reversed = !round.convex;
     let sense = |topo: &Topology, which: usize| -> Option<bool> {
         let landing = &order.landings[which];
         Some(outward_sense(topo, landing.face, landing.edge)? == reversed)
     };
     let (first, second) = (sense(topo, 0)?, sense(topo, 1)?);
-    let wire = topo.add_wire(
-        Wire::new(
-            vec![
-                OrientedEdge::new(rings[0], first),
-                OrientedEdge::new(seam, true),
-                OrientedEdge::new(rings[1], second),
-                OrientedEdge::new(seam, false),
-            ],
-            true,
-        )
-        .ok()?,
-    );
-    add_band(topo, wire, FaceSurface::Torus(torus), reversed, order, work);
+    let rings = [
+        OrientedEdge::new(rings[0], first),
+        OrientedEdge::new(rings[1], second),
+    ];
+    let Some(seam) = seam else {
+        let outer = usize::from(round.arc.to().x() > round.arc.from().x());
+        let wires = [outer, 1 - outer].map(|which| Wire::new(vec![rings[which]], true));
+        let [Ok(outer), Ok(inner)] = wires else {
+            return None;
+        };
+        let (outer, inner) = (topo.add_wire(outer), topo.add_wire(inner));
+        push_band(
+            topo,
+            Face::new(outer, vec![inner], surface),
+            reversed,
+            order,
+            work,
+        );
+        return Some(());
+    };
+    let uses = vec![
+        rings[0],
+        OrientedEdge::new(seam, true),
+        rings[1],
+        OrientedEdge::new(seam, false),
+    ];
+    let wire = topo.add_wire(Wire::new(uses, true).ok()?);
+    add_band(topo, wire, surface, reversed, order, work);
     Some(())
+}
+
+/// The surface a straight cut turned about the axis sweeps, and whether it
+/// faces into the material.
+fn turned_cut(
+    round: &Round,
+    origin: Point3,
+    up: Vec3,
+    radial: Vec3,
+    linear: f64,
+) -> Option<(FaceSurface, bool)> {
+    let (from, to) = (round.arc.from(), round.arc.to());
+    // On the axis the cut would end in a point.
+    (from.x().min(to.x()) > 10.0 * linear).then_some(())?;
+    let out = round.cut_out()?;
+    let step = to - from;
+    // Leaning by less than rounding over its own length, it is square.
+    let square = 1e-3 * linear;
+    if step.y().abs() <= square {
+        let normal = if out.y() > 0.0 { up } else { -up };
+        let at = origin + up * round.centre.y();
+        let d = (at - Point3::new(0.0, 0.0, 0.0)).dot(normal);
+        return Some((FaceSurface::Plane { normal, d }, false));
+    }
+    if step.x().abs() <= square {
+        let wall = CylindricalSurface::with_ref_dir(origin, up, round.centre.x(), radial).ok()?;
+        return Some((FaceSurface::Cylinder(wall), out.x() < 0.0));
+    }
+    // The cone opens away from its apex.
+    let opens = step.y() * step.x() > 0.0;
+    let axis = if opens { up } else { -up };
+    let apex = origin + up * (from.x() * step.y()).mul_add(-1.0 / step.x(), from.y());
+    let lean = step.y().abs().atan2(step.x().abs());
+    let cone = ConicalSurface::with_ref_dir(apex, axis, lean, radial).ok()?;
+    // Its own normal points away from the axis.
+    Some((FaceSurface::Cone(cone), out.x() < 0.0))
 }
 
 /// Whether `vertex` stands on the curve of the wall's `seam`.

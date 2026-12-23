@@ -656,8 +656,8 @@ fn circular_loft_with_a_short_rim_is_not_a_complete_band() -> Result<(), crate::
     let mut topo = Topology::new();
     let normal = Vec3::new(0., 0., 1.);
     let mut sections = Vec::new();
-    for d in [0., 3.] {
-        let edge = make_circle_edge(&mut topo, Point3::new(0., 0., d), normal, 2., 1e-7)?;
+    for (d, radius) in [(0., 2.), (3., 2.5)] {
+        let edge = make_circle_edge(&mut topo, Point3::new(0., 0., d), normal, radius, 1e-7)?;
         let rim = topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, true)], true)?);
         sections.push(topo.add_face(Face::new(rim, vec![], FaceSurface::Plane { normal, d })));
     }

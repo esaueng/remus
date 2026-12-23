@@ -244,6 +244,7 @@ fn ray_origin(topo: &Topology, solid: SolidId, point: Point3, tolerance: f64) ->
     use remus_topology::face::FaceSurface;
 
     let mut result = RayOrigin::Clear;
+    let body = remus_check::classify::BodyShells::of_solid(solid);
     for id in remus_topology::explorer::solid_faces(topo, solid).ok()? {
         let face = topo.face(id).ok()?;
         let surface = face.surface();
@@ -278,7 +279,7 @@ fn ray_origin(topo: &Topology, solid: SolidId, point: Point3, tolerance: f64) ->
             let (u, v) = surface.project_point(point)?;
             let foot = surface.evaluate(u, v)?;
             if (point - foot).length() > RAY_ORIGIN_REACH
-                || !remus_check::classify::surface_point_in_face(topo, id, foot).ok()?
+                || !remus_check::classify::surface_point_in_face_of(topo, &body, id, foot).ok()?
             {
                 continue;
             }

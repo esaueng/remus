@@ -156,7 +156,8 @@ pub fn point_to_face(
     point: Point3,
     face_id: FaceId,
 ) -> Result<DistanceResult, crate::OperationsError> {
-    let Some((distance, closest)) = point_to_face_distance(topo, point, face_id, Tolerance::new())?
+    let Some((distance, closest)) =
+        point_to_face_distance(topo, None, point, face_id, Tolerance::new())?
     else {
         return Err(crate::OperationsError::Check(
             remus_check::CheckError::DistanceFailed(
@@ -628,22 +629,24 @@ mod edge_minimum {
     }
 }
 
-/// Shared trim-aware narrow phase. NURBS surfaces and trims retain the documented
-/// local numerical estimates; they do not certify a solid-to-solid minimum.
+/// Shared trim-aware narrow phase, on a face of `body` where one is named. NURBS
+/// surfaces and trims retain the documented local numerical estimates; they do not
+/// certify a solid-to-solid minimum.
 pub fn point_to_face_distance(
     topo: &Topology,
+    body: Option<&crate::tessellate::BodyShells>,
     point: Point3,
     face_id: FaceId,
     tol: Tolerance,
 ) -> Result<Option<(f64, Point3)>, crate::OperationsError> {
-    Ok(remus_check::distance::point_to_face_with_options(
-        topo,
-        point,
-        face_id,
-        remus_check::distance::DistanceOptions {
-            projection_tolerance: tol.linear,
-        },
-    )?)
+    use remus_check::distance::{DistanceOptions, point_to_face_of, point_to_face_with_options};
+    let options = DistanceOptions {
+        projection_tolerance: tol.linear,
+    };
+    Ok(match body {
+        Some(body) => point_to_face_of(topo, body, point, face_id, options)?,
+        None => point_to_face_with_options(topo, point, face_id, options)?,
+    })
 }
 
 /// Point-in-polygon test for 3D (projecting to 2D).

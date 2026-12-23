@@ -24,8 +24,9 @@
 //!    even when their native parameters differ by less than 1e-10.
 //! 3. A leaf is dropped for BOTH faces only with a whole-interval certificate
 //!    of exclusion. Outward-rounded Bernstein balls cover every knot span;
-//!    each ball is strictly off the face or has a one-sided endpoint graph
-//!    certificate. Weld balls alone never authorize a drop. Strict transverse
+//!    each ball is strictly off one of the two faces, the trimmed one or a
+//!    planar partner, or has a one-sided endpoint graph certificate. Weld
+//!    balls alone never authorize a drop. Strict transverse
 //!    flow refuses grazing; contact uncertainty is bounded in arc length at
 //!    the linear tolerance. Samples can only retain a leaf.
 //!    Unavailable bounds, projection singularities and exhausted work keep it.
@@ -36,7 +37,10 @@
 //! one section per leaf, each carrying its pave-block id. Every other curve
 //! is left exactly as phase FF made it — in particular every curve between
 //! two faces that are chart rectangles or planes, whose calibrated per-face
-//! handling this pass does not touch.
+//! handling this pass does not touch, with one exception: phase FF keeps a
+//! ruling of a whole wall in a planar face's plane also where it runs beside
+//! that face. The plane's own handling drops it; the wall would keep it as an
+//! edge no other face has. It is dropped here for both, whole or not at all.
 
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
@@ -53,7 +57,7 @@ use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::vertex::VertexId;
 use remus_topology::wire::WireId;
 
-use crate::chart_trim::{ChartLoop, chart_loop, chart_v_periodic, exclusion_loop};
+use crate::chart_trim::{ChartLoop, PlaneRegion, chart_loop, chart_v_periodic, exclusion_loop};
 use crate::ds::{GfaArena, IntersectionCurveDS, Pave, PaveBlockId};
 use crate::error::AlgoError;
 
@@ -363,9 +367,17 @@ fn project_on_section(
     }
 }
 
+fn is_plane(topo: &Topology, face: FaceId) -> Result<bool, AlgoError> {
+    Ok(matches!(
+        topo.face(face)?.surface(),
+        FaceSurface::Plane { .. }
+    ))
+}
+
 /// Put trimming-edge paves on the section curves of trimmed curved faces,
 /// split the curves' pave blocks there, and drop the leaves that lie off
-/// such a face.
+/// such a face. A straight section of a planar and an untrimmed curved face
+/// is dropped where all of it lies off the planar one.
 ///
 /// # Errors
 ///
@@ -373,6 +385,7 @@ fn project_on_section(
 pub fn perform(topo: &Topology, tol: Tolerance, arena: &mut GfaArena) -> Result<(), AlgoError> {
     let weld = tol.linear * WELD_FACTOR;
     let mut faces: DetHashMap<FaceId, Option<TrimmedFace>> = DetHashMap::default();
+    let mut regions: DetHashMap<FaceId, Option<PlaneRegion>> = DetHashMap::default();
 
     for index in 0..arena.curves.len() {
         let (face_a, face_b) = (arena.curves[index].face_a, arena.curves[index].face_b);
@@ -385,13 +398,25 @@ pub fn perform(topo: &Topology, tol: Tolerance, arena: &mut GfaArena) -> Result<
             .iter()
             .filter_map(|face_id| faces.get(face_id).and_then(Option::as_ref))
             .collect();
-        if trimmed.is_empty() {
+        if trimmed.is_empty()
+            && !(matches!(arena.curves[index].curve, EdgeCurve::Line)
+                && is_plane(topo, face_a)? != is_plane(topo, face_b)?)
+        {
             continue;
         }
         let Some((root, paves)) = section_paves(topo, arena, &arena.curves[index], &trimmed, weld)?
         else {
             continue;
         };
+        for face_id in [face_a, face_b] {
+            regions
+                .entry(face_id)
+                .or_insert_with(|| PlaneRegion::of(topo, face_id));
+        }
+        let flat: Vec<&PlaneRegion> = [face_a, face_b]
+            .iter()
+            .filter_map(|face_id| regions.get(face_id).and_then(Option::as_ref))
+            .collect();
         let split = !paves.is_empty();
         let leaves = if split {
             if let Some(pb) = arena.pave_blocks.get_mut(root) {
@@ -408,7 +433,7 @@ pub fn perform(topo: &Topology, tol: Tolerance, arena: &mut GfaArena) -> Result<
                 arena,
                 &arena.curves[index].curve,
                 leaf,
-                &trimmed,
+                (&trimmed, &flat),
                 weld,
             )? {
                 kept.push(leaf);
@@ -605,7 +630,9 @@ fn section_ball(
 }
 
 /// Prove exclusion over a cover of the complete leaf, never from probes.
-/// Every accepted ball is in one off-face component with positive margin.
+/// Every accepted ball lies off one of the two faces with positive margin, not
+/// always the same one: a section on a wall runs on past the end of a flat
+/// face where that end lies in a hole of the wall, and off the wall there.
 /// A resolved contact needs a one-sided graph certificate, including strict
 /// transversality; its weld ball alone says nothing about exclusion.
 /// Exhausting either finite budget means KEEP.
@@ -614,7 +641,7 @@ fn leaf_off_face(
     arena: &GfaArena,
     curve: &EdgeCurve,
     leaf: PaveBlockId,
-    trimmed: &[&TrimmedFace],
+    (trimmed, flat): (&[&TrimmedFace], &[&PlaneRegion]),
     weld: f64,
 ) -> Result<bool, AlgoError> {
     let Some(pb) = arena.pave_blocks.get(leaf) else {
@@ -631,84 +658,86 @@ fn leaf_off_face(
         | EdgeCurve::Hyperbola(_)
         | EdgeCurve::Parabola(_) => curve.evaluate_with_endpoints(t, start, end),
     };
-    for face in trimmed {
-        // Probes may only KEEP. They are a cheap way to avoid certification
-        // when the leaf plainly contains material or rides the boundary.
-        if LEAF_PROBES
+    // Probes may only KEEP. They are a cheap way to avoid certification
+    // when the leaf plainly contains material or rides the boundary.
+    if LEAF_PROBES.iter().any(|&f| {
+        let p = at((tb - ta).mul_add(f, ta));
+        trimmed.iter().all(|face| face.clearance(p).is_none())
+            && !flat.iter().any(|face| face.excludes(p, 0.0))
+    }) {
+        return Ok(false);
+    }
+    let start_id = arena.resolve_vertex(pb.start.vertex);
+    let end_id = arena.resolve_vertex(pb.end.vertex);
+    let mut pending = vec![(ta, tb, 0)];
+    for _ in 0..4096 {
+        let Some((a, b, depth)) = pending.pop() else {
+            return Ok(true);
+        };
+        let Some((center, radius)) = section_ball(curve, (a, b), (at(a), at(b))) else {
+            return Ok(false);
+        };
+        if flat
             .iter()
-            .any(|&f| face.clearance(at((tb - ta).mul_add(f, ta))).is_none())
+            .any(|face| face.excludes(center, radius + weld / WELD_FACTOR))
+            || trimmed.iter().any(|face| {
+                [
+                    (start_id, start, (ta, b), false),
+                    (end_id, end, (a, tb), true),
+                ]
+                .iter()
+                .any(|&(id, point, range, reverse)| {
+                    ((center - point).length() + radius).next_up() < weld
+                        && endpoint_certificate::excludes(
+                            face,
+                            curve,
+                            range,
+                            (at(range.0), at(range.1)),
+                            id,
+                            reverse,
+                            weld / WELD_FACTOR,
+                        )
+                }) || off_cylinder_face(face, center, radius)
+            })
         {
             continue;
         }
-        let start_id = arena.resolve_vertex(pb.start.vertex);
-        let end_id = arena.resolve_vertex(pb.end.vertex);
-        let mut pending = vec![(ta, tb, 0)];
-        let mut certified = true;
-        for _ in 0..4096 {
-            let Some((a, b, depth)) = pending.pop() else {
-                break;
-            };
-            let Some((center, radius)) = section_ball(curve, (a, b), (at(a), at(b))) else {
-                certified = false;
-                break;
-            };
-            if [
-                (start_id, start, (ta, b), false),
-                (end_id, end, (a, tb), true),
-            ]
-            .iter()
-            .any(|&(id, point, range, reverse)| {
-                ((center - point).length() + radius).next_up() < weld
-                    && endpoint_certificate::excludes(
-                        face,
-                        curve,
-                        range,
-                        (at(range.0), at(range.1)),
-                        id,
-                        reverse,
-                        weld / WELD_FACTOR,
-                    )
-            }) {
-                continue;
-            }
-            // Projection onto a cylinder is Lipschitz on a ball clear of
-            // its axis: axial factor 1, radial factor R / min(radius).
-            // This also covers marched sections slightly off the carrier.
-            if let FaceSurface::Cylinder(c) = &face.surface {
-                let q = center - c.origin();
-                let radial = q - c.axis() * q.dot(c.axis());
-                let scale = center
-                    .0
-                    .iter()
-                    .chain(c.origin().0.iter())
-                    .fold(c.radius().max(1.0), |s, x| s.max(x.abs()));
-                let slack = 1e-14 * scale;
-                let minimum_radius = (radial.length() - radius - slack).next_down();
-                if minimum_radius > 0.0 {
-                    let (u, v) = c.project_point(center);
-                    let projected = c.evaluate(u, v);
-                    let projected_radius =
-                        (radius * (c.radius() / minimum_radius).max(1.0) + slack).next_up();
-                    if face
-                        .clearance(projected)
-                        .is_some_and(|d| d > projected_radius)
-                    {
-                        continue;
-                    }
-                }
-            }
-            let m = f64::midpoint(a, b);
-            if m <= a || m >= b || depth >= 48 {
-                certified = false;
-                break;
-            }
-            pending.extend([(m, b, depth + 1), (a, m, depth + 1)]);
+        let m = f64::midpoint(a, b);
+        if m <= a || m >= b || depth >= 48 {
+            return Ok(false);
         }
-        if certified && pending.is_empty() {
-            return Ok(true);
-        }
+        pending.extend([(m, b, depth + 1), (a, m, depth + 1)]);
     }
-    Ok(false)
+    Ok(pending.is_empty())
+}
+
+/// Whether every point of a ball, carried onto a trimmed cylinder face's
+/// carrier, is proven off the face. `false` for other carriers.
+///
+/// Projection onto a cylinder is Lipschitz on a ball clear of its axis: axial
+/// factor 1, radial factor R / min(radius). This also covers marched sections
+/// slightly off the carrier.
+fn off_cylinder_face(face: &TrimmedFace, center: Point3, radius: f64) -> bool {
+    let FaceSurface::Cylinder(c) = &face.surface else {
+        return false;
+    };
+    let q = center - c.origin();
+    let radial = q - c.axis() * q.dot(c.axis());
+    let scale = center
+        .0
+        .iter()
+        .chain(c.origin().0.iter())
+        .fold(c.radius().max(1.0), |s, x| s.max(x.abs()));
+    let slack = 1e-14 * scale;
+    let minimum_radius = (radial.length() - radius - slack).next_down();
+    if minimum_radius <= 0.0 {
+        return false;
+    }
+    let (u, v) = c.project_point(center);
+    let projected = c.evaluate(u, v);
+    let projected_radius = (radius * (c.radius() / minimum_radius).max(1.0) + slack).next_up();
+    face.clearance(projected)
+        .is_some_and(|d| d > projected_radius)
 }
 
 #[cfg(test)]
@@ -1789,11 +1818,12 @@ mod tests {
         let normal = Vec3::new(amplitude * radial.x(), amplitude * radial.y(), 1.);
         let tangent =
             f.cyl.evaluate(center + std::f64::consts::FRAC_PI_2, 0.) - Point3::new(0., 0., 0.);
+        let inner = (a - center).cos().min((b - center).cos()) - 0.1;
         let corners = [
-            (0.9, (a - center).sin()),
+            (inner, (a - center).sin()),
             (1.1, (a - center).sin()),
             (1.1, (b - center).sin()),
-            (0.9, (b - center).sin()),
+            (inner, (b - center).sin()),
         ]
         .map(|(r, t)| {
             let xy = radial * r + tangent * t;
@@ -1925,6 +1955,168 @@ mod tests {
                 "A transverse hole-side leaf must still drop: {:?}",
                 f.ranges(s)
             );
+        }
+    }
+
+    /// A ruling of a whole wall in the plane `y = 0.5`, between `z = 0` and
+    /// `z = 4`, against a flat face there over `x` in `across` and `z` in
+    /// `along`. Whether any of it is left.
+    fn ruling_is_kept(across: [f64; 2], along: [f64; 2]) -> bool {
+        let mut f = seam_cut(false);
+        let corners = [(0, 0), (1, 0), (1, 1), (0, 1)].map(|(i, k)| {
+            f.topo
+                .add_vertex(Vertex::new(Point3::new(across[i], 0.5, along[k]), TOL))
+        });
+        let edges = (0..4)
+            .map(|k| {
+                let edge = line(&mut f.topo, &mut f.arena, corners[k], corners[(k + 1) % 4]);
+                OrientedEdge::new(edge, true)
+            })
+            .collect();
+        let outer = f.topo.add_wire(Wire::new(edges, true).unwrap());
+        f.other = f.topo.add_face(Face::new(
+            outer,
+            vec![],
+            FaceSurface::Plane {
+                normal: Vec3::new(0.0, 1.0, 0.0),
+                d: 0.5,
+            },
+        ));
+        let on_wall = Point3::new(0.75_f64.sqrt(), 0.5, 0.0);
+        let ruling = f.generator(f.cyl.project_point(on_wall).0, 0.0, 4.0);
+        f.run();
+        !f.ranges(ruling).is_empty()
+    }
+
+    /// A slot's floor cut into a tube before the hole across it: the floor's
+    /// plane holds two rulings of the hole's wall, the floor itself neither.
+    #[test]
+    fn a_ruling_of_a_whole_wall_beside_the_flat_face_is_dropped() {
+        let x = 0.75_f64.sqrt();
+        for (across, along, kept) in [
+            ([0.2, 1.5], [0.0, 4.0], true),
+            // Only part of it on the face, and only its end.
+            ([0.2, 1.5], [1.0, 2.0], true),
+            ([0.2, 1.5], [3.9, 6.0], true),
+            // Along the face's side, and as near beside it as makes no odds.
+            ([x, 1.5], [0.0, 4.0], true),
+            ([x + 5e-8, 1.5], [0.0, 4.0], true),
+            // Beside it, on either side, and past its end. One much nearer
+            // than this takes more balls to prove than the budget has, and
+            // is kept.
+            ([x + 0.01, 1.5], [0.0, 4.0], false),
+            ([-0.7, x - 0.01], [0.0, 4.0], false),
+            ([0.2, 1.5], [4.5, 6.0], false),
+        ] {
+            assert_eq!(ruling_is_kept(across, along), kept, "{across:?} {along:?}");
+        }
+    }
+
+    /// The hole's lower edge cut in two at `u = 1.5`: a vertex the trimming
+    /// passes straight through.
+    fn hole_with_a_parted_edge() -> (Fixture, VertexId) {
+        let mut f = fully_holed();
+        let face = f.topo.face(f.wall).unwrap();
+        let (outer, hole) = (face.outer_wire(), face.inner_wires()[0]);
+        let bottom = f.trim[0];
+        let edge = f.topo.edge(bottom).unwrap();
+        let (a, b) = (edge.start(), edge.end());
+        let at = f.cyl.evaluate(1.5, 1.);
+        let middle = f.topo.add_vertex(Vertex::new(at, TOL));
+        let halves = [((a, 1.), (middle, 1.5)), ((middle, 1.5), (b, 2.))]
+            .map(|(p, q)| arc(&mut f.topo, &mut f.arena, &f.cyl, 1., p, q));
+        let mut edges = Vec::new();
+        for oe in f.topo.wire(hole).unwrap().edges() {
+            if oe.edge() != bottom {
+                edges.push(*oe);
+            } else if oe.is_forward() {
+                edges.extend(halves.map(|e| OrientedEdge::new(e, true)));
+            } else {
+                edges.extend([halves[1], halves[0]].map(|e| OrientedEdge::new(e, false)));
+            }
+        }
+        let hole = f.topo.add_wire(Wire::new(edges, true).unwrap());
+        f.wall = f.topo.add_face(Face::new(
+            outer,
+            vec![hole],
+            FaceSurface::Cylinder(f.cyl.clone()),
+        ));
+        f.trim[0] = halves[0];
+        (f, middle)
+    }
+
+    /// Whether a plane section that ends on the vertex `id` of the hole's lower
+    /// edge, at `u = from`, is dropped. It begins `early` before the vertex,
+    /// runs through it with the slope `sin(lead)` and on over `reach`.
+    fn dropped_from_vertex(
+        (mut f, id): (Fixture, VertexId),
+        (from, reach, early): (f64, f64, f64),
+        lead: f64,
+        reverse: bool,
+    ) -> bool {
+        // z(u) = 1 + cos(lead) - cos(u - from + lead), so z(from) = 1.
+        let near = from - early * reach.signum();
+        let (a, b) = (near.min(from + reach), near.max(from + reach));
+        let (s, n) = conic_section(&mut f, a, b, from - lead, lead, 1., reverse);
+        let at_end = (reach > 0.) == reverse;
+        let start = n.evaluate(if at_end { 1. } else { 0. });
+        assert!((start - f.cyl.evaluate(from, 1.)).length() < 1.2 * early + 1e-12);
+        let root = f.arena.curves[s].pave_blocks[0];
+        let pb = f.arena.pave_blocks.get(root).unwrap();
+        let end = if at_end { pb.end } else { pb.start };
+        f.arena.merge_vertices(end.vertex, id);
+        f.run();
+        f.ranges(s).is_empty()
+    }
+
+    /// Where a section ends on a vertex of the trimming, no single edge tells
+    /// its two sides apart. It is dropped when it leaves between the two edges
+    /// on the hole's side, and kept on the wall's side and where it leaves
+    /// along one of them.
+    #[test]
+    fn a_section_that_ends_on_a_trimming_vertex_is_dropped_only_into_the_hole() {
+        for reverse in [false, true] {
+            // The hole's corner: the hole lies beyond it, up and to the right.
+            for (reach, lead, into_the_hole) in [
+                (0.3, 0.5, true),
+                (0.3, 1.2, true),
+                (0.3, 0.0, false),
+                (0.3, -0.5, false),
+                (-0.3, 0.5, false),
+                (-0.3, -0.5, false),
+            ] {
+                let f = fully_holed();
+                let corner = f.topo.edge(f.trim[0]).unwrap().start();
+                let dropped = dropped_from_vertex((f, corner), (1., reach, 0.), lead, reverse);
+                assert_eq!(dropped, into_the_hole, "corner, {reach}, {lead}, {reverse}");
+            }
+            // A vertex in the middle of the lower edge: the hole lies above.
+            for (reach, lead, into_the_hole) in [
+                (0.3, 0.5, true),
+                (-0.3, -0.5, true),
+                (0.3, 0.0, false),
+                (-0.3, 0.0, false),
+                (0.3, -0.5, false),
+                (-0.3, 0.5, false),
+            ] {
+                let f = hole_with_a_parted_edge();
+                let dropped = dropped_from_vertex(f, (1.5, reach, 0.), lead, reverse);
+                assert_eq!(dropped, into_the_hole, "middle, {reach}, {lead}, {reverse}");
+            }
+        }
+    }
+
+    /// A section that begins beside the vertex, on the wall, has a stretch of
+    /// material before it reaches the hole. Only one within the tolerance is
+    /// dropped with the rest.
+    #[test]
+    fn material_before_a_trimming_vertex_is_kept_beyond_the_tolerance() {
+        for reverse in [false, true] {
+            for (early, dropped) in [(2e-8, true), (2e-6, false)] {
+                let f = hole_with_a_parted_edge();
+                let got = dropped_from_vertex(f, (1.5, 0.3, early), 0.5, reverse);
+                assert_eq!(got, dropped, "{early}, {reverse}");
+            }
         }
     }
 }

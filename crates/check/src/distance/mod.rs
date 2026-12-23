@@ -36,6 +36,7 @@ use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
 use crate::CheckError;
+use crate::classify::BodyShells;
 
 /// Which topological element supports a closest point.
 #[derive(Debug, Clone, Copy)]
@@ -170,6 +171,7 @@ fn point_to_solid_impl(
     prune: bool,
 ) -> Result<(DistanceResult, DistanceStats), CheckError> {
     let face_ids = collect_solid_faces(topo, solid)?;
+    let body = BodyShells::of_solid(solid);
 
     // Bounds first: identical errors in both modes, and every topology
     // entity the narrow phase can touch is validated here, so traversal
@@ -206,7 +208,9 @@ fn point_to_solid_impl(
     // Mandatory side path: exhaustive, in face-index order, establishing the
     // upper-bound witness for branch-and-bound.
     for &fid in &mandatory {
-        if let Some((dist, closest)) = point_to_face(topo, point, fid)? {
+        if let Some((dist, closest)) =
+            point_to_face_validated(topo, point, fid, DistanceOptions::default(), Some(&body))?
+        {
             evaluated += 1;
             if dist < best_dist {
                 best_dist = dist;
@@ -237,7 +241,13 @@ fn point_to_solid_impl(
             stats.faces_skipped_by_bound += 1;
             continue;
         }
-        let result = match point_to_face(topo, point, item.face) {
+        let result = match point_to_face_validated(
+            topo,
+            point,
+            item.face,
+            DistanceOptions::default(),
+            Some(&body),
+        ) {
             Ok(result) => result,
             Err(error) => {
                 evaluated += 1;
@@ -338,14 +348,49 @@ pub fn point_to_face_with_options(
     options: DistanceOptions,
 ) -> Result<Option<(f64, Point3)>, CheckError> {
     options.validate()?;
-    point_to_face_validated(topo, point, face_id, options)
+    point_to_face_validated(topo, point, face_id, options, None)
 }
 
+/// [`point_to_face_with_options`] on a face of `body`.
+///
+/// Its shells alone tell which side of its loops a sphere face lies on, whatever
+/// other bodies hold it.
+///
+/// # Errors
+///
+/// As [`point_to_face_with_options`].
+pub fn point_to_face_of(
+    topo: &Topology,
+    body: &BodyShells,
+    point: Point3,
+    face_id: FaceId,
+    options: DistanceOptions,
+) -> Result<Option<(f64, Point3)>, CheckError> {
+    options.validate()?;
+    point_to_face_validated(topo, point, face_id, options, Some(body))
+}
+
+/// Whether a point on the face's carrier lies within its trims, in `body` where
+/// one is named.
+fn point_in_trim(
+    topo: &Topology,
+    body: Option<&BodyShells>,
+    face_id: FaceId,
+    point: Point3,
+) -> Result<bool, CheckError> {
+    match body {
+        Some(body) => crate::classify::surface_point_in_face_of(topo, body, face_id, point),
+        None => crate::classify::surface_point_in_face(topo, face_id, point),
+    }
+}
+
+/// [`point_to_face_with_options`], on a face of `body` where one is named.
 fn point_to_face_validated(
     topo: &Topology,
     point: Point3,
     face_id: FaceId,
     options: DistanceOptions,
+    body: Option<&BodyShells>,
 ) -> Result<Option<(f64, Point3)>, CheckError> {
     let face = topo.face(face_id)?;
     let projection = match face.surface() {
@@ -402,14 +447,14 @@ fn point_to_face_validated(
                     let feet = [point, closest];
                     foot_in_plane(topo, face_id, feet, plane.normal(), on_patch, &mut rim)?
                 } else {
-                    crate::classify::surface_point_in_face(topo, face_id, closest)?
+                    point_in_trim(topo, body, face_id, closest)?
                 }
             }
             FaceSurface::Cylinder(_) | FaceSurface::Cone(_) | FaceSurface::Sphere(_) => {
-                crate::classify::surface_point_in_face(topo, face_id, closest)?
+                point_in_trim(topo, body, face_id, closest)?
             }
             FaceSurface::Torus(_) => {
-                match crate::classify::surface_point_in_face(topo, face_id, closest) {
+                match point_in_trim(topo, body, face_id, closest) {
                     Ok(inside) => inside,
                     Err(error) => {
                         // A foot on the trim cannot certify a carrier candidate.
@@ -660,6 +705,7 @@ pub fn solid_to_solid_with_face_probe(
     ) {
         return analytic::sphere_pair(&a, &b);
     }
+    let (body_a, body_b) = (BodyShells::of_solid(solid_a), BodyShells::of_solid(solid_b));
     let planes_a = certify_planar_faces(topo, &faces_a)?;
     let planes_b = certify_planar_faces(topo, &faces_b)?;
     let verts_a = collect_solid_vertices(topo, solid_a)?;
@@ -695,8 +741,13 @@ pub fn solid_to_solid_with_face_probe(
                 continue;
             }
             face_probe();
-            if let Some((dist, closest)) = point_to_face(topo, pa, faces_b[idx])?
-                && dist < best_dist
+            if let Some((dist, closest)) = point_to_face_validated(
+                topo,
+                pa,
+                faces_b[idx],
+                DistanceOptions::default(),
+                Some(&body_b),
+            )? && dist < best_dist
             {
                 best_dist = dist;
                 best_a = pa;
@@ -718,8 +769,13 @@ pub fn solid_to_solid_with_face_probe(
                 continue;
             }
             face_probe();
-            if let Some((dist, closest)) = point_to_face(topo, pb, faces_a[idx])?
-                && dist < best_dist
+            if let Some((dist, closest)) = point_to_face_validated(
+                topo,
+                pb,
+                faces_a[idx],
+                DistanceOptions::default(),
+                Some(&body_a),
+            )? && dist < best_dist
             {
                 best_dist = dist;
                 best_b = pb;
