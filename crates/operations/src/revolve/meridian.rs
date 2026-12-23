@@ -9,6 +9,8 @@
 
 use std::f64::consts::{FRAC_PI_2, PI};
 
+use remus_math::aabb::Aabb3;
+use remus_math::bvh::Bvh;
 use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::nurbs::surface::NurbsSurface;
 use remus_math::tolerance::Tolerance;
@@ -27,6 +29,12 @@ const CLEARANCE_DEPTH: u32 = 24;
 
 /// Cuts of a loop's splines after which the sign of its area is unresolved.
 const AREA_CUTS: usize = 8192;
+
+/// Pairs of pieces after which two sides are not proven to cross.
+const CROSSING_PAIRS: usize = 4096;
+
+/// Cuts after which a spline is not proven to stay between its ends.
+const STRAIGHT_CUTS: usize = 1024;
 
 /// Middle weight, the cosine of half its angle, past which an arc is too
 /// shallow for its poles to give its circle's plane and centre back.
@@ -381,19 +389,26 @@ fn smooth_pieces(curve: &NurbsCurve, a: f64, b: f64) -> Result<Vec<NurbsCurve>, 
     Ok(pieces)
 }
 
-/// Whether `edge` is a spline that runs one straight segment between its ends:
-/// every pole of the stretch it takes lies on the chord, each no nearer its
-/// start than the one before, within the rounding of their coordinates. Its
-/// weights and parameter only say how fast it runs there, so it sweeps what
-/// the line between its corners does. One that turns back on the way does
-/// not, and neither does one whose spans cannot be told apart.
-pub(super) fn straight(edge: &Edge) -> Result<bool, OperationsError> {
-    Ok(straight_run(edge)?.is_some())
+/// Whether `edge` is a spline whose whole path is the straight segment between
+/// its ends: it then sweeps what a line between its corners does, and counts
+/// as one.
+///
+/// Its poles lie on the chord within the rounding of their coordinates, or
+/// within the tolerance of an axis it runs along, as nothing is swept there.
+/// Neither their order nor its weights matter, only where the curve goes: it
+/// is cut until its hulls prove that it stays between its ends. One that meets
+/// the axis at one end alone and turns back on itself is refused.
+pub(super) fn straight(edge: &Edge, origin: Point3, axis: Vec3) -> Result<bool, OperationsError> {
+    Ok(straight_run(edge, origin, axis)?.is_some())
 }
 
 /// The spans of a [`straight`] spline between its knots. Each is read in its
 /// own knots, as another's length in the parameter says nothing of it.
-fn straight_run(edge: &Edge) -> Result<Option<Vec<NurbsCurve>>, OperationsError> {
+fn straight_run(
+    edge: &Edge,
+    origin: Point3,
+    axis: Vec3,
+) -> Result<Option<Vec<NurbsCurve>>, OperationsError> {
     let EdgeCurve::NurbsCurve(curve) = edge.curve() else {
         return Ok(None);
     };
@@ -407,54 +422,107 @@ fn straight_run(edge: &Edge) -> Result<Option<Vec<NurbsCurve>>, OperationsError>
         .flat_map(|span| span.control_points().iter().copied())
         .collect();
     let lin = Tolerance::new().linear;
-    let first = points[0];
-    let chord = points[points.len() - 1] - first;
+    let (first, last) = (points[0], points[points.len() - 1]);
+    let chord = last - first;
     let length = chord.length();
     if length <= lin {
         return Ok(None);
     }
     let along = chord * (1.0 / length);
+    let on_axis = |p: &Point3| radial_axial(*p, origin, axis).0 < lin;
     let rounding = (16.0 * f64::EPSILON * (super::largest_coordinate(&points) + length)).min(lin);
-    let mut farthest = 0.0_f64;
-    for p in points {
-        let off = p - first;
-        let at = off.dot(along);
-        if at < farthest - rounding || (off - along * at).length() > rounding {
-            return Ok(None);
-        }
-        farthest = farthest.max(at);
+    let off = |p: &Point3| ((*p - first) - along * (*p - first).dot(along)).length();
+    if !points.iter().all(on_axis) && points.iter().any(|p| off(p) > rounding) {
+        return Ok(None);
     }
-    Ok((farthest <= length + rounding).then_some(spans))
+    let at = |p: Point3| (p - first).dot(along);
+    if !stays_between(&spans, at, length, false)? {
+        return Ok(None);
+    }
+    if on_axis(&first) != on_axis(&last) && !stays_between(&spans, at, length, true)? {
+        return Err(refusal("a side that turns back on itself from the axis"));
+    }
+    Ok(Some(spans))
 }
 
-/// The use of a [`straight`] spline's edge that its ruled wall meets, or
-/// `None` for any other edge: the edge itself where it runs its segment
-/// evenly, as the wall's own side does, and otherwise a new one between the
-/// same corners that does.
+/// Whether a curve along a line stays between its ends, `at` nought and
+/// `length` along it, to the tolerance, and with `one_way` never turns back
+/// by more than that. Proven on the hulls of its pieces, in order, and
+/// disproven by a point of it.
+fn stays_between(
+    spans: &[NurbsCurve],
+    at: impl Fn(Point3) -> f64,
+    length: f64,
+    one_way: bool,
+) -> Result<bool, OperationsError> {
+    let lin = Tolerance::new().linear;
+    let mut farthest = 0.0_f64;
+    let mut cuts = 0;
+    let mut open: Vec<NurbsCurve> = spans.iter().rev().cloned().collect();
+    while let Some(piece) = open.pop() {
+        let run: Vec<f64> = piece.control_points().iter().map(|&p| at(p)).collect();
+        let within = |low: f64, v: f64| v >= low - lin && v <= length + lin;
+        let mut low = if one_way { farthest } else { 0.0 };
+        let proven = run.iter().all(|&v| {
+            let kept = within(low, v);
+            if one_way {
+                low = low.max(v);
+            }
+            kept
+        });
+        if proven {
+            farthest = farthest.max(run[run.len() - 1]);
+            continue;
+        }
+        let low = if one_way { farthest } else { 0.0 };
+        if cuts == STRAIGHT_CUTS || !within(low, run[0]) || !within(low, run[run.len() - 1]) {
+            return Ok(false);
+        }
+        cuts += 1;
+        let [first, second] = halves(&piece)?;
+        open.push(second);
+        open.push(first);
+    }
+    Ok(true)
+}
+
+/// The use of a [`straight`] spline's edge to sweep, or `None` for any other
+/// edge: the edge itself where it runs its segment evenly, as its ruled wall's
+/// own side does, and otherwise a new one between the same corners that does.
+/// One with an end on the axis is swept as a line, whose cone, plane or edge
+/// along the axis meets the axis where a ruled wall has a side of no length.
 pub(super) fn evened(
     topo: &mut Topology,
     use_: OrientedEdge,
+    origin: Point3,
+    axis: Vec3,
 ) -> Result<Option<OrientedEdge>, OperationsError> {
     let edge = topo.edge(use_.edge())?;
-    let Some(run) = straight_run(edge)? else {
+    let Some(run) = straight_run(edge, origin, axis)? else {
         return Ok(None);
     };
-    if let [span] = run.as_slice()
-        && let &[from, to] = span.weights()
-        && from.to_bits() == to.to_bits()
-    {
-        return Ok(Some(use_));
-    }
     let ends = [edge.start(), edge.end()];
-    let curve = NurbsCurve::new(
-        1,
-        vec![0.0, 0.0, 1.0, 1.0],
-        vec![topo.vertex(ends[0])?.point(), topo.vertex(ends[1])?.point()],
-        vec![1.0; 2],
-    )?;
-    let curve = EdgeCurve::NurbsCurve(curve);
-    let mut even = Edge::with_tolerance(ends[0], ends[1], curve, edge.tolerance());
-    even.set_trim(Some((0.0, 1.0)));
+    let points = [topo.vertex(ends[0])?.point(), topo.vertex(ends[1])?.point()];
+    let lin = Tolerance::new().linear;
+    let mut even;
+    if points
+        .iter()
+        .any(|&p| radial_axial(p, origin, axis).0 < lin)
+    {
+        even = Edge::with_tolerance(ends[0], ends[1], EdgeCurve::Line, edge.tolerance());
+    } else {
+        if let [span] = run.as_slice()
+            && let &[from, to] = span.weights()
+            && from.to_bits() == to.to_bits()
+        {
+            return Ok(Some(use_));
+        }
+        let knots = vec![0.0, 0.0, 1.0, 1.0];
+        let curve = NurbsCurve::new(1, knots, points.to_vec(), vec![1.0; 2])?;
+        let curve = EdgeCurve::NurbsCurve(curve);
+        even = Edge::with_tolerance(ends[0], ends[1], curve, edge.tolerance());
+        even.set_trim(Some((0.0, 1.0)));
+    }
     Ok(Some(OrientedEdge::new(
         topo.add_edge(even),
         use_.is_forward(),
@@ -692,6 +760,23 @@ fn past_sine(x: f64, hyperbolic: bool) -> f64 {
     sum
 }
 
+/// Two unit vectors across `normal`, a unit vector, that turn with it.
+fn in_plane(normal: Vec3) -> Result<(Vec3, Vec3), OperationsError> {
+    let least = [
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    ]
+    .into_iter()
+    .fold(None, |best: Option<Vec3>, e| match best {
+        Some(b) if b.dot(normal).abs() <= e.dot(normal).abs() => Some(b),
+        _ => Some(e),
+    })
+    .unwrap_or(normal);
+    let u = normal.cross(least).normalize()?;
+    Ok((u, normal.cross(u)))
+}
+
 /// The area of a loop of edges as they run, seen against `normal`, decided
 /// from what is stored.
 ///
@@ -709,19 +794,7 @@ pub(super) fn signed_area(
     normal: Vec3,
 ) -> Result<SignedArea, OperationsError> {
     let normal = normal.normalize()?;
-    let least = [
-        Vec3::new(1.0, 0.0, 0.0),
-        Vec3::new(0.0, 1.0, 0.0),
-        Vec3::new(0.0, 0.0, 1.0),
-    ]
-    .into_iter()
-    .fold(None, |best: Option<Vec3>, e| match best {
-        Some(b) if b.dot(normal).abs() <= e.dot(normal).abs() => Some(b),
-        _ => Some(e),
-    })
-    .unwrap_or(normal);
-    let u = normal.cross(least).normalize()?;
-    let v = normal.cross(u);
+    let (u, v) = in_plane(normal)?;
     let Some(first) = uses.first() else {
         return Ok(SignedArea {
             value: 0.0,
@@ -846,9 +919,51 @@ pub(super) fn signed_area(
     }
 }
 
-/// The normal of the plane a boundary lies in, one way or the other, read from
-/// the widest of its corners and points along it; `None` for one on a line.
-pub(super) fn plane_normal(points: &[Point3]) -> Option<Vec3> {
+/// The normal, one way or the other, of the plane every edge of a boundary
+/// lies in to the tolerance; `None` where there is no such plane, or no one.
+///
+/// It is read from the widest of the corners and points along the edges, and
+/// each edge is held to it: a spline by the poles of the stretch it takes,
+/// which lie in a plane wherever the curve does.
+pub(super) fn boundary_plane(
+    topo: &Topology,
+    wires: &[WireId],
+) -> Result<Option<Vec3>, OperationsError> {
+    const STEPS: u32 = 32;
+    let mut points = Vec::new();
+    for &wire in wires {
+        for use_ in topo.wire(wire)?.edges() {
+            let edge = topo.edge(use_.edge())?;
+            let start = topo.vertex(edge.start())?.point();
+            let end = topo.vertex(edge.end())?.point();
+            points.extend([start, end]);
+            if matches!(edge.curve(), EdgeCurve::Line) {
+                continue;
+            }
+            let (a, b) = crate::authoritative_edge_domain(edge, "revolve boundary plane")?;
+            points.extend((0..=STEPS).map(|i| {
+                let t = (b - a).mul_add(f64::from(i) / f64::from(STEPS), a);
+                edge.curve().evaluate_with_endpoints(t, start, end)
+            }));
+            if let EdgeCurve::NurbsCurve(curve) = edge.curve()
+                && let Ok(spans) = spans(curve, a.min(b), a.max(b))
+            {
+                points.extend(
+                    spans
+                        .iter()
+                        .flat_map(|s| s.control_points().iter().copied()),
+                );
+            }
+        }
+    }
+    let lin = Tolerance::new().linear;
+    Ok(plane_normal(&points)
+        .filter(|n| points.iter().all(|&p| (p - points[0]).dot(*n).abs() <= lin)))
+}
+
+/// The normal of the plane through the widest of `points`; `None` for points
+/// on a line.
+fn plane_normal(points: &[Point3]) -> Option<Vec3> {
     let first = *points.first()?;
     let widest = |of: &dyn Fn(Point3) -> Vec3| {
         points
@@ -860,6 +975,162 @@ pub(super) fn plane_normal(points: &[Point3]) -> Option<Vec3> {
     };
     let along = widest(&|p| p - first).normalize().ok()?;
     widest(&|p| along.cross(p - first)).normalize().ok()
+}
+
+/// Refuses a planar boundary proven to cross itself where a side of it is no
+/// line or circle, whose crossings with each other are found elsewhere.
+///
+/// Two Bézier pieces cross where the ends of each lie on opposite sides of
+/// the strip along the other's chord that holds its poles, by more than the
+/// tolerance: each then runs through the overlap of the two strips from side
+/// to side, one along it and one across. Pieces are halved until that or a
+/// strip between them settles it. A contact, or a crossing no deeper than the
+/// tolerance, proves nothing and is left to the construction, and so is what
+/// the budget leaves open.
+pub(super) fn refuse_crossing_curves(
+    topo: &Topology,
+    wires: &[WireId],
+    normal: Vec3,
+    origin: Point3,
+    axis: Vec3,
+) -> Result<(), OperationsError> {
+    let (u, v) = in_plane(normal.normalize()?)?;
+    let mut about = None;
+    let mut pieces = Vec::new();
+    let mut curved = false;
+    for &wire in wires {
+        for use_ in topo.wire(wire)?.edges() {
+            let edge = topo.edge(use_.edge())?;
+            let ends = [edge.start(), edge.end()].map(|v| topo.vertex(v).map(Vertex::point));
+            let [start, end] = ends;
+            let (start, end) = (start?, end?);
+            let about = *about.get_or_insert(start);
+            let laid = |p: &Point3| {
+                let to = *p - about;
+                Point3::new(to.dot(u), to.dot(v), 0.0)
+            };
+            let segment = matches!(edge.curve(), EdgeCurve::Line) || straight(edge, origin, axis)?;
+            curved |= !matches!(edge.curve(), EdgeCurve::Line | EdgeCurve::Circle(_));
+            let run = if segment {
+                let poles = vec![start, end];
+                vec![NurbsCurve::new(
+                    1,
+                    vec![0.0, 0.0, 1.0, 1.0],
+                    poles,
+                    vec![1.0; 2],
+                )?]
+            } else {
+                let range = crate::authoritative_edge_domain(edge, "revolve meridian")?;
+                let mut run = Vec::new();
+                for (_, _, form) in forms(edge.curve(), range, 1)? {
+                    run.extend(beziers(&form)?);
+                }
+                run
+            };
+            for piece in run {
+                pieces.push(NurbsCurve::new(
+                    piece.degree(),
+                    piece.knots().to_vec(),
+                    piece.control_points().iter().map(laid).collect(),
+                    piece.weights().to_vec(),
+                )?);
+            }
+        }
+    }
+    if !curved {
+        return Ok(());
+    }
+    // A piece that runs one way along its chord does not cross itself. Any
+    // other, and one that closes on itself, is cut until its halves do.
+    let mut whole = Vec::with_capacity(pieces.len());
+    let mut cuts = 0;
+    let mut open = pieces;
+    while let Some(piece) = open.pop() {
+        if cuts == CROSSING_PAIRS || one_way(&piece) {
+            whole.push(piece);
+        } else {
+            cuts += 1;
+            open.extend(halves(&piece)?);
+        }
+    }
+    let boxed = |c: &NurbsCurve| Aabb3::from_points(c.control_points().iter().copied());
+    let boxes: Vec<_> = whole.iter().map(boxed).enumerate().collect();
+    let tree = Bvh::build(&boxes);
+    let mut near = Vec::new();
+    for (i, bounds) in &boxes {
+        near.clear();
+        tree.query_overlap_into(bounds, &mut near);
+        for &j in near.iter().filter(|&&j| j < *i) {
+            if cross_over(&whole[*i], &whole[j])? {
+                return Err(OperationsError::InvalidInput {
+                    reason: "revolve profile contains crossing edges".into(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether each pole of a Bézier piece lies no less far along its chord than
+/// the one before, as every point of it then does, or the piece is no longer
+/// than the tolerance.
+fn one_way(piece: &NurbsCurve) -> bool {
+    let points = piece.control_points();
+    let steps = || points.windows(2).map(|w| w[1] - w[0]);
+    let chord = points[points.len() - 1] - points[0];
+    steps().map(Vec3::length).sum::<f64>() <= Tolerance::new().linear
+        || (chord.length() > 0.0 && steps().all(|step| step.dot(chord) >= 0.0))
+}
+
+/// Whether two Bézier pieces in the plane `z = 0` are proven to cross.
+fn cross_over(a: &NurbsCurve, b: &NurbsCurve) -> Result<bool, OperationsError> {
+    let lin = Tolerance::new().linear;
+    let length = |c: &NurbsCurve| -> f64 {
+        let points = c.control_points();
+        points.windows(2).map(|w| (w[1] - w[0]).length()).sum()
+    };
+    // The poles of one across the other's strip: whether they all lie past one
+    // side of it, and whether its ends lie past either.
+    let across = |strip: &NurbsCurve, other: &NurbsCurve| -> Option<(bool, bool)> {
+        let points = strip.control_points();
+        let along = (points[points.len() - 1] - points[0]).normalize().ok()?;
+        let high = |p: &Point3| cross(along, *p - points[0]);
+        let (low, top) = points
+            .iter()
+            .map(high)
+            .fold((0.0_f64, 0.0_f64), |(a, b), h| (a.min(h), b.max(h)));
+        let others = other.control_points();
+        let past = others.iter().all(|p| high(p) > top) || others.iter().all(|p| high(p) < low);
+        let [from, to] = [high(&others[0]), high(&others[others.len() - 1])];
+        let (least, most) = (from.min(to), from.max(to));
+        Some((past, least < low - lin && most > top + lin))
+    };
+    let mut open = vec![(a.clone(), b.clone())];
+    let mut work = 0;
+    while let Some((a, b)) = open.pop() {
+        work += 1;
+        let boxes = [&a, &b].map(|c| Aabb3::from_points(c.control_points().iter().copied()));
+        if !boxes[0].intersects(boxes[1]) {
+            continue;
+        }
+        let (over, under) = (across(&a, &b), across(&b, &a));
+        if [over, under].iter().flatten().any(|read| read.0) {
+            continue;
+        }
+        if let (Some((_, true)), Some((_, true))) = (over, under) {
+            return Ok(true);
+        }
+        let (long, short) = (length(&a), length(&b));
+        if work > CROSSING_PAIRS || long.max(short) <= lin {
+            continue;
+        }
+        if long >= short {
+            open.extend(halves(&a)?.map(|half| (half, b.clone())));
+        } else {
+            open.extend(halves(&b)?.map(|half| (a.clone(), half)));
+        }
+    }
+    Ok(false)
 }
 
 /// Which side of the line its points turn square to the plane at, seen along

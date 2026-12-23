@@ -1315,8 +1315,8 @@ fn on_flat_spline(topo: &mut Topology, face: remus_topology::face::FaceId, on: &
         vec![0.0, 0.0, 1.0, 1.0],
         vec![0.0, 0.0, 1.0, 1.0],
         vec![
-            vec![corner(-20.0, -20.0), corner(-20.0, 20.0)],
-            vec![corner(20.0, -20.0), corner(20.0, 20.0)],
+            vec![corner(-200.0, -200.0), corner(-200.0, 200.0)],
+            vec![corner(200.0, -200.0), corner(200.0, 200.0)],
         ],
         vec![vec![1.0; 2]; 2],
     );
@@ -1526,6 +1526,216 @@ fn a_side_that_turns_back_to_the_axis_is_no_line() {
         }
     }
 }
+
+/// What is asked of a turned profile, given its label and sweep.
+type Held<'a> = dyn Fn(&str, Topology, Result<SolidId, OperationsError>, f64) + 'a;
+
+/// Turns the profile `corners` and `drawn` give, on each carrier, from two
+/// corners and both ways round, about `z` by a quarter and all the way.
+fn on_every_carrier(corners: &[[f64; 2]], drawn: &[Option<Drawn>], each: &Held) {
+    let on = plane(0.0, 0.0);
+    for sweep in [FRAC_PI_2, TAU] {
+        for spline_carrier in [false, true] {
+            for way in [(0, false), (0, true), (2, false), (2, true)] {
+                let mut topo = Topology::new();
+                let face = sided(&mut topo, &on, corners, drawn, way);
+                if spline_carrier {
+                    on_flat_spline(&mut topo, face, &on);
+                }
+                let (origin, along) = about_z();
+                let body = revolve(&mut topo, face, origin, along, sweep);
+                let label = format!("carried {spline_carrier}, {way:?}, turned {sweep}");
+                each(&label, topo, body, sweep);
+            }
+        }
+    }
+}
+
+/// Outlines that cross themselves bound no body, whatever carries the face
+/// and whatever kind of side does it. A carrier that was no plane once let
+/// two crossing lines through, and the body came out with less than no volume.
+#[test]
+fn an_outline_that_crosses_itself_is_refused_on_any_carrier() {
+    let arc = Drawn::Arc([40.0, 40.0], [20.0, 20.0], [0.0, PI]);
+    let far = 91.415_926_535_894_94;
+    let bent = [[20.0, 0.0], [60.0, 40.0], [20.0, 40.0], [far, 0.0]];
+    let bow = |z: f64| {
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let poles = vec![[2.0, 0.0], [4.0, z], [6.0, 0.0]];
+        Drawn::Spline(2, knots, poles, vec![1.0, 0.7, 1.0], [0.0, 1.0])
+    };
+    let knots = [[0.0; 4], [1.0; 4]].concat();
+    let poles = vec![[2.0, 0.0], [7.0, 3.0], [0.0, 3.0], [5.0, 0.0]];
+    let looped = Drawn::Spline(3, knots, poles, vec![1.0; 4], [0.0, 1.0]);
+    let bow_tie = [[2.0, 0.0], [6.0, 3.0], [6.0, 0.0], [2.0, 3.0]];
+    let straight = segment(bow_tie[0], bow_tie[1], &[0.0, 0.875, 0.125, 1.0], &[1.0; 4]);
+    for (name, corners, drawn) in [
+        // Its lines cross, and its arc touches neither.
+        ("arc", bent.to_vec(), vec![None, Some(arc), None, None]),
+        // As much area one way round as the other.
+        ("bow tie", bow_tie.to_vec(), vec![None; 4]),
+        (
+            "bow tie of a spline",
+            bow_tie.to_vec(),
+            vec![Some(straight), None, None, None],
+        ),
+        // Through the side above it and back.
+        (
+            "bow",
+            vec![[2.0, 0.0], [6.0, 0.0], [6.0, 1.0], [2.0, 1.0]],
+            vec![Some(bow(4.0)), None, None, None],
+        ),
+        // A cubic with a loop of its own.
+        (
+            "loop",
+            vec![[2.0, 0.0], [5.0, 0.0], [5.0, -1.0], [2.0, -1.0]],
+            vec![Some(looped), None, None, None],
+        ),
+    ] {
+        on_every_carrier(&corners, &drawn, &|label, topo, body, _| {
+            assert!(body.is_err(), "{name}, {label}");
+            assert_eq!(topo.solids().iter().count(), 0, "{name}, {label}");
+        });
+    }
+    // The same bow, short of that side.
+    let corners = [[2.0, 0.0], [6.0, 0.0], [6.0, 1.0], [2.0, 1.0]];
+    let drawn = [Some(bow(1.5)), None, None, None];
+    let mut outline = bow(1.5).points(20_000);
+    outline.extend_from_slice(&corners[2..]);
+    on_every_carrier(&corners, &drawn, &|label, topo, body, sweep| {
+        let body = body.unwrap_or_else(|e| panic!("short bow, {label}: {e}"));
+        hold(label, &topo, body, pappus(&outline, sweep));
+    });
+}
+
+/// A cylinder with a notch round it from inside, which opens at a point of the
+/// axis at each end: all the way round it is a void of its own that touches
+/// the skin twice. Lines on a plane share one corner there, and the two shells
+/// they sweep were handed out as one, in two parts.
+#[test]
+fn a_void_may_touch_the_skin_on_the_axis() {
+    let corners = [[0.0, 0.0], [4.0, 0.0], [4.0, 1.0], [0.0, 1.0], [1.0, 0.5]];
+    for stored in [false, true] {
+        let mut drawn = vec![None; 5];
+        if stored {
+            drawn[4] = Some(segment(corners[4], corners[0], &[0.0, 0.4, 1.0], &[1.0; 3]));
+        }
+        on_every_carrier(&corners, &drawn, &|label, topo, body, sweep| {
+            let label = format!("stored {stored}, {label}");
+            let body = body.unwrap_or_else(|e| panic!("{label}: {e}"));
+            hold(&label, &topo, body, pappus(&corners, sweep));
+            if !stored && label.contains("carried false") && sweep > PI {
+                assert_eq!(topo.solid(body).unwrap().inner_shells().len(), 1, "{label}");
+            }
+        });
+    }
+}
+
+/// A side on the axis stored as a cubic whose poles run past each other,
+/// though the curve does not turn back: a disc, by `π r² h`.
+#[test]
+fn a_side_on_the_axis_may_have_its_poles_out_of_order() {
+    let corners = [[0.0, 1.0], [0.0, 0.0], [4.0, 0.0], [4.0, 1.0]];
+    let side = segment(corners[0], corners[1], &[0.0, 0.875, 0.125, 1.0], &[1.0; 4]);
+    let drawn = [Some(side), None, None, None];
+    on_every_carrier(&corners, &drawn, &|label, topo, body, sweep| {
+        let body = body.unwrap_or_else(|e| panic!("{label}: {e}"));
+        hold(label, &topo, body, 8.0 * sweep);
+    });
+}
+
+/// A boundary in no plane, turned all the way round `y`: it needs no caps,
+/// and its first side sweeps the same stored as a line or as a spline.
+///
+/// `36 π` is `π ∮ ρ² dy`, up the side at `x = 4` and down the one at `x = 2`:
+/// their `z`² terms take each other out.
+#[test]
+fn a_boundary_in_no_plane_turns_alike_with_a_line_stored_as_a_spline() {
+    let corners = [
+        Point3::new(2.0, 0.0, 0.0),
+        Point3::new(4.0, 0.0, 0.6),
+        Point3::new(4.0, 3.0, 0.0),
+        Point3::new(2.0, 3.0, 0.6),
+    ];
+    let knots = |p: usize| [vec![0.0; p + 1], vec![1.0; p + 1]].concat();
+    for shares in [
+        &[][..],
+        &[0.0, 1.0],
+        &[0.0, 0.3, 1.0],
+        &[0.0, 0.875, 0.125, 1.0],
+    ] {
+        for stored in 0..4 {
+            let mut topo = Topology::new();
+            let vertices = corners.map(|p| topo.add_vertex(Vertex::new(p, 1e-7)));
+            let uses = (0..4).map(|i| {
+                let (a, b) = (corners[i], corners[(i + 1) % 4]);
+                let mut edge = Edge::new(vertices[i], vertices[(i + 1) % 4], EdgeCurve::Line);
+                if i == stored && !shares.is_empty() {
+                    let p = shares.len() - 1;
+                    let poles = shares.iter().map(|&s| a + (b - a) * s).collect();
+                    let curve = NurbsCurve::new(p, knots(p), poles, vec![1.0; p + 1]);
+                    edge.set_curve(EdgeCurve::NurbsCurve(curve.unwrap()));
+                    edge.set_trim(Some((0.0, 1.0)));
+                }
+                OrientedEdge::new(topo.add_edge(edge), true)
+            });
+            let wire = Wire::new(uses.collect(), true).unwrap();
+            let wire = topo.add_wire(wire);
+            let [a, b, c, d] = corners;
+            let poles = vec![vec![a, d], vec![b, c]];
+            let carrier =
+                NurbsSurface::new(1, 1, knots(1), knots(1), poles, vec![vec![1.0; 2]; 2]).unwrap();
+            let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Nurbs(carrier)));
+            let along = Vec3::new(0.0, 1.0, 0.0);
+            let body = revolve(&mut topo, face, Point3::new(0.0, 0.0, 0.0), along, TAU);
+            let label = format!("side {stored} by {shares:?}");
+            let body = body.unwrap_or_else(|e| panic!("{label}: {e}"));
+            hold(&label, &topo, body, 36.0 * PI);
+        }
+    }
+}
+
+/// A square hole in a square, its wire run either way, on either carrier, its
+/// sides lines or splines, the outline clear of the axis or on it: `θ ∬ r dA`
+/// of the one less the other.
+#[test]
+fn a_hole_is_a_hole_whichever_way_its_wire_runs() {
+    let on = plane(0.0, 0.0);
+    let hole = [[2.0, 1.0], [4.0, 1.0], [4.0, 3.0], [2.0, 3.0]];
+    let poles = [0.0, 0.875, 0.125, 1.0];
+    let side = segment(hole[0], hole[1], &poles, &[1.0; 4]);
+    for (low, sweep) in [(1.0, FRAC_PI_2), (0.0, FRAC_PI_2), (1.0, TAU), (0.0, TAU)] {
+        let outline = [[low, 0.0], [6.0, 0.0], [6.0, 5.0], [low, 5.0]];
+        for spline_carrier in [false, true] {
+            for backwards in [false, true] {
+                for stored in [false, true] {
+                    let label = format!(
+                        "from {low}, carried {spline_carrier}, backwards {backwards}, stored {stored}, \
+                         turned {sweep}"
+                    );
+                    let mut topo = Topology::new();
+                    let drawn = [stored.then(|| side.clone()), None, None, None];
+                    let inner = sided(&mut topo, &on, &hole, &drawn, (0, backwards));
+                    let outer = sided(&mut topo, &on, &outline, &[NONE; 4], (0, false));
+                    let holes = vec![topo.face(inner).unwrap().outer_wire()];
+                    let data = topo.face(outer).unwrap();
+                    let (wire, surface) = (data.outer_wire(), data.surface().clone());
+                    let face = topo.add_face(Face::new(wire, holes, surface));
+                    if spline_carrier {
+                        on_flat_spline(&mut topo, face, &on);
+                    }
+                    let (origin, along) = about_z();
+                    let body = revolve(&mut topo, face, origin, along, sweep);
+                    let body = body.unwrap_or_else(|e| panic!("{label}: {e}"));
+                    let volume = pappus(&outline, sweep) - pappus(&hole, sweep);
+                    hold(&label, &topo, body, volume);
+                }
+            }
+        }
+    }
+}
+
+const NONE: Option<Drawn> = None;
 
 /// A quarter of a cone, square corners on its axis, drilled blind into its
 /// round side: the cut is refused, on `main` too, with one edge left free.

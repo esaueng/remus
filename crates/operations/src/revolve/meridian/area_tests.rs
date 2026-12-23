@@ -171,7 +171,7 @@ fn a_splines_area_holds_whatever_its_weights() {
 }
 
 /// A quarter circle as a rational quadratic: what the series leaves out holds
-/// its error at every cut, and is soon lost in the rounding.
+/// its error at every cut, and falls by more than `2⁵` each time.
 #[test]
 fn a_rational_arc_nears_its_segment_as_it_is_cut() {
     let at = |x: f64, y: f64| Point3::new(x, y, 0.0);
@@ -183,7 +183,8 @@ fn a_rational_arc_nears_its_segment_as_it_is_cut() {
     let wanted = PI / 2.0 - 1.0;
     let from = at(1.0, 0.0);
     let mut open = vec![arc];
-    for cuts in 0..5 {
+    let mut before = 0.05;
+    for cuts in 0..7 {
         let (mut value, mut slack, mut rounding) = (0.0, 0.0, 0.0);
         for piece in &open {
             let bulge = series_bulge(piece).unwrap();
@@ -194,12 +195,10 @@ fn a_rational_arc_nears_its_segment_as_it_is_cut() {
         let off = (value - wanted).abs();
         assert!(off <= slack + rounding + 1e-15, "{cuts}: {off} for {slack}");
         assert!(rounding < 1e-13, "{cuts}: {rounding}");
-        if cuts == 0 {
-            assert!(slack < 1e-3, "{slack}");
-        }
-        if cuts == 4 {
-            assert!(slack < 1e-15, "{slack}");
-        }
+        // A cut about halves how far the weights of a piece vary, and what is
+        // left out goes with the sixth power of that.
+        assert!(slack < before / 32.0, "{cuts}: {slack} after {before}");
+        before = slack;
         open = open.iter().flat_map(|c| halves(c).unwrap()).collect();
     }
 }
@@ -228,7 +227,12 @@ fn a_spline_is_straight_only_along_its_whole_chord() {
         let poles = poles.iter().map(|q| Point3::new(q[0], q[1], 1e4)).collect();
         let curve = NurbsCurve::new(p, knots, poles, weights.to_vec()).unwrap();
         let [use_, _] = closed(&mut topo, &EdgeCurve::NurbsCurve(curve), trim);
-        straight(topo.edge(use_.edge()).unwrap()).unwrap()
+        straight(
+            topo.edge(use_.edge()).unwrap(),
+            Point3::new(0.0, 0.0, -9.0),
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap()
     };
     let whole = (0.0, 1.0);
     let ones = [1.0; 3];
@@ -241,7 +245,10 @@ fn a_spline_is_straight_only_along_its_whole_chord() {
     let past = [[1.0, 2.0], [6.0, 7.0], [4.0, 5.0]];
     assert!(!spline(&past, &ones, whole));
     assert!(spline(&past, &ones, (0.0, 0.5)));
-    // Within its ends, but not one way between them.
+    // Not one way between its ends, but no farther than they are.
     let back = [[1.0, 2.0], [4.0, 5.0], [1.5, 2.5], [5.0, 6.0]];
-    assert!(!spline(&back, &[1.0; 4], whole));
+    assert!(spline(&back, &[1.0; 4], whole));
+    // A pole past the end, and the curve short of it.
+    let pulled = [[1.0, 2.0], [5.4, 6.4], [4.6, 5.6], [5.0, 6.0]];
+    assert!(spline(&pulled, &[1.0; 4], whole));
 }
