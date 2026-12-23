@@ -166,6 +166,10 @@ impl Sum {
     }
 
     /// The spans of a spline from `t0` to `t1`; its length there.
+    ///
+    /// A span the rule does not read to the loop's own tolerance is read in
+    /// halves: weights far apart crowd most of an arc into a little of its
+    /// parameter.
     fn along_spline(&mut self, spline: &NurbsCurve, t0: f64, t1: f64) -> f64 {
         let (low, high) = (t0.min(t1), t0.max(t1));
         let mut stops = vec![low];
@@ -179,11 +183,13 @@ impl Sum {
             stops.reverse();
         }
         let rule = gauss_kronrod_points(7);
+        let spans = stops.windows(2).rev();
+        let mut left: Vec<_> = spans.map(|span| (span[0], span[1], 0)).collect();
         let mut length = 0.0;
-        for span in stops.windows(2) {
-            let (half, middle) = (0.5 * (span[1] - span[0]), 0.5 * (span[0] + span[1]));
-            let from = spline.evaluate(span[0]) - ORIGIN;
-            let (mut fine, mut coarse) = (NOTHING, NOTHING);
+        while let Some((start, end, halved)) = left.pop() {
+            let (half, middle) = (0.5 * (end - start), 0.5 * (start + end));
+            let from = spline.evaluate(start) - ORIGIN;
+            let (mut fine, mut coarse, mut run) = (NOTHING, NOTHING, 0.0);
             for (k, node) in rule.kronrod.iter().enumerate() {
                 let [at, along, _] = spline.derivatives2(half.mul_add(node.x, middle));
                 let swept = (at - from).cross(along) * half;
@@ -191,11 +197,18 @@ impl Sum {
                 if k % 2 == 1 {
                     coarse += swept * rule.gauss[k / 2].w;
                 }
-                length += along.length() * half.abs() * node.w;
+                run += along.length() * half.abs() * node.w;
             }
-            self.go_to(spline.evaluate(span[1]));
+            let doubt = 0.5 * (fine - coarse).length();
+            if doubt > Tolerance::new().linear * run && halved < MOST_HALVINGS {
+                left.push((middle, end, halved + 1));
+                left.push((start, middle, halved + 1));
+                continue;
+            }
+            self.go_to(spline.evaluate(end));
             self.twice += fine;
-            self.doubt += 0.5 * (fine - coarse).length();
+            length += run;
+            self.doubt += doubt;
         }
         length
     }
@@ -208,6 +221,10 @@ impl Sum {
         }
     }
 }
+
+/// How often a span of a spline is halved to read its area: enough for one
+/// whose weights leave all of its arc in a thousandth of it.
+const MOST_HALVINGS: u32 = 16;
 
 const ORIGIN: Point3 = Point3::new(0.0, 0.0, 0.0);
 const NOTHING: Vec3 = Vec3::new(0.0, 0.0, 0.0);
@@ -443,6 +460,47 @@ mod tests {
                 area.vector
             );
             assert!(area.doubt < 1e-4);
+        }
+    }
+
+    /// The quadratic of a circle's arc whose end weighs `heavy` times its start:
+    /// the same points, crowded towards one end of its parameter.
+    fn heavy_arc(radius: f64, from: f64, to: f64, heavy: f64) -> EdgeCurve {
+        let half = 0.5 * (to - from);
+        let at = |turn: f64, r: f64| Point3::new(r * turn.cos(), r * turn.sin(), 0.0);
+        let poles = vec![
+            at(from, radius),
+            at(from + half, radius / half.cos()),
+            at(to, radius),
+        ];
+        let weights = vec![1.0, heavy.sqrt() * half.cos(), heavy];
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        EdgeCurve::NurbsCurve(NurbsCurve::new(2, knots, poles, weights).unwrap())
+    }
+
+    /// A strip between two such arcs keeps its area and its side, however much
+    /// their ends weigh and wherever they are split.
+    #[test]
+    fn a_thin_strip_has_its_own_area_however_its_arcs_are_weighed() {
+        let (inner, outer) = (999.6, 1000.0);
+        let [from, split, to] = [-90.0_f64, 80.0, 90.0].map(f64::to_radians);
+        let want = 0.5 * (to - from) * (outer * outer - inner * inner);
+        for heavy in [1.0, 16.0, 1.0 / 16.0, 1e4, 1e8] {
+            let curves = [
+                (heavy_arc(outer, from, split, heavy), 0.0, 1.0),
+                (heavy_arc(outer, split, to, heavy), 0.0, 1.0),
+                (heavy_arc(inner, split, to, heavy), 1.0, 0.0),
+                (heavy_arc(inner, from, split, heavy), 1.0, 0.0),
+            ];
+            for back in [false, true] {
+                let mut topo = Topology::new();
+                let wire = looped(&mut topo, &curves, back);
+                let area = loop_area(&topo, wire).unwrap().unwrap();
+                let along = area.vector.dot(UP) * if back { -1.0 } else { 1.0 };
+                assert!((along - want).abs() < 1e-3, "{heavy}: {along} for {want}");
+                assert!(area.doubt < 1e-2, "{heavy}: {}", area.doubt);
+                assert_eq!(area.turns_left_about(UP), Some(!back), "{heavy}");
+            }
         }
     }
 
