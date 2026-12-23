@@ -12,6 +12,7 @@
 
 use std::f64::consts::{FRAC_PI_2, TAU};
 
+use remus_math::compact_sort::CompactSort;
 use remus_math::mat::Mat4;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::OperationsError;
@@ -480,7 +481,7 @@ fn any_convex_prism_is_what_its_tapered_planes_enclose() {
         let mut turns: Vec<f64> = (0..sides)
             .map(|i| (f64::from(i) + draws.between(0.1, 0.9)) * TAU / f64::from(sides))
             .collect();
-        turns.sort_by(f64::total_cmp);
+        turns.compact_sort_by(f64::total_cmp);
         let (wide, deep) = (draws.between(1.0, 6.0), draws.between(1.0, 6.0));
         let outline: Vec<Point3> = turns
             .iter()
@@ -532,6 +533,5 @@ fn any_convex_prism_is_what_its_tapered_planes_enclose() {
             Err(e) => panic!("{label}: {e}"),
         }
     }
-    println!("{closed} closed, {refused} refused");
     assert!(closed > 80 && refused < 200, "{closed} {refused}");
 }
