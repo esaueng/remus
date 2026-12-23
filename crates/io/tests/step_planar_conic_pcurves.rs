@@ -486,6 +486,107 @@ fn pieces_that_do_not_join_are_not_the_arc() {
     }
 }
 
+/// The quadratic piece of `sheet`'s conic between two parameters.
+fn piece(sheet: &Sheet, (from, to): (f64, f64)) -> [(f64, f64); 3] {
+    let half = (to - from) / 2.0;
+    [
+        sheet.at(from, 1.0),
+        sheet.at(from + half, 1.0 / half.cos()),
+        sheet.at(to, 1.0),
+    ]
+}
+
+/// Pieces that each go back a little over the one before turn further in all
+/// than the spline runs: here it ends `1.6e-7` mm short of the vertex, or of
+/// its own start on a closed edge's circle.
+#[test]
+fn pieces_that_overlap_end_where_the_last_one_does() {
+    for sheet in sheets().into_iter().filter(|sheet| sheet.axes.1 > 3.9) {
+        let (from, sweep) = sheet.arc;
+        let third = sweep / 3.0;
+        let overlapping = |back: f64| {
+            let start = |k: f64| k.mul_add(third - back, from);
+            let pieces = [0.0, 1.0, 2.0].map(|k| piece(&sheet, (start(k), start(k) + third)));
+            let weights = [1.0, (third / 2.0).cos(), 1.0].repeat(3);
+            let spline = quadratic(&pieces.concat(), &weights, 3);
+            [Sheet::trimmed(&spline, 0.0, 3.0, true), spline]
+        };
+        for spline in overlapping(1e-9) {
+            assert_exact(&sheet.step(&spline), 1, &label(&sheet, "overlapping"));
+        }
+        for spline in overlapping(2e-8) {
+            let refused = read_step(&sheet.step(&spline), &mut Topology::new()).unwrap_err();
+            assert!(refused.to_string().contains("PCURVE #46"), "{refused}");
+        }
+    }
+}
+
+/// A small break between two pieces and a vertex a little off the conic are
+/// each within the tolerance, but not together: the spline stays.
+#[test]
+fn a_break_and_a_vertex_off_the_conic_add_up() {
+    for sheet in sheets().into_iter().filter(|sheet| sheet.axes.1 > 3.9) {
+        let (from, sweep) = sheet.arc;
+        let half = sweep / 2.0;
+        let read = |ahead: f64, out: f64| {
+            let pieces = [(from, from + half), (from + half + ahead, from + sweep)];
+            let weights = pieces.map(|(a, b)| [1.0, ((b - a) / 2.0).cos(), 1.0]);
+            let poles = pieces.map(|ends| piece(&sheet, ends)).concat();
+            let step = sheet.step(&quadratic(&poles, &weights.concat(), 3));
+            let vertex =
+                |(x, y): (f64, f64)| format!("#40 = CARTESIAN_POINT('',({x:?},{y:?},3.));");
+            let own = vertex(sheet.at(from, 1.0));
+            assert_eq!(step.matches(&own).count(), 1);
+            let step = step.replace(&own, &vertex(sheet.at(from, out)));
+            let mut topo = Topology::new();
+            let solid = read_step(&step, &mut topo).unwrap()[0];
+            conics(&topo, solid)[0].0
+        };
+        // 6e-8 mm, and as much.
+        let (ahead, out) = (1.5e-8, 1.0 + 1.5e-8);
+        assert_eq!(read(ahead, 1.0), "circle", "{}", label(&sheet, "break"));
+        assert_eq!(read(0.0, out), "circle", "{}", label(&sheet, "vertex"));
+        assert_eq!(read(ahead, out), "spline", "{}", label(&sheet, "both"));
+    }
+}
+
+/// A trim that ends on a break is read at the point beyond it, so the point
+/// before it has to be the vertex as well.
+#[test]
+fn a_break_at_the_end_of_a_trim_is_a_jump() {
+    for sheet in sheets().into_iter().filter(|sheet| sheet.axes.1 > 3.9) {
+        let (from, sweep) = sheet.arc;
+        // Two pieces of the arc, and one beyond it that is not used.
+        let (half, to) = (sweep / 2.0, from + sweep);
+        let broken = |early: f64, short: f64| {
+            let start = from - early;
+            let pieces = [
+                (start, start + half),
+                (start + half, to - short),
+                (to, to + 0.5),
+            ];
+            let weights = pieces.map(|(a, b)| [1.0, ((b - a) / 2.0).cos(), 1.0]);
+            let poles = pieces.map(|ends| piece(&sheet, ends)).concat();
+            let spline = quadratic(&poles, &weights.concat(), 3);
+            sheet.step(&Sheet::trimmed(&spline, 0.0, 2.0, true))
+        };
+        assert_exact(&broken(0.0, 1e-9), 1, &label(&sheet, "a small break"));
+        // 1.9e-7 mm short of the vertex, 9.6e-8 mm early at the other; and
+        // 9.6e-8 mm short at both, a break within the tolerance.
+        let step = broken(2.4e-8, 4.8e-8);
+        let mut topo = Topology::new();
+        let solid = read_step(&step, &mut topo).unwrap()[0];
+        assert_eq!(
+            conics(&topo, solid)[0].0,
+            "spline",
+            "{}",
+            label(&sheet, "broken")
+        );
+        let step = broken(-2.4e-8, 2.4e-8);
+        assert_exact(&step, 1, &label(&sheet, "short at both"));
+    }
+}
+
 /// The spline's own ends are held to the vertices as those of any pcurve
 /// are: what separates them does not add up from several allowances.
 #[test]
