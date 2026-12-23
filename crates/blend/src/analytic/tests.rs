@@ -5982,8 +5982,9 @@ fn a_spine_ends_along_its_arc_from_a_standstill_and_at_any_size() {
     }
 }
 
-/// A NURBS arc may cover most of its turn in a sliver of its parameter, so no
-/// station along it says how far it has run.
+/// A NURBS arc may cover most of its turn in a sliver of its parameter, or all
+/// but a few ten-thousandths of a unit of it, so even stations along it do not
+/// say how far it has run.
 #[test]
 fn a_spine_ends_along_an_unevenly_run_arc() {
     use remus_math::nurbs::curve::NurbsCurve;
@@ -5992,20 +5993,21 @@ fn a_spine_ends_along_an_unevenly_run_arc() {
         let (sin, cos) = degrees.to_radians().sin_cos();
         Point3::new(radius * cos, radius * sin, 0.0)
     };
-    for stops in [
-        [0.0, 55.0, 152.5, 250.0, 270.0],
-        [0.0, 2.0, 170.0, 338.0, 340.0],
-        [100.0, 101.0, 200.0, 300.0, 459.999],
-        [30.0, 31.0, 32.0, 33.0, 34.0],
+    for (radius, stops) in [
+        (2.0, [0.0, 55.0, 152.5, 250.0, 270.0]),
+        (2.0, [0.0, 2.0, 170.0, 338.0, 340.0]),
+        (2.0, [100.0, 101.0, 200.0, 300.0, 459.999]),
+        (2.0, [30.0, 31.0, 32.0, 33.0, 34.0]),
+        (5e5, [0.0, 2.3e-8, 135.0, 270.0, 270.0 + 2.3e-8]),
     ] {
         for sign in [1.0, -1.0] {
-            let mut points = vec![at(sign * stops[0], 2.0)];
+            let mut points = vec![at(sign * stops[0], radius)];
             let mut weights = vec![1.0];
             for ends in stops.windows(2) {
                 let half = 0.5 * (ends[1] - ends[0]);
                 let weight = half.to_radians().cos();
-                points.push(at(sign * (ends[0] + half), 2.0 / weight));
-                points.push(at(sign * ends[1], 2.0));
+                points.push(at(sign * (ends[0] + half), radius / weight));
+                points.push(at(sign * ends[1], radius));
                 weights.extend([weight, 1.0]);
             }
             let knots = vec![

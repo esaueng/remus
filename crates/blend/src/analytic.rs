@@ -6016,27 +6016,69 @@ fn spine_end_angle(
     u_at: impl Fn(Point3) -> f64,
 ) -> Result<f64, BlendError> {
     use std::f64::consts::TAU;
-    const STEPS: u32 = 8;
-    let mut angles = vec![u_start];
-    for step in 1..=STEPS {
-        let station = spine.length() * f64::from(step) / f64::from(STEPS);
-        angles.push(u_at(spine.evaluate(topo, station)?));
+    let mut angles = Vec::new();
+    for (&edge, &forward) in spine.edges().iter().zip(spine.forward()) {
+        let edge = topo.edge(edge)?;
+        let start = topo.vertex(edge.start())?.point();
+        let end = topo.vertex(edge.end())?.point();
+        let mut stations = turning_stations(edge)?;
+        if !forward {
+            stations.reverse();
+        }
+        angles.extend(
+            stations
+                .into_iter()
+                .map(|t| u_at(edge.curve().evaluate_with_endpoints(t, start, end))),
+        );
     }
-    let u_end = angles.last().copied().unwrap_or(u_start);
     let about = u_start + turn_along(&angles);
+    let u_end = u_at(spine.evaluate(topo, spine.length())?);
     Ok(u_end + ((about - u_end) / TAU).round() * TAU)
+}
+
+/// Parameters along an edge, from its start to its end, at which to read how
+/// far it has turned. The speed of a NURBS arc may change at every knot, so
+/// each of its spans has its own.
+fn turning_stations(edge: &remus_topology::edge::Edge) -> Result<Vec<f64>, BlendError> {
+    use remus_topology::edge::EdgeCurve;
+    const PER_SPAN: u32 = 8;
+    let (t0, t1) = edge.strict_domain().map_err(crate::edge_domain_input)?;
+    let mut breaks = vec![t0];
+    match edge.curve() {
+        EdgeCurve::NurbsCurve(curve) => {
+            let inside = |knot: &&f64| **knot > t0.min(t1) && **knot < t0.max(t1);
+            let knots = curve.knots();
+            if t0 <= t1 {
+                breaks.extend(knots.iter().filter(inside));
+            } else {
+                breaks.extend(knots.iter().rev().filter(inside));
+            }
+        }
+        EdgeCurve::Line
+        | EdgeCurve::Circle(_)
+        | EdgeCurve::Ellipse(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_) => {}
+    }
+    breaks.push(t1);
+    breaks.dedup();
+    let mut stations = vec![t0];
+    for span in breaks.windows(2) {
+        stations.extend((1..=PER_SPAN).map(|step| {
+            (span[1] - span[0]).mul_add(f64::from(step) / f64::from(PER_SPAN), span[0])
+        }));
+    }
+    Ok(stations)
 }
 
 /// How far a run round an axis turns, signed, given the angles at stations
 /// along it, each up to whole turns. The run never turns back and makes at most
-/// one turn, but how evenly its stations lie is not known: a NURBS arc may
-/// cover most of a turn in a sliver of its parameter, or set off from a
-/// standstill.
+/// one turn. The stations need not lie evenly on it.
 ///
 /// Each step is read the short way round. Only one of them can really be more
 /// than half a turn. It then reads backwards by what it lacks of a whole one,
-/// which is more than all the others have left between them. So the others
-/// always say which way the run goes, and the largest is put right by them.
+/// which is more than all the others have left between them. So the others say
+/// which way the run goes, and the largest is put right by them.
 fn turn_along(angles: &[f64]) -> f64 {
     use std::f64::consts::{PI, TAU};
     let steps = || {
