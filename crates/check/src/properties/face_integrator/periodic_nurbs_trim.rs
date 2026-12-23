@@ -593,14 +593,19 @@ struct Corner<'a> {
     gap: Option<&'a Gap>,
 }
 
-/// Where a loop that stops short of every pole comes to one.
-enum Tip {
-    /// At the pole at `at` of `axis`, over the gap after corner `last`.
-    At { axis: usize, at: f64, last: usize },
-    /// At none: it is whole as it stands.
-    Nowhere,
-    /// At one, but no single gap can be where.
-    Untold,
+/// Where a loop comes to a pole its samples stop short of: the one at `at` of
+/// `axis`, over the gap after corner `last`.
+#[derive(Clone, Copy)]
+struct Tip {
+    axis: usize,
+    at: f64,
+    last: usize,
+}
+
+impl Tip {
+    fn same_pole(&self, other: &Self) -> bool {
+        self.axis == other.axis && self.at.total_cmp(&other.at).is_eq()
+    }
 }
 
 /// Which way round a closed carrier a boundary runs from one sample to the
@@ -758,34 +763,61 @@ impl<'a> Rounds<'a> {
         })
     }
 
-    /// The gap at which a loop that is on no pole comes to one. `open` says
-    /// that the loop does not close as it stands, and so goes round a pole it
-    /// has to come to.
+    /// The gaps at which a loop comes to a pole, the one that closes it last.
+    ///
+    /// `untold` are the gaps over which no line tells the way, and `round` says
+    /// that the ways told do not close the loop: it goes round a pole, which it
+    /// has to come to over one gap alone. `None` where that is not told apart.
     ///
     /// A loop that closes is whole as it stands. Its edges may still come to a
-    /// pole they stop short of, and it is taken there to keep the tip.
-    fn tip(&self, corners: &[Corner<'_>], open: bool) -> Tip {
-        let mut tips = Vec::new();
+    /// pole they stop short of, and it is taken there to keep the tip, to each
+    /// pole over one gap.
+    fn tips(&self, corners: &[Corner<'_>], untold: &[usize], round: bool) -> Option<Vec<Tip>> {
+        let mut held = Vec::new();
         for axis in (0..2).filter(|&axis| self.period[axis].is_some()) {
             for pole in poles(self.surface, axis, 0.5 * SLACK) {
-                for (i, corner) in corners.iter().enumerate() {
+                for (last, corner) in corners.iter().enumerate() {
                     if let Some(gap) = corner.gap.filter(|gap| gap.holds(pole.point)) {
                         // Where the edges meet is told by the vertex if it is
                         // put on the pole, and by how they run if it is not.
                         let comes = gap.stands_on(pole.point) || self.comes_to(gap, axis, pole.at);
-                        tips.push(((axis, pole.at, i), comes));
+                        let at = pole.at;
+                        held.push((Tip { axis, at, last }, comes));
                     }
                 }
             }
         }
-        if !open || tips.iter().any(|tip| tip.1) {
-            tips.retain(|tip| tip.1);
-        }
-        match tips.as_slice() {
-            &[((axis, at, last), _)] => Tip::At { axis, at, last },
-            _ if open => Tip::Untold,
-            _ => Tip::Nowhere,
-        }
+        let come: Vec<Tip> = held.iter().filter(|t| t.1).map(|t| t.0).collect();
+        let closing = match untold {
+            [] if !round => None,
+            [] if come.is_empty() => Some(held.iter().map(|t| t.0).collect::<Vec<_>>()),
+            [] => Some(come.clone()),
+            &[gap] => {
+                let over = held.iter().map(|t| t.0).filter(|t| t.last == gap);
+                Some(over.collect())
+            }
+            _ => return None,
+        };
+        let closing = match closing.as_deref() {
+            None => None,
+            Some(&[one]) => Some(one),
+            Some(_) => return None,
+        };
+        // One gap for each pole, and one pole for each gap.
+        let apart = |a: &Tip, b: &Tip| a.last != b.last && !a.same_pole(b);
+        let alone = |tip: &Tip| come.iter().filter(|t| !apart(t, tip)).count() == 1;
+        let mut tips: Vec<Tip> = come
+            .iter()
+            .filter(|&tip| {
+                closing
+                    .as_ref()
+                    .map_or_else(|| alone(tip), |one| apart(one, tip))
+            })
+            .filter(|&tip| closing.is_none() || alone(tip))
+            .copied()
+            .collect();
+        tips.extend(closing);
+        Some(tips)
     }
 
     /// Lift neighbouring samples by the carrier's periods. `None` unless the
@@ -801,7 +833,7 @@ impl<'a> Rounds<'a> {
     /// a loop counts as moved: read as projected, it cuts the pole off.
     ///
     /// Edges may also stop short of a pole and meet there at a vertex that
-    /// bridges their gap by its tolerance ([`Self::tip`]), however they turn
+    /// bridges their gap by its tolerance ([`Self::tips`]), however they turn
     /// where the vertex is put on the pole itself. Where they end at
     /// one point they do not, however loose the vertex: that is a corner
     /// beside the pole.
@@ -845,7 +877,7 @@ impl<'a> Rounds<'a> {
         }
         // The turns from each corner to the next.
         let mut steps = [vec![0.0; count], vec![0.0; count]];
-        let mut open = false;
+        let (mut untold, mut round) = (Vec::new(), false);
         for (axis, steps) in steps.iter_mut().enumerate() {
             if self.period[axis].is_none() {
                 continue;
@@ -858,12 +890,16 @@ impl<'a> Rounds<'a> {
                 match self.turns(axis, corners[i].at, corners[next].at, 16) {
                     Some(turns) => *step = turns,
                     // Beside a pole the way over a gap may be the way round.
-                    None if pole.is_none() && corners[i].gap.is_some() => open = true,
+                    None if pole.is_none() && corners[i].gap.is_some() => untold.push(i),
                     None => return None,
                 }
             }
-            open |= pole.is_none() && steps.iter().sum::<f64>() != 0.0;
+            round |= pole.is_none() && steps.iter().sum::<f64>() != 0.0;
         }
+        let mut tips = self.tips(&corners, &untold, round)?;
+        tips.retain(|tip| {
+            pole.is_none_or(|(axis, at)| tip.axis != axis || tip.at.total_cmp(&at).is_ne())
+        });
         let first = if pole.is_some() {
             let leaves = (0..count).filter(|&i| on_pole[i] && !on_pole[(i + 1) % count]);
             let &[last] = leaves.collect::<Vec<_>>().as_slice() else {
@@ -871,14 +907,11 @@ impl<'a> Rounds<'a> {
             };
             last + 1
         } else {
-            match self.tip(&corners, open) {
-                Tip::At { axis, at, last } => {
-                    pole = Some((axis, at));
-                    last + 1
-                }
-                Tip::Nowhere => 0,
-                Tip::Untold => return None,
-            }
+            // Any gap may close a loop that closes as it stands.
+            tips.pop().map_or(0, |tip| {
+                pole = Some((tip.axis, tip.at));
+                tip.last + 1
+            })
         };
         let kept: Vec<usize> = (0..count)
             .map(|k| (first + k) % count)
@@ -887,28 +920,40 @@ impl<'a> Rounds<'a> {
         if kept.len() < 3 {
             return None;
         }
-        let mut points: Vec<[f64; 2]> = kept
-            .iter()
-            .map(|&i| [corners[i].at.0, corners[i].at.1])
-            .collect();
-        let mut moved = pole.is_some();
-        for (axis, steps) in steps.iter().enumerate() {
-            let Some(period) = self.period[axis] else {
-                continue;
+        let mut points: Vec<[f64; 2]> = Vec::with_capacity(count + 2 * tips.len() + 2);
+        let mut starts = Vec::new();
+        let mut moved = pole.is_some() || !tips.is_empty();
+        let mut turns = [0.0; 2];
+        for (k, &i) in kept.iter().enumerate() {
+            let lifted = |i: usize, turns: &[f64; 2]| {
+                let mut at = [corners[i].at.0, corners[i].at.1];
+                for axis in 0..2 {
+                    if let Some(period) = self.period[axis] {
+                        at[axis] = turns[axis].fma(period, at[axis]);
+                    }
+                }
+                at
             };
-            let mut turns = 0.0;
-            for k in 1..kept.len() {
-                turns -= steps[kept[k - 1]];
-                moved |= turns != 0.0;
-                points[k][axis] = turns.fma(period, points[k][axis]);
+            if corners[i].starts {
+                starts.push(points.len());
+            }
+            let here = lifted(i, &turns);
+            points.push(here);
+            let Some(&next) = kept.get(k + 1) else {
+                break;
+            };
+            for axis in 0..2 {
+                turns[axis] -= steps[axis][i];
+                moved |= turns[axis] != 0.0;
+            }
+            if let Some(tip) = tips.iter().find(|tip| tip.last == i) {
+                for along in [here[tip.axis], lifted(next, &turns)[tip.axis]] {
+                    let (u, v) = chart(tip.axis, along, tip.at);
+                    starts.push(points.len());
+                    points.push([u, v]);
+                }
             }
         }
-        let mut starts: Vec<usize> = kept
-            .iter()
-            .enumerate()
-            .filter(|&(_, &i)| corners[i].starts)
-            .map(|(k, _)| k)
-            .collect();
         if let Some((axis, at)) = pole {
             let ends = [points[points.len() - 1][axis], points[0][axis]];
             for along in ends {

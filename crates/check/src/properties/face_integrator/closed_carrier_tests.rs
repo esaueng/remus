@@ -1409,3 +1409,92 @@ fn winding_edges_come_to_the_apex_their_vertex_is_put_on() {
         }
     }
 }
+
+/// A strip of a whole ball from pole to pole comes to both, whichever of its
+/// edges stop short, wind on their way there, or end on the pole itself.
+#[test]
+fn a_strip_that_stops_short_of_two_poles_comes_to_both() {
+    // The ball round its axis along `u`, and up half a turn along `v`.
+    let half = [
+        (0.0, -1.0, 1.0),
+        (1.0, -1.0, FRAC_1_SQRT_2),
+        (1.0, 0.0, 1.0),
+        (1.0, 1.0, FRAC_1_SQRT_2),
+        (0.0, 1.0, 1.0),
+    ];
+    let ball = NurbsSurface::new(
+        2,
+        2,
+        vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0],
+        quarters(),
+        half.map(|(c, z, _)| {
+            ROUND
+                .map(|(x, y, _)| Point3::new(RADIUS * c * x, RADIUS * c * y, RADIUS * z))
+                .to_vec()
+        })
+        .to_vec(),
+        half.map(|p| ROUND.map(|q| p.2 * q.2).to_vec()).to_vec(),
+    )
+    .unwrap();
+    let pole = 0.25 * TAU;
+    let wide = 0.4;
+    for transpose in [false, true] {
+        let surface = restated(&ball, 1.0, transpose);
+        // How far the two edges at either pole stop short of it, the south one
+        // first, and how far they wind by the square of the latitude: alike,
+        // so the strip is as wide all the way where both stop at one place.
+        for (short, winds) in [
+            ([(0.1_f64, 0.1), (0.2, 0.2)], [0.0_f64, 0.0]),
+            ([(0.35, 0.35), (0.18, 0.18)], [0.0, 0.6]),
+            ([(0.02, 0.3), (0.2, 0.001)], [0.0, 0.0]),
+            ([(0.2, 0.2), (0.3, 0.05)], [-0.4, 0.0]),
+            ([(0.0, 0.0), (0.15, 0.15)], [0.0, 0.5]),
+            ([(0.25, 0.25), (0.0, 0.0)], [0.3, 0.0]),
+        ] {
+            let mut topo = Topology::new();
+            let up = Vec3::new(0.0, 0.0, 1.0);
+            let origin = Point3::new(0.0, 0.0, 0.0);
+            let mut vertex = |p: Point3, stated: f64| topo.add_vertex(Vertex::new(p, stated));
+            let tips = [0, 1].map(|end| {
+                let far: f64 = short[end].0.max(short[end].1);
+                let sign = if end == 0 { -1.0 } else { 1.0 };
+                vertex(origin + up * (sign * RADIUS), 1e-7 + 1.05 * RADIUS * far)
+            });
+            let sides = [0.5 * wide, -0.5 * wide];
+            let middles = sides.map(|a| vertex(on_dome(a, 0.0), 1e-7));
+            // Up the one side and down the other.
+            let mut uses = Vec::new();
+            for (side, end) in [(0, 0), (0, 1), (1, 1), (1, 0)] {
+                let stop = if side == 0 {
+                    short[end].0
+                } else {
+                    short[end].1
+                };
+                let last = pole - stop;
+                let sign = if end == 0 { -1.0 } else { 1.0 };
+                let points: Vec<Point3> = (0..=96)
+                    .map(|i| last * f64::from(i) / 96.0)
+                    .map(|b| on_dome(winds[end].mul_add(b * b, sides[side]), sign * b))
+                    .collect();
+                let curve = interpolate(&points, 3).unwrap();
+                let trim = curve.domain();
+                let mut edge = Edge::new(middles[side], tips[end], EdgeCurve::NurbsCurve(curve));
+                edge.set_trim(Some(trim));
+                let to_the_pole = (side == 0) == (end == 1);
+                uses.push(OrientedEdge::new(topo.add_edge(edge), to_the_pole));
+            }
+            let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+            let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Nurbs(surface.clone())));
+            let area = 2.0 * wide * RADIUS * RADIUS;
+            let read = integrate_face(&topo, face, 8).unwrap();
+            let alone = integrate_face_area(&topo, face, 8).unwrap();
+            let what = format!("{short:?} short, wind {winds:?}, transposed {transpose}");
+            for got in [read.area, alone, read.volume.abs() * 3.0 / RADIUS] {
+                assert!(
+                    (got - area).abs() < 1e-6 * area,
+                    "{what}: {got}, not {area}"
+                );
+            }
+        }
+    }
+}
