@@ -19,8 +19,9 @@
 use std::f64::consts::{PI, TAU};
 use std::fmt::Write as _;
 
-use remus_io::step::read_step_with_report;
+use remus_io::limits::ImportLimits;
 use remus_io::step::writer::write_step;
+use remus_io::step::{read_step_with_limits, read_step_with_report};
 use remus_math::mat::Mat4;
 use remus_operations::measure::solid_volume;
 use remus_operations::tessellate::{
@@ -97,12 +98,17 @@ impl Step {
     /// A `PCURVE` on `surface` along a line.
     fn pcurve(&mut self, surface: u64, from: [f64; 2], along: [f64; 2]) -> u64 {
         let line = self.line(&from, &along);
+        self.pcurve_of(surface, line)
+    }
+
+    /// A `PCURVE` on `surface` along the 2D curve `item`.
+    fn pcurve_of(&mut self, surface: u64, item: u64) -> u64 {
         let context = self.add(
             "( GEOMETRIC_REPRESENTATION_CONTEXT(2) PARAMETRIC_REPRESENTATION_CONTEXT() \
 REPRESENTATION_CONTEXT('2D SPACE','') )",
         );
         let representation = self.add(&format!(
-            "DEFINITIONAL_REPRESENTATION('',(#{line}),#{context})"
+            "DEFINITIONAL_REPRESENTATION('',(#{item}),#{context})"
         ));
         self.add(&format!("PCURVE('',#{surface},#{representation})"))
     }
@@ -190,6 +196,8 @@ struct Tube {
     /// The seam's first pcurve is the one at the end of the domain, where
     /// the loop runs up it.
     end_first: bool,
+    /// The seam's pcurves are B-splines of two poles, not lines.
+    spline_sides: bool,
 }
 
 /// A tube of height [`HEIGHT`] over [`PROFILE`], whose wall is one closed
@@ -253,7 +261,17 @@ fn spline_tube(tube: Tube) -> String {
             ]
         }
     });
-    let mut sides = [1.0, 0.0].map(|side| step.pcurve(wall, uv(side, 0.0), uv(0.0, 1.0)));
+    let mut sides = [1.0, 0.0].map(|side| {
+        if !tube.spline_sides {
+            return step.pcurve(wall, uv(side, 0.0), uv(0.0, 1.0));
+        }
+        let poles = z.map(|z| step.point(&uv(side, z)));
+        let spline = step.add(&format!(
+            "B_SPLINE_CURVE_WITH_KNOTS('',1,({}),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,{HEIGHT:?}),.UNSPECIFIED.)",
+            Step::refs(&poles)
+        ));
+        step.pcurve_of(wall, spline)
+    });
     if !tube.end_first {
         sides.reverse();
     }
@@ -365,12 +383,14 @@ fn assert_watertight(topo: &Topology, solid: SolidId) {
 #[test]
 fn a_closed_spline_wall_binds_each_use_on_its_own_side() {
     let volume = 2.4 * BULGE * HEIGHT;
-    for bits in 0..16 {
+    for bits in 0_u32..16 {
         let tube = Tube {
             whole: bits & 1 != 0,
             in_v: bits & 2 != 0,
             backwards: bits & 4 != 0,
             end_first: bits & 8 != 0,
+            // Each with half of the layouts.
+            spline_sides: bits.count_ones() % 2 == 1,
         };
         println!("{tube:?}");
         let (mut topo, solid) = import(&spline_tube(tube));
@@ -389,6 +409,37 @@ fn a_closed_spline_wall_binds_each_use_on_its_own_side() {
         let (again, reread) = import(&write_step(&topo, &[solid]).unwrap());
         assert_wall_joins(&again, reread, None);
         assert_solid(&again, reread, volume);
+    }
+}
+
+/// The fewest geometry items a budget has to allow for `step` to import.
+fn geometry_items(step: &str) -> usize {
+    (1..2000)
+        .find(|&max_model_entities| {
+            let limits = ImportLimits {
+                max_model_entities,
+                ..ImportLimits::default()
+            };
+            read_step_with_limits(step, &mut Topology::new(), limits).is_ok()
+        })
+        .unwrap()
+}
+
+/// Giving a seam's two uses each other's pcurves builds nothing: a file that
+/// lists them the other way round needs no larger budget.
+#[test]
+fn exchanging_a_seams_pcurves_costs_no_geometry() {
+    for whole in [false, true] {
+        let [seated, exchanged] = [true, false].map(|end_first| {
+            geometry_items(&spline_tube(Tube {
+                whole,
+                in_v: false,
+                backwards: false,
+                end_first,
+                spline_sides: true,
+            }))
+        });
+        assert_eq!(seated, exchanged);
     }
 }
 
