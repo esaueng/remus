@@ -865,6 +865,7 @@ fn only_a_face_that_needs_its_middle_is_sampled() {
     for (label, (t, id, expected), counts) in [
         ("cap of 1 degree", cap(1.), [0, 1]),
         ("cap of 10 degrees", cap(10.), [0, 1]),
+        ("cap of 13 degrees", cap(13.), [0, 0]),
         ("cap of 45 degrees", cap(45.), [0, 0]),
         ("cap of 170 degrees", cap(170.), [0, 0]),
         ("small corner", triangle((0.1, 0.01), (0.03, 0.12)), [1, 1]),
@@ -880,6 +881,60 @@ fn only_a_face_that_needs_its_middle_is_sampled() {
         assert_eq!(area.to_bits(), got.area.to_bits(), "{label}");
         assert!((area / expected - 1.).abs() < 1e-13, "{label}: {area}");
         assert!((3. * got.volume / area - 1.).abs() < 1e-13, "{label}");
+    }
+}
+
+/// A face that is long and very narrow, between two points of the plane `y = 0`
+/// and two close to the pole between them, has moments across it many orders
+/// below its area. They are lost unless it is read about its own middle, also
+/// where its two far corners, which no sample stands on, lie farther from the
+/// middle than any sample may.
+#[test]
+fn a_long_narrow_corner_keeps_the_moment_across_it() {
+    let origin = Point3::new(0., 0., 0.);
+    let pole = Point3::new(0., 0., 1.);
+    for reach in [0.1_f64, 0.2, 0.2021] {
+        for wide in [2e-4, 2e-3] {
+            let long = reach.tan();
+            let corners = [(long, 0.), (0., wide), (-long, 0.), (0., -wide)]
+                .map(|(x, y): (f64, f64)| Vec3::new(x, y, 1.).normalize().unwrap());
+            let spans = [0, 1, 2, 3].map(|i| {
+                let (a, b) = (corners[i], corners[(i + 1) % 4]);
+                let axis = a.cross(b).normalize().unwrap();
+                let circle = Circle3D::new_with_ref(origin, axis, 1., a).unwrap();
+                (circle, 0., a.cross(b).length().atan2(a.dot(b)))
+            });
+            let frame = Vec3::new(0.4, 0.2, 0.9).normalize().unwrap();
+            let (t, id) = patch(origin, 1., frame, spans);
+            // In the plane `z = 1`, seen from the centre, the face is a
+            // rhombus and `dS = dx dy / (1 + x² + y²)^1.5`. Four equal
+            // quarters; about the pole `∫ y² dV` is `∫ n_y⁴ dS / 3`.
+            let (mut area, mut second) = (0., 0.);
+            for g in gauss_legendre_points(20) {
+                for h in gauss_legendre_points(20) {
+                    let x = 0.5 * (g.x + 1.);
+                    let width = wide * (1. - x);
+                    let (x, y) = (long * x, 0.5 * (h.x + 1.) * width);
+                    let far = 1. + x * x + y * y;
+                    let weight = 0.25 * g.w * h.w * long * width / far.powf(1.5);
+                    area += 4. * weight;
+                    second += 4. * weight * y.powi(4) / (3. * far * far);
+                }
+            }
+            let got = integrate_face_fixed_about(&t, id, 8, pole).unwrap();
+            let label = format!("{reach} long, {wide} wide");
+            assert!(
+                (got.area / area - 1.).abs() < 1e-11,
+                "{label}: {}",
+                got.area
+            );
+            let off = got.volume_second_y / second - 1.;
+            assert!(
+                off.abs() < 1e-9,
+                "{label}: {} is {off:e} off",
+                got.volume_second_y
+            );
+        }
     }
 }
 

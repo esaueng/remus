@@ -910,14 +910,18 @@ pub(super) fn fan_angle(middle: Vec3, samples: &[(Vec3, Vec3)]) -> f64 {
 /// [`near_terms`] reads it.
 const NEAR: f64 = 0.98;
 
-/// Whether the face of solid angle `angle` left of `boundary` can lie [`NEAR`]
-/// its middle, decided without sampling it: such a face is no larger than the
-/// cap about that middle, and no two of its points lie farther apart than the
-/// cap's rim is wide. One percent covers what the closed form and the samples
-/// can differ by.
+/// The least such cosine anywhere on a boundary whose samples are all
+/// [`NEAR`] the middle: that far, with something to spare, can its arcs run on
+/// past them. No sample stands on an arc's ends: the outermost lies a hundredth
+/// of a quarter turn before them, and between two the arc bulges by less.
+const REACH: f64 = 0.978;
+
+/// Whether the samples of the face of solid angle `angle` left of `boundary`
+/// can all lie [`NEAR`] its middle, decided without taking them: such a face
+/// is no larger than the cap that [`REACH`]es about that middle, and no two of
+/// its points lie farther apart than the cap's rim is wide.
 fn may_be_near(boundary: &[Arc], angle: f64) -> bool {
-    const SLACK: f64 = 1.01;
-    if angle > SLACK * TAU * (1.0 - NEAR) {
+    if angle > TAU * (1.0 - REACH) {
         return false;
     }
     let mut points = boundary
@@ -928,7 +932,7 @@ fn may_be_near(boundary: &[Arc], angle: f64) -> bool {
     };
     points.all(|p| {
         let chord = p - first;
-        chord.dot(chord) <= SLACK * 4.0 * (1.0 - NEAR * NEAR)
+        chord.dot(chord) <= 4.0 * (1.0 - REACH * REACH)
     })
 }
 
