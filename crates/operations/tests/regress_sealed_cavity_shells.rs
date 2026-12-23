@@ -1333,6 +1333,49 @@ fn a_cavity_goes_to_the_region_that_contains_it() {
     }
 }
 
+/// Review of #3001: a ring standing in the void a thicker ring leaves holds
+/// the middle of that ring's tube, but none of its surface. The void belongs
+/// to the box round it, however the rings lie and whichever is named first.
+#[test]
+fn a_ring_in_a_rings_void_does_not_take_the_void() {
+    let (void, island) = [2.0, 1.5].map(|r| 2.0 * PI * PI * 5.0 * r * r).into();
+    let lean = (1.0 / 3.0_f64.sqrt()).acos();
+    for frame in Frame::all() {
+        for (turn, name) in [
+            (Mat4::identity(), "level"),
+            (
+                Mat4::rotation_z(PI / 4.0) * Mat4::rotation_y(lean),
+                "on (1, 1, 1)",
+            ),
+        ] {
+            for box_first in [true, false] {
+                let k = frame.k;
+                let mut topo = Topology::new();
+                let block = frame.boxed(&mut topo, [20.0; 3], [-10.0; 3]);
+                let [thick, thin] = [2.0, 1.5].map(|r| {
+                    let ring = make_torus(&mut topo, 5.0 * k, r * k, 32).unwrap();
+                    transform_solid(&mut topo, ring, &turn).unwrap();
+                    frame.place(&mut topo, ring, [0.0; 3])
+                });
+                let hollow = boolean(&mut topo, BooleanOp::Cut, block, thick).unwrap();
+                let (a, b) = if box_first {
+                    (hollow, thin)
+                } else {
+                    (thin, hollow)
+                };
+                let what = format!("hollow box ∪ ring {name}, box first {box_first}");
+                let result = boolean_regions(&mut topo, BooleanOp::Fuse, a, b)
+                    .unwrap_or_else(|e| panic!("{}: {e}", frame.label(&what)));
+                let mut solids = topo.compound(result.compound).unwrap().solids().to_vec();
+                solids.compact_sort_by(|&a, &b| volume(&topo, b).total_cmp(&volume(&topo, a)));
+                assert_eq!(solids.len(), 2, "{}: two regions", frame.label(&what));
+                check(&topo, solids[0], frame, &what, &[6, 1], 8000.0 - void);
+                check(&topo, solids[1], frame, &what, &[1], island);
+            }
+        }
+    }
+}
+
 /// Review of #2319: a whole torus is bounded by its exact extent, not by its
 /// carrier's loose box. The ring tilted 45° about x reaches 5/√2 + 2 ≈ 5.536
 /// above its centre, where `ToroidalSurface::aabb` says 6.364. A clip at
