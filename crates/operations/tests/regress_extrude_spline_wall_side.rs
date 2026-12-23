@@ -9,6 +9,10 @@
 //! trim were read the same way. A closed curve used against its direction in a
 //! hole had its pieces joined out of order, which left its wires open.
 //!
+//! The side also rests on which way each wire winds. A hole of two spline
+//! edges has no winding in its vertices, and a carrier may leave the profile's
+//! plane beyond its trim.
+//!
 //! The oracles here are independent of the kernel: the profile's area by
 //! Green's theorem over its own formulas (Gauss-Legendre on every knot span,
 //! exact on polynomials), and a point-in-polygon test on a fine polyline of
@@ -43,6 +47,8 @@ enum Shape {
         knots: Vec<f64>,
         /// `x`, `y` and weight.
         poles: Vec<[f64; 3]>,
+        /// How high each pole stands over the profile's plane.
+        lift: Vec<f64>,
     },
     /// `c + a cos t (cos r, sin r) + b sin t (-sin r, cos r)`
     Ellipse {
@@ -126,9 +132,17 @@ impl Piece {
                     .zip(weights)
                     .map(|(p, &w)| [p[0], p[1], w])
                     .collect(),
+                lift: vec![0.0; poles.len()],
             },
             trim,
         }
+    }
+
+    fn lifted(mut self, heights: &[f64]) -> Self {
+        if let Shape::Spline { lift, .. } = &mut self.shape {
+            *lift = heights.to_vec();
+        }
+        self
     }
 
     fn trimmed(mut self, from: f64, to: f64) -> Self {
@@ -147,6 +161,7 @@ impl Piece {
                 degree,
                 knots,
                 poles,
+                ..
             } => {
                 let lifted: Vec<[f64; 3]> = poles
                     .iter()
@@ -322,11 +337,16 @@ impl Frame {
                 degree,
                 knots,
                 poles,
+                lift,
             } => EdgeCurve::NurbsCurve(
                 NurbsCurve::new(
                     *degree,
                     knots.clone(),
-                    poles.iter().map(|p| self.point([p[0], p[1]])).collect(),
+                    poles
+                        .iter()
+                        .zip(lift)
+                        .map(|(p, h)| self.point([p[0], p[1]]) + n * (h * s))
+                        .collect(),
                     poles.iter().map(|p| p[2]).collect(),
                 )
                 .unwrap(),
@@ -413,6 +433,7 @@ fn reversed(piece: &Piece) -> Piece {
             degree,
             knots,
             poles,
+            lift,
         } => {
             let sum = knots[0] + knots[knots.len() - 1];
             Piece {
@@ -420,6 +441,7 @@ fn reversed(piece: &Piece) -> Piece {
                     degree: *degree,
                     knots: knots.iter().rev().map(|k| sum - k).collect(),
                     poles: poles.iter().rev().copied().collect(),
+                    lift: lift.iter().rev().copied().collect(),
                 },
                 trim: (sum - piece.trim.1, sum - piece.trim.0),
             }
@@ -790,5 +812,81 @@ fn conic_edges_face_out_in_both_wire_directions() {
                 check(&format!("{what}, as a hole"), &Frame::flat(), &loops, sweep);
             }
         }
+    }
+}
+
+/// Two arches, each on a carrier that leaves the profile's plane beyond its
+/// trim. The wire's only two vertices lie on one line.
+fn arches_on_straying_carriers() -> Vec<Piece> {
+    let arch = |turn: f64| {
+        let poles = [
+            [-5.0, 0.0],
+            [-3.0, -4.0],
+            [3.0, -4.0],
+            [5.0, 0.0],
+            [11.0, 12.0],
+            [-8.0, 12.0],
+            [-10.0, 12.0],
+        ]
+        .map(|p: P2| [turn * p[0], turn * p[1]]);
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 4.0, 4.0, 4.0, 4.0];
+        Piece::rational(knots, &poles, &[1.0; 7])
+            .lifted(&[0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 5.0])
+            .trimmed(0.0, 1.0)
+    };
+    vec![arch(1.0), arch(-1.0)]
+}
+
+/// The same outline on carriers of its own, whose middle poles stand `lift`
+/// over the plane.
+fn slightly_bent_arches(lift: f64) -> Vec<Piece> {
+    let arch = |turn: f64| {
+        let poles = [[-5.0, 0.0], [-3.0, -4.0], [3.0, -4.0], [5.0, 0.0]]
+            .map(|p: P2| [turn * p[0], turn * p[1]]);
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        Piece::rational(knots, &poles, &[1.0; 4]).lifted(&[0.0, lift, lift, 0.0])
+    };
+    vec![arch(1.0), arch(-1.0)]
+}
+
+#[test]
+fn a_carrier_that_leaves_the_plane_beyond_its_trim_keeps_the_winding() {
+    let frames = [
+        Frame::flat(),
+        Frame::turned(1.0, Point3::new(1.0, 2.0, 3.0)),
+        Frame::turned(1.0, Point3::new(1e3, -2e3, 3e3)),
+    ];
+    let arches = arches_on_straying_carriers();
+    for (i, frame) in frames.iter().enumerate() {
+        let n = frame.normal();
+        for sweep in [n * 3.0, n * -3.0, n * 1.5 + frame.u - frame.v * 0.7] {
+            each_storage(2, |stored| {
+                let what = format!("{stored:?}, frame {i}, along {sweep:?}");
+                check(&what, frame, &[(arches.clone(), stored)], sweep);
+                let around = Stored {
+                    backwards: !stored.backwards,
+                    ..PLAIN
+                };
+                let loops = [(block(14.0, 14.0), around), (arches.clone(), stored)];
+                check(&format!("hole {what} in {around:?}"), frame, &loops, sweep);
+            });
+        }
+    }
+}
+
+#[test]
+fn a_hole_just_off_its_plane_keeps_its_winding() {
+    // Farther off than a wire may be and still have a plane of its own.
+    let arches = slightly_bent_arches(4e-7);
+    for sweep in [UP, -UP] {
+        each_storage(2, |stored| {
+            let around = Stored {
+                backwards: !stored.backwards,
+                ..PLAIN
+            };
+            let what = format!("{stored:?} in {around:?} along {sweep:?}");
+            let loops = [(block(14.0, 14.0), around), (arches.clone(), stored)];
+            check(&what, &Frame::flat(), &loops, sweep);
+        });
     }
 }

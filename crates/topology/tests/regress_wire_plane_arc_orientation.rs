@@ -15,7 +15,10 @@ use remus_math::curves::{Circle3D, Ellipse3D};
 use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
-use remus_topology::builder::{make_circle_edge, make_ellipse_arc, make_planar_face_from_wire};
+use remus_topology::TopologyError;
+use remus_topology::builder::{
+    make_circle_edge, make_ellipse_arc, make_planar_face_from_wire, wire_is_clockwise, wire_plane,
+};
 use remus_topology::edge::{Edge, EdgeCurve};
 use remus_topology::face::FaceSurface;
 use remus_topology::vertex::Vertex;
@@ -655,4 +658,76 @@ fn unresolved_distinct_knot_spans_refuse_before_planar_face_allocation() {
             .contains("winding")
     );
     assert_eq!(topo.faces().len(), 0);
+}
+
+/// Two cubic arches around the origin, each on a carrier that leaves the
+/// plane by `stray` beyond its trim and by `bend` within it.
+fn arches(topo: &mut Topology, stray: f64, bend: f64) -> Wire {
+    let va = topo.add_vertex(Vertex::new(Point3::new(-5.0, 0.0, 0.0), 1e-7));
+    let vb = topo.add_vertex(Vertex::new(Point3::new(5.0, 0.0, 0.0), 1e-7));
+    let uses = [(1.0, va, vb), (-1.0, vb, va)].map(|(turn, from, to)| {
+        let poles = [
+            [-5.0, 0.0, 0.0],
+            [-3.0, -4.0, bend],
+            [3.0, -4.0, bend],
+            [5.0, 0.0, 0.0],
+            [11.0, 12.0, 0.0],
+            [-8.0, 12.0, 0.4 * stray],
+            [-10.0, 12.0, stray],
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 4.0, 4.0, 4.0, 4.0];
+        let poles = poles.map(|[x, y, z]| Point3::new(turn * x, turn * y, z));
+        let curve = NurbsCurve::new(3, knots, poles.to_vec(), vec![1.0; 7]).unwrap();
+        let mut edge = Edge::new(from, to, EdgeCurve::NurbsCurve(curve));
+        edge.set_trim(Some((0.0, 1.0)));
+        OrientedEdge::new(topo.add_edge(edge), true)
+    });
+    Wire::new(uses.to_vec(), true).unwrap()
+}
+
+fn backwards(wire: &Wire) -> Wire {
+    let uses = wire.edges().iter().rev();
+    let uses = uses.map(|oe| OrientedEdge::new(oe.edge(), !oe.is_forward()));
+    Wire::new(uses.collect(), true).unwrap()
+}
+
+/// Only the part of a spline that an edge traces must lie in the plane.
+#[test]
+fn a_carrier_may_leave_the_plane_beyond_its_trim() {
+    let mut topo = Topology::new();
+    let wire = arches(&mut topo, 5.0, 0.0);
+    let back = backwards(&wire);
+    for (wire, z) in [(wire, 1.0), (back, -1.0)] {
+        let id = topo.add_wire(wire);
+        let (normal, d) = wire_plane(&topo, id).unwrap();
+        assert!((normal.z() - z).abs() < 1e-14 && d.abs() < 1e-14);
+    }
+    // The traced part itself off the plane is still refused.
+    let bent = arches(&mut topo, 5.0, 1e-3);
+    let id = topo.add_wire(bent);
+    assert!(matches!(
+        wire_plane(&topo, id),
+        Err(TopologyError::NotPlanar)
+    ));
+}
+
+/// The winding against an axis needs no plane, only an area seen that way.
+#[test]
+fn winding_against_an_axis_reads_the_traced_spans() {
+    let mut topo = Topology::new();
+    for bend in [0.0, 1e-3, 2.0] {
+        let wire = arches(&mut topo, 5.0, bend);
+        let back = backwards(&wire);
+        for (wire, clockwise) in [(wire, false), (back, true)] {
+            let id = topo.add_wire(wire);
+            for tilt in [0.0, 0.6, -3.0] {
+                let axis = Vec3::new(0.0, tilt, 1e-3 + tilt.abs());
+                assert_eq!(wire_is_clockwise(&topo, id, axis).unwrap(), clockwise);
+                assert_eq!(wire_is_clockwise(&topo, id, -axis).unwrap(), !clockwise);
+            }
+            // Edge on, it encloses nothing.
+            assert!(wire_is_clockwise(&topo, id, Vec3::new(1.0, 0.0, 0.0)).is_err());
+            assert!(wire_is_clockwise(&topo, id, Vec3::new(0.0, 0.0, 0.0)).is_err());
+        }
+    }
 }

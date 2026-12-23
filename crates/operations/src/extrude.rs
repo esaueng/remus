@@ -377,6 +377,32 @@ fn winding_sample_points(
     Ok(pts)
 }
 
+/// Whether a profile wire runs clockwise seen against `axis`.
+///
+/// Reads the qualified winding of the planar wire, including each trimmed
+/// knot span: sparse parameter samples can invert a nonuniform rational arc,
+/// and a loop of two curved edges has no winding in its vertices at all. A
+/// wire that lies in no plane has the sign of its area projected along the
+/// axis, which its samples decide only where that sign cannot be proven.
+fn profile_wire_is_cw(
+    topo: &Topology,
+    wire: WireId,
+    oriented: &[OrientedEdge],
+    axis: Vec3,
+) -> Result<bool, crate::OperationsError> {
+    match remus_topology::builder::wire_plane(topo, wire) {
+        Ok((normal, _)) => Ok(normal.dot(axis) < 0.0),
+        Err(remus_topology::TopologyError::NotPlanar) => {
+            if let Ok(cw) = remus_topology::builder::wire_is_clockwise(topo, wire, axis) {
+                return Ok(cw);
+            }
+            let points = winding_sample_points(topo, oriented)?;
+            Ok(crate::winding::is_cw_winding(&points, &axis))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn validated_edge_tolerance(
     topo: &Topology,
     edge: &Edge,
@@ -1286,18 +1312,8 @@ fn extrude_with_policy(
 
     // Detect CW-wound outer wire (e.g. from brepjs polygon approximations).
     // CW winding makes `edge_dir.cross(offset)` point inward instead of outward;
-    // the side-face surface builder uses this to flip side normals. Reuse
-    // the qualified planar-wire winding, including each trimmed knot span;
-    // sparse parameter samples can invert a nonuniform rational arc. General
-    // nonplanar profiles keep their existing winding adapter.
-    let outer_is_cw = match remus_topology::builder::wire_plane(topo, input_wire_id) {
-        Ok((normal, _)) => normal.dot(winding_axis) < 0.0,
-        Err(remus_topology::TopologyError::NotPlanar) => {
-            let points = winding_sample_points(topo, input_oriented)?;
-            crate::winding::is_cw_winding(&points, &offset)
-        }
-        Err(error) => return Err(error.into()),
-    };
+    // the side-face surface builder uses this to flip side normals.
+    let outer_is_cw = profile_wire_is_cw(topo, input_wire_id, input_oriented, winding_axis)?;
 
     // Orient the cap-deriving normal by the extrusion direction, NOT the wire
     // winding. The two caps are at the input plane F and the swept plane F+offset;
@@ -1464,13 +1480,7 @@ fn extrude_with_policy(
         // CW (negative signed area) is the standard B-Rep hole convention;
         // CCW (positive signed area) occurs when callers use math-convention
         // circle generation.  We support both.
-        let is_cw = match remus_topology::builder::wire_plane(topo, inner_wire_id) {
-            Ok((normal, _)) => normal.dot(winding_axis) < 0.0,
-            Err(remus_topology::TopologyError::NotPlanar) => {
-                crate::winding::inner_wire_is_cw(&iwd.positions, &offset)
-            }
-            Err(error) => return Err(error.into()),
-        };
+        let is_cw = profile_wire_is_cw(topo, inner_wire_id, &iwd.oriented, winding_axis)?;
 
         for i in 0..iw_n {
             let next = (i + 1) % iw_n;
