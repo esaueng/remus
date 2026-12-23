@@ -48,20 +48,29 @@ pub(super) fn circle_of_span(curve: &NurbsCurve) -> Option<Circle3D> {
     let (a, b, c) = (-from_start, corner - from_start, end - from_start);
     let square = a.dot(a).midpoint(c.dot(c));
     let radius = square.sqrt();
-    // Square to the bend itself: on an arc that hardly bends, both ways to the
-    // other poles run nearly alike, and their product rounds by far more.
-    let normal = rise.cross(half).normalize().ok()?;
     let centre = p0 + from_start;
+    // The plane is square to the bend and the chord, and to the ways to the
+    // other two poles. On an arc that hardly bends those run nearly alike, and
+    // on a long one the bend is what is left of large numbers: either product
+    // may round by more than the other, so the one the poles lie nearer to is
+    // taken. The middle pole counts by its weight, as it lies far away from an
+    // arc of nearly half a turn.
+    let over = |normal: Vec3| {
+        let over = |v: Vec3| v.dot(normal).abs();
+        middle.mul_add(over(b), over(a).max(over(c)))
+    };
+    let (normal, over) = [rise.cross(half), corner.cross(end)]
+        .into_iter()
+        .filter_map(|normal| normal.normalize().ok())
+        .map(|normal| (normal, over(normal)))
+        .min_by(|one, other| one.1.total_cmp(&other.1))?;
     // The tolerance, less how far the curve may stand off the circle's plane,
     // and less what the numbers read here round by: an arc that hardly bends
-    // has a circle too large to tell. The middle pole counts by its weight, as
-    // it lies far away from an arc of nearly half a turn.
+    // has a circle too large to tell.
     let size = [(centre, 1.0), (p0, 1.0), (p1, middle), (p2, 1.0)]
         .iter()
         .flat_map(|(p, share)| [p.x(), p.y(), p.z()].map(|x| (x * share).abs()))
         .fold(radius, f64::max);
-    let over = |v: Vec3| v.dot(normal).abs();
-    let over = middle.mul_add(over(b), over(a).max(over(c)));
     let within = 64.0f64.mul_add(-(f64::EPSILON * size), Tolerance::default().linear - over);
     // `(|curve - centre|² - radius²) · weight²` in Bernstein form: nowhere
     // larger than its largest coefficient.
@@ -226,6 +235,28 @@ mod tests {
         let curve = NurbsCurve::new(2, knots(), poles, weights).unwrap();
         let circle = circle_of_span(&curve).unwrap();
         assert!((circle.radius() - 1e5).abs() < 1e-3);
+        // One so large that what its numbers round by all but fills the
+        // tolerance.
+        let poles = vec![
+            Point3::new(
+                -127_612.735_693_253_58,
+                274_274.812_918_602_5,
+                -146_662.077_225_348_9,
+            ),
+            Point3::new(
+                31_250.868_043_829_687,
+                599.241_367_135_196_9,
+                -31_850.109_410_964_884,
+            ),
+            Point3::new(
+                167_610.735_693_253_58,
+                -274_252.812_918_602_5,
+                106_642.077_225_348_91,
+            ),
+        ];
+        let weights = vec![1.0, 0.998_820_589_108_97, 1.0];
+        let curve = NurbsCurve::new(2, knots(), poles, weights).unwrap();
+        assert!(circle_of_span(&curve).is_some());
         for k in 0..400_u32 {
             let turn = 0.7 * f64::from(k);
             let up = Vec3::new(turn.cos(), 0.6 * (0.3 * turn).cos(), turn.sin());
