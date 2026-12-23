@@ -217,3 +217,117 @@ fn an_area_on_the_boundary_is_told_apart_from_none() {
     let off = topo.add_face(Face::new(wire, vec![], FaceSurface::Nurbs(surface)));
     assert_eq!(nurbs_face_area_on_boundary(&topo, off).unwrap(), None);
 }
+
+/// The unit square at `z = 1` as one bilinear patch, its rows along `u` of the
+/// weights given: `x` runs along `u`, all but `weights[0]` of its way within
+/// about that share of the parameter.
+fn square(weights: [f64; 2]) -> NurbsSurface {
+    let row = |x: f64| vec![Point3::new(x, 0.0, 1.0), Point3::new(x, 1.0, 1.0)];
+    NurbsSurface::new(
+        1,
+        1,
+        vec![0.0, 0.0, 1.0, 1.0],
+        vec![0.0, 0.0, 1.0, 1.0],
+        vec![row(0.0), row(1.0)],
+        weights.map(|w| vec![w; 2]).to_vec(),
+    )
+    .unwrap()
+}
+
+/// A wire of straight edges through points of the plane `z = 1`, a point met
+/// twice as one vertex.
+fn outline(topo: &mut Topology, points: &[(f64, f64)]) -> remus_topology::wire::WireId {
+    let mut met: Vec<((f64, f64), remus_topology::vertex::VertexId)> = Vec::new();
+    let vertices: Vec<_> = points
+        .iter()
+        .map(|&at| {
+            if let Some(&(_, vertex)) = met.iter().find(|(place, _)| *place == at) {
+                return vertex;
+            }
+            let vertex = topo.add_vertex(Vertex::new(Point3::new(at.0, at.1, 1.0), 1e-7));
+            met.push((at, vertex));
+            vertex
+        })
+        .collect();
+    let uses = (0..points.len()).map(|k| {
+        let next = vertices[(k + 1) % points.len()];
+        let edge = Edge::new(vertices[k], next, EdgeCurve::Line);
+        OrientedEdge::new(topo.add_edge(edge), true)
+    });
+    let uses = uses.collect();
+    topo.add_wire(Wire::new(uses, true).unwrap())
+}
+
+/// A carrier that runs nearly all of its way in a thousandth of its parameter,
+/// along the columns: halving the edges alone brings them no nearer. One in a
+/// millionth is read as well as that, or left to the trimmed rule.
+#[test]
+fn columns_over_an_uneven_carrier_are_read_for_themselves() {
+    for light in [1e-1, 1e-3, 1e-6] {
+        for weights in [[light, 1.0], [1.0, light], [light, light]] {
+            for cuts in [1, 4] {
+                let mut topo = Topology::new();
+                let along = |k: usize| k as f64 / cuts as f64;
+                let mut points: Vec<_> = (0..=cuts).map(|k| (along(k), 0.2)).collect();
+                points.extend((0..=cuts).rev().map(|k| (along(k), 0.8)));
+                let wire = outline(&mut topo, &points);
+                let surface = FaceSurface::Nurbs(square(weights));
+                let face = topo.add_face(Face::new(wire, vec![], surface));
+                let Some(followed) = nurbs_face_area_on_boundary(&topo, face).unwrap() else {
+                    assert!(light < 1e-3, "weights {weights:?} in {cuts}");
+                    continue;
+                };
+                let read = integrate_face(&topo, face, 8).unwrap();
+                for (name, got, exact) in [
+                    ("area on the boundary", followed, 0.6),
+                    ("area", read.area, 0.6),
+                    ("volume", read.volume, 0.2),
+                    // `∫ x²/2 n_x` is nothing, `∫ z²/2 n_z` half the area.
+                    ("z moment", read.volume_moment_z, 0.3),
+                    ("centroid x", read.centroid_x, 0.3),
+                ] {
+                    assert!(
+                        (got - exact).abs() < 1e-11,
+                        "weights {weights:?} in {cuts}, {name}: {got}, not {exact}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Lobes of one wire that turn the same way round are both material. One that
+/// turns the other way would take from the rest, as would a wire in a hole:
+/// such loops are the trimmed rule's to read.
+#[test]
+fn loops_that_take_from_each_other_are_left_to_the_trimmed_rule() {
+    let first = [(0.5, 0.5), (0.1, 0.5), (0.1, 0.1), (0.5, 0.1)];
+    let second = [(0.5, 0.5), (0.8, 0.5), (0.8, 0.8), (0.5, 0.8)];
+    let mut turned = second;
+    turned[1..].reverse();
+    for (more, alike) in [(second, true), (turned, false)] {
+        let mut topo = Topology::new();
+        let wire = outline(&mut topo, &[first, more].concat());
+        let surface = FaceSurface::Nurbs(square([1.0; 2]));
+        let face = topo.add_face(Face::new(wire, vec![], surface));
+        let followed = nurbs_face_area_on_boundary(&topo, face).unwrap();
+        assert_eq!(followed.is_some(), alike);
+        let area = integrate_face(&topo, face, 8).unwrap().area;
+        assert!((area - 0.25).abs() < 1e-9, "alike {alike}: {area}");
+    }
+    let ring = |a: f64, b: f64| [(a, a), (b, a), (b, b), (a, b)];
+    let mut topo = Topology::new();
+    let outer = outline(&mut topo, &ring(0.1, 0.9));
+    let hole = outline(&mut topo, &ring(0.2, 0.8));
+    let surface = || FaceSurface::Nurbs(square([1.0; 2]));
+    let pierced = topo.add_face(Face::new(outer, vec![hole], surface()));
+    let followed = nurbs_face_area_on_boundary(&topo, pierced)
+        .unwrap()
+        .unwrap();
+    assert!((followed - 0.28).abs() < 1e-12, "{followed}");
+    let within = outline(&mut topo, &ring(0.3, 0.7));
+    let nested = topo.add_face(Face::new(outer, vec![hole, within], surface()));
+    assert_eq!(nurbs_face_area_on_boundary(&topo, nested).unwrap(), None);
+    let area = integrate_face(&topo, nested, 8).unwrap().area;
+    assert!((area - 0.28).abs() < 1e-9, "{area}");
+}

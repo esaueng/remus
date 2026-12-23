@@ -19,13 +19,21 @@
 //!
 //! An edge is cut into panels at its own knots and where it crosses a knot line
 //! of the carrier, so every panel is smooth. A panel is read twice, once whole
-//! and once in halves both along the edge and along the columns, and halved
-//! again until the two agree. That is decided on sums taken about a point of the
-//! face, so neither the caller's reference nor its request changes the reading.
+//! and once in halves along the edge, and halved again until the two agree. The
+//! columns under it are held to a rule of their own, as no halving of the edge
+//! tells of an error they all share: each is cut at the knot lines it crosses,
+//! and a stretch between them is halved until Gauss's rule and Kronrod's agree
+//! on it. Both are decided on sums taken about a point of the face, so neither
+//! the caller's reference nor its request changes the reading.
+//!
+//! The sums count how often a loop winds round a place, the trimmed rule whether
+//! it lies in the outer loop and in no hole. Those are one for loops that
+//! neither cross, nor lie in each other, nor pinch off a part that turns the
+//! other way; any others are left to that rule.
 
 use remus_math::compact_sort::CompactSort;
 use remus_math::nurbs::surface::{DerivativeScratch, NurbsSurface};
-use remus_math::quadrature::gauss_legendre_points;
+use remus_math::quadrature::{gauss_kronrod_points, gauss_legendre_points};
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::EdgeCurve;
@@ -38,16 +46,20 @@ use crate::util::Walked;
 
 /// Gauss points along a panel of the boundary.
 const ALONG: usize = 10;
-/// Gauss points along a column, on each knot span it crosses.
-const ACROSS: usize = 8;
+/// Gauss points along a stretch of a column, to which Kronrod's rule adds one
+/// more than there are.
+const ACROSS: usize = 6;
 /// The share of the face two readings of a panel may differ by.
 const AGREE: f64 = 1e-11;
 /// The share they may still differ by where halving gets no nearer.
 const ENOUGH: f64 = 1e-9;
-/// The most a panel is halved.
-const MOST_HALVINGS: u32 = 10;
-/// The most parts a column is cut into on each knot span it crosses.
-const MOST_SPLIT: usize = 8;
+/// The most a panel, or a stretch of a column, is halved.
+const MOST_HALVINGS: u32 = 48;
+/// The share of what a stretch of a column sweeps that its two rules may differ
+/// by.
+const ACROSS_AGREE: f64 = 1e-10;
+/// The most sides of the loops' outlines met on the way across them.
+const MOST_MET: usize = 1 << 21;
 /// The most points of the carrier one face is read at.
 const MOST_POINTS: usize = 1 << 21;
 /// The farthest a face may lie from the reference, and the inverse of the
@@ -132,8 +144,8 @@ fn sums(acc: &Accumulator) -> [(f64, i32); SUMS] {
     ]
 }
 
-/// The sum of two readings.
-fn absorb(sum: &mut Accumulator, more: &Accumulator) {
+/// Add `share` of a reading to another.
+fn absorb(sum: &mut Accumulator, more: &Accumulator, share: f64) {
     for (to, from) in [
         (&mut sum.area, more.area),
         (&mut sum.vol, more.vol),
@@ -153,7 +165,7 @@ fn absorb(sum: &mut Accumulator, more: &Accumulator) {
         (&mut sum.ny, more.ny),
         (&mut sum.nz, more.nz),
     ] {
-        *to += from;
+        *to += share * from;
     }
 }
 
@@ -166,10 +178,25 @@ struct Reading {
     asked: Accumulator,
     /// The area swept, each column's counted for itself.
     swept: f64,
+    /// How far the sums over the columns may be off, as a share of an area.
+    loose: f64,
     /// The farthest point read from the point of the face.
     reach: f64,
     /// The way along the edge, times how far it stands off the carrier there.
     off: f64,
+}
+
+/// The largest of the sums of `acc` over a face that reaches as far as `reach`,
+/// each as an area. Infinite where one is not a number.
+fn largest(acc: &Accumulator, reach: f64) -> f64 {
+    sums(acc).into_iter().fold(0.0_f64, |worst, (sum, power)| {
+        let share = sum.abs() / reach.powi(power).max(f64::MIN_POSITIVE);
+        if share.is_nan() {
+            f64::INFINITY
+        } else {
+            worst.max(share)
+        }
+    })
 }
 
 /// How far the two readings of a face's panels differ, summed over them.
@@ -182,9 +209,10 @@ struct Apart {
 
 impl Reading {
     fn absorb(&mut self, more: &Self) {
-        absorb(&mut self.local, &more.local);
-        absorb(&mut self.asked, &more.asked);
+        absorb(&mut self.local, &more.local, 1.0);
+        absorb(&mut self.asked, &more.asked, 1.0);
         self.swept += more.swept;
+        self.loose += more.loose;
         self.reach = self.reach.max(more.reach);
         self.off += more.off;
     }
@@ -449,7 +477,22 @@ struct Reader<'a> {
     slopes: Slopes,
     /// A point of the face, about which its panels are judged.
     centre: Point3,
+    /// How far the boundary goes from there.
+    reach: f64,
+    /// The rounding of a sum, as a share of the area swept: the more, the
+    /// farther out the face lies.
+    blur: f64,
     rule: IntegrationRule<'a>,
+}
+
+/// A stretch of a column, read by both rules.
+struct Stretch {
+    from: f64,
+    to: f64,
+    halvings: u32,
+    reading: Reading,
+    /// How far the two rules differ, as an area.
+    apart: f64,
 }
 
 /// A panel's way over the carrier.
@@ -490,23 +533,26 @@ impl Reader<'_> {
         (off <= limit).then_some((at, off))
     }
 
-    /// One reading of a panel: `split` equal parts along each knot span of a
-    /// column.
-    fn read(
-        &mut self,
-        way: &Way<'_>,
-        columns: Columns,
-        (from, to): (f64, f64),
-        split: usize,
-        asked: bool,
-    ) -> Option<Reading> {
-        let mut reading = Reading {
+    /// Nothing read yet.
+    fn nothing(&self) -> Reading {
+        Reading {
             asked: Accumulator {
                 moments: self.rule.moments,
                 ..Accumulator::default()
             },
             ..Reading::default()
-        };
+        }
+    }
+
+    /// One reading of a panel.
+    fn read(
+        &mut self,
+        way: &Way<'_>,
+        columns: Columns,
+        (from, to): (f64, f64),
+        asked: bool,
+    ) -> Option<Reading> {
+        let mut reading = self.nothing();
         let half = 0.5 * (to - from);
         let middle = from + half;
         let nodes = gauss_legendre_points(ALONG);
@@ -532,7 +578,7 @@ impl Reader<'_> {
                 continue;
             }
             let weight = columns.sense * node.w * rate;
-            self.column(columns, at, weight, split, asked, &mut reading)?;
+            self.column(columns, at, weight, asked, &mut reading)?;
         }
         Some(reading)
     }
@@ -543,48 +589,94 @@ impl Reader<'_> {
         columns: Columns,
         at: [f64; 2],
         weight: f64,
-        split: usize,
         asked: bool,
         reading: &mut Reading,
     ) -> Option<()> {
         let y = 1 - columns.along;
-        let mut from = columns.base;
-        let mut stops = self.carrier.between(y, from, at[y]);
+        let mut stops = vec![columns.base];
+        stops.extend(self.carrier.between(y, columns.base, at[y]));
         stops.push(at[y]);
-        #[allow(clippy::cast_precision_loss)]
-        for to in stops {
-            for part in 0..split {
-                let step = (to - from) / split as f64;
-                let start = (part as f64).mul_add(step, from);
-                for node in gauss_legendre_points(ACROSS) {
-                    let mut place = at;
-                    place[y] = step.mul_add(0.5 * (node.x + 1.0), start);
-                    let (point, [du, dv]) = self.carrier.read(place);
-                    let point = Point3::new(point.x(), point.y(), point.z());
-                    let (normal, length) = super::sample_normal(du, dv);
-                    let weight = weight * 0.5 * node.w * step;
-                    let local = &mut reading.local;
-                    local.add_normal_sample::<false>(point, normal, length, weight, self.centre);
-                    reading.swept += weight.abs() * length;
-                    reading.reach = reading.reach.max((point - self.centre).length());
-                    if asked {
-                        let sums = &mut reading.asked;
-                        let about = self.rule.reference;
-                        sums.add_normal_sample::<false>(point, normal, length, weight, about);
-                    }
-                }
+        let mut open = Vec::with_capacity(stops.len());
+        for part in stops.windows(2).rev() {
+            open.push(self.stretch(y, at, (part[0], part[1]), 0, weight, asked));
+        }
+        // What sweeps next to nothing of the column need not be read as well.
+        let least: f64 = open.iter().map(|s| s.reading.swept).sum::<f64>() / 64.0;
+        let agree = ACROSS_AGREE.max(self.blur);
+        while let Some(stretch) = open.pop() {
+            let swept = stretch.reading.swept;
+            if stretch.apart <= agree * swept.max(least) {
+                reading.absorb(&stretch.reading);
+                // Kronrod's rule is off by far less than the two differ: for a
+                // smooth integrand, by about the power 3m + 2 over 2m of it.
+                let share = 200.0 * stretch.apart / swept;
+                let finer = swept * share * share.sqrt();
+                reading.loose += if finer < stretch.apart {
+                    finer
+                } else {
+                    stretch.apart
+                };
+                continue;
             }
-            from = to;
+            if stretch.halvings == MOST_HALVINGS || self.carrier.points > MOST_POINTS {
+                return None;
+            }
+            let middle = 0.5 * (stretch.from + stretch.to);
+            for part in [(middle, stretch.to), (stretch.from, middle)] {
+                open.push(self.stretch(y, at, part, stretch.halvings + 1, weight, asked));
+            }
         }
         (self.carrier.points <= MOST_POINTS).then_some(())
     }
 
-    /// Both halves of a panel, each read finer.
+    /// The stretch of the column to `at` between two places on `y`.
+    fn stretch(
+        &mut self,
+        y: usize,
+        at: [f64; 2],
+        (from, to): (f64, f64),
+        halvings: u32,
+        weight: f64,
+        asked: bool,
+    ) -> Stretch {
+        let mut reading = self.nothing();
+        let mut apart = Accumulator::default();
+        let rule = gauss_kronrod_points(ACROSS);
+        let half = 0.5 * (to - from);
+        for (i, node) in rule.kronrod.iter().enumerate() {
+            let mut place = at;
+            place[y] = half.mul_add(node.x, from + half);
+            let (point, [du, dv]) = self.carrier.read(place);
+            let point = Point3::new(point.x(), point.y(), point.z());
+            let (normal, length) = super::sample_normal(du, dv);
+            let whole = weight * half;
+            let gauss = if i % 2 == 1 { rule.gauss[i / 2].w } else { 0.0 };
+            let local = &mut reading.local;
+            local.add_normal_sample::<false>(point, normal, length, whole * node.w, self.centre);
+            let more = whole * (node.w - gauss);
+            apart.add_normal_sample::<false>(point, normal, length, more, self.centre);
+            reading.swept += (whole * node.w).abs() * length;
+            reading.reach = reading.reach.max((point - self.centre).length());
+            if asked {
+                let sums = &mut reading.asked;
+                let about = self.rule.reference;
+                sums.add_normal_sample::<false>(point, normal, length, whole * node.w, about);
+            }
+        }
+        Stretch {
+            from,
+            to,
+            halvings,
+            reading,
+            apart: largest(&apart, self.reach),
+        }
+    }
+
+    /// Both halves of a panel.
     fn halves(&mut self, panel: &Panel<'_, '_>) -> Option<[Reading; 2]> {
         let middle = 0.5 * (panel.from + panel.to);
-        let split = (2 << panel.halvings).min(MOST_SPLIT);
         let [first, second] = [(panel.from, middle), (middle, panel.to)]
-            .map(|part| self.read(panel.way, panel.columns, part, split, true));
+            .map(|part| self.read(panel.way, panel.columns, part, true));
         Some([first?, second?])
     }
 }
@@ -775,7 +867,7 @@ impl Reader<'_> {
             }
             for part in stops.windows(2) {
                 let (from, to) = (part[0], part[1]);
-                let coarse = self.read(way, columns, (from, to), 1, false)?;
+                let coarse = self.read(way, columns, (from, to), false)?;
                 panels.push(Panel {
                     way,
                     columns,
@@ -865,38 +957,22 @@ impl Reader<'_> {
             reach = reach.max(panel.coarse.reach);
         }
         // A sliver is what is left of columns far larger than it, which their
-        // rounding may outweigh, the more so the farther out the face lies.
-        let origin = Point3::new(0.0, 0.0, 0.0);
-        let place = (self.centre - origin).length() / reach.max(f64::MIN_POSITIVE);
-        let blur = 4.0 * f64::EPSILON * (1.0 + place) * swept;
-        let (agree, enough) = ((AGREE * area).max(blur), ENOUGH * area);
+        // rounding may outweigh.
+        let (agree, enough) = ((AGREE * area).max(self.blur * swept), ENOUGH * area);
         if !(area > 0.0 && agree <= enough) {
             return None;
         }
         let away = (self.centre - self.rule.reference).length();
-        let mut total = Reading {
-            asked: Accumulator {
-                moments: self.rule.moments,
-                ..Accumulator::default()
-            },
-            ..Reading::default()
-        };
+        let mut total = self.nothing();
         let mut apart = Apart::default();
         panels.reverse();
         while let Some(panel) = panels.pop() {
             let halves = self.halves(&panel)?;
             let mut fine = halves[0].clone();
             fine.absorb(&halves[1]);
-            let mut worst = 0.0_f64;
-            for ((a, power), (b, _)) in sums(&panel.coarse.local).into_iter().zip(sums(&fine.local))
-            {
-                let off = (a - b).abs() / reach.powi(power).max(f64::MIN_POSITIVE);
-                worst = if off.is_nan() {
-                    f64::INFINITY
-                } else {
-                    worst.max(off)
-                };
-            }
+            let mut differ = panel.coarse.local.clone();
+            absorb(&mut differ, &fine.local, -1.0);
+            let worst = largest(&differ, reach);
             // Near enough, and no nearer for the last halving: what is left is
             // the rounding of the places read.
             let settled = worst <= enough && worst > 0.25 * panel.before;
@@ -925,8 +1001,163 @@ impl Reader<'_> {
             apart.volume += (a.vol - b.vol).abs() + away * turned.length() / 3.0;
             total.absorb(&fine);
         }
+        if total.loose.is_nan() || total.loose > enough {
+            return None;
+        }
+        apart.vector_area += total.loose;
+        apart.volume += total.loose * (reach + away / 3.0);
         Some((total, apart))
     }
+}
+
+/// One side of a loop's outline, going up.
+struct Side {
+    low: [f64; 2],
+    high: [f64; 2],
+    /// Whether the way across it, from lower to higher `u`, leads into the
+    /// region or out of it.
+    turn: i32,
+    /// How far down it is counted, by whole periods of `v`.
+    down: f64,
+}
+
+impl Side {
+    /// Where it stands at a height between its ends.
+    fn at(&self, v: f64) -> f64 {
+        let share = (v + self.down - self.low[1]) / (self.high[1] - self.low[1]);
+        share.mul_add(self.high[0] - self.low[0], self.low[0])
+    }
+}
+
+/// The sides of the loops' outlines, the outer loop first, each turned so that
+/// all go round one region.
+fn outline_sides(traces: &[Trace]) -> Vec<Side> {
+    let mut sides = Vec::new();
+    for (i, trace) in traces.iter().enumerate() {
+        let count = trace.stations.len();
+        let first = sides.len();
+        let mut turned = 0.0;
+        for k in 0..count {
+            let [a, b] = [k, k + 1].map(|k| trace.stations[k % count].at);
+            turned += (b[0] - a[0]) * (0.5 * (a[1] + b[1]) - trace.stations[0].at[1]);
+            let (low, high, turn) = if a[1] < b[1] { (a, b, -1) } else { (b, a, 1) };
+            if low[1] < high[1] {
+                let down = 0.0;
+                sides.push(Side {
+                    low,
+                    high,
+                    turn,
+                    down,
+                });
+            }
+        }
+        // Turned as the outer loop is, going down leads in.
+        if (turned > 0.0) == (i == 0) {
+            for side in &mut sides[first..] {
+                side.turn = -side.turn;
+            }
+        }
+    }
+    sides
+}
+
+/// Whether the loops wind once round one region and not at all round the rest:
+/// whether, going across them, every way in is followed by a way out. It is
+/// asked of their outlines, between every two heights where one of them has a
+/// point, all the way round a carrier that closes: a loop may lie across the
+/// carrier's seam. Loops that touch pass; `false` also where that is not
+/// settled within [`MOST_MET`].
+#[allow(clippy::cast_possible_truncation)]
+fn nested(traces: &[Trace], domain: [(f64, f64); 2], period: [Option<f64>; 2]) -> bool {
+    let mut sides = outline_sides(traces);
+    let start = domain[1].0;
+    let mut heights = Vec::new();
+    if let Some(round) = period[1] {
+        // Each side at every height of one period it stands at.
+        let mut all = Vec::with_capacity(sides.len());
+        for side in sides {
+            let [first, last] = [side.low, side.high].map(|end| ((end[1] - start) / round).floor());
+            let more = last - first;
+            if more > 64.0 || !more.is_finite() {
+                return false;
+            }
+            for turn in 0..=more as i32 {
+                all.push(Side {
+                    down: (first + f64::from(turn)) * round,
+                    ..side
+                });
+            }
+        }
+        sides = all;
+        heights.extend([start, start + round]);
+    }
+    let span = |side: &Side| {
+        let [low, high] = [side.low, side.high].map(|end| end[1] - side.down);
+        match period[1] {
+            Some(round) => (low.max(start), high.min(start + round)),
+            None => (low, high),
+        }
+    };
+    heights.extend(sides.iter().flat_map(|side| {
+        let (low, high) = span(side);
+        [low, high]
+    }));
+    heights.compact_sort_by(f64::total_cmp);
+    heights.dedup();
+    sides.compact_sort_by(|a, b| span(a).0.total_cmp(&span(b).0));
+    let ends = sides.iter().flat_map(|s| [s.low[0], s.high[0]]);
+    let (least, most) = ends.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), u| {
+        (lo.min(u), hi.max(u))
+    });
+    let near = 1e-9 * period[0].unwrap_or(most - least);
+    let flat = 1e-9 * (heights.last().unwrap_or(&start) - heights.first().unwrap_or(&start));
+    let (mut next, mut met) = (0, 0);
+    let mut across: Vec<&Side> = Vec::new();
+    let mut ways: Vec<(f64, i32)> = Vec::new();
+    for slab in heights.windows(2) {
+        across.retain(|side| span(side).1 > slab[0]);
+        while let Some(side) = sides.get(next).filter(|side| span(side).0 <= slab[0]) {
+            if span(side).1 > slab[0] {
+                across.push(side);
+            }
+            next += 1;
+        }
+        met += across.len();
+        if met > MOST_MET {
+            return false;
+        }
+        // Ends that lie on one another stand at about one height.
+        if slab[1] - slab[0] <= flat {
+            continue;
+        }
+        let middle = 0.5 * (slab[0] + slab[1]);
+        ways.clear();
+        // How often the loops wind round the place the way across starts at.
+        let mut inside = 0;
+        for side in &across {
+            let mut u = side.at(middle);
+            if let Some(round) = period[0] {
+                let turns = ((u - domain[0].0) / round).floor();
+                u -= turns * round;
+                inside -= side.turn * turns as i32;
+            }
+            ways.push((u, side.turn));
+        }
+        ways.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (i, &(u, turn)) in ways.iter().enumerate() {
+            inside += turn;
+            // Sides that lie on one another are crossed at once.
+            let wide = match (ways.get(i + 1), period[0]) {
+                (Some(&(after, _)), _) => after - u,
+                (None, Some(round)) => ways[0].0 + round - u,
+                (None, None) => f64::INFINITY,
+            };
+            if wide > near && !(0..=1).contains(&inside) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// A face's reading on its own boundary, when it can be taken: the outer loop
@@ -951,10 +1182,21 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
     if !(carrier.size > 1.0 / FARTHEST && carrier.size.max(away.length()) < FARTHEST) {
         return Ok(None);
     }
+    if !nested(traces, carrier.domain, period) {
+        return Ok(None);
+    }
+    let mut reach = 0.0_f64;
+    for station in traces.iter().flat_map(|trace| &trace.stations) {
+        reach = reach.max((carrier.read(station.at).0 - centre).length());
+    }
+    carrier.points = 0;
+    let blur = 4.0 * f64::EPSILON * (1.0 + centre.length() / reach.max(f64::MIN_POSITIVE));
     let mut reader = Reader {
         carrier,
         slopes: Slopes::new(),
         centre: Point3::new(centre.x(), centre.y(), centre.z()),
+        reach,
+        blur,
         rule,
     };
     let mut total = Vec::new();
