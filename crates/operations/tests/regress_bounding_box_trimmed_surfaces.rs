@@ -1090,3 +1090,138 @@ fn a_loop_on_a_ring_bounds_a_patch_or_the_rest_of_it() {
         }
     }
 }
+
+/// The wall of a ring over `[u0, u1]` round the axis and `[v0, v1]` round the
+/// tube, for `patch`, or the rest of the ring, and the thin flat ends that
+/// `depth` of material, or a recess as deep, has there. The inner arc of each
+/// end is cut into `pieces`.
+fn skin_of_a_ring(
+    topo: &mut Topology,
+    [major, minor, depth]: [f64; 3],
+    [[u0, u1], [v0, v1]]: [[f64; 2]; 2],
+    pieces: u32,
+    patch: bool,
+) -> SolidId {
+    let (origin, up) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+    let ring = ToroidalSurface::new(origin, major, minor).unwrap();
+    let out = |u: f64| Vec3::new(u.cos(), u.sin(), 0.0);
+    let arc = |topo: &mut Topology, ends: [_; 2], center, normal, radius: f64, by: f64| {
+        let circle = Circle3D::new(center, normal, radius).unwrap();
+        let begin = circle.project(topo.vertex(ends[0]).unwrap().point());
+        let mut edge = Edge::new(ends[0], ends[1], EdgeCurve::Circle(circle));
+        edge.set_trim(Some((begin, begin + by)));
+        topo.add_edge(edge)
+    };
+    let at = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+    let corners = at.map(|[u, v]| topo.add_vertex(Vertex::new(ring.evaluate(u, v), TOL)));
+    let round = |topo: &mut Topology, from: usize, to: usize, v: f64| {
+        let (center, radius) = (
+            origin + up * (minor * v.sin()),
+            minor.mul_add(v.cos(), major),
+        );
+        arc(
+            topo,
+            [corners[from], corners[to]],
+            center,
+            up,
+            radius,
+            u1 - u0,
+        )
+    };
+    let (below, above) = (round(topo, 0, 1, v0), round(topo, 3, 2, v1));
+    // Up the tube at each end, on the ring and `depth` within it.
+    let mut ends = Vec::new();
+    for (u, low, high) in [(u0, corners[0], corners[3]), (u1, corners[1], corners[2])] {
+        let (center, normal) = (origin + out(u) * major, out(u).cross(up));
+        let outer = arc(topo, [low, high], center, normal, minor, v1 - v0);
+        let step = (v1 - v0) / f64::from(pieces);
+        let floor: Vec<_> = (0..=pieces)
+            .map(|k| {
+                let v = step.mul_add(f64::from(k), v0);
+                let p = center + (out(u) * v.cos() + up * v.sin()) * (minor - depth);
+                topo.add_vertex(Vertex::new(p, TOL))
+            })
+            .collect();
+        let inner: Vec<_> = floor
+            .windows(2)
+            .map(|w| arc(topo, [w[0], w[1]], center, normal, minor - depth, step))
+            .collect();
+        let down = topo.add_edge(Edge::new(high, floor[floor.len() - 1], EdgeCurve::Line));
+        let back = topo.add_edge(Edge::new(floor[0], low, EdgeCurve::Line));
+        // Counter-clockwise about `normal`: up the ring and down the floor.
+        let mut uses = vec![
+            OrientedEdge::new(outer, true),
+            OrientedEdge::new(down, true),
+        ];
+        uses.extend(
+            inner
+                .iter()
+                .rev()
+                .map(|&edge| OrientedEdge::new(edge, false)),
+        );
+        uses.push(OrientedEdge::new(back, true));
+        ends.push((outer, uses, normal, center));
+    }
+    let turned = |mut uses: Vec<OrientedEdge>| {
+        uses.reverse();
+        let flip = |used: OrientedEdge| OrientedEdge::new(used.edge(), !used.is_forward());
+        uses.into_iter().map(flip).collect::<Vec<_>>()
+    };
+    let uses = [
+        (below, true),
+        (ends[1].0, true),
+        (above, false),
+        (ends[0].0, false),
+    ];
+    let mut uses = uses
+        .map(|(edge, way)| OrientedEdge::new(edge, way))
+        .to_vec();
+    if !patch {
+        uses = turned(uses);
+    }
+    let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+    let mut faces = vec![topo.add_face(Face::new(wire, vec![], FaceSurface::Torus(ring)))];
+    for (k, (_, uses, normal, center)) in ends.into_iter().enumerate() {
+        // Out of the material: back at the patch's beginning, on at its end.
+        let outward = (k == 0) == patch;
+        let uses = if outward { uses } else { turned(uses) };
+        let normal = if outward { normal } else { -normal };
+        let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+        let d = normal.dot(center - origin);
+        let end = Face::new(wire, vec![], FaceSurface::Plane { normal, d });
+        faces.push(topo.add_face(end));
+    }
+    let shell = topo.add_shell(Shell::new(faces).unwrap());
+    topo.add_solid(Solid::new(shell, vec![]))
+}
+
+/// The thin end of a recess or a pipe is all arc: sixteen chords an arc cut off
+/// more than the whole end, so one side of it in two pieces turned its area
+/// over. The recess then lost the ring its side, and the pipe got all of it.
+#[test]
+fn a_thin_end_tells_a_rings_side_however_its_arcs_are_cut() {
+    let turn = |from: f64, to: f64| [from.to_radians(), to.to_radians()];
+    for (pieces, scale) in [1, 2, 3, 8]
+        .into_iter()
+        .flat_map(|pieces| [(pieces, 1.0), (pieces, 0.05)])
+    {
+        let mut topo = Topology::new();
+        let around = [turn(10.0, 350.0), turn(10.0, 350.0)];
+        let [major, minor] = [200.0 * scale, 100.0 * scale];
+        let recess = [major, minor, 0.12 * scale];
+        let recess = skin_of_a_ring(&mut topo, recess, around, pieces, false);
+        let (low, high) = band_box([major - minor, major + minor], minor, 0.0, TAU);
+        for solid in [recess, wound_the_other_way(&mut topo, recess)] {
+            assert_box(&topo, solid, low, high);
+        }
+        let [major, minor] = [2000.0 * scale, 1000.0 * scale];
+        let around = [turn(0.0, 60.0), turn(-170.0, 170.0)];
+        let pipe = [major, minor, 0.4 * scale];
+        let pipe = skin_of_a_ring(&mut topo, pipe, around, pieces, true);
+        let inner = minor.mul_add(-around[1][1].cos().abs(), major);
+        let (low, high) = band_box([inner, major + minor], minor, 0.0, around[0][1]);
+        for solid in [pipe, wound_the_other_way(&mut topo, pipe)] {
+            assert_box(&topo, solid, low, high);
+        }
+    }
+}
