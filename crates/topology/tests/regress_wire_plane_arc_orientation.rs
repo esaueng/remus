@@ -15,7 +15,10 @@ use remus_math::curves::{Circle3D, Ellipse3D};
 use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
-use remus_topology::builder::{make_circle_edge, make_ellipse_arc, make_planar_face_from_wire};
+use remus_topology::TopologyError;
+use remus_topology::builder::{
+    make_circle_edge, make_ellipse_arc, make_planar_face_from_wire, wire_is_clockwise, wire_plane,
+};
 use remus_topology::edge::{Edge, EdgeCurve};
 use remus_topology::face::FaceSurface;
 use remus_topology::vertex::Vertex;
@@ -655,4 +658,244 @@ fn unresolved_distinct_knot_spans_refuse_before_planar_face_allocation() {
             .contains("winding")
     );
     assert_eq!(topo.faces().len(), 0);
+}
+
+/// Two cubic arches around the origin, each on a carrier that leaves the
+/// plane by `stray` beyond its trim and by `bend` within it.
+fn arches(topo: &mut Topology, stray: f64, bend: f64) -> Wire {
+    let va = topo.add_vertex(Vertex::new(Point3::new(-5.0, 0.0, 0.0), 1e-7));
+    let vb = topo.add_vertex(Vertex::new(Point3::new(5.0, 0.0, 0.0), 1e-7));
+    let uses = [(1.0, va, vb), (-1.0, vb, va)].map(|(turn, from, to)| {
+        let poles = [
+            [-5.0, 0.0, 0.0],
+            [-3.0, -4.0, bend],
+            [3.0, -4.0, bend],
+            [5.0, 0.0, 0.0],
+            [11.0, 12.0, 0.0],
+            [-8.0, 12.0, 0.4 * stray],
+            [-10.0, 12.0, stray],
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 4.0, 4.0, 4.0, 4.0];
+        let poles = poles.map(|[x, y, z]| Point3::new(turn * x, turn * y, z));
+        let curve = NurbsCurve::new(3, knots, poles.to_vec(), vec![1.0; 7]).unwrap();
+        let mut edge = Edge::new(from, to, EdgeCurve::NurbsCurve(curve));
+        edge.set_trim(Some((0.0, 1.0)));
+        OrientedEdge::new(topo.add_edge(edge), true)
+    });
+    Wire::new(uses.to_vec(), true).unwrap()
+}
+
+fn backwards(wire: &Wire) -> Wire {
+    let uses = wire.edges().iter().rev();
+    let uses = uses.map(|oe| OrientedEdge::new(oe.edge(), !oe.is_forward()));
+    Wire::new(uses.collect(), true).unwrap()
+}
+
+/// Only the part of a spline that an edge traces must lie in the plane.
+#[test]
+fn a_carrier_may_leave_the_plane_beyond_its_trim() {
+    let mut topo = Topology::new();
+    let wire = arches(&mut topo, 5.0, 0.0);
+    let back = backwards(&wire);
+    for (wire, z) in [(wire, 1.0), (back, -1.0)] {
+        let id = topo.add_wire(wire);
+        let (normal, d) = wire_plane(&topo, id).unwrap();
+        assert!((normal.z() - z).abs() < 1e-14 && d.abs() < 1e-14);
+    }
+    // The traced part itself off the plane is still refused.
+    let bent = arches(&mut topo, 5.0, 1e-3);
+    let id = topo.add_wire(bent);
+    assert!(matches!(
+        wire_plane(&topo, id),
+        Err(TopologyError::NotPlanar)
+    ));
+}
+
+/// The winding against an axis needs no plane, only an area seen that way.
+#[test]
+fn winding_against_an_axis_reads_the_traced_spans() {
+    let mut topo = Topology::new();
+    for bend in [0.0, 1e-3, 2.0] {
+        let wire = arches(&mut topo, 5.0, bend);
+        let back = backwards(&wire);
+        for (wire, clockwise) in [(wire, false), (back, true)] {
+            let id = topo.add_wire(wire);
+            for tilt in [0.0, 0.6, -3.0] {
+                let axis = Vec3::new(0.0, tilt, 1e-3 + tilt.abs());
+                assert_eq!(wire_is_clockwise(&topo, id, axis).unwrap(), clockwise);
+                assert_eq!(wire_is_clockwise(&topo, id, -axis).unwrap(), !clockwise);
+            }
+            // Edge on, it encloses nothing.
+            assert!(wire_is_clockwise(&topo, id, Vec3::new(1.0, 0.0, 0.0)).is_err());
+            assert!(wire_is_clockwise(&topo, id, Vec3::new(0.0, 0.0, 0.0)).is_err());
+        }
+    }
+}
+
+/// A loop of one spline over the given knots and poles, closed by a line.
+fn closed_by_a_line(
+    topo: &mut Topology,
+    degree: usize,
+    knots: Vec<f64>,
+    poles: &[[f64; 3]],
+    weights: Vec<f64>,
+    trim: (f64, f64),
+) -> Wire {
+    let poles = poles.iter().map(|&[x, y, z]| Point3::new(x, y, z));
+    let curve = NurbsCurve::new(degree, knots, poles.collect(), weights).unwrap();
+    let ends = [trim.0, trim.1].map(|t| topo.add_vertex(Vertex::new(curve.evaluate(t), 1e-7)));
+    let mut edge = Edge::new(ends[0], ends[1], EdgeCurve::NurbsCurve(curve));
+    edge.set_trim(Some(trim));
+    let edge = topo.add_edge(edge);
+    let line = topo.add_edge(Edge::new(ends[1], ends[0], EdgeCurve::Line));
+    let uses = [edge, line].map(|id| OrientedEdge::new(id, true));
+    Wire::new(uses.to_vec(), true).unwrap()
+}
+
+fn winds_both_ways(topo: &mut Topology, wire: Wire, clockwise: bool) {
+    let z = Vec3::new(0.0, 0.0, 1.0);
+    let back = backwards(&wire);
+    for (wire, clockwise) in [(wire, clockwise), (back, !clockwise)] {
+        let id = topo.add_wire(wire);
+        assert_eq!(wire_is_clockwise(topo, id, z).unwrap(), clockwise);
+        assert_eq!(wire_is_clockwise(topo, id, -z).unwrap(), !clockwise);
+    }
+}
+
+/// Knots of every multiplicity, and spans a million times shorter than their
+/// neighbours, are only places where a new span starts.
+#[test]
+fn winding_survives_full_knots_and_very_uneven_spans() {
+    // The first span holds nearly the whole arch below the axis; the second,
+    // over nearly all parameters, a small one above it.
+    let below = [[0.0, 0.0], [3.0, -6.0], [7.0, -6.0], [10.0, 0.0]];
+    let above = [[10.0, 0.0], [10.1, 0.3], [10.3, 0.3], [10.4, 0.0]];
+    for first in [0.19, 1e-3, 1e-6, 1e-12] {
+        for (count, tail) in [(4, &above[..]), (3, &above[1..])] {
+            let knots = [vec![0.0; 4], vec![first; count], vec![1.0; 4]].concat();
+            let poles = below.iter().chain(tail).map(|&[x, y]| [x, y, 0.0]);
+            let poles: Vec<_> = poles.collect();
+            let mut topo = Topology::new();
+            let weights = vec![1.0; poles.len()];
+            let wire = closed_by_a_line(&mut topo, 3, knots, &poles, weights, (0.0, 1.0));
+            winds_both_ways(&mut topo, wire, false);
+        }
+    }
+}
+
+/// A rational span is bounded by its weights, however far apart they are.
+#[test]
+fn winding_of_a_rational_loop_is_proven_from_bounds() {
+    // An S whose two bows weigh on either side of its chord. The heavy poles
+    // decide which one is larger, against the control polygon.
+    let poles = [
+        [0.0, 0.0, 0.0],
+        [2.0, 5.0, 0.0],
+        [4.0, -4.0, 0.0],
+        [6.0, 0.0, 0.0],
+    ];
+    let knots = [[0.0; 4], [1.0; 4]].concat();
+    for (weights, clockwise) in [
+        ([1.0, 1.0, 1.0, 1.0], true),
+        ([1.0, 1e-3, 1.0, 1.0], false),
+        ([1e-3, 1.0, 1e-3, 1e-3], true),
+        ([1e-3, 1e-3, 1.0, 1e-3], false),
+    ] {
+        let mut topo = Topology::new();
+        let wire = closed_by_a_line(
+            &mut topo,
+            3,
+            knots.clone(),
+            &poles,
+            weights.to_vec(),
+            (0.0, 1.0),
+        );
+        winds_both_ways(&mut topo, wire, clockwise);
+    }
+}
+
+/// A slot between two waves of rational cubics, one `gap` over the other.
+/// The upper one runs on out of the plane. Every span weighs `[1, heavy, 0.75, 1]`.
+#[allow(clippy::cast_precision_loss)]
+fn corrugated_slot(topo: &mut Topology, waves: usize, gap: f64, heavy: f64) -> Wire {
+    let side = |rise: f64, runs_on: bool| {
+        let mut poles = vec![Point3::new(0.0, rise, 0.0)];
+        let (mut knots, mut weights) = (vec![0.0; 4], vec![1.0]);
+        for i in 0..waves + usize::from(runs_on) {
+            let x = i as f64;
+            let lift = if i == waves { 1.0 } else { 0.0 };
+            poles.push(Point3::new(x + 0.25, rise - 1.0, lift));
+            poles.push(Point3::new(x + 0.75, rise + 1.0, lift));
+            poles.push(Point3::new(x + 1.0, rise, lift));
+            weights.extend([heavy, 0.75, 1.0]);
+            knots.extend([x + 1.0; 3]);
+        }
+        knots.push(knots[knots.len() - 1]);
+        NurbsCurve::new(3, knots, poles, weights).unwrap()
+    };
+    let x = waves as f64;
+    let corners = [[0.0, 0.0], [x, 0.0], [x, gap], [0.0, gap]]
+        .map(|[x, y]| topo.add_vertex(Vertex::new(Point3::new(x, y, 0.0), 1e-7)));
+    let mut wave = |a: usize, b: usize, curve| {
+        let mut edge = Edge::new(corners[a], corners[b], EdgeCurve::NurbsCurve(curve));
+        edge.set_trim(Some((0.0, x)));
+        topo.add_edge(edge)
+    };
+    let (lower, upper) = (wave(0, 1, side(0.0, false)), wave(3, 2, side(gap, true)));
+    let [right, left] = [(1, 2), (3, 0)]
+        .map(|(a, b)| topo.add_edge(Edge::new(corners[a], corners[b], EdgeCurve::Line)));
+    let uses = [(lower, true), (right, true), (upper, false), (left, true)];
+    Wire::new(
+        uses.map(|(id, along)| OrientedEdge::new(id, along))
+            .to_vec(),
+        true,
+    )
+    .unwrap()
+}
+
+/// The two sides of a thin slot all but cancel, and every span of them has to
+/// be known that well: the work a proof may take goes with their number.
+#[test]
+fn winding_of_a_thin_corrugated_slot_is_proven() {
+    for (waves, gap, heavy) in [
+        (64, 1e-2, 0.5),
+        (64, 1e-7, 0.5),
+        (512, 1e-2, 0.5),
+        (512, 1e-3, 0.5),
+        (512, 1e-4, 0.5),
+        (2048, 1e-4, 0.5),
+        // Uneven weights take several halvings for every span.
+        (64, 1e-4, 1e3),
+        (512, 1e-2, 1e3),
+    ] {
+        let mut topo = Topology::new();
+        let wire = corrugated_slot(&mut topo, waves, gap, heavy);
+        winds_both_ways(&mut topo, wire, false);
+    }
+}
+
+/// A figure of eight encloses as much one way as the other: no answer.
+#[test]
+fn a_loop_without_a_winding_is_refused() {
+    let poles = [
+        [0.0, 0.0, 0.0],
+        [2.0, 4.0, 0.0],
+        [4.0, -4.0, 0.0],
+        [6.0, 0.0, 0.0],
+    ];
+    let knots = [[0.0; 4], [1.0; 4]].concat();
+    for weights in [[1.0; 4], [1.0, 1e-3, 1e-3, 1.0]] {
+        let mut topo = Topology::new();
+        let wire = closed_by_a_line(
+            &mut topo,
+            3,
+            knots.clone(),
+            &poles,
+            weights.to_vec(),
+            (0.0, 1.0),
+        );
+        let id = topo.add_wire(wire);
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        assert!(wire_is_clockwise(&topo, id, up).is_err());
+    }
 }
