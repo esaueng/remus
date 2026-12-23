@@ -13,7 +13,7 @@
 mod arc_merge;
 pub(crate) mod blend_support;
 mod companion_sweep;
-mod hull_sweep;
+pub(crate) mod hull_sweep;
 mod move_boolean;
 mod radial_clearance;
 pub(crate) mod sphere_rim_resize;

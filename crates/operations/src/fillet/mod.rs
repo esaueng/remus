@@ -39,6 +39,7 @@ mod oblique_arc;
 #[cfg(test)]
 mod retained_support_tests;
 mod rolling_ball;
+pub(crate) mod section_round;
 #[cfg(not(target_arch = "wasm32"))]
 mod setback;
 #[cfg(not(target_arch = "wasm32"))]

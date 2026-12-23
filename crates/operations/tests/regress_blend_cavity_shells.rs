@@ -6,7 +6,8 @@
 //! its volume was off only by the cavity's 8 mm³. Those engines now refuse a
 //! solid with cavity shells; the v2 fillet routes it to the walking builder,
 //! which carries the cavity through when the band stays clear of it and
-//! refuses otherwise.
+//! refuses otherwise. The cascade's section round, tried last, certifies the
+//! clearance about a whole rim, which the walking builder cannot.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)]
 #![allow(deprecated)]
@@ -306,10 +307,20 @@ fn walking_blends_refuse_uncertified_curved_support_clearance() {
             })
             .unwrap();
         assert_cavity_refusal(&mut topo, solid, |topo| match operation {
-            "fillet" => fillet_cascade(topo, solid, &[rim], R).map(drop),
+            "fillet" => fillet_v2(topo, solid, &[rim], R).map(drop),
             "chamfer" => chamfer_v2(topo, solid, &[rim], R, R).map(drop),
             _ => chamfer_distance_angle(topo, solid, &[rim], R, PI / 4.0).map(drop),
         });
+        if operation != "fillet" {
+            continue;
+        }
+        // The cascade goes on to read the rim's section, where the cavity is
+        // certified clear: the corner's spandrel turned about the axis.
+        let result = fillet_cascade(&mut topo, solid, &[rim], R).unwrap();
+        let area = R * R * (1.0 - PI / 4.0);
+        let centroid = R * 3.0_f64.mul_add(-PI, 10.0) / (3.0 * (4.0 - PI));
+        let expected = PI * 2000.0 - CAVITY - 2.0 * PI * (10.0 - centroid) * area;
+        assert_keeps_cavity(&topo, "rim round", result.solid, expected);
     }
 }
 

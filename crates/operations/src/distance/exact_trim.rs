@@ -27,6 +27,8 @@
 //! a box's rounding allowance follows the part's size, not its distance from
 //! the origin; the rounding of that shift is added to every face's slack.
 
+use std::f64::consts::FRAC_PI_2;
+
 use remus_math::compact_sort::CompactSort;
 use remus_math::det_hash::DetHashSet;
 use remus_math::vec::{Point3, Vec3};
@@ -378,6 +380,98 @@ pub fn surface_patches(
     Some(out)
 }
 
+/// `(low, high)` in equal parts of at most a quarter turn.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+pub fn quarters(low: f64, high: f64) -> Vec<(f64, f64)> {
+    let count = ((high - low) / FRAC_PI_2 - 1e-12).ceil().max(1.0) as usize;
+    let step = (high - low) / count as f64;
+    (0..count)
+        .map(|k| {
+            (
+                step.mul_add(k as f64, low),
+                step.mul_add((k + 1) as f64, low),
+            )
+        })
+        .collect()
+}
+
+/// An axis and two unit vectors square to it.
+#[derive(Clone, Copy)]
+pub struct Axes {
+    pub origin: Point3,
+    pub x: Vec3,
+    pub y: Vec3,
+    pub z: Vec3,
+}
+
+/// A point `(distance from the axis, height, weight)` of a meridian.
+pub type Meridian = [f64; 3];
+
+impl Axes {
+    pub fn new(origin: Point3, axis: Vec3) -> Option<Self> {
+        let z = axis.normalize().ok()?;
+        let helper = if z.x().abs() < 0.6 {
+            Vec3::new(1.0, 0.0, 0.0)
+        } else {
+            Vec3::new(0.0, 1.0, 0.0)
+        };
+        let x = z.cross(helper).normalize().ok()?;
+        Some(Self {
+            origin,
+            x,
+            y: z.cross(x),
+            z,
+        })
+    }
+
+    /// Components along `x`, `y` and the axis.
+    pub fn local(&self, p: Point3) -> [f64; 3] {
+        let d = p - self.origin;
+        [d.dot(self.x), d.dot(self.y), d.dot(self.z)]
+    }
+
+    pub fn at(&self, angle: f64, radius: f64, height: f64) -> Point3 {
+        let (sin, cos) = angle.sin_cos();
+        self.origin + (self.x * cos + self.y * sin) * radius + self.z * height
+    }
+
+    /// The meridian's rational Bézier control points turned about the axis
+    /// from `low` to `high`, at most a quarter turn: an exact patch of the
+    /// surface of revolution.
+    pub fn revolve(&self, meridian: &[Meridian], (low, high): (f64, f64)) -> Patch {
+        let middle = f64::midpoint(low, high);
+        let shrink = (0.5 * (high - low)).cos();
+        meridian
+            .iter()
+            .map(|&[radius, height, weight]| {
+                vec![
+                    homogeneous(self.at(low, radius, height), weight),
+                    homogeneous(self.at(middle, radius / shrink, height), weight * shrink),
+                    homogeneous(self.at(high, radius, height), weight),
+                ]
+            })
+            .collect()
+    }
+}
+
+/// The control points of a meridian's circular arc about `(major, 0)`.
+pub fn tube(major: f64, minor: f64, (low, high): (f64, f64)) -> [Meridian; 3] {
+    let shrink = (0.5 * (high - low)).cos();
+    let at = |angle: f64, radius: f64, weight: f64| {
+        let (sin, cos) = angle.sin_cos();
+        [radius.mul_add(cos, major), radius * sin, weight]
+    };
+    [
+        at(low, minor, 1.0),
+        at(f64::midpoint(low, high), minor / shrink, shrink),
+        at(high, minor, 1.0),
+    ]
+}
+
 /// The edges of a face's wires, each use listed.
 pub fn face_edge_uses(topo: &Topology, face: FaceId) -> Result<Vec<EdgeId>, OperationsError> {
     let data = topo.face(face)?;
@@ -422,7 +516,7 @@ pub fn edge_pieces(
             return None;
         }
         // Arcs of at most a quarter turn, each an exact rational quadratic.
-        let count = (span / std::f64::consts::FRAC_PI_2).ceil().max(1.0);
+        let count = (span / FRAC_PI_2).ceil().max(1.0);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let segments = count as usize;
         let at = |t: f64| centre + u * t.cos() + v * t.sin();
