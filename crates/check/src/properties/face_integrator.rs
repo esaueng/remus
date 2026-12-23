@@ -40,6 +40,8 @@ mod adaptive;
 #[cfg(test)]
 mod anisotropic_tests;
 mod boundary_area;
+#[cfg(test)]
+mod closed_carrier_tests;
 mod cone_green;
 #[cfg(test)]
 mod cone_green_tests;
@@ -90,7 +92,7 @@ mod torus_green;
 
 pub use fan_bound::PlanarFanBound;
 use loop_index::{IntervalIndex, winding_number_over};
-use periodic_nurbs_trim::{LiftedNurbsTrim, periodic_nurbs_trim_tolerance};
+use periodic_nurbs_trim::{LiftedNurbsTrim, closed_carrier};
 use remus_math::fma::FusedMulAdd;
 
 /// Components a fixed-rule volume reader consumes from each quadrature point.
@@ -1915,9 +1917,9 @@ fn integrate_face_impl(
                     )
                 );
             }
-            let stated = periodic_nurbs_trim_tolerance(topo, face, s)?;
-            let projector = match stated {
-                Some(stated) => NurbsTrimProjector::audited(s, stated),
+            let closed = closed_carrier(topo, face, s)?;
+            let projector = match &closed {
+                Some(closed) => NurbsTrimProjector::audited(s, closed.stated),
                 None => NurbsTrimProjector::new(s),
             };
             let project = nurbs_trim_projection(&projector);
@@ -1937,12 +1939,24 @@ fn integrate_face_impl(
                 u: knot_axis_patch_scale(s.knots_u(), full.0),
                 v: knot_axis_patch_scale(s.knots_v(), full.1),
             };
-            if stated.is_some()
-                && !projector.audit_failed()
-                && let Some(trim) = outline
-                    .as_ref()
-                    .and_then(|o| LiftedNurbsTrim::new(o, full.0))
-            {
+            let lifted = match (&closed, &outline) {
+                (Some(closed), Some(outline)) => {
+                    // Points of a chord are off the carrier by its sagitta, so
+                    // they are no part of the audit; any foot will do that they
+                    // stand square to.
+                    let halfway = std::cell::OnceCell::new();
+                    let between = |a: (f64, f64), b: (f64, f64)| {
+                        let projector =
+                            halfway.get_or_init(|| NurbsTrimProjector::audited(s, f64::INFINITY));
+                        let (p, q) = (s.evaluate(a.0, a.1), s.evaluate(b.0, b.1));
+                        nurbs_trim_projection(projector)(p + (q - p) * 0.5)
+                    };
+                    let face = (face_id, s);
+                    LiftedNurbsTrim::new(topo, face, outline, &project, &between, closed, full)?
+                }
+                _ => None,
+            };
+            if let Some(trim) = lifted.filter(|_| !projector.audit_failed()) {
                 return by_area_mode!(
                     area_only,
                     AREA_ONLY,
@@ -2238,7 +2252,11 @@ mod pole_outline_tests {
         // The upper pole starts the chord, read near its side.
         junctions.push(points.len());
         points.push((1. - 3e-7, 1.));
-        let mut outline = Outline { points, junctions };
+        let mut outline = Outline {
+            points,
+            junctions,
+            sides: Vec::new(),
+        };
         poles().open(&mut outline);
         let expected = 2. - w * (b - a);
         let got = area(&outline.points).abs();
@@ -2266,6 +2284,7 @@ mod pole_outline_tests {
                 (0.5, -0.5),
             ],
             junctions: Vec::new(),
+            sides: Vec::new(),
         };
         poles().open(&mut outline);
         assert_eq!(
@@ -2280,6 +2299,7 @@ mod pole_outline_tests {
             let mut outline = Outline {
                 points: points.clone(),
                 junctions: vec![0],
+                sides: Vec::new(),
             };
             poles().open(&mut outline);
             assert_eq!(outline.points, points);
@@ -2294,6 +2314,7 @@ mod pole_outline_tests {
         let mut outline = Outline {
             points: vec![(0., 0.), (0.4, 1.), (0.6, -1.), (1., 0.)],
             junctions: Vec::new(),
+            sides: Vec::new(),
         };
         poles().open(&mut outline);
         assert_eq!(
@@ -2400,7 +2421,7 @@ fn nurbs_trimmed_bounds(
             &iso_edges,
         )?)
     };
-    face_uv_bounds_with_outline(
+    let (bounds, mut outline) = face_uv_bounds_with_outline(
         topo,
         face_id,
         project,
@@ -2411,7 +2432,17 @@ fn nurbs_trimmed_bounds(
             .as_ref()
             .map(|(points, junctions)| (points.as_slice(), junctions.as_slice())),
         None,
-    )
+    )?;
+    if let Some(outline) = &mut outline {
+        let edges = topo.wire(face.outer_wire())?.edges();
+        outline.sides = edges
+            .iter()
+            .zip(&outline.junctions)
+            .filter(|(used, _)| iso_edges.contains(&used.edge()))
+            .map(|(_, &start)| start)
+            .collect();
+    }
+    Ok((bounds, outline))
 }
 
 /// Projection of a NURBS trim sample into the native knot domain, shared
@@ -2433,6 +2464,9 @@ struct NurbsTrimProjector<'a> {
     /// The face's stated tolerance and whether a sample lacked a foot
     /// inside its reach. The seam certificate and lifted rule use this audit.
     audit: Option<(f64, std::cell::Cell<bool>)>,
+    /// Points inside the knot spans, where an audited projection that misses
+    /// its sample starts again.
+    inside: std::cell::OnceCell<periodic_nurbs_trim::InsideSpans>,
 }
 
 impl<'a> NurbsTrimProjector<'a> {
@@ -2443,6 +2477,7 @@ impl<'a> NurbsTrimProjector<'a> {
             span_grid: std::cell::OnceCell::new(),
             retry: TRIM_PROJECTION_RETRY * control_box_diagonal(surface),
             audit: None,
+            inside: std::cell::OnceCell::new(),
         }
     }
 
@@ -2463,7 +2498,10 @@ impl<'a> NurbsTrimProjector<'a> {
     /// The foot the trimmed rule reads for `p`, or `None` when no
     /// projection converged (the rule then reads the domain's centre).
     fn project(&self, p: Point3) -> Option<remus_math::nurbs::projection::SurfaceProjection> {
-        use remus_math::nurbs::projection::{SurfaceSeedGrid, project_point_to_surface_with_grid};
+        use remus_math::nurbs::projection::{
+            SurfaceProjection, SurfaceSeedGrid, project_point_to_surface_seeded,
+            project_point_to_surface_with_grid,
+        };
         let s = self.surface;
         let mut found = project_point_to_surface_with_grid(s, p, 1e-7, &self.grid).ok();
         if found.is_none_or(|proj| proj.distance.is_nan() || proj.distance > self.retry) {
@@ -2477,15 +2515,98 @@ impl<'a> NurbsTrimProjector<'a> {
             }
         }
         crate::perf::bump_nurbs_trim_projection();
-        if let Some((stated, far)) = &self.audit
-            && found.is_none_or(|foot| {
-                // A NaN distance is no foot either.
-                foot.distance.is_nan() || foot.distance > seam_reach(p, *stated)
-            })
-        {
-            far.set(true);
+        if let Some((stated, far)) = &self.audit {
+            let reach = seam_reach(p, *stated);
+            // A NaN distance is no foot either.
+            let missed = |foot: Option<SurfaceProjection>| {
+                foot.is_none_or(|foot| foot.distance.is_nan() || foot.distance > reach)
+            };
+            // Within the stated reach, a point the sample does not stand
+            // square to is where the search came to rest, not a foot: beside
+            // a pole, the pole itself.
+            let astray = |foot: Option<SurfaceProjection>| {
+                foot.is_some_and(|foot| {
+                    let gap = p - foot.point;
+                    foot.distance > seam_reach(p, 0.0)
+                        && s.normal(foot.u, foot.v)
+                            .is_ok_and(|n| gap.cross(n).length() > 0.1 * gap.length())
+                })
+            };
+            // Off the carrier by more than rounding, a foot may also stand on
+            // another sheet of it, nearer to it than the stated reach.
+            if found.is_none_or(|foot| foot.distance.is_nan() || foot.distance > seam_reach(p, 0.0))
+            {
+                let inside = self
+                    .inside
+                    .get_or_init(|| periodic_nurbs_trim::InsideSpans::new(s));
+                let nearest = inside
+                    .seeds(s, p)
+                    .into_iter()
+                    .filter_map(|seed| project_point_to_surface_seeded(s, p, 1e-7, seed).ok())
+                    .filter(|&foot| !missed(Some(foot)) && !astray(Some(foot)))
+                    .min_by(|a, b| a.distance.total_cmp(&b.distance));
+                let poor = missed(found) || astray(found);
+                let nearer = |foot: SurfaceProjection| {
+                    poor || found
+                        .is_none_or(|old| foot.distance + seam_reach(p, 0.0) < old.distance)
+                };
+                if let Some(foot) = nearest.filter(|&foot| nearer(foot)) {
+                    found = Some(foot);
+                } else if missed(found) {
+                    far.set(true);
+                }
+            }
+            found = found.map(|foot| self.sharpened(p, foot));
         }
         found
+    }
+
+    /// `foot` taken down to rounding. The projection stops within its linear
+    /// tolerance of the sample, and which side of that it stops on follows the
+    /// order the samples come in, so one boundary stored two ways would read
+    /// differently. A foot that moves over the seam stays as it was. One that
+    /// ends a rounding short of a side of the domain is put on it, where the
+    /// carrier passes as near the sample: a side read with a rounding's dents
+    /// would break the integral at each of them.
+    fn sharpened(
+        &self,
+        p: Point3,
+        foot: remus_math::nurbs::projection::SurfaceProjection,
+    ) -> remus_math::nurbs::projection::SurfaceProjection {
+        use remus_math::nurbs::projection::project_point_to_surface_seeded;
+        let s = self.surface;
+        let magnitude = p.x().abs().max(p.y().abs()).max(p.z().abs());
+        let rounding = 8.0 * f64::EPSILON * magnitude.max(self.retry / TRIM_PROJECTION_RETRY);
+        let beside = |from: f64, to: f64, (lo, hi): (f64, f64)| (to - from).abs() < 0.5 * (hi - lo);
+        let finer = project_point_to_surface_seeded(s, p, rounding, (foot.u, foot.v))
+            .ok()
+            .filter(|finer| {
+                finer.distance <= foot.distance
+                    && beside(foot.u, finer.u, s.domain_u())
+                    && beside(foot.v, finer.v, s.domain_v())
+            })
+            .unwrap_or(foot);
+        let side = |at: f64, (lo, hi): (f64, f64)| {
+            let near = 16.0 * f64::EPSILON * lo.abs().max(hi.abs()).max(hi - lo);
+            let ends = [lo, hi].into_iter().find(|end| (at - end).abs() <= near);
+            ends.unwrap_or(at)
+        };
+        let (u, v) = (side(finer.u, s.domain_u()), side(finer.v, s.domain_v()));
+        if (u, v) == (finer.u, finer.v) {
+            return finer;
+        }
+        let point = s.evaluate(u, v);
+        let distance = (point - p).length();
+        if distance <= finer.distance + rounding {
+            remus_math::nurbs::projection::SurfaceProjection {
+                u,
+                v,
+                point,
+                distance,
+            }
+        } else {
+            finer
+        }
     }
 }
 
@@ -2535,6 +2656,9 @@ struct Outline {
     /// edge junctions); empty when the samples came without them, which
     /// makes every point a junction (RFC 0011 §3.1).
     junctions: Vec<usize>,
+    /// Those of them whose edge runs along a side of a spline carrier and was
+    /// laid down as one chord.
+    sides: Vec<usize>,
 }
 
 /// Samples taken along each boundary edge when measuring a face's own extent.
@@ -5214,6 +5338,7 @@ fn face_uv_bounds_with_outline(
             Some(Outline {
                 points: projected,
                 junctions,
+                sides: Vec::new(),
             }),
         )
     } else {
