@@ -37,11 +37,26 @@ struct Gap {
     wire: usize,
     edges: usize,
     next: usize,
-    /// Where the one edge ends and the other starts, and which way the
-    /// boundary runs there.
-    ends: [(Point3, Vec3); 2],
+    /// Where the one edge ends and the other starts, and which way either
+    /// would run on past that.
+    ends: [(Point3, Option<Vec3>); 2],
     vertex: Point3,
     stated: f64,
+}
+
+/// The way a curve runs on past its end at `last`, coming from `first`, read
+/// off a stretch at least `reach` long, or all of it: a spline may stand still
+/// at its very end.
+fn onward(at: &dyn Fn(f64) -> Point3, first: f64, last: f64, reach: f64) -> Option<Vec3> {
+    let end = at(last);
+    let mut share = 1.0 / 1024.0;
+    loop {
+        let way = end - at(share.fma(first - last, last));
+        if way.length() >= reach || share >= 1.0 {
+            return way.normalize().ok();
+        }
+        share *= 2.0;
+    }
 }
 
 impl Gap {
@@ -51,16 +66,30 @@ impl Gap {
         within(point, self.stated) && self.ends.iter().all(|e| within(e.0, self.stated + SLACK))
     }
 
-    /// Whether both edges run straight for `point`, the one towards it and
-    /// the other from it. A corner beside a pole has an edge that passes it.
+    /// Whether both edges, run on straight, meet at `point`: much nearer to
+    /// it than they had to run. Those of a corner beside it meet at that
+    /// corner, also where they head past the point by little.
     fn heads_for(&self, point: Point3) -> bool {
-        let [(end, into), (start, from)] = self.ends;
-        [(point - end, into), (start - point, from)]
-            .iter()
-            .all(|&(way, run)| {
-                let near = way.length() <= SLACK;
-                near || way.dot(run) >= 0.8 * way.length() * run.length() && run.length() > 0.0
-            })
+        let [(p, Some(on_p)), (q, Some(on_q))] = self.ends else {
+            return false;
+        };
+        let (apart, along) = (p - q, on_p.dot(on_q));
+        let square = on_p.cross(on_q).length_squared();
+        let meet = if square > 2.5e-3 {
+            let (a, b) = (apart.dot(on_p), apart.dot(on_q));
+            let first = p + on_p * (along.fma(b, -a) / square);
+            first + (q + on_q * ((b - along * a) / square) - first) * 0.5
+        } else if along < 0.0 {
+            // They run at each other and meet anywhere between.
+            let share = (p - point).dot(apart) / apart.length_squared();
+            p - apart * share.clamp(0.0, 1.0)
+        } else {
+            return false;
+        };
+        let miss = (meet - point).length();
+        let ahead = |from: Point3, on: Vec3| (meet - from).dot(on) >= -miss - SLACK;
+        let run = (meet - p).length().max((meet - q).length());
+        ahead(p, on_p) && ahead(q, on_q) && miss <= 0.25 * run
     }
 }
 
@@ -106,7 +135,8 @@ pub(super) fn closed_carrier(
     let wires = std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied());
     for (wire, id) in wires.enumerate() {
         let uses = topo.wire(id)?.edges();
-        // Each use's ends, and the vertex it ends at.
+        // Each use's edge, its parameters and points at either end, and the
+        // vertex it ends at.
         let mut runs = Vec::with_capacity(uses.len());
         for oriented in uses {
             let edge = topo.edge(oriented.edge())?;
@@ -125,18 +155,11 @@ pub(super) fn closed_carrier(
             stated = stated.max(edge.tolerance().unwrap_or(0.0));
             let [start, end] = [topo.vertex(edge.start())?, topo.vertex(edge.end())?];
             stated = stated.max(start.tolerance()).max(end.tolerance());
-            // The way the boundary runs at a parameter, up it or down.
-            let along = if oriented.is_forward() == (a <= b) {
-                1.0
-            } else {
-                -1.0
+            let at = move |t: f64| {
+                let (p, q) = (start.point(), end.point());
+                edge.curve().evaluate_with_endpoints(t, p, q)
             };
-            let ends = [a, b].map(|t| {
-                let (curve, p, q) = (edge.curve(), start.point(), end.point());
-                let run = curve.tangent_with_endpoints(t, p, q) * along;
-                (curve.evaluate_with_endpoints(t, p, q), run)
-            });
-            let [mut first, mut last] = ends;
+            let [mut first, mut last] = [a, b].map(|t| (t, at(t)));
             let (mut from, mut to) = (start, end);
             if !oriented.is_forward() {
                 (first, last, from, to) = (last, first, to, from);
@@ -144,24 +167,31 @@ pub(super) fn closed_carrier(
             // A curve may be stored against its vertices. The sampler walks
             // it from the end nearest to where the boundary comes from.
             let off = |p: Point3| (p - from.point()).length_squared();
-            if edge.start() != edge.end() && off(first.0) > off(last.0) {
-                (first, last) = ((last.0, -last.1), (first.0, -first.1));
+            if edge.start() != edge.end() && off(first.1) > off(last.1) {
+                (first, last) = (last, first);
             }
-            runs.push(([first, last], to));
+            runs.push((at, [first, last], to));
         }
-        for (i, &([_, end], vertex)) in runs.iter().enumerate() {
+        for (i, &(ref ending, [from, (last, end)], vertex)) in runs.iter().enumerate() {
             let next = (i + 1) % runs.len();
-            let ([start, _], _) = runs[next];
-            if (start.0 - end.0).length() > SLACK {
-                gaps.push(Gap {
-                    wire,
-                    edges: runs.len(),
-                    next,
-                    ends: [end, start],
-                    vertex: vertex.point(),
-                    stated: vertex.tolerance(),
-                });
+            let &(ref starting, [(first, start), to], _) = &runs[next];
+            let apart = (start - end).length();
+            if apart <= SLACK {
+                continue;
             }
+            let aside = [start, end].map(|p| (p - vertex.point()).length());
+            let reach = 0.25 * apart.max(aside[0]).max(aside[1]);
+            gaps.push(Gap {
+                wire,
+                edges: runs.len(),
+                next,
+                ends: [
+                    (end, onward(ending, from.0, last, reach)),
+                    (start, onward(starting, to.0, first, reach)),
+                ],
+                vertex: vertex.point(),
+                stated: vertex.tolerance(),
+            });
         }
     }
     Ok(stated.is_finite().then_some(ClosedCarrier {
@@ -705,7 +735,7 @@ impl<'a> Rounds<'a> {
     /// that the loop does not close as it stands, and so goes round a pole it
     /// has to come to.
     ///
-    /// A loop that closes is whole as it stands. Its edges may still head for
+    /// A loop that closes is whole as it stands. Its edges may still meet at
     /// a pole they stop short of, and it is taken there to keep the tip.
     fn tip(&self, corners: &[Corner<'_>], open: bool) -> Tip {
         let mut tips = Vec::new();

@@ -8,6 +8,7 @@
 
 use super::*;
 use remus_math::curves::Circle3D;
+use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::surfaces::{CylindricalSurface, ToroidalSurface};
 use remus_topology::edge::{Edge, EdgeId};
 use remus_topology::vertex::{Vertex, VertexId};
@@ -836,6 +837,143 @@ fn meridians_come_to_a_pole_however_far_each_stops_short() {
                 holds(&topo, face, area, area * RADIUS / 3.0, &what);
             }
         }
+    }
+}
+
+/// The tip of a triangle just below the pole is no visit to it, though both
+/// sides head for the pole as well as for the tip, one ends short of it, and
+/// the vertex is loose enough to hold the pole.
+#[test]
+fn a_triangle_beside_a_pole_keeps_its_own_tip() {
+    let surface = restated(&dome(), 1.0, false);
+    let (pole, origin) = (0.25 * TAU, Point3::new(0.0, 0.0, 0.0));
+    // The great circle from the first point to the second.
+    let side = |(a, b): (f64, f64), (c, d): (f64, f64)| {
+        let (p, q) = (on_dome(a, b) - origin, on_dome(c, d) - origin);
+        let along = p.cross(q).normalize().unwrap();
+        let turn = p.cross(q).length().atan2(p.dot(q));
+        let from = p.normalize().unwrap();
+        (circle(origin, along, RADIUS, from), Some((0.0, turn)))
+    };
+    for at in [0.0, 0.5 * TAU] {
+        for (half, base, tip) in [
+            (0.04, 0.012, 0.010),
+            (0.004, 0.012, 0.010),
+            (0.5, 0.02, 5e-3),
+        ] {
+            let corners = [
+                (at - half, pole - base),
+                (at + half, pole - base),
+                (at, pole - tip),
+            ];
+            let [p, q, r] = corners.map(|(a, b)| (on_dome(a, b) - origin) * RADIUS.recip());
+            // Van Oosterom and Strackee's solid angle.
+            let over = p.dot(q) + q.dot(r) + r.dot(p) + 1.0;
+            let area = 2.0 * p.dot(q.cross(r)).atan2(over).abs() * RADIUS * RADIUS;
+            for (cut, short) in [(1, 5e-4), (2, 5e-4), (1, 1e-6)] {
+                let edge = |p: (f64, f64), q: (f64, f64)| {
+                    let (curve, trim) = side(p, q);
+                    let (a, b) = trim.unwrap();
+                    let trim = match cut {
+                        1 if q == corners[2] => (a, b - short),
+                        2 if p == corners[2] => (a + short, b),
+                        _ => (a, b),
+                    };
+                    (curve, Some(trim))
+                };
+                let mut drawing = Drawing {
+                    topo: Topology::new(),
+                    at: &on_dome,
+                    edge: &edge,
+                    vertices: vec![],
+                    edges: vec![],
+                };
+                let wire = drawing.wire(&corners);
+                let Drawing {
+                    mut topo, vertices, ..
+                } = drawing;
+                for (p, vertex) in vertices {
+                    let beside = (p - on_dome(at, pole - tip)).length() < 1e-9;
+                    let stated = if beside { 1.01 * RADIUS * tip } else { 1e-7 };
+                    *topo.vertex_mut(vertex).unwrap() = Vertex::new(p, stated);
+                }
+                let face = Face::new(wire, vec![], FaceSurface::Nurbs(surface.clone()));
+                let face = topo.add_face(face);
+                let read = integrate_face(&topo, face, 5).unwrap().area;
+                // What the cut side leaves out: up to the triangle over the cut.
+                let gone = RADIUS * RADIUS * short * (base - tip);
+                assert!(
+                    (read - area).abs() < 1e-6 * area + gone,
+                    "{at}, {half} wide, {tip} below, side {cut} {short} short: {read}, not {area}"
+                );
+            }
+        }
+    }
+}
+
+/// Edges may stand still where they stop short of a pole: rulings of a cone as
+/// quadratics whose last two poles are one.
+#[test]
+fn edges_that_stand_still_at_their_ends_still_come_to_the_pole() {
+    let tip = Point3::new(0.0, 0.0, 0.0);
+    let on_cone = |a: f64, r: f64| tip + out(a) * r + Vec3::new(0.0, 0.0, 1.0) * r;
+    let (wide, base, short) = (0.4, 1.4, 0.004);
+    let cone = NurbsSurface::new(
+        1,
+        2,
+        vec![0.0, 0.0, 1.0, 1.0],
+        quarters(),
+        [2.0, 0.0]
+            .map(|r| ROUND.map(|(x, y, _)| Point3::new(r * x, r * y, r)).to_vec())
+            .to_vec(),
+        [2.0, 0.0].map(|_| ROUND.map(|q| q.2).to_vec()).to_vec(),
+    )
+    .unwrap();
+    for transpose in [false, true] {
+        let surface = restated(&cone, 1.0, transpose);
+        let edge = |(a, r): (f64, f64), (c, s): (f64, f64)| {
+            if r == s {
+                let level = tip + Vec3::new(0.0, 0.0, r);
+                let rim = circle(level, Vec3::new(0.0, 0.0, 1.0), r, Vec3::new(1.0, 0.0, 0.0));
+                return (rim, Some((a, c)));
+            }
+            let (far, near) = (
+                on_cone(if r > s { a } else { c }, base),
+                if r > s { a } else { c },
+            );
+            let near = on_cone(near, short);
+            let poles = if r > s {
+                vec![far, near, near]
+            } else {
+                vec![near, near, far]
+            };
+            let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+            let ruling = NurbsCurve::new(2, knots, poles, vec![1.0; 3]).unwrap();
+            (EdgeCurve::NurbsCurve(ruling), Some((0.0, 1.0)))
+        };
+        let mut drawing = Drawing {
+            topo: Topology::new(),
+            at: &on_cone,
+            edge: &edge,
+            vertices: vec![],
+            edges: vec![],
+        };
+        let wire = drawing.wire(&[(-wide, base), (wide, base), (wide, 0.0)]);
+        let Drawing {
+            mut topo, vertices, ..
+        } = drawing;
+        for (p, vertex) in vertices {
+            let stated = if (p - tip).length() < 1e-9 {
+                0.006
+            } else {
+                1e-7
+            };
+            *topo.vertex_mut(vertex).unwrap() = Vertex::new(p, stated);
+        }
+        let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Nurbs(surface)));
+        let area = wide * base * base * 2.0_f64.sqrt();
+        let read = integrate_face(&topo, face, 5).unwrap().area;
+        assert!((read - area).abs() < 1e-9 * area, "{read}, not {area}");
     }
 }
 
