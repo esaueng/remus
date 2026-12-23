@@ -25,8 +25,25 @@ pub(super) struct ClosedCarrier {
     period: [Option<f64>; 2],
     /// The largest tolerance of any vertex or edge.
     pub(super) stated: f64,
-    /// Each vertex with more than the linear tolerance, and its own.
-    loose: Vec<(Point3, f64)>,
+    gaps: Vec<Gap>,
+}
+
+/// Where an edge ends apart from where the next one starts, and the vertex
+/// between them bridges that by its tolerance.
+struct Gap {
+    ends: [Point3; 2],
+    vertex: Point3,
+    stated: f64,
+}
+
+impl Gap {
+    /// Whether the boundary may pass through `point` there.
+    fn holds(&self, point: Point3) -> bool {
+        let [end, start] = self.ends;
+        [end, start, self.vertex]
+            .iter()
+            .all(|&p| (p - point).length() <= self.stated)
+    }
 }
 
 /// Whether a face can be read across its carrier's seam: a clamped carrier
@@ -67,9 +84,12 @@ pub(super) fn closed_carrier(
         return Ok(None);
     }
     let mut stated = Tolerance::new().linear;
-    let mut loose = Vec::new();
+    let mut gaps = Vec::new();
     for &wire in std::iter::once(&face.outer_wire()).chain(face.inner_wires()) {
-        for oriented in topo.wire(wire)?.edges() {
+        let uses = topo.wire(wire)?.edges();
+        // Each use's start, its end, and the vertex it ends at.
+        let mut runs = Vec::with_capacity(uses.len());
+        for oriented in uses {
             let edge = topo.edge(oriented.edge())?;
             let Ok((a, b)) = edge.strict_domain() else {
                 return Ok(None);
@@ -84,19 +104,33 @@ pub(super) fn closed_carrier(
                 return Ok(None);
             }
             stated = stated.max(edge.tolerance().unwrap_or(0.0));
-            for vertex in [edge.start(), edge.end()] {
-                let vertex = topo.vertex(vertex)?;
-                stated = stated.max(vertex.tolerance());
-                if vertex.tolerance() > Tolerance::new().linear {
-                    loose.push((vertex.point(), vertex.tolerance()));
-                }
+            let [start, end] = [topo.vertex(edge.start())?, topo.vertex(edge.end())?];
+            stated = stated.max(start.tolerance()).max(end.tolerance());
+            let ends = [a, b].map(|t| {
+                let curve = edge.curve();
+                curve.evaluate_with_endpoints(t, start.point(), end.point())
+            });
+            runs.push(if oriented.is_forward() {
+                (ends, end)
+            } else {
+                ([ends[1], ends[0]], start)
+            });
+        }
+        for (i, &([_, end], vertex)) in runs.iter().enumerate() {
+            let ([start, _], _) = runs[(i + 1) % runs.len()];
+            if (start - end).length() > SLACK {
+                gaps.push(Gap {
+                    ends: [end, start],
+                    vertex: vertex.point(),
+                    stated: vertex.tolerance(),
+                });
             }
         }
     }
     Ok(stated.is_finite().then_some(ClosedCarrier {
         period,
         stated,
-        loose,
+        gaps,
     }))
 }
 
@@ -493,8 +527,7 @@ struct Rounds<'a> {
     surface: &'a NurbsSurface,
     period: [Option<f64>; 2],
     domain: UvBounds,
-    /// The vertices the boundary states a tolerance for, with that.
-    loose: &'a [(Point3, f64)],
+    gaps: &'a [Gap],
     between: Between<'a>,
     lines: [[std::cell::OnceCell<Option<AcrossLine>>; ACROSS.len()]; 2],
     /// Points read between samples so far.
@@ -512,7 +545,7 @@ impl<'a> Rounds<'a> {
             surface,
             period: carrier.period,
             domain,
-            loose: &carrier.loose,
+            gaps: &carrier.gaps,
             between,
             lines: std::array::from_fn(|_| std::array::from_fn(|_| std::cell::OnceCell::new())),
             spent: std::cell::Cell::new(0),
@@ -567,6 +600,11 @@ impl<'a> Rounds<'a> {
     /// the pole at one and leaves it at another, and the way between them is
     /// the one that closes the loop, which tells it for one visit only. Such
     /// a loop counts as moved: read as projected, it cuts the pole off.
+    ///
+    /// Edges may also stop short of a pole and meet there at a vertex that
+    /// bridges their gap by its tolerance: with the pole in reach, the
+    /// boundary comes to it there. Where they end at one point, it does not,
+    /// however loose the vertex: that is a corner beside the pole.
     fn lift(&self, samples: &[Chart], junctions: &[usize], sides: &[usize]) -> Option<LiftedLoop> {
         let count = samples.len();
         let domain = [self.domain.0, self.domain.1];
@@ -599,24 +637,17 @@ impl<'a> Rounds<'a> {
                 continue;
             }
             for Pole { at, point, .. } in poles(self.surface, axis, 0.5 * SLACK) {
-                let away: Vec<f64> = samples
-                    .iter()
-                    .map(|&(u, v)| (self.surface.evaluate(u, v) - point).length())
-                    .collect();
                 let mut met = false;
                 for (i, on) in on_pole.iter_mut().enumerate() {
-                    // A vertex may state that it stands for the pole. The
-                    // edges that meet there then come from farther off: a
-                    // corner of a rim close round the pole is none.
-                    let stands = || {
-                        let sides = [away[(i + 1) % count], away[(i + count - 1) % count]];
+                    let sample = self.surface.evaluate(samples[i].0, samples[i].1);
+                    let bridged = || {
                         junctions[i]
-                            && sides.iter().all(|&side| side >= 4.0 * away[i])
-                            && self.loose.iter().any(|&(vertex, stated)| {
-                                (vertex - point).length().max(away[i]) <= stated
+                            && self.gaps.iter().any(|gap| {
+                                gap.holds(point)
+                                    && gap.ends.iter().any(|&p| (p - sample).length() <= SLACK)
                             })
                     };
-                    if away[i] <= SLACK || stands() {
+                    if (sample - point).length() <= SLACK || bridged() {
                         (met, *on) = (true, true);
                     }
                 }

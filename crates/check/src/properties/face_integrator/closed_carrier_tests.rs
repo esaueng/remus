@@ -684,42 +684,56 @@ fn a_sector_short_of_a_pole_keeps_its_upper_rim() {
     }
 }
 
-/// Two meridians that end a hair short of the pole, at a vertex that states so.
+/// Two meridians that end short of the pole, at a vertex whose tolerance
+/// bridges the gap: on the pole itself, or on the end of either. Each may be
+/// split close to the pole, so that its last samples lie as near it as its end.
 #[test]
 fn a_loose_vertex_at_a_pole_stands_for_it() {
     let surface = restated(&dome(), 1.0, false);
-    let (from, to, short) = (-0.8, 0.2, 1e-4);
-    let edge = |p: (f64, f64), q: (f64, f64)| {
-        let (curve, trim) = dome_edge(p, q);
-        let end = 0.25 * TAU - short;
-        (
-            curve,
-            trim.map(|(a, b)| {
-                if p.1 == q.1 {
-                    (a, b)
-                } else {
-                    (a.min(end), b.min(end))
+    let base = 0.2_f64;
+    for (from, to) in [(-0.8, 0.2), (0.5, 1.5), (-1.5, 2.5), (2.0, 7.5)] {
+        for (short, split) in [
+            (1e-4, 0.0),
+            (1e-4, 5e-5),
+            (4e-3, 0.0),
+            (4e-3, 0.3),
+            (4e-3, 1e-3),
+        ] {
+            let end = 0.25 * TAU - short;
+            let edge = |p: (f64, f64), q: (f64, f64)| {
+                let (curve, trim) = dome_edge(p, q);
+                let short = |(a, b): (f64, f64)| (a.min(end), b.min(end));
+                (curve, trim.map(|t| if p.1 == q.1 { t } else { short(t) }))
+            };
+            let mut corners = vec![(from, base), (to, base), (to, 0.25 * TAU)];
+            if split > 0.0 {
+                corners.insert(2, (to, end - split));
+                corners.push((from, end - split));
+            }
+            let whole = RADIUS * RADIUS * (to - from) * (1.0 - base.sin());
+            for at in [None, Some(from), Some(to)] {
+                let mut drawing = Drawing {
+                    topo: Topology::new(),
+                    at: &on_dome,
+                    edge: &edge,
+                    vertices: vec![],
+                    edges: vec![],
+                };
+                let wire = drawing.wire(&corners);
+                let Drawing {
+                    mut topo, vertices, ..
+                } = drawing;
+                for (p, vertex) in vertices {
+                    if (p - on_dome(0.0, 0.25 * TAU)).length() < 1e-9 {
+                        let p = at.map_or(p, |a| on_dome(a, end));
+                        *topo.vertex_mut(vertex).unwrap() = Vertex::new(p, 2.5 * RADIUS * short);
+                    }
                 }
-            }),
-        )
-    };
-    let mut drawing = Drawing {
-        topo: Topology::new(),
-        at: &on_dome,
-        edge: &edge,
-        vertices: vec![],
-        edges: vec![],
-    };
-    let wire = drawing.wire(&[(from, 0.2), (to, 0.2), (to, 0.25 * TAU)]);
-    let Drawing {
-        mut topo, vertices, ..
-    } = drawing;
-    for (p, vertex) in vertices {
-        if p.z() > 1.9 {
-            *topo.vertex_mut(vertex).unwrap() = Vertex::new(p, 3e-4);
+                let face = Face::new(wire, vec![], FaceSurface::Nurbs(surface.clone()));
+                let face = topo.add_face(face);
+                let what = format!("{from} to {to}, {short} short, split {split}, {at:?}");
+                holds(&topo, face, whole, whole * RADIUS / 3.0, &what);
+            }
         }
     }
-    let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Nurbs(surface)));
-    let area = RADIUS * RADIUS * (to - from) * (1.0 - 0.2_f64.sin());
-    holds(&topo, face, area, area * RADIUS / 3.0, "a hair short");
 }
