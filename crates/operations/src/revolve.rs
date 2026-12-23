@@ -2821,11 +2821,18 @@ fn revolve_impl(
     // the chord between its ends.
     let mut has_curve = false;
     let mut has_patch = false;
+    let mut has_pole = false;
     for edge_id in profile_edges {
         let edge = topo.edge(edge_id)?;
         if !matches!(edge.curve(), EdgeCurve::Line) {
             has_curve = true;
-            has_patch |= torus_meridian(edge, true, axis_origin, axis, axis_direction).is_none();
+            if torus_meridian(edge, true, axis_origin, axis, axis_direction).is_none() {
+                has_patch = true;
+                for end in [edge.start(), edge.end()] {
+                    let (radius, _) = radial_axial(topo.vertex(end)?.point(), axis_origin, axis);
+                    has_pole |= radius < tol.linear;
+                }
+            }
         }
     }
     refuse_crossing_profile(topo, face, tol.linear)?;
@@ -3090,14 +3097,14 @@ fn revolve_impl(
         input_normal
     };
 
-    // A partial sweep that meets its axis keeps each point on the axis one
-    // vertex, and each edge along the axis one edge, on every ring: a sphere
-    // wedge or a cone sector then meets its pole or apex at a vertex between
-    // two meridians, with no zero-length sweep arc there, and the caps meet
-    // along the axis with no zero-area band between them.
+    // A partial sweep of a spherical meridian, or of a patch that ends on the
+    // axis, keeps each point on the axis one vertex, and each edge along the
+    // axis one edge, on every ring: it then meets its pole at a vertex between
+    // two meridians, with no zero-length sweep arc there. Any other keeps one
+    // corner on each ring there, as saved references to its faces read them.
     let collapse_axis = (has_curve
         && holds_sphere_meridian(topo, face, axis_origin, axis_direction)?)
-        || ((!is_full || has_patch)
+        || (if is_full { has_patch } else { has_pole }
             && caps_planar
             && meets_axis_on_one_side(topo, face, &samples, input_normal, axis_origin, axis)?);
     let (num_segs, seg_angle) = arc_segmentation(angle);
@@ -5598,23 +5605,21 @@ mod tests {
         let solid_data = topo.solid(solid).unwrap();
         let shell = topo.shell(solid_data.outer_shell()).unwrap();
 
-        // 180° = 2 segments × 3 swept profile edges + 2 planar end caps.
-        // The unit square revolved about the Y axis has an axis-parallel edge
-        // (x=1 wall → Cylinder), two perpendicular edges (disc sectors →
-        // Plane) and an edge on the axis, which sweeps nothing: the two caps
-        // share it.
-        assert_eq!(shell.faces().len(), 8);
+        // 180° = 2 segments × 4 profile edges + 2 planar end caps = 10 faces.
+        // The unit square revolved about the Y axis has: an axis-parallel edge
+        // (x=1 wall → Cylinder), two perpendicular edges (the z-faces → annular
+        // Plane discs), and an on-axis edge (x=0 → degenerate NURBS).
+        assert_eq!(shell.faces().len(), 10);
 
         let mut plane_count = 0;
         let mut cyl_count = 0;
+        let mut nurbs_count = 0;
         for &fid in shell.faces() {
             match topo.face(fid).unwrap().surface() {
                 FaceSurface::Plane { .. } => plane_count += 1,
                 FaceSurface::Cylinder(_) => cyl_count += 1,
-                FaceSurface::Nurbs(_)
-                | FaceSurface::Cone(_)
-                | FaceSurface::Sphere(_)
-                | FaceSurface::Torus(_) => {}
+                FaceSurface::Nurbs(_) => nurbs_count += 1,
+                _ => {}
             }
         }
         // 4 perpendicular-edge disc bands + 2 end caps.
@@ -5622,6 +5627,10 @@ mod tests {
         assert_eq!(
             cyl_count, 2,
             "the axis-parallel wall's 2 bands are cylinders"
+        );
+        assert_eq!(
+            nurbs_count, 2,
+            "only the degenerate on-axis bands stay NURBS"
         );
 
         // Half revolution of a rectangle → genus-0 solid (χ=2).

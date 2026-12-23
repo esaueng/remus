@@ -25,14 +25,18 @@ use remus_operations::OperationsError;
 use remus_operations::classify::{PointClassification, classify_point};
 use remus_operations::measure::{mass_properties, solid_volume};
 use remus_operations::revolve::revolve;
-use remus_operations::tessellate::{edge_census, tessellate_solid_grouped_with_tolerance};
+use remus_operations::tessellate::tessellate_solid_grouped_with_tolerance;
 use remus_operations::validate::validate_solid;
 use remus_topology::Topology;
 use remus_topology::edge::{Edge, EdgeCurve};
+use remus_topology::explorer::{solid_edges, solid_faces, solid_vertices};
 use remus_topology::face::{Face, FaceSurface};
 use remus_topology::solid::SolidId;
 use remus_topology::vertex::Vertex;
 use remus_topology::wire::{OrientedEdge, Wire};
+
+mod revolve_support;
+use revolve_support::mesh_faults;
 
 /// The plane a profile is drawn in: its origin and the ways `x` and `z` run.
 #[derive(Clone, Copy)]
@@ -107,7 +111,8 @@ impl Drawn {
             let inside = |k: &&f64| a.min(b) < **k && **k < a.max(b);
             stops.splice(1..1, knots.iter().filter(inside).copied());
             if b < a {
-                stops.sort_by(|x, y| y.total_cmp(x));
+                let last = stops.len() - 1;
+                stops[1..last].reverse();
             }
         }
         stops
@@ -219,9 +224,8 @@ fn hold(label: &str, topo: &Topology, body: SolidId, volume: f64) {
     for deflection in [0.1, 0.01, 0.002] {
         let (mesh, _) =
             tessellate_solid_grouped_with_tolerance(topo, body, deflection, 0.5).unwrap();
-        let census = edge_census(&mesh);
         assert_eq!(
-            (census.boundary_edges, census.non_manifold_edges),
+            mesh_faults(topo, body, &mesh),
             (0, 0),
             "{label}: mesh at {deflection}"
         );
@@ -629,9 +633,7 @@ fn a_boundary_that_winds_against_its_corners_is_not_turned_inside_out() {
                     );
                     let (mesh, _) =
                         tessellate_solid_grouped_with_tolerance(&topo, body, 0.01, 0.5).unwrap();
-                    let census = edge_census(&mesh);
-                    let open = (census.boundary_edges, census.non_manifold_edges);
-                    assert_eq!(open, (0, 0), "{label}");
+                    assert_eq!(mesh_faults(&topo, body, &mesh), (0, 0), "{label}");
                 }
             }
         }
@@ -663,8 +665,7 @@ fn a_nearly_square_plane_is_read_by_how_far_its_profile_rises() {
             );
             let (mesh, _) =
                 tessellate_solid_grouped_with_tolerance(&topo, body, 0.001 * size, 0.5).unwrap();
-            let census = edge_census(&mesh);
-            assert_eq!((census.boundary_edges, census.non_manifold_edges), (0, 0));
+            assert_eq!(mesh_faults(&topo, body, &mesh), (0, 0), "{slope} {size}");
             mass
         })
     };
@@ -676,4 +677,321 @@ fn a_nearly_square_plane_is_read_by_how_far_its_profile_rises() {
     for (slope, size) in [(0.0, 1.0), (0.0, 1e5), (5e-10, 1.0)] {
         assert!(slab(slope, size, FRAC_PI_2).is_err(), "{slope} {size}");
     }
+}
+
+/// Saved references find a face by the mean of its corners, so a partial turn
+/// that stands on its axis keeps one corner there on each ring, straight or
+/// curved: half a turn is three rings of four corners. A patch that ends on
+/// the axis needs one point there.
+#[test]
+fn a_partial_turn_keeps_a_corner_on_the_axis_on_each_ring() {
+    let vase = Drawn::Spline(
+        2,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        vec![[2.0, 0.0], [3.0, 1.0], [2.0, 2.0]],
+        vec![1.0; 3],
+        [0.0, 1.0],
+    );
+    for (label, side) in [
+        ("square", Drawn::Straight([2.0, 0.0], [2.0, 2.0])),
+        ("vase", vase),
+    ] {
+        let via = [[0.0, 2.0], [0.0, 0.0]];
+        let on = plane(0.0, 0.0);
+        let mut topo = Topology::new();
+        let (body, volume) = turned(&mut topo, &on, &side, &via, about_z(), PI);
+        let body = body.unwrap_or_else(|e| panic!("{label}: {e}"));
+        hold(label, &topo, body, volume);
+        let corners = solid_vertices(&topo, body).unwrap();
+        let faces = solid_faces(&topo, body).unwrap();
+        let edges = solid_edges(&topo, body).unwrap().len();
+        assert_eq!((corners.len(), edges, faces.len()), (12, 20, 10), "{label}");
+        let on_axis = corners.iter().filter(|&&v| {
+            let p = topo.vertex(v).unwrap().point();
+            p.x().hypot(p.y()) < 1e-9
+        });
+        assert_eq!(on_axis.count(), 6, "{label}");
+        for face in faces {
+            let wire = topo.face(face).unwrap().outer_wire();
+            assert_eq!(topo.wire(wire).unwrap().edges().len(), 4, "{label}");
+        }
+    }
+}
+
+/// A wall that starts on the axis faces out of the material whichever way it
+/// leans, on an upright and on a leaning axis: a drum with a cone sunk into
+/// its top, a triangle that touches the axis, a cone and a vase with a sunk top.
+#[test]
+fn a_wall_that_starts_on_the_axis_faces_out() {
+    let vase = Drawn::Spline(
+        2,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        vec![[4.0, 0.0], [6.0, 3.0], [4.0, 6.0]],
+        vec![1.0; 3],
+        [0.0, 1.0],
+    );
+    let sunk = vec![[3.0, 6.0], [0.0, 3.0], [0.0, 0.0]];
+    let cases = [
+        (
+            "drum",
+            Drawn::Straight([5.0, 0.0], [5.0, 6.0]),
+            sunk.clone(),
+        ),
+        (
+            "touching",
+            Drawn::Straight([4.0, -2.0], [4.0, 3.0]),
+            vec![[0.0, 0.0]],
+        ),
+        (
+            "cone",
+            Drawn::Straight([6.0, 0.0], [0.0, 8.0]),
+            vec![[0.0, 0.0]],
+        ),
+        ("vase", vase, sunk),
+    ];
+    let along = Vec3::new(1.0, 1.0, 1.0).normalize().unwrap();
+    let leaning = Plane {
+        o: Point3::new(3.0, -2.0, 5.0),
+        x: Vec3::new(1.0, -1.0, 0.0).normalize().unwrap(),
+        z: along,
+    };
+    for (label, side, via) in &cases {
+        for sweep in [FRAC_PI_2, PI, 4.5] {
+            check(label, &plane(0.0, 0.0), side, via, about_z(), sweep);
+            check(label, &leaning, side, via, (leaning.o, along), sweep);
+        }
+    }
+    // The drum's half turn, and a quarter of a cone about an axis along
+    // `(1, 2, 2)`, against their closed forms.
+    let tilted = Plane {
+        o: Point3::new(5.0, -3.0, 7.0),
+        x: Vec3::new(2.0, 1.0, -2.0).normalize().unwrap(),
+        z: Vec3::new(1.0, 2.0, 2.0).normalize().unwrap(),
+    };
+    let low_cone = Drawn::Straight([3.0, 0.0], [0.0, 1.0]);
+    let (_, drum, sunk) = &cases[0];
+    for (label, on, side, via, sweep, volume) in [
+        (
+            "drum",
+            plane(0.0, 0.0),
+            drum,
+            sunk.as_slice(),
+            PI,
+            PI / 2.0 * (25.0 * 6.0 - 9.0),
+        ),
+        (
+            "tilted quarter cone",
+            tilted,
+            &low_cone,
+            &[[0.0, 0.0]],
+            FRAC_PI_2,
+            0.75 * PI,
+        ),
+    ] {
+        let mut topo = Topology::new();
+        let (body, _) = turned(&mut topo, &on, side, via, (on.o, on.z), sweep);
+        let mass = mass_properties(&topo, body.unwrap()).unwrap().mass;
+        assert!(
+            (mass / volume - 1.0).abs() < 1e-9,
+            "{label}: {mass} for {volume}"
+        );
+    }
+}
+
+/// The surface a drawn edge sweeps, with no side to it: a plane or an axis
+/// turned over is the same one.
+enum Carrier {
+    /// Normal and a point.
+    Plane(Vec3, Point3),
+    Cylinder(f64),
+    /// Apex, and the angle of the wall from the plane across the axis.
+    Cone(Point3, f64),
+    Sphere(Point3, f64),
+    /// Centre, major and minor radius.
+    Torus(Point3, f64, f64),
+    /// An edge on the axis, which sweeps no area.
+    Nothing,
+}
+
+impl Carrier {
+    /// Of an edge between two points of a profile whose plane holds its axis.
+    fn swept(on: &Plane, drawn: &Drawn) -> Self {
+        let [[r0, z0], [r1, z1]] = drawn.ends();
+        if let Drawn::Arc([r, z], [radius, _], _) = drawn {
+            let centre = on.at([0.0, *z]);
+            return if *r == 0.0 {
+                Self::Sphere(centre, *radius)
+            } else {
+                Self::Torus(centre, *r, *radius)
+            };
+        }
+        if r0 == 0.0 && r1 == 0.0 {
+            Self::Nothing
+        } else if r0 == r1 {
+            Self::Cylinder(r0)
+        } else if z0 == z1 {
+            Self::Plane(on.z, on.at([0.0, z0]))
+        } else {
+            let slope = (z1 - z0) / (r1 - r0);
+            let apex = on.at([0.0, r0.mul_add(-slope, z0)]);
+            Self::Cone(apex, slope.abs().atan())
+        }
+    }
+
+    fn carries(&self, on: &Plane, surface: &FaceSurface) -> bool {
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        let met = |p: Point3, q: Point3| (p - q).length() < 1e-9;
+        let along = |a: Vec3, b: Vec3| a.cross(b).length() < 1e-9;
+        match self {
+            Self::Plane(n, p) => matches!(surface, FaceSurface::Plane { normal, d }
+                if along(*normal, *n) && near(normal.dot(*p - Point3::new(0.0, 0.0, 0.0)), *d)),
+            Self::Cylinder(r) => matches!(surface, FaceSurface::Cylinder(c)
+                if along(c.axis(), on.z) && along(c.origin() - on.o, on.z) && near(c.radius(), *r)),
+            Self::Cone(apex, angle) => matches!(surface, FaceSurface::Cone(c)
+                if along(c.axis(), on.z) && met(c.apex(), *apex) && near(c.half_angle(), *angle)),
+            Self::Sphere(centre, r) => matches!(surface, FaceSurface::Sphere(s)
+                if met(s.center(), *centre) && near(s.radius(), *r)),
+            Self::Torus(centre, major, minor) => matches!(surface, FaceSurface::Torus(t)
+                if along(t.z_axis(), on.z) && met(t.center(), *centre)
+                    && near(t.major_radius(), *major) && near(t.minor_radius(), *minor)),
+            Self::Nothing => matches!(surface, FaceSurface::Nurbs(_)),
+        }
+    }
+}
+
+/// A saved reference finds a face by its surface, whichever way that points,
+/// and by the mean of its corners, so neither may move: every face of a
+/// partial turn is listed from the drawing, one for each edge and ring with the
+/// edge's ends on both rings, and two caps. An outline that meets the axis
+/// along a sphere's meridian has one corner there instead, and no face along
+/// the axis.
+#[test]
+fn a_partial_turn_keeps_its_corners_and_carriers() {
+    let line = Drawn::Straight;
+    let arc = |c, r, t| Drawn::Arc(c, [r, r], t);
+    let cases = [
+        (
+            "square",
+            line([2.0, 0.0], [2.0, 2.0]),
+            vec![[0.0, 2.0], [0.0, 0.0]],
+        ),
+        ("cone", line([6.0, 0.0], [0.0, 8.0]), vec![[0.0, 0.0]]),
+        ("low cone", line([3.0, 0.0], [0.0, 1.0]), vec![[0.0, 0.0]]),
+        ("funnel", line([6.0, 8.0], [0.0, 8.0]), vec![[0.0, 0.0]]),
+        ("two cones", line([4.0, 3.0], [0.0, 7.0]), vec![[0.0, 0.0]]),
+        ("touching", line([4.0, -2.0], [4.0, 3.0]), vec![[0.0, 0.0]]),
+        (
+            "ring",
+            line([3.0, 0.0], [3.0, 2.0]),
+            vec![[1.0, 2.5], [1.0, 0.0]],
+        ),
+        (
+            "drum",
+            line([5.0, 0.0], [5.0, 6.0]),
+            vec![[3.0, 6.0], [0.0, 3.0], [0.0, 0.0]],
+        ),
+        (
+            "rounded rim",
+            arc([5.0, 3.0], 1.0, [0.0, FRAC_PI_2]),
+            vec![[0.0, 4.0], [0.0, 0.0], [6.0, 0.0]],
+        ),
+        (
+            "dome",
+            arc([0.0, 0.0], 3.0, [0.0, FRAC_PI_2]),
+            vec![[0.0, 0.0]],
+        ),
+    ];
+    let leaning = Plane {
+        o: Point3::new(5.0, -3.0, 7.0),
+        x: Vec3::new(2.0, 1.0, -2.0).normalize().unwrap(),
+        z: Vec3::new(1.0, 2.0, 2.0).normalize().unwrap(),
+    };
+    for (label, side, via) in &cases {
+        for on in [plane(0.0, 0.0), leaning] {
+            for (sweep, segments) in [(FRAC_PI_2, 1), (PI, 2), (4.5, 3)] {
+                let label = format!("{label}, turned {sweep}");
+                let mut topo = Topology::new();
+                let (body, _) = turned(&mut topo, &on, side, via, (on.o, on.z), sweep);
+                let body = body.unwrap_or_else(|e| panic!("{label}: {e}"));
+                held_layout(&label, &topo, body, &on, side, via, (sweep, segments));
+            }
+        }
+    }
+}
+
+fn held_layout(
+    label: &str,
+    topo: &Topology,
+    body: SolidId,
+    on: &Plane,
+    side: &Drawn,
+    via: &[[f64; 2]],
+    (sweep, segments): (f64, u32),
+) {
+    let at = |[r, z]: [f64; 2], ring: u32| {
+        let (sin, cos) = (sweep * f64::from(ring) / f64::from(segments)).sin_cos();
+        on.o + (on.x * cos + on.z.cross(on.x) * sin) * r + on.z * z
+    };
+    let mut outline = vec![side.clone()];
+    let mut from = side.ends()[1];
+    for &to in via.iter().chain([&side.ends()[0]]) {
+        outline.push(Drawn::Straight(from, to));
+        from = to;
+    }
+    let joined = matches!(Carrier::swept(on, side), Carrier::Sphere(..));
+    let mut expected = Vec::new();
+    for drawn in &outline {
+        let [a, b] = drawn.ends();
+        for ring in 0..segments {
+            let carrier = Carrier::swept(on, drawn);
+            let mut corners = vec![at(a, ring), at(b, ring), at(b, ring + 1), at(a, ring + 1)];
+            if joined {
+                if matches!(carrier, Carrier::Nothing) {
+                    continue;
+                }
+                corners.dedup_by(|p, q| (*p - *q).length() < 1e-9);
+                if (corners[0] - corners[corners.len() - 1]).length() < 1e-9 {
+                    corners.pop();
+                }
+            }
+            expected.push((carrier, corners));
+        }
+    }
+    for ring in [0, segments] {
+        let corners: Vec<_> = outline.iter().map(|d| at(d.ends()[0], ring)).collect();
+        let across = (at([1.0, 0.0], ring) - on.o).cross(on.z);
+        expected.push((Carrier::Plane(across, on.o), corners));
+    }
+
+    for face in solid_faces(topo, body).unwrap() {
+        let face = topo.face(face).unwrap();
+        assert!(face.inner_wires().is_empty(), "{label}");
+        let corners: Vec<_> = topo
+            .wire(face.outer_wire())
+            .unwrap()
+            .edges()
+            .iter()
+            .map(|u| {
+                let edge = topo.edge(u.edge()).unwrap();
+                topo.vertex(u.oriented_start(edge)).unwrap().point()
+            })
+            .collect();
+        let found = expected.iter().position(|(carrier, wanted)| {
+            let mut left = wanted.clone();
+            carrier.carries(on, face.surface())
+                && corners.iter().all(|p| {
+                    let met = left.iter().position(|q| (*p - *q).length() < 1e-9);
+                    met.map(|i| left.swap_remove(i)).is_some()
+                })
+                && left.is_empty()
+        });
+        let found = found.unwrap_or_else(|| {
+            panic!(
+                "{label}: a {} face at {corners:?}",
+                face.surface().type_tag()
+            )
+        });
+        expected.swap_remove(found);
+    }
+    assert!(expected.is_empty(), "{label}: {} missing", expected.len());
 }

@@ -25,7 +25,7 @@ use remus_operations::OperationsError;
 use remus_operations::classify::{PointClassification, classify_point};
 use remus_operations::measure::{mass_properties, solid_surface_area, solid_volume};
 use remus_operations::revolve::revolve;
-use remus_operations::tessellate::{edge_census, tessellate_solid_grouped_with_tolerance};
+use remus_operations::tessellate::tessellate_solid_grouped_with_tolerance;
 use remus_operations::validate::validate_solid;
 use remus_topology::Topology;
 use remus_topology::edge::{Edge, EdgeCurve};
@@ -34,6 +34,9 @@ use remus_topology::face::{Face, FaceSurface};
 use remus_topology::solid::SolidId;
 use remus_topology::vertex::Vertex;
 use remus_topology::wire::{OrientedEdge, Wire};
+
+mod revolve_support;
+use revolve_support::mesh_faults;
 
 /// One edge of a profile in `(r, z)`, over `t` in `[0, 1]`.
 #[derive(Clone, Copy)]
@@ -291,12 +294,7 @@ fn check(name: &str, profile: &[Seg], setup: &Setup, degrees: f64) {
     );
 
     let (mesh, _) = tessellate_solid_grouped_with_tolerance(&topo, body, 0.01 * s, 0.5).unwrap();
-    let census = edge_census(&mesh);
-    assert_eq!(
-        (census.boundary_edges, census.non_manifold_edges),
-        (0, 0),
-        "{label}: mesh"
-    );
+    assert_eq!(mesh_faults(&topo, body, &mesh), (0, 0), "{label}: mesh");
     let from = mesh.positions[0];
     let six: f64 = mesh
         .indices

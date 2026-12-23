@@ -413,7 +413,7 @@ pub(super) fn vector_area(
                     let split = swept_area(&two[0], about) + swept_area(&two[1], about);
                     let off = (whole - split).length();
                     if off <= 1e-13 * reach * reach || depth == AREA_DEPTH {
-                        along = along + split;
+                        along += split;
                         error += off;
                     } else {
                         open.extend(two.map(|half| (half, depth + 1)));

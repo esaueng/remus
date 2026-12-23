@@ -897,9 +897,14 @@ fn plane_plane_chamfer(
 /// Returns `None` (walker fallback) for cases the analytic path
 /// doesn't cover:
 ///   - the cylinder axis isn't parallel to the plane normal,
-///   - the spine geometry is too short or degenerate,
-///   - an OUTWARD plate contact (`major = r_c + r`) with a radius at or
-///     past `r_c`.
+///   - the radius reaches the cylinder radius on an edge whose material sides
+///     do not confirm an outward plate contact, or
+///   - the spine geometry is too short or degenerate.
+///
+/// An OUTWARD plate contact (`major = r_c + r`: a boss foot, or the mouth of
+/// a hole) is not bounded by the cylinder radius. What bounds it is the room
+/// on the plate and along the wall, which the rim assembler checks against
+/// the actual faces.
 ///
 /// An INWARD, CONVEX plate contact (`major = r_c - r`: a bare disc cap's
 /// own rim) is bounded by `r < r_c` — the radius at which the rolling ball
@@ -990,10 +995,15 @@ pub fn plane_cylinder_fillet(
 
     // 3) Radius bound depends on which way the plate contact runs.
     //
-    //    Outward (major = `r_c + r`): always > minor = `r`, so the only regime
-    //    rejected here is `r ≥ r_c`. The binding constraints for a hole rim are
-    //    the plate's own boundary and its thickness, which the rim assembler
-    //    checks against the actual face.
+    //    Outward (major = `r_c + r`): always > minor = `r`, so the torus is a
+    //    ring at every radius and there is nothing to bound here, `r ≥ r_c`
+    //    included. The binding constraints for a boss foot or a hole rim are
+    //    the plate's own boundary and the wall's length, which the rim
+    //    assembler checks against the actual faces. `plane_bounded` tells the
+    //    pairings apart for a full rim, but reads a rounded corner of a larger
+    //    outline as outward whichever way it runs, so past `r_c`, where the
+    //    two directions no longer resemble each other, the edge's own material
+    //    sides have to agree.
     //
     //    Inward and CONVEX (major = `r_c − r`: a bare disc cap's own rim): the
     //    ball has to fit inside the cylinder, which is exactly `r < r_c`. That
@@ -1040,11 +1050,8 @@ pub fn plane_cylinder_fillet(
     // that no longer reproduces (the r = 3 hole rounded at r = 1 now ADDS
     // its exact 3.746 collar, pinned by `blind_hole_floor_rim_*` in
     // fillet/tests.rs), so both inward lanes refuse past `r_c` by name.
-    let max_radius = if inward { r_c - cap_floor } else { r_c };
-    if radius >= max_radius {
-        if !inward {
-            return Ok(None);
-        }
+    let max_radius = r_c - cap_floor;
+    if inward && radius >= max_radius {
         // Keep the qualified clearance bound in the diagnostic and record
         // whether the contact circle actually collapses or only gets too small
         // for the current construction.
@@ -1058,6 +1065,13 @@ pub fn plane_cylinder_fillet(
             available_radius: max_radius,
             margin_only: radius < r_c,
         });
+    }
+    if !inward && radius >= r_c {
+        let concave =
+            edge_material_frames(topo, spine, face_plane, face_cyl)?.and_then(|f| f.concave());
+        if concave != Some(mat_inside_cyl) {
+            return Ok(None);
+        }
     }
 
     // 4) Project the cylinder origin onto the plane along axis_c. The
@@ -1525,9 +1539,11 @@ fn plane_is_bounded_disc_cone(
 ///
 /// Returns `None` (walker fallback) when:
 ///   - the cylinder axis isn't parallel to the plane normal,
-///   - the cylinder face is reversed (concave / hole),
-///   - either chamfer distance is non-positive or `d1 >= r_c` (would
-///     pass through the cylinder axis), or
+///   - either chamfer distance is non-positive,
+///   - `d1 >= r_c`, except at the mouth of a hole: there the plate contact
+///     runs outwards, at `r_c + d1`, and only the plate's own boundary bounds
+///     it, which the rim assembler checks. Anywhere else it would pass through
+///     the cylinder axis, or
 ///   - the spine is too short.
 ///
 /// # Errors
@@ -1564,17 +1580,24 @@ pub fn plane_cylinder_chamfer(
     //    path. The geometry differs only in a single signed factor.
     let concave = topo.face(face_cyl)?.is_reversed();
     let signed_offset: f64 = if concave { -1.0 } else { 1.0 };
+    //    That flag names the wall, not the edge. The two edges modelled here,
+    //    a post's own rim and a hole's mouth, are both corners of the
+    //    material; a post's foot and a blind hole's floor share the walls but
+    //    are filled in instead.
+    let material_corner = edge_material_frames(topo, spine, face_plane, face_cyl)?
+        .and_then(|f| f.concave())
+        == Some(false);
 
     // 3) Both distances must be positive. The convex case additionally
     //    requires `d1 < r_c` (so the plate-side contact at radial
-    //    `r_c − d1` doesn't pass through the cylinder axis); the concave
-    //    case has no upper bound from the cylinder geometry since plate
+    //    `r_c − d1` doesn't pass through the cylinder axis); the mouth of a
+    //    hole has no upper bound from the cylinder geometry since its plate
     //    contact lives at `r_c + d1` (always outside the spine).
     let r_c = cyl.radius();
     if d1 <= tol_lin || d2 <= tol_lin {
         return Ok(None);
     }
-    if !concave && d1 >= r_c {
+    if d1 >= r_c && !(concave && material_corner) {
         return Ok(None);
     }
 
@@ -1584,27 +1607,30 @@ pub fn plane_cylinder_chamfer(
     let p_axis_on_plane = o_c + n_p_inward * step;
 
     // 5) The chamfer dispatcher does NOT apply `orient_plane_surface`, so
-    //    `n_p_inward` here is the face's raw geometric outward normal.
-    //    Material lives on `-n_p_inward` for both convex AND concave cases,
-    //    so the cylinder-side contact (at axial offset `d2 along
-    //    -n_p_inward`) is built identically. The chamfer cone's apex
-    //    sits in the `−ẑ` direction in absolute coords for *both* cases,
-    //    but expressed relative to `n_p_inward` it differs:
-    //      * Convex (`s = +1`): apex direction = `+n_p_inward` (the
-    //        empty-wedge side, where the rolling-ball-equivalent lives).
-    //      * Concave (`s = -1`): apex direction = `-n_p_inward` (the
-    //        material side; the cone *opens* upward through the plate
-    //        toward the empty wedge inside the hole).
-    //    We bake this into a single `apex_dir = s · n_p_inward` factor.
-    //    KNOWN GAP: this reads the surface normal only, so on a `reversed`
-    //    plane face — a counterbore's seat, for one — it picks the side the
-    //    material is NOT on and puts the cylinder contact above the seat
-    //    instead of down the bore. `closed_rim_info`'s axial check refuses
-    //    that outright rather than assembling a band attached to nothing.
-    //    Correcting the direction here needs the radial sign fixed with it
-    //    (the fillet path's `plane_bounded`/`mat_inside_cyl` taxonomy); done
-    //    alone it merely trades one wrong band for another.
-    let axis_toward_material = -n_p_inward;
+    //    `n_p_inward` is the face's raw surface normal. It is the plate's
+    //    outward normal unless the face is `reversed`, as the seat a cut
+    //    leaves is (a counterbore's, a pocket's floor, a milled step): the
+    //    material of the modelled edges lies on `-outward`, so the
+    //    cylinder-side contact (at axial offset `d2 along -outward`) is built
+    //    identically for both. The chamfer cone's apex sits on opposite
+    //    sides:
+    //      * Convex (`s = +1`): apex direction = `+outward` (the empty-wedge
+    //        side, where the rolling-ball-equivalent lives).
+    //      * Concave (`s = -1`): apex direction = `-outward` (the material
+    //        side; the cone *opens* upward through the plate toward the empty
+    //        wedge inside the hole).
+    //    We bake this into a single `apex_dir = s · outward` factor.
+    //    A filled-in edge (a post's foot, a blind hole's floor) keeps the raw
+    //    normal: this construction puts its plate contact on the wrong side of
+    //    the wall whichever way the plate faces, so orienting it alone would
+    //    trade one wrong band for another. The rim checks and the result
+    //    validation refuse it, and the cutter route builds it.
+    let outward = if material_corner && topo.face(face_plane)?.is_reversed() {
+        -n_p_inward
+    } else {
+        n_p_inward
+    };
+    let axis_toward_material = -outward;
 
     // 6) Spine: detect closed-circle case so we can spin a full 2π.
     let edges = spine.edges();
@@ -1636,7 +1662,7 @@ pub fn plane_cylinder_chamfer(
     // The factor (r_c − s·d1) is exactly `plate_contact_radius`, so the
     // formula is uniform across cases.
     let apex_offset = plate_contact_radius * d2 / d1;
-    let apex_dir = n_p_inward * signed_offset;
+    let apex_dir = outward * signed_offset;
     let apex_pos = p_axis_on_plane + apex_dir * apex_offset;
     // Cone opens in the opposite direction from the apex so v grows from
     // apex through the plate toward (in convex) or past (in concave) the
@@ -1683,7 +1709,7 @@ pub fn plane_cylinder_chamfer(
         let (cu, cv) = plane_adapter.project_point(p_axis_on_plane);
         Curve2D::Circle(remus_math::curves2d::Circle2D::new(
             remus_math::vec::Point2::new(cu, cv),
-            r_c - d1,
+            plate_contact_radius,
         )?)
     };
     let v_cyl = cyl_v_at_point(cyl, cyl_contact_center);
