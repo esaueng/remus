@@ -107,8 +107,16 @@ fn has_directed_segment(spec: &FaceSpec, from: Point3, to: Point3, eps: f64) -> 
 /// stand square on it — the rim of an elliptic or spline prism, the mouth of
 /// such a hole, or the foot of such a boss, which gains material instead — is
 /// cut straight in every plane square to it: by planes, cones and ruled
-/// surfaces. Every edge of the outline has to be named; no other is cut. This
-/// is tried once nothing above has a construction.
+/// surfaces. Every edge of the outline has to be named; no other is cut.
+///
+/// So is an edge the body has one section along: a straight edge between
+/// planes and cylinders that run along it, capped square at both ends, by a
+/// plane; and a whole circle between planes, cylinders, cones, spheres and
+/// tori about its axis, by a cone, a cylinder or a plane. On a curved face the
+/// distance is the straight one, from the edge to the cut. A concave edge is
+/// filled. A circle between a plane and a cylinder is not taken here.
+///
+/// Both are tried once nothing above has a construction.
 ///
 /// # Errors
 ///
@@ -118,7 +126,7 @@ fn has_directed_segment(spec: &FaceSpec, from: Point3, to: Point3, eps: f64) -> 
 ///
 /// Returns [`OperationsError::Unsupported`] when the bevel has no
 /// construction here — a target edge on a curved face or on a hole's rim that
-/// is no such outline, or whose cut is not proven clear of the rest of the body, a
+/// is no such outline and has no such section, or whose cut is not proven clear of the rest of the body, a
 /// corner of a bevelled edge that also lies on an unqualified curved face or
 /// on a hole's rim, a rebuilt boundary carrying a curved edge outside the
 /// qualified isolated orthogonal ridge or complete corner, a bevel that would cut into
@@ -132,7 +140,7 @@ pub fn chamfer(
 ) -> Result<SolidId, crate::OperationsError> {
     match chamfer_with_origins(topo, solid, edges, distance) {
         Ok((result, _)) => Ok(result),
-        Err(refusal) => whole_outlines(topo, solid, edges, (distance, distance), refusal),
+        Err(refusal) => from_section(topo, solid, edges, (distance, distance), refusal),
     }
 }
 
@@ -253,7 +261,8 @@ pub fn chamfer_distances(
 /// the two adjacent faces can have different setback distances, producing
 /// a non-symmetric bevel. Faces, holes and orientation are preserved exactly
 /// as described for [`chamfer()`], and the result passes the same gates. A
-/// whole smooth outline is cut here too.
+/// whole smooth outline, and an edge with one section along it, are cut here
+/// too.
 ///
 /// # Errors
 ///
@@ -272,7 +281,7 @@ pub fn chamfer_asymmetric(
 ) -> Result<SolidId, crate::OperationsError> {
     match chamfer_asymmetric_with_origins(topo, solid, edges, d1, d2) {
         Ok((result, _)) => Ok(result),
-        Err(refusal) => whole_outlines(topo, solid, edges, (d1, d2), refusal),
+        Err(refusal) => from_section(topo, solid, edges, (d1, d2), refusal),
     }
 }
 
@@ -306,16 +315,16 @@ pub(crate) fn chamfer_asymmetric_with_origins(
     })
 }
 
-/// Chamfer the whole smooth outlines the edges make up ([`outline_rim`]), or
-/// return `refusal`.
-fn whole_outlines(
+/// Chamfer the edges from the body's own section
+/// ([`crate::blend_ops::section_chamfer`]), or return `refusal`.
+fn from_section(
     topo: &mut Topology,
     solid: SolidId,
     edges: &[EdgeId],
     (d1, d2): (f64, f64),
     refusal: OperationsError,
 ) -> Result<SolidId, OperationsError> {
-    crate::blend_ops::outline_chamfer(topo, solid, edges, d1, d2)
+    crate::blend_ops::section_chamfer(topo, solid, edges, d1, d2)
         .map(|result| result.solid)
         .or(Err(refusal))
 }
