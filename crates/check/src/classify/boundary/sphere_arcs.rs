@@ -159,6 +159,8 @@ enum Body {
     Solid(SolidId),
     /// Faces wound alike, whatever shell they are part of.
     Faces(Vec<FaceId>),
+    /// A solid whose sphere faces' sides are known, in the faces' order.
+    Told(SolidId, Box<[(FaceId, bool)]>),
 }
 
 /// A body's shells, and the first that holds each face.
@@ -188,6 +190,45 @@ impl BodyShells {
         }
     }
 
+    /// `solid` with the sides of the sphere faces among its `faces` told now, and
+    /// nothing kept but these: for a context that outlives one operation and
+    /// answers for its size. A solid without a sphere face is not read at all.
+    pub(crate) fn told(topo: &Topology, solid: SolidId, faces: &[FaceId]) -> Self {
+        let whole = Self::of_solid(solid);
+        let mut sides: Vec<(FaceId, bool)> = faces
+            .iter()
+            .filter(|&&face| {
+                topo.face(face)
+                    .is_ok_and(|face| matches!(face.surface(), FaceSurface::Sphere(_)))
+            })
+            .filter_map(|&face| Some((face, whole.winds_left(topo, face).ok()?)))
+            .collect();
+        sides.compact_sort_by_key(|&(face, _)| face);
+        Self {
+            of: Body::Told(solid, sides.into_boxed_slice()),
+            shells: OnceLock::new(),
+        }
+    }
+
+    /// Bytes held beside the value itself, as they stand: the shells read so far
+    /// are among them.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let named = match &self.of {
+            Body::Solid(_) => 0,
+            Body::Faces(faces) => vec_bytes(faces),
+            Body::Told(_, sides) => size_of_val(&**sides),
+        };
+        self.shells.get().map_or(named, |read| {
+            let shells = read.shells.iter().map(|(faces, flats)| {
+                let on = flats.get().map_or(0, |flats| {
+                    map_bytes(&flats.on) + flats.on.values().map(vec_bytes).sum::<usize>()
+                });
+                vec_bytes(faces) + on
+            });
+            named + vec_bytes(&read.shells) + map_bytes(&read.of) + shells.sum::<usize>()
+        })
+    }
+
     /// Whether `face` lies left of its stored loops looking down its stored
     /// surface normal, read off the shell that holds it, and on the left where
     /// that says nothing.
@@ -195,6 +236,12 @@ impl BodyShells {
     /// # Errors
     /// Returns an error when a topology lookup fails.
     pub fn winds_left(&self, topo: &Topology, face: FaceId) -> Result<bool, CheckError> {
+        if let Body::Told(solid, sides) = &self.of {
+            return match sides.binary_search_by_key(&face, |&(face, _)| face) {
+                Ok(at) => Ok(sides[at].1),
+                Err(_) => Self::of_solid(*solid).winds_left(topo, face),
+            };
+        }
         let shells = if let Some(shells) = self.shells.get() {
             shells
         } else {
@@ -215,7 +262,7 @@ impl BodyShells {
     fn read(&self, topo: &Topology) -> Result<Shells, CheckError> {
         let mut shells = Vec::new();
         match &self.of {
-            Body::Solid(solid) => {
+            Body::Solid(solid) | Body::Told(solid, _) => {
                 let solid = topo.solid(*solid)?;
                 for &shell in std::iter::once(&solid.outer_shell()).chain(solid.inner_shells()) {
                     shells.push((topo.shell(shell)?.faces().to_vec(), OnceLock::new()));
@@ -232,6 +279,16 @@ impl BodyShells {
         }
         Ok(Shells { shells, of })
     }
+}
+
+fn vec_bytes<T>(of: &Vec<T>) -> usize {
+    of.capacity() * size_of::<T>()
+}
+
+/// What a hash table of this capacity allocates: an eighth of its slots stay
+/// empty, and each has a control byte.
+fn map_bytes<K, V>(of: &DetHashMap<K, V>) -> usize {
+    of.capacity().div_ceil(7) * 8 * (size_of::<(K, V)>() + 1)
 }
 
 /// Every edge of a face's wires.
