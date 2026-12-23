@@ -4871,9 +4871,9 @@ struct PlanarFaceExact {
 enum PlanarFaceReading {
     /// The closed-form integral.
     Exact(PlanarFaceExact),
-    /// The holes take up more than the outer boundary encloses, so the loops
-    /// do not bound one region.
-    HolesExceedIt,
+    /// The holes take up `by` more than the outer boundary encloses, so the
+    /// loops do not bound one region. `arc_length` as in [`PlanarFaceExact`].
+    HolesExceedIt { by: f64, arc_length: f64 },
     /// Not a boundary this reads.
     Declined,
 }
@@ -4888,7 +4888,7 @@ fn planar_face_signed_volume(
 ) -> Result<Option<PlanarFaceExact>, crate::OperationsError> {
     Ok(match read_planar_face(topo, face_id)? {
         PlanarFaceReading::Exact(exact) => Some(exact),
-        PlanarFaceReading::HolesExceedIt | PlanarFaceReading::Declined => None,
+        PlanarFaceReading::HolesExceedIt { .. } | PlanarFaceReading::Declined => None,
     })
 }
 
@@ -4963,7 +4963,11 @@ fn read_planar_face(
         }
     }
     if area_mag2 < 0.0 {
-        return Ok(PlanarFaceReading::HolesExceedIt); // not a sane cap
+        // Not a sane cap.
+        return Ok(PlanarFaceReading::HolesExceedIt {
+            by: -area_mag2 / 2.0,
+            arc_length,
+        });
     }
 
     // `area_mag2/2` is the geometric area. The divergence-theorem contribution
@@ -6229,6 +6233,19 @@ fn planar_face_area_is_consistent(
     arc_length: f64,
     deflection: f64,
 ) -> bool {
+    planar_face_area_agrees(topo, face_id, area, arc_length, deflection, 0.0)
+}
+
+/// [`planar_face_area_is_consistent`] with `strip` more area that the mesh may
+/// lose.
+fn planar_face_area_agrees(
+    topo: &Topology,
+    face_id: FaceId,
+    area: f64,
+    arc_length: f64,
+    deflection: f64,
+    strip: f64,
+) -> bool {
     /// Multiple of the ideal chord budget allowed before the closed form is
     /// treated as describing a different region than the mesh does.
     const SLACK: f64 = 16.0;
@@ -6246,7 +6263,8 @@ fn planar_face_area_is_consistent(
     } else {
         deflection
     };
-    let budget = SLACK * (2.0 / 3.0) * arc_length * probe.max(0.0) + 1e-9 * area.abs().max(1.0);
+    let budget =
+        SLACK * (2.0 / 3.0) * arc_length * probe.max(0.0) + 1e-9 * area.abs().max(1.0) + strip;
     // A small straight-edged outline in a coordinate plane is proven to pass
     // the mesh comparison below without building the mesh (see
     // `planar_outline`); anything it cannot certify is meshed as before.
@@ -6261,24 +6279,46 @@ fn planar_face_area_is_consistent(
 /// Whether some planar face's own tessellation covers another area than its
 /// lines and arcs enclose (see [`planar_face_area_is_consistent`]), or has to
 /// because its holes are larger than the face.
+///
+/// A mesh joins points closer than the linear tolerance, so it may lose a strip
+/// that wide along the boundary. That is all of a sliver face, and no sign of
+/// loops that do not bound one region.
 fn has_mismeshed_flat_face(
     topo: &Topology,
     solid: SolidId,
     deflection: f64,
 ) -> Result<bool, crate::OperationsError> {
-    for face in remus_topology::explorer::solid_faces(topo, solid)? {
-        let mismeshed = match read_planar_face(topo, face)? {
+    let linear = remus_math::tolerance::Tolerance::new().linear;
+    for id in remus_topology::explorer::solid_faces(topo, solid)? {
+        let reading = read_planar_face(topo, id)?;
+        if matches!(reading, PlanarFaceReading::Declined) {
+            continue;
+        }
+        let face = topo.face(id)?;
+        let mut boundary = 0.0;
+        for &wire in std::iter::once(&face.outer_wire()).chain(face.inner_wires()) {
+            for oe in topo.wire(wire)?.edges() {
+                let edge = topo.edge(oe.edge())?;
+                let (start, end) = (topo.vertex(edge.start())?, topo.vertex(edge.end())?);
+                boundary += (end.point() - start.point()).length();
+            }
+        }
+        let mismeshed = match reading {
             PlanarFaceReading::Exact(exact) => {
+                let strip = linear * (boundary + exact.arc_length);
                 exact.exact_boundary
-                    && !planar_face_area_is_consistent(
+                    && !planar_face_area_agrees(
                         topo,
-                        face,
+                        id,
                         exact.area,
                         exact.arc_length,
                         deflection,
+                        strip,
                     )
             }
-            PlanarFaceReading::HolesExceedIt => true,
+            PlanarFaceReading::HolesExceedIt { by, arc_length } => {
+                by > linear * (boundary + arc_length)
+            }
             PlanarFaceReading::Declined => false,
         };
         if mismeshed {
