@@ -21,10 +21,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::cell::Cell;
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 
 use remus_geometry::convert::curve_to_nurbs::circle_to_nurbs;
-use remus_math::curves::Circle3D;
+use remus_math::curves::{Circle3D, Ellipse3D};
 use remus_math::nurbs::NurbsCurve;
 use remus_math::surfaces::ConicalSurface;
 use remus_math::vec::{Point3, Vec3};
@@ -317,6 +317,110 @@ fn an_oblique_section_integrates_to_the_closed_form_cone() {
     }
 }
 
+/// A pointed face whose rim is the section stored as the ellipse it is, whole
+/// or in two arcs, with a seam to the apex or none.
+fn elliptic_face(topo: &mut Topology, section: &Section, halves: bool, seam: bool) -> FaceId {
+    let (center, major, long, short) = section.ellipse();
+    // Clockwise seen from the axis tip, as `Section::rim` runs.
+    let normal = -section.normal();
+    let ellipse = Ellipse3D::new_with_ref(center, normal, long, short, major).unwrap();
+    let ends: &[f64] = if halves { &[0.3, 0.3 + 2.1] } else { &[0.3] };
+    let vertices: Vec<VertexId> = ends
+        .iter()
+        .map(|&t| topo.add_vertex(Vertex::new(ellipse.evaluate(t), 1e-9)))
+        .collect();
+    let mut uses = Vec::new();
+    for (i, &from) in ends.iter().enumerate() {
+        let to = ends.get(i + 1).copied().unwrap_or(ends[0] + TAU);
+        let next = vertices[(i + 1) % vertices.len()];
+        let mut edge = Edge::new(vertices[i], next, EdgeCurve::Ellipse(ellipse.clone()));
+        edge.set_trim(Some((from, to)));
+        uses.push(OrientedEdge::new(topo.add_edge(edge), true));
+    }
+    if seam {
+        let apex = topo.add_vertex(Vertex::new(section.apex, 1e-9));
+        let ruling = topo.add_edge(Edge::new(vertices[0], apex, EdgeCurve::Line));
+        uses.push(OrientedEdge::new(ruling, true));
+        uses.push(OrientedEdge::new(ruling, false));
+    }
+    let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+    topo.add_face(Face::new(wire, vec![], FaceSurface::Cone(section.cone())))
+}
+
+/// The same rims kept as ellipses measure the closed form too, where the
+/// sampled trim is a chord error off.
+#[test]
+fn an_elliptic_section_integrates_to_the_closed_form_cone() {
+    for scale in [1e-3, 1.0, 1e3] {
+        for (index, section) in sections(scale).iter().enumerate() {
+            for (halves, seam) in [(false, false), (false, true), (true, false), (true, true)] {
+                let mut topo = Topology::new();
+                let face = elliptic_face(&mut topo, section, halves, seam);
+                let label = format!("section {index} at {scale}, in halves {halves}, seam {seam}");
+                let reference = section.apex + Vec3::new(0.3, 0.8, -0.5) * scale;
+                let (volume, moments) = section.lateral_terms(reference);
+                let options = PropertiesOptions::default();
+                let read = integrate_face_about(&topo, face, &options, reference).unwrap();
+                let cubed = section.d.powi(3);
+                assert!(
+                    rel(read.volume, volume, cubed) < 1e-12,
+                    "{label}: volume {} vs {volume}",
+                    read.volume
+                );
+                let first = [
+                    read.volume_moment_x,
+                    read.volume_moment_y,
+                    read.volume_moment_z,
+                ];
+                for (measured, exact) in first.into_iter().zip(moments) {
+                    assert!(
+                        rel(measured, exact, cubed * section.d) < 1e-11,
+                        "{label}: moment {measured} vs {exact}"
+                    );
+                }
+                for order in [3, 5, 8] {
+                    let fixed = integrate_face_fixed_about(&topo, face, order, reference).unwrap();
+                    assert!(
+                        rel(fixed.volume, volume, cubed) < 1e-12,
+                        "{label}, order {order}: {} vs {volume}",
+                        fixed.volume
+                    );
+                    let area = analytic_face_area(&topo, face, 8).unwrap();
+                    let alone = integrate_face_area(&topo, face, order).unwrap();
+                    assert!(
+                        rel(alone, area, area) < 1e-12,
+                        "{label}, order {order}: area {alone} vs {area}"
+                    );
+                }
+                let sampled = integrate_face_about(&topo, face, &refined(), reference).unwrap();
+                assert!(
+                    rel(sampled.volume, volume, cubed) > 1e-9,
+                    "{label}: sampled volume {} already exact",
+                    sampled.volume
+                );
+            }
+        }
+    }
+}
+
+/// An ellipse stored beside the cone is not read on it.
+#[test]
+fn an_ellipse_off_the_cone_keeps_the_sampled_reading() {
+    let section = &sections(1.0)[0];
+    let mut topo = Topology::new();
+    let id = elliptic_face(&mut topo, section, false, false);
+    let face = topo.face(id).unwrap().clone();
+    let beside = Section {
+        apex: section.apex + Vec3::new(0.0, 0.0, 0.05),
+        ..*section
+    };
+    let read = |cone: &ConicalSurface| {
+        cone_green::integrate::<false>(&topo, &face, cone, &rule(None), 1.0).unwrap()
+    };
+    assert!(read(&section.cone()).is_some());
+    assert!(read(&beside.cone()).is_none());
+}
+
 /// Fixed-order readings (`integrate_face`, `solid_properties` at any order)
 /// take the same boundary path.
 #[test]
@@ -439,7 +543,7 @@ fn rule(flux: Option<&Cell<Option<Vec3>>>) -> IntegrationRule<'_> {
     }
 }
 
-/// Faces with only exact trims and area-only readings never take the
+/// Faces with only straight trims and area-only readings never take the
 /// boundary path, so their results stay bit for bit. (An area-only request
 /// on a fitted face reaches it through the moments reading instead; see
 /// `integrate_face_area`.) A reading that collects the vector area takes it
@@ -489,7 +593,7 @@ fn the_boundary_path_is_scoped_to_fitted_moment_readings() {
             .unwrap()
             .is_none()
     );
-    // A coaxial circle rim: exact trims keep the sampled reading.
+    // A coaxial circle rim runs straight in the chart: the sampled reading.
     let height = 2.0;
     let rim = Circle3D::new(
         Point3::new(0.0, 0.0, height),

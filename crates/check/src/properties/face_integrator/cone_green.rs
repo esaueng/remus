@@ -1,21 +1,22 @@
-//! Exact moments of a cone face trimmed by fitted curves on the cone, by
-//! Green's theorem on its own boundary.
+//! Exact moments of a cone face trimmed by fitted curves or ellipses on the
+//! cone, by Green's theorem on its own boundary.
 //!
 //! The cone counterpart of [`super::cylinder_green`]. The general trimmed
 //! path samples each trim edge into a polygon in `(u, v)` and integrates the
 //! cells inside it, so a trim that is curved in `(u, v)` is chorded: a disc
 //! wrapped onto a cone (`wrap_profile_on_cone`, whose rims are fitted NURBS
-//! curves on two offset cones) read its volume 1.3e-4 low that way.
+//! curves on two offset cones) read its volume 1.3e-4 low that way, and the
+//! tip cut off a cone by a slanted plane 1.4e-6 high.
 //!
-//! Only faces with at least one fitted NURBS trim take this path, and only
-//! for a moment (not area-only) reading, the same policy the cylinder
-//! applies to fitted trims (see its module docs): a reading that collects
-//! the vector area also gets the certificate of its fitted edges. A face
-//! trimmed only by lines, circles and ellipses keeps the sampled reading bit
-//! for bit. An area-only request on a fitted face (`integrate_face_area`) is
-//! answered by the moment reading, so it takes this path under the same
-//! guard; `analytic_face_area` reduces these trims to the boundary on its
-//! own.
+//! Only faces with at least one trim that is curved there, a fitted NURBS
+//! curve or an ellipse, take this path, and only for a moment (not area-only)
+//! reading, the same policy the cylinder applies to fitted trims (see its
+//! module docs): a reading that collects the vector area also gets the
+//! certificate of its curved edges. A face trimmed only by lines and circles,
+//! which run straight in `(u, v)`, keeps the sampled reading bit for bit. An
+//! area-only request on such a face (`integrate_face_area`) is answered by
+//! the moment reading, so it takes this path under the same guard;
+//! `analytic_face_area` reduces these trims to the boundary on its own.
 //!
 //! On a cone `P(u, v) = A + v (cos a ρ(u) + sin a â)` the surface Jacobian
 //! `∂P/∂u × ∂P/∂v` is `v` times a function of `u` and `P` is affine in `v`,
@@ -30,14 +31,14 @@
 //! three Gauss points in `s` (exact for quintics), each edge composite
 //! Gauss–Legendre on its own parameter.
 //!
-//! Each fitted point is read on the cone at its own longitude: its angular
+//! Each point of a curved trim is read on the cone at its own longitude: its angular
 //! rate is `dP/dt · t̂(u) / ρ` with `ρ` its own distance from the axis, and
 //! its `v` the cone's projection. A point further than [`NURBS_ON_SURFACE`]
 //! of its radius (and [`NURBS_ON_SURFACE_ABS`]) off the cone, at or beyond
 //! the apex (`v ≤ 0`, where the projection does not invert the chart), or
-//! within [`APEX_CLEARANCE`] of the axis declines the path. A fitted edge is
-//! read span by span and again with every span halved, and kept only where
-//! every term of the two readings agrees.
+//! within [`APEX_CLEARANCE`] of the axis declines the path. Such an edge is
+//! read span by span, an ellipse in equal shares, and again with every span
+//! halved, and kept only where every term of the two readings agrees.
 
 use remus_math::nurbs::surface::DerivativeScratch;
 use remus_math::quadrature::gauss_legendre_points;
@@ -61,12 +62,12 @@ use crate::CheckError;
 const APEX_CLEARANCE: f64 = 1e-6;
 
 /// The face's contribution and vector area by Green's theorem, with the
-/// certificate of its fitted edges.
+/// certificate of its curved edges.
 ///
-/// `None` when the face has no fitted (NURBS) trim, when the caller reads
-/// area only, when a boundary edge is a hyperbola or parabola or has no
+/// `None` when the face has no trim that is curved in `(u, v)`
+/// ([`is_curved`]), when the caller reads area only, when a boundary edge is a hyperbola or parabola or has no
 /// stored domain, when a boundary point leaves the cone or nears its apex,
-/// when a fitted edge's two readings disagree or measure something
+/// when a curved edge's two readings disagree or measure something
 /// non-finite, or when the boundary does not enclose positive area: the
 /// caller keeps its sampled path then.
 pub(super) fn integrate<const AREA_ONLY: bool>(
@@ -76,25 +77,25 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
     rule: &IntegrationRule<'_>,
     sign: f64,
 ) -> Result<Option<GreenReading>, CheckError> {
-    // Fitted trims only, and only for a moment reading (module docs).
+    // Curved trims only, and only for a moment reading (module docs).
     if AREA_ONLY {
         return Ok(None);
     }
     let wires: Vec<_> = std::iter::once(face.outer_wire())
         .chain(face.inner_wires().iter().copied())
         .collect();
-    let mut fitted = false;
+    let mut curved = false;
     let mut reach = 0.0_f64;
     for &wire_id in &wires {
         for oriented in topo.wire(wire_id)?.edges() {
             let edge = topo.edge(oriented.edge())?;
-            fitted |= matches!(edge.curve(), EdgeCurve::NurbsCurve(_));
+            curved |= is_curved(edge.curve());
             for vertex in [edge.start(), edge.end()] {
                 reach = reach.max((topo.vertex(vertex)?.point() - cone.apex()).length());
             }
         }
     }
-    if !(fitted && reach.is_finite() && reach > 0.0) {
+    if !(curved && reach.is_finite() && reach > 0.0) {
         return Ok(None);
     }
     let fresh = || Accumulator {
@@ -131,7 +132,7 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
             } else {
                 -1.0
             };
-            let EdgeCurve::NurbsCurve(nurbs) = span.curve else {
+            if !is_curved(span.curve) {
                 let intervals: Vec<_> = pieces(lo, hi, EDGE_PIECES).collect();
                 if !reading.edge::<AREA_ONLY>(
                     &span,
@@ -143,13 +144,16 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
                     return Ok(None);
                 }
                 continue;
-            };
+            }
             // As on the cylinder: span by span, then every span halved, and
             // kept only where the two agree.
-            let (coarse_pieces, fine_pieces) = (
-                knot_pieces(nurbs.knots(), lo, hi, 1),
-                knot_pieces(nurbs.knots(), lo, hi, 2),
-            );
+            let [coarse_pieces, fine_pieces] = [1, 2].map(|share| {
+                if let EdgeCurve::NurbsCurve(nurbs) = span.curve {
+                    knot_pieces(nurbs.knots(), lo, hi, share)
+                } else {
+                    pieces(lo, hi, share * EDGE_PIECES).collect()
+                }
+            });
             // Every term, even for a volume-only rule: the edge is kept on
             // the same agreement whatever the request, so a volume-only
             // reading takes the path the full one takes, bit for bit.
@@ -185,6 +189,12 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
     Ok(finish(acc, sign, &fitted_edges))
 }
 
+/// Whether a trim on a cone runs curved in its `(u, v)`, where the sampled
+/// path reads it by chords. A ruling and a circle about the axis run straight.
+pub(super) const fn is_curved(curve: &EdgeCurve) -> bool {
+    matches!(curve, EdgeCurve::NurbsCurve(_) | EdgeCurve::Ellipse(_))
+}
+
 /// What every edge of one face is read against.
 struct Reading<'a> {
     cone: &'a ConicalSurface,
@@ -212,7 +222,7 @@ impl Reading<'_> {
         let cone = self.cone;
         let axis = cone.axis();
         let (sin_a, cos_a) = cone.half_angle().sin_cos();
-        let fitted = matches!(span.curve, EdgeCurve::NurbsCurve(_));
+        let curved = is_curved(span.curve);
         for &(p0, p1) in intervals {
             let half = (p1 - p0) / 2.0;
             let mid = p0 + half;
@@ -234,7 +244,7 @@ impl Reading<'_> {
                 }
                 // Distance from the generator through the point's own
                 // meridian.
-                let off = if fitted {
+                let off = if curved {
                     (rho * sin_a - height * cos_a).abs()
                 } else {
                     0.0
@@ -246,8 +256,8 @@ impl Reading<'_> {
                     cone.span_hinted_point_and_partials_with_scratch(u, v, &mut scratch);
                 // ∂P/∂u has the chart radius `v cos a` as its length; a point
                 // at its own radius ρ moves in u at that radius over ρ times
-                // the plain quotient. Exact trims keep the plain quotient.
-                let rate_scale = if fitted { du_vec.length() / rho } else { 1.0 };
+                // the plain quotient. Straight trims keep the plain quotient.
+                let rate_scale = if curved { du_vec.length() / rho } else { 1.0 };
                 let du_dt = rate_scale * dp_dt.dot(du_vec) / du_vec.dot(du_vec);
                 // The point is read at its own height (`v = h / sin a`, see
                 // `ConicalSurface::project_point`), which moves it radially
