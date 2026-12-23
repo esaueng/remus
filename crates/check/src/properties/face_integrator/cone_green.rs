@@ -44,7 +44,7 @@ use remus_math::nurbs::surface::DerivativeScratch;
 use remus_math::quadrature::gauss_legendre_points;
 use remus_math::surfaces::ConicalSurface;
 use remus_math::traits::ParametricSurface;
-use remus_math::vec::Point3;
+use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::EdgeCurve;
 use remus_topology::face::Face;
@@ -53,17 +53,13 @@ use super::cylinder_green::{
     AXIAL_ORDER, EDGE_ORDER, EDGE_PIECES, EdgeMeasure, EdgeSpan, FittedEdges, GreenReading,
     NURBS_ON_SURFACE, NURBS_ON_SURFACE_ABS, finish, knot_pieces, pieces, readings_agree, velocity,
 };
-use super::{Accumulator, FaceContribution, IntegrationRule};
+use super::{Accumulator, IntegrationRule};
 use crate::CheckError;
 
 /// How close to the axis, relative to the face's length scale, a boundary
 /// quadrature point may come before the face keeps the sampled path: near
 /// the apex the angular rate is singular and the edge rule loses accuracy.
 const APEX_CLEARANCE: f64 = 1e-6;
-
-/// The share of a face's area its boundary's stored places must round by
-/// before the sampled reading is any better.
-const SLIVER: f64 = 1e-9;
 
 /// The face's contribution and vector area by Green's theorem, with the
 /// certificate of its curved edges.
@@ -74,17 +70,12 @@ const SLIVER: f64 = 1e-9;
 /// leaves the cone or nears its apex, when a curved edge's two readings
 /// disagree or measure something non-finite, or when the boundary does not
 /// enclose positive area: the caller keeps its sampled path then.
-///
-/// On a sliver between ellipses a term of `sampled` stands in for the
-/// boundary's own where the stored places round by more than the two differ
-/// ([`keep_within`]).
 pub(super) fn integrate<const AREA_ONLY: bool>(
     topo: &Topology,
     face: &Face,
     cone: &ConicalSurface,
     rule: &IntegrationRule<'_>,
     sign: f64,
-    sampled: &FaceContribution,
 ) -> Result<Option<GreenReading>, CheckError> {
     // Curved trims only, and only for a moment reading (module docs).
     if AREA_ONLY {
@@ -95,8 +86,6 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
         .collect();
     let (mut curved, mut fitted) = (false, false);
     let mut reach = 0.0_f64;
-    let far = |p: Point3| p.0.iter().fold(0.0_f64, |most, x| most.max(x.abs()));
-    let mut place = far(cone.apex());
     for &wire_id in &wires {
         for oriented in topo.wire(wire_id)?.edges() {
             let edge = topo.edge(oriented.edge())?;
@@ -105,7 +94,6 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
             for vertex in [edge.start(), edge.end()] {
                 let point = topo.vertex(vertex)?.point();
                 reach = reach.max((point - cone.apex()).length());
-                place = place.max(far(point));
             }
         }
     }
@@ -131,7 +119,6 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
     if !fitted && let Some(base) = reading.base(topo, &wires)? {
         reading.base = base;
     }
-    let mut length = 0.0;
 
     for wire_id in wires {
         for oriented in topo.wire(wire_id)?.edges() {
@@ -158,7 +145,6 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
                 {
                     return Ok(None);
                 }
-                length += measure.length;
                 continue;
             }
             // As on the cylinder: span by span, then every span halved, and
@@ -199,49 +185,10 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
                 (&fine, fine_measure),
                 span.end_reach(lo, hi, rule.reference),
             );
-            length += fine_measure.length;
             acc.absorb(&fine);
         }
     }
-    let mut reading = finish(acc, sign, &fitted_edges);
-    // A strip of the boundary's length and as wide as its places round by. On
-    // a sliver of a few tolerances far from the origin that is more than the
-    // chords of its samples leave out, and there is nothing to better.
-    let strip = f64::EPSILON * place * length;
-    if !fitted
-        && let Some(reading) = &mut reading
-        && strip > SLIVER * reading.contribution.area
-    {
-        keep_within(&mut reading.contribution, sampled, strip, length_scale);
-    }
-    Ok(reading)
-}
-
-/// Put each of `sampled`'s terms in place of the boundary's where the two
-/// differ by no more than a strip of area `strip`, within `reach` of the
-/// reference, can add to it. Each term is told by itself: a low order may read
-/// the area well and a moment badly.
-fn keep_within(own: &mut FaceContribution, sampled: &FaceContribution, strip: f64, reach: f64) {
-    for (own, sampled, power) in [
-        (&mut own.area, sampled.area, 0),
-        (&mut own.volume, sampled.volume, 1),
-        (&mut own.centroid_x, sampled.centroid_x, 1),
-        (&mut own.centroid_y, sampled.centroid_y, 1),
-        (&mut own.centroid_z, sampled.centroid_z, 1),
-        (&mut own.volume_moment_x, sampled.volume_moment_x, 2),
-        (&mut own.volume_moment_y, sampled.volume_moment_y, 2),
-        (&mut own.volume_moment_z, sampled.volume_moment_z, 2),
-        (&mut own.volume_second_x, sampled.volume_second_x, 3),
-        (&mut own.volume_second_y, sampled.volume_second_y, 3),
-        (&mut own.volume_second_z, sampled.volume_second_z, 3),
-        (&mut own.volume_product_xy, sampled.volume_product_xy, 3),
-        (&mut own.volume_product_xz, sampled.volume_product_xz, 3),
-        (&mut own.volume_product_yz, sampled.volume_product_yz, 3),
-    ] {
-        if (*own - sampled).abs() <= strip * reach.powi(power) {
-            *own = sampled;
-        }
-    }
+    Ok(finish(acc, sign, &fitted_edges))
 }
 
 /// Whether a trim on a cone runs curved in its `(u, v)`, where the sampled
@@ -316,6 +263,26 @@ impl Reading<'_> {
         Ok((turn.abs() < 1.0 && least.is_finite()).then_some(least))
     }
 
+    /// The point of `span` at `t`, seen from the apex. A line or a conic is laid
+    /// out from there: the places it would round to far from the origin are
+    /// much of the width of a sliver.
+    fn offset_from_apex(&self, span: &EdgeSpan<'_>, t: f64) -> Vec3 {
+        let apex = self.cone.apex();
+        let (sin, cos) = t.sin_cos();
+        match span.curve {
+            EdgeCurve::Line => (span.start - apex) + (span.end - span.start) * t,
+            EdgeCurve::Circle(c) => {
+                let round = c.u_axis() * cos + c.v_axis() * sin;
+                (c.center() - apex) + round * c.radius()
+            }
+            EdgeCurve::Ellipse(e) => {
+                let long = e.u_axis() * (e.semi_major() * cos);
+                (e.center() - apex) + long + e.v_axis() * (e.semi_minor() * sin)
+            }
+            curve => curve.evaluate_with_endpoints(t, span.start, span.end) - apex,
+        }
+    }
+
     /// The point of `span` at `t` on the cone. `None` when the edge is not a
     /// curve this path reads, or the point lies off the cone, at or beyond its
     /// apex, or too near its axis.
@@ -324,15 +291,16 @@ impl Reading<'_> {
         let axis = cone.axis();
         let (sin_a, cos_a) = cone.half_angle().sin_cos();
         let curved = is_curved(span.curve);
-        let point = span.curve.evaluate_with_endpoints(t, span.start, span.end);
+        let offset = self.offset_from_apex(span, t);
         let dp_dt = velocity(span.curve, t, span.start, span.end)?;
-        let offset = point - cone.apex();
         let height = offset.dot(axis);
         let rho = (offset - axis * height).length();
         if rho.partial_cmp(&self.axis_clearance) != Some(std::cmp::Ordering::Greater) {
             return None;
         }
-        let (u, v) = cone.project_point(point);
+        // The cone's own projection, with the height still at its full accuracy.
+        let (u, _) = cone.project_point(cone.apex() + offset);
+        let v = height / sin_a;
         if v.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
             return None;
         }

@@ -30,7 +30,7 @@ use remus_topology::vertex::Vertex;
 use remus_topology::wire::{OrientedEdge, Wire};
 
 use super::cone_green_tests::{Section, closed_nurbs_edge, reversed, sections};
-use super::{Accumulator, IntegrationRule, MomentRequest, cone_green, cylinder_green};
+use super::{IntegrationRule, MomentRequest, cone_green, cylinder_green};
 
 /// Radial push of each control point, as a fraction of the scale: the first
 /// and last points of a closed rim coincide, and so do their pushes.
@@ -164,7 +164,6 @@ fn the_closure_allowance_holds_what_projection_moves_on_a_cone() {
                 &section.cone(),
                 &collecting_rule(&sink),
                 1.0,
-                &Accumulator::default().finish(1.0),
             )
             .unwrap()
             .expect("the boundary reading");
@@ -308,16 +307,9 @@ fn a_volume_only_reading_takes_the_full_readings_path_bit_for_bit() {
                 ..light
             };
             let read = |rule: &IntegrationRule<'_>| {
-                cone_green::integrate::<false>(
-                    &topo,
-                    &data,
-                    &section.cone(),
-                    rule,
-                    1.0,
-                    &Accumulator::default().finish(1.0),
-                )
-                .unwrap()
-                .unwrap()
+                cone_green::integrate::<false>(&topo, &data, &section.cone(), rule, 1.0)
+                    .unwrap()
+                    .unwrap()
             };
             let (light, full) = (read(&light), read(&full));
             assert_eq!(

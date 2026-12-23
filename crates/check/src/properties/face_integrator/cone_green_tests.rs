@@ -38,7 +38,7 @@ use remus_topology::wire::{OrientedEdge, Wire};
 use crate::properties::PropertiesOptions;
 
 use super::{
-    Accumulator, FaceContribution, IntegrationRule, MomentRequest, analytic_face_area, cone_green,
+    FaceContribution, IntegrationRule, MomentRequest, analytic_face_area, cone_green,
     integrate_face_about, integrate_face_area, integrate_face_fixed_about,
 };
 
@@ -404,11 +404,6 @@ fn an_elliptic_section_integrates_to_the_closed_form_cone() {
     }
 }
 
-/// No sampled reading to stand in for the boundary's.
-fn nothing() -> FaceContribution {
-    Accumulator::default().finish(1.0)
-}
-
 /// The patch of an upright cone between two parallel sections, over the
 /// parameters `(from, to)` of both ellipses, and the angles it runs over.
 fn sector_between(
@@ -456,7 +451,8 @@ fn a_sliver_between_two_elliptic_sections_keeps_its_area() {
         theta: 0.35,
         d: 2048.0,
     };
-    for (thick, within) in [(2.048e-6, 5e-7), (1e-3, 1e-7), (1.0, 1e-10)] {
+    // The stored centres round by up to 7e-12, 3.6e-6 of the thinnest band.
+    for (thick, within) in [(2.048e-6, 4e-6), (1e-3, 1e-8), (1.0, 1e-10)] {
         let upper = Section {
             d: lower.d + thick,
             ..lower
@@ -539,6 +535,58 @@ fn a_patch_whose_areas_agree_keeps_its_own_moments() {
     }
 }
 
+/// A thin band far out, read about a point beside it: what its places round by
+/// is told from the band, not from the apex far behind it.
+#[test]
+fn a_thin_band_far_out_keeps_its_second_moments() {
+    let near = Section {
+        apex: Point3::new(0.0, 0.0, 1e7),
+        axis: Vec3::new(0.0, 0.0, 1.0),
+        tilt_dir: Vec3::new(1.0, 0.0, 0.0),
+        a: std::f64::consts::FRAC_PI_2 - 0.3,
+        theta: 0.35,
+        d: 2000.0,
+    };
+    let reference = Point3::new(-210.634_157_387_3, -356.095_983_030_2, 10_002_129.081_431_3);
+    for (thick, within) in [(2e-3, 2e-6), (0.5, 1e-8)] {
+        let far = Section {
+            d: near.d + thick,
+            ..near
+        };
+        let mut topo = Topology::new();
+        let (face, (u0, u1)) = sector_between(&mut topo, [&near, &far], (0.2, 2.0));
+        let (sin_a, cos_a) = near.a.sin_cos();
+        let from = near.apex - reference;
+        // `∫ yz dV = ∫ ½ y² z n_y dA`, a ruling at a time.
+        let mut exact = 0.0;
+        for cell in 0..16 {
+            let half = (u1 - u0) / 32.0;
+            let middle = 2.0f64.mul_add(f64::from(cell), 1.0).mul_add(half, u0);
+            for node in gauss_legendre_points(12) {
+                let (sin, cos) = half.mul_add(node.x, middle).sin_cos();
+                let along = Vec3::new(cos_a * cos, cos_a * sin, sin_a);
+                let rate = near.normal().dot(along);
+                let (start, run) = (near.d / rate, thick / rate);
+                for step in gauss_legendre_points(4) {
+                    let v = run.mul_add(0.5 * (step.x + 1.0), start);
+                    let at = from + along * v;
+                    let share = node.w * half * step.w * 0.5 * run * cos_a * v;
+                    exact += share * 0.5 * at.y() * at.y() * at.z() * sin_a * sin;
+                }
+            }
+        }
+        for order in [3, 5, 8] {
+            let read = integrate_face_fixed_about(&topo, face, order, reference).unwrap();
+            let got = read.volume_product_yz;
+            assert!(
+                (got / exact - 1.0).abs() < within,
+                "{thick} thick, order {order}: {got} vs {exact}, {:e} off",
+                got / exact - 1.0
+            );
+        }
+    }
+}
+
 /// An ellipse stored beside the cone is not read on it.
 #[test]
 fn an_ellipse_off_the_cone_keeps_the_sampled_reading() {
@@ -551,7 +599,7 @@ fn an_ellipse_off_the_cone_keeps_the_sampled_reading() {
         ..*section
     };
     let read = |cone: &ConicalSurface| {
-        cone_green::integrate::<false>(&topo, &face, cone, &rule(None), 1.0, &nothing()).unwrap()
+        cone_green::integrate::<false>(&topo, &face, cone, &rule(None), 1.0).unwrap()
     };
     assert!(read(&section.cone()).is_some());
     assert!(read(&beside.cone()).is_none());
@@ -693,14 +741,13 @@ fn the_boundary_path_is_scoped_to_fitted_moment_readings() {
     let fitted = pointed_face(&mut topo, section);
     let cone = section.cone();
     let face = topo.face(fitted).unwrap().clone();
-    let moments = cone_green::integrate::<false>(&topo, &face, &cone, &rule(None), 1.0, &nothing())
+    let moments = cone_green::integrate::<false>(&topo, &face, &cone, &rule(None), 1.0)
         .unwrap()
         .unwrap();
     let sink = Cell::new(None);
-    let collecting =
-        cone_green::integrate::<false>(&topo, &face, &cone, &rule(Some(&sink)), 1.0, &nothing())
-            .unwrap()
-            .unwrap();
+    let collecting = cone_green::integrate::<false>(&topo, &face, &cone, &rule(Some(&sink)), 1.0)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         collecting.contribution.volume.to_bits(),
         moments.contribution.volume.to_bits()
@@ -726,7 +773,7 @@ fn the_boundary_path_is_scoped_to_fitted_moment_readings() {
         "{fitted_reading:?}"
     );
     assert!(
-        cone_green::integrate::<true>(&topo, &face, &cone, &rule(None), 1.0, &nothing())
+        cone_green::integrate::<true>(&topo, &face, &cone, &rule(None), 1.0)
             .unwrap()
             .is_none()
     );
@@ -746,7 +793,7 @@ fn the_boundary_path_is_scoped_to_fitted_moment_readings() {
     let exact = topo.add_face(Face::new(wire, vec![], FaceSurface::Cone(cone.clone())));
     let face = topo.face(exact).unwrap().clone();
     assert!(
-        cone_green::integrate::<false>(&topo, &face, &cone, &rule(None), 1.0, &nothing())
+        cone_green::integrate::<false>(&topo, &face, &cone, &rule(None), 1.0)
             .unwrap()
             .is_none()
     );
@@ -770,7 +817,7 @@ fn a_rim_off_the_cone_keeps_the_sampled_reading() {
     let face_id = topo.add_face(Face::new(wire, vec![], FaceSurface::Cone(cone.clone())));
     let face = topo.face(face_id).unwrap().clone();
     assert!(
-        cone_green::integrate::<false>(&topo, &face, &cone, &rule(None), 1.0, &nothing())
+        cone_green::integrate::<false>(&topo, &face, &cone, &rule(None), 1.0)
             .unwrap()
             .is_none()
     );
