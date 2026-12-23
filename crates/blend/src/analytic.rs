@@ -6007,50 +6007,57 @@ pub fn cylinder_cylinder_chamfer(
 ///
 /// Both ends alone leave two arcs, one the rest of the other's turn, and a
 /// contact on the wrong one ends on the same two boundary edges and trims all
-/// the same. A rim's edges may run either way round the axis, and the way the
-/// spine sets off says which arc is meant. Stations along it do not: a NURBS
-/// arc may cover most of a turn in a sliver of its parameter.
+/// the same. A rim's edges may run either way round the axis, so the angle is
+/// followed along the spine ([`turn_along`]).
 fn spine_end_angle(
     topo: &Topology,
     spine: &Spine,
     u_start: f64,
     u_at: impl Fn(Point3) -> f64,
 ) -> Result<f64, BlendError> {
-    use std::f64::consts::{PI, TAU};
-    /// Ends closer than this may have been rounded past one another.
-    const MEETING: f64 = 1e-6;
-    let start = spine.evaluate(topo, 0.0)?;
-    let end = spine.evaluate(topo, spine.length())?;
-    let u_end = u_at(end);
-
-    // A point on the rim's tangent lies less than a quarter turn from the
-    // start, however far out it is taken.
-    let far = 1.0 + (start - Point3::new(0.0, 0.0, 0.0)).length();
-    let onward = u_at(start + spine.tangent(topo, 0.0)? * far) - u_start;
-    let backwards = (onward + PI).rem_euclid(TAU) < PI;
-    let sweep = if backwards {
-        u_start - u_end
-    } else {
-        u_end - u_start
-    };
-    let mut sweep = sweep.rem_euclid(TAU);
-
-    // Where the ends all but meet, the spine is a sliver no longer than the
-    // chord between them, or runs all the way round.
-    if sweep.min(TAU - sweep) < MEETING {
-        let round = spine.length() > 2.0 * (end - start).length();
-        if round && sweep < PI {
-            sweep += TAU;
-        } else if !round && sweep > PI {
-            sweep -= TAU;
-        }
+    use std::f64::consts::TAU;
+    const STEPS: u32 = 8;
+    let mut angles = vec![u_start];
+    for step in 1..=STEPS {
+        let station = spine.length() * f64::from(step) / f64::from(STEPS);
+        angles.push(u_at(spine.evaluate(topo, station)?));
     }
-    let about = if backwards {
-        u_start - sweep
-    } else {
-        u_start + sweep
-    };
+    let u_end = angles.last().copied().unwrap_or(u_start);
+    let about = u_start + turn_along(&angles);
     Ok(u_end + ((about - u_end) / TAU).round() * TAU)
+}
+
+/// How far a run round an axis turns, signed, given the angles at stations
+/// along it, each up to whole turns. The run never turns back and makes at most
+/// one turn, but how evenly its stations lie is not known: a NURBS arc may
+/// cover most of a turn in a sliver of its parameter, or set off from a
+/// standstill.
+///
+/// Each step is read the short way round. Only one of them can really be more
+/// than half a turn. It then reads backwards by what it lacks of a whole one,
+/// which is more than all the others have left between them. So the others
+/// always say which way the run goes, and the largest is put right by them.
+fn turn_along(angles: &[f64]) -> f64 {
+    use std::f64::consts::{PI, TAU};
+    let steps = || {
+        angles
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0] + PI).rem_euclid(TAU) - PI)
+    };
+    let largest = steps().fold(0.0, |largest: f64, step| {
+        if step.abs() > largest.abs() {
+            step
+        } else {
+            largest
+        }
+    });
+    let turn: f64 = steps().sum();
+    let others = turn - largest;
+    if others.abs() > ANALYTIC_TOL_ANG && others * largest < 0.0 {
+        turn + TAU.copysign(others)
+    } else {
+        turn
+    }
 }
 
 /// Build a rational quadratic NURBS for an arc on a `Circle3D` from

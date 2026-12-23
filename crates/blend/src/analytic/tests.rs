@@ -5905,22 +5905,93 @@ fn contact_direction_without_spine_in_wire_returns_none() {
     );
 }
 
+/// The end of a one-edge spine on `curve`, its angle read about `centre`.
+fn end_of_a_lone_arc(
+    curve: remus_math::nurbs::curve::NurbsCurve,
+    centre: Point3,
+    whole_turns: bool,
+) -> f64 {
+    let angle_at = |p: Point3| {
+        let angle = (p.y() - centre.y()).atan2(p.x() - centre.x());
+        if whole_turns {
+            angle.rem_euclid(std::f64::consts::TAU)
+        } else {
+            angle
+        }
+    };
+    let (t0, t1) = curve.domain();
+    let ends = [curve.evaluate(t0), curve.evaluate(t1)];
+    let mut topo = Topology::new();
+    let ends = ends.map(|point| topo.add_vertex(Vertex::new(point, 1e-7)));
+    let edge = authoritative_edge(ends[0], ends[1], EdgeCurve::NurbsCurve(curve));
+    let edge = topo.add_edge(edge);
+    let spine = Spine::from_single_edge(&topo, edge).unwrap();
+    let first = angle_at(spine.evaluate(&topo, 0.0).unwrap());
+    spine_end_angle(&topo, &spine, first, angle_at).unwrap() - first
+}
+
+/// A quarter turn whose parameter sets off from a standstill, and one so large
+/// that a step the size of its own coordinates is lost in rounding.
+#[test]
+fn a_spine_ends_along_its_arc_from_a_standstill_and_at_any_size() {
+    use remus_math::nurbs::curve::NurbsCurve;
+    use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
+
+    for sign in [1.0, -1.0] {
+        for (radius, centre) in [(2.0_f64, 0.0_f64), (1e16, 1e16), (1e-3, 1e4)] {
+            for whole_turns in [false, true] {
+                // The rational quadratic of a quarter turn, in homogeneous
+                // coordinates: [x, y, w] at the start, the corner and the end.
+                let w = FRAC_1_SQRT_2;
+                let at = |x: f64, y: f64, w: f64| {
+                    [radius.mul_add(x, centre) * w, sign * radius * y * w, w]
+                };
+                let [p0, p1, p2] = [at(-1.0, 0.0, 1.0), at(-1.0, 1.0, w), at(0.0, 1.0, 1.0)];
+                // The same curve run at t = s^2, as a quartic in s.
+                let quartic = [
+                    [0.0_f64, 0.0_f64],
+                    [0.0, 0.0],
+                    [1.0 / 6.0, 0.0],
+                    [0.5, 0.0],
+                    [1.0, 1.0],
+                ]
+                .map(|[square, fourth]| {
+                    [0, 1, 2].map(|k: usize| {
+                        let second = 2.0 * (p1[k] - p0[k]);
+                        let last = 2.0f64.mul_add(-p1[k], p0[k]) + p2[k];
+                        second.mul_add(square, p0[k]) + last * fourth
+                    })
+                });
+                for (degree, poles) in [(2, vec![p0, p1, p2]), (4, quartic.to_vec())] {
+                    let knots = [vec![0.0; degree + 1], vec![1.0; degree + 1]].concat();
+                    let points = poles
+                        .iter()
+                        .map(|[x, y, w]| Point3::new(x / w, y / w, 0.0))
+                        .collect();
+                    let weights = poles.iter().map(|pole| pole[2]).collect();
+                    let curve = NurbsCurve::new(degree, knots, points, weights).unwrap();
+                    let centre = Point3::new(centre, 0.0, 0.0);
+                    let run = end_of_a_lone_arc(curve, centre, whole_turns);
+                    assert!(
+                        (run + sign * FRAC_PI_2).abs() < 1e-7,
+                        "degree {degree}, radius {radius}, {sign}, {whole_turns}: {run}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// A NURBS arc may cover most of its turn in a sliver of its parameter, so no
 /// station along it says how far it has run.
 #[test]
 fn a_spine_ends_along_an_unevenly_run_arc() {
     use remus_math::nurbs::curve::NurbsCurve;
-    use std::f64::consts::TAU;
 
     let at = |degrees: f64, radius: f64| {
         let (sin, cos) = degrees.to_radians().sin_cos();
         Point3::new(radius * cos, radius * sin, 0.0)
     };
-    // Whether the angle jumps at the far side or at the x axis.
-    let angles: [fn(Point3) -> f64; 2] = [
-        |p| p.y().atan2(p.x()),
-        |p| p.y().atan2(p.x()).rem_euclid(TAU),
-    ];
     for stops in [
         [0.0, 55.0, 152.5, 250.0, 270.0],
         [0.0, 2.0, 170.0, 338.0, 340.0],
@@ -5940,21 +6011,14 @@ fn a_spine_ends_along_an_unevenly_run_arc() {
             let knots = vec![
                 0.0, 0.0, 0.0, 0.5, 0.5, 0.5625, 0.5625, 0.625, 0.625, 1.0, 1.0, 1.0,
             ];
-            let ends = [points[0], points[8]];
             let curve = NurbsCurve::new(2, knots, points, weights).unwrap();
-            let mut topo = Topology::new();
-            let ends = ends.map(|point| topo.add_vertex(Vertex::new(point, 1e-7)));
-            let edge = authoritative_edge(ends[0], ends[1], EdgeCurve::NurbsCurve(curve));
-            let edge = topo.add_edge(edge);
-            let spine = Spine::from_single_edge(&topo, edge).unwrap();
-            for angle_at in angles {
-                let first = angle_at(spine.evaluate(&topo, 0.0).unwrap());
-                let end = spine_end_angle(&topo, &spine, first, angle_at).unwrap();
+            let origin = Point3::new(0.0, 0.0, 0.0);
+            for whole_turns in [false, true] {
+                let run = end_of_a_lone_arc(curve.clone(), origin, whole_turns);
                 let sweep = sign * (stops[4] - stops[0]).to_radians();
                 assert!(
-                    (end - first - sweep).abs() < 1e-9,
-                    "{stops:?} times {sign}: ended {} on",
-                    end - first
+                    (run - sweep).abs() < 1e-9,
+                    "{stops:?} times {sign}: ended {run} on"
                 );
             }
         }
