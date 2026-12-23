@@ -455,6 +455,71 @@ impl Cdt {
         &self.vertices
     }
 
+    /// The triangles of the region left of every segment of `boundary`, whose
+    /// segments are edges of the triangulation given by their vertex ids, in
+    /// the order and with the corners of [`Self::triangles`].
+    ///
+    /// Flood-fills from the triangles on the segments' left, stopping at the
+    /// boundary and at every constraint of the triangulation, given in
+    /// `boundary` or not, as [`Self::remove_exterior`] does: what lies past a
+    /// constraint is not reached unless a segment has it on its left. One pass
+    /// over the triangles however many loops the boundary has. Empty when the
+    /// region is not closed off.
+    #[must_use]
+    pub fn triangles_left_of(&self, boundary: &[(usize, usize)]) -> Vec<[usize; 3]> {
+        let directed: DetHashSet<(usize, usize)> = boundary.iter().copied().collect();
+        // Only an edge between two such vertices can stop the flood, so most
+        // are never looked up.
+        let mut constrained = vec![false; self.vertices.len()];
+        for &(a, b) in boundary.iter().chain(&self.constraints) {
+            constrained[a] = true;
+            constrained[b] = true;
+        }
+        let mut inside = vec![false; self.triangles.len()];
+        let mut stack: Vec<usize> = Vec::new();
+        for (i, tri) in self.triangles.iter().enumerate() {
+            let left = !tri.removed
+                && (0..3).any(|local| {
+                    let (a, b) = (tri.v[(local + 1) % 3], tri.v[(local + 2) % 3]);
+                    constrained[a] && constrained[b] && directed.contains(&(a, b))
+                });
+            if left {
+                inside[i] = true;
+                stack.push(i);
+            }
+        }
+        while let Some(i) = stack.pop() {
+            let tri = &self.triangles[i];
+            if tri.v.iter().any(|&v| v < self.super_count) {
+                return Vec::new();
+            }
+            for local in 0..3 {
+                let (a, b) = (tri.v[(local + 1) % 3], tri.v[(local + 2) % 3]);
+                if constrained[a]
+                    && constrained[b]
+                    && (directed.contains(&(a, b))
+                        || directed.contains(&(b, a))
+                        || self.constraints.contains(&sorted_pair(a, b)))
+                {
+                    continue;
+                }
+                if let Some(next) = tri.adj[local]
+                    && !self.triangles[next].removed
+                    && !inside[next]
+                {
+                    inside[next] = true;
+                    stack.push(next);
+                }
+            }
+        }
+        self.triangles
+            .iter()
+            .zip(inside)
+            .filter(|&(_, inside)| inside)
+            .map(|(tri, _)| tri.v)
+            .collect()
+    }
+
     /// Remove triangles outside the boundary defined by constraint edges.
     ///
     /// Flood-fills from super-triangle-adjacent triangles, stopping at

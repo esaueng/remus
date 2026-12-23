@@ -2094,7 +2094,7 @@ impl<V> UnifyPlan<V> {
 /// The unvalidated, untransacted merge, kept as the stage the scaling guard
 /// and the differential oracle drive directly.
 #[cfg(test)]
-fn unify_faces_with_history_impl(
+pub(crate) fn unify_faces_with_history_impl(
     topo: &mut Topology,
     solid: SolidId,
 ) -> Result<FaceUnifyHistory, crate::OperationsError> {

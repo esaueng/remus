@@ -36,6 +36,7 @@
 
 use std::f64::consts::{FRAC_PI_2, TAU};
 
+use remus_check::classify::BodyShells;
 use remus_check::util::cone_face_may_hold_apex;
 use remus_math::surfaces::ConicalSurface;
 use remus_math::tolerance::Tolerance;
@@ -150,6 +151,7 @@ impl Cover {
     pub(super) fn may_enter(
         &self,
         topo: &Topology,
+        body: Option<&BodyShells>,
         ring: &Ring,
         depth: f64,
         effort: usize,
@@ -184,7 +186,7 @@ impl Cover {
                     // One of them may be an apex or a pole, where a trim is
                     // hardest to read, so both must be off the face.
                     let off = |point| {
-                        nearest(topo, point, self.face)
+                        nearest(topo, body, point, self.face)
                             .map(|found| found.is_none_or(|(distance, _)| distance > self.slack))
                     };
                     match off(corner).and_then(|first| Ok(first && off(far)?)) {

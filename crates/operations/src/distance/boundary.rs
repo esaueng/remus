@@ -3,6 +3,7 @@
 use super::native_torus;
 use crate::OperationsError;
 use remus_check::analyze::curvature::surface_curvature;
+use remus_check::classify::BodyShells;
 use remus_math::aabb::Aabb3;
 use remus_math::det_hash::DetHashMap;
 use remus_math::tolerance::Tolerance;
@@ -319,7 +320,13 @@ impl Patch {
         )
     }
 
-    fn project(&self, topo: &Topology, p: Point3) -> Result<Hit, OperationsError> {
+    /// The nearest point of the patch, a face of `body`.
+    fn project(
+        &self,
+        topo: &Topology,
+        body: &BodyShells,
+        p: Point3,
+    ) -> Result<Hit, OperationsError> {
         let id = self.id;
         let surface = topo.face(id)?.surface();
         let mut rim_extent = None;
@@ -333,9 +340,15 @@ impl Patch {
                 let q = if self.whole_sphere {
                     p
                 } else {
-                    remus_check::distance::point_to_face(topo, p, id)?
-                        .ok_or_else(unresolved)?
-                        .1
+                    remus_check::distance::point_to_face_of(
+                        topo,
+                        body,
+                        p,
+                        id,
+                        remus_check::distance::DistanceOptions::default(),
+                    )?
+                    .ok_or_else(unresolved)?
+                    .1
                 };
                 let r = q - s.center();
                 // atan2 retains the radial component even very near a pole.
@@ -491,6 +504,7 @@ fn query<T: Copy>(
     agrees: impl Fn(T, T) -> bool,
 ) -> Result<Vec<Option<T>>, OperationsError> {
     let patches = prepare(topo, solid)?;
+    let body = BodyShells::of_solid(solid);
     // A finite coordinate can overflow squared lengths inside a trim
     // projection. Reject remote normal queries before projecting, only
     // when the conservative carrier and span bounds prove separation.
@@ -556,7 +570,7 @@ fn query<T: Copy>(
                     }
                     continue;
                 }
-                let hit = match (patch.project(topo, p), patch.plane_bounds) {
+                let hit = match (patch.project(topo, &body, p), patch.plane_bounds) {
                     (Ok(hit), Some(bounds))
                         if !bounds
                             .expanded(Tolerance::new().linear)
@@ -671,7 +685,7 @@ fn query<T: Copy>(
                     if patch.extra.is_some() {
                         return Err(unresolved());
                     }
-                    at_best = patch.project(topo, best.point)?;
+                    at_best = patch.project(topo, &body, best.point)?;
                     if at_best.distance <= rounding {
                         &at_best
                     } else {

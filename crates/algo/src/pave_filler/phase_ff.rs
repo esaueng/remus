@@ -6559,6 +6559,12 @@ fn refine_window_end_onto_plane_rim(
 /// window there instead of bisecting across the seam.
 const SEAM_ON_BOUNDARY_IN_TOLERANCES: f64 = 10.0;
 
+/// How near, in linear tolerances, a section curve runs past a junction for
+/// [`emit_closed_curve_windows`] to cut it at its foot there: a marched curve
+/// lies a few tolerances off the exact crossing, more where the faces meet at
+/// a small angle.
+const PASSES_JUNCTION_IN_TOLERANCES: f64 = 100.0;
+
 /// Emit every maximal in-both window with refined boundary junctions.
 /// A wrapping NURBS window is evaluated periodically during bisection, then
 /// split into in-domain pieces: clamping or sample-index trimming would leave
@@ -6745,12 +6751,57 @@ fn emit_closed_curve_windows(
             t_lo += span;
             t_hi += span;
         }
+        let p_lo = junctions.resolve(topo, fa, fb, point_at(t_lo), tol);
+        let p_hi = junctions.resolve(topo, fa, fb, point_at(t_hi), tol);
+        // The bisected parameter carries the extents' slack, a millionth of a
+        // radian past a wall's straight edge. Cut there, the edge would run
+        // on past the junction it ends on, by a hundred tolerances at a
+        // radius of ten. Only a curve that passes the junction is cut at its
+        // foot there: one that stays clear of it, as a coarse ring of chords
+        // does, still ends where it leaves the face.
+        let on_junction = |t: f64, p: Point3| {
+            let gap = |t: f64| (point_at(t) - p).length();
+            if gap(t) <= tol.linear {
+                return t;
+            }
+            let (mut lo, mut hi) = (t - 0.25 * step, t + 0.25 * step);
+            for _ in 0..80 {
+                let third = (hi - lo) / 3.0;
+                if gap(lo + third) < gap(hi - third) {
+                    hi -= third;
+                } else {
+                    lo += third;
+                }
+            }
+            let foot = f64::midpoint(lo, hi);
+            let passes = gap(foot) <= PASSES_JUNCTION_IN_TOLERANCES * tol.linear;
+            if passes && gap(foot) < gap(t) {
+                foot
+            } else {
+                t
+            }
+        };
+        // Not over the seam: a window ending there would leave a sliver
+        // beyond it.
+        let seam = raw.t_range.1;
+        let within = |t: f64, from: f64| {
+            if from <= seam {
+                t.min(seam)
+            } else {
+                t.max(seam)
+            }
+        };
+        let from = within(on_junction(t_lo, p_lo), t_lo).max(raw.t_range.0);
+        let to = within(on_junction(t_hi, p_hi), t_hi);
+        if from < to {
+            (t_lo, t_hi) = (from, to);
+        }
         let mut arcs = trim_closed_curve_interval(raw, t_lo, t_hi);
         if let Some(first) = arcs.first_mut() {
-            first.p_start = junctions.resolve(topo, fa, fb, point_at(t_lo), tol);
+            first.p_start = p_lo;
         }
         if let Some(last) = arcs.last_mut() {
-            last.p_end = junctions.resolve(topo, fa, fb, point_at(t_hi), tol);
+            last.p_end = p_hi;
         }
         out.extend(arcs);
     }

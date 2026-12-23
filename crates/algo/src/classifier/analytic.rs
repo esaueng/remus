@@ -14,6 +14,7 @@ use remus_topology::face::{Face, FaceSurface};
 use remus_topology::solid::SolidId;
 
 use crate::builder::FaceClass;
+use crate::conic_bounds::trig_affine_max;
 
 // ---------------------------------------------------------------------------
 // Analytic classifier enum
@@ -1957,31 +1958,6 @@ impl EdgeSpan {
             }),
             Self::Conic { .. } => conic_within_round(self, origin, axis, law, slack),
         }
-    }
-}
-
-/// An upper bound of `base + alpha·cos t + beta·sin t` over `[t0, t1]`:
-/// the amplitude's peak when a peak may lie in the span, else the larger
-/// end.
-///
-/// The first peak at or after `t0` is placed in floating point, off by up
-/// to a few roundings of `|t0| + |peak| + 2π` (and by `TAU`'s own error per
-/// turn counted), and the turn count can round to its neighbour. So the
-/// ends alone are read only when the placed peak lies clear of the span by
-/// a margin over that error on both sides: past `t1`, and its previous turn
-/// before `t0`. On an ordinary trim the margin is a few `1e-15`; on a trim
-/// stored a quadrillion radians out it exceeds a turn, and the peak is
-/// always taken (`2⁻⁵²·1.4e16 ≈ 3`: there the parameter cannot place it).
-fn trig_affine_max(base: f64, alpha: f64, beta: f64, t0: f64, t1: f64) -> f64 {
-    let at = |t: f64| base + alpha.mul_add(t.cos(), beta * t.sin());
-    let peak = beta.atan2(alpha);
-    let turn = std::f64::consts::TAU;
-    let reached = peak + turn * ((t0 - peak) / turn).ceil();
-    let margin = 16.0 * f64::EPSILON * (t0.abs() + t1.abs() + peak.abs() + turn);
-    if reached <= t1 + margin || reached - turn >= t0 - margin {
-        base + alpha.hypot(beta)
-    } else {
-        at(t0).max(at(t1))
     }
 }
 

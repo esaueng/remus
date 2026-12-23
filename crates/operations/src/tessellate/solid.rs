@@ -36,7 +36,7 @@ use super::planar::{
 };
 use super::reuse;
 use super::shared_chord::{FaceTriangles, split_shared_interior_chords};
-use super::{MERGE_GRID, point_merge_key};
+use super::{BodyShells, MERGE_GRID, point_merge_key};
 
 #[cfg(test)]
 mod open_circle_tests;
@@ -564,6 +564,7 @@ pub fn tessellate_solid_for_measurement(
     tessellate_faces_core(
         topo,
         &faces,
+        Some(&BodyShells::of_solid(solid)),
         deflection,
         remus_math::chord::DEFAULT_ANGULAR_TOL,
         MeshBoundaryMode::ClosedMeasurement,
@@ -594,6 +595,7 @@ pub fn tessellate_face_for_measurement(
     tessellate_faces_core(
         topo,
         &[face],
+        None,
         deflection,
         remus_math::chord::DEFAULT_ANGULAR_TOL,
         MeshBoundaryMode::OpenMeasurement,
@@ -781,6 +783,7 @@ pub fn tessellate_sheet_with_tolerance(
     tessellate_faces_core(
         topo,
         &faces,
+        Some(&BodyShells::of_faces(&faces)),
         deflection,
         angular_tol,
         MeshBoundaryMode::OpenSheet,
@@ -807,6 +810,7 @@ pub fn tessellate_closed_face_set(
     tessellate_faces_core(
         topo,
         faces,
+        Some(&BodyShells::of_faces(faces)),
         deflection,
         remus_math::chord::DEFAULT_ANGULAR_TOL,
         MeshBoundaryMode::ClosedSolid,
@@ -913,6 +917,7 @@ fn grouped_mesh(
     let (mut mesh, tri_faces, n_faces) = tessellate_faces_core(
         topo,
         &faces,
+        Some(&BodyShells::of_solid(solid)),
         deflection,
         angular_tol,
         boundary,
@@ -987,6 +992,7 @@ fn tessellate_solid_core(
     tessellate_faces_core(
         topo,
         &all_faces,
+        Some(&BodyShells::of_solid(solid)),
         deflection,
         angular_tol,
         MeshBoundaryMode::ClosedSolid,
@@ -2455,6 +2461,7 @@ enum MeshBoundaryMode {
 fn tessellate_faces_core(
     topo: &Topology,
     all_faces: &[FaceId],
+    body: Option<&BodyShells>,
     deflection: f64,
     angular_tol: f64,
     boundary_mode: MeshBoundaryMode,
@@ -2918,6 +2925,7 @@ fn tessellate_faces_core(
                 },
                 &plan.edge_chains,
                 &plan.merged.positions,
+                body,
             )
         {
             match session.try_replay(
@@ -2954,6 +2962,7 @@ fn tessellate_faces_core(
             allow_latitude_cap,
             allow_analytic_hemisphere,
             cylinder_strip,
+            body,
             &plan.edge_chains,
             &mut plan.merged,
             &mut plan.point_to_global,
@@ -3713,7 +3722,8 @@ fn wall_patch_closed(
     }))
 }
 
-/// Tessellate a single face, reusing shared edge vertices from the global mesh.
+/// Tessellate a single face, of `body` where one is named, reusing shared edge
+/// vertices from the global mesh.
 ///
 /// Returns whether the face was a NURBS face meshed by the CDT in its own
 /// frame (`NurbsFrame`): the face mesh cache replays a translated copy of
@@ -3728,6 +3738,7 @@ pub(super) fn tessellate_face_with_shared_edges(
     allow_latitude_cap: bool,
     allow_analytic_hemisphere: bool,
     cylinder_strip: face_cache::CylinderStripPolicy,
+    body: Option<&BodyShells>,
     edge_global_indices: &DetHashMap<usize, Vec<u32>>,
     merged: &mut TriangleMesh,
     point_to_global: &mut PointMergeMap,
@@ -4031,6 +4042,7 @@ pub(super) fn tessellate_face_with_shared_edges(
             || (matches!(face_data.surface(), FaceSurface::Sphere(_))
                 && tessellate_sphere_cap_shared(
                     topo,
+                    body.map(|body| (face_id, body)),
                     face_data,
                     deflection,
                     angular_tol,
@@ -4189,6 +4201,7 @@ mod boundary_plan_pipeline_tests {
             let (mesh, _, _) = tessellate_faces_core(
                 &topo,
                 order,
+                Some(&BodyShells::of_faces(order)),
                 deflection,
                 angular,
                 MeshBoundaryMode::ClosedSolid,
@@ -4224,6 +4237,7 @@ mod boundary_plan_pipeline_tests {
         let (first, _, _) = tessellate_faces_core(
             &topo,
             &faces,
+            Some(&BodyShells::of_faces(&faces)),
             deflection,
             angular,
             MeshBoundaryMode::ClosedSolid,
@@ -4235,6 +4249,7 @@ mod boundary_plan_pipeline_tests {
         let (second, _, _) = tessellate_faces_core(
             &topo,
             &faces,
+            Some(&BodyShells::of_faces(&faces)),
             deflection,
             angular,
             MeshBoundaryMode::ClosedSolid,
@@ -4413,6 +4428,7 @@ mod inner_tangent_runout_tests {
                         true,
                         false,
                         face_cache::CylinderStripPolicy::Ineligible,
+                        Some(&BodyShells::of_faces(&faces)),
                         &plan.edge_chains,
                         &mut plan.merged,
                         &mut plan.point_to_global,

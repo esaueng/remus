@@ -884,7 +884,7 @@ pub(crate) struct ConcavityProbe<'a> {
 
 enum ProbeClassifier<'a> {
     Unprepared,
-    Prepared(remus_check::classify::PreparedSolid<'a>),
+    Prepared(Box<remus_check::classify::PreparedSolid<'a>>),
     OneShot,
 }
 
@@ -928,7 +928,7 @@ impl<'a> ConcavityProbe<'a> {
             if matches!(classifier, ProbeClassifier::Unprepared) {
                 let prepared = remus_check::classify::PreparedSolid::prepare(topo, solid)?;
                 *classifier = if prepared.cached_trim_count() == prepared.face_count() {
-                    ProbeClassifier::Prepared(prepared)
+                    ProbeClassifier::Prepared(Box::new(prepared))
                 } else {
                     ProbeClassifier::OneShot
                 };

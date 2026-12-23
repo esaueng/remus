@@ -287,6 +287,43 @@ fn a_piece_ending_a_rounding_step_past_a_knot_ends_at_the_knot() {
     );
 }
 
+/// On a curve of many short spans one rounding step past a knot is a larger
+/// part of the next span, and still only rounding: the rim of a slotted hole,
+/// 130 spans over a unit range, ended at `0.5000000000000001`.
+#[test]
+fn a_piece_of_many_spans_ending_a_rounding_step_past_a_knot_ends_at_the_knot() {
+    let spans = 130;
+    let mut knots = vec![0.0; 4];
+    knots.extend((1..spans).map(|k| f64::from(k) / f64::from(spans)));
+    knots.extend([1.0; 4]);
+    let points = (0..spans + 3)
+        .map(|k| {
+            let x = f64::from(k) / f64::from(spans + 2);
+            Point3::new(3.0 * x, x * (1.0 - x), 0.0)
+        })
+        .collect::<Vec<_>>();
+    let weights = vec![1.0; points.len()];
+    let curve = NurbsCurve::new(3, knots, points, weights).unwrap();
+    let map = plane_map();
+    let after = f64::from_bits(0.5_f64.to_bits() + 1);
+    assert!((after - 0.5) * f64::from(spans) > SLIVER_FRACTION);
+    let covered = |tb: f64| {
+        let mut nodes = Vec::new();
+        let piece = edge(
+            &mut nodes,
+            &map,
+            EdgeCurve::NurbsCurve(curve.clone()),
+            0.0,
+            tb,
+        );
+        piece_geoms(&map, &mut BezierCache::default(), &piece).map(|g| g.len())
+    };
+    assert_eq!(covered(0.5), Some(65));
+    assert_eq!(covered(after), Some(65));
+    // A stretch longer than rounding is a piece of its own.
+    assert_eq!(covered(0.5 + 1e-9), Some(66));
+}
+
 /// The sliver rule bounds the weights as well as the fraction: a light end
 /// beside a heavy control point can leave it within any fraction, and that
 /// sliver is still refused.
