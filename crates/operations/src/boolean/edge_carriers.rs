@@ -122,55 +122,76 @@ impl Stray {
     }
 
     /// Whether the edge, over its own stretch, comes within `reach` of
-    /// `point`.
+    /// `point`, as far as its own numbers tell.
     fn comes_within(&self, reach: f64, point: Point3) -> bool {
         let to_end = self.ends.map(|end| (point - end).length());
-        if to_end.iter().any(|&away| away <= reach) {
-            return true;
-        }
-        let (centre, (long, short), sizes) = match &self.curve {
+        let (centre, axes, sizes) = match &self.curve {
             EdgeCurve::Circle(c) => (
                 c.center(),
-                (c.u_axis(), c.v_axis()),
-                (c.radius(), c.radius()),
+                [c.u_axis(), c.v_axis()],
+                [c.radius(), c.radius()],
             ),
             EdgeCurve::Ellipse(c) => (
                 c.center(),
-                (c.u_axis(), c.v_axis()),
-                (c.semi_major(), c.semi_minor()),
+                [c.u_axis(), c.v_axis()],
+                [c.semi_major(), c.semi_minor()],
             ),
             EdgeCurve::Line
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Hyperbola(_)
             | EdgeCurve::Parabola(_) => {
-                // From the nearer end: a step from one far off is rounded as
-                // that end's own coordinates are.
+                // From the nearer end: a line is as well known there as that
+                // end is, and less so the farther from it.
                 let near = usize::from(to_end[1] < to_end[0]);
                 let (from, to) = (self.ends[near], self.ends[1 - near]);
-                let run = to - from;
-                let share = (point - from).dot(run) / run.length_squared();
-                return share > 0.0
-                    && share < 1.0
-                    && (point - (from + run * share)).length() <= reach;
+                let (run, out) = (to - from, point - from);
+                let reach_along = reach + unsettled(farthest(from) + to_end[near]);
+                return to_end[near] <= reach
+                    || out.dot(run) > 0.0 && out.cross(run).length() <= reach_along * run.length();
             }
         };
+        let reach = reach + self.unsettled();
+        if to_end.iter().any(|&away| away <= reach) {
+            return true;
+        }
         let from = point - centre;
+        let [x, y] = axes.map(|axis| from.dot(axis));
+        let over = (from - axes[0] * x - axes[1] * y).length();
+        let [a, b] = sizes;
+        // Where the whole curve has its lows, as a direction and how far off.
+        let lows = if a.to_bits() == b.to_bits() {
+            [Some(((x, y), x.hypot(y) - a)), None]
+        } else {
+            lows([a, b], [x, y]).map(|low| low.map(|[c, s]| ((c, s), (x - a * c).hypot(y - b * s))))
+        };
         let (low, high) = self.trim;
-        lows(sizes, (from.dot(long), from.dot(short)))
-            .into_iter()
-            .flatten()
-            .any(|angle| {
-                let angle = ((low - angle) / TAU).ceil().mul_add(TAU, angle);
-                angle <= high && (point - self.at(angle)).length() <= reach
-            })
+        lows.into_iter().flatten().any(|((c, s), off)| {
+            let turn = (s.atan2(c) - low.midpoint(high)).rem_euclid(TAU);
+            2.0 * turn.min(TAU - turn) <= high - low && over.hypot(off) <= reach
+        })
+    }
+
+    /// What an arc's own numbers leave open: its centre, its size and where
+    /// it ends.
+    fn unsettled(&self) -> f64 {
+        let (centre, size) = match &self.curve {
+            EdgeCurve::Circle(c) => (c.center(), c.radius()),
+            EdgeCurve::Ellipse(c) => (c.center(), c.semi_major().max(c.semi_minor())),
+            EdgeCurve::Line
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => return 0.0,
+        };
+        let turned = self.trim.0.abs().max(self.trim.1.abs());
+        unsettled(size.mul_add(1.0 + turned, farthest(centre)))
     }
 
     fn at(&self, parameter: f64) -> Point3 {
         point_at(&self.curve, parameter, self.ends)
     }
 
-    /// A box round the edge: round points of it, wider by what an arc can
-    /// bow between two of them.
+    /// A box round the edge, for what its numbers leave open too: round points
+    /// of it, wider by what an arc can bow between two of them.
     fn bounds(&self) -> Aabb3 {
         let radius = match &self.curve {
             EdgeCurve::Circle(c) => c.radius(),
@@ -178,20 +199,28 @@ impl Stray {
             EdgeCurve::Line
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => return Aabb3::from_points(self.ends),
+            | EdgeCurve::Parabola(_) => {
+                let [start, end] = self.ends;
+                let size = farthest(start).max(farthest(end)) + (end - start).length();
+                return Aabb3::from_points(self.ends).expanded(unsettled(size));
+            }
         };
         let (low, high) = self.trim;
         let step = (high - low) / f64::from(SAMPLES);
         Aabb3::from_points((0..=SAMPLES).map(|i| self.at(step.mul_add(f64::from(i), low))))
-            .expanded(radius * step * step / 8.0)
+            .expanded(radius * step * step / 8.0 + self.unsettled())
     }
 }
 
-/// The angles where the distance from a point `(x, y)` to an ellipse about the
-/// origin, `a` long and `b` wide, has its lows: one in the point's own quadrant
-/// and, for a point within the ellipse's evolute, one across the long axis.
-/// Round any stretch without one of them it is least at an end.
-fn lows((a, b): (f64, f64), (x, y): (f64, f64)) -> [Option<f64>; 2] {
+/// Where the distance from a point `(x, y)` to an ellipse about the origin,
+/// `a` along x and `b` along y, has its lows, as the cosine and sine of its
+/// parameter: one in the point's own quadrant and, for a point within the
+/// ellipse's evolute, one across the long axis. Round any stretch without one
+/// of them it is least at an end.
+fn lows([a, b]: [f64; 2], [x, y]: [f64; 2]) -> [Option<[f64; 2]>; 2] {
+    if a < b {
+        return lows([b, a], [y, x]).map(|low| low.map(|[c, s]| [s, c]));
+    }
     let (along, across, flat) = (a * x.abs(), b * y.abs(), (a - b) * (a + b));
     // Between `from`, measured from the long axis, and the short one the
     // distance falls and then grows; `side` is -1 across the long axis.
@@ -208,7 +237,7 @@ fn lows((a, b): (f64, f64), (x, y): (f64, f64)) -> [Option<f64>; 2] {
             }
         }
         let (sine, cosine) = to.sin_cos();
-        sine.copysign(side * y).atan2(cosine.copysign(x))
+        [cosine.copysign(x), sine.copysign(side * y)]
     };
     let (root_along, root_across) = (along.cbrt(), across.cbrt());
     let twice = root_along * root_along + root_across * root_across < flat.cbrt().powi(2);
@@ -303,7 +332,18 @@ fn stray(
 
 /// What a point's own coordinates round by, with room for the arithmetic.
 fn rounding(point: Point3) -> f64 {
-    64.0 * f64::EPSILON * point.x().abs().max(point.y().abs()).max(point.z().abs())
+    64.0 * f64::EPSILON * farthest(point)
+}
+
+/// A point's largest coordinate.
+fn farthest(point: Point3) -> f64 {
+    point.x().abs().max(point.y().abs()).max(point.z().abs())
+}
+
+/// How far apart two readings of one place on an edge may come out where it is
+/// stored in numbers of this size: a few of their last places.
+fn unsettled(size: f64) -> f64 {
+    8.0 * f64::EPSILON * size
 }
 
 /// The distance from `point` to the whole surface a face is cut from; `None`
@@ -552,26 +592,30 @@ mod tests {
         const STEPS: u32 = 20_000;
         let (centre, up) = (Point3::new(3.0, -2.0, 1.0), Vec3::new(0.6, 0.0, 0.8));
         for wide in [2.0, 1.999, 1.5, 0.4, 0.002] {
-            let curve = Ellipse3D::new(centre, up, 2.0, wide).unwrap();
-            for (low, span) in [(0.0, TAU), (0.4, 2.0), (-2.0, 1.0), (4.0, 5.5), (12.0, 0.3)] {
-                let trim = (low, low + span);
-                let ends = [curve.evaluate(trim.0), curve.evaluate(trim.1)];
-                let edge = placed(EdgeCurve::Ellipse(curve.clone()), ends, trim);
-                for i in 0..60_u32 {
-                    let turn = 2.4 * f64::from(i);
-                    let out = 0.05 * f64::from(i % 50);
-                    let point = centre
-                        + curve.u_axis() * (out * turn.cos())
-                        + curve.v_axis() * (out * wide * turn.sin())
-                        + up * (0.1 * f64::from(i % 3));
-                    let step = span / f64::from(STEPS);
-                    let least = (0..=STEPS)
-                        .map(|k| curve.evaluate(step.mul_add(f64::from(k), low)))
-                        .map(|on| (point - on).length())
-                        .fold(f64::INFINITY, f64::min);
-                    let what = format!("{wide} {trim:?} {i}: {least}");
-                    assert!(edge.comes_within(least + 1e-12, point), "{what}");
-                    assert!(!edge.comes_within(least - 2.0 * step, point), "{what}");
+            let round = Ellipse3D::new(centre, up, 2.0, wide).unwrap();
+            let (u, v) = (round.u_axis(), round.v_axis());
+            let tall = Ellipse3D::with_axes(centre, up, wide, 2.0, u, v).unwrap();
+            for curve in [round, tall] {
+                for (low, span) in [(0.0, TAU), (0.4, 2.0), (-2.0, 1.0), (4.0, 5.5), (12.0, 0.3)] {
+                    let trim = (low, low + span);
+                    let ends = [curve.evaluate(trim.0), curve.evaluate(trim.1)];
+                    let edge = placed(EdgeCurve::Ellipse(curve.clone()), ends, trim);
+                    for i in 0..60_u32 {
+                        let turn = 2.4 * f64::from(i);
+                        let out = 0.05 * f64::from(i % 50);
+                        let point = centre
+                            + curve.u_axis() * (out * turn.cos())
+                            + curve.v_axis() * (out * wide * turn.sin())
+                            + up * (0.1 * f64::from(i % 3));
+                        let step = span / f64::from(STEPS);
+                        let least = (0..=STEPS)
+                            .map(|k| curve.evaluate(step.mul_add(f64::from(k), low)))
+                            .map(|on| (point - on).length())
+                            .fold(f64::INFINITY, f64::min);
+                        let what = format!("{wide} {trim:?} {i}: {least}");
+                        assert!(edge.comes_within(least + 1e-12, point), "{what}");
+                        assert!(!edge.comes_within(least - 2.0 * step, point), "{what}");
+                    }
                 }
             }
         }
@@ -587,6 +631,63 @@ mod tests {
             let edge = placed(EdgeCurve::Circle(rim), ends, trim);
             assert!(!edge.comes_within(1.1e-6, origin));
             assert!(edge.comes_within(1.1012e-6, origin));
+        }
+    }
+
+    /// The same place read twice on an edge of numbers around 1e10 comes out a
+    /// few of their last places apart, whichever way the edge runs: a trim
+    /// ending an ulp short of the point, an arc's own middle, a line's.
+    #[test]
+    fn a_far_flung_edge_runs_through_its_own_points() {
+        let (origin, up) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let ahead = Vec3::new(1.0, 0.0, 0.0);
+        let arc = |x: f64, y: f64| {
+            let centre = Point3::new(x, y, 0.0);
+            EdgeCurve::Circle(Circle3D::new_with_ref(centre, up, 1e10, ahead).unwrap())
+        };
+        let level = |tip: f64| Point3::new(tip, 0.0, 0.0);
+        let from = [-17_179_869_184.000_023, 17_179_869_183.999_99].map(level);
+        let edges = [
+            (
+                arc(9_975_966_094.699_97, 692_892_832.548_167_3),
+                (3.210_937_500_000_000_4, 3.335_937_5),
+                origin,
+            ),
+            (
+                arc(-8_973_665_178.661_53, -4_412_859_986.593_451),
+                (0.332_031_25, 0.582_031_25),
+                origin,
+            ),
+            (EdgeCurve::Line, (0.0, 1.0), level(-4e-6)),
+        ];
+        for (curve, trim, point) in edges {
+            let ends = [trim.0, trim.1].map(|t| curve.evaluate_with_endpoints(t, from[0], from[1]));
+            for ends in [ends, [ends[1], ends[0]]] {
+                let edge = placed(curve.clone(), ends, trim);
+                assert!(edge.comes_within(1.1e-6, point), "{curve:?}");
+                let aside = |by: f64| point + up * by;
+                assert!(edge.comes_within(1.1e-6, aside(1e-6)), "{curve:?}");
+                assert!(!edge.comes_within(1.1e-6, aside(1e-3)), "{curve:?}");
+                let around = Aabb3::from_points([point]).expanded(1.1e-6);
+                assert!(edge.bounds().intersects(around), "{curve:?}");
+            }
+        }
+    }
+
+    /// An ellipse may be stored with its long axis second.
+    #[test]
+    fn an_ellipse_may_run_longer_along_its_second_axis() {
+        let (origin, up) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let (u, v) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let trim = (-0.25, 0.25);
+        let thin = Ellipse3D::with_axes(origin, up, 1e-6, 0.01, u, v).unwrap();
+        let ends = [thin.evaluate(trim.0), thin.evaluate(trim.1)];
+        let edge = placed(EdgeCurve::Ellipse(thin), ends, trim);
+        for x in [-5e-8, 0.0, 5e-8] {
+            let off = 1e-6 - x;
+            let point = Point3::new(x, 0.0, 0.0);
+            assert!(edge.comes_within(off + 1e-12, point), "{x}");
+            assert!(!edge.comes_within(off - 1e-9, point), "{x}");
         }
     }
 
