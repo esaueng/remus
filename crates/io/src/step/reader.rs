@@ -8838,7 +8838,11 @@ impl<'a> StepBuilder<'a> {
             let trace = trace.as_deref();
             let vertices = (start_point, end_point);
             let forward = coedge.is_forward();
-            let own = (curve, declared);
+            // The ends the file states for its trim, on whichever branch.
+            let stated = declared
+                .map(|(from, to)| (curve.evaluate(from), curve.evaluate(to)))
+                .or(declared_anchors);
+            let own = (curve, stated);
             let ends = closed_spline_sides(surface, edge, vertices, forward, own, pole.ends);
             let (start, end) = lift_pcurve_endpoint_branches(surface, curve, ends, trace, leaving);
             (start + pole.turned.0, end + pole.turned.1)
@@ -13516,26 +13520,27 @@ fn sphere_pole_branches(
 /// to the side of the seam its use runs on.
 ///
 /// Where the two ends of a parameter's domain meet in one curve, a vertex on
-/// it has a UV on each side and its projection gives either. The use's own
-/// edge tells them apart: next to the vertex it lies on one side. An edge
-/// that runs along the seam lies on both, and is taken on the side its pcurve
-/// starts, at the trim the file declares for it if any. Where the whole domain
-/// is one point any value is the vertex's and the edge's own beside it is
-/// taken. An end off the seam, and any other surface, is unchanged.
+/// it has a UV on each side and its projection gives either. The pcurve tells
+/// them apart where its ends are known, `stated` by the file's trim or those
+/// of a whole spline: whichever way it runs, each is on one side. Else the
+/// use's own edge does: next to the vertex it lies on one side. An edge that
+/// runs along the seam lies on both, and is taken on the side its pcurve
+/// starts. Where the whole domain is one point any value is the vertex's, and
+/// the pcurve's own or the edge's beside it is taken. An end off the seam, and
+/// any other surface, is unchanged.
 fn closed_spline_sides(
     surface: &FaceSurface,
     edge: &Edge,
     (start, end): (Point3, Point3),
     forward: bool,
-    (curve, declared): (&Curve2D, Option<(f64, f64)>),
+    (curve, stated): (&Curve2D, Option<(Point2, Point2)>),
     principal: (Point2, Point2),
 ) -> (Point2, Point2) {
-    /// Fractions of the edge tried from a vertex inward: `2⁻⁴` to `2⁻¹⁶`,
-    /// then outward from `2⁻³` to the other vertex, all that is clear of the
-    /// seam on an edge a few tolerances long; and from `2⁻¹` where the
-    /// surface closes to a point, next to which the projection can fail.
-    const DEPTH: [i32; 17] = [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 3, 2, 1, 0];
-    const DEPTH_TO_POINT: std::ops::RangeInclusive<i32> = 1..=16;
+    /// The edge is looked at from `2⁻¹⁶` of its length off a vertex and
+    /// outward by doublings, to the other vertex.
+    const DEEPEST: i32 = 16;
+    /// Halvings of the step that left the seam, to a point just clear of it.
+    const HALVINGS: usize = 16;
     let FaceSurface::Nurbs(nurbs) = surface else {
         return principal;
     };
@@ -13564,13 +13569,36 @@ fn closed_spline_sides(
             .all(|value| value.is_finite())
             .then_some(point)
     };
-    let reference = match (declared, curve) {
-        (Some((from, _)), _) => curve.evaluate(from),
-        (None, Curve2D::Line(line)) => line.origin(),
+    let whole = match curve {
+        Curve2D::Nurbs(spline) => {
+            let (from, to) = spline.domain();
+            Some((spline.evaluate(from), spline.evaluate(to)))
+        }
+        _ => None,
+    };
+    let reference = match (stated.or(whole), curve) {
+        (Some((from, _)), _) => from,
         (None, Curve2D::Circle(circle)) => circle.center(),
         (None, Curve2D::Ellipse(ellipse)) => ellipse.center(),
-        (None, Curve2D::Nurbs(spline)) => spline.evaluate(spline.domain().0),
+        (None, Curve2D::Line(line)) => line.origin(),
+        (None, Curve2D::Nurbs(_)) => principal.0,
     };
+    // The pcurve's ends at the use's start and at its end; at a closed edge's
+    // one vertex either may be.
+    let whole = whole
+        .filter(|&(from, to)| (on(from, start) && on(to, end)) || (on(to, start) && on(from, end)));
+    let own_ends = stated.or(whole).map(|(from, to)| {
+        let gap = |uv: Point2, vertex: Point3| (nurbs.evaluate(uv.x(), uv.y()) - vertex).length();
+        let along = gap(from, start) + gap(to, end);
+        let against = gap(to, start) + gap(from, end);
+        if along < against {
+            ((from, from), (to, to))
+        } else if against < along {
+            ((to, to), (from, from))
+        } else {
+            ((from, to), (to, from))
+        }
+    });
     let side = |uv: Point2, vertex: Point3, at_start: bool| {
         let mut uv = uv;
         for (along_u, (low, high)) in [(true, nurbs.domain_u()), (false, nurbs.domain_v())] {
@@ -13594,27 +13622,50 @@ fn closed_spline_sides(
                     high
                 }
             };
-            // The parameter across the seam of the edge's point at a depth:
-            // `None` on the seam, and no entry where the projection ended
-            // elsewhere. A file may give its edge as the arc its surface
-            // only comes close to, so its foot is asked, not the point.
-            let beside = |depth| {
-                let point = inward(0.5_f64.powi(depth), at_start)?;
+            let own = own_ends.and_then(|(first, last)| {
+                let (one, other) = if at_start { first } else { last };
+                let (one, other) = (across(one), across(other));
+                ((one - other).abs() <= 0.25 * (high - low)).then_some(one)
+            });
+            // The parameter across the seam of the edge's point a fraction of
+            // its length in: `None` on the seam, and no entry where the
+            // projection ended elsewhere. A file may give its edge as the arc
+            // its surface only comes close to, so its foot is asked, not the
+            // point.
+            let beside = |fraction: f64| {
+                let point = inward(fraction, at_start)?;
                 let (u, v) = surface.project_point(point)?;
                 let foot = nurbs.evaluate(u, v);
                 let at = Point2::new(u, v);
                 ((foot - point).length() <= 0.1 * (point - vertex).length())
                     .then(|| (!on_seam(at, foot)).then(|| across(at)))
             };
+            let mut outward = (0..=DEEPEST).rev().map(|depth| 0.5_f64.powi(depth));
             let value = if on(place(uv, 0.5 * (low + high)), vertex) {
-                DEPTH_TO_POINT.filter_map(beside).last().flatten()
+                own.or_else(|| outward.find_map(beside).flatten())
             } else {
-                DEPTH
-                    .into_iter()
-                    .filter_map(beside)
-                    .flatten()
-                    .find(|value| (value - low).min(high - value) <= 0.25 * (high - low))
-                    .map(nearer)
+                let along_edge = || {
+                    let mut within = 0.0;
+                    let (mut clear, mut value) = outward.find_map(|fraction| {
+                        let value = beside(fraction).flatten();
+                        if value.is_none() {
+                            within = fraction;
+                        }
+                        value.map(|value| (fraction, value))
+                    })?;
+                    // The edge may have gone round the surface since the last
+                    // point that was not clear of the seam.
+                    for _ in 0..if within > 0.0 { HALVINGS } else { 0 } {
+                        let middle = 0.5 * (within + clear);
+                        if let Some(nearer) = beside(middle).flatten() {
+                            (clear, value) = (middle, nearer);
+                        } else {
+                            within = middle;
+                        }
+                    }
+                    ((value - low).min(high - value) <= 0.25 * (high - low)).then_some(value)
+                };
+                own.or_else(along_edge).map(nearer)
             };
             uv = place(uv, value.unwrap_or_else(|| nearer(across(reference))));
         }
@@ -18591,6 +18642,16 @@ mod tests {
         };
         let seam = Point3::new(1.0, 0.0, 0.0);
         let near = |found: f64, expected: f64| (found - expected).abs() < 1e-12;
+        let polyline = |points: &[(f64, Point3)]| {
+            let (first, last) = (points[0].0, points[points.len() - 1].0);
+            let mut knots = vec![first];
+            knots.extend(points.iter().map(|point| point.0));
+            knots.push(last);
+            let poles = points.iter().map(|point| point.1).collect();
+            let weights = vec![1.0; points.len()];
+            let curve = remus_math::nurbs::NurbsCurve::new(1, knots, poles, weights);
+            EdgeCurve::NurbsCurve(curve.unwrap())
+        };
         for (y, side) in [(0.5, 0.0), (-0.5, 1.0)] {
             let off = Point3::new(1.0, y, 0.0);
             let u = if y > 0.0 { 0.1 } else { 0.9 };
@@ -18621,28 +18682,52 @@ mod tests {
                 assert!(near(found.1, side), "{found:?}");
             }
         }
-        // Up the seam with a pcurve that crosses the domain before the trim
-        // the file declares for it.
-        let hook = Curve2D::Nurbs(
-            remus_math::curves2d::NurbsCurve2D::new(
-                1,
-                vec![0.0, 0.0, 1.0, 2.0, 2.0],
-                vec![
-                    Point2::new(0.0, 0.0),
-                    Point2::new(1.0, 0.0),
-                    Point2::new(1.0, 1.0),
-                ],
-                vec![1.0; 3],
-            )
-            .unwrap(),
+        // The ends a file states for its trim are each on one side, whichever
+        // way the use runs, also of an edge that tells nothing: it is given
+        // no domain here. The vertex off the seam is at `u` 0.55.
+        let far = Point3::new(-1.0, -0.5, 0.0);
+        let mute = Edge::new(a, b, polyline(&[(0.0, seam), (1.0, far)]));
+        let curve = starting_at(0.55);
+        for side in [0.0, 1.0] {
+            let low = (Point2::new(1.0 - side, 0.0), Point2::new(0.55, 0.0));
+            let stated = (Point2::new(side, 0.0), Point2::new(0.55, 0.0));
+            for stated in [stated, (stated.1, stated.0)] {
+                let own = (&curve, Some(stated));
+                let found = closed_spline_sides(&tube, &mute, (seam, far), true, own, low);
+                assert!(near(found.0.x(), side), "{found:?}");
+                let low = (low.1, low.0);
+                let found = closed_spline_sides(&tube, &mute, (far, seam), true, own, low);
+                assert!(near(found.1.x(), side), "{found:?}");
+            }
+        }
+        // An edge that stays on the seam for a while and then goes round
+        // the tube within a step of the search, to `u` 0.9.
+        let corner = |x, y| Point3::new(x, y, 0.0);
+        let mut round = Edge::new(
+            a,
+            b,
+            polyline(&[
+                (0.0, seam),
+                (0.07, corner(right, 1e-8)),
+                (0.081, corner(right, 1.0)),
+                (0.091, corner(left, 1.0)),
+                (0.101, corner(left, -1.0)),
+                (0.111, corner(right, -1.0)),
+                (0.125, corner(right, -0.7)),
+                (1.0, corner(right, -0.5)),
+            ]),
         );
-        let principal = (Point2::new(0.0, 0.0), Point2::new(0.0, 1.0));
-        let trace = (&hook, Some((1.0, 2.0)));
-        let found = closed_spline_sides(&tube, &edge, (seam, up), true, trace, principal);
-        assert!(
-            near(found.0.x(), 1.0) && near(found.1.x(), 1.0),
-            "{found:?}"
-        );
+        round.set_trim(Some((0.0, 1.0)));
+        for start in [0.0, 0.55, 1.0] {
+            let own = (&starting_at(start), None);
+            let ends = (seam, corner(right, -0.5));
+            let principal = (Point2::new(1.0, 0.0), Point2::new(0.9, 0.0));
+            let found = closed_spline_sides(&tube, &round, ends, true, own, principal);
+            assert!(
+                near(found.0.x(), 0.0) && near(found.1.x(), 0.9),
+                "{found:?}"
+            );
+        }
         // Also where the wall only comes close to the edge: one that bulges
         // 1e-5 out of it between its ends.
         let bulge = remus_math::nurbs::NurbsCurve::new(
