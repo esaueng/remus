@@ -61,8 +61,10 @@ pub(super) fn refusal(reason: &str) -> OperationsError {
 ///
 /// A circle stays a circle, in arcs of at most a quarter turn, as only such an
 /// arc is a side of one patch. Any other curve becomes its exact rational
-/// form, stored towards the axis where it ends there, as its patch runs. A
-/// closed edge, or one from the axis back to it, is cut at least once.
+/// form, stored towards the axis where it ends there, as its patch runs, and
+/// so does an arc that ends beside its vertex on the axis, where the patch
+/// closes: the edge is what is swept. A closed edge, or one from the axis back
+/// to it, is cut at least once.
 pub(super) fn pieces(
     topo: &mut Topology,
     use_: OrientedEdge,
@@ -99,13 +101,10 @@ pub(super) fn pieces(
         let poles = (i == 0 && from_pole, i + 1 == count && to_pole);
         // The patch's corners are the vertices themselves where it closes, and
         // where the edge is these same poles.
-        let free = matches!(curve, EdgeCurve::NurbsCurve(_));
-        let form = held(
-            &form,
-            (free || poles.0, free || poles.1),
-            topo.vertex(from)?.point(),
-            topo.vertex(to)?.point(),
-        )?;
+        let ends = [topo.vertex(from)?.point(), topo.vertex(to)?.point()];
+        let free = matches!(curve, EdgeCurve::NurbsCurve(_)) || leaves(&form, poles, ends);
+        let trim = if free { form.domain() } else { trim };
+        let form = held(&form, (free || poles.0, free || poles.1), ends[0], ends[1])?;
         if !clear_of_axis(&form, poles, origin, axis)? {
             return Err(refusal(
                 "a curved meridian is not proven clear of the axis between its ends",
@@ -338,20 +337,27 @@ fn spans(curve: &NurbsCurve, a: f64, b: f64) -> Result<Vec<NurbsCurve>, Operatio
 /// of these.
 ///
 /// A stored curve may end as far beside its vertex as the two state. The sweep
-/// moves that end onto the vertex for any curve but a circle, whose arc stays:
-/// it is joined to the vertex here over no more than about the distance
-/// between them, and is the arc itself before that.
-fn swept(topo: &Topology, edge: &Edge) -> Result<Vec<NurbsCurve>, OperationsError> {
+/// moves that end onto the vertex for any curve but a circle, whose arc stays
+/// unless it ends on the axis: it is joined to the vertex here over no more
+/// than about the distance between them, and is the arc itself before that.
+fn swept(
+    topo: &Topology,
+    edge: &Edge,
+    origin: Point3,
+    axis: Vec3,
+) -> Result<Vec<NurbsCurve>, OperationsError> {
     let lin = Tolerance::new().linear;
     let start = topo.vertex(edge.start())?.point();
     let end = topo.vertex(edge.end())?.point();
+    let poles = [start, end].map(|p| radial_axial(p, origin, axis).0 < lin);
     let range = crate::authoritative_edge_domain(edge, "revolve meridian")?;
     let cuts = forms(edge.curve(), range, 1)?;
     let count = cuts.len();
     let mut run = Vec::with_capacity(count);
     for (i, (curve, _, form)) in cuts.into_iter().enumerate() {
         let at = (i == 0, i + 1 == count);
-        if !matches!(curve, EdgeCurve::Circle(_)) {
+        let poles = (at.0 && poles[0], at.1 && poles[1]);
+        if !matches!(curve, EdgeCurve::Circle(_)) || leaves(&form, poles, [start, end]) {
             run.extend(beziers(&held(&form, at, start, end)?)?);
             continue;
         }
@@ -376,6 +382,39 @@ fn swept(topo: &Topology, edge: &Edge) -> Result<Vec<NurbsCurve>, OperationsErro
         run.extend(arc);
     }
     Ok(run)
+}
+
+/// Whether an end of `form`, of those `at` names, is off its vertex by more
+/// than rounding: a surface that starts at the vertex there leaves the curve.
+fn leaves(form: &NurbsCurve, at: (bool, bool), [start, end]: [Point3; 2]) -> bool {
+    let points = form.control_points();
+    let rounding = 16.0 * f64::EPSILON * super::largest_coordinate(points);
+    let off = |p: Point3, vertex: Point3| (p - vertex).length() > rounding;
+    (at.0 && off(points[0], start)) || (at.1 && off(points[points.len() - 1], end))
+}
+
+/// Whether an end of an arc whose vertex is on the axis is farther from it
+/// than the edge states, or than the tolerance where that is less or the edge
+/// states nothing; `None` where the arc has no trim.
+pub(super) fn leaves_its_pole(
+    topo: &Topology,
+    edge: &Edge,
+    circle: &remus_math::curves::Circle3D,
+    origin: Point3,
+    axis: Vec3,
+) -> Option<bool> {
+    let lin = Tolerance::new().linear;
+    let stays = edge.tolerance().map_or(lin, |stated| stated.min(lin));
+    let (a, b) = edge.strict_domain().ok()?;
+    let mut far = false;
+    for (at, vertex) in [(a, edge.start()), (b, edge.end())] {
+        let vertex = topo.vertex(vertex).ok()?.point();
+        let end = circle.evaluate(at);
+        let rounding = 16.0 * f64::EPSILON * super::largest_coordinate(&[circle.center(), end]);
+        far |= radial_axial(vertex, origin, axis).0 < lin
+            && (end - vertex).length() > stays.max(rounding);
+    }
+    Some(far)
 }
 
 /// Length of a curve's control polygon, which its own is no longer than.
@@ -510,7 +549,7 @@ fn straight_run(
     let end = on_axis(&topo.vertex(edge.end())?.point());
     let rounding = (16.0 * f64::EPSILON * (super::largest_coordinate(&points) + length)).min(lin);
     let off = |p: &Point3| ((*p - first) - along * (*p - first).dot(along)).length();
-    let along_axis = start && end && lies(&swept(topo, edge)?, on_axis)?;
+    let along_axis = start && end && lies(&swept(topo, edge, origin, axis)?, on_axis)?;
     if !along_axis && !lies(&spans, |p| off(p) <= rounding)? {
         return Ok(None);
     }
@@ -566,8 +605,9 @@ fn stays_between(
 }
 
 /// The use of a [`straight`] spline's edge to sweep, or `None` for any other
-/// edge: the edge itself where it runs its segment evenly, as its ruled wall's
-/// own side does, and otherwise a new one between the same corners that does.
+/// edge: the edge itself where it runs its segment evenly from corner to
+/// corner, as its ruled wall's own side does, and otherwise a new one between
+/// the same corners that does.
 /// One with an end on the axis is swept as a line, whose cone, plane or edge
 /// along the axis meets the axis where a ruled wall has a side of no length.
 pub(super) fn evened(
@@ -590,9 +630,16 @@ pub(super) fn evened(
     {
         even = Edge::with_tolerance(ends[0], ends[1], EdgeCurve::Line, edge.tolerance());
     } else {
+        let (a, b) = crate::authoritative_edge_domain(edge, "revolve meridian")?;
+        let met = if a < b {
+            points
+        } else {
+            [points[1], points[0]]
+        };
         if let [span] = run.as_slice()
             && let &[from, to] = span.weights()
             && from.to_bits() == to.to_bits()
+            && !leaves(span, (true, true), met)
         {
             return Ok(Some(use_));
         }
@@ -1000,12 +1047,16 @@ pub(super) fn signed_area(
 /// The normal, one way or the other, of the plane every edge of a boundary
 /// lies in to the tolerance; `None` where there is no such plane, or no one.
 ///
-/// It is the plane of the corners, or where they give none that holds, of
-/// points along the edges too. Each edge is held to it as it is swept, all
-/// along: neither its poles, nor its knots, nor where the wires begin matter.
+/// It is the plane through the axis where that holds, so that a corner's own
+/// error does not tilt it off the axis, or that of the corners, or where they
+/// give none that holds, of points along the edges too. Each edge is held to
+/// it as it is swept, all along: neither its poles, nor its knots, nor where
+/// the wires begin matter.
 pub(super) fn boundary_plane(
     topo: &Topology,
     wires: &[WireId],
+    origin: Point3,
+    axis: Vec3,
 ) -> Result<Option<Vec3>, OperationsError> {
     const STEPS: u32 = 32;
     let (mut corners, mut inside, mut pieces) = (Vec::new(), Vec::new(), Vec::new());
@@ -1023,14 +1074,26 @@ pub(super) fn boundary_plane(
                 let t = (b - a).mul_add(f64::from(i) / f64::from(STEPS), a);
                 edge.curve().evaluate_with_endpoints(t, start, end)
             }));
-            pieces.extend(swept(topo, edge)?);
+            pieces.extend(swept(topo, edge, origin, axis)?);
         }
     }
     let lin = Tolerance::new().linear;
     let points = [corners.as_slice(), inside.as_slice()].concat();
-    for normal in [plane_normal(&corners), plane_normal(&points)] {
+    let turns = points.iter().map(|&p| axis.cross(p - origin));
+    let widest = turns.fold(Vec3::new(0.0, 0.0, 0.0), |far, to| {
+        if to.length() > far.length() { to } else { far }
+    });
+    let through_axis = widest.normalize().ok().filter(|_| widest.length() > lin);
+    for (normal, holds_axis) in [
+        (through_axis, true),
+        (plane_normal(&corners), false),
+        (plane_normal(&points), false),
+    ] {
         let Some(normal) = normal else { continue };
-        let level = |p: &Point3| (*p - corners[0]).dot(normal).abs() <= lin;
+        let level = |p: &Point3| {
+            (*p - corners[0]).dot(normal).abs() <= lin
+                && (!holds_axis || (*p - origin).dot(normal).abs() <= lin)
+        };
         if corners.iter().all(level) && lies(&pieces, level)? {
             return Ok(Some(normal));
         }
@@ -1098,7 +1161,7 @@ pub(super) fn refuse_crossing_curves(
                     vec![1.0; 2],
                 )?]
             } else {
-                swept(topo, edge)?
+                swept(topo, edge, origin, axis)?
             };
             for piece in run {
                 pieces.push(NurbsCurve::new(
@@ -1234,7 +1297,7 @@ pub(super) fn side(
             ends.push(topo.vertex(edge.start())?.point());
             ends.push(topo.vertex(edge.end())?.point());
             if !matches!(edge.curve(), EdgeCurve::Line) {
-                for piece in swept(topo, edge)? {
+                for piece in swept(topo, edge, origin, axis)? {
                     ends.push(piece.evaluate(0.5));
                     curves.push(piece);
                 }

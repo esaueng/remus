@@ -476,7 +476,7 @@ fn holds_sphere_meridian(
                 if matches!(
                     polar_cap_reading(c, sp, ep, axis_origin, axis, direction, lin),
                     Some(CapReading::Certified | CapReading::Unresolved)
-                ) || torus_meridian(edge, true, axis_origin, axis, direction)
+                ) || torus_meridian(topo, edge, true, axis_origin, axis, direction)
                     .is_some_and(|arc| arc.sphere.is_some())
                     || sphere_meridian_reading(edge, c, axis_origin, axis, direction)
                         == Some(CapReading::Unresolved)
@@ -623,7 +623,8 @@ fn radial_axial(p: Point3, axis_origin: Point3, axis: Vec3) -> (f64, f64) {
 /// axis. Its rotated copies are the exact meridians of a ring torus, or of a
 /// spindle torus when the circle reaches the axis but the arc stays on its
 /// centre's side, or, with `sphere` set to the sphere's centre, of that
-/// sphere ([`sphere_meridian`]).
+/// sphere ([`sphere_meridian`]). An arc that ends beside its vertex on the axis
+/// is none of these: a torus round it would not close there.
 struct TorusMeridian<'a> {
     circle: &'a remus_math::curves::Circle3D,
     range: (f64, f64),
@@ -631,13 +632,14 @@ struct TorusMeridian<'a> {
     sphere: Option<Point3>,
 }
 
-fn torus_meridian(
-    edge: &Edge,
+fn torus_meridian<'a>(
+    topo: &Topology,
+    edge: &'a Edge,
     forward: bool,
     origin: Point3,
     axis: Vec3,
     direction: Vec3,
-) -> Option<TorusMeridian<'_>> {
+) -> Option<TorusMeridian<'a>> {
     let EdgeCurve::Circle(circle) = edge.curve() else {
         return None;
     };
@@ -655,6 +657,7 @@ fn torus_meridian(
     }
     if normal.dot(axis).abs() > AXIS_IN_PLANE_DOT_TOL
         || normal.dot(radial).abs() > ANALYTIC_BAND_TOL_MM
+        || meridian::leaves_its_pole(topo, edge, circle, origin, axis)?
     {
         return None;
     }
@@ -837,8 +840,12 @@ fn revolution_band_surface(
     let transverse = edge_dir - axis * edge_dir.dot(axis);
     let radial0 = p0_start - (axis_origin + axis * z0);
     let radial1 = p1_start - (axis_origin + axis * z1);
+    // An end that every ring shares is on the axis, however it was rounded.
+    let stays = |start: Point3, end: Point3| (start - end).length_squared() == 0.0;
     let same_meridian = radial0.length() < tol
         || radial1.length() < tol
+        || stays(p0_start, p0_end)
+        || stays(p1_start, p1_end)
         || radial0.cross(radial1).length() <= tol * radial0.length().max(radial1.length());
 
     // A profile edge on the axis (both endpoints at r ≈ 0) sweeps a degenerate
@@ -1259,8 +1266,14 @@ fn classify_profile_edge_in_frame(
 
 /// The torus band of an arc whose circle reaches the axis while the arc stays
 /// on its centre's side of it.
-fn spindle_band(edge: &Edge, origin: Point3, axis: Vec3, direction: Vec3) -> Option<RevEdge> {
-    let arc = torus_meridian(edge, true, origin, axis, direction)?;
+fn spindle_band(
+    topo: &Topology,
+    edge: &Edge,
+    origin: Point3,
+    axis: Vec3,
+    direction: Vec3,
+) -> Option<RevEdge> {
+    let arc = torus_meridian(topo, edge, true, origin, axis, direction)?;
     if arc.sphere.is_some() || edge.is_closed() {
         return None;
     }
@@ -1497,7 +1510,7 @@ fn analytic_plan_in_frame(
             direction,
             lin,
         )
-        .or_else(|| spindle_band(edge, axis_origin, axis, direction)) else {
+        .or_else(|| spindle_band(topo, edge, axis_origin, axis, direction)) else {
             return Ok(None);
         };
         // Interior samples for arcs, taken in the curve's NATURAL start→end
@@ -1642,7 +1655,7 @@ fn try_holed_sphere_revolution(
     for hole in holes {
         if let [oe] = topo.wire(hole)?.edges() {
             let edge = topo.edge(oe.edge())?;
-            let Some(arc) = torus_meridian(edge, true, axis_origin, axis, direction)
+            let Some(arc) = torus_meridian(topo, edge, true, axis_origin, axis, direction)
                 .filter(|arc| edge.start() == edge.end() && arc.sphere.is_none())
             else {
                 return Ok(None);
@@ -2836,7 +2849,7 @@ fn revolve_impl(
     let plane_normal = if stored_plane_normal.is_some() {
         stored_plane_normal
     } else {
-        meridian::boundary_plane(topo, &wire_ids)?
+        meridian::boundary_plane(topo, &wire_ids, axis_origin, axis)?
     };
     if let (None, Some(normal)) = (stored_plane_normal, plane_normal) {
         let corner = topo.wire(input_wire_id)?.edges()[0].edge();
@@ -2867,7 +2880,7 @@ fn revolve_impl(
             continue;
         }
         has_curve = true;
-        if torus_meridian(edge, true, axis_origin, axis, axis_direction).is_none() {
+        if torus_meridian(topo, edge, true, axis_origin, axis, axis_direction).is_none() {
             has_patch = true;
             for end in [edge.start(), edge.end()] {
                 let (radius, _) = radial_axial(topo.vertex(end)?.point(), axis_origin, axis);
@@ -3159,7 +3172,7 @@ fn revolve_impl(
         let seam_point = if has_curve && original_oriented.len() == 1 {
             let edge = topo.edge(original_oriented[0].edge())?;
             if edge.is_closed() {
-                torus_meridian(edge, true, axis_origin, axis, axis_direction)
+                torus_meridian(topo, edge, true, axis_origin, axis, axis_direction)
                     .map(|arc| arc.circle.evaluate(arc.range.0))
             } else {
                 None
@@ -3181,7 +3194,7 @@ fn revolve_impl(
         for oe in ordered {
             let edge = topo.edge(oe.edge())?;
             if matches!(edge.curve(), EdgeCurve::Line)
-                || torus_meridian(edge, true, axis_origin, axis, axis_direction).is_some()
+                || torus_meridian(topo, edge, true, axis_origin, axis, axis_direction).is_some()
             {
                 input_oriented.push(oe);
                 pieces.push(None);
@@ -3246,6 +3259,7 @@ fn revolve_impl(
         if has_curve && !has_patch {
             for (i, oe) in input_oriented.iter().enumerate() {
                 if torus_meridian(
+                    topo,
                     topo.edge(oe.edge())?,
                     oe.is_forward(),
                     axis_origin,
@@ -3351,6 +3365,7 @@ fn revolve_impl(
                     let turn = (axis_origin, axis);
                     edges.push(piece.turned_edge(topo, *oe, (start, end), turn, theta)?);
                 } else if let Some(arc) = torus_meridian(
+                    topo,
                     topo.edge(oe.edge())?,
                     oe.is_forward(),
                     axis_origin,
@@ -3505,8 +3520,14 @@ fn revolve_impl(
 
                 let oe = &data.input_oriented[i];
                 let edge = topo.edge(oe.edge())?;
-                let meridian =
-                    torus_meridian(edge, oe.is_forward(), axis_origin, axis, axis_direction);
+                let meridian = torus_meridian(
+                    topo,
+                    edge,
+                    oe.is_forward(),
+                    axis_origin,
+                    axis,
+                    axis_direction,
+                );
                 let (surface, reversed) = if let Some(piece) = &data.pieces[i] {
                     #[allow(clippy::cast_precision_loss)]
                     let angle = seg_angle * seg as f64;
