@@ -469,6 +469,70 @@ fn a_left_out_stretch_hides_no_crossing_away_from_its_node() {
     }
 }
 
+/// A rim leaves its node 1e-8 round the wall before a knot, two thousandths of
+/// a radian off a ring. Without that start it misses the node by more than two
+/// curves so close together can bear; with it they are told apart.
+#[test]
+fn a_short_first_span_beside_a_neighbour_is_kept() {
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let (x, up) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+    let axes = [x, Vec3::new(0.0, 1.0, 0.0), up];
+    let map = ChartMap::Cylinder { origin, axes };
+    let merge = 1e-6;
+    let mismatch_cap = 1e-9 + 2.0 * merge / std::f64::consts::FRAC_2_PI;
+    let cfg = CertConfig {
+        mismatch_cap,
+        ball_cap: 100.0 * mismatch_cap,
+        merge,
+    };
+    // The wall's ellipse at z = 0.002 y, parted at y = 0.
+    let (half, lean) = (0.05_f64, 0.002);
+    let at = |u: f64, r: f64| Point3::new(r * u.cos(), r * u.sin(), lean * r * u.sin());
+    let pole = 1.0 / half.cos();
+    let points = vec![
+        at(-2.0 * half, 1.0),
+        at(-half, pole),
+        at(0.0, 1.0),
+        at(half, pole),
+        at(2.0 * half, 1.0),
+    ];
+    let knots = vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0];
+    let weights = vec![1.0, half.cos(), 1.0, half.cos(), 1.0];
+    let rim = NurbsCurve::new(2, knots, points, weights).unwrap();
+    let before = 0.5 - 5.002_083_6e-8;
+    let start = rim.evaluate(before);
+    assert!(start.y() < -9e-9 && start.y() > -1.1e-8, "{start:?}");
+    let ring = Circle3D::new_with_ref(Point3::new(0.0, 0.0, start.z()), up, 1.0, x).unwrap();
+    let [from, to] = [start.y().asin(), 2.0 * half];
+    for from_node in [true, false] {
+        let mut nodes = Vec::new();
+        let run = |a: f64, b: f64| if from_node { (a, b) } else { (b, a) };
+        let (ta, tb) = run(before, 1.0);
+        let rim = edge(&mut nodes, &map, EdgeCurve::NurbsCurve(rim.clone()), ta, tb);
+        let ring = edge(&mut nodes, &map, EdgeCurve::Circle(ring.clone()), from, to);
+        let (corner, far) = if from_node {
+            (rim.node_a, rim.node_b)
+        } else {
+            (rim.node_b, rim.node_a)
+        };
+        let ring = GraphEdge {
+            node_a: corner,
+            ..ring
+        };
+        let [low, high] = [ring.node_b, far].map(|n| nodes[n].p3);
+        let wall = edge_between(&mut nodes, &map, EdgeCurve::Line, 0.0, 1.0, low, high);
+        let wall = GraphEdge {
+            node_a: ring.node_b,
+            node_b: far,
+            ..wall
+        };
+        assert!(
+            certify(&map, &[rim, ring, wall], &nodes, &cfg).is_some(),
+            "from the node: {from_node}"
+        );
+    }
+}
+
 /// The sliver rule bounds the weights as well as the fraction: a light end
 /// beside a heavy control point can leave it within any fraction, and that
 /// sliver is still refused.
