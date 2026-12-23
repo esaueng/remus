@@ -53,13 +53,17 @@ use super::cylinder_green::{
     AXIAL_ORDER, EDGE_ORDER, EDGE_PIECES, EdgeMeasure, EdgeSpan, FittedEdges, GreenReading,
     NURBS_ON_SURFACE, NURBS_ON_SURFACE_ABS, finish, knot_pieces, pieces, readings_agree, velocity,
 };
-use super::{Accumulator, IntegrationRule};
+use super::{Accumulator, FaceContribution, IntegrationRule};
 use crate::CheckError;
 
 /// How close to the axis, relative to the face's length scale, a boundary
 /// quadrature point may come before the face keeps the sampled path: near
 /// the apex the angular rate is singular and the edge rule loses accuracy.
 const APEX_CLEARANCE: f64 = 1e-6;
+
+/// The share of a face's area its boundary's stored places must round by
+/// before the sampled reading is any better.
+const SLIVER: f64 = 1e-9;
 
 /// The face's contribution and vector area by Green's theorem, with the
 /// certificate of its curved edges.
@@ -69,16 +73,18 @@ const APEX_CLEARANCE: f64 = 1e-6;
 /// a hyperbola or parabola or has no stored domain, when a boundary point
 /// leaves the cone or nears its apex, when a curved edge's two readings
 /// disagree or measure something non-finite, or when the boundary does not
-/// enclose positive area: the caller keeps its sampled path then. So it does
-/// where the only curved trims are ellipses and this reading differs from
-/// `sampled_area` by no more than the boundary's stored places round by.
+/// enclose positive area: the caller keeps its sampled path then.
+///
+/// On a sliver between ellipses a term of `sampled` stands in for the
+/// boundary's own where the stored places round by more than the two differ
+/// ([`keep_within`]).
 pub(super) fn integrate<const AREA_ONLY: bool>(
     topo: &Topology,
     face: &Face,
     cone: &ConicalSurface,
     rule: &IntegrationRule<'_>,
     sign: f64,
-    sampled_area: f64,
+    sampled: &FaceContribution,
 ) -> Result<Option<GreenReading>, CheckError> {
     // Curved trims only, and only for a moment reading (module docs).
     if AREA_ONLY {
@@ -197,13 +203,45 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
             acc.absorb(&fine);
         }
     }
+    let mut reading = finish(acc, sign, &fitted_edges);
     // A strip of the boundary's length and as wide as its places round by. On
     // a sliver of a few tolerances far from the origin that is more than the
     // chords of its samples leave out, and there is nothing to better.
-    if !fitted && (acc.area.abs() - sampled_area).abs() <= f64::EPSILON * place * length {
-        return Ok(None);
+    let strip = f64::EPSILON * place * length;
+    if !fitted
+        && let Some(reading) = &mut reading
+        && strip > SLIVER * reading.contribution.area
+    {
+        keep_within(&mut reading.contribution, sampled, strip, length_scale);
     }
-    Ok(finish(acc, sign, &fitted_edges))
+    Ok(reading)
+}
+
+/// Put each of `sampled`'s terms in place of the boundary's where the two
+/// differ by no more than a strip of area `strip`, within `reach` of the
+/// reference, can add to it. Each term is told by itself: a low order may read
+/// the area well and a moment badly.
+fn keep_within(own: &mut FaceContribution, sampled: &FaceContribution, strip: f64, reach: f64) {
+    for (own, sampled, power) in [
+        (&mut own.area, sampled.area, 0),
+        (&mut own.volume, sampled.volume, 1),
+        (&mut own.centroid_x, sampled.centroid_x, 1),
+        (&mut own.centroid_y, sampled.centroid_y, 1),
+        (&mut own.centroid_z, sampled.centroid_z, 1),
+        (&mut own.volume_moment_x, sampled.volume_moment_x, 2),
+        (&mut own.volume_moment_y, sampled.volume_moment_y, 2),
+        (&mut own.volume_moment_z, sampled.volume_moment_z, 2),
+        (&mut own.volume_second_x, sampled.volume_second_x, 3),
+        (&mut own.volume_second_y, sampled.volume_second_y, 3),
+        (&mut own.volume_second_z, sampled.volume_second_z, 3),
+        (&mut own.volume_product_xy, sampled.volume_product_xy, 3),
+        (&mut own.volume_product_xz, sampled.volume_product_xz, 3),
+        (&mut own.volume_product_yz, sampled.volume_product_yz, 3),
+    ] {
+        if (*own - sampled).abs() <= strip * reach.powi(power) {
+            *own = sampled;
+        }
+    }
 }
 
 /// Whether a trim on a cone runs curved in its `(u, v)`, where the sampled
