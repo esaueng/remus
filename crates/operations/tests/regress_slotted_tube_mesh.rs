@@ -13,6 +13,7 @@
 //! triangles beside it: a mesh open round one triangle, on a valid solid.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::BTreeSet;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use remus_math::context::{FallbackPolicy, OperationContext};
@@ -27,6 +28,8 @@ use remus_operations::tessellate::{
 use remus_operations::transform::transform_solid;
 use remus_operations::validate::validate_solid;
 use remus_topology::Topology;
+use remus_topology::explorer::solid_faces;
+use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
 /// Outer radius and height of the body, the hole's radius and its height.
@@ -180,4 +183,95 @@ fn a_tube_slotted_up_to_a_hole() {
 #[test]
 fn a_rod_slotted_up_to_a_hole() {
     sweep(None, false, &[1.0, 2.5, 3.5]);
+}
+
+/// A block with a thin rod lying half sunk in its top, trimmed round: the
+/// wall's rim carries half the rod's end, a tab narrower than one step of the
+/// far rim. Up one side of the tab the far rim's next sample must be joined
+/// first, down the other it must not. The wall is still joined rim to rim,
+/// with a triangle a sample, not meshed over its height.
+#[test]
+fn a_wall_with_a_narrow_round_tab_stays_a_band() {
+    let context = OperationContext::default().with_fallback(FallbackPolicy::ExactOnly);
+    for (rod, turn, quarter) in [
+        (0.125, 0.17, FRAC_PI_2),
+        (0.125, 0.17, -FRAC_PI_2),
+        (0.125, 0.05, FRAC_PI_2),
+        (0.05, 0.05, -FRAC_PI_2),
+        (0.3, 0.17, FRAC_PI_2),
+    ] {
+        let what = format!("rod {rod} turned {turn} and {quarter}");
+        let mut topo = Topology::new();
+        let block = make_box(&mut topo, 24.0, 24.0, 20.0).unwrap();
+        transform_solid(&mut topo, block, &Mat4::translation(-12.0, -12.0, 0.001)).unwrap();
+        let tab = make_cylinder(&mut topo, rod, 12.0).unwrap();
+        let lie = Mat4::rotation_z(turn) * Mat4::rotation_y(quarter);
+        transform_solid(&mut topo, tab, &(Mat4::translation(0.0, 0.0, 20.001) * lie)).unwrap();
+        let round = make_cylinder(&mut topo, R, 21.0).unwrap();
+        let mut run = |op, a, b| {
+            boolean_with_context(&mut topo, op, a, b, &context)
+                .unwrap_or_else(|e| panic!("{what}: {e}"))
+                .solid
+        };
+        let joined = run(BooleanOp::Fuse, block, tab);
+        let body = run(BooleanOp::Intersect, joined, round);
+        let report = validate_solid(&topo, body).unwrap();
+        assert!(report.is_valid(), "{what}: {:?}", report.issues);
+        // The block's part, and the rod's upper half out to the wall, by
+        // Simpson's rule over the angle round the rod.
+        let slice = |k: i32| {
+            let a = PI * f64::from(k) / 200.0 - FRAC_PI_2;
+            (rod * a.cos()).powi(2) * (R * R - (rod * a.sin()).powi(2)).sqrt()
+        };
+        let inner: f64 = (1..200)
+            .map(|k| slice(k) * if k % 2 == 1 { 4.0 } else { 2.0 })
+            .sum();
+        let want = PI * R * R * 20.0 + (slice(0) + slice(200) + inner) * PI / 600.0;
+
+        for deflection in [0.1, 0.05, 0.02, 0.01, 0.002] {
+            let what = format!("{what} at {deflection}");
+            let (mesh, offsets) =
+                tessellate_solid_grouped_with_tolerance(&topo, body, deflection, 0.3).unwrap();
+            let census = edge_census(&mesh);
+            assert_eq!(
+                (census.boundary_edges, census.non_manifold_edges),
+                (0, 0),
+                "{what}"
+            );
+            let (volume, area) = volume_and_area(&mesh);
+            assert!(
+                (volume - want).abs() <= deflection * area,
+                "{what}: {volume} for {want}"
+            );
+
+            let faces = solid_faces(&topo, body).unwrap();
+            let is_wall = |face: &FaceId| {
+                matches!(topo.face(*face).unwrap().surface(),
+                    FaceSurface::Cylinder(c) if (c.radius() - R).abs() < 1e-9)
+            };
+            let wall = faces.iter().position(is_wall).unwrap();
+            let wall = &mesh.indices[offsets[wall] as usize..offsets[wall + 1] as usize];
+            let rims: BTreeSet<u32> = wall.iter().copied().collect();
+            // Both rims' samples and no more, and a triangle for each.
+            for &sample in &rims {
+                let p = mesh.positions[sample as usize];
+                assert!(
+                    (p.z() - 0.001).abs() < 1e-9 || p.z() > 20.001 - 1e-6,
+                    "{what}: a sample inside the wall, {p:?}"
+                );
+            }
+            assert_eq!(wall.len(), 3 * rims.len(), "{what}");
+            for tri in wall.chunks_exact(3) {
+                let [a, b, c] = [0, 1, 2].map(|k| mesh.positions[tri[k] as usize]);
+                let middle = a + ((b - a) + (c - a)) * (1.0 / 3.0);
+                let out = Vec3::new(middle.x(), middle.y(), 0.0);
+                assert!((b - a).cross(c - a).dot(out) > 0.0, "{what}: folded");
+                for (p, q) in [(a, b), (b, c), (c, a)] {
+                    let half = p + (q - p) * 0.5;
+                    let sag = R - half.x().hypot(half.y());
+                    assert!(sag <= deflection + 1e-7, "{what}: a chord {sag} deep");
+                }
+            }
+        }
+    }
 }

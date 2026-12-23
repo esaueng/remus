@@ -184,13 +184,65 @@ fn a_wall_meshed_alone_is_wound_alike() {
     }
 }
 
+/// A rim at height 20 with a tab `width` wide standing on it at angle `u`: the
+/// shape gives `(part of the width, height above the rim)`.
+fn tab(u: f64, width: f64, shape: &[(f64, f64)]) -> Rim {
+    let mut rim: Rim = shape
+        .iter()
+        .map(|&(part, up)| (width.mul_add(part, u), 20.0 + up))
+        .collect();
+    let rest = TAU - width;
+    rim.extend((1..20).map(|k| (u + width + rest * f64::from(k) / 20.0, 20.0)));
+    rim
+}
+
+/// Up one side of a tab narrower than a step of the far rim, that rim must have
+/// gone on, down the other it must not have: the tab is filled from its own
+/// samples, and no sample is added.
 #[test]
-fn a_tab_within_one_step_of_the_far_rim_is_left_to_the_chart_mesh() {
-    // Up one side of the tab the far rim must have gone on, down the other it
-    // must not have: its samples stand at 0.8 and 1.32.
+fn a_tab_within_one_step_of_the_far_rim_is_filled_from_its_own_samples() {
+    let round: Vec<_> = (0..=24)
+        .map(|k| {
+            let a = PI * f64::from(k) / 24.0;
+            (0.5 * (1.0 - a.cos()), a.sin())
+        })
+        .collect();
+    let square = vec![(0.0, 0.0), (0.01, 5.0), (0.99, 5.0), (1.0, 0.0)];
+    let mut stepped = vec![(0.0, 0.0), (0.01, 2.0), (0.3, 2.0), (0.31, 5.0)];
+    stepped.extend([(0.7, 5.0), (0.71, 1.0), (0.99, 1.0), (1.0, 0.0)]);
+    for (name, shape) in [("round", round), ("square", square), ("stepped", stepped)] {
+        for width in [0.004, 0.1, 0.4] {
+            for step in 0..48 {
+                let phase = TAU / 12.0 * f64::from(step) / 48.0;
+                // Astride the chart's own seam too, where the join starts.
+                for u in [1.0, -0.3 * width, -0.5 * width, -0.8 * width] {
+                    for height in [0.0, 60.0] {
+                        let (far, rim) = (flat(12, phase, height), tab(u, width, &shape));
+                        let mirrored: Rim = rim.iter().map(|&(u, v)| (u, 40.0 - v)).collect();
+                        let rim = if height > 0.0 { mirrored } else { rim };
+                        for rims in [[&far, &rim], [&rim, &far]] {
+                            let what =
+                                format!("{name} {width} at {u}, phase {phase} height {height}");
+                            let (outcome, mesh) = band(rims, StalledRims::Decline);
+                            assert_eq!(outcome, BandOutcome::Meshed, "{what}");
+                            assert!(assert_joined(&what, &mesh), "{what}: folded");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_rim_no_chord_can_unfold_is_left_to_the_chart_mesh() {
+    // A slot down to the far rim but for 1, then a tab, within one step of it:
+    // up from the slot's foot the far rim must have gone on, down the tab it
+    // must not have, and no chord from the foot within a step is less steep.
     let far = flat(12, 0.8, 0.0);
-    let mut rim = vec![(1.0, 20.0), (1.001, 25.0), (1.1, 25.0), (1.101, 20.0)];
-    rim.extend((1..20).map(|k| (1.101 + (TAU - 0.101) * f64::from(k) / 20.0, 20.0)));
+    let mut rim = vec![(1.0, 20.0), (1.001, 1.0), (1.05, 1.0), (1.051, 25.0)];
+    rim.extend([(1.1, 25.0), (1.101, 20.0)]);
+    rim.extend((1..8).map(|k| (1.101 + (TAU - 0.101) * f64::from(k) / 8.0, 20.0)));
     for rims in [[&far, &rim], [&rim, &far]] {
         let (outcome, mesh) = band(rims, StalledRims::Decline);
         assert_eq!(outcome, BandOutcome::Stalled);
@@ -198,6 +250,6 @@ fn a_tab_within_one_step_of_the_far_rim_is_left_to_the_chart_mesh() {
         // Asked for all the same, it closes on its rims.
         let (outcome, mesh) = band(rims, StalledRims::Sweep);
         assert_eq!(outcome, BandOutcome::Meshed);
-        assert!(!assert_joined("tab", &mesh));
+        assert!(!assert_joined("slot and tab", &mesh));
     }
 }
