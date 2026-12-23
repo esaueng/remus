@@ -26,9 +26,11 @@
 
 use std::f64::consts::TAU;
 
+use remus_math::aabb::Aabb3;
+use remus_math::curves::Circle3D;
 use remus_math::mat::Mat4;
 use remus_math::nurbs::surface::NurbsSurface;
-use remus_math::surfaces::{CylindricalSurface, ToroidalSurface};
+use remus_math::surfaces::{CylindricalSurface, SphericalSurface, ToroidalSurface};
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::measure;
@@ -488,4 +490,228 @@ fn whole_cylinders_and_cones_still_get_their_whole_rings() {
     assert_box(&topo, cylinder, [-15.0, -15.0, 0.0], [15.0, 15.0, 12.0]);
     let cone = primitives::make_cone(&mut topo, 10.0, 5.0, 10.0).unwrap();
     assert_box(&topo, cone, [-10.0, -10.0, 0.0], [10.0, 10.0, 10.0]);
+}
+
+/// Something out of the side of a ball crosses its equator, so each half of
+/// the ball is bounded by the rest of the equator and a rim that is no circle.
+/// The longitudes of that boundary leave a gap where the rim runs, and the
+/// ball's box once lost that side of it, poles and all. Merging the halves
+/// leaves one face with the rim alone for a boundary, all of the ball but the
+/// inside of it, whose box was once the rim's.
+#[test]
+fn a_ball_with_something_out_of_its_side_keeps_its_box() {
+    for turn in 0..6 {
+        let turn =
+            Mat4::rotation_z(f64::from(turn) * 1.1) * Mat4::rotation_x(f64::from(turn) * 0.7);
+        for kind in ["rod", "cone"] {
+            let mut topo = Topology::new();
+            let ball = primitives::make_sphere(&mut topo, 2.0, 32).unwrap();
+            let out = if kind == "rod" {
+                primitives::make_cylinder(&mut topo, 0.7, 3.0)
+            } else {
+                primitives::make_cone(&mut topo, 0.9, 0.4, 3.0)
+            }
+            .unwrap();
+            let place = turn * Mat4::translation(1.3, 0.3, 0.2) * Mat4::rotation_y(1.2);
+            transform_solid(&mut topo, out, &place).unwrap();
+            let [a, b] =
+                [ball, out].map(|solid| measure::solid_bounding_box(&topo, solid).unwrap());
+            let both = a.union(b);
+            let joined = boolean(&mut topo, BooleanOp::Fuse, ball, out).unwrap();
+            assert_reaches(&topo, joined, both, &format!("{kind}, {turn:?}"));
+            remus_operations::heal::unify_faces(&mut topo, joined).unwrap();
+            assert_reaches(&topo, joined, both, &format!("{kind}, merged, {turn:?}"));
+        }
+    }
+}
+
+/// Four arcs round the side of a ball bound a small patch, or, run the other
+/// way, all the rest of the ball: one face of an imported ball with a block
+/// out of its side. The rest holds both poles, and had the box of the patch
+/// where a walk from the poles meets it.
+#[test]
+fn four_arcs_on_a_ball_bound_the_patch_or_the_rest_of_it() {
+    let (r, y, z) = (2.0_f64, 0.5_f64, 0.4_f64);
+    let x = y.mul_add(-y, r.mul_add(r, -z * z)).sqrt();
+    for (turn, outward) in (0..12).flat_map(|turn| [(turn, true), (turn, false)]) {
+        let turn = Mat4::rotation_z(f64::from(turn) * TAU / 12.0);
+        let mut topo = Topology::new();
+        let at =
+            [(-y, -z), (y, -z), (y, z), (-y, z)].map(|(y, z)| turn.mul_point(Point3::new(x, y, z)));
+        let corners = at.map(|p| topo.add_vertex(Vertex::new(p, 1e-7)));
+        // Each side's plane, by the normal its arc turns about.
+        let mut edges: Vec<_> = [
+            (Vec3::new(0.0, 0.0, 1.0), -z),
+            (Vec3::new(0.0, -1.0, 0.0), -y),
+            (Vec3::new(0.0, 0.0, -1.0), -z),
+            (Vec3::new(0.0, 1.0, 0.0), -y),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(k, (normal, d))| {
+            let next = (k + 1) % 4;
+            let normal =
+                turn.mul_point(Point3::new(0.0, 0.0, 0.0) + normal) - Point3::new(0.0, 0.0, 0.0);
+            let center = Point3::new(0.0, 0.0, 0.0) + normal * d;
+            let circle = Circle3D::new(center, normal, d.mul_add(-d, r * r).sqrt()).unwrap();
+            let from = circle.project(at[k]);
+            let to = from + (circle.project(at[next]) - from).rem_euclid(TAU);
+            assert!(to - from < 1.0, "the short way round");
+            let mut edge = Edge::new(corners[k], corners[next], EdgeCurve::Circle(circle));
+            edge.set_trim(Some((from, to)));
+            OrientedEdge::new(topo.add_edge(edge), outward)
+        })
+        .collect();
+        if !outward {
+            edges.reverse();
+        }
+        let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+        let ball = SphericalSurface::new(Point3::new(0.0, 0.0, 0.0), r).unwrap();
+        let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Sphere(ball)));
+        let shell = topo.add_shell(Shell::new(vec![face]).unwrap());
+        let solid = topo.add_solid(Solid::new(shell, vec![]));
+        let got = measure::solid_bounding_box(&topo, solid).unwrap();
+        let what = format!("{turn:?}, outward {outward}: {got:?}");
+        if outward {
+            let middle = turn.mul_point(Point3::new(r, 0.0, 0.0));
+            let held = got.expanded(1e-9);
+            assert!(at.iter().all(|&p| held.contains_point(p)), "{what}");
+            assert!(held.contains_point(middle), "{what}");
+            assert!((got.max - got.min).length() < 1.5, "{what}");
+        } else {
+            let all = Vec3::new(r, r, r);
+            let off = (got.min - Point3::new(-r, -r, -r)).length();
+            assert!(
+                off.max((got.max - (got.min + all * 2.0)).length()) < 1e-9,
+                "{what}"
+            );
+        }
+    }
+}
+
+#[track_caller]
+fn assert_reaches(topo: &Topology, solid: SolidId, all: Aabb3, what: &str) {
+    let got = measure::solid_bounding_box(topo, solid).unwrap();
+    let off = [got.min - all.min, got.max - all.max]
+        .map(|d| d.x().abs().max(d.y().abs()).max(d.z().abs()));
+    assert!(off[0].max(off[1]) < EPS, "{what}: {got:?} for {all:?}");
+}
+
+/// A rod cut off at a slant is highest on one ruling of its wall. The box
+/// reaches it wherever the cut faces, not the nearest of the samples taken
+/// round the rim: halfway between two of them it once stopped 0.058 short.
+#[test]
+fn a_slanted_end_is_bounded_by_its_highest_point() {
+    let (r, rise) = (1.0_f64, 3.0_f64);
+    for turn in 0..8 {
+        let toward = f64::from(turn) * TAU / 128.0;
+        let mut topo = Topology::new();
+        let rod = primitives::make_cylinder(&mut topo, r, 10.0).unwrap();
+        let above = primitives::make_box(&mut topo, 40.0, 40.0, 40.0).unwrap();
+        let place = Mat4::translation(0.0, 0.0, 5.0)
+            * Mat4::rotation_z(toward)
+            * Mat4::rotation_y(-rise.atan())
+            * Mat4::translation(-20.0, -20.0, 0.0);
+        transform_solid(&mut topo, above, &place).unwrap();
+        let cut = boolean(&mut topo, BooleanOp::Cut, rod, above).unwrap();
+        assert_box(&topo, cut, [-r, -r, 0.0], [r, r, r.mul_add(rise, 5.0)]);
+    }
+}
+
+/// Where a rod runs down into a ring through the ring's inner side, one closed
+/// rim bounds what they share. It reaches furthest round the ring halfway up,
+/// where the rod's circle meets the ring's inner one. The rim begins anywhere
+/// on it, also just short of that point, and no sample on either side of its
+/// beginning then shows the turn: the box once stopped 2.1e-4 short of it.
+///
+/// The rim is a curve fitted to a millionth of either side. They meet at 26
+/// degrees there, so it may end a few millionths short itself.
+#[test]
+fn a_bitten_ring_is_bounded_by_its_rim_wherever_the_rim_begins() {
+    let (major, minor, rod, off) = (2.44_f64, 0.61_f64, 1.13_f64, 0.95_f64);
+    let inner = major - minor;
+    let along = rod.mul_add(-rod, off.mul_add(off, inner * inner)) / (2.0 * off);
+    let across = along.mul_add(-along, inner * inner).sqrt();
+    let mut built = 0;
+    for turn in 0..48 {
+        let mut topo = Topology::new();
+        let ring = primitives::make_torus(&mut topo, major, minor, 32).unwrap();
+        let post = primitives::make_cylinder(&mut topo, rod, 4.0).unwrap();
+        let place =
+            Mat4::rotation_z(f64::from(turn) * TAU / 48.0) * Mat4::translation(off, 0.0, -2.0);
+        transform_solid(&mut topo, post, &place).unwrap();
+        let Ok(bite) = boolean(&mut topo, BooleanOp::Intersect, ring, post) else {
+            continue;
+        };
+        built += 1;
+        for side in [across, -across] {
+            let met = place.mul_point(Point3::new(along - off, side, 2.0));
+            let bb = measure::solid_bounding_box(&topo, bite).unwrap();
+            let short = [bb.min - met, met - bb.max]
+                .map(|d| d.x().max(d.y()).max(d.z()))
+                .into_iter()
+                .fold(0.0, f64::max);
+            assert!(short < 1e-5, "turn {turn}: {short} short of {met:?}");
+        }
+    }
+    assert!(built > 40, "{built} of 48 bites built");
+}
+
+/// A small notch in a rod's end crowds the samples of the wall's boundary on
+/// one side of it. The other rim still goes all the way round: a sixteenth of
+/// a turn between two of its samples was once read as a gap in the wall, and
+/// the box stopped short of the wall there.
+#[test]
+fn a_notched_rod_is_bounded_by_its_whole_rim() {
+    for turn in 0..32 {
+        let mut topo = Topology::new();
+        let rod = primitives::make_cylinder(&mut topo, 1.0, 4.0).unwrap();
+        let tool = primitives::make_box(&mut topo, 1.0, 0.35, 1.0).unwrap();
+        let place = Mat4::rotation_z(0.3) * Mat4::translation(0.7, -0.175, 3.5);
+        transform_solid(&mut topo, tool, &place).unwrap();
+        let cut = boolean(&mut topo, BooleanOp::Cut, rod, tool).unwrap();
+        let place = Mat4::rotation_z(f64::from(turn) * TAU / 32.0);
+        transform_solid(&mut topo, cut, &place).unwrap();
+        assert_box(&topo, cut, [-1.0, -1.0, 0.0], [1.0, 1.0, 4.0]);
+    }
+}
+
+/// Two meridians bound a slice of a ball and the rest of the ball alike, and
+/// each has the box of the side it is.
+#[test]
+fn a_slice_of_a_ball_and_the_rest_of_it_have_their_own_boxes() {
+    let r = 2.0;
+    // The exact engine refuses the slice at step 10, a gap of its own.
+    for (step, op) in (0..12)
+        .filter(|&step| step != 10)
+        .flat_map(|step| [BooleanOp::Intersect, BooleanOp::Cut].map(|op| (step, op)))
+    {
+        let from = f64::from(step) * TAU / 12.0 + 0.1;
+        let mut topo = Topology::new();
+        let ball = primitives::make_sphere(&mut topo, r, 32).unwrap();
+        let tool = primitives::make_box(&mut topo, 3.0, 3.0, 6.0).unwrap();
+        let place = Mat4::rotation_z(from) * Mat4::translation(0.0, 0.0, -3.0);
+        transform_solid(&mut topo, tool, &place).unwrap();
+        let part = boolean(&mut topo, op, ball, tool).unwrap();
+        // The arc the part has of the ball's equator, a quarter or the rest.
+        let (from, sweep) = match op {
+            BooleanOp::Intersect => (from, TAU / 4.0),
+            _ => (from + TAU / 4.0, TAU * 0.75),
+        };
+        let reach = |toward: f64| {
+            let past = (toward - from).rem_euclid(TAU);
+            if past <= sweep {
+                r
+            } else {
+                r * past.cos().max((past - sweep).cos()).max(0.0)
+            }
+        };
+        let quarter = TAU / 4.0;
+        assert_box(
+            &topo,
+            part,
+            [-reach(2.0 * quarter), -reach(3.0 * quarter), -r],
+            [reach(0.0), reach(quarter), r],
+        );
+    }
 }
