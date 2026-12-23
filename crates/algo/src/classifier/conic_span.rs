@@ -31,15 +31,26 @@ pub(super) fn circle_of_span(curve: &NurbsCurve) -> Option<Circle3D> {
     if curve.degree() != 2 || !clamped || least.is_nan() || least <= LEAST_WEIGHT {
         return None;
     }
-    // Both ends are tangent to the circle, so its centre lies past the middle
-    // of the chord as seen from where the tangents meet.
-    let (first, second) = (p1 - p0, p2 - p1);
-    let middle = p0 + (p2 - p0) * 0.5 - p1;
-    let side = first.dot(first).midpoint(second.dot(second));
-    let centre = p1 + middle * (side / middle.dot(middle));
+    // Both ends are tangent to the circle, so its centre lies across the middle
+    // of the chord from where the tangents meet. Taken square to the chord, as
+    // the way there from the tangents' corner turns with the least rounding.
+    let half = (p2 - p0) * 0.5;
+    let foot = p0 + half;
+    let rise = (p1 - foot) - half * ((p1 - foot).dot(half) / half.dot(half));
+    let centre = foot - rise * (half.dot(half) / rise.dot(rise));
     let (a, b, c) = (p0 - centre, p1 - centre, p2 - centre);
     let square = a.dot(a).midpoint(c.dot(c));
     let radius = square.sqrt();
+    let normal = (p1 - p0).cross(p2 - p1).normalize().ok()?;
+    // Half the tolerance for either way off the circle, less what the numbers
+    // read here round by: an arc that hardly bends has a circle too large to
+    // tell. The curve is no farther off the circle's plane than its poles.
+    let size = [centre, p0, p1, p2]
+        .iter()
+        .flat_map(|p| [p.x().abs(), p.y().abs(), p.z().abs()])
+        .fold(radius, f64::max);
+    let within = 64.0f64.mul_add(-(f64::EPSILON * size), 0.5 * Tolerance::default().linear);
+    let level = [a, b, c].iter().all(|v| v.dot(normal).abs() <= within);
     // `(|curve - centre|² - radius²) · weight²` in Bernstein form: nowhere
     // larger than its largest coefficient, while the weight is nowhere less
     // than the least of the three.
@@ -50,9 +61,9 @@ pub(super) fn circle_of_span(curve: &NurbsCurve) -> Option<Circle3D> {
         w1 * w2 * (b.dot(c) - square),
         w2 * w2 * (c.dot(c) - square),
     ];
-    let bound = Tolerance::default().linear * radius * least * least;
-    if off.iter().all(|value| value.abs() <= bound) {
-        Circle3D::new(centre, first.cross(second), radius).ok()
+    let bound = within * radius * least * least;
+    if level && off.iter().all(|value| value.abs() <= bound) {
+        Circle3D::new(centre, normal, radius).ok()
     } else {
         None
     }
@@ -63,7 +74,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use remus_math::vec::Point3;
+    use remus_math::vec::{Point3, Vec3};
 
     /// A quadratic over `turn` radians about `centre`, half as high as wide by
     /// `squash`, with its middle weight and its outer weights scaled.
@@ -127,6 +138,60 @@ mod tests {
         let straight = vec![poles[0], middle, poles[2]];
         let straight = NurbsCurve::new(2, round.knots().to_vec(), straight, weights).unwrap();
         assert!(circle_of_span(&straight).is_none());
+    }
+
+    /// An arc that hardly bends is read as a circle it lies on, or not at all.
+    #[test]
+    fn a_shallow_arc_is_on_the_circle_it_is_read_as() {
+        let knots = || vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let far = Point3::new(185.4, 0.0, 0.0);
+        let poles = vec![
+            Point3::new(-185.4, 0.0, 0.0),
+            Point3::new(0.0, 2e-6, 0.0),
+            far,
+        ];
+        let weights = vec![1.3, 1.275_161_425_531_408_5, 1.3];
+        let curve = NurbsCurve::new(2, knots(), poles, weights).unwrap();
+        assert!(circle_of_span(&curve).is_none());
+
+        let mut read = 0;
+        for k in 0..240_u32 {
+            let radius = 10.0_f64.powf(f64::from(k % 40) / 4.0 + 1.0);
+            let chord = [0.01_f64, 1.0, 40.0][(k / 40 % 3) as usize].min(radius);
+            let place = [0.0, 3e4][(k / 120) as usize];
+            // Any plane, and the middle of the arc at the place.
+            let turn = 0.7 * f64::from(k);
+            let up = Vec3::new(turn.cos(), 0.6, turn.sin()).normalize().unwrap();
+            let out = up.cross(Vec3::new(0.3, -0.5, 0.8)).normalize().unwrap();
+            let along = up.cross(out);
+            let half = (0.5 * chord / radius).asin();
+            let middle = Point3::new(place, -place, 0.5 * place);
+            let sink = 2.0 * (0.5 * half).sin().powi(2) * radius;
+            let rise = (half.tan() * half.sin()).mul_add(radius, -sink);
+            let end = |side: f64| middle + along * (side * 0.5 * chord) - out * sink;
+            let poles = vec![end(-1.0), middle + out * rise, end(1.0)];
+            let curve = NurbsCurve::new(2, knots(), poles, vec![1.0, half.cos(), 1.0]).unwrap();
+            let Some(circle) = circle_of_span(&curve) else {
+                // One that bends by less than the tolerance is a chord.
+                let what = format!("radius {radius}, chord {chord}, at {place}");
+                assert!(radius > 1e4 || sink < 1e-7, "{what}");
+                continue;
+            };
+            read += 1;
+            // Beside the arc's own middle, as numbers the size of the radius
+            // would hide what they round by.
+            for i in 0..=20 {
+                let from = curve.evaluate(f64::from(i) / 20.0) - circle.center();
+                let over = from.dot(circle.normal());
+                let level = (from - circle.normal() * over).length();
+                let off = over.hypot(level - circle.radius());
+                assert!(
+                    off <= 1.1e-7,
+                    "radius {radius}, chord {chord}, at {place}: {off}"
+                );
+            }
+        }
+        assert!(read > 80, "{read}");
     }
 
     #[test]
