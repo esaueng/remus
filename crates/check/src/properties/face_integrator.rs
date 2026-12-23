@@ -512,11 +512,10 @@ pub(crate) fn integrate_face_fixed_volume_flux_about(
 /// The volume qualifier keeps this conservative check for the closed-mesh
 /// fallback even where the integrator can lift a hole-free ruled face.
 ///
-/// The rule lifts a periodic trim's `u` with a `2π` unwrap and reads
-/// wrapping outlines over `2π` windows, which an angular carrier satisfies
-/// and a unit-range spline does not: a boundary running from `u = 0.97`
-/// through the seam to `0.03` is read as running back across the whole
-/// chart. This takes the rule's own reading of the face (its sampler,
+/// The rule carries a trim over the seam by whole turns, which only a carrier
+/// that closes after `2π` has: on any other a boundary running from
+/// `u = 0.97` through the seam to `0.03` is read as running back across the
+/// whole chart. This takes the rule's own reading of the face (its sampler,
 /// `TRIM_SAMPLES` per edge, its projection `NurbsTrimProjector`, its
 /// outline and unwrapping, and the branch `trimmed_branch` it integrates
 /// by) and returns `false`, accepting the face, only where that reading is
@@ -527,16 +526,14 @@ pub(crate) fn integrate_face_fixed_volume_flux_about(
 ///   stationary point other than the nearest, whose `u` is not the
 ///   boundary's;
 /// * read as a trimmed window, the outline and every hole the rule keeps
-///   (it must keep every inner wire) are the samples' own projections: the
-///   rule's `2π` unwrap lifted none of them by a turn, which on this carrier
-///   moves a sample off every image of its point while keeping it inside the
-///   domain (a boundary crossing the seam of a carrier of period 7 reads its
-///   far side `2π` back, re-check of 0f2c700a); and they step at most half
-///   the period, or `π` if less, between every two neighbouring samples round
-///   each loop, the closing step included, and span at most `π` in `u`, so
-///   that neither the rule's `2π` unwrap nor its abscissa wrapping moves any
-///   of them: the loops it trims by are the face's, in the carrier's own
-///   chart. A
+///   (it must keep every inner wire) are the samples' own projections, none
+///   of them lifted by a turn, which on this carrier would move a sample off
+///   every image of its point while keeping it inside the domain (a boundary
+///   crossing the seam of a carrier of period 7 once read its far side `2π`
+///   back, re-check of 0f2c700a); and they step at most half the period, or
+///   `π` if less, between every two neighbouring samples round each loop, the
+///   closing step included, and span at most `π` in `u`: the loops it trims
+///   by are the face's, in the carrier's own chart. A
 ///   boundary that crosses the seam, inside an edge, at a vertex or along a
 ///   seam edge read on the far image, steps across the chart there;
 /// * read as a collapsed outline (no enclosed area, so the rule integrates
@@ -1978,15 +1975,7 @@ fn integrate_face_impl(
                     trim.integrate::<AREA_ONLY>(s, rule, sign, scale)
                 );
             }
-            let uv = build_face_uv(
-                topo,
-                face_id,
-                project,
-                outline,
-                s.is_periodic_u(),
-                false,
-                false,
-            )?;
+            let uv = build_face_uv(topo, face_id, project, outline, turns(s)[0], false, false)?;
             by_area_mode!(
                 area_only,
                 AREA_ONLY,
@@ -2393,16 +2382,22 @@ fn nurbs_trimmed_reading(
 ) -> Result<(UvBounds, FaceUv), CheckError> {
     let project = nurbs_trim_projection(projector);
     let ((bounds, outline), _) = nurbs_trimmed_bounds(topo, face_id, s, &project)?;
-    let uv = build_face_uv(
-        topo,
-        face_id,
-        project,
-        outline,
-        s.is_periodic_u(),
-        false,
-        false,
-    )?;
+    let uv = build_face_uv(topo, face_id, project, outline, turns(s)[0], false, false)?;
     Ok((bounds, uv))
+}
+
+/// Whether a spline carrier closes after `2π` in `u` and in `v`, so that a
+/// loop on it may be unwrapped and read by whole turns, as on an analytic
+/// carrier. On a chart of any other period (its knots may run over `[0, 1]` or
+/// over a length) a turn is no period: a loop would be torn where it steps by
+/// more than half of one, and a hole removed again in every turn of a wider
+/// domain.
+fn turns(s: &NurbsSurface) -> [bool; 2] {
+    let whole = |(from, to): (f64, f64)| (to - from - std::f64::consts::TAU).abs() <= 1e-12;
+    [
+        s.is_periodic_u() && whole(s.domain_u()),
+        s.is_periodic_v() && whole(s.domain_v()),
+    ]
 }
 
 fn nurbs_trim_projection<'a>(
@@ -2411,7 +2406,7 @@ fn nurbs_trim_projection<'a>(
     let s = projector.surface;
     let ((u0, u1), (v0, v1)) = (s.domain_u(), s.domain_v());
     let period = u1 - u0;
-    let angular_u = s.is_periodic_u() && (period - std::f64::consts::TAU).abs() <= 1e-12;
+    let angular_u = turns(s)[0];
     let seam_threshold = u1 - 1e-9 * period;
     move |p| {
         let (u, v) = projector
@@ -5210,24 +5205,18 @@ impl<'a> UvTrim<'a> {
     /// on `u = 0` that runs through the seam of a wall charted from `3π/2`
     /// reaches the wall's far end only two periods on.
     ///
-    /// A domain wider than two periods is a chart whose own period is not
-    /// `2π`. An image in every `2π` of it means nothing there and could ask
-    /// for thousands of breaks a vertex, so only `u` and its neighbours a
-    /// period either side are looked at.
+    /// The count is held to 64 turns, far past any domain read by whole turns.
     fn u_images(&self, u: f64, (lo, hi): (f64, f64)) -> impl Iterator<Item = f64> + use<> {
         let tau = std::f64::consts::TAU;
-        let (first, count) = if !self.u_periodic {
-            (0.0, 1)
-        } else if hi - lo <= 2.0 * tau {
-            (((lo - u) / tau).floor(), 4)
+        let (first, more) = if self.u_periodic {
+            (((lo - u) / tau).floor(), 64)
         } else {
-            (-1.0, 3)
+            (0.0, 0)
         };
-        [0.0, 1.0, 2.0, 3.0]
-            .into_iter()
-            .take(count)
-            .map(move |k| u + (first + k) * tau)
-            .filter(move |&image| image > lo && image < hi)
+        (0..=more)
+            .map(move |k| u + (first + f64::from(k)) * tau)
+            .skip_while(move |&image| image <= lo)
+            .take_while(move |&image| image < hi)
     }
 
     /// The `u` values at which the accepted v-spans stop varying smoothly.
@@ -5603,12 +5592,18 @@ fn face_uv_bounds_with_outline(
 
     // Unwrap periodic coordinates sequentially so seam-straddling faces
     // produce a contiguous range instead of the full [0, 2pi).
-    if periodic_u || periodic_v {
+    let [turns_u, turns_v] = if let FaceSurface::Nurbs(s) = face.surface() {
+        let [in_u, in_v] = turns(s);
+        [periodic_u && in_u, periodic_v && in_v]
+    } else {
+        [periodic_u, periodic_v]
+    };
+    if turns_u || turns_v {
         for i in 1..uvs.len() {
-            if periodic_u {
+            if turns_u {
                 uvs[i].0 = unwrap_angle(uvs[i - 1].0, uvs[i].0);
             }
-            if periodic_v {
+            if turns_v {
                 uvs[i].1 = unwrap_angle(uvs[i - 1].1, uvs[i].1);
             }
         }

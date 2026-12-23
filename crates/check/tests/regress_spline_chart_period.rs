@@ -1,0 +1,193 @@
+//! A cylinder wall with slots, drawn on spline charts of any period.
+//!
+//! A closed spline carrier was read as one that closes after `2π`, whatever
+//! its knots run over. On a chart 25 or 12 539 wide the slots were removed
+//! again in every turn of `2π`, so the wall came out too small, or the reading
+//! ran out of refinement or of cells and was refused.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::f64::consts::{FRAC_PI_2, TAU};
+
+use remus_check::properties::PropertiesOptions;
+use remus_check::properties::face_integrator::{
+    integrate_face, integrate_face_area, integrate_face_with_options,
+};
+use remus_math::curves::Circle3D;
+use remus_math::nurbs::surface::NurbsSurface;
+use remus_math::surfaces::CylindricalSurface;
+use remus_math::vec::{Point3, Vec3};
+use remus_topology::Topology;
+use remus_topology::edge::{Edge, EdgeCurve};
+use remus_topology::face::{Face, FaceId, FaceSurface};
+use remus_topology::vertex::Vertex;
+use remus_topology::wire::{OrientedEdge, Wire, WireId};
+
+const RADIUS: f64 = 1.3;
+const HEIGHT: f64 = 2.9;
+
+/// Angles and heights of a patch of the wall.
+#[derive(Clone, Copy)]
+struct Patch {
+    angles: [f64; 2],
+    heights: [f64; 2],
+}
+
+impl Patch {
+    fn area(self) -> f64 {
+        let [a, b] = self.angles;
+        let [low, high] = self.heights;
+        RADIUS * (b - a) * (high - low)
+    }
+
+    /// The patch's outline, counter-clockwise seen from outside, or the other
+    /// way round for a hole.
+    fn wire(self, topo: &mut Topology, hole: bool) -> WireId {
+        let [a, b] = self.angles;
+        let at = |angle: f64, z: f64| {
+            let (sin, cos) = angle.sin_cos();
+            Point3::new(RADIUS * cos, RADIUS * sin, z)
+        };
+        let corners = self
+            .heights
+            .map(|z| [a, b].map(|angle| topo.add_vertex(Vertex::new(at(angle, z), 1e-7))));
+        let [low, high] = [0, 1].map(|k| {
+            let centre = Point3::new(0.0, 0.0, self.heights[k]);
+            let up = Vec3::new(0.0, 0.0, 1.0);
+            let ahead = Vec3::new(1.0, 0.0, 0.0);
+            let circle = Circle3D::new_with_ref(centre, up, RADIUS, ahead).unwrap();
+            let mut arc = Edge::new(corners[k][0], corners[k][1], EdgeCurve::Circle(circle));
+            arc.set_trim(Some((a, b)));
+            topo.add_edge(arc)
+        });
+        let [first, last] =
+            [0, 1].map(|k| topo.add_edge(Edge::new(corners[0][k], corners[1][k], EdgeCurve::Line)));
+        let mut around = vec![(low, true), (last, true), (high, false), (first, false)];
+        if hole {
+            around.reverse();
+        }
+        let runs = around
+            .into_iter()
+            .map(|(edge, forward)| OrientedEdge::new(edge, forward != hole))
+            .collect();
+        topo.add_wire(Wire::new(runs, true).unwrap())
+    }
+}
+
+/// The wall as a rational spline whose parameter round the axis runs over
+/// `[0, period]`: `u`, or `v` on an `exchanged` one, whose normal then points
+/// to the axis.
+fn carrier(period: f64, exchanged: bool) -> NurbsSurface {
+    let axis = Vec3::new(0.0, 0.0, 1.0);
+    let ahead = Vec3::new(1.0, 0.0, 0.0);
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let wall = CylindricalSurface::with_ref_dir(origin, axis, RADIUS, ahead)
+        .unwrap()
+        .to_nurbs(0.0, HEIGHT)
+        .unwrap();
+    let end = wall.domain_u().1;
+    let round = wall.knots_u().iter().map(|k| k / end * period).collect();
+    let (along, net, weights) = (wall.knots_v(), wall.control_points(), wall.weights());
+    if exchanged {
+        let columns = 0..net[0].len();
+        NurbsSurface::new(
+            wall.degree_v(),
+            wall.degree_u(),
+            along.to_vec(),
+            round,
+            columns
+                .clone()
+                .map(|j| net.iter().map(|row| row[j]).collect())
+                .collect(),
+            columns
+                .map(|j| weights.iter().map(|row| row[j]).collect())
+                .collect(),
+        )
+    } else {
+        NurbsSurface::new(
+            wall.degree_u(),
+            wall.degree_v(),
+            round,
+            along.to_vec(),
+            net.to_vec(),
+            weights.to_vec(),
+        )
+    }
+    .unwrap()
+}
+
+fn face(topo: &mut Topology, chart: (f64, bool), wall: Patch, slots: &[Patch]) -> FaceId {
+    let (period, exchanged) = chart;
+    let outline = wall.wire(topo, false);
+    let holes = slots.iter().map(|slot| slot.wire(topo, true)).collect();
+    let surface = FaceSurface::Nurbs(carrier(period, exchanged));
+    topo.add_face(if exchanged {
+        Face::new_reversed(outline, holes, surface)
+    } else {
+        Face::new(outline, holes, surface)
+    })
+}
+
+#[test]
+fn a_slotted_wall_reads_the_same_on_a_chart_of_any_period() {
+    let layout = |angles: [f64; 2], from: f64, step: f64, count: u32, width: f64| {
+        let slots: Vec<Patch> = (0..count)
+            .map(|j| {
+                let a = f64::from(j).mul_add(step, from);
+                Patch {
+                    angles: [a, a + width],
+                    heights: [0.4, 1.9],
+                }
+            })
+            .collect();
+        let wall = Patch {
+            angles,
+            heights: [0.13, 2.66],
+        };
+        (wall, slots)
+    };
+    // The first three walls keep off the seam; it runs through the last two,
+    // beside their slots and through one.
+    let mut narrow = layout([0.12, 5.95], 0.74, FRAC_PI_2, 4, 0.27);
+    for slot in &mut narrow.1 {
+        slot.heights = [0.8, 0.801];
+    }
+    let layouts = [
+        narrow,
+        layout([0.12, 5.95], 0.5, 1.1, 5, 0.6),
+        layout([0.12, 5.95], 1.0, 0.0, 1, 4.1),
+        layout([5.0, 7.5], 5.2, 1.4, 2, 0.6),
+        layout([1.0, 6.9], 1.4, 2.4, 3, 0.55),
+    ];
+    let periods = [0.01, 1.0, 4.0, TAU, 7.0, 25.2, 100.0, 12_539.3];
+    for (layout, (wall, slots)) in layouts.iter().enumerate() {
+        let want = wall.area() - slots.iter().map(|slot| slot.area()).sum::<f64>();
+        for chart in periods.iter().flat_map(|&p| [(p, false), (p, true)]) {
+            let mut topo = Topology::new();
+            let face = face(&mut topo, chart, *wall, slots);
+            let adaptive = |adaptive_eps: f64, max_depth: usize| {
+                let options = PropertiesOptions {
+                    gauss_order: 8,
+                    adaptive_eps,
+                    max_depth,
+                };
+                integrate_face_with_options(&topo, face, &options)
+            };
+            let fixed = integrate_face(&topo, face, 8);
+            for (what, read) in [
+                ("fixed", fixed),
+                ("adaptive", adaptive(1e-6, 8)),
+                ("fine", adaptive(1e-11, 12)),
+            ] {
+                let what = format!("layout {layout}, chart {chart:?}, {what}");
+                let read = read.unwrap_or_else(|error| unreachable!("{what}: {error}"));
+                let off = (read.area - want).abs();
+                assert!(off < 1e-8, "{what}: {} for {want}", read.area);
+                let off = (read.volume - want * RADIUS / 3.0).abs();
+                assert!(off < 1e-8, "{what}: volume {}", read.volume);
+            }
+            let area = integrate_face_area(&topo, face, 8).unwrap();
+            assert!((area - want).abs() < 1e-8, "chart {chart:?}: {area}");
+        }
+    }
+}
