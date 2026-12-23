@@ -83,7 +83,7 @@ fn face_area_by_its_loops(
 }
 
 /// The areas of all `faces` of one body, whose faces lie left of their loops as
-/// `untold` says where the body itself does not tell.
+/// `untold` says where neither their own lump nor another tells otherwise.
 fn body_face_areas(
     topo: &Topology,
     faces: &[FaceId],
@@ -117,7 +117,11 @@ fn on_its_side(
         return Ok(area);
     };
     let left = match body {
-        Some((body, untold)) => body.told_left(topo, face_id)?.or(untold),
+        Some((body, untold)) => match (body.told_left(topo, face_id)?, untold) {
+            // What another lump says is reason enough not to take it as said.
+            (None, Some(left)) if body.winds_left(topo, face_id)? == left => Some(left),
+            (told, _) => told,
+        },
         // `area` is the lesser side already.
         None if on_the_left < half * (1.0 + 1e-12) => None,
         None => lone_face_told_left(topo, face_id)?,

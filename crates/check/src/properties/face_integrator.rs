@@ -1079,8 +1079,8 @@ pub fn ball_area_left_of_loop(topo: &Topology, face_id: FaceId) -> Result<Option
     boundary_area::ball_area_left_of_loop(topo, face_id)
 }
 
-/// Whether a face of a cylinder, a cone or a ring torus lies left of its stored
-/// loops looking down its surface's normal; `None` where that is not clear.
+/// Whether a face of a cylinder or a cone lies left of its stored loops looking
+/// down its surface's normal; `None` where that is not clear.
 pub(crate) fn wall_lies_left(topo: &Topology, face_id: FaceId) -> Result<Option<bool>, CheckError> {
     boundary_area::wall_lies_left(topo, face_id)
 }

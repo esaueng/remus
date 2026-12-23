@@ -214,17 +214,14 @@ pub(super) fn ball_area_left_of_loop(
     Ok(Some(area).filter(|area| area.is_finite()))
 }
 
-/// Whether a face of a cylinder, a cone or a ring torus lies left of its
-/// stored loops looking down its surface's normal: `−∮ G du` over all of them
-/// is its area where it does, and as much less than nothing where it lies on
-/// their right. `None` for any other face, where the reduction does not
-/// qualify or the two readings of the area differ, and below a cone's apex.
+/// Whether a face of a cylinder or a cone lies left of its stored loops looking
+/// down its surface's normal: `−∮ G du` over all of them is its area where it
+/// does, and as much less than nothing where it lies on their right. `None` for
+/// any other face, where the reduction does not qualify or the two readings of
+/// the area differ, and below a cone's apex.
 ///
-/// A ring closes on itself both ways, so two rims round it bound the rest of
-/// the ring as well as the band between them, and the answer is `None` where a
-/// loop goes round it, with a slit or without. A band closed along its seam and
-/// a sector of one have loops that come back without a turn, and are the
-/// patches inside those.
+/// A ring closes on itself both ways, so its loops bound the rest of the ring
+/// as well as the face, and tell no side.
 ///
 /// # Errors
 ///
@@ -233,18 +230,14 @@ pub(super) fn wall_lies_left(topo: &Topology, face_id: FaceId) -> Result<Option<
     let axis = match topo.face(face_id)?.surface() {
         FaceSurface::Cylinder(wall) => wall.axis(),
         FaceSurface::Cone(wall) => wall.axis(),
-        FaceSurface::Torus(ring) => ring.z_axis(),
-        FaceSurface::Plane { .. } | FaceSurface::Sphere(_) | FaceSurface::Nurbs(_) => {
-            return Ok(None);
-        }
+        FaceSurface::Plane { .. }
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_)
+        | FaceSurface::Nurbs(_) => return Ok(None),
     };
     let Some((chart, loops)) = loop_terms(topo, face_id)? else {
         return Ok(None);
     };
-    let ring = matches!(chart.kernel, Kernel::Torus { .. });
-    if ring && loops.iter().any(|&(_, turns)| turns != 0.0) {
-        return Ok(None);
-    }
     let left = -loops.iter().map(|&(term, _)| term).sum::<f64>();
     Ok(combine(&chart, &loops)
         .filter(|&area| {

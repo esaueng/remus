@@ -42,6 +42,34 @@ fn exact(topo: &mut Topology, op: BooleanOp, a: SolidId, b: SolidId) -> SolidId 
         .solid
 }
 
+/// `solid` with every loop run the other way, as a solid extruded against its
+/// profile's normal stores them.
+fn wound_the_other_way(topo: &mut Topology, solid: SolidId) -> SolidId {
+    let mut turned = Vec::new();
+    for face in solid_faces(topo, solid).unwrap() {
+        let face = topo.face(face).unwrap().clone();
+        let mut wires = Vec::new();
+        for &wire in std::iter::once(&face.outer_wire()).chain(face.inner_wires()) {
+            let mut uses = topo.wire(wire).unwrap().edges().to_vec();
+            uses.reverse();
+            for used in &mut uses {
+                *used = OrientedEdge::new(used.edge(), !used.is_forward());
+            }
+            wires.push(topo.add_wire(Wire::new(uses, true).unwrap()));
+        }
+        let inner = wires.split_off(1);
+        let mut copy = Face::new(wires[0], inner, face.surface().clone());
+        copy.set_reversed(face.is_reversed());
+        turned.push(topo.add_face(copy));
+    }
+    in_one_shell(topo, turned)
+}
+
+fn in_one_shell(topo: &mut Topology, faces: Vec<FaceId>) -> SolidId {
+    let shell = topo.add_shell(Shell::new(faces).unwrap());
+    topo.add_solid(Solid::new(shell, vec![]))
+}
+
 /// A ball with a rod out of it, or a round hole into it, `tilt` away from its
 /// own axis, and with its faces merged.
 struct Body {
@@ -76,28 +104,8 @@ impl Body {
         faces
     }
 
-    /// Every loop of the body run the other way, as a solid extruded against
-    /// its profile's normal stores them.
     fn wind_the_other_way(&mut self) {
-        let mut turned = Vec::new();
-        for face in solid_faces(&self.topo, self.solid).unwrap() {
-            let face = self.topo.face(face).unwrap().clone();
-            let mut wires = Vec::new();
-            for &wire in std::iter::once(&face.outer_wire()).chain(face.inner_wires()) {
-                let mut uses = self.topo.wire(wire).unwrap().edges().to_vec();
-                uses.reverse();
-                for used in &mut uses {
-                    *used = OrientedEdge::new(used.edge(), !used.is_forward());
-                }
-                wires.push(self.topo.add_wire(Wire::new(uses, true).unwrap()));
-            }
-            let inner = wires.split_off(1);
-            let mut copy = Face::new(wires[0], inner, face.surface().clone());
-            copy.set_reversed(face.is_reversed());
-            turned.push(self.topo.add_face(copy));
-        }
-        let shell = self.topo.add_shell(Shell::new(turned).unwrap());
-        self.solid = self.topo.add_solid(Solid::new(shell, vec![]));
+        self.solid = wound_the_other_way(&mut self.topo, self.solid);
     }
 
     /// The areas in closed form: of the ball's faces, and of all of them. The
@@ -423,15 +431,13 @@ fn capped_body(
         let cap = looped(topo, cap);
         faces.push(topo.add_face(Face::new(cap, vec![], FaceSurface::Sphere(ball))));
     }
-    let shell = topo.add_shell(Shell::new(faces).unwrap());
-    (topo.add_solid(Solid::new(shell, vec![])), walls, area)
+    (in_one_shell(topo, faces), walls, area)
 }
 
 /// A pin between two ball caps, and a bar between two balls most of which are
-/// there: no flat face tells how the loops run, but the wall does. A ring's band
-/// does where its loops come back without a turn round it, closed along a seam
-/// or in sectors; its rims alone, with a slit or without, bound the rest of the
-/// ring as well, and there the loops are taken to run as the kernel's do.
+/// there: no flat face tells how the loops run, but the wall does. The loops of
+/// a ring's band bound the rest of the ring as well, and there they are taken to
+/// run as the kernel's do.
 #[test]
 fn ball_ends_of_a_pin_are_on_their_own_side_of_its_rims() {
     let parts = [Parts::Seam, Parts::Rims, Parts::Slit, Parts::Sectors];
@@ -439,7 +445,8 @@ fn ball_ends_of_a_pin_are_on_their_own_side_of_its_rims() {
         .iter()
         .flat_map(|&parts| [Wall::Bulge(parts), Wall::Waist(parts)]);
     for wall in walls.chain([Wall::Straight]) {
-        let (told, slit) = match wall {
+        let told = wall == Wall::Straight;
+        let (closed, slit) = match wall {
             Wall::Straight => (true, false),
             Wall::Bulge(parts) | Wall::Waist(parts) => (
                 matches!(parts, Parts::Seam | Parts::Sectors),
@@ -463,7 +470,7 @@ fn ball_ends_of_a_pin_are_on_their_own_side_of_its_rims() {
                 .sum();
             // Without a seam a band is measured as the rest of its ring where
             // the lesser part is the inner one.
-            assert!(!told || (own - side).abs() < 1e-9 * side, "{what}: {own}");
+            assert!(!closed || (own - side).abs() < 1e-9 * side, "{what}: {own}");
             let got = measure::solid_surface_area(&topo, body, 0.01).unwrap();
             let want = 2.0f64.mul_add(end, own);
             assert!((got - want).abs() < 1e-9 * want, "{what}: {got} for {want}");
@@ -489,23 +496,144 @@ fn ball_ends_of_a_pin_are_on_their_own_side_of_its_rims() {
     }
 }
 
-/// A sheet of one sector of a waist and the greater part of the ball on one of
-/// its arcs is measured with that part, whichever way both run.
+/// Two pins with ball ends in one shell, as joining bodies that do not touch
+/// leaves them: each is read by its own wall, however the other's loops run.
 #[test]
-fn a_sector_of_a_waist_tells_the_ball_on_its_arc() {
-    for turned in [false, true] {
+fn a_pin_is_read_by_its_own_wall_beside_another() {
+    let ways = [false, true];
+    let pairs = ways
+        .iter()
+        .flat_map(|&wide| ways.map(|first| (wide, first)));
+    for (wide, first, second) in
+        pairs.flat_map(|(wide, first)| ways.map(|second| (wide, first, second)))
+    {
         let mut topo = Topology::new();
-        let wall = Wall::Waist(Parts::Sectors);
-        let (body, walls, _) = capped_body(&mut topo, wall, 0.5, true, turned);
-        let ball = solid_faces(&topo, body).unwrap()[walls.len()];
-        let sheet = topo.add_shell(Shell::new(vec![walls[0], ball]).unwrap());
-        topo.set_shell_body_class(sheet, BodyClass::Sheet).unwrap();
-        let own = measure::face_area(&topo, walls[0], 0.01).unwrap();
-        let want = (TAU * BALL).mul_add(BALL + 1.0, own);
-        let got = measure::sheet_surface_area(&topo, sheet, 0.01).unwrap();
+        let mut faces = vec![];
+        let mut side = 0.0;
+        for (turned, at) in [(first, 0.0), (second, 12.0)] {
+            let (pin, _, area) = capped_body(&mut topo, Wall::Straight, 0.5, wide, turned);
+            transform_solid(&mut topo, pin, &Mat4::translation(0.0, at, 0.0)).unwrap();
+            faces.extend(solid_faces(&topo, pin).unwrap());
+            side += area;
+        }
+        let both = in_one_shell(&mut topo, faces);
+        let end = TAU * BALL * if wide { BALL + 1.0 } else { BALL - 1.0 };
+        let want = 4.0f64.mul_add(end, side);
+        let what = format!("wide {wide}, turned {first} and {second}");
+        let got = measure::solid_surface_area(&topo, both, 0.01).unwrap();
+        assert!((got - want).abs() < 1e-9 * want, "{what}: {got} for {want}");
+    }
+}
+
+/// A block says nothing of a body in the same shell that it does not touch: not
+/// of a pin, whose wall tells, nor of a lens of two balls, where nothing does.
+#[test]
+fn a_block_does_not_tell_a_ball_it_does_not_touch() {
+    for (lens, wide, turned) in [
+        (true, false, false),
+        (true, false, true),
+        (false, false, false),
+        (false, false, true),
+        (false, true, false),
+        (false, true, true),
+    ] {
+        let mut topo = Topology::new();
+        let (part, area) = if lens {
+            let [a, b] = [0.0, 0.5].map(|_| primitives::make_sphere(&mut topo, BALL, 32).unwrap());
+            transform_solid(&mut topo, b, &Mat4::translation(2.0, 0.0, 0.0)).unwrap();
+            let lens = exact(&mut topo, BooleanOp::Intersect, a, b);
+            (lens, 2.0 * TAU * BALL * (BALL - 1.0))
+        } else {
+            let (pin, _, side) = capped_body(&mut topo, Wall::Straight, 0.5, wide, false);
+            let end = TAU * BALL * if wide { BALL + 1.0 } else { BALL - 1.0 };
+            (pin, 2.0f64.mul_add(end, side))
+        };
+        let mut block = primitives::make_box(&mut topo, 1.0, 1.0, 1.0).unwrap();
+        transform_solid(&mut topo, block, &Mat4::translation(0.0, 12.0, 0.0)).unwrap();
+        if turned {
+            block = wound_the_other_way(&mut topo, block);
+        }
+        for block_first in [true, false] {
+            let mut order = [part, block];
+            if block_first {
+                order.reverse();
+            }
+            let faces = order
+                .map(|solid| solid_faces(&topo, solid).unwrap())
+                .concat();
+            let both = in_one_shell(&mut topo, faces);
+            let got = measure::solid_surface_area(&topo, both, 0.01).unwrap();
+            let want = area + 6.0;
+            assert!(
+                (got - want).abs() < 1e-9 * want,
+                "lens {lens}, wide {wide}, turned {turned}, first {block_first}: {got} for {want}"
+            );
+        }
+    }
+}
+
+/// A ball sunk halfway into the outside of a ring, whose one face is the ring
+/// less the hole the ball sits in. The hole's loop bounds what was taken out as
+/// well as what is left, and does not tell which part of the ball is there,
+/// whether the loop goes round the ball's own axis or not.
+#[test]
+fn a_ring_with_one_loop_does_not_tell_a_ball_in_it() {
+    let (major, minor, small) = (3.0, 1.0, 0.7);
+    let mut topo = Topology::new();
+    let ring = primitives::make_torus(&mut topo, major, minor, 32).unwrap();
+    let ball = primitives::make_sphere(&mut topo, small, 32).unwrap();
+    // The ball's own axis along the way out, clear of the rim.
+    let place = Mat4::translation(major + minor, 0.0, 0.0) * Mat4::rotation_y(PI / 2.0);
+    transform_solid(&mut topo, ball, &place).unwrap();
+    let joined = exact(&mut topo, BooleanOp::Fuse, ring, ball);
+    let ring = solid_faces(&topo, joined)
+        .unwrap()
+        .into_iter()
+        .map(|face| topo.face(face).unwrap().clone())
+        .find(|face| matches!(face.surface(), FaceSurface::Torus(_)))
+        .unwrap();
+    assert_eq!(ring.inner_wires().len(), 1);
+    let hole = ring.inner_wires()[0];
+    let mut rim = topo.wire(hole).unwrap().edges().to_vec();
+    rim.reverse();
+    for used in &mut rim {
+        *used = OrientedEdge::new(used.edge(), !used.is_forward());
+    }
+    let rim = topo.add_wire(Wire::new(rim, true).unwrap());
+    let rest = topo.add_face(Face::new(hole, vec![], ring.surface().clone()));
+    let own = measure::face_area(&topo, rest, 0.01).unwrap();
+
+    // At each angle round the way out, how far from it the ball meets the ring.
+    let depth = |cos: f64, about: f64| {
+        let sin = cos.mul_add(-cos, 1.0).sqrt();
+        let x = small.mul_add(cos, major + minor);
+        let y = small * sin * about.cos();
+        (x.hypot(y) - major).hypot(small * sin * about.sin()) - minor
+    };
+    let steps = 256;
+    let shown = (0..steps).map(|k| {
+        let about = TAU * f64::from(k) / f64::from(steps);
+        let (mut under, mut over) = (-1.0, 1.0);
+        for _ in 0..60 {
+            let cos = 0.5 * (under + over);
+            if depth(cos, about) < 0.0 {
+                under = cos;
+            } else {
+                over = cos;
+            }
+        }
+        (1.0 - under) * small * small
+    });
+    let want = shown.sum::<f64>() * TAU / f64::from(steps);
+    for axis in [Vec3::new(0.0, 0.0, 1.0), Vec3::new(1.0, 0.0, 0.0)] {
+        let middle = Point3::new(major + minor, 0.0, 0.0);
+        let ball = SphericalSurface::with_axis(middle, small, axis).unwrap();
+        let ball = topo.add_face(Face::new(rim, vec![], FaceSurface::Sphere(ball)));
+        let body = in_one_shell(&mut topo, vec![rest, ball]);
+        let got = measure::solid_surface_area(&topo, body, 0.01).unwrap() - own;
         assert!(
-            (got - want).abs() < 1e-9 * want,
-            "turned {turned}: {got} for {want}"
+            (got - want).abs() < 1e-6 * want,
+            "{axis:?}: {got} for {want}"
         );
     }
 }
