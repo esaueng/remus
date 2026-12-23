@@ -1,7 +1,8 @@
-//! The curves a plane cuts from the analytic carriers, each ordered by a
+//! The curves a plane cuts from the carriers, each ordered by a
 //! key along it, so that a trim's crossings divide it into stretches.
 
 use std::f64::consts::{FRAC_PI_2, PI};
+use std::rc::Rc;
 
 use remus_math::surfaces::{ConicalSurface, CylindricalSurface, SphericalSurface, ToroidalSurface};
 
@@ -9,6 +10,7 @@ use super::super::analytic::half_torus::{Arc, Chart, Event};
 use super::super::{Point3, Result, TAU, Vec3, unsupported};
 use super::Plane;
 use super::piece::{Conic, Seg};
+use super::sweep::{Rail, Sweep};
 
 fn tangent_cut() -> crate::OperationsError {
     unsupported("cutting plane touches a section carrier")
@@ -112,6 +114,8 @@ pub(super) enum Kind {
     Loop(Chart, [Event; 2]),
     /// One of two torus loops winding the tube, by the sign of its ordinate.
     Winding(Chart, f64),
+    /// A spline wall's profile, moved along the wall onto the plane.
+    Sweep(Rail),
 }
 
 pub(super) struct Branch {
@@ -152,6 +156,7 @@ impl Branch {
                         .flat_map(|v| [-1., 1.].map(|sign| chart.at(v, sign))),
                 )
                 .collect(),
+            Kind::Sweep(rail) => rail.flats(n),
         };
         // A torus section has no point at some tube angles.
         let found = |p: &Point3| p.0.into_iter().all(f64::is_finite);
@@ -173,6 +178,7 @@ impl Branch {
             Kind::Line | Kind::Apex(_) | Kind::Open(..) => None,
             Kind::Closed(_) | Kind::Winding(..) => Some(TAU),
             Kind::Loop(_, [a, b]) => Some(2. * (b.v - a.v)),
+            Kind::Sweep(rail) => rail.period(),
         }
     }
 
@@ -180,7 +186,7 @@ impl Branch {
     /// on a sibling.
     pub fn holds(&self, p: Point3) -> bool {
         match &self.kind {
-            Kind::Line | Kind::Apex(_) | Kind::Open(..) | Kind::Closed(_) => true,
+            Kind::Line | Kind::Apex(_) | Kind::Open(..) | Kind::Closed(_) | Kind::Sweep(_) => true,
             Kind::Loop(chart, [a, b]) => {
                 let (v, _) = chart.locate(p);
                 (v - a.v).rem_euclid(TAU) <= b.v - a.v
@@ -204,6 +210,7 @@ impl Branch {
                     2. * (b.v - a.v) - step
                 }
             }
+            Kind::Sweep(rail) => rail.key(p),
         }
     }
 
@@ -216,17 +223,19 @@ impl Branch {
                 d.dot(frame.x).hypot(d.dot(frame.y))
             }
             Kind::Loop(chart, _) | Kind::Winding(chart, _) => chart.tube(),
+            Kind::Sweep(rail) => 0.5 * rail.direction(p).length(),
         }
     }
 
     /// Whether the key can be read at `p`: beside a fold of a torus section
-    /// two points can share it.
+    /// two points can share it, and a profile can meet itself.
     pub fn resolves(&self, p: Point3) -> bool {
         match &self.kind {
             Kind::Line | Kind::Apex(_) | Kind::Open(..) | Kind::Closed(_) => true,
             Kind::Loop(chart, _) | Kind::Winding(chart, _) => {
                 chart.locate(p).1.abs() > 1e-6 * chart.tube()
             }
+            Kind::Sweep(rail) => rail.resolves(p),
         }
     }
 
@@ -240,6 +249,7 @@ impl Branch {
                 let (v, y) = chart.locate(p);
                 chart.direction(v, y.signum()) * y.signum()
             }
+            Kind::Sweep(rail) => rail.direction(p),
         }
     }
 
@@ -257,6 +267,7 @@ impl Branch {
                         let v = a.v + (b.v - a.v) * 0.5 * (1. - angle.cos());
                         Some(chart.at(v, angle.sin().signum()))
                     }
+                    Kind::Sweep(rail) => rail.period().map(|_| rail.along(t)),
                 }
             })
             .collect()
@@ -288,6 +299,7 @@ impl Branch {
                 torus(chart, *a, *b, 1., false),
                 torus(chart, *a, *b, -1., true),
             ]),
+            Kind::Sweep(rail) => rail.whole(),
         }
     }
 
@@ -369,6 +381,7 @@ impl Branch {
                     }
                 })
             }
+            Kind::Sweep(rail) => rail.between(a, b),
         }
     }
 }
@@ -397,6 +410,17 @@ fn closed(frame: Frame, blur: f64) -> Branch {
         along: frame.x,
         kind: Kind::Closed(frame),
     }
+}
+
+/// The curve a plane cuts from a spline wall, `None` for a plane along it.
+pub(super) fn sweep(cut: &Plane, wall: &Rc<Sweep>) -> Option<Branch> {
+    let rail = Rail::new(cut, wall)?;
+    Some(Branch {
+        origin: cut.base,
+        along: cut.normal,
+        blur: rail.blur(cut),
+        kind: Kind::Sweep(rail),
+    })
 }
 
 /// The line a plane cuts from a planar face, running along `n × m`.
@@ -628,7 +652,11 @@ pub(super) fn nearest(branches: &[Branch], p: Point3) -> Option<usize> {
         let d = match &branch.kind {
             Kind::Line => (p - branch.origin).cross(branch.along).length(),
             Kind::Closed(frame) => (p - frame.at(frame.angle(p))).length(),
-            Kind::Apex(_) | Kind::Open(..) | Kind::Loop(..) | Kind::Winding(..) => 0.,
+            Kind::Apex(_)
+            | Kind::Open(..)
+            | Kind::Loop(..)
+            | Kind::Winding(..)
+            | Kind::Sweep(_) => 0.,
         };
         if best.is_none_or(|(_, e)| d < e) {
             best = Some((i, d));

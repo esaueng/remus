@@ -825,6 +825,25 @@ mod tests {
         }
     }
 
+    /// This reader refuses the cut. The general trace that is asked next may
+    /// read what is stored within its tolerances: it refuses too, or has the
+    /// area of the body it was made from to `within`.
+    pub(super) fn declined(
+        t: &Topology,
+        id: SolidId,
+        o: Point3,
+        n: Vec3,
+        (expected, within): (f64, f64),
+    ) {
+        let own = Cut::new(o, n).unwrap().recognised_area(t, id);
+        let refused = |e| matches!(e, crate::OperationsError::Unsupported { .. });
+        assert!(own.is_err_and(refused));
+        match solid_section_area(t, id, o, n) {
+            Ok(area) => assert!((area - expected).abs() < within, "{area} vs {expected}"),
+            Err(e) => assert!(refused(e)),
+        }
+    }
+
     #[test]
     fn rotated_lens_clips_one_or_both_caps() {
         for (o, x, z) in [
@@ -845,7 +864,13 @@ mod tests {
             check(&t, id, o + z * (-0.75), z - y, 2_f64.sqrt() / 6.);
             check(&t, id, o + z * 3., z, 0.);
             assert!(solid_section_area(&t, id, o, x).is_err());
-            assert!(solid_section_curves(&t, id, o + z, z, 0.01).is_err());
+            // Area only; the general trace has the outline.
+            let own = Cut::new(o + z, z).unwrap();
+            assert!(own.recognised_curves(&t, id, 0.01).is_err());
+            let outline = solid_section_curves(&t, id, o + z, z, 1e-5).unwrap();
+            let chords = outline.iter().flat_map(|c| c.windows(2));
+            let twice: f64 = chords.map(|w| (w[0] - o).cross(w[1] - o).dot(z)).sum();
+            assert!((twice.abs() / 2. - 8. / 3.).abs() < 1e-4, "{twice}");
         }
     }
 
@@ -926,7 +951,7 @@ mod tests {
     #[test]
     fn rejects_rational_trim_and_altered_wall_or_rim() {
         let (t, id) = lens(O, X, Z, 1. + 1e-9);
-        assert!(solid_section_area(&t, id, O + Z, Z).is_err());
+        declined(&t, id, O + Z, Z, (8. / 3., 1e-8));
         check(&t, id, O + Z * 4., Z, 0.);
         for mutation in 0..3 {
             let (mut t, id) = lens(O, X, Z, 1.);
@@ -967,7 +992,7 @@ mod tests {
                     edge.set_trim(Some((u, v)));
                 }
             }
-            assert!(solid_section_area(&t, id, O + Z, Z).is_err());
+            declined(&t, id, O + Z, Z, (8. / 3., 1e-8));
         }
     }
 }

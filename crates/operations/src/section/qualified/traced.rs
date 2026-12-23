@@ -4,10 +4,11 @@
 //! A node is a point where an edge crosses the plane. Every crossing is
 //! isolated (`roots`), and the side of the plane each end vertex is on fixes
 //! how many there are and which way each one goes. On every face the plane's
-//! curve is known in closed form, or as a torus chart (`branch`), and the
-//! face's nodes cut it into stretches. A face lies on the left of its
-//! boundary, so whether an edge rises or falls through the plane says which
-//! side of the node the face is on; no angle is compared. Nodes along a curve
+//! curve is known in closed form, as a torus chart, or as a spline wall's
+//! profile moved along the wall (`branch`, `sweep`), and the face's nodes cut
+//! it into stretches. A face lies on the left of its boundary, so whether an
+//! edge rises or falls through the plane says which side of the node the face
+//! is on; no angle is compared. Nodes along a curve
 //! must alternate between entering and leaving. The two faces of an edge read
 //! its node opposite ways, so the stretches close into loops by construction,
 //! with the material on their left, and the area is the sum of the signed
@@ -28,6 +29,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use remus_math::surfaces::CylindricalSurface;
 use remus_topology::edge::EdgeId;
@@ -42,12 +44,14 @@ use super::{
 mod branch;
 mod piece;
 mod roots;
+mod sweep;
 #[cfg(test)]
 mod tests;
 
 use branch::Branch;
 use piece::Seg;
 use roots::{Crossings, Ends};
+use sweep::Sweep;
 
 /// The boundary samples read to place the stretches of one section.
 const MAX_WORK: usize = 1 << 26;
@@ -101,6 +105,8 @@ struct Patch<'a> {
     stored: &'a FaceSurface,
     /// The same, a cylinder's origin moved along its axis to the face.
     surface: Cow<'a, FaceSurface>,
+    /// What a spline carrier sweeps, if it is a straight sweep.
+    wall: Option<Rc<Sweep>>,
     faces: Vec<FaceId>,
     /// Whether the material normal is opposite to the carrier's.
     reversed: bool,
@@ -300,8 +306,17 @@ impl<'a> Body<'a> {
                 let patch = if let Some(patch) = known {
                     patch
                 } else {
+                    let wall = match face.surface() {
+                        FaceSurface::Nurbs(s) => Sweep::read(s).map(Rc::new),
+                        FaceSurface::Plane { .. }
+                        | FaceSurface::Cylinder(_)
+                        | FaceSurface::Cone(_)
+                        | FaceSurface::Sphere(_)
+                        | FaceSurface::Torus(_) => None,
+                    };
                     patches.push(Patch {
                         stored: face.surface(),
+                        wall,
                         surface: beside(topo, face.outer_wire(), face.surface())?,
                         faces: Vec::new(),
                         reversed: face.is_reversed(),
@@ -420,8 +435,8 @@ impl<'a> Body<'a> {
                 .collect::<Vec<_>>();
             for (p, t, rises) in crossings {
                 let tangent = edge.curve().tangent_with_endpoints(t, points[0], points[1]);
-                let surfaces = [0, 1].map(|i| &*self.patches[pair[i].patch].surface);
-                nodes.push(self.node(p, tangent, surfaces)?);
+                let patches = [0, 1].map(|i| &self.patches[pair[i].patch]);
+                nodes.push(self.node(p, tangent, patches)?);
                 for side in pair {
                     // The patch is left of its boundary. Along n × m it is
                     // entered where that boundary falls through the plane.
@@ -439,13 +454,13 @@ impl<'a> Body<'a> {
     /// imported edge only runs near them. Where the carriers meet at a
     /// grazing angle the edge's own point stands, with its distance to them
     /// as its error.
-    fn node(&self, start: Point3, tangent: Vec3, surfaces: [&FaceSurface; 2]) -> Result<Node> {
+    fn node(&self, start: Point3, tangent: Vec3, patches: [&Patch<'_>; 2]) -> Result<Node> {
         let lost = || unsupported("section edge off its faces");
         let n = self.plane.normal;
         let read = |p: Point3| -> Option<[(f64, Vec3); 2]> {
             Some([
-                distance_and_normal(surfaces[0], p)?,
-                distance_and_normal(surfaces[1], p)?,
+                patches[0].distance_and_normal(p)?,
+                patches[1].distance_and_normal(p)?,
             ])
         };
         let start = start - n * self.plane.height(start);
@@ -459,7 +474,7 @@ impl<'a> Body<'a> {
         let edge_error = (off + 4. * noise) / slope;
         let turn = first[0].1.cross(first[1].1);
         let det = turn.dot(n).abs();
-        let radius = bend(surfaces[0], start).min(bend(surfaces[1], start));
+        let radius = patches[0].bend(start).min(patches[1].bend(start));
         let limit = 16. * (off + 4. * noise) / det;
         if turn.length() > 1e-6 && limit <= 0.1 * slope * radius {
             let mut p = start;
@@ -584,8 +599,8 @@ fn measure(
     for (&id, pair) in edges {
         let edge = topo.edge(id)?;
         if pair[0].patch != pair[1].patch {
-            let surfaces = [0, 1].map(|i| &*patches[pair[i].patch].surface);
-            let stray = 4. * stray(topo, id, surfaces, size)?;
+            let patches = [0, 1].map(|i| &patches[pair[i].patch]);
+            let stray = 4. * stray(topo, id, patches, size)?;
             for v in [edge.start(), edge.end()] {
                 let entry = gaps.entry(v).or_default();
                 *entry = entry.max(stray);
@@ -603,11 +618,11 @@ fn measure(
 }
 
 /// How far an edge runs from its two carriers, over samples of it.
-fn stray(topo: &Topology, id: EdgeId, surfaces: [&FaceSurface; 2], size: f64) -> Result<f64> {
+fn stray(topo: &Topology, id: EdgeId, patches: [&Patch<'_>; 2], size: f64) -> Result<f64> {
     let mut worst = 0_f64;
     for (_, p) in edge_samples(topo, id, 8)? {
-        for surface in surfaces {
-            if let Some((d, _)) = distance_and_normal(surface, p) {
+        for patch in patches {
+            if let Some((d, _)) = patch.distance_and_normal(p) {
                 worst = worst.max(d.abs());
             }
         }
@@ -664,8 +679,22 @@ impl Patch<'_> {
         if self.reversed { -normal } else { normal }
     }
 
+    fn distance_and_normal(&self, p: Point3) -> Option<(f64, Vec3)> {
+        match &self.wall {
+            Some(wall) => wall.distance_and_normal(p),
+            None => distance_and_normal(&self.surface, p),
+        }
+    }
+
+    fn bend(&self, p: Point3) -> f64 {
+        match &self.wall {
+            Some(wall) => wall.bend(p),
+            None => bend(&self.surface, p),
+        }
+    }
+
     fn normal(&self, p: Point3) -> Result<Vec3> {
-        distance_and_normal(&self.surface, p)
+        self.distance_and_normal(p)
             .map(|(_, n)| self.outward(n))
             .ok_or_else(|| unsupported("unresolved section face normal"))
     }
@@ -725,20 +754,23 @@ impl Patch<'_> {
             }
             FaceSurface::Nurbs(s) => {
                 // Clear of the plane if its control net is.
-                let mut sides = [false; 2];
+                let (mut sides, mut clear) = ([false; 2], self.nodes.is_empty());
                 for (row, weights) in s.control_points().iter().zip(s.weights()) {
                     for (p, w) in row.iter().zip(weights) {
                         let h = cut.height(*p);
-                        if !(*w > 0. && h.abs() > cut.band_at(*p) + Tolerance::new().linear) {
-                            return Err(unsupported("section of a freeform face"));
-                        }
+                        clear &= *w > 0. && h.abs() > cut.band_at(*p) + Tolerance::new().linear;
                         sides[usize::from(h > 0.)] = true;
                     }
                 }
-                if sides == [true, true] || !self.nodes.is_empty() {
-                    return Err(unsupported("section of a freeform face"));
+                if clear && sides != [true, true] {
+                    Vec::new()
+                } else {
+                    let wall = self.wall.as_ref();
+                    vec![
+                        wall.and_then(|wall| branch::sweep(cut, wall))
+                            .ok_or_else(|| unsupported("section of a freeform face"))?,
+                    ]
                 }
-                Vec::new()
             }
         })
     }
@@ -768,9 +800,10 @@ struct Rim<'a> {
 }
 
 /// Membership of points of the carrier on a patch, from the boundary point
-/// nearest to them. On every carrier here the points within a distance of a
+/// nearest to them. On an analytic carrier the points within a distance of a
 /// given one are connected, so no boundary lies between the two, and the side
-/// of the boundary the point is on there is its side.
+/// of the boundary the point is on there is its side. A spline wall can fold
+/// back beside itself: what lies across a fold tells nothing.
 struct Rims<'a, 'p> {
     patch: &'p Patch<'a>,
     edges: Vec<Rim<'a>>,
@@ -857,6 +890,14 @@ impl<'a, 'p> Rims<'a, 'p> {
                 continue;
             }
             let q = rim.at(t);
+            if self
+                .patch
+                .wall
+                .as_ref()
+                .is_some_and(|wall| !wall.joins(p, q))
+            {
+                return None;
+            }
             let tangent = rim
                 .curve
                 .tangent_with_endpoints(t, rim.ends[0], rim.ends[1]);
@@ -1085,9 +1126,10 @@ impl<'b> Tracer<'b, '_> {
         if let Some(ends) = ends {
             // An end that moves turns the stretch about the other.
             total.area += ends.map(|i| self.nodes[i].error).iter().sum::<f64>() * 0.5 * length;
-        } else if let Some(arc @ Seg::Conic(_)) = segs.first() {
-            // The joints of a whole conic round along the plane. A torus loop
-            // is read from its centre, where what its joints round by cancels.
+        } else if let Some(arc @ (Seg::Conic(_) | Seg::Spline(_))) = segs.first() {
+            // The joints of a whole conic or profile round along the plane. A
+            // torus loop is read from its centre, where what its joints round
+            // by cancels.
             let p = arc.start().0.into_iter().zip(self.normal.0);
             let flat = p.map(|(x, n)| x * x * (1. - n * n).max(0.)).sum::<f64>();
             total.area += f64::EPSILON * flat.sqrt() * length;
