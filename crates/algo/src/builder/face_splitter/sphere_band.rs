@@ -1,7 +1,9 @@
 //! A point inside a ball face that has holes, for the classifier to ask about.
 
+use remus_math::compact_sort::CompactSort;
 use remus_math::surfaces::SphericalSurface;
 use remus_math::vec::{Point2, Point3, Vec3};
+use remus_topology::edge::EdgeCurve;
 use remus_topology::face::FaceSurface;
 
 use super::super::classify_2d::point_in_polygon_2d;
@@ -10,7 +12,8 @@ use super::super::plane_frame::PlaneFrame;
 use super::super::split_types::{OrientedPCurveEdge, SplitSubFace};
 
 /// A point of a ball face with holes, as far from its loops as a search over
-/// the ball finds, or `None` where no point tried is clear of them.
+/// the ball finds, or `None` where no point tried is clear of them. As many
+/// points are tried however many edges the loops have.
 ///
 /// The start of a hole's rim does not tell where the hole lies: a rim leaning
 /// round the ball's pole starts anywhere between its lowest and its highest
@@ -45,7 +48,7 @@ pub(super) fn sphere_band_interior(sub_face: &SplitSubFace) -> Option<Point3> {
             return None;
         }
         let mut best: Option<(f64, Vec3)> = None;
-        for d in ball_lattice(ball).chain(rings[0].halfway_to(&rings[1..])) {
+        for d in points_to_try(ball, &rings) {
             let Some(clear) = clearance(&rings, d) else {
                 continue;
             };
@@ -67,25 +70,23 @@ struct BallRing {
 }
 
 impl BallRing {
-    fn new(ball: &SphericalSurface, wire: &[OrientedPCurveEdge], points: usize) -> Option<Self> {
-        let of_edge = u32::try_from(points.div_ceil(wire.len().max(1)).max(4)).ok()?;
-        let mut ring = Vec::with_capacity(wire.len() * of_edge as usize);
+    /// Points along the loop with less than one part in `points` of a turn from
+    /// each to the next.
+    fn new(ball: &SphericalSurface, wire: &[OrientedPCurveEdge], points: u32) -> Option<Self> {
+        let mut ring = Vec::with_capacity(wire.len());
         for edge in wire {
-            for k in 0..of_edge {
-                let at = evaluate_edge_at_t(
-                    &edge.curve_3d,
-                    edge.start_3d,
-                    edge.end_3d,
-                    edge.traversal_domain(),
-                    f64::from(k) / f64::from(of_edge),
-                );
-                ring.push((at - ball.center()).normalize().ok()?);
-            }
+            follow(ball, edge, points, &mut ring)?;
         }
         let next = ring.iter().cycle().skip(1);
         let step = ring.iter().zip(next).map(|(a, b)| (*b - *a).length());
         let step = step.fold(0.0, f64::max);
         (step > 0.0 && step.is_finite()).then_some(Self { points: ring, step })
+    }
+
+    /// At most `count` of its points, spread along it.
+    fn some(&self, count: usize) -> impl Iterator<Item = Vec3> + '_ {
+        let every = self.points.len().div_ceil(count).max(1);
+        self.points.iter().copied().step_by(every)
     }
 
     /// The distance from `d` to the nearest point.
@@ -100,11 +101,11 @@ impl BallRing {
         self.distance(d) > 0.6 * self.step
     }
 
-    /// The loop as seen from the point of `other` farthest from it, or `None`
-    /// where even that one is too near it.
+    /// The loop as seen from the point of `other` farthest from it among a few,
+    /// or `None` where even that one is too near it.
     fn outline_from(&self, other: &Self) -> Option<BallOutline> {
-        let from = other.points.iter().copied();
-        let from = from.max_by(|a, b| self.distance(*a).total_cmp(&self.distance(*b)))?;
+        let far = other.some(32).map(|p| (self.distance(p), p));
+        let (_, from) = far.max_by(|a, b| a.0.total_cmp(&b.0))?;
         if !self.clears(from) {
             return None;
         }
@@ -120,15 +121,78 @@ impl BallRing {
         }
         Some(outline)
     }
+}
 
-    /// The points halfway from each of this loop's to the nearest of `others`.
-    fn halfway_to<'a>(&'a self, others: &'a [Self]) -> impl Iterator<Item = Vec3> + 'a {
-        self.points.iter().filter_map(move |&p| {
-            let all = others.iter().flat_map(|ring| &ring.points);
-            let near = all.max_by(|a, b| a.dot(p).total_cmp(&b.dot(p)))?;
-            (p + *near).normalize().ok()
-        })
+/// The directions along `edge` from the ball's centre, all but the last, close
+/// enough together that the curve turns by less than one part in `points` of a
+/// turn from each to the next; `None` where it cannot be followed.
+///
+/// It is halved by how it turns, not by its parameter: a spline may run most of
+/// the way round within a sliver of that. No arc between two knots comes back
+/// to where it began.
+fn follow(
+    ball: &SphericalSurface,
+    edge: &OrientedPCurveEdge,
+    points: u32,
+    ring: &mut Vec<Vec3>,
+) -> Option<()> {
+    let (t0, t1) = edge.traversal_domain();
+    let at = |t: f64| {
+        let ends = (edge.start_3d, edge.end_3d);
+        let point = evaluate_edge_at_t(&edge.curve_3d, ends.0, ends.1, (t0, t1), t);
+        (point - ball.center()).normalize().ok()
+    };
+    let mut stops = vec![0.0];
+    if let EdgeCurve::NurbsCurve(curve) = &edge.curve_3d {
+        let inside = curve.knots().iter().map(|knot| (knot - t0) / (t1 - t0));
+        stops.extend(inside.filter(|&t| t > 0.0 && t < 1.0));
+        stops.compact_sort_unstable_by(f64::total_cmp);
+        stops.dedup();
     }
+    stops.push(1.0);
+    // Two chords of an arc that turns by `x` are longer than the one across
+    // them by `x²/32` of it.
+    let most = (std::f64::consts::TAU / f64::from(points)).powi(2) / 32.0;
+    let mut start = at(0.0)?;
+    let mut left: Vec<(f64, f64, Vec3)> = Vec::new();
+    for ends in stops.windows(2) {
+        left.push((ends[0], ends[1], at(ends[1])?));
+        while let Some((from, to, end)) = left.pop() {
+            let half = 0.5 * (from + to);
+            let middle = at(half)?;
+            let (across, first, second) = (
+                (end - start).length(),
+                (middle - start).length(),
+                (end - middle).length(),
+            );
+            let straight =
+                first + second <= (1.0 + 1.1 * most) * across && first.max(second) <= 0.75 * across;
+            if straight || first + second <= 1e-6 {
+                ring.push(start);
+                start = end;
+            } else if half > from && half < to && left.len() < 64 {
+                left.push((half, to, end));
+                left.push((from, half, middle));
+            } else {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
+/// Directions to look for a point of the face in: spread over the ball, and for
+/// a narrow face halfway from some points of its outer loop to its holes.
+fn points_to_try<'a>(
+    ball: &SphericalSurface,
+    rings: &'a [BallRing],
+) -> impl Iterator<Item = Vec3> + 'a {
+    let halfway = rings[0].some(64).filter_map(|p| {
+        let all = rings[1..].iter().flat_map(|ring| &ring.points);
+        let near = all.max_by(|a, b| a.dot(p).total_cmp(&b.dot(p)))?;
+        (p + *near).normalize().ok()
+    });
+    ball_lattice(ball).chain(halfway)
 }
 
 /// A loop projected from a point of the ball onto the plane square to it: it
@@ -169,7 +233,7 @@ fn clearance(rings: &[BallRing], d: Vec3) -> Option<f64> {
 }
 
 /// Directions spread evenly over a ball.
-fn ball_lattice(ball: &SphericalSurface) -> impl Iterator<Item = Vec3> {
+fn ball_lattice(ball: &SphericalSurface) -> impl Iterator<Item = Vec3> + use<> {
     const POINTS: u32 = 128;
     let golden = std::f64::consts::PI * (3.0 - 5.0_f64.sqrt());
     let (x, y, z) = (ball.x_axis(), ball.y_axis(), ball.z_axis());
@@ -189,9 +253,9 @@ mod tests {
 
     use remus_math::curves::Circle3D;
     use remus_math::curves2d::{Curve2D, Line2D};
+    use remus_math::nurbs::curve::NurbsCurve;
     use remus_math::vec::Vec2;
     use remus_topology::Topology;
-    use remus_topology::edge::EdgeCurve;
 
     use super::*;
     use crate::ds::Rank;
@@ -231,10 +295,13 @@ mod tests {
         wire
     }
 
+    fn ball() -> SphericalSurface {
+        SphericalSurface::new(Point3::new(1.0, 2.0, 3.0), RADIUS).unwrap()
+    }
+
     fn band(outer: Vec<OrientedPCurveEdge>, holes: Vec<Vec<OrientedPCurveEdge>>) -> SplitSubFace {
-        let ball = SphericalSurface::new(Point3::new(1.0, 2.0, 3.0), RADIUS).unwrap();
         SplitSubFace {
-            surface: FaceSurface::Sphere(ball),
+            surface: FaceSurface::Sphere(ball()),
             outer_wire: outer,
             inner_wires: holes,
             reversed: false,
@@ -302,6 +369,69 @@ mod tests {
         let point = sphere_band_interior(&face).unwrap();
         assert!(off(point, 4.2) > 0.6);
         assert!(holes.iter().all(|&polar| off(point, polar) > 0.55));
+    }
+
+    /// The same rim as one spline of four quarters, all but the first of them
+    /// within a sliver of its parameter, or each quarter crowded into one end of
+    /// its own by its weights.
+    fn spline_rim(height: f64, knots: [f64; 3], heavy: f64, back: bool) -> Vec<OrientedPCurveEdge> {
+        let out = RADIUS.mul_add(RADIUS, -(height * height)).sqrt();
+        let corners = [(1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (-1.0, 1.0)];
+        let poles = (0..9_usize).map(|k| {
+            let (x, y) = corners[k % 4];
+            let out = if k % 8 < 4 { out } else { -out };
+            Point3::new(1.0 + out * x, 2.0 + out * y, 3.0 + height)
+        });
+        let weights = (0..9_usize).map(|k| match k % 4 {
+            0 => 1.0,
+            2 => heavy,
+            _ => (0.5 * heavy).sqrt(),
+        });
+        let inner = knots.map(|t| [t; 2]).concat();
+        let knots = [vec![0.0; 3], inner, vec![1.0; 3]].concat();
+        let curve = NurbsCurve::new(2, knots, poles.collect(), weights.collect()).unwrap();
+        let mut wire = rim(0.0, (height / RADIUS).acos(), 0.0, 1, !back);
+        wire[0].curve_3d = EdgeCurve::NurbsCurve(curve);
+        wire[0].trim = Some((0.0, 1.0));
+        wire
+    }
+
+    /// Points evenly spread in a spline's parameter miss most of such a rim.
+    #[test]
+    fn a_point_is_found_beside_a_rim_crowded_into_a_sliver_of_its_spline() {
+        for knots in [
+            [0.25, 0.5, 0.75],
+            [0.999, 0.9993, 0.9996],
+            [1e-9, 2e-9, 3e-9],
+        ] {
+            for heavy in [1.0, 1e8, 1e-8] {
+                for back in [false, true] {
+                    let hole = spline_rim(3.0, knots, heavy, back);
+                    let ring = BallRing::new(&ball(), &hole, 64).unwrap();
+                    assert!(ring.step < 0.11 && ring.points.len() <= 128);
+                    let face = band(rim(0.0, FRAC_PI_2, 0.3, 1, true), vec![hole]);
+                    let point = sphere_band_interior(&face).unwrap();
+                    let height = point.z() - 3.0;
+                    assert!(height > 0.9 && height < 2.1, "{knots:?} {heavy}: {height}");
+                }
+            }
+        }
+    }
+
+    /// A rim of thousands of edges is read by a point an edge, and no more
+    /// places are tried for it.
+    #[test]
+    fn scaling_the_search_tries_as_many_points_for_a_rim_of_many_edges() {
+        for pieces in [1, 512, 4096] {
+            let rims = [
+                rim(0.0, FRAC_PI_2, 0.0, pieces, true),
+                rim(0.0, 0.9, 0.0, pieces, false),
+            ];
+            let rings = rims.map(|rim| BallRing::new(&ball(), &rim, 64).unwrap());
+            assert!(rings[0].points.len() <= pieces.max(64) as usize);
+            assert!(points_to_try(&ball(), &rings).count() <= 192);
+            assert!(rings[0].some(32).count() <= 32);
+        }
     }
 
     /// Rims that touch, a face with no hole, and one of no ball.
