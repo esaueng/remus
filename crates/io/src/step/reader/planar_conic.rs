@@ -19,35 +19,53 @@ use remus_math::vec::{Point2, Vec2, Vec3};
 use remus_topology::edge::{Edge, EdgeCurve};
 use remus_topology::pcurve::PCurve;
 
+use super::pcurve_uv_tolerance;
+
 /// The use of `edge` that `spline` traces in the plane chart `frame`, in the
 /// edge's own parameter; `None` unless the edge is a circle or an ellipse in
 /// that plane and the spline provably covers the use.
 ///
 /// `declared` is the trim the file states for the spline. It has to be the
-/// use's own arc; an untrimmed spline only has to contain it.
+/// use's own arc; an untrimmed spline only has to contain it. Either way the
+/// spline and the conic both come as close to the use's `vertices` as the
+/// importer asks of any pcurve.
 pub(super) fn exact_use(
     frame: &Frame3,
     edge: &Edge,
     forward: bool,
     spline: &NurbsCurve2D,
     declared: Option<(f64, f64)>,
+    vertices: (Point2, Point2),
 ) -> Option<PCurve> {
     let tolerance = Tolerance::new().linear;
     let conic = ChartConic::of(edge.curve(), frame, tolerance)?;
     let (t0, t1) = edge.strict_domain().ok()?;
     let arc = conic.arc_of(spline, declared, tolerance)?;
-    // No point of the conic moves further than this per radian.
-    let slack = tolerance / conic.major;
-    let covers = if declared.is_some() {
-        arc.is(t0.min(t1), t0.max(t1), slack)
-    } else {
-        arc.contains(t0.min(t1), t0.max(t1), slack)
-    };
-    if !covers {
-        return None;
-    }
+    let (low, high) = (t0.min(t1), t0.max(t1));
     let (from, to) = if forward { (t0, t1) } else { (t1, t0) };
-    conic.pcurve(from, to)
+    let exact = conic.pcurve(from, to)?;
+    let gaps = |ends: (Point2, Point2)| {
+        let gap = |end: Point2, vertex: Point2| {
+            let gap = (end - vertex).length();
+            (gap <= pcurve_uv_tolerance(&[end, vertex])).then_some(gap)
+        };
+        Some(gap(ends.0, vertices.0)?.max(gap(ends.1, vertices.1)?))
+    };
+    let gap = gaps((
+        exact.evaluate(exact.t_start()),
+        exact.evaluate(exact.t_end()),
+    ))?;
+    // No point of the conic moves further than its major axis per radian.
+    let covers = if let Some((first, last)) = declared {
+        let (first, last) = (spline.evaluate(first), spline.evaluate(last));
+        arc.is(low, high, tolerance / conic.major)
+            && (gaps((first, last)).is_some() || gaps((last, first)).is_some())
+    } else {
+        // What separates a vertex from the spline at most.
+        let slack = (tolerance - gap - arc.miss) / conic.major;
+        slack >= 0.0 && arc.contains(low, high, slack)
+    };
+    covers.then_some(exact)
 }
 
 /// A circle or an ellipse in a plane's chart, in the parameter of the edge
@@ -109,7 +127,8 @@ impl ChartConic {
 
     /// The parameters of this conic `spline` runs over between the declared
     /// trim's ends, or over its whole domain; `None` unless every point of
-    /// it is within `tolerance` of the conic.
+    /// it is within `tolerance` of the conic, and it runs one way without a
+    /// jump.
     fn arc_of(
         &self,
         spline: &NurbsCurve2D,
@@ -139,7 +158,9 @@ impl ChartConic {
                 w: weight,
             }
         };
+        let angle = tolerance / self.major;
         let mut arc: Option<TracedArc> = None;
+        let mut reached: Option<Homogeneous> = None;
         for span in 2..poles.len() {
             let (a, b) = (knots[span].max(low), knots[span + 1].min(high));
             if a >= b {
@@ -156,19 +177,28 @@ impl ChartConic {
                 first.toward(second, ratio(span, span + 1, t))
             };
             let piece = [at(a, a), at(a, b), at(b, b)];
-            // A piece of positive weights on the unit circle turns by less
-            // than half a turn, and only one way.
-            if conic_miss(&piece)? * self.major > tolerance {
+            let miss = conic_miss(&piece)? * self.major;
+            let jump = reached.map_or(0.0, |end| end.apart(piece[0]) * self.major);
+            if miss > tolerance || jump > tolerance {
                 return None;
             }
+            reached = Some(piece[2]);
+            // A piece of positive weights on the unit circle turns by less
+            // than half a turn, and one way if its poles do.
             let turn = piece[0].turn_to(piece[2]);
+            let back = |turned: f64| turned * turn.signum() < -angle;
+            if back(piece[0].turn_to(piece[1])) || back(piece[1].turn_to(piece[2])) {
+                return None;
+            }
             arc = Some(match arc {
                 None => TracedArc {
                     start: piece[0].y.atan2(piece[0].x),
                     sweep: turn,
+                    miss,
                 },
                 Some(so_far) if so_far.sweep * turn >= 0.0 => TracedArc {
                     sweep: so_far.sweep + turn,
+                    miss: so_far.miss.max(miss),
                     ..so_far
                 },
                 Some(_) => return None,
@@ -207,6 +237,8 @@ impl ChartConic {
 struct TracedArc {
     start: f64,
     sweep: f64,
+    /// The spline's greatest distance from the conic.
+    miss: f64,
 }
 
 impl TracedArc {
@@ -249,6 +281,11 @@ impl Homogeneous {
     fn polar(self, other: Self) -> f64 {
         self.x
             .mul_add(other.x, self.y.mul_add(other.y, -(self.w * other.w)))
+    }
+
+    /// The distance between the two points.
+    fn apart(self, other: Self) -> f64 {
+        (self.x / self.w - other.x / other.w).hypot(self.y / self.w - other.y / other.w)
     }
 
     fn turn_to(self, other: Self) -> f64 {

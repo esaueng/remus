@@ -9242,15 +9242,8 @@ impl<'a> StepBuilder<'a> {
                 coedge.is_forward(),
                 spline,
                 declared_range,
+                principal,
             )
-            // An edge that only comes near its vertices keeps the checks
-            // below, which hold a pcurve's ends to them.
-            && [(exact.t_start(), principal.0), (exact.t_end(), principal.1)]
-                .into_iter()
-                .all(|(at, vertex)| {
-                    let end = exact.evaluate(at);
-                    (end - vertex).length() <= pcurve_uv_tolerance(&[end, vertex])
-                })
             && let Ok(winding) = winding_of((
                 exact.evaluate(exact.t_start()),
                 exact.evaluate(exact.t_end()),

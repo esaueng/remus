@@ -63,34 +63,16 @@ impl Sheet {
 
     /// One quadratic piece for each of `turns`.
     fn pieces(&self, from: f64, turns: &[f64], lean: f64) -> String {
-        let (mut poles, mut weights) = (vec![self.at(from, 1.0)], vec!["1.".to_string()]);
+        let (mut poles, mut weights) = (vec![self.at(from, 1.0)], vec![1.0]);
         let mut at = from;
         for turn in turns {
             let half = turn / 2.0;
             poles.push(self.at(at + half, 1.0 / half.cos()));
             poles.push(self.at(at + turn, 1.0));
-            weights.extend([format!("{:?}", half.cos() * lean), "1.".into()]);
+            weights.extend([half.cos() * lean, 1.0]);
             at += turn;
         }
-        let mut text = String::new();
-        for (k, (x, y)) in poles.iter().enumerate() {
-            let _ = writeln!(text, "#{} = CARTESIAN_POINT('',({x:?},{y:?}));", 200 + k);
-        }
-        let refs: Vec<_> = (0..poles.len()).map(|k| format!("#{}", 200 + k)).collect();
-        let inner = poles.len() / 2 - 1;
-        let counts = [vec!["3"], vec!["2"; inner], vec!["3"]].concat().join(",");
-        let knots: Vec<_> = (0..=inner + 1).map(|k| format!("{k}.")).collect();
-        let _ = writeln!(
-            text,
-            "#100 = ( BOUNDED_CURVE() B_SPLINE_CURVE(2,({}),.UNSPECIFIED.,.F.,.F.) \
-             B_SPLINE_CURVE_WITH_KNOTS(({counts}),({}),.UNSPECIFIED.) CURVE() \
-             GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_CURVE(({})) \
-             REPRESENTATION_ITEM('') );",
-            refs.join(","),
-            knots.join(","),
-            weights.join(",")
-        );
-        text
+        quadratic(&poles, &weights, 2)
     }
 
     /// The file, with `pcurve` defining `#101`, or `#100` when untrimmed.
@@ -180,6 +162,30 @@ END-ISO-10303-21;
              (PARAMETER_VALUE({to:?})),{sense},.PARAMETER.);\n"
         )
     }
+}
+
+/// The quadratic spline `#100`, each inner knot of which counts `inner`
+/// times: two leave its pieces joined, three do not.
+fn quadratic(poles: &[(f64, f64)], weights: &[f64], inner: usize) -> String {
+    let mut text = String::new();
+    for (k, (x, y)) in poles.iter().enumerate() {
+        let _ = writeln!(text, "#{} = CARTESIAN_POINT('',({x:?},{y:?}));", 200 + k);
+    }
+    let list = |items: Vec<String>| items.join(",");
+    let joints = (poles.len() - 3) / inner;
+    let count = |k: usize| if k == 0 || k > joints { 3 } else { inner };
+    let _ = writeln!(
+        text,
+        "#100 = ( BOUNDED_CURVE() B_SPLINE_CURVE(2,({}),.UNSPECIFIED.,.F.,.F.) \
+         B_SPLINE_CURVE_WITH_KNOTS(({}),({}),.UNSPECIFIED.) CURVE() \
+         GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_CURVE(({})) \
+         REPRESENTATION_ITEM('') );",
+        list((0..poles.len()).map(|k| format!("#{}", 200 + k)).collect()),
+        list((0..=joints + 1).map(|k| count(k).to_string()).collect()),
+        list((0..=joints + 1).map(|k| format!("{k}.")).collect()),
+        list(weights.iter().map(|weight| format!("{weight:?}")).collect())
+    );
+    text
 }
 
 fn import(step: &str) -> (Topology, SolidId) {
@@ -336,6 +342,13 @@ fn a_declared_trim_has_to_be_the_arc() {
         let found = conics(&topo, solid);
         assert_eq!(found[0].0, "spline", "{}", label(&sheet, "the rest"));
         assert!(found[0].1 > 1.0);
+        // Nor is one that runs a whole turn more, to the same vertices.
+        let round = sheet.spline(from, sweep + TAU, 1.0);
+        let pieces = ((sweep + TAU) / (TAU / 3.0) - 1e-9).ceil();
+        let round = Sheet::trimmed(&round, 0.0, pieces, true);
+        let (topo, solid) = import(&sheet.step(&round));
+        let found = conics(&topo, solid);
+        assert_eq!(found[0].0, "spline", "{}", label(&sheet, "a turn more"));
         // Nor is a trim that runs on past the arc's end.
         let beyond = Sheet::trimmed(&whole, 0.0, 3.0, true);
         let refused = read_step(&sheet.step(&beyond), &mut Topology::new()).unwrap_err();
@@ -386,10 +399,13 @@ fn another_curve_through_the_vertices_stays() {
     for sheet in sheets() {
         let (from, sweep) = sheet.arc;
         for lean in [1.0 + 1e-6, 1.0 - 1e-6, 1.1] {
-            let step = sheet.step(&sheet.spline(from, sweep, lean));
-            let (topo, solid) = import(&step);
-            let found = conics(&topo, solid);
-            assert_eq!(found[0].0, "spline", "{}", label(&sheet, "leaning"));
+            let spline = sheet.spline(from, sweep, lean);
+            let pieces = (sweep / (TAU / 3.0) - 1e-9).ceil();
+            for spline in [Sheet::trimmed(&spline, 0.0, pieces, true), spline] {
+                let (topo, solid) = import(&sheet.step(&spline));
+                let found = conics(&topo, solid);
+                assert_eq!(found[0].0, "spline", "{}", label(&sheet, "leaning"));
+            }
         }
     }
 }
@@ -403,6 +419,106 @@ fn a_trace_that_turns_back_stays() {
         let (topo, solid) = import(&sheet.step(&sheet.pieces(from, &turns, 1.0)));
         let found = conics(&topo, solid);
         assert_eq!(found[0].0, "spline", "{}", label(&sheet, "turning back"));
+    }
+}
+
+/// Nor is one that does so within a single piece, by less than a piece of
+/// that length leaves the conic.
+#[test]
+fn a_piece_that_turns_back_stays() {
+    for sheet in sheets() {
+        let (from, sweep) = sheet.arc;
+        let (end, last) = (from + sweep, 5e-5);
+        let half = (sweep - last) / 2.0;
+        // Over half a turn takes another piece, which is not the point here.
+        if sweep > 3.0 {
+            continue;
+        }
+        let poles = [
+            sheet.at(from, 1.0),
+            sheet.at(from + half, 1.0 / half.cos()),
+            sheet.at(end - last, 1.0),
+            sheet.at(end + 3.0 * last, 1.0),
+            sheet.at(end, 1.0),
+        ];
+        let step = sheet.step(&quadratic(&poles, &[1.0, half.cos(), 1.0, 1.0, 1.0], 2));
+        let (topo, solid) = import(&step);
+        let found = conics(&topo, solid);
+        assert_eq!(found[0].0, "spline", "{}", label(&sheet, "a hook"));
+    }
+}
+
+/// Pieces that turn as far as the arc between them, but with a jump, leave
+/// out part of it. A spline that still passes both vertices is read as it is
+/// written.
+#[test]
+fn pieces_that_do_not_join_are_not_the_arc() {
+    for sheet in sheets() {
+        let (from, sweep) = sheet.arc;
+        let half = sweep / 2.0;
+        let piece = |start: f64| {
+            let middle = half / 2.0;
+            [
+                sheet.at(start, 1.0),
+                sheet.at(start + middle, 1.0 / middle.cos()),
+                sheet.at(start + half, 1.0),
+            ]
+        };
+        let weights = [1.0, (half / 2.0).cos(), 1.0].repeat(2);
+        for jump in [0.0, 0.5, PI] {
+            let poles = [piece(from), piece(from + half + jump)].concat();
+            let spline = quadratic(&poles, &weights, 3);
+            for spline in [Sheet::trimmed(&spline, 0.0, 2.0, true), spline] {
+                let step = sheet.step(&spline);
+                if jump == 0.0 {
+                    assert_exact(&step, 1, &label(&sheet, "two pieces"));
+                } else {
+                    let mut topo = Topology::new();
+                    match read_step(&step, &mut topo) {
+                        Ok(solids) => assert_eq!(conics(&topo, solids[0])[0].0, "spline"),
+                        Err(refused) => {
+                            assert!(refused.to_string().contains("PCURVE #46"), "{refused}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The spline's own ends are held to the vertices as those of any pcurve
+/// are: what separates them does not add up from several allowances.
+#[test]
+fn a_spline_that_ends_off_its_vertices_is_refused_as_before() {
+    for sheet in sheets().into_iter().filter(|sheet| sheet.axes.1 > 3.9) {
+        let (from, sweep) = sheet.arc;
+        // 8e-8 mm along the arc, twice that, and 8e-8 mm across it.
+        let (near, wide) = (2e-8, 1.0 + 2e-8);
+        let trimmed = |start: f64, sweep: f64, out: f64| {
+            let spline = Sheet {
+                axes: (4.0 * out, 4.0 * out),
+                ..sheet
+            }
+            .spline(start, sweep, 1.0);
+            let pieces = (sweep / (TAU / 3.0) - 1e-9).ceil();
+            [Sheet::trimmed(&spline, 0.0, pieces, true), spline]
+        };
+        for spline in trimmed(from + near, sweep, 1.0) {
+            let step = sheet.step(&spline);
+            assert_exact(&step, 1, &label(&sheet, "near"));
+        }
+        for spline in trimmed(from + near, sweep - 3.0 * near, 1.0)
+            .into_iter()
+            .chain(trimmed(from + near, sweep, wide))
+            // Neither allowance is used up, but the two together are.
+            .chain(trimmed(from + 2.45e-8, sweep, 1.0 + 1.2e-8))
+        {
+            let refused = read_step(&sheet.step(&spline), &mut Topology::new()).unwrap_err();
+            assert!(refused.to_string().contains("PCURVE #46"), "{refused}");
+        }
+        let [long, _] = trimmed(from + near, sweep + near, 1.0);
+        let refused = read_step(&sheet.step(&long), &mut Topology::new()).unwrap_err();
+        assert!(refused.to_string().contains("declared range"), "{refused}");
     }
 }
 
