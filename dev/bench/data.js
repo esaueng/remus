@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797950547971,
+  "lastUpdate": 1798035946393,
   "repoUrl": "https://github.com/esaueng/remus",
   "entries": {
     "Boolean perf": [
@@ -155731,6 +155731,304 @@ window.BENCHMARK_DATA = {
             "name": "blend_walker/plane_pair_steps",
             "value": 84869,
             "range": "± 649",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Peter",
+            "username": "petertoday",
+            "email": "171875562+petertoday@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "88201257ef6719ac42ebd60d4650915aac4c3bff",
+          "message": "fix(io): take STEP pcurve ends on the side of a spline seam their edge runs on (#2987)\n\n## Change\n\nPart of #2027 (roadmap row B304), after #2981: STEP files whose faces\ncarry pcurves and that Remus refuses to import. This one is about faces\non closed surfaces.\n\n**Problem.**\n\n1. A vertex on the seam of a closed B-spline surface has a UV on each\nside, and its projection gives either. The reader compared a pcurve's\nend with that one, so a face trimmed on the other side missed its\nvertices by the whole domain and was refused, or got a trim that runs\nthe wrong way round.\n2. A seam edge has two pcurves a domain apart, and the standard does not\nsay which of its two uses each is for. The reader hands them out in loop\norder, also where that puts both on the wrong side.\n3. A straight pcurve on a periodic surface was only looked for two turns\neither side of the principal range. A whole circle used backwards from\ntwo turns below ends a turn further down and was refused with an empty\ntrim.\n\n**Now.**\n\n- `closed_spline_sides` moves a seam vertex to the side its use is on.\nThe ends of the trim the file states say so, or those of a spline that\nruns from vertex to vertex. Where neither is known, the use's own edge\nis followed from the vertex to the point where it leaves the seam, as\nclosely as its parameter resolves, and the side is the one the surface\ngoes the shorter way to: a distance, since a parameter may move far\nwhere the surface does not. An edge along the seam lies on both sides\nand is taken where its pcurve starts. Where the surface closes to a\npoint, which its whole way round tells and not only the middle of it,\nevery parameter is the vertex's.\n- `seat_seam_pcurves` exchanges the two pcurves of a seam edge when a\nloop on a B-spline face then has fewer jumps of more than a quarter\ndomain between neighbours. Otherwise the file's order stays. Both are\nalready bound, so the exchange builds nothing and costs none of the\nimport's geometry budget.\n- `lift_onto_line` also looks two turns either side of the lift nearest\nthe pcurve's start.\n\n**What does not change.** No tolerance is raised: the chosen side is\nonly what the end is compared with, and the end is still held to its\nvertex by distance. A vertex off the seam, and every surface that is not\na B-spline, keeps its projection. No public API, file format, unit or\ndependency change.\n\n## Contribution sign-off\n\nSigned off under the owner's standing certification. Head verified\nbefore enqueueing: `8dce1d110f99d64de486ff6d2a62925b5e8bde3f`.\n\n## Verification\n\n- `crates/io/tests/step_pcurve_closed_surface_sides.rs`: a hand-written\nspline tube in 16 layouts (closed in `u` or `v`, whole or split rings,\nedges defined either way, either pcurve first). Each checks that every\nend is on its vertex, that the wall is one closed UV loop, the volume,\nand the same after a write and after a rigid move. Whole circles on six\nlifts, with the vertex 1e-11 rad either side of the seam. Both fail on\n`main`.\n- The same file pins the geometry budget: the tube needs no larger\n`max_model_entities` when its seam pcurves have to be exchanged.\n- Unit test for the side of a seam vertex, including an edge 1.2e-6 mm\nlong, one that stays on the seam and then goes round the tube within one\nstep of the search, one that is round it within the first 1e-6 of its\nparameter, one that is back beside the seam, 7e-7 mm from where it left,\nafter a turn between two samples, stated trims and whole splines either\nway round, a closed ring, an edge that bulges 1e-5 mm out of the\nsurface, a tube whose parameter goes 0.6 of its domain within 1e-8 mm of\nthe seam, and a surface that closes to a point. Each part was removed or\nbroken in turn: a test fails each time.\n- `cargo clippy --all-targets --all-features -- -D warnings`, `cargo\ntest -p remus-io --lib pcurve`, the two integration files above and of\n#2981, `python3 scripts/ci_preflight.py`.\n- On a private set of third-party STEP files: 27 more import than with\n#2981. 26 of them can be written and read again, as they are and after\ntwo moves; one is refused by the export for the older UV check #2981\nlists as a known limit. No file that imported or round-tripped before\nstops. 23 of the 27 can be measured, and all 23 have the shape an\nindependent reader finds (volume within 1e-5, area within 3e-5).\n\nNot run locally: the full workspace suite, left to CI.\n\n**Known limit (pre-existing).** The mesh of a tube that closes in `v`\nbetween split rings is open along them, with and without stored pcurves.\nThe test says so and does not assert it.\n\n## Review\n\nIndependent reviews by separate sessions, one full round and re-checks\nscoped to the fixes.\n\n- Full review of `579cb3967`: `gpt-6.2-sol` (high) was stopped by its\nprovider's cybersecurity filter. The unchanged brief was run once more\nwith `gpt-6.1-sol` (medium, Daybreak Blue), which reported two blocking\nfindings. Both reproduced and are fixed in `cc7ef7f6f`:\n1. An edge only a few tolerances long never left the seam at the depths\nthat were sampled, and fell back to the start of its pcurve's basis\nline, which can be on the other side.\n2. Exchanging a seam's pcurves built both again and charged them to the\nimport's geometry budget, so a file that imported within its limit could\nbe refused.\n- Re-check of `cc7ef7f6f`: `gpt-6.2-sol` (high). Both findings are\nfixed, and two blocking cases came with the first fix: a long edge that\ngoes round the surface between two samples, and an end that settles\nnothing and was put on the side the stated trim *starts*. Fixed in\n`a532b9b7d` by taking the stated trim's own ends first and by following\nthe edge to the point where it leaves the seam.\n- Re-check of `a532b9b7d`: `gpt-6.2-sol` (high). Both are fixed, and two\nblocking cases remained in how the edge is followed: one that is round\nthe surface before the first sample, and a surface whose parameter moves\nmore than a quarter of its domain beside the seam, where the side was\ngiven up. Fixed in `69f4d490a`: the step in which the edge leaves the\nseam is halved until it is 1e-6 mm long wherever it lies, and the side\nis found by distance along the surface.\n- Re-check of `69f4d490a`: `gpt-6.2-sol` (high). Both are fixed. One new\nblocking case: the halving stopped when the step's two ends were 1e-6 mm\napart, which an edge that goes round the surface between them passes\ntoo. One non-blocking finding: measuring the ways along a degree 128\nsurface with 400 spans made the import of such a file ten times slower.\nBoth are fixed in `8dce1d110`: the step is halved to the parameter's\nlast digit, and the longer way is only measured until it is longer (0.15\ns against 0.12 s before this change, in a release build).\n- Re-check of `8dce1d110`: `gpt-6.2-sol` (high). Both are fixed, and\nthere is no new blocking finding. One non-blocking finding is declined:\na face 1.2e-6 mm wide and of degree 1024 along the tube takes 9 s to\nimport in an unoptimized build, where it took 5 s. The search is bounded\nat 52 halvings an end, and files do not carry such degrees.\n\nEvery reproduction file of the reviews that imported before this change\nstill does, five more do, and none gets a trim that follows its edge\nworse.\n\nNo other finding was declined.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nSigned-off-by: petertoday <171875562+petertoday@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.6 <noreply@anthropic.com>",
+          "timestamp": "2026-12-23T14:05:26Z",
+          "url": "https://github.com/esaueng/remus/commit/88201257ef6719ac42ebd60d4650915aac4c3bff"
+        },
+        "date": 1798035941965,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "boolean/cut_box_box",
+            "value": 1328612,
+            "range": "± 3441",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/fuse_box_box",
+            "value": 182848,
+            "range": "± 1083",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/intersect_box_box",
+            "value": 27550,
+            "range": "± 738",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/torus_notch_cut",
+            "value": 12812168,
+            "range": "± 47912",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/torus_notch_fuse",
+            "value": 12858752,
+            "range": "± 54055",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/torus_notch_intersect",
+            "value": 12754100,
+            "range": "± 30981",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/cut_cylinder_through_box",
+            "value": 25560,
+            "range": "± 152",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/cross_drilled_cylinder",
+            "value": 11233014,
+            "range": "± 33870",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/perforated_cut_36",
+            "value": 49349494,
+            "range": "± 596155",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/basis/degree3",
+            "value": 25,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/basis_derivatives/degree3",
+            "value": 101,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/curve_evaluate/degree3",
+            "value": 54,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/curve_derivatives/degree3",
+            "value": 183,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/surface_evaluate/degree3",
+            "value": 176,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/surface_derivatives/degree3",
+            "value": 726,
+            "range": "± 15",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/basis/degree9",
+            "value": 145,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/basis_derivatives/degree9",
+            "value": 354,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/curve_evaluate/degree9",
+            "value": 207,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/curve_derivatives/degree9",
+            "value": 466,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/surface_evaluate/degree9",
+            "value": 966,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/surface_derivatives/degree9",
+            "value": 2820,
+            "range": "± 21",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "flamegraph_hot/analytic_cylinder_evaluate",
+            "value": 11,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "flamegraph_hot/analytic_cylinder_project_point",
+            "value": 32,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "flamegraph_hot/winding_number_64",
+            "value": 88,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "flamegraph_hot/point_in_polygon_64",
+            "value": 89,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "surface_projection/cached_grid/3",
+            "value": 21906,
+            "range": "± 180",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "surface_projection/cached_grid/9",
+            "value": 122247,
+            "range": "± 865",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_cached/bilinear_hit",
+            "value": 3564,
+            "range": "± 28",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_cached/rational_cylinder_secant",
+            "value": 14176,
+            "range": "± 48",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_cached/rational_cylinder_miss",
+            "value": 102,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_cached/quadratic_hit",
+            "value": 5429,
+            "range": "± 108",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/quadric_seed",
+            "value": 574029,
+            "range": "± 3180",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/quadric_march",
+            "value": 2418706,
+            "range": "± 10342",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/nurbs_seed",
+            "value": 164447,
+            "range": "± 1356",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/nurbs_march",
+            "value": 283937,
+            "range": "± 1470",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/plane_torus_grid",
+            "value": 343419,
+            "range": "± 1400",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "bezier_clip/cubic_pair",
+            "value": 63604,
+            "range": "± 376",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_completion/narrow_bump_flank",
+            "value": 34558,
+            "range": "± 358",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_completion/large_bicubic_hit",
+            "value": 23019,
+            "range": "± 337",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_completion/large_bicubic_miss",
+            "value": 108,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_completion/large_bicubic_grid_build",
+            "value": 189523,
+            "range": "± 1580",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cdt_insertion/1000",
+            "value": 708774,
+            "range": "± 20322",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cdt_insertion/10000",
+            "value": 8411971,
+            "range": "± 91273",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "gfa_phases/box_cylinder_cut",
+            "value": 906276,
+            "range": "± 2473",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "gfa_phases/overlapping_boxes_fuse",
+            "value": 1168724,
+            "range": "± 41776",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "blend_walker/plane_pair_steps",
+            "value": 76270,
+            "range": "± 248",
             "unit": "ns/iter"
           }
         ]
