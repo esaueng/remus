@@ -939,17 +939,12 @@ fn fused_balls_on_a_flat_against_closed_forms() {
         .unwrap();
     let normal = Z.cross(corner - base).normalize().unwrap();
     // Distinct stored edges can round their endpoints independently.
-    // CarrierTrim::crossings refuses a root at a real edge end. The cuts
-    // just to either side must still close, with no lost or doubled arcs.
+    // CarrierTrim::crossings refuses a root at a real edge end, and the
+    // general trace reads it. The cuts just to either side must close too,
+    // with no lost or doubled arcs.
     for n in [normal, -normal] {
-        assert!(matches!(
-            solid_section_area(&topo, body, corner, n),
-            Err(OperationsError::Unsupported { .. })
-        ));
-        assert!(matches!(
-            solid_section_curves(&topo, body, corner, n, 1e-3),
-            Err(OperationsError::Unsupported { .. })
-        ));
+        let expected = chord_integral(&a, &b, corner, n);
+        assert_section(&topo, body, corner, n, expected, 1e-9);
         let q = corner + n * 1e-5;
         assert_section(
             &topo,

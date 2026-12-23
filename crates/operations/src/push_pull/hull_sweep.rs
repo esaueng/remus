@@ -36,8 +36,8 @@ const ARC_STEP: f64 = std::f64::consts::FRAC_PI_8;
 const MOST_ARC_STEPS: u32 = 64;
 
 /// Points whose convex hull holds a face.
-pub(super) struct FaceHull {
-    points: Vec<Point3>,
+pub struct FaceHull {
+    pub points: Vec<Point3>,
     /// The outward unit normal of the carrier of a planar face.
     normal: Option<Vec3>,
     /// The loosest tolerance the face's edges and vertices state.
@@ -51,7 +51,7 @@ impl FaceHull {
     /// the cone's apex, which is added where the boundary may not hold it.
     /// Any other face lies in its certified box. `None` when the bound
     /// cannot be read.
-    pub(super) fn read(topo: &Topology, face: FaceId) -> Option<Self> {
+    pub fn read(topo: &Topology, face: FaceId) -> Option<Self> {
         let data = topo.face(face).ok()?;
         let mut stated = 0.0_f64;
         // The hull of the boundary, unless one of its edges has none here.
@@ -136,7 +136,7 @@ impl FaceHull {
 /// where the tangents at the step's ends meet; the control points of a
 /// spline of positive weights. `None` for any other curve, or an edge
 /// without a trim of its own.
-fn edge_hull(topo: &Topology, edge: &Edge) -> Option<Vec<Point3>> {
+pub fn edge_hull(topo: &Topology, edge: &Edge) -> Option<Vec<Point3>> {
     let mut points = vec![
         topo.vertex(edge.start()).ok()?.point(),
         topo.vertex(edge.end()).ok()?.point(),
