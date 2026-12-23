@@ -1542,6 +1542,9 @@ fn solid_is_caps_and_full_turn_bands(
 /// round a bend read 5.7e-4 low). The certified reading still has to pass
 /// every guard of [`qualified_face_integral_volume`]; a declined one keeps
 /// the mesh.
+///
+/// A cone's window may run up to its apex. The section there is a point, so
+/// three edges are left: the rim and two rulings, or one ruling used twice.
 fn solid_is_swept_windows(topo: &Topology, solid: SolidId) -> Result<bool, crate::OperationsError> {
     const MAX_FACES: usize = 512;
     let faces = remus_topology::explorer::solid_faces(topo, solid)?;
@@ -1558,9 +1561,11 @@ fn solid_is_swept_windows(topo: &Topology, solid: SolidId) -> Result<bool, crate
             | FaceSurface::Cone(_)
             | FaceSurface::Torus(_)
             | FaceSurface::Nurbs(_) => {
-                if !face.inner_wires().is_empty()
-                    || topo.wire(face.outer_wire())?.edges().len() != 4
-                {
+                let edges = topo.wire(face.outer_wire())?.edges();
+                let window = edges.len() == 4
+                    || matches!(face.surface(), FaceSurface::Cone(cone)
+                        if edges.len() == 3 && ends_at(topo, edges, cone.apex()));
+                if !window || !face.inner_wires().is_empty() {
                     return Ok(false);
                 }
                 curved = true;
@@ -1568,6 +1573,18 @@ fn solid_is_swept_windows(topo: &Topology, solid: SolidId) -> Result<bool, crate
         }
     }
     Ok(curved)
+}
+
+/// Whether an edge of a wire ends within the linear tolerance of `p`.
+fn ends_at(topo: &Topology, edges: &[remus_topology::wire::OrientedEdge], p: Point3) -> bool {
+    let tolerance = remus_math::tolerance::Tolerance::new().linear;
+    let mut ends = edges.iter().filter_map(|oe| topo.edge(oe.edge()).ok());
+    ends.any(|edge| {
+        [edge.start(), edge.end()].into_iter().any(|end| {
+            topo.vertex(end)
+                .is_ok_and(|end| (end.point() - p).length() <= tolerance)
+        })
+    })
 }
 
 /// Distance from `p` to `surface` (infinite when it cannot be measured);
@@ -3268,24 +3285,29 @@ fn cap_t_values(ref_pt: Vec3, axis: Vec3, planes: &[(Vec3, f64)]) -> Vec<f64> {
     ts
 }
 
-/// Search a face's outer wire for a `Circle3D` edge and return its `(center, radius)`.
+/// The `(center, radius)` of the circle a face's outer wire runs round, whole
+/// or in arcs.
 ///
 /// Used by the cone volume formula to read cap radii directly from the geometry
-/// rather than inferring them from the `ConicalSurface` parameterization.
+/// rather than inferring them from the `ConicalSurface` parameterization. A
+/// face an arc bounds beside any other edge is a part of a disc: the two halves
+/// of a split base once read as the caps of a frustum of no height.
 fn find_cap_circle(topo: &Topology, face_id: FaceId) -> Option<(Point3, f64)> {
     let face = topo.face(face_id).ok()?;
     let wire = topo.wire(face.outer_wire()).ok()?;
+    let mut cap: Option<(Point3, f64)> = None;
     for oe in wire.edges() {
-        // Use let-else so a missing edge skips to the next iteration
-        // rather than returning None for the whole face.
-        let Ok(edge) = topo.edge(oe.edge()) else {
-            continue;
+        let edge = topo.edge(oe.edge()).ok()?;
+        let remus_topology::edge::EdgeCurve::Circle(c) = edge.curve() else {
+            return None;
         };
-        if let remus_topology::edge::EdgeCurve::Circle(c) = edge.curve() {
-            return Some((c.center(), c.radius()));
+        let (center, radius) = *cap.get_or_insert_with(|| (c.center(), c.radius()));
+        let off = (c.center() - center).length() + (c.radius() - radius).abs();
+        if off > radius * 1e-6 {
+            return None;
         }
     }
-    None
+    cap
 }
 
 /// Clamp the tessellation deflection used for volume so curved faces are
