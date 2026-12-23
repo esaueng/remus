@@ -3131,14 +3131,36 @@ fn revolve_impl(
         }
     };
 
+    // A sweep that meets its axis can keep each point on the axis one vertex,
+    // and each edge along the axis one edge, on every ring: a sphere wedge, a
+    // cone sector or a patch that ends there then meets its pole at a vertex
+    // between two meridians, with no zero-length sweep arc there, and the caps
+    // meet along the axis with no zero-area band between them. A sphere wedge
+    // and a patch can have no other layout; elsewhere the caller asks for it.
+    let shares = if is_full {
+        has_patch
+    } else {
+        has_pole || axis_corners == AxisCorners::Shared
+    };
+    let holds_sphere = has_curve && holds_sphere_meridian(topo, face, axis_origin, axis_direction)?;
+    let collapses = |topo: &Topology, normal: Vec3| -> Result<bool, crate::OperationsError> {
+        Ok(holds_sphere
+            || (shares && meets_axis_on_one_side(topo, face, &samples, normal, axis_origin, axis)?))
+    };
+
     // The end caps are flat only where one plane holds every edge of every
     // wire within what the edge states, whatever surface carries the profile
     // (a sphere patch on a planar ring has flat ends).
-    let flat_cap = if is_full {
+    let cap = if is_full {
         None
     } else {
-        meridian::flat_cap(topo, &wire_ids, input_normal, (axis_origin, axis), angle)?
+        let line = (axis_origin, axis);
+        meridian::flat_cap(topo, &wire_ids, input_normal, line, |normal| {
+            Ok(collapses(topo, normal)?.then_some(angle))
+        })?
     };
+    let input_normal = cap.map_or(input_normal, |(normal, _)| normal);
+    let flat_cap = cap.map(|(_, point)| point);
     if !is_full && flat_cap.is_none() {
         if !inner_wire_ids.is_empty() {
             return Err(crate::OperationsError::InvalidInput {
@@ -3182,22 +3204,8 @@ fn revolve_impl(
         input_normal
     };
 
-    // A sweep that meets its axis can keep each point on the axis one vertex,
-    // and each edge along the axis one edge, on every ring: a sphere wedge, a
-    // cone sector or a patch that ends there then meets its pole at a vertex
-    // between two meridians, with no zero-length sweep arc there, and the caps
-    // meet along the axis with no zero-area band between them. A sphere wedge
-    // and a patch can have no other layout; elsewhere the caller asks for it.
-    let shares = if is_full {
-        has_patch
-    } else {
-        has_pole || axis_corners == AxisCorners::Shared
-    };
-    let collapse_axis = (has_curve
-        && holds_sphere_meridian(topo, face, axis_origin, axis_direction)?)
-        || (shares
-            && (is_full || flat_cap.is_some())
-            && meets_axis_on_one_side(topo, face, &samples, input_normal, axis_origin, axis)?);
+    let collapse_axis =
+        holds_sphere || ((is_full || flat_cap.is_some()) && collapses(topo, input_normal)?);
     let (num_segs, seg_angle) = arc_segmentation(angle);
     let num_boundaries = if is_full { num_segs } else { num_segs + 1 };
 

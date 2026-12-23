@@ -1174,14 +1174,26 @@ impl Outline {
                 read.areas = [area(&read.corners), area(&read.points)];
             }
         }
-        // From here on in an order that no wire's start or direction decides.
-        for points in [&mut read.corners, &mut read.points] {
-            points.compact_sort_by(|p, q| {
-                let by = |i: usize| p.0[i].total_cmp(&q.0[i]);
-                by(0).then_with(|| by(1)).then_with(|| by(2))
-            });
-        }
+        read.corners.compact_sort_by(before);
+        read.points.compact_sort_by(before);
         Ok(read)
+    }
+
+    /// The normals of the planes the boundary may lie in, the likeliest first,
+    /// and whether that is one through the axis: that plane, so that a corner's
+    /// own error does not tilt it off the axis, then those of the corners, and
+    /// of points along the edges too.
+    fn normals(&self, origin: Point3, axis: Vec3) -> [(Option<Vec3>, bool); 5] {
+        let alike: Vec<_> = self.points.iter().map(|&p| (p, 0.0)).collect();
+        let through_axis = through_axis(&alike, origin, axis);
+        let [by_corners, by_points] = self.areas.map(|area| area.normalize().ok());
+        [
+            (through_axis, true),
+            (by_corners, false),
+            (plane_normal(&self.corners), false),
+            (by_points, false),
+            (plane_normal(&self.points), false),
+        ]
     }
 
     /// A point of the plane square to `normal` half way between the farthest
@@ -1192,66 +1204,77 @@ impl Outline {
         let (low, high) = spread(self.points.iter().map(|&p| (p - first).dot(normal)));
         first + normal * f64::midpoint(low, high)
     }
-
-    /// The plane through the axis that the boundary strays from least, near
-    /// the one square to `normal`, which is square to the axis.
-    fn through_axis(&self, normal: Vec3, origin: Point3, axis: Vec3) -> Option<Vec3> {
-        let across = normal.cross(axis);
-        let read = |p: &Point3| ((*p - origin).dot(across), (*p - origin).dot(normal));
-        let places: Vec<(f64, f64)> = self.points.iter().map(read).collect();
-        let most = |of: &dyn Fn(&(f64, f64)) -> f64| places.iter().map(of).fold(0.0, f64::max);
-        let strays = |lean: f64| most(&|&(r, y)| lean.mul_add(-r, y).abs());
-        // Leaning by more takes the farthest point farther than all are now.
-        let bound = 2.0 * strays(0.0) / most(&|&(r, _)| r.abs());
-        let (mut low, mut high) = (-bound, bound);
-        for _ in 0..100 {
-            let third = (high - low) / 3.0;
-            if strays(low + third) <= strays(high - third) {
-                high -= third;
-            } else {
-                low += third;
-            }
-        }
-        (normal - across * f64::midpoint(low, high))
-            .normalize()
-            .ok()
-    }
 }
 
-/// A point of the plane square to `normal` that a flat cap lies in: one that
-/// holds every edge of every wire, as it is swept and all along, within what
-/// that edge states, or the tolerance where it states nothing, and the
-/// rounding of its coordinates. `None` where none is proven to.
+/// The normal of the plane through the axis that `points` stray from least,
+/// each beyond what is allowed it. One within the tolerance of the axis is not
+/// asked, as how the plane leans is next to nothing to it.
+fn through_axis(points: &[(Point3, f64)], origin: Point3, axis: Vec3) -> Option<Vec3> {
+    let lin = Tolerance::new().linear;
+    let turns = points.iter().map(|(p, _)| axis.cross(*p - origin));
+    let widest = turns.fold(Vec3::new(0.0, 0.0, 0.0), |far, to| {
+        if to.length() > far.length() { to } else { far }
+    });
+    let reach = widest.length();
+    let normal = widest.normalize().ok().filter(|_| reach > lin)?;
+    let across = normal.cross(axis);
+    let places: Vec<(f64, f64, f64)> = points
+        .iter()
+        .map(|(p, allowed)| {
+            let to = *p - origin;
+            (to.dot(across), to.dot(normal), *allowed)
+        })
+        .filter(|(r, _, _)| r.abs() >= lin)
+        .collect();
+    let most = |of: &dyn Fn(&(f64, f64, f64)) -> f64| spread(places.iter().map(of)).1;
+    let strays = |lean: f64| most(&|&(r, y, allowed)| lean.mul_add(-r, y).abs() - allowed);
+    // Leaning by more takes every point farther than any is now.
+    let nearest = -most(&|(r, _, _)| -r.abs());
+    let bound = 2.0 * most(&|(_, y, _)| y.abs()) / nearest;
+    let (mut low, mut high) = (-bound, bound);
+    for _ in 0..200 {
+        let third = (high - low) / 3.0;
+        if strays(low + third) <= strays(high - third) {
+            high -= third;
+        } else {
+            low += third;
+        }
+    }
+    (normal - across * f64::midpoint(low, high))
+        .normalize()
+        .ok()
+}
+
+/// The plane a flat cap lies in, by its normal, which points along `normal`,
+/// and a point of it: one that holds every edge of every wire, as it is swept
+/// and all along, within what that edge states, or the tolerance where it
+/// states nothing, and the rounding of its coordinates. `None` where none is
+/// proven to.
 ///
-/// It is the plane half way between the farthest points of the edges that
+/// The plane square to `normal` is taken where one holds, then one about that
+/// through the axis which the edges stray from least beyond what they state,
+/// then one square to any normal the boundary gives, or the edges that state
+/// least do. It is half way between the farthest points of the edges that
 /// state least, and no farther from there than another edge needs: a loose
 /// edge does not move it off a tight one. Neither where a wire begins nor how
 /// its edges are stored matters.
 ///
-/// The other cap is this one turned by `angle`, and so are the edges on it but
-/// for a corner on the axis, which may stay where it is and is held there too.
+/// The other cap is this one turned, and so are the edges on it but for a
+/// corner on the axis where `turn` tells that those stay where they are, by
+/// the angle of the turn: such a corner is held to that cap as well.
 pub(super) fn flat_cap(
     topo: &Topology,
     wires: &[WireId],
     normal: Vec3,
     (origin, axis): (Point3, Vec3),
-    angle: f64,
-) -> Result<Option<Point3>, OperationsError> {
-    struct Held {
-        ends: [Point3; 2],
-        pieces: Vec<NurbsCurve>,
-        within: f64,
-        low: f64,
-        high: f64,
-    }
+    turn: impl Fn(Vec3) -> Result<Option<f64>, OperationsError>,
+) -> Result<Option<(Vec3, Point3)>, OperationsError> {
     let lin = Tolerance::new().linear;
-    let offset = |p: &Point3| (*p - origin).dot(normal);
-    let turned = rotate_vec(normal, axis, angle);
     let mut edges = Vec::new();
     for &wire in wires {
         for use_ in topo.wire(wire)?.edges() {
             let edge = topo.edge(use_.edge())?;
-            let ends = [
+            let mut points = vec![
                 topo.vertex(edge.start())?.point(),
                 topo.vertex(edge.end())?.point(),
             ];
@@ -1260,37 +1283,113 @@ pub(super) fn flat_cap(
             } else {
                 swept(topo, edge, origin, axis)?
             };
-            let mut points = ends.to_vec();
             points.extend(pieces.iter().flat_map(along));
-            let rounding = 16.0 * f64::EPSILON * super::largest_coordinate(&points);
-            let stated = edge.tolerance().unwrap_or(lin);
-            let (low, high) = spread(points.iter().map(offset));
-            edges.push(Held {
-                ends,
-                pieces,
-                within: stated.max(rounding),
-                low,
-                high,
-            });
+            edges.push((points, pieces, edge.tolerance().unwrap_or(lin)));
         }
     }
-    let least = edges.iter().map(|e| e.within).fold(f64::INFINITY, f64::min);
-    let tightest = edges.iter().filter(|e| e.within <= least);
-    let (low, high) = spread(tightest.flat_map(|e| [e.low, e.high]));
-    let (_, from) = spread(edges.iter().map(|e| e.high - e.within));
-    let (to, _) = spread(edges.iter().map(|e| e.low + e.within));
-    let level = f64::midpoint(low, high).max(from).min(to);
-    for edge in &edges {
-        let held = |p: &Point3| (offset(p) - level).abs() <= edge.within;
-        let stays = |p: &Point3| {
-            radial_axial(*p, origin, axis).0 >= lin
-                || ((*p - origin).dot(turned) - level).abs() <= edge.within
+    let least = edges.iter().map(|e| e.2).fold(f64::INFINITY, f64::min);
+    let mut stated: Vec<(Point3, f64)> = edges
+        .iter()
+        .flat_map(|e| e.0.iter().map(|&p| (p, e.2)))
+        .collect();
+    stated.compact_sort_by(|(p, a), (q, b)| before(p, q).then_with(|| a.total_cmp(b)));
+    let tightest = stated.iter().filter(|(_, within)| *within <= least);
+    let tightest: Vec<_> = tightest.map(|(p, _)| *p).collect();
+    let read = Outline::read(topo, wires, origin, axis)?;
+    let given = read.normals(origin, axis).map(|(normal, _)| normal);
+    let normals = [Some(normal), through_axis(&stated, origin, axis)]
+        .into_iter()
+        .chain(given)
+        .chain(std::iter::once(plane_normal(&tightest)));
+    for square in normals.flatten() {
+        let square = if square.dot(normal) < 0.0 {
+            -square
+        } else {
+            square
         };
-        if !edge.ends.iter().all(|p| held(p) && stays(p)) || !lies(&edge.pieces, held)? {
-            return Ok(None);
+        let turned = turn(square)?.map(|angle| rotate_vec(square, axis, angle));
+        // The middle of the tightest edges, and the levels that hold all.
+        let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut from, mut to) = (f64::NEG_INFINITY, f64::INFINITY);
+        for (points, pieces, stated) in &edges {
+            let rounding = 16.0 * f64::EPSILON * super::largest_coordinate(points);
+            let along = |p: &Point3| (*p - origin).dot(square);
+            let (mut least_read, mut most_read) = spread(points.iter().map(along));
+            let mut widen = |least: f64, most: f64| {
+                least_read = least_read.min(least);
+                most_read = most_read.max(most);
+            };
+            if let Some(turned) = turned {
+                for p in &points[..2] {
+                    if radial_axial(*p, origin, axis).0 < lin {
+                        let there = (*p - origin).dot(turned);
+                        widen(there, there);
+                    }
+                }
+            }
+            for piece in pieces {
+                widen(
+                    -reach(piece, origin, -square, rounding)?,
+                    reach(piece, origin, square, rounding)?,
+                );
+            }
+            let within = stated.max(rounding);
+            from = from.max(most_read - within);
+            to = to.min(least_read + within);
+            if *stated <= least {
+                low = low.min(least_read);
+                high = high.max(most_read);
+            }
+        }
+        if from <= to {
+            // Off the very ends of those levels, for the rounding of the plane.
+            let inset = (to - from) / 1024.0;
+            let level = f64::midpoint(low, high).max(from + inset).min(to - inset);
+            return Ok(Some((square, origin + square * level)));
         }
     }
-    Ok(Some(origin + normal * level))
+    Ok(None)
+}
+
+/// How far a Bézier piece reaches along `direction` from `origin`: no less
+/// than any point of it, by its hull, which is cut where it reaches farthest
+/// until a point of the piece is as far to `rounding`, or as often as allowed.
+fn reach(
+    piece: &NurbsCurve,
+    origin: Point3,
+    direction: Vec3,
+    rounding: f64,
+) -> Result<f64, OperationsError> {
+    let far = |p: &Point3| (*p - origin).dot(direction);
+    let hull = |c: &NurbsCurve| spread(c.control_points().iter().map(far)).1;
+    let ends = |c: &NurbsCurve| {
+        let points = c.control_points();
+        far(&points[0]).max(far(&points[points.len() - 1]))
+    };
+    let mut seen = ends(piece);
+    let mut open = vec![(hull(piece), piece.clone())];
+    let bound = |open: &[(f64, NurbsCurve)]| spread(open.iter().map(|(far, _)| *far)).1;
+    for _ in 0..STRAIGHT_CUTS {
+        let farthest = bound(&open);
+        if farthest <= seen + rounding {
+            break;
+        }
+        let Some(k) = open.iter().position(|(far, _)| *far >= farthest) else {
+            break;
+        };
+        for half in halves(&open.swap_remove(k).1)? {
+            seen = seen.max(ends(&half));
+            open.push((hull(&half), half));
+        }
+        open.retain(|(far, _)| *far > seen);
+    }
+    Ok(bound(&open).max(seen))
+}
+
+/// An order of points that no wire's start or direction decides.
+fn before(p: &Point3, q: &Point3) -> std::cmp::Ordering {
+    let by = |i: usize| p.0[i].total_cmp(&q.0[i]);
+    by(0).then_with(|| by(1)).then_with(|| by(2))
 }
 
 /// The least and the greatest of `values`.
@@ -1325,20 +1424,7 @@ pub(super) fn boundary_plane(
 ) -> Result<Option<(Vec3, Point3)>, OperationsError> {
     let lin = Tolerance::new().linear;
     let outline = Outline::read(topo, wires, origin, axis)?;
-    let turns = outline.points.iter().map(|&p| axis.cross(p - origin));
-    let widest = turns.fold(Vec3::new(0.0, 0.0, 0.0), |far, to| {
-        if to.length() > far.length() { to } else { far }
-    });
-    let widest = widest.normalize().ok().filter(|_| widest.length() > lin);
-    let through_axis = widest.and_then(|normal| outline.through_axis(normal, origin, axis));
-    let [by_corners, by_points] = outline.areas.map(|area| area.normalize().ok());
-    for (normal, holds_axis) in [
-        (through_axis, true),
-        (by_corners, false),
-        (plane_normal(&outline.corners), false),
-        (by_points, false),
-        (plane_normal(&outline.points), false),
-    ] {
+    for (normal, holds_axis) in outline.normals(origin, axis) {
         let Some(normal) = normal else { continue };
         let middle = outline.middle(normal);
         let level = |p: &Point3| {

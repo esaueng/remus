@@ -767,10 +767,27 @@ fn turned_loops(
     backward: bool,
     on_spline: bool,
 ) -> Result<Turned, OperationsError> {
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let corners = AxisCorners::Shared;
+    turned_about(loops, origin, corners, sweep, first, backward, on_spline)
+}
+
+/// `turned_loops` about the parallel to `z` through `origin`, which the loops
+/// are given from.
+fn turned_about(
+    loops: &[Loop],
+    origin: Point3,
+    axis_corners: AxisCorners,
+    sweep: f64,
+    first: usize,
+    backward: bool,
+    on_spline: bool,
+) -> Result<Turned, OperationsError> {
     let mut topo = Topology::new();
     let mut wires = Vec::new();
+    let place = origin - Point3::new(0.0, 0.0, 0.0);
     for sides in loops {
-        let corner = |&(p, _): &(Point3, Option<f64>)| Vertex::new(p, 1e-3);
+        let corner = |&(p, _): &(Point3, Option<f64>)| Vertex::new(p + place, 1e-3);
         let corners: Vec<_> = sides.iter().map(|c| topo.add_vertex(corner(c))).collect();
         let mut uses = Vec::new();
         for (i, &(_, stated)) in sides.iter().enumerate() {
@@ -782,9 +799,25 @@ fn turned_loops(
         uses.rotate_left(first % corners.len());
         wires.push(topo.add_wire(Wire::new(uses, true).unwrap()));
     }
-    let face = topo.add_face(Face::new(wires[0], wires[1..].to_vec(), carrier(on_spline)));
-    let (origin, axis) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
-    let options = RevolveOptions::new().with_axis_corners(AxisCorners::Shared);
+    let surface = match carrier(on_spline) {
+        FaceSurface::Plane { normal, d } => FaceSurface::Plane {
+            normal,
+            d: d + normal.dot(place),
+        },
+        FaceSurface::Nurbs(spline) => {
+            let mut poles = spline.control_points().to_vec();
+            for pole in poles.iter_mut().flatten() {
+                *pole = *pole + place;
+            }
+            let (u, v) = (spline.knots_u().to_vec(), spline.knots_v().to_vec());
+            let weights = spline.weights().to_vec();
+            FaceSurface::Nurbs(NurbsSurface::new(1, 1, u, v, poles, weights).unwrap())
+        }
+        other => other,
+    };
+    let face = topo.add_face(Face::new(wires[0], wires[1..].to_vec(), surface));
+    let axis = Vec3::new(0.0, 0.0, 1.0);
+    let options = RevolveOptions::new().with_axis_corners(axis_corners);
     let body = revolve_with_options(&mut topo, face, origin, axis, sweep, options)?;
     Ok(Turned { topo, body })
 }
@@ -848,8 +881,12 @@ impl Turned {
                     continue;
                 }
                 for v in [edge.start(), edge.end()] {
-                    let far = off(surface, topo.vertex(v).unwrap().point());
-                    assert!(far <= stated + 1e-12, "{label}: {far:e} off, {stated:e}");
+                    let p = topo.vertex(v).unwrap().point();
+                    let far = off(surface, p);
+                    // Coordinates round far from the origin.
+                    let places = p.x().abs().max(p.y().abs()).max(p.z().abs());
+                    let slack = 1e-12 + 16.0 * f64::EPSILON * places;
+                    assert!(far <= stated + slack, "{label}: {far:e} off, {stated:e}");
                     if stated <= 1e-7 {
                         tight = tight.max(far);
                     }
@@ -922,16 +959,152 @@ fn a_loose_hole_does_not_move_the_caps() {
     }
 }
 
+/// Rectangles with a hole whose edges state 1e-9, far from the origin. Where
+/// the corners beside the axis turn with each ring, 4e-8 off it is no matter.
+/// Where the outline and the hole lie 4e-8 beside the axis, the plane through
+/// it does not hold them, and their own does, on a plane or a spline carrier.
+#[test]
+fn a_tight_holed_profile_keeps_flat_caps_beside_the_axis() {
+    let far = Point3::new(100_000.0, -100_000.0, 700_000.0);
+    let near = Point3::new(0.0, 0.0, 0.0);
+    let on = |y: f64, corners: [[f64; 2]; 4]| -> Loop {
+        let corner = |[x, z]: [f64; 2]| (Point3::new(x, y, z), Some(1e-9));
+        corners.into_iter().map(corner).collect()
+    };
+    for (inner, y) in [(4e-8, 0.0), (1.0, 4e-8), (1.0, -4e-8), (0.5, 9e-8)] {
+        let outline = on(y, [[inner, 0.], [21., 0.], [21., 5.], [inner, 5.]]);
+        let hole = on(y, [[8., 1.], [8., 4.], [12., 4.], [12., 1.]]);
+        let loops = [outline, hole];
+        // Pappus on the outline, less 12 about 10.
+        let volume = FRAC_PI_2 * (2.5 * inner.mul_add(-inner, 441.0) - 120.0);
+        for origin in [far, near] {
+            for arrangement in 0..16 {
+                let (first, on_spline) = (arrangement % 4, arrangement > 7);
+                let backward = arrangement & 4 == 4;
+                let label = format!("from {inner:e} at {y:e}, {origin:?}, {arrangement}");
+                let corners = AxisCorners::PerRing;
+                let made = turned_about(
+                    &loops, origin, corners, FRAC_PI_2, first, backward, on_spline,
+                );
+                let made = made.unwrap_or_else(|e| panic!("{label}: {e}"));
+                let report = validate_solid(&made.topo, made.body).unwrap();
+                assert!(report.is_valid(), "{label}: {:?}", report.issues);
+                let mass = mass_properties(&made.topo, made.body).unwrap().mass;
+                assert!((mass / volume - 1.0).abs() < 1e-9, "{label}: {mass}");
+                assert_eq!(made.kinds(), "plane plane", "{label}");
+                made.holds_caps(&label);
+            }
+        }
+    }
+    // A corner that stays where it is through the turn is off the other cap.
+    let outline = on(0.0, [[4e-8, 0.], [21., 0.], [21., 5.], [4e-8, 5.]]);
+    let hole = on(0.0, [[8., 1.], [8., 4.], [12., 4.], [12., 1.]]);
+    for start in 0..8 {
+        let made = turned_loops(
+            &[outline.clone(), hole.clone()],
+            FRAC_PI_2,
+            start % 4,
+            start > 3,
+            false,
+        );
+        assert!(made.is_err(), "start {start}");
+    }
+}
+
+/// A rectangle whose top is a cubic that bulges 3.08e-5 off the plane of the
+/// other sides, a third of the way along. The caps are flat where what the
+/// straight sides and the cubic state adds up to that, and refused where no
+/// plane holds both: the one that leans most towards the bulge has the top
+/// corners `s` to that side of it and the bottom ones `s` to the other, for
+/// straight sides that state `s`.
+#[test]
+fn a_bulge_between_samples_is_held_to_its_peak() {
+    let peak = 6.93e-5 * 4.0 / 9.0;
+    let mut cases = vec![(1.6e-5, 3e-5, true), (3e-5, 1.6e-5, true)];
+    for straight in [1e-7, 8e-7, peak / 2.0, 1.6e-5] {
+        let least = (0..=10_000_u32)
+            .map(|i| {
+                let t = f64::from(i) / 1e4;
+                let rise = 3.0 * t * (1.0 - t);
+                let bulge = 6.93e-5 * (1.0 - t);
+                rise.mul_add(0.4_f64.mul_add(-straight, bulge), -straight)
+            })
+            .fold(0.0, f64::max);
+        cases.push((straight, peak - straight + 1e-10, true));
+        cases.push((straight, least - 1e-10, false));
+    }
+    for (straight, cubic, flat) in cases {
+        for arrangement in 0..32_usize {
+            let side = if arrangement > 15 { -1.0 } else { 1.0 };
+            let mut poles = vec![
+                at(21.0, 5.0),
+                Point3::new(43.0 / 3.0, side * 6.93e-5, 6.0),
+                at(23.0 / 3.0, 6.0),
+                at(1.0, 5.0),
+            ];
+            let mut topo = Topology::new();
+            let corners = [at(1.0, 0.0), at(21.0, 0.0), at(21.0, 5.0), at(1.0, 5.0)]
+                .map(|p| topo.add_vertex(Vertex::new(p, 1e-4)));
+            let backward = arrangement & 4 == 4;
+            if backward {
+                poles.reverse();
+            }
+            let mut uses = Vec::new();
+            for i in 0..4 {
+                let (mut from, mut to) = (corners[i], corners[(i + 1) % 4]);
+                if backward {
+                    (from, to) = (to, from);
+                }
+                let (curve, trim) = if i == 2 {
+                    bezier(poles.clone())
+                } else {
+                    STRAIGHT
+                };
+                let stated = if i == 2 { cubic } else { straight };
+                let mut edge = Edge::with_tolerance(from, to, curve, Some(stated));
+                edge.set_trim(trim);
+                uses.push(OrientedEdge::new(topo.add_edge(edge), !backward));
+            }
+            if arrangement & 8 == 8 {
+                uses.reverse();
+                for use_ in &mut uses {
+                    *use_ = OrientedEdge::new(use_.edge(), !use_.is_forward());
+                }
+            }
+            uses.rotate_left(arrangement % 4);
+            let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+            let face = topo.add_face(Face::new(wire, vec![], carrier(false)));
+            let (origin, axis) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+            let options = RevolveOptions::new();
+            let made = revolve_with_options(&mut topo, face, origin, axis, FRAC_PI_2, options);
+            let label = format!("{straight:e}, {cubic:e}, {arrangement}");
+            assert_eq!(made.is_ok(), flat, "{label}: {made:?}");
+            let Ok(body) = made else { continue };
+            let report = validate_solid(&topo, body).unwrap();
+            assert!(report.is_valid(), "{label}: {:?}", report.issues);
+            // ∬ ρ dA = 20 ∫ (21 − 20 t)(5 + 3 t (1 − t)) dt.
+            let volume = FRAC_PI_2 * 1210.0;
+            let mass = mass_properties(&topo, body).unwrap().mass;
+            // The cubic lies up to 3e-5 beside caps of 110 that it is read on.
+            assert!((mass / volume - 1.0).abs() < 1e-6, "{label}: {mass}");
+            holds_edges(&label, &topo, body);
+        }
+    }
+}
+
 /// A quadrilateral with one corner 3e-5 off the plane of the others and edges
 /// that state 1e-7 has caps that hold its edges, from whichever corner its
-/// wire begins: no plane does. Edges that state enough have flat ones.
+/// wire begins: no plane does. Edges that state enough have flat ones. As
+/// `B − A = 2 (C − D)`, no plane is nearer to all four corners than the one
+/// that has them on alternate sides, `2 · 3e-5 / (1 + 1 + 2 + 2)` off.
 #[test]
 fn no_corner_decides_whether_caps_are_flat() {
     let corners = [(1., 0., 0.), (21., 0., 0.), (11., 3e-5, 5.), (1., 0., 5.)];
     for (stated, flat) in [
         (None, false),
         (Some(1e-7), false),
-        (Some(1.4e-5), false),
+        (Some(9.9e-6), false),
+        (Some(1.4e-5), true),
         (Some(1.6e-5), true),
         (Some(1e-3), true),
     ] {
@@ -1195,15 +1368,24 @@ fn every_start_gives_the_same_caps() {
         let mut wire = |corners: &[[f64; 2]], tight: bool| -> Loop {
             let lift = if tight { 0.0 } else { draws.hair(1e-8, 3e-5) };
             let stray = if tight { 0.0 } else { draws.hair(1e-8, 3e-5) };
-            let states = if tight {
+            // Every other loose outline is off any plane by more than it states:
+            // its corners are to either side by turns.
+            let states = if tight || case % 4 == 1 {
                 [None, Some(1e-7), None, Some(1e-7)]
             } else {
                 [None, Some(1e-5), Some(1e-4), Some(1e-3)]
             };
+            let ways = [0.0, 1.0, -1.0];
+            let ways: [&[f64]; 2] = if case % 4 == 1 {
+                [&[1.0], &[-1.0]]
+            } else {
+                [&ways, &ways]
+            };
             corners
                 .iter()
-                .map(|&[x, z]| {
-                    let y = stray.mul_add(draws.pick(&[0.0, 1.0, -1.0]), lift);
+                .enumerate()
+                .map(|(i, &[x, z])| {
+                    let y = stray.mul_add(draws.pick(ways[i % 2]), lift);
                     (Point3::new(x, y, z), draws.pick(&states))
                 })
                 .collect()
