@@ -988,6 +988,11 @@ impl BezierCache {
 /// span being split for it.
 const SLIVER_FRACTION: f64 = 1e-14;
 
+/// Or the largest reach that is only the rounding of the piece's own end
+/// parameter, relative to that parameter. On a rim of a hundred spans one
+/// rounding step is more than [`SLIVER_FRACTION`] of a span.
+const SLIVER_ROUNDING: f64 = 4.0 * f64::EPSILON;
+
 /// Relative distance within which a sliver counts as its span's end point:
 /// the bound [`same_point`] equates a Bezier end with the curve's value by.
 const SLIVER_REACH: f64 = 1e-12;
@@ -1059,7 +1064,7 @@ fn piece_geoms(map: &ChartMap, cache: &mut BezierCache, e: &GraphEdge) -> Option
                 if !len.is_finite() || !kept.is_finite() {
                     return None;
                 }
-                if kept / len <= SLIVER_FRACTION {
+                if kept / len <= SLIVER_FRACTION || kept <= SLIVER_ROUNDING * hi.abs() {
                     // A tiny parameter fraction can contain an arbitrarily
                     // large geometric excursion under positive reweighting,
                     // and its control points cannot be split off reliably.
