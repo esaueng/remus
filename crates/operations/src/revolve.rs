@@ -2970,8 +2970,15 @@ fn revolve_impl(
         }
     }
     refuse_crossing_profile(topo, face, tol.linear)?;
-    if let Some(normal) = plane_normal {
-        meridian::refuse_crossing_curves(topo, &wire_ids, normal, axis_origin, axis)?;
+    // A profile that strays from its carrier is read without it.
+    let mut off_carrier = None;
+    let mut plane_normal = plane_normal;
+    if let Some(normal) = &mut plane_normal {
+        off_carrier = meridian::off_carrier(topo, &wire_ids, *normal, axis_origin, axis)?;
+        if let Some(read) = &off_carrier {
+            *normal = read.normal;
+        }
+        meridian::refuse_crossing_curves(topo, &wire_ids, *normal, axis_origin, axis)?;
     } else if has_patch {
         // Only a plane profile is known not to sweep through itself.
         return Err(meridian::refusal(
@@ -3143,9 +3150,10 @@ fn revolve_impl(
         has_pole || axis_corners == AxisCorners::Shared
     };
     let holds_sphere = has_curve && holds_sphere_meridian(topo, face, axis_origin, axis_direction)?;
+    let through = off_carrier.as_ref().and_then(|read| read.through);
+    let through = through.unwrap_or(input_normal);
     let collapses = holds_sphere
-        || (shares
-            && meets_axis_on_one_side(topo, face, &samples, input_normal, axis_origin, axis)?);
+        || (shares && meets_axis_on_one_side(topo, face, &samples, through, axis_origin, axis)?);
 
     // The end caps are flat only where one plane holds every edge of every
     // wire within what the edge states, whatever surface carries the profile
@@ -3198,8 +3206,18 @@ fn revolve_impl(
     // from traversal order, so normalize the traversal itself instead. A plane
     // profile moves along its CCW normal or against it as a whole; the chart
     // answers for any other, and a degenerate one leaves the traversal alone.
+    // One that strays from its carrier is asked in the half-plane of radius and
+    // height, and where it has curves, whose stretches are read by points along
+    // them there, its nearest plane has to give the same answer.
     let planar = plane_normal.is_some();
-    let flip_traversal = if planar {
+    let unresolved = || meridian::refusal("a curved profile whose winding is unresolved");
+    let flip_traversal = if let Some(read) = &off_carrier {
+        let turns = read.turns[0];
+        if has_curve && turns == meridian::side(topo, &wire_ids, input_normal, axis_origin, axis)? {
+            return Err(unresolved());
+        }
+        turns
+    } else if planar {
         !meridian::side(topo, &wire_ids, input_normal, axis_origin, axis)?
     } else {
         profile_chart_is_ccw(topo, oriented, &samples, axis_origin, axis)?.unwrap_or(false)
@@ -3222,6 +3240,16 @@ fn revolve_impl(
         // its supplied winding. Its wall then uses the same traversal rule.
         let flip_traversal = if wire_id == input_wire_id {
             flip_traversal
+        } else if let Some(read) = &off_carrier {
+            let at = wire_ids.iter().position(|&id| id == wire_id);
+            let turns = at.is_some_and(|at| read.turns[at]);
+            if has_curve {
+                let area = meridian::signed_area(topo, &original_oriented, input_normal)?;
+                if area.turns_ccw() != Some(!turns) {
+                    return Err(unresolved());
+                }
+            }
+            !turns
         } else if planar {
             meridian::signed_area(topo, &original_oriented, input_normal)?
                 .turns_ccw()

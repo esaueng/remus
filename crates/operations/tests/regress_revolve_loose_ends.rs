@@ -37,6 +37,9 @@ use remus_math::vec::{Point3, Vec3};
 use remus_operations::OperationsError;
 use remus_operations::measure::mass_properties;
 use remus_operations::revolve::{AxisCorners, RevolveOptions, revolve_with_options};
+use remus_operations::tessellate::{
+    boundary_edge_count, non_manifold_edge_count, tessellate_solid,
+};
 use remus_operations::validate::validate_solid;
 use remus_topology::Topology;
 use remus_topology::edge::{Edge, EdgeCurve};
@@ -1026,64 +1029,363 @@ fn a_leaning_cap_does_not_move_the_profile_over_the_axis() {
             (10.0, 1.0, 5.0),
         ]
         .map(|(x, y, z)| Point3::new(x, side * y, up * z));
-        // `ρ²` is a quadratic along a straight side.
-        let square = |p: Point3| p.x().mul_add(p.x(), p.y() * p.y());
-        let rim: f64 = (0..4)
-            .map(|i| {
-                let (p, q) = (corners[i], corners[(i + 1) % 4]);
-                let middle = p + (q - p) * 0.5;
-                (q.z() - p.z()) * (square(p) + 4.0 * square(middle) + square(q)) / 6.0
-            })
-            .sum();
-        let volume = FRAC_PI_2 / 2.0 * rim.abs();
+        let volume = turned_volume(&corners, FRAC_PI_2);
         assert!((volume - 0.559_727_091_114_562).abs() < 1e-12, "{volume}");
-        let (mut nearest, mut first_caps) = (f64::INFINITY, None);
+        let mut first_caps = None;
         for arrangement in 0..16_usize {
             let label = format!("side {side}, up {up}, {arrangement}");
-            let mut topo = Topology::new();
-            let at_corners = corners.map(|p| topo.add_vertex(Vertex::new(p, 0.013)));
-            let backward = arrangement & 4 == 4;
-            let mut uses = Vec::new();
-            for i in 0..4 {
-                let (from, to) = (at_corners[i], at_corners[(i + 1) % 4]);
-                let (from, to) = if backward { (to, from) } else { (from, to) };
-                let edge = Edge::with_tolerance(from, to, EdgeCurve::Line, Some(0.013));
-                uses.push(OrientedEdge::new(topo.add_edge(edge), !backward));
+            let made = off_carrier(&[&corners], side, arrangement);
+            let turned = made.unwrap_or_else(|e| panic!("{label}: {e}"));
+            let (topo, body) = (&turned.topo, turned.body);
+            let report = validate_solid(topo, body).unwrap();
+            assert!(report.is_valid(), "{label}: {:?}", report.issues);
+            holds_edges(&label, topo, body);
+            let places = turned.places();
+            let same = first_caps.get_or_insert_with(|| places.clone());
+            assert!(apart(same, &places) < 1e-12, "{label}: {places:?}");
+            let mass = mass_properties(&turned.topo, body).unwrap().mass;
+            assert!((mass - volume).abs() < 1e-12, "{label}: {mass}");
+            if arrangement == 0 {
+                meshes_whole(&label, &turned);
             }
-            if arrangement & 8 == 8 {
+            if arrangement == 0 && side < 0.0 && up > 0.0 {
+                let mesh = tessellate_solid(&turned.topo, body, 1e-4).unwrap();
+                assert_eq!(boundary_edge_count(&mesh), 0, "{label}: open at 1e-4");
+            }
+        }
+    }
+}
+
+/// `θ/2 ∮ ρ² dz` round straight sides, each a quadratic in `ρ²`.
+fn turned_volume(corners: &[Point3], sweep: f64) -> f64 {
+    let square = |p: Point3| p.x().mul_add(p.x(), p.y() * p.y());
+    let next = corners.iter().cycle().skip(1);
+    let sides = corners.iter().zip(next).map(|(&p, &q)| {
+        let middle = square(p + (q - p) * 0.5);
+        (q.z() - p.z()) * (4.0_f64.mul_add(middle, square(p)) + square(q)) / 6.0
+    });
+    sweep / 2.0 * sides.sum::<f64>().abs()
+}
+
+/// A quarter turn about `z` of loops of straight sides that state 0.013, the
+/// first the outline, on the carrier `y = level`.
+fn off_carrier(
+    loops: &[&[Point3]],
+    level: f64,
+    arrangement: usize,
+) -> Result<Turned, OperationsError> {
+    let mut topo = Topology::new();
+    let backward = arrangement & 4 == 4;
+    let mut wires = Vec::new();
+    for corners in loops {
+        let corner = |&p: &Point3| topo.add_vertex(Vertex::new(p, 0.013));
+        let vertices: Vec<_> = corners.iter().map(corner).collect();
+        let mut uses = Vec::new();
+        for (i, &from) in vertices.iter().enumerate() {
+            let to = vertices[(i + 1) % vertices.len()];
+            let (from, to) = if backward { (to, from) } else { (from, to) };
+            let edge = Edge::with_tolerance(from, to, EdgeCurve::Line, Some(0.013));
+            uses.push(OrientedEdge::new(topo.add_edge(edge), !backward));
+        }
+        if arrangement & 8 == 8 {
+            uses.reverse();
+            for use_ in &mut uses {
+                *use_ = OrientedEdge::new(use_.edge(), !use_.is_forward());
+            }
+        }
+        uses.rotate_left(arrangement % 4);
+        wires.push(topo.add_wire(Wire::new(uses, true).unwrap()));
+    }
+    let plane = FaceSurface::Plane {
+        normal: Vec3::new(0.0, 1.0, 0.0),
+        d: level,
+    };
+    let face = topo.add_face(Face::new(wires[0], wires[1..].to_vec(), plane));
+    let (origin, axis) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+    let options = RevolveOptions::new();
+    let body = revolve_with_options(&mut topo, face, origin, axis, FRAC_PI_2, options)?;
+    Ok(Turned { topo, body })
+}
+
+/// The display mesh is closed, every edge between two triangles.
+fn meshes_whole(label: &str, turned: &Turned) {
+    for deflection in [0.01, 0.001] {
+        let mesh = tessellate_solid(&turned.topo, turned.body, deflection).unwrap();
+        let open = boundary_edge_count(&mesh);
+        assert_eq!(open, 0, "{label}: open at {deflection}");
+        let many = non_manifold_edge_count(&mesh);
+        assert_eq!(many, 0, "{label}: not manifold at {deflection}");
+    }
+}
+
+/// Profiles in a plane square to the ground that runs past its point nearest
+/// to the axis, 0.4 off the carrier they are given on: a sweep that comes in
+/// and goes out again covers a part of itself twice. The carrier's own points
+/// all lie to one side of it. One whose level sides are met by a corner just
+/// there turns back as well, though its distance from the axis runs one way
+/// along every side. Cut off at the nearest point, each half is swept.
+#[test]
+fn a_profile_that_passes_its_nearest_point_is_refused() {
+    let place = |t: f64, z: f64| Point3::new(0.3_f64.mul_add(t, 0.9), 0.6_f64.mul_add(t, -0.7), z);
+    // `y = 2 x − 2.5` is nearest to the axis at `x = 1`.
+    let nearest = 1.0 / 3.0;
+    let whole = [(0.0, 0.0), (1.0, 0.0), (1.0, 5.0), (0.0, 5.0)];
+    let kinked = [
+        (0.0, 0.0),
+        (nearest, 0.5),
+        (1.0, 0.0),
+        (1.0, 5.0),
+        (nearest, 4.5),
+        (0.0, 5.0),
+    ];
+    let far = [(nearest, 0.0), (1.0, 0.0), (1.0, 5.0), (nearest, 5.0)];
+    let near = [(0.0, 0.0), (nearest, 0.0), (nearest, 5.0), (0.0, 5.0)];
+    // Past it by 0.01 over a height of 0.02 at one corner.
+    let nick = [
+        (0.0, 0.0),
+        (nearest, 0.0),
+        (nearest + 0.01, 1.86),
+        (nearest, 1.88),
+        (0.0, 5.0),
+    ];
+    let cases: [(&[(f64, f64)], bool); 5] = [
+        (&nick, false),
+        (&whole, false),
+        (&kinked, false),
+        (&far, true),
+        (&near, true),
+    ];
+    for (outline, built) in cases {
+        let places = [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)];
+        for (turned, (across, up)) in places.into_iter().enumerate() {
+            let corners: Vec<_> = outline
+                .iter()
+                .map(|&(t, z)| place(t, up * z))
+                .map(|p| Point3::new(p.x(), across * p.y(), p.z()))
+                .collect();
+            let volume = turned_volume(&corners, FRAC_PI_2);
+            for arrangement in (0..4).map(|i| 4 * i + (i + turned) % 4) {
+                let label = format!("{outline:?}, {across}, {up}, {arrangement}");
+                let made = off_carrier(&[&corners], across * -0.5, arrangement);
+                assert_eq!(made.is_ok(), built, "{label}");
+                let Ok(turned) = made else { continue };
+                let report = validate_solid(&turned.topo, turned.body).unwrap();
+                assert!(report.is_valid(), "{label}: {:?}", report.issues);
+                let mass = mass_properties(&turned.topo, turned.body).unwrap().mass;
+                assert!((mass / volume - 1.0).abs() < 1e-9, "{label}: {mass}");
+                if arrangement < 4 {
+                    meshes_whole(&label, &turned);
+                }
+            }
+        }
+    }
+}
+
+/// Straight-sided strips read alike whichever nearly right plane they are
+/// stored on. Three lie exactly in a plane that leans 0.05 from the carrier
+/// `y = level`: one came back inside out and one was refused, on that carrier
+/// alone, and the third passes its point nearest to the axis and was built.
+/// Two warped ones have one end nearer to the axis on one side at the bottom
+/// and on the other at the top: their sides cross on the way, seen by their
+/// distance from the axis, and they were built inside out.
+#[test]
+fn no_stored_plane_decides_what_a_strip_sweeps() {
+    let leaning = |low: f64, high: f64, level: f64| {
+        let middle = f64::midpoint(low, high);
+        [(low, 0.0), (high, 0.0), (high, 5.0), (low, 5.0)]
+            .map(|(x, z)| Point3::new(x, 0.05_f64.mul_add(x - middle, level), z))
+    };
+    let warped = |y: f64| {
+        [
+            (1.0, -1.0, 0.0),
+            (1.02, -1.0, 0.0),
+            (10.02, y, 5.0),
+            (10.0, -1.0, 5.0),
+        ]
+        .map(|(x, y, z)| Point3::new(x, y, z))
+    };
+    let level = Vec3::new(0.0, 1.0, 0.0);
+    let leans = Vec3::new(-0.05, 1.0, 0.0).normalize().unwrap();
+    let cases = [
+        (leaning(0.2, 0.3, -10.0), 0.00125, Some(0.196_349_54)),
+        (leaning(-0.04, 0.06, 10.0), 0.00125, Some(0.400_553_06)),
+        (leaning(-0.62, -0.41, 10.0), 0.0025, None),
+        (warped(-0.72), 0.013, None),
+        (warped(-0.65), 0.013, None),
+    ];
+    for (case, (corners, stated, swept)) in cases.into_iter().enumerate() {
+        if let Some(swept) = swept {
+            let volume = turned_volume(&corners, FRAC_PI_2);
+            assert!((volume - swept).abs() < 1e-8, "{volume}");
+        }
+        for (size, carrier, arrangement) in [0.01, 1.0, 100.0]
+            .into_iter()
+            .flat_map(|size| [level, leans].map(|carrier| (size, carrier)))
+            .flat_map(|(size, carrier)| (0..16_usize).map(move |i| (size, carrier, i)))
+        {
+            let label = format!("strip {case}, {size}, {carrier:?}, {arrangement}");
+            let out = if arrangement % 3 == 0 {
+                0.0
+            } else {
+                1e3 * size
+            };
+            let origin = Point3::new(0.6 * out, -0.8 * out, out);
+            let mut topo = Topology::new();
+            let vertices = corners.map(|p| {
+                let p = origin + Vec3::new(p.x(), p.y(), p.z()) * size;
+                topo.add_vertex(Vertex::new(p, stated * size))
+            });
+            let mut uses: Vec<_> = (0..4)
+                .map(|i| {
+                    let (from, to) = (vertices[i], vertices[(i + 1) % 4]);
+                    let within = Some(stated * size);
+                    let edge = Edge::with_tolerance(from, to, EdgeCurve::Line, within);
+                    OrientedEdge::new(topo.add_edge(edge), true)
+                })
+                .collect();
+            if arrangement & 4 == 4 {
                 uses.reverse();
                 for use_ in &mut uses {
-                    *use_ = OrientedEdge::new(use_.edge(), !use_.is_forward());
+                    *use_ = OrientedEdge::new(use_.edge(), false);
                 }
             }
             uses.rotate_left(arrangement % 4);
             let wire = topo.add_wire(Wire::new(uses, true).unwrap());
-            let plane = FaceSurface::Plane {
-                normal: Vec3::new(0.0, 1.0, 0.0),
-                d: side,
+            let normal = if arrangement & 8 == 8 {
+                -carrier
+            } else {
+                carrier
             };
+            // Through the middle of the bottom edge.
+            let middle = corners[0] + (corners[1] - corners[0]) * 0.5;
+            let middle = Vec3::new(middle.x(), middle.y(), middle.z()) * size;
+            let d = normal.dot(origin + middle - Point3::new(0.0, 0.0, 0.0));
+            let plane = FaceSurface::Plane { normal, d };
             let face = topo.add_face(Face::new(wire, vec![], plane));
-            let (origin, axis) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
-            let options = RevolveOptions::new();
+            let axis = Vec3::new(0.0, 0.0, 1.0);
+            let options = RevolveOptions::new().with_axis_corners(AxisCorners::Shared);
             let made = revolve_with_options(&mut topo, face, origin, axis, FRAC_PI_2, options);
-            let body = made.unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(made.is_ok(), swept.is_some(), "{label}: {made:?}");
+            let Ok(body) = made else { continue };
             let report = validate_solid(&topo, body).unwrap();
             assert!(report.is_valid(), "{label}: {:?}", report.issues);
-            holds_edges(&label, &topo, body);
-            let turned = Turned { topo, body };
-            let places = turned.places();
-            let same = first_caps.get_or_insert_with(|| places.clone());
-            assert!(apart(same, &places) < 1e-12, "{label}: {places:?}");
-            // A flat cap is measured from one of its corners, which one the
-            // way the edges are stored decides. Corners up to 0.013 off two
-            // caps of 0.42 make that at most a third of `2 · 0.42 · 0.013`.
-            let mass = mass_properties(&turned.topo, body).unwrap().mass;
-            let over = (mass - volume).abs();
-            assert!(over < 3.7e-3, "{label}: {mass}");
-            nearest = nearest.min(over);
+            let options = remus_check::validate::ValidateOptions::default();
+            let strict = remus_check::validate::validate_solid(&topo, body, &options).unwrap();
+            // That one reads each rim by eight chords, which sag 0.003 at a
+            // radius of 10: more than these rings are wide.
+            let mut other = strict.issues.iter().filter(|issue| {
+                issue.check != remus_check::validate::CheckId::WireSelfIntersection
+            });
+            assert!(other.next().is_none(), "{label}: {strict:?}");
+            let volume = turned_volume(&corners, FRAC_PI_2) * size.powi(3);
+            let mass = mass_properties(&topo, body).unwrap().mass;
+            assert!((mass / volume - 1.0).abs() < 1e-8, "{label}: {mass}");
+            if arrangement == 0 || arrangement == 13 {
+                // Rings 0.0025 wide are meshed whole from about there down.
+                for deflection in [0.001, 0.0003] {
+                    let mesh = tessellate_solid(&topo, body, deflection * size).unwrap();
+                    assert_eq!(boundary_edge_count(&mesh), 0, "{label}: {deflection}");
+                    assert_eq!(non_manifold_edge_count(&mesh), 0, "{label}: {deflection}");
+                }
+            }
         }
-        assert!(nearest < 1e-12, "side {side}, up {up}: {nearest:e}");
     }
+}
+
+/// A hole in such a profile, wound with the outline or against it, is taken
+/// out: which way each runs is read where the sweep is, not on the carrier.
+#[test]
+fn a_hole_off_the_carrier_is_taken_out() {
+    let nearest = 1.0 / 3.0;
+    let loops = |outer: [f64; 2], inner: [f64; 2], side: f64| {
+        [(outer, [0.0, 5.0]), (inner, [1.0, 3.0])].map(|([from, to], [low, high])| {
+            [(from, low), (to, low), (to, high), (from, high)].map(|(t, z)| {
+                let y = 0.6_f64.mul_add(t, -0.7);
+                Point3::new(0.3_f64.mul_add(t, 0.9), side * y, z)
+            })
+        })
+    };
+    for (outer, inner) in [([nearest, 1.2], [0.5, 0.9]), ([-0.5, nearest], [-0.2, 0.1])] {
+        for side in [1.0, -1.0] {
+            let [outline, mut hole] = loops(outer, inner, side);
+            let volumes = [&outline, &hole].map(|corners| turned_volume(corners, FRAC_PI_2));
+            let volume = volumes[0] - volumes[1];
+            for arrangement in 0..8 {
+                hole.reverse();
+                let label = format!("{outer:?}, {side}, {arrangement}");
+                let made = off_carrier(&[&outline, &hole], side * -0.5, 2 * arrangement);
+                let turned = made.unwrap_or_else(|e| panic!("{label}: {e}"));
+                let report = validate_solid(&turned.topo, turned.body).unwrap();
+                assert!(report.is_valid(), "{label}: {:?}", report.issues);
+                let mass = mass_properties(&turned.topo, turned.body).unwrap().mass;
+                assert!((mass / volume - 1.0).abs() < 1e-9, "{label}: {mass}");
+                if arrangement == 0 {
+                    meshes_whole(&label, &turned);
+                }
+            }
+        }
+    }
+}
+
+/// Four-sided strips at random, narrow to wide, off their carrier and off any
+/// one plane by up to what they state. One comes back towards the axis where
+/// the straight run across it at some height is nearest to the axis between
+/// its ends: it is refused, and every other is built, with the volume of its
+/// sides as drawn and a whole mesh. (A level end that sweeps a ring under 0.003 wide, less than a
+/// third of the coarser deflection, is not meshed whole on any cap.)
+#[test]
+fn strips_off_their_carrier_are_swept_whole_or_refused() {
+    let mut draws = Draws(20_261_223);
+    let (mut built, mut folded) = (0, 0);
+    for case in 0..200 {
+        let mut draw = |low: f64, high: f64| (high - low).mul_add(draws.unit(), low);
+        let (x, y) = (draw(0.6, 2.0), draw(-1.0, 1.0));
+        let turn = draw(-1.4, 1.4);
+        let wide = 0.02 * 50.0_f64.powf(draw(0.0, 1.0));
+        let (lean_x, lean_y) = (draw(-0.4, 2.0), draw(-0.3, 0.3));
+        let grown = draw(0.7, 1.4);
+        let to = Vec3::new(turn.cos(), turn.sin(), 0.0) * wide;
+        let foot = Point3::new(x, y, 0.0);
+        let head = Point3::new(x + lean_x, y + lean_y, 1.5);
+        let mut corners = [foot, foot + to, head + to * grown, head];
+        for corner in &mut corners {
+            *corner = *corner + Vec3::new(draw(-4e-3, 4e-3), draw(-4e-3, 4e-3), 0.0);
+        }
+        let level = draw(-0.2, 0.2) + y;
+        let about = |p: Point3| Vec3::new(p.x(), p.y(), 0.0);
+        let dip = (0..=4000)
+            .map(|i| {
+                let t = f64::from(i) / 4000.0;
+                let p = about(corners[0] + (corners[3] - corners[0]) * t);
+                let q = about(corners[1] + (corners[2] - corners[1]) * t);
+                let across = q - p;
+                let foot = -p.dot(across) / across.dot(across);
+                let nearest = p + across * foot.clamp(0.0, 1.0);
+                p.length().min(q.length()) - nearest.length()
+            })
+            .fold(0.0, f64::max);
+        let label = format!("case {case}: {corners:?} on {level}, dips {dip}");
+        let made = off_carrier(&[&corners], level, case % 16);
+        assert!(made.is_err() || dip < 1.1e-7, "{label}");
+        let why = made.as_ref().err();
+        assert!(made.is_ok() || dip > 0.9e-7, "{label}: {why:?}");
+        let Ok(turned) = made else {
+            folded += 1;
+            continue;
+        };
+        built += 1;
+        let report = validate_solid(&turned.topo, turned.body).unwrap();
+        assert!(report.is_valid(), "{label}: {:?}", report.issues);
+        holds_edges(&label, &turned.topo, turned.body);
+        let volume = turned_volume(&corners, FRAC_PI_2);
+        let mass = mass_properties(&turned.topo, turned.body).unwrap().mass;
+        assert!((mass - volume).abs() < 1e-9, "{label}: {mass}, {volume}");
+        let ring = |p: Point3, q: Point3| (about(p).length() - about(q).length()).abs();
+        if case % 8 == 0 && ring(corners[0], corners[1]).min(ring(corners[2], corners[3])) > 0.003 {
+            meshes_whole(&label, &turned);
+        }
+    }
+    assert!(folded > 10 && built > 100, "{built} built, {folded} folded");
 }
 
 /// A corner 8e-6 off its plane and a hole 2.5e-6 off it, by edges that state
@@ -1203,29 +1505,34 @@ fn a_bulge_between_samples_is_held_to_its_peak() {
     }
 }
 
-/// A quadrilateral with one corner 3e-5 off the plane of the others and edges
-/// that state 1e-7 has caps that hold its edges, from whichever corner its
-/// wire begins: no plane does. Edges that state enough have flat ones. As
-/// `B − A = 2 (C − D)`, no plane is nearer to all four corners than the one
-/// that has them on alternate sides, `2 · 3e-5 / (1 + 1 + 2 + 2)` off.
+/// A profile with one corner `h = 3e-5` off the plane of the others has caps
+/// that hold its edges, from whichever corner its wire begins. Four straight
+/// sides get a ruled one, which every side lies on. Five get flat ones where
+/// their edges state enough, and where they do not, no plane holds them: the
+/// loose corner is `(10 F + 11 D − 4 A) / 17`, and no plane is nearer than
+/// `17 h / (17 + 10 + 11 + 4)` to all four.
 #[test]
 fn no_corner_decides_whether_caps_are_flat() {
-    let corners = [(1., 0., 0.), (21., 0., 0.), (11., 3e-5, 5.), (1., 0., 5.)];
-    for (stated, flat) in [
-        (None, false),
-        (Some(1e-7), false),
-        (Some(9.9e-6), false),
-        (Some(1.4e-5), true),
-        (Some(1.6e-5), true),
-        (Some(1e-3), true),
-    ] {
-        let corner = |(x, y, z)| (Point3::new(x, y, z), stated);
-        let loops = [corners.into_iter().map(corner).collect::<Loop>()];
+    let (a, b) = ((1., 0., 0.), (21., 0., 0.));
+    let (f, c, d) = ((18., 0., 3.), (11., 3e-5, 5.), (1., 0., 5.));
+    let (four, five) = (vec![a, b, c, d], vec![a, b, f, c, d]);
+    let ruled = [None, Some(1e-7), Some(1.4e-5), Some(1e-3)].map(|s| (&four, s, false));
+    let either = [
+        (&five, None, false),
+        (&five, Some(1e-7), false),
+        (&five, Some(1.21e-5), false),
+        (&five, Some(1.6e-5), true),
+        (&five, Some(1e-3), true),
+    ];
+    for (corners, stated, flat) in ruled.into_iter().chain(either) {
+        let corner = |&(x, y, z): &(f64, f64, f64)| (Point3::new(x, y, z), stated);
+        let loops = [corners.iter().map(corner).collect::<Loop>()];
+        let count = corners.len();
         let volume = loops_volume(&loops, FRAC_PI_2);
         let mut places = Vec::new();
-        for start in 0..8 {
-            let label = format!("{stated:?}, start {start}");
-            let made = turned_loops(&loops, FRAC_PI_2, start % 4, start > 3, false);
+        for start in 0..2 * count {
+            let label = format!("{stated:?}, start {start}, {count} corners");
+            let made = turned_loops(&loops, FRAC_PI_2, start % count, start >= count, false);
             let made = made.unwrap_or_else(|e| panic!("{label}: {e}"));
             assert!(validate_solid(&made.topo, made.body).unwrap().is_valid());
             let kinds = if flat { "plane plane" } else { "nurbs nurbs" };

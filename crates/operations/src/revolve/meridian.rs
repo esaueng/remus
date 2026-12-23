@@ -44,6 +44,10 @@ const STRAIGHT_CUTS: usize = 1024;
 /// shallow for its poles to give its circle's plane and centre back.
 const SHALLOWEST: f64 = 0.999;
 
+/// Steps between two heights at which how two stretches of a profile lie about
+/// the axis can change.
+const LEVELS: u32 = 8;
+
 /// One piece of a meridian, in the direction its wire runs it.
 pub(super) struct Piece {
     /// The piece's exact rational form over its whole domain.
@@ -1251,13 +1255,18 @@ fn through_axis(points: &[(Point3, f64)], origin: Point3, axis: Vec3) -> Option<
 /// states nothing, and the rounding of its coordinates. `None` where none is
 /// proven to.
 ///
-/// The plane square to `normal` is taken where one holds, then one about that
-/// through the axis which the edges stray from least beyond what they state,
-/// then one square to any normal the boundary gives, or the edges that state
-/// least do. It is half way between the farthest points of the edges that
-/// state least, and no farther from there than another edge needs: a loose
-/// edge does not move it off a tight one. Neither where a wire begins nor how
-/// its edges are stored matters.
+/// Planes are tried square to `normal`, to that through the axis which the
+/// edges stray from least beyond what they state, and to any normal the
+/// boundary gives, or the edges that state least do. The first that holds and
+/// has those edges within the tolerance is taken, else the one that has them
+/// nearest. Where edges are farther from it than that, four straight sides get
+/// no flat cap, as a ruled one holds them exactly, and no outline does that
+/// could touch itself in the plane.
+///
+/// The plane is half way between the farthest points of the edges that state
+/// least, and no farther from there than another edge needs: a loose edge does
+/// not move it off a tight one. Neither where a wire begins nor how its edges
+/// are stored matters.
 ///
 /// The other cap is this one turned, and so are the edges on it but for a
 /// corner on the axis where those stay where they are: such a corner is held
@@ -1301,6 +1310,9 @@ pub(super) fn flat_cap(
         .into_iter()
         .chain(given)
         .chain(std::iter::once(plane_normal(&tightest)));
+    let all: Vec<_> = stated.iter().map(|(p, _)| *p).collect();
+    let near = 2.0 * (lin + level_rounding(&all, origin, normal));
+    let mut best: Option<(f64, f64, Vec3, f64)> = None;
     for square in normals.flatten() {
         let square = if square.dot(normal) < 0.0 {
             -square
@@ -1311,11 +1323,14 @@ pub(super) fn flat_cap(
         // The middle of the tightest edges, and the levels that hold all.
         let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
         let (mut from, mut to) = (f64::NEG_INFINITY, f64::INFINITY);
+        let (mut lowest, mut highest) = (f64::INFINITY, f64::NEG_INFINITY);
         for (points, pieces, stated) in &edges {
             let mut hold = |(least_read, most_read): (f64, f64), rounding: f64| {
                 let within = stated.max(rounding);
                 from = from.max(most_read - within);
                 to = to.min(least_read + within);
+                lowest = lowest.min(least_read);
+                highest = highest.max(most_read);
                 if *stated <= least {
                     low = low.min(least_read);
                     high = high.max(most_read);
@@ -1336,14 +1351,333 @@ pub(super) fn flat_cap(
                 }
             }
         }
-        if from <= to {
-            // Off the very ends of those levels, for the rounding of the plane.
-            let inset = (to - from) / 1024.0;
-            let level = f64::midpoint(low, high).max(from + inset).min(to - inset);
-            return Ok(Some((square, origin + square * level)));
+        // Rounding does not tell two planes apart.
+        let width = high - low;
+        if from > to || best.as_ref().is_some_and(|b| width >= 0.999 * b.0) {
+            continue;
+        }
+        // Off the very ends of those levels, for the rounding of the plane.
+        let inset = (to - from) / 1024.0;
+        let level = f64::midpoint(low, high).max(from + inset).min(to - inset);
+        best = Some((width, highest - lowest, square, level));
+        if width <= near {
+            break;
         }
     }
-    Ok(None)
+    let Some((_, wide, square, level)) = best else {
+        return Ok(None);
+    };
+    if wide > near
+        && ((turn.is_none() && four_convex_sides(topo, wires, square)?)
+            || !clear_outline(topo, wires, square, wide, (origin, axis))?)
+    {
+        return Ok(None);
+    }
+    Ok(Some((square, origin + square * level)))
+}
+
+/// Whether the profile is four straight sides that turn one way about `normal`:
+/// the ruled patch between them then lies on every side, wherever the corners
+/// are, and does not fold.
+fn four_convex_sides(
+    topo: &Topology,
+    wires: &[WireId],
+    normal: Vec3,
+) -> Result<bool, OperationsError> {
+    let [wire] = wires else { return Ok(false) };
+    let mut corners = Vec::new();
+    for use_ in topo.wire(*wire)?.edges() {
+        let edge = topo.edge(use_.edge())?;
+        if !matches!(edge.curve(), EdgeCurve::Line) {
+            return Ok(false);
+        }
+        corners.push(topo.vertex(use_.oriented_start(edge))?.point());
+    }
+    let turn = |i: usize| {
+        let [a, b, c] = [0, 1, 2].map(|k| corners[(i + k) % 4]);
+        (b - a).cross(c - b).dot(normal)
+    };
+    Ok(corners.len() == 4 && ((0..4).all(|i| turn(i) > 0.0) || (0..4).all(|i| turn(i) < 0.0)))
+}
+
+/// Whether the wires of a flat cap stay clear of themselves however they are
+/// brought into its plane.
+///
+/// Points up to `h` off the plane move in it by up to `√2 h` from one way of
+/// projecting them to another (along the normal, or along the coordinate it
+/// takes most of), and two of them by twice that against each other. A narrow
+/// outline can then touch or fold onto itself, and a mesh of it loses a part.
+/// Two sides with no common corner have to be farther apart than that, and so
+/// has the far end of a side from the one before it.
+fn clear_outline(
+    topo: &Topology,
+    wires: &[WireId],
+    normal: Vec3,
+    wide: f64,
+    (origin, axis): (Point3, Vec3),
+) -> Result<bool, OperationsError> {
+    let least = std::f64::consts::SQRT_2 * wide;
+    let flat = |p: Point3| p + normal * -(p - origin).dot(normal);
+    let mut sides = Vec::new();
+    for &wire in wires {
+        sides.extend(tracks(topo, wire, (origin, axis))?.into_iter().map(|side| {
+            let points: Vec<_> = side.points.iter().map(|&p| flat(p)).collect();
+            (points, side.ends)
+        }));
+    }
+    let off = |p: Point3, line: &[Point3]| {
+        line.windows(2)
+            .map(|w| {
+                let (to, from) = (w[1] - w[0], p - w[0]);
+                let long = to.dot(to);
+                let t = if long > 0.0 {
+                    (from.dot(to) / long).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                (from - to * t).length()
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    for (i, (a, ends)) in sides.iter().enumerate() {
+        for (b, others) in &sides[i + 1..] {
+            let apart = |end: usize| !others.contains(&ends[end]);
+            let away = |end: usize| !ends.contains(&others[end]);
+            let near = if apart(0) && apart(1) {
+                a.iter().any(|&p| off(p, b) <= least) || b.iter().any(|&p| off(p, a) <= least)
+            } else {
+                (apart(0) && off(a[0], b) <= least)
+                    || (apart(1) && off(a[a.len() - 1], b) <= least)
+                    || (away(0) && off(b[0], a) <= least)
+                    || (away(1) && off(b[b.len() - 1], a) <= least)
+            };
+            if near {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// A side of a profile, by points along it in the direction its wire runs, and
+/// the vertices it runs between.
+struct Track {
+    points: Vec<Point3>,
+    ends: [VertexId; 2],
+    within: f64,
+}
+
+/// The sides of a wire: the two ends of a line, and points all along any other.
+fn tracks(
+    topo: &Topology,
+    wire: WireId,
+    (origin, axis): (Point3, Vec3),
+) -> Result<Vec<Track>, OperationsError> {
+    let mut sides = Vec::new();
+    for use_ in topo.wire(wire)?.edges() {
+        let edge = topo.edge(use_.edge())?;
+        let mut ends = [edge.start(), edge.end()];
+        let mut points = if matches!(edge.curve(), EdgeCurve::Line) {
+            vec![topo.vertex(ends[0])?.point(), topo.vertex(ends[1])?.point()]
+        } else {
+            let pieces = swept(topo, edge, origin, axis)?;
+            pieces.iter().flat_map(along).collect()
+        };
+        if !use_.is_forward() {
+            ends.reverse();
+            points.reverse();
+        }
+        let within = edge.tolerance().unwrap_or(0.0);
+        sides.push(Track {
+            points,
+            ends,
+            within,
+        });
+    }
+    Ok(sides)
+}
+
+/// Where the quadratic that reads `start`, `middle` and `end` at 0, 1/2 and 1
+/// is zero between 0 and 1.
+fn unit_roots([start, middle, end]: [f64; 3]) -> [Option<f64>; 2] {
+    let square = 2.0 * (start + end - 2.0 * middle);
+    let slope = end - start - square;
+    let under = slope.mul_add(slope, -4.0 * square * start);
+    if under < 0.0 {
+        return [None; 2];
+    }
+    let half = -0.5 * (slope + under.sqrt().copysign(slope));
+    [half / square, start / half].map(|t| (t > 0.0 && t < 1.0).then_some(t))
+}
+
+/// A planar profile that strays from its carrier by more than the tolerance,
+/// read without it.
+pub(super) struct OffCarrier {
+    /// The normal its boundary strays least along.
+    pub normal: Vec3,
+    /// The normal of the plane through the axis that it strays from least.
+    pub through: Option<Vec3>,
+    /// Whether each wire, the outer one first, runs so that `∮ ρ² dz` over it
+    /// is positive: it then faces against the turn.
+    pub turns: Vec<bool>,
+}
+
+/// Reads a planar profile that strays from the carrier square to `normal` by
+/// more than the tolerance; `None` where it does not, and the carrier says.
+///
+/// What a turn does to a profile depends on its boundary in the half-plane of
+/// radius and height, and on no plane that nearly holds it. The volume swept
+/// is `θ ∮ −(ρ²/2) dz`, whose sign says which way it faces. It sweeps through
+/// itself where two of its points come to one radius and height. It is refused
+/// where the image of its boundary crosses itself, and where a straight run
+/// between two points of it at one height comes nearer to the axis than
+/// either: such a run turns back on itself. A turn whose sign is within its
+/// rounding is refused too.
+pub(super) fn off_carrier(
+    topo: &Topology,
+    wires: &[WireId],
+    normal: Vec3,
+    origin: Point3,
+    axis: Vec3,
+) -> Result<Option<OffCarrier>, OperationsError> {
+    let lin = Tolerance::new().linear;
+    let outline = Outline::read(topo, wires, origin, axis)?;
+    let strays = |normal: Vec3| {
+        let (low, high) = spread(outline.points.iter().map(|&p| (p - origin).dot(normal)));
+        (high - low) / 2.0
+    };
+    let (mut nearest, mut own) = (strays(normal), normal);
+    if nearest <= lin + level_rounding(&outline.points, origin, normal) {
+        return Ok(None);
+    }
+    let fits = outline.normals(origin, axis);
+    let through = fits.iter().find(|fit| fit.1).and_then(|fit| fit.0);
+    for normal in fits.into_iter().filter_map(|(normal, _)| normal) {
+        let far = strays(normal);
+        // Rounding does not tell two planes apart.
+        if far < 0.999 * nearest {
+            (nearest, own) = (far, normal);
+        }
+    }
+    let mut loops = Vec::new();
+    for &wire in wires {
+        loops.push(tracks(topo, wire, (origin, axis))?);
+    }
+    let sides: Vec<&Track> = loops.iter().flatten().collect();
+
+    // Each straight stretch as it lies about the axis, and its height.
+    let square = |p: Point3| {
+        let to = p - origin;
+        let height = to.dot(axis);
+        (to - axis * height, height)
+    };
+    let mut runs = Vec::new();
+    for (at, side) in sides.iter().enumerate() {
+        for w in side.points.windows(2) {
+            runs.push((at, [square(w[0]), square(w[1])]));
+        }
+    }
+    let folded = || refusal("a profile that turns back over itself about the axis");
+    // How far a run from `p` to `q` comes nearer to the axis than its ends.
+    let dips = |p: Vec3, q: Vec3| {
+        let to = q - p;
+        let long = to.dot(to);
+        let foot = if long > 0.0 { -p.dot(to) / long } else { 0.0 };
+        if foot > 0.0 && foot < 1.0 {
+            p.length().min(q.length()) - (p + to * foot).length()
+        } else {
+            0.0
+        }
+    };
+    for (i, (side, [a, b])) in runs.iter().enumerate() {
+        let level = (b.1 - a.1).abs() <= lin;
+        if level && dips(a.0, b.0) > lin {
+            return Err(folded());
+        }
+        for (other, [c, d]) in &runs[i + 1..] {
+            let low = a.1.min(b.1).max(c.1.min(d.1));
+            let high = a.1.max(b.1).min(c.1.max(d.1));
+            if low > high {
+                continue;
+            }
+            let met = side == other
+                || sides[*side]
+                    .ends
+                    .iter()
+                    .any(|v| sides[*other].ends.contains(v));
+            let deep = if met {
+                lin + sides[*side].within.max(sides[*other].within)
+            } else {
+                lin
+            };
+            let (mut nearer, mut farther) = (false, false);
+            // A level run is at its height all along: by its two ends.
+            let at = |[from, to]: &[(Vec3, f64); 2], height: f64| {
+                let rise = to.1 - from.1;
+                if rise.abs() <= lin {
+                    [from.0, to.0]
+                } else {
+                    let t = ((height - from.1) / rise).clamp(0.0, 1.0);
+                    [from.0 + (to.0 - from.0) * t; 2]
+                }
+            };
+            let height = |t: f64| (high - low).mul_add(t, low);
+            // Each end of the run across them is nearest to the axis, or both
+            // are as far from it, at the roots of a quadratic in the height.
+            let mut turns = vec![0.0, 1.0];
+            let ends = [0.0, 0.5, 1.0].map(|t| {
+                let [p, q] = [&[*a, *b], &[*c, *d]].map(|run| at(run, height(t))[0]);
+                [p.dot(q - p), q.dot(q - p), p.dot(p) - q.dot(q)]
+            });
+            for i in 0..3 {
+                let read = ends.map(|end| end[i]);
+                turns.extend(unit_roots(read).into_iter().flatten());
+            }
+            turns.compact_sort_by(f64::total_cmp);
+            for step in turns.windows(2).flat_map(|w| {
+                (0..=LEVELS).map(|i| (w[1] - w[0]).mul_add(f64::from(i) / f64::from(LEVELS), w[0]))
+            }) {
+                for p in at(&[*a, *b], height(step)) {
+                    for q in at(&[*c, *d], height(step)) {
+                        if dips(p, q) > lin {
+                            return Err(folded());
+                        }
+                        let over = p.length() - q.length();
+                        nearer |= over < -deep;
+                        farther |= over > deep;
+                    }
+                }
+            }
+            // Two level runs, or one that ends at the other, only touch.
+            let through = high - low > lin
+                || (level != ((d.1 - c.1).abs() <= lin)
+                    && low - a.1.min(b.1).min(c.1.min(d.1)) > lin
+                    && a.1.max(b.1).max(c.1.max(d.1)) - high > lin);
+            if nearer && farther && through {
+                return Err(folded());
+            }
+        }
+    }
+    // `∮ ρ² dz` over straight stretches, on which `ρ²` is a quadratic.
+    let mut turns = Vec::new();
+    for sides in &loops {
+        let (mut turn, mut size) = (0.0, 0.0_f64);
+        for w in sides.iter().flat_map(|side| side.points.windows(2)) {
+            let ((p, low), (q, high)) = (square(w[0]), square(w[1]));
+            let mean = (p.dot(p) + p.dot(q) + q.dot(q)) / 3.0;
+            turn += (high - low) * mean;
+            size += (high.abs() + low.abs()) * mean;
+        }
+        if turn.abs() <= 64.0 * f64::EPSILON * size {
+            return Err(refusal("a profile whose turn about the axis is unresolved"));
+        }
+        turns.push(turn > 0.0);
+    }
+    Ok(Some(OffCarrier {
+        normal: own,
+        through,
+        turns,
+    }))
 }
 
 /// The rounding of how far `points` lie along `normal` from `origin`: each
