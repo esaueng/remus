@@ -862,8 +862,8 @@ pub fn integrate_ruled_guard_volume_about(
 /// [`integrate_face`]. Parametric faces skip positional moments; planar faces
 /// retain the shared exact boundary integrator.
 ///
-/// A cylinder or cone face with a fitted (NURBS) trim answers exactly
-/// [`integrate_face`]'s area: its boundary reading (`cylinder_green`,
+/// A cylinder or cone face with a fitted (NURBS) trim, or a cone face with an
+/// elliptic one, answers exactly [`integrate_face`]'s area: its boundary reading (`cylinder_green`,
 /// `cone_green`) replaces the sampled trim only where the sampled area and
 /// volume both agree with it, and that guard needs the volume, so such a face
 /// is read with its moments.
@@ -895,9 +895,10 @@ pub fn integrate_face_area(
 }
 
 /// Whether `face` is a cylinder or cone face with a fitted (NURBS) trim, or a
-/// sphere face with a trim read at its projection: the faces whose moment
-/// readings take their boundary (`cylinder_green`, `cone_green`,
-/// `sphere_green`) with a certificate, where a sampled reading chords the trim.
+/// cone face with an elliptic one, or a sphere face with a trim read at its
+/// projection: the faces whose moment readings take their boundary
+/// (`cylinder_green`, `cone_green`, `sphere_green`) with a certificate, where a
+/// sampled reading chords the trim.
 /// Unreadable wires and edges answer `false`; the integrator reports them.
 pub(crate) fn has_fitted_curved_trim(face: &Face, topo: &Topology) -> bool {
     if matches!(face.surface(), FaceSurface::Torus(_)) {
@@ -906,19 +907,20 @@ pub(crate) fn has_fitted_curved_trim(face: &Face, topo: &Topology) -> bool {
     if let FaceSurface::Sphere(sphere) = face.surface() {
         return sphere_green::has_fitted_trim(topo, face, sphere);
     }
-    if !matches!(
-        face.surface(),
-        FaceSurface::Cylinder(_) | FaceSurface::Cone(_)
-    ) {
+    let on_cone = matches!(face.surface(), FaceSurface::Cone(_));
+    if !on_cone && !matches!(face.surface(), FaceSurface::Cylinder(_)) {
         return false;
     }
+    let curved = |curve: &EdgeCurve| {
+        matches!(curve, EdgeCurve::NurbsCurve(_)) || (on_cone && cone_green::is_curved(curve))
+    };
     std::iter::once(face.outer_wire())
         .chain(face.inner_wires().iter().copied())
         .any(|wire| {
             topo.wire(wire).is_ok_and(|wire| {
                 wire.edges().iter().any(|oriented| {
                     topo.edge(oriented.edge())
-                        .is_ok_and(|edge| matches!(edge.curve(), EdgeCurve::NurbsCurve(_)))
+                        .is_ok_and(|edge| curved(edge.curve()))
                 })
             })
         })
@@ -1117,8 +1119,9 @@ fn integrate_face_for_request(
 /// The cone face's reading on its own boundary when it qualifies (see
 /// `cone_green`), else `sampled`, under the cylinder's guard: the boundary
 /// reading replaces the sampled one only where both agree to the sampling
-/// error. Faces with only exact trims, area-only readings and explicit
-/// refinement requests keep the sampled reading unchanged.
+/// error. Faces with only straight trims (rulings and circles about the axis),
+/// area-only readings and explicit refinement requests keep the sampled
+/// reading unchanged.
 fn cone_boundary_or_sampled<const AREA_ONLY: bool>(
     topo: &Topology,
     face: &Face,
