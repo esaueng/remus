@@ -4554,13 +4554,14 @@ fn nurbs_edge_midpoint(
 }
 
 /// The angles a cylinder or cone wall runs between, read round its boundary, or
-/// `None` unless that is one loop of rulings and open parallels that comes back
-/// to the angle it started from.
+/// `None` unless that is one loop of rulings and parallels that comes back to
+/// the angle it started from, goes round once, or passes the apex once.
 ///
 /// [`compute_angular_range`] guesses the range from the widest gap between a
 /// few angles. A wall whose spans have been merged into one arc shows it three,
 /// and past two thirds of a turn the gap it leaves open is not the widest: a
-/// 270° ring read as a whole one, 22 % heavy.
+/// 270° ring read as a whole one, 22 % heavy. A rim split in 10° and 350° leaves
+/// a gap of 175°, and a whole wall read as part of one, a third light.
 fn wall_angular_run(
     topo: &Topology,
     wire: &remus_topology::wire::Wire,
@@ -4585,17 +4586,36 @@ fn wall_angular_run(
     let angle = |v: Vec3| v.dot(y_axis).atan2(v.dot(x_axis));
     let linear = remus_math::tolerance::Tolerance::new().linear;
 
+    let on_axis = |vertex| Some(across(topo.vertex(vertex).ok()?.point()).length() <= linear);
+
+    // The apex has every angle, so a loop that passes it is read from there on
+    // and need not come back to the angle it left with.
+    let uses = wire.edges();
+    let mut leaves_apex = Vec::new();
+    for (at, oe) in uses.iter().enumerate() {
+        let edge = topo.edge(oe.edge()).ok()?;
+        if on_axis(oe.oriented_start(edge))? && !on_axis(oe.oriented_end(edge))? {
+            leaves_apex.push(at);
+        }
+    }
+    let (first, passes_apex) = match leaves_apex[..] {
+        [] => (0, false),
+        [at] => (at, true),
+        _ => return None,
+    };
+
     let mut run = 0.0_f64;
     let (mut low, mut high) = (0.0_f64, 0.0_f64);
-    for oe in wire.edges() {
+    for oe in uses[first..].iter().chain(&uses[..first]) {
         let edge = topo.edge(oe.edge()).ok()?;
         let start = topo.vertex(edge.start()).ok()?.point();
         let end = topo.vertex(edge.end()).ok()?.point();
         let (from, to) = (across(start), across(end));
-        if from.length().min(to.length()) <= linear {
-            return None; // the angle at the axis is anyone's
-        }
+        let at_apex = (from.length() <= linear, to.length() <= linear);
         let swept = match edge.curve() {
+            // A ruling to the apex, or an edge shrunk into it.
+            EdgeCurve::Line if at_apex != (false, false) => 0.0,
+            EdgeCurve::Circle(_) | EdgeCurve::NurbsCurve(_) if at_apex == (true, true) => 0.0,
             EdgeCurve::Line => {
                 let leaned = (angle(to) - angle(from) + PI).rem_euclid(TAU) - PI;
                 if (leaned * from.length()).abs() > linear {
@@ -4604,7 +4624,7 @@ fn wall_angular_run(
                 leaned
             }
             EdgeCurve::Circle(_) | EdgeCurve::NurbsCurve(_) => {
-                if !edge_is_iso_v_parallel(topo, edge, surface) {
+                if at_apex != (false, false) || !edge_is_iso_v_parallel(topo, edge, surface) {
                     return None;
                 }
                 let vertices = (angle(from), angle(to));
@@ -4621,11 +4641,17 @@ fn wall_angular_run(
         low = low.min(run);
         high = high.max(run);
     }
-    if run.abs() > CLOSED || high - low <= CLOSED || high - low > TAU + CLOSED {
+    let closes = passes_apex || run.abs().min((run.abs() - TAU).abs()) <= CLOSED;
+    if !closes || high - low <= CLOSED || high - low > TAU + CLOSED {
         return None;
     }
-    let first = wire.edges().first()?;
-    let first = first.oriented_start(topo.edge(first.edge()).ok()?);
+    let first = uses.get(first)?;
+    let edge = topo.edge(first.edge()).ok()?;
+    let first = if passes_apex {
+        first.oriented_end(edge)
+    } else {
+        first.oriented_start(edge)
+    };
     let (u, _) = surface.project_point(topo.vertex(first).ok()?.point())?;
     Some((u + low, u + high))
 }

@@ -10,27 +10,35 @@
 //! The bored prism's top is cut along a tangent line that crosses the bore.
 //! One of the pieces keeps the bore as a whole hole although it only borders
 //! half of it, and its own mesh covers twice its area.
+//!
+//! A full rim split into a few trims of unequal length leaves a wide gap
+//! between its angles, and a tapered wall was read as only a part of the turn.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::f64::consts::{FRAC_PI_2, PI};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use remus_check::properties::{PropertiesOptions, solid_properties};
+use remus_geometry::convert::curve_to_nurbs::circle_to_nurbs;
+use remus_math::curves::Circle3D;
 use remus_math::mat::Mat4;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::extrude::extrude;
 use remus_operations::heal::unify_faces;
 use remus_operations::measure::solid_volume;
-use remus_operations::primitives::{make_box, make_cylinder};
+use remus_operations::primitives::{make_box, make_cone, make_cylinder};
 use remus_operations::revolve::revolve;
 use remus_operations::tessellate::tessellate;
 use remus_operations::transform::transform_solid;
 use remus_topology::Topology;
 use remus_topology::builder::{make_face_from_wire, make_polygon_wire};
-use remus_topology::explorer::solid_faces;
+use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
+use remus_topology::explorer::{solid_edges, solid_faces};
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
+use remus_topology::vertex::Vertex;
+use remus_topology::wire::{OrientedEdge, Wire};
 
 const DEFLECTION: f64 = 1e-3;
 
@@ -292,6 +300,90 @@ fn a_bored_prism_split_along_a_tangent_line() {
             let touched = boolean(&mut topo, BooleanOp::Cut, bored, tool).unwrap();
             let what = format!("bored {radius}, touched from x = {x}");
             assert_volume(&topo, touched, want, &what);
+        }
+    }
+}
+
+/// Splits a full rim into arcs of these angles, each a trim of a longer curve
+/// that runs on past its end.
+fn split_rim(topo: &mut Topology, solid: SolidId, rim: (EdgeId, &Circle3D), degrees: &[f64]) {
+    let (rim, circle) = rim;
+    let last = topo.edge(rim).unwrap().end();
+    let (mut start, mut at) = (last, 0.0);
+    let first = circle.project(topo.vertex(start).unwrap().point());
+    let mut pieces = Vec::new();
+    for (index, part) in degrees.iter().enumerate() {
+        let next = at + part.to_radians();
+        let end = if index + 1 == degrees.len() {
+            last
+        } else {
+            topo.add_vertex(Vertex::new(circle.evaluate(first + next), 1e-7))
+        };
+        let past = (TAU - next + at) * 0.6;
+        let curve = circle_to_nurbs(circle, first + at, first + next + past).unwrap();
+        // Where the curve has turned that far.
+        let (low, high) = curve.domain();
+        let (mut before, mut after) = (low, high);
+        for _ in 0..100 {
+            let middle = f64::midpoint(before, after);
+            let turned = circle.project(curve.evaluate(middle)) - first - at;
+            if turned.rem_euclid(TAU) < next - at {
+                before = middle;
+            } else {
+                after = middle;
+            }
+        }
+        let mut piece = Edge::new(start, end, EdgeCurve::NurbsCurve(curve));
+        piece.set_trim(Some((low, before)));
+        pieces.push(topo.add_edge(piece));
+        (start, at) = (end, next);
+    }
+    for face in solid_faces(topo, solid).unwrap() {
+        let id = topo.face(face).unwrap().outer_wire();
+        let wire = topo.wire(id).unwrap().clone();
+        let mut uses = Vec::new();
+        for oriented in wire.edges() {
+            if oriented.edge() != rim {
+                uses.push(*oriented);
+            } else if oriented.is_forward() {
+                uses.extend(pieces.iter().map(|&piece| OrientedEdge::new(piece, true)));
+            } else {
+                let back = pieces.iter().rev();
+                uses.extend(back.map(|&piece| OrientedEdge::new(piece, false)));
+            }
+        }
+        let wire = Wire::new(uses, wire.is_closed()).unwrap();
+        topo.replace_boundary_wire(id, wire).unwrap();
+    }
+}
+
+/// One rim or both, on a cylinder, a frustum, and cones with their apex up and
+/// down.
+#[test]
+fn a_round_body_with_its_rims_split_unevenly() {
+    for (low, high) in [(10.0, 10.0), (12.0, 10.0), (12.0, 0.0), (0.0, 12.0)] {
+        let want = PI * 8.0 / 3.0 * f64::mul_add(low, low + high, high * high);
+        for degrees in [&[10.0, 350.0][..], &[330.0, 30.0], &[5.0, 5.0, 350.0]] {
+            for split in [&[0][..], &[1], &[0, 1]] {
+                let mut topo = Topology::new();
+                let solid = if f64::abs(low - high) < 1e-9 {
+                    make_cylinder(&mut topo, low, 8.0).unwrap()
+                } else {
+                    make_cone(&mut topo, low, high, 8.0).unwrap()
+                };
+                let edges = solid_edges(&topo, solid).unwrap().into_iter();
+                let rims: Vec<_> = edges
+                    .filter_map(|edge| match topo.edge(edge).unwrap().curve() {
+                        EdgeCurve::Circle(circle) => Some((edge, circle.clone())),
+                        _ => None,
+                    })
+                    .collect();
+                for (rim, circle) in split.iter().filter_map(|&at| rims.get(at)) {
+                    split_rim(&mut topo, solid, (*rim, circle), degrees);
+                }
+                let what = format!("{low} to {high}, rims {split:?} split in {degrees:?}");
+                assert_volume(&topo, solid, want, &what);
+            }
         }
     }
 }
