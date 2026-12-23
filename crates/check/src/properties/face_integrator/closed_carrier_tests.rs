@@ -937,6 +937,100 @@ fn meridians_of_a_long_or_flat_cap_come_to_its_pole() {
     }
 }
 
+/// The rulings of a slanted cone come to its apex, also where they look
+/// parallel from above.
+#[test]
+fn rulings_of_a_slanted_cone_come_to_its_apex() {
+    let (origin, up) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+    let quarter = 0.25 * TAU;
+    let tips = [
+        (1.5, -0.5, 1.5),
+        (0.0, 0.0, 1.5),
+        (3.0, 0.0, 0.5),
+        (-0.2, 0.9, 8.0),
+    ];
+    for (i, (x, y, z)) in tips.into_iter().enumerate() {
+        let tip = Point3::new(x, y, z);
+        let cone = NurbsSurface::new(
+            1,
+            2,
+            vec![0.0, 0.0, 1.0, 1.0],
+            quarters(),
+            vec![
+                ROUND.map(|(x, y, _)| Point3::new(x, y, 0.0)).to_vec(),
+                vec![tip; 9],
+            ],
+            vec![ROUND.map(|q| q.2).to_vec(); 2],
+        )
+        .unwrap();
+        let surface = restated(&cone, 1.0, i % 2 == 1);
+        // Along the ruling at a longitude, from the base to the apex.
+        let on_cone = |a: f64, share: f64| {
+            let foot = origin + out(a);
+            foot + (tip - foot) * share
+        };
+        for (from, to) in [(0.0, quarter), (-0.4, 0.4), (3.0, 3.1), (-1.0, 1.9)] {
+            for shorts in [(0.02, 0.02), (0.005, 0.03)] {
+                let end = |a: f64| 1.0 - if a == from { shorts.0 } else { shorts.1 };
+                let edge = |(a, r): (f64, f64), (c, s): (f64, f64)| {
+                    if r == s {
+                        let rim = circle(origin, up, 1.0, Vec3::new(1.0, 0.0, 0.0));
+                        return (rim, Some((a, c)));
+                    }
+                    let a = if r > s { c } else { a };
+                    let mut poles = vec![on_cone(a, 0.0), on_cone(a, end(a))];
+                    if r > s {
+                        poles.reverse();
+                    }
+                    let ruling = NurbsCurve::new(1, vec![0.0, 0.0, 1.0, 1.0], poles, vec![1.0; 2]);
+                    (EdgeCurve::NurbsCurve(ruling.unwrap()), Some((0.0, 1.0)))
+                };
+                let mut drawing = Drawing {
+                    topo: Topology::new(),
+                    at: &on_cone,
+                    edge: &edge,
+                    vertices: vec![],
+                    edges: vec![],
+                };
+                let wire = drawing.wire(&[(from, 0.0), (to, 0.0), (to, 1.0)]);
+                let Drawing {
+                    mut topo, vertices, ..
+                } = drawing;
+                let holds = [from, to].map(|a| (on_cone(a, end(a)) - tip).length());
+                for (p, vertex) in vertices {
+                    let stated = if (p - tip).length() < 1e-9 {
+                        1.01 * holds[0].max(holds[1])
+                    } else {
+                        1e-7
+                    };
+                    *topo.vertex_mut(vertex).unwrap() = Vertex::new(p, stated);
+                }
+                let face = Face::new(wire, vec![], FaceSurface::Nurbs(surface.clone()));
+                let face = topo.add_face(face);
+                // Simpson's rule on the triangles between the apex and the rim.
+                let steps = 2_000_u32;
+                let step = (to - from) / f64::from(steps);
+                let slice = |k: u32| {
+                    let a = step.mul_add(f64::from(k), from);
+                    let along = Vec3::new(-a.sin(), a.cos(), 0.0);
+                    let times = if k == 0 || k == steps {
+                        1.0
+                    } else {
+                        f64::from(2 + 2 * (k % 2))
+                    };
+                    times * 0.5 * (origin + out(a) - tip).cross(along).length()
+                };
+                let area = step / 3.0 * (0..=steps).map(slice).sum::<f64>();
+                let read = integrate_face(&topo, face, 8).unwrap().area;
+                assert!(
+                    (read - area).abs() < 1e-6 * area,
+                    "apex {tip:?}, {from} to {to}, {shorts:?} short: {read}, not {area}"
+                );
+            }
+        }
+    }
+}
+
 /// The tip of a triangle just below the pole is no visit to it, though both
 /// sides head for the pole as well as for the tip, one ends short of it, and
 /// the vertex is loose enough to hold the pole.

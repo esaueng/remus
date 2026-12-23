@@ -2532,14 +2532,25 @@ impl<'a> NurbsTrimProjector<'a> {
                             .is_ok_and(|n| gap.cross(n).length() > 0.1 * gap.length())
                 })
             };
-            if missed(found) || astray(found) {
+            // Off the carrier by more than rounding, a foot may also stand on
+            // another sheet of it, nearer to it than the stated reach.
+            if found.is_none_or(|foot| foot.distance.is_nan() || foot.distance > seam_reach(p, 0.0))
+            {
                 let inside = self
                     .inside
                     .get_or_init(|| periodic_nurbs_trim::InsideSpans::new(s));
-                let feet = inside.seeds(s, p).into_iter();
-                let mut feet =
-                    feet.filter_map(|seed| project_point_to_surface_seeded(s, p, 1e-7, seed).ok());
-                if let Some(foot) = feet.find(|&foot| !missed(Some(foot)) && !astray(Some(foot))) {
+                let nearest = inside
+                    .seeds(s, p)
+                    .into_iter()
+                    .filter_map(|seed| project_point_to_surface_seeded(s, p, 1e-7, seed).ok())
+                    .filter(|&foot| !missed(Some(foot)) && !astray(Some(foot)))
+                    .min_by(|a, b| a.distance.total_cmp(&b.distance));
+                let poor = missed(found) || astray(found);
+                let nearer = |foot: SurfaceProjection| {
+                    poor || found
+                        .is_none_or(|old| foot.distance + seam_reach(p, 0.0) < old.distance)
+                };
+                if let Some(foot) = nearest.filter(|&foot| nearer(foot)) {
                     found = Some(foot);
                 } else if missed(found) {
                     far.set(true);

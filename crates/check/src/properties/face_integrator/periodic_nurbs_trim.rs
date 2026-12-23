@@ -17,7 +17,6 @@ use remus_geometry::extrema::segment_segment_distance;
 use remus_math::fma::FusedMulAdd;
 use remus_math::nurbs::basis::{basis_funs, find_span};
 use remus_math::tolerance::Tolerance;
-use remus_math::vec::Vec3;
 use remus_topology::edge::EdgeCurve;
 
 /// The carrier's period along each parameter it is closed in, and what the
@@ -37,23 +36,23 @@ struct Gap {
     wire: usize,
     edges: usize,
     next: usize,
-    /// Where the one edge ends and the other starts, and which way either
-    /// would run on past that.
-    ends: [(Point3, Option<Vec3>); 2],
+    /// Where the one edge ends and the other starts, each with a point some
+    /// way back along it.
+    ends: [(Point3, Point3); 2],
     vertex: Point3,
     stated: f64,
 }
 
-/// The way a curve runs on past its end at `last`, coming from `first`, read
-/// off a stretch at least `reach` long, or all of it: a spline may stand still
-/// at its very end.
-fn onward(at: &dyn Fn(f64) -> Point3, first: f64, last: f64, reach: f64) -> Option<Vec3> {
+/// A point of a curve at least `reach` away from its end at `last`, coming
+/// from `first`, or the farthest tried: a spline may stand still at its very
+/// end.
+fn back_from(at: &dyn Fn(f64) -> Point3, first: f64, last: f64, reach: f64) -> Point3 {
     let end = at(last);
     let mut share = 1.0 / 1024.0;
     loop {
-        let way = end - at(share.fma(first - last, last));
-        if way.length() >= reach || share >= 1.0 {
-            return way.normalize().ok();
+        let back = at(share.fma(first - last, last));
+        if (end - back).length() >= reach || share >= 1.0 {
+            return back;
         }
         share *= 2.0;
     }
@@ -64,39 +63,6 @@ impl Gap {
     fn holds(&self, point: Point3) -> bool {
         let within = |p: Point3, reach: f64| (p - self.vertex).length() <= reach;
         within(point, self.stated) && self.ends.iter().all(|e| within(e.0, self.stated + SLACK))
-    }
-
-    /// Whether both edges, run on straight, meet at `point`: much nearer to
-    /// it than they had to run. Those of a corner beside it meet at that
-    /// corner, also where they head past the point by little. Seen down `up`,
-    /// the pole's own axis, along which the carrier's bend would part them.
-    fn heads_for(&self, point: Point3, up: Vec3) -> bool {
-        let [(p, Some(on_p)), (q, Some(on_q))] = self.ends else {
-            return false;
-        };
-        let flat = |v: Vec3| v - up * v.dot(up);
-        let across = |a: Vec3, b: Vec3| a.cross(b).dot(up);
-        let [p, q] = [p, q].map(|end| flat(end - point));
-        let (Ok(on_p), Ok(on_q)) = (flat(on_p).normalize(), flat(on_q).normalize()) else {
-            return false;
-        };
-        let (apart, lean) = (q - p, across(on_p, on_q));
-        // Side by side, however narrow the sector between them, lines meet
-        // where they meet. Head-on, a rounding moves that place along both.
-        let abreast = on_p.dot(on_q) > 0.0;
-        let (meet, runs) = if lean.abs() > if abreast { 1e-10 } else { 0.05 } {
-            let runs = [across(apart, on_q), across(apart, on_p)].map(|run| run / lean);
-            (p + on_p * runs[0], runs)
-        } else if abreast {
-            return false;
-        } else {
-            // They run at each other and meet anywhere between.
-            let share = -p.dot(apart) / apart.length_squared();
-            let meet = p + apart * share.clamp(0.0, 1.0);
-            (meet, [p, q].map(|end| (meet - end).length()))
-        };
-        let miss = meet.length();
-        runs.iter().all(|&run| run >= -miss - SLACK) && miss <= 0.25 * runs[0].max(runs[1])
     }
 }
 
@@ -193,8 +159,8 @@ pub(super) fn closed_carrier(
                 edges: runs.len(),
                 next,
                 ends: [
-                    (end, onward(ending, from.0, last, reach)),
-                    (start, onward(starting, to.0, first, reach)),
+                    (end, back_from(ending, from.0, last, reach)),
+                    (start, back_from(starting, to.0, first, reach)),
                 ],
                 vertex: vertex.point(),
                 stated: vertex.tolerance(),
@@ -488,36 +454,6 @@ struct Pole {
     point: Point3,
 }
 
-impl Pole {
-    /// The way square to the carrier round the pole, a side along `axis`: to
-    /// the first ring of control points about it. On a surface of revolution
-    /// that is its axis, however long or flat its cap is.
-    fn axis(&self, surface: &NurbsSurface, axis: usize) -> Option<Vec3> {
-        let net = surface.control_points();
-        let rings = if axis == 0 {
-            net.first()?.len()
-        } else {
-            net.len()
-        };
-        (1..rings).find_map(|ring| {
-            let ring = if self.at < self.far {
-                ring
-            } else {
-                rings - 1 - ring
-            };
-            let ring: Vec<Vec3> = if axis == 0 {
-                net.iter().map(|row| row[ring] - self.point).collect()
-            } else {
-                net[ring].iter().map(|&p| p - self.point).collect()
-            };
-            let around = ring.windows(2).fold(Vec3::new(0.0, 0.0, 0.0), |sum, pair| {
-                sum + pair[0].cross(pair[1])
-            });
-            around.normalize().ok()
-        })
-    }
-}
-
 /// The sides along `axis` whose control points lie within `reach` of one
 /// point.
 fn poles(surface: &NurbsSurface, axis: usize, reach: f64) -> impl Iterator<Item = Pole> + '_ {
@@ -580,8 +516,8 @@ impl InsideSpans {
         Self { places, points }
     }
 
-    /// The nearest of the points to `p`, and beside each pole the nearest
-    /// place as far from the pole as `p`.
+    /// The nearest of the points to `p`, and beside each pole the places as far
+    /// from the pole as `p` that are nearer to it than those next to them.
     pub(super) fn seeds(&self, surface: &NurbsSurface, p: Point3) -> Vec<Chart> {
         let off = |&(_, q): &(Chart, Point3)| (q - p).length_squared();
         let nearest = self.points.iter().min_by(|a, b| off(a).total_cmp(&off(b)));
@@ -605,13 +541,25 @@ impl InsideSpans {
                 let Some(level) = places.first().map(|&along| across(along)) else {
                     continue;
                 };
+                // The way from the pole, as a slanted cone's rulings are not
+                // equally long.
                 let off = |along: f64| {
                     let (u, v) = chart(axis, along, level);
-                    (surface.evaluate(u, v) - p).length_squared()
+                    let from = surface.evaluate(u, v) - pole.point;
+                    let to = from * (away / from.length());
+                    ((pole.point + to) - p).length_squared()
                 };
-                let nearest = places.iter().copied();
-                let nearest = nearest.min_by(|&a, &b| off(a).total_cmp(&off(b)));
-                seeds.extend(nearest.map(|along| chart(axis, along, across(along))));
+                let offs: Vec<f64> = places.iter().map(|&along| off(along)).collect();
+                let count = offs.len();
+                let nearest = (0..count).min_by(|&a, &b| offs[a].total_cmp(&offs[b]));
+                // Where the pole's sides lie close together, the nearest place
+                // may be across from the point.
+                let across_from = (0..count).filter(|&i| {
+                    let (before, after) = (offs[(i + count - 1) % count], offs[(i + 1) % count]);
+                    nearest != Some(i) && offs[i] < before && offs[i] <= after
+                });
+                let along = nearest.into_iter().chain(across_from).take(4);
+                seeds.extend(along.map(|i| chart(axis, places[i], across(places[i]))));
             }
         }
         seeds
@@ -768,22 +716,58 @@ impl<'a> Rounds<'a> {
         corners
     }
 
+    /// Whether both edges at a gap, run on in the carrier's own parameters,
+    /// come to the side at `at` that is a pole before they meet.
+    ///
+    /// There every line to the pole holds its place round it, however the
+    /// carrier bends or slants: two edges that come to it are as far apart
+    /// round it at the pole as where they end. Those of a corner beside it have
+    /// met by then and parted again, or one runs past it.
+    fn comes_to(&self, gap: &Gap, axis: usize, at: f64) -> bool {
+        let Some(period) = self.period[axis] else {
+            return false;
+        };
+        let beside = |x: f64| (x / period).round().fma(-period, x);
+        // Of each edge: the place round the pole and the way left where it
+        // ends, and how much it goes round over that way.
+        let runs = gap.ends.map(|(end, back)| {
+            let [end, back] = [end, back].map(|p| (self.project)(p));
+            let left = at - read(end, 1 - axis);
+            let gone = read(end, 1 - axis) - read(back, 1 - axis);
+            let round = beside(read(end, axis) - read(back, axis));
+            (read(end, axis), left, round * (left / gone), left / gone)
+        });
+        let [
+            (x, left, round, onward),
+            (y, other_left, other_round, other_onward),
+        ] = runs;
+        if !(onward > 0.0 && other_onward > 0.0) {
+            return false;
+        }
+        // From where the nearer one ends to the pole.
+        let [mine, other] = if left.abs() < other_left.abs() {
+            [0.0, 1.0 - left / other_left]
+        } else {
+            [1.0 - other_left / left, 0.0]
+        };
+        let there = beside(y - x) + other_round.fma(other, -(round * mine));
+        let at_pole = there + other_round.fma(1.0 - other, -(round * (1.0 - mine)));
+        there * at_pole > 0.0 && at_pole.abs() < 5.0 * there.abs()
+    }
+
     /// The gap at which a loop that is on no pole comes to one. `open` says
     /// that the loop does not close as it stands, and so goes round a pole it
     /// has to come to.
     ///
-    /// A loop that closes is whole as it stands. Its edges may still meet at
-    /// a pole they stop short of, and it is taken there to keep the tip.
+    /// A loop that closes is whole as it stands. Its edges may still come to a
+    /// pole they stop short of, and it is taken there to keep the tip.
     fn tip(&self, corners: &[Corner<'_>], open: bool) -> Tip {
         let mut tips = Vec::new();
         for axis in (0..2).filter(|&axis| self.period[axis].is_some()) {
             for pole in poles(self.surface, axis, 0.5 * SLACK) {
-                let up = std::cell::OnceCell::new();
                 for (i, corner) in corners.iter().enumerate() {
                     if let Some(gap) = corner.gap.filter(|gap| gap.holds(pole.point)) {
-                        let up = up.get_or_init(|| pole.axis(self.surface, axis));
-                        let heads = up.is_some_and(|up| gap.heads_for(pole.point, up));
-                        tips.push(((axis, pole.at, i), heads));
+                        tips.push(((axis, pole.at, i), self.comes_to(gap, axis, pole.at)));
                     }
                 }
             }
