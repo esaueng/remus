@@ -36,9 +36,10 @@ pub fn write_glb(
         // Walk outer + inner (cavity) shells so hollow solids'
         // cavity surfaces are present in the GLB output.
         let face_ids = solid_faces(topo, solid_id)?;
+        let body = tessellate::BodyShells::of_solid(solid_id);
 
         for &face_id in &face_ids {
-            let mesh = tessellate::tessellate(topo, face_id, deflection)?;
+            let mesh = tessellate::tessellate_face_of(topo, &body, face_id, deflection)?;
             let offset = vertex_offset;
 
             for pos in &mesh.positions {

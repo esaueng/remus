@@ -1135,6 +1135,7 @@ fn descent(
     band: f64,
     deflection: f64,
 ) -> Result<std::collections::BTreeMap<usize, Descent>, Disagreement> {
+    let body = remus_check::classify::BodyShells::of_solid(solid);
     let mut source_faces = Vec::new();
     for face in solid_faces(source, solid)? {
         source_faces.push((face, crate::measure::face_bounding_box(source, face)?));
@@ -1164,7 +1165,13 @@ fn descent(
                     if !near {
                         continue;
                     }
-                    match remus_check::distance::point_to_face(source, foot, *source_face) {
+                    match remus_check::distance::point_to_face_of(
+                        source,
+                        &body,
+                        foot,
+                        *source_face,
+                        remus_check::distance::DistanceOptions::default(),
+                    ) {
                         Ok(Some((distance, _))) if distance <= band => {
                             on.push(source_face.index());
                         }

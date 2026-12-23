@@ -6,6 +6,7 @@ use remus_topology::edge::EdgeCurve;
 use remus_topology::face::{FaceId, FaceSurface};
 
 use super::AnalyticKind;
+use super::BodyShells;
 use super::TriangleMeshUV;
 use super::edge_sampling::{plane_axes, segments_for_chord_deviation_a};
 use super::nonplanar::tessellate_trimmed_sphere_uvs;
@@ -276,7 +277,27 @@ pub fn tessellate_with_uvs_a(
     deflection: f64,
     angular_tol: f64,
 ) -> Result<TriangleMeshUV, crate::OperationsError> {
-    tessellate_with_uvs_floor(topo, face, deflection, angular_tol, false)
+    tessellate_with_uvs_floor(topo, face, deflection, angular_tol, false, None)
+}
+
+/// The mesh of one face of `body`.
+///
+/// It is [`tessellate`]'s, but a sphere face may have any number of loops, and
+/// lies on the side of them that the body's own shells tell, whatever other
+/// bodies in the topology use the face or its edges.
+///
+/// [`tessellate`]: super::tessellate
+///
+/// # Errors
+///
+/// Returns an error if the face geometry cannot be tessellated.
+pub fn tessellate_face_of(
+    topo: &Topology,
+    body: &BodyShells,
+    face: FaceId,
+    deflection: f64,
+) -> Result<super::TriangleMesh, crate::OperationsError> {
+    in_body(topo, Some(body), face, deflection)
 }
 
 /// A face's mesh for reading where its material's boundary lies (strict
@@ -307,17 +328,20 @@ pub fn tessellate_with_uvs_a(
 /// inside its boundary here, a mesh no bound holds to the deflection, which
 /// the overlap veto never takes ([`tessellate_within_trim_held`]).
 ///
+/// The face is one of `body` where one is named, as in [`tessellate_face_of`].
+///
 /// # Errors
 ///
 /// Returns an error if the face geometry cannot be tessellated.
 pub fn tessellate_within_trim(
     topo: &Topology,
+    body: Option<&BodyShells>,
     face: FaceId,
     deflection: f64,
 ) -> Result<super::TriangleMesh, crate::OperationsError> {
-    match within_trim(topo, face, deflection, false)? {
+    match within_trim(topo, body, face, deflection, false)? {
         Some(mesh) => Ok(mesh),
-        None => Ok(tessellate_with_uvs(topo, face, deflection)?.mesh),
+        None => in_body(topo, body, face, deflection),
     }
 }
 
@@ -330,16 +354,18 @@ pub fn tessellate_within_trim(
 /// As [`tessellate_within_trim`].
 pub fn tessellate_within_trim_held(
     topo: &Topology,
+    body: Option<&BodyShells>,
     face: FaceId,
     deflection: f64,
 ) -> Result<Option<super::TriangleMesh>, crate::OperationsError> {
-    within_trim(topo, face, deflection, true)
+    within_trim(topo, body, face, deflection, true)
 }
 
 /// [`tessellate_within_trim`], with `held` a band whose grid is not read
 /// returning `None`.
 fn within_trim(
     topo: &Topology,
+    body: Option<&BodyShells>,
     face: FaceId,
     deflection: f64,
     held: bool,
@@ -384,7 +410,19 @@ fn within_trim(
             return Ok(Some(oriented(mesh)));
         }
     }
-    Ok(Some(tessellate_with_uvs(topo, face, deflection)?.mesh))
+    in_body(topo, body, face, deflection).map(Some)
+}
+
+/// [`tessellate_face_of`] where a body is named, else the mesh of the face
+/// alone.
+fn in_body(
+    topo: &Topology,
+    body: Option<&BodyShells>,
+    face: FaceId,
+    deflection: f64,
+) -> Result<super::TriangleMesh, crate::OperationsError> {
+    let angular_tol = remus_math::chord::DEFAULT_ANGULAR_TOL;
+    tessellate_with_uvs_floor(topo, face, deflection, angular_tol, false, body).map(|uv| uv.mesh)
 }
 
 /// Like [`tessellate_with_uvs_a`] with an explicit curvature-floor selector.
@@ -393,12 +431,16 @@ fn within_trim(
 /// surfaces; the mesh-boolean path passes `true` (its co-refinement
 /// robustness and fallback volume accuracy depend on the density), display
 /// and export callers pass `false` (the chord formula already bounds sag).
+///
+/// With a `body` the general fill may take trimmed sphere faces; see
+/// `tessellate_sphere_cap_shared`.
 pub(super) fn tessellate_with_uvs_floor(
     topo: &Topology,
     face: FaceId,
     deflection: f64,
     angular_tol: f64,
     curvature_floor: bool,
+    body: Option<&BodyShells>,
 ) -> Result<TriangleMeshUV, crate::OperationsError> {
     // A cone wall below its carrier's apex is charted on the reversed-axis
     // carrier (see `cone_chart`); every other face is borrowed unchanged.
@@ -684,6 +726,7 @@ pub(super) fn tessellate_with_uvs_floor(
                 angular_tol * ang_shrink,
                 !full_turn,
                 equator_direction.is_some(),
+                body,
             );
             if let Some(result) = trimmed {
                 Ok(result)

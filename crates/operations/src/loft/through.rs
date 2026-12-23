@@ -1,4 +1,5 @@
-//! Smooth circular sections in a common angular frame.
+//! Smooth circular sections in a common angular frame, and equal sections of
+//! any outline.
 
 use std::f64::consts::TAU;
 
@@ -14,10 +15,17 @@ use super::{
 };
 use crate::OperationsError;
 
+mod equal;
+
 /// Loft parallel circular faces in order of increasing height along the
 /// first face's effective normal.
 ///
-/// Each loop must trace a single full circle.
+/// Sections that all bound one region, moved along that normal, give its
+/// extrusion from the first height to the last. The region may have any
+/// outline and holes. Where a loop starts, how it is cut, which way it runs
+/// and the order of the holes make no difference.
+///
+/// Of other sections each loop must trace a single full circle.
 /// Holes correspond by unique overlap after projection along that normal.
 ///
 /// Transverse centers and radii interpolate with a cubic of zero end slope
@@ -48,14 +56,24 @@ pub fn loft_through(topo: &mut Topology, profiles: &[FaceId]) -> Result<SolidId,
     } else {
         axis
     };
-    let mut sections = Vec::with_capacity(profiles.len());
-    for &id in profiles {
-        let mut next = section(topo, id, axis)?;
-        if let Some(previous) = sections.last() {
-            pair_sections(previous, &mut next, axis)?;
+    // Circular sections come first, and with them every fault they name. Only
+    // equal ones, and sections with a loop that is no circle, can be a prism.
+    let sections = circular_sections(topo, profiles, axis);
+    let alike = match &sections {
+        Ok(sections) => sections.iter().all(|s| s.near(&sections[0], axis)),
+        Err(_) => !all_circles(topo, profiles, axis)?,
+    };
+    if alike && let Ok(Some(prism)) = equal::prism(topo, profiles, axis) {
+        let built = remus_topology::transaction::run_validated(
+            topo,
+            |topo| equal::raise(topo, profiles[0], &prism, axis, cap_normal),
+            |topo, solid| validate_loft_result(topo, *solid),
+        );
+        if built.is_ok() || sections.is_err() {
+            return built;
         }
-        sections.push(next);
     }
+    let sections = sections?;
     remus_topology::transaction::run_validated(
         topo,
         |topo| build(topo, &sections, axis, cap_normal),
@@ -79,6 +97,48 @@ fn unsupported(reason: &str) -> OperationsError {
 struct Section {
     outer: Circle3D,
     holes: Vec<Circle3D>,
+}
+
+impl Section {
+    /// Whether the circles, paired in order, could be the same ones, seen
+    /// along `axis`: no farther apart than reading them can leave equal ones.
+    fn near(&self, other: &Self, axis: Vec3) -> bool {
+        let circles = |s: &Self| -> Vec<Circle3D> {
+            std::iter::once(&s.outer).chain(&s.holes).cloned().collect()
+        };
+        circles(self).iter().zip(&circles(other)).all(|(a, b)| {
+            let apart = (a.center() - b.center()).cross(axis).length();
+            apart + (a.radius() - b.radius()).abs() <= 4.0 * Tolerance::new().linear
+        })
+    }
+}
+
+fn all_circles(topo: &Topology, profiles: &[FaceId], axis: Vec3) -> Result<bool, OperationsError> {
+    for &id in profiles {
+        let face = topo.face(id)?;
+        let mut wires =
+            std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied());
+        if !wires.all(|wire| read_circle(topo, wire, axis).is_ok()) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn circular_sections(
+    topo: &Topology,
+    profiles: &[FaceId],
+    axis: Vec3,
+) -> Result<Vec<Section>, OperationsError> {
+    let mut sections = Vec::with_capacity(profiles.len());
+    for &id in profiles {
+        let mut next = section(topo, id, axis)?;
+        if let Some(previous) = sections.last() {
+            pair_sections(previous, &mut next, axis)?;
+        }
+        sections.push(next);
+    }
+    Ok(sections)
 }
 
 fn section(topo: &Topology, id: FaceId, axis: Vec3) -> Result<Section, OperationsError> {

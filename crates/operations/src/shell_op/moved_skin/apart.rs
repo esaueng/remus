@@ -17,7 +17,7 @@
 
 use std::f64::consts::TAU;
 
-use remus_check::classify::PreparedFaceTrim;
+use remus_check::classify::{BodyShells, PreparedFaceTrim};
 use remus_math::frame::Frame3;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
@@ -128,7 +128,11 @@ struct Jet {
 }
 
 impl<'a> Patch<'a> {
-    fn new(topo: &'a Topology, face: FaceId) -> Result<Self, OperationsError> {
+    fn new(
+        topo: &'a Topology,
+        body: &'a BodyShells,
+        face: FaceId,
+    ) -> Result<Self, OperationsError> {
         let data = topo.face(face)?;
         let side = Side::new(data.surface().clone(), false);
         let mut uses: Vec<Bound> = Vec::new();
@@ -185,7 +189,7 @@ impl<'a> Patch<'a> {
             bounds: uses,
             vertices,
             edges,
-            trim: PreparedFaceTrim::new(topo, face)?,
+            trim: PreparedFaceTrim::of_body(topo, body, face)?,
             domain: [(0.0, TAU); 2],
             frame: (origin, axes[0], axes[1]),
         };
@@ -442,9 +446,10 @@ pub(super) fn refuse_touching_skin(
     cavity: SolidId,
     thickness: f64,
 ) -> Result<(), OperationsError> {
+    let body = BodyShells::of_solid(cavity);
     let patches = solid_faces(topo, cavity)?
         .into_iter()
-        .map(|face| Patch::new(topo, face))
+        .map(|face| Patch::new(topo, &body, face))
         .collect::<Result<Vec<_>, _>>()?;
     let mut budget = MAX_CELLS;
     for (i, a) in patches.iter().enumerate() {
