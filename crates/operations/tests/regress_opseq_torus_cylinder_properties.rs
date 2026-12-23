@@ -135,7 +135,7 @@ fn retained_torus_cylinder_mass_removes_its_periodic_pocket() {
     let expected = independent_cut_volume(2048);
     let measured = mass_properties(&topo, solid).unwrap().mass;
     assert!(
-        (measured - expected).abs() < expected * 1e-5,
+        (measured - expected).abs() < expected * 1e-9,
         "periodic torus pocket: mass={measured}, independent volume={expected}"
     );
     // More Gauss points cannot recover an omitted hole. Every order must now
@@ -149,7 +149,7 @@ fn retained_torus_cylinder_mass_removes_its_periodic_pocket() {
             .unwrap()
             .mass;
         assert!(
-            (value - expected).abs() < expected * 1e-5,
+            (value - expected).abs() < expected * 1e-9,
             "order={gauss_order}, mass={value}"
         );
     }
@@ -165,7 +165,7 @@ fn periodic_pocket_properties_survive_placement_and_scale() {
             let before = remus_io::arena_io::serialize_solids(&topo, &[solid]).unwrap();
             let measured = mass_properties(&topo, solid).unwrap();
             assert!(
-                (measured.mass / scale.powi(3) - volume).abs() < volume * 1e-5,
+                (measured.mass / scale.powi(3) - volume).abs() < volume * 1e-9,
                 "scale={scale}, placed={placed}, mass={}",
                 measured.mass
             );
@@ -173,7 +173,7 @@ fn periodic_pocket_properties_survive_placement_and_scale() {
                 .inverse()
                 .unwrap()
                 .mul_point(measured.center);
-            assert!((center.z() / scale - first_z / volume).abs() < 1e-5);
+            assert!((center.z() / scale - first_z / volume).abs() < 1e-8);
 
             let mut points = Vec::new();
             let mut expected = Vec::new();
@@ -213,7 +213,7 @@ fn cyclic_torus_seam_starts_preserve_the_pocket_measurement() {
     let mut topo = Topology::new();
     let solid = retained_cut(&mut topo, 1.0, false);
     let expected = independent_cut_volume(2048);
-    check_seam_starts(&mut topo, solid, expected, expected * 1e-5, 0..16);
+    check_seam_starts(&mut topo, solid, expected, expected * 1e-9, 0..16);
 }
 
 fn check_seam_starts(
