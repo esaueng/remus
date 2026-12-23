@@ -744,7 +744,7 @@ impl Ring {
 /// [`face_bound`] leaves cylinders and cones without one, because it also has
 /// to hold every point a carrier projection accepts. The face itself lies on
 /// its carrier between the heights its edges reach.
-fn loose_bound(topo: &Topology, face: FaceId) -> Result<Option<Aabb3>, OperationsError> {
+pub fn loose_bound(topo: &Topology, face: FaceId) -> Result<Option<Aabb3>, OperationsError> {
     let bound = face_bound(topo, face)?;
     if bound.prunable {
         return Ok(Some(bound.aabb));
