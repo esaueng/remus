@@ -38,8 +38,11 @@
 //! the longest column shortest ([`Reading::base`]): from the apex, from the
 //! lowest corner of a band that leans, or from the slanted end of a window
 //! in it, columns far longer than a thin band is wide would leave its
-//! moments to what their rounding does not cancel. Where they still reach
-//! too far ([`LONGEST_COLUMN`]) the face keeps the sampled path.
+//! moments to what their rounding does not cancel. The small gaps between the
+//! ends of neighbouring edges are closed as well ([`Reading::bridge`]), so a
+//! frame, little more than a window's edge, is read as well as a band. Where
+//! the columns do start at the apex and reach too far ([`LONGEST_COLUMN`])
+//! the face keeps the sampled path.
 //!
 //! Each point of a curved trim is read on the cone at its own longitude: its angular
 //! rate is `dP/dt · t̂(u) / ρ` with `ρ` its own distance from the axis, and
@@ -72,10 +75,9 @@ use crate::CheckError;
 /// the apex the angular rate is singular and the edge rule loses accuracy.
 const APEX_CLEARANCE: f64 = 1e-6;
 
-/// The longest column of an elliptic face, against the face's own thickness:
-/// twice what a band has whose columns run from one rim to the other. What the
-/// ends of the edges round by grows with the fourth power of it in a second
-/// moment.
+/// The longest column of an elliptic face whose columns start at the apex,
+/// against the face's own thickness. What the ends of the edges round by grows
+/// with the fourth power of it in a second moment.
 const LONGEST_COLUMN: f64 = 16.0;
 
 /// The most trims' planes tried for the columns to start on.
@@ -142,6 +144,7 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
     let mut columns = Columns::default();
 
     for wire_id in wires {
+        let mut ends = Vec::new();
         for oriented in topo.wire(wire_id)?.edges() {
             let edge = topo.edge(oriented.edge())?;
             let span = EdgeSpan {
@@ -159,6 +162,13 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
             } else {
                 -1.0
             };
+            if reading.base.is_some() {
+                let way = if direction > 0.0 { [lo, hi] } else { [hi, lo] };
+                let [Some(from), Some(to)] = way.map(|t| reading.foot(&span, t)) else {
+                    return Ok(None);
+                };
+                ends.push([from, to]);
+            }
             if !is_curved(span.curve) {
                 let intervals: Vec<_> = pieces(lo, hi, EDGE_PIECES).collect();
                 let mut measure = EdgeMeasure::default();
@@ -214,10 +224,17 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
             );
             acc.absorb(&fine);
         }
+        for (k, [_, to]) in ends.iter().enumerate() {
+            let [from, _] = &ends[(k + 1) % ends.len()];
+            reading.bridge::<AREA_ONLY>(to, from, &mut acc);
+        }
     }
-    // Columns that reach far past a thin face take most of their digits from
-    // each other, the higher moments' first.
-    if !fitted && columns.longest * columns.swept > LONGEST_COLUMN * acc.area {
+    // From the apex, columns that reach far past a thin face take most of their
+    // digits from each other, the higher moments' first.
+    if !fitted
+        && reading.base.is_none()
+        && columns.longest * columns.swept > LONGEST_COLUMN * acc.area
+    {
         return Ok(None);
     }
     Ok(finish(acc, sign, &fitted_edges))
@@ -456,6 +473,28 @@ impl Reading<'_> {
             du_dt,
             speeds: (dp_dt.length(), (du_vec * du_dt + dv_vec * dv_dt).length()),
         })
+    }
+
+    /// Add `−∫ F du` over the gap from where one edge ends to where the next
+    /// begins. Places round, and each edge's own way, so the two are a little
+    /// apart; round a loop left open there, a column would count by its whole
+    /// length, however far below the face it starts.
+    fn bridge<const AREA_ONLY: bool>(&self, from: &Foot, to: &Foot, acc: &mut Accumulator) {
+        use std::f64::consts::{PI, TAU};
+        let gap = (to.u - from.u + PI).rem_euclid(TAU) - PI;
+        let column = 0.5 * (from.column + to.column);
+        let v = 0.5 * (from.v + to.v);
+        let mut scratch = DerivativeScratch::new();
+        for sp in gauss_legendre_points(AXIAL_ORDER) {
+            acc.add::<_, AREA_ONLY>(
+                self.cone,
+                0.5f64.mul_add(gap, from.u),
+                column.mul_add(0.5 * (sp.x + 1.0) - 1.0, v),
+                -gap * column * 0.5 * sp.w,
+                self.reference,
+                &mut scratch,
+            );
+        }
     }
 
     /// Add `−∮ F du` along `span` over `intervals` (run in `direction`), one

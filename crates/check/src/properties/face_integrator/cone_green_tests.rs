@@ -820,6 +820,55 @@ fn a_slanted_window_in_a_thin_band_keeps_its_second_moments() {
     }
 }
 
+/// A thin band less a window nearly as large: what is left is a frame, and the
+/// columns under its edges cover it many times over.
+#[test]
+fn a_frame_round_a_large_window_keeps_its_second_moments() {
+    for (place, within) in [(0.0, 1e-10), (1e6, 1e-5)] {
+        let apex = Point3::new(place, -0.4 * place, 0.7 * place);
+        let axis = Vec3::new(0.0, 0.0, 1.0);
+        let at = |d: f64| Section {
+            apex,
+            axis,
+            tilt_dir: Vec3::new(1.0, 0.0, 0.0),
+            a: 0.4,
+            theta: 0.1,
+            d,
+        };
+        let sections = [100.0, 100.003, 100.097, 100.1].map(at);
+        let band = Window {
+            sections: [&sections[0], &sections[3]],
+            turn: (-0.2, 2.2),
+            arcs: [3, 5],
+        };
+        let window = Window {
+            sections: [&sections[1], &sections[2]],
+            turn: (-0.128, 2.128),
+            arcs: [2, 1],
+        };
+        let mut topo = Topology::new();
+        let face = band.face(&mut topo, Some(&window));
+        let reference = apex + axis * 100.0;
+        let (whole, less) = (band.terms(reference), window.terms(reference));
+        for order in [3, 5, 8] {
+            let read = integrate_face_fixed_about(&topo, face, order, reference).unwrap();
+            let got = [
+                read.area,
+                read.volume_second_x,
+                read.volume_second_y,
+                read.volume_second_z,
+            ];
+            for (i, got) in got.into_iter().enumerate() {
+                let exact = whole[i] - less[i];
+                assert!(
+                    (got / exact - 1.0).abs() < within,
+                    "{place} out, order {order}, term {i}: {got} vs {exact}"
+                );
+            }
+        }
+    }
+}
+
 /// An ellipse stored beside the cone is not read on it.
 #[test]
 fn an_ellipse_off_the_cone_keeps_the_sampled_reading() {
