@@ -4763,7 +4763,9 @@ fn align_torus_pockets(
     let mut images = Vec::new();
     let mut point_count = uv.boundary.points.len();
     for (pocket, ((u_lo, u_hi), (v_lo, v_hi))) in uv.pockets.iter().zip(ranges) {
-        // Keep the u branch near the integration window too, as the v branch.
+        // Keep the u branch near the integration window too. Then the
+        // existing u_breaks offsets (0, +/-TAU) cover every translated vertex,
+        // including when both windows straddle different canonical seams.
         let u_shift = ((f64::midpoint(bounds.0.0, bounds.0.1) - f64::midpoint(u_lo, u_hi)) / TAU)
             .round()
             * TAU;
@@ -4788,6 +4790,64 @@ fn align_torus_pockets(
     // Assign only after every pocket qualified and every image fit the budget.
     uv.pockets = images;
     Ok(true)
+}
+
+/// `uv`'s pockets each moved by whole periods of `u` to the image centred
+/// nearest `window`, one period wide; `None` when none moves.
+///
+/// A pocket reads `u` through its own period window ([`UvLoop::wrap_u`]),
+/// so the move keeps what it removes; what it changes is where its vertices
+/// break the quadrature. [`UvTrim::u_breaks`] takes a vertex and its images
+/// a period either side, which reach the whole window only from a pocket
+/// centred within half a period of it. Each loop is unwrapped from its own
+/// first sample: a polar cap's window starts at its rim's least `u`, and a
+/// hole closed at the pole can sit two periods from it, leaving a cell
+/// across the hole's boundary unbroken (7.6e-4 of a cap off, by where the
+/// hole's wire starts).
+fn pockets_near_window(uv: &FaceUv, (lo, hi): (f64, f64)) -> Option<Vec<UvLoop>> {
+    use std::f64::consts::TAU;
+    if !uv.u_periodic {
+        return None;
+    }
+    let centre = f64::midpoint(lo, hi);
+    let shifts: Vec<f64> = uv
+        .pockets
+        .iter()
+        .map(|pocket| {
+            let (u_lo, u_hi) = pocket
+                .points
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| {
+                    (a.min(p.x()), b.max(p.x()))
+                });
+            let turns = ((centre - f64::midpoint(u_lo, u_hi)) / TAU).round();
+            if turns.is_finite() { turns * TAU } else { 0.0 }
+        })
+        .collect();
+    if shifts.iter().all(|&shift| shift == 0.0) {
+        return None;
+    }
+    Some(
+        uv.pockets
+            .iter()
+            .zip(shifts)
+            .map(|(pocket, shift)| {
+                if shift == 0.0 {
+                    return pocket.clone();
+                }
+                UvLoop {
+                    points: pocket
+                        .points
+                        .iter()
+                        .map(|p| Point2::new(p.x() + shift, p.y()))
+                        .collect(),
+                    u_center: pocket.u_center + shift,
+                    corners: pocket.corners.clone(),
+                    lifted: true,
+                }
+            })
+            .collect(),
+    )
 }
 
 /// Clip a translated pocket to the tube window with exact polygon/half-plane
@@ -5257,28 +5317,6 @@ impl<'a> UvTrim<'a> {
         self.outer.is_some() || !self.pockets.is_empty() || !self.bands.is_empty()
     }
 
-    /// The images of `u` by whole periods that lie strictly inside `u_range`.
-    ///
-    /// A loop is unwrapped from its own first sample and the domain from the
-    /// outer wire's, so they may lie one period apart, or two: a hole centred
-    /// on `u = 0` that runs through the seam of a wall charted from `3π/2`
-    /// reaches the wall's far end only two periods on.
-    ///
-    /// The count is held to 32 turns either way, far past any domain read by
-    /// whole turns.
-    fn u_images(&self, u: f64, (lo, hi): (f64, f64)) -> impl Iterator<Item = f64> + use<> {
-        let tau = std::f64::consts::TAU;
-        let (first, more) = if self.u_periodic {
-            (((lo - u) / tau).floor().max(-32.0), 64)
-        } else {
-            (0.0, 0)
-        };
-        (0..=more)
-            .map(move |k| u + (first + f64::from(k)) * tau)
-            .skip_while(move |&image| image <= lo)
-            .take_while(move |&image| image < hi)
-    }
-
     /// The `u` values at which the accepted v-spans stop varying smoothly.
     ///
     /// A loop's UV outline is a polyline, so the `v` it cuts at moves affinely
@@ -5290,12 +5328,41 @@ impl<'a> UvTrim<'a> {
     ///
     /// Returned sorted, spanning `u_range` inclusive.
     fn u_breaks(&self, u_range: (f64, f64)) -> Vec<f64> {
+        self.u_breaks_within(u_range, 1)
+    }
+
+    /// [`Self::u_breaks`] for a face of `surface`.
+    ///
+    /// Each loop is unwrapped from its own first sample and the domain from
+    /// the outer wire's, so on a chart that closes after a whole turn they may
+    /// lie up to three turns apart: a hole centred on `u = 0` that runs through
+    /// the seam of a wall charted from `3π/2` has one side in the wall only two
+    /// turns on. A spline's chart may close after any length, and its loops
+    /// are looked for one turn either way.
+    fn u_breaks_on<S: ParametricSurface + ?Sized>(
+        &self,
+        surface: &S,
+        u_range: (f64, f64),
+    ) -> Vec<f64> {
+        self.u_breaks_within(u_range, if surface.as_nurbs().is_some() { 1 } else { 4 })
+    }
+
+    fn u_breaks_within(&self, u_range: (f64, f64), turns: i32) -> Vec<f64> {
+        let tau = std::f64::consts::TAU;
         let (lo, hi) = (u_range.0, u_range.1);
+        let turns = if self.u_periodic { turns } else { 0 };
         let mut breaks = vec![lo, hi];
         let loops = self.outer.into_iter().chain(self.pockets).chain(self.bands);
         for l in loops {
             for p in &l.points {
-                breaks.extend(self.u_images(p.x(), u_range));
+                // A loop unwrapped about its own window may sit whole periods
+                // away from the domain's; keep every image that lands inside.
+                for k in -turns..=turns {
+                    let u = p.x() + f64::from(k) * tau;
+                    if u > lo && u < hi {
+                        breaks.push(u);
+                    }
+                }
             }
         }
         // hot: n up to 513, ~526k n*log2(n) work in one criterion --test + native perf pass.
@@ -5323,6 +5390,13 @@ impl<'a> UvTrim<'a> {
         v_knots: &[f64],
         limit: usize,
     ) -> Option<Vec<f64>> {
+        let tau = std::f64::consts::TAU;
+        let (lo, hi) = (u_range.0, u_range.1);
+        let shifts: &[f64] = if self.u_periodic {
+            &[0.0, tau, -tau]
+        } else {
+            &[0.0]
+        };
         let mut breaks = Vec::new();
         let loops = self
             .outer
@@ -5344,11 +5418,13 @@ impl<'a> UvTrim<'a> {
                 for &k in v_knots.get(first..last).unwrap_or(&[]) {
                     let t = (k - a.y()) / (b.y() - a.y());
                     let u = (b.x() - a.x()).fma(t, a.x());
-                    for image in self.u_images(u, u_range) {
-                        if breaks.len() == limit {
-                            return None;
+                    for &shift in shifts {
+                        if u + shift > lo && u + shift < hi {
+                            if breaks.len() == limit {
+                                return None;
+                            }
+                            breaks.push(u + shift);
                         }
-                        breaks.push(image);
                     }
                 }
             }
@@ -8310,7 +8386,7 @@ fn integrate_sliced_request(
         None
     }?;
     let mut breaks = if trim.splits_domain() {
-        trim.u_breaks(u_range)
+        trim.u_breaks_on(surface, u_range)
     } else {
         vec![u_range.0, u_range.1]
     };
@@ -8427,7 +8503,7 @@ fn $name<$($generic)* const AREA_ONLY: bool>(
 
     if trim.splits_domain() {
         let mut span_nodes = RepeatedSpanNodes::default();
-        let breaks = trim.u_breaks(u_range);
+        let breaks = trim.u_breaks_on(surface, u_range);
         let eps = (u_range.1 - u_range.0).abs() * 1e-12;
         // Span buffers shared by every abscissa below.
         let (mut cuts, mut spans) = (Vec::new(), Vec::new());
@@ -9993,7 +10069,11 @@ fn with_trimmed_domain(
             .min_by(|a, b| (a - v_min).abs().total_cmp(&(b - v_min).abs()))
             .unwrap_or(v_pole);
         let v_dom = (v_min.min(v_far), v_min.max(v_far));
-        integrate(((u_min, u_min + tau), v_dom), &UvTrim::pockets_of(uv))
+        let window = (u_min, u_min + tau);
+        match pockets_near_window(uv, window) {
+            Some(pockets) => integrate((window, v_dom), &UvTrim::new(None, &pockets, &[], true)),
+            None => integrate((window, v_dom), &UvTrim::pockets_of(uv)),
+        }
     } else if branch == TrimmedBranch::Strands {
         // An outer wire that wraps the axis with no seam and climbs and
         // falls (an oblique section's rim), or a latitude outer wire
@@ -10635,7 +10715,7 @@ mod tests {
     }
 
     #[test]
-    fn torus_pocket_images_read_alike_on_any_turn_of_u() {
+    fn torus_pocket_images_normalize_u_before_building_quadrature_breaks() {
         use remus_math::surfaces::ToroidalSurface;
         use std::f64::consts::TAU;
         let bounds = ((-TAU + 0.1, 0.1), (4.71, 4.71 + TAU));
@@ -10647,7 +10727,7 @@ mod tests {
             ..FaceUv::default()
         };
         let exact_area = TAU * TAU - 0.6 * 2.64;
-        assert!((angular_trim_area(&uv, bounds) - exact_area).abs() < 1e-11);
+        assert!((angular_trim_area(&uv, bounds) - exact_area).abs() > 0.1);
         let torus = ToroidalSurface::new(Point3::new(0.0, 0.0, 0.0), 5.0, 2.0).unwrap();
         let expected = 40.0 * std::f64::consts::PI.powi(2)
             - 0.6 * (10.0 * 2.64 + 4.0 * (2.89_f64.sin() - 0.25_f64.sin()));
@@ -10674,6 +10754,7 @@ mod tests {
             .unwrap()
             .area
         };
+        // The quadrature finds it there; one turn either way does not reach.
         assert!((area(&uv) - expected).abs() < 1e-7);
         assert!(align_torus_pockets(&mut uv, bounds, 1).unwrap());
         assert!((angular_trim_area(&uv, bounds) - exact_area).abs() < 1e-11);

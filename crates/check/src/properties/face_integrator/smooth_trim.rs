@@ -761,14 +761,21 @@ impl UvTrim<'_> {
         limit: usize,
     ) -> Option<Vec<f64>> {
         let (lo, hi) = u_range;
+        let shifts: &[f64] = if self.u_periodic {
+            &[0.0, TAU, -TAU]
+        } else {
+            &[0.0]
+        };
         let mut breaks = vec![lo, hi];
         breaks.extend_from_slice(knots_u);
         let push = |breaks: &mut Vec<f64>, u: f64| -> Option<()> {
-            for image in self.u_images(u, u_range) {
-                if breaks.len() >= limit {
-                    return None;
+            for &shift in shifts {
+                if u + shift > lo && u + shift < hi {
+                    if breaks.len() >= limit {
+                        return None;
+                    }
+                    breaks.push(u + shift);
                 }
-                breaks.push(image);
             }
             Some(())
         };
@@ -807,8 +814,7 @@ impl UvTrim<'_> {
                     // exactly.
                     #[allow(clippy::float_cmp)]
                     if k == a.y() || k == b.y() {
-                        let u = if k == a.y() { a.x() } else { b.x() };
-                        push(&mut breaks, u)?;
+                        push(&mut breaks, if k == a.y() { a.x() } else { b.x() })?;
                         continue;
                     }
                     let t = if lc.is_chord(i) {
