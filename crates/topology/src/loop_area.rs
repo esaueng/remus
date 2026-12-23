@@ -7,7 +7,7 @@
 //! two turned the sign over.
 
 use remus_math::nurbs::curve::NurbsCurve;
-use remus_math::quadrature::gauss_kronrod_points;
+use remus_math::quadrature::gauss_legendre_points;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
 
@@ -196,36 +196,35 @@ impl Sum {
 
     /// A piece of a spline from its first pole to its last; its length.
     ///
-    /// A straight one is its chord. Any other is read where its weights are
-    /// even and the two readings of the rule agree to the loop's own tolerance,
-    /// and in halves elsewhere. What is still left after all halvings counts
-    /// for its chord, and may be off by as much as fits between its poles.
+    /// A straight one is its chord. Any other is read where the reading is
+    /// proven to the loop's own tolerance, and in halves elsewhere. What is
+    /// still left after all halvings counts for its chord, and may be off by as
+    /// much as fits between its poles.
     fn along_piece(&mut self, piece: Piece) -> f64 {
         let mut left = vec![piece];
         let most = self.halvings + MOST_HALVINGS;
         let mut length = 0.0;
         while let Some(piece) = left.pop() {
-            let bounds = piece.bounds();
-            let (longest, between) = bounds.unwrap_or((f64::INFINITY, f64::INFINITY));
-            let slack = self.slack((piece.from - ORIGIN).length() + longest);
-            let to = piece.from + piece.end(piece.poles.len() - 1);
-            let mut whole = (NOTHING, longest, between);
-            if bounds.is_none() || between > 0.1 * slack * longest {
+            let reach = piece.reach();
+            let slack = self.slack((piece.from - ORIGIN).length() + reach.longest);
+            let little = 0.1 * slack * reach.longest;
+            let (from, to) = (piece.from, piece.end());
+            let mut whole = (NOTHING, (to - piece.start()).length(), reach.between());
+            if whole.2 > little {
                 let piece = piece.evened();
-                let read = Some(&piece)
-                    .filter(|piece| piece.is_even())
-                    .map(Piece::read)
-                    .filter(|&(_, run, doubt)| doubt <= slack * run);
-                if read.is_none() && self.halvings < most {
+                let doubt = piece.doubt(&reach);
+                if doubt <= little {
+                    let (twice, run) = piece.read();
+                    whole = (twice, run, doubt);
+                } else if self.halvings < most {
                     self.halvings += 1;
                     let [first, second] = piece.halves();
                     left.extend([second, first]);
                     continue;
                 }
-                whole = read.unwrap_or(whole);
             }
             let (twice, run, doubt) = whole;
-            self.go_to(to);
+            self.go_to(from + to);
             self.twice += twice;
             self.doubt += doubt;
             length += run;
@@ -248,7 +247,7 @@ impl Sum {
 }
 
 /// How often one span of a spline is halved at most to read its area. An arc
-/// whose middle outweighs its ends by 1e8 takes 7.
+/// whose middle outweighs its ends by 1e8 takes 5.
 const MOST_HALVINGS: usize = 128;
 
 /// The part of a spline within one knot span, by poles of its own: a Bezier
@@ -261,7 +260,7 @@ struct Piece {
     poles: Vec<Pole>,
 }
 
-/// A pole times its weight, and the weight.
+/// A pole, from where its piece counts them, and its weight.
 #[derive(Clone, Copy)]
 struct Pole {
     at: Vec3,
@@ -269,24 +268,37 @@ struct Pole {
 }
 
 impl Pole {
-    fn times(self, by: f64) -> Self {
-        Self {
-            at: self.at * by,
-            weight: self.weight * by,
-        }
-    }
-
-    /// `share` of the way to `other`, where `rest` of it is left.
+    /// `share` of the way to `other`, where `rest` of it is left. The weights
+    /// only say how much of that way: a straight curve stays straight.
     fn towards(self, other: Self, share: f64, rest: f64) -> Self {
-        let (from, to) = (self.times(rest), other.times(share));
+        let pull = share * other.weight;
+        let weight = rest.mul_add(self.weight, pull);
+        let part = if weight > 0.0 { pull / weight } else { share };
         Self {
-            at: from.at + to.at,
-            weight: from.weight + to.weight,
+            at: self.at + (other.at - self.at) * part,
+            weight,
         }
     }
+}
 
-    fn point(self) -> Vec3 {
-        self.at * (1.0 / self.weight)
+/// How far a piece's poles reach.
+struct Reach {
+    /// The way along them: the piece is no longer.
+    longest: f64,
+    /// The farthest from the first.
+    far: f64,
+    /// The farthest from the line through the first and that one.
+    wide: f64,
+}
+
+impl Reach {
+    /// No less than the area between any part of the piece and that part's
+    /// chord.
+    ///
+    /// A curve `w` off a line at most and `l` long sweeps no more than `6 w l`
+    /// about its start, twice its area, and never `l²`.
+    fn between(&self) -> f64 {
+        (3.0 * self.wide).min(0.5 * self.longest) * self.longest
     }
 }
 
@@ -299,13 +311,13 @@ impl Piece {
         let first = after.clamp(degree + 1, count) - 1 - degree;
         let points = &spline.control_points()[first..=first + degree];
         let weights = &spline.weights()[first..=first + degree];
-        let heaviest = weights.iter().fold(0.0_f64, |most, w| most.max(w.abs()));
+        let heaviest = weights.iter().copied().fold(0.0, f64::max);
         let own: Vec<_> = points
             .iter()
-            .zip(weights.iter().map(|weight| weight / heaviest))
+            .zip(weights)
             .map(|(&point, weight)| Pole {
-                at: (point - points[0]) * weight,
-                weight,
+                at: point - points[0],
+                weight: weight / heaviest,
             })
             .collect();
         // The spline's polar form: `k` of its arguments at `high`, the others
@@ -323,20 +335,35 @@ impl Piece {
             }
             poles[degree]
         };
+        let mut poles: Vec<_> = (0..=degree).map(&mut pole).collect();
+        if weights.iter().all(|w| w.to_bits() == weights[0].to_bits()) {
+            // Rounding aside they still are the same.
+            for pole in &mut poles {
+                pole.weight = 1.0;
+            }
+        }
         Self {
             from: points[0],
-            poles: (0..=degree).map(&mut pole).collect(),
+            poles,
         }
+    }
+
+    fn start(&self) -> Vec3 {
+        self.poles[0].at
+    }
+
+    fn end(&self) -> Vec3 {
+        self.poles[self.poles.len() - 1].at
     }
 
     /// The same curve run at another pace, so that its ends weigh the same.
     fn evened(mut self) -> Self {
         let [first, last] = [0, self.poles.len() - 1].map(|k| self.poles[k].weight);
         let by = (first / last).powf(1.0 / (self.poles.len() - 1) as f64);
-        if first > 0.0 && last > 0.0 && by.is_normal() {
+        if by.is_normal() && first.to_bits() != last.to_bits() {
             let mut factor = 1.0;
             for pole in &mut self.poles {
-                *pole = pole.times(factor);
+                pole.weight *= factor;
                 factor *= by;
             }
         }
@@ -359,45 +386,80 @@ impl Piece {
         [first, second].map(|poles| Self { from, poles })
     }
 
-    fn end(&self, k: usize) -> Vec3 {
-        self.poles[k].point()
-    }
-
-    /// No less than its length, and no less than the area between any part of
-    /// it and that part's chord; `None` where a weight is not positive.
-    ///
-    /// It lies between its poles, and is no longer than the way along them.
-    fn bounds(&self) -> Option<(f64, f64)> {
-        if !self.poles.iter().all(|pole| pole.weight > 0.0) {
-            return None;
+    fn reach(&self) -> Reach {
+        let steps = self.poles.windows(2);
+        let (far, wide) = spread(&self.poles);
+        Reach {
+            longest: steps.map(|pair| (pair[1].at - pair[0].at).length()).sum(),
+            far,
+            wide,
         }
-        let points: Vec<_> = self.poles.iter().map(|pole| pole.point()).collect();
-        let steps = points.windows(2).map(|pair| (pair[1] - pair[0]).length());
-        let longest: f64 = steps.sum();
-        // A curve `w` off a line at most and `l` long sweeps no more than
-        // `6 w l` about its start, twice its area, and never `l²`.
-        let off = 3.0 * width(&points);
-        Some((longest, off.min(0.5 * longest) * longest))
     }
 
-    /// Whether its weights are close enough together for the rule to see all
-    /// of it.
-    fn is_even(&self) -> bool {
+    /// The least and the greatest of its weights.
+    fn weights(&self) -> (f64, f64) {
         let weights = self.poles.iter().map(|pole| pole.weight);
-        let (low, high) = weights.fold((f64::INFINITY, 0.0_f64), |(low, high), weight| {
+        weights.fold((f64::INFINITY, 0.0), |(low, high), weight| {
             (low.min(weight), high.max(weight))
-        });
-        low > 0.0 && high <= 4.0 * low
+        })
     }
 
-    /// Twice the area between it and its chord, its length, and how far off
-    /// that area may be.
-    fn read(&self) -> (Vec3, f64, f64) {
-        let rule = gauss_kronrod_points(7);
-        let start = self.end(0);
-        let (mut fine, mut coarse, mut run) = (NOTHING, NOTHING, 0.0);
+    /// How many points [`Self::read`] takes: enough to be exact where all
+    /// weights are the same.
+    fn points(&self) -> usize {
+        let (low, high) = self.weights();
+        let degree = self.poles.len() - 1;
+        if high > low {
+            MOST_POINTS
+        } else {
+            degree.min(MOST_POINTS)
+        }
+    }
+
+    /// How far off the area that [`Self::read`] reads may be, by proof.
+    ///
+    /// The rule adds up `N / w²`: twice the area that the poles times their
+    /// weights sweep, by the weight squared. At a complex `t` the Bernstein
+    /// polynomials of degree `n` add up to no more than `aⁿ` in size, where
+    /// `a = |t| + |1 - t|` is the same all along an ellipse about the piece. So
+    /// `|w| >= c - h aⁿ` there with weights of `c ± h`, and
+    /// `|N| <= 6 n far wide (c + h)² a²ⁿ⁻¹`. A function no larger than `F`
+    /// inside such an ellipse is a polynomial of degree `d` but for
+    /// `2 F r⁻ᵈ / (r - 1)`, with `r = a + sqrt(a² - 1)`. A rule with positive
+    /// weights that is exact for those is off by twice that at most, and the
+    /// area by half as much.
+    fn doubt(&self, reach: &Reach) -> f64 {
+        let (low, high) = self.weights();
+        let degree = i32::try_from(self.poles.len() - 1).unwrap_or(i32::MAX);
+        let exact = 2 * i32::try_from(self.points()).unwrap_or(0) - 1;
+        if high <= low && exact >= 2 * degree - 2 {
+            return 0.0;
+        }
+        let (middle, half) = (0.5 * (low + high), 0.5 * (high - low));
+        let most = 6.0 * f64::from(degree) * reach.far * reach.wide * high * high;
+        let off = |share: f64| {
+            let a = (share * middle / half)
+                .powf(1.0 / f64::from(degree))
+                .min(8.0);
+            if a.is_nan() || a <= 1.0 {
+                return f64::INFINITY;
+            }
+            let r = a + a.mul_add(a, -1.0).sqrt();
+            let least = middle - half * a.powi(degree);
+            2.0 * most * a.powi(2 * degree - 1) / (least * least) * r.powi(-exact) / (r - 1.0)
+        };
+        [0.3, 0.6, 0.8]
+            .into_iter()
+            .map(off)
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// Twice the area between it and its chord, and its length.
+    fn read(&self) -> (Vec3, f64) {
+        let start = self.start();
+        let (mut twice, mut run) = (NOTHING, 0.0);
         let mut poles = Vec::with_capacity(self.poles.len());
-        for (k, node) in rule.kronrod.iter().enumerate() {
+        for node in gauss_legendre_points(self.points()) {
             let [share, rest] = [node.x, -node.x].map(|x| 0.5f64.mul_add(x, 0.5));
             poles.clone_from(&self.poles);
             while poles.len() > 2 {
@@ -412,31 +474,31 @@ impl Piece {
                 * (self.poles.len() - 1) as f64
                 * (a.weight / here.weight)
                 * (b.weight / here.weight);
-            let along = (b.point() - a.point()) * pace;
-            let swept = (here.point() - start).cross(along);
-            fine += swept * node.w;
-            if k % 2 == 1 {
-                coarse += swept * rule.gauss[k / 2].w;
-            }
+            let along = (b.at - a.at) * pace;
+            twice += (here.at - start).cross(along) * node.w;
             run += along.length() * node.w;
         }
-        (fine, run, 0.5 * (fine - coarse).length())
+        (twice, run)
     }
 }
 
-/// How far points lie from the line through the first and the one farthest
-/// from it.
-fn width(points: &[Vec3]) -> f64 {
-    let from = |p: &Vec3| *p - points[0];
-    let farthest = points
+/// How many points a rational piece is read at.
+const MOST_POINTS: usize = 15;
+
+/// How far the poles lie from the first at most, and from the line through it
+/// and the farthest of them.
+fn spread(poles: &[Pole]) -> (f64, f64) {
+    let from = |pole: &Pole| pole.at - poles[0].at;
+    let farthest = poles
         .iter()
         .map(from)
         .max_by(|a, b| a.length_squared().total_cmp(&b.length_squared()));
+    let far = farthest.map_or(0.0, Vec3::length);
     let Some(Ok(along)) = farthest.map(Vec3::normalize) else {
-        return 0.0;
+        return (far, far);
     };
-    let off = points.iter().map(|p| from(p).cross(along).length());
-    off.fold(0.0, f64::max)
+    let off = poles.iter().map(|pole| from(pole).cross(along).length());
+    (far, off.fold(0.0, f64::max))
 }
 
 const ORIGIN: Point3 = Point3::new(0.0, 0.0, 0.0);
@@ -475,6 +537,7 @@ mod tests {
     use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
     use remus_math::curves::{Circle3D, Ellipse3D, Hyperbola3D, Parabola3D};
+    use remus_math::nurbs::knot_ops::curve_knot_insert;
 
     use super::*;
     use crate::vertex::Vertex;
@@ -827,6 +890,86 @@ mod tests {
         }
     }
 
+    /// The side of a loop of two splines, read both ways round.
+    fn assert_side(curves: &[(EdgeCurve, f64, f64)], want: f64, name: &str) {
+        for back in [false, true] {
+            let mut topo = Topology::new();
+            let wire = looped(&mut topo, curves, back);
+            let area = loop_area(&topo, wire).unwrap().unwrap();
+            let along = area.vector.dot(UP) * if back { -1.0 } else { 1.0 };
+            let off = (along - want).abs();
+            assert!(off <= area.doubt, "{name}: {along}, {}", area.doubt);
+            let left = (want > 0.0) != back;
+            assert_eq!(area.turns_left_about(UP), Some(left), "{name}");
+        }
+    }
+
+    /// A long rational cubic and a copy of it a little to its side, in one span
+    /// and in two. With these weights the seven points of a Gauss rule and the
+    /// fifteen of its Kronrod partner agree to 1e-4 on an area both miss by 0.2.
+    #[test]
+    fn a_reading_is_not_trusted_because_two_rules_agree() {
+        let clamped = [vec![0.0; 4], vec![1.0; 4]].concat();
+        let poles = [
+            (0.0, 0.0),
+            (10000.0 / 3.0, -2826.98),
+            (20000.0 / 3.0, 4444.643),
+            (10000.0, 0.0),
+        ];
+        let weights = vec![
+            1.0,
+            6.415_305_890_047_923,
+            4.241_747_895_495_594,
+            5.832_000_000_000_001,
+        ];
+        let gap = 1.4e-5;
+        let [one, two] = [0.0, gap].map(|down| {
+            let poles = poles.map(|(x, y)| Point3::new(x, y - down, 0.0)).to_vec();
+            NurbsCurve::new(3, clamped.clone(), poles, weights.clone()).unwrap()
+        });
+        let two = curve_knot_insert(&two, 0.5, 1).unwrap();
+        let curves = [
+            (EdgeCurve::NurbsCurve(one), 0.0, 1.0),
+            (EdgeCurve::NurbsCurve(two), 1.0, 0.0),
+        ];
+        assert_side(&curves, -1e4 * gap, "two cubics");
+    }
+
+    /// Straight sides far out whose poles do not follow each other: they are as
+    /// long as their chords, not as the way along their poles.
+    #[test]
+    fn a_straight_side_is_as_long_as_its_chord() {
+        let side = |y: f64| {
+            let poles = [0.0, 80.0, 20.0, 100.0].map(|x| Point3::new(2e10 + x, y, 0.0));
+            let knots = [vec![0.0; 4], vec![1.0; 4]].concat();
+            NurbsCurve::new(3, knots, poles.to_vec(), vec![1.0; 4]).unwrap()
+        };
+        let curves = [
+            (EdgeCurve::NurbsCurve(side(0.0)), 0.0, 1.0),
+            (EdgeCurve::NurbsCurve(side(3e-4)), 1.0, 0.0),
+        ];
+        assert_side(&curves, 0.03, "far sides");
+    }
+
+    /// A weight whose reciprocal is no number any more.
+    #[test]
+    fn a_side_with_a_weight_of_next_to_nothing_is_read() {
+        let at = |x: f64, y: f64| Point3::new(x, y, 0.0);
+        let knots = vec![0.0, 0.0, 1.0, 1.0];
+        let side = |y: f64, weights: Vec<f64>| {
+            let ends = vec![at(0.0, y), at(10.0, y)];
+            NurbsCurve::new(1, knots.clone(), ends, weights).unwrap()
+        };
+        for weights in [[1e-310, 1.0], [1.0, 1e-310], [1e-320, 1e300]] {
+            let (bottom, top) = (side(0.0, weights.to_vec()), side(1.0, vec![1.0; 2]));
+            let curves = [
+                (EdgeCurve::NurbsCurve(bottom), 0.0, 1.0),
+                (EdgeCurve::NurbsCurve(top), 1.0, 0.0),
+            ];
+            assert_side(&curves, 10.0, &format!("{weights:?}"));
+        }
+    }
+
     /// A straight spline is its chord however it is weighed: the side of a box,
     /// and the many sides of a closed polygon, which take no halving at all.
     #[test]
@@ -883,8 +1026,8 @@ mod tests {
     }
 
     /// An arc is halved where it bends too far to be read at once, not for the
-    /// weights of its ends, nor for where it lies: far out its readings
-    /// disagree by their rounding, and no halving mends that.
+    /// weights of its ends, nor for where it lies: no halving mends what is
+    /// rounded far out.
     #[test]
     fn an_arc_is_not_halved_for_its_place_nor_for_the_weights_of_its_ends() {
         let [from, to] = [-1.2_f64, 1.0];

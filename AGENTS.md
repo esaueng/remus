@@ -281,7 +281,7 @@ Quick reference — find the right file for any task:
 | Coedge — one directed use of an edge by a face boundary | `coedge.rs` |
 | Circular boundary walks and equator certificates for spherical trims | `sphere_trim.rs` |
 | Loop — ordered cycle of coedges bounding a face | `face_loop.rs` |
-| The vector area a loop encloses, read off its curves (the polygon through their ends and, in closed form for conics and span by span for splines, what lies between each curve and its chord), with what its tolerance and rounding leave undecided: tells which way a planar loop runs, however thin the strip it bounds and however its arcs are cut | `loop_area.rs` |
+| The vector area a loop encloses, read off its curves (the polygon through their ends and, in closed form for conics and for splines by Gauss rules on pieces halved until a proven bound on the rule's error is within the loop's tolerance, what lies between each curve and its chord), with what its tolerance and rounding leave undecided: tells which way a planar loop runs, however thin the strip it bounds and however its arcs are cut | `loop_area.rs` |
 | Transactional mutation (`run_transacted`, `run_validated`) | `transaction.rs` |
 | Mutation-local undo log, scope marks, append-only guard (`run_append_only`) | `undo_log.rs` |
 | Chunk/page COW comparison prototype (test-only, never shipped) | `cow_prototype.rs` |
