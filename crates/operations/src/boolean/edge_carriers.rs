@@ -21,7 +21,7 @@ use std::mem::discriminant;
 use remus_math::aabb::Aabb3;
 use remus_math::bvh::Bvh;
 use remus_math::tolerance::Tolerance;
-use remus_math::vec::Point3;
+use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::{Edge, EdgeCurve};
 use remus_topology::explorer::solid_faces;
@@ -155,19 +155,20 @@ impl Stray {
             return true;
         }
         let from = point - centre;
-        let [x, y] = axes.map(|axis| from.dot(axis));
-        let over = (from - axes[0] * x - axes[1] * y).length();
+        let [x, y] = shares(axes, from);
         let [a, b] = sizes;
-        // Where the whole curve has its lows, as a direction and how far off.
+        // Where the whole curve has its lows.
         let lows = if a.to_bits() == b.to_bits() {
-            [Some(((x, y), x.hypot(y) - a)), None]
+            let out = x.hypot(y);
+            [(out > 0.0).then(|| [x / out, y / out]), None]
         } else {
-            lows([a, b], [x, y]).map(|low| low.map(|[c, s]| ((c, s), (x - a * c).hypot(y - b * s))))
+            lows([a, b], [x, y])
         };
         let (low, high) = self.trim;
-        lows.into_iter().flatten().any(|((c, s), off)| {
+        lows.into_iter().flatten().any(|[c, s]| {
             let turn = (s.atan2(c) - low.midpoint(high)).rem_euclid(TAU);
-            2.0 * turn.min(TAU - turn) <= high - low && over.hypot(off) <= reach
+            let off = from - axes[0] * (a * c) - axes[1] * (b * s);
+            2.0 * turn.min(TAU - turn) <= high - low && off.length() <= reach
         })
     }
 
@@ -210,6 +211,19 @@ impl Stray {
         Aabb3::from_points((0..=SAMPLES).map(|i| self.at(step.mul_add(f64::from(i), low))))
             .expanded(radius * step * step / 8.0 + self.unsettled())
     }
+}
+
+/// How much of either axis leads to the foot of `from` in their plane. Stored
+/// axes are square to one another and of length one to rounding alone, which on
+/// a large circle is a length of its own.
+fn shares([u, v]: [Vec3; 2], from: Vec3) -> [f64; 2] {
+    let (x, y) = (from.dot(u), from.dot(v));
+    let (long, wide, lean) = (u.length_squared(), v.length_squared(), u.dot(v));
+    let square = long * wide - lean * lean;
+    [
+        (x * wide - y * lean) / square,
+        (y * long - x * lean) / square,
+    ]
 }
 
 /// Where the distance from a point `(x, y)` to an ellipse about the origin,
@@ -396,7 +410,7 @@ mod tests {
     use remus_math::curves::{Circle3D, Ellipse3D};
     use remus_math::mat::Mat4;
     use remus_math::surfaces::ToroidalSurface;
-    use remus_math::vec::Vec3;
+
     use remus_topology::face::Face;
     use remus_topology::shell::Shell;
     use remus_topology::solid::Solid;
@@ -670,6 +684,36 @@ mod tests {
                 assert!(!edge.comes_within(1.1e-6, aside(1e-3)), "{curve:?}");
                 let around = Aabb3::from_points([point]).expanded(1.1e-6);
                 assert!(edge.bounds().intersects(around), "{curve:?}");
+            }
+        }
+    }
+
+    /// The axes of a moved circle lean towards each other by a rounding or a
+    /// few, which on a large one is a length: its own points are on it, and one
+    /// beside it is as far off as it is.
+    #[test]
+    fn a_large_rim_is_read_on_its_own_axes() {
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let ahead = Vec3::new(1.0, 0.0, 0.0);
+        let middle = std::f64::consts::FRAC_PI_4;
+        for lean in [2.0_f64.powi(-48), -(2.0_f64.powi(-48)), 1e-13] {
+            let aside = Vec3::new(lean, 1.0, 0.0);
+            for turn in [0.0, 0.3, middle, 2.0, 4.0] {
+                let (sin, cos) = f64::sin_cos(turn);
+                let centre = Point3::new(-1e10 * cos, -1e10 * sin, 0.0);
+                let round = Circle3D::with_axes(centre, up, 1e10, ahead, aside).unwrap();
+                let trim = (turn - 0.01, turn + 0.01);
+                let ends = [round.evaluate(trim.0), round.evaluate(trim.1)];
+                let edge = placed(EdgeCurve::Circle(round.clone()), ends, trim);
+                let out = (round.evaluate(turn) - centre).normalize().unwrap();
+                let out = out * (1.1 * (edge.unsettled() + 1.1e-6));
+                for share in [-0.006, 0.0, 0.004] {
+                    let on = round.evaluate(turn + share);
+                    let what = format!("{lean:e} {turn} {share}");
+                    assert!(edge.comes_within(1.1e-6, on), "{what}");
+                    assert!(!edge.comes_within(1.1e-6, on - out), "{what}");
+                    assert!(!edge.comes_within(1.1e-6, on + out), "{what}");
+                }
             }
         }
     }
