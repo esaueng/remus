@@ -69,7 +69,7 @@ impl Gap {
     /// Whether both edges, run on straight, meet at `point`: much nearer to
     /// it than they had to run. Those of a corner beside it meet at that
     /// corner, also where they head past the point by little. Seen down `up`,
-    /// the carrier's normal there, along which its bend would part them.
+    /// the pole's own axis, along which the carrier's bend would part them.
     fn heads_for(&self, point: Point3, up: Vec3) -> bool {
         let [(p, Some(on_p)), (q, Some(on_q))] = self.ends else {
             return false;
@@ -488,6 +488,36 @@ struct Pole {
     point: Point3,
 }
 
+impl Pole {
+    /// The way square to the carrier round the pole, a side along `axis`: to
+    /// the first ring of control points about it. On a surface of revolution
+    /// that is its axis, however long or flat its cap is.
+    fn axis(&self, surface: &NurbsSurface, axis: usize) -> Option<Vec3> {
+        let net = surface.control_points();
+        let rings = if axis == 0 {
+            net.first()?.len()
+        } else {
+            net.len()
+        };
+        (1..rings).find_map(|ring| {
+            let ring = if self.at < self.far {
+                ring
+            } else {
+                rings - 1 - ring
+            };
+            let ring: Vec<Vec3> = if axis == 0 {
+                net.iter().map(|row| row[ring] - self.point).collect()
+            } else {
+                net[ring].iter().map(|&p| p - self.point).collect()
+            };
+            let around = ring.windows(2).fold(Vec3::new(0.0, 0.0, 0.0), |sum, pair| {
+                sum + pair[0].cross(pair[1])
+            });
+            around.normalize().ok()
+        })
+    }
+}
+
 /// The sides along `axis` whose control points lie within `reach` of one
 /// point.
 fn poles(surface: &NurbsSurface, axis: usize, reach: f64) -> impl Iterator<Item = Pole> + '_ {
@@ -738,16 +768,6 @@ impl<'a> Rounds<'a> {
         corners
     }
 
-    /// The carrier's normal between two points beside it.
-    fn normal_at(&self, points: [Point3; 2]) -> Option<Vec3> {
-        let mut sum = Vec3::new(0.0, 0.0, 0.0);
-        for point in points {
-            let (u, v) = (self.project)(point);
-            sum += self.surface.normal(u, v).ok()?;
-        }
-        sum.normalize().ok()
-    }
-
     /// The gap at which a loop that is on no pole comes to one. `open` says
     /// that the loop does not close as it stands, and so goes round a pole it
     /// has to come to.
@@ -758,9 +778,10 @@ impl<'a> Rounds<'a> {
         let mut tips = Vec::new();
         for axis in (0..2).filter(|&axis| self.period[axis].is_some()) {
             for pole in poles(self.surface, axis, 0.5 * SLACK) {
+                let up = std::cell::OnceCell::new();
                 for (i, corner) in corners.iter().enumerate() {
                     if let Some(gap) = corner.gap.filter(|gap| gap.holds(pole.point)) {
-                        let up = self.normal_at(gap.ends.map(|end| end.0));
+                        let up = up.get_or_init(|| pole.axis(self.surface, axis));
                         let heads = up.is_some_and(|up| gap.heads_for(pole.point, up));
                         tips.push(((axis, pole.at, i), heads));
                     }

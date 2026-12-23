@@ -7,7 +7,7 @@
 #![allow(clippy::unwrap_used, clippy::float_cmp)]
 
 use super::*;
-use remus_math::curves::Circle3D;
+use remus_math::curves::{Circle3D, Ellipse3D};
 use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::surfaces::{CylindricalSurface, ToroidalSurface};
 use remus_topology::edge::{Edge, EdgeId};
@@ -847,6 +847,91 @@ fn meridians_come_to_a_pole_however_far_each_stops_short() {
                         "{what}: {got}, not {want}"
                     );
                 }
+            }
+        }
+    }
+}
+
+/// The cap may be long or flat, and its meridians may stop far short of the
+/// pole: however the carrier leans where they end, they come to it.
+#[test]
+fn meridians_of_a_long_or_flat_cap_come_to_its_pole() {
+    let (origin, up) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+    let pole = 0.25 * TAU;
+    for (i, tall) in [0.1, 0.5, 2.0, 10.0].into_iter().enumerate() {
+        let stretched = |p: Point3| Point3::new(p.x(), p.y(), p.z() * tall);
+        let round = dome();
+        let net = round.control_points().iter();
+        let cap = NurbsSurface::new(
+            2,
+            2,
+            round.knots_u().to_vec(),
+            round.knots_v().to_vec(),
+            net.map(|row| row.iter().map(|&p| stretched(p)).collect())
+                .collect(),
+            round.weights().to_vec(),
+        )
+        .unwrap();
+        let surface = restated(&cap, 1.0, i % 2 == 1);
+        let on_cap = |a: f64, b: f64| stretched(on_dome(a, b));
+        for half in [0.03, 0.3, 1.2] {
+            for (low, shorts) in [(0.6, (0.30, 0.15)), (1.2, (0.004, 0.02))] {
+                let end = |a: f64| pole - if a < 0.0 { shorts.0 } else { shorts.1 };
+                let edge = |(a, b): (f64, f64), (c, d): (f64, f64)| {
+                    let (flat, long) = (RADIUS, RADIUS * tall);
+                    if b == d {
+                        let level = origin + up * (long * b.sin());
+                        let rim = circle(level, up, flat * b.cos(), Vec3::new(1.0, 0.0, 0.0));
+                        return (rim, Some((a, c)));
+                    }
+                    let a = if b > d { c } else { a };
+                    let (out, side) = (out(a), out(a).cross(up));
+                    let ruling = Ellipse3D::with_axes(origin, side, flat, long, out, up).unwrap();
+                    let trim = (b.min(end(a)), d.min(end(a)));
+                    (EdgeCurve::Ellipse(ruling), Some(trim))
+                };
+                let mut drawing = Drawing {
+                    topo: Topology::new(),
+                    at: &on_cap,
+                    edge: &edge,
+                    vertices: vec![],
+                    edges: vec![],
+                };
+                let base = pole - low;
+                let wire = drawing.wire(&[(-half, base), (half, base), (half, pole)]);
+                let Drawing {
+                    mut topo, vertices, ..
+                } = drawing;
+                let tip = on_cap(0.0, pole);
+                let holds = [-half, half].map(|a| (on_cap(a, end(a)) - tip).length());
+                for (p, vertex) in vertices {
+                    let stated = if (p - tip).length() < 1e-9 {
+                        1.01 * holds[0].max(holds[1])
+                    } else {
+                        1e-7
+                    };
+                    *topo.vertex_mut(vertex).unwrap() = Vertex::new(p, stated);
+                }
+                let face = Face::new(wire, vec![], FaceSurface::Nurbs(surface.clone()));
+                let face = topo.add_face(face);
+                // Simpson's rule on the meridian's length times its radius.
+                let steps = 2_000_u32;
+                let step = low / f64::from(steps);
+                let slice = |k: u32| {
+                    let (s, c) = step.mul_add(f64::from(k), base).sin_cos();
+                    let times = if k == 0 || k == steps {
+                        1.0
+                    } else {
+                        f64::from(2 + 2 * (k % 2))
+                    };
+                    times * RADIUS * c * RADIUS * s.hypot(tall * c)
+                };
+                let area = 2.0 * half * step / 3.0 * (0..=steps).map(slice).sum::<f64>();
+                let read = integrate_face(&topo, face, 8).unwrap().area;
+                assert!(
+                    (read - area).abs() < 1e-6 * area,
+                    "{tall} tall, {half} to either side, {shorts:?} short: {read}, not {area}"
+                );
             }
         }
     }
