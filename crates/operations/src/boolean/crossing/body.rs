@@ -110,7 +110,10 @@ impl EdgeG {
             EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_) => {
                 (self.trim.1 - self.trim.0).abs() / FRAC_PI_4
             }
-            _ => 8.0,
+            EdgeCurve::Line
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => 8.0,
         };
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let n = turn.ceil().max(1.0) as u32;
@@ -458,11 +461,18 @@ impl FaceG {
                 let round = match &self.surface {
                     FaceSurface::Cone(c) => 0.5 * du * c.half_angle().sin().abs(),
                     FaceSurface::Sphere(_) => 0.5 * du * lowest(v).cos(),
-                    _ => 0.5 * du,
+                    FaceSurface::Plane { .. }
+                    | FaceSurface::Nurbs(_)
+                    | FaceSurface::Cylinder(_)
+                    | FaceSurface::Torus(_) => 0.5 * du,
                 };
                 let rise = match &self.surface {
                     FaceSurface::Sphere(_) => 0.5 * dv,
-                    _ => 0.0,
+                    FaceSurface::Plane { .. }
+                    | FaceSurface::Nurbs(_)
+                    | FaceSurface::Cylinder(_)
+                    | FaceSurface::Cone(_)
+                    | FaceSurface::Torus(_) => 0.0,
                 };
                 cone(self.surface.normal(mid.0, mid.1), round + rise + 1e-12)
             },
@@ -1162,7 +1172,10 @@ impl Body {
         read.pieces = match &read.curve {
             EdgeCurve::Line => vec![read.arc(0.0, 1.0)],
             EdgeCurve::NurbsCurve(curve) => bezier_pieces(curve, trim)?,
-            _ => read.conic_pieces(),
+            EdgeCurve::Circle(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => read.conic_pieces(),
         };
         self.edges.push(read);
         Ok(self.edges.len() - 1)
