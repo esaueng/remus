@@ -192,60 +192,67 @@ fn a_slotted_wall_reads_the_same_on_a_chart_of_any_period() {
     }
 }
 
-/// A wall that ends on the seam, on a chart whose knots spell `2π` with a few
-/// digits and which runs over its last quarter at another pace, so that a loop
-/// over the seam is only sampled. The slotted wall is read, not the rest of
-/// the cylinder.
+/// A wall that ends on the seam, and one all round but for a sliver, each with
+/// a slot, on charts that run over their last quarter at another pace, so that
+/// loops are only sampled. The slotted wall is read on a chart of any period,
+/// `2π` written with a few digits included: not the rest of the cylinder, nor
+/// the slot again a turn on.
 #[test]
-fn a_wall_up_to_the_seam_of_a_chart_a_rounded_turn_wide() {
-    let wall = Patch {
-        angles: [-1.0, 0.0],
-        heights: [0.13, 0.66],
-    };
-    let slot = Patch {
-        angles: [-0.75, -0.5],
-        heights: [0.23, 0.43],
-    };
-    let want = wall.area() - slot.area();
+fn a_wall_up_to_the_seam_reads_the_same_on_a_chart_of_any_period() {
+    let layouts = [
+        ([-1.0, 0.0], [-0.75, -0.5]),
+        ([0.0002, TAU - 0.0003], [0.0004, 0.08]),
+    ];
     // As a file may spell them.
     #[allow(clippy::approx_constant)]
-    let periods = [TAU, 6.283_185_307, 6.283_185_31, 6.283_19, 6.2832, 6.283];
-    for period in periods {
-        let mut topo = Topology::new();
-        let id = face(&mut topo, (period, false), wall, &[slot]);
-        let even = carrier(period, false);
-        let paced = |row: usize| [SQRT_2, 2.0].get(row.wrapping_sub(7)).copied();
-        let weights = even.weights().iter().enumerate().map(|(row, weights)| {
-            let by = paced(row).unwrap_or(1.0);
-            weights.iter().map(|w| w * by).collect()
-        });
-        let uneven = NurbsSurface::new(
-            even.degree_u(),
-            even.degree_v(),
-            even.knots_u().to_vec(),
-            even.knots_v().to_vec(),
-            even.control_points().to_vec(),
-            weights.collect(),
-        );
-        let uneven = FaceSurface::Nurbs(uneven.unwrap());
-        topo.face_mut(id).unwrap().set_surface(uneven);
-        // The seam's images lie as far apart as the knots say.
-        let near = 1e-8 + 2.0 * (period - TAU).abs();
-        let options = PropertiesOptions {
-            gauss_order: 8,
-            adaptive_eps: 1e-9,
-            max_depth: 12,
+    let rounded = [6.283_185_307, 6.2832, 6.283, 6.287];
+    let periods = [0.01, 1.0, TAU, 7.0, 25.2, 12_539.3];
+    for (angles, slot) in layouts {
+        let wall = Patch {
+            angles,
+            heights: [0.13, 0.66],
         };
-        for read in [
-            integrate_face(&topo, id, 8),
-            integrate_face_with_options(&topo, id, &options),
-        ] {
-            let read = read.unwrap();
-            assert!((read.area - want).abs() < near, "{period}: {read:?}");
-            let off = (read.volume - want * RADIUS / 3.0).abs();
-            assert!(off < near, "{period}: {read:?}");
+        let slot = Patch {
+            angles: slot,
+            heights: [0.23, 0.43],
+        };
+        let want = wall.area() - slot.area();
+        for period in periods.into_iter().chain(rounded) {
+            let mut topo = Topology::new();
+            let id = face(&mut topo, (period, false), wall, &[slot]);
+            let even = carrier(period, false);
+            let paced = |row: usize| [SQRT_2, 2.0].get(row.wrapping_sub(7)).copied();
+            let weights = even.weights().iter().enumerate().map(|(row, weights)| {
+                let by = paced(row).unwrap_or(1.0);
+                weights.iter().map(|w| w * by).collect()
+            });
+            let uneven = NurbsSurface::new(
+                even.degree_u(),
+                even.degree_v(),
+                even.knots_u().to_vec(),
+                even.knots_v().to_vec(),
+                even.control_points().to_vec(),
+                weights.collect(),
+            );
+            let uneven = FaceSurface::Nurbs(uneven.unwrap());
+            topo.face_mut(id).unwrap().set_surface(uneven);
+            let options = PropertiesOptions {
+                gauss_order: 8,
+                adaptive_eps: 1e-9,
+                max_depth: 12,
+            };
+            for read in [
+                integrate_face(&topo, id, 8),
+                integrate_face_with_options(&topo, id, &options),
+            ] {
+                let what = format!("angles {angles:?}, chart {period}: {read:?}");
+                let read = read.unwrap_or_else(|_| unreachable!("{what}"));
+                assert!((read.area - want).abs() < 1e-7, "{what} for {want}");
+                let off = (read.volume - want * RADIUS / 3.0).abs();
+                assert!(off < 1e-7, "{what} for {want}");
+            }
+            let area = integrate_face_area(&topo, id, 8).unwrap();
+            assert!((area - want).abs() < 1e-7, "chart {period}: {area}");
         }
-        let area = integrate_face_area(&topo, id, 8).unwrap();
-        assert!((area - want).abs() < near, "{period}: {area}");
     }
 }
