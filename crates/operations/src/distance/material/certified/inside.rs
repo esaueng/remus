@@ -7,8 +7,8 @@
 //! contributes anything between nothing and that. Cells are halved, the
 //! least certain first, until one integer is left.
 
-use super::model::{Id, Model};
-use super::shape::{Carrier, NONE, State, Surface};
+use remus_check::certified::model::{Id, Model};
+use remus_check::certified::shape::{Carrier, NONE, State, Surface};
 use remus_math::vec::Vec3;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;

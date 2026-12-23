@@ -481,19 +481,22 @@ fn derived_winding_follows_the_principal_branch() {
         )
     };
     assert_eq!(
-        derived_winding(&cylinder, &seam(0.0), bottom, top),
+        derived_winding(&cylinder, &seam(0.0), bottom, top, 1e-7),
         Some(PeriodicWinding::ZERO)
     );
     assert_eq!(
-        derived_winding(&cylinder, &seam(TAU), bottom, top),
+        derived_winding(&cylinder, &seam(TAU), bottom, top, 1e-7),
         Some(PeriodicWinding::new(1, 0))
     );
     assert_eq!(
-        derived_winding(&cylinder, &seam(-2.0 * TAU), bottom, top),
+        derived_winding(&cylinder, &seam(-2.0 * TAU), bottom, top, 1e-7),
         Some(PeriodicWinding::new(-2, 0))
     );
     // Not an integral lift: the use misses its vertex, so no count is derived.
-    assert_eq!(derived_winding(&cylinder, &seam(1.0), bottom, top), None);
+    assert_eq!(
+        derived_winding(&cylinder, &seam(1.0), bottom, top, 1e-7),
+        None
+    );
 }
 
 /// A replaced chart drops each pcurve with its lift count: a count left

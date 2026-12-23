@@ -46,12 +46,43 @@ fn refused(message: &str) -> CheckError {
 /// cubic or higher degree trimmed by lines and splines lying on them, as
 /// spline profiles are extruded and cut. Includes all cavity shells.
 ///
+/// Where one of these is missing, native builds try certified enclosures of
+/// every face and edge instead. Those read any carrier, spline patches
+/// trimmed inside their domain included, and answer only when every crossing
+/// is isolated, lies surely on or off its face, and the crossings enter and
+/// leave the material in turn. A hit is then good to 1e-7, touches are left
+/// out, and a point on an edge or a vertex is listed once.
+///
 /// # Errors
 ///
 /// Refuses the batch on invalid topology, non-finite or zero directions,
-/// non-finite origins, unsupported surfaces or trims,
-/// overlaps and unresolved root or trim decisions.
+/// non-finite origins, and with the first refusal where neither way decides:
+/// unsupported surfaces or trims, overlaps and unresolved root or trim
+/// decisions.
 pub fn solid_ray_distances(
+    topo: &Topology,
+    solid: SolidId,
+    rays: &[(Point3, Vec3)],
+) -> Result<Vec<Vec<f64>>, CheckError> {
+    let refusal = match closed_ray_distances(topo, solid, rays) {
+        Err(refusal @ CheckError::Topology(_)) => return Err(refusal),
+        Err(refusal) => refusal,
+        answer => return answer,
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        for &(origin, direction) in rays {
+            Ray::new(origin, direction)?;
+        }
+        if let Ok(distances) = crate::certified::rays::distances(topo, solid, rays)? {
+            return Ok(distances);
+        }
+    }
+    Err(refusal)
+}
+
+/// The same from the faces whose crossings and trims have a closed form.
+fn closed_ray_distances(
     topo: &Topology,
     solid: SolidId,
     rays: &[(Point3, Vec3)],
@@ -63,9 +94,10 @@ pub fn solid_ray_distances(
     let mut faces = Vec::new();
     let mut bounds = Vec::new();
     let mut mandatory = Vec::new();
+    let body = super::BodyShells::of_solid(solid);
     for id in solid_faces(topo, solid)? {
         let surface = topo.face(id)?.surface();
-        let trim = Trim::prepare(topo, id, surface)?;
+        let trim = Trim::prepare(topo, id, surface, &body)?;
         let bound = FaceBound::build(topo, id)?;
         if bound.prunable {
             bounds.push((faces.len(), bound.aabb.expanded(Tolerance::new().linear)));
@@ -616,7 +648,12 @@ enum Trim<'a> {
 }
 
 impl<'a> Trim<'a> {
-    fn prepare(topo: &'a Topology, id: FaceId, surface: &FaceSurface) -> Result<Self, CheckError> {
+    fn prepare(
+        topo: &'a Topology,
+        id: FaceId,
+        surface: &FaceSurface,
+        body: &'a super::BodyShells,
+    ) -> Result<Self, CheckError> {
         match surface {
             FaceSurface::Nurbs(s) => {
                 // A ruled spline wall trimmed by lines and splines on it
@@ -655,7 +692,9 @@ impl<'a> Trim<'a> {
                 if let Some(planes) = super::sphere_circle_patch_constraints(topo, id, s)? {
                     return Ok(Self::HalfSpaces(planes));
                 }
-                if let Some(arcs) = super::sphere_arcs::SphereArcTrim::build(topo, id, s)? {
+                if let Some(arcs) =
+                    super::sphere_arcs::SphereArcTrim::build(topo, id, s, Some(body))?
+                {
                     return Ok(Self::CircularArcs(Box::new(arcs)));
                 }
                 if let super::sphere_stereo::StereoReading::Chart(chart) =
@@ -721,7 +760,7 @@ impl<'a> Trim<'a> {
                 }
             }
         }
-        let trim = PreparedFaceTrim::new(topo, id)?;
+        let trim = PreparedFaceTrim::of_body(topo, body, id)?;
         prepare_chart(&trim, surface)?;
         Ok(Self::Chart(Box::new(trim)))
     }

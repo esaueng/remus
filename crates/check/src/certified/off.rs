@@ -24,13 +24,13 @@ use std::f64::consts::FRAC_PI_2;
 /// A standoff not worth halving an arc for.
 const FINE: f64 = 1e-10;
 /// Arcs one edge may be cut into.
-const ARCS: usize = 4096;
+pub(super) const ARCS: usize = 4096;
 
 /// A rational Bézier arc: its weighted control points, and the parameters
 /// of its ends.
 #[derive(Clone, Debug)]
-pub(super) struct Arc {
-    net: Vec<(Vec3, f64)>,
+pub struct Arc {
+    pub(super) net: Vec<(Vec3, f64)>,
     lo: f64,
     hi: f64,
 }
@@ -49,12 +49,12 @@ impl Arc {
     }
 
     /// The control points.
-    fn points(&self) -> impl Iterator<Item = Vec3> + '_ {
+    pub(super) fn points(&self) -> impl Iterator<Item = Vec3> + '_ {
         self.net.iter().map(|&(p, w)| p * (1.0 / w))
     }
 
     /// Cut at the share `f` of the arc.
-    fn cut(&self, f: f64) -> [Self; 2] {
+    pub(super) fn cut(&self, f: f64) -> [Self; 2] {
         let mut row = self.net.clone();
         let (mut first, mut last) = (Vec::with_capacity(row.len()), Vec::with_capacity(row.len()));
         while let (Some(&a), Some(&b)) = (row.first(), row.last()) {
@@ -86,7 +86,7 @@ impl Arc {
         ]
     }
 
-    fn at(&self, f: f64) -> Vec3 {
+    pub(super) fn at(&self, f: f64) -> Vec3 {
         let mut row = self.net.clone();
         while row.len() > 1 {
             for i in 0..row.len() - 1 {
@@ -130,7 +130,7 @@ impl Arc {
 
 /// The arcs of a curve over `[lo, hi]`, in order. `None` for a weight or a
 /// coordinate that is no number.
-pub(super) fn arcs(curve: &Curve, lo: f64, hi: f64) -> Option<Vec<Arc>> {
+pub fn arcs(curve: &Curve, lo: f64, hi: f64) -> Option<Vec<Arc>> {
     let conic = |lo: f64, hi: f64, weight: f64, peak: Vec3, o: Vec3| {
         let ends = [curve.jet(lo).p, curve.jet(hi).p];
         Arc::new(
@@ -304,7 +304,7 @@ impl Poly {
 
 /// A quotient of coefficients that bounds something: infinite where the
 /// divisor is not a positive number with all its digits.
-fn quotient(over: f64, under: f64) -> f64 {
+pub(super) fn quotient(over: f64, under: f64) -> f64 {
     if under > 0.0 && under.is_normal() && over.is_finite() {
         over / under
     } else {
@@ -457,7 +457,7 @@ fn round(surface: &Surface, curve: &Curve) -> Option<f64> {
 
 /// How far any point of a curve stands off a surface: a proven bound, and
 /// infinite where there is none below `limit`.
-pub(super) fn surface(surface: &Surface, curve: &Curve, lo: f64, hi: f64, limit: f64) -> f64 {
+pub fn surface(surface: &Surface, curve: &Curve, lo: f64, hi: f64, limit: f64) -> f64 {
     let size = surface.size() + curve.size();
     if let Some(off) = round(surface, curve) {
         return off + rounding(size, 2, 0);
@@ -507,15 +507,15 @@ fn degree_of(arcs: &[Arc]) -> usize {
 }
 
 /// A side of a spline patch, cut into its spans.
-pub(super) struct Side {
-    pub(super) curve: Curve,
-    pub(super) lo: f64,
-    pub(super) hi: f64,
+pub struct Side {
+    pub curve: Curve,
+    pub lo: f64,
+    pub hi: f64,
     spans: Vec<Arc>,
 }
 
 impl Side {
-    pub(super) fn new(c: &NurbsCurve) -> Option<Self> {
+    pub fn new(c: &NurbsCurve) -> Option<Self> {
         let (lo, hi) = c.domain();
         Some(Self {
             curve: Curve::Nurbs(Box::new(c.clone())),
@@ -549,14 +549,14 @@ impl Side {
     }
 
     /// The farthest any point of a stretch of the side is from `p`.
-    pub(super) fn reach(&self, from: f64, to: f64, p: Vec3) -> f64 {
+    pub fn reach(&self, from: f64, to: f64, p: Vec3) -> f64 {
         let arcs = self.between(from, to);
         let off = most(arcs.iter().flat_map(Arc::points).map(|q| (q - p).length()));
         off + rounding(self.curve.size() + p.length(), degree_of(&arcs), 2)
     }
 
     /// The most two sides over the same knots differ at one parameter.
-    pub(super) fn apart(&self, other: &Self) -> f64 {
+    pub fn apart(&self, other: &Self) -> f64 {
         if self.spans.len() != other.spans.len() {
             return f64::INFINITY;
         }
@@ -568,7 +568,7 @@ impl Side {
     /// A bound of how far a curve and the stretch of the side between two
     /// parameters stand off one another: every point of either is that close
     /// to a point of the other. Infinite where none below `limit` is proven.
-    pub(super) fn follows(
+    pub fn follows(
         &self,
         curve: &Curve,
         (lo, hi): (f64, f64),

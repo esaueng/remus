@@ -6,6 +6,7 @@ use super::*;
 mod collinear_index;
 mod flood_batch;
 mod hole_grid;
+mod left_of;
 mod off_axis_cap;
 mod predicate_oracle;
 mod recovery_oracle;

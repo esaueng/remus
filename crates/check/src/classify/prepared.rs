@@ -231,6 +231,8 @@ pub struct PreparedSolid<'a> {
     topo: &'a Topology,
     solid: SolidId,
     faces: Vec<FaceId>,
+    /// Tells which side of its loops each sphere face lies on.
+    body: super::BodyShells,
     /// `(face-index, bound)` pairs for faces whose bounds computed — the same
     /// filtered set the one-shot path hands to `Bvh::build` per ray.
     face_aabbs: Vec<(usize, Aabb3)>,
@@ -344,6 +346,7 @@ impl<'a> PreparedSolid<'a> {
             topo,
             solid,
             faces,
+            body: super::BodyShells::of_solid(solid),
             face_aabbs,
             bvh,
             prepared_faces,
@@ -654,6 +657,7 @@ impl PreparedSolid<'_> {
                 origin,
                 direction,
                 elliptic_trim,
+                Some(&self.body),
             )?;
             if let Some(memo) = memo {
                 memo.record(prepared.fid, origin, direction, count);
@@ -695,6 +699,7 @@ impl PreparedSolid<'_> {
                 origin,
                 direction,
                 self.skeleton.elliptic_trim(prepared.fid),
+                Some(&self.body),
             )?;
         }
         Ok(crossings)
@@ -921,6 +926,7 @@ mod tests {
             origin,
             direction,
             super::super::boundary::EllipticTrim::Independent,
+            None,
         )
         .unwrap_err();
         let oneshot_err =

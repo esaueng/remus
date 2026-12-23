@@ -2,6 +2,7 @@
 //! estimated corners of their closure, split until each meets only deleted
 //! faces and neighbours.
 
+use remus_check::classify::BodyShells;
 use remus_math::compact_sort::CollectBTreeSet;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -225,9 +226,14 @@ fn nurbs_atoms(
     Ok(atoms)
 }
 
-/// Boxes certainly holding a deleted face: its certain box with its
+/// Boxes certainly holding a deleted face of `body`: its certain box with its
 /// carrier, or for a NURBS face its Bézier pieces' control boxes.
-fn face_atoms(topo: &Topology, face: FaceId, target: f64) -> Result<Vec<Atom>, Stop> {
+fn face_atoms(
+    topo: &Topology,
+    body: &BodyShells,
+    face: FaceId,
+    target: f64,
+) -> Result<Vec<Atom>, Stop> {
     let data = topo.face(face)?;
     if let FaceSurface::Nurbs(surface) = data.surface() {
         return nurbs_atoms(surface, face, target);
@@ -246,7 +252,7 @@ fn face_atoms(topo: &Topology, face: FaceId, target: f64) -> Result<Vec<Atom>, S
         // `S ∖ B`, which the cut's history reads exactly, and the witness
         // declines.
         let deflection = MESH_CHORD * diagonal(aabb);
-        if let Ok(mesh) = crate::tessellate::tessellate(topo, face, deflection) {
+        if let Ok(mesh) = crate::tessellate::tessellate_face_of(topo, body, face, deflection) {
             let atoms: Vec<Atom> = mesh
                 .indices
                 .chunks_exact(3)
@@ -496,8 +502,9 @@ pub(in crate::delete_faces) fn cover(
         return decline("nothing is deleted");
     };
     let mut atoms: Vec<Atom> = Vec::new();
+    let body = BodyShells::of_solid(solid);
     for &face in selected {
-        atoms.extend(face_atoms(topo, face, PIECE * diagonal(hull))?);
+        atoms.extend(face_atoms(topo, &body, face, PIECE * diagonal(hull))?);
     }
     for point in corner_points(topo, reading, RAY_REACH * diagonal(hull), eps)? {
         atoms.push(Atom::point(point));
