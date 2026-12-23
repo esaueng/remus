@@ -1281,11 +1281,11 @@ impl Across {
             let beside = window.is_some_and(|((least, most), _)| {
                 at[0] > most || ways.get(i + 1).is_some_and(|(after, _)| after[0] < least)
             });
-            // Sides that lie on one another are crossed at once.
+            // Sides that lie on one another all the way up are crossed at once.
             let near = self.near[0];
-            to_next(1) >= -near
-                && to_next(2) >= -near
-                && (beside || to_next(0) <= near || (0..=1).contains(&inside))
+            let gaps = [to_next(1), to_next(2)];
+            gaps.iter().all(|gap| *gap >= -near)
+                && (beside || gaps.iter().all(|gap| *gap <= near) || (0..=1).contains(&inside))
         })
     }
 }

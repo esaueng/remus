@@ -368,6 +368,41 @@ fn loops_that_cross_between_their_corners_are_left_to_the_trimmed_rule() {
     }
 }
 
+/// A hole that leans out over the outer loop's side, by less than the reach
+/// half way up and by more at the top, takes from outside the face: it is the
+/// trimmed rule's, whatever else stands at whatever height.
+#[test]
+fn a_hole_leaning_out_of_the_outer_loop_is_left_to_the_trimmed_rule() {
+    let plain = [(0.0005, 0.01), (0.99, 0.01), (0.99, 0.99), (0.0005, 0.99)];
+    let notch = [(0.6, 0.99), (0.6, 0.75), (0.5, 0.75), (0.5, 0.99)];
+    let notched = [&plain[..3], &notch, &plain[3..]].concat();
+    let beside = [(0.04, 0.2), (0.05, 0.2), (0.05, 0.3), (0.04, 0.3)];
+    // Laid out in the carrier's parameters.
+    let lay = |topo: &mut Topology, points: &[(f64, f64)]| {
+        let points = points
+            .iter()
+            .map(|&(u, v)| (u / 0.99f64.mul_add(u, 0.01), v));
+        outline(topo, &points.collect::<Vec<_>>())
+    };
+    for (out, read) in [(1.7e-9, false), (1.7e-10, true)] {
+        let leaning = [
+            (0.0005 - 1.5e-10, 0.1),
+            (0.02, 0.1),
+            (0.02, 0.9),
+            (0.0005 - out, 0.9),
+        ];
+        for outer in [&plain[..], &notched] {
+            let mut topo = Topology::new();
+            let wire = lay(&mut topo, outer);
+            let holes = [leaning, beside].map(|hole| lay(&mut topo, &hole));
+            let surface = FaceSurface::Nurbs(square([0.01, 1.0]));
+            let face = topo.add_face(Face::new(wire, holes.to_vec(), surface));
+            let followed = nurbs_face_area_on_boundary(&topo, face).unwrap();
+            assert_eq!(followed.is_some(), read, "out by {out}");
+        }
+    }
+}
+
 /// Many holes side by side, no two at one height: each has to do with the
 /// outer loop alone, so their number is no hindrance.
 #[test]
