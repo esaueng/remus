@@ -159,11 +159,9 @@ fn spherical_and_toroidal_shells() {
     let ring = make_torus(&mut topo, 6.0, 2.0, 8).unwrap();
     check(&topo, ring, O, Z, 48.0 * PI);
     check(&topo, ring, O, X, 8.0 * PI);
-    assert!(matches!(
-        solid_section_area(&topo, ring, O, X + Z),
-        Err(OperationsError::Unsupported { .. })
-    ));
-    assert!(solid_section_curves(&topo, ring, O, X + Z, 0.1).is_err());
+    // Steeper than the double tangent plane: one oval either side.
+    let n = (X + Z).normalize().unwrap();
+    check(&topo, ring, O, n, ring_wedge_oracle(6., 2., TAU, n, 0.));
 }
 
 #[test]
@@ -1170,7 +1168,7 @@ fn two_oblique_trims_keep_both_circular_arcs() {
     let (topo, body) = cone_and_inclined_slab(BooleanOp::Intersect, 2.8, 3.2);
     // At z=3 the retained strip is |x| <= 0.8 inside a radius-three disk.
     let x = 0.8_f64;
-    let expected = 2. * (x * (9. - x * x).sqrt() + 9. * (x / 3.).asin());
+    let expected = 2. * (x * (9_f64 - x * x).sqrt() + 9. * (x / 3.).asin());
     check(&topo, body, O + Z * 3., Z, expected);
     let pieces = solid_section_curves(&topo, body, O + Z * 3., Z, 1e-4).unwrap();
     assert_eq!(pieces.iter().filter(|p| p.len() > 2).count(), 2);
@@ -1247,7 +1245,18 @@ fn open_conic_clear_of_a_coaxial_shoulder() {
     // Above the shoulder the largest radius is 1.75. Only the
     // cylinder contributes to this rectangle of height three.
     check(&topo, body, O + X * 2., X, 6. * 5_f64.sqrt());
-    for x in [1., 1.75, 1.75 + 1e-9] {
+    // Deeper, the hyperbola of radius 2 - z/4 stands on the rectangle.
+    let expected = |x: f64| {
+        let r = 1.75_f64.max(x);
+        let hyperbola = r * (r * r - x * x).sqrt() - x * x * (r / x).acosh();
+        6. * (9. - x * x).sqrt() + 4. * hyperbola
+    };
+    check(&topo, body, O + X * 1.2, X, expected(1.2));
+    // Either side of the shoulder's rim, and touching it or the upper rim.
+    for x in [1.75 - 1e-9, 1.75 + 1e-9] {
+        check(&topo, body, O + X * x, X, expected(x));
+    }
+    for x in [1., 1.75] {
         assert!(solid_section_area(&topo, body, O + X * x, X).is_err());
         assert!(solid_section_curves(&topo, body, O + X * x, X, 0.001).is_err());
     }
@@ -1303,10 +1312,22 @@ fn oblique_open_conic_misses_both_projected_rims() {
             0_f64.to_bits()
         );
         assert!(solid_section_curves(&t, s, p, n, 0.001).unwrap().is_empty());
-        // Immediately inside the support the open branch cannot be discarded.
-        let p = O + X * 7.49;
-        assert!(solid_section_area(&t, s, p, n).is_err());
-        assert!(solid_section_curves(&t, s, p, n, 0.001).is_err());
+        // Immediately inside the support the open branch counts. Its half
+        // width at height z is √(z² - (7.49 - z/2)²), from its root to 5.
+        // The square of the new variable smooths that root.
+        let root = 7.49 / 1.5_f64;
+        let span = (5. - root).sqrt();
+        let rule = remus_math::quadrature::gauss_legendre_points(10);
+        let expected: f64 = rule
+            .iter()
+            .map(|node| {
+                let u = 0.5 * span * (1. + node.x);
+                let z = root + u * u;
+                let width = (1.5 * (0.5 * z + 7.49)).sqrt() * u;
+                0.5 * span * node.w * 2. * width * 2. * u * 1.25_f64.sqrt()
+            })
+            .sum();
+        check(&t, s, O + X * 7.49, n, expected);
     }
 }
 
@@ -2007,6 +2028,11 @@ fn revolved_circle(
 /// `|ρ - r| ≤ √(r² - ζ²)` and the sector is exact, and the lengths are
 /// integrated adaptively. The slices lie `1/m` apart in the plane.
 fn horn_wedge_oracle(r: f64, angle: f64, n: Vec3, h: f64) -> f64 {
+    ring_wedge_oracle(r, r, angle, n, h)
+}
+
+/// The same for a tube of radius `r` round a ring of radius `major`.
+fn ring_wedge_oracle(major: f64, r: f64, angle: f64, n: Vec3, h: f64) -> f64 {
     fn adaptive(f: &dyn Fn(f64) -> f64, a: f64, b: f64, tol: f64, depth: u32) -> f64 {
         let rule = remus_math::quadrature::gauss_kronrod_points(7);
         let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
@@ -2028,7 +2054,7 @@ fn horn_wedge_oracle(r: f64, angle: f64, n: Vec3, h: f64) -> f64 {
     let length = |zeta: f64| {
         let d = (h - n.z() * zeta) / m;
         let w = ((r - zeta.abs()) * (r + zeta.abs())).max(0.).sqrt();
-        let (lo, hi) = (r - w, r + w);
+        let (lo, hi) = (major - w, major + w);
         if hi * hi <= d * d {
             return 0.;
         }
@@ -2420,16 +2446,12 @@ fn horn_wedge_refuses_unresolved_cuts_and_false_topology() {
     topo.edge_mut(rim).unwrap().set_trim(trim);
     assert!(solid_section_area(&topo, body, p, n).unwrap() > 0.);
 
-    // A partial ring is no horn: it keeps the half-ring reader's refusal.
+    // A partial ring is no horn: the general trace reads it.
     let mut ring = Topology::new();
     let solid = revolved_circle(&mut ring, 2.5, 1.25, z0, 0, PI);
-    reject(
-        "ring wedge",
-        &ring,
-        solid,
-        Point3::new(0.5, 0.6, z0 + 0.2),
-        n,
-    );
+    let p = Point3::new(0.5, 0.6, z0 + 0.2);
+    let expected = ring_wedge_oracle(2.5, 1.25, PI, n, (p - pole).dot(n));
+    check(&ring, solid, p, n, expected);
 }
 
 /// Material area of a horn wedge as in [`horn_wedge_oracle`], in a plane

@@ -283,20 +283,39 @@ fn right_angle_fillet_with_the_same_clearance_still_succeeds() {
 
 /// On an obtuse edge the exact setback is shorter than the radius, but the
 /// rolling-ball rebuild trims at the radius whenever it cannot classify the
-/// edge's material side, so the hole guard keeps the radius bound there.
+/// edge's material side, so the engines' hole guard keeps the radius bound
+/// there. The cascade's last attempt reads the edge's section, where the
+/// round's contact stands at the exact setback, and clears the hole by it.
 #[test]
 fn obtuse_edge_keeps_the_radius_bound() {
     let mut topo = Topology::new();
     let (body, edge) = wedge_with_hole(&mut topo, 120.0);
     // Exact setback 3/√3 ≈ 1.73 clears the hole at 2.5; the radius does not.
     let before = arena_fingerprint(&topo, body);
+    assert_cliff(blend_ops::fillet_v2(&mut topo, body, &[edge], 3.0), 2.5);
+    assert_eq!(arena_fingerprint(&topo, body), before);
+
+    for radius in [2.0, 3.0] {
+        let result = blend_ops::fillet_cascade(&mut topo, body, &[edge], radius)
+            .expect("a 120° fillet whose contact clears the hole is supported");
+        assert_no_loop_crosses_its_outer_wire(&topo, result.solid);
+        let report = validate_solid(&topo, result.solid, &ValidateOptions::default()).unwrap();
+        assert!(report.is_valid(), "{radius}: {report:?}");
+        // r² (cot 60° − (π − 120°) / 2) along the 10 of the edge.
+        let volume = |solid| measure::solid_volume(&topo, solid, 1e-3).unwrap();
+        let removed = volume(body) - volume(result.solid);
+        let want = 10.0 * radius * radius * (1.0 / 3.0_f64.sqrt() - std::f64::consts::FRAC_PI_6);
+        assert!(
+            (removed - want).abs() < 1e-7,
+            "{radius}: removed {removed}, closed form {want}"
+        );
+    }
+
+    // Past the hole's near side the contact does cross it: 4.5/√3 ≈ 2.6.
+    let before = arena_fingerprint(&topo, body);
     assert_cliff(
-        blend_ops::fillet_cascade(&mut topo, body, &[edge], 3.0),
+        blend_ops::fillet_cascade(&mut topo, body, &[edge], 4.5),
         2.5,
     );
     assert_eq!(arena_fingerprint(&topo, body), before);
-
-    let result = blend_ops::fillet_cascade(&mut topo, body, &[edge], 2.0)
-        .expect("a 120° fillet whose radius clears the hole is supported");
-    assert_no_loop_crosses_its_outer_wire(&topo, result.solid);
 }
