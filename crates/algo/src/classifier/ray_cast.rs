@@ -1687,19 +1687,24 @@ fn collect_face_geoms(topo: &Topology, solid: SolidId) -> Result<Vec<FaceGeom>, 
                     let (u, v) = cone.project_point(*p);
                     pv_min = pv_min.min(v);
                     pv_max = pv_max.max(v);
-                    if !is_cone_apex(face.surface(), *p) {
-                        u_samples.push(u);
-                    }
+                    u_samples.push(u);
                 }
                 if pv_min.is_finite() && pv_max > pv_min {
                     // As in the cylinder path above: no closed circle edge
                     // plus no angular gap in the samples is a full-period band
                     // with arc-chained rims, not a partial patch — `None` from
                     // `largest_u_gap` means "no trim", never "fall back".
+                    //
+                    // A wall that comes to the apex along one ruling and
+                    // leaves it along another has its gap from its boundary's
+                    // own turns where they are certain. The samples say
+                    // little there: the apex projects to an angle of its own,
+                    // which may lie in the gap.
                     let u_gap = if has_closed_circle {
                         None
                     } else {
-                        largest_u_gap(&u_samples)
+                        crate::pointed_sector::pointed_sector_gap(topo, face, cone)
+                            .or_else(|| largest_u_gap(&u_samples))
                     };
                     result.push(FaceGeom::Cone {
                         surface: cone.clone(),
@@ -2908,12 +2913,15 @@ pub fn u_in_gap(u: f64, gap: (f64, f64)) -> bool {
 }
 
 /// Whether `p` lies on the apex of a cone, to the linear tolerance. The apex
-/// has no longitude: the one its projection answers is arbitrary, and must not
-/// count among the angles a face's boundary covers.
+/// has no longitude: the one its projection answers is arbitrary.
 pub fn is_cone_apex(surface: &remus_topology::face::FaceSurface, p: Point3) -> bool {
     matches!(surface, remus_topology::face::FaceSurface::Cone(cone)
         if (p - cone.apex()).length() <= Tolerance::default().linear)
 }
+
+/// Samples along a boundary leave gaps of their own up to this angle, so a
+/// narrower one is not told from them.
+pub const LEAST_U_GAP: f64 = 0.2;
 
 /// Largest angular gap between sorted circumferential samples — the arc the
 /// partial-cylinder face does NOT cover. `None` for too-few samples or a gap
@@ -2941,7 +2949,7 @@ pub fn largest_u_gap(u_samples: &[f64]) -> Option<(f64, f64)> {
             gap = (lo, hi.rem_euclid(TAU));
         }
     }
-    if best > 0.2 { Some(gap) } else { None }
+    if best > LEAST_U_GAP { Some(gap) } else { None }
 }
 
 /// Test if a 3D point lies inside a planar face polygon by projecting to 2D.

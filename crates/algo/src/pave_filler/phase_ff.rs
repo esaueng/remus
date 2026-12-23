@@ -3465,30 +3465,9 @@ fn edges_leave_gap_free(
         topo.edge(edge).is_ok_and(|edge| match edge.curve() {
             EdgeCurve::Line | EdgeCurve::Circle(_) => certain(edge.start()) && certain(edge.end()),
             EdgeCurve::NurbsCurve(n) => {
-                // Cutting the trim out blends poles by their weights and
-                // shares of a knot interval. Weights and knots at the ends of
-                // the number range round it off the curve, and knots out of
-                // order, by as little as their rounding, let a blend leave its
-                // poles.
-                let weights = n.weights().iter();
-                let (light, heavy) = weights.fold((f64::INFINITY, 0.0_f64), |(low, high), &w| {
-                    (low.min(w), high.max(w))
-                });
-                let plain = n.knots().is_sorted() && n.knots().iter().all(|k| k.abs() < 1e100);
-                if !(light > 1e-100 && heavy < 1e100 && plain) {
-                    return false;
-                }
-                // Up to twice the degree of blends follow one another. Each
-                // rounds by a few parts of the heaviest pole, which counts in
-                // full where the lightest is what is left.
-                let far = |p: &Point3| (*p - zero).length();
-                let far = n.control_points().iter().map(far).fold(0.0, f64::max);
-                let blends = 32 * n.degree();
-                #[allow(clippy::cast_precision_loss)]
-                let off = blends as f64 * f64::EPSILON * (heavy / light) * far;
                 let range = edge.strict_domain().ok();
-                let kept = range.and_then(|range| crate::chart_trim::nurbs_span(n, range));
-                kept.is_some_and(|kept| {
+                let kept = range.and_then(|range| crate::pointed_sector::kept_span(n, range));
+                kept.is_some_and(|(kept, off)| {
                     let mut spans = kept.control_points().windows(kept.degree() + 1);
                     spans.all(|poles| stays_out(poles, off))
                 })
@@ -3506,7 +3485,8 @@ fn edges_leave_gap_free(
 ///
 /// `project_point` returns `(u, v)` where `u` is the circumferential angle,
 /// so the largest gap between sorted boundary `u`-samples is the arc the face
-/// does not cover (e.g. the 270° the rounded-rect corner quarter omits).
+/// does not cover (e.g. the 270° the rounded-rect corner quarter omits). A
+/// cone wall that runs up to the apex is read exactly where it can be.
 fn face_circumferential_u_gap(
     topo: &Topology,
     face_id: FaceId,
@@ -3529,6 +3509,15 @@ fn face_circumferential_u_gap(
         return Ok(None);
     }
     let face = topo.face(face_id)?;
+    // A gap too narrow for `largest_u_gap` to report is left out here too.
+    // The section then keeps its whole curve, as ever: cut where it crosses a
+    // wedge of ten degrees, booleans that are right with it are refused.
+    if let FaceSurface::Cone(cone) = surface
+        && let Some(gap) = crate::pointed_sector::pointed_sector_gap(topo, face, cone)
+        && (gap.1 - gap.0).rem_euclid(std::f64::consts::TAU) > crate::classifier::LEAST_U_GAP
+    {
+        return Ok(Some(gap));
+    }
     let wire = topo.wire(face.outer_wire())?;
     let mut u_samples = Vec::new();
     for oe in wire.edges() {
@@ -3545,9 +3534,6 @@ fn face_circumferential_u_gap(
             let f = i as f64 / N_GAP as f64;
             let t = t0 + (t1 - t0) * f;
             let pt = edge.curve().evaluate_with_endpoints(t, sp, ep);
-            if crate::classifier::is_cone_apex(surface, pt) {
-                continue;
-            }
             if let Some((u, _)) = surface.project_point(pt) {
                 u_samples.push(u);
             }

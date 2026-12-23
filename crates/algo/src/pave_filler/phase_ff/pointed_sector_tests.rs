@@ -182,9 +182,8 @@ fn proven(topo: &Topology, face: FaceId, along: f64) -> [bool; 3] {
 }
 
 /// A rim that runs round half a turn in the first thousandth of its parameter
-/// hides that half between two samples, so the stretch the wall seems to leave
-/// free holds wall. A section there is never read as clear of it. The same rim
-/// run evenly, as a partial revolve writes it, clears what the circle does.
+/// hides that half between two samples. It clears what the circle does all the
+/// same, as does one run evenly, and the hidden half is never proven free.
 #[test]
 fn a_spline_rim_clears_only_what_it_leaves_free() {
     let (mut topo, _, wall) = pointed_sector(0.0, 0.75 * TAU, 1, 0.0);
@@ -199,9 +198,20 @@ fn a_spline_rim_clears_only_what_it_leaves_free() {
         (even, 0.25, false),
         (even, 0.875, true),
         (uneven, 0.25, false),
-        (uneven, 0.875, false),
+        (uneven, 0.875, true),
     ] {
         assert_eq!(proven(&topo, face, along), [clear; 3], "at {along}");
+    }
+    let surface = topo.face(uneven).unwrap().surface();
+    // The cone's axis points down, so its angles run the other way.
+    let angle = |longitude: f64| {
+        let p = Point3::new(longitude.cos(), longitude.sin(), 0.0);
+        surface.project_point(p).unwrap().0
+    };
+    for (from, to, free) in [(0.5, 0.0, false), (1.0, 0.75, true)] {
+        let gap = (angle(from * TAU), angle(to * TAU));
+        let got = super::edges_leave_gap_free(&topo, uneven, surface, gap);
+        assert_eq!(got, free, "from {from} back to {to}");
     }
 }
 
@@ -229,8 +239,8 @@ fn a_trimmed_spline_rim_is_read_over_its_trim() {
 /// A rim is a circle whatever its weights share as a factor, and the wall is
 /// read alike. A factor so small that the weights are whole numbers of the
 /// smallest `f64` rounds the poles the trim is cut out by: they no longer hold
-/// the rim, and nothing is proven. Nor is it, whatever the weights, where the
-/// rim runs round half a turn between two samples.
+/// the rim, and nothing is proven. A rim that runs round half a turn between
+/// two samples is read like any other.
 #[test]
 fn weights_too_small_to_blend_prove_nothing() {
     // The circle in arcs between Pythagorean points, its weights whole.
@@ -254,7 +264,7 @@ fn weights_too_small_to_blend_prove_nothing() {
         (2_f64.powi(-300), even, true),
         (f64::from_bits(16), even, false),
         (f64::from_bits(1), even, false),
-        (1.0, uneven, false),
+        (1.0, uneven, true),
         (f64::from_bits(1), uneven, false),
     ] {
         let weights = [5.0, 3.0, 5.0, 4.0, 5.0, 3.0, 5.0, 4.0, 5.0].map(|w| w * factor);

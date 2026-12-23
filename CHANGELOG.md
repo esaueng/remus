@@ -25,9 +25,10 @@ repository. The
   volume by many times if it lies far from the origin for its size. Turning
   the wall reorders its vertices, which saved references depend on.
 
-  In both layouts the boolean engine no longer counts a cone's apex among the
-  angles a wall covers, so some holes drilled into pointed sectors that were
-  refused, or cut wrongly, are now right.
+  In both layouts the boolean engine reads the wedge a pointed cone sector
+  leaves out from the turns of its rim's edges, no longer from samples and the
+  apex. A tool in the wedge could come back whole from an intersection, and
+  some tools in the wall were refused or cut wrongly.
 
 * **Spherical pockets.** A tilted cut can leave a complete circular hole
   inside a spherical face bounded by two arcs. Area, volume and mass
