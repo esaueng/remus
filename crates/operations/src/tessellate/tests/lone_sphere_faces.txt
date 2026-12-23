@@ -1,0 +1,98 @@
+two balls, face 0: 000000000000111111000000 1090 triangles, 122 open
+two balls, face 0, beside: 000000000000111111000000 1090 triangles, 122 open
+two balls, face 1: 111111111111000000000000 2976 triangles, 96 open
+two balls, face 1, beside: 111111111111000000000000 2976 triangles, 96 open
+two balls, face 2: 000000111111000000000000 1090 triangles, 122 open
+two balls, face 2, beside: 000000111111000000000000 1090 triangles, 122 open
+two balls, face 3: 000000000000111111111111 2976 triangles, 96 open
+two balls, face 3, beside: 000000000000111111111111 2976 triangles, 96 open
+Plane true false false, face 0: 111111111111111111000000 2548 triangles, 28 open
+Plane true false false, face 0, beside: 111111111111111111000000 2548 triangles, 28 open
+Plane true false true, face 0: 000000000000000010100100 506 triangles, 22 open
+Plane true false true, face 0, beside: 000000000000000010100100 506 triangles, 22 open
+Plane true true false, face 0: 000000000000000000111111 1288 triangles, 28 open
+Plane true true false, face 0, beside: 000000000000000000111111 1288 triangles, 28 open
+Plane true true true, face 0: 000000000000000010100100 506 triangles, 22 open
+Plane true true true, face 0, beside: 000000000000000010100100 506 triangles, 22 open
+Plane false false false, face 0: 000000000000000000111111 1288 triangles, 28 open
+Plane false false false, face 0, beside: 000000000000000000111111 1288 triangles, 28 open
+Plane false false true, face 0: 000000000000000010100100 506 triangles, 22 open
+Plane false false true, face 0, beside: 000000000000000010100100 506 triangles, 22 open
+Plane false true false, face 0: 111111111111111111000000 2548 triangles, 28 open
+Plane false true false, face 0, beside: 111111111111111111000000 2548 triangles, 28 open
+Plane false true true, face 0: 111111111111111101011011 506 triangles, 22 open
+Plane false true true, face 0, beside: 111111111111111101011011 506 triangles, 22 open
+Bilinear true false false, face 0: 111111111111111111000000 2548 triangles, 28 open
+Bilinear true false false, face 0, beside: 111111111111111111000000 2548 triangles, 28 open
+Bilinear true false true, face 0: 111111111111111101011011 506 triangles, 22 open
+Bilinear true false true, face 0, beside: 000000000000000010100100 506 triangles, 22 open
+Bilinear true true false, face 0: 000000000000000000111111 1288 triangles, 28 open
+Bilinear true true false, face 0, beside: 000000000000000000111111 1288 triangles, 28 open
+Bilinear true true true, face 0: 000000000000000010100100 506 triangles, 22 open
+Bilinear true true true, face 0, beside: 000000000000000010100100 506 triangles, 22 open
+Bilinear false false false, face 0: 000000000000000000111111 1288 triangles, 28 open
+Bilinear false false false, face 0, beside: 000000000000000000111111 1288 triangles, 28 open
+Bilinear false false true, face 0: 000000000000000010100100 506 triangles, 22 open
+Bilinear false false true, face 0, beside: 000000000000000010100100 506 triangles, 22 open
+Bilinear false true false, face 0: 111111111111111111000000 2548 triangles, 28 open
+Bilinear false true false, face 0, beside: 111111111111111111000000 2548 triangles, 28 open
+Bilinear false true true, face 0: 111111111111111101011011 506 triangles, 22 open
+Bilinear false true true, face 0, beside: 000000000000000010100100 506 triangles, 22 open
+Crooked true false false, face 0: 111111111111111111000000 2548 triangles, 28 open
+Crooked true false false, face 0, beside: 111111111111111111000000 2548 triangles, 28 open
+Crooked true false true, face 0: 111111111111111101011011 506 triangles, 22 open
+Crooked true false true, face 0, beside: 000000000000000010100100 506 triangles, 22 open
+Crooked true true false, face 0: 000000000000000000111111 1288 triangles, 28 open
+Crooked true true false, face 0, beside: 000000000000000000111111 1288 triangles, 28 open
+Crooked true true true, face 0: 000000000000000010100100 506 triangles, 22 open
+Crooked true true true, face 0, beside: 000000000000000010100100 506 triangles, 22 open
+Crooked false false false, face 0: 000000000000000000111111 1288 triangles, 28 open
+Crooked false false false, face 0, beside: 000000000000000000111111 1288 triangles, 28 open
+Crooked false false true, face 0: 000000000000000010100100 506 triangles, 22 open
+Crooked false false true, face 0, beside: 000000000000000010100100 506 triangles, 22 open
+Crooked false true false, face 0: 111111111111111111000000 2548 triangles, 28 open
+Crooked false true false, face 0, beside: 111111111111111111000000 2548 triangles, 28 open
+Crooked false true true, face 0: 111111111111111101011011 506 triangles, 22 open
+Crooked false true true, face 0, beside: 000000000000000010100100 506 triangles, 22 open
+a lone face false, face 0: 111111111111111111000000 2548 triangles, 28 open
+a lone face false, face 0, beside: 111111111111111111000000 2548 triangles, 28 open
+a lone face true, face 0: 000000000000000010100100 506 triangles, 22 open
+a lone face true, face 0, beside: 000000000000000010100100 506 triangles, 22 open
+four arcs round a circle false false, face 5: 101111011111111011010010 442 triangles, 78 open
+four arcs round a circle false false, face 5, beside: 101111011111111011010010 442 triangles, 78 open
+four arcs round a circle true false, face 5: 101111011111111011010010 442 triangles, 78 open
+four arcs round a circle true false, face 5, beside: 101111011111111011010010 442 triangles, 78 open
+four arcs round a circle false true, face 5: 010000100000000100101101 234 triangles, 78 open
+four arcs round a circle false true, face 5, beside: 010000100000000100101101 234 triangles, 78 open
+a circle round four arcs false false, face 5: 100110000101001000000000 624 triangles, 104 open
+a circle round four arcs false false, face 5, beside: 100110000101001000000000 624 triangles, 104 open
+a circle round four arcs true false, face 5: 100110000101001000000000 624 triangles, 104 open
+a circle round four arcs true false, face 5, beside: 100110000101001000000000 624 triangles, 104 open
+a circle round four arcs false true, face 5: 000000000000000000000000 624 triangles, 104 open
+a circle round four arcs false true, face 5, beside: 000000000000000000000000 624 triangles, 104 open
+thirty-two arcs round two false false, face 10: 111111111101101011010010 442 triangles, 78 open
+thirty-two arcs round two false false, face 10, beside: 111111111101101011010010 442 triangles, 78 open
+thirty-two arcs round two true false, face 10: 111111111101101011010010 442 triangles, 78 open
+thirty-two arcs round two true false, face 10, beside: 111111111101101011010010 442 triangles, 78 open
+thirty-two arcs round two false true, face 10: 000000000010010100101101 234 triangles, 78 open
+thirty-two arcs round two false true, face 10, beside: 000000000010010100101101 234 triangles, 78 open
+six bites false false, face 16: 110110110111011101111110 65 triangles, 27 open
+six bites false false, face 16, beside: 110110110111011101111110 65 triangles, 27 open
+six bites true false, face 16: 110110110111011101111110 65 triangles, 27 open
+six bites true false, face 16, beside: 110110110111011101111110 65 triangles, 27 open
+six bites false true, face 16: 001001001000100010000001 65 triangles, 27 open
+six bites false true, face 16, beside: 001001001000100010000001 65 triangles, 27 open
+all but two small bites false false, face 5: 101111111111111111111110 624 triangles, 104 open
+all but two small bites false false, face 5, beside: 101111111111111111111110 624 triangles, 104 open
+all but two small bites true false, face 5: 101111111111111111111110 624 triangles, 104 open
+all but two small bites true false, face 5, beside: 101111111111111111111110 624 triangles, 104 open
+all but two small bites false true, face 5: 010000000000000000000001 624 triangles, 104 open
+all but two small bites false true, face 5, beside: 010000000000000000000001 624 triangles, 104 open
+hollow cube, face 5: 000111000000000000000000 719 triangles, 95 open
+hollow cube, face 5, beside: 000111000000000000000000 719 triangles, 95 open
+hollow cube, face 7: 000000000000000010111100 719 triangles, 95 open
+hollow cube, face 7, beside: 000000000000000010111100 719 triangles, 95 open
+ball in a cube, face 1: 000111000000000000000000 719 triangles, 95 open
+ball in a cube, face 1, beside: 000111000000000000000000 719 triangles, 95 open
+ball in a cube, face 3: 000000000000000010111100 719 triangles, 95 open
+ball in a cube, face 3, beside: 000000000000000010111100 719 triangles, 95 open

@@ -5318,6 +5318,28 @@ fn clip_line_to_face_extent(
     #[cfg(target_arch = "wasm32")]
     let level_ruling = false;
 
+    // A section along a ruling of a cylinder or a cone meets a spline rim where
+    // the rim crosses the plane through the ruling and the axis. Read by its
+    // chord, a hole's rim on the wall of another hole ends the ruling short of
+    // it by the chord's sagitta, on no vertex of either.
+    let across_ruling = match face.surface() {
+        FaceSurface::Cylinder(c) => Some((c.axis(), c.origin(), c.axis())),
+        FaceSurface::Cone(c) => {
+            let middle = line_start + line_dir * 0.5;
+            Some((c.axis(), c.apex(), middle - c.apex()))
+        }
+        FaceSurface::Plane { .. }
+        | FaceSurface::Nurbs(_)
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_) => None,
+    }
+    .and_then(|(axis, on_axis, ruling)| {
+        let along = line_dir.cross(ruling.normalize().ok()?).length() <= 100.0 * tol;
+        let out = line_start + line_dir * 0.5 - on_axis;
+        let radial = out - axis * out.dot(axis);
+        (along && radial.length() > tol).then_some(radial)
+    });
+
     // Find all intersection parameters (t) of the section line with boundary segments.
     // The section line is: P(t) = line_start + t * line_dir, t in [0, 1].
     let mut crossings: Vec<f64> = Vec::new();
@@ -5378,11 +5400,8 @@ fn clip_line_to_face_extent(
             let ext_end = line_end + line_dir;
             let clip_plane_normal = match face.surface() {
                 FaceSurface::Plane { normal, .. } => Some(*normal),
-                FaceSurface::Nurbs(_)
-                | FaceSurface::Cylinder(_)
-                | FaceSurface::Cone(_)
-                | FaceSurface::Sphere(_)
-                | FaceSurface::Torus(_) => None,
+                FaceSurface::Cylinder(_) | FaceSurface::Cone(_) => across_ruling,
+                FaceSurface::Nurbs(_) | FaceSurface::Sphere(_) | FaceSurface::Torus(_) => None,
             };
             let arc_hits = arc_segment_crossings(
                 curve,
@@ -5397,6 +5416,14 @@ fn clip_line_to_face_extent(
             );
             for (p, _) in arc_hits {
                 let t = (p - line_start).dot(line_dir) / (line_len * line_len);
+                // The plane through a ruling and the axis meets the wall on
+                // its other side too.
+                if across_ruling.is_some()
+                    && matches!(curve, EdgeCurve::NurbsCurve(_))
+                    && (p - (line_start + line_dir * t)).length() > 100.0 * tol
+                {
+                    continue;
+                }
                 crossings_ext.push(t);
                 // The historical outermost path only ever saw crossings ON the
                 // segment; keep its input unchanged.

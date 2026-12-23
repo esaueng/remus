@@ -28,11 +28,12 @@ use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point2, Point3};
 use remus_topology::Topology;
 use remus_topology::edge::EdgeCurve;
-use remus_topology::face::FaceSurface;
-use remus_topology::vertex::VertexId;
+use remus_topology::face::{FaceId, FaceSurface};
+use remus_topology::vertex::{Vertex, VertexId};
 use remus_topology::wire::WireId;
 
 use crate::builder::classify_2d::point_in_polygon_2d;
+use crate::builder::plane_frame::PlaneFrame;
 use crate::periodic_chart::unwrap_near;
 
 /// Samples per wire edge.
@@ -400,6 +401,13 @@ fn refined_loop(
     wire_id: WireId,
     error: f64,
 ) -> Option<ChartLoop> {
+    let (pts, sagitta) = refined_outline(topo, wire_id, error)?;
+    loop_from_points(surface, pts, sagitta)
+}
+
+/// A wire as a closed polyline in model space, and the pointwise bound on its
+/// deviation that [`exclusion_loop`] describes.
+fn refined_outline(topo: &Topology, wire_id: WireId, error: f64) -> Option<(Vec<Point3>, f64)> {
     let wire = topo.wire(wire_id).ok()?;
     let mut pts: Vec<Point3> = Vec::new();
     // The previous edge's evaluated end and its effective tolerance there;
@@ -498,7 +506,125 @@ fn refined_loop(
     if pts.len() < 3 {
         return None;
     }
-    loop_from_points(surface, pts, sagitta)
+    Some((pts, sagitta))
+}
+
+/// The loops of a planar face as outlines in its own plane, to prove parts of
+/// a section curve off the face.
+pub struct PlaneRegion {
+    frame: PlaneFrame,
+    loops: Vec<PlaneLoop>,
+}
+
+/// One loop of a [`PlaneRegion`].
+struct PlaneLoop {
+    uv: Vec<Point2>,
+    lo: Point2,
+    hi: Point2,
+    /// Pointwise bound on the outline's deviation from the loop.
+    sagitta: f64,
+}
+
+/// Chord error of a [`PlaneRegion`]'s outlines, as a share of the face's size.
+const PLANE_REGION_ERROR: f64 = 1e-4;
+
+impl PlaneRegion {
+    /// The region of `face_id`; `None` for a curved face, and for one with a
+    /// loop whose deviation has no bound.
+    pub fn of(topo: &Topology, face_id: FaceId) -> Option<Self> {
+        let face = topo.face(face_id).ok()?;
+        let FaceSurface::Plane { normal, .. } = face.surface() else {
+            return None;
+        };
+        let wires = || std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied());
+        // The outer loop's size, from points a quarter of each edge apart.
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        let mut origin = None;
+        for oe in topo.wire(face.outer_wire()).ok()?.edges() {
+            let edge = topo.edge(oe.edge()).ok()?;
+            let ends = [edge.start(), edge.end()].map(|v| topo.vertex(v).map(Vertex::point));
+            let [start, end] = [ends[0].as_ref().ok()?, ends[1].as_ref().ok()?].map(|p| *p);
+            origin.get_or_insert(start);
+            let (t0, t1) = edge.strict_domain().ok()?;
+            for quarter in 0..=4 {
+                let t = (t1 - t0).mul_add(0.25 * f64::from(quarter), t0);
+                let p = edge.curve().evaluate_with_endpoints(t, start, end);
+                for (k, x) in p.0.into_iter().enumerate() {
+                    lo[k] = lo[k].min(x);
+                    hi[k] = hi[k].max(x);
+                }
+            }
+        }
+        let size = (0..3).map(|k| hi[k] - lo[k]).fold(0.0, f64::max);
+        let frame = PlaneFrame::from_normal_and_point(*normal, origin?);
+        let loops = wires()
+            .map(|wire| {
+                let (pts, sagitta) = refined_outline(topo, wire, size * PLANE_REGION_ERROR)?;
+                let uv: Vec<_> = pts.into_iter().map(|p| frame.project(p)).collect();
+                let corner = |pick: fn(f64, f64) -> f64, from: f64| {
+                    uv.iter().fold(Point2::new(from, from), |c, q| {
+                        Point2::new(pick(c.x(), q.x()), pick(c.y(), q.y()))
+                    })
+                };
+                let (lo, hi) = (
+                    corner(f64::min, f64::INFINITY),
+                    corner(f64::max, f64::NEG_INFINITY),
+                );
+                Some(PlaneLoop {
+                    uv,
+                    lo,
+                    hi,
+                    sagitta,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self { frame, loops })
+    }
+
+    /// Whether every point of a ball, carried square onto the plane, is
+    /// proven off the face: its middle lies outside the material, and no loop
+    /// comes as near as its radius.
+    pub fn excludes(&self, center: Point3, radius: f64) -> bool {
+        let p = self.frame.project(center);
+        let scale = center
+            .0
+            .into_iter()
+            .chain([p.x(), p.y()])
+            .fold(1.0_f64, |s, x| s.max(x.abs()));
+        let radius = radius + 1e-14 * scale;
+        let mut inside = false;
+        for outline in &self.loops {
+            let reach = radius + 2.0 * outline.sagitta;
+            let beside = (outline.lo.x() - p.x())
+                .max(p.x() - outline.hi.x())
+                .max(outline.lo.y() - p.y())
+                .max(p.y() - outline.hi.y());
+            if beside > reach {
+                continue;
+            }
+            let n = outline.uv.len();
+            let near = (0..n).any(|i| {
+                let (a, b) = (outline.uv[i], outline.uv[(i + 1) % n]);
+                let (ab, ap) = (b - a, p - a);
+                let len_sq = ab.dot(ab);
+                let along = if len_sq > 0.0 {
+                    (ap.dot(ab) / len_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                // Not proven farther: also where the distance is not a number.
+                (ap - ab * along)
+                    .length()
+                    .partial_cmp(&reach)
+                    .is_none_or(std::cmp::Ordering::is_le)
+            });
+            if near {
+                return false;
+            }
+            inside ^= point_in_polygon_2d(p, &outline.uv);
+        }
+        !inside
+    }
 }
 
 /// Most magnitude a control-net coordinate or a knot of a NURBS edge may
