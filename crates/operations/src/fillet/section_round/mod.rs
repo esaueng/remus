@@ -107,7 +107,10 @@ pub fn section_chamfer(
                     topo.face(face).map(|face| match face.surface() {
                         FaceSurface::Plane { .. } => 1,
                         FaceSurface::Cylinder(_) => 2,
-                        _ => 0,
+                        FaceSurface::Nurbs(_)
+                        | FaceSurface::Cone(_)
+                        | FaceSurface::Sphere(_)
+                        | FaceSurface::Torus(_) => 0,
                     })
                 });
                 (!matches!(plain, [Ok(1), Ok(2)] | [Ok(2), Ok(1)])).then_some(())?;
