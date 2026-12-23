@@ -7,6 +7,7 @@
 //! - **Ray cast**: Multi-ray fallback for general solids.
 
 mod analytic;
+mod conic_span;
 #[cfg(test)]
 pub(crate) mod pointed_sector_tests;
 mod ray_cast;

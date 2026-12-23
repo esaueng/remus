@@ -1314,6 +1314,8 @@ fn wire_polygon_arcs(
         }
         let circle = if let remus_topology::edge::EdgeCurve::Circle(circle) = edge.curve() {
             Some(circle.clone())
+        } else if let remus_topology::edge::EdgeCurve::NurbsCurve(curve) = edge.curve() {
+            super::conic_span::circle_of_span(curve)
         } else {
             None
         };
