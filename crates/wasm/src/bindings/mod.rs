@@ -112,6 +112,8 @@ mod qualify_primitives_tests;
 #[cfg(test)]
 mod qualify_section_split_tests;
 #[cfg(test)]
+mod revolve_options_tests;
+#[cfg(test)]
 mod seam_chamfer_move_tests;
 #[cfg(test)]
 mod seam_edge_lineage_tests;

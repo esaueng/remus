@@ -21,6 +21,72 @@ use crate::shapes::JsMesh;
 /// Default tolerance for vertices created by the kernel.
 pub const TOL: f64 = 1e-7;
 
+/// The first object key a JSON text gives twice in one object, at any depth.
+///
+/// Reading the text into a [`serde_json::Value`] keeps the last value of such
+/// a key and drops the others, so an unknown one would pass unseen.
+#[derive(Default)]
+pub struct RepeatedKey(pub Option<String>);
+
+impl<'de> serde::Deserialize<'de> for RepeatedKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Scan;
+        impl<'de> serde::de::Visitor<'de> for Scan {
+            type Value = RepeatedKey;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON value")
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<RepeatedKey, E> {
+                Ok(RepeatedKey::default())
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<RepeatedKey, E> {
+                Ok(RepeatedKey::default())
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<RepeatedKey, E> {
+                Ok(RepeatedKey::default())
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<RepeatedKey, E> {
+                Ok(RepeatedKey::default())
+            }
+            fn visit_str<E>(self, _: &str) -> Result<RepeatedKey, E> {
+                Ok(RepeatedKey::default())
+            }
+            fn visit_unit<E>(self) -> Result<RepeatedKey, E> {
+                Ok(RepeatedKey::default())
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut items: A,
+            ) -> Result<RepeatedKey, A::Error> {
+                let mut found = None;
+                while let Some(RepeatedKey(inner)) = items.next_element()? {
+                    found = found.or(inner);
+                }
+                Ok(RepeatedKey(found))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut entries: A,
+            ) -> Result<RepeatedKey, A::Error> {
+                let mut keys = std::collections::BTreeSet::new();
+                let mut found = None;
+                while let Some(key) = entries.next_key::<String>()? {
+                    let RepeatedKey(inner) = entries.next_value()?;
+                    if keys.contains(&key) {
+                        found = found.or(Some(key));
+                    } else {
+                        keys.insert(key);
+                    }
+                    found = found.or(inner);
+                }
+                Ok(RepeatedKey(found))
+            }
+        }
+        deserializer.deserialize_any(Scan)
+    }
+}
+
 /// Collect fallible items into a `Vec` without compiling the standard
 /// library's `try_process` and `GenericShunt` adapters for each iterator. As
 /// with `collect::<Result<Vec<_>, _>>()`, items are taken in order, the
