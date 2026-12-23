@@ -1,7 +1,8 @@
 //! Exact scalar memo of NURBS-face area readings.
 //!
-//! [`super::face_area`] tessellates a NURBS face's trimmed region and sums
-//! triangle areas. That numerical path differs from trimmed quadrature and
+//! [`super::face_area`] integrates a trimmed NURBS face along its boundary,
+//! and where that is declined tessellates the trimmed region and sums triangle
+//! areas. Those numerical paths differ from trimmed quadrature and
 //! from whole-solid display meshing, so neither can supply an
 //! interchangeable area. This memo stores only values measured by that
 //! existing path, preserving their bits.
@@ -58,7 +59,7 @@ pub const DEFAULT_NURBS_AREA_MEMO_CAPACITY: usize = 512;
 pub const DEFAULT_NURBS_AREA_MEMO_BYTE_BUDGET: usize = 8 * 1024 * 1024;
 
 /// Bump when the key's content or request encoding changes.
-const KEY_VERSION: u64 = 0x5245_4d55_534e_4134;
+const KEY_VERSION: u64 = 0x5245_4d55_534e_4135;
 /// Leads a face digest's key, so it never equals an area-memo key.
 const FACE_DIGEST_KEY_VERSION: u64 = 0x5245_4d55_5346_4433;
 

@@ -56,6 +56,10 @@
 //! the certificate of its boundary reading, never re-referenced or
 //! translated; its full contribution is integrated afresh every time.
 //!
+//! A trimmed NURBS face read on its boundary (`nurbs_green`) reads alike about
+//! every reference, so its terms are moved as any other face's, and the
+//! certificate with them.
+//!
 //! A volume-only miss computes area, signed volume and vector area without
 //! centroid/inertia terms. Full and volume requests share lookup buckets so
 //! a full entry can answer a volume request; each entry records whether its
@@ -255,6 +259,9 @@ struct Value {
     flux: Option<Vec3>,
     /// The certificate of a reading taken on a fitted boundary.
     fitted_boundary: Option<FittedBoundaryReading>,
+    /// How far that reading's two vector areas differ, where the face is a
+    /// NURBS one: its volume's disagreement moves with the reference by it.
+    turned: Option<f64>,
     /// The chord-polygon bound of a planar face read by its polygon.
     planar_fan: Option<PlanarFanBound>,
     /// Whether the integrator's choice of path turns on the reference (a
@@ -360,6 +367,7 @@ impl Request {
                     reference,
                     flux: None,
                     fitted_boundary: None,
+                    turned: None,
                     planar_fan: None,
                     reference_bound: true,
                     nesting: None,
@@ -376,6 +384,7 @@ impl Request {
                     reference,
                     flux: reading.vector_area,
                     fitted_boundary: reading.fitted_boundary,
+                    turned: reading.turned,
                     planar_fan: reading.planar_fan,
                     reference_bound: false,
                     nesting: None,
@@ -392,6 +401,7 @@ impl Request {
                     reference,
                     flux: reading.vector_area,
                     fitted_boundary: reading.fitted_boundary,
+                    turned: reading.turned,
                     planar_fan: reading.planar_fan,
                     reference_bound: false,
                     nesting: None,
@@ -406,6 +416,7 @@ impl Request {
                     reference: Point3::new(0.0, 0.0, 0.0),
                     flux: None,
                     fitted_boundary: None,
+                    turned: None,
                     planar_fan: None,
                     reference_bound: false,
                     nesting: None,
@@ -420,6 +431,7 @@ impl Request {
                     reference: Point3::new(0.0, 0.0, 0.0),
                     flux: None,
                     fitted_boundary: None,
+                    turned: None,
                     planar_fan: None,
                     reference_bound: false,
                     nesting: None,
@@ -513,13 +525,18 @@ impl Request {
                 } else {
                     Rank::Translated
                 };
+                let moved = |reading: FittedBoundaryReading| FittedBoundaryReading {
+                    span_disagreement: reading.span_disagreement
+                        + shift.length() * value.turned.unwrap_or(f64::INFINITY) / 3.0,
+                    ..reading
+                };
                 Some((
                     rank,
                     Answer::Volume(FaceVolumeTerm {
                         area,
                         volume,
                         vector_area: Some(flux),
-                        fitted_boundary: None,
+                        fitted_boundary: value.fitted_boundary.map(moved),
                         planar_fan: value.planar_fan,
                     }),
                 ))
