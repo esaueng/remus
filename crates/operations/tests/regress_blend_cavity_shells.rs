@@ -411,16 +411,29 @@ fn outer_shell_engines_refuse_a_cavity() {
         let edge = top_front_edge(topo, solid);
         remus_operations::fillet::fillet(topo, solid, &[edge], R).map(drop)
     });
-    assert_refuses_unchanged("chamfer", |topo, solid| {
-        let edge = top_front_edge(topo, solid);
-        remus_operations::chamfer::chamfer(topo, solid, &[edge], R).map(drop)
-    });
-    // The walking chamfer cannot trim a planar box edge either, so a hollow
-    // planar-line chamfer stays a refusal rather than a cavity-less result.
-    assert_refuses_unchanged("chamfer_v2", |topo, solid| {
-        let edge = top_front_edge(topo, solid);
-        chamfer_v2(topo, solid, &[edge], R, R).map(drop)
-    });
+}
+
+/// The planar rebuild and the walking chamfer refuse a hollow planar line;
+/// the section cut behind them carries the cavity along.
+#[test]
+fn a_chamfered_hollow_box_keeps_its_cavity() {
+    type Engine = fn(&mut Topology, SolidId, EdgeId) -> Result<SolidId, OperationsError>;
+    let engines: [(&str, Engine); 2] = [
+        ("chamfer", |topo, solid, edge| {
+            remus_operations::chamfer::chamfer(topo, solid, &[edge], R)
+        }),
+        ("chamfer_v2", |topo, solid, edge| {
+            chamfer_v2(topo, solid, &[edge], R, R).map(|result| result.solid)
+        }),
+    ];
+    for (label, engine) in engines {
+        let mut topo = Topology::new();
+        let solid = hollow_box(&mut topo, 9.0);
+        let edge = top_front_edge(&topo, solid);
+        let result = engine(&mut topo, solid, edge).unwrap();
+        let expected = 8000.0 - CAVITY - R * R / 2.0 * 20.0;
+        assert_keeps_cavity(&topo, label, result, expected);
+    }
 }
 
 #[test]

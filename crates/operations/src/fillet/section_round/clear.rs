@@ -15,6 +15,8 @@
 //! rides inside the material as material stops one that rides in the air. A
 //! concave round trimmed against the face past a smooth end stands with its
 //! ball in that face, so it is refused by the same rule.
+//!
+//! A chamfer has no ball: only what its cut takes or fills must be clear.
 
 use remus_math::vec::{Point3, Vec2, Vec3};
 use remus_topology::edge::{EdgeCurve, EdgeId};
@@ -58,10 +60,14 @@ pub(super) fn proven(body: &Body<'_>, solid: SolidId, round: &Round) -> Option<(
         }
         settled.extend(caps);
     }
-    let ball = (!round.convex || round.rides).then_some(Ball {
-        centre: round.centre,
-        radius: round.arc_radius()?,
-    });
+    // A straight cut has no ball: what it takes or fills is all there is.
+    let ball = round
+        .arc_radius()
+        .filter(|_| !round.convex || round.rides)
+        .map(|radius| Ball {
+            centre: round.centre,
+            radius,
+        });
     for face in solid_faces(body.topo, solid).ok()? {
         if !settled.contains(&face) {
             face_clears(body, face, &region)?;
