@@ -187,7 +187,14 @@ pub(super) fn tessellate_analytic_with_boundary(
     let mut positions = Vec::with_capacity(cdt_verts.len());
     let mut normals_out = Vec::with_capacity(cdt_verts.len());
     let mut uvs = Vec::with_capacity(cdt_verts.len());
-    for pt in cdt_verts {
+    // The CDT's vertices include its super-triangle's corners, far off the
+    // face: only the vertices a triangle uses go out.
+    let mesh_ids = used_vertex_ids(cdt_verts.len(), &tris);
+    for (pt, _) in cdt_verts
+        .iter()
+        .zip(&mesh_ids)
+        .filter(|(_, id)| id.is_some())
+    {
         let u = pt.x();
         let v = pt.y();
         positions.push(cyl.evaluate(u, v));
@@ -198,18 +205,15 @@ pub(super) fn tessellate_analytic_with_boundary(
 
     // Override boundary vertices with exact 3D positions from topology.
     for (i, &cdt_id) in cdt_ids.iter().enumerate() {
-        if cdt_id < positions.len() {
-            positions[cdt_id] = positions_3d[i];
+        if let Some(id) = mesh_ids.get(cdt_id).copied().flatten() {
+            positions[id as usize] = positions_3d[i];
         }
     }
 
     // Build index buffer (standard CCW winding -- reversal handled by caller).
     let mut indices = Vec::with_capacity(tris.len() * 3);
-    #[allow(clippy::cast_possible_truncation)]
     for &(a, b, c) in &tris {
-        indices.push(a as u32);
-        indices.push(b as u32);
-        indices.push(c as u32);
+        indices.extend([a, b, c].into_iter().filter_map(|v| mesh_ids[v]));
     }
 
     Ok(TriangleMeshUV {
@@ -220,6 +224,21 @@ pub(super) fn tessellate_analytic_with_boundary(
         },
         uvs,
     })
+}
+
+/// The mesh index of every CDT vertex some triangle uses, in CDT order; `None`
+/// for the others (the super-triangle's corners, points inside holes).
+fn used_vertex_ids(count: usize, triangles: &[(usize, usize, usize)]) -> Vec<Option<u32>> {
+    let mut ids = vec![None; count];
+    for &(a, b, c) in triangles {
+        for v in [a, b, c] {
+            ids[v] = Some(0);
+        }
+    }
+    for (next, id) in (0_u32..).zip(ids.iter_mut().flatten()) {
+        *id = next;
+    }
+    ids
 }
 
 /// Constraint segments of one cylindrical chart, bucketed along `v` so that a
@@ -1108,20 +1127,29 @@ pub(super) fn tessellate_revolved_with_holes(
     let mut positions = Vec::with_capacity(cdt_vertices.len());
     let mut normals = Vec::with_capacity(cdt_vertices.len());
     let mut uvs = Vec::with_capacity(cdt_vertices.len());
-    for uv in cdt_vertices {
+    // Only the vertices a kept triangle uses go out, in CDT order. The others
+    // are the super-triangle's corners, far off the face, and grid points
+    // inside the removed pockets.
+    let mesh_ids = used_vertex_ids(cdt_vertices.len(), &triangles);
+    for (uv, _) in cdt_vertices
+        .iter()
+        .zip(&mesh_ids)
+        .filter(|(_, id)| id.is_some())
+    {
         let u = uv.x() / radius;
         positions.push(cyl.evaluate(u, uv.y()));
         normals.push(cyl.normal(u, uv.y()));
         uvs.push([u, uv.y()]);
     }
     for (i, &cdt_id) in cdt_indices.iter().enumerate() {
-        positions[cdt_id] = all_positions[i];
+        if let Some(id) = mesh_ids[cdt_id] {
+            positions[id as usize] = all_positions[i];
+        }
     }
 
     let mut indices = Vec::with_capacity(triangles.len() * 3);
-    #[allow(clippy::cast_possible_truncation)]
     for (a, b, c) in triangles {
-        indices.extend_from_slice(&[a as u32, b as u32, c as u32]);
+        indices.extend([a, b, c].into_iter().filter_map(|v| mesh_ids[v]));
     }
 
     if let Some(v_apex) = collapse_apex_v {
@@ -1129,13 +1157,11 @@ pub(super) fn tessellate_revolved_with_holes(
         // onto one vertex, drop the triangles that spanned the row (they
         // collapse to zero area), and compact the arrays.
         let v_tol = 1e-9 * (v_apex.abs() + (rim_v.1 - v_apex).abs() + 1.0);
-        let apex_rep = cdt_vertices
-            .iter()
-            .position(|uv| (uv.y() - v_apex).abs() <= v_tol);
+        let apex_rep = uvs.iter().position(|uv| (uv[1] - v_apex).abs() <= v_tol);
         if let Some(rep) = apex_rep {
             let mut remap: Vec<u32> = (0..positions.len() as u32).collect();
-            for (i, uv) in cdt_vertices.iter().enumerate() {
-                if (uv.y() - v_apex).abs() <= v_tol {
+            for (i, uv) in uvs.iter().enumerate() {
+                if (uv[1] - v_apex).abs() <= v_tol {
                     remap[i] = rep as u32;
                 }
             }
