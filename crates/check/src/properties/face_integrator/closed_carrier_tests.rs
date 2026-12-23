@@ -687,7 +687,7 @@ fn a_sector_short_of_a_pole_keeps_its_upper_rim() {
 
 /// A sector of the dome up to its pole whose meridians stop short of it.
 struct Pointed {
-    longitudes: (f64, f64),
+    around: (f64, f64),
     /// How far each meridian stops short, and how far from the pole it is
     /// split once more, or not at all.
     short: (f64, f64),
@@ -702,13 +702,13 @@ impl Pointed {
     const BASE: f64 = 0.2;
 
     fn area(&self) -> f64 {
-        let (from, to) = self.longitudes;
+        let (from, to) = self.around;
         RADIUS * RADIUS * (to - from) * (1.0 - Self::BASE.sin())
     }
 
     /// The sector, its vertex just loose enough for the pole and both ends.
     fn face(&self, surface: &NurbsSurface) -> (Topology, FaceId) {
-        let (from, to) = self.longitudes;
+        let (from, to) = self.around;
         let pole = 0.25 * TAU;
         let end = |second: bool| pole - if second { self.short.1 } else { self.short.0 };
         let edge = |p: (f64, f64), q: (f64, f64)| {
@@ -774,7 +774,7 @@ impl Pointed {
 #[test]
 fn a_loose_vertex_at_a_pole_stands_for_it() {
     let surface = restated(&dome(), 1.0, false);
-    for longitudes in [(-0.8, 0.2), (0.5, 1.5), (-1.5, 2.5), (2.0, 7.5)] {
+    for around in [(-0.8, 0.2), (0.5, 1.5), (-1.5, 2.5), (2.0, 7.5)] {
         for (short, split) in [
             (1e-4, 0.0),
             (1e-4, 5e-5),
@@ -784,14 +784,14 @@ fn a_loose_vertex_at_a_pole_stands_for_it() {
         ] {
             for at in [None, Some(false), Some(true)] {
                 let sector = Pointed {
-                    longitudes,
+                    around,
                     short: (short, short),
                     split,
                     off: 0.0,
                     at,
                 };
                 let (topo, face) = sector.face(&surface);
-                let what = format!("{longitudes:?}, {short} short, split {split}, {at:?}");
+                let what = format!("{around:?}, {short} short, split {split}, {at:?}");
                 holds(
                     &topo,
                     face,
@@ -825,7 +825,7 @@ fn meridians_come_to_a_pole_however_far_each_stops_short() {
                 let off = [0.0, 1e-5][(i + j) % 2];
                 let at = [None, Some(false), Some(true)][(i + 2 * j) % 3];
                 let sector = Pointed {
-                    longitudes: (2.0, 2.0 + wide),
+                    around: (2.0, 2.0 + wide),
                     short,
                     split: 0.0,
                     off,
