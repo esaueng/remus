@@ -69,6 +69,14 @@ impl Scale {
             near,
         }
     }
+
+    /// How far from a crossing at an angle of this sine two straight shapes
+    /// are apart by more than twice what coincides. One that is not so clear
+    /// of all else, or bends back before, may cross by no more than that: it
+    /// only touches.
+    fn run(&self, sine: f64) -> f64 {
+        2.5 * self.near / sine
+    }
 }
 
 /// What is left of the work one reading may do.

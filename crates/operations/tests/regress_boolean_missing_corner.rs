@@ -5,7 +5,7 @@
 
 #![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
-use std::f64::consts::PI;
+use std::f64::consts::{FRAC_PI_2, PI};
 
 use remus_check::properties::{PropertiesOptions, solid_properties};
 use remus_math::compact_sort::CompactSort;
@@ -496,6 +496,55 @@ fn a_dip_within_the_callers_tolerance_makes_no_corner() {
                 let got = solid_volume(&topo, out.solid, 0.01 * unit).unwrap() / unit.powi(3);
                 let off = if deep { 1e-9 } else { 0.0025 * 2e-4 };
                 assert!((got - want).abs() < off, "{what}: {got} for {want}");
+            }
+        }
+    }
+}
+
+/// A tool that dips into a block by less than the tolerance the caller asks
+/// for, but at a slant or round a bend, so that its edges run into the block's
+/// top many times as far from where they end or come out again. No corner is
+/// asked for there either: the cut leaves the block, and the union is right
+/// or refused.
+#[test]
+fn a_slanted_dip_within_the_callers_tolerance_makes_no_corner() {
+    let slant = |by: f64| Mat4::rotation_z(0.17) * Mat4::rotation_y(by);
+    let lying = Mat4::translation(0.0, 0.0, 0.02) * Mat4::rotation_y(FRAC_PI_2);
+    for unit in [1.0, 100.0] {
+        for (name, turn) in [
+            ("slanted post", slant(-0.04)),
+            ("steeper post", slant(-0.07)),
+            ("lying rod", Mat4::rotation_z(0.3) * lying),
+        ] {
+            for dip in [1e-5, 3e-5] {
+                for op in [BooleanOp::Fuse, BooleanOp::Cut] {
+                    let mut topo = Topology::new();
+                    let block = make_box(&mut topo, 0.1, 0.1, 0.1).unwrap();
+                    let (tool, alone) = if name == "lying rod" {
+                        let rod = make_cylinder(&mut topo, 0.02, 0.05).unwrap();
+                        (rod, PI * 0.02 * 0.02 * 0.05)
+                    } else {
+                        let post = make_box(&mut topo, 0.045, 0.04, 0.06).unwrap();
+                        (post, 0.045 * 0.04 * 0.06)
+                    };
+                    let at = Mat4::translation(0.025, 0.025, 0.1 - dip) * turn;
+                    transform_solid(&mut topo, tool, &at).unwrap();
+                    for solid in [block, tool] {
+                        transform_solid(&mut topo, solid, &Mat4::scale(unit, unit, unit)).unwrap();
+                    }
+                    let mut context = exactly();
+                    context.tolerance.linear = 1e-4 * unit;
+                    let what = format!("{name}, {op:?}, size {unit}, dip {dip}");
+                    let made = boolean_with_context(&mut topo, op, block, tool, &context);
+                    let (made, want) = match (made, op) {
+                        (Err(_), BooleanOp::Fuse) => continue,
+                        (made, BooleanOp::Fuse) => (made, 0.001 + alone),
+                        (made, _) => (made, 0.001),
+                    };
+                    let solid = made.unwrap_or_else(|e| panic!("{what}: {e}")).solid;
+                    let got = solid_volume(&topo, solid, 0.001 * unit).unwrap() / unit.powi(3);
+                    assert!((got - want).abs() < 1e-7, "{what}: {got} for {want}");
+                }
             }
         }
     }

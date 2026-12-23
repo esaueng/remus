@@ -200,7 +200,8 @@ impl Pair<'_, '_> {
     }
 
     /// Whether the faces plainly cross at a node that lies on both, clear of
-    /// their boundaries.
+    /// their boundaries, and each runs on past the other by more than what
+    /// coincides.
     fn is_plain(&self, node: &Node) -> bool {
         let [Some(a), Some(b)] = [0, 1].map(|k| {
             let normal = self.faces[k].outward_at(node.point, node.uv[k])?;
@@ -208,15 +209,24 @@ impl Pair<'_, '_> {
         }) else {
             return false;
         };
-        a.cross(b).length() > PLAIN
-            && (0..2).all(|k| {
-                let (body, face, near) = (self.bodies[k], self.at[k], self.scale.near);
-                !body.beside_boundary(face, node.point, 2.0 * near)
-                    && matches!(
-                        body.on_face(face, self.trims[k], node.point, node.uv[k], near),
-                        Ok(true)
-                    )
-            })
+        let sine = a.cross(b).length();
+        if sine.is_nan() || sine <= PLAIN {
+            return false;
+        }
+        let run = self.scale.run(sine);
+        [a, b].iter().enumerate().all(|(k, normal)| {
+            let (body, face, near) = (self.bodies[k], self.at[k], self.scale.near);
+            let across = normal.cross(node.tangent) * run;
+            let aside = [node.point + across, node.point - across]
+                .map(|x| self.faces[k].foot_by(x, node.uv[k]).map(|(p, _)| p));
+            matches!(aside, [Some(x), Some(y)]
+                if self.faces[1 - k].parts([x, y], node.uv[1 - k], 2.0 * near))
+                && !body.beside_boundary(face, node.point, run)
+                && matches!(
+                    body.on_face(face, self.trims[k], node.point, node.uv[k], near),
+                    Ok(true)
+                )
+        })
     }
 }
 

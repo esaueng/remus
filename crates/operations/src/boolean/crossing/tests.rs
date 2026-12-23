@@ -217,6 +217,47 @@ fn bodies_that_touch_are_asked_for_nothing() {
     }
 }
 
+/// Tools that dip into a block's top at a slant or round a bend. Dipped in by
+/// less than what coincides, no edge of theirs and no face crosses it, though
+/// the crossing lies up to a hundred times as far from any other; dipped in by
+/// far more, or where less coincides, they do.
+#[test]
+fn a_dip_shallower_than_what_coincides_is_no_crossing() {
+    let mut topo = Topology::new();
+    let block = block(&mut topo, [0.0; 3], [0.1; 3], &Mat4::identity());
+    let post = make_box(&mut topo, 0.045, 0.04, 0.06).unwrap();
+    let rod = make_cylinder(&mut topo, 0.02, 0.05).unwrap();
+    let ball = make_sphere(&mut topo, 0.02, 16).unwrap();
+    let lift = Mat4::translation(0.0, 0.0, 0.02);
+    let lying = Mat4::rotation_z(0.3) * lift * Mat4::rotation_y(std::f64::consts::FRAC_PI_2);
+    let tools = [
+        (post, Mat4::rotation_z(0.17) * Mat4::rotation_y(-0.04)),
+        (post, Mat4::rotation_z(0.17) * Mat4::rotation_y(-0.4)),
+        (rod, lying),
+        (ball, lift),
+    ];
+    for (k, (tool, turn)) in tools.into_iter().enumerate() {
+        for (dip, near, crosses) in [
+            (3e-5, 1e-4, false),
+            (1e-4, 1e-4, false),
+            (3e-3, 1e-4, true),
+            (3e-5, 1e-7, true),
+        ] {
+            let at = Mat4::translation(0.025, 0.025, 0.1 - dip) * turn;
+            let tool = crate::copy::copy_solid(&mut topo, tool).unwrap();
+            transform_solid(&mut topo, tool, &at).unwrap();
+            let bodies = [block, tool].map(|solid| Body::read(&topo, solid).unwrap());
+            let bodies = [&bodies[0], &bodies[1]];
+            let scale = Scale::of(bodies, near);
+            let context = OperationContext::default();
+            let work = Work::limited(&context, u64::MAX);
+            let corners = pierce::evident(&topo, bodies, scale, &work).len();
+            let edges = trace::evident(&topo, bodies, scale, &work).len();
+            assert_eq!(corners + edges > 0, crosses, "{k}, {dip} within {near}");
+        }
+    }
+}
+
 /// Two roofs of 48 by 48 spans that cross: each patch is paired with the few
 /// of the other roof beside it, up to a limit, and never with all 2,304.
 #[test]

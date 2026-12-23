@@ -257,6 +257,34 @@ impl FaceG {
         }
     }
 
+    /// The surface's point nearest to `x`, which lies near the point at `uv`,
+    /// and its own unit normal there.
+    pub fn foot_by(&self, x: Point3, uv: (f64, f64)) -> Option<(Point3, Vec3)> {
+        if !self.is_spline() {
+            return self.foot(x);
+        }
+        let mut at = uv;
+        for _ in 0..4 {
+            let (p, du, dv) = self.first_order(at.0, at.1);
+            let n = du.cross(dv);
+            let (to, square) = (x - p, n.length_squared());
+            at.0 += to.cross(dv).dot(n) / square;
+            at.1 += du.cross(to).dot(n) / square;
+        }
+        let (p, ..) = self.first_order(at.0, at.1);
+        self.normal(at.0, at.1).map(|n| (p, n))
+    }
+
+    /// Whether two points near the one at `uv` lie on different sides of the
+    /// surface, each farther than `near` from it.
+    pub fn parts(&self, points: [Point3; 2], uv: (f64, f64), near: f64) -> bool {
+        let height = |x: Point3| self.foot_by(x, uv).map(|(p, n)| (x - p).dot(n));
+        matches!(
+            points.map(height),
+            [Some(a), Some(b)] if a.abs().min(b.abs()) > near && (a > 0.0) != (b > 0.0)
+        )
+    }
+
     /// The surface's own unit normal at a point on it with chart parameters
     /// `uv`.
     pub fn normal_at(&self, x: Point3, uv: (f64, f64)) -> Option<Vec3> {

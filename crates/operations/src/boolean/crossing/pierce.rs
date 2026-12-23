@@ -209,16 +209,24 @@ pub(super) fn evident(
                         return false;
                     }
                     let along = edge.tangent(s);
-                    let plain = |a: Vec3, b: Vec3| a.length() > PLAIN * b.length();
-                    let crosses = face
-                        .outward_at(point, uv)
-                        .is_some_and(|n| plain(n * along.dot(n), along * n.length_squared()));
-                    let clear = [edge.points[0], edge.points[1]]
-                        .iter()
-                        .all(|&end| (end - point).length() > 2.0 * scale.near);
-                    crosses
-                        && clear
-                        && !other.beside_boundary(face_index, point, 2.0 * scale.near)
+                    let Some(Ok(normal)) = face.outward_at(point, uv).map(Vec3::normalize) else {
+                        return false;
+                    };
+                    let sine = along.dot(normal).abs() / along.length();
+                    if sine.is_nan() || sine <= PLAIN {
+                        return false;
+                    }
+                    let run = scale.run(sine);
+                    let step = run / along.length();
+                    let deep = (step..=1.0 - step).contains(&s)
+                        && face.parts(
+                            [s - step, s + step].map(|s| edge.point(s)),
+                            uv,
+                            2.0 * scale.near,
+                        );
+                    let clear = edge.points.iter().all(|&end| (end - point).length() > run);
+                    deep && clear
+                        && !other.beside_boundary(face_index, point, run)
                         && matches!(
                             other.on_face(face_index, &trim, point, uv, scale.near),
                             Ok(true)
