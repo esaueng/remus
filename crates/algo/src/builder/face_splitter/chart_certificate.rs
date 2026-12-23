@@ -496,6 +496,17 @@ impl ChartMap {
         [v.dot(axes[0]), v.dot(axes[1]), v.dot(axes[2])]
     }
 
+    /// The most a step in the chart next to `p` may be longer on the body.
+    fn stretch(&self, p: Point3) -> f64 {
+        let l = self.local(p);
+        let round = l[0].hypot(l[1]);
+        match self {
+            Self::Plane { .. } => 1.0,
+            Self::Cylinder { .. } | Self::Cone { .. } => round.max(1.0),
+            Self::Torus { major, .. } => round.max((round - major).hypot(l[2])),
+        }
+    }
+
     /// Raw chart point (angles in `(−π, π]`) of a local point.
     fn chart_raw(&self, l: [f64; 3]) -> Option<(f64, f64)> {
         let out = match self {
@@ -1194,11 +1205,12 @@ struct PieceSpans {
 /// tells it from the two spans the knot parts. Whatever the stretch left out
 /// meets besides, it meets at the node. That holds for a length on the body
 /// alone: an angle that small is a long way round a wide cylinder.
-pub(super) const LEFT_OUT_SHARE: f64 = 0.05;
+const LEFT_OUT_SHARE: f64 = 0.05;
 
-/// Leave out the spans at one end of a piece that stay within `cfg.left_out`
-/// of that end, as long as `least` spans are left. Answers how far the piece
-/// strays from its node there, and points whose hull holds what was left out.
+/// Leave out the spans at one end of a piece that stay within
+/// [`LEFT_OUT_SHARE`] of `cfg.merge` of that end, as long as `least` spans are
+/// left. Answers how far the piece strays from its node there, and points whose
+/// hull holds what was left out.
 fn leave_out_end(
     spans: &mut Vec<Span>,
     at_start: bool,
@@ -1217,7 +1229,7 @@ fn leave_out_end(
     };
     let near = |p: &[f64; 3]| {
         let d = [p[0] - tip[0], p[1] - tip[1], p[2] - tip[2]];
-        d[0].hypot(d[1]).hypot(d[2]) < cfg.left_out
+        d[0].hypot(d[1]).hypot(d[2]) < LEFT_OUT_SHARE * cfg.merge
     };
     let mut miss = (end - node).length();
     while spans.len() > least {
@@ -1250,9 +1262,8 @@ pub(super) struct CertConfig {
     pub(super) mismatch_cap: f64,
     /// Largest node ball radius.
     pub(super) ball_cap: f64,
-    /// How far, on the body, a stretch at a piece's end may stay from that end
-    /// to be left out ([`LEFT_OUT_SHARE`]).
-    pub(super) left_out: f64,
+    /// The distance on the body within which two points are one node.
+    pub(super) merge: f64,
 }
 
 /// A certified piece: its polyline and leaving angles.
@@ -1401,6 +1412,18 @@ impl Ctx<'_> {
                 let ball = sa.1.max(sb.1) * (1.0 + 1.0 / beta.sin());
                 if !(ball <= self.cfg.ball_cap && sa.2 > ball && sb.2 > ball) {
                     return false;
+                }
+                // The ball may hold a crossing of the two besides the node.
+                // Where one of them has left a stretch out, that is let pass
+                // only as one point with the node on the body too.
+                let leaves_out = |(i, _, leaving): (usize, usize, bool)| {
+                    !self.pieces[i].cut[usize::from(!leaving)].is_empty()
+                };
+                if leaves_out(a) || leaves_out(b) {
+                    let reach = ball * self.map.stretch(self.nodes[node].p3);
+                    if reach.partial_cmp(&self.cfg.merge) != Some(Ordering::Less) {
+                        return false;
+                    }
                 }
                 self.max_ball = self.max_ball.max(ball);
                 true

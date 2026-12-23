@@ -50,7 +50,7 @@ use super::chart_arrangement::{
     Authority, ChartSplit, FaceChart, GraphEdge, Node, Piece, interior_clearance, node_for,
     point_in_polygon, signed_area, trace_subfaces,
 };
-use super::chart_certificate::{CertConfig, ChartMap, LEFT_OUT_SHARE, exact_curve_supported};
+use super::chart_certificate::{CertConfig, ChartMap, exact_curve_supported};
 use super::periodic_face_chart::{
     CHART_COPY, CurveSpan, NODE_SNAP, PIECE_SAMPLES, curve_pieces, ruling_fits, within_tol,
 };
@@ -761,7 +761,7 @@ fn partition(
         cert: CertConfig {
             mismatch_cap,
             ball_cap: 100.0 * mismatch_cap,
-            left_out: LEFT_OUT_SHARE * merge,
+            merge,
         },
         min_clearance: interior_clearance(tol) / floor,
     };

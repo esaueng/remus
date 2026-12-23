@@ -29,7 +29,7 @@ use super::chart_arrangement::{
     Authority, FaceChart, GraphEdge, Node, Piece, interior_clearance, node_for, signed_area,
     trace_subfaces,
 };
-use super::chart_certificate::{CertConfig, ChartMap, LEFT_OUT_SHARE, exact_curve_supported};
+use super::chart_certificate::{CertConfig, ChartMap, exact_curve_supported};
 use crate::ds::Rank;
 
 /// Decline with the reason's source line in the debug log.
@@ -455,7 +455,7 @@ fn partition_admitted(
         cert: CertConfig {
             mismatch_cap,
             ball_cap: 100.0 * mismatch_cap,
-            left_out: LEFT_OUT_SHARE * merge,
+            merge,
         },
         min_clearance: interior_clearance(tol),
     };

@@ -393,11 +393,14 @@ fn a_second_crossing_near_a_node_is_left_out_by_its_distance_on_the_body() {
     let cfg = CertConfig {
         mismatch_cap,
         ball_cap: 100.0 * mismatch_cap,
-        left_out: LEFT_OUT_SHARE * merge,
+        merge,
     };
     for radius in [1.0, 1000.0] {
         let ring = Circle3D::new_with_ref(origin, up, radius, x).unwrap();
-        for (away, left_out) in [(1e-9, true), (1e-7, false), (1.5e-4, false)] {
+        // Round the wide cylinder even the nearest is refused: the angle that
+        // allows for it would hold a crossing 0.000002 from the node.
+        let near = (1e-9, radius < 10.0);
+        for (away, left_out) in [near, (1e-7, false), (1.5e-4, false)] {
             // Out of the node, back across the ring `away` from it, and down.
             let angle: f64 = away / radius;
             let at = |z: f64| Point3::new(radius * angle.cos(), radius * angle.sin(), z);
@@ -417,6 +420,52 @@ fn a_second_crossing_near_a_node_is_left_out_by_its_distance_on_the_body() {
                 "radius {radius}, {away:e} away"
             );
         }
+    }
+}
+
+/// A curve that rises 3e-8 out of its node and then falls back across its
+/// neighbour is let pass where that crossing is one point with the node. Round
+/// a cylinder of radius 1000 it lies 0.00015 further on, however near the node
+/// both curves start.
+#[test]
+fn a_left_out_stretch_hides_no_crossing_away_from_its_node() {
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let (x, up) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+    let axes = [x, Vec3::new(0.0, 1.0, 0.0), up];
+    let map = ChartMap::Cylinder { origin, axes };
+    let merge = 1e-6;
+    let mismatch_cap = 1e-9 + 2.0 * merge / std::f64::consts::FRAC_2_PI;
+    let cfg = CertConfig {
+        mismatch_cap,
+        ball_cap: 100.0 * mismatch_cap,
+        merge,
+    };
+    for (radius, aside, passes) in [
+        (1.0, 0.0, true),
+        (1000.0, 0.0, false),
+        // The node is a corner of the face that near their common start.
+        (1000.0, 4e-7, false),
+        (1000.0, 6e-7, false),
+        (1000.0, 8e-7, false),
+    ] {
+        let ring = Circle3D::new_with_ref(origin, up, radius, x).unwrap();
+        let at = |u: f64, z: f64| Point3::new(radius * u.cos(), radius * u.sin(), z);
+        let points = vec![at(0.0, 0.0), at(0.0, 3e-8), at(1e-4, -2e-5)];
+        let rim = NurbsCurve::new(1, vec![0.0, 0.0, 0.5, 1.0, 1.0], points, vec![1.0; 3]).unwrap();
+        let mut nodes = Vec::new();
+        let rim = edge(&mut nodes, &map, EdgeCurve::NurbsCurve(rim), 0.0, 1.0);
+        let ring = edge(&mut nodes, &map, EdgeCurve::Circle(ring), 0.0, 0.1);
+        let ring = GraphEdge {
+            node_a: rim.node_a,
+            ..ring
+        };
+        nodes[rim.node_a].uv = Point2::new(0.0, aside);
+        nodes[rim.node_a].p3 = at(0.0, aside);
+        assert_eq!(
+            certify(&map, &[rim, ring], &nodes, &cfg).is_some(),
+            passes,
+            "radius {radius}, node {aside:e} aside"
+        );
     }
 }
 
@@ -462,7 +511,7 @@ fn cfg() -> CertConfig {
     CertConfig {
         mismatch_cap: 1e-9,
         ball_cap: 1e-7,
-        left_out: 5e-11,
+        merge: 1e-9,
     }
 }
 

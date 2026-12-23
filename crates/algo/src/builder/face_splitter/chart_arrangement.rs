@@ -1003,7 +1003,7 @@ pub(super) mod tests {
             cert: CertConfig {
                 mismatch_cap: 1e-9,
                 ball_cap: 1e-7,
-                left_out: 5e-11,
+                merge: 1e-9,
             },
             min_clearance: 1e-6,
         };
