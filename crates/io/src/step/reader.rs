@@ -8707,12 +8707,6 @@ impl<'a> StepBuilder<'a> {
             |point| Self::surface_uv(surface, point).ok(),
         );
         let principal = (principal_start, principal_end);
-        let end_tolerance = edge.effective_tolerance(
-            self.topo
-                .vertex(start_vertex)?
-                .tolerance()
-                .max(self.topo.vertex(end_vertex)?.tolerance()),
-        );
         let leaving = use_start_uv_direction(
             surface,
             edge,
@@ -8861,7 +8855,7 @@ impl<'a> StepBuilder<'a> {
                 self.model_tolerance_cap,
                 pcurve_ref,
                 reserve,
-                |ends| pcurve_winding(surface, ends, principal, end_tolerance, pcurve_ref).is_ok(),
+                |ends| pcurve_winding(surface, ends, principal, pcurve_ref).is_ok(),
             )?
         };
         if let Some(error) = hold_budget.take() {
@@ -8888,13 +8882,19 @@ impl<'a> StepBuilder<'a> {
             pcurve.evaluate(pcurve.t_end()),
         );
         if let Some(cone) = cone {
+            let tolerance = edge.effective_tolerance(
+                self.topo
+                    .vertex(start_vertex)?
+                    .tolerance()
+                    .max(self.topo.vertex(end_vertex)?.tolerance()),
+            );
             // Measured from the apex, so the part's placement adds no
             // rounding to the gap.
             let endpoints_match = [(ends.0, start_point), (ends.1, end_point)]
                 .into_iter()
                 .all(|(uv, vertex)| {
                     let gap = (cone_offset(cone, uv.x(), uv.y()) - (vertex - cone.apex())).length();
-                    gap.is_finite() && gap <= end_tolerance
+                    gap.is_finite() && gap <= tolerance
                 });
             let line_proof = if certified_trace(pcurve.curve()) {
                 certify_line(pcurve.curve(), range)
@@ -8908,7 +8908,7 @@ impl<'a> StepBuilder<'a> {
                 });
             }
         }
-        let winding = pcurve_winding(surface, ends, principal, end_tolerance, pcurve_ref)?;
+        let winding = pcurve_winding(surface, ends, principal, pcurve_ref)?;
         Ok((pcurve, winding))
     }
 
@@ -14433,16 +14433,16 @@ fn lift_onto_line(
     Some((start, end))
 }
 
-/// The lift count a use stores, by [`PeriodicWinding::of_use`];
-/// `tolerance` is how far the use's edge lets an end lie from its vertex,
-/// the bound the writer holds the same ends to.
+/// The lift count a use stores, by [`PeriodicWinding::of_use`] at the linear
+/// tolerance: never one the file can raise, though the writer and transforms
+/// allow a use what its edge's tolerance does.
 fn pcurve_winding(
     surface: &FaceSurface,
     ends: (Point2, Point2),
     principal: (Point2, Point2),
-    tolerance: f64,
     pcurve_ref: u64,
 ) -> Result<PeriodicWinding, IoError> {
+    let tolerance = Tolerance::new().linear;
     PeriodicWinding::of_use(surface, ends, principal, tolerance).map_err(|lift| {
         IoError::ParseError {
             reason: format!(
@@ -21828,7 +21828,6 @@ mod tests {
             &FaceSurface::Cylinder(cylinder),
             (line.evaluate(0.0), line.evaluate(1.0)),
             (Point2::new(0.0, 0.0), Point2::new(0.0, 1.0)),
-            1e-7,
             77,
         )
         .unwrap_err();

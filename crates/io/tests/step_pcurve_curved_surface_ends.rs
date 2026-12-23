@@ -28,7 +28,7 @@ use remus_operations::tessellate::{
 use remus_operations::transform::transform_solid;
 use remus_operations::validate::validate_solid;
 use remus_topology::Topology;
-use remus_topology::explorer::solid_faces;
+use remus_topology::explorer::{face_edges, solid_faces};
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
@@ -331,4 +331,41 @@ fn an_end_past_its_vertex_tolerance_is_still_refused() {
             );
         }
     }
+}
+
+/// Nor can an edge the file loosens. Arcs `1e-5` mm wider than the sphere
+/// import within the declared uncertainty and carry it as their tolerance,
+/// which covers `1.8e-7` mm, but their pcurves' ends are still held to the
+/// kernel's own.
+#[test]
+fn a_loose_edge_does_not_loosen_its_pcurve_ends() {
+    let widened = |turned: f64| {
+        let step = octant(turned, 1e-3);
+        let wide = step
+            .lines()
+            .map(|line| {
+                if line.contains("= CIRCLE(") {
+                    line.replace(",2.0)", ",2.00001)")
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(wide.matches(",2.00001)").count(), 3);
+        wide
+    };
+    let (topo, solid) = import(&widened(0.0));
+    let face = sphere_face(&topo, solid);
+    let arcs = face_edges(&topo, face).unwrap();
+    assert_eq!(arcs.len(), 3);
+    for edge in arcs {
+        let tolerance = topo.edge(edge).unwrap().tolerance().unwrap();
+        assert!((9e-6..=1.1e-5).contains(&tolerance), "{tolerance:e}");
+    }
+    let error = read_step_with_report(&widened(9e-8), &mut Topology::new()).unwrap_err();
+    assert!(
+        matches!(&error, IoError::ParseError { reason } if reason.contains("integral lift")),
+        "{error}"
+    );
 }
