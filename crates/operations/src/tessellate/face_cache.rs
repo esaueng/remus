@@ -713,7 +713,7 @@ pub(super) fn face_key(
     }
 
     if let (FaceSurface::Torus(_), Some(body)) = (face.surface(), body) {
-        let told = body.told_side(topo, face_id)?;
+        let told = body.told_left(topo, face_id)?;
         b.flag(told.is_some());
         b.flag(told == Some(true));
         b.flag(body.is_solid());

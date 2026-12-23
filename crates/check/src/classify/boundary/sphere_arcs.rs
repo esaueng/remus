@@ -50,13 +50,14 @@ use std::sync::OnceLock;
 
 use remus_geometry::convert::certified_plane::certify_affine_nurbs_plane;
 use remus_math::compact_sort::CompactSort;
-use remus_math::det_hash::DetHashMap;
+use remus_math::det_hash::{DetHashMap, DetHashSet};
 use remus_math::nurbs::projection::project_point_to_surface;
 use remus_math::nurbs::surface::NurbsSurface;
 use remus_math::surfaces::SphericalSurface;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
+use remus_topology::adjacency::AdjacencyIndex;
 use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::face::{Face, FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
@@ -69,10 +70,6 @@ use crate::CheckError;
 /// The least sine of a corner's turn, or between the two faces at an edge,
 /// that tells a side.
 const CLEAR_SINE: f64 = 1e-3;
-
-/// Most a chord of a wall's loop may turn round its axis and still tell which
-/// way it goes.
-const MOST_TURN: f64 = 3.0;
 
 #[derive(Debug, Clone)]
 pub(super) struct SphereArcTrim(SphereTrim);
@@ -114,19 +111,53 @@ pub(super) fn winds_left(
     }
 }
 
-/// Whether a face asked about with no body lies left of its stored loops: read
-/// off the first planar face in the topology that shares an edge with it, else
-/// off any planar face of the first shell that holds it, else off that shell's
-/// corners, and on the left in a shell without either; `None` for a face of no
-/// shell.
+/// Whether a face asked about with no body lies left of its stored loops: as
+/// [`lone_face_side`] tells, and on the left in a shell where nothing does;
+/// `None` for a face of no shell.
 fn lone_face_winds_left(topo: &Topology, face_id: FaceId) -> Result<Option<bool>, CheckError> {
+    Ok(match lone_face_side(topo, face_id)? {
+        LoneSide::Told(left) => Some(left),
+        LoneSide::Untold => Some(true),
+        LoneSide::NoShell => None,
+    })
+}
+
+/// Whether a face asked about with no body lies left of its stored loops, where
+/// the faces about it tell: `None` where nothing does.
+///
+/// Read off the first shell that holds it, as [`BodyShells::told_left`] reads a
+/// body's. A face of another shell that lies on one of its edges, as a sheet
+/// laid against a body does, may wind the other way and is not asked.
+///
+/// It looks through all the topology's shells, so ask only where the answer
+/// decides something, and a body's own ([`BodyShells`]) where one is known.
+///
+/// # Errors
+/// Returns an error when a topology lookup fails.
+pub fn lone_face_told_left(topo: &Topology, face_id: FaceId) -> Result<Option<bool>, CheckError> {
+    let mut shells = topo.shells().iter().map(|(_, shell)| shell.faces());
+    match shells.find(|faces| faces.contains(&face_id)) {
+        Some(faces) => BodyShells::of_faces(faces).told_left(topo, face_id),
+        None => Ok(None),
+    }
+}
+
+/// What the faces about a lone face say of its side.
+enum LoneSide {
+    Told(bool),
+    /// Its shell says nothing.
+    Untold,
+    NoShell,
+}
+
+fn lone_face_side(topo: &Topology, face_id: FaceId) -> Result<LoneSide, CheckError> {
     let edges = boundary_edges(topo, face_id)?;
     crate::perf::add_shell_side_steps(topo.faces().len());
     for (other, face) in topo.faces().iter() {
         if other != face_id
             && let Some(left) = flat_face_side(topo, face, Some(&edges), false)?
         {
-            return Ok(Some(left));
+            return Ok(LoneSide::Told(left));
         }
     }
     let Some((_, shell)) = topo
@@ -134,16 +165,14 @@ fn lone_face_winds_left(topo: &Topology, face_id: FaceId) -> Result<Option<bool>
         .iter()
         .find(|(_, shell)| shell.faces().contains(&face_id))
     else {
-        return Ok(None);
+        return Ok(LoneSide::NoShell);
     };
     for &other in shell.faces() {
         if let Some(left) = flat_face_side(topo, topo.face(other)?, None, false)? {
-            return Ok(Some(left));
+            return Ok(LoneSide::Told(left));
         }
     }
-    Ok(Some(
-        corners_wind_left(topo, shell.faces(), false)?.unwrap_or(true),
-    ))
+    Ok(corners_wind_left(topo, shell.faces(), false)?.map_or(LoneSide::Untold, LoneSide::Told))
 }
 
 /// The shells of one body, for telling which side of its stored loops each of
@@ -167,11 +196,13 @@ enum Body {
     Told(SolidId, Box<[(FaceId, bool)]>),
 }
 
-/// A body's shells, and the first that holds each face.
+/// A body's shells and the lumps of each, with the lump and the shell that hold
+/// a face: the same one for a shell of one lump, and the first for a face of
+/// several shells.
 #[derive(Debug, Clone)]
 struct Shells {
-    shells: Vec<(Vec<FaceId>, OnceLock<Flats>)>,
-    of: DetHashMap<FaceId, usize>,
+    parts: Vec<(Vec<FaceId>, OnceLock<Flats>)>,
+    of: DetHashMap<FaceId, [usize; 2]>,
 }
 
 impl BodyShells {
@@ -223,20 +254,21 @@ impl BodyShells {
             Body::Told(_, sides) => size_of_val(&**sides),
         };
         self.shells.get().map_or(named, |read| {
-            let shells = read.shells.iter().map(|(faces, flats)| {
+            let parts = read.parts.iter().map(|(faces, flats)| {
                 let on = flats.get().map_or(0, |flats| {
                     let on = flats.on.values().map(vec_bytes).sum::<usize>();
                     vec_bytes(&flats.loops) + map_bytes(&flats.on) + on
                 });
                 vec_bytes(faces) + on
             });
-            named + vec_bytes(&read.shells) + map_bytes(&read.of) + shells.sum::<usize>()
+            named + vec_bytes(&read.parts) + map_bytes(&read.of) + parts.sum::<usize>()
         })
     }
 
     /// Whether `face` lies left of its stored loops looking down its stored
-    /// surface normal, read off the shell that holds it, and on the left where
-    /// that says nothing.
+    /// surface normal: as [`Self::told_left`] tells, else as the flat faces and
+    /// corners of the other lumps of its shell do, and on the left where nothing
+    /// does.
     ///
     /// # Errors
     /// Returns an error when a topology lookup fails.
@@ -247,29 +279,36 @@ impl BodyShells {
                 Err(_) => Self::of_solid(*solid).winds_left(topo, face),
             };
         }
-        let Some((faces, flats)) = self.shell_of(topo, face)? else {
-            return Ok(true);
+        if let Some(left) = self.told_left(topo, face)? {
+            return Ok(left);
+        }
+        let shells = self.shells(topo)?;
+        let left = match shells.of.get(&face) {
+            Some(&[lump, shell]) if lump != shell => {
+                let (faces, flats) = shells.part(topo, shell);
+                flats.tell(topo, faces, &boundary_edges(topo, face)?)?
+            }
+            _ => None,
         };
-        let told = flats.tell(topo, faces, &boundary_edges(topo, face)?)?;
-        Ok(told.unwrap_or(true))
+        Ok(left.unwrap_or(true))
     }
 
-    /// Whether `face` lies left of its stored loops, as [`Self::winds_left`],
-    /// where its shell tells: `None` where nothing does.
+    /// Whether `face` lies left of its stored loops looking down its stored
+    /// surface normal, where the lump that holds it says: `None` where nothing
+    /// there does, and for a face of none of the shells.
     ///
-    /// Where flat faces and corners say nothing, the shell's cylinder and cone
-    /// walls are read too: a wall is the bounded side of its loops, the other
-    /// one running on along the axis. They tell only where they agree.
+    /// A lump is the faces of a shell that hang together by edges two of them
+    /// share. Bodies joined without touching end up in one shell, each wound as
+    /// it was, so one lump is no evidence for another.
     ///
     /// # Errors
     /// Returns an error when a topology lookup fails.
-    pub fn told_side(&self, topo: &Topology, face: FaceId) -> Result<Option<bool>, CheckError> {
-        if let Body::Told(solid, _) = &self.of {
-            return Self::of_solid(*solid).told_side(topo, face);
-        }
-        let Some((faces, flats)) = self.shell_of(topo, face)? else {
+    pub fn told_left(&self, topo: &Topology, face: FaceId) -> Result<Option<bool>, CheckError> {
+        let shells = self.shells(topo)?;
+        let Some(&[lump, _]) = shells.of.get(&face) else {
             return Ok(None);
         };
+        let (faces, flats) = shells.part(topo, lump);
         let told = flats.tell(topo, faces, &boundary_edges(topo, face)?)?;
         if told.is_some() {
             return Ok(told);
@@ -277,7 +316,7 @@ impl BodyShells {
         if let Some(&known) = flats.walls.get() {
             return Ok(known);
         }
-        let found = walls_wind_left(topo, faces)?;
+        let found = walls_tell(topo, faces)?;
         Ok(*flats.walls.get_or_init(|| found))
     }
 
@@ -287,43 +326,67 @@ impl BodyShells {
         matches!(self.of, Body::Solid(_) | Body::Told(..))
     }
 
-    /// The faces of the shell that holds `face`, and what tells their side.
-    fn shell_of(
-        &self,
-        topo: &Topology,
-        face: FaceId,
-    ) -> Result<Option<(&[FaceId], &Flats)>, CheckError> {
-        let shells = if let Some(shells) = self.shells.get() {
-            shells
-        } else {
-            let read = self.read(topo)?;
-            self.shells.get_or_init(|| read)
-        };
-        Ok(shells.of.get(&face).map(|&k| {
-            let (faces, flats) = &shells.shells[k];
-            (&faces[..], flats.get_or_init(|| Flats::of(topo, faces)))
-        }))
+    fn shells(&self, topo: &Topology) -> Result<&Shells, CheckError> {
+        if let Some(shells) = self.shells.get() {
+            return Ok(shells);
+        }
+        let read = self.read(topo)?;
+        Ok(self.shells.get_or_init(|| read))
     }
 
     fn read(&self, topo: &Topology) -> Result<Shells, CheckError> {
-        let mut shells = Vec::new();
+        let mut read = Shells {
+            parts: Vec::new(),
+            of: DetHashMap::default(),
+        };
         match &self.of {
             Body::Solid(solid) | Body::Told(solid, _) => {
                 let solid = topo.solid(*solid)?;
                 for &shell in std::iter::once(&solid.outer_shell()).chain(solid.inner_shells()) {
-                    shells.push((topo.shell(shell)?.faces().to_vec(), OnceLock::new()));
+                    read.add(topo, topo.shell(shell)?.faces())?;
                 }
             }
-            Body::Faces(faces) => shells.push((faces.clone(), OnceLock::new())),
+            Body::Faces(faces) => read.add(topo, faces)?,
         }
-        let mut of = DetHashMap::default();
-        for (k, (faces, _)) in shells.iter().enumerate() {
-            crate::perf::add_shell_side_steps(faces.len());
-            for &face in faces {
-                of.entry(face).or_insert(k);
+        Ok(read)
+    }
+}
+
+impl Shells {
+    /// The faces of a lump or a shell, and what the flat ones among them say.
+    fn part(&self, topo: &Topology, part: usize) -> (&[FaceId], &Flats) {
+        let (faces, flats) = &self.parts[part];
+        (faces, flats.get_or_init(|| Flats::of(topo, faces)))
+    }
+
+    /// Add a shell of `faces`, and its lumps where it has more than one.
+    fn add(&mut self, topo: &Topology, faces: &[FaceId]) -> Result<(), CheckError> {
+        crate::perf::add_shell_side_steps(faces.len());
+        let shell = self.parts.len();
+        self.parts.push((faces.to_vec(), OnceLock::new()));
+        let beside = AdjacencyIndex::build_from_faces(topo, faces)?;
+        let mut seen = DetHashSet::default();
+        for &first in faces {
+            if !seen.insert(first) {
+                continue;
+            }
+            let mut lump = vec![first];
+            let mut next = 0;
+            while let Some(&face) = lump.get(next) {
+                let others = beside.neighbors_of_face(face).iter().copied();
+                lump.extend(others.filter(|&other| seen.insert(other)));
+                next += 1;
+            }
+            let whole = lump.len() == faces.len();
+            let part = if whole { shell } else { self.parts.len() };
+            for &face in &lump {
+                self.of.entry(face).or_insert([part, shell]);
+            }
+            if !whole {
+                self.parts.push((lump, OnceLock::new()));
             }
         }
-        Ok(Shells { shells, of })
+        Ok(())
     }
 }
 
@@ -356,7 +419,7 @@ struct Flats {
     /// What the faces tell apart from the edges asked about, without splines
     /// and with them.
     told: [OnceLock<Option<bool>>; 2],
-    /// What the cylinder and cone walls tell, where nothing above does.
+    /// What the walls of cylinders and cones among them tell.
     walls: OnceLock<Option<bool>>,
 }
 
@@ -432,16 +495,16 @@ impl Flats {
         }
     }
 
-    /// The side the faces tell they lie on of their stored loops; `None` where
-    /// they say nothing.
+    /// The side the flat faces and corners tell the faces lie on of their stored
+    /// loops; `None` where they say nothing.
     ///
     /// Read off the first planar face on one of `edges`: its stored loop's
     /// Newell normal points along its stored plane normal exactly when an outer
     /// loop winds the face on its left (an inner loop the other way). The stored
     /// normal, not the effective one: a reversed plane traverses its loop the
     /// other way too (see the module documentation). With no such face, read off
-    /// any planar face, else off the corners, and only then the same way round
-    /// off spline faces. Whether anything is said does not depend on `edges`.
+    /// any planar face, else off the corners, then the same way round off spline
+    /// faces. Whether anything is said does not depend on `edges`.
     fn tell(
         &self,
         topo: &Topology,
@@ -502,6 +565,22 @@ fn tell_anywhere(
         }
     }
     corners_wind_left(topo, faces, splines)
+}
+
+/// The side the walls of cylinders and cones lie on of their loops, each in its
+/// own chart, where that is clear and none says otherwise: all that tells of a
+/// pin between two ball caps.
+fn walls_tell(topo: &Topology, faces: &[FaceId]) -> Result<Option<bool>, CheckError> {
+    crate::perf::add_shell_side_steps(faces.len());
+    let mut told = None;
+    for &face in faces {
+        let left = crate::properties::face_integrator::wall_lies_left(topo, face)?;
+        if left.is_some() && told.is_some() && left != told {
+            return Ok(None);
+        }
+        told = told.or(left);
+    }
+    Ok(told)
 }
 
 /// The side a flat face lies on of its loops, read off the first that tells:
@@ -689,96 +768,6 @@ fn spline_normal(spline: &NurbsSurface, corner: &Vertex) -> Option<Vec3> {
         return None;
     }
     spline.normal(foot.u, foot.v).ok()
-}
-
-/// The side the cylinder and cone walls among `faces` lie on of their stored
-/// loops; `None` where none tells or two disagree.
-fn walls_wind_left(topo: &Topology, faces: &[FaceId]) -> Result<Option<bool>, CheckError> {
-    let mut told = None;
-    for &face in faces {
-        let Some(left) = wall_side(topo, topo.face(face)?)? else {
-            continue;
-        };
-        if told.is_some_and(|told| told != left) {
-            return Ok(None);
-        }
-        told = Some(left);
-    }
-    Ok(told)
-}
-
-/// Whether a cylinder or cone wall lies left of its loops looking down its
-/// stored normal, which points away from the axis.
-///
-/// The area left of the loops is minus the integral of `g(h)` over the angle
-/// they turn, `h` along the axis and `g` its height, or on a cone from its apex
-/// half its square; the area on their right has the other sign, and only the
-/// bounded side is a wall. `None` for a cone face below its apex, loops that do
-/// not close round a cylinder, and a sliver whose sign the chords may turn.
-fn wall_side(topo: &Topology, face: &Face) -> Result<Option<bool>, CheckError> {
-    let (from, axis, cone) = match face.surface() {
-        FaceSurface::Cylinder(wall) => (wall.origin(), wall.axis(), false),
-        FaceSurface::Cone(wall) => (wall.apex(), wall.axis(), true),
-        FaceSurface::Plane { .. }
-        | FaceSurface::Nurbs(_)
-        | FaceSurface::Sphere(_)
-        | FaceSurface::Torus(_) => return Ok(None),
-    };
-    let mut loops = Vec::new();
-    let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
-    for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
-        crate::perf::add_shell_side_steps(topo.wire(wire)?.edges().len());
-        let points: Vec<(f64, Vec3)> = crate::util::wire_polygon_curve_sampled(topo, wire, 64, 32)?
-            .into_iter()
-            .map(|point| {
-                let out = point - from;
-                let height = out.dot(axis);
-                (low, high) = (low.min(height), high.max(height));
-                (height, out - axis * height)
-            })
-            .collect();
-        loops.push(points);
-    }
-    let hair = 1e-9 * high.abs();
-    if cone && low < -hair {
-        return Ok(None);
-    }
-    // At a cone's apex there is no angle, and nothing to add either.
-    let turn = |a: Vec3, b: Vec3| {
-        if cone && a.length().min(b.length()) <= hair {
-            0.0
-        } else {
-            axis.dot(a.cross(b)).atan2(a.dot(b))
-        }
-    };
-    let steps = || {
-        loops.iter().flat_map(|points| {
-            points
-                .iter()
-                .zip(points.iter().cycle().skip(1))
-                .map(|(&(h, a), &(k, b))| (0.5 * (h + k), turn(a, b)))
-        })
-    };
-    let (mut round, mut turned) = (0.0, 0.0);
-    for (_, angle) in steps() {
-        if angle.abs() > MOST_TURN {
-            return Ok(None);
-        }
-        round += angle;
-        turned += angle.abs();
-    }
-    let g = |h: f64| if cone { 0.5 * h * h } else { h };
-    // Loops that close leave the height they are measured from free.
-    let base = if round.abs() < 1e-6 {
-        g(low)
-    } else if cone {
-        0.0
-    } else {
-        return Ok(None);
-    };
-    let left: f64 = steps().map(|(h, angle)| -(g(h) - base) * angle).sum();
-    let told = left.abs() > CLEAR_SINE * (g(high) - base) * turned;
-    Ok(told.then_some(left > 0.0))
 }
 
 /// Whether a planar face lies left of one of its loops looking down its

@@ -836,7 +836,7 @@ fn bodies_with_several_loops_on_a_torus_face_mesh_whole() {
         for (&(solid, how), left) in stored.iter().zip([true, false]) {
             let body = BodyShells::of_solid(solid);
             for face in solid_faces(&topo, solid).unwrap() {
-                let side = body.told_side(&topo, face).unwrap();
+                let side = body.told_left(&topo, face).unwrap();
                 assert_eq!(side, Some(left), "{name}, {how}");
             }
         }
@@ -949,7 +949,7 @@ fn a_patch_nothing_tells_the_side_of_is_not_turned_inside_out() {
         let of_solid = BodyShells::of_solid(solid);
         let of_sheet = BodyShells::of_faces(&[face]);
         for body in [&of_solid, &of_sheet] {
-            assert_eq!(body.told_side(&topo, face).unwrap(), None);
+            assert_eq!(body.told_left(&topo, face).unwrap(), None);
         }
         let mut sheet = topo.clone();
         sheet.set_shell_body_class(shell, BodyClass::Sheet).unwrap();
@@ -1049,7 +1049,7 @@ fn a_round_wall_tells_its_side() {
                     FaceSurface::Cylinder(_) | FaceSurface::Cone(_)
                 );
                 if round {
-                    let told = BodyShells::of_faces(&[face]).told_side(&topo, face);
+                    let told = BodyShells::of_faces(&[face]).told_left(&topo, face);
                     assert_eq!(told.unwrap(), Some(left), "{op:?}, {solid:?}, {face:?}");
                     walls += 1;
                 }

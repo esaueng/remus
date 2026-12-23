@@ -763,7 +763,7 @@ pub(super) fn mend_lone_torus_mesh(
             )
         })
     };
-    let told = match body.told_side(topo, face_id)? {
+    let told = match body.told_left(topo, face_id)? {
         None => loops.told_side(torus, &merged.positions),
         told => told,
     };
@@ -3836,7 +3836,7 @@ fn mend_torus_mesh(
             fold,
         )
     };
-    let told = match body.told_side(topo, face_id)? {
+    let told = match body.told_left(topo, face_id)? {
         None => loops.told_side(torus, &merged.positions),
         told => told,
     };
