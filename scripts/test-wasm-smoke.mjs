@@ -384,14 +384,26 @@ console.log('ok - RemusIo created; kernel module carries the arena codec only');
   }
   assert.deepEqual(bodies(cavityKernel, cylinder, sphere), operandBytes);
   assert.equal(cavityKernel.journalSummary(), journal);
-  // Construction-derived entity history still refuses this disconnected
-  // enclosed-cavity GFA case, and the refusal must be transactional.
-  const cavityBytes = bodies(cavityKernel, cavity);
+  // The routes that keep construction history build the same cavity and leave
+  // the operands alone. Only the journaled one adds to the journal, which is
+  // part of a body's document.
+  const withoutJournal = (...solids) => {
+    const document = JSON.parse(new TextDecoder().decode(bodies(cavityKernel, ...solids)));
+    delete document.journal;
+    return document;
+  };
+  const [operands, plain] = [withoutJournal(cylinder, sphere), withoutJournal(cavity)];
   for (const op of ['cutWithEntityEvolution', 'cutJournaled']) {
-    assert.throws(() => cavityKernel[op](cylinder, sphere));
-    assert.deepEqual(bodies(cavityKernel, cylinder, sphere), operandBytes);
-    assert.deepEqual(bodies(cavityKernel, cavity), cavityBytes);
-    assert.equal(cavityKernel.journalSummary(), journal);
+    const { solid } = JSON.parse(cavityKernel[op](cylinder, sphere));
+    assert.equal(JSON.parse(cavityKernel.validateSolidDetailed(solid)).errorCount, 0, op);
+    assert.equal(cavityKernel.getSolidFaces(solid).length, 5, op);
+    const { volume } = JSON.parse(cavityKernel.massProperties(solid, 1e-10, 12, 8));
+    assert.ok(Math.abs(volume - expectedVolume) < expectedVolume * 1e-8, `${op}: ${volume}`);
+    assert.equal(cavityKernel.classifyPoint(solid, 0, 0, 10, 1e-7), 'outside', op);
+    assert.deepEqual(withoutJournal(cylinder, sphere), operands, op);
+    assert.deepEqual(withoutJournal(cavity), plain, op);
+    const entries = JSON.parse(cavityKernel.journalSummary()).length - JSON.parse(journal).length;
+    assert.equal(entries, op === 'cutJournaled' ? 1 : 0, op);
   }
   console.log('ok - complete sphere/cylinder cut preserves cavity, material, operands and journal');
 }

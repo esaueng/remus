@@ -3,11 +3,12 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::float_cmp
+    clippy::float_cmp,
+    clippy::disallowed_methods
 )]
 use remus_math::context::{FallbackPolicy, OperationContext};
 use remus_math::mat::Mat4;
-use remus_math::vec::Point3;
+use remus_math::vec::{Point3, Vec3};
 use remus_operations::boolean::{BooleanOp, BooleanQuality, boolean_with_context};
 use remus_operations::classify::{PointClassification, classify_point};
 use remus_operations::measure::solid_volume;
@@ -53,7 +54,7 @@ fn assert_complete_sphere_cavity(
     topo: &Topology,
     solid: remus_topology::solid::SolidId,
     placement: Mat4,
-    center_x: f64,
+    center: Point3,
 ) {
     use remus_topology::explorer::solid_faces;
     use remus_topology::face::FaceSurface;
@@ -91,16 +92,20 @@ fn assert_complete_sphere_cavity(
         "{} vs {expected}",
         props.mass
     );
-    for (point, expected) in [
-        (
-            Point3::new(center_x, 0.0, 10.0),
-            PointClassification::Outside,
-        ),
-        (Point3::new(-9.0, 0.0, 10.0), PointClassification::Inside),
-        (Point3::new(0.0, 0.0, 1.0), PointClassification::Inside),
-        (Point3::new(0.0, 0.0, 19.0), PointClassification::Inside),
-        (Point3::new(11.0, 0.0, 10.0), PointClassification::Outside),
+    for (point, in_cylinder) in [
+        (center, true),
+        (center + Vec3::new(0.0, 7.0, 0.0), true),
+        (Point3::new(-9.0, 0.0, 10.0), true),
+        (Point3::new(0.0, 0.0, 1.0), true),
+        (Point3::new(7.0, 0.0, 0.5), true),
+        (Point3::new(0.0, 0.0, 19.0), true),
+        (Point3::new(11.0, 0.0, 10.0), false),
     ] {
+        let expected = if in_cylinder && (point - center).length() > 8.0 {
+            PointClassification::Inside
+        } else {
+            PointClassification::Outside
+        };
         assert_eq!(
             classify_point(topo, solid, placement.mul_point(point), 0.01, 1e-7).unwrap(),
             expected
@@ -122,6 +127,7 @@ fn whole_sphere_in_finite_cylinder_restores_exact_cavity_and_face_evolution() {
         let cylinder = make_cylinder(&mut topo, 10.0, 20.0).unwrap();
         let sphere = make_sphere(&mut topo, 8.0, 32).unwrap();
         shift(&mut topo, sphere, center_x, 0.0, 10.0);
+        let center = Point3::new(center_x, 0.0, 10.0);
         let placement =
             Mat4::translation(translation, -translation, translation) * Mat4::rotation_x(angle);
         for operand in [cylinder, sphere] {
@@ -138,14 +144,14 @@ fn whole_sphere_in_finite_cylinder_restores_exact_cavity_and_face_evolution() {
         ];
         let journal_before = topo.journal().snapshot();
         let plain = boolean(&mut topo, BooleanOp::Cut, cylinder, sphere).unwrap();
-        assert_complete_sphere_cavity(&topo, plain, placement, center_x);
+        assert_complete_sphere_cavity(&topo, plain, placement, center);
         let qualified =
             boolean_with_context(&mut topo, BooleanOp::Cut, cylinder, sphere, &context).unwrap();
         assert_eq!(qualified.quality, BooleanQuality::Exact);
-        assert_complete_sphere_cavity(&topo, qualified.solid, placement, center_x);
+        assert_complete_sphere_cavity(&topo, qualified.solid, placement, center);
         let (evolved, history) =
             boolean_with_evolution(&mut topo, BooleanOp::Cut, cylinder, sphere).unwrap();
-        assert_complete_sphere_cavity(&topo, evolved, placement, center_x);
+        assert_complete_sphere_cavity(&topo, evolved, placement, center);
         assert_eq!(
             history.origin,
             remus_operations::evolution::EvolutionOrigin::Geometry
@@ -381,11 +387,7 @@ fn uncertain_sphere_cylinder_enclosures_refuse_without_mutation() {
     };
     use remus_operations::primitives::{make_cylinder, make_sphere};
     let context = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
-    for (translation, angle, x, z) in [
-        (0.0, 0.0, 2.0, 10.0),
-        (0.0, 0.0, 2.0 - 1e-9, 10.0),
-        (0.0, 0.0, 0.0, 8.0),
-    ] {
+    for (translation, angle, x, z) in [(0.0, 0.0, 2.0, 10.0), (0.0, 0.0, 2.0 - 1e-9, 10.0)] {
         let mut topo = Topology::new();
         let cylinder = make_cylinder(&mut topo, 10.0, 20.0).unwrap();
         let sphere = make_sphere(&mut topo, 8.0, 32).unwrap();
@@ -429,13 +431,6 @@ fn uncertain_sphere_cylinder_enclosures_refuse_without_mutation() {
                 matches!(
                     error,
                     remus_operations::OperationsError::ExactOnlyUnattainable { .. }
-                )
-            } else if x == 0.0 {
-                matches!(
-                    error,
-                    remus_operations::OperationsError::Algo(
-                        remus_algo::error::AlgoError::AssemblyFailed(_)
-                    )
                 )
             } else {
                 matches!(
@@ -498,55 +493,81 @@ fn sphere_cylinder_containment_copy_and_empty_results_use_complete_geometry() {
     assert_eq!(live_counts(&topo), before);
 }
 
+/// A ball inside a cylinder, clear of its walls or touching a cap at one point,
+/// is cut out by every route, the ones that keep construction history included.
+/// Those read the ball's cavity as lying outside the cylinder and refused it.
 #[test]
-fn sphere_cylinder_entity_history_stays_fail_closed_and_transactional() {
+fn every_route_cuts_a_ball_out_of_the_cylinder_around_it() {
+    use remus_operations::boolean::{
+        boolean, boolean_with_entity_evolution, boolean_with_evolution,
+    };
+    use remus_operations::journal_ops::{
+        boolean_journaled_with_operation, record_barrier_over_solid,
+    };
     use remus_operations::primitives::{make_cylinder, make_sphere};
-    for journaled in [false, true] {
-        let mut topo = Topology::new();
-        let cylinder = make_cylinder(&mut topo, 10.0, 20.0).unwrap();
-        let sphere = make_sphere(&mut topo, 8.0, 32).unwrap();
-        shift(&mut topo, sphere, 0.0, 0.0, 10.0);
-        let pending = topo.journal_begin("operand_boundary");
-        remus_operations::journal_ops::record_barrier_over_solid(&mut topo, pending, cylinder)
-            .unwrap();
-        let before = live_counts(&topo);
-        let slots_before = topo.allocated_slot_count();
-        let journal_before = topo.journal().snapshot();
-        let operands = [
-            operand_geometry(&topo, cylinder),
-            operand_geometry(&topo, sphere),
-        ];
-        let error = if journaled {
-            remus_operations::journal_ops::boolean_journaled_with_operation(
-                &mut topo,
-                BooleanOp::Cut,
-                cylinder,
-                sphere,
-            )
-            .unwrap_err()
-        } else {
-            remus_operations::boolean::boolean_with_entity_evolution(
-                &mut topo,
-                BooleanOp::Cut,
-                cylinder,
-                sphere,
-            )
-            .unwrap_err()
-        };
-        assert!(
-            matches!(error, remus_operations::OperationsError::Algo(_)),
-            "{error:?}"
-        );
-        assert_eq!(live_counts(&topo), before);
-        assert!(topo.allocated_slot_count() >= slots_before);
-        assert_eq!(topo.journal().snapshot(), journal_before);
-        assert_eq!(
-            [
+    use remus_topology::explorer::solid_faces;
+    let context = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+    for (x, z) in [(0.0, 10.0), (0.0, 8.0), (1.0, 8.0), (0.0, 12.0)] {
+        for route in 0..5 {
+            let mut topo = Topology::new();
+            let cylinder = make_cylinder(&mut topo, 10.0, 20.0).unwrap();
+            let sphere = make_sphere(&mut topo, 8.0, 32).unwrap();
+            shift(&mut topo, sphere, x, 0.0, z);
+            let pending = topo.journal_begin("operand_boundary");
+            record_barrier_over_solid(&mut topo, pending, cylinder).unwrap();
+            let journal = topo.journal().entries().len();
+            let operands = [
                 operand_geometry(&topo, cylinder),
-                operand_geometry(&topo, sphere)
-            ],
-            operands
-        );
+                operand_geometry(&topo, sphere),
+            ];
+            let result = match route {
+                0 => boolean(&mut topo, BooleanOp::Cut, cylinder, sphere).unwrap(),
+                1 => {
+                    boolean_with_context(&mut topo, BooleanOp::Cut, cylinder, sphere, &context)
+                        .unwrap()
+                        .solid
+                }
+                2 => {
+                    boolean_with_evolution(&mut topo, BooleanOp::Cut, cylinder, sphere)
+                        .unwrap()
+                        .0
+                }
+                3 => {
+                    let (result, history) =
+                        boolean_with_entity_evolution(&mut topo, BooleanOp::Cut, cylinder, sphere)
+                            .unwrap();
+                    // Each of the operands' faces comes through once.
+                    let mut sources: Vec<_> = history
+                        .faces
+                        .iter()
+                        .map(|&(_, from)| from.unwrap())
+                        .collect();
+                    sources.sort_unstable();
+                    let mut faces: Vec<_> = [cylinder, sphere]
+                        .into_iter()
+                        .flat_map(|solid| solid_faces(&topo, solid).unwrap())
+                        .map(remus_topology::arena::Id::index)
+                        .collect();
+                    faces.sort_unstable();
+                    assert_eq!(sources, faces);
+                    result
+                }
+                _ => {
+                    boolean_journaled_with_operation(&mut topo, BooleanOp::Cut, cylinder, sphere)
+                        .unwrap()
+                        .solid
+                }
+            };
+            let center = Point3::new(x, 0.0, z);
+            assert_complete_sphere_cavity(&topo, result, Mat4::identity(), center);
+            let entries = topo.journal().entries().len();
+            assert_eq!(entries, journal + usize::from(route == 4));
+            let after = [
+                operand_geometry(&topo, cylinder),
+                operand_geometry(&topo, sphere),
+            ];
+            assert_eq!(after, operands, "({x}, {z}), route {route}");
+        }
     }
 }
 
