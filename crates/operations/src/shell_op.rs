@@ -81,7 +81,8 @@ const MAX_RIM_CONTAINMENT_WORK: usize = 1_000_000;
 // intersections exist as primitives (`intersect_plane_sphere`,
 // `intersect_plane_cylinder`) but the shell's miter-plus-shared-edge
 // construction does not establish them with shared edge topology, so they
-// refuse with the missing primitive named. NURBS inner skins are exempt —
+// refuse here with the missing primitive named, and `moved_skin` builds those
+// whose carriers all meet in lines and circles. NURBS inner skins are exempt —
 // they already disclose `Approximate` — and planes are exempt — the miter is
 // their exact intersection.
 
@@ -358,14 +359,36 @@ pub fn shell_outcome_with_evolution(
             ),
         });
     }
-    remus_topology::transaction::run_transacted(topo, |topology| {
+    let refusal = match remus_topology::transaction::run_transacted(topo, |topology| {
         shell_with_evolution_impl(topology, solid, thickness, open_faces, approximation).map(
             |(solid, evolution, quality)| ShellOutcomeWithEvolution {
                 outcome: ShellOutcome { solid, quality },
                 evolution,
             },
         )
-    })
+    }) {
+        Ok(outcome) => return Ok(outcome),
+        Err(refusal) => refusal,
+    };
+    if crate::boolean::stops_the_operation(&refusal) {
+        return Err(refusal);
+    }
+    // Only where that construction refuses; its own refusal stands if this
+    // one has nothing better.
+    match moved_skin::shell(topo, solid, thickness, open_faces) {
+        Ok((solid, evolution)) => Ok(ShellOutcomeWithEvolution {
+            outcome: ShellOutcome {
+                solid,
+                quality: ShellQuality::Exact,
+            },
+            evolution,
+        }),
+        Err(stop) if crate::boolean::stops_the_operation(&stop) => Err(stop),
+        Err(other) => {
+            log::debug!("shell: no moved skin either: {other}");
+            Err(refusal)
+        }
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -459,8 +482,15 @@ fn shell_with_evolution_impl(
             {
                 let (body, evolution) =
                     shell_frustum(topo, solid, wall, caps, thickness, &open_set)?;
-                return finish_shell(topo, body, evolution, tol.linear, &planar_fold_sources)
-                    .map(|(body, evolution)| (body, evolution, ShellQuality::Exact));
+                return finish_shell(
+                    topo,
+                    body,
+                    evolution,
+                    tol.linear,
+                    &planar_fold_sources,
+                    None,
+                )
+                .map(|(body, evolution)| (body, evolution, ShellQuality::Exact));
             }
         }
     }
@@ -724,6 +754,19 @@ fn shell_with_evolution_impl(
     // All inner vertex positions come from the miter vector computation in
     // Phase 2. This ensures watertight geometry at ALL junctions, including
     // where planar faces meet cylindrical faces at tangent points.
+
+    // Read last, once every other check has passed: see `finish_shell`.
+    let mut turned = None;
+    for &(fid, _) in &face_verts {
+        let moved = |p| inner_pos.get(&quantize_pt(p)).copied().unwrap_or(p);
+        if !open_set.contains(&fid.index()) && turns_an_edge(topo, fid, tol.linear, moved)? {
+            turned = Some(fid);
+            // The fold remover may take a face it was given out again.
+            if !planar_fold_sources.contains(&fid.index()) {
+                break;
+            }
+        }
+    }
 
     for (&(fid, ref outer_verts), holes) in face_verts.iter().zip(&face_holes) {
         if open_set.contains(&fid.index()) {
@@ -1108,8 +1151,15 @@ fn shell_with_evolution_impl(
     if boundary_edge_ids.is_empty() {
         // No open boundary — shell is already closed (no open faces, or all faces present).
         let quality = quality_of(&sampled, approximation);
-        return finish_shell(topo, solid, evolution, tol.linear, &planar_fold_sources)
-            .map(|(solid, evolution)| (solid, evolution, quality));
+        return finish_shell(
+            topo,
+            solid,
+            evolution,
+            tol.linear,
+            &planar_fold_sources,
+            turned,
+        )
+        .map(|(solid, evolution)| (solid, evolution, quality));
     }
 
     // Determine the oriented direction of each boundary edge relative to its
@@ -1305,8 +1355,15 @@ fn shell_with_evolution_impl(
     *topo.shell_mut(shell_id)? = new_shell;
 
     let quality = quality_of(&sampled, approximation);
-    finish_shell(topo, solid, evolution, tol.linear, &planar_fold_sources)
-        .map(|(solid, evolution)| (solid, evolution, quality))
+    finish_shell(
+        topo,
+        solid,
+        evolution,
+        tol.linear,
+        &planar_fold_sources,
+        turned,
+    )
+    .map(|(solid, evolution)| (solid, evolution, quality))
 }
 
 /// A convex opening needs space between each pair of opposite planes.
@@ -1806,10 +1863,12 @@ fn finish_shell(
     mut evolution: crate::evolution::EvolutionMap,
     tolerance: f64,
     planar_fold_sources: &HashSet<usize>,
+    turned: Option<FaceId>,
 ) -> Result<(SolidId, crate::evolution::EvolutionMap), crate::OperationsError> {
     if planar_fold_sources.is_empty() {
         let cavity = cavity_skin(topo, &evolution);
-        return Ok((gate(topo, solid, &cavity)?, evolution));
+        let solid = gate(topo, solid, &cavity)?;
+        return refuse_turned(turned).map(|()| (solid, evolution));
     }
     let removable_faces: Vec<_> = evolution
         .generated
@@ -1827,7 +1886,8 @@ fn finish_shell(
     .map_err(|error| unsupported(format!("self-intersection removal failed: {error}")))?;
     if removal.removed_faces.is_empty() {
         let cavity = cavity_skin(topo, &evolution);
-        return Ok((gate(topo, removal.solid, &cavity)?, evolution));
+        let solid = gate(topo, removal.solid, &cavity)?;
+        return refuse_turned(turned).map(|()| (solid, evolution));
     }
 
     let removed: HashSet<_> = removal
@@ -1849,7 +1909,49 @@ fn finish_shell(
         .retain(|output, _| !removed.contains(output));
 
     let cavity = cavity_skin(topo, &evolution);
-    Ok((gate(topo, removal.solid, &cavity)?, evolution))
+    let solid = gate(topo, removal.solid, &cavity)?;
+    refuse_turned(turned.filter(|face| !planar_fold_sources.contains(&face.index())))?;
+    Ok((solid, evolution))
+}
+
+/// Whether a straight edge of `face` turns round as its two ends move to
+/// their inner positions.
+///
+/// Each inner vertex is placed on its own, so the ends of a short edge (a
+/// pocket's wall meeting an outer face just beside a round) can pass each
+/// other. The inner face then crosses itself, which leaves every edge paired
+/// and the validator content.
+fn turns_an_edge(
+    topo: &Topology,
+    face: FaceId,
+    tolerance: f64,
+    displaced: impl Fn(Point3) -> Point3,
+) -> Result<bool, crate::OperationsError> {
+    let data = topo.face(face)?;
+    for &wire in std::iter::once(&data.outer_wire()).chain(data.inner_wires()) {
+        for used in topo.wire(wire)?.edges() {
+            let edge = topo.edge(used.edge())?;
+            if !matches!(edge.curve(), remus_topology::edge::EdgeCurve::Line) {
+                continue;
+            }
+            let from = topo.vertex(edge.start())?.point();
+            let to = topo.vertex(edge.end())?.point();
+            let moved = displaced(to) - displaced(from);
+            if moved.length() > tolerance && moved.dot(to - from) < 0.0 {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn refuse_turned(face: Option<FaceId>) -> Result<(), crate::OperationsError> {
+    face.map_or(Ok(()), |face| {
+        Err(unsupported(format!(
+            "an edge of face {} turns round as its faces move in by the thickness",
+            face.index()
+        )))
+    })
 }
 
 /// The inner-skin faces of a shell result, by construction: the faces the
@@ -2175,6 +2277,7 @@ fn sort_edges_into_loops(
 }
 
 mod cavity_crossing;
+mod moved_skin;
 #[cfg(test)]
 mod tests;
 
