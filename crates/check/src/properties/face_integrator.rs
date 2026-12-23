@@ -2392,8 +2392,12 @@ fn nurbs_trimmed_reading(
 /// over a length) a turn is no period: a loop would be torn where it steps by
 /// more than half of one, and a hole removed again in every turn of a wider
 /// domain.
+///
+/// Knots written with three digits or more still close after `2π`: a loop over
+/// the seam is carried across it, off by no more than they are, where a loop
+/// left as it is runs back round the whole wall.
 fn turns(s: &NurbsSurface) -> [bool; 2] {
-    let whole = |(from, to): (f64, f64)| (to - from - std::f64::consts::TAU).abs() <= 1e-12;
+    let whole = |(from, to): (f64, f64)| (to - from - std::f64::consts::TAU).abs() <= 5e-3;
     [
         s.is_periodic_u() && whole(s.domain_u()),
         s.is_periodic_v() && whole(s.domain_v()),
@@ -2406,7 +2410,7 @@ fn nurbs_trim_projection<'a>(
     let s = projector.surface;
     let ((u0, u1), (v0, v1)) = (s.domain_u(), s.domain_v());
     let period = u1 - u0;
-    let angular_u = turns(s)[0];
+    let angular_u = s.is_periodic_u() && (period - std::f64::consts::TAU).abs() <= 1e-12;
     let seam_threshold = u1 - 1e-9 * period;
     move |p| {
         let (u, v) = projector

@@ -7,7 +7,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::f64::consts::{FRAC_PI_2, TAU};
+use std::f64::consts::{FRAC_PI_2, SQRT_2, TAU};
 
 use remus_check::properties::PropertiesOptions;
 use remus_check::properties::face_integrator::{
@@ -189,5 +189,63 @@ fn a_slotted_wall_reads_the_same_on_a_chart_of_any_period() {
             let area = integrate_face_area(&topo, face, 8).unwrap();
             assert!((area - want).abs() < 1e-8, "chart {chart:?}: {area}");
         }
+    }
+}
+
+/// A wall that ends on the seam, on a chart whose knots spell `2π` with a few
+/// digits and which runs over its last quarter at another pace, so that a loop
+/// over the seam is only sampled. The slotted wall is read, not the rest of
+/// the cylinder.
+#[test]
+fn a_wall_up_to_the_seam_of_a_chart_a_rounded_turn_wide() {
+    let wall = Patch {
+        angles: [-1.0, 0.0],
+        heights: [0.13, 0.66],
+    };
+    let slot = Patch {
+        angles: [-0.75, -0.5],
+        heights: [0.23, 0.43],
+    };
+    let want = wall.area() - slot.area();
+    // As a file may spell them.
+    #[allow(clippy::approx_constant)]
+    let periods = [TAU, 6.283_185_307, 6.283_185_31, 6.283_19, 6.2832, 6.283];
+    for period in periods {
+        let mut topo = Topology::new();
+        let id = face(&mut topo, (period, false), wall, &[slot]);
+        let even = carrier(period, false);
+        let paced = |row: usize| [SQRT_2, 2.0].get(row.wrapping_sub(7)).copied();
+        let weights = even.weights().iter().enumerate().map(|(row, weights)| {
+            let by = paced(row).unwrap_or(1.0);
+            weights.iter().map(|w| w * by).collect()
+        });
+        let uneven = NurbsSurface::new(
+            even.degree_u(),
+            even.degree_v(),
+            even.knots_u().to_vec(),
+            even.knots_v().to_vec(),
+            even.control_points().to_vec(),
+            weights.collect(),
+        );
+        let uneven = FaceSurface::Nurbs(uneven.unwrap());
+        topo.face_mut(id).unwrap().set_surface(uneven);
+        // The seam's images lie as far apart as the knots say.
+        let near = 1e-8 + 2.0 * (period - TAU).abs();
+        let options = PropertiesOptions {
+            gauss_order: 8,
+            adaptive_eps: 1e-9,
+            max_depth: 12,
+        };
+        for read in [
+            integrate_face(&topo, id, 8),
+            integrate_face_with_options(&topo, id, &options),
+        ] {
+            let read = read.unwrap();
+            assert!((read.area - want).abs() < near, "{period}: {read:?}");
+            let off = (read.volume - want * RADIUS / 3.0).abs();
+            assert!(off < near, "{period}: {read:?}");
+        }
+        let area = integrate_face_area(&topo, id, 8).unwrap();
+        assert!((area - want).abs() < near, "{period}: {area}");
     }
 }
