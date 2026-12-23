@@ -13,7 +13,7 @@ use std::f64::consts::{PI, TAU};
 use remus_math::context::{FallbackPolicy, OperationContext};
 use remus_math::curves::Circle3D;
 use remus_math::mat::Mat4;
-use remus_math::surfaces::{CylindricalSurface, SphericalSurface};
+use remus_math::surfaces::{CylindricalSurface, SphericalSurface, ToroidalSurface};
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::boolean::{BooleanOp, boolean_with_context};
 use remus_operations::copy::copy_face;
@@ -247,95 +247,140 @@ fn a_ball_face_by_itself_is_read_without_its_body() {
     }
 }
 
-/// A solid of a round wall from `-half` to `half` on the x axis and a ball face
-/// beyond each of its rims, the lesser part of the ball or the `wide` one; its
-/// loops run as the kernel runs them or, `turned`, the other way.
-fn capped_wall(
+/// The round wall of a [`capped_body`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Wall {
+    /// A cylinder.
+    Straight,
+    /// The inside of a ring round the axis, with a seam round its tube or with
+    /// its two rims alone.
+    Waist { seam: bool },
+}
+
+/// A body of a round wall from `-half` to `half` on the x axis and a ball face
+/// beyond each of its rims, the lesser part of the ball or the `wide` one, and
+/// the wall's area. Its loops run as the kernel runs them or, `turned`, the
+/// other way.
+fn capped_body(
     topo: &mut Topology,
-    wall: FaceSurface,
+    wall: Wall,
     half: f64,
     wide: bool,
     turned: bool,
-) -> SolidId {
+) -> (SolidId, f64) {
     let axis = Vec3::new(1.0, 0.0, 0.0);
+    let middle = Point3::new(0.0, 0.0, 0.0);
     let radius = (BALL * BALL * 0.75).sqrt();
     let rims = [-half, half].map(|x| {
-        let rim = Circle3D::new(Point3::new(x, 0.0, 0.0), axis, radius).unwrap();
+        let rim = Circle3D::new(middle + axis * x, axis, radius).unwrap();
         let start = topo.add_vertex(Vertex::new(rim.evaluate(0.0), 1e-7));
+        let out = rim.evaluate(0.0) - rim.center();
         let mut edge = Edge::new(start, start, EdgeCurve::Circle(rim));
         edge.set_trim(Some((0.0, TAU)));
-        (topo.add_edge(edge), start)
+        (topo.add_edge(edge), start, out * (1.0 / radius))
     });
-    let seam = topo.add_edge(Edge::new(rims[0].1, rims[1].1, EdgeCurve::Line));
-    let mut loops = vec![
-        vec![
-            (rims[0].0, true),
-            (seam, true),
-            (rims[1].0, false),
-            (seam, false),
-        ],
-        vec![(rims[0].0, false)],
-        vec![(rims[1].0, true)],
-    ];
+    let mut seam = Edge::new(rims[0].1, rims[1].1, EdgeCurve::Line);
+    let waist = wall != Wall::Straight;
+    let (surface, area) = if waist {
+        let tube = half.hypot(0.75_f64.sqrt());
+        let major = radius + 0.75_f64.sqrt();
+        let ring = ToroidalSurface::with_axis(middle, major, tube, axis).unwrap();
+        // Along the seam from the ring's inmost point to either rim.
+        let turn = (half / tube).asin();
+        let out = rims[0].2;
+        let round =
+            Circle3D::new_with_ref(middle + out * major, axis.cross(out), tube, -out).unwrap();
+        seam = Edge::new(rims[0].1, rims[1].1, EdgeCurve::Circle(round));
+        seam.set_trim(Some((-turn, turn)));
+        let area = 2.0 * TAU * tube * major.mul_add(turn, -tube * turn.sin());
+        (FaceSurface::Torus(ring), area)
+    } else {
+        let wall = CylindricalSurface::new(middle, axis, radius).unwrap();
+        (FaceSurface::Cylinder(wall), 2.0 * TAU * radius * half)
+    };
+    let seam = topo.add_edge(seam);
+    // Inside a ring its normal points at the axis, away from the material.
+    let (low, high) = ((rims[0].0, !waist), (rims[1].0, waist));
+    let mut walls = if wall == (Wall::Waist { seam: false }) {
+        vec![vec![low], vec![high]]
+    } else {
+        vec![vec![low, (seam, true), high, (seam, false)]]
+    };
+    let mut caps = vec![vec![(rims[0].0, false)], vec![(rims[1].0, true)]];
     if turned {
-        for run in &mut loops {
+        for run in walls.iter_mut().chain(&mut caps) {
             run.reverse();
             for (_, forward) in run {
                 *forward = !*forward;
             }
         }
     }
-    let reach = if wide { -1.0 } else { 1.0 };
-    let ball = |x: f64| {
-        FaceSurface::Sphere(SphericalSurface::new(Point3::new(x, 0.0, 0.0), BALL).unwrap())
+    let mut looped = |run: Vec<(_, bool)>| {
+        let used = run
+            .into_iter()
+            .map(|(edge, on)| OrientedEdge::new(edge, on));
+        topo.add_wire(Wire::new(used.collect(), true).unwrap())
     };
-    let surfaces = [wall, ball(reach - half), ball(half - reach)];
-    let faces = loops
-        .into_iter()
-        .zip(surfaces)
-        .map(|(run, surface)| {
-            let uses = run
-                .into_iter()
-                .map(|(edge, forward)| OrientedEdge::new(edge, forward));
-            let wire = topo.add_wire(Wire::new(uses.collect(), true).unwrap());
-            topo.add_face(Face::new(wire, vec![], surface))
-        })
-        .collect();
+    let walls: Vec<_> = walls.into_iter().map(&mut looped).collect();
+    let caps: Vec<_> = caps.into_iter().map(&mut looped).collect();
+    let mut wall = Face::new(walls[0], walls[1..].to_vec(), surface);
+    wall.set_reversed(waist);
+    let mut faces = vec![topo.add_face(wall)];
+    let reach = if wide { -1.0 } else { 1.0 };
+    for (cap, x) in caps.into_iter().zip([reach - half, half - reach]) {
+        let ball = SphericalSurface::new(middle + axis * x, BALL).unwrap();
+        faces.push(topo.add_face(Face::new(cap, vec![], FaceSurface::Sphere(ball))));
+    }
     let shell = topo.add_shell(Shell::new(faces).unwrap());
-    topo.add_solid(Solid::new(shell, vec![]))
+    (topo.add_solid(Solid::new(shell, vec![])), area)
 }
 
 /// A pin between two ball caps, and a bar between two balls most of which are
-/// there: no flat face tells how the loops run, but the pin's wall does.
+/// there: no flat face tells how the loops run, but the wall does. The inside of
+/// a ring does by its seam; its rims alone bound the rest of the ring as well,
+/// and there the loops are taken to run as the kernel's do.
 #[test]
 fn ball_ends_of_a_pin_are_on_their_own_side_of_its_rims() {
-    let radius = (BALL * BALL * 0.75).sqrt();
-    for half in [0.5, 1.5] {
-        for wide in [false, true] {
-            for turned in [false, true] {
-                let mut topo = Topology::new();
-                let wall = CylindricalSurface::new(
-                    Point3::new(-half, 0.0, 0.0),
-                    Vec3::new(1.0, 0.0, 0.0),
-                    radius,
-                );
-                let wall = FaceSurface::Cylinder(wall.unwrap());
-                let pin = capped_wall(&mut topo, wall, half, wide, turned);
-                let end = TAU * BALL * if wide { BALL + 1.0 } else { BALL - 1.0 };
-                let want = TAU.mul_add(radius * 2.0 * half, 2.0 * end);
-                let got = measure::solid_surface_area(&topo, pin, 0.01).unwrap();
-                let what = format!("half {half}, wide {wide}, turned {turned}");
-                assert!((got - want).abs() < 1e-9 * want, "{what}: {got} for {want}");
-                // Asked about by itself, a face whose loop has the lesser part
-                // of its ball on the left is taken for that part.
-                if wide && turned {
-                    continue;
-                }
-                let ends = solid_faces(&topo, pin).unwrap();
-                for &face in &ends[1..] {
-                    let got = measure::face_area(&topo, face, 0.01).unwrap();
-                    assert!((got - end).abs() < 1e-9 * end, "{what}: {got} for {end}");
-                }
+    let walls = [
+        Wall::Straight,
+        Wall::Waist { seam: true },
+        Wall::Waist { seam: false },
+    ];
+    for wall in walls {
+        let told = wall != Wall::Waist { seam: false };
+        for (half, wide, turned) in [0.5, 1.5].iter().flat_map(|&half| {
+            [(false, false), (true, false), (false, true), (true, true)]
+                .map(|(wide, turned)| (half, wide, turned))
+        }) {
+            if turned && !told {
+                continue;
+            }
+            let mut topo = Topology::new();
+            let (body, side) = capped_body(&mut topo, wall, half, wide, turned);
+            let end = TAU * BALL * if wide { BALL + 1.0 } else { BALL - 1.0 };
+            let what = format!("{wall:?}, half {half}, wide {wide}, turned {turned}");
+            let faces = solid_faces(&topo, body).unwrap();
+            let own = measure::face_area(&topo, faces[0], 0.01).unwrap();
+            // Without a seam a waist is measured as the rest of its ring.
+            assert!(!told || (own - side).abs() < 1e-9 * side, "{what}: {own}");
+            let got = measure::solid_surface_area(&topo, body, 0.01).unwrap();
+            let want = 2.0f64.mul_add(end, own);
+            assert!((got - want).abs() < 1e-9 * want, "{what}: {got} for {want}");
+            // The mesher takes a loop with the lesser part of its ball on the
+            // left for that part, whatever its body says.
+            if !(wide && turned) {
+                let mesh = tessellate::tessellate_solid(&topo, body, 0.01).unwrap();
+                assert!(tessellate::is_watertight(&mesh), "{what}");
+            }
+            // Asked about by itself, a face whose loop has the lesser part of
+            // its ball on the left is taken for that part, and so is one whose
+            // side nothing tells.
+            if wide && (turned || !told) {
+                continue;
+            }
+            for &face in &faces[1..] {
+                let got = measure::face_area(&topo, face, 0.01).unwrap();
+                assert!((got - end).abs() < 1e-9 * end, "{what}: {got} for {end}");
             }
         }
     }
