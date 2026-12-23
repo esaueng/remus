@@ -10,6 +10,10 @@ use remus_math::curves::Circle3D;
 use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::tolerance::Tolerance;
 
+/// The least weight read, as a share of the largest: an arc's middle one is
+/// the cosine of half its turn, the outer ones being alike.
+const LEAST_WEIGHT: f64 = 1e-6;
+
 /// The circle `curve` stays on to the linear tolerance, over its whole span;
 /// `None` for a curve of another degree or of several spans, and for any
 /// other conic. The arc turns less than half way round.
@@ -19,8 +23,12 @@ pub(super) fn circle_of_span(curve: &NurbsCurve) -> Option<Circle3D> {
     };
     let knots = curve.knots();
     let clamped = knots.len() == 6 && knots[2] <= knots[0] && knots[5] <= knots[3];
+    // A common factor of the weights changes nothing, but their squares may
+    // vanish with it.
+    let most = w0.max(w1).max(w2);
+    let [w0, w1, w2] = [w0, w1, w2].map(|weight| weight / most);
     let least = w0.min(w1).min(w2);
-    if curve.degree() != 2 || !clamped || least <= 0.0 {
+    if curve.degree() != 2 || !clamped || least.is_nan() || least <= LEAST_WEIGHT {
         return None;
     }
     // Both ends are tangent to the circle, so its centre lies past the middle
@@ -119,5 +127,19 @@ mod tests {
         let straight = vec![poles[0], middle, poles[2]];
         let straight = NurbsCurve::new(2, round.knots().to_vec(), straight, weights).unwrap();
         assert!(circle_of_span(&straight).is_none());
+    }
+
+    #[test]
+    fn a_common_factor_of_the_weights_tells_nothing() {
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        for factor in [1e-300, 1e-170, 1e-80, 1.0, 1e80, 1e170, 1e300] {
+            for (squash, round) in [(1.0, true), (0.5, false)] {
+                let curve = arc(origin, 2.0, 1.2, squash, 1.0);
+                let weights = curve.weights().iter().map(|w| w * factor).collect();
+                let (knots, poles) = (curve.knots().to_vec(), curve.control_points().to_vec());
+                let curve = NurbsCurve::new(2, knots, poles, weights).unwrap();
+                assert_eq!(circle_of_span(&curve).is_some(), round, "{factor:e}");
+            }
+        }
     }
 }
