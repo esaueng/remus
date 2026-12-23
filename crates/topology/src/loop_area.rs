@@ -196,9 +196,16 @@ impl Sum {
     /// its readings agree to the loop's own tolerance, or as far as its
     /// numbers tell, and in halves elsewhere. A part whose weights are still
     /// uneven after all halvings counts for its chord, and may be off by as
-    /// much as anything between its poles.
+    /// much as anything between its poles. A straight span is its chord.
     fn along_span(&mut self, spline: &NurbsCurve, t0: f64, t1: f64) -> f64 {
         let mut weighed = Weighed::of(spline, 0.5 * (t0 + t1));
+        let to = spline.evaluate(t1);
+        if weighed.most <= 0.1 * self.slack((to - ORIGIN).length()) * weighed.longest {
+            let run = (to - self.last).length();
+            self.go_to(to);
+            self.doubt += weighed.most;
+            return run;
+        }
         let rule = gauss_kronrod_points(7);
         let mut left = vec![(t0, t1)];
         let most = self.halvings + MOST_HALVINGS;
@@ -229,8 +236,7 @@ impl Sum {
                 continue;
             }
             if !even {
-                run = weighed.longest;
-                doubt = 0.5 * run * run;
+                (run, doubt) = (weighed.longest, weighed.most);
             }
             self.go_to(spline.evaluate(end));
             self.twice += fine;
@@ -255,8 +261,9 @@ impl Sum {
 }
 
 /// How often one span of a spline is halved at most to read its area. An arc
-/// whose ends weigh a hundred million to one needs 14.
-const MOST_HALVINGS: usize = 64;
+/// whose ends weigh a hundred million to one needs 14; one whose middle
+/// outweighs its ends by as much needs 48.
+const MOST_HALVINGS: usize = 128;
 
 /// One knot span of a spline, for what its weights do there.
 struct Weighed<'a> {
@@ -267,6 +274,8 @@ struct Weighed<'a> {
     /// No less than its length: the span lies between its poles, and is no
     /// longer than the way along them.
     longest: f64,
+    /// No less than the area between any part of it and that part's chord.
+    most: f64,
     basis: Vec<f64>,
 }
 
@@ -285,13 +294,19 @@ impl<'a> Weighed<'a> {
             span,
             even: false,
             longest: f64::INFINITY,
+            most: f64::INFINITY,
             basis: vec![0.0; degree + 1],
         };
         let weights = weighed.weights();
         weighed.even = weighed.are_even(weights.iter().copied());
         if weights.iter().all(|&weight| weight > 0.0) {
-            let poles = spline.control_points()[span - degree..=span].windows(2);
-            weighed.longest = poles.map(|pair| (pair[1] - pair[0]).length()).sum();
+            let poles = &spline.control_points()[span - degree..=span];
+            let steps = poles.windows(2).map(|pair| (pair[1] - pair[0]).length());
+            weighed.longest = steps.sum();
+            // A curve `w` off a line at most and `l` long sweeps no more than
+            // `6 w l` about its start, twice its area, and never `l²`.
+            let off = 3.0 * width(poles);
+            weighed.most = off.min(0.5 * weighed.longest) * weighed.longest;
         }
         weighed
     }
@@ -328,6 +343,21 @@ impl<'a> Weighed<'a> {
         self.basis = basis;
         even
     }
+}
+
+/// How far points lie from the line through the first and the one farthest
+/// from it.
+fn width(points: &[Point3]) -> f64 {
+    let from = |p: &Point3| *p - points[0];
+    let farthest = points
+        .iter()
+        .map(from)
+        .max_by(|a, b| a.length_squared().total_cmp(&b.length_squared()));
+    let Some(Ok(along)) = farthest.map(Vec3::normalize) else {
+        return 0.0;
+    };
+    let off = points.iter().map(|p| from(p).cross(along).length());
+    off.fold(0.0, f64::max)
 }
 
 const ORIGIN: Point3 = Point3::new(0.0, 0.0, 0.0);
@@ -624,7 +654,7 @@ mod tests {
         let poles = vec![left, Point3::new(0.0, -1.0, 0.0), right];
         let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
         let over = Circle3D::new(ORIGIN, UP, 1.0).unwrap();
-        for heavy in [2.0_f64, 1e3, 1e6, 1e8, 1e20, 1e100, 1e300] {
+        for heavy in [2.0_f64, 1e3, 1e6, 1e8, 1e12, 1e20, 1e100, 1e300] {
             let weights = vec![1.0, heavy, 1.0];
             let arc = NurbsCurve::new(2, knots.clone(), poles.clone(), weights).unwrap();
             for back in [false, true] {
@@ -642,9 +672,64 @@ mod tests {
                 let off = (along - 0.5 * PI - below).abs();
                 assert!(off <= area.doubt, "{heavy}: {off} {}", area.doubt);
                 let told = area.turns_left_about(UP);
-                assert_eq!(told, (heavy < 1e9).then_some(!back), "{heavy}");
+                assert_eq!(told, (heavy < 1e15).then_some(!back), "{heavy}");
             }
         }
+    }
+
+    /// A straight spline is its chord however it is weighed: the side of a box,
+    /// and the many sides of a closed polygon, which take no halving at all.
+    #[test]
+    fn a_straight_spline_is_read_as_its_chord() {
+        let at = |x: f64, y: f64| Point3::new(x, y, 0.0);
+        let corners = [at(1.0, 0.0), at(1.0, 0.25), at(-1.0, 0.25), at(-1.0, 0.0)];
+        let side = |degree: usize, knots: Vec<f64>, weights: Vec<f64>| {
+            let step = 2.0 / f64::from(u32::try_from(weights.len() - 1).unwrap());
+            let poles = (0..weights.len()).scan(-1.0, |x, _| {
+                let here = *x;
+                *x += step;
+                Some(at(here, 0.0))
+            });
+            NurbsCurve::new(degree, knots, poles.collect(), weights).unwrap()
+        };
+        let clamped = |degree: usize| [vec![0.0; degree + 1], vec![1.0; degree + 1]].concat();
+        for bottom in [
+            side(2, clamped(2), vec![1.0, 3e11, 1.0]),
+            side(3, clamped(3), vec![1.0, 1e-9, 1e15, 1e3]),
+            side(1, vec![0.0, 0.0, 1e-9, 1.0, 1.0], vec![1.0, 1e8, 1.0]),
+        ] {
+            for back in [false, true] {
+                let mut topo = Topology::new();
+                let line = |a, b| {
+                    let poles = vec![a, b];
+                    let line = NurbsCurve::new(1, clamped(1), poles, vec![1.0; 2]).unwrap();
+                    (EdgeCurve::NurbsCurve(line), 0.0, 1.0)
+                };
+                let mut curves = vec![(EdgeCurve::NurbsCurve(bottom.clone()), 0.0, 1.0)];
+                curves.extend(corners.windows(2).map(|pair| line(pair[0], pair[1])));
+                let wire = looped(&mut topo, &curves, back);
+                let area = loop_area(&topo, wire).unwrap().unwrap();
+                let along = area.vector.dot(UP) * if back { -1.0 } else { 1.0 };
+                assert!((along - 0.5).abs() < 1e-12, "{along}");
+                assert!(area.doubt < 1e-6, "{}", area.doubt);
+                assert_eq!(area.turns_left_about(UP), Some(!back));
+            }
+        }
+        let sides = 512_u32;
+        let turn = |k: u32| 2.0 * PI * f64::from(k) / f64::from(sides);
+        let around = (0..=sides).map(|k| at(100.0 * turn(k).cos(), 100.0 * turn(k).sin()));
+        let weights = (0..=sides).map(|k| if k % 2 == 0 { 1.0 } else { 100.0 });
+        let mut knots: Vec<_> = (0..=sides).map(f64::from).collect();
+        knots.insert(0, 0.0);
+        knots.push(f64::from(sides));
+        let polygon = NurbsCurve::new(1, knots, around.collect(), weights.collect()).unwrap();
+        let mut sum = Sum::new();
+        sum.go_to(polygon.evaluate(0.0));
+        sum.along_spline(&polygon, 0.0, f64::from(sides));
+        assert_eq!(sum.halvings, 0);
+        let want = 0.5 * f64::from(sides) * 1e4 * turn(1).sin();
+        let area = sum.close();
+        assert!((area.vector.dot(UP) - want).abs() < 1e-6 && area.doubt < 1e-3);
     }
 
     /// An arc is halved only for its weights: where it lies far out, its spans
