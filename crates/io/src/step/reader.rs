@@ -8505,6 +8505,108 @@ impl<'a> StepBuilder<'a> {
                 self.topo.set_coedge_pcurve(coedge_id, pcurve)?;
                 self.topo.set_coedge_periodic_winding(coedge_id, winding)?;
             }
+            self.seat_seam_pcurves(face_id, &coedges)?;
+        }
+        Ok(())
+    }
+
+    /// Gives each use of a closed B-spline surface's seam the pcurve on its
+    /// own side, where the file's order gave it the other.
+    ///
+    /// A seam edge's two pcurves differ by the closed parameter's domain and
+    /// the standard does not say which use each is for. Both evaluate to the
+    /// edge, so only the loop tells: a use on the wrong side starts and ends
+    /// a whole domain away from its neighbours. The seams of one parameter
+    /// change sides together. A loop that does not join better is left as
+    /// the file has it.
+    fn seat_seam_pcurves(
+        &mut self,
+        face_id: remus_topology::face::FaceId,
+        coedges: &[CoedgeId],
+    ) -> Result<(), IoError> {
+        type Ends = (Point2, Point2);
+        let FaceSurface::Nurbs(nurbs) = self.topo.face(face_id)?.surface() else {
+            return Ok(());
+        };
+        let width = |(low, high): (f64, f64)| high - low;
+        let widths = (width(nurbs.domain_u()), width(nurbs.domain_v()));
+        let mut first_use = HashMap::new();
+        let mut pairs = Vec::new();
+        let mut ends = Vec::with_capacity(coedges.len());
+        for (index, &id) in coedges.iter().enumerate() {
+            let coedge = self.topo.coedge(id)?;
+            let Some(pcurve) = coedge.pcurve() else {
+                return Ok(());
+            };
+            ends.push((
+                pcurve.evaluate(pcurve.t_start()),
+                pcurve.evaluate(pcurve.t_end()),
+            ));
+            if let Some(first) = first_use.insert(coedge.edge(), index) {
+                pairs.push((first, index));
+            }
+        }
+        // Joints of the loop that jump between the sides of a seam.
+        let jumps = |ends: &[Ends]| {
+            (0..ends.len())
+                .filter(|&index| {
+                    let gap = ends[(index + 1) % ends.len()].0 - ends[index].1;
+                    gap.x().abs() > 0.25 * widths.0 || gap.y().abs() > 0.25 * widths.1
+                })
+                .count()
+        };
+        let mut fewest = jumps(&ends);
+        if pairs.is_empty() || fewest == 0 {
+            return Ok(());
+        }
+        // What each use would take, the other's pcurve run the use's own way,
+        // and the parameter its seam closes. Both ends of either are on the
+        // edge's vertices, so nothing is bound again.
+        let mut others = Vec::with_capacity(2 * pairs.len());
+        for (first, second) in pairs {
+            let turned = self.topo.coedge(coedges[first])?.is_forward()
+                != self.topo.coedge(coedges[second])?.is_forward();
+            let (start, end) = ends[second];
+            let apart = ends[first].0 - if turned { end } else { start };
+            let closes_u = apart.x().abs() / widths.0 > apart.y().abs() / widths.1;
+            others.push((closes_u, first, second, turned));
+            others.push((closes_u, second, first, turned));
+        }
+        let moves = |sides: (bool, bool), closes_u| if closes_u { sides.0 } else { sides.1 };
+        let mut best = None;
+        for sides in [(true, false), (false, true), (true, true)] {
+            let mut swapped = ends.clone();
+            for &(closes_u, index, other, turned) in &others {
+                if moves(sides, closes_u) {
+                    let (start, end) = ends[other];
+                    swapped[index] = if turned { (end, start) } else { (start, end) };
+                }
+            }
+            let left = jumps(&swapped);
+            if left < fewest {
+                fewest = left;
+                best = Some(sides);
+            }
+        }
+        if let Some(sides) = best {
+            let mut exchanged = Vec::with_capacity(others.len());
+            for (_, index, other, turned) in others
+                .into_iter()
+                .filter(|&(closes_u, ..)| moves(sides, closes_u))
+            {
+                let coedge = self.topo.coedge(coedges[other])?;
+                if let Some(pcurve) = coedge.pcurve() {
+                    let (mut from, mut to) = (pcurve.t_start(), pcurve.t_end());
+                    if turned {
+                        std::mem::swap(&mut from, &mut to);
+                    }
+                    let pcurve = PCurve::new(pcurve.curve().clone(), from, to);
+                    exchanged.push((coedges[index], pcurve));
+                }
+            }
+            for (coedge, pcurve) in exchanged {
+                self.topo.set_coedge_pcurve(coedge, pcurve)?;
+            }
         }
         Ok(())
     }
@@ -8734,8 +8836,15 @@ impl<'a> StepBuilder<'a> {
                 trace.retain(|at| surface.parallel_radius(at.y()).is_some_and(|r| r >= clear));
             }
             let trace = trace.as_deref();
-            let (start, end) =
-                lift_pcurve_endpoint_branches(surface, curve, pole.ends, trace, leaving);
+            let vertices = (start_point, end_point);
+            let forward = coedge.is_forward();
+            // The ends the file states for its trim, on whichever branch.
+            let stated = declared
+                .map(|(from, to)| (curve.evaluate(from), curve.evaluate(to)))
+                .or(declared_anchors);
+            let own = (curve, stated);
+            let ends = closed_spline_sides(surface, edge, vertices, forward, own, pole.ends);
+            let (start, end) = lift_pcurve_endpoint_branches(surface, curve, ends, trace, leaving);
             (start + pole.turned.0, end + pole.turned.1)
         };
         let (expected_start, expected_end) = expected_on(&curve, declared_range);
@@ -13407,6 +13516,235 @@ fn sphere_pole_branches(
     }
 }
 
+/// How far `surface` goes along `u`, or `v`, between two values of it, at the
+/// other parameter of `at`: the length of a polyline with enough points in
+/// each knot span to be zero only where the surface stays in place. Past
+/// `enough` it stops, with a length over that.
+fn spline_way(
+    surface: &NurbsSurface,
+    along_u: bool,
+    at: Point2,
+    (from, to): (f64, f64),
+    enough: f64,
+) -> f64 {
+    let (knots, degree) = if along_u {
+        (surface.knots_u(), surface.degree_u())
+    } else {
+        (surface.knots_v(), surface.degree_v())
+    };
+    let point = |value: f64| {
+        if along_u {
+            surface.evaluate(value, at.y())
+        } else {
+            surface.evaluate(at.x(), value)
+        }
+    };
+    let (mut length, mut last) = (0.0, (from, point(from)));
+    for &knot in knots.iter().filter(|&&knot| knot > from).chain([&to]) {
+        let (start, knot) = (last.0, knot.min(to));
+        if knot <= start {
+            continue;
+        }
+        for step in 1..=degree {
+            let next = (knot - start).mul_add(step as f64 / degree as f64, start);
+            let next = (next, point(next));
+            length += (next.1 - last.1).length();
+            if length > enough {
+                return length;
+            }
+            last = next;
+        }
+        last.0 = knot;
+    }
+    length
+}
+
+/// `principal` with each end on the seam of a closed B-spline surface moved
+/// to the side of the seam its use runs on.
+///
+/// Where the two ends of a parameter's domain meet in one curve, a vertex on
+/// it has a UV on each side and its projection gives either. The pcurve tells
+/// them apart where its ends are known, `stated` by the file's trim or those
+/// of a whole spline: whichever way it runs, each is on one side. Else the
+/// use's own edge does: next to the vertex it lies on one side. An edge that
+/// runs along the seam lies on both, and is taken on the side its pcurve
+/// starts. Where the whole domain is one point any value is the vertex's, and
+/// the pcurve's own or the edge's beside it is taken. An end off the seam, and
+/// any other surface, is unchanged.
+fn closed_spline_sides(
+    surface: &FaceSurface,
+    edge: &Edge,
+    (start, end): (Point3, Point3),
+    forward: bool,
+    (curve, stated): (&Curve2D, Option<(Point2, Point2)>),
+    principal: (Point2, Point2),
+) -> (Point2, Point2) {
+    /// The edge is looked at from `2⁻¹⁶` of its parameter off a vertex and
+    /// outward by doublings, to the other vertex.
+    const DEEPEST: i32 = 16;
+    /// Halvings of the step that left the seam, as many as a parameter has
+    /// digits: how far apart its two ends are does not tell whether the edge
+    /// went round the surface between them.
+    const HALVINGS: usize = 52;
+    let FaceSurface::Nurbs(nurbs) = surface else {
+        return principal;
+    };
+    let on = |uv: Point2, point: Point3| {
+        let scale = point.0.iter().fold(1.0_f64, |m, c| m.max(c.abs()));
+        let ball = Tolerance::new().linear + 128.0 * f64::EPSILON * scale;
+        (nurbs.evaluate(uv.x(), uv.y()) - point).length() <= ball
+    };
+    let domain = if matches!(edge.curve(), EdgeCurve::Line) {
+        Some((0.0, 1.0))
+    } else {
+        edge.strict_domain().ok()
+    };
+    // The edge's point a fraction of its length in from one end of the use.
+    let inward = |fraction: f64, at_start: bool| {
+        let (t0, t1) = domain?;
+        let from_first = at_start == forward;
+        let fraction = if from_first { fraction } else { 1.0 - fraction };
+        let (first, last) = if forward { (start, end) } else { (end, start) };
+        let point =
+            edge.curve()
+                .evaluate_with_endpoints((t1 - t0).mul_add(fraction, t0), first, last);
+        point
+            .0
+            .iter()
+            .all(|value| value.is_finite())
+            .then_some(point)
+    };
+    let whole = match curve {
+        Curve2D::Nurbs(spline) => {
+            let (from, to) = spline.domain();
+            Some((spline.evaluate(from), spline.evaluate(to)))
+        }
+        _ => None,
+    };
+    let reference = match (stated.or(whole), curve) {
+        (Some((from, _)), _) => from,
+        (None, Curve2D::Circle(circle)) => circle.center(),
+        (None, Curve2D::Ellipse(ellipse)) => ellipse.center(),
+        (None, Curve2D::Line(line)) => line.origin(),
+        (None, Curve2D::Nurbs(_)) => principal.0,
+    };
+    // The pcurve's ends at the use's start and at its end; at a closed edge's
+    // one vertex either may be.
+    let whole = whole
+        .filter(|&(from, to)| (on(from, start) && on(to, end)) || (on(to, start) && on(from, end)));
+    let own_ends = stated.or(whole).map(|(from, to)| {
+        let gap = |uv: Point2, vertex: Point3| (nurbs.evaluate(uv.x(), uv.y()) - vertex).length();
+        let along = gap(from, start) + gap(to, end);
+        let against = gap(to, start) + gap(from, end);
+        if along < against {
+            ((from, from), (to, to))
+        } else if against < along {
+            ((to, to), (from, from))
+        } else {
+            ((from, to), (to, from))
+        }
+    });
+    let side = |uv: Point2, vertex: Point3, at_start: bool| {
+        let mut uv = uv;
+        for (along_u, (low, high)) in [(true, nurbs.domain_u()), (false, nurbs.domain_v())] {
+            let place = |at: Point2, value: f64| {
+                if along_u {
+                    Point2::new(value, at.y())
+                } else {
+                    Point2::new(at.x(), value)
+                }
+            };
+            let across = |at: Point2| if along_u { at.x() } else { at.y() };
+            let on_seam =
+                |at: Point2, point: Point3| on(place(at, low), point) && on(place(at, high), point);
+            if !on_seam(uv, vertex) {
+                continue;
+            }
+            // The side a point next to the seam is on: the one the surface
+            // goes the shorter way to. Its parameter does not tell, it may
+            // move far where the surface does not, but the way to the side it
+            // is nearer to is measured first: it is most often the shorter
+            // one, and the other then ends as soon as it is longer.
+            let is_low = |at: Point2| {
+                let value = across(at);
+                let way =
+                    |range: (f64, f64), enough: f64| spline_way(nurbs, along_u, at, range, enough);
+                if value <= low || value >= high {
+                    value <= low
+                } else if value - low <= high - value {
+                    let below = way((low, value), f64::INFINITY);
+                    below <= way((value, high), below)
+                } else {
+                    let above = way((value, high), f64::INFINITY);
+                    way((low, value), above) <= above
+                }
+            };
+            let nearer = |at: Point2| if is_low(at) { low } else { high };
+            // No longer round than a ring as wide as the tolerance.
+            let ring = 4.0 * Tolerance::new().linear;
+            let to_point = on(place(uv, 0.5 * (low + high)), vertex)
+                && spline_way(nurbs, along_u, uv, (low, high), ring) <= ring;
+            let own = own_ends.and_then(|(first, last)| {
+                let (one, other) = if at_start { first } else { last };
+                let same = (across(one) - across(other)).abs() <= 0.0
+                    || (!to_point && is_low(one) == is_low(other));
+                same.then_some(one)
+            });
+            // The foot of the edge's point a fraction of its parameter in:
+            // `None` on the seam, and no entry where the projection ended
+            // elsewhere. A file may give its edge as the arc
+            // its surface only comes close to, so its foot is asked, not the
+            // point.
+            let beside = |fraction: f64| {
+                let point = inward(fraction, at_start)?;
+                let (u, v) = surface.project_point(point)?;
+                let foot = nurbs.evaluate(u, v);
+                let at = Point2::new(u, v);
+                ((foot - point).length() <= 0.1 * (point - vertex).length())
+                    .then(|| (!on_seam(at, foot)).then_some(at))
+            };
+            let mut outward = (0..=DEEPEST).rev().map(|depth| 0.5_f64.powi(depth));
+            let value = if to_point {
+                let beside_it = || outward.find_map(beside).flatten();
+                own.or_else(beside_it)
+                    .map_or_else(|| nearer(reference), across)
+            } else {
+                let along_edge = || {
+                    let mut within = 0.0;
+                    let (mut clear, mut found) = outward.find_map(|fraction| {
+                        let found = beside(fraction).flatten();
+                        if found.is_none() {
+                            within = fraction;
+                        }
+                        found.map(|at| (fraction, at))
+                    })?;
+                    // The edge may have gone round the surface since the last
+                    // point that was not clear of the seam.
+                    for _ in 0..HALVINGS {
+                        let middle = 0.5 * (within + clear);
+                        if middle <= within || middle >= clear {
+                            break;
+                        }
+                        if let Some(at) = beside(middle).flatten() {
+                            (clear, found) = (middle, at);
+                        } else {
+                            within = middle;
+                        }
+                    }
+                    Some(found)
+                };
+                nearer(own.or_else(along_edge).unwrap_or(reference))
+            };
+            uv = place(uv, value);
+        }
+        uv
+    };
+    (
+        side(principal.0, start, true),
+        side(principal.1, end, false),
+    )
+}
+
 /// Knot spans of each direction a step may cross before
 /// [`rectangle_control_net`] declines: a slow pcurve end's step spans one
 /// or two, and the net it builds grows with their count.
@@ -14528,18 +14866,30 @@ fn lift_onto_line(
     near_reference: Point2,
 ) -> Option<(Point2, Point2)> {
     use std::f64::consts::TAU;
-    /// Whole periods tried on each periodic axis.
+    /// Whole periods tried on each periodic axis, either side of the
+    /// principal lift and of the start nearest the reference: a use that
+    /// leaves a start two turns out ends a turn further still.
     const TURNS: i32 = 2;
     let tolerance = 1e-6 * near_reference.0.iter().fold(1.0_f64, |m, v| m.max(v.abs()));
     let on_line = |point: Point2| -> Vec<Point2> {
         let mut lifts = Vec::new();
-        let range = |periodic: bool| if periodic { -TURNS..=TURNS } else { 0..=0 };
-        for ku in range(periodic.0) {
-            for kv in range(periodic.1) {
-                let candidate = Point2::new(
-                    f64::from(ku).mul_add(TAU, point.x()),
-                    f64::from(kv).mul_add(TAU, point.y()),
-                );
+        let turns = |value: f64, near: f64, periodic: bool| -> Vec<f64> {
+            if !periodic {
+                return vec![0.0];
+            }
+            let base = ((near - value) / TAU).round();
+            let mut turns: Vec<f64> = (-TURNS..=TURNS)
+                .map(f64::from)
+                .flat_map(|turn| [turn, base + turn])
+                .collect();
+            turns.sort_by(f64::total_cmp);
+            turns.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+            turns
+        };
+        let across = turns(point.y(), near_reference.y(), periodic.1);
+        for ku in turns(point.x(), near_reference.x(), periodic.0) {
+            for &kv in &across {
+                let candidate = Point2::new(ku.mul_add(TAU, point.x()), kv.mul_add(TAU, point.y()));
                 if line.distance_to_point(candidate) <= tolerance {
                     lifts.push(candidate);
                 }
@@ -18283,6 +18633,304 @@ mod tests {
         assert_eq!(read(&open, &spline(there, along), None), (side, pole));
         assert_eq!(read(&open, &line, Some((0.0, 0.5 * length))), (side, pole));
         assert_eq!(read(&closed, &spline(side, there), None), (side, pole));
+    }
+
+    /// A vertex on the seam of a closed B-spline surface is taken on the side
+    /// its edge runs on, whichever of its ends it is and whichever way the
+    /// edge is used. An edge along the seam follows its pcurve. A vertex off
+    /// the seam, or where the surface closes to a point, stays.
+    #[test]
+    fn a_seam_vertex_is_taken_on_the_side_its_edge_runs_on() {
+        // A wall from a closed profile at z = 0 to `top` of its size at z = 1.
+        let wall = |degree, knots: Vec<f64>, profile: &[(f64, f64)], top: f64| {
+            let row = |&(x, y): &(f64, f64)| {
+                let up = Point3::new(top * x, top * y, 1.0);
+                vec![Point3::new(x, y, 0.0), up]
+            };
+            FaceSurface::Nurbs(
+                NurbsSurface::new(
+                    degree,
+                    1,
+                    knots,
+                    vec![0.0, 0.0, 1.0, 1.0],
+                    profile.iter().map(row).collect(),
+                    vec![vec![1.0; 2]; profile.len()],
+                )
+                .unwrap(),
+            )
+        };
+        let (left, right) = (-1.0, 1.0);
+        // A square, its seam in the middle of a side.
+        let tube = wall(
+            1,
+            vec![0.0, 0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.0],
+            &[
+                (right, 0.0),
+                (right, 1.0),
+                (left, 1.0),
+                (left, -1.0),
+                (right, -1.0),
+                (right, 0.0),
+            ],
+            1.0,
+        );
+        // A round profile of two cubics that closes to a point.
+        let cone = wall(
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0],
+            &[
+                (right, 0.0),
+                (right, 1.3),
+                (left, 1.3),
+                (left, 0.0),
+                (left, -1.3),
+                (right, -1.3),
+                (right, 0.0),
+            ],
+            0.0,
+        );
+        let mut topo = Topology::new();
+        let [a, b] = [0, 1].map(|_| {
+            topo.add_vertex(Vertex::new(
+                Point3::new(1.0, 0.0, 0.0),
+                Tolerance::new().linear,
+            ))
+        });
+        let edge = Edge::new(a, b, EdgeCurve::Line);
+        let starting_at =
+            |u: f64| Curve2D::Line(Line2D::new(Point2::new(u, 0.0), Vec2::new(0.0, 1.0)).unwrap());
+        let sides = |ends: (Point3, Point3), forward, curve: &Curve2D| {
+            let [start, end] = [ends.0, ends.1].map(|at| {
+                let (u, v) = tube.project_point(at).unwrap();
+                Point2::new(u, v)
+            });
+            let found =
+                closed_spline_sides(&tube, &edge, ends, forward, (curve, None), (start, end));
+            (found.0.x(), found.1.x())
+        };
+        let seam = Point3::new(1.0, 0.0, 0.0);
+        let near = |found: f64, expected: f64| (found - expected).abs() < 1e-12;
+        let polyline = |points: &[(f64, Point3)]| {
+            let (first, last) = (points[0].0, points[points.len() - 1].0);
+            let mut knots = vec![first];
+            knots.extend(points.iter().map(|point| point.0));
+            knots.push(last);
+            let poles = points.iter().map(|point| point.1).collect();
+            let weights = vec![1.0; points.len()];
+            let curve = remus_math::nurbs::NurbsCurve::new(1, knots, poles, weights);
+            EdgeCurve::NurbsCurve(curve.unwrap())
+        };
+        for (y, side) in [(0.5, 0.0), (-0.5, 1.0)] {
+            let off = Point3::new(1.0, y, 0.0);
+            let u = if y > 0.0 { 0.1 } else { 0.9 };
+            // The edge's own direction does not matter, nor does the pcurve.
+            for forward in [true, false] {
+                for start in [0.0, 1.0] {
+                    let curve = starting_at(start);
+                    let found = sides((seam, off), forward, &curve);
+                    assert!(near(found.0, side) && near(found.1, u), "{found:?}");
+                    let found = sides((off, seam), forward, &curve);
+                    assert!(near(found.0, u) && near(found.1, side), "{found:?}");
+                }
+            }
+        }
+        let up = Point3::new(1.0, 0.0, 1.0);
+        for start in [0.0, 1.0] {
+            let found = sides((seam, up), true, &starting_at(start));
+            assert!(near(found.0, start) && near(found.1, start), "{found:?}");
+        }
+        // An edge so short that only its other half is clear of the seam.
+        for (y, side) in [(1.2e-6, 0.0), (-1.2e-6, 1.0)] {
+            let off = Point3::new(1.0, y, 0.0);
+            for start in [0.0, 1.0] {
+                let curve = starting_at(start);
+                let found = sides((seam, off), true, &curve);
+                assert!(near(found.0, side), "{found:?}");
+                let found = sides((off, seam), true, &curve);
+                assert!(near(found.1, side), "{found:?}");
+            }
+        }
+        // The ends a file states for its trim are each on one side, whichever
+        // way the use runs, also of an edge that tells nothing: it is given
+        // no domain here. The vertex off the seam is at `u` 0.55.
+        let far = Point3::new(-1.0, -0.5, 0.0);
+        let mute = Edge::new(a, b, polyline(&[(0.0, seam), (1.0, far)]));
+        let curve = starting_at(0.55);
+        for side in [0.0, 1.0] {
+            let low = (Point2::new(1.0 - side, 0.0), Point2::new(0.55, 0.0));
+            let stated = (Point2::new(side, 0.0), Point2::new(0.55, 0.0));
+            for stated in [stated, (stated.1, stated.0)] {
+                let own = (&curve, Some(stated));
+                let found = closed_spline_sides(&tube, &mute, (seam, far), true, own, low);
+                assert!(near(found.0.x(), side), "{found:?}");
+                let low = (low.1, low.0);
+                let found = closed_spline_sides(&tube, &mute, (far, seam), true, own, low);
+                assert!(near(found.1.x(), side), "{found:?}");
+            }
+        }
+        // So are those of a spline from vertex to vertex.
+        for side in [0.0, 1.0] {
+            let ends = (Point2::new(side, 0.0), Point2::new(0.55, 0.0));
+            for poles in [vec![ends.0, ends.1], vec![ends.1, ends.0]] {
+                let knots = vec![0.0, 0.0, 1.0, 1.0];
+                let spline = remus_math::curves2d::NurbsCurve2D::new(1, knots, poles, vec![1.0; 2]);
+                let curve = Curve2D::Nurbs(spline.unwrap());
+                let principal = (Point2::new(1.0 - side, 0.0), ends.1);
+                let own = (&curve, None);
+                let found = closed_spline_sides(&tube, &mute, (seam, far), true, own, principal);
+                assert!(near(found.0.x(), side), "{found:?}");
+            }
+        }
+        // Edges that stay on the seam for a while, or not at all, and then go
+        // round the tube within a step of the search, to `u` 0.9.
+        let corner = |x, y| Point3::new(x, y, 0.0);
+        for (from, step) in [(0.07, 0.01), (0.0, 1e-6)] {
+            let at = |steps: f64| step * steps + from;
+            let mut points = vec![
+                (at(1.0), corner(right, 1.0)),
+                (at(2.0), corner(left, 1.0)),
+                (at(3.0), corner(left, -1.0)),
+                (at(4.0), corner(right, -1.0)),
+                (at(5.0), corner(right, -0.7)),
+                (1.0, corner(right, -0.5)),
+            ];
+            if from > 0.0 {
+                points.insert(0, (from, corner(right, 1e-8)));
+            }
+            points.insert(0, (0.0, seam));
+            let mut round = Edge::new(a, b, polyline(&points));
+            round.set_trim(Some((0.0, 1.0)));
+            for start in [0.0, 0.55, 1.0] {
+                let own = (&starting_at(start), None);
+                let ends = (seam, corner(right, -0.5));
+                let principal = (Point2::new(1.0, 0.0), Point2::new(0.9, 0.0));
+                let found = closed_spline_sides(&tube, &round, ends, true, own, principal);
+                assert!(
+                    near(found.0.x(), 0.0) && near(found.1.x(), 0.9),
+                    "{found:?}"
+                );
+            }
+        }
+        // One that is back beside the seam after a turn between two samples,
+        // 7e-7 apart: how short the step is does not tell what it passed.
+        let mut turn = Edge::new(
+            a,
+            b,
+            polyline(&[
+                (0.0, seam),
+                (2.0_f64.powi(-16), corner(right, 1e-8)),
+                (1.7e-5, corner(right, 1.0)),
+                (2.0e-5, corner(left, 1.0)),
+                (2.3e-5, corner(left, -1.0)),
+                (2.5e-5, corner(right, -1.0)),
+                (3.0e-5, corner(right, -7e-7)),
+                (1.0, corner(right, -5e-7)),
+            ]),
+        );
+        turn.set_trim(Some((0.0, 1.0)));
+        for start in [0.0, 1.0] {
+            let own = (&starting_at(start), None);
+            let ends = (seam, corner(right, -5e-7));
+            let principal = (Point2::new(1.0, 0.0), Point2::new(1.0 - 1e-7, 0.0));
+            let found = closed_spline_sides(&tube, &turn, ends, true, own, principal);
+            assert!(near(found.0.x(), 0.0), "{found:?}");
+        }
+        // Once round, from the seam to the seam: a trim's two ends are on
+        // both sides, and only the edge says which one the use starts on.
+        let mut ring = Edge::new(
+            a,
+            a,
+            polyline(&[
+                (0.0, seam),
+                (0.2, corner(right, 1.0)),
+                (0.4, corner(left, 1.0)),
+                (0.6, corner(left, -1.0)),
+                (0.8, corner(right, -1.0)),
+                (1.0, seam),
+            ]),
+        );
+        ring.set_trim(Some((0.0, 1.0)));
+        for (forward, start) in [(true, 0.0), (false, 1.0)] {
+            let (low, high) = (Point2::new(0.0, 0.0), Point2::new(1.0, 0.0));
+            for stated in [(low, high), (high, low)] {
+                let own = (&starting_at(0.0), Some(stated));
+                let found =
+                    closed_spline_sides(&tube, &ring, (seam, seam), forward, own, (low, low));
+                assert!(
+                    near(found.0.x(), start) && near(found.1.x(), 1.0 - start),
+                    "{found:?}"
+                );
+            }
+        }
+        // A tube whose parameter goes most of the way in 1e-8 beside the
+        // seam, on the side the edge leaves it: the way counts, not the
+        // number.
+        for (slow_first, y) in [(true, 0.5), (false, -0.5)] {
+            let mut profile = vec![
+                (right, 0.0),
+                (right, 1.0),
+                (left, 1.0),
+                (left, -1.0),
+                (right, -1.0),
+                (right, 0.0),
+            ];
+            let mut knots = if slow_first {
+                profile.insert(1, (right, 1e-8));
+                vec![0.0, 0.6, 0.7, 0.8, 0.9, 0.95, 1.0]
+            } else {
+                profile.insert(5, (right, -1e-8));
+                vec![0.0, 0.05, 0.1, 0.2, 0.3, 0.4, 1.0]
+            };
+            knots.insert(0, 0.0);
+            knots.push(1.0);
+            let slow = wall(1, knots, &profile, 1.0);
+            let off = corner(right, y);
+            let (u, v) = slow.project_point(off).unwrap();
+            let side = if y > 0.0 { 0.0 } else { 1.0 };
+            for start in [0.0, 1.0] {
+                let principal = (Point2::new(1.0 - side, 0.0), Point2::new(u, v));
+                let own = (&starting_at(start), None);
+                let found = closed_spline_sides(&slow, &edge, (seam, off), true, own, principal);
+                assert!(near(found.0.x(), side), "{slow_first} {y} {found:?}");
+            }
+        }
+        // Also where the wall only comes close to the edge: one that bulges
+        // 1e-5 out of it between its ends.
+        let bulge = remus_math::nurbs::NurbsCurve::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![seam, Point3::new(1.0 + 2e-5, 0.0, 0.5), up],
+            vec![1.0; 3],
+        )
+        .unwrap();
+        let mut bulged = Edge::new(a, b, EdgeCurve::NurbsCurve(bulge));
+        bulged.set_trim(Some((0.0, 1.0)));
+        for start in [0.0, 1.0] {
+            let curve = starting_at(start);
+            let principal = (Point2::new(0.0, 0.0), Point2::new(1.0, 1.0));
+            let found =
+                closed_spline_sides(&tube, &bulged, (seam, up), true, (&curve, None), principal);
+            assert!(
+                near(found.0.x(), start) && near(found.1.x(), start),
+                "{found:?}"
+            );
+        }
+        // To the point the surface closes to, whose `u` is any: up the side
+        // across from the seam, and up the seam.
+        let point = Point3::new(0.0, 0.0, 1.0);
+        for start in [0.0, 1.0] {
+            for (foot, u, expected) in [(left, 0.5, 0.5), (right, 0.0, start)] {
+                let ends = (Point3::new(foot, 0.0, 0.0), point);
+                let principal = (Point2::new(u, 0.0), Point2::new(0.3, 1.0));
+                let curve = starting_at(start);
+                let found =
+                    closed_spline_sides(&cone, &edge, ends, true, (&curve, None), principal);
+                assert!(
+                    near(found.0.x(), expected) && near(found.1.x(), expected),
+                    "{found:?}"
+                );
+            }
+        }
     }
 
     /// A pcurve end held to its vertex in model space: on a sheet whose `u`
