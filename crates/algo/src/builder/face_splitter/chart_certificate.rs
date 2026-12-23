@@ -496,6 +496,17 @@ impl ChartMap {
         [v.dot(axes[0]), v.dot(axes[1]), v.dot(axes[2])]
     }
 
+    /// The most a step in the chart next to `p` may be longer on the body.
+    fn stretch(&self, p: Point3) -> f64 {
+        let l = self.local(p);
+        let round = l[0].hypot(l[1]);
+        match self {
+            Self::Plane { .. } => 1.0,
+            Self::Cylinder { .. } | Self::Cone { .. } => round.max(1.0),
+            Self::Torus { major, .. } => round.max((round - major).hypot(l[2])),
+        }
+    }
+
     /// Raw chart point (angles in `(−π, π]`) of a local point.
     fn chart_raw(&self, l: [f64; 3]) -> Option<(f64, f64)> {
         let out = match self {
@@ -1178,9 +1189,113 @@ fn usable(
 /// A piece's spans and how its curve ends miss its nodes.
 struct PieceSpans {
     spans: Vec<Span>,
-    /// Chart distance from the curve's start (end) to node_a (node_b).
+    /// Chart distance from the curve's start (end) to node_a (node_b), or the
+    /// furthest the stretch left out there comes from it.
     d_a: f64,
     d_b: f64,
+    /// Points whose hull holds what was left out at node_a (node_b).
+    cut: [Vec<Point2>; 2],
+}
+
+/// The share of the distance within which two points are one node that a span
+/// at a piece's end may stay within, from that end, to be left out.
+///
+/// A piece may end just past a knot, where another curve met it to rounding:
+/// that other curve then ends as near the knot as the node, and no refinement
+/// tells it from the two spans the knot parts. Whatever the stretch left out
+/// meets besides, it meets at the node. That holds for a length on the body
+/// alone: an angle that small is a long way round a wide cylinder.
+const LEFT_OUT_SHARE: f64 = 0.05;
+
+/// What a piece leaves out at one end.
+struct LeftOut {
+    spans: usize,
+    /// How far the piece strays from its node there.
+    miss: f64,
+    /// Points whose hull holds what is left out.
+    cut: Vec<Point2>,
+}
+
+/// The spans at one end of a piece, at most `most`, that stay within
+/// [`LEFT_OUT_SHARE`] of `cfg.merge` of that end.
+fn left_out_at(
+    piece: &PieceSpans,
+    at_start: bool,
+    node: Point2,
+    cfg: &CertConfig,
+    most: usize,
+) -> LeftOut {
+    let last = piece.spans.len() - 1;
+    let (miss, tip) = if at_start {
+        (piece.d_a, piece.spans[0].geom.start())
+    } else {
+        (piece.d_b, piece.spans[last].geom.end())
+    };
+    let mut out = LeftOut {
+        spans: 0,
+        miss,
+        cut: Vec::new(),
+    };
+    let near = |p: &[f64; 3]| {
+        let d = [p[0] - tip[0], p[1] - tip[1], p[2] - tip[2]];
+        d[0].hypot(d[1]).hypot(d[2]) < LEFT_OUT_SHARE * cfg.merge
+    };
+    while out.spans < most {
+        let k = if at_start {
+            out.spans
+        } else {
+            last - out.spans
+        };
+        let span = &piece.spans[k];
+        let within = span.geom.hull().is_some_and(|hull| hull.iter().all(near));
+        let (true, Some(hull)) = (within, quad(span.s, span.e, span.cone)) else {
+            break;
+        };
+        let far = hull
+            .iter()
+            .map(|p| (*p - node).length())
+            .fold(out.miss, f64::max);
+        if far.partial_cmp(&cfg.mismatch_cap) != Some(Ordering::Less) {
+            break;
+        }
+        out.miss = far;
+        out.cut.extend(hull);
+        out.spans += 1;
+    }
+    out
+}
+
+/// The pieces less what they leave out at their ends; `None` when that is
+/// nothing.
+fn trimmed_pieces(
+    whole: &[PieceSpans],
+    edges: &[GraphEdge],
+    nodes: &[Node],
+    cfg: &CertConfig,
+) -> Option<Vec<PieceSpans>> {
+    let ends: Vec<_> = whole
+        .iter()
+        .zip(edges)
+        .map(|(piece, edge)| {
+            // A piece closing on one node keeps three spans.
+            let least = if edge.node_a == edge.node_b { 3 } else { 1 };
+            let spare = piece.spans.len().saturating_sub(least);
+            let a = left_out_at(piece, true, nodes[edge.node_a].uv, cfg, spare);
+            let spare = spare - a.spans;
+            let b = left_out_at(piece, false, nodes[edge.node_b].uv, cfg, spare);
+            (a, b)
+        })
+        .collect();
+    if ends.iter().all(|(a, b)| a.spans + b.spans == 0) {
+        return None;
+    }
+    let trim = |(piece, (a, b)): (&PieceSpans, (LeftOut, LeftOut))| PieceSpans {
+        spans: piece.spans[a.spans..piece.spans.len() - b.spans].to_vec(),
+        d_a: a.miss,
+        d_b: b.miss,
+        cut: [a.cut, b.cut],
+    };
+    Some(whole.iter().zip(ends).map(trim).collect())
 }
 
 /// Settings of one certificate.
@@ -1189,6 +1304,8 @@ pub(super) struct CertConfig {
     pub(super) mismatch_cap: f64,
     /// Largest node ball radius.
     pub(super) ball_cap: f64,
+    /// The distance on the body within which two points are one node.
+    pub(super) merge: f64,
 }
 
 /// A certified piece: its polyline and leaving angles.
@@ -1293,9 +1410,11 @@ impl Ctx<'_> {
         let (a, b) = self.poly_ends(i, k);
         if k == 0 {
             pts.push(a);
+            pts.extend_from_slice(&self.pieces[i].cut[0]);
         }
         if k == self.last(i) {
             pts.push(b);
+            pts.extend_from_slice(&self.pieces[i].cut[1]);
         }
         Some(convex_hull(pts))
     }
@@ -1335,6 +1454,18 @@ impl Ctx<'_> {
                 let ball = sa.1.max(sb.1) * (1.0 + 1.0 / beta.sin());
                 if !(ball <= self.cfg.ball_cap && sa.2 > ball && sb.2 > ball) {
                     return false;
+                }
+                // The ball may hold a crossing of the two besides the node.
+                // Where one of them has left a stretch out, that is let pass
+                // only as one point with the node on the body too.
+                let leaves_out = |(i, _, leaving): (usize, usize, bool)| {
+                    !self.pieces[i].cut[usize::from(!leaving)].is_empty()
+                };
+                if leaves_out(a) || leaves_out(b) {
+                    let reach = ball * self.map.stretch(self.nodes[node].p3);
+                    if reach.partial_cmp(&self.cfg.merge) != Some(Ordering::Less) {
+                        return false;
+                    }
                 }
                 self.max_ball = self.max_ball.max(ball);
                 true
@@ -1407,8 +1538,9 @@ fn quad(s: Point2, e: Point2, cone: (f64, f64)) -> Option<Vec<Point2>> {
 ///
 /// Returns each piece's certified polyline and leaving angles, and every
 /// span's enclosure; `None` when the exact curves cannot be proven to meet
-/// only at nodes within the budget.
-#[allow(clippy::too_many_lines)]
+/// only at nodes within the budget. What a piece leaves out at an end moves it
+/// off its node, which two curves leaving the node side by side may not bear:
+/// where the pieces do not certify without it, they are read whole.
 pub(super) fn certify(
     map: &ChartMap,
     edges: &[GraphEdge],
@@ -1419,7 +1551,6 @@ pub(super) fn certify(
     certify_with_pair_budget(map, edges, nodes, cfg, &mut pairs_left)
 }
 
-#[allow(clippy::too_many_lines)]
 fn certify_with_pair_budget(
     map: &ChartMap,
     edges: &[GraphEdge],
@@ -1427,6 +1558,21 @@ fn certify_with_pair_budget(
     cfg: &CertConfig,
     pairs_left: &mut usize,
 ) -> Option<Certificate> {
+    let whole = whole_pieces(map, edges, nodes, cfg)?;
+    // Either reading may spend the whole budget on what it cannot tell apart.
+    let mut own = *pairs_left;
+    trimmed_pieces(&whole, edges, nodes, cfg)
+        .and_then(|trimmed| certify_pieces(map, edges, nodes, cfg, trimmed, &mut own))
+        .or_else(|| certify_pieces(map, edges, nodes, cfg, whole, pairs_left))
+}
+
+/// Every piece's spans, lifted into the chart from its first node.
+fn whole_pieces(
+    map: &ChartMap,
+    edges: &[GraphEdge],
+    nodes: &[Node],
+    cfg: &CertConfig,
+) -> Option<Vec<PieceSpans>> {
     let mut cache = BezierCache::default();
     let mut pieces = Vec::with_capacity(edges.len());
     let mut total = 0usize;
@@ -1453,7 +1599,6 @@ fn certify_with_pair_budget(
         let na = nodes[e.node_a].uv;
         let nb = nodes[e.node_b].uv;
         let start = map.unwrap_near(map.chart_raw(geoms[0].0.start())?, na);
-        let d_a = (start - na).length();
         let mut spans = Vec::with_capacity(geoms.len());
         let mut cur = start;
         for (g, depth, cone) in geoms {
@@ -1467,7 +1612,7 @@ fn certify_with_pair_budget(
             });
             cur = end;
         }
-        let d_b = (cur - nb).length();
+        let (d_a, d_b) = ((start - na).length(), (cur - nb).length());
         if !(d_a <= cfg.mismatch_cap && d_b <= cfg.mismatch_cap) {
             log::debug!("chart_certificate: curve ends miss their nodes");
             decline!();
@@ -1476,11 +1621,26 @@ fn certify_with_pair_budget(
         if total > MAX_SPANS {
             decline!();
         }
-        pieces.push(PieceSpans { spans, d_a, d_b });
+        pieces.push(PieceSpans {
+            spans,
+            d_a,
+            d_b,
+            cut: [Vec::new(), Vec::new()],
+        });
     }
-    if total > MAX_SPANS {
-        decline!();
-    }
+    Some(pieces)
+}
+
+/// Certify `pieces`, one of each of `edges`, bisecting spans that conflict.
+#[allow(clippy::too_many_lines)]
+fn certify_pieces(
+    map: &ChartMap,
+    edges: &[GraphEdge],
+    nodes: &[Node],
+    cfg: &CertConfig,
+    pieces: Vec<PieceSpans>,
+    pairs_left: &mut usize,
+) -> Option<Certificate> {
     let scale = nodes
         .iter()
         .map(|n| n.uv.x().abs().max(n.uv.y().abs()))

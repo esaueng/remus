@@ -1016,6 +1016,7 @@ fn partition_admitted(
         cert: CertConfig {
             mismatch_cap,
             ball_cap: 100.0 * mismatch_cap,
+            merge,
         },
         min_clearance: interior_clearance(tol) / floor,
     };
