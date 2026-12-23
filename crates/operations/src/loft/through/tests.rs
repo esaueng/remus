@@ -281,15 +281,20 @@ fn repeated_sections_are_an_extrusion_even_with_a_rational_rim() {
         FaceSurface::Plane { normal: Z, d: 9.0 },
     )));
     let solid = loft_through(&mut topo, &sections).unwrap();
-    for wall in bands(&topo, solid) {
-        for u in [0.0, 0.35, 0.7, 1.0] {
-            for v in [0.0, 0.13, 0.3, 0.75, 1.0] {
-                let p = wall.evaluate(u, v);
-                assert!((p.x().hypot(p.y()) - 3.0).abs() < 1e-10);
-                assert!(wall.normal(u, v).unwrap().dot(Z).abs() < 1e-10);
-            }
+    // One cylinder from the first height to the last, however each rim is cut.
+    let mut walls = 0;
+    for id in solid_faces(&topo, solid).unwrap() {
+        let surface = topo.face(id).unwrap().surface();
+        if let FaceSurface::Cylinder(c) = surface {
+            walls += 1;
+            assert!((c.radius() - 3.0).abs() < 1e-10);
+            assert!(c.origin().x().hypot(c.origin().y()) < 1e-10);
+            assert!(c.axis().cross(Z).length() < 1e-12);
+        } else {
+            assert!(matches!(surface, FaceSurface::Plane { .. }), "{surface:?}");
         }
     }
+    assert_eq!(walls, 1);
     check(&topo, solid, 81.0 * PI);
 }
 
