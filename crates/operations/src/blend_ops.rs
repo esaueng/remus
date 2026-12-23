@@ -4340,10 +4340,10 @@ fn chamfer_v2_normalized(
     ) {
         return Err(refusal);
     }
-    // The additive cutter routes qualify cavity-free bodies. The outline
-    // chamfer proves its clearance from every face, a cavity's included.
+    // The additive cutter routes qualify cavity-free bodies. The section
+    // chamfers prove their clearance from every face, a cavity's included.
     if has_cavity_shells(topo, solid)? {
-        return outline_chamfer(topo, solid, edges, d1, d2).or(Err(refusal));
+        return section_chamfer(topo, solid, edges, d1, d2).or(Err(refusal));
     }
     match transactional(topo, |t| {
         chamfer_by_feature(t, solid, edges, d1, d2)?.ok_or_else(|| OperationsError::Unsupported {
@@ -4376,38 +4376,58 @@ fn chamfer_v2_normalized(
             Err(error) => log::debug!("analytic chamfer cutter refused: {error}"),
         }
     }
-    outline_chamfer(topo, solid, edges, d1, d2).or(Err(refusal))
+    section_chamfer(topo, solid, edges, d1, d2).or(Err(refusal))
 }
 
-/// The chamfer along whole smooth outlines ([`crate::chamfer::outline_rim`])
-/// under the guards every engine's result passes.
-pub(crate) fn outline_chamfer(
+/// The chamfers worked out in closed form from the body's own section: along
+/// whole smooth outlines ([`crate::chamfer::outline_rim`]), else along edges
+/// with one constant section each
+/// ([`crate::fillet::section_round::section_chamfer`]). Either is under the
+/// guards every engine's result passes.
+pub(crate) fn section_chamfer(
     topo: &mut Topology,
     solid: SolidId,
     edges: &[EdgeId],
     d1: f64,
     d2: f64,
 ) -> Result<BlendResult, OperationsError> {
-    // A cancelled or spent run gets no further attempt.
-    remus_blend::governor::checkpoint()?;
+    type Attempt = fn(&mut Topology, SolidId, &[EdgeId], (f64, f64)) -> Option<BlendResult>;
     let edges = dedup_seed_edges(edges);
-    transactional(topo, |topo| {
-        let result = crate::chamfer::outline_rim::try_chamfer(topo, solid, &edges, (d1, d2))
-            .ok_or_else(|| OperationsError::Unsupported {
-                operation: "chamfer",
-                reason: "the edges are no smooth outline of a cap with walls square to it".into(),
-            })?;
-        reject_open_shell(topo, result.solid)?;
-        validate_complete_blend(
-            topo,
-            "chamfer",
-            solid,
-            &result,
-            &result.succeeded,
-            BlendSize::Chamfer { d1, d2 },
-        )?;
-        Ok(result)
-    })
+    let attempts: [Attempt; 2] = [
+        crate::chamfer::outline_rim::try_chamfer,
+        crate::fillet::section_round::section_chamfer,
+    ];
+    let mut refusal = OperationsError::Unsupported {
+        operation: "chamfer",
+        reason: "the edges are no smooth outline of a cap with walls square to it, and have no \
+                 constant section that holds the cut"
+            .into(),
+    };
+    for attempt in attempts {
+        // A cancelled or spent run gets no further attempt.
+        remus_blend::governor::checkpoint()?;
+        let made = transactional(topo, |topo| {
+            let Some(result) = attempt(topo, solid, &edges, (d1, d2)) else {
+                return Ok(None);
+            };
+            reject_open_shell(topo, result.solid)?;
+            validate_complete_blend(
+                topo,
+                "chamfer",
+                solid,
+                &result,
+                &result.succeeded,
+                BlendSize::Chamfer { d1, d2 },
+            )?;
+            Ok(Some(result))
+        });
+        match made {
+            Ok(Some(result)) => return Ok(result),
+            Ok(None) => {}
+            Err(error) => refusal = error,
+        }
+    }
+    Err(refusal)
 }
 
 /// Chamfer a chain of edges with equal setback on both faces.

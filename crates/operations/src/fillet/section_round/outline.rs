@@ -217,6 +217,18 @@ impl Piece {
         }
     }
 
+    /// How far along its carrier the piece first comes `span` away from where
+    /// it starts, measured straight; `None` where a circle never does.
+    pub(super) fn reach(&self, span: f64) -> Option<f64> {
+        match *self {
+            Self::Segment { .. } => Some(span),
+            Self::Arc { radius, .. } => {
+                let half = 0.5 * span / radius;
+                (half < 1.0 - LEAST_CROSSING).then(|| 2.0 * radius * half.asin())
+            }
+        }
+    }
+
     /// The same points walked the other way.
     pub(super) fn reversed(&self) -> Self {
         match *self {

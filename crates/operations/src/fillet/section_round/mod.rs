@@ -1,4 +1,4 @@
-//! Rounds of a constant section, planned as plane geometry.
+//! Rounds and chamfers of a constant section, planned as plane geometry.
 //!
 //! Along a straight edge between planes and cylinders that run with it, and
 //! round a whole circle between surfaces about its axis, a rolling ball never
@@ -13,10 +13,15 @@
 //! declines, and the engines' own refusal stands, unless every edge named
 //! has such a section, a ball fits each, every face the rounds touch is
 //! known exactly, and nothing else of the body is within reach.
+//!
+//! A chamfer's section is simpler still, one straight cut ([`cut`]), and is
+//! proved clear and built the same way ([`section_chamfer`]). It too comes
+//! last, after every chamfer engine.
 
 mod apply;
 mod body;
 mod clear;
+mod cut;
 mod outline;
 mod plan;
 
@@ -24,6 +29,7 @@ use remus_blend::{BlendEngine, BlendResult};
 use remus_math::tolerance::Tolerance;
 use remus_topology::Topology;
 use remus_topology::edge::EdgeId;
+use remus_topology::face::FaceSurface;
 use remus_topology::solid::SolidId;
 
 use body::Body;
@@ -62,6 +68,62 @@ pub fn section_round(
         is_partial: false,
         skipped: Vec::new(),
         engine: BlendEngine::RollingBall,
+        face_origins: Some(built.origins),
+    })
+}
+
+/// Chamfer `edges`, each a straight edge or a whole circle of one section,
+/// at the straight distances `spans` from the edge along its two faces, in
+/// the order the body lists them ([`cut`]).
+///
+/// A circle between a plane and a cylinder is left to the engines that own
+/// such rims, whose refusals say why it does not fit. `None` when the section
+/// cannot be read or the cut does not fit it; the caller owns the transaction
+/// and every check of the result.
+pub fn section_chamfer(
+    topo: &mut Topology,
+    solid: SolidId,
+    edges: &[EdgeId],
+    spans: (f64, f64),
+) -> Option<BlendResult> {
+    let linear = Tolerance::new().linear;
+    let spans = [spans.0, spans.1];
+    spans
+        .iter()
+        .all(|&span| span > 10.0 * linear)
+        .then_some(())?;
+    let planned = {
+        let body = Body::about(topo, solid, *edges.first()?, linear)?;
+        let cuts = Planner {
+            section: &body,
+            named: edges,
+            radius: spans[0].max(spans[1]),
+            linear,
+        }
+        .cuts(spans)?;
+        for cut in &cuts {
+            if matches!(body.stand, body::Stand::Turned { .. }) {
+                let plain = cut.supports.map(|face| {
+                    topo.face(face).map(|face| match face.surface() {
+                        FaceSurface::Plane { .. } => 1,
+                        FaceSurface::Cylinder(_) => 2,
+                        _ => 0,
+                    })
+                });
+                (!matches!(plain, [Ok(1), Ok(2)] | [Ok(2), Ok(1)])).then_some(())?;
+            }
+            clear::proven(&body, solid, cut)?;
+        }
+        apply::Planned::new(&body, cuts)?
+    };
+    let built = apply::built(topo, solid, planned)?;
+    Some(BlendResult {
+        solid: built.solid,
+        succeeded: edges.to_vec(),
+        failed: Vec::new(),
+        is_partial: false,
+        skipped: Vec::new(),
+        engine: BlendEngine::AnalyticCut,
         face_origins: Some(built.origins),
     })
 }
