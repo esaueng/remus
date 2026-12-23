@@ -3143,24 +3143,30 @@ fn revolve_impl(
         has_pole || axis_corners == AxisCorners::Shared
     };
     let holds_sphere = has_curve && holds_sphere_meridian(topo, face, axis_origin, axis_direction)?;
-    let collapses = |topo: &Topology, normal: Vec3| -> Result<bool, crate::OperationsError> {
-        Ok(holds_sphere
-            || (shares && meets_axis_on_one_side(topo, face, &samples, normal, axis_origin, axis)?))
-    };
+    let collapses = holds_sphere
+        || (shares
+            && meets_axis_on_one_side(topo, face, &samples, input_normal, axis_origin, axis)?);
 
     // The end caps are flat only where one plane holds every edge of every
     // wire within what the edge states, whatever surface carries the profile
-    // (a sphere patch on a planar ring has flat ends).
-    let cap = if is_full {
+    // (a sphere patch on a planar ring has flat ends). That plane may lean far
+    // from the profile's own on a narrow loose one, so it answers for the caps
+    // alone: which side of the axis the profile is on, how its wires wind and
+    // whether its corners on the axis stay one are read in its own.
+    let flat_cap = if is_full {
         None
     } else {
         let line = (axis_origin, axis);
-        meridian::flat_cap(topo, &wire_ids, input_normal, line, |normal| {
-            Ok(collapses(topo, normal)?.then_some(angle))
-        })?
+        let turn = collapses.then_some(angle);
+        match meridian::flat_cap(topo, &wire_ids, input_normal, line, turn)? {
+            Some((normal, point)) => {
+                let area = meridian::signed_area(topo, oriented, normal)?;
+                let normal = if area.value < 0.0 { -normal } else { normal };
+                Some((normal, point))
+            }
+            None => None,
+        }
     };
-    let input_normal = cap.map_or(input_normal, |(normal, _)| normal);
-    let flat_cap = cap.map(|(_, point)| point);
     if !is_full && flat_cap.is_none() {
         if !inner_wire_ids.is_empty() {
             return Err(crate::OperationsError::InvalidInput {
@@ -3198,14 +3204,11 @@ fn revolve_impl(
     } else {
         profile_chart_is_ccw(topo, oriented, &samples, axis_origin, axis)?.unwrap_or(false)
     };
-    let input_normal = if flip_traversal {
-        -input_normal
-    } else {
-        input_normal
-    };
+    let along = if flip_traversal { -1.0 } else { 1.0 };
+    let input_normal = input_normal * along;
+    let flat_cap = flat_cap.map(|(normal, point)| (normal * along, point));
 
-    let collapse_axis =
-        holds_sphere || ((is_full || flat_cap.is_some()) && collapses(topo, input_normal)?);
+    let collapse_axis = holds_sphere || ((is_full || flat_cap.is_some()) && collapses);
     let (num_segs, seg_angle) = arc_segmentation(angle);
     let num_boundaries = if is_full { num_segs } else { num_segs + 1 };
 
@@ -3576,8 +3579,8 @@ fn revolve_impl(
             bottom_inner_wires.push(topo.add_wire(iw));
         }
 
-        let bottom_normal = -input_normal;
-        let fid = if let Some(point) = flat_cap {
+        let bottom_normal = -flat_cap.map_or(input_normal, |(normal, _)| normal);
+        let fid = if let Some((_, point)) = flat_cap {
             let wire = Wire::new(reversed_edges, true).map_err(crate::OperationsError::Topology)?;
             let wid = topo.add_wire(wire);
             let bottom_d = dot_normal_point(bottom_normal, point);
@@ -3757,9 +3760,10 @@ fn revolve_impl(
             top_inner_wires.push(topo.add_wire(iw));
         }
 
-        let rotated_normal = rotate_vec(input_normal, axis, angle);
+        let cap_normal = flat_cap.map_or(input_normal, |(normal, _)| normal);
+        let rotated_normal = rotate_vec(cap_normal, axis, angle);
 
-        let fid = if let Some(point) = flat_cap {
+        let fid = if let Some((_, point)) = flat_cap {
             let top_pos = rotate_point(point, axis_origin, axis, angle);
             let top_d = dot_normal_point(rotated_normal, top_pos);
             topo.add_face(Face::new(

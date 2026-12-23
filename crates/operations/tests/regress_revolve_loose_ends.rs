@@ -1011,6 +1011,117 @@ fn a_tight_holed_profile_keeps_flat_caps_beside_the_axis() {
     }
 }
 
+/// A strip 0.02 wide beside the axis whose corners stray 0.08 from the plane
+/// it is given on, with edges that state 0.013. A plane that holds it for flat
+/// caps leans far from that one, and in it the strip runs past the point
+/// nearest to the axis. The strip itself does not: at every height one side is
+/// farther from the axis than the other.
+#[test]
+fn a_leaning_cap_does_not_move_the_profile_over_the_axis() {
+    for (side, up) in [(-1.0, 1.0), (1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)] {
+        let corners = [
+            (1.0, 1.0, 0.0),
+            (1.02, 1.0, 0.0),
+            (10.02, 0.92, 5.0),
+            (10.0, 1.0, 5.0),
+        ]
+        .map(|(x, y, z)| Point3::new(x, side * y, up * z));
+        // `ρ²` is a quadratic along a straight side.
+        let square = |p: Point3| p.x().mul_add(p.x(), p.y() * p.y());
+        let rim: f64 = (0..4)
+            .map(|i| {
+                let (p, q) = (corners[i], corners[(i + 1) % 4]);
+                let middle = p + (q - p) * 0.5;
+                (q.z() - p.z()) * (square(p) + 4.0 * square(middle) + square(q)) / 6.0
+            })
+            .sum();
+        let volume = FRAC_PI_2 / 2.0 * rim.abs();
+        assert!((volume - 0.559_727_091_114_562).abs() < 1e-12, "{volume}");
+        let (mut nearest, mut first_caps) = (f64::INFINITY, None);
+        for arrangement in 0..16_usize {
+            let label = format!("side {side}, up {up}, {arrangement}");
+            let mut topo = Topology::new();
+            let at_corners = corners.map(|p| topo.add_vertex(Vertex::new(p, 0.013)));
+            let backward = arrangement & 4 == 4;
+            let mut uses = Vec::new();
+            for i in 0..4 {
+                let (from, to) = (at_corners[i], at_corners[(i + 1) % 4]);
+                let (from, to) = if backward { (to, from) } else { (from, to) };
+                let edge = Edge::with_tolerance(from, to, EdgeCurve::Line, Some(0.013));
+                uses.push(OrientedEdge::new(topo.add_edge(edge), !backward));
+            }
+            if arrangement & 8 == 8 {
+                uses.reverse();
+                for use_ in &mut uses {
+                    *use_ = OrientedEdge::new(use_.edge(), !use_.is_forward());
+                }
+            }
+            uses.rotate_left(arrangement % 4);
+            let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+            let plane = FaceSurface::Plane {
+                normal: Vec3::new(0.0, 1.0, 0.0),
+                d: side,
+            };
+            let face = topo.add_face(Face::new(wire, vec![], plane));
+            let (origin, axis) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+            let options = RevolveOptions::new();
+            let made = revolve_with_options(&mut topo, face, origin, axis, FRAC_PI_2, options);
+            let body = made.unwrap_or_else(|e| panic!("{label}: {e}"));
+            let report = validate_solid(&topo, body).unwrap();
+            assert!(report.is_valid(), "{label}: {:?}", report.issues);
+            holds_edges(&label, &topo, body);
+            let turned = Turned { topo, body };
+            let places = turned.places();
+            let same = first_caps.get_or_insert_with(|| places.clone());
+            assert!(apart(same, &places) < 1e-12, "{label}: {places:?}");
+            // A flat cap is measured from one of its corners, which one the
+            // way the edges are stored decides. Corners up to 0.013 off two
+            // caps of 0.42 make that at most a third of `2 · 0.42 · 0.013`.
+            let mass = mass_properties(&turned.topo, body).unwrap().mass;
+            let over = (mass - volume).abs();
+            assert!(over < 3.7e-3, "{label}: {mass}");
+            nearest = nearest.min(over);
+        }
+        assert!(nearest < 1e-12, "side {side}, up {up}: {nearest:e}");
+    }
+}
+
+/// A corner 8e-6 off its plane and a hole 2.5e-6 off it, by edges that state
+/// 1e-7: no plane holds them, wherever they are along the axis. How far along
+/// it they are rounds a distance from a plane that holds the axis by next to
+/// nothing. A flat profile as far out keeps flat caps.
+#[test]
+fn a_place_along_the_axis_does_not_loosen_the_caps() {
+    let on = |y: f64, corners: [[f64; 2]; 4]| -> Loop {
+        let corner = |[x, z]: [f64; 2]| (Point3::new(x, y, z), Some(1e-7));
+        corners.into_iter().map(corner).collect()
+    };
+    let flat = on(0.0, [[1., 0.], [5., 0.], [5., 5.], [1., 5.]]);
+    let mut bent = flat.clone();
+    bent[2].0 = Point3::new(5.0, 8e-6, 5.0);
+    let hole = |y: f64| on(y, [[2.4, 1.], [2.4, 4.], [3.6, 4.], [3.6, 1.]]);
+    // 20 about 3 from the axis, less 3.6 about 3.
+    let volume = FRAC_PI_2 * 49.2;
+    for along in [0.0, 1e4, 1e6, 1e8, 1e9] {
+        let origin = Point3::new(0.0, 0.0, along);
+        for start in 0..8 {
+            let label = format!("{along:e} along, start {start}");
+            let turned = |outline: &Loop, hole: Loop| {
+                let loops = [outline.clone(), hole];
+                let corners = AxisCorners::PerRing;
+                let (first, backward) = (start % 4, start > 3);
+                turned_about(&loops, origin, corners, FRAC_PI_2, first, backward, false)
+            };
+            assert!(turned(&bent, hole(2.5e-6)).is_err(), "{label}");
+            let made = turned(&flat, hole(5e-8)).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(made.kinds(), "plane plane", "{label}");
+            let mass = mass_properties(&made.topo, made.body).unwrap().mass;
+            let slack = 1e-9 + along * 1e-14;
+            assert!((mass / volume - 1.0).abs() < slack, "{label}: {mass}");
+        }
+    }
+}
+
 /// A rectangle whose top is a cubic that bulges 3.08e-5 off the plane of the
 /// other sides, a third of the way along. The caps are flat where what the
 /// straight sides and the cubic state adds up to that, and refused where no

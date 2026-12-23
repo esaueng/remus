@@ -1260,14 +1260,14 @@ fn through_axis(points: &[(Point3, f64)], origin: Point3, axis: Vec3) -> Option<
 /// its edges are stored matters.
 ///
 /// The other cap is this one turned, and so are the edges on it but for a
-/// corner on the axis where `turn` tells that those stay where they are, by
-/// the angle of the turn: such a corner is held to that cap as well.
+/// corner on the axis where those stay where they are: such a corner is held
+/// to the cap after `turn` as well.
 pub(super) fn flat_cap(
     topo: &Topology,
     wires: &[WireId],
     normal: Vec3,
     (origin, axis): (Point3, Vec3),
-    turn: impl Fn(Vec3) -> Result<Option<f64>, OperationsError>,
+    turn: Option<f64>,
 ) -> Result<Option<(Vec3, Point3)>, OperationsError> {
     let lin = Tolerance::new().linear;
     let mut edges = Vec::new();
@@ -1307,38 +1307,33 @@ pub(super) fn flat_cap(
         } else {
             square
         };
-        let turned = turn(square)?.map(|angle| rotate_vec(square, axis, angle));
+        let turned = turn.map(|angle| rotate_vec(square, axis, angle));
         // The middle of the tightest edges, and the levels that hold all.
         let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
         let (mut from, mut to) = (f64::NEG_INFINITY, f64::INFINITY);
         for (points, pieces, stated) in &edges {
-            let rounding = 16.0 * f64::EPSILON * super::largest_coordinate(points);
-            let along = |p: &Point3| (*p - origin).dot(square);
-            let (mut least_read, mut most_read) = spread(points.iter().map(along));
-            let mut widen = |least: f64, most: f64| {
-                least_read = least_read.min(least);
-                most_read = most_read.max(most);
-            };
-            if let Some(turned) = turned {
-                for p in &points[..2] {
-                    if radial_axial(*p, origin, axis).0 < lin {
-                        let there = (*p - origin).dot(turned);
-                        widen(there, there);
-                    }
+            let mut hold = |(least_read, most_read): (f64, f64), rounding: f64| {
+                let within = stated.max(rounding);
+                from = from.max(most_read - within);
+                to = to.min(least_read + within);
+                if *stated <= least {
+                    low = low.min(least_read);
+                    high = high.max(most_read);
                 }
-            }
+            };
+            let rounding = level_rounding(points, origin, square);
+            let mut read = spread(points.iter().map(|p| (*p - origin).dot(square)));
             for piece in pieces {
-                widen(
-                    -reach(piece, origin, -square, rounding)?,
-                    reach(piece, origin, square, rounding)?,
-                );
+                read.0 = read.0.min(-reach(piece, origin, -square, rounding)?);
+                read.1 = read.1.max(reach(piece, origin, square, rounding)?);
             }
-            let within = stated.max(rounding);
-            from = from.max(most_read - within);
-            to = to.min(least_read + within);
-            if *stated <= least {
-                low = low.min(least_read);
-                high = high.max(most_read);
+            hold(read, rounding);
+            let Some(turned) = turned else { continue };
+            for p in &points[..2] {
+                if radial_axial(*p, origin, axis).0 < lin {
+                    let there = (*p - origin).dot(turned);
+                    hold((there, there), level_rounding(&[*p], origin, turned));
+                }
             }
         }
         if from <= to {
@@ -1349,6 +1344,13 @@ pub(super) fn flat_cap(
         }
     }
     Ok(None)
+}
+
+/// The rounding of how far `points` lie along `normal` from `origin`: each
+/// coordinate brings its own, by as much of it as the normal takes.
+fn level_rounding(points: &[Point3], origin: Point3, normal: Vec3) -> f64 {
+    let size = |p: &Point3| (0..3).map(|i| (normal.0[i] * p.0[i]).abs()).sum::<f64>();
+    16.0 * f64::EPSILON * points.iter().map(size).fold(size(&origin), f64::max)
 }
 
 /// How far a Bézier piece reaches along `direction` from `origin`: no less
