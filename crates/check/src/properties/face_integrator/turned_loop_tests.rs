@@ -97,3 +97,72 @@ fn a_wall_less_a_hole_reads_the_same_wherever_the_two_were_unwrapped() -> Result
     }
     Ok(())
 }
+
+/// A wall drawn over a chart whose period is about 2 000 turns wide. An image
+/// of every vertex in every turn would be far past the integration budget.
+#[test]
+fn a_chart_of_thousands_of_turns_is_not_broken_in_each_of_them() -> Result<(), CheckError> {
+    let (radius, height) = (1.3, 8.4);
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let wide = 12_539.3;
+    let Ok(wall) = CylindricalSurface::new(origin, Vec3::new(0.0, 0.0, 1.0), radius)
+        .and_then(|wall| wall.to_nurbs(0.0, height))
+    else {
+        unreachable!("a cylinder about z");
+    };
+    let ends = (wall.domain_u().1, wall.domain_v().1);
+    let Ok(wall) = NurbsSurface::new(
+        wall.degree_u(),
+        wall.degree_v(),
+        wall.knots_u().iter().map(|k| k / ends.0 * wide).collect(),
+        wall.knots_v().iter().map(|k| k / ends.1 * height).collect(),
+        wall.control_points().to_vec(),
+        wall.weights().to_vec(),
+    ) else {
+        unreachable!("the same wall over a wider chart");
+    };
+    let slot = |j: i32| {
+        let from = (f64::from(j) + 0.52) / 5.0 * wide;
+        let at = |share: f64, v: f64| Point2::new(from + share * 0.043 * wide, v);
+        let across = (0..=16).map(|k| f64::from(k) / 16.0);
+        let mut points: Vec<Point2> = across.clone().map(|s| at(s, LOW)).collect();
+        points.extend(across.rev().map(|s| at(s, LOW + 0.01)));
+        UvLoop {
+            u_center: from + 0.0215 * wide,
+            points,
+            ..hole(0.0)
+        }
+    };
+    let pockets: Vec<UvLoop> = (0..5).map(slot).collect();
+    let vertices: usize = pockets.iter().map(|l| l.points.len()).sum();
+    let trim = UvTrim::new(None, &pockets, &[], true);
+    assert!(trim.u_breaks((0.0, wide)).len() <= 2 + 3 * vertices);
+    let read = integrate_parametric::<_, true>(
+        &wall,
+        (0.0, wide),
+        (0.0, height),
+        IntegrationRule {
+            order: 8,
+            adaptive: None,
+            knots: Some((wall.knots_u(), wall.knots_v())),
+            reference: origin,
+            moments: MomentRequest::Full,
+            ruled_guard: false,
+            flux: None,
+            cone_apex: None,
+            boundary: None,
+        },
+        1.0,
+        &trim,
+        PatchScale::ANGULAR,
+    )?;
+    // The slots take less than their whole band off the wall.
+    let whole = TAU * radius * height;
+    let band = TAU * radius * 0.01;
+    assert!(
+        read.area > whole - 1.01 * band && read.area < whole,
+        "{} of {whole}",
+        read.area
+    );
+    Ok(())
+}

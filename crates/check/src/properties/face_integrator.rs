@@ -5065,22 +5065,6 @@ struct UvTrim<'a> {
     curves: prepared_trims::Shared<std::cell::OnceCell<smooth_trim::TrimCurves>>,
 }
 
-/// Whole periods, in radians, by which a loop is moved into a domain (see
-/// [`UvTrim::u_shifts`]).
-#[derive(Clone, Copy)]
-struct UShifts {
-    first: f64,
-    last: f64,
-}
-
-impl UShifts {
-    fn each(self) -> impl Iterator<Item = f64> {
-        std::iter::successors(Some(self.first), |turn| Some(turn + 1.0))
-            .take_while(move |&turn| turn <= self.last)
-            .map(|turn| turn * std::f64::consts::TAU)
-    }
-}
-
 /// [`IntervalIndex`]es for one loop: crossing segments by `u` and winding
 /// edges by `v`. `None` falls back to scanning the loop.
 #[derive(Debug, Default)]
@@ -5219,32 +5203,31 @@ impl<'a> UvTrim<'a> {
         self.outer.is_some() || !self.pockets.is_empty() || !self.bands.is_empty()
     }
 
-    /// The moves of a loop by whole periods of `u` that can bring a part of it
-    /// into `u_range`.
+    /// The images of `u` by whole periods that lie strictly inside `u_range`.
     ///
     /// A loop is unwrapped from its own first sample and the domain from the
     /// outer wire's, so they may lie one period apart, or two: a hole centred
     /// on `u = 0` that runs through the seam of a wall charted from `3π/2`
     /// reaches the wall's far end only two periods on.
-    fn u_shifts(&self, l: &UvLoop, (lo, hi): (f64, f64)) -> UShifts {
+    ///
+    /// A domain wider than two periods is a chart whose own period is not
+    /// `2π`. An image in every `2π` of it means nothing there and could ask
+    /// for thousands of breaks a vertex, so only `u` and its neighbours a
+    /// period either side are looked at.
+    fn u_images(&self, u: f64, (lo, hi): (f64, f64)) -> impl Iterator<Item = f64> + use<> {
         let tau = std::f64::consts::TAU;
-        let (from, to) = l
-            .points
-            .iter()
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(from, to), p| {
-                (from.min(p.x()), to.max(p.x()))
-            });
-        // One more either way: a wrapping loop closes past its last point.
-        let first = ((lo - to) / tau).floor() - 1.0;
-        let last = ((hi - from) / tau).ceil() + 1.0;
-        if self.u_periodic && first.abs().max(last.abs()) < 1e6 {
-            UShifts { first, last }
+        let (first, count) = if !self.u_periodic {
+            (0.0, 1)
+        } else if hi - lo <= 2.0 * tau {
+            (((lo - u) / tau).floor(), 4)
         } else {
-            UShifts {
-                first: 0.0,
-                last: 0.0,
-            }
-        }
+            (-1.0, 3)
+        };
+        [0.0, 1.0, 2.0, 3.0]
+            .into_iter()
+            .take(count)
+            .map(move |k| u + (first + k) * tau)
+            .filter(move |&image| image > lo && image < hi)
     }
 
     /// The `u` values at which the accepted v-spans stop varying smoothly.
@@ -5262,14 +5245,8 @@ impl<'a> UvTrim<'a> {
         let mut breaks = vec![lo, hi];
         let loops = self.outer.into_iter().chain(self.pockets).chain(self.bands);
         for l in loops {
-            let shifts = self.u_shifts(l, u_range);
             for p in &l.points {
-                for shift in shifts.each() {
-                    let u = p.x() + shift;
-                    if u > lo && u < hi {
-                        breaks.push(u);
-                    }
-                }
+                breaks.extend(self.u_images(p.x(), u_range));
             }
         }
         // hot: n up to 513, ~526k n*log2(n) work in one criterion --test + native perf pass.
@@ -5297,7 +5274,6 @@ impl<'a> UvTrim<'a> {
         v_knots: &[f64],
         limit: usize,
     ) -> Option<Vec<f64>> {
-        let (lo, hi) = (u_range.0, u_range.1);
         let mut breaks = Vec::new();
         let loops = self
             .outer
@@ -5309,7 +5285,6 @@ impl<'a> UvTrim<'a> {
             if l.points.len() < 2 {
                 continue;
             }
-            let shifts = self.u_shifts(l, u_range);
             for i in 0..l.points.len() {
                 let (a, b) = l.crossing_segment(i, wraps);
                 let (v_lo, v_hi) = (a.y().min(b.y()), a.y().max(b.y()));
@@ -5320,13 +5295,11 @@ impl<'a> UvTrim<'a> {
                 for &k in v_knots.get(first..last).unwrap_or(&[]) {
                     let t = (k - a.y()) / (b.y() - a.y());
                     let u = (b.x() - a.x()).fma(t, a.x());
-                    for shift in shifts.each() {
-                        if u + shift > lo && u + shift < hi {
-                            if breaks.len() == limit {
-                                return None;
-                            }
-                            breaks.push(u + shift);
+                    for image in self.u_images(u, u_range) {
+                        if breaks.len() == limit {
+                            return None;
                         }
+                        breaks.push(image);
                     }
                 }
             }
