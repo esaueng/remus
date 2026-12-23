@@ -132,6 +132,100 @@ fn a_full_turn_does_not_depend_on_the_layout() {
     assert_eq!(body(&kernel, handle(&row["ok"])), kept);
 }
 
+/// The refusal of a direct call: its code, and its message.
+fn refused(kernel: &mut RemusKernel, face: u32, angle: f64, options: &str) -> (String, String) {
+    let up = [0.0, 0.0, 1.0];
+    let error = kernel
+        .revolve_with_options_text(face, [0.0; 3], up, angle, options)
+        .expect_err(options);
+    let message = error.message().to_owned();
+    (error.into_direct_parts().0, message)
+}
+
+/// A direct call refuses with the code its batch gives.
+#[test]
+fn a_direct_call_names_the_code_of_its_refusal() {
+    let mut kernel = RemusKernel::new();
+    let face = triangle(&mut kernel);
+    let slots = |kernel: &RemusKernel| (kernel.topo().num_vertices(), kernel.topo().num_faces());
+    let before = slots(&kernel);
+    for (angle, options, code, names) in [
+        (
+            180.0,
+            r#"{"axisCorners": "one"}"#,
+            "invalid_argument",
+            r#""one""#,
+        ),
+        (
+            180.0,
+            r#"{"axis": 1}"#,
+            "invalid_argument",
+            r#"unknown option "axis""#,
+        ),
+        (180.0, "[]", "invalid_argument", "must be an object"),
+        (180.0, "{", "invalid_json", "invalid JSON"),
+        (0.0, "{}", "invalid_argument", "angle_degrees"),
+    ] {
+        let (got, message) = refused(&mut kernel, face, angle, options);
+        assert_eq!(got, code, "{options}: {message}");
+        assert!(message.contains(names), "{options}: {message}");
+        assert_eq!(slots(&kernel), before, "{options}");
+    }
+    let (code, _) = refused(&mut kernel, 999, 180.0, "{}");
+    assert_eq!(code, "invalid_handle");
+}
+
+/// A key given twice is refused, whichever of its values is a known one: a
+/// parsed object would show only the last.
+#[test]
+fn a_repeated_key_is_refused() {
+    for options in [
+        r#"{"axisCorners":"unknown","axisCorners":"shared"}"#,
+        r#"{"axisCorners":"shared","axisCorners":"shared"}"#,
+        r#"{"axisCorners":"shared","axis\u0043orners":"shared"}"#,
+    ] {
+        let mut kernel = RemusKernel::new();
+        let face = triangle(&mut kernel);
+        let faces = kernel.topo().num_faces();
+        let (code, message) = refused(&mut kernel, face, 180.0, options);
+        assert_eq!(code, "invalid_argument", "{options}");
+        assert!(
+            message.contains(r#""axisCorners" is given twice"#),
+            "{message}"
+        );
+
+        // The other operations of the batch run, and read a repeated key as
+        // they always have.
+        let ops = format!(
+            r#"[{{"op":"revolve","args":{{"face":{face},"angle":90,"angle":180}}}},
+                {{"op":"revolveWithOptions","args":{{"face":{face},"angle":180,"options":{options}}}}},
+                {{"op":"revolveWithOptions","args":{{"face":{face},"angle":180,"options":{{"axisCorners":"shared"}}}}}}]"#
+        );
+        for v2 in [false, true] {
+            let rows = if v2 {
+                kernel.execute_batch_v2(&ops)
+            } else {
+                kernel.execute_batch(&ops)
+            };
+            let rows: Value = serde_json::from_str(&rows).unwrap();
+            assert_eq!(body(&kernel, handle(&rows[0]["ok"])).0, [8, 15, 9]);
+            assert_eq!(body(&kernel, handle(&rows[2]["ok"])).0, [6, 9, 5]);
+            let error = &rows[1]["error"];
+            let message = if v2 { &error["message"] } else { error };
+            assert!(
+                message.as_str().unwrap().contains("is given twice"),
+                "{rows}"
+            );
+            if v2 {
+                assert_eq!(error["code"], "invalid_argument");
+                assert_eq!(error["details"]["argument"], "axisCorners");
+            }
+        }
+        // Two bodies of 8 and 6 faces per batch, and nothing else.
+        assert_eq!(kernel.topo().num_faces(), faces + 2 * (8 + 6));
+    }
+}
+
 /// An option this kernel does not know is refused as an invalid argument, in
 /// words that name it, and leaves the session as it was.
 #[test]

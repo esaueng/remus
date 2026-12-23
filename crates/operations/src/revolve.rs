@@ -708,7 +708,11 @@ fn sphere_meridian_reading(
 /// - circular-arc edge clearing the axis → `Torus` band
 ///
 /// The returned `reversed` flag orients the analytic surface to agree with the
-/// correctly-wound NURBS band normal.
+/// correctly-wound NURBS band normal, but for a cone whose edge starts on the
+/// axis: with [`AxisCorners::PerRing`] its side is read off the axis itself, as
+/// it always was, and can be the wrong one. The right side reverses the wire,
+/// and no reversed wire lists the wall's corners in the order saved references
+/// were made with.
 ///
 /// A general spline profile edge, a spindle/self-intersecting torus arc (arc
 /// radius ≥ its centre's axis distance), and degenerate on-axis bands keep the
@@ -725,6 +729,7 @@ fn revolution_band_surface(
     axis_origin: Point3,
     axis: Vec3,
     seg_angle: f64,
+    axis_corners: AxisCorners,
 ) -> Result<(FaceSurface, bool), remus_math::MathError> {
     let nurbs = make_revolution_surface(
         p0_start,
@@ -784,8 +789,12 @@ fn revolution_band_surface(
     // cone faces have a natural radially-outward normal, so they are reversed
     // exactly when this outward direction opposes the consistent band normal.
     // An edge that starts on the axis has no outward direction there: its other
-    // end gives it.
-    let rim = if r0 < tol { p1_start } else { p0_start };
+    // end gives it, where the caller lets the wall change.
+    let rim = if r0 < tol && axis_corners == AxisCorners::Shared {
+        p1_start
+    } else {
+        p0_start
+    };
     let mid = rotate_point(rim, axis_origin, axis, seg_angle / 2.0);
     let mid_radial = mid - (axis_origin + axis * (mid - axis_origin).dot(axis));
     let natural_outward = mid_radial.normalize().unwrap_or(axis);
@@ -2376,13 +2385,19 @@ pub enum AxisCorners {
     /// copies are joined by arcs of no length, and an edge along the axis
     /// sweeps NURBS bands of no area. A sphere wedge keeps one vertex at its
     /// pole all the same.
+    ///
+    /// A conical wall whose profile edge starts on the axis can come out
+    /// turned inside out, and the solid then measures wrong. This layout keeps
+    /// it so: turned the right way, the wall lists its vertices in another
+    /// order, and references to it may no longer resolve.
     #[default]
     PerRing,
     /// A corner on the axis stays one vertex, and an edge along the axis one
     /// edge that the two caps share. This applies where the profile lies on
     /// one side of the axis, its holes stay clear of it, and each corner is
     /// within half the linear tolerance of it. Any other profile, and a full
-    /// turn, is swept as with [`PerRing`](Self::PerRing).
+    /// turn, is swept as with [`PerRing`](Self::PerRing), but every conical
+    /// wall that starts on the axis faces out.
     Shared,
 }
 
@@ -3420,6 +3435,7 @@ fn revolve_impl(
                         axis_origin,
                         axis,
                         seg_angle,
+                        axis_corners,
                     )?
                 };
 

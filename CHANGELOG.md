@@ -19,11 +19,15 @@ repository. The
   application that finds faces again by their vertices asks for the new one
   on new features only.
 
-  In both layouts, a conical wall whose profile edge starts on the axis is no
-  longer turned inside out, which read volumes up to a quarter wrong. The
-  boolean engine no longer counts a cone's apex among the angles a wall
-  covers, so some holes drilled into pointed sectors that were refused, or
-  cut wrongly, are now right.
+  In the new layout a conical wall whose profile edge starts on the axis
+  faces out. The old layout can still leave it turned inside out, as every
+  release has. Such a body measures wrong: its mass by up to a third, and its
+  volume by many times if it lies far from the origin for its size. Turning
+  the wall reorders its vertices, which saved references depend on.
+
+  In both layouts the boolean engine no longer counts a cone's apex among the
+  angles a wall covers, so some holes drilled into pointed sectors that were
+  refused, or cut wrongly, are now right.
 
 * **Spherical pockets.** A tilted cut can leave a complete circular hole
   inside a spherical face bounded by two arcs. Area, volume and mass

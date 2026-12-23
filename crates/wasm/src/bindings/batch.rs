@@ -32,8 +32,9 @@ use crate::handles::{
     wire_id_to_u32,
 };
 use crate::helpers::{
-    TOL, classify_to_string, get_bool, get_f64, get_f64_array, get_optional_bool, get_optional_f64,
-    get_u32, get_u32_array, get_u32_array_optional, panic_message, silhouettes_json, try_chamfer,
+    RepeatedKey, TOL, classify_to_string, get_bool, get_f64, get_f64_array, get_optional_bool,
+    get_optional_f64, get_u32, get_u32_array, get_u32_array_optional, panic_message,
+    silhouettes_json, try_chamfer,
 };
 use crate::kernel::{Refusal, RemusKernel};
 use crate::types::SolidOperationDetailedResult;
@@ -620,6 +621,17 @@ impl RemusKernel {
             ))];
         }
 
+        // A `Value` has already dropped all but the last of a repeated key.
+        let named = |entry: &serde_json::Value| entry["op"] == "revolveWithOptions";
+        let repeated: Vec<RepeatedKey> = if ops.iter().any(named) {
+            match serde_json::from_str(json) {
+                Ok(keys) => keys,
+                Err(error) => return vec![Err(StructuredWasmError::invalid_json(&error))],
+            }
+        } else {
+            Vec::new()
+        };
+
         ops.iter()
             .enumerate()
             .map(|(operation_index, entry)| {
@@ -637,8 +649,12 @@ impl RemusKernel {
                             .with_operation_context(operation_index, op));
                     }
                 };
-                self.dispatch_with_rollback(kind, op, args)
-                    .map_err(|error| error.with_operation_context(operation_index, op))
+                let repeated = repeated.get(operation_index).filter(|_| named(entry));
+                match repeated.and_then(|keys| keys.0.as_deref()) {
+                    Some(key) => Err(super::operations::repeated_revolve_key(key)),
+                    None => self.dispatch_with_rollback(kind, op, args),
+                }
+                .map_err(|error| error.with_operation_context(operation_index, op))
             })
             .collect()
     }

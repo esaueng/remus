@@ -12,11 +12,18 @@
 //! turns as releases 2026.3.41 to 2026.3.46 do. This file calls nothing newer
 //! than that commit, so it runs there too. Set `REMUS_WRITE_REVOLVE_LAYOUT` to
 //! a path to write the description there instead of comparing it.
+//!
+//! The mean is a floating-point sum in the order the face lists its vertices,
+//! rounded to a grid, so another order can move it across a step.
+//! `data/revolve_vertex_order.txt` therefore holds, for each of 378 bodies, a
+//! digest of every face's vertex positions in that order, bit for bit. It was
+//! written the same way at the same commit (`REMUS_WRITE_REVOLVE_ORDER`).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::fmt::Write as _;
 
+use remus_math::mat::Mat4;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::measure::{face_area, face_perimeter};
 use remus_operations::revolve::revolve;
@@ -24,6 +31,7 @@ use remus_topology::Topology;
 use remus_topology::builder::make_polygon_wire;
 use remus_topology::explorer::{face_vertices, solid_edges, solid_faces, solid_vertices};
 use remus_topology::face::{Face, FaceSurface};
+use remus_topology::solid::SolidId;
 
 type Profile = &'static [(f64, f64)];
 
@@ -129,5 +137,125 @@ fn a_partial_revolve_is_made_of_what_it_always_was() {
             );
         }
     }
+    assert_eq!(built.lines().count(), kept.lines().count());
+}
+
+/// Profiles beside [`PROFILES`]: walls that start on the axis, end on it, run
+/// along it or clear it, corners within the tolerance of it and just past half
+/// of it, and a triangle whose vertex means fall on a step of a 1e-6 grid.
+const MORE: [(&str, Profile); 10] = [
+    ("pie", &[(0.0, 0.0), (6.0, 0.0), (6.0, 4.0), (0.0, 4.0)]),
+    ("post", &[(0.0, 0.0), (6.0, 0.0), (6.0, 4.0), (0.0, 8.0)]),
+    ("double-cone", &[(0.0, 0.0), (3.0, 2.0), (0.0, 5.0)]),
+    (
+        "countersunk",
+        &[(0.0, 2.0), (3.0, 0.0), (6.0, 0.0), (6.0, 8.0), (0.0, 8.0)],
+    ),
+    (
+        "drum",
+        &[
+            (0.0, 0.0),
+            (6.0, 0.0),
+            (6.0, 8.0),
+            (0.0, 8.0),
+            (0.0, 6.0),
+            (2.0, 5.0),
+            (2.0, 3.0),
+            (0.0, 2.0),
+        ],
+    ),
+    ("cup", &[(0.0, 0.0), (6.0, 8.0), (2.0, 8.0)]),
+    ("ring", &[(2.0, 0.0), (6.0, 0.0), (6.0, 4.0), (2.0, 4.0)]),
+    ("frustum", &[(2.0, 0.0), (6.0, 0.0), (3.0, 8.0), (1.0, 8.0)]),
+    (
+        "past-half-tolerance",
+        &[(8e-8, 0.0), (6.0, 0.0), (0.0, 8.0)],
+    ),
+    (
+        "tie",
+        &[(0.0, 0.000_000_5), (6.0, 4.000_000_5), (2.0, 4.000_000_5)],
+    ),
+];
+
+/// The profile scaled, placed and revolved about its axis.
+fn placed(topo: &mut Topology, profile: Profile, scale: f64, place: &Mat4, sweep: f64) -> SolidId {
+    let points: Vec<_> = profile
+        .iter()
+        .map(|&(r, z)| place.mul_point(Point3::new(r * scale, 0.0, z * scale)))
+        .collect();
+    let wire = make_polygon_wire(topo, &points, 1e-7).unwrap();
+    let origin = place.mul_point(Point3::new(0.0, 0.0, 0.0));
+    let normal = place.mul_point(Point3::new(0.0, -1.0, 0.0)) - origin;
+    let d = normal.dot(points[0] - Point3::new(0.0, 0.0, 0.0));
+    let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Plane { normal, d }));
+    let axis = place.mul_point(Point3::new(0.0, 0.0, 1.0)) - origin;
+    revolve(topo, face, origin, axis, sweep.to_radians()).unwrap()
+}
+
+/// The bits of the vertex positions of every face, in the order
+/// `face_vertices` lists them.
+fn vertex_bits(topo: &Topology, solid: SolidId) -> Vec<Vec<[u64; 3]>> {
+    let bits = |vertex| {
+        let p = topo.vertex(vertex).unwrap().point();
+        [p.x(), p.y(), p.z()].map(f64::to_bits)
+    };
+    let faces = solid_faces(topo, solid).unwrap();
+    let listed = faces.iter().map(|&face| face_vertices(topo, face).unwrap());
+    listed
+        .map(|vertices| vertices.into_iter().map(bits).collect())
+        .collect()
+}
+
+/// FNV-1a over the faces' vertices, each face closed by a separator.
+fn digest(faces: &[Vec<[u64; 3]>]) -> u64 {
+    let words = faces
+        .iter()
+        .flat_map(|face| face.iter().flatten().copied().chain([u64::MAX]));
+    words
+        .flat_map(u64::to_le_bytes)
+        .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        })
+}
+
+/// Every face of a partial or whole turn lists the vertices it always listed,
+/// in the same order, to the last bit. The last bits of a turned corner are
+/// those of the platform's sine, so the constants hold where they were made.
+#[test]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    ignore = "constants made with the sine of x86-64 Linux"
+)]
+fn every_face_lists_its_vertices_as_it_always_did() {
+    let turned = Mat4::translation(40.0, -70.0, 25.0)
+        * Mat4::rotation_x(0.7)
+        * Mat4::rotation_z(1.1)
+        * Mat4::rotation_y(-0.4);
+    let mut built = String::new();
+    for (name, profile) in PROFILES.into_iter().chain(MORE) {
+        for sweep in [20.0, 60.0, 90.0, 137.0, 180.0, 240.0, 300.0, 350.0, 360.0] {
+            for (at, place, scale) in [
+                ("origin", Mat4::identity(), 1.0),
+                ("turned", turned, 1.0),
+                ("small", turned, 0.01),
+            ] {
+                let mut topo = Topology::new();
+                let solid = placed(&mut topo, profile, scale, &place, sweep);
+                let digest = digest(&vertex_bits(&topo, solid));
+                writeln!(built, "{name} {sweep} {at} {digest:016x}").unwrap();
+            }
+        }
+    }
+    if let Ok(path) = std::env::var("REMUS_WRITE_REVOLVE_ORDER") {
+        std::fs::write(path, built).unwrap();
+        return;
+    }
+    let kept = include_str!("data/revolve_vertex_order.txt");
+    let moved: Vec<_> = kept
+        .lines()
+        .zip(built.lines())
+        .filter(|(kept, built)| kept != built)
+        .collect();
+    assert!(moved.is_empty(), "{} bodies: {moved:#?}", moved.len());
     assert_eq!(built.lines().count(), kept.lines().count());
 }

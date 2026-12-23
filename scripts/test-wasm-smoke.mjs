@@ -294,7 +294,13 @@ console.log('ok - RemusIo created; kernel module carries the arena codec only');
     }
     assert.throws(
       () => k.revolveWithOptions(face, 0, 0, 0, 0, 0, 1, 180, '{"axisCorner":"shared"}'),
-      /unknown option/,
+      /^Error: invalid_argument: .*unknown option/,
+    );
+    assert.throws(
+      () => k.revolveWithOptions(
+        face, 0, 0, 0, 0, 0, 1, 180, '{"axisCorners":"unknown","axisCorners":"shared"}',
+      ),
+      /^Error: invalid_argument: .*given twice/,
     );
   } finally {
     k.free();
