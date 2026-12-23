@@ -30,6 +30,7 @@ use remus_io::step::write_step;
 use remus_math::compact_sort::CompactSort;
 use remus_math::curves::Circle3D;
 use remus_math::mat::Mat4;
+use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::surfaces::SphericalSurface;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::distance::{point_to_solid_batch, point_to_solid_distance};
@@ -38,7 +39,7 @@ use remus_operations::transform::transform_solid;
 use remus_operations::validate::validate_solid;
 use remus_topology::Topology;
 use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
-use remus_topology::explorer::solid_faces;
+use remus_topology::explorer::{solid_edges, solid_faces};
 use remus_topology::face::{Face, FaceId, FaceSurface};
 use remus_topology::shell::{Shell, ShellId};
 use remus_topology::solid::{Solid, SolidId};
@@ -343,6 +344,48 @@ fn a_shell_may_wind_its_loops_the_other_way_round() {
     let walls = topo.solid(block).unwrap().outer_shell();
     let hollow = topo.add_solid(Solid::new(walls, vec![void]));
     assert_faces(&topo, hollow, &JOINED, Kind::Union);
+}
+
+/// An edge may run along part of a spline that turns off where the edge ends.
+/// The stretch it does not use tells nothing of the side its faces lie on.
+#[test]
+fn an_unused_stretch_of_a_spline_turns_no_shell_round() {
+    let balls = &CROSSED[..4];
+    for side in [Side::Left, Side::Right] {
+        for sharp in [0.25, -0.25] {
+            let mut topo = Topology::new();
+            let core = wound_solid_of(&mut topo, balls, Kind::Shared, side);
+            let edges = solid_edges(&topo, core).unwrap();
+            let (arcs, mut turned) = (edges.len(), 0);
+            for id in edges {
+                let edge = topo.edge(id).unwrap().clone();
+                let EdgeCurve::Circle(circle) = edge.curve() else {
+                    continue;
+                };
+                turned += 1;
+                let (from, to) = edge.strict_domain().unwrap();
+                let arc = circle_to_nurbs(circle, from, to).unwrap();
+                let (first, last) = arc.domain();
+                let end = arc.evaluate(last);
+                let on = -circle.tangent(to) * circle.radius().recip() + circle.normal() * sharp;
+                let (mut poles, mut weights) =
+                    (arc.control_points().to_vec(), arc.weights().to_vec());
+                poles.extend([end + on * 0.5, end + on]);
+                weights.extend([1.0, 1.0]);
+                let mut knots = arc.knots()[..arc.knots().len() - 1].to_vec();
+                knots.extend([last + 1.0; 3]);
+                let long = NurbsCurve::new(2, knots, poles, weights).unwrap();
+                let mut spline = Edge::new(edge.start(), edge.end(), EdgeCurve::NurbsCurve(long));
+                spline.set_trim(Some((first, last)));
+                *topo.edge_mut(id).unwrap() = spline;
+                let report = validate_solid(&topo, core).unwrap();
+                assert!(report.is_valid(), "{:?}", report.issues);
+                assert_faces(&topo, core, balls, Kind::Shared);
+                *topo.edge_mut(id).unwrap() = edge;
+            }
+            assert!(arcs > 4 && turned == arcs, "{turned} of {arcs}");
+        }
+    }
 }
 
 /// The unit ball cut by a plane 0.8 from its middle, along a spline.

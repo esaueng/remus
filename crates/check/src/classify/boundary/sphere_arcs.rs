@@ -42,7 +42,7 @@ use remus_math::det_hash::DetHashMap;
 use remus_math::surfaces::SphericalSurface;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
-use remus_topology::edge::EdgeId;
+use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::sphere_trim::SphereTrim;
 use remus_topology::wire::{OrientedEdge, WireId};
@@ -150,7 +150,8 @@ pub(super) fn shell_winds_left(
 /// run beyond it, where their surfaces go through each other. Where both loops
 /// turn right there, the faces lie on their right, and where both turn left,
 /// on their left. Every corner of three faces has such a pair. `None` where no
-/// corner is sharp enough, or its faces have no closed-form normal.
+/// corner is sharp enough, or its edges or faces are of a kind that is not
+/// read.
 fn corners_wind_left(topo: &Topology, faces: &[FaceId]) -> Result<Option<bool>, CheckError> {
     // Per edge and end of it: the first face's loop turn and normal there.
     let mut turns: DetHashMap<(EdgeId, bool), (f64, Vec3)> = DetHashMap::default();
@@ -192,13 +193,17 @@ fn corners_wind_left(topo: &Topology, faces: &[FaceId]) -> Result<Option<bool>, 
 }
 
 /// Where a loop's use of an edge ends, or else begins, and the way it runs
-/// there.
+/// there; `None` for a spline, which may turn off at the end of its trim into
+/// a stretch the edge does not use.
 fn run(
     topo: &Topology,
     oriented: OrientedEdge,
     ending: bool,
 ) -> Result<Option<(Point3, Vec3)>, CheckError> {
     let edge = topo.edge(oriented.edge())?;
+    if matches!(edge.curve(), EdgeCurve::NurbsCurve(_)) {
+        return Ok(None);
+    }
     let start = topo.vertex(edge.start())?.point();
     let end = topo.vertex(edge.end())?.point();
     let Ok((t0, t1)) = edge.strict_domain() else {
