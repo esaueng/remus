@@ -945,3 +945,88 @@ fn a_full_knot_and_an_uneven_speed_keep_the_winding() {
         }
     }
 }
+
+/// A slot between two waves of rational cubics, one a little over the other.
+/// The upper one is trimmed before its carrier leaves the plane.
+fn corrugated_slot(waves: usize, gap: f64) -> Vec<Piece> {
+    let side = |rise: f64, count: usize| {
+        let (mut poles, mut knots, mut weights) = (vec![[0.0, rise]], vec![0.0; 4], vec![1.0]);
+        for i in 0..count {
+            let x = i as f64;
+            poles.extend([
+                [x + 0.25, rise - 1.0],
+                [x + 0.75, rise + 1.0],
+                [x + 1.0, rise],
+            ]);
+            weights.extend([0.5, 0.75, 1.0]);
+            knots.extend([x + 1.0; 3]);
+        }
+        knots.push(count as f64);
+        Piece::rational(knots, &poles, &weights)
+    };
+    let x = waves as f64;
+    let mut lift = vec![0.0; 3 * waves + 1];
+    lift.extend([1.0; 3]);
+    let upper = side(gap, waves + 1).lifted(&lift).trimmed(0.0, x);
+    vec![
+        side(0.0, waves),
+        Piece::line([x, 0.0], [x, gap]),
+        reversed(&upper),
+        Piece::line([0.0, gap], [0.0, 0.0]),
+    ]
+}
+
+/// The two sides nearly cancel, over so many spans that a proof of the
+/// winding needs work in step with their number.
+#[test]
+fn a_thin_corrugated_slot_is_extruded() {
+    let around = Stored {
+        backwards: true,
+        ..PLAIN
+    };
+    for (waves, stored, sweep) in [(512, PLAIN, UP), (64, around, -UP)] {
+        let mut topo = Topology::new();
+        let slot = corrugated_slot(waves, 0.01);
+        let wire = add_loop(&mut topo, &Frame::flat(), &slot, stored, &mut Vec::new());
+        let plane = FaceSurface::Plane {
+            normal: Vec3::new(0.0, 0.0, 1.0),
+            d: 0.0,
+        };
+        let face = topo.add_face(Face::new(wire, vec![], plane));
+        let solid = extrude(&mut topo, face, sweep, 1.0).unwrap();
+        let report = validate_solid(&topo, solid).unwrap();
+        assert!(report.is_valid(), "{waves} waves: {:?}", report.issues);
+        // Every wall's normal leaves the slot, a tenth of its width away.
+        let outline: Vec<P2> = slot
+            .iter()
+            .flat_map(|piece| {
+                let mut cuts = piece.cuts();
+                cuts.pop();
+                cuts.into_iter().map(|t| piece.at(t).0)
+            })
+            .collect();
+        let outline = [outline];
+        let mut walls = 0;
+        for id in solid_faces(&topo, solid).unwrap() {
+            let face = topo.face(id).unwrap();
+            let FaceSurface::Nurbs(surface) = face.surface() else {
+                continue;
+            };
+            walls += 1;
+            let sense = if face.is_reversed() { -1e-3 } else { 1e-3 };
+            // Only the upper carrier runs on past its trim.
+            let upper = surface.domain_v().1 > waves as f64;
+            let (lo, hi) = slot[if upper { 2 } else { 0 }].trim;
+            for i in 1..60 {
+                let v = lo + (hi - lo) * f64::from(i) / 60.0;
+                let (p, n) = (surface.evaluate(0.5, v), surface.normal(0.5, v).unwrap());
+                let beside = |s: f64| [p.x() + n.x() * s, p.y() + n.y() * s];
+                assert!(
+                    !inside(&outline, beside(sense)) && inside(&outline, beside(-sense)),
+                    "{waves} waves: the wall at {p:?} faces into the material"
+                );
+            }
+        }
+        assert_eq!(walls, 2);
+    }
+}

@@ -814,6 +814,66 @@ fn winding_of_a_rational_loop_is_proven_from_bounds() {
     }
 }
 
+/// A slot between two waves of rational cubics, one `gap` over the other.
+/// The upper one runs on out of the plane. Every span weighs `[1, heavy, 0.75, 1]`.
+#[allow(clippy::cast_precision_loss)]
+fn corrugated_slot(topo: &mut Topology, waves: usize, gap: f64, heavy: f64) -> Wire {
+    let side = |rise: f64, runs_on: bool| {
+        let mut poles = vec![Point3::new(0.0, rise, 0.0)];
+        let (mut knots, mut weights) = (vec![0.0; 4], vec![1.0]);
+        for i in 0..waves + usize::from(runs_on) {
+            let x = i as f64;
+            let lift = if i == waves { 1.0 } else { 0.0 };
+            poles.push(Point3::new(x + 0.25, rise - 1.0, lift));
+            poles.push(Point3::new(x + 0.75, rise + 1.0, lift));
+            poles.push(Point3::new(x + 1.0, rise, lift));
+            weights.extend([heavy, 0.75, 1.0]);
+            knots.extend([x + 1.0; 3]);
+        }
+        knots.push(knots[knots.len() - 1]);
+        NurbsCurve::new(3, knots, poles, weights).unwrap()
+    };
+    let x = waves as f64;
+    let corners = [[0.0, 0.0], [x, 0.0], [x, gap], [0.0, gap]]
+        .map(|[x, y]| topo.add_vertex(Vertex::new(Point3::new(x, y, 0.0), 1e-7)));
+    let mut wave = |a: usize, b: usize, curve| {
+        let mut edge = Edge::new(corners[a], corners[b], EdgeCurve::NurbsCurve(curve));
+        edge.set_trim(Some((0.0, x)));
+        topo.add_edge(edge)
+    };
+    let (lower, upper) = (wave(0, 1, side(0.0, false)), wave(3, 2, side(gap, true)));
+    let [right, left] = [(1, 2), (3, 0)]
+        .map(|(a, b)| topo.add_edge(Edge::new(corners[a], corners[b], EdgeCurve::Line)));
+    let uses = [(lower, true), (right, true), (upper, false), (left, true)];
+    Wire::new(
+        uses.map(|(id, along)| OrientedEdge::new(id, along))
+            .to_vec(),
+        true,
+    )
+    .unwrap()
+}
+
+/// The two sides of a thin slot all but cancel, and every span of them has to
+/// be known that well: the work a proof may take goes with their number.
+#[test]
+fn winding_of_a_thin_corrugated_slot_is_proven() {
+    for (waves, gap, heavy) in [
+        (64, 1e-2, 0.5),
+        (64, 1e-7, 0.5),
+        (512, 1e-2, 0.5),
+        (512, 1e-3, 0.5),
+        (512, 1e-4, 0.5),
+        (2048, 1e-4, 0.5),
+        // Uneven weights take several halvings for every span.
+        (64, 1e-4, 1e3),
+        (512, 1e-2, 1e3),
+    ] {
+        let mut topo = Topology::new();
+        let wire = corrugated_slot(&mut topo, waves, gap, heavy);
+        winds_both_ways(&mut topo, wire, false);
+    }
+}
+
 /// A figure of eight encloses as much one way as the other: no answer.
 #[test]
 fn a_loop_without_a_winding_is_refused() {
