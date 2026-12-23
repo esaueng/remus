@@ -158,6 +158,39 @@ pub(super) fn point_to_edge_estimate(
     Ok(best)
 }
 
+/// Minimum distance to any edge of a planar face, against its whole interval.
+/// Lines and circles keep [`point_to_edge`]'s closed forms; every other curve
+/// is certified by [`edge_extrema`](super::edge_extrema), to within the linear
+/// tolerance.
+///
+/// # Errors
+/// As [`point_to_edge`], and where the minimum cannot be bounded.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn point_to_planar_edge(
+    topo: &Topology,
+    point: Point3,
+    edge_id: EdgeId,
+) -> Result<(f64, Point3), CheckError> {
+    let edge = topo.edge(edge_id)?;
+    let curve = edge.curve();
+    if is_linear_curve(curve) || matches!(curve, EdgeCurve::Circle(_)) {
+        return point_to_edge(topo, point, edge_id);
+    }
+    if let EdgeCurve::NurbsCurve(spline) = curve {
+        super::edge_extrema::validate(spline)?;
+    }
+    let (a, b) = edge
+        .strict_domain()
+        .map_err(crate::error::edge_domain_validation)?;
+    let vertices = [
+        topo.vertex(edge.start())?.point(),
+        topo.vertex(edge.end())?.point(),
+    ];
+    let best = super::edge_extrema::minimum(curve, point, a.min(b), a.max(b), vertices)?;
+    super::ensure_distance_witness(best.0, point, best.1)?;
+    Ok(best)
+}
+
 struct BoundaryCurve<'a> {
     curve: &'a EdgeCurve,
     start: Point3,

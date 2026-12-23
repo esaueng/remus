@@ -9,8 +9,13 @@
 
 pub(crate) mod analytic;
 pub(crate) mod edge;
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub mod edge_extrema;
 pub mod face_bounds;
 pub mod maximum;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod planar_spans;
 pub(crate) mod plane_trim;
 pub mod prepared;
 
@@ -296,11 +301,14 @@ pub fn point_to_solid_batch(
 ///
 /// Uses default numerical options ([`DistanceOptions::default`]).
 /// General NURBS carriers use a local Newton projection; NURBS trims use local
-/// numerical boundary estimates even on analytic faces. These are not global
+/// numerical boundary estimates on curved analytic faces. These are not global
 /// extremum certificates. Planar line/circle trims use
-/// analytic membership and boundary extrema. Complete circular rims, including
-/// certified contiguous split rims, are independent of their parameter seam.
-/// Unresolved partial-arc endpoint events return a typed failure.
+/// analytic membership and boundary extrema. Natively every other planar trim
+/// (elliptic arcs, parabolas, hyperbolas and splines) is certified against its
+/// whole curve, to within the linear tolerance; the browser refuses them.
+/// Complete circular rims, including certified contiguous split rims, are
+/// independent of their parameter seam. Unresolved partial-arc endpoint events
+/// return a typed failure.
 ///
 /// # Errors
 ///
@@ -373,6 +381,9 @@ fn point_to_face_validated(
             }
         }
     };
+    // A plane, or a spline that is one.
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut planar = matches!(face.surface(), FaceSurface::Plane { .. });
     let mut best = if let Some((distance, closest)) = projection {
         let mut contact = None;
         let inside = match face.surface() {
@@ -386,6 +397,10 @@ fn point_to_face_validated(
                         options.projection_tolerance,
                     )
                 {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        planar = true;
+                    }
                     plane
                         .parameters(closest, options.projection_tolerance)
                         .is_some()
@@ -438,14 +453,23 @@ fn point_to_face_validated(
     let local_estimate = matches!(face.surface(), FaceSurface::Nurbs(_));
     for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
         for oriented in topo.wire(wid)?.edges() {
-            // An analytic carrier can have a sewn NURBS trim. Its local curve
-            // estimate must compete with the carrier projection, just as it
-            // does on a freeform face; the stored endpoints remain candidates.
+            // A curved analytic carrier can have a sewn NURBS trim. Its local
+            // curve estimate must compete with the carrier projection, just as
+            // it does on a freeform face; the stored endpoints remain
+            // candidates.
             let nurbs_trim = matches!(
                 topo.edge(oriented.edge())?.curve(),
                 remus_topology::edge::EdgeCurve::NurbsCurve(_)
             );
-            let candidate = if local_estimate || nurbs_trim {
+            // The browser has no certified minimum of such an edge.
+            #[cfg(not(target_arch = "wasm32"))]
+            let certified =
+                planar.then(|| edge::point_to_planar_edge(topo, point, oriented.edge()));
+            #[cfg(target_arch = "wasm32")]
+            let certified: Option<Result<(f64, Point3), CheckError>> = None;
+            let candidate = if let Some(candidate) = certified {
+                candidate?
+            } else if local_estimate || nurbs_trim {
                 edge::point_to_edge_estimate(topo, point, oriented.edge())?
             } else {
                 edge::point_to_edge(topo, point, oriented.edge())?
@@ -1136,7 +1160,8 @@ mod tests {
             );
         }
         // Even a gap smaller than the vertex tolerance leaves the ellipse
-        // unproved; it must not be accepted as a complete traversal.
+        // unproved; it must not be accepted as a complete traversal. Its two
+        // arcs, which meet at their vertices, are read one by one.
         topo.edge_mut(second)
             .unwrap()
             .set_trim(Some((TAU - 1e-10, PI)));
@@ -1159,10 +1184,11 @@ mod tests {
             },
         ));
         let trim = plane_trim::PlanarTrim::build(&topo, face, normal).unwrap();
-        assert!(matches!(
-            trim.contains(center),
-            Err(CheckError::DistanceFailed(_))
-        ));
+        assert!(!trim.has_complete_ellipse());
+        let radius = ellipse.evaluate(0.4) - center;
+        assert!(trim.contains(center).unwrap());
+        assert!(trim.contains(center + radius * (1.0 - 1e-6)).unwrap());
+        assert!(!trim.contains(center + radius * (1.0 + 1e-6)).unwrap());
     }
 
     #[test]
