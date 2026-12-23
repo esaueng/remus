@@ -4341,23 +4341,24 @@ const EXACT_ARC_BAND_FACTOR: f64 = 10.0;
 
 impl MaterialLoop {
     fn new(
-        (segments, arcs): &WireBoundary,
+        (segments, arcs): (&[(Point3, Point3)], &[Option<BoundaryArc>]),
         frame: &crate::builder::plane_frame::PlaneFrame,
         line_band: f64,
     ) -> Self {
         let poly = wire_arc_polygon(segments, arcs, frame);
-        let lines: Vec<(remus_math::vec::Point2, remus_math::vec::Point2)> = segments
+        // Adding zero makes the two zeros one key, as `==` reads them.
+        let key = |s: remus_math::vec::Point2, e: remus_math::vec::Point2| {
+            [s.x(), s.y(), e.x(), e.y()].map(|c| (c + 0.0).to_bits())
+        };
+        let lines: DetHashSet<[u64; 4]> = segments
             .iter()
             .zip(arcs)
             .filter(|(_, arc)| arc.is_none())
-            .map(|(&(s, e), _)| (frame.project(s), frame.project(e)))
+            .map(|(&(s, e), _)| key(frame.project(s), frame.project(e)))
             .collect();
         let n = poly.len();
         let straight = (0..n)
-            .map(|i| {
-                let (a, b) = (poly[i], poly[(i + 1) % n]);
-                lines.iter().any(|&(s, e)| s == a && e == b)
-            })
+            .map(|i| lines.contains(&key(poly[i], poly[(i + 1) % n])))
             .collect();
         Self {
             poly,
@@ -4388,21 +4389,240 @@ impl MaterialLoop {
     /// that may lie across an edge is left undecided. `None` too for a
     /// `slack` that is not finite.
     fn exact_side_within(&self, p: remus_math::vec::Point2, slack: f64) -> Option<bool> {
-        use crate::builder::classify_2d::{distance_to_polygon_boundary, point_in_planar_loop};
         if !(slack.is_finite() && slack >= 0.0) {
             return None;
         }
-        let edges = self.exact.as_ref()?;
+        let arc_band = EXACT_ARC_BAND_FACTOR * self.line_band + slack;
+        self.exact_side_clear_of(p, self.line_band + slack, arc_band)
+    }
+
+    /// [`MaterialLoop::exact_side`] for a point farther than `line_band` from
+    /// every straight edge and `arc_band` from every arc and vertex.
+    fn exact_side_clear_of(
+        &self,
+        p: remus_math::vec::Point2,
+        line_band: f64,
+        arc_band: f64,
+    ) -> Option<bool> {
+        self.side_among(self.exact.as_ref()?, p, line_band, arc_band)
+    }
+
+    /// [`MaterialLoop::exact_side_clear_of`] on `edges`, the loop's own.
+    fn side_among(
+        &self,
+        edges: &[crate::builder::classify_2d::PlanarLoopEdge],
+        p: remus_math::vec::Point2,
+        line_band: f64,
+        arc_band: f64,
+    ) -> Option<bool> {
+        use crate::builder::classify_2d::{distance_to_polygon_boundary, point_in_planar_loop};
         let n = self.poly.len();
         let clear_of_lines = (0..n).all(|i| {
             !self.straight[i]
                 || distance_to_polygon_boundary(p, &[self.poly[i], self.poly[(i + 1) % n]])
-                    > self.line_band + slack
+                    > line_band
         });
         if !clear_of_lines {
             return None;
         }
-        point_in_planar_loop(p, edges, EXACT_ARC_BAND_FACTOR * self.line_band + slack)
+        point_in_planar_loop(p, edges, arc_band)
+    }
+
+    /// Whether the window `a..b` of a section lies inside the loop from end
+    /// to end, read on the loop's own lines and arcs: its midpoint is decided
+    /// inside, neither end lies outside by more than the linear tolerance,
+    /// and every crossing with an edge is computed at one of its ends. The
+    /// midpoint alone does not speak for the window: a crossing the caller's
+    /// search missed (one 2e-10 round from the end of a radius-1e6 arc) left
+    /// a window that ran 22 units past the rim. `slack` is how far the
+    /// caller's arithmetic may have moved the points. With it, a crossing is
+    /// at an end within the linear tolerance (the caller takes a crossing
+    /// within 1e-9 of the section's length from its end for that end, 1.5e-7
+    /// past a radius-1e6 rim); where it passes the tolerance, nothing is held
+    /// (2^35 out, a window ran 2.5e-6 past).
+    ///
+    /// Where the section meets an edge at a small angle, a crossing's place
+    /// along it is known no better than `slack` over the sine of that angle,
+    /// here and in the caller's search (3.7e-5 for one spacing at 1e6 and an
+    /// angle of 3.2e-6). An end may lie that much farther from the crossing
+    /// along the section, as long as the section leaves the edge by no more
+    /// than the tolerance between the two (a chord 1e-4 inside a radius-600
+    /// rim 1e6 out was lost for an end 1e-7 along it from its crossing) and
+    /// the edge has no corner there, past which it does not bound the section
+    /// (a window ran 4e-7 out beyond the end of an edge 1e-5 long).
+    fn holds_window(
+        &self,
+        a: remus_math::vec::Point2,
+        b: remus_math::vec::Point2,
+        slack: f64,
+    ) -> bool {
+        use crate::builder::classify_2d::PlanarLoopEdge;
+        let Some(stored) = self.exact.as_ref().filter(|_| slack <= self.line_band) else {
+            return false;
+        };
+        let reach = self.line_band - slack;
+        let band = EXACT_ARC_BAND_FACTOR * self.line_band + slack;
+        // An arc is read from its centre and radius, whose rounding places it:
+        // by 2e-6 for a side cut from a circle of radius 1e10. A window is not
+        // held to one placed no better than a quarter of the tolerance, unless
+        // it runs clear of that arc.
+        let placed = |edge: &PlanarLoopEdge| match edge {
+            PlanarLoopEdge::Segment(..) => 0.0,
+            PlanarLoopEdge::Arc { center, radius, .. }
+            | PlanarLoopEdge::Circle { center, radius, .. } => {
+                4.0 * f64::EPSILON * (radius + center.x().abs().max(center.y().abs()))
+            }
+        };
+        // A short arc's middle lies across its chord from its centre. One so
+        // flat that rounding puts it on the centre's side would be read as the
+        // rest of its circle: it is read as its chord. How far that is from
+        // the arc comes with it, and whether the arc is so flat.
+        let chord_of = |edge: &PlanarLoopEdge| match *edge {
+            PlanarLoopEdge::Arc {
+                center,
+                radius,
+                start,
+                mid,
+                end,
+                ..
+            } => {
+                let chord = end - start;
+                let beside = |p: remus_math::vec::Point2| {
+                    let to = p - start;
+                    (chord.x() * to.y() - chord.y() * to.x()) / chord.length()
+                };
+                let bulge = beside(mid);
+                let off = bulge.abs() + chord.length_squared() / (8.0 * radius);
+                let flat = bulge * beside(center) >= 0.0 && bulge.abs() < 0.5 * radius;
+                Some((PlanarLoopEdge::Segment(start, end), off, flat))
+            }
+            _ => None,
+        };
+        let chords: Vec<_> = stored.iter().map(chord_of).collect();
+        let flat: Vec<_> = chords
+            .iter()
+            .map(|chord| {
+                chord
+                    .filter(|&(.., flat)| flat)
+                    .map(|(at, off, _)| (at, off))
+            })
+            .collect();
+        let read_with = |chords: &[Option<(PlanarLoopEdge, f64)>]| -> Vec<PlanarLoopEdge> {
+            let each = stored.iter().zip(chords);
+            each.map(|(edge, chord)| chord.map_or(*edge, |(straight, _)| straight))
+                .collect()
+        };
+        let edges = read_with(&flat);
+        let in_doubt = |((edge, chord), read): ((&PlanarLoopEdge, &Option<_>), &_)| {
+            let clear = 16.0f64.mul_add(placed(edge), band);
+            // Beside the rest of an arc's circle its distance is not known. No
+            // point of an arc is farther from its chord than its middle is.
+            let beside = |&(straight, off, flat): &(PlanarLoopEdge, f64, bool)| {
+                let runs = segment_to_loop_edge_distance(a, b, straight, clear) <= clear + off;
+                runs && (placed(edge) > 0.25 * self.line_band || (flat && off > 0.5 * reach))
+            };
+            chord
+                .as_ref()
+                .map_or_else(|| placed(edge) > 0.25 * self.line_band, beside)
+                && segment_to_loop_edge_distance(a, b, *read, clear) <= clear
+        };
+        if stored.iter().zip(&chords).zip(&edges).any(in_doubt) {
+            return false;
+        }
+        let side_on =
+            |read: &[PlanarLoopEdge], p: remus_math::vec::Point2, line_band: f64, arc_band: f64| {
+                let clear = flat.iter().zip(&edges).all(|(chord, read)| {
+                    chord.is_none() || point_to_loop_edge_distance(p, *read) > arc_band
+                });
+                clear
+                    .then(|| self.side_among(read, p, line_band, arc_band))
+                    .flatten()
+            };
+        // The rest of a short arc's circle bounds nothing, but a point on it
+        // is not decided. One farther from the chord than the arc bows has the
+        // chord and the arc on the same side, so the chord may stand for the
+        // arc in counting the loop round the point, and nowhere else.
+        let side_clear_of = |p: remus_math::vec::Point2, line_band: f64, arc_band: f64| {
+            side_on(&edges, p, line_band, arc_band).or_else(|| {
+                let far = stored
+                    .iter()
+                    .zip(&chords)
+                    .zip(&flat)
+                    .map(|((edge, chord), flat)| {
+                        let (straight, off, _) = (*chord)?;
+                        let clear = 2.0f64.mul_add(off, 16.0f64.mul_add(placed(edge), band));
+                        flat.or_else(|| {
+                            (point_to_loop_edge_distance(p, straight) > clear.max(arc_band))
+                                .then_some((straight, off))
+                        })
+                    });
+                let far = far.collect::<Vec<_>>();
+                side_on(&read_with(&far), p, line_band, arc_band)
+            })
+        };
+        // How long a stretch the edge's direction at a crossing is known over:
+        // a circle's is read from half the chord it cuts off.
+        let extent = |edge: PlanarLoopEdge, sine: f64| match edge {
+            PlanarLoopEdge::Segment(p, q) => (q - p).length(),
+            PlanarLoopEdge::Arc { radius, .. } | PlanarLoopEdge::Circle { radius, .. } => {
+                radius * sine
+            }
+        };
+        // How far from the window's end a crossing `along` from it may lie, at
+        // the smallest angle the points' own places allow. Where they allow
+        // none, the section may touch the edge: an arc's crossings then lie no
+        // farther from its foot than half the longest chord it may cut off.
+        let place_of_crossing = |edge, sine: f64, along: f64, length: f64| {
+            let least = sine - 2.0 * slack * (1.0 / length + 1.0 / extent(edge, sine));
+            if least > 0.0 {
+                return 2.0_f64.mul_add(slack / least, along);
+            }
+            match edge {
+                PlanarLoopEdge::Segment(..) => f64::INFINITY,
+                PlanarLoopEdge::Arc { radius, .. } | PlanarLoopEdge::Circle { radius, .. } => {
+                    let half = radius * sine;
+                    let doubt = slack * (1.0 + 2.0 * half / length);
+                    along + half + (half * half + 4.0 * radius * doubt).sqrt()
+                }
+            }
+        };
+        let at_an_end = |edge, (q, sine): (remus_math::vec::Point2, f64)| {
+            let corners = match edge {
+                PlanarLoopEdge::Segment(p, q) => [Some(p), Some(q)],
+                PlanarLoopEdge::Arc { start, end, .. } => [Some(start), Some(end)],
+                PlanarLoopEdge::Circle { .. } => [None, None],
+            };
+            [(a, b), (b, a)].into_iter().any(|(end, other)| {
+                let along = (q - end).length();
+                let grazes = (along - reach) * sine <= 2.0 * slack && along * sine <= reach;
+                let inward = other - end;
+                let farthest = place_of_crossing(edge, sine, along, inward.length());
+                // A corner across the face from the section may stand level
+                // with it: one twice as far away is farther from the crossing
+                // than the crossing's place is in doubt.
+                let on_the_way = |corner: remus_math::vec::Point2| {
+                    let away = (corner - end).length();
+                    let ahead = (corner - end).dot(inward) / inward.length();
+                    ahead > 0.0 && ahead <= farthest && away > reach && away <= 2.0 * farthest
+                };
+                (along <= reach || grazes) && !corners.into_iter().flatten().any(on_the_way)
+            })
+        };
+        side_clear_of(a + (b - a) * 0.5, self.line_band + slack, band) == Some(true)
+            && [a, b].into_iter().all(|end| {
+                side_clear_of(end, reach, reach).unwrap_or_else(|| {
+                    stored
+                        .iter()
+                        .any(|&edge| point_to_loop_edge_distance(end, edge) <= reach)
+                        || side_beside(&side_clear_of, end, reach, slack) == Some(true)
+                })
+            })
+            && edges.iter().all(|&edge| {
+                segment_loop_edge_crossings(a, b, edge, band, 2.0 * slack)
+                    .into_iter()
+                    .flatten()
+                    .all(|crossing| at_an_end(edge, crossing))
+            })
     }
 
     /// Whether the projected segment `a..b` keeps farther than the arc band
@@ -4609,12 +4829,12 @@ impl PlaneMaterial {
         let outer = wire_boundary(topo, face.outer_wire())?;
         let starts: Vec<Point3> = outer.0.iter().map(|&(s, _)| s).collect();
         let frame = crate::builder::plane_frame::PlaneFrame::from_plane_face(*normal, &starts);
-        let outer = MaterialLoop::new(&outer, &frame, tol);
+        let outer = MaterialLoop::new((&outer.0, &outer.1), &frame, tol);
         let holes: Vec<MaterialLoop> = face
             .inner_wires()
             .iter()
             .filter_map(|&wire| wire_boundary(topo, wire))
-            .map(|wire| MaterialLoop::new(&wire, &frame, tol))
+            .map(|(segments, arcs)| MaterialLoop::new((&segments, &arcs), &frame, tol))
             .collect();
         let every_hole_read = holes.len() == face.inner_wires().len();
         Some(Self {
@@ -4767,21 +4987,7 @@ fn segment_to_loop_edge_distance(
             // distance is the radial offset `|q − c| − r`, least at the
             // section's ends, its closest approach to the centre, or where it
             // crosses the circle.
-            let chord = end - start;
-            let chord_len = chord.length();
-            let cross =
-                |u: remus_math::vec::Vec2, v: remus_math::vec::Vec2| u.x() * v.y() - u.y() * v.x();
-            let arc_side = cross(chord, mid - start);
-            let on_arc = |q: remus_math::vec::Point2| {
-                let w = q - center;
-                let len = w.length();
-                if len <= 0.0 {
-                    return true;
-                }
-                let foot = center + w * (radius / len);
-                let side = cross(chord, foot - start);
-                side * arc_side > 0.0 || side.abs() <= band * chord_len
-            };
+            let on_arc = |q| foot_is_on_arc(q, (center, radius), (start, mid, end), band);
             let d = b - a;
             let len2 = d.length_squared();
             let radial = |t: f64| ((a + d * t - center).length() - radius).abs();
@@ -4809,6 +5015,170 @@ fn segment_to_loop_edge_distance(
                 )
         }
     }
+}
+
+/// Whether the foot of `q` on the circle `(center, radius)` lies on its arc
+/// from `start` through `mid` to `end`, or within `band` of the chord that
+/// parts the arc from the rest of the circle.
+fn foot_is_on_arc(
+    q: remus_math::vec::Point2,
+    (center, radius): (remus_math::vec::Point2, f64),
+    (start, mid, end): (
+        remus_math::vec::Point2,
+        remus_math::vec::Point2,
+        remus_math::vec::Point2,
+    ),
+    band: f64,
+) -> bool {
+    let cross = |u: remus_math::vec::Vec2, v: remus_math::vec::Vec2| u.x() * v.y() - u.y() * v.x();
+    let chord = end - start;
+    let w = q - center;
+    let len = w.length();
+    if len <= 0.0 {
+        return true;
+    }
+    let foot = center + w * (radius / len);
+    let side = cross(chord, foot - start);
+    side * cross(chord, mid - start) > 0.0 || side.abs() <= band * chord.length()
+}
+
+/// The side of a loop at a point farther than `reach` from every edge, which
+/// `side` leaves undecided beside the circle an arc is cut from, past the
+/// arc's end, or beside its chord. No edge crosses the disc of that radius
+/// about the point, so any point in it that is clear of those speaks for all
+/// of it.
+fn side_beside(
+    side: &dyn Fn(remus_math::vec::Point2, f64, f64) -> Option<bool>,
+    p: remus_math::vec::Point2,
+    reach: f64,
+    slack: f64,
+) -> Option<bool> {
+    let band = slack.max(0.125 * reach);
+    [(1.0, 0.0), (0.0, 1.0), (0.7, 0.7), (0.7, -0.7)]
+        .into_iter()
+        .flat_map(|(x, y)| [(x, y), (-x, -y)])
+        .find_map(|(x, y)| {
+            let aside = remus_math::vec::Vec2::new(x, y) * (0.5 * reach);
+            side(p + aside, band, band)
+        })
+}
+
+/// How far `p` lies past the circle of `radius` about `center`, for the
+/// numbers as they are stored: the difference of two lengths of 6e6 rounds
+/// by 1e-9, and an end 1.01e-7 past such a rim read as within 1e-7 of it.
+fn past_circle(p: remus_math::vec::Point2, center: remus_math::vec::Point2, radius: f64) -> f64 {
+    use remus_math::fma::FusedMulAdd;
+    // Each difference, sum and square with what it rounds away.
+    let sum = |a: f64, b: f64| {
+        let s = a + b;
+        let part = s - a;
+        (s, (a - (s - part)) + (b - part))
+    };
+    let square = |a: f64| (a * a, a.fma(a, -(a * a)));
+    let ((x, over_x), (y, over_y)) = (sum(p.x(), -center.x()), sum(p.y(), -center.y()));
+    let [(xx, over_xx), (yy, over_yy), (rr, over_rr)] = [x, y, radius].map(square);
+    let (whole, over_whole) = sum(xx, yy);
+    let (left, over_left) = sum(whole, -rr);
+    let rest = 2.0 * (x * over_x + y * over_y) + over_xx + over_yy - over_rr;
+    let past = (left + (over_whole + over_left + rest)) / (x.hypot(y) + radius);
+    if past.is_finite() {
+        past
+    } else {
+        (p - center).length() - radius
+    }
+}
+
+/// The distance of `p` from one wire edge. An arc's foot is told from the
+/// rest of its circle by how far it lies from the arc's middle, which holds
+/// for an arc too short to bulge past the rounding of its coordinates.
+fn point_to_loop_edge_distance(
+    p: remus_math::vec::Point2,
+    edge: crate::builder::classify_2d::PlanarLoopEdge,
+) -> f64 {
+    use crate::builder::classify_2d::{PlanarLoopEdge, distance_to_polygon_boundary};
+    match edge {
+        PlanarLoopEdge::Segment(start, end) => distance_to_polygon_boundary(p, &[start, end]),
+        PlanarLoopEdge::Circle { center, radius, .. } => past_circle(p, center, radius).abs(),
+        PlanarLoopEdge::Arc {
+            center,
+            radius,
+            start,
+            mid,
+            end,
+        } => {
+            let from = p - center;
+            let length = from.length();
+            let half = (start - mid).length().max((end - mid).length());
+            if length > 0.0 && (center + from * (radius / length) - mid).length() <= half {
+                past_circle(p, center, radius).abs()
+            } else {
+                (start - p).length().min((end - p).length())
+            }
+        }
+    }
+}
+
+/// Where the segment `a..b` meets one wire edge: at most two points, each
+/// with the sine of the angle it meets the edge at, with the ends of both
+/// counted in, and an arc's ends widened by `band`. The segment is taken to
+/// run on past either end as far as moving it sideways by `aside` could move
+/// the crossing along it. A segment along a straight edge meets it nowhere.
+fn segment_loop_edge_crossings(
+    a: remus_math::vec::Point2,
+    b: remus_math::vec::Point2,
+    edge: crate::builder::classify_2d::PlanarLoopEdge,
+    band: f64,
+    aside: f64,
+) -> [Option<(remus_math::vec::Point2, f64)>; 2] {
+    use crate::builder::classify_2d::PlanarLoopEdge;
+    use remus_math::predicates::orient2d;
+    let d = b - a;
+    let length = d.length();
+    if length <= 0.0 {
+        return [None, None];
+    }
+    let in_reach = |t: f64, sine: f64| {
+        let past = aside / (sine * length);
+        t >= -past && t <= 1.0 + past
+    };
+    let (center, radius, arc) = match edge {
+        PlanarLoopEdge::Segment(p, q) => {
+            let (from, to) = (orient2d(a, b, p), orient2d(a, b, q));
+            if (from > 0.0 && to > 0.0) || (from < 0.0 && to < 0.0) || from.abs() + to.abs() <= 0.0
+            {
+                return [None, None];
+            }
+            let e = q - p;
+            let sine = (d.x() * e.y() - d.y() * e.x()).abs() / (length * e.length());
+            let meet = p + e * (from / (from - to));
+            let t = (meet - a).dot(d) / (length * length);
+            let touches = [a, b].map(|end| orient2d(p, q, end));
+            let crosses =
+                !(touches[0] > 0.0 && touches[1] > 0.0 || touches[0] < 0.0 && touches[1] < 0.0);
+            return [(crosses || in_reach(t, sine)).then_some((meet, sine)), None];
+        }
+        PlanarLoopEdge::Circle { center, radius, .. } => (center, radius, None),
+        PlanarLoopEdge::Arc {
+            center,
+            radius,
+            start,
+            mid,
+            end,
+        } => (center, radius, Some((start, mid, end))),
+    };
+    let foot = (center - a).dot(d) / (length * length);
+    let height = (a + d * foot - center).length();
+    if height > radius {
+        return [None, None];
+    }
+    let half = ((radius - height) * (radius + height)).sqrt();
+    let sine = half / radius;
+    [-half, half].map(|along| {
+        let t = foot + along / length;
+        let q = a + d * t;
+        (in_reach(t, sine) && arc.is_none_or(|arc| foot_is_on_arc(q, (center, radius), arc, band)))
+            .then_some((q, sine))
+    })
 }
 
 /// The section's radial offsets from a circle, `|q − c| − r`, at its two
@@ -4858,6 +5228,29 @@ fn window_borders(crossings: &[f64], crossings_ext: &[f64]) -> Vec<f64> {
     borders
 }
 
+/// How far rounding may have moved `mid`, a midpoint on the section
+/// `line_start + t line_dir`, once it is projected into `frame`.
+///
+/// The midpoint is formed in model coordinates: its rounding there, and in
+/// the projection (the offset from the frame's origin and its dot products),
+/// can carry it across an edge, so every reading of it widens its bands by
+/// that rounding (2³⁵ out, coordinates spaced 7.6e-6 apart round a midpoint
+/// 2e-6 inside a rim to 1.8e-6 outside, past the arc band).
+fn midpoint_rounding(
+    frame: &crate::builder::plane_frame::PlaneFrame,
+    line_start: Point3,
+    line_dir: remus_math::vec::Vec3,
+    mid: Point3,
+) -> f64 {
+    let norm = |x: f64, y: f64, z: f64| x.abs() + y.abs() + z.abs();
+    let from_origin = mid - frame.origin();
+    32.0 * f64::EPSILON
+        * (norm(line_start.x(), line_start.y(), line_start.z())
+            + norm(line_dir.x(), line_dir.y(), line_dir.z())
+            + norm(mid.x(), mid.y(), mid.z())
+            + norm(from_origin.x(), from_origin.y(), from_origin.z()))
+}
+
 /// The side of a plane face's outer wire each window between consecutive
 /// `borders` of the section `line_start + t line_dir` lies on, read at its
 /// midpoint on the wire's own lines and arcs (`None` for a window that
@@ -4877,20 +5270,7 @@ fn exact_window_sides(
         .windows(2)
         .map(|w| {
             let mid = line_start + line_dir * f64::midpoint(w[0], w[1]);
-            // The midpoint is formed in model coordinates: its rounding
-            // there, and in the projection (the offset from the frame's
-            // origin and its dot products), can carry it across an edge, so
-            // every reading of it widens its bands by that rounding (2³⁵
-            // out, coordinates spaced 7.6e-6 apart round a midpoint 2e-6
-            // inside a rim to 1.8e-6 outside, past the arc band).
-            let norm = |x: f64, y: f64, z: f64| x.abs() + y.abs() + z.abs();
-            let from_origin = mid - m.frame.origin();
-            let rounding = 32.0
-                * f64::EPSILON
-                * (norm(line_start.x(), line_start.y(), line_start.z())
-                    + norm(line_dir.x(), line_dir.y(), line_dir.z())
-                    + norm(mid.x(), mid.y(), mid.z())
-                    + norm(from_origin.x(), from_origin.y(), from_origin.z()));
+            let rounding = midpoint_rounding(&m.frame, line_start, line_dir, mid);
             let mid = m.frame.project(mid);
             let side = m
                 .outer
@@ -5304,6 +5684,27 @@ fn clip_line_to_face_extent(
                 })
                 .collect()
         } else {
+            // The polygon lies inside a convex rim by its sagitta, so a
+            // window between a chord and its arc reads as outside it: a
+            // plane within 3.2e-3 of a radius-6 rim left the caps whole, and
+            // the slice it cuts off was refused for want of them. Such a
+            // window is read on the wire's own lines and arcs, whole; an
+            // outline of straight edges is its polygon and has none.
+            let has_arc = boundary_arcs.iter().any(Option::is_some);
+            let outline = std::cell::OnceCell::new();
+            let beyond_a_chord = |w: &[f64], mid: Point3| {
+                let at = |t: f64| frame.project(line_start + line_dir * t);
+                has_arc
+                    && outline
+                        .get_or_init(|| {
+                            MaterialLoop::new((&boundary_segments, &boundary_arcs), frame, tol)
+                        })
+                        .holds_window(
+                            at(w[0]),
+                            at(w[1]),
+                            midpoint_rounding(frame, line_start, line_dir, mid),
+                        )
+            };
             borders
                 .windows(2)
                 .filter_map(|w| {
@@ -5316,7 +5717,8 @@ fn clip_line_to_face_extent(
                     // is unreliable.
                     let inside = crate::builder::classify_2d::point_in_polygon_2d(mid_uv, poly)
                         || crate::builder::classify_2d::distance_to_polygon_boundary(mid_uv, poly)
-                            <= crate::builder::classify_2d::boundary_eps(poly);
+                            <= crate::builder::classify_2d::boundary_eps(poly)
+                        || beyond_a_chord(w, mid);
                     inside.then_some((w[0], w[1]))
                 })
                 .collect()

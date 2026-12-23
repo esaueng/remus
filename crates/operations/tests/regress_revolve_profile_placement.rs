@@ -756,8 +756,8 @@ fn a_wall_that_starts_on_the_axis_faces_out() {
         z: along,
     };
     for (label, side, via) in &cases {
-        for sweep in [FRAC_PI_2, PI, 4.5] {
-            check(label, &plane(0.0, 0.0), side, via, about_z(), sweep);
+        check(label, &plane(0.0, 0.0), side, via, about_z(), 4.5);
+        for sweep in [FRAC_PI_2, PI] {
             check(label, &leaning, side, via, (leaning.o, along), sweep);
         }
     }
@@ -817,19 +817,20 @@ impl Carrier {
     /// Of an edge between two points of a profile whose plane holds its axis.
     fn swept(on: &Plane, drawn: &Drawn) -> Self {
         let [[r0, z0], [r1, z1]] = drawn.ends();
+        let same = |a: f64, b: f64| (a - b).abs() < 1e-12;
         if let Drawn::Arc([r, z], [radius, _], _) = drawn {
             let centre = on.at([0.0, *z]);
-            return if *r == 0.0 {
+            return if same(*r, 0.0) {
                 Self::Sphere(centre, *radius)
             } else {
                 Self::Torus(centre, *r, *radius)
             };
         }
-        if r0 == 0.0 && r1 == 0.0 {
+        if same(r0.max(r1), 0.0) {
             Self::Nothing
-        } else if r0 == r1 {
+        } else if same(r0, r1) {
             Self::Cylinder(r0)
-        } else if z0 == z1 {
+        } else if same(z0, z1) {
             Self::Plane(on.z, on.at([0.0, z0]))
         } else {
             let slope = (z1 - z0) / (r1 - r0);

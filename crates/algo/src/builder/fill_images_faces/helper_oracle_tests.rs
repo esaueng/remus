@@ -1447,6 +1447,778 @@ fn a_lens_arc_thinner_than_the_rim_polygons_sagitta_is_in_the_caps_material() {
     }
 }
 
+/// A chord nearer a round cap's rim than the rim's polygon is cut whole into
+/// the cap, for any depth down to a hundred tolerances and wherever the rim's
+/// own vertex lies. Its line carried on past the rim is clipped there, and a
+/// line that passes the rim outside holds nothing.
+#[test]
+fn a_straight_section_between_a_rim_and_its_polygon_is_in_the_cap() {
+    let radius = 6.0_f64;
+    let tol = 1e-7;
+    for center in [Point3::new(0.0, 0.0, 2.0), Point3::new(400.0, -700.0, 2.0)] {
+        for depth in [1e-1, 1e-2, 3e-3, 1e-3, 1e-4, 1e-5] {
+            for turn in [0.0_f64, 0.01, 0.02, 0.05, 0.7, 3.0] {
+                let mut topo = Topology::new();
+                let cap = disc(&mut topo, center, radius, None);
+                let (out, along) = (
+                    remus_math::vec::Vec3::new(turn.cos(), turn.sin(), 0.0),
+                    remus_math::vec::Vec3::new(-turn.sin(), turn.cos(), 0.0),
+                );
+                let half = (depth * (2.0 * radius - depth)).sqrt();
+                let foot = center + out * (radius - depth);
+                let clip = |reach: f64, foot: Point3| {
+                    let (a, b) = (foot - along * reach, foot + along * reach);
+                    clip_line_to_face_extent(&topo, cap, a, b, tol, false)
+                };
+                for reach in [half, 1.5 * half] {
+                    let windows = clip(reach, foot).expect("a chord of the cap");
+                    let [(start, end)] = windows[..] else {
+                        panic!("{depth:e} at {turn}: {windows:?}");
+                    };
+                    for (got, want) in [(start, -half), (end, half)] {
+                        let off = (got - (foot + along * want)).length();
+                        assert!(off < 1e-6, "{depth:e} at {turn}: {off:e} off");
+                    }
+                }
+                let outside = clip(half, center + out * (radius + depth));
+                assert!(outside.is_none(), "{depth:e} past the rim: {outside:?}");
+            }
+        }
+    }
+}
+
+/// A section whose window holds a crossing the search left out is not taken
+/// for one that ends at the rim (review of #2924): three quarters of a
+/// radius-1e6 disc and its chord, crossed 2e-10 of a turn past the arc's
+/// start, by a line carried 22 units past the rim. It is clipped to the rim
+/// or left out, and the same line further round is clipped at both ends. In
+/// the plane `z = 2^35`, where coordinates round by more than the tolerance,
+/// a line that starts 2.5e-6 past the rim is not kept from there either.
+#[test]
+fn a_window_that_runs_past_an_unseen_rim_crossing_is_not_kept() {
+    use std::f64::consts::FRAC_PI_2;
+    let radius = 1e6_f64;
+    let tol = 1e-7;
+    for height in [0.0, 2.0_f64.powi(20), 2.0_f64.powi(35)] {
+        let center = Point3::new(0.0, 0.0, height);
+        let circle = Circle3D::new(center, Z, radius).unwrap();
+        let at = |t: f64| circle.evaluate(t);
+        let mut topo = Topology::new();
+        let domain = (0.0, 3.0 * FRAC_PI_2);
+        let ends = [domain.0, domain.1].map(|t| topo.add_vertex(Vertex::new(at(t), tol)));
+        let mut arc = Edge::with_tolerance(
+            ends[0],
+            ends[1],
+            EdgeCurve::Circle(circle.clone()),
+            Some(tol),
+        );
+        arc.set_trim(Some(domain));
+        let edges = [arc, Edge::new(ends[1], ends[0], EdgeCurve::Line)]
+            .map(|edge| OrientedEdge::new(topo.add_edge(edge), true));
+        let wire = topo.add_wire(Wire::new(edges.to_vec(), true).unwrap());
+        let face = topo.add_face(Face::new(wire, vec![], z_plane(height)));
+        // Two parameters on the arc, and how far the section runs before
+        // the first, in units (a tenth of its length where none is given).
+        for (t0, t1, before) in [
+            (2e-10, 0.020_000_000_2, None),
+            (4e-10, 0.020_000_000_4, Some(2.5e-4)),
+            (1e-9, 0.02, None),
+            (0.1, 0.12, None),
+            (3.0 * FRAC_PI_2 - 0.02, 3.0 * FRAC_PI_2 - 2e-10, None),
+        ] {
+            let (first, last) = (at(t0), at(t1));
+            let past = (last - first) * 0.1;
+            let ahead = before.map_or(past, |units| past * (units / past.length()));
+            let windows =
+                clip_line_to_face_extent(&topo, face, first - ahead, last + past, tol, false);
+            let read = (0.1..1.0).contains(&t0) && height < 2.0_f64.powi(30);
+            assert!(windows.is_some() || !read, "{t0:e} at {height:e}: lost");
+            for (start, end) in windows.into_iter().flatten() {
+                for p in [start, end] {
+                    let out = (p - center).length() - radius;
+                    assert!(out < 1e-6, "{t0:e} to {t1:e} at {height:e}: {out:e} out");
+                }
+            }
+        }
+    }
+}
+
+/// Where a section grazes the rim, the end of its window is on the rim to the
+/// rounding of its coordinates, though not to the tolerance along the section
+/// (re-check of #2924): this one meets a radius-1e6 rim at 3.2e-6 of a
+/// radian, so one spacing of a coordinate moves the crossing 3.7e-5 along it,
+/// and an end 2e-11 past the rim lies 6.8e-6 before the crossing.
+#[test]
+fn a_grazing_window_ends_on_the_rim_to_its_coordinates_rounding() {
+    let radius = 1e6_f64;
+    let tol = 1e-7;
+    for height in [0.0, 5_030_000.0] {
+        let center = Point3::new(0.0, 0.0, height);
+        let mut topo = Topology::new();
+        let cap = disc(&mut topo, center, radius, None);
+        let start = Point3::new(999_998.507_288_843_2, 1_727.836_822_618_883, height);
+        let end = Point3::new(999_998.495_793_584_2, 1_734.477_635_756_079, height);
+        // The exact chord, from the foot of the centre on the section's line.
+        let along = (end - start).normalize().unwrap();
+        let foot = start + along * (center - start).dot(along);
+        let depth = radius - (foot - center).length();
+        let half = (depth * (2.0 * radius - depth)).sqrt();
+        assert!((half - 3.162).abs() < 1e-3, "{half}");
+        let windows = clip_line_to_face_extent(&topo, cap, start, end, tol, false);
+        let windows = windows.expect("the section cuts the disc");
+        let [(from, to)] = windows[..] else {
+            panic!("at {height:e}: {windows:?}");
+        };
+        for p in [from, to] {
+            let out = (p - center).length() - radius;
+            assert!(out < 1e-9, "at {height:e}: {out:e} past the rim");
+        }
+        assert!(((to - from).length() - 2.0 * half).abs() < 1e-3);
+    }
+}
+
+/// A chord far enough inside a rim to be told from a touch keeps its window
+/// wherever the rim lies: rounding moves the place it crosses the rim along
+/// the chord by more than the tolerance (re-check of #2924: a chord 1e-4
+/// inside a radius-600 rim 1e6 out was dropped, its end 1.0000001e-7 from
+/// the crossing), and across the rim by no more than that rounding.
+#[test]
+fn a_shallow_chord_far_from_the_origin_keeps_its_window() {
+    let tol = 1e-7;
+    let clip = |center: Point3, radius: f64, start: Point3, end: Point3| {
+        let mut topo = Topology::new();
+        let cap = disc(&mut topo, center, radius, None);
+        clip_line_to_face_extent(&topo, cap, start, end, tol, false)
+    };
+    let check = |center: Point3, radius: f64, start: Point3, end: Point3, what: &str| {
+        let along = (end - start).normalize().unwrap();
+        let foot = start + along * (center - start).dot(along);
+        let depth = radius - (foot - center).length();
+        let half = (depth * (2.0 * radius - depth)).sqrt();
+        let windows = clip(center, radius, start, end);
+        let windows = windows.unwrap_or_else(|| panic!("{what}: the chord is lost"));
+        // A corner of the rim's polygon may part the window in two.
+        for pair in windows.windows(2) {
+            assert!(
+                (pair[1].0 - pair[0].1).length() <= tol,
+                "{what}: {windows:?}"
+            );
+        }
+        let (from, to) = (windows[0].0, windows[windows.len() - 1].1);
+        for p in [from, to] {
+            let out = ((p - center).length() - radius).abs();
+            assert!(out <= tol, "{what}: {out:e} off the rim");
+        }
+        let length = (to - from).length();
+        // The rounding of the coordinates over the angle the chord meets
+        // the rim at, at both ends.
+        let slack = 64.0 * f64::EPSILON * (center.x().abs() + center.y().abs() + 8.0 * radius);
+        let room = 2.0 * slack * radius / half + tol;
+        assert!((length - 2.0 * half).abs() < room, "{what}: {length} long");
+    };
+    check(
+        Point3::new(1e6, 0.0, 0.0),
+        600.0,
+        Point3::new(1_000_599.995_155_597_6, 2.441_978_589_643_549, 0.0),
+        Point3::new(1_000_599.990_025_976_9, 3.481_196_370_954_189_8, 0.0),
+        "the reviewed chord",
+    );
+    let mut state = 0x2924_u64;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        #[allow(clippy::cast_precision_loss)]
+        let unit = (state >> 11) as f64 / (1_u64 << 53) as f64;
+        unit
+    };
+    for i in 0..4000 {
+        // The rim's own polygon stands 5.4e-4 of its radius inside it.
+        let radius = 10.0_f64.powf(5.0 * next());
+        // Past about 5e6 the coordinates round by more than the reading's
+        // bands allow, and no window is held.
+        let out = 10.0_f64.powf(6.4 * next());
+        let place = TAU * next();
+        let center = Point3::new(out * place.cos(), out * place.sin(), 0.0);
+        // Nearer the rim than about 3e-6 of its radius the polygon's own band
+        // decides: a stretch that far outside counts as on the rim.
+        let shallow = (6e-6 * radius).max(2e-6).ln();
+        let depth = ((5e-4 * radius).max(3e-6).ln() - shallow)
+            .mul_add(next(), shallow)
+            .exp();
+        let turn = TAU * next();
+        let radial = remus_math::vec::Vec3::new(turn.cos(), turn.sin(), 0.0);
+        let along = remus_math::vec::Vec3::new(-turn.sin(), turn.cos(), 0.0);
+        let half = (depth * (2.0 * radius - depth)).sqrt();
+        let foot = center + radial * (radius - depth);
+        // The section runs in from well outside the rim, and out again.
+        let (before, after) = (0.7 * next() + 1.5, 0.7 * next() + 1.5);
+        let (start, end) = (
+            foot - along * (half * before),
+            foot + along * (half * after),
+        );
+        let what = format!("{i}: {depth:e} inside a radius-{radius:e} rim {out:e} out");
+        check(center, radius, start, end, &what);
+    }
+}
+
+/// A section that crosses an edge 1e-5 long at a grazing angle, near its
+/// corner, has no window from its start past that corner (re-check of #2924):
+/// the start is within the tolerance of the edge's line, not of the edge. The
+/// short edge is a line, or an arc of a radius-1000 circle. Nor does a window
+/// start on the far side of a notch that ends at the corner, on an edge in
+/// line with the short one.
+#[test]
+fn a_window_does_not_start_past_the_corner_of_the_edge_it_grazes() {
+    const LONG: f64 = 1e-5;
+    let tol = 1e-7;
+    let height = 1e6;
+    let at = |x: f64, y: f64| Point3::new(x, y, height);
+    let center = at(LONG + 0.002, -(1.0 - 0.002_f64 * 0.002).sqrt());
+    let circle = Circle3D::new(center, Z, 1.0).unwrap();
+    let from = circle.project(at(LONG, 0.0));
+    let notch = [at(-1e-3, 0.0), at(-2e-6, 0.0), at(-1e-6, -0.01)];
+    for (bend, before, past) in [
+        (None, &[][..], 4e-7),
+        (Some(1000.0_f64), &[][..], 4e-7),
+        (Some(-1000.0), &[][..], 4e-7),
+        (None, &notch[..], 2.05e-6),
+        (Some(1000.0), &notch[..], 2.05e-6),
+    ] {
+        let mut topo = Topology::new();
+        let mut points = before.to_vec();
+        points.extend([at(0.0, 0.0), at(LONG, 0.0), circle.evaluate(from - 4.3)]);
+        let n = points.len();
+        let v: Vec<_> = points
+            .iter()
+            .map(|&p| topo.add_vertex(Vertex::new(p, tol)))
+            .collect();
+        let mut wire = Vec::new();
+        for i in 0..n {
+            let ends = (v[i], v[(i + 1) % n]);
+            let arc = |circle: &Circle3D, trim| {
+                let curve = EdgeCurve::Circle(circle.clone());
+                let mut edge = Edge::with_tolerance(ends.0, ends.1, curve, None);
+                edge.set_trim(Some(trim));
+                edge
+            };
+            let edge = match bend {
+                _ if i == n - 2 => arc(&circle, (from, from - 4.3)),
+                Some(radius) if i == n - 3 => {
+                    let below = -radius.signum() * (radius * radius - 0.25 * LONG * LONG).sqrt();
+                    let bend = Circle3D::new(at(0.5 * LONG, below), Z, radius.abs()).unwrap();
+                    // The short way round, across the circle's own start too.
+                    let (t0, t1) = (bend.project(points[i]), bend.project(points[i + 1]));
+                    arc(&bend, (t0, t0 + (t1 - t0 + PI).rem_euclid(TAU) - PI))
+                }
+                _ => Edge::new(ends.0, ends.1, EdgeCurve::Line),
+            };
+            wire.push(OrientedEdge::new(topo.add_edge(edge), true));
+        }
+        let wire = topo.add_wire(Wire::new(wire, true).unwrap());
+        let face = topo.add_face(Face::new(wire, vec![], z_plane(height)));
+        let on = |x: f64| at(x, -5e-8 * (x - 0.5 * LONG));
+        for (start, end) in [(on(-past), on(600.0)), (on(600.0), on(-past))] {
+            let windows = clip_line_to_face_extent(&topo, face, start, end, tol, false);
+            // The outline's polygon counts what lies within 3e-6 of it as on
+            // it, a stretch of 5.5e-5 beside the corner here. The section
+            // leaves the face at 4e-3.
+            for (from, to) in windows.iter().flatten() {
+                let (low, high) = (from.x().min(to.x()), from.x().max(to.x()));
+                assert!(
+                    low > -tol || high < 1e-4,
+                    "{bend:?} from {past:e}: {low:e} to {high:e}"
+                );
+            }
+        }
+    }
+}
+
+/// Two arcs' outline, or an arc's and its chord's, with a section that meets it
+/// beside a corner or beside the circle a far arc is cut from (re-check of
+/// #2924): nothing there moves the window's ends, so it is kept.
+#[test]
+fn a_window_beside_a_corner_or_a_far_arcs_circle_is_kept() {
+    let tol = 1e-7;
+    let clip = |arcs: &[(Circle3D, f64, f64)], start: Point3, end: Point3| {
+        let mut topo = Topology::new();
+        let n = if arcs.len() == 1 { 2 } else { arcs.len() };
+        let v: Vec<_> = (0..n)
+            .map(|i| {
+                let p = arcs
+                    .get(i)
+                    .map_or_else(|| arcs[0].0.evaluate(arcs[0].2), |a| a.0.evaluate(a.1));
+                topo.add_vertex(Vertex::new(p, tol))
+            })
+            .collect();
+        let uses: Vec<_> = (0..n)
+            .map(|i| {
+                let ends = (v[i], v[(i + 1) % n]);
+                let edge = arcs.get(i).map_or_else(
+                    || Edge::new(ends.0, ends.1, EdgeCurve::Line),
+                    |(circle, from, to)| {
+                        let curve = EdgeCurve::Circle(circle.clone());
+                        let mut edge = Edge::with_tolerance(ends.0, ends.1, curve, None);
+                        edge.set_trim(Some((*from, *to)));
+                        edge
+                    },
+                );
+                OrientedEdge::new(topo.add_edge(edge), true)
+            })
+            .collect();
+        let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+        let face = topo.add_face(Face::new(wire, vec![], z_plane(0.0)));
+        clip_line_to_face_extent(&topo, face, start, end, tol, false)
+    };
+    let held = |windows: Option<Vec<(Point3, Point3)>>, from: Point3, to: Point3| {
+        let windows = windows.expect("the window is lost");
+        let (first, last) = (windows[0].0, windows[windows.len() - 1].1);
+        for (got, want) in [(first, from), (last, to)] {
+            assert!((got - want).length() < 2e-7, "{got:?}, not {want:?}");
+        }
+    };
+    let circle = |x: f64, y: f64, r: f64| {
+        let x_axis = remus_math::vec::Vec3::new(1.0, 0.0, 0.0);
+        Circle3D::new_with_ref(Point3::new(x, y, 0.0), Z, r, x_axis).unwrap()
+    };
+    // The section crosses the chord 4.2e-7 from its corner.
+    let rim = [(circle(1e6, -2e5, 600.0), -3.0, 3.0)];
+    let (start, end) = (
+        Point3::new(999_405.987_440_395_6, -200_084.553_163_348_67, 0.0),
+        Point3::new(999_406.192_078_518, -200_085.978_548_401_1, 0.0),
+    );
+    let (from, to) = (
+        Point3::new(999_406.004_502_039_8, -200_084.672_004_414_14, 0.0),
+        Point3::new(999_406.175_025_34, -200_085.859_766_305_77, 0.0),
+    );
+    held(clip(&rim, start, end), from, to);
+    held(clip(&rim, end, start), to, from);
+    // The section starts inside the face, on the circle the far arc is cut
+    // from.
+    let corner = Point3::new(1.0_f64.cos(), 1.0_f64.sin(), 0.0);
+    let wide = circle(-1e-4, 0.0, (corner.x() + 1e-4).hypot(corner.y()));
+    let turn = corner.y().atan2(corner.x() + 1e-4);
+    let two = [(circle(0.0, 0.0, 1.0), -1.0, 1.0), (wide, turn, TAU - turn)];
+    let (start, end) = (
+        Point3::new(0.999_904_035_222_445_3, 0.01, 0.0),
+        Point3::new(1.000_949_998_749_937_5, 0.01, 0.0),
+    );
+    let to = Point3::new(0.999_949_998_749_937_5, 0.01, 0.0);
+    held(clip(&two, start, end), start, to);
+    held(clip(&two, end, start), to, start);
+    // A side nearly straight, on a circle of radius 2e7 whose numbers round by
+    // more than a quarter of the tolerance, 0.02 from the section.
+    let flat = circle(-19_999_999.999_999_974, 0.0, 2e7);
+    let half = std::f64::consts::FRAC_PI_2;
+    let two = [(circle(0.0, 0.0, 1.0), -half, half), (flat, 5e-8, -5e-8)];
+    let (start, end) = (
+        Point3::new(0.02, 0.9997, 0.0),
+        Point3::new(0.03, 0.9997, 0.0),
+    );
+    let to = Point3::new(0.024_493_060_241_626_3, 0.9997, 0.0);
+    held(clip(&two, start, end), start, to);
+    held(clip(&two, end, start), to, start);
+}
+
+/// How far a window's end lies past an arc is known no better than the arc's
+/// own numbers place it: one 1.01e-7 past the rim of a circle of radius 6.4e6
+/// read as 9.97e-8 past it, within the tolerance (re-check of #2924).
+#[test]
+fn a_windows_end_past_a_wide_rim_is_read_with_the_rims_rounding() {
+    use crate::builder::classify_2d::PlanarLoopEdge;
+    use remus_math::vec::Point2;
+    let rim = MaterialLoop {
+        poly: Vec::new(),
+        straight: Vec::new(),
+        line_band: 1e-7,
+        exact: Some(vec![PlanarLoopEdge::Circle {
+            center: Point2::new(6_030_310.936_010_791, 2_096_072.653_392_782_4),
+            radius: 6_384_212.602_449_295,
+            sense: 1.0,
+        }]),
+    };
+    let out = Point2::new(-9.541_200_190_589_808e-8, -3.316_420_830_079_318_4e-8);
+    let on = Point2::new(0.0, 0.0);
+    let inside = Point2::new(0.016_489_801_004_535_78, 0.005_731_681_386_293_682);
+    for (a, b) in [(out, inside), (inside, out)] {
+        assert!(!rim.holds_window(a, b, 1e-15));
+    }
+    for (a, b) in [(on, inside), (inside, on)] {
+        assert!(rim.holds_window(a, b, 1e-15));
+    }
+    // One 9.9e-8 past a rim of radius 1e6 is within it.
+    let rim = MaterialLoop {
+        exact: Some(vec![PlanarLoopEdge::Circle {
+            center: Point2::new(-1e6, 0.0),
+            radius: 1e6,
+            sense: 1.0,
+        }]),
+        ..rim
+    };
+    let (past, inside) = (Point2::new(9.9e-8, 0.0), Point2::new(-200.0, 0.0));
+    for (a, b) in [(past, inside), (inside, past)] {
+        assert!(rim.holds_window(a, b, 2.4e-10));
+    }
+}
+
+/// A side cut from a circle of radius 1e10 bulges 1e-7 over its 91 units, less
+/// than its numbers round, and its middle reads on the wrong side of its
+/// chord: taken for the rest of the circle, it made the outside of the face
+/// its material (re-check of #2924).
+#[test]
+fn a_side_flatter_than_its_rounding_does_not_turn_its_face_inside_out() {
+    let (tol, radius) = (1e-7, 1e10);
+    let out = remus_math::vec::Vec3::new(0.6, 0.8, 0.0);
+    let center = Point3::new(-6e9, -8e9, 0.0);
+    let circle = Circle3D::new_with_ref(center, Z, radius, out).unwrap();
+    let trim = (1.3e-9, -7.8e-9);
+    let ends = [trim.0, trim.1].map(|t| circle.evaluate(t));
+    let corners = [ends[0], ends[1], ends[1] - out * 10.0, ends[0] - out * 10.0];
+    let mut topo = Topology::new();
+    let v = corners.map(|p| topo.add_vertex(Vertex::new(p, tol)));
+    let mut side = Edge::with_tolerance(v[0], v[1], EdgeCurve::Circle(circle), None);
+    side.set_trim(Some(trim));
+    let mut uses = vec![OrientedEdge::new(topo.add_edge(side), true)];
+    for (from, to) in [(1, 2), (2, 3), (3, 0)] {
+        let edge = Edge::new(v[from], v[to], EdgeCurve::Line);
+        uses.push(OrientedEdge::new(topo.add_edge(edge), true));
+    }
+    let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+    let face = topo.add_face(Face::new(wire, vec![], z_plane(0.0)));
+    let middle = ends[0] + (ends[1] - ends[0]) * 0.5;
+    let (near, far) = (middle - out * 5.0, middle - out * 20.0);
+    for (start, end) in [(near, far), (far, near)] {
+        let windows = clip_line_to_face_extent(&topo, face, start, end, tol, false);
+        for (from, to) in windows.into_iter().flatten() {
+            for p in [from, to] {
+                let deep = (middle - p).dot(out);
+                assert!((4.9..10.1).contains(&deep), "{deep} deep");
+            }
+        }
+    }
+}
+
+/// A side that bulges 1.8e-7 into the face is no chord: a window started
+/// 1.4e-7 outside it, and was held to its chord (re-check of #2924).
+#[test]
+fn a_shallow_arc_into_the_face_is_not_read_as_its_chord() {
+    use crate::builder::classify_2d::PlanarLoopEdge;
+    use remus_math::vec::Point2;
+    let radius = 14e6;
+    let foot = -2.25 * 2.25 / (2.0 * radius);
+    let corners = [(-2.25, foot), (2.25, foot), (2.25, 5.0), (-2.25, 5.0)];
+    let corners = corners.map(|(x, y)| Point2::new(x, y));
+    let mut edges = vec![PlanarLoopEdge::Arc {
+        center: Point2::new(0.0, -radius),
+        radius,
+        start: corners[0],
+        mid: Point2::new(0.0, 0.0),
+        end: corners[1],
+    }];
+    for i in 1..4 {
+        edges.push(PlanarLoopEdge::Segment(corners[i], corners[(i + 1) % 4]));
+    }
+    let face = MaterialLoop {
+        poly: corners.to_vec(),
+        straight: vec![false, true, true, true],
+        line_band: 1e-7,
+        exact: Some(edges),
+    };
+    let inside = Point2::new(0.0, 1.0);
+    for (y, held) in [(-1.4e-7, false), (-0.9e-7, true), (0.0, true)] {
+        let end = Point2::new(0.0, y);
+        for (a, b) in [(end, inside), (inside, end)] {
+            assert_eq!(face.holds_window(a, b, 1e-15), held, "from {y}");
+        }
+    }
+}
+
+/// The circle of a shallow side 10 away passes through the middle of a thin
+/// slice, which is not on that side: the slice was left undecided and lost
+/// (re-check of #2924).
+#[test]
+fn the_rest_of_a_far_sides_circle_does_not_bound_a_window() {
+    // From 4e7 on, that circle is placed no better than a quarter of the
+    // tolerance, which matters only to a window beside the side itself.
+    for far in [14e6, 25e6, 4e7, 6e7, 1e9] {
+        windows_beside_the_rest_of_a_circle(far);
+    }
+}
+
+fn windows_beside_the_rest_of_a_circle(far: f64) {
+    use crate::builder::classify_2d::PlanarLoopEdge;
+    use remus_math::vec::Point2;
+    let x = -4.9998_f64;
+    let round = |turn: f64| Point2::new(5.0 * turn.cos(), 5.0 * turn.sin());
+    let side = |at: f64| Point2::new(at, (far * far - (at - x) * (at - x)).sqrt() - far);
+    let start = std::f64::consts::FRAC_PI_2 + std::f64::consts::PI / 192.0;
+    let ends = [start, start + std::f64::consts::PI].map(round);
+    let corners = [
+        ends[0],
+        ends[1],
+        Point2::new(9.0, -5.0),
+        side(9.0),
+        side(5.0),
+        Point2::new(5.0, 5.0),
+    ];
+    let edges: Vec<PlanarLoopEdge> = (0..6)
+        .map(|i| {
+            let (from, to) = (corners[i], corners[(i + 1) % 6]);
+            match i {
+                0 => PlanarLoopEdge::Arc {
+                    center: Point2::new(0.0, 0.0),
+                    radius: 5.0,
+                    start: from,
+                    mid: round(start + std::f64::consts::FRAC_PI_2),
+                    end: to,
+                },
+                3 => PlanarLoopEdge::Arc {
+                    center: Point2::new(x, -far),
+                    radius: far,
+                    start: from,
+                    mid: side(7.0),
+                    end: to,
+                },
+                _ => PlanarLoopEdge::Segment(from, to),
+            }
+        })
+        .collect();
+    let face = MaterialLoop {
+        poly: corners.to_vec(),
+        straight: vec![false, true, true, false, true, true],
+        line_band: 1e-7,
+        exact: Some(edges),
+    };
+    let half = (25.0 - x * x).sqrt();
+    let [low, high] = [-half, half].map(|y| Point2::new(x, y));
+    assert!(face.holds_window(low, high, 1e-15) && face.holds_window(high, low, 1e-15));
+    // Past the rim the slice is still refused, and so is a window across the
+    // shallow side itself.
+    let past = Point2::new(x, half + 1e-5);
+    assert!(!face.holds_window(low, past, 1e-15) && !face.holds_window(past, low, 1e-15));
+    let [below, above] = [-1.0, 1.0].map(|y| Point2::new(7.0, y));
+    assert!(!face.holds_window(below, above, 1e-15) && !face.holds_window(above, below, 1e-15));
+    // One that ends on it is held only where the side is placed well enough.
+    let on_it = side(7.0);
+    let held = [(below, on_it), (on_it, below)].map(|(a, b)| face.holds_window(a, b, 1e-15));
+    assert_eq!(held, [far < 2e7; 2], "{far}");
+}
+
+/// The section's line, followed 13 past a thin slice, meets the chord of a
+/// shallow side but not the side: read as its chord there too, the side cost
+/// the slice (re-check of #2924).
+#[test]
+fn a_far_sides_chord_does_not_cross_a_window() {
+    use crate::builder::classify_2d::PlanarLoopEdge;
+    use remus_math::vec::Point2;
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let center = Point2::new(15.0, -5.0);
+    let round = |turn: f64| {
+        Point2::new(
+            5.0f64.mul_add(turn.cos(), 15.0),
+            5.0f64.mul_add(turn.sin(), -5.0),
+        )
+    };
+    let start = PI / 192.0;
+    let dip = -0.000_200_078;
+    let corners = [
+        round(start),
+        round(start + PI),
+        Point2::new(5.0, -5.0),
+        Point2::new(4.0, dip),
+        Point2::new(0.0, dip),
+        Point2::new(0.0, -10.0),
+        Point2::new(20.0, -10.0),
+    ];
+    let count = corners.len();
+    let edges: Vec<PlanarLoopEdge> = (0..count)
+        .map(|i| {
+            let (from, to) = (corners[i], corners[(i + 1) % count]);
+            match i {
+                0 => PlanarLoopEdge::Arc {
+                    center,
+                    radius: 5.0,
+                    start: from,
+                    mid: round(start + FRAC_PI_2),
+                    end: to,
+                },
+                3 => PlanarLoopEdge::Arc {
+                    center: Point2::new(2.0, dip - 0.2 + 10.1),
+                    radius: 10.1,
+                    start: from,
+                    mid: Point2::new(2.0, dip - 0.2),
+                    end: to,
+                },
+                _ => PlanarLoopEdge::Segment(from, to),
+            }
+        })
+        .collect();
+    let face = MaterialLoop {
+        poly: corners.to_vec(),
+        straight: vec![false, true, true, false, true, true, true],
+        line_band: 1e-7,
+        exact: Some(edges),
+    };
+    // Where the line `y = -0.0002 + 6e-9 (x - 15)` meets the round rim.
+    let level = |x: f64| 6e-9f64.mul_add(x - 15.0, -0.0002);
+    let half = (25.0 - 4.9998f64 * 4.9998).sqrt();
+    let [low, high] = [-half, half].map(|x| Point2::new(15.0 + x, level(15.0 + x)));
+    // At the slack of a face 3.5e6 out.
+    for slack in [1e-15, 4e-8, 8e-8] {
+        assert!(face.holds_window(low, high, slack) && face.holds_window(high, low, slack));
+        let past = Point2::new(high.x() + 1e-5, level(high.x() + 1e-5));
+        assert!(!face.holds_window(low, past, slack) && !face.holds_window(past, low, slack));
+    }
+}
+
+/// A side cut from a circle of radius 1e10 is placed by numbers that round by
+/// 2e-6, so no window is held to it: one that started 7.9e-7 outside the face
+/// was (re-check of #2924).
+#[test]
+fn a_window_ending_on_an_arc_its_numbers_do_not_place_is_not_held() {
+    let (tol, z) = (1e-7, 1e6);
+    let x_axis = remus_math::vec::Vec3::new(1.0, 0.0, 0.0);
+    let round = |x: f64, y: f64, r: f64| {
+        Circle3D::new_with_ref(Point3::new(x, y, z), Z, r, x_axis).unwrap()
+    };
+    let right = (
+        round(0.0, 0.0, 1.0),
+        1.578_608_906_269_939,
+        -1.556_654_173_327_385_5,
+    );
+    let far = 9_999_999_999.992_188;
+    let left = (
+        round(far, -7.391_862_811_845_229e-7, 1e10),
+        3.141_592_653_694_793,
+        3.141_592_653_489_796,
+    );
+    let mut topo = Topology::new();
+    let corners = [
+        right.0.evaluate(right.1),
+        right.0.evaluate(right.2),
+        left.0.evaluate(left.1),
+    ];
+    let v = corners.map(|p| topo.add_vertex(Vertex::new(p, tol)));
+    let mut arc = |ends: (
+        remus_topology::vertex::VertexId,
+        remus_topology::vertex::VertexId,
+    ),
+                   (circle, from, to): (Circle3D, f64, f64)| {
+        let mut edge = Edge::with_tolerance(ends.0, ends.1, EdgeCurve::Circle(circle), None);
+        edge.set_trim(Some((from, to)));
+        topo.add_edge(edge)
+    };
+    let (right, left) = (arc((v[0], v[1]), right), arc((v[2], v[0]), left));
+    let foot = topo.add_edge(Edge::new(v[1], v[2], EdgeCurve::Line));
+    let uses = [right, foot, left].map(|edge| OrientedEdge::new(edge, true));
+    let wire = topo.add_wire(Wire::new(uses.to_vec(), true).unwrap());
+    let face = topo.add_face(Face::new(wire, vec![], z_plane(z)));
+    let ends = [-0.007_912_5, 0.044_241_782_065_920_054].map(|x| Point3::new(x, 0.9999, z));
+    for (start, end) in [(ends[0], ends[1]), (ends[1], ends[0])] {
+        for (from, to) in
+            clip_line_to_face_extent(&topo, face, start, end, tol, false).unwrap_or_default()
+        {
+            for p in [from, to] {
+                assert!(p.x() > -0.007_812_6, "{p:?} lies outside the face");
+            }
+        }
+    }
+}
+
+/// A corner across the face from the section, whose foot on it lies 1e-6 past
+/// a crossing, says nothing of that crossing (re-check of #2924): neither for
+/// an arc met at a small angle nor for a side met square.
+#[test]
+fn a_far_corner_level_with_a_crossing_is_not_beside_it() {
+    let tol = 1e-7;
+    let outline = |points: &[Point3], arc: Option<(Circle3D, f64, f64)>| {
+        let mut topo = Topology::new();
+        let v: Vec<_> = points
+            .iter()
+            .map(|&p| topo.add_vertex(Vertex::new(p, tol)))
+            .collect();
+        let uses: Vec<_> = (0..v.len())
+            .map(|i| {
+                let ends = (v[i], v[(i + 1) % v.len()]);
+                let mut edge = Edge::new(ends.0, ends.1, EdgeCurve::Line);
+                if let Some((circle, from, to)) = arc.as_ref().filter(|_| i == 0) {
+                    let curve = EdgeCurve::Circle(circle.clone());
+                    edge = Edge::with_tolerance(ends.0, ends.1, curve, None);
+                    edge.set_trim(Some((*from, *to)));
+                }
+                OrientedEdge::new(topo.add_edge(edge), true)
+            })
+            .collect();
+        let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+        let face = topo.add_face(Face::new(wire, vec![], z_plane(points[0].z())));
+        (topo, face)
+    };
+    let held =
+        |(topo, face): &(Topology, FaceId), y: f64, z: f64, from: f64, to: f64, past: f64| {
+            let at = |x: f64| Point3::new(x, y, z);
+            for (start, end) in [(from - past, to + past), (to + past, from - past)] {
+                let windows = clip_line_to_face_extent(topo, *face, at(start), at(end), tol, false)
+                    .expect("the window is lost");
+                let (first, last) = (windows[0].0, windows[windows.len() - 1].1);
+                let (want, till) = if start < end { (from, to) } else { (to, from) };
+                for (got, want) in [(first, want), (last, till)] {
+                    assert!((got - at(want)).length() < 2e-7, "{got:?}, not {want}");
+                }
+            }
+        };
+    // A chord 1e-4 inside a rim 1e6 out, whose far corner stands 12 below it.
+    let x_axis = remus_math::vec::Vec3::new(1.0, 0.0, 0.0);
+    let z = 1e6;
+    let rim = Circle3D::new_with_ref(Point3::new(0.0, 0.0, z), Z, 6.0, x_axis).unwrap();
+    let (from, to) = (-1.576_569_670_836_125_6, 4.483_185_307_179_586);
+    let ends = [rim.evaluate(from), rim.evaluate(to)];
+    let half = (0.0001_f64 * (12.0 - 0.0001)).sqrt();
+    let disc = outline(&ends, Some((rim, from, to)));
+    held(&disc, 5.9999, z, -half, half, 0.034_640_871_813_468);
+    // A bay's ends stand level with the corners of the sides, a chord's
+    // sagitta from the section that runs beneath the bay.
+    for lean in [0.0, 1e-9, -1e-9, 5e-8, -5e-8] {
+        let bay = Circle3D::new_with_ref(Point3::new(0.0, 0.0, 0.0), Z, 1.0, x_axis).unwrap();
+        let points = [
+            bay.evaluate(PI),
+            bay.evaluate(TAU),
+            Point3::new(2.0, 0.0, 0.0),
+            Point3::new(2.0 + lean, -3.0, 0.0),
+            Point3::new(-2.0 - lean, -3.0, 0.0),
+            Point3::new(-2.0, 0.0, 0.0),
+        ];
+        let plate = outline(&points, Some((bay, PI, TAU)));
+        held(&plate, -1.5, 0.0, -2.0 - 0.5 * lean, 2.0 + 0.5 * lean, 0.3);
+    }
+}
+
+/// A section that starts 1.5e-7 past a rim, nearer than the window search
+/// tells from its start, is not kept from there (re-check of #2924): the
+/// crossing it stands past is more than the tolerance away. A start on the
+/// rim keeps the same section whole.
+#[test]
+fn a_window_that_starts_past_the_rim_by_more_than_the_tolerance_is_not_kept() {
+    let radius = 1e6_f64;
+    let tol = 1e-7;
+    for (height, past, kept) in [
+        (0.0, 1.5e-13, false),
+        (5_030_000.0, 1.5e-13, false),
+        (0.0, 0.0, true),
+    ] {
+        let center = Point3::new(0.0, 0.0, height);
+        let mut topo = Topology::new();
+        let cap = disc(&mut topo, center, radius, None);
+        let start = Point3::new(600_000.0 * (1.0 + past), 800_000.0 * (1.0 + past), height);
+        let end = Point3::new(599_880.0, 799_840.0, height);
+        let windows = clip_line_to_face_extent(&topo, cap, start, end, tol, false);
+        for p in windows.iter().flatten().flat_map(|&(from, to)| [from, to]) {
+            let out = (p - center).length() - radius;
+            assert!(out <= tol, "at {height:e}: {out:e} past the rim");
+        }
+        assert!(!kept || windows.is_some_and(|w| w.len() == 1));
+    }
+}
+
 /// A point between a chord of a wire's polygon and its arc is read on the
 /// arc: inside a convex outline (a D of a semicircle and its diameter,
 /// traversed either way), and inside a round hole, where the polygon alone

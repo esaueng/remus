@@ -1,6 +1,6 @@
 //! Intersections of analytic carriers with qualified trims.
 
-mod half_torus;
+pub(super) mod half_torus;
 mod sphere_trim;
 
 use remus_geometry::convert::circle_to_nurbs;

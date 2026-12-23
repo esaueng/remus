@@ -19,6 +19,7 @@ mod planar;
 mod spline;
 #[cfg(test)]
 mod tests;
+mod traced;
 
 type Result<T> = std::result::Result<T, OperationsError>;
 
@@ -38,9 +39,18 @@ fn unsupported(reason: &str) -> OperationsError {
 /// to their generators, including cuts clipped by both caps.
 /// Oblique cuts of capped half tori use adaptive quadrature on the quartic.
 ///
+/// Where no single recogniser reads the cut, a general trace does: any solid
+/// of planes, cylinders, cones, spheres and ring tori trimmed by lines,
+/// circles, ellipses and positive-weight NURBS edges. A cut through a vertex
+/// is answered when moving it off the vertex either way leaves the same
+/// section.
+///
 /// # Errors
 /// Returns an error for invalid input or an unqualified cut, including
-/// unsupported carriers or trims and ambiguous or open section boundaries.
+/// unsupported carriers or trims and ambiguous or open section boundaries:
+/// a freeform face or a torus without a hole that meets the plane, a plane
+/// touching a face or a curved edge, one so close to touching that rounding
+/// decides the area, and a boundary its faces contradict.
 pub fn solid_section_area(
     topo: &Topology,
     solid: SolidId,
@@ -48,33 +58,21 @@ pub fn solid_section_area(
     normal: Vec3,
 ) -> std::result::Result<f64, OperationsError> {
     let plane = Cut::new(origin, normal)?;
-    if let Some(section) = plane.ellipsoid(topo, solid)? {
-        return Ok(section.area());
+    or_traced(plane.recognised_area(topo, solid), || {
+        plane.traced_area(topo, solid)
+    })
+}
+
+/// The general trace where the recognisers decline. Where it declines too,
+/// their own reason stands.
+fn or_traced<T>(recognised: Result<T>, traced: impl FnOnce() -> Result<T>) -> Result<T> {
+    match recognised {
+        Err(refusal @ OperationsError::Unsupported { .. }) => traced().map_err(|error| {
+            log::debug!("section trace declined: {error}");
+            refusal
+        }),
+        answer => answer,
     }
-    if let Some(section) = plane.half_torus(topo, solid)? {
-        return section.area();
-    }
-    if let Some(area) = plane.spline_prism_area(topo, solid)? {
-        return Ok(area);
-    }
-    let loops = plane.boundary(topo, solid)?.outlines()?;
-    let mut area = 0.0;
-    for (i, outline) in loops.iter().enumerate() {
-        let depth = loops
-            .iter()
-            .enumerate()
-            .filter(|(j, other)| *j != i && other.contains(outline.polygon[0], plane.normal))
-            .count();
-        let value = outline.area(plane.normal);
-        if !value.is_finite() || value <= 0.0 {
-            return Err(unsupported("degenerate section loop"));
-        }
-        area += if depth % 2 == 0 { value } else { -value };
-    }
-    if !area.is_finite() || area < 0.0 {
-        return Err(unsupported("unresolved section area"));
-    }
-    Ok(area)
 }
 
 /// Boundary of the material measured by [`solid_section_area`], as pieces
@@ -99,13 +97,9 @@ pub fn solid_section_curves(
         });
     }
     let plane = Cut::new(origin, normal)?;
-    if let Some(section) = plane.ellipsoid(topo, solid)? {
-        return section.sample(tolerance);
-    }
-    if let Some(section) = plane.half_torus(topo, solid)? {
-        return section.sample(tolerance);
-    }
-    plane.boundary(topo, solid)?.sample(tolerance)
+    or_traced(plane.recognised_curves(topo, solid, tolerance), || {
+        plane.traced_curves(topo, solid, tolerance)
+    })
 }
 
 struct Cut {
@@ -130,6 +124,51 @@ impl Cut {
             supplied_normal,
             normal,
         })
+    }
+
+    fn recognised_area(&self, topo: &Topology, solid: SolidId) -> Result<f64> {
+        if let Some(section) = self.ellipsoid(topo, solid)? {
+            return Ok(section.area());
+        }
+        if let Some(section) = self.half_torus(topo, solid)? {
+            return section.area();
+        }
+        if let Some(area) = self.spline_prism_area(topo, solid)? {
+            return Ok(area);
+        }
+        let loops = self.boundary(topo, solid)?.outlines()?;
+        let mut area = 0.0;
+        for (i, outline) in loops.iter().enumerate() {
+            let depth = loops
+                .iter()
+                .enumerate()
+                .filter(|(j, other)| *j != i && other.contains(outline.polygon[0], self.normal))
+                .count();
+            let value = outline.area(self.normal);
+            if !value.is_finite() || value <= 0.0 {
+                return Err(unsupported("degenerate section loop"));
+            }
+            area += if depth % 2 == 0 { value } else { -value };
+        }
+        if !area.is_finite() || area < 0.0 {
+            return Err(unsupported("unresolved section area"));
+        }
+        Ok(area)
+    }
+
+    fn recognised_curves(
+        &self,
+        topo: &Topology,
+        solid: SolidId,
+        tolerance: f64,
+    ) -> Result<Vec<Vec<Point3>>> {
+        if let Some(section) = self.ellipsoid(topo, solid)? {
+            return section.sample(tolerance);
+        }
+        if let Some(section) = self.half_torus(topo, solid)? {
+            return section.sample(tolerance);
+        }
+        self.boundary(topo, solid)?.sample(tolerance)
     }
 
     fn height(&self, p: Point3) -> f64 {

@@ -33,6 +33,7 @@ You are working on `offset_solid`, `thick_solid`, arc-joint offsets, `move_faces
 - `cavity.rs`: same signed distance along each shell's own outward normal (+ grows body, shrinks cavity); extent and survival checks refuse crossings.
 - `interference.rs`: fold certificates, no removal: slab thickness along planar face normals (planes/cylinders/cones, Line/Circle edges), predicted cavity clearances, and the convex-carrier proof that a result's cavities sit inside its outer shell (5.7b slice 1).
 - `arc_joint.rs`: separate Minkowski-ball construction for all-convex polyhedra, not a post-pass (refuses curved/concave/holed/cavity/excluded/inward).
+- `operations/src/offset_v2/{drilled,revolved,prism}_growth.rs`: closed-form rounded growths `grow_solid` tries where `arc_joint.rs` refuses: drilled blocks, solids of revolution (meridian section grown in the plane by `outline.rs`, swept back by `bands.rs`) and right prisms. `offset_solid_arc_v2` itself still refuses all of them.
 - `move_faces.rs` (+`quarter_cylinder.rs`): topology-preserving planar moves and plane/coaxial-cylinder surface replacement; failures roll back transactionally.
 
 ## Symptom-to-cause
