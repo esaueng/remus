@@ -1268,6 +1268,62 @@ fn rulings_that_stop_short_of_an_apex_come_to_it() {
     }
 }
 
+/// The two apices of a bicone flat enough for one vertex to hold both: a
+/// sector of either half comes to its own.
+#[test]
+fn a_vertex_that_holds_two_apices_is_taken_to_the_one_its_edges_come_to() {
+    let high = 1e-4;
+    let bicone = NurbsSurface::new(
+        1,
+        2,
+        vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        quarters(),
+        [(0.0, -high), (1.0, 0.0), (0.0, high)]
+            .map(|(r, z)| ROUND.map(|(x, y, _)| Point3::new(r * x, r * y, z)).to_vec())
+            .to_vec(),
+        [(); 3].map(|()| ROUND.map(|q| q.2).to_vec()).to_vec(),
+    )
+    .unwrap();
+    let short = 4e-4;
+    for (upper, amid) in [(true, 0.2), (false, 0.2), (true, 2.9), (false, -1.4)] {
+        let side = if upper { high } else { -high };
+        let mut topo = Topology::new();
+        let on = |a: f64, r: f64| Point3::new(r * a.cos(), r * a.sin(), side * (1.0 - r));
+        let (from, to) = (amid - 0.25 * TAU, amid + 0.25 * TAU);
+        let [a, b] = [from, to].map(|a| topo.add_vertex(Vertex::new(on(a, 1.0), 1e-7)));
+        let tip = topo.add_vertex(Vertex::new(on(0.0, 0.0), 5e-4));
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let rim = circle(on(0.0, 1.0) - out(0.0), up, 1.0, out(0.0));
+        let mut base = Edge::new(a, b, rim);
+        base.set_trim(Some((from, to)));
+        let base = topo.add_edge(base);
+        let [first, second] = [(a, from), (b, to)].map(|(foot, along)| {
+            let poles = vec![on(along, 1.0), on(along, short)];
+            let ruling = NurbsCurve::new(1, vec![0.0, 0.0, 1.0, 1.0], poles, vec![1.0; 2]);
+            let mut edge = Edge::new(foot, tip, EdgeCurve::NurbsCurve(ruling.unwrap()));
+            edge.set_trim(Some((0.0, 1.0)));
+            topo.add_edge(edge)
+        });
+        // On the left about the carrier's normal, which points inward.
+        let uses = if upper {
+            [(first, true), (second, false), (base, false)]
+        } else {
+            [(base, true), (second, true), (first, false)]
+        };
+        let uses = uses
+            .into_iter()
+            .map(|(edge, way)| OrientedEdge::new(edge, way));
+        let wire = topo.add_wire(Wire::new(uses.collect(), true).unwrap());
+        let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Nurbs(bicone.clone())));
+        let area = 0.25 * TAU * high.hypot(1.0);
+        let read = integrate_face(&topo, face, 8).unwrap().area;
+        assert!(
+            (read - area).abs() < 1e-8,
+            "upper {upper}, about {amid}: {read}, not {area}"
+        );
+    }
+}
+
 /// A corner of a strip beside the pole is no visit to it, though its vertex
 /// is loose enough to hold the pole and its edges end a hair apart.
 #[test]
@@ -1437,8 +1493,13 @@ fn a_strip_that_stops_short_of_two_poles_comes_to_both() {
     )
     .unwrap();
     let pole = 0.25 * TAU;
-    let wide = 0.4;
-    for transpose in [false, true] {
+    // Narrow strips, and wide ones whose edges are nearest to each other on the
+    // other side of the ball; over the seam and clear of it.
+    let strips = [(0.4, 0.0), (5.5, 3.0), (0.4, 3.0), (5.5, 0.0), (3.1, 1.0)];
+    for (transpose, (wide, amid)) in [false, true]
+        .into_iter()
+        .flat_map(|t| strips.map(|strip| (t, strip)))
+    {
         let surface = restated(&ball, 1.0, transpose);
         // How far the two edges at either pole stop short of it, the south one
         // first, and how far they wind by the square of the latitude: alike,
@@ -1451,6 +1512,8 @@ fn a_strip_that_stops_short_of_two_poles_comes_to_both() {
             ([(0.0, 0.0), (0.15, 0.15)], [0.0, 0.5]),
             ([(0.25, 0.25), (0.0, 0.0)], [0.3, 0.0]),
         ] {
+            // A strip lies within one turn round the ball, winding and all.
+            let winds = winds.map(|wind| if wide > 5.0 { 0.25 * wind } else { wind });
             let mut topo = Topology::new();
             let up = Vec3::new(0.0, 0.0, 1.0);
             let origin = Point3::new(0.0, 0.0, 0.0);
@@ -1460,7 +1523,7 @@ fn a_strip_that_stops_short_of_two_poles_comes_to_both() {
                 let sign = if end == 0 { -1.0 } else { 1.0 };
                 vertex(origin + up * (sign * RADIUS), 1e-7 + 1.05 * RADIUS * far)
             });
-            let sides = [0.5 * wide, -0.5 * wide];
+            let sides = [amid + 0.5 * wide, amid - 0.5 * wide];
             let middles = sides.map(|a| vertex(on_dome(a, 0.0), 1e-7));
             // Up the one side and down the other.
             let mut uses = Vec::new();
@@ -1483,12 +1546,23 @@ fn a_strip_that_stops_short_of_two_poles_comes_to_both() {
                 let to_the_pole = (side == 0) == (end == 1);
                 uses.push(OrientedEdge::new(topo.add_edge(edge), to_the_pole));
             }
+            // The face lies on the left of its wire, about the carrier's own
+            // normal. It points into the ball, and out of it with the
+            // parameters exchanged.
+            if !transpose {
+                uses.reverse();
+                for used in &mut uses {
+                    *used = OrientedEdge::new(used.edge(), !used.is_forward());
+                }
+            }
             let wire = topo.add_wire(Wire::new(uses, true).unwrap());
             let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Nurbs(surface.clone())));
             let area = 2.0 * wide * RADIUS * RADIUS;
             let read = integrate_face(&topo, face, 8).unwrap();
             let alone = integrate_face_area(&topo, face, 8).unwrap();
-            let what = format!("{short:?} short, wind {winds:?}, transposed {transpose}");
+            let what = format!(
+                "{wide} wide about {amid}, {short:?} short, wind {winds:?}, transposed {transpose}"
+            );
             for got in [read.area, alone, read.volume.abs() * 3.0 / RADIUS] {
                 assert!(
                     (got - area).abs() < 1e-6 * area,

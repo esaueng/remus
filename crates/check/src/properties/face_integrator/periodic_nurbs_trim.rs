@@ -793,8 +793,10 @@ impl<'a> Rounds<'a> {
             [] if come.is_empty() => Some(held.iter().map(|t| t.0).collect::<Vec<_>>()),
             [] => Some(come.clone()),
             &[gap] => {
-                let over = held.iter().map(|t| t.0).filter(|t| t.last == gap);
-                Some(over.collect())
+                // Where the vertex holds two poles, the one its edges come to.
+                let over = held.iter().filter(|t| t.0.last == gap);
+                let sure = over.clone().any(|t| t.1);
+                Some(over.filter(|t| t.1 || !sure).map(|t| t.0).collect())
             }
             _ => return None,
         };
@@ -920,9 +922,47 @@ impl<'a> Rounds<'a> {
         if kept.len() < 3 {
             return None;
         }
-        let mut points: Vec<[f64; 2]> = Vec::with_capacity(count + 2 * tips.len() + 2);
+        // A loop that comes to a pole on its way, and closes over another, may
+        // pass that pole on either side: no line tells, and the two ways bound
+        // what the other leaves out. Only one has the face on its left, as
+        // every outer wire does, and every hole on its right.
+        let choices: &[f64] = match tips.as_slice() {
+            [] => &[0.0],
+            [_] => &[0.0, 1.0, -1.0],
+            _ => return None,
+        };
+        let mut found = None;
+        for &extra in choices {
+            let Some(way) = self.walk(&corners, &kept, &steps, (pole, &tips), extra) else {
+                continue;
+            };
+            let left = signed_area(&way.points) * if wire == 0 { 1.0 } else { -1.0 };
+            if !tips.is_empty() && left <= 0.0 {
+                continue;
+            }
+            if found.replace(way).is_some() {
+                return None;
+            }
+        }
+        found
+    }
+
+    /// The loop through the corners `kept`, each lifted by the turns taken up
+    /// to it, with a run along the side of each pole: over the gaps `tips`
+    /// tells, with `extra` turns more than the line over each, and from the last
+    /// corner to the first over the one that closes it. `None` where it goes
+    /// round more of the carrier than there is.
+    fn walk(
+        &self,
+        corners: &[Corner<'_>],
+        kept: &[usize],
+        steps: &[Vec<f64>; 2],
+        (closing, tips): (Option<(usize, f64)>, &[Tip]),
+        extra: f64,
+    ) -> Option<LiftedLoop> {
+        let mut points: Vec<[f64; 2]> = Vec::with_capacity(kept.len() + 2 * tips.len() + 2);
         let mut starts = Vec::new();
-        let mut moved = pole.is_some() || !tips.is_empty();
+        let mut moved = closing.is_some() || !tips.is_empty();
         let mut turns = [0.0; 2];
         for (k, &i) in kept.iter().enumerate() {
             let lifted = |i: usize, turns: &[f64; 2]| {
@@ -942,11 +982,15 @@ impl<'a> Rounds<'a> {
             let Some(&next) = kept.get(k + 1) else {
                 break;
             };
+            let over = tips.iter().find(|tip| tip.last == i);
             for axis in 0..2 {
                 turns[axis] -= steps[axis][i];
+                if over.is_some_and(|tip| tip.axis == axis) {
+                    turns[axis] -= extra;
+                }
                 moved |= turns[axis] != 0.0;
             }
-            if let Some(tip) = tips.iter().find(|tip| tip.last == i) {
+            if let Some(tip) = over {
                 for along in [here[tip.axis], lifted(next, &turns)[tip.axis]] {
                     let (u, v) = chart(tip.axis, along, tip.at);
                     starts.push(points.len());
@@ -954,7 +998,7 @@ impl<'a> Rounds<'a> {
                 }
             }
         }
-        if let Some((axis, at)) = pole {
+        if let Some((axis, at)) = closing {
             let ends = [points[points.len() - 1][axis], points[0][axis]];
             for along in ends {
                 let (u, v) = chart(axis, along, at);
@@ -983,9 +1027,10 @@ impl<'a> Rounds<'a> {
     }
 }
 
-/// The area a lifted loop encloses, read about its first point: products of
-/// parameters 2^25 from zero round a small loop away.
-fn area(points: &[Point2]) -> f64 {
+/// The area a lifted loop encloses, positive where it lies on the left, read
+/// about its first point: products of parameters 2^25 from zero round a small
+/// loop away.
+fn signed_area(points: &[Point2]) -> f64 {
     let Some(&first) = points.first() else {
         return 0.0;
     };
@@ -996,7 +1041,7 @@ fn area(points: &[Point2]) -> f64 {
             a.x() * b.y() - b.x() * a.y()
         })
         .sum();
-    0.5 * twice.abs()
+    0.5 * twice
 }
 
 pub(super) struct LiftedNurbsTrim {
@@ -1030,7 +1075,7 @@ impl LiftedNurbsTrim {
         let Some(outer) = outer.filter(|outer| outer.moved) else {
             return Ok(None);
         };
-        if area(&outer.points) <= DEGENERATE_UV_AREA {
+        if signed_area(&outer.points).abs() <= DEGENERATE_UV_AREA {
             return Ok(None);
         }
         let mut bounds = outer.bounds;
