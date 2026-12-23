@@ -855,8 +855,8 @@ fn a_journaled_draft_that_closes_over_a_face_leaves_its_reference_dangling() {
     let volume = remus_operations::measure::solid_volume(&topo, result.solid, 0.01).unwrap();
     assert!((volume / wedge - 1.0).abs() < 1e-12, "{volume}, {wedge}");
     for kind in [EntityKind::Face, EntityKind::Edge, EntityKind::Vertex] {
-        let of_kind: Vec<_> = keys.iter().filter(|key| key.kind == kind).collect();
-        for (index, key) in of_kind.into_iter().enumerate() {
+        let of_kind = keys.iter().filter(|key| key.kind == kind);
+        for (index, key) in of_kind.enumerate() {
             let reference = PersistentRef::operation_output(anchor, kind, index);
             match resolve(&topo, &reference) {
                 Resolution::Bound {
