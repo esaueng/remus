@@ -15,10 +15,16 @@ use remus_math::vec::Vec3;
 /// the cosine of half its turn, the outer ones being alike.
 const LEAST_WEIGHT: f64 = 1e-6;
 
-/// The circle `curve` stays on to the linear tolerance, over its whole span;
-/// `None` for a curve of another degree or of several spans, and for any
-/// other conic. The arc turns less than half way round.
-pub(super) fn circle_of_span(curve: &NurbsCurve) -> Option<Circle3D> {
+/// The circle `curve` stays on to the linear tolerance, over its whole span,
+/// in the plane square to the unit `normal`; `None` for a curve of another
+/// degree or of several spans, for any other conic, and for one that leaves
+/// that plane by more than the tolerance. The arc turns less than half way
+/// round.
+///
+/// The plane is the face's own. An arc that hardly bends tells its plane only
+/// to what its numbers round by over its bend, however well it lies in the
+/// face it bounds.
+pub(super) fn circle_of_span(curve: &NurbsCurve, normal: Vec3) -> Option<Circle3D> {
     let (&[p0, p1, p2], &[w0, w1, w2]) = (curve.control_points(), curve.weights()) else {
         return None;
     };
@@ -36,42 +42,39 @@ pub(super) fn circle_of_span(curve: &NurbsCurve) -> Option<Circle3D> {
     // weight is then nowhere less than at an end or half way.
     let middle = w1 / (w0 * w2).sqrt();
     let least = middle.midpoint(1.0).min(1.0);
-    // Both ends are tangent to the circle, so its centre lies across the middle
-    // of the chord from where the tangents meet. Taken square to the chord, as
-    // the way there from the tangents' corner turns with the least rounding.
-    // All of it is read from the first pole: a point between two poles rounds
-    // by the arc's place, and would tip the plane of a small arc far out.
+    // Everything is read from the first pole: a point between two poles rounds
+    // by the arc's place, not by its size. How far the poles stand off a plane
+    // of this normal, the middle one by its weight, as it lies far away from
+    // an arc of nearly half a turn, bounds how far the curve does.
     let (corner, end) = (p1 - p0, p2 - p0);
+    let (up, over) = (middle * corner.dot(normal), end.dot(normal));
+    let spread = 0.0f64.max(up).max(over) - 0.0f64.min(up).min(over);
+    // Seen along the normal, both ends are tangent to the circle, so its centre
+    // lies across the middle of the chord from where the tangents meet. Taken
+    // square to the chord, as the way there from the tangents' corner turns
+    // with the least rounding, and levelled again, as the bend may be so small
+    // that what is left of rounding would tip it.
+    let level = |v: Vec3| v - normal * v.dot(normal);
+    let (corner, end) = (level(corner), level(end));
     let half = end * 0.5;
-    let rise = (corner - half) - half * ((corner - half).dot(half) / half.dot(half));
+    let rise = level((corner - half) - half * ((corner - half).dot(half) / half.dot(half)));
     let from_start = half - rise * (half.dot(half) / rise.dot(rise));
     let (a, b, c) = (-from_start, corner - from_start, end - from_start);
     let square = a.dot(a).midpoint(c.dot(c));
     let radius = square.sqrt();
     let centre = p0 + from_start;
-    // The plane is square to the bend and the chord, and to the ways to the
-    // other two poles. On an arc that hardly bends those run nearly alike, and
-    // on a long one the bend is what is left of large numbers: either product
-    // may round by more than the other, so the one the poles lie nearer to is
-    // taken. The middle pole counts by its weight, as it lies far away from an
-    // arc of nearly half a turn.
-    let over = |normal: Vec3| {
-        let over = |v: Vec3| v.dot(normal).abs();
-        middle.mul_add(over(b), over(a).max(over(c)))
-    };
-    let (normal, over) = [rise.cross(half), corner.cross(end)]
-        .into_iter()
-        .filter_map(|normal| normal.normalize().ok())
-        .map(|normal| (normal, over(normal)))
-        .min_by(|one, other| one.1.total_cmp(&other.1))?;
-    // The tolerance, less how far the curve may stand off the circle's plane,
-    // and less what the numbers read here round by: an arc that hardly bends
-    // has a circle too large to tell.
+    // The tolerance, less what the numbers read here round by: an arc that
+    // hardly bends has a circle too large to tell.
     let size = [(centre, 1.0), (p0, 1.0), (p1, middle), (p2, 1.0)]
         .iter()
         .flat_map(|(p, share)| [p.x(), p.y(), p.z()].map(|x| (x * share).abs()))
         .fold(radius, f64::max);
-    let within = 64.0f64.mul_add(-(f64::EPSILON * size), Tolerance::default().linear - over);
+    let linear = Tolerance::default().linear;
+    let within = 64.0f64.mul_add(-(f64::EPSILON * size), linear);
+    // A face states its normal to about 1e-9.
+    if spread.is_nan() || spread > 2.0f64.mul_add(linear, 1e-9 * end.length()) {
+        return None;
+    }
     // `(|curve - centre|² - radius²) · weight²` in Bernstein form: nowhere
     // larger than its largest coefficient.
     let off = [
@@ -95,6 +98,8 @@ mod tests {
 
     use super::*;
     use remus_math::vec::Point3;
+
+    const Z: Vec3 = Vec3::new(0.0, 0.0, 1.0);
 
     /// A quadratic over `turn` radians about `centre`, half as high as wide by
     /// `squash`, with its middle weight and its outer weights scaled.
@@ -129,13 +134,12 @@ mod tests {
             (Point3::new(-3e4, 2e4, 1e3), 600.0),
         ] {
             for turn in [0.05, 0.8, 1.6, 2.6] {
-                let circle = circle_of_span(&arc(centre, radius, turn, 1.0, 1.0)).unwrap();
+                let circle = circle_of_span(&arc(centre, radius, turn, 1.0, 1.0), Z).unwrap();
                 assert!(
                     (circle.center() - centre).length() < 1e-7,
                     "{centre:?} {turn}"
                 );
                 assert!((circle.radius() - radius).abs() < 1e-7, "{centre:?} {turn}");
-                assert!(circle.normal().z() > 1.0 - 1e-9, "{centre:?} {turn}");
             }
         }
     }
@@ -144,20 +148,25 @@ mod tests {
     fn no_other_curve_is_read_as_a_circle() {
         let origin = Point3::new(0.0, 0.0, 0.0);
         let round = arc(origin, 2.0, 1.2, 1.0, 1.0);
-        assert!(circle_of_span(&round).is_some());
+        assert!(circle_of_span(&round, Z).is_some());
         // An ellipse, and an arc whose middle is pulled in by 1e-5.
-        assert!(circle_of_span(&arc(origin, 2.0, 1.2, 0.999, 1.0)).is_none());
-        assert!(circle_of_span(&arc(origin, 2.0, 1.2, 1.0, 0.999_98)).is_none());
+        assert!(circle_of_span(&arc(origin, 2.0, 1.2, 0.999, 1.0), Z).is_none());
+        assert!(circle_of_span(&arc(origin, 2.0, 1.2, 1.0, 0.999_98), Z).is_none());
         let (poles, weights) = (round.control_points().to_vec(), round.weights().to_vec());
         // The same poles over a span that does not start at the first, and a
         // straight run.
         let open = vec![0.0, 0.5, 1.0, 2.0, 3.0, 4.0];
         let open = NurbsCurve::new(2, open, poles.clone(), weights.clone()).unwrap();
-        assert!(circle_of_span(&open).is_none());
+        assert!(circle_of_span(&open, Z).is_none());
         let middle = poles[0] + (poles[2] - poles[0]) * 0.5;
         let straight = vec![poles[0], middle, poles[2]];
         let straight = NurbsCurve::new(2, round.knots().to_vec(), straight, weights).unwrap();
-        assert!(circle_of_span(&straight).is_none());
+        assert!(circle_of_span(&straight, Z).is_none());
+        // Nor is one that leaves the plane by more than the tolerance.
+        for (tilt, held) in [(5e-8, true), (3e-7, false)] {
+            let normal = Vec3::new(tilt, 0.0, 1.0).normalize().unwrap();
+            assert_eq!(circle_of_span(&round, normal).is_some(), held, "{tilt}");
+        }
     }
 
     /// An arc that hardly bends is read as a circle it lies on, or not at all.
@@ -172,7 +181,7 @@ mod tests {
         ];
         let weights = vec![1.3, 1.275_161_425_531_408_5, 1.3];
         let curve = NurbsCurve::new(2, knots(), poles, weights).unwrap();
-        assert!(circle_of_span(&curve).is_none());
+        assert!(circle_of_span(&curve, Z).is_none());
 
         let mut read = 0;
         for k in 0..240_u32 {
@@ -191,7 +200,7 @@ mod tests {
             let end = |side: f64| middle + along * (side * 0.5 * chord) - out * sink;
             let poles = vec![end(-1.0), middle + out * rise, end(1.0)];
             let curve = NurbsCurve::new(2, knots(), poles, vec![1.0, half.cos(), 1.0]).unwrap();
-            let Some(circle) = circle_of_span(&curve) else {
+            let Some(circle) = circle_of_span(&curve, up) else {
                 // One that bends by less than the tolerance is a chord.
                 let what = format!("radius {radius}, chord {chord}, at {place}");
                 assert!(radius > 1e4 || sink < 1e-7, "{what}");
@@ -214,6 +223,7 @@ mod tests {
         assert!(read > 80, "{read}");
 
         // Bent by 1.2e-4 over 14 across, on a circle of 1e5, in any plane.
+        let slant = Vec3::new(1.0, 1.0, 1.0).normalize().unwrap();
         let poles = vec![
             Point3::new(
                 -5.626_883_212_235_043,
@@ -233,7 +243,7 @@ mod tests {
         ];
         let weights = vec![1.0, 0.999_999_997_55, 1.0];
         let curve = NurbsCurve::new(2, knots(), poles, weights).unwrap();
-        let circle = circle_of_span(&curve).unwrap();
+        let circle = circle_of_span(&curve, slant).unwrap();
         assert!((circle.radius() - 1e5).abs() < 1e-3);
         // One so large that what its numbers round by all but fills the
         // tolerance.
@@ -256,7 +266,7 @@ mod tests {
         ];
         let weights = vec![1.0, 0.998_820_589_108_97, 1.0];
         let curve = NurbsCurve::new(2, knots(), poles, weights).unwrap();
-        assert!(circle_of_span(&curve).is_some());
+        assert!(circle_of_span(&curve, slant).is_some());
         for k in 0..400_u32 {
             let turn = 0.7 * f64::from(k);
             let up = Vec3::new(turn.cos(), 0.6 * (0.3 * turn).cos(), turn.sin());
@@ -268,7 +278,7 @@ mod tests {
             let corner = Point3::new(0.0, 0.0, 0.0) + out * (7.0 * half.tan());
             let poles = vec![end(-1.0), corner, end(1.0)];
             let curve = NurbsCurve::new(2, knots(), poles, vec![1.0, half.cos(), 1.0]).unwrap();
-            let circle = circle_of_span(&curve);
+            let circle = circle_of_span(&curve, up);
             let radius = circle.map(|circle| circle.radius());
             assert!(
                 radius.is_some_and(|r| (r - 1e5).abs() < 1e-3),
@@ -288,7 +298,7 @@ mod tests {
             Point3::new(1_000.199_999_9, 1000.0002, 0.0),
         ];
         let curve = NurbsCurve::new(2, knots(), poles, vec![1.0, 0.001, 1.0]).unwrap();
-        let circle = circle_of_span(&curve).unwrap();
+        let circle = circle_of_span(&curve, Z).unwrap();
         assert!((circle.center() - Point3::new(1000.0, 1000.0, 0.0)).length() < 1e-7);
         assert!((circle.radius() - 0.2).abs() < 1e-7);
 
@@ -309,13 +319,13 @@ mod tests {
                         let weights = vec![1.0, weight * lean, lean * lean];
                         let curve = NurbsCurve::new(2, knots(), poles, weights).unwrap();
                         let least = weight * lean / 1.0_f64.max(lean * lean);
-                        let Some(circle) = circle_of_span(&curve) else {
+                        let normal = up.cross(along);
+                        let Some(circle) = circle_of_span(&curve, normal) else {
                             assert!(least <= LEAST_WEIGHT, "{what}");
                             continue;
                         };
                         assert!((circle.center() - centre).length() < 1e-7, "{what}");
                         assert!((circle.radius() - radius).abs() < 1e-7, "{what}");
-                        assert!(circle.normal().dot(up.cross(along)) > 1.0 - 1e-9, "{what}");
                     }
                 }
             }
@@ -327,19 +337,14 @@ mod tests {
             Point3::new(0.2, 0.0002, 0.0),
         ];
         let curve = NurbsCurve::new(2, knots(), poles, vec![1.0, 0.001_015, 1.0]).unwrap();
-        assert!(circle_of_span(&curve).is_none());
+        assert!(circle_of_span(&curve, Z).is_none());
     }
 
-    /// A small arc far out keeps the plane its poles lie in: the ray
-    /// classifier corrects by no circle tipped from its face by over 1e-9.
+    /// A small arc far out is read in the plane its poles lie in.
     #[test]
-    fn a_small_arc_far_out_keeps_the_plane_of_its_poles() {
+    fn a_small_arc_far_out_is_read_in_the_plane_of_its_poles() {
         let knots = || vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
         let out = Vec3::new(1.0, 1.0, 1.0).normalize().unwrap();
-        let tip = |curve: &NurbsCurve| {
-            let circle = circle_of_span(curve).unwrap();
-            circle.normal().cross(out).length()
-        };
         let poles = vec![
             Point3::new(10_000.0, 10_000.0, 10_000.0),
             Point3::new(
@@ -354,7 +359,8 @@ mod tests {
             ),
         ];
         let weights = vec![1.0, 0.998_315_303_901_526_3, 1.0];
-        assert!(tip(&NurbsCurve::new(2, knots(), poles, weights).unwrap()) < 1e-9);
+        let curve = NurbsCurve::new(2, knots(), poles, weights).unwrap();
+        assert!(circle_of_span(&curve, out).is_some());
 
         // Poles exactly in the plane `x + y + z = 3 place`, on a grid the
         // numbers there hold.
@@ -380,8 +386,16 @@ mod tests {
                         let poles = vec![at(along * -0.5), at(rise), at(along * 0.5)];
                         let curve =
                             NurbsCurve::new(2, knots(), poles, vec![1.0, half.cos(), 1.0]).unwrap();
-                        let tip = tip(&curve);
-                        assert!(tip < 1e-12, "{place} {chord} {half} {k}: {tip:e}");
+                        let circle = circle_of_span(&curve, out).unwrap();
+                        let radius = 0.5 * chord / half.sin();
+                        // The grid moves a pole by half a step, and the radius
+                        // by that over the bend.
+                        let slack = 8.0 * (grid + 1e-15 * radius) / half.sin().powi(2);
+                        assert!(
+                            (circle.radius() - radius).abs() < slack,
+                            "{place} {chord} {half} {k}: {}",
+                            circle.radius()
+                        );
                     }
                 }
             }
@@ -397,7 +411,7 @@ mod tests {
                 let weights = curve.weights().iter().map(|w| w * factor).collect();
                 let (knots, poles) = (curve.knots().to_vec(), curve.control_points().to_vec());
                 let curve = NurbsCurve::new(2, knots, poles, weights).unwrap();
-                assert_eq!(circle_of_span(&curve).is_some(), round, "{factor:e}");
+                assert_eq!(circle_of_span(&curve, Z).is_some(), round, "{factor:e}");
             }
         }
     }
