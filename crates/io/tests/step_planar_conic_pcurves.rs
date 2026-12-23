@@ -406,6 +406,38 @@ fn another_curve_through_the_vertices_stays() {
                 let found = conics(&topo, solid);
                 assert_eq!(found[0].0, "spline", "{}", label(&sheet, "leaning"));
             }
+            // Nor is a whole one, which passes one vertex only.
+            for seam in [from, from - 0.2] {
+                let whole = sheet.step(&sheet.spline(seam, TAU, lean));
+                let mut topo = Topology::new();
+                match read_step(&whole, &mut topo) {
+                    Ok(solids) => assert_eq!(conics(&topo, solids[0])[0].0, "spline"),
+                    Err(refused) => {
+                        assert!(refused.to_string().contains("PCURVE #46"), "{refused}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Nor is a curve of which only one piece, the first or the last, leaves the
+/// conic.
+#[test]
+fn a_curve_that_leaves_the_conic_on_one_piece_stays() {
+    for sheet in sheets() {
+        let (from, sweep) = sheet.arc;
+        let half = sweep / 2.0;
+        let first = piece(&sheet, (from, from + half));
+        let last = piece(&sheet, (from + half, from + sweep));
+        let poles = [&first[..], &last[1..]].concat();
+        let middle = (half / 2.0).cos();
+        for (leans, off) in [([1.0, 1.0], false), ([1.1, 1.0], true), ([1.0, 1.1], true)] {
+            let weights = [1.0, middle * leans[0], 1.0, middle * leans[1], 1.0];
+            let step = sheet.step(&quadratic(&poles, &weights, 2));
+            let (topo, solid) = import(&step);
+            let stays = conics(&topo, solid)[0].0 == "spline";
+            assert_eq!(stays, off, "{leans:?}, {}", label(&sheet, "one piece"));
         }
     }
 }
@@ -507,20 +539,49 @@ fn a_spline_with_a_break_is_not_the_arc() {
 fn a_trace_that_goes_back_little_by_little_stays() {
     for sheet in sheets().into_iter().filter(|sheet| sheet.axes.1 > 3.9) {
         let (from, sweep) = sheet.arc;
-        let read = |back: &[f64]| {
-            let pieces = (sweep / 2.0).ceil();
-            let on = vec![sweep / pieces; pieces as usize];
-            let gone: f64 = back.iter().sum();
-            let turns = [&on[..], back, &[-gone]].concat();
-            let (topo, solid) = import(&sheet.step(&sheet.pieces(from, &turns, 1.0)));
+        // Along the arc and against it.
+        for (from, sweep) in [(from, sweep), (from + sweep, -sweep)] {
+            let read = |back: &[f64]| {
+                let pieces = (sweep.abs() / 2.0).ceil();
+                let on = vec![sweep / pieces; pieces as usize];
+                let back = back.iter().map(|turn| turn * sweep.signum());
+                let back: Vec<f64> = back.collect();
+                let gone: f64 = back.iter().sum();
+                let turns = [on, back, vec![-gone]].concat();
+                let (topo, solid) = import(&sheet.step(&sheet.pieces(from, &turns, 1.0)));
+                conics(&topo, solid)[0].0
+            };
+            // 6e-8 mm each.
+            assert_eq!(read(&[-1.5e-8]), "circle", "{}", label(&sheet, "one"));
+            assert_eq!(read(&[-1.5e-8; 2]), "spline", "{}", label(&sheet, "two"));
+            // Nor with a stretch forward between them.
+            let apart = [-1.5e-8, 0.1, -1.5e-8];
+            assert_eq!(read(&apart), "spline", "{}", label(&sheet, "apart"));
+        }
+    }
+}
+
+/// So does what separates the vertex from the arc.
+#[test]
+fn a_trace_that_goes_back_and_a_vertex_off_the_arc_add_up() {
+    for sheet in sheets().into_iter().filter(|sheet| sheet.axes.1 > 3.9) {
+        let (from, sweep) = sheet.arc;
+        let read = |back: f64, out: f64| {
+            let half = sweep / 2.0;
+            let turns = [half, -back, half + back];
+            let step = sheet.step(&sheet.pieces(from, &turns, 1.0));
+            let vertex =
+                |(x, y): (f64, f64)| format!("#40 = CARTESIAN_POINT('',({x:?},{y:?},3.));");
+            let own = vertex(sheet.at(from, 1.0));
+            assert_eq!(step.matches(&own).count(), 1);
+            let (topo, solid) = import(&step.replace(&own, &vertex(sheet.at(from, 1.0 + out))));
             conics(&topo, solid)[0].0
         };
-        // 6e-8 mm each.
-        assert_eq!(read(&[-1.5e-8]), "circle", "{}", label(&sheet, "one"));
-        assert_eq!(read(&[-1.5e-8; 2]), "spline", "{}", label(&sheet, "two"));
-        // Nor with a stretch forward between them.
-        let apart = [-1.5e-8, 0.1, -1.5e-8];
-        assert_eq!(read(&apart), "spline", "{}", label(&sheet, "apart"));
+        // 6e-8 mm, and as much.
+        let off = 1.5e-8;
+        assert_eq!(read(off, 0.0), "circle", "{}", label(&sheet, "back"));
+        assert_eq!(read(0.0, off), "circle", "{}", label(&sheet, "vertex"));
+        assert_eq!(read(off, off), "spline", "{}", label(&sheet, "both"));
     }
 }
 

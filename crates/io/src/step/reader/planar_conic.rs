@@ -27,8 +27,8 @@ use super::pcurve_uv_tolerance;
 ///
 /// `declared` is the trim the file states for the spline. It has to be the
 /// use's own arc; an untrimmed spline only has to contain it. Either way the
-/// spline and the conic both come as close to the use's `vertices` as the
-/// importer asks of any pcurve.
+/// spline and the conic both come within the linear tolerance of the use's
+/// `vertices`, as the importer asks of any pcurve.
 pub(super) fn exact_use(
     frame: &Frame3,
     edge: &Edge,
@@ -40,30 +40,23 @@ pub(super) fn exact_use(
     let tolerance = Tolerance::new().linear;
     let conic = ChartConic::of(edge.curve(), frame, tolerance)?;
     let (t0, t1) = edge.strict_domain().ok()?;
-    let arc = conic.arc_of(spline, declared, tolerance)?;
+    let arc = conic.arc_of(spline, declared)?;
     let (low, high) = (t0.min(t1), t0.max(t1));
     let (from, to) = if forward { (t0, t1) } else { (t1, t0) };
     let exact = conic.pcurve(from, to)?;
-    let gaps = |ends: (Point2, Point2)| {
-        let gap = |end: Point2, vertex: Point2| {
-            let gap = (end - vertex).length();
-            (gap <= pcurve_uv_tolerance(&[end, vertex])).then_some(gap)
-        };
-        Some(gap(ends.0, vertices.0)?.max(gap(ends.1, vertices.1)?))
+    let gap_to = |vertex: Point2, end: Point2| {
+        let gap = (end - vertex).length();
+        (gap <= pcurve_uv_tolerance(&[end, vertex])).then_some(gap)
     };
-    let gap = gaps((
-        exact.evaluate(exact.t_start()),
-        exact.evaluate(exact.t_end()),
-    ))?;
-    // One tolerance covers all that separates the spline from the use: no
+    let gap = gap_to(vertices.0, exact.evaluate(exact.t_start()))?
+        .max(gap_to(vertices.1, exact.evaluate(exact.t_end()))?);
+    // One tolerance covers all that separates a vertex from the spline: no
     // point of the conic moves further than its major axis per radian.
-    let left = |spent: f64| (tolerance - spent) / conic.major - arc.retraced;
-    let covers = if let Some((first, last)) = declared {
-        let (first, last) = (spline.evaluate(first), spline.evaluate(last));
-        arc.is(low, high, left(arc.miss))
-            && (gaps((first, last)).is_some() || gaps((last, first)).is_some())
+    let slack = (tolerance - gap - arc.miss) / conic.major - arc.retraced;
+    let covers = if declared.is_some() {
+        arc.is(low, high, slack)
     } else {
-        arc.contains(low, high, left(gap + arc.miss))
+        arc.contains(low, high, slack)
     };
     covers.then_some(exact)
 }
@@ -126,14 +119,9 @@ impl ChartConic {
     }
 
     /// The parameters of this conic `spline` runs over between the declared
-    /// trim's ends, or over its whole domain; `None` unless every point of
-    /// it is within `tolerance` of the conic.
-    fn arc_of(
-        &self,
-        spline: &NurbsCurve2D,
-        declared: Option<(f64, f64)>,
-        tolerance: f64,
-    ) -> Option<TracedArc> {
+    /// trim's ends, or over its whole domain; `None` where that has no
+    /// bound.
+    fn arc_of(&self, spline: &NurbsCurve2D, declared: Option<(f64, f64)>) -> Option<TracedArc> {
         let (knots, poles, weights) = (spline.knots(), spline.control_points(), spline.weights());
         if spline.degree() != 2
             || poles.len() < 3
@@ -202,7 +190,7 @@ impl ChartConic {
             retraced: run.up.min(run.down),
             miss,
         };
-        (miss <= tolerance && arc.start.is_finite() && arc.sweep.is_finite()).then_some(arc)
+        (arc.start.is_finite() && arc.sweep.is_finite()).then_some(arc)
     }
 
     /// The conic from `from` to `to`, two of the edge's parameters.
