@@ -92,6 +92,17 @@ enum TrimLoop {
     Refused(Deferred),
 }
 
+impl TrimLoop {
+    /// Whether only a native build reads the loop.
+    const fn is_spans(&self) -> bool {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Spans(_) => true,
+            Self::Circle(_) | Self::Ellipse(_) | Self::Edges(_) | Self::Refused(_) => false,
+        }
+    }
+}
+
 /// The outer loop and holes of one planar face, seen from one plane normal.
 #[derive(Debug, Clone)]
 pub struct PlanarTrim {
@@ -241,17 +252,72 @@ impl PlanarTrim {
     /// Refuses degenerate normals, unsupported trims, invalid edge
     /// domains, and ray events it cannot resolve exactly.
     pub fn contains(&self, point: Point3) -> Result<bool, CheckError> {
-        self.contains_with_arc_qualification(point, false)
+        self.contains_with_arc_qualification(point, false, &mut false)
     }
 
     pub(crate) fn contains_cylinder_cap(&self, point: Point3) -> Result<bool, CheckError> {
-        self.contains_with_arc_qualification(point, true)
+        self.contains_with_arc_qualification(point, true, &mut false)
+    }
+
+    /// [`Self::contains`], and whether it had to ask a loop that only a native
+    /// build reads.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn contains_by(&self, point: Point3) -> Result<(bool, bool), CheckError> {
+        let mut spans = false;
+        let inside = self.contains_with_arc_qualification(point, false, &mut spans)?;
+        Ok((inside, spans))
+    }
+
+    /// Whether some loop it reads has an elliptic, parabolic or hyperbolic edge.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn has_conic(&self) -> bool {
+        std::iter::once(&self.outer)
+            .chain(&self.holes)
+            .any(|boundary| match boundary {
+                TrimLoop::Ellipse(_) => true,
+                TrimLoop::Spans(spans) => spans.has_conic(),
+                TrimLoop::Circle(_) | TrimLoop::Edges(_) | TrimLoop::Refused(_) => false,
+            })
+    }
+
+    /// Whether every loop with a curve other than a line or a circle keeps to
+    /// the plane within the linear tolerance. A foot inside such a trim is
+    /// nearer than those curves.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a loop that leaves the plane by more than its edges' tolerance.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn keeps_to_plane(
+        &self,
+        topo: &Topology,
+        face_id: FaceId,
+    ) -> Result<bool, CheckError> {
+        let face = topo.face(face_id)?;
+        let wires = std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied());
+        let mut flat = true;
+        for (boundary, wire) in std::iter::once(&self.outer).chain(&self.holes).zip(wires) {
+            flat &= match boundary {
+                TrimLoop::Circle(_) | TrimLoop::Edges(_) => true,
+                TrimLoop::Spans(spans) => spans.is_flat(),
+                // Membership reads a whole ellipse in the plane's coordinates
+                // only, wherever it is.
+                TrimLoop::Ellipse(_) => match span_loop(topo, face_id, wire, self.normal)? {
+                    TrimLoop::Spans(spans) => spans.is_flat(),
+                    TrimLoop::Refused(refusal) => return Err(refusal.error()),
+                    TrimLoop::Circle(_) | TrimLoop::Ellipse(_) | TrimLoop::Edges(_) => false,
+                },
+                TrimLoop::Refused(refusal) => return Err(refusal.error()),
+            };
+        }
+        Ok(flat)
     }
 
     fn contains_with_arc_qualification(
         &self,
         point: Point3,
         qualify_arcs: bool,
+        spans: &mut bool,
     ) -> Result<bool, CheckError> {
         let Some((x, y)) = self.axes else {
             remus_math::frame::Frame3::from_normal(point, self.normal)?;
@@ -259,7 +325,11 @@ impl PlanarTrim {
         };
         // A point on a loop's own curve is on the face, whichever side of it
         // the material is.
-        let Some(inside) = self.loop_contains(&self.outer, point, x, y, qualify_arcs)? else {
+        let mut judge = |boundary: &TrimLoop| {
+            *spans |= boundary.is_spans();
+            self.loop_contains(boundary, point, x, y, qualify_arcs)
+        };
+        let Some(inside) = judge(&self.outer)? else {
             return Ok(true);
         };
         if !inside {
@@ -267,7 +337,7 @@ impl PlanarTrim {
         }
         let mut in_holes = 0usize;
         for hole in &self.holes {
-            let Some(inside) = self.loop_contains(hole, point, x, y, qualify_arcs)? else {
+            let Some(inside) = judge(hole)? else {
                 return Ok(true);
             };
             in_holes += usize::from(inside);
@@ -288,6 +358,7 @@ impl PlanarTrim {
     ) -> Result<Option<bool>, CheckError> {
         #[cfg(not(target_arch = "wasm32"))]
         if let TrimLoop::Spans(spans) = boundary {
+            planar_spans::placed(point)?;
             let axes = planar_spans::kept_axes(self.normal);
             let scale = axes.map(|i| point.0[i].abs());
             let rounding = planar_spans::rounding(scale[0].max(scale[1]));

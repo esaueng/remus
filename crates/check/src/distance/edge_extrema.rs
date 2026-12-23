@@ -406,9 +406,15 @@ impl Search {
             self.remaining = self.remaining.checked_sub(1).ok_or_else(unresolved)?;
             // Usually resolve to tight precision. Allow wider rounding
             // intervals at scale, still subject to the final absolute gate.
-            // Far out no witness is stored closer than its coordinates round.
-            let grain =
-                8.0 * f64::EPSILON * self.query.0.map(f64::abs).into_iter().fold(0.0, f64::max);
+            // Far out no witness is stored closer than its coordinates round,
+            // and no bound is tighter than the squares it is made of.
+            let far = self
+                .query
+                .0
+                .map(f64::abs)
+                .into_iter()
+                .fold(self.best.0, f64::max);
+            let grain = 512.0 * f64::EPSILON * far;
             let target = (2.0 * (self.upper - self.best.0))
                 .max(Tolerance::tight().linear * 0.25)
                 .max(grain)

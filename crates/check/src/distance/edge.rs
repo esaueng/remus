@@ -32,6 +32,11 @@ pub fn is_linear_curve(curve: &EdgeCurve) -> bool {
     }
 }
 
+/// Whether [`point_to_edge`] has a closed form for the curve.
+pub(super) fn has_closed_minimum(curve: &EdgeCurve) -> bool {
+    is_linear_curve(curve) || matches!(curve, EdgeCurve::Circle(_))
+}
+
 /// Minimum distance to a line segment or a circular arc.
 ///
 /// Both interval endpoints and the circular stationary point are candidates.
@@ -131,7 +136,7 @@ pub(super) fn point_to_edge_estimate(
     edge_id: EdgeId,
 ) -> Result<(f64, Point3), CheckError> {
     let edge = topo.edge(edge_id)?;
-    if is_linear_curve(edge.curve()) || matches!(edge.curve(), EdgeCurve::Circle(_)) {
+    if has_closed_minimum(edge.curve()) {
         return point_to_edge(topo, point, edge_id);
     }
     let (a, b) = edge
@@ -173,7 +178,7 @@ pub(super) fn point_to_planar_edge(
 ) -> Result<(f64, Point3), CheckError> {
     let edge = topo.edge(edge_id)?;
     let curve = edge.curve();
-    if is_linear_curve(curve) || matches!(curve, EdgeCurve::Circle(_)) {
+    if has_closed_minimum(curve) {
         return point_to_edge(topo, point, edge_id);
     }
     if let EdgeCurve::NurbsCurve(spline) = curve {

@@ -53,6 +53,25 @@ pub fn rounding(scale: f64) -> f64 {
     (64.0 * f64::EPSILON * scale).min(Tolerance::new().linear)
 }
 
+/// The farthest out a coordinate is read: there its rounding is a sixteenth of
+/// the linear tolerance.
+const FARTHEST: f64 = Tolerance::new().linear / (16.0 * f64::EPSILON);
+
+/// Refuse a point whose coordinates are too coarse to answer within the
+/// tolerance.
+///
+/// # Errors
+/// A distance refusal, past [`FARTHEST`].
+pub fn placed(point: Point3) -> Result<(), CheckError> {
+    if point.0.iter().all(|x| x.abs() <= FARTHEST) {
+        Ok(())
+    } else {
+        Err(CheckError::DistanceFailed(
+            "planar trim too far out for the linear tolerance".into(),
+        ))
+    }
+}
+
 /// Where a point is to a closed loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -63,7 +82,11 @@ pub enum Side {
 
 /// A closed boundary loop.
 #[derive(Debug, Clone)]
-pub struct SpanLoop(Vec<PlanarSpan>);
+pub struct SpanLoop {
+    spans: Vec<PlanarSpan>,
+    /// How far from the plane the loop may be.
+    lift: f64,
+}
 
 impl SpanLoop {
     /// Read a wire on the plane `normal . p = offset`, `normal` a unit vector.
@@ -79,6 +102,7 @@ impl SpanLoop {
             return Err(refused("open planar ray trim"));
         }
         let mut spans = Vec::with_capacity(edges.len());
+        let mut lift = 0.0_f64;
         let last = edges[edges.len() - 1];
         let mut previous = last.oriented_end(topo.edge(last.edge())?);
         for &oe in edges {
@@ -87,17 +111,33 @@ impl SpanLoop {
                 return Err(refused("disconnected planar ray trim"));
             }
             previous = oe.oriented_end(edge);
-            spans.push(PlanarSpan::from_edge(topo, edge, normal, offset)?);
+            let (span, off) = PlanarSpan::from_edge(topo, edge, normal, offset)?;
+            spans.push(span);
+            lift = lift.max(off);
         }
         if spans.len() < 3 && spans.iter().all(|span| edge::is_linear_curve(&span.curve)) {
             return Err(refused("degenerate planar ray trim"));
         }
-        Ok(Self(spans))
+        Ok(Self { spans, lift })
+    }
+
+    /// Whether the loop keeps to its plane within the linear tolerance, and
+    /// not only within a looser one its edges state.
+    pub fn is_flat(&self) -> bool {
+        self.lift <= Tolerance::new().linear
+    }
+
+    /// Whether an edge is elliptic, parabolic or hyperbolic.
+    pub fn has_conic(&self) -> bool {
+        self.spans.iter().any(|span| match &*span.curve {
+            EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => true,
+            EdgeCurve::Line | EdgeCurve::Circle(_) | EdgeCurve::NurbsCurve(_) => false,
+        })
     }
 
     /// Bound every edge now, rather than when a query first needs it.
     pub fn bounded(self) -> Result<Self, CheckError> {
-        if self.0.iter().all(|span| span.radius().is_some()) {
+        if self.spans.iter().all(|span| span.radius().is_some()) {
             Ok(self)
         } else {
             Err(unbounded())
@@ -107,7 +147,7 @@ impl SpanLoop {
     /// The side of the loop `point` is on, `axes` the plane's kept ones.
     pub fn side(&self, point: Point3, axes: [usize; 2], rounding: f64) -> Result<Side, CheckError> {
         let mut inside = false;
-        for span in &self.0 {
+        for span in &self.spans {
             let mut budget = 1024;
             match span.crossing(point, axes, rounding, 0, &mut budget)? {
                 Side::Boundary => return Ok(Side::Boundary),
@@ -153,12 +193,13 @@ struct PlanarSpan {
 }
 
 impl PlanarSpan {
+    /// The edge, and how far it may leave the plane.
     fn from_edge(
         topo: &Topology,
         edge: &Edge,
         normal: Vec3,
         offset: f64,
-    ) -> Result<Self, CheckError> {
+    ) -> Result<(Self, f64), CheckError> {
         let (u, v) = edge
             .strict_domain()
             .map_err(crate::error::edge_domain_validation)?;
@@ -175,20 +216,24 @@ impl PlanarSpan {
             p = curve.evaluate_with_endpoints(lo, a, b);
             q = p;
         }
-        let on_plane =
-            |p: Point3| (Vec3::new(p.x(), p.y(), p.z()).dot(normal) - offset).abs() <= tol;
+        let height = |p: Point3| (Vec3::new(p.x(), p.y(), p.z()).dot(normal) - offset).abs();
+        // The larger one, or whichever is not a number.
+        let worse = |a: f64, b: f64| if a >= b || a.is_nan() { a } else { b };
         // A small angle alone can still carry a long conic well
         // outside the face tolerance. Bound the residual over the whole
         // interval by the carrier offset plus the amplitude along the
         // face normal. On an eccentric ellipse only one of the axes
         // might project onto the normal.
         let conic = |center: Point3, n: Vec3, excursion: f64| {
-            let shift = (Vec3::new(center.x(), center.y(), center.z()).dot(normal) - offset).abs();
-            n.cross(normal).length() <= Tolerance::new().angular && shift + excursion <= tol
+            if n.cross(normal).length() <= Tolerance::new().angular {
+                height(center) + excursion
+            } else {
+                f64::INFINITY
+            }
         };
         let t = lo.abs().max(hi.abs());
-        let planar = match curve {
-            EdgeCurve::Line => true,
+        let lift = match curve {
+            EdgeCurve::Line => 0.0,
             EdgeCurve::Circle(c) => conic(
                 c.center(),
                 c.normal(),
@@ -215,18 +260,21 @@ impl PlanarSpan {
             // the poles whose basis functions it uses. A trim of a longer
             // carrier (one walked rail shared by several faces' edges)
             // never reaches the poles beyond it.
-            EdgeCurve::NurbsCurve(n) => trimmed_poles(n, lo, hi).iter().copied().all(on_plane),
+            EdgeCurve::NurbsCurve(n) => trimmed_poles(n, lo, hi)
+                .iter()
+                .copied()
+                .map(height)
+                .fold(0.0, worse),
         };
+        let lift = worse(worse(lift, height(p)), height(q));
         if !(tol.is_finite()
-            && planar
-            && on_plane(p)
-            && on_plane(q)
+            && lift <= tol
             && (curve.evaluate_with_endpoints(lo, p, q) - p).length() <= tol
             && (curve.evaluate_with_endpoints(hi, p, q) - q).length() <= tol)
         {
             return Err(refused("unresolved planar trim placement"));
         }
-        Ok(Self::new(Arc::new(curve.clone()), lo, hi, p, q))
+        Ok((Self::new(Arc::new(curve.clone()), lo, hi, p, q), lift))
     }
 
     fn new(curve: Arc<EdgeCurve>, lo: f64, hi: f64, a: Point3, b: Point3) -> Self {

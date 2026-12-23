@@ -381,14 +381,13 @@ fn point_to_face_validated(
             }
         }
     };
-    // A plane, or a spline that is one.
-    #[cfg(not(target_arch = "wasm32"))]
-    let mut planar = matches!(face.surface(), FaceSurface::Plane { .. });
+    // Whether a flat face's rim is measured by certified minima.
+    let mut rim = Rim::Stored;
     let mut best = if let Some((distance, closest)) = projection {
         let mut contact = None;
         let inside = match face.surface() {
             FaceSurface::Plane { normal, .. } => {
-                plane_point_in_face(topo, face_id, closest, *normal)?
+                foot_in_plane(topo, face_id, [point, closest], *normal, &mut rim)?
             }
             FaceSurface::Nurbs(surface) => {
                 if let Some(plane) =
@@ -397,14 +396,10 @@ fn point_to_face_validated(
                         options.projection_tolerance,
                     )
                 {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        planar = true;
-                    }
                     plane
                         .parameters(closest, options.projection_tolerance)
                         .is_some()
-                        && plane_point_in_face(topo, face_id, closest, plane.normal())?
+                        && foot_in_plane(topo, face_id, [point, closest], plane.normal(), &mut rim)?
                 } else {
                     crate::classify::surface_point_in_face(topo, face_id, closest)?
                 }
@@ -461,14 +456,13 @@ fn point_to_face_validated(
                 topo.edge(oriented.edge())?.curve(),
                 remus_topology::edge::EdgeCurve::NurbsCurve(_)
             );
-            // The browser has no certified minimum of such an edge.
-            #[cfg(not(target_arch = "wasm32"))]
-            let certified =
-                planar.then(|| edge::point_to_planar_edge(topo, point, oriented.edge()));
-            #[cfg(target_arch = "wasm32")]
-            let certified: Option<Result<(f64, Point3), CheckError>> = None;
-            let candidate = if let Some(candidate) = certified {
-                candidate?
+            let candidate = if rim != Rim::Stored
+                && !edge::has_closed_minimum(topo.edge(oriented.edge())?.curve())
+            {
+                if rim == Rim::Beyond {
+                    continue;
+                }
+                proven_edge(topo, point, oriented.edge())?
             } else if local_estimate || nurbs_trim {
                 edge::point_to_edge_estimate(topo, point, oriented.edge())?
             } else {
@@ -483,6 +477,80 @@ fn point_to_face_validated(
         ensure_distance_witness(distance, point, closest)?;
     }
     Ok(best)
+}
+
+/// How the curves of a face's rim compete with the foot on its carrier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rim {
+    /// By closed forms, or an estimate where the edge is a spline.
+    Stored,
+    /// By proven minima.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    Proven,
+    /// Not at all: the foot is on the flat face, and they are on its plane.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    Beyond,
+}
+
+/// Whether the foot of a point on a face's plane is on the face, and how its
+/// rim is to be measured. `rim` stays as it is where lines, circles and whole
+/// ellipses settle it.
+#[cfg(not(target_arch = "wasm32"))]
+fn foot_in_plane(
+    topo: &Topology,
+    face_id: FaceId,
+    [point, foot]: [Point3; 2],
+    normal: Vec3,
+    rim: &mut Rim,
+) -> Result<bool, CheckError> {
+    let trim = PlanarTrim::build(topo, face_id, normal)?;
+    let (inside, spans) = trim.contains_by(foot)?;
+    // A conic on a stored plane has neither closed form nor estimate.
+    let stored = matches!(topo.face(face_id)?.surface(), FaceSurface::Plane { .. });
+    if !(spans || stored && trim.has_conic()) {
+        return Ok(inside);
+    }
+    planar_spans::placed(point)?;
+    planar_spans::placed(foot)?;
+    let flat = trim.keeps_to_plane(topo, face_id)?;
+    *rim = if inside && flat {
+        Rim::Beyond
+    } else {
+        Rim::Proven
+    };
+    Ok(inside)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn foot_in_plane(
+    topo: &Topology,
+    face_id: FaceId,
+    [_, foot]: [Point3; 2],
+    normal: Vec3,
+    _: &mut Rim,
+) -> Result<bool, CheckError> {
+    plane_point_in_face(topo, face_id, foot, normal)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn proven_edge(
+    topo: &Topology,
+    point: Point3,
+    edge: remus_topology::edge::EdgeId,
+) -> Result<(f64, Point3), CheckError> {
+    let best = edge::point_to_planar_edge(topo, point, edge)?;
+    planar_spans::placed(best.1)?;
+    Ok(best)
+}
+
+/// The browser has no certified minimum of such an edge.
+#[cfg(target_arch = "wasm32")]
+fn proven_edge(
+    topo: &Topology,
+    point: Point3,
+    edge: remus_topology::edge::EdgeId,
+) -> Result<(f64, Point3), CheckError> {
+    edge::point_to_edge(topo, point, edge)
 }
 
 /// Compute the minimum distance between solid boundaries.

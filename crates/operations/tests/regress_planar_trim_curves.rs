@@ -582,3 +582,147 @@ fn a_rim_that_leaves_the_plane_is_refused() {
         }
     }
 }
+
+/// A flat spline carrier over a wide square, in the plane of `place`.
+fn sheet(place: Place, half: f64) -> FaceSurface {
+    let corner = |u: f64, v: f64| place.at(half * u, half * v);
+    let ends = vec![0.0, 0.0, 1.0, 1.0];
+    let poles = vec![
+        vec![corner(-1.0, -1.0), corner(-1.0, 1.0)],
+        vec![corner(1.0, -1.0), corner(1.0, 1.0)],
+    ];
+    let weights = vec![vec![1.0; 2]; 2];
+    FaceSurface::Nurbs(NurbsSurface::new(1, 1, ends.clone(), ends, poles, weights).unwrap())
+}
+
+fn whole_ellipse(place: Place, major: f64, minor: f64, lift: f64, lean: f64) -> Ring {
+    let normal = (place.normal() + place.y * lean).normalize().unwrap();
+    let centre = place.o + place.normal() * lift;
+    let ellipse =
+        Ellipse3D::with_axes(centre, normal, major, minor, place.x, normal.cross(place.x)).unwrap();
+    Ring {
+        corners: vec![ellipse.evaluate(0.0)],
+        outline: vec![arc(EdgeCurve::Ellipse(ellipse), 0.0, TAU)],
+    }
+}
+
+/// The foot on the face is nearer than any rim in its plane, so however far
+/// the point is above, nothing about the rim is asked.
+#[test]
+fn a_foot_on_the_face_needs_no_rim() {
+    let place = places()[0];
+    let mut topo = Topology::new();
+    let ring = whole_ellipse(place, 50.0, 20.0, 0.0, 0.0);
+    let oval = face(&mut topo, place, "oval", vec![ring], |_, _| None).face;
+    let curve = whole(blob(place, 1.0, |_| 1.0));
+    let spline = face(&mut topo, place, "spline", vec![curve], |_, _| None).face;
+    for wide in [false, true] {
+        if wide {
+            for id in [oval, spline] {
+                topo.face_mut(id).unwrap().set_surface(sheet(place, 100.0));
+            }
+        }
+        for lift in [3.0, 1e3, 1e5, 1e7] {
+            for (id, u, v) in [(oval, 1.0, 2.0), (spline, 0.1, 0.2)] {
+                let found = point_to_face(&topo, place.at(u, v) + place.normal() * lift, id);
+                let (distance, foot) = found.unwrap().unwrap();
+                assert_eq!(distance.to_bits(), lift.to_bits());
+                assert_eq!(foot, place.at(u, v));
+            }
+        }
+        // Past the rim, five along its normal, the foot is where it began.
+        for lift in [3.0, 1e3, 3e3, 1.2e4, 1e5, 1e6] {
+            for k in 0..12 {
+                let (sin, cos) = (0.3 + TAU * f64::from(k) / 12.0).sin_cos();
+                let across = (20.0 * cos).hypot(50.0 * sin);
+                let (nu, nv) = (20.0 * cos / across, 50.0 * sin / across);
+                let p = place.at(50.0 * cos + 5.0 * nu, 20.0 * sin + 5.0 * nv);
+                let p = p + place.normal() * lift;
+                let (distance, foot) = point_to_face(&topo, p, oval).unwrap().unwrap();
+                assert!(
+                    (distance - lift.hypot(5.0)).abs() <= 1e-7,
+                    "{lift}: {distance}"
+                );
+                assert!(((foot - p).length() - distance).abs() <= 1e-9 + 1e-15 * lift);
+            }
+        }
+    }
+    // A spline carrier with a whole ellipse was always answered.
+    let p = place.at(1.0, 2.0) + place.normal() * 1e9;
+    assert_eq!(
+        point_to_face(&topo, p, oval).unwrap().unwrap().0.to_bits(),
+        1e9_f64.to_bits()
+    );
+}
+
+#[test]
+fn a_whole_ellipse_off_the_plane_is_refused() {
+    for place in places() {
+        for (lift, lean, read) in [
+            (0.0, 0.0, true),
+            (3e-8, 0.0, true),
+            (0.01, 0.0, false),
+            (-2e-6, 0.0, false),
+            (0.0, 1e-3, false),
+        ] {
+            // Coordinates that far do not hold the smallest lift.
+            if read && lift > 0.0 && place.o.x().abs() > 1e5 {
+                continue;
+            }
+            let mut topo = Topology::new();
+            let ring = || whole_ellipse(place, 3.0, 1.0, lift, lean);
+            let disc = face(&mut topo, place, "disc", vec![ring()], |_, _| None).face;
+            let rings = vec![square(place, 4.0), ring()];
+            let holed = face(&mut topo, place, "holed", rings, |_, _| None).face;
+            for (id, u, inside) in [(disc, 0.0, true), (holed, 3.5, true), (holed, 0.0, false)] {
+                let got = point_to_face(&topo, place.at(u, 0.0), id);
+                if read {
+                    let want = if inside { 0.0 } else { 1.0 };
+                    assert!((got.unwrap().unwrap().0 - want).abs() <= 1.5e-7);
+                } else {
+                    assert!(
+                        matches!(got, Err(CheckError::DistanceFailed(_))),
+                        "{lift} {lean}: {got:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Out there one rounding of a coordinate is more than the tolerance.
+#[test]
+fn rims_too_far_out_for_the_tolerance_are_refused() {
+    let v = |a: f64, b: f64, c: f64| Point3::new(a, b, c);
+    for (far, read) in [(f64::from(1 << 20), true), (2_f64.powi(31), false)] {
+        let mut topo = Topology::new();
+        let place = Place::new([far, far, 0.0], [1.0, 1.0, 0.0], [1.0, -1.0, 0.0]);
+        let poles = vec![
+            v(far, far, -3.0),
+            v(far + 4.0, far - 4.0, 0.0),
+            v(far, far, 3.0),
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let bow = NurbsCurve::new(2, knots, poles.clone(), vec![1.0; 3]).unwrap();
+        let bow = Ring {
+            corners: vec![poles[0], poles[2]],
+            outline: vec![arc(EdgeCurve::NurbsCurve(bow), 0.0, 1.0), line()],
+        };
+        let oval = whole_ellipse(place, 3.0, 2.0, 0.0, 0.0);
+        for ring in [bow, oval] {
+            let id = face(&mut topo, place, "far", vec![ring], |_, _| None).face;
+            for p in [v(far + 1.0, far - 1.0, 0.0), v(far + 9.0, far - 9.0, 0.0)] {
+                let got = point_to_face(&topo, p, id);
+                if read {
+                    got.unwrap().unwrap();
+                } else {
+                    assert!(matches!(got, Err(CheckError::DistanceFailed(_))), "{got:?}");
+                }
+            }
+            let trim = PlanarTrim::build(&topo, id, place.normal()).unwrap();
+            if read {
+                assert!(trim.contains(v(far + 1.0, far - 1.0, 0.0)).unwrap());
+            }
+        }
+    }
+}
