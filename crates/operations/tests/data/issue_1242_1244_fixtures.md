@@ -41,7 +41,6 @@ rectangle and outside its hole, an exact union of arcs at each ρ.
 Gauss–Legendre quadrature in ρ = 7 + 3 sin t converges to 570.78893
 (570.788926 at 32 000 panels).
 
-The imported tube's planar end caps carry pcurves whose SameParameter proof
-`validate_solid` cannot make ("same_parameter_proof_unavailable … plane
-surface / circle edge"), so the operand itself does not validate clean; a
-result that keeps those caps reports the same and nothing else.
+The file states the pcurves of the tube's planar end caps as rational quadratic
+splines, which trace the circles at another speed. Import restates them as the
+circles, so the operand and every result that keeps those caps validate clean.
