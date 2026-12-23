@@ -124,20 +124,21 @@ fn lone_face_winds_left(topo: &Topology, face_id: FaceId) -> Result<Option<bool>
 /// Whether a face asked about with no body lies left of its stored loops, where
 /// the faces about it tell: `None` where nothing does.
 ///
-/// Read off the first planar face in the topology that shares an edge with it,
-/// else off any planar face of the first shell that holds it, else off that
-/// shell's corners.
+/// Read off the first shell that holds it, as [`BodyShells::told_left`] reads a
+/// body's. A face of another shell that lies on one of its edges, as a sheet
+/// laid against a body does, may wind the other way and is not asked.
 ///
-/// It looks through all the topology's faces, so ask only where the answer
+/// It looks through all the topology's shells, so ask only where the answer
 /// decides something, and a body's own ([`BodyShells`]) where one is known.
 ///
 /// # Errors
 /// Returns an error when a topology lookup fails.
 pub fn lone_face_told_left(topo: &Topology, face_id: FaceId) -> Result<Option<bool>, CheckError> {
-    Ok(match lone_face_side(topo, face_id)? {
-        LoneSide::Told(left) => Some(left),
-        LoneSide::Untold | LoneSide::NoShell => None,
-    })
+    let mut shells = topo.shells().iter().map(|(_, shell)| shell.faces());
+    match shells.find(|faces| faces.contains(&face_id)) {
+        Some(faces) => BodyShells::of_faces(faces).told_left(topo, face_id),
+        None => Ok(None),
+    }
 }
 
 /// What the faces about a lone face say of its side.
@@ -349,6 +350,8 @@ struct Flats {
     /// What the faces tell apart from the edges asked about, without splines
     /// and with them.
     told: [OnceLock<Option<bool>>; 2],
+    /// What the round walls among them tell.
+    walls: OnceLock<Option<bool>>,
 }
 
 /// A loop of a plane or spline, read once however many faces lie on it.
@@ -419,6 +422,7 @@ impl Flats {
             loops,
             on,
             told: [OnceLock::new(), OnceLock::new()],
+            walls: OnceLock::new(),
         }
     }
 
@@ -430,8 +434,9 @@ impl Flats {
     /// loop winds the face on its left (an inner loop the other way). The stored
     /// normal, not the effective one: a reversed plane traverses its loop the
     /// other way too (see the module documentation). With no such face, read off
-    /// any planar face, else off the corners, and only then the same way round
-    /// off spline faces. Whether anything is said does not depend on `edges`.
+    /// any planar face, else off the corners, then the same way round off spline
+    /// faces, and last off the walls of cylinders, cones and rings, as of a pin
+    /// between two ball caps. Whether anything is said does not depend on `edges`.
     fn tell(
         &self,
         topo: &Topology,
@@ -452,7 +457,11 @@ impl Flats {
                 return Ok(anywhere);
             }
         }
-        Ok(None)
+        if let Some(&known) = self.walls.get() {
+            return Ok(known);
+        }
+        let found = walls_tell(topo, faces)?;
+        Ok(*self.walls.get_or_init(|| found))
     }
 
     /// The side the first flat loop on one of `edges` tells.
@@ -492,6 +501,18 @@ fn tell_anywhere(
         }
     }
     corners_wind_left(topo, faces, splines)
+}
+
+/// The side the first wall of a cylinder, a cone or a ring lies on of its loops
+/// in the wall's own chart, where that is clear.
+fn walls_tell(topo: &Topology, faces: &[FaceId]) -> Result<Option<bool>, CheckError> {
+    crate::perf::add_shell_side_steps(faces.len());
+    for &face in faces {
+        if let Some(left) = crate::properties::face_integrator::wall_lies_left(topo, face)? {
+            return Ok(Some(left));
+        }
+    }
+    Ok(None)
 }
 
 /// The side a flat face lies on of its loops, read off the first that tells:

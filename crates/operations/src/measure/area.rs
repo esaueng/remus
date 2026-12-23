@@ -37,7 +37,9 @@ use super::helpers::{collect_solid_face_ids, collect_wire_positions};
 /// tells which once the faces beside it, or the shell that holds it, tell which
 /// way they wind. Where nothing does, as for a face by itself, a loop round the
 /// ball's axis is read by its direction and any other as bounding the lesser
-/// side. [`solid_surface_area`] asks the solid's own shells.
+/// side; and one with the lesser side on its left is read as that side without
+/// asking, which is right wherever the shell winds as the kernel's own do.
+/// [`solid_surface_area`] asks the solid's own shells.
 ///
 /// The result is deflection-independent on every path except the NURBS-face
 /// tessellation and the sampled planar fallback; both are documented at the

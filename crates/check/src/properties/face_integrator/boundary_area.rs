@@ -214,6 +214,37 @@ pub(super) fn ball_area_left_of_loop(
     Ok(Some(area).filter(|area| area.is_finite()))
 }
 
+/// Whether a face of a cylinder, a cone or a ring torus lies left of its
+/// stored loops looking down its surface's normal: `−∮ G du` over all of them
+/// is its area where it does, and as much less than nothing where it lies on
+/// their right. `None` for any other face, where the reduction does not
+/// qualify or the two readings of the area differ, and below a cone's apex.
+///
+/// # Errors
+///
+/// Returns an error only when a topology lookup fails.
+pub(super) fn wall_lies_left(topo: &Topology, face_id: FaceId) -> Result<Option<bool>, CheckError> {
+    let axis = match topo.face(face_id)?.surface() {
+        FaceSurface::Cylinder(wall) => wall.axis(),
+        FaceSurface::Cone(wall) => wall.axis(),
+        FaceSurface::Torus(ring) => ring.z_axis(),
+        FaceSurface::Plane { .. } | FaceSurface::Sphere(_) | FaceSurface::Nurbs(_) => {
+            return Ok(None);
+        }
+    };
+    let Some((chart, loops)) = loop_terms(topo, face_id)? else {
+        return Ok(None);
+    };
+    let left = -loops.iter().map(|&(term, _)| term).sum::<f64>();
+    Ok(combine(&chart, &loops)
+        .filter(|&area| {
+            chart.z.dot(axis) > 0.0
+                && area > SLIVER.sqrt() * chart.scale * chart.scale
+                && (left.abs() - area).abs() < 1e-6 * area
+        })
+        .map(|_| left > 0.0))
+}
+
 /// A face's chart and each of its loops' `(∮ G du, turns)` in it, outer first,
 /// or `None` outside the qualified family.
 #[allow(clippy::type_complexity)]
