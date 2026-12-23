@@ -35,6 +35,173 @@ impl PcurveTransform {
     }
 }
 
+/// A parameter of a swept surface that is an angle in the file, and in the
+/// kernel the parameter of four equal arcs, a rational quadratic each, over
+/// `[0, 1]`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ConicArcs {
+    /// The file's angle where the first arc starts, in radians.
+    pub(super) start: f64,
+    /// The angle of one arc, at most a quarter turn.
+    pub(super) step: f64,
+}
+
+impl ConicArcs {
+    /// The kernel's parameter at `angle`: along an arc, the tangent of half
+    /// the angle from its middle runs evenly. Angles past the ends continue
+    /// with further arcs.
+    fn parameter(self, angle: f64) -> f64 {
+        let angle = angle - self.start;
+        let arc = (angle / self.step).floor();
+        let from_middle = (arc + 0.5).mul_add(-self.step, angle);
+        let along = (0.5 * from_middle).tan() / (0.25 * self.step).tan();
+        0.25 * (arc + along.mul_add(0.5, 0.5))
+    }
+}
+
+/// The parameters of a swept B-spline surface that are angles in the file
+/// and [`ConicArcs`] in the kernel: the turn of a revolved curve, and the
+/// parameter of a swept conic.
+///
+/// The two differ by more than a scale, so only a pcurve along one of the
+/// surface's parameters keeps its shape; any other has no exact counterpart
+/// here and is refused.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ConicTurns {
+    /// Radians per unit of the file's angles.
+    pub(super) angle: f64,
+    /// For `u` and `v`, `None` for a parameter the two share.
+    pub(super) arcs: (Option<ConicArcs>, Option<ConicArcs>),
+}
+
+impl ConicTurns {
+    /// How far a file may stray from a parameter line, or from a whole
+    /// turn, and be on it: the rounding of its text, as a share of the
+    /// value's own size where that is over one.
+    const FLAT: f64 = 1e-12;
+
+    fn parameter(self, value: f64, arcs: Option<ConicArcs>) -> f64 {
+        arcs.map_or(value, |arcs| {
+            let at = arcs.parameter(value * self.angle);
+            // The text of a whole turn rounds to either side of it.
+            let end = at.clamp(0.0, 1.0);
+            if (at - end).abs() <= Self::FLAT {
+                end
+            } else {
+                at
+            }
+        })
+    }
+
+    pub(super) fn point(self, at: Point2) -> Point2 {
+        Point2::new(
+            self.parameter(at.x(), self.arcs.0),
+            self.parameter(at.y(), self.arcs.1),
+        )
+    }
+
+    /// `curve` over its declared `range` on the kernel's parameters.
+    pub(super) fn curve(
+        self,
+        curve: &Curve2D,
+        range: Option<(f64, f64)>,
+        pcurve_ref: u64,
+    ) -> Result<(Curve2D, Option<(f64, f64)>), IoError> {
+        let refuse = || IoError::UnsupportedEntity {
+            entity: format!(
+                "PCURVE #{pcurve_ref} across the parameter lines of a swept surface whose \
+                 angle the kernel holds as a rational parameter"
+            ),
+        };
+        let invalid = |error| IoError::ParseError {
+            reason: format!("PCURVE #{pcurve_ref} on a swept surface: {error}"),
+        };
+        // The parameter a curve runs along: it moves by `along` and starts
+        // at `from`.
+        let runs_along_u = |along: Vec2, from: Point2| {
+            let still = |along: f64, from: f64| along.abs() <= Self::FLAT * from.abs().max(1.0);
+            match (still(along.x(), from.x()), still(along.y(), from.y())) {
+                (false, true) => Some(true),
+                (true, false) => Some(false),
+                _ => None,
+            }
+        };
+        let is_turn = |along_u: bool| {
+            if along_u {
+                self.arcs.0.is_some()
+            } else {
+                self.arcs.1.is_some()
+            }
+        };
+        match curve {
+            Curve2D::Line(line) => {
+                let along_u =
+                    runs_along_u(line.direction(), Point2::new(0.0, 0.0)).ok_or_else(refuse)?;
+                let ahead = if along_u {
+                    line.direction().x().signum()
+                } else {
+                    line.direction().y().signum()
+                };
+                let direction = if along_u {
+                    Vec2::new(ahead, 0.0)
+                } else {
+                    Vec2::new(0.0, ahead)
+                };
+                let origin = self.point(line.origin());
+                let range = if is_turn(along_u) {
+                    range.map(|(first, last)| {
+                        let at = |t| (self.point(line.evaluate(t)) - origin).dot(direction);
+                        (at(first), at(last))
+                    })
+                } else {
+                    range
+                };
+                let line = Line2D::new(origin, direction).map_err(invalid)?;
+                Ok((Curve2D::Line(line), range))
+            }
+            Curve2D::Nurbs(spline) => {
+                let points = spline.control_points();
+                let across = points.iter().fold((0.0_f64, 0.0_f64), |across, at| {
+                    let off = *at - points[0];
+                    (across.0.max(off.x().abs()), across.1.max(off.y().abs()))
+                });
+                let along_u =
+                    runs_along_u(Vec2::new(across.0, across.1), points[0]).ok_or_else(refuse)?;
+                if !is_turn(along_u) {
+                    let points = points.iter().map(|at| self.point(*at)).collect();
+                    let (knots, weights) = (spline.knots().to_vec(), spline.weights().to_vec());
+                    let spline = NurbsCurve2D::new(spline.degree(), knots, points, weights)
+                        .map_err(invalid)?;
+                    return Ok((Curve2D::Nurbs(spline), range));
+                }
+                // One that turns back would trace more than its ends' line.
+                let ahead = points.windows(2).fold((true, true), |ahead, pair| {
+                    let step = pair[1] - pair[0];
+                    let step = if along_u { step.x() } else { step.y() };
+                    (ahead.0 && step >= 0.0, ahead.1 && step <= 0.0)
+                });
+                if !(ahead.0 || ahead.1) {
+                    return Err(refuse());
+                }
+                // A line keeps the spline's ends: an edge may use a part of
+                // it, never more.
+                let (first, last) = spline.domain();
+                let ends = [first, last].map(|t| self.point(spline.evaluate(t)));
+                let length = (ends[1] - ends[0]).length();
+                let range = range.map(|(first, last)| {
+                    let at = |t| (self.point(spline.evaluate(t)) - ends[0]).length();
+                    (at(first), at(last))
+                });
+                let knots = vec![0.0, 0.0, length, length];
+                let line =
+                    NurbsCurve2D::new(1, knots, ends.to_vec(), vec![1.0; 2]).map_err(invalid)?;
+                Ok((Curve2D::Nurbs(line), range))
+            }
+            Curve2D::Circle(_) | Curve2D::Ellipse(_) => Err(refuse()),
+        }
+    }
+}
+
 pub(super) fn transform_curve2d(
     transform: PcurveTransform,
     curve: Curve2D,

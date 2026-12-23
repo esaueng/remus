@@ -35,8 +35,8 @@ mod bound_budget;
 mod derived_pcurve;
 mod extrusion_extent;
 use super::pcurve_chart::{
-    AffineTrace, PcurveTransform, affine_pcurve_line, cone_line_follows_edge, cone_offset, cone_uv,
-    cone_vertex_uvs, transform_curve2d,
+    AffineTrace, ConicArcs, ConicTurns, PcurveTransform, affine_pcurve_line,
+    cone_line_follows_edge, cone_offset, cone_uv, cone_vertex_uvs, transform_curve2d,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod facets;
@@ -4902,9 +4902,8 @@ impl<'a> StepBuilder<'a> {
         let attrs = self.get_entity(face_ref)?.attrs.clone();
         let imported_name = self.imported_name(&attrs)?;
         let slots = split_attr_slots(&attrs);
-        let surface_reversed =
-            !required_logical_attribute("ADVANCED_FACE", face_ref, &slots, 3, "same_sense")?;
-        let face_reversed = surface_reversed != flip;
+        let same_sense =
+            required_logical_attribute("ADVANCED_FACE", face_ref, &slots, 3, "same_sense")?;
         let list_refs = match slots.get(1) {
             Some(AttrSlot::List(list)) => {
                 exact_reference_list(list).map_err(|reason| IoError::ParseError {
@@ -4933,6 +4932,9 @@ impl<'a> StepBuilder<'a> {
             required_reference_attribute("ADVANCED_FACE", face_ref, &slots, 2, "face_geometry")?;
 
         let mut surface = self.build_surface(surface_ref)?;
+        let turned = self.seat_swept_surface(surface_ref, &mut surface, &list_refs)?;
+        let surface_reversed = same_sense == turned;
+        let face_reversed = surface_reversed != flip;
 
         let mut candidates = Vec::with_capacity(list_refs.len());
         let mut pending_by_wire = HashMap::<WireId, Vec<PendingPcurveUse>>::new();
@@ -8096,6 +8098,17 @@ impl<'a> StepBuilder<'a> {
             return Ok(surface);
         }
 
+        self.revolve_exactly(profile, axis_pt, axis, surface_ref)
+    }
+
+    /// The exact B-spline surface a bounded profile sweeps round the axis.
+    fn revolve_exactly(
+        &self,
+        profile: SweptProfile,
+        axis_pt: Point3,
+        axis: Vec3,
+        surface_ref: u64,
+    ) -> Result<FaceSurface, IoError> {
         let generatrix = profile
             .into_nurbs()
             .map_err(|e| IoError::ParseError {
@@ -8444,6 +8457,12 @@ impl<'a> StepBuilder<'a> {
                 ),
             });
         }
+        let refs = boundary_wires
+            .iter()
+            .filter_map(|wire| pending_by_wire.get(wire))
+            .flatten()
+            .filter_map(|pending| pending.pcurve_ref);
+        let turns = self.conic_turns(surface_ref, face_id, refs)?;
         for (&loop_id, &wire_id) in loops.iter().zip(boundary_wires) {
             let coedges = self.topo.face_loop(loop_id)?.coedges().to_vec();
             let pending = pending_by_wire.get(&wire_id).ok_or_else(|| IoError::ParseError {
@@ -8494,7 +8513,7 @@ impl<'a> StepBuilder<'a> {
                     continue;
                 };
                 let (pcurve, winding, legacy) =
-                    self.build_pcurve_for_use(pcurve_ref, surface_ref, face_id, coedge_id)?;
+                    self.build_pcurve_for_use(pcurve_ref, surface_ref, face_id, coedge_id, turns)?;
                 if legacy {
                     self.diagnostics
                         .push(StepImportDiagnostic::LegacyConePcurve {
@@ -8611,13 +8630,298 @@ impl<'a> StepBuilder<'a> {
         Ok(())
     }
 
-    fn build_pcurve_for_use(
+    /// The curve a `SURFACE_OF_REVOLUTION` or `SURFACE_OF_LINEAR_EXTRUSION`
+    /// sweeps, inside its wrappers, and whether their trims reverse it.
+    fn swept_basis(&self, surface_ref: u64) -> Result<Option<(u64, bool)>, IoError> {
+        let mut entity = self.get_entity(surface_ref)?;
+        let mut of = surface_ref;
+        let mut reversed = false;
+        for _ in 0..=MAX_CURVE_INDIRECTION {
+            let (kind, slots) = (entity.kind.as_str(), split_attr_slots(&entity.attrs));
+            of = required_reference_attribute(kind, of, &slots, 1, "swept curve")?;
+            entity = self.get_entity(of)?;
+            match entity.kind.as_str() {
+                "SURFACE_CURVE" | "SEAM_CURVE" | "INTERSECTION_CURVE" => {}
+                "TRIMMED_CURVE" => {
+                    reversed ^= trimmed_curve_sense_is_reversed(of, &entity.attrs)?;
+                }
+                _ => return Ok(Some((of, reversed))),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Points of the face's boundary, enough to tell which part of its
+    /// surface it is on: the ends and the middle of the first edges of its
+    /// first edge loop.
+    fn boundary_points(&mut self, bound_refs: &[u64]) -> Result<Vec<Point3>, IoError> {
+        /// A bound on the work a face can ask for before its own limits are
+        /// checked.
+        const EDGES: usize = 64;
+        for &bound_ref in bound_refs {
+            let bound = self.get_entity(bound_ref)?;
+            let slots = split_attr_slots(&bound.attrs);
+            let kind = bound.kind.as_str();
+            let loop_ref = required_reference_attribute(kind, bound_ref, &slots, 1, "bound")?;
+            let edge_loop = self.get_entity(loop_ref)?;
+            let slots = split_attr_slots(&edge_loop.attrs);
+            let ("EDGE_LOOP", Some(AttrSlot::List(list))) = (edge_loop.kind.as_str(), slots.get(1))
+            else {
+                continue;
+            };
+            let Ok(uses) = exact_reference_list(list) else {
+                continue;
+            };
+            let mut points = Vec::new();
+            for use_ref in uses.into_iter().take(EDGES) {
+                let (oriented, _) = self.build_oriented_edge_with_ref(use_ref)?;
+                let edge = self.topo.edge(oriented.edge())?;
+                let start = self.topo.vertex(edge.start())?.point();
+                let end = self.topo.vertex(edge.end())?.point();
+                points.extend([start, end]);
+                if let Ok((first, last)) = edge.strict_domain() {
+                    let middle = first.midpoint(last);
+                    points.push(edge.curve().evaluate_with_endpoints(middle, start, end));
+                }
+            }
+            return Ok(points);
+        }
+        Ok(Vec::new())
+    }
+
+    /// Sets the analytic surface the reader gave a swept curve against the
+    /// one the file describes, whose normal is `∂u × ∂v`: returns whether
+    /// they face opposite ways, so that the face's sense has to turn.
+    ///
+    /// A circle nearer to its axis than its radius sweeps a torus that
+    /// crosses itself. [`FaceSurface::Torus`] projects onto the outer sheet
+    /// only, so a face on the inner one keeps the exact swept surface.
+    ///
+    /// A sphere's and a plane's sense depend on which half of the profile the
+    /// face uses, which its boundary does not tell; they are left as they
+    /// are.
+    fn seat_swept_surface(
+        &mut self,
+        surface_ref: u64,
+        surface: &mut FaceSurface,
+        bound_refs: &[u64],
+    ) -> Result<bool, IoError> {
+        if !matches!(
+            self.get_entity(surface_ref)?.kind,
+            EntityKind::SurfaceOfRevolution | EntityKind::SurfaceOfLinearExtrusion
+        ) || !matches!(
+            surface,
+            FaceSurface::Cylinder(_) | FaceSurface::Cone(_) | FaceSurface::Torus(_)
+        ) {
+            return Ok(false);
+        }
+        let Some((basis, reversed)) = self.swept_basis(surface_ref)? else {
+            return Ok(false);
+        };
+        // No other profile sweeps an analytic surface, and these two cost
+        // none of the geometry budget to read again.
+        if !matches!(self.get_entity(basis)?.kind.as_str(), "LINE" | "CIRCLE") {
+            return Ok(false);
+        }
+        let profile = self.build_swept_profile(basis, 0)?;
+        let along = match (&profile, &*surface) {
+            (SweptProfile::Circle(circle), FaceSurface::Cylinder(cylinder)) => {
+                circle.normal().dot(cylinder.axis())
+            }
+            (SweptProfile::Line(line), FaceSurface::Cylinder(cylinder)) => {
+                line.direction().dot(cylinder.axis())
+            }
+            (SweptProfile::Line(line), FaceSurface::Cone(cone)) => {
+                line.direction().dot(cone.axis())
+            }
+            (SweptProfile::Circle(circle), FaceSurface::Torus(torus)) => {
+                let (major, minor) = (torus.major_radius(), torus.minor_radius());
+                if major < minor {
+                    let (center, axis) = (torus.center(), torus.z_axis());
+                    let nearer_inner: f64 = self
+                        .boundary_points(bound_refs)?
+                        .into_iter()
+                        .map(|point| {
+                            let (foot, radius) = axis_projection(point, center, axis);
+                            let height = (foot - center).length();
+                            let off = |across: f64| (across.hypot(height) - minor).abs();
+                            off(radius - major) - off(radius + major)
+                        })
+                        .sum();
+                    if nearer_inner > SWEEP_LENGTH_EPS {
+                        let (out, normal) = (torus.x_axis(), circle.normal());
+                        let sheet = spindle_meridian(
+                            circle.center(),
+                            (out, normal.cross(out)),
+                            minor,
+                            spindle_sheet(major, minor, false),
+                        )
+                        .map_err(|e| IoError::ParseError {
+                            reason: format!("SURFACE_OF_REVOLUTION #{surface_ref}: {e}"),
+                        })?;
+                        let profile = SweptProfile::Nurbs(sheet);
+                        *surface = self.revolve_exactly(profile, center, axis, surface_ref)?;
+                        return Ok(false);
+                    }
+                }
+                circle.normal().dot(torus.x_axis().cross(torus.z_axis()))
+            }
+            _ => return Ok(false),
+        };
+        Ok(along != 0.0 && (along < 0.0) != reversed)
+    }
+
+    /// Which parameters of the face's swept B-spline surface the file states
+    /// as angles, and the whole turns that bring its pcurves, `refs`, onto
+    /// the surface's one. `None` for any other surface.
+    ///
+    /// The whole face moves by one count: a pcurve on the seam alone does not
+    /// say which side of it the face is on.
+    fn conic_turns(
         &self,
-        pcurve_ref: u64,
         surface_ref: u64,
         face_id: remus_topology::face::FaceId,
-        coedge_id: CoedgeId,
-    ) -> Result<(PCurve, PeriodicWinding, bool), IoError> {
+        refs: impl Iterator<Item = u64>,
+    ) -> Result<Option<ConicTurns>, IoError> {
+        /// How far along a line of unknown extent to look, in radians.
+        const AHEAD: f64 = 1e-3;
+        let kind = self.get_entity(surface_ref)?.kind;
+        let revolved = kind == EntityKind::SurfaceOfRevolution;
+        let FaceSurface::Nurbs(nurbs) = self.topo.face(face_id)?.surface() else {
+            return Ok(None);
+        };
+        if !(revolved || kind == EntityKind::SurfaceOfLinearExtrusion) {
+            return Ok(None);
+        }
+        let Some((basis, false)) = self.swept_basis(surface_ref)? else {
+            return Ok(None);
+        };
+        let mut refs = refs.peekable();
+        let Some(&first_ref) = refs.peek() else {
+            return Ok(None);
+        };
+        let turn = ConicArcs {
+            start: 0.0,
+            step: std::f64::consts::FRAC_PI_2,
+        };
+        if revolved && nurbs.is_periodic_v() {
+            // Closed both ways, where a face's region is not yet measured
+            // reliably: refused, not opened with a wrong volume.
+            return Err(IoError::UnsupportedEntity {
+                entity: format!(
+                    "PCURVE #{first_ref} on a closed curve revolved into a B-spline surface \
+                     (SURFACE_OF_REVOLUTION #{surface_ref})"
+                ),
+            });
+        }
+        // The profile's kind decides, so a B-spline is not built, and
+        // charged, a second time.
+        let arcs = match (self.get_entity(basis)?.kind.as_str(), revolved) {
+            // The arc of a circle on the inner sheet of its torus.
+            ("CIRCLE", true) => {
+                let SweptProfile::Circle(circle) = self.build_swept_profile(basis, 0)? else {
+                    return Ok(None);
+                };
+                let at = |v: f64| {
+                    let from = nurbs.evaluate(nurbs.domain_u().0, v) - circle.center();
+                    from.dot(circle.v_axis()).atan2(from.dot(circle.u_axis()))
+                };
+                let (low, high) = nurbs.domain_v();
+                let start = at(low);
+                let step = 0.25 * (at(high) - start).rem_euclid(std::f64::consts::TAU);
+                (Some(turn), Some(ConicArcs { start, step }))
+            }
+            (_, true) | ("CIRCLE" | "ELLIPSE", false) => (Some(turn), None),
+            _ => return Ok(None),
+        };
+        let angle = self.units.angle;
+        let none = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut spans = (none, none);
+        let mut see = |at: Point2| {
+            let grow = |span: &mut (f64, f64), at: f64| *span = (span.0.min(at), span.1.max(at));
+            grow(&mut spans.0, at.x());
+            grow(&mut spans.1, at.y());
+        };
+        let spent = (
+            self.constructed_geometry_items.get(),
+            self.constructed_geometry_bytes.get(),
+        );
+        for pcurve_ref in refs {
+            let raw = self.build_curve2d_at(self.pcurve_item(pcurve_ref, surface_ref)?, 0)?;
+            match (&raw.curve, raw.range, raw.anchors) {
+                (_, _, Some((start, end))) => {
+                    see(start);
+                    see(end);
+                }
+                (curve, Some((first, last)), None) => {
+                    see(curve.evaluate(first));
+                    see(curve.evaluate(last));
+                }
+                (Curve2D::Line(line), None, None) => {
+                    see(line.origin());
+                    see(line.evaluate(AHEAD / angle));
+                }
+                (Curve2D::Nurbs(spline), None, None) => {
+                    spline.control_points().iter().copied().for_each(&mut see);
+                }
+                (Curve2D::Circle(_) | Curve2D::Ellipse(_), None, None) => {}
+            }
+        }
+        // Looked at and dropped: the budget bounds this pass, and counts what
+        // the import keeps.
+        self.constructed_geometry_items.set(spent.0);
+        self.constructed_geometry_bytes.set(spent.1);
+        // Whole turns bring the arcs to where the pcurves lie.
+        let around = |arcs: ConicArcs, (low, high): (f64, f64)| {
+            let turns = low.midpoint(high).mul_add(angle, -arcs.start) / std::f64::consts::TAU;
+            let turns = if turns.is_finite() {
+                turns.floor()
+            } else {
+                0.0
+            };
+            ConicArcs {
+                start: turns.mul_add(std::f64::consts::TAU, arcs.start),
+                ..arcs
+            }
+        };
+        Ok(Some(ConicTurns {
+            angle,
+            arcs: (
+                arcs.0.map(|arcs| around(arcs, spans.0)),
+                arcs.1.map(|arcs| around(arcs, spans.1)),
+            ),
+        }))
+    }
+
+    /// The map onto the torus the reader collapses a revolved circle to.
+    ///
+    /// The file measures `v` along the circle, from its own x axis and in its
+    /// own direction; the torus from the direction away from the axis and
+    /// towards the axis' tip. `u` turns the same way from the same half
+    /// plane.
+    fn revolved_circle_chart(
+        &self,
+        surface_ref: u64,
+        torus: &remus_math::surfaces::ToroidalSurface,
+    ) -> Result<PcurveTransform, IoError> {
+        let angle = self.units.angle;
+        let mut chart = PcurveTransform::diagonal(angle, angle);
+        if let Some((basis, false)) = self.swept_basis(surface_ref)?
+            && let SweptProfile::Circle(circle) = self.build_swept_profile(basis, 0)?
+        {
+            let (out, up) = (torus.x_axis(), torus.z_axis());
+            let from = circle.u_axis();
+            chart.origin = Point2::new(0.0, from.dot(up).atan2(from.dot(out)));
+            if circle.normal().dot(out.cross(up)) < 0.0 {
+                chart.y_axis = Vec2::new(0.0, -angle);
+            }
+        }
+        Ok(chart)
+    }
+
+    /// The curve in `surface_ref`'s parameters that `PCURVE` `pcurve_ref`
+    /// holds.
+    fn pcurve_item(&self, pcurve_ref: u64, surface_ref: u64) -> Result<u64, IoError> {
         let entity = self.get_entity(pcurve_ref)?;
         let slots = split_attr_slots(&entity.attrs);
         let declared_surface =
@@ -8666,8 +8970,25 @@ impl<'a> StepBuilder<'a> {
                 ),
             });
         }
+        Ok(item_refs[0])
+    }
 
-        let raw = self.build_curve2d_at(item_refs[0], 0)?;
+    fn build_pcurve_for_use(
+        &self,
+        pcurve_ref: u64,
+        surface_ref: u64,
+        face_id: remus_topology::face::FaceId,
+        coedge_id: CoedgeId,
+        turns: Option<ConicTurns>,
+    ) -> Result<(PCurve, PeriodicWinding, bool), IoError> {
+        let item = self.pcurve_item(pcurve_ref, surface_ref)?;
+        let mut raw = self.build_curve2d_at(item, 0)?;
+        if let Some(turns) = turns {
+            (raw.curve, raw.range) = turns.curve(&raw.curve, raw.range, pcurve_ref)?;
+            raw.anchors = raw
+                .anchors
+                .map(|(start, end)| (turns.point(start), turns.point(end)));
+        }
         let transform = self.pcurve_transform(surface_ref, face_id)?;
         let is_step_cone = self.get_entity(surface_ref)?.kind.as_str() == "CONICAL_SURFACE";
         if let Curve2D::Nurbs(nurbs) = &raw.curve {
@@ -9218,6 +9539,11 @@ impl<'a> StepBuilder<'a> {
                 self.units.angle,
                 self.units.length,
             )),
+            FaceSurface::Torus(torus)
+                if self.get_entity(surface_ref)?.kind == EntityKind::SurfaceOfRevolution =>
+            {
+                self.revolved_circle_chart(surface_ref, torus)
+            }
             FaceSurface::Sphere(_) | FaceSurface::Torus(_) => Ok(PcurveTransform::diagonal(
                 self.units.angle,
                 self.units.angle,
@@ -15464,21 +15790,35 @@ fn degenerate_torus_nurbs(
 ) -> Result<remus_math::nurbs::NurbsSurface, remus_math::MathError> {
     let axis = axis.normalize()?;
     let reference = (reference - axis * reference.dot(axis)).normalize()?;
+    let range = meridian_range.unwrap_or_else(|| spindle_sheet(major, minor, outer));
+    let circle_center = center + reference * major;
+    let meridian = spindle_meridian(circle_center, (reference, axis), minor, range)?;
+    revolve_nurbs(&meridian, center, axis)
+}
+
+/// The angles between which a spindle torus's tube is on one of its sheets,
+/// from the direction away from the axis: they end on the axis.
+fn spindle_sheet(major: f64, minor: f64, outer: bool) -> (f64, f64) {
     let phi = (-major / minor).acos();
-    let (start, end) = meridian_range.unwrap_or_else(|| {
-        if outer {
-            (-phi, phi)
-        } else {
-            (phi, std::f64::consts::TAU - phi)
-        }
-    });
+    if outer {
+        (-phi, phi)
+    } else {
+        (phi, std::f64::consts::TAU - phi)
+    }
+}
+
+/// The tube's arc between two angles, from `out` towards `up`, in four
+/// rational quadratics.
+fn spindle_meridian(
+    circle_center: Point3,
+    (out, up): (Vec3, Vec3),
+    minor: f64,
+    (start, end): (f64, f64),
+) -> Result<remus_math::nurbs::NurbsCurve, remus_math::MathError> {
     // Four segments cover either branch with positive rational weights.
     let step = (end - start) / 4.0;
-    let circle_center = center + reference * major;
     let point = |angle: f64, weight: f64| {
-        circle_center
-            + reference * (minor * angle.cos() / weight)
-            + axis * (minor * angle.sin() / weight)
+        circle_center + out * (minor * angle.cos() / weight) + up * (minor * angle.sin() / weight)
     };
     let mut points = vec![point(start, 1.0)];
     let mut weights = vec![1.0];
@@ -15493,8 +15833,7 @@ fn degenerate_torus_nurbs(
     let knots = vec![
         0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
     ];
-    let meridian = remus_math::nurbs::NurbsCurve::new(2, knots, points, weights)?;
-    revolve_nurbs(&meridian, center, axis)
+    remus_math::nurbs::NurbsCurve::new(2, knots, points, weights)
 }
 
 /// Revolve a NURBS generatrix a full turn about an axis, exactly.
