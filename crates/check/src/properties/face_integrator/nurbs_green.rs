@@ -1028,6 +1028,16 @@ impl Side {
         let share = (v + self.down - self.low[1]) / (self.high[1] - self.low[1]);
         share.mul_add(self.high[0] - self.low[0], self.low[0])
     }
+
+    /// The least and the most of `u` it takes between two heights it reaches.
+    fn way(&self, (least, most): (f64, f64)) -> (f64, f64) {
+        let [a, b] = if self.low[1] < self.high[1] {
+            [self.low[1].max(least), self.high[1].min(most)].map(|v| self.at(v))
+        } else {
+            [self.low[0], self.high[0]]
+        };
+        (a.min(b), a.max(b))
+    }
 }
 
 /// The sides of each loop's outline, turned so that all go round one region.
@@ -1040,14 +1050,12 @@ fn outline_sides(traces: &[Trace]) -> Vec<Vec<Side>> {
             let [a, b] = [k, k + 1].map(|k| trace.stations[k % count].at);
             turned += (b[0] - a[0]) * (0.5 * (a[1] + b[1]) - trace.stations[0].at[1]);
             let (low, high, turn) = if a[1] < b[1] { (a, b, -1) } else { (b, a, 1) };
-            if low[1] < high[1] {
-                sides.push(Side {
-                    low,
-                    high,
-                    turn,
-                    down: 0.0,
-                });
-            }
+            sides.push(Side {
+                low,
+                high,
+                turn,
+                down: 0.0,
+            });
         }
         // Turned as the outer loop is, going down leads in.
         if (turned > 0.0) == (i == 0) {
@@ -1088,7 +1096,8 @@ fn nested(traces: &[Trace], domain: [(f64, f64); 2], period: [Option<f64>; 2]) -
         return way.settle(loops.into_iter().flatten().collect(), None);
     }
     // Holes whose boxes lie apart have nothing to do with each other: each
-    // group of them is asked about with the outer loop alone.
+    // group of them is asked about with what of the outer loop runs through
+    // its box.
     let holes = loops.split_off(1);
     let outer = loops.remove(0);
     let boxes: Vec<_> = holes.iter().map(|sides| extent(sides.iter())).collect();
@@ -1122,14 +1131,39 @@ fn nested(traces: &[Trace], domain: [(f64, f64); 2], period: [Option<f64>; 2]) -
         for hole in group {
             sides.extend_from_slice(&holes[hole]);
         }
-        let (low, high) = extent(sides.iter())[1];
-        let beside = |side: &&Side| side.high[1] > low && side.low[1] < high;
-        sides.extend(outer.iter().filter(beside));
-        if !way.settle(sides, Some((low, high))) {
+        let [across, up] = extent(sides.iter());
+        let mut within = Window {
+            across: (across.0 - way.near[0], across.1 + way.near[0]),
+            up,
+            before: Vec::new(),
+        };
+        for side in &outer {
+            if side.high[1] <= up.0 || side.low[1] >= up.1 {
+                continue;
+            }
+            let (least, most) = side.way(up);
+            if most < within.across.0 {
+                within.before.push((side.low[1], side.turn));
+                within.before.push((side.high[1], -side.turn));
+            } else if least <= within.across.1 {
+                sides.push(*side);
+            }
+        }
+        within.before.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
+        if !way.settle(sides, Some(&within)) {
             return false;
         }
     }
     way.settle(outer, None)
+}
+
+/// The part of the way that some holes take up.
+struct Window {
+    across: (f64, f64),
+    up: (f64, f64),
+    /// The sides of the outer loop that pass before it, each by the heights
+    /// from which its turn counts and no longer does, going up.
+    before: Vec<(f64, i32)>,
 }
 
 /// A way across outlines, height by height.
@@ -1143,11 +1177,11 @@ struct Across {
 
 impl Across {
     /// Whether every way in across `sides` is followed by a way out: between
-    /// every two heights where one of them has an end, `within` two heights if
-    /// any are given, and all the way round a carrier that closes, as a loop
-    /// may lie across its seam.
+    /// every two heights where one of them has an end, `within` a window if one
+    /// is given, and all the way round a carrier that closes, as a loop may lie
+    /// across its seam.
     #[allow(clippy::cast_possible_truncation)]
-    fn settle(&mut self, mut sides: Vec<Side>, within: Option<(f64, f64)>) -> bool {
+    fn settle(&mut self, mut sides: Vec<Side>, within: Option<&Window>) -> bool {
         let start = self.domain[1].0;
         let bounds = if let Some(round) = self.period[1] {
             // Each side at every height of one period it stands at.
@@ -1169,7 +1203,7 @@ impl Across {
             sides = all;
             Some((start, start + round))
         } else {
-            within
+            within.map(|window| window.up)
         };
         let span = |side: &Side| {
             let [low, high] = [side.low, side.high].map(|end| end[1] - side.down);
@@ -1186,6 +1220,11 @@ impl Across {
         heights.dedup();
         sides.compact_sort_by(|a, b| span(a).0.total_cmp(&span(b).0));
         let mut next = 0;
+        let mut before = within
+            .map_or(&[][..], |window| &window.before)
+            .iter()
+            .peekable();
+        let mut passed = 0;
         let mut across: Vec<&Side> = Vec::new();
         for slab in heights.windows(2) {
             across.retain(|side| span(side).1 > slab[0]);
@@ -1199,8 +1238,12 @@ impl Across {
             if self.met > MOST_MET {
                 return false;
             }
+            while let Some((_, turn)) = before.next_if(|(height, _)| *height <= slab[0]) {
+                passed += turn;
+            }
+            let window = within.map(|window| (window.across, passed));
             // Ends that lie on one another stand at about one height.
-            if slab[1] - slab[0] > self.near[1] && !self.alternate(&across, slab) {
+            if slab[1] - slab[0] > self.near[1] && !self.alternate(&across, slab, window) {
                 return false;
             }
         }
@@ -1209,13 +1252,15 @@ impl Across {
 
     /// Whether the way across `sides` between two heights goes in and out by
     /// turns, all the way up: whether it does so half way, and no two of them,
-    /// each straight between the two, change places.
+    /// each straight between the two, change places. Within a window, what lies
+    /// beside it is not asked about, and the turns of the sides that pass before
+    /// it are given.
     #[allow(clippy::cast_possible_truncation)]
-    fn alternate(&self, sides: &[&Side], slab: &[f64]) -> bool {
+    fn alternate(&self, sides: &[&Side], slab: &[f64], window: Option<((f64, f64), i32)>) -> bool {
         let middle = 0.5 * (slab[0] + slab[1]);
         let mut ways = Vec::with_capacity(sides.len());
         // How often the loops wind round the place the way starts at.
-        let mut inside = 0;
+        let mut inside = window.map_or(0, |(_, passed)| passed);
         for side in sides {
             let mut at = [middle, slab[0], slab[1]].map(|v| side.at(v));
             if let Some(round) = self.period[0] {
@@ -1233,11 +1278,14 @@ impl Across {
                 (None, Some(round)) => ways[0].0[k] + round - at[k],
                 (None, None) => f64::INFINITY,
             };
+            let beside = window.is_some_and(|((least, most), _)| {
+                at[0] > most || ways.get(i + 1).is_some_and(|(after, _)| after[0] < least)
+            });
             // Sides that lie on one another are crossed at once.
             let near = self.near[0];
             to_next(1) >= -near
                 && to_next(2) >= -near
-                && (to_next(0) <= near || (0..=1).contains(&inside))
+                && (beside || to_next(0) <= near || (0..=1).contains(&inside))
         })
     }
 }

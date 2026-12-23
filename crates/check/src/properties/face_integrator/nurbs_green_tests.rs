@@ -407,3 +407,64 @@ fn a_row_of_many_holes_is_read_on_its_boundary() {
         assert!((area / exact - 1.0).abs() < 1e-12, "{area}, not {exact}");
     }
 }
+
+/// Tall holes at one height between the slots of a comb that end at heights of
+/// their own, over round ones: each is held against what of the outer loop
+/// runs through its own box, not against every slot at every one's end.
+#[test]
+fn tall_holes_between_the_slots_of_a_comb_are_read_on_its_boundary() {
+    for lean in [0.0, 2.0] {
+        let knots = vec![0.0, 0.0, 1.0, 1.0];
+        let net = [-1.0, 1001.0].map(|x| [-1.0, 101.0].map(|y| Point3::new(x, y, 1.0)).to_vec());
+        let weights = vec![vec![1.0; 2]; 2];
+        let surface = NurbsSurface::new(1, 1, knots.clone(), knots, net.to_vec(), weights);
+        let mut topo = Topology::new();
+        let mut ring = vec![(0.0, 0.0), (1000.0, 0.0), (1000.0, 100.0)];
+        let mut exact = 100_000.0;
+        for k in (0..180).rev() {
+            let x = 5.4f64.mul_add(f64::from(k), 10.0);
+            let deep = 0.1f64.mul_add(f64::from(k), 30.0);
+            ring.extend([
+                (x + 2.0, 100.0),
+                (x + 2.0 + lean, 100.0 - deep),
+                (x + lean, 100.0 - deep),
+                (x, 100.0),
+            ]);
+            exact -= 2.0 * deep;
+        }
+        ring.push((0.0, 100.0));
+        let outer = outline(&mut topo, &ring);
+        let mut holes = Vec::new();
+        for k in 0..140 {
+            let x = 5.4f64.mul_add(f64::from(k), 14.2);
+            holes.push(outline(
+                &mut topo,
+                &[(x, 45.0), (x, 75.0), (x + 1.0, 75.0), (x + 1.0, 45.0)],
+            ));
+            exact -= 30.0;
+        }
+        for k in 0..40 {
+            let center = Point3::new(
+                24.0f64.mul_add(f64::from(k), 20.0),
+                0.1f64.mul_add(f64::from(k), 20.0),
+                1.0,
+            );
+            let circle = Circle3D::new(center, Vec3::new(0.0, 0.0, 1.0), 1.0).unwrap();
+            let vertex = topo.add_vertex(Vertex::new(circle.evaluate(0.0), 1e-7));
+            let mut edge = Edge::new(vertex, vertex, EdgeCurve::Circle(circle));
+            edge.set_trim(Some((0.0, TAU)));
+            let edge = topo.add_edge(edge);
+            holes.push(
+                topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, false)], true).unwrap()),
+            );
+            exact -= PI;
+        }
+        let face = topo.add_face(Face::new(
+            outer,
+            holes,
+            FaceSurface::Nurbs(surface.unwrap()),
+        ));
+        let area = nurbs_face_area_on_boundary(&topo, face).unwrap().unwrap();
+        assert!((area / exact - 1.0).abs() < 1e-12, "{area}, not {exact}");
+    }
+}
