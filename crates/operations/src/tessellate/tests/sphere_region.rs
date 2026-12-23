@@ -1887,7 +1887,7 @@ fn scaling_digests_tell_sides_from_one_lookup() {
         }
         let faces: Vec<_> = topo.faces().iter().map(|(id, _)| id).collect();
         assert_eq!(faces.len(), 2 * balls as usize);
-        take_shell_side_steps();
+        let _ = take_shell_side_steps();
         let (steps, words) = digests(&topo, &faces);
         assert!(
             steps > 0 && steps * 4 < words,
@@ -1911,7 +1911,7 @@ fn scaling_digests_tell_sides_from_one_lookup() {
     let faces = solid_faces(&body.topo, body.solid).unwrap();
     for _ in 0..3 {
         body.topo.add_vertex(Vertex::new(ORIGIN, 1e-7));
-        take_shell_side_steps();
+        let _ = take_shell_side_steps();
         let (steps, words) = digests(&body.topo, &faces);
         assert!(
             steps > 0 && steps * 10 < words,
@@ -1921,7 +1921,7 @@ fn scaling_digests_tell_sides_from_one_lookup() {
     // No sphere face, no lookup, whatever else the arena holds.
     let bricks = make_box(&mut body.topo, 1.0, 2.0, 3.0).unwrap();
     let faces = solid_faces(&body.topo, bricks).unwrap();
-    take_shell_side_steps();
+    let _ = take_shell_side_steps();
     assert_eq!(digests(&body.topo, &faces).0, 0);
     tessellate_solid(&body.topo, bricks, 0.01).unwrap();
     crate::measure::solid_volume(&body.topo, bricks, 0.01).unwrap();
