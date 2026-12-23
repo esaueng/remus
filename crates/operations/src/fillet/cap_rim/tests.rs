@@ -18,7 +18,9 @@ use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use crate::OperationsError;
-use crate::blend_ops::{BlendResult, cap_rim_attempt, fillet_cascade_mitered};
+use crate::blend_ops::{
+    BlendResult, cap_rim_attempt, fillet_cascade, fillet_cascade_mitered, fillet_v2,
+};
 use crate::boolean::{BooleanOp, boolean};
 use crate::classify::{PointClassification, classify_points};
 use crate::distance::point_to_edge;
@@ -1698,5 +1700,128 @@ fn the_cascade_rounds_a_kinked_rim() {
             let how = (1.0, &Mat4::identity(), 1e-9);
             assert_right(&topo, &result, &case, how, before, &case.name);
         }
+    }
+}
+
+/// [`wedge`] with both of its edges bowed by `lean` and the walls across
+/// their far ends by `bow`.
+fn bowed_wedge(inside: f64, lean: f64, bow: f64, named: &[usize]) -> Loop {
+    let at = |r: f64, f: f64| {
+        let (sin, cos) = (f * inside).sin_cos();
+        (r * cos, r * sin)
+    };
+    let (a, b) = (at(9.0, 0.0), at(9.0, 1.0));
+    let (m, n) = (at(12.0, 1.0 / 3.0), at(12.0, 2.0 / 3.0));
+    plan(
+        &[
+            (0.0, 0.0, lean),
+            (a.0, a.1, bow),
+            (m.0, m.1, 0.0),
+            (n.0, n.1, bow),
+            (b.0, b.1, lean),
+        ],
+        named,
+    )
+}
+
+/// `case` through each engine: right where it builds, else refused with the
+/// part as it was. The mitred cascade must build it. Returns the refusals.
+fn check_engines(case: &Case) -> usize {
+    type Engine =
+        fn(&mut Topology, SolidId, &[EdgeId], f64) -> Result<BlendResult, OperationsError>;
+    let (_, place, loose) = placements(1.0).swap_remove(3);
+    let mut source = Topology::new();
+    let base = built(&mut source, case, 1.0);
+    transform_solid(&mut source, base, &place).unwrap();
+    let edges = picks(&source, base, case, 1.0, &place);
+    let before = mass_properties(&source, base).unwrap().mass;
+    let state = live_state(&source);
+    let mut refused = 0;
+    for (engine, run, must) in [
+        ("walking", fillet_v2 as Engine, false),
+        ("cascade", fillet_cascade, false),
+        ("mitred cascade", fillet_cascade_mitered, true),
+    ] {
+        let label = format!("{}, {engine}", case.name);
+        let mut topo = source.clone();
+        match run(&mut topo, base, &edges, case.radius) {
+            Ok(result) => {
+                assert_right(&topo, &result, case, (1.0, &place, loose), before, &label);
+            }
+            Err(e) => {
+                assert!(!must, "{label}: {e}");
+                assert_eq!(live_state(&topo), state, "{label}: changed");
+                refused += 1;
+            }
+        }
+    }
+    refused
+}
+
+/// A round along one edge ends where the wall there cuts it, however that
+/// wall leans across the edge. The rolling ball can reach such a wall past
+/// the edge's own end; the engines once ended the round on the square section
+/// there instead, drawn into a wall whose plane it left (a solid several
+/// times too large) or closed by a flat stub. They now build the round or
+/// refuse it, and the mitred cascade builds every one.
+#[test]
+fn a_lone_round_ends_on_a_wall_across_it_at_any_angle() {
+    let mut refused = 0;
+    for inside in [0.9, FRAC_PI_2, 2.6, 3.9, 5.2] {
+        for (lean, bow) in [(0.0, 0.0), (-0.3, 0.3)] {
+            for kind in [Kind::Block, Kind::Floor] {
+                for post in [false, true] {
+                    for named in [0, 4, 2] {
+                        let plan = bowed_wedge(inside, lean, bow, &[named]);
+                        let case = Case {
+                            name: format!(
+                                "{inside} of {kind:?}, out of it {post}, bowed {lean} and {bow}, \
+                                 {named} named"
+                            ),
+                            kind,
+                            loops: if post {
+                                vec![frame(), hole(&plan)]
+                            } else {
+                                vec![plan]
+                            },
+                            radius: 0.7,
+                        };
+                        if matches!(case.fit(), Fit::Yes) {
+                            refused += check_engines(&case);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(refused > 0, "no wall was out of the rolling ball's reach");
+}
+
+/// The same with both edges of a corner named: at the foot of a post and the
+/// mouth of a hole, and along two arcs that meet at a slight kink, which the
+/// walking engine runs through as one chain.
+#[test]
+fn a_pair_of_rounds_ends_on_the_walls_across_it() {
+    let mut cases = Vec::new();
+    for inside in [2.2, 2.4, 2.6, 3.9, 5.2] {
+        for kind in [Kind::Block, Kind::Floor] {
+            cases.push(Case {
+                name: format!("a pair, {inside} out of {kind:?}"),
+                kind,
+                loops: vec![frame(), hole(&wedge(inside, [0.0, 0.0], &[0, 4]))],
+                radius: 0.7,
+            });
+        }
+    }
+    for inside in [2.4, 2.6] {
+        cases.push(Case {
+            name: format!("a pair of arcs in a pocket, {inside}"),
+            kind: Kind::Floor,
+            loops: vec![bowed_wedge(inside, 0.3, 0.3, &[0, 4])],
+            radius: 0.7,
+        });
+    }
+    for case in cases {
+        check_engines(&case);
     }
 }

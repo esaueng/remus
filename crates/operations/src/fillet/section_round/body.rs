@@ -17,6 +17,7 @@ use remus_topology::solid::SolidId;
 use remus_topology::vertex::VertexId;
 use remus_topology::wire::OrientedEdge;
 
+use super::super::geometry::normal_at;
 use super::outline::{Piece, Trace, cross};
 use super::plan::{Leaving, Section, Side};
 
@@ -147,22 +148,6 @@ pub(super) struct Body<'a> {
     pub(super) edges: AdjacencyIndex,
     pub(super) stand: Stand,
     pub(super) linear: f64,
-}
-
-/// The unit normal of the stored surface at `at`, and the point of the
-/// surface nearest to it.
-fn normal_at(surface: &FaceSurface, at: Point3) -> Option<(Vec3, Point3)> {
-    if let FaceSurface::Plane { normal, d } = surface {
-        let length = normal.length();
-        let unit = normal.normalize().ok()?;
-        let off = (at - Point3::new(0.0, 0.0, 0.0)).dot(unit) - d / length;
-        return Some((unit, at - unit * off));
-    }
-    let (u, v) = surface.project_point(at)?;
-    Some((
-        surface.normal(u, v).normalize().ok()?,
-        surface.evaluate(u, v)?,
-    ))
 }
 
 impl<'a> Body<'a> {

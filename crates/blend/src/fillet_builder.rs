@@ -1093,6 +1093,14 @@ pub(crate) fn stitch_end(
         return Ok(None);
     };
 
+    // The patch stands in the arc's plane, so it ends the body only where the
+    // neighbours run on along the spine or a wall stands in that plane. A
+    // wall across the spine at any other angle cuts the blend itself; the
+    // patch would stop it square, short of that wall or past it.
+    if let Some(face) = wall_across_end(topo, edit, v_id, [c1, c2], cap_normal)? {
+        return Err(BlendError::TrimmingFailure { face });
+    }
+
     // Traverse the arc opposite to the blend face; then chain through v_id.
     let cap_from = if arc_blend_from == c1 { c2 } else { c1 };
     let cap_to = if cap_from == c1 { c2 } else { c1 };
@@ -1141,6 +1149,60 @@ pub(crate) fn stitch_end(
         },
     );
     Ok(Some(topo.add_face(face)))
+}
+
+/// A face of the body at vertex `v_id` that crosses the direction `along`
+/// there and does not hold both ends of the blend's end arc. A flat wall
+/// square to `along` holds them: a walk may stop a few tolerances short of
+/// it, which the patch closes.
+fn wall_across_end(
+    topo: &Topology,
+    edit: &BodyEdit<'_>,
+    v_id: VertexId,
+    ends: [VertexId; 2],
+    along: Vec3,
+) -> Result<Option<FaceId>, BlendError> {
+    let along = along.normalize()?;
+    let corner = topo.vertex(v_id)?.point();
+    let ends = [topo.vertex(ends[0])?.point(), topo.vertex(ends[1])?.point()];
+    let linear = remus_math::tolerance::Tolerance::new().linear;
+    for id in edit.body_faces(topo) {
+        let face = topo.face(id)?;
+        let mut at_corner = false;
+        for &wire in std::iter::once(&face.outer_wire()).chain(face.inner_wires()) {
+            for oe in topo.wire(wire)?.edges() {
+                let edge = topo.edge(oe.edge())?;
+                at_corner |= edge.start() == v_id || edge.end() == v_id;
+            }
+        }
+        if !at_corner {
+            continue;
+        }
+        let surface = face.surface();
+        let (normal, off): (Vec3, [f64; 2]) = if let FaceSurface::Plane { normal, .. } = surface {
+            let normal = normal.normalize()?;
+            if normal.cross(along).length() <= 1e-6 {
+                // The patch stands in this plane, as near as the walk came.
+                continue;
+            }
+            (normal, ends.map(|p| normal.dot(p - corner).abs()))
+        } else {
+            let foot = |p| {
+                let (u, v) = surface.project_point(p)?;
+                Some((surface.normal(u, v), (surface.evaluate(u, v)? - p).length()))
+            };
+            let (Some((normal, _)), Some((_, a)), Some((_, b))) =
+                (foot(corner), foot(ends[0]), foot(ends[1]))
+            else {
+                continue;
+            };
+            (normal.normalize()?, [a, b])
+        };
+        if normal.dot(along).abs() > 1e-6 && off.iter().any(|&off| off > linear) {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
 }
 
 /// The boundary wires of the body under construction: the input solid's face
