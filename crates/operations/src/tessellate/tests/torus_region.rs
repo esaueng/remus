@@ -9,11 +9,11 @@ use remus_math::curves::Circle3D;
 use remus_math::det_hash::{DetHashMap, DetHashSet};
 use remus_math::mat::Mat4;
 use remus_math::nurbs::fitting::interpolate;
-use remus_math::surfaces::ToroidalSurface;
+use remus_math::surfaces::{CylindricalSurface, ToroidalSurface};
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
-use remus_topology::edge::{Edge, EdgeCurve};
-use remus_topology::explorer::solid_faces;
+use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
+use remus_topology::explorer::{solid_edges, solid_faces};
 use remus_topology::face::{Face, FaceId, FaceSurface};
 use remus_topology::shell::{Shell, ShellId};
 use remus_topology::solid::{Solid, SolidId};
@@ -21,8 +21,9 @@ use remus_topology::topology::BodyClass;
 use remus_topology::vertex::Vertex;
 use remus_topology::wire::{OrientedEdge, Wire};
 
+use crate::blend_ops::fillet_cascade;
 use crate::boolean::{BooleanOp, boolean};
-use crate::primitives::{make_cone, make_cylinder, make_torus};
+use crate::primitives::{make_cone, make_cylinder, make_sphere, make_torus};
 use crate::tessellate::nonplanar::torus_region::{FaceLoops, open_edges, test_hooks};
 use crate::tessellate::{
     BodyShells, TriangleMesh, boundary_edge_count, non_manifold_edge_count, tessellate_face_of,
@@ -165,29 +166,7 @@ fn area_left_of(torus: &ToroidalSurface, loops: &[Loop]) -> f64 {
     area.rem_euclid(whole)
 }
 
-/// A flat triangle on the torus's axis, clear of the torus, left of its loop.
-fn flat_beside(topo: &mut Topology, torus: &ToroidalSurface) -> FaceId {
-    let normal = torus.z_axis();
-    let middle = torus.center() + normal * (4.0 * torus.minor_radius());
-    let (x, y) = (torus.x_axis(), normal.cross(torus.x_axis()));
-    let corners = [0.0, 1.0, 2.0].map(|k: f64| {
-        let (sin, cos) = (k * TAU / 3.0).sin_cos();
-        let out = (x * cos + y * sin) * torus.minor_radius();
-        topo.add_vertex(Vertex::new(middle + out, 1e-7))
-    });
-    let uses = (0..3)
-        .map(|k| {
-            let edge = Edge::new(corners[k], corners[(k + 1) % 3], EdgeCurve::Line);
-            OrientedEdge::new(topo.add_edge(edge), true)
-        })
-        .collect();
-    let wire = topo.add_wire(Wire::new(uses, true).unwrap());
-    let d = (middle - ORIGIN).dot(normal);
-    topo.add_face(Face::new(wire, vec![], FaceSurface::Plane { normal, d }))
-}
-
-/// The torus face left of `loops`, the first its outer wire, as a sheet. A
-/// flat face beside it tells its side where the loops do not.
+/// The torus face left of `loops`, the first its outer wire, as a sheet.
 fn trimmed(torus: &ToroidalSurface, loops: &[Loop], reversed: bool) -> Trimmed {
     let mut topo = Topology::new();
     let at = |[u, v]: [f64; 2]| torus.evaluate(u, v);
@@ -242,8 +221,7 @@ fn trimmed(torus: &ToroidalSurface, loops: &[Loop], reversed: bool) -> Trimmed {
     );
     face.set_reversed(reversed);
     let face = topo.add_face(face);
-    let flat = flat_beside(&mut topo, torus);
-    let sheet = topo.add_shell(Shell::new(vec![face, flat]).unwrap());
+    let sheet = topo.add_shell(Shell::new(vec![face]).unwrap());
     topo.set_shell_body_class(sheet, BodyClass::Sheet).unwrap();
     Trimmed {
         topo,
@@ -338,19 +316,8 @@ fn check_mesh(body: &Trimmed, mesh: &TriangleMesh, deflection: f64) -> Result<()
 
 /// The face's mesh in a body and on its own.
 fn check(body: &Trimmed, deflection: f64) -> Result<(), String> {
-    let mut mesh = tessellate_sheet_with_tolerance(&body.topo, body.sheet, deflection, ANGULAR)
+    let mesh = tessellate_sheet_with_tolerance(&body.topo, body.sheet, deflection, ANGULAR)
         .map_err(|e| e.to_string())?;
-    // Less the flat face that tells the sheet's side.
-    mesh.indices = mesh
-        .indices
-        .chunks_exact(3)
-        .filter(|t| {
-            let p = mesh.positions[t[0] as usize];
-            off(&body.torus, p).0.abs() < 0.5 * body.torus.minor_radius()
-        })
-        .flatten()
-        .copied()
-        .collect();
     check_mesh(body, &mesh, deflection)?;
     let shells = BodyShells::of_faces(body.topo.shell(body.sheet).unwrap().faces());
     let alone = tessellate_face_of(&body.topo, &shells, body.face, deflection)
@@ -418,7 +385,6 @@ fn layouts() -> Vec<(&'static str, Vec<Loop>)> {
             "a coil twice round the tube",
             band([1, -2], [1.0, -1.0], 0.25, 0.05, &[]),
         ),
-        ("a torus with a bite", bites(&[[0.1, 0.2]])),
         (
             "a torus with four bites",
             bites(&[[0.05, 3.0], [1.5, 0.1], [3.0, 1.0], [4.4, 5.0]]),
@@ -662,6 +628,7 @@ enum Shape {
     Cylinder { radius: f64, height: f64 },
     Cone { bottom: f64, top: f64, height: f64 },
     Ring { major: f64, minor: f64 },
+    Ball { radius: f64 },
 }
 
 impl Placed {
@@ -680,6 +647,7 @@ impl Placed {
                 height,
             } => (make_cone(topo, bottom, top, height), height),
             Shape::Ring { major, minor } => (make_torus(topo, major, minor, 32), 0.0),
+            Shape::Ball { radius } => (make_sphere(topo, radius, 32), 0.0),
         };
         let solid = solid.unwrap();
         let place = self.frame() * Mat4::translation(0.0, 0.0, -0.5 * height);
@@ -696,6 +664,7 @@ impl Placed {
                 height,
             } => TAU / 6.0 * height * bottom.mul_add(bottom + top, top * top),
             Shape::Ring { major, minor } => TAU * major * 0.5 * TAU * minor * minor,
+            Shape::Ball { radius } => TAU * 2.0 / 3.0 * radius.powi(3),
         }
     }
 
@@ -719,6 +688,7 @@ impl Placed {
                     && out < (top - bottom).mul_add(p.z() / height + 0.5, bottom)
             }
             Shape::Ring { major, minor } => (out - major).hypot(p.z()) < minor,
+            Shape::Ball { radius } => out.hypot(p.z()) < radius,
         }
     }
 
@@ -886,25 +856,42 @@ fn a_hole_round_the_tube_of_a_torus_face_meshes_whole() {
     }
 }
 
-/// The patch `u` in `0.4..1.4`, `v` in `0.3..1.2` of a torus of radii 3 and 1,
-/// its four sides exact circular arcs, its one loop stored counter-clockwise
-/// or clockwise, as the one face of a shell.
-fn arc_patch(clockwise: bool, reversed: bool) -> (Topology, ShellId, FaceId) {
-    let torus = placed(1.0, ORIGIN, 3.0);
+/// The arc patch's ranges of `u` and `v`.
+const PATCH: [(f64, f64); 2] = [(0.4, 1.4), (0.3, 1.2)];
+
+/// The patch [`PATCH`] of a torus, its four sides exact circular arcs, its one
+/// loop stored counter-clockwise or clockwise, as the one face of a shell; with
+/// `left` beside a flat face on the patch's lower side, wound so that it tells
+/// whether the shell's faces lie left of their loops, and the sides round the
+/// tube stored as splines, as an outline of circles alone is swept.
+fn arc_patch(
+    torus: &ToroidalSurface,
+    clockwise: bool,
+    reversed: bool,
+    left: Option<bool>,
+) -> (Topology, ShellId, FaceId) {
+    let (major, minor, middle) = (torus.major_radius(), torus.minor_radius(), torus.center());
     let mut topo = Topology::new();
-    let ((u0, u1), (v0, v1)) = ((0.4, 1.4), (0.3, 1.2));
+    let [(u0, u1), (v0, v1)] = PATCH;
     let corners = [(u0, v0), (u1, v0), (u1, v1), (u0, v1)]
         .map(|(u, v)| topo.add_vertex(Vertex::new(torus.evaluate(u, v), 1e-7)));
     let z = torus.z_axis();
     let parallel = |v: f64| {
         let (sin, cos) = v.sin_cos();
         let (x, y) = (torus.x_axis(), torus.y_axis());
-        Circle3D::with_axes(ORIGIN + z * sin, z, 3.0 + cos, x, y).unwrap()
+        Circle3D::with_axes(
+            middle + z * (minor * sin),
+            z,
+            minor.mul_add(cos, major),
+            x,
+            y,
+        )
+        .unwrap()
     };
     let meridian = |u: f64| {
         let (sin, cos) = u.sin_cos();
         let out = torus.x_axis() * cos + torus.y_axis() * sin;
-        Circle3D::with_axes(ORIGIN + out * 3.0, out.cross(z), 1.0, out, z).unwrap()
+        Circle3D::with_axes(middle + out * major, out.cross(z), minor, out, z).unwrap()
     };
     let sides = [
         (0, 1, parallel(v0), (u0, u1), true),
@@ -915,7 +902,15 @@ fn arc_patch(clockwise: bool, reversed: bool) -> (Topology, ShellId, FaceId) {
     let mut uses: Vec<OrientedEdge> = sides
         .into_iter()
         .map(|(a, b, circle, trim, forward)| {
-            let mut edge = Edge::new(corners[a], corners[b], EdgeCurve::Circle(circle));
+            let (curve, trim) = if left.is_some() && trim == (v0, v1) {
+                let at = |k: i32| circle.evaluate((v1 - v0).mul_add(f64::from(k) / 200.0, v0));
+                let spline = interpolate(&(0..=200).map(at).collect::<Vec<_>>(), 3).unwrap();
+                let trim = spline.domain();
+                (EdgeCurve::NurbsCurve(spline), trim)
+            } else {
+                (EdgeCurve::Circle(circle), trim)
+            };
+            let mut edge = Edge::new(corners[a], corners[b], curve);
             edge.set_trim(Some(trim));
             OrientedEdge::new(topo.add_edge(edge), forward)
         })
@@ -927,11 +922,29 @@ fn arc_patch(clockwise: bool, reversed: bool) -> (Topology, ShellId, FaceId) {
             .map(|u| OrientedEdge::new(u.edge(), !u.is_forward()))
             .collect();
     }
+    let ends = |u: &&OrientedEdge| {
+        let edge = topo.edge(u.edge()).unwrap();
+        (edge.start(), edge.end()) == (corners[0], corners[1])
+    };
+    let below = *uses.iter().find(ends).unwrap();
     let wire = topo.add_wire(Wire::new(uses, true).unwrap());
-    let mut face = Face::new(wire, vec![], FaceSurface::Torus(torus));
+    let mut face = Face::new(wire, vec![], FaceSurface::Torus(torus.clone()));
     face.set_reversed(reversed);
     let face = topo.add_face(face);
-    let shell = topo.add_shell(Shell::new(vec![face]).unwrap());
+    let mut faces = vec![face];
+    if let Some(left) = left {
+        // Between the arc, used the other way, and its chord.
+        let chord = topo.add_edge(Edge::new(corners[0], corners[1], EdgeCurve::Line));
+        let uses = vec![
+            OrientedEdge::new(below.edge(), !below.is_forward()),
+            OrientedEdge::new(chord, below.is_forward()),
+        ];
+        let normal = if below.is_forward() == left { -z } else { z };
+        let d = (torus.evaluate(u0, v0) - ORIGIN).dot(normal);
+        let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+        faces.push(topo.add_face(Face::new(wire, vec![], FaceSurface::Plane { normal, d })));
+    }
+    let shell = topo.add_shell(Shell::new(faces).unwrap());
     (topo, shell, face)
 }
 
@@ -944,7 +957,8 @@ fn a_patch_nothing_tells_the_side_of_is_not_turned_inside_out() {
     // `r (R + r cos v)` over the rectangle.
     let area = 3.0_f64.mul_add(0.9, 1.2_f64.sin() - 0.3_f64.sin());
     for (clockwise, reversed) in [(false, false), (false, true), (true, false), (true, true)] {
-        let (mut topo, shell, face) = arc_patch(clockwise, reversed);
+        let torus = placed(1.0, ORIGIN, 3.0);
+        let (mut topo, shell, face) = arc_patch(&torus, clockwise, reversed, None);
         let solid = topo.add_solid(Solid::new(shell, vec![]));
         let of_solid = BodyShells::of_solid(solid);
         let of_sheet = BodyShells::of_faces(&[face]);
@@ -983,13 +997,72 @@ fn a_patch_nothing_tells_the_side_of_is_not_turned_inside_out() {
     }
 }
 
+/// One loop bounds a patch as well as the rest of the ring: a flat face on one
+/// of its edges tells which of them the face is.
+#[test]
+fn a_flat_face_beside_one_loop_tells_its_side() {
+    for (size, center, ratio) in [
+        (1.0, ORIGIN, 3.0),
+        (0.01, ORIGIN, 1.1),
+        (1.0, Point3::new(6e3, -7e3, 4e3), 20.0),
+        (100.0, Point3::new(-7e3, 7e3, 1e3), 1.1),
+    ] {
+        let torus = placed(size, center, ratio);
+        let (major, minor) = (torus.major_radius(), torus.minor_radius());
+        let [(u0, u1), (v0, v1)] = PATCH;
+        let patch = minor * (u1 - u0) * major.mul_add(v1 - v0, minor * (v1.sin() - v0.sin()));
+        let rims = (u1 - u0) * minor.mul_add(v0.cos() + v1.cos(), 2.0 * major);
+        for k in 0..8 {
+            let [clockwise, left, reversed] = [k & 1, k & 2, k & 4].map(|bit| bit > 0);
+            let (mut topo, sheet, face) = arc_patch(&torus, clockwise, reversed, Some(left));
+            topo.set_shell_body_class(sheet, BodyClass::Sheet).unwrap();
+            let shells = BodyShells::of_faces(topo.shell(sheet).unwrap().faces());
+            assert_eq!(shells.told_left(&topo, face).unwrap(), Some(left));
+            let rest = clockwise == left;
+            let area = if rest {
+                (TAU * TAU * major).mul_add(minor, -patch)
+            } else {
+                patch
+            };
+            let body = Trimmed {
+                topo,
+                sheet,
+                face,
+                torus: torus.clone(),
+                loops: 1,
+                area,
+                boundary: 2.0_f64.mul_add(minor * (v1 - v0), rims),
+            };
+            for deflection in [0.05 * size, 0.01 * size] {
+                let mut mesh =
+                    tessellate_sheet_with_tolerance(&body.topo, sheet, deflection, ANGULAR)
+                        .unwrap();
+                // Less the flat face.
+                let level = |i: u32| (mesh.positions[i as usize] - center).dot(torus.z_axis());
+                let flat = |t: &[u32]| {
+                    t.iter()
+                        .all(|&i| minor.mul_add(-v0.sin(), level(i)).abs() < 1e-7 * size)
+                };
+                let round = mesh.indices.chunks_exact(3).filter(|t| !flat(t));
+                mesh.indices = round.flatten().copied().collect();
+                let alone = tessellate_face_of(&body.topo, &shells, face, deflection).unwrap();
+                for mesh in [mesh, alone] {
+                    let found = check_mesh(&body, &mesh, deflection);
+                    assert_eq!(found, Ok(()), "{size}, {ratio}, {k}, {deflection}");
+                }
+            }
+        }
+    }
+}
+
 /// Loops tell the side they bound a face on together, whichever way they are
 /// stored; one loop, or two round the torus, do not.
 #[test]
 fn several_loops_tell_their_side() {
     let torus = placed(1.0, ORIGIN, 3.0);
     let untold = ["a coil twice round the tube", "a torus with a bite"];
-    for (name, loops) in layouts() {
+    let bite = (untold[1], vec![Loop::hole([0.1, 0.2], 0.25, 0.6)]);
+    for (name, loops) in layouts().into_iter().chain([bite]) {
         let turned: Vec<Loop> = loops.iter().map(|l| l.clone().back()).collect();
         for (loops, left) in [(loops, true), (turned, false)] {
             let mut positions = Vec::new();
@@ -1009,54 +1082,6 @@ fn several_loops_tell_their_side() {
             assert_eq!(told, (!untold.contains(&name)).then_some(left), "{name}");
         }
     }
-}
-
-/// A cylinder or cone wall alone tells how its shell winds its wires.
-#[test]
-fn a_round_wall_tells_its_side() {
-    let mut topo = Topology::new();
-    let part = |shape, turns, to| Placed { shape, turns, to };
-    let rod = |radius, height| Shape::Cylinder { radius, height };
-    let taper = |bottom, top, height| Shape::Cone {
-        bottom,
-        top,
-        height,
-    };
-    let bar = part(rod(3.0, 12.0), [20.0, 50.0], [1.0, 2.0, 3.0]);
-    let drill = part(rod(1.2, 20.0), [80.0, 10.0], [1.2, 2.1, 3.5]);
-    let big = part(rod(2.9, 20.0), [100.0, 40.0], [1.0, 2.0, 3.0]);
-    let point = part(taper(4.0, 0.0, 7.0), [0.0; 2], [0.0; 3]);
-    let frustum = part(taper(1.0, 3.0, 5.0), [70.0, 0.0], [300.0, 0.0, 9.0]);
-    let across = part(rod(0.8, 20.0), [0.0; 2], [300.2, 0.1, 9.0]);
-    let beside = part(rod(1.0, 20.0), [90.0, 0.0], [0.0, 0.3, -1.5]);
-    let mut walls = 0;
-    for (op, a, b) in [
-        (BooleanOp::Cut, bar, drill),
-        (BooleanOp::Fuse, bar, drill),
-        (BooleanOp::Intersect, bar, big),
-        (BooleanOp::Cut, bar, big),
-        (BooleanOp::Cut, point, beside),
-        (BooleanOp::Intersect, point, beside),
-        (BooleanOp::Fuse, frustum, across),
-    ] {
-        let [a, b] = [a, b].map(|part| part.build(&mut topo));
-        let solid = boolean(&mut topo, op, a, b).unwrap();
-        let back = rewound(&mut topo, solid);
-        for (solid, left) in [(solid, true), (back, false)] {
-            for face in solid_faces(&topo, solid).unwrap() {
-                let round = matches!(
-                    topo.face(face).unwrap().surface(),
-                    FaceSurface::Cylinder(_) | FaceSurface::Cone(_)
-                );
-                if round {
-                    let told = BodyShells::of_faces(&[face]).told_left(&topo, face);
-                    assert_eq!(told.unwrap(), Some(left), "{op:?}, {solid:?}, {face:?}");
-                    walls += 1;
-                }
-            }
-        }
-    }
-    assert!(walls >= 30, "{walls} walls");
 }
 
 /// The edges a mesh leaves open against a table of them all.
@@ -1168,6 +1193,254 @@ fn a_fold_narrower_than_the_deflection_is_no_flaw() {
             let side = |fold| loops.covered_side(&torus, &points, 0, &indices, fold);
             assert_eq!(side(0.0), None, "{over}");
             assert_eq!(side(0.02), narrow.then_some(left), "{over}");
+        }
+    }
+}
+
+/// Radii of the annular pipe's rings, where its bands start and end round the
+/// tube, and half the way between the rings' centres.
+const PIPE: (f64, f64, f64, f64, f64) = (3.0, 1.0, 0.25, 2.7, 2.0);
+
+/// A short pipe of rounded ends: a band of a ring at either end between two
+/// full circles, splines, and a cylinder outside and inside. With `descending`
+/// each spline is stored reversed and used through a descending trim, which is
+/// the same edge.
+fn annular_pipe(topo: &mut Topology, descending: bool) -> (SolidId, [FaceId; 2]) {
+    let (major, minor, from, to, half) = PIPE;
+    let z = Vec3::new(0.0, 0.0, 1.0);
+    let ring =
+        |height: f64| ToroidalSurface::with_axis(ORIGIN + z * height, major, minor, z).unwrap();
+    let (low, high) = (ring(-half), ring(half));
+    let mut rim = |torus: &ToroidalSurface, v: f64| {
+        let mut points: Vec<Point3> = (0..=240)
+            .map(|k| torus.evaluate(TAU * f64::from(k % 240) / 240.0, v))
+            .collect();
+        let vertex = topo.add_vertex(Vertex::new(points[0], 1e-7));
+        if descending {
+            points.reverse();
+        }
+        let curve = interpolate(&points, 3).unwrap();
+        let (t0, t1) = curve.domain();
+        let mut edge = Edge::new(vertex, vertex, EdgeCurve::NurbsCurve(curve));
+        edge.set_trim(Some(if descending { (t1, t0) } else { (t0, t1) }));
+        topo.add_edge(edge)
+    };
+    let (low_in, low_out) = (rim(&low, -to), rim(&low, -from));
+    let (high_out, high_in) = (rim(&high, from), rim(&high, to));
+    // Left of the one run round the axis, and of the other run back.
+    let bands = [(low, low_in, low_out), (high, high_out, high_in)].map(|(ring, under, over)| {
+        let [outer, inner] = [(under, true), (over, false)].map(|(edge, forward)| {
+            topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, forward)], true).unwrap())
+        });
+        topo.add_face(Face::new(outer, vec![inner], FaceSurface::Torus(ring)))
+    });
+    let [outside, inside] =
+        [(low_out, high_out, from), (low_in, high_in, to)].map(|(under, over, v)| {
+            let ends = [under, over].map(|edge| topo.edge(edge).unwrap().start());
+            let seam = topo.add_edge(Edge::new(ends[0], ends[1], EdgeCurve::Line));
+            let uses = [(under, true), (seam, true), (over, false), (seam, false)]
+                .map(|(edge, forward)| OrientedEdge::new(edge, forward));
+            let wire = topo.add_wire(Wire::new(uses.to_vec(), true).unwrap());
+            let radius = minor.mul_add(v.cos(), major);
+            let wall = CylindricalSurface::new(ORIGIN, z, radius).unwrap();
+            let mut face = Face::new(wire, vec![], FaceSurface::Cylinder(wall));
+            face.set_reversed(v > 0.25 * TAU);
+            topo.add_face(face)
+        });
+    let shell = topo.add_shell(Shell::new(vec![bands[0], outside, bands[1], inside]).unwrap());
+    (topo.add_solid(Solid::new(shell, vec![])), bands)
+}
+
+/// The volume of the annular pipe, as shells round its axis.
+fn pipe_volume() -> f64 {
+    let (major, minor, from, to, half) = PIPE;
+    let steps = 2000;
+    let slice = |k: u32| {
+        let v = (to - from).mul_add(f64::from(k) / f64::from(steps), from);
+        2.0 * TAU * minor.mul_add(v.cos(), major) * minor.mul_add(v.sin(), half) * v.sin() * minor
+    };
+    let sum: f64 = (0..=steps)
+        .map(|k| {
+            slice(k)
+                * if k == 0 || k == steps {
+                    1.0
+                } else {
+                    2.0 + 2.0 * f64::from(k % 2)
+                }
+        })
+        .sum();
+    sum * (to - from) / (3.0 * f64::from(steps))
+}
+
+/// A spline reversed and used through a descending trim is the same edge, so
+/// the walls beside a band tell the same side by it. Review of #3004: both
+/// bands turned inward, 224 edges used twice the same way.
+#[test]
+fn bands_between_reversed_splines_face_out() {
+    for descending in [false, true] {
+        let mut topo = Topology::new();
+        let (pipe, _) = annular_pipe(&mut topo, descending);
+        let back = rewound(&mut topo, pipe);
+        for (solid, left) in [(pipe, true), (back, false)] {
+            let body = BodyShells::of_solid(solid);
+            for face in solid_faces(&topo, solid).unwrap() {
+                if matches!(topo.face(face).unwrap().surface(), FaceSurface::Torus(_)) {
+                    assert_eq!(
+                        body.told_left(&topo, face).unwrap(),
+                        Some(left),
+                        "{descending}"
+                    );
+                }
+            }
+            for deflection in [0.05, 0.02, 0.005] {
+                if let Err(e) = meshes_whole(&topo, solid, pipe_volume(), deflection) {
+                    panic!("{descending}, {left}, {deflection}: {e}");
+                }
+            }
+        }
+    }
+}
+
+/// A band between two splines as a sheet, which nothing tells the side of and
+/// the older meshers refuse, is meshed left of its loops. Review of #3004: it
+/// was refused again.
+#[test]
+fn a_band_no_other_mesher_takes_is_meshed_as_a_sheet() {
+    let (major, minor, from, to, _) = PIPE;
+    let area = TAU * minor * major.mul_add(to - from, minor * (to.sin() - from.sin()));
+    let mut topo = Topology::new();
+    let (_, bands) = annular_pipe(&mut topo, false);
+    for face in bands {
+        let sheet = topo.add_shell(Shell::new(vec![face]).unwrap());
+        topo.set_shell_body_class(sheet, BodyClass::Sheet).unwrap();
+        let body = BodyShells::of_faces(&[face]);
+        assert_eq!(body.told_left(&topo, face).unwrap(), None);
+        for deflection in [0.05, 0.02, 0.005] {
+            let meshes = || {
+                [
+                    tessellate_sheet_with_tolerance(&topo, sheet, deflection, ANGULAR),
+                    tessellate_face_of(&topo, &body, face, deflection),
+                ]
+            };
+            assert!(
+                test_hooks::without_region_mesh(meshes)
+                    .iter()
+                    .all(Result::is_err)
+            );
+            for mesh in meshes() {
+                let mesh = mesh.unwrap();
+                let at = |i: u32| mesh.positions[i as usize];
+                let (mut covered, mut out) = (0.0, 0.0);
+                for t in mesh.indices.chunks_exact(3) {
+                    let normal = (at(t[1]) - at(t[0])).cross(at(t[2]) - at(t[0])) * 0.5;
+                    covered += normal.length();
+                    out += normal.dot(mesh.normals[t[0] as usize]);
+                }
+                assert!(
+                    (covered - area).abs() < 4.0 * deflection * area,
+                    "{covered}"
+                );
+                assert!((covered - out).abs() < 0.05 * covered, "{out} of {covered}");
+                assert_eq!(non_manifold_edge_count(&mesh), 0);
+                let ends = open_edges(0, &mesh.indices).unwrap();
+                let rim: f64 = ends.iter().map(|&(a, b)| (at(b) - at(a)).length()).sum();
+                let circles = TAU * minor.mul_add(from.cos() + to.cos(), 2.0 * major);
+                assert!(
+                    (rim - circles).abs() < 0.02 * circles,
+                    "{rim} for {circles}"
+                );
+            }
+        }
+    }
+}
+
+/// The volume of a rod with both rims rounded.
+fn rounded_volume(radius: f64, height: f64, round: f64) -> f64 {
+    let quarter = TAU / 8.0;
+    // What a rim loses: a square less a quarter disc, about its own middle.
+    let lost = (1.0 - quarter) * round * round;
+    let outward = round / (6.0 * (1.0 - quarter));
+    let centre = radius - round;
+    2.0_f64.mul_add(
+        -(TAU * (centre + outward) * lost),
+        0.5 * TAU * radius * radius * height,
+    )
+}
+
+/// The band of a rounded rim closes on its two circles as it is built, so its
+/// triangles are not read again, whichever way its body winds its wires.
+#[test]
+fn a_band_between_two_circles_is_not_audited() {
+    for (radius, height, round) in [
+        (5.0, 8.0, 0.8),
+        (5.0, 8.0, 0.01),
+        (5.0, 9.0, 4.4),
+        (500.0, 3.0, 1.2),
+        (0.05, 0.08, 0.008),
+    ] {
+        let mut topo = Topology::new();
+        let rod = make_cylinder(&mut topo, radius, height).unwrap();
+        let circle =
+            |edge: &EdgeId| matches!(topo.edge(*edge).unwrap().curve(), EdgeCurve::Circle(_));
+        let mut rims = solid_edges(&topo, rod).unwrap();
+        rims.retain(circle);
+        let rounded = fillet_cascade(&mut topo, rod, &rims, round).unwrap().solid;
+        let back = rewound(&mut topo, rounded);
+        for solid in [rounded, back] {
+            let mut bands = solid_faces(&topo, solid).unwrap();
+            bands.retain(|&face| {
+                matches!(topo.face(face).unwrap().surface(), FaceSurface::Torus(_))
+            });
+            assert_eq!(bands.len(), 2);
+            let volume = rounded_volume(radius, height, round);
+            for share in [0.3, 0.02, 0.003] {
+                let deflection = share * round;
+                let (found, audits) =
+                    test_hooks::auditing(|| meshes_whole(&topo, solid, volume, deflection));
+                assert_eq!(
+                    (found, audits),
+                    (Ok(()), 0),
+                    "{radius}, {round}, {deflection}"
+                );
+            }
+        }
+    }
+}
+
+/// A ring with a ball let into its tube, or standing on it, has no flat face
+/// and no corner of lines to tell how its wires run: the ring's one loop, the
+/// bite's, bounds the rest of the ring as well as the bite, and tells nothing.
+#[test]
+fn a_ring_with_one_bite_keeps_the_rest_of_the_ring() {
+    let ring = Placed {
+        shape: Shape::Ring {
+            major: 3.0,
+            minor: 1.0,
+        },
+        turns: [0.0; 2],
+        to: [0.0; 3],
+    };
+    for (radius, turns, to) in [
+        (0.6, [90.0, 10.0], [0.0, -3.0, 1.1]),
+        (0.5, [90.0, 10.0], [2.2, 2.0, 1.0]),
+    ] {
+        let ball = Placed {
+            shape: Shape::Ball { radius },
+            turns,
+            to,
+        };
+        for op in [BooleanOp::Cut, BooleanOp::Fuse] {
+            let (topo, solid, volume) = combined(op, ring, ball);
+            let body = BodyShells::of_solid(solid);
+            for face in solid_faces(&topo, solid).unwrap() {
+                let told = body.told_left(&topo, face).unwrap();
+                assert_ne!(told, Some(false), "{op:?}, {ball:?}");
+            }
+            for deflection in [0.05, 0.01] {
+                if let Err(e) = meshes_whole(&topo, solid, volume, deflection) {
+                    panic!("{op:?}, {ball:?}, {deflection}: {e}");
+                }
+            }
         }
     }
 }

@@ -768,14 +768,19 @@ pub(super) fn mend_lone_torus_mesh(
         told => told,
     };
     // As in `mend_torus_mesh`: the side is never assumed over a mesh of it.
-    let kept = match told {
-        Some(left) => covers(left),
-        None => !body.is_solid() || covers(true) || covers(false),
+    let kept = if let Some(left) = told {
+        covers(left)
+    } else {
+        let untold = !body.is_solid() && mesh.is_some_and(|mesh| !mesh.indices.is_empty());
+        untold || covers(true) || covers(false)
     };
     if kept {
         return Ok(None);
     }
-    let left = told.unwrap_or(true);
+    let left = match told {
+        Some(left) => left,
+        None => body.winds_left(topo, face_id)?,
+    };
     let sound = mesh_torus_region(torus, &loops.wound(left), deflection, angular_tol, merged)
         && loops.covered_side(torus, &merged.positions, 0, &merged.indices, 0.0) == Some(left);
     Ok(sound.then_some(plan.merged))
@@ -3804,8 +3809,9 @@ fn wall_patch_closed(
 ///
 /// Which side of its loops the face lies on is read off its shell, else off the
 /// loops together. Where neither tells, triangles that close on them either way
-/// round are the face, and a sheet keeps what it has; only a solid's face is
-/// then read on the left, as every other reading of the solid takes it.
+/// round are the face, and a sheet keeps the triangles it has; only a solid's
+/// face, or one left without any, is then read as [`BodyShells::winds_left`]
+/// has it, as every other reading takes it.
 #[allow(clippy::too_many_arguments)]
 fn mend_torus_mesh(
     topo: &Topology,
@@ -3844,7 +3850,9 @@ fn mend_torus_mesh(
         (Some(left), covered) if covered == Some(left) => return Ok(true),
         (Some(left), _) => left,
         (None, Some(_)) => return Ok(true),
-        (None, None) if body.is_solid() => true,
+        (None, None) if body.is_solid() || merged.indices.len() == idx_start => {
+            body.winds_left(topo, face_id)?
+        }
         (None, None) => return Ok(false),
     };
     let old = (
@@ -4157,17 +4165,19 @@ pub(super) fn tessellate_face_with_shared_edges(
         // structured from the shared rim vertices, like the cylinder/cone
         // standard band — CDT degenerates on its fully-u-wrapping UV image and
         // the snap path re-samples the rims into cracks.
+        let between_rims = !handled_notch
+            && matches!(face_data.surface(), FaceSurface::Torus(_))
+            && tessellate_torus_two_rim_band(
+                topo,
+                face_data,
+                deflection,
+                angular_tol,
+                edge_global_indices,
+                merged,
+                point_to_global,
+            )?;
         let handled_band = handled_notch
-            || (matches!(face_data.surface(), FaceSurface::Torus(_))
-                && tessellate_torus_two_rim_band(
-                    topo,
-                    face_data,
-                    deflection,
-                    angular_tol,
-                    edge_global_indices,
-                    merged,
-                    point_to_global,
-                )?)
+            || between_rims
             || (matches!(
                 face_data.surface(),
                 FaceSurface::Sphere(_) | FaceSurface::Torus(_)
@@ -4250,7 +4260,12 @@ pub(super) fn tessellate_face_with_shared_edges(
                 }
             }
         }
-        if let (FaceSurface::Torus(torus), Some(body)) = (face_data.surface(), body) {
+        // The band between two circular rims needs no mending: its rows run from
+        // one to the other over the arc its seam lies on, each triangle turned
+        // outward, so it closes on them on the side the face is.
+        if let (FaceSurface::Torus(torus), Some(body), false) =
+            (face_data.surface(), body, between_rims)
+        {
             let sound = mend_torus_mesh(
                 topo,
                 face_id,
