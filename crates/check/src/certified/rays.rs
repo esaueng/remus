@@ -1,7 +1,7 @@
 //! Certified meetings of rays with a closed trimmed boundary.
 //!
 //! Every crossing of the ray's whole line with every face's carrier is
-//! isolated ([`super::roots`], [`super::nets`]) and read against the face's
+//! isolated (`roots.rs`, `nets.rs`) and read against the face's
 //! trim. One proven inside its trim, or proven off it, is settled. One on an
 //! edge, a vertex or a seam, a tangency too short to matter, and one on a
 //! face whose trim is not readable stay open.
@@ -89,7 +89,7 @@ pub fn distances(
     for followed in [false, true] {
         let left = if followed { &rays[out.len()..] } else { &[] };
         let follow = left.iter().map(|&(o, d)| (o - origin, d)).collect();
-        let Some(mut model) = Model::read(topo, solid, origin, STRAY, follow)? else {
+        let Some(mut model) = Model::read(topo, solid, origin, STRAY, Some(follow))? else {
             break;
         };
         if model.face().is_none() {

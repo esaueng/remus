@@ -66,6 +66,8 @@ pub struct Model {
     most: f64,
     /// Whether to read NURBS faces trimmed inside their patch.
     pub(super) follow: Vec<(Vec3, Vec3)>,
+    /// Whether every face's edges must be proven to lie on it.
+    closed: bool,
     /// A bound of every number behind a point of the boundary.
     pub size: f64,
     /// Rulings drawn on a face that winds round its carrier with no seam
@@ -203,7 +205,9 @@ impl Model {
     /// Read a solid relative to `origin`. No edge may stray farther than
     /// `limit` from its faces, nor a vertex from its edges. A NURBS
     /// face trimmed inside its patch is read too, where it can be, if one of
-    /// the lines of `follow` (relative to `origin`) comes near it.
+    /// the lines of `follow` (relative to `origin`) comes near it. With
+    /// `follow`, even an empty one, such a face's edges must be proven to lie
+    /// on the patch whether it is read or not. Without, they may stray.
     ///
     /// # Errors
     /// Only for missing topology. `None` for a boundary with no reading.
@@ -212,11 +216,12 @@ impl Model {
         solid: SolidId,
         origin: Point3,
         limit: f64,
-        follow: Vec<(Vec3, Vec3)>,
+        follow: Option<Vec<(Vec3, Vec3)>>,
     ) -> Result<Option<Self>, CheckError> {
         let mut model = Self {
             most: limit,
-            follow,
+            closed: follow.is_some(),
+            follow: follow.unwrap_or_default(),
             ..Self::default()
         };
         let ids = solid_faces(topo, solid)?;
@@ -598,6 +603,38 @@ impl Model {
         Ok(Followed::Trim(Box::new(trim)))
     }
 
+    /// Whether the edges are proven to lie on the patch over their whole
+    /// length. A boundary with a gap beside a face encloses nothing, and a
+    /// ray through the gap meets no face there.
+    fn on_patch(
+        &mut self,
+        s: &NurbsSurface,
+        uses: &[(EdgeId, bool)],
+        edges: &DetHashMap<EdgeId, usize>,
+    ) -> bool {
+        let Some(chart) = Chart::over(s) else {
+            return false;
+        };
+        let mut seen: Vec<EdgeId> = Vec::new();
+        for &(id, _) in uses {
+            if seen.contains(&id) {
+                continue;
+            }
+            seen.push(id);
+            let piece = &self.edges[edges[&id]];
+            let Carrier::Curve(curve) = &piece.carrier else {
+                return false;
+            };
+            let bound = off::arcs(curve, piece.lo[0], piece.hi[0])
+                .map_or(f64::INFINITY, |arcs| chart.standoff(arcs, self.most));
+            if bound > self.most {
+                return false;
+            }
+            self.stray = self.stray.max(bound);
+        }
+        true
+    }
+
     fn read_nurbs(
         &mut self,
         topo: &Topology,
@@ -632,6 +669,9 @@ impl Model {
             } else {
                 None
             };
+            if read.is_none() && self.closed && !self.on_patch(s, uses, edges) {
+                return Ok(None);
+            }
             read.unwrap_or_else(|| Trim::new(Kind::Superset, 0.0))
         };
         Ok(self.lay_nurbs(s, face, &sides, seams, trim))

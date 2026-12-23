@@ -39,7 +39,7 @@ fn origin(topo: &Topology, solid: SolidId) -> Result<Option<Point3>, OperationsE
 const STRAY: f64 = 1e-7;
 
 fn read(topo: &Topology, solid: SolidId, origin: Point3) -> Result<Option<Model>, OperationsError> {
-    Ok(Model::read(topo, solid, origin, STRAY, Vec::new())?)
+    Ok(Model::read(topo, solid, origin, STRAY, None)?)
 }
 
 /// What a pair is.

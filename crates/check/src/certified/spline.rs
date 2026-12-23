@@ -167,6 +167,29 @@ impl Chart {
         s: &NurbsSurface,
         sides: &[remus_math::nurbs::NurbsCurve; 4],
     ) -> Option<Self> {
+        let points = |k: usize| sides[k].control_points();
+        let size = points(0)
+            .iter()
+            .chain(points(1))
+            .chain(points(2))
+            .chain(points(3))
+            .map(|&p| (p - points(0)[0]).length());
+        let size = most(size);
+        for (k, side) in sides.iter().enumerate() {
+            let first = side.control_points()[0];
+            let spread = most(side.control_points().iter().map(|&p| (p - first).length()));
+            let pairs = points(k).iter().zip(points(k ^ 1));
+            let gap = most(pairs.map(|(&p, &q)| (p - q).length()));
+            if spread <= 1e-6 * size || gap <= 1e-6 * size {
+                return None;
+            }
+        }
+        Self::over(s)
+    }
+
+    /// The chart of any patch, cut where it closes: good to find points on
+    /// the patch, not to tell what a loop encloses.
+    pub(super) fn over(s: &NurbsSurface) -> Option<Self> {
         let mut cells = Vec::new();
         for patch in surface_to_bezier_patches(s).ok()? {
             cells.push(Cell {
@@ -194,23 +217,6 @@ impl Chart {
             });
         if !ordered {
             return None;
-        }
-        let points = |k: usize| sides[k].control_points();
-        let size = points(0)
-            .iter()
-            .chain(points(1))
-            .chain(points(2))
-            .chain(points(3))
-            .map(|&p| (p - points(0)[0]).length());
-        let size = most(size);
-        for (k, side) in sides.iter().enumerate() {
-            let first = side.control_points()[0];
-            let spread = most(side.control_points().iter().map(|&p| (p - first).length()));
-            let pairs = points(k).iter().zip(points(k ^ 1));
-            let gap = most(pairs.map(|(&p, &q)| (p - q).length()));
-            if spread <= 1e-6 * size || gap <= 1e-6 * size {
-                return None;
-            }
         }
         Some(Self {
             cells,

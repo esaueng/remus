@@ -399,3 +399,89 @@ fn what_cannot_be_decided_stays_refused() {
         assert_eq!(merged(hits[0].clone()).len(), 2);
     }
 }
+
+/// A box of side 10 whose bottom is a spline patch that stands `h` above the
+/// edges round it: all of it, or only between its corners.
+fn lifted_cap(topo: &mut Topology, h: f64, corners_too: bool) -> SolidId {
+    let solid = make_box(topo, 10.0, 10.0, 10.0).unwrap();
+    let bottom = solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&f| {
+            let wire = topo.face(f).unwrap().outer_wire();
+            topo.wire(wire).unwrap().edges().iter().all(|oe| {
+                let v = topo.edge(oe.edge()).unwrap().start();
+                topo.vertex(v).unwrap().point().z() == 0.0
+            })
+        })
+        .unwrap();
+    let FaceSurface::Plane { normal, .. } = topo.face(bottom).unwrap().surface() else {
+        panic!("a box has plane faces");
+    };
+    // The patch keeps the plane's normal.
+    let up = normal.z() > 0.0;
+    let at = |i: i32, j: i32| {
+        let (u, v) = (5.0 * f64::from(i), 5.0 * f64::from(j));
+        let (x, y) = if up { (u, v) } else { (v, u) };
+        let corner = i != 1 && j != 1;
+        Point3::new(x, y, if corner && !corners_too { 0.0 } else { h })
+    };
+    let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let patch = NurbsSurface::new(
+        2,
+        2,
+        knots.clone(),
+        knots,
+        (0..3).map(|i| (0..3).map(|j| at(i, j)).collect()).collect(),
+        vec![vec![1.0; 3]; 3],
+    )
+    .unwrap();
+    let face = topo.face_mut(bottom).unwrap();
+    face.set_surface(FaceSurface::Nurbs(patch));
+    solid
+}
+
+#[test]
+fn a_spline_face_off_its_edges_leaves_the_boundary_open() {
+    let turn = Mat4::translation(30.0, -20.0, 10.0) * Mat4::rotation_y(-1.1);
+    for place in [Mat4::identity(), turn] {
+        for (h, corners_too, closed) in [
+            (0.0, true, true),
+            (1e-7, true, true),
+            (1e-3, true, false),
+            (0.25, true, false),
+            (-0.25, true, false),
+            (1e-3, false, false),
+            (0.25, false, false),
+        ] {
+            let mut topo = Topology::new();
+            let solid = lifted_cap(&mut topo, h, corners_too);
+            let solid = moved(&mut topo, solid, place);
+            // Through the cap, through the gap under it, and clear of both.
+            for (from, along) in [
+                (Point3::new(4.1, 3.7, -1.0), Z),
+                (Point3::new(-1.0, 3.7, 0.5 * h), X),
+                (Point3::new(-1.0, 3.7, 6.0), X),
+            ] {
+                if closed && from.z().abs() < 0.5 {
+                    // Along the cap itself.
+                    continue;
+                }
+                let ray = (
+                    place.mul_point(from),
+                    place.mul_point(from + along) - place.mul_point(from),
+                );
+                let hits = solid_ray_distances(&topo, solid, &[ray]);
+                let what = format!("cap {h} off, corners {corners_too}: {hits:?}");
+                if closed {
+                    let hits = hits.unwrap_or_else(|_| panic!("{what}"));
+                    assert_eq!(hits[0].len(), 2, "{what}");
+                    let off = (hits[0][0] - 1.0).abs().max((hits[0][1] - 11.0).abs());
+                    assert!(off <= 2e-7, "{what}");
+                } else {
+                    assert!(hits.is_err(), "{what}");
+                }
+            }
+        }
+    }
+}
