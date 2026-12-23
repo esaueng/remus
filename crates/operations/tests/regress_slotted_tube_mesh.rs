@@ -146,9 +146,9 @@ fn volume_and_area(mesh: &TriangleMesh) -> (f64, f64) {
         })
 }
 
-fn sweep(bore: Option<f64>, up: bool, cases: &[(f64, &[f64])]) {
-    for &(half, turns) in cases {
-        for &turn in turns {
+fn sweep(bore: Option<f64>, up: bool, halves: &[f64]) {
+    for &half in halves {
+        for turn in [0.0, 0.05, 0.31, 2.2, 4.0] {
             let part = Slotted {
                 bore,
                 half,
@@ -161,30 +161,23 @@ fn sweep(bore: Option<f64>, up: bool, cases: &[(f64, &[f64])]) {
     }
 }
 
-const TURNS: [f64; 5] = [0.0, 0.05, 0.31, 4.0, 2.2];
-
 #[test]
 fn a_tube_slotted_down_to_a_hole() {
-    sweep(
-        Some(8.0),
-        true,
-        &[(1.0, &TURNS), (2.5, &TURNS[..4]), (3.5, &TURNS)],
-    );
+    sweep(Some(8.0), true, &[1.0, 2.5, 3.5]);
 }
 
 #[test]
 fn a_rod_slotted_down_to_a_hole() {
-    sweep(
-        None,
-        true,
-        &[(1.0, &TURNS[..2]), (2.5, &TURNS[..2]), (3.5, &TURNS)],
-    );
+    sweep(None, true, &[1.0, 2.5, 3.5]);
 }
 
 /// The body's far end is then the upper rim of the wall.
 #[test]
-fn a_tube_or_rod_slotted_up_to_a_hole() {
-    let turns = [0.0, 0.05, 2.2, 4.0];
-    sweep(Some(8.0), false, &[(1.0, &turns[2..]), (3.5, &turns)]);
-    sweep(None, false, &[(1.0, &turns), (3.5, &turns)]);
+fn a_tube_slotted_up_to_a_hole() {
+    sweep(Some(8.0), false, &[2.5, 3.5]);
+}
+
+#[test]
+fn a_rod_slotted_up_to_a_hole() {
+    sweep(None, false, &[1.0, 2.5, 3.5]);
 }

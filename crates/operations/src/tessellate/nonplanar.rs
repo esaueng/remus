@@ -344,7 +344,12 @@ pub(super) fn tessellate_band_face_local(
         let [u, v] = uvs[a as usize];
         (pb - pa).cross(pc - pa).dot(surf_normal(u, v))
     });
-    if let RimJoin::Reordered { triangles, .. } = join {
+    // A rim that turns back folds in every order; it keeps the sweep below.
+    if let RimJoin::Reordered {
+        triangles,
+        folded: false,
+    } = join
+    {
         return Ok(Some(super::TriangleMeshUV {
             mesh: TriangleMesh {
                 positions,

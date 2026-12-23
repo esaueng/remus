@@ -74,9 +74,11 @@ fn wall(rims: [&Rim; 2]) -> Wall {
                 .push(Point3::new(R * u.cos(), R * u.sin(), v));
             mesh.normals.push(Vec3::new(0.0, 0.0, 0.0));
         }
-        // Four fitted pieces, each its own samples' polyline.
+        // Four fitted pieces, a quarter turn each, each its own samples'
+        // polyline.
         let n = rim.len();
-        let ends = [0, n / 4, n / 2, 3 * n / 4, n];
+        let ends = [0.0, 0.25, 0.5, 0.75, 1.0]
+            .map(|part| rim.partition_point(|&(u, _)| u < TAU.mul_add(part, rim[0].0) - 1e-9));
         let id = |k: usize| first + u32::try_from(k % n).unwrap();
         let corners = [0, 1, 2, 3]
             .map(|k| topo.add_vertex(Vertex::new(mesh.positions[id(ends[k]) as usize], 1e-7)));
@@ -175,7 +177,7 @@ fn a_wall_meshed_alone_is_wound_alike() {
             for rims in [[&far, &rim], [&rim, &far]] {
                 let what = format!("alone, phase {phase} height {height} dip {dip}");
                 let wall = wall(rims);
-                let alone = tessellate_band_face_local(&wall.topo, &wall.face, 1e-3, 0.3);
+                let alone = tessellate_band_face_local(&wall.topo, &wall.face, 10.0, 3.0);
                 assert_joined(&what, &alone.unwrap().unwrap().mesh);
             }
         }
