@@ -622,9 +622,9 @@ Quick reference — find the right file for any task:
 | Opt-in content-keyed memo of fixed-order face integrals (`FaceIntegralCache`, PERF-V02 subset); a cylinder or cone face with a fitted trim gets its volume term only from an identical entry about the same reference, with its certificate; volume terms are moved to another reference in power-of-two units where the plain product overflows, and only a finite moved volume is served (otherwise the request is integrated afresh), a trimmed NURBS face's boundary certificate moved with it | `properties/face_cache.rs` |
 | Knot-aligned basis-reuse bit oracle, independent ruled-generator quadrature and closed-form volume/flux oracles (tests) | `properties/face_integrator/knot_rows_oracle_tests.rs` |
 | Point-to-surface distance (all analytic types) | `distance/analytic.rs` |
-| Edge-to-edge distance; point to an edge (lines and circles in closed form, any edge of a planar face natively) | `distance/edge.rs` |
+| Edge-to-edge distance; point to an edge (lines and circles in closed form, any edge of a planar face natively) and its lower bound by the edge's box | `distance/edge.rs` |
 | Nearest point of a trimmed ellipse, parabola, hyperbola or spline, certified against the whole interval by Bernstein nets in interval arithmetic; whether one comes within a band of a point (native) | `distance/edge_extrema.rs` |
-| Point-to-solid, solid-to-solid distance | `distance/mod.rs` |
+| Point-to-solid, solid-to-solid distance; the rim of a flat face, its proven minima asked nearest box first and only while one may be nearer | `distance/mod.rs`, `distance/rim_tests.rs` |
 | Exact planar trim membership for lines, circular arcs and complete elliptical loops, and natively for loops of any curves (nested holes alternate), shared by face distance and the classifier's plane hits | `distance/plane_trim.rs` |
 | Which side of a planar loop of any curves a point is on, by chords with a bound of the whole curve's distance from them, halved near the point, so no ray meets a vertex or a tangency; shared by planar trims and ray distances (native) | `distance/planar_spans.rs` |
 | Exact cylinder-wall trim between two complete planar conic rims joined by a doubled ruling, including oblique end cuts | `classify/boundary/cylinder_cap_band.rs` |

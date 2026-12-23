@@ -349,6 +349,12 @@ fn polish(net: &[Control], mut a: f64, mut b: f64) -> Option<Control> {
     Some(row[0])
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often [`minimum()`] ran on this thread.
+    pub static SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct Search {
     query: Point3,
     best: (f64, Point3),
@@ -466,6 +472,8 @@ pub fn minimum(
     hi: f64,
     vertices: [Point3; 2],
 ) -> Result<(f64, Point3), CheckError> {
+    #[cfg(test)]
+    SEARCHES.with(|n| n.set(n.get() + 1));
     if !finite(query) || !vertices.into_iter().all(finite) {
         return Err(unresolved());
     }

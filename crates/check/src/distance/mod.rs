@@ -18,6 +18,8 @@ pub mod maximum;
 pub(crate) mod planar_spans;
 pub(crate) mod plane_trim;
 pub mod prepared;
+#[cfg(test)]
+mod rim_tests;
 
 #[doc(hidden)]
 pub use analytic::{complete_sphere, complete_sphere_shell};
@@ -492,32 +494,26 @@ fn point_to_face_validated(
     // curves are part of the boundary. Include them even for a valid carrier
     // projection: imported sewn curves may differ from their carrier.
     let local_estimate = matches!(face.surface(), FaceSurface::Nurbs(_));
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(rim, Rim::Proven | Rim::Sought) {
+        best = nearest_on_rim(topo, point, face_id, rim == Rim::Sought, best)?;
+        if let Some((distance, closest)) = best {
+            ensure_distance_witness(distance, point, closest)?;
+        }
+        return Ok(best);
+    }
     for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
         for oriented in topo.wire(wid)?.edges() {
+            let curve = topo.edge(oriented.edge())?.curve();
+            if rim == Rim::Beyond && !edge::has_closed_minimum(curve) {
+                continue;
+            }
             // A curved analytic carrier can have a sewn NURBS trim. Its local
             // curve estimate must compete with the carrier projection, just as
             // it does on a freeform face; the stored endpoints remain
             // candidates.
-            let nurbs_trim = matches!(
-                topo.edge(oriented.edge())?.curve(),
-                remus_topology::edge::EdgeCurve::NurbsCurve(_)
-            );
-            let proven = if rim != Rim::Stored
-                && !edge::has_closed_minimum(topo.edge(oriented.edge())?.curve())
-            {
-                if rim == Rim::Beyond {
-                    continue;
-                }
-                match proven_edge(topo, point, oriented.edge()) {
-                    Err(CheckError::DistanceFailed(_)) if rim == Rim::Sought => None,
-                    proven => Some(proven?),
-                }
-            } else {
-                None
-            };
-            let candidate = if let Some(proven) = proven {
-                proven
-            } else if local_estimate || nurbs_trim {
+            let nurbs_trim = matches!(curve, remus_topology::edge::EdgeCurve::NurbsCurve(_));
+            let candidate = if local_estimate || nurbs_trim {
                 edge::point_to_edge_estimate(topo, point, oriented.edge())?
             } else {
                 edge::point_to_edge(topo, point, oriented.edge())?
@@ -531,6 +527,61 @@ fn point_to_face_validated(
         ensure_distance_witness(distance, point, closest)?;
     }
     Ok(best)
+}
+
+/// The nearest of `best` and the rim of a flat face, each edge without a
+/// closed form by its proven minimum. With `estimate`, an edge the proof
+/// declines is measured by its local estimate.
+///
+/// A proof is costly, so the edges go nearest box first, and one whose box is
+/// farther than the best so far is left out. Of equally near edges the first
+/// one of the wires is kept, as if every edge had been measured in turn.
+#[cfg(not(target_arch = "wasm32"))]
+fn nearest_on_rim(
+    topo: &Topology,
+    point: Point3,
+    face_id: FaceId,
+    estimate: bool,
+    best: Option<(f64, Point3)>,
+) -> Result<Option<(f64, Point3)>, CheckError> {
+    let face = topo.face(face_id)?;
+    let mut nearest = best.map_or(f64::INFINITY, |(distance, _)| distance);
+    let mut best = best.map(|found| (0, found));
+    let mut keep = |order: usize, candidate: (f64, Point3)| {
+        if best.is_none_or(|(first, (distance, _))| {
+            candidate.0 < distance || candidate.0.to_bits() == distance.to_bits() && order < first
+        }) {
+            best = Some((order, candidate));
+        }
+        best.map_or(f64::INFINITY, |(_, (distance, _))| distance)
+    };
+    let mut open = Vec::new();
+    let mut order = 0;
+    for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+        for oriented in topo.wire(wid)?.edges() {
+            order += 1;
+            let id = oriented.edge();
+            if edge::has_closed_minimum(topo.edge(id)?.curve()) {
+                nearest = keep(order, edge::point_to_edge(topo, point, id)?);
+            } else {
+                open.push((edge::edge_lower_bound(topo, point, id)?, order, id));
+            }
+        }
+    }
+    open.compact_sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (bound, order, id) in open {
+        if bound > nearest {
+            break;
+        }
+        let candidate = match proven_edge(topo, point, id) {
+            Err(CheckError::DistanceFailed(_)) if estimate => {
+                edge::point_to_edge_estimate(topo, point, id)?
+            }
+            proven => proven?,
+        };
+        nearest = keep(order, candidate);
+    }
+    Ok(best.map(|(_, found)| found))
 }
 
 /// How the curves of a face's rim compete with the foot on its carrier.
@@ -634,16 +685,6 @@ fn proven_edge(
     let best = edge::point_to_planar_edge(topo, point, edge)?;
     planar_spans::placed(best.1)?;
     Ok(best)
-}
-
-/// The browser has no certified minimum of such an edge.
-#[cfg(target_arch = "wasm32")]
-fn proven_edge(
-    topo: &Topology,
-    point: Point3,
-    edge: remus_topology::edge::EdgeId,
-) -> Result<(f64, Point3), CheckError> {
-    edge::point_to_edge(topo, point, edge)
 }
 
 /// Compute the minimum distance between solid boundaries.
