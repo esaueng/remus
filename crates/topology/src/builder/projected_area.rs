@@ -109,6 +109,8 @@ impl Bow {
 thread_local! {
     /// How many spans this thread has bounded against a quartic.
     static QUARTICS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How often it has gone round a whole loop's chords.
+    static OUTLINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -304,33 +306,56 @@ fn spans(
     Ok(out)
 }
 
-/// Twice the area of the loop seen along `axis`.
-///
-/// `far` is how far out the points were whose place was rounded on its own.
-fn area(steps: &[Step], bows: &[Bow], axis: Vec3, far: f64) -> Bounds {
-    let mut points = Vec::with_capacity(2 * steps.len());
-    let mut sum = Bounds { lo: 0.0, hi: 0.0 };
-    for (step, bow) in steps.iter().zip(bows) {
-        match step {
-            Step::Corner(p) => points.push(*p),
-            Step::Span(span) => points.extend(span.ends()),
-            Step::Arc(ends, ..) => points.extend(ends),
+/// The loop with every step taken straight.
+struct Chords {
+    points: usize,
+    /// Twice its area seen along the axis.
+    area: f64,
+    /// The lengths the rounding in that grows with.
+    loose: f64,
+}
+
+impl Chords {
+    /// `far` is how far out the points were whose place was rounded on its own.
+    fn new(steps: &[Step], axis: Vec3, far: f64) -> Self {
+        #[cfg(test)]
+        OUTLINES.with(|count| count.set(count.get() + 1));
+        let mut points = Vec::with_capacity(2 * steps.len());
+        for step in steps {
+            match step {
+                Step::Corner(p) => points.push(*p),
+                Step::Span(span) => points.extend(span.ends()),
+                Step::Arc(ends, ..) => points.extend(ends),
+            }
         }
-        sum.lo += bow.held.lo;
-        sum.hi += bow.held.hi;
+        let (mut area, mut loose) = (0.0, 0.0);
+        for (&a, &b) in points.iter().zip(points.iter().cycle().skip(1)) {
+            let run = b - a;
+            area += a.cross(run).dot(axis);
+            loose += (a.length() + b.length() + far) * run.length();
+        }
+        Self {
+            points: points.len(),
+            area,
+            loose,
+        }
     }
-    let (mut chords, mut loose) = (0.0, 0.0);
-    for (&a, &b) in points.iter().zip(points.iter().cycle().skip(1)) {
-        let run = b - a;
-        chords += a.cross(run).dot(axis);
-        loose += (a.length() + b.length() + far) * run.length();
-    }
-    #[allow(clippy::cast_precision_loss)]
-    let grain = f64::EPSILON * (64 + points.len()) as f64;
-    let loose = loose * f64::EPSILON * 64.0 + (sum.lo.abs() + sum.hi.abs() + chords.abs()) * grain;
-    Bounds {
-        lo: sum.lo + chords - loose,
-        hi: sum.hi + chords + loose,
+
+    /// Twice the area of the loop itself, with what its spans and arcs add.
+    fn with(&self, bows: &[Bow]) -> Bounds {
+        let mut sum = Bounds { lo: 0.0, hi: 0.0 };
+        for bow in bows {
+            sum.lo += bow.held.lo;
+            sum.hi += bow.held.hi;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let grain = f64::EPSILON * (64 + self.points) as f64;
+        let loose = self.loose * f64::EPSILON * 64.0
+            + (sum.lo.abs() + sum.hi.abs() + self.area.abs()) * grain;
+        Bounds {
+            lo: sum.lo + self.area - loose,
+            hi: sum.hi + self.area + loose,
+        }
     }
 }
 
@@ -418,8 +443,10 @@ fn settle(mut steps: Vec<Step>, axis: Vec3, far: f64) -> Result<bool, TopologyEr
     };
     let mut bows: Vec<Bow> = steps.iter().map(bow).collect();
     let mut left = MIN_SPLITS.max(SPLITS_PER_SPAN * steps.len());
+    // Closer bounds leave the chords as they are; only halving moves them.
+    let mut chords = Chords::new(&steps, axis, far);
     loop {
-        let area = area(&steps, &bows, axis, far);
+        let area = chords.with(&bows);
         if area.lo > 0.0 {
             return Ok(false);
         }
@@ -464,6 +491,7 @@ fn settle(mut steps: Vec<Step>, axis: Vec3, far: f64) -> Result<bool, TopologyEr
                 }
             }
         }
+        chords = Chords::new(&steps, axis, far);
     }
 }
 
@@ -531,5 +559,48 @@ mod tests {
         let flat = [1.0; 4];
         assert_eq!(quartics(1e-5, flat, flat), 0);
         assert_eq!(quartics(1e-5, flat, even), 1);
+    }
+
+    /// A slot 1 wide and 2 000 long: a rational cubic on either side, then a
+    /// polyline of 4 096 edges. Only halving the cubics moves the outline, so
+    /// its thousands of straight edges are gone round once more for that, and
+    /// not again for every closer bound.
+    #[test]
+    fn straight_edges_are_gone_round_again_only_after_a_halving() {
+        let poles = [[0.0, 0.0], [250.0, -500.0], [750.0, 500.0], [1000.0, 0.0]];
+        let weights = [1.0, 0.25, 0.75, 1.0];
+        let side = |rise: f64| {
+            let cubic = [0, 1, 2, 3].map(|i| {
+                let [x, y] = poles[i];
+                (Vec3::new(x, y + rise, 0.0) * weights[i], weights[i])
+            });
+            let line = (0..=4096).map(move |k| {
+                let s = f64::from(k) / 4096.0;
+                let y = 50.0 * (std::f64::consts::PI * s).sin();
+                Vec3::new(1000.0 + 1000.0 * s, y + rise, 0.0)
+            });
+            (cubic.to_vec(), line.collect::<Vec<_>>())
+        };
+        let ((there, out), (mut back, home)) = (side(0.0), side(1.0));
+        back.reverse();
+        for clockwise in [false, true] {
+            let (mut nets, mut corners) = ([there.clone(), back.clone()], out.clone());
+            corners.extend(home.iter().rev());
+            if clockwise {
+                nets.reverse();
+                for net in &mut nets {
+                    net.reverse();
+                }
+                corners.reverse();
+            }
+            let [first, last] = nets.map(|net| Step::Span(Span(net)));
+            let mut steps = vec![first];
+            steps.extend(corners.into_iter().map(Step::Corner));
+            steps.push(last);
+            let before = (OUTLINES.get(), QUARTICS.get());
+            assert_eq!(settle(steps, Z, 0.0).unwrap(), clockwise);
+            let spent = (OUTLINES.get() - before.0, QUARTICS.get() - before.1);
+            assert_eq!(spent, (2, 6));
+        }
     }
 }
