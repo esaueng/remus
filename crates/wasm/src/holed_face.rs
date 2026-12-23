@@ -47,8 +47,7 @@
 //! of containment.
 //!
 //! Hole winding is deliberately NOT constrained: `extrude` detects inner-wire
-//! winding per wire (`remus_operations::winding::inner_wire_is_cw`) and
-//! builds correct side faces for either, so requiring CW here would reject
+//! winding per wire (`profile_wire_is_cw`) and builds correct side faces for either, so requiring CW here would reject
 //! input the kernel already handles.
 
 use crate::helpers::TryCollectVec;

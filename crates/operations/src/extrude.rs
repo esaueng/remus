@@ -340,41 +340,25 @@ pub fn split_closed_edge(
     Ok(edge_ids)
 }
 
-/// Sample points along a wire's oriented edges for winding detection.
+/// Whether a profile wire runs clockwise seen against `axis`.
 ///
-/// Walking only the wire vertices is unreliable for wires with fewer than
-/// three distinct vertices — notably a two-edge loop of one curved arc plus
-/// one closing line (a half-ellipse or half-circle), whose two endpoints are
-/// collinear and give the Newell normal zero signed area. Sampling the
-/// interior of each curved edge (via its trimmed domain) yields a
-/// non-degenerate polygon that captures the true winding, so the side-face
-/// outward-normal heuristic in [`side_face_surface`] orients correctly.
-fn winding_sample_points(
+/// Reads the qualified winding of the planar wire, including each trimmed
+/// knot span: sparse parameter samples can invert a nonuniform rational arc,
+/// and a loop of two curved edges has no winding in its vertices at all. A
+/// wire without a plane takes the proven sign of its area projected along the
+/// axis. Where neither is proven the sweep is refused.
+fn profile_wire_is_cw(
     topo: &Topology,
-    oriented: &[OrientedEdge],
-) -> Result<Vec<Point3>, crate::OperationsError> {
-    let mut pts = Vec::with_capacity(oriented.len() * 3);
-    for oe in oriented {
-        let edge = topo.edge(oe.edge())?;
-        let p_start = topo.vertex(edge.start())?.point();
-        let p_end = topo.vertex(edge.end())?.point();
-        let curve = edge.curve();
-        // Sample fractions along the natural edge direction. Reverse them
-        // when the edge is traversed backward so the polygon is walked in
-        // wire order. Lines add only their endpoint; curved edges add
-        // interior samples so the arc's bulge contributes signed area.
-        let fracs: &[f64] = match curve {
-            EdgeCurve::Line => &[0.0],
-            _ => &[0.0, 0.25, 0.5, 0.75],
-        };
-        let (d0, d1) = crate::authoritative_edge_domain(edge, "extrude profile-winding sampling")?;
-        for &f in fracs {
-            let f = if oe.is_forward() { f } else { 1.0 - f };
-            let t = d0 + (d1 - d0) * f;
-            pts.push(curve.evaluate_with_endpoints(t, p_start, p_end));
-        }
+    wire: WireId,
+    axis: Vec3,
+) -> Result<bool, crate::OperationsError> {
+    match remus_topology::builder::wire_plane(topo, wire) {
+        Ok((normal, _)) => Ok(normal.dot(axis) < 0.0),
+        Err(remus_topology::TopologyError::NotPlanar) => Ok(
+            remus_topology::builder::wire_is_clockwise(topo, wire, axis)?,
+        ),
+        Err(error) => Err(error.into()),
     }
-    Ok(pts)
 }
 
 fn validated_edge_tolerance(
@@ -495,9 +479,15 @@ fn extrude_wire_vertices_with(
     )?;
     let mut oriented = Vec::with_capacity(split.len());
     let mut source_edges = Vec::with_capacity(split.len());
-    for (edge, source) in split {
-        oriented.push(edge);
-        source_edges.push(source);
+    // The pieces of one closed edge come in its own direction. A wire that
+    // uses the edge against it walks them from the last to the first.
+    for pieces in split.chunk_by(|a, b| a.1 == b.1) {
+        let backward = pieces.len() > 1 && !pieces[0].0.is_forward();
+        for i in 0..pieces.len() {
+            let (edge, source) = pieces[if backward { pieces.len() - 1 - i } else { i }];
+            oriented.push(edge);
+            source_edges.push(source);
+        }
     }
     let mut original_verts = Vec::with_capacity(original_oriented.len());
     for oe in &original_oriented {
@@ -664,13 +654,10 @@ fn side_face_surface(
             |start, end| Ok(remus_geometry::convert::circle_to_nurbs(c, start, end)?),
         ),
         EdgeCurve::NurbsCurve(nc) if policy == SplinePolicy::Preserve => {
-            // S(u,v) = C(v) + u * offset. The surface normal is offset
-            // cross tangent, opposite the outward normal for an increasing
-            // CCW traversal. A secant may point against the local tangent.
-            let (a, b) = source_curve_domain(edge, "extrude spline wall")?;
-            let increasing = edge_use.is_forward() == (b > a);
+            let trim = source_curve_domain(edge, "extrude spline wall")?;
             let surface = ruled_nurbs_surface(nc, offset)?;
-            Ok((FaceSurface::Nurbs(surface), increasing != outer_is_cw))
+            let reversed = ruled_wall_is_reversed(edge_use, trim, outer_is_cw);
+            Ok((FaceSurface::Nurbs(surface), reversed))
         }
         EdgeCurve::NurbsCurve(nc) => {
             if let remus_geometry::convert::RecognizedCurve::Circle {
@@ -696,8 +683,9 @@ fn side_face_surface(
                     },
                 );
             }
+            let trim = source_curve_domain(edge, "extrude spline wall")?;
             let surface = ruled_nurbs_surface(nc, offset)?;
-            let reversed = nurbs_needs_reversal(&surface, p0, p1, offset, outer_is_cw);
+            let reversed = ruled_wall_is_reversed(edge_use, trim, outer_is_cw);
             Ok((FaceSurface::Nurbs(surface), reversed))
         }
         // An unbounded conic sweeps an exact surface of extrusion. Until
@@ -715,7 +703,7 @@ fn side_face_surface(
             let (lo, hi) = (t_start.min(t_end), t_start.max(t_end));
             let nc = open_conic_to_nurbs(c, lo, hi)?;
             let surface = ruled_nurbs_surface(&nc, offset)?;
-            let reversed = nurbs_needs_reversal(&surface, p0, p1, offset, outer_is_cw);
+            let reversed = ruled_wall_is_reversed(edge_use, (t_start, t_end), outer_is_cw);
             Ok((FaceSurface::Nurbs(surface), reversed))
         }
         EdgeCurve::Ellipse(ell) => {
@@ -737,7 +725,9 @@ fn side_face_surface(
                     }
                 })?;
             let surface = ruled_nurbs_surface(&nc, offset)?;
-            let reversed = nurbs_needs_reversal(&surface, p0, p1, offset, outer_is_cw);
+            // The converted arc runs from the start vertex to the end vertex
+            // whichever way the stored trim does.
+            let reversed = ruled_wall_is_reversed(edge_use, (0.0, 1.0), outer_is_cw);
             Ok((FaceSurface::Nurbs(surface), reversed))
         }
     }
@@ -780,13 +770,9 @@ fn circular_side(
     let (start, end) = source_curve_domain(topo.edge(edge_use.edge())?, "extrude circular side")?;
     let rim = make_rim(start, end)?;
     let wall = ruled_nurbs_surface(&rim, offset)?;
-    // The equal weight rows give S(u,v) = rim(v) + u * offset. Its
-    // du × dv opposes tangent × offset for a forward CCW use. Either
-    // reversal (edge use or material side) toggles that sign.
-    Ok((
-        FaceSurface::Nurbs(wall),
-        edge_use.is_forward() != outer_is_cw,
-    ))
+    // The rim runs from the start vertex to the end vertex.
+    let reversed = ruled_wall_is_reversed(edge_use, (0.0, 1.0), outer_is_cw);
+    Ok((FaceSurface::Nurbs(wall), reversed))
 }
 
 /// The point and traversal tangent at the middle of an edge's parameter
@@ -811,54 +797,19 @@ fn traced_span_frame(
     Ok((point, tangent))
 }
 
-/// Check if the ruled NURBS surface's native normal disagrees with the
-/// expected outward direction for this side face.
-fn nurbs_needs_reversal(
-    surface: &NurbsSurface,
-    p0: Point3,
-    p1: Point3,
-    offset: Vec3,
-    outer_is_cw: bool,
-) -> bool {
-    let (u_lo, u_hi) = surface.domain_u();
-    let (v_lo, v_hi) = surface.domain_v();
-    let u_mid = 0.5 * (u_lo + u_hi);
-    let v_mid = 0.5 * (v_lo + v_hi);
-    let Ok(native) = surface.normal(u_mid, v_mid) else {
-        return false;
-    };
-
-    // For an open arc the original "edge_dir.cross(offset)" formula gives the
-    // expected outward direction. For a closed loop p0 == p1 — edge_dir
-    // collapses to zero, the cross product is zero, and the dot test below
-    // becomes useless (always false). Sample the bottom curve at a second
-    // point and use the secant as the local edge direction instead, so
-    // closed ellipse / NURBS-circle extrusions get the correct outward
-    // orientation.
-    let edge_dir = p1 - p0;
-    let edge_dir = if edge_dir.length_squared() > 1e-20 {
-        edge_dir
-    } else {
-        // Sample two points on the bottom curve a short parameter apart
-        // and take their difference as the tangent direction.
-        let v_next = if v_mid + 0.01 * (v_hi - v_lo) < v_hi {
-            v_mid + 0.01 * (v_hi - v_lo)
-        } else {
-            v_mid - 0.01 * (v_hi - v_lo)
-        };
-        let p_mid = surface.evaluate(u_lo, v_mid);
-        let p_next = surface.evaluate(u_lo, v_next);
-        p_next - p_mid
-    };
-    let expected = if outer_is_cw {
-        offset.cross(edge_dir)
-    } else {
-        edge_dir.cross(offset)
-    };
-    if expected.length_squared() < 1e-20 {
-        return false;
-    }
-    native.dot(expected) < 0.0
+/// Whether a ruled wall's native normal points into the material.
+///
+/// The wall is `S(u,v) = C(v) + u * offset`, so its native normal is
+/// `offset x C'(v)` at every point. The outward normal of a counter-clockwise
+/// traversal is `C' x offset` along the traversal: the native normal opposes
+/// it where the wire runs with increasing `v`. Reversing the traversal or the
+/// material side flips that once each. No point of the curve is read, so an
+/// edge may turn any way between its ends, and its chord may vanish.
+///
+/// `trim` is the parameter of the ruled curve at the edge's start and end
+/// vertices.
+fn ruled_wall_is_reversed(edge_use: OrientedEdge, trim: (f64, f64), outer_is_cw: bool) -> bool {
+    (edge_use.is_forward() == (trim.1 > trim.0)) != outer_is_cw
 }
 
 /// Build a ruled NURBS surface by linearly interpolating between a bottom
@@ -1319,18 +1270,8 @@ fn extrude_with_policy(
 
     // Detect CW-wound outer wire (e.g. from brepjs polygon approximations).
     // CW winding makes `edge_dir.cross(offset)` point inward instead of outward;
-    // the side-face surface builder uses this to flip side normals. Reuse
-    // the qualified planar-wire winding, including each trimmed knot span;
-    // sparse parameter samples can invert a nonuniform rational arc. General
-    // nonplanar profiles keep their existing winding adapter.
-    let outer_is_cw = match remus_topology::builder::wire_plane(topo, input_wire_id) {
-        Ok((normal, _)) => normal.dot(winding_axis) < 0.0,
-        Err(remus_topology::TopologyError::NotPlanar) => {
-            let points = winding_sample_points(topo, input_oriented)?;
-            crate::winding::is_cw_winding(&points, &offset)
-        }
-        Err(error) => return Err(error.into()),
-    };
+    // the side-face surface builder uses this to flip side normals.
+    let outer_is_cw = profile_wire_is_cw(topo, input_wire_id, winding_axis)?;
 
     // Orient the cap-deriving normal by the extrusion direction, NOT the wire
     // winding. The two caps are at the input plane F and the swept plane F+offset;
@@ -1497,13 +1438,7 @@ fn extrude_with_policy(
         // CW (negative signed area) is the standard B-Rep hole convention;
         // CCW (positive signed area) occurs when callers use math-convention
         // circle generation.  We support both.
-        let is_cw = match remus_topology::builder::wire_plane(topo, inner_wire_id) {
-            Ok((normal, _)) => normal.dot(winding_axis) < 0.0,
-            Err(remus_topology::TopologyError::NotPlanar) => {
-                crate::winding::inner_wire_is_cw(&iwd.positions, &offset)
-            }
-            Err(error) => return Err(error.into()),
-        };
+        let is_cw = profile_wire_is_cw(topo, inner_wire_id, winding_axis)?;
 
         for i in 0..iw_n {
             let next = (i + 1) % iw_n;

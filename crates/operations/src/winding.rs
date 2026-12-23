@@ -14,10 +14,6 @@ use remus_math::vec::{Point3, Vec3};
 
 /// Dot-product threshold for winding classification in Newell-normal-based
 /// functions (`is_cw_winding`, `ensure_ccw_profiles`).
-///
-/// `inner_wire_is_cw` intentionally uses the larger `f64::EPSILON` threshold
-/// instead, because its fan-decomposed signed area has different magnitude
-/// characteristics than a Newell-normal dot product.
 const WINDING_DOT_TOL: f64 = 1e-30;
 
 /// Compute the Newell normal of a polygon.
@@ -77,32 +73,6 @@ pub fn ensure_ccw_positions(positions: &mut [Point3], reference_dir: Vec3) -> bo
     } else {
         false
     }
-}
-
-/// Determine if a polygon (inner wire) is CW when viewed from the
-/// extrusion direction.
-///
-/// Uses the signed area projected onto the extrusion axis: negative = CW,
-/// positive = CCW. This generalizes to non-axis-aligned extrusions.
-/// When the projected area is near-zero (polygon nearly perpendicular to
-/// the extrusion axis), returns `false` (not CW). Only the degenerate
-/// case (fewer than 3 vertices) defaults to CW.
-pub fn inner_wire_is_cw(positions: &[Point3], offset: &Vec3) -> bool {
-    if positions.len() < 3 {
-        return true; // degenerate — default to CW
-    }
-    let axis = offset.normalize().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
-    let p0 = positions[0];
-    let mut signed_area_2 = 0.0;
-    for i in 1..positions.len() - 1 {
-        let a = positions[i] - p0;
-        let b = positions[i + 1] - p0;
-        signed_area_2 += a.cross(b).dot(axis);
-    }
-    // When |signed_area_2| is below the floating-point noise floor, the polygon
-    // is nearly perpendicular to the extrusion axis and winding cannot be
-    // determined — treat as not-CW.
-    signed_area_2 < -f64::EPSILON
 }
 
 /// Reverse all profiles if they wind CW relative to the stacking direction.
@@ -215,52 +185,6 @@ mod tests {
         let up = Vec3::new(0.0, 0.0, 1.0);
         let reversed = ensure_ccw_positions(&mut ccw, up);
         assert!(!reversed);
-    }
-
-    // ── inner_wire_is_cw tests ──
-
-    #[test]
-    fn inner_wire_cw_detected() {
-        // CW square on XY plane, extrusion along +Z
-        let cw = vec![
-            Point3::new(0.0, 0.0, 0.0),
-            Point3::new(0.0, 1.0, 0.0),
-            Point3::new(1.0, 1.0, 0.0),
-            Point3::new(1.0, 0.0, 0.0),
-        ];
-        assert!(inner_wire_is_cw(&cw, &Vec3::new(0.0, 0.0, 1.0)));
-    }
-
-    #[test]
-    fn inner_wire_ccw_detected() {
-        // CCW square on XY plane, extrusion along +Z
-        let ccw = vec![
-            Point3::new(0.0, 0.0, 0.0),
-            Point3::new(1.0, 0.0, 0.0),
-            Point3::new(1.0, 1.0, 0.0),
-            Point3::new(0.0, 1.0, 0.0),
-        ];
-        assert!(!inner_wire_is_cw(&ccw, &Vec3::new(0.0, 0.0, 1.0)));
-    }
-
-    #[test]
-    fn inner_wire_degenerate_defaults_cw() {
-        // Fewer than 3 vertices — should default to CW
-        let degen = vec![Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0)];
-        assert!(inner_wire_is_cw(&degen, &Vec3::new(0.0, 0.0, 1.0)));
-    }
-
-    #[test]
-    fn inner_wire_cw_on_xz_plane_detected() {
-        // Square on XZ plane viewed from +Y: Newell normal is −Y, so the
-        // polygon is CW relative to the +Y extrusion axis (signed_area_2 ≈ −2.0).
-        let sq = vec![
-            Point3::new(0.0, 0.0, 0.0),
-            Point3::new(1.0, 0.0, 0.0),
-            Point3::new(1.0, 0.0, 1.0),
-            Point3::new(0.0, 0.0, 1.0),
-        ];
-        assert!(inner_wire_is_cw(&sq, &Vec3::new(0.0, 1.0, 0.0)));
     }
 
     // ── ensure_ccw_profiles tests ──
