@@ -6,6 +6,7 @@
 //! sixteen chords an arc cut off ten times the strip, and one side of it cut in
 //! two turned the sign over.
 
+use remus_math::nurbs::basis::{basis_funs_into, find_span};
 use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::quadrature::gauss_kronrod_points;
 use remus_math::tolerance::Tolerance;
@@ -104,7 +105,7 @@ struct Sum {
     /// How far out the numbers reach that the points come from.
     reach: f64,
     doubt: f64,
-    /// How many spans of splines were read in halves.
+    /// How many times spans of splines were halved.
     halvings: usize,
 }
 
@@ -169,10 +170,6 @@ impl Sum {
     }
 
     /// The spans of a spline from `t0` to `t1`; its length there.
-    ///
-    /// A span the rule does not read to the loop's own tolerance, or as far as
-    /// its numbers tell, is read in halves: weights far apart crowd most of an
-    /// arc into a little of its parameter.
     fn along_spline(&mut self, spline: &NurbsCurve, t0: f64, t1: f64) -> f64 {
         let (low, high) = (t0.min(t1), t0.max(t1));
         let mut stops = vec![low];
@@ -185,16 +182,34 @@ impl Sum {
         if t0 > t1 {
             stops.reverse();
         }
+        stops
+            .windows(2)
+            .map(|span| self.along_span(spline, span[0], span[1]))
+            .sum()
+    }
+
+    /// One span of a spline from `t0` to `t1`; its length there.
+    ///
+    /// Weights far apart crowd most of an arc into a little of its parameter,
+    /// where the rule may have no point at all and its two readings agree on
+    /// what they both miss. So a part is read where its weights are even and
+    /// its readings agree to the loop's own tolerance, or as far as its
+    /// numbers tell, and in halves elsewhere. A part whose weights are still
+    /// uneven after all halvings counts for its chord, and may be off by as
+    /// much as anything between its poles.
+    fn along_span(&mut self, spline: &NurbsCurve, t0: f64, t1: f64) -> f64 {
+        let mut weighed = Weighed::of(spline, 0.5 * (t0 + t1));
         let rule = gauss_kronrod_points(7);
-        let spans = stops.windows(2).rev();
-        let mut left: Vec<_> = spans.map(|span| (span[0], span[1])).collect();
+        let mut left = vec![(t0, t1)];
         let most = self.halvings + MOST_HALVINGS;
         let mut length = 0.0;
         while let Some((start, end)) = left.pop() {
             let (half, middle) = (0.5 * (end - start), 0.5 * (start + end));
+            let nodes = rule.kronrod.iter().map(|node| half.mul_add(node.x, middle));
+            let even = weighed.even_at(nodes.chain([start, end]));
             let from = spline.evaluate(start) - ORIGIN;
             let (mut fine, mut coarse, mut run) = (NOTHING, NOTHING, 0.0);
-            for (k, node) in rule.kronrod.iter().enumerate() {
+            for (k, node) in rule.kronrod.iter().enumerate().filter(|_| even) {
                 let [at, along, _] = spline.derivatives2(half.mul_add(node.x, middle));
                 let swept = (at - from).cross(along) * half;
                 fine += swept * node.w;
@@ -203,12 +218,19 @@ impl Sum {
                 }
                 run += along.length() * half.abs() * node.w;
             }
-            let doubt = 0.5 * (fine - coarse).length();
-            if doubt > self.slack(from.length()) * run && self.halvings < most {
+            let mut doubt = 0.5 * (fine - coarse).length();
+            run = run.min(weighed.longest);
+            let read = even && doubt <= self.slack(from.length()) * run;
+            let divides = (middle - start).abs().min((end - middle).abs()) > 0.0;
+            if !read && divides && self.halvings < most {
                 self.halvings += 1;
                 left.push((middle, end));
                 left.push((start, middle));
                 continue;
+            }
+            if !even {
+                run = weighed.longest;
+                doubt = 0.5 * run * run;
             }
             self.go_to(spline.evaluate(end));
             self.twice += fine;
@@ -232,9 +254,81 @@ impl Sum {
     }
 }
 
-/// How many spans of one spline are halved at most to read its area. An arc
+/// How often one span of a spline is halved at most to read its area. An arc
 /// whose ends weigh a hundred million to one needs 14.
 const MOST_HALVINGS: usize = 64;
+
+/// One knot span of a spline, for what its weights do there.
+struct Weighed<'a> {
+    spline: &'a NurbsCurve,
+    span: usize,
+    /// Whether its weights are even enough all along.
+    even: bool,
+    /// No less than its length: the span lies between its poles, and is no
+    /// longer than the way along them.
+    longest: f64,
+    basis: Vec<f64>,
+}
+
+impl<'a> Weighed<'a> {
+    /// The span `middle` lies in.
+    fn of(spline: &'a NurbsCurve, middle: f64) -> Self {
+        let degree = spline.degree();
+        let span = find_span(
+            spline.control_points().len(),
+            degree,
+            middle,
+            spline.knots(),
+        );
+        let mut weighed = Self {
+            spline,
+            span,
+            even: false,
+            longest: f64::INFINITY,
+            basis: vec![0.0; degree + 1],
+        };
+        let weights = weighed.weights();
+        weighed.even = weighed.are_even(weights.iter().copied());
+        if weights.iter().all(|&weight| weight > 0.0) {
+            let poles = spline.control_points()[span - degree..=span].windows(2);
+            weighed.longest = poles.map(|pair| (pair[1] - pair[0]).length()).sum();
+        }
+        weighed
+    }
+
+    fn weights(&self) -> &'a [f64] {
+        &self.spline.weights()[self.span - self.spline.degree()..=self.span]
+    }
+
+    /// Whether weights are within a factor of four a degree of each other.
+    ///
+    /// Halving how far a point is from either end of a span at most doubles or
+    /// halves the weight there for each degree. So what the rule's points show
+    /// holds between them, and of a span's halves only those by its ends stay
+    /// uneven.
+    fn are_even(&self, weights: impl Iterator<Item = f64>) -> bool {
+        let (low, high) = weights.fold((f64::INFINITY, 0.0_f64), |(low, high), weight| {
+            (low.min(weight), high.max(weight))
+        });
+        let degree = i32::try_from(self.spline.degree()).unwrap_or(i32::MAX);
+        low > 0.0 && high / low <= 4.0_f64.powi(degree)
+    }
+
+    /// Whether the weight the spline divides by is even over `at`.
+    fn even_at(&mut self, at: impl Iterator<Item = f64>) -> bool {
+        if self.even {
+            return true;
+        }
+        let (degree, knots, weights) = (self.spline.degree(), self.spline.knots(), self.weights());
+        let mut basis = std::mem::take(&mut self.basis);
+        let even = self.are_even(at.map(|t| {
+            basis_funs_into(self.span, t, degree, knots, &mut basis);
+            basis.iter().zip(weights).map(|(b, w)| b * w).sum()
+        }));
+        self.basis = basis;
+        even
+    }
+}
 
 const ORIGIN: Point3 = Point3::new(0.0, 0.0, 0.0);
 const NOTHING: Vec3 = Vec3::new(0.0, 0.0, 0.0);
@@ -473,19 +567,23 @@ mod tests {
         }
     }
 
-    /// The quadratic of a circle's arc whose end weighs `heavy` times its start:
-    /// the same points, crowded towards one end of its parameter.
-    fn heavy_arc(radius: f64, from: f64, to: f64, heavy: f64) -> EdgeCurve {
-        let half = 0.5 * (to - from);
+    /// The quadratic spline of a circle's arc in `spans` equal spans whose ends
+    /// weigh 1 and `heavy` in turn: the same points, crowded towards one end of
+    /// each span's parameter.
+    fn heavy_arc(radius: f64, [from, to]: [f64; 2], heavy: f64, spans: u32) -> NurbsCurve {
+        let half = 0.5 * (to - from) / f64::from(spans);
         let at = |turn: f64, r: f64| Point3::new(r * turn.cos(), r * turn.sin(), 0.0);
-        let poles = vec![
-            at(from, radius),
-            at(from + half, radius / half.cos()),
-            at(to, radius),
-        ];
-        let weights = vec![1.0, heavy.sqrt() * half.cos(), heavy];
-        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
-        EdgeCurve::NurbsCurve(NurbsCurve::new(2, knots, poles, weights).unwrap())
+        let (mut poles, mut weights) = (vec![at(from, radius)], vec![1.0]);
+        let mut knots = vec![0.0; 3];
+        for k in 0..spans {
+            let middle = f64::from(2 * k + 1).mul_add(half, from);
+            poles.extend([at(middle, radius / half.cos()), at(middle + half, radius)]);
+            let end = if k % 2 == 0 { heavy } else { 1.0 };
+            weights.extend([heavy.sqrt() * half.cos(), end]);
+            knots.extend([f64::from(k + 1) / f64::from(spans); 2]);
+        }
+        knots.push(1.0);
+        NurbsCurve::new(2, knots, poles, weights).unwrap()
     }
 
     /// A strip between two such arcs keeps its area and its side, however much
@@ -495,21 +593,56 @@ mod tests {
         let (inner, outer) = (999.6, 1000.0);
         let [from, split, to] = [-90.0_f64, 80.0, 90.0].map(f64::to_radians);
         let want = 0.5 * (to - from) * (outer * outer - inner * inner);
-        for heavy in [1.0, 16.0, 1.0 / 16.0, 1e4, 1e8] {
+        let heavies = [1.0, 16.0, 1.0 / 16.0, 1e4, 1e8, 1e-8, 1e14];
+        for (heavy, spans) in heavies.into_iter().flat_map(|w| [(w, 1), (w, 8), (w, 41)]) {
+            let arc = |r, ends| EdgeCurve::NurbsCurve(heavy_arc(r, ends, heavy, spans));
             let curves = [
-                (heavy_arc(outer, from, split, heavy), 0.0, 1.0),
-                (heavy_arc(outer, split, to, heavy), 0.0, 1.0),
-                (heavy_arc(inner, split, to, heavy), 1.0, 0.0),
-                (heavy_arc(inner, from, split, heavy), 1.0, 0.0),
+                (arc(outer, [from, split]), 0.0, 1.0),
+                (arc(outer, [split, to]), 0.0, 1.0),
+                (arc(inner, [split, to]), 1.0, 0.0),
+                (arc(inner, [from, split]), 1.0, 0.0),
             ];
             for back in [false, true] {
                 let mut topo = Topology::new();
                 let wire = looped(&mut topo, &curves, back);
                 let area = loop_area(&topo, wire).unwrap().unwrap();
                 let along = area.vector.dot(UP) * if back { -1.0 } else { 1.0 };
-                assert!((along - want).abs() < 1e-3, "{heavy}: {along} for {want}");
-                assert!(area.doubt < 1e-2, "{heavy}: {}", area.doubt);
-                assert_eq!(area.turns_left_about(UP), Some(!back), "{heavy}");
+                let what = format!("{spans} spans to {heavy}");
+                assert!((along - want).abs() < 1e-3, "{what}: {along} for {want}");
+                assert!(area.doubt < 1e-2, "{what}: {}", area.doubt);
+                assert_eq!(area.turns_left_about(UP), Some(!back), "{what}");
+            }
+        }
+    }
+
+    /// An arc whose middle pole outweighs its ends runs nearly along its poles,
+    /// all of it within a sliver of its parameter by either end. It is read as
+    /// that, or not at all: never as the chord its points seem to lie on.
+    #[test]
+    fn an_arc_too_crowded_to_read_tells_nothing() {
+        let [left, right] = [-1.0, 1.0].map(|x| Point3::new(x, 0.0, 0.0));
+        let poles = vec![left, Point3::new(0.0, -1.0, 0.0), right];
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let over = Circle3D::new(ORIGIN, UP, 1.0).unwrap();
+        for heavy in [2.0_f64, 1e3, 1e6, 1e8, 1e20, 1e100, 1e300] {
+            let weights = vec![1.0, heavy, 1.0];
+            let arc = NurbsCurve::new(2, knots.clone(), poles.clone(), weights).unwrap();
+            for back in [false, true] {
+                let curves = [
+                    (EdgeCurve::NurbsCurve(arc.clone()), 0.0, 1.0),
+                    (EdgeCurve::Circle(over.clone()), 0.0, PI),
+                ];
+                let mut topo = Topology::new();
+                let wire = looped(&mut topo, &curves, back);
+                let area = loop_area(&topo, wire).unwrap().unwrap();
+                let along = area.vector.dot(UP) * if back { -1.0 } else { 1.0 };
+                // What a hyperbola's arc cuts off its triangle of area 1.
+                let share = heavy.acosh() / heavy.mul_add(heavy, -1.0).sqrt();
+                let below = (1.0 - share / heavy) / (1.0 - heavy.recip().powi(2));
+                let off = (along - 0.5 * PI - below).abs();
+                assert!(off <= area.doubt, "{heavy}: {off} {}", area.doubt);
+                let told = area.turns_left_about(UP);
+                assert_eq!(told, (heavy < 1e9).then_some(!back), "{heavy}");
             }
         }
     }
@@ -521,10 +654,9 @@ mod tests {
         let [from, to] = [-1.2_f64, 1.0];
         let far = Vec3::new(2e10, -1.46e10, 3.4e9);
         for reach in [0.0, 1e-4, 1e-2, 1.0] {
-            for (heavy, most) in [(1.0, 1), (16.0, 4), (1e8, 16)] {
-                let EdgeCurve::NurbsCurve(arc) = heavy_arc(1000.0, from, to, heavy) else {
-                    unreachable!()
-                };
+            let heavies = [(1.0, 1), (16.0, 4), (1e8, 16)];
+            for ((heavy, most), spans) in heavies.into_iter().flat_map(|w| [(w, 1), (w, 40)]) {
+                let arc = heavy_arc(1000.0, [from, to], heavy, spans);
                 let poles = arc.control_points().iter().map(|p| *p + far * reach);
                 let arc = NurbsCurve::new(
                     2,
@@ -536,7 +668,12 @@ mod tests {
                 let mut sum = Sum::new();
                 sum.go_to(arc.evaluate(0.0));
                 sum.along_spline(&arc, 0.0, 1.0);
-                assert!(sum.halvings <= most, "{reach}, {heavy}: {}", sum.halvings);
+                let what = format!("{reach}, {spans} spans to {heavy}");
+                assert!(
+                    sum.halvings <= most * spans as usize,
+                    "{what}: {}",
+                    sum.halvings
+                );
             }
         }
     }
