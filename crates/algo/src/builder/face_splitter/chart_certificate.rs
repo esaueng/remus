@@ -1178,9 +1178,56 @@ fn usable(
 /// A piece's spans and how its curve ends miss its nodes.
 struct PieceSpans {
     spans: Vec<Span>,
-    /// Chart distance from the curve's start (end) to node_a (node_b).
+    /// Chart distance from the curve's start (end) to node_a (node_b), or the
+    /// furthest the stretch left out there comes from it.
     d_a: f64,
     d_b: f64,
+    /// Points whose hull holds what was left out at node_a (node_b).
+    cut: [Vec<Point2>; 2],
+}
+
+/// The share of the distance a curve may end from its node that a span at the
+/// piece's end may stay within to be left out, as part of that miss.
+///
+/// A piece may end just past a knot, where another curve met it to rounding:
+/// that other curve then ends as near the knot as the node, and no refinement
+/// tells it from the two spans the knot parts.
+const LEFT_OUT_SHARE: f64 = 0.05;
+
+/// Leave out the spans at one end of a piece that stay within `reach` of their
+/// node, as long as `least` spans are left. Answers how far the piece strays
+/// from the node there, and points whose hull holds what was left out.
+fn leave_out_end(
+    spans: &mut Vec<Span>,
+    at_start: bool,
+    node: Point2,
+    reach: f64,
+    least: usize,
+) -> (f64, Vec<Point2>) {
+    let mut cut = Vec::new();
+    let end = if at_start {
+        spans.first().map(|span| span.s)
+    } else {
+        spans.last().map(|span| span.e)
+    };
+    let mut miss = end.map_or(0.0, |end| (end - node).length());
+    while spans.len() > least {
+        let k = if at_start { 0 } else { spans.len() - 1 };
+        let Some(hull) = quad(spans[k].s, spans[k].e, spans[k].cone) else {
+            break;
+        };
+        let far = hull
+            .iter()
+            .map(|p| (*p - node).length())
+            .fold(miss, f64::max);
+        if far.partial_cmp(&reach) != Some(Ordering::Less) {
+            break;
+        }
+        miss = far;
+        cut.extend(hull);
+        spans.remove(k);
+    }
+    (miss, cut)
 }
 
 /// Settings of one certificate.
@@ -1293,9 +1340,11 @@ impl Ctx<'_> {
         let (a, b) = self.poly_ends(i, k);
         if k == 0 {
             pts.push(a);
+            pts.extend_from_slice(&self.pieces[i].cut[0]);
         }
         if k == self.last(i) {
             pts.push(b);
+            pts.extend_from_slice(&self.pieces[i].cut[1]);
         }
         Some(convex_hull(pts))
     }
@@ -1453,7 +1502,6 @@ fn certify_with_pair_budget(
         let na = nodes[e.node_a].uv;
         let nb = nodes[e.node_b].uv;
         let start = map.unwrap_near(map.chart_raw(geoms[0].0.start())?, na);
-        let d_a = (start - na).length();
         let mut spans = Vec::with_capacity(geoms.len());
         let mut cur = start;
         for (g, depth, cone) in geoms {
@@ -1467,7 +1515,10 @@ fn certify_with_pair_budget(
             });
             cur = end;
         }
-        let d_b = (cur - nb).length();
+        let least = if e.node_a == e.node_b { 3 } else { 1 };
+        let reach = LEFT_OUT_SHARE * cfg.mismatch_cap;
+        let (d_a, cut_a) = leave_out_end(&mut spans, true, na, reach, least);
+        let (d_b, cut_b) = leave_out_end(&mut spans, false, nb, reach, least);
         if !(d_a <= cfg.mismatch_cap && d_b <= cfg.mismatch_cap) {
             log::debug!("chart_certificate: curve ends miss their nodes");
             decline!();
@@ -1476,7 +1527,12 @@ fn certify_with_pair_budget(
         if total > MAX_SPANS {
             decline!();
         }
-        pieces.push(PieceSpans { spans, d_a, d_b });
+        pieces.push(PieceSpans {
+            spans,
+            d_a,
+            d_b,
+            cut: [cut_a, cut_b],
+        });
     }
     if total > MAX_SPANS {
         decline!();
