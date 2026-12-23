@@ -17,6 +17,7 @@ use remus_geometry::extrema::segment_segment_distance;
 use remus_math::fma::FusedMulAdd;
 use remus_math::nurbs::basis::{basis_funs, find_span};
 use remus_math::tolerance::Tolerance;
+use remus_math::vec::Vec3;
 use remus_topology::edge::EdgeCurve;
 
 /// The carrier's period along each parameter it is closed in, and what the
@@ -31,18 +32,35 @@ pub(super) struct ClosedCarrier {
 /// Where an edge ends apart from where the next one starts, and the vertex
 /// between them bridges that by its tolerance.
 struct Gap {
-    ends: [Point3; 2],
+    /// The wire, the outer one first, how many edges it has, and the one that
+    /// starts there.
+    wire: usize,
+    edges: usize,
+    next: usize,
+    /// Where the one edge ends and the other starts, and which way the
+    /// boundary runs there.
+    ends: [(Point3, Vec3); 2],
     vertex: Point3,
     stated: f64,
 }
 
 impl Gap {
-    /// Whether the boundary may pass through `point` there.
+    /// Whether the vertex stands for `point`, and for both ends as well.
     fn holds(&self, point: Point3) -> bool {
-        let [end, start] = self.ends;
-        [end, start, self.vertex]
+        let within = |p: Point3, reach: f64| (p - self.vertex).length() <= reach;
+        within(point, self.stated) && self.ends.iter().all(|e| within(e.0, self.stated + SLACK))
+    }
+
+    /// Whether both edges run straight for `point`, the one towards it and
+    /// the other from it. A corner beside a pole has an edge that passes it.
+    fn heads_for(&self, point: Point3) -> bool {
+        let [(end, into), (start, from)] = self.ends;
+        [(point - end, into), (start - point, from)]
             .iter()
-            .all(|&p| (p - point).length() <= self.stated)
+            .all(|&(way, run)| {
+                let near = way.length() <= SLACK;
+                near || way.dot(run) >= 0.8 * way.length() * run.length() && run.length() > 0.0
+            })
     }
 }
 
@@ -85,9 +103,10 @@ pub(super) fn closed_carrier(
     }
     let mut stated = Tolerance::new().linear;
     let mut gaps = Vec::new();
-    for &wire in std::iter::once(&face.outer_wire()).chain(face.inner_wires()) {
-        let uses = topo.wire(wire)?.edges();
-        // Each use's start, its end, and the vertex it ends at.
+    let wires = std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied());
+    for (wire, id) in wires.enumerate() {
+        let uses = topo.wire(id)?.edges();
+        // Each use's ends, and the vertex it ends at.
         let mut runs = Vec::with_capacity(uses.len());
         for oriented in uses {
             let edge = topo.edge(oriented.edge())?;
@@ -106,20 +125,38 @@ pub(super) fn closed_carrier(
             stated = stated.max(edge.tolerance().unwrap_or(0.0));
             let [start, end] = [topo.vertex(edge.start())?, topo.vertex(edge.end())?];
             stated = stated.max(start.tolerance()).max(end.tolerance());
-            let ends = [a, b].map(|t| {
-                let curve = edge.curve();
-                curve.evaluate_with_endpoints(t, start.point(), end.point())
-            });
-            runs.push(if oriented.is_forward() {
-                (ends, end)
+            // The way the boundary runs at a parameter, up it or down.
+            let along = if oriented.is_forward() == (a <= b) {
+                1.0
             } else {
-                ([ends[1], ends[0]], start)
+                -1.0
+            };
+            let ends = [a, b].map(|t| {
+                let (curve, p, q) = (edge.curve(), start.point(), end.point());
+                let run = curve.tangent_with_endpoints(t, p, q) * along;
+                (curve.evaluate_with_endpoints(t, p, q), run)
             });
+            let [mut first, mut last] = ends;
+            let (mut from, mut to) = (start, end);
+            if !oriented.is_forward() {
+                (first, last, from, to) = (last, first, to, from);
+            }
+            // A curve may be stored against its vertices. The sampler walks
+            // it from the end nearest to where the boundary comes from.
+            let off = |p: Point3| (p - from.point()).length_squared();
+            if edge.start() != edge.end() && off(first.0) > off(last.0) {
+                (first, last) = ((last.0, -last.1), (first.0, -first.1));
+            }
+            runs.push(([first, last], to));
         }
         for (i, &([_, end], vertex)) in runs.iter().enumerate() {
-            let ([start, _], _) = runs[(i + 1) % runs.len()];
-            if (start - end).length() > SLACK {
+            let next = (i + 1) % runs.len();
+            let ([start, _], _) = runs[next];
+            if (start.0 - end.0).length() > SLACK {
                 gaps.push(Gap {
+                    wire,
+                    edges: runs.len(),
+                    next,
                     ends: [end, start],
                     vertex: vertex.point(),
                     stated: vertex.tolerance(),
@@ -514,6 +551,27 @@ impl InsideSpans {
     }
 }
 
+/// A corner of a wire's outline.
+struct Corner<'a> {
+    at: Chart,
+    /// Whether an edge starts there, or stops short of the next one.
+    starts: bool,
+    /// Whether the outline runs on along a side of the carrier.
+    straight: bool,
+    /// The gap it is on the near side of.
+    gap: Option<&'a Gap>,
+}
+
+/// Where a loop that stops short of every pole comes to one.
+enum Tip {
+    /// At the pole at `at` of `axis`, over the gap after corner `last`.
+    At { axis: usize, at: f64, last: usize },
+    /// At none: it is whole as it stands.
+    Nowhere,
+    /// At one, but no single gap can be where.
+    Untold,
+}
+
 /// Which way round a closed carrier a boundary runs from one sample to the
 /// next.
 ///
@@ -528,6 +586,7 @@ struct Rounds<'a> {
     period: [Option<f64>; 2],
     domain: UvBounds,
     gaps: &'a [Gap],
+    project: &'a dyn Fn(Point3) -> Chart,
     between: Between<'a>,
     lines: [[std::cell::OnceCell<Option<AcrossLine>>; ACROSS.len()]; 2],
     /// Points read between samples so far.
@@ -539,6 +598,7 @@ impl<'a> Rounds<'a> {
         surface: &'a NurbsSurface,
         carrier: &'a ClosedCarrier,
         domain: UvBounds,
+        project: &'a dyn Fn(Point3) -> Chart,
         between: Between<'a>,
     ) -> Self {
         Self {
@@ -546,6 +606,7 @@ impl<'a> Rounds<'a> {
             period: carrier.period,
             domain,
             gaps: &carrier.gaps,
+            project,
             between,
             lines: std::array::from_fn(|_| std::array::from_fn(|_| std::cell::OnceCell::new())),
             spent: std::cell::Cell::new(0),
@@ -589,6 +650,84 @@ impl<'a> Rounds<'a> {
         Some(halves[0] + halves[1])
     }
 
+    /// The corners of a sampled wire, with the end of every edge that stops
+    /// short of the next one put in before the sample that one starts at.
+    fn corners(
+        &self,
+        wire: usize,
+        samples: &[Chart],
+        junctions: &[usize],
+        sides: &[usize],
+    ) -> Vec<Corner<'a>> {
+        let marked = |at: &[usize]| {
+            let mut marks = vec![false; samples.len()];
+            for &i in at {
+                if let Some(mark) = marks.get_mut(i) {
+                    *mark = true;
+                }
+            }
+            marks
+        };
+        let (starts, straight) = (marked(junctions), marked(sides));
+        let mut gaps = vec![None; samples.len()];
+        for gap in self.gaps.iter().filter(|gap| gap.wire == wire) {
+            // The sampler marks one start for each edge, in their order.
+            let start = junctions.get(gap.next).copied();
+            let start = start.filter(|&i| gap.edges == junctions.len() && i < samples.len());
+            if let Some(i) = start {
+                let stands = self.surface.evaluate(samples[i].0, samples[i].1);
+                if (stands - gap.ends[1].0).length() <= gap.stated.max(SLACK) {
+                    gaps[i] = Some(gap);
+                }
+            }
+        }
+        let mut corners = Vec::with_capacity(samples.len() + 2);
+        for (i, &at) in samples.iter().enumerate() {
+            if let Some(gap) = gaps[i] {
+                corners.push(Corner {
+                    at: (self.project)(gap.ends[0].0),
+                    starts: true,
+                    straight: false,
+                    gap: Some(gap),
+                });
+            }
+            corners.push(Corner {
+                at,
+                starts: starts[i],
+                straight: straight[i],
+                gap: None,
+            });
+        }
+        corners
+    }
+
+    /// The gap at which a loop that is on no pole comes to one. `open` says
+    /// that the loop does not close as it stands, and so goes round a pole it
+    /// has to come to.
+    ///
+    /// A loop that closes is whole as it stands. Its edges may still head for
+    /// a pole they stop short of, and it is taken there to keep the tip.
+    fn tip(&self, corners: &[Corner<'_>], open: bool) -> Tip {
+        let mut tips = Vec::new();
+        for axis in (0..2).filter(|&axis| self.period[axis].is_some()) {
+            for pole in poles(self.surface, axis, 0.5 * SLACK) {
+                for (i, corner) in corners.iter().enumerate() {
+                    if let Some(gap) = corner.gap.filter(|gap| gap.holds(pole.point)) {
+                        tips.push(((axis, pole.at, i), gap.heads_for(pole.point)));
+                    }
+                }
+            }
+        }
+        if !open || tips.iter().any(|tip| tip.1) {
+            tips.retain(|tip| tip.1);
+        }
+        match tips.as_slice() {
+            &[((axis, at, last), _)] => Tip::At { axis, at, last },
+            _ if open => Tip::Untold,
+            _ => Tip::Nowhere,
+        }
+    }
+
     /// Lift neighbouring samples by the carrier's periods. `None` unless the
     /// way between each two is told, and the loop closes on its first sample
     /// without going round the carrier and spans at most one turn, so each
@@ -602,52 +741,39 @@ impl<'a> Rounds<'a> {
     /// a loop counts as moved: read as projected, it cuts the pole off.
     ///
     /// Edges may also stop short of a pole and meet there at a vertex that
-    /// bridges their gap by its tolerance: with the pole in reach, the
-    /// boundary comes to it there. Where they end at one point, it does not,
-    /// however loose the vertex: that is a corner beside the pole.
-    fn lift(&self, samples: &[Chart], junctions: &[usize], sides: &[usize]) -> Option<LiftedLoop> {
-        let count = samples.len();
+    /// bridges their gap by its tolerance ([`Self::tip`]). Where they end at
+    /// one point they do not, however loose the vertex: that is a corner
+    /// beside the pole.
+    fn lift(
+        &self,
+        wire: usize,
+        samples: &[Chart],
+        junctions: &[usize],
+        sides: &[usize],
+    ) -> Option<LiftedLoop> {
+        let corners = self.corners(wire, samples, junctions, sides);
+        let count = corners.len();
         let domain = [self.domain.0, self.domain.1];
         for (axis, period) in self.period.iter().enumerate() {
-            let inside = |&p: &Chart| {
-                let x = read(p, axis);
+            let inside = |corner: &Corner<'_>| {
+                let x = read(corner.at, axis);
                 x.is_finite()
                     && (period.is_none() || (domain[axis].0..=domain[axis].1).contains(&x))
             };
-            if !samples.iter().all(inside) {
+            if !corners.iter().all(inside) {
                 return None;
             }
         }
-        let marked = |at: &[usize]| {
-            let mut marks = vec![false; count];
-            for &i in at {
-                if let Some(mark) = marks.get_mut(i) {
-                    *mark = true;
-                }
-            }
-            marks
-        };
-        let (junctions, sides) = (marked(junctions), marked(sides));
-        // The one run of samples on a pole, and where: the boundary is read
+        // The one run of corners on a pole, and where: the boundary is read
         // from past it round to before it.
         let mut pole = None;
         let mut on_pole = vec![false; count];
-        for axis in 0..2 {
-            if self.period[axis].is_none() {
-                continue;
-            }
+        for axis in (0..2).filter(|&axis| self.period[axis].is_some()) {
             for Pole { at, point, .. } in poles(self.surface, axis, 0.5 * SLACK) {
                 let mut met = false;
-                for (i, on) in on_pole.iter_mut().enumerate() {
-                    let sample = self.surface.evaluate(samples[i].0, samples[i].1);
-                    let bridged = || {
-                        junctions[i]
-                            && self.gaps.iter().any(|gap| {
-                                gap.holds(point)
-                                    && gap.ends.iter().any(|&p| (p - sample).length() <= SLACK)
-                            })
-                    };
-                    if (sample - point).length() <= SLACK || bridged() {
+                for (corner, on) in corners.iter().zip(&mut on_pole) {
+                    let (u, v) = corner.at;
+                    if (self.surface.evaluate(u, v) - point).length() <= SLACK {
                         (met, *on) = (true, true);
                     }
                 }
@@ -656,12 +782,42 @@ impl<'a> Rounds<'a> {
                 }
             }
         }
-        let leaves = (0..count).filter(|&i| on_pole[i] && !on_pole[(i + 1) % count]);
-        let leaves: Vec<_> = leaves.collect();
-        let first = match (pole, leaves.as_slice()) {
-            (None, _) => 0,
-            (Some(_), &[last]) => (last + 1) % count,
-            _ => return None,
+        // The turns from each corner to the next.
+        let mut steps = [vec![0.0; count], vec![0.0; count]];
+        let mut open = false;
+        for (axis, steps) in steps.iter_mut().enumerate() {
+            if self.period[axis].is_none() {
+                continue;
+            }
+            for (i, step) in steps.iter_mut().enumerate() {
+                let next = (i + 1) % count;
+                if on_pole[i] || on_pole[next] || corners[i].straight {
+                    continue;
+                }
+                match self.turns(axis, corners[i].at, corners[next].at, 16) {
+                    Some(turns) => *step = turns,
+                    // Beside a pole the way over a gap may be the way round.
+                    None if pole.is_none() && corners[i].gap.is_some() => open = true,
+                    None => return None,
+                }
+            }
+            open |= pole.is_none() && steps.iter().sum::<f64>() != 0.0;
+        }
+        let first = if pole.is_some() {
+            let leaves = (0..count).filter(|&i| on_pole[i] && !on_pole[(i + 1) % count]);
+            let &[last] = leaves.collect::<Vec<_>>().as_slice() else {
+                return None;
+            };
+            last + 1
+        } else {
+            match self.tip(&corners, open) {
+                Tip::At { axis, at, last } => {
+                    pole = Some((axis, at));
+                    last + 1
+                }
+                Tip::Nowhere => 0,
+                Tip::Untold => return None,
+            }
         };
         let kept: Vec<usize> = (0..count)
             .map(|k| (first + k) % count)
@@ -670,34 +826,26 @@ impl<'a> Rounds<'a> {
         if kept.len() < 3 {
             return None;
         }
-        let mut points: Vec<[f64; 2]> =
-            kept.iter().map(|&i| [samples[i].0, samples[i].1]).collect();
+        let mut points: Vec<[f64; 2]> = kept
+            .iter()
+            .map(|&i| [corners[i].at.0, corners[i].at.1])
+            .collect();
         let mut moved = pole.is_some();
-        for axis in 0..2 {
+        for (axis, steps) in steps.iter().enumerate() {
             let Some(period) = self.period[axis] else {
                 continue;
             };
-            let step = |k: usize| {
-                let (i, next) = (kept[k], kept[(k + 1) % kept.len()]);
-                if sides[i] {
-                    return Some(0.0);
-                }
-                self.turns(axis, samples[i], samples[next], 16)
-            };
             let mut turns = 0.0;
             for k in 1..kept.len() {
-                turns -= step(k - 1)?;
+                turns -= steps[kept[k - 1]];
                 moved |= turns != 0.0;
                 points[k][axis] = turns.fma(period, points[k][axis]);
-            }
-            if pole.is_none() && turns - step(kept.len() - 1)? != 0.0 {
-                return None;
             }
         }
         let mut starts: Vec<usize> = kept
             .iter()
             .enumerate()
-            .filter(|&(_, &i)| junctions[i])
+            .filter(|&(_, &i)| corners[i].starts)
             .map(|(k, _)| k)
             .collect();
         if let Some((axis, at)) = pole {
@@ -771,8 +919,8 @@ impl LiftedNurbsTrim {
         domain: UvBounds,
     ) -> Result<Option<Self>, CheckError> {
         let period = carrier.period;
-        let rounds = Rounds::new(surface, carrier, domain, between);
-        let outer = rounds.lift(&outline.points, &outline.junctions, &outline.sides);
+        let rounds = Rounds::new(surface, carrier, domain, project, between);
+        let outer = rounds.lift(0, &outline.points, &outline.junctions, &outline.sides);
         let Some(outer) = outer.filter(|outer| outer.moved) else {
             return Ok(None);
         };
@@ -783,14 +931,18 @@ impl LiftedNurbsTrim {
         let mut boundary = UvLoop::new(outer.points, false, false);
         boundary.mark_junctions(&outer.junctions);
         let mut pockets = Vec::new();
-        for (_, (hole, junctions)) in crate::util::face_hole_polygons_curve_sampled_with_junctions(
-            topo,
-            face,
-            &|_| TRIM_SAMPLES,
-            TRIM_SAMPLES,
-        )? {
+        let wires = topo.face(face)?.inner_wires();
+        for (wire, (hole, junctions)) in
+            crate::util::face_hole_polygons_curve_sampled_with_junctions(
+                topo,
+                face,
+                &|_| TRIM_SAMPLES,
+                TRIM_SAMPLES,
+            )?
+        {
             let samples: Vec<_> = hole.into_iter().map(project).collect();
-            let Some(hole) = rounds.lift(&samples, &junctions, &[]) else {
+            let wire = wires.iter().position(|&w| w == wire).map_or(0, |i| i + 1);
+            let Some(hole) = rounds.lift(wire, &samples, &junctions, &[]) else {
                 return Ok(None);
             };
             // The one image of the hole that lies in the region's window.

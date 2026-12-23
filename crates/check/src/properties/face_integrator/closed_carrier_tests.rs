@@ -684,14 +684,96 @@ fn a_sector_short_of_a_pole_keeps_its_upper_rim() {
     }
 }
 
+/// A sector of the dome up to its pole whose meridians stop short of it.
+struct Pointed {
+    longitudes: (f64, f64),
+    /// How far each meridian stops short, and how far from the pole it is
+    /// split once more, or not at all.
+    short: (f64, f64),
+    split: f64,
+    /// How far the meridians stand off the dome.
+    off: f64,
+    /// The meridian whose end the vertex stands at, or the pole itself.
+    at: Option<bool>,
+}
+
+impl Pointed {
+    const BASE: f64 = 0.2;
+
+    fn area(&self) -> f64 {
+        let (from, to) = self.longitudes;
+        RADIUS * RADIUS * (to - from) * (1.0 - Self::BASE.sin())
+    }
+
+    /// The sector, its vertex just loose enough for the pole and both ends.
+    fn face(&self, surface: &NurbsSurface) -> (Topology, FaceId) {
+        let (from, to) = self.longitudes;
+        let pole = 0.25 * TAU;
+        let end = |second: bool| pole - if second { self.short.1 } else { self.short.0 };
+        let edge = |p: (f64, f64), q: (f64, f64)| {
+            let (curve, trim) = dome_edge(p, q);
+            let EdgeCurve::Circle(c) = &curve else {
+                return (curve, trim);
+            };
+            if p.1 == q.1 {
+                return (curve, trim);
+            }
+            let end = end((if p.1 > q.1 { q.0 } else { p.0 }) == to);
+            let off = circle(c.center(), c.normal(), c.radius() + self.off, c.u_axis());
+            (off, trim.map(|(a, b)| (a.min(end), b.min(end))))
+        };
+        let mut corners = vec![(from, Self::BASE), (to, Self::BASE), (to, pole)];
+        if self.split > 0.0 {
+            corners.insert(2, (to, end(true) - self.split));
+            corners.push((from, end(false) - self.split));
+        }
+        let mut drawing = Drawing {
+            topo: Topology::new(),
+            at: &on_dome,
+            edge: &edge,
+            vertices: vec![],
+            edges: vec![],
+        };
+        let wire = drawing.wire(&corners);
+        let Drawing {
+            mut topo, vertices, ..
+        } = drawing;
+        let tip = self.at.map_or_else(
+            || on_dome(0.0, pole),
+            |second| on_dome(if second { to } else { from }, end(second)),
+        );
+        let holds = [
+            on_dome(0.0, pole),
+            on_dome(from, end(false)),
+            on_dome(to, end(true)),
+        ]
+        .map(|p| (p - tip).length());
+        for (p, vertex) in vertices {
+            let stated = if (p - on_dome(0.0, pole)).length() < 1e-9 {
+                holds.into_iter().fold(0.0, f64::max) * 1.05 + self.off
+            } else {
+                1e-7 + self.off
+            };
+            let p = if (p - on_dome(0.0, pole)).length() < 1e-9 {
+                tip
+            } else {
+                p
+            };
+            *topo.vertex_mut(vertex).unwrap() = Vertex::new(p, stated);
+        }
+        let face = Face::new(wire, vec![], FaceSurface::Nurbs(surface.clone()));
+        let face = topo.add_face(face);
+        (topo, face)
+    }
+}
+
 /// Two meridians that end short of the pole, at a vertex whose tolerance
 /// bridges the gap: on the pole itself, or on the end of either. Each may be
 /// split close to the pole, so that its last samples lie as near it as its end.
 #[test]
 fn a_loose_vertex_at_a_pole_stands_for_it() {
     let surface = restated(&dome(), 1.0, false);
-    let base = 0.2_f64;
-    for (from, to) in [(-0.8, 0.2), (0.5, 1.5), (-1.5, 2.5), (2.0, 7.5)] {
+    for longitudes in [(-0.8, 0.2), (0.5, 1.5), (-1.5, 2.5), (2.0, 7.5)] {
         for (short, split) in [
             (1e-4, 0.0),
             (1e-4, 5e-5),
@@ -699,19 +781,87 @@ fn a_loose_vertex_at_a_pole_stands_for_it() {
             (4e-3, 0.3),
             (4e-3, 1e-3),
         ] {
-            let end = 0.25 * TAU - short;
-            let edge = |p: (f64, f64), q: (f64, f64)| {
-                let (curve, trim) = dome_edge(p, q);
-                let short = |(a, b): (f64, f64)| (a.min(end), b.min(end));
-                (curve, trim.map(|t| if p.1 == q.1 { t } else { short(t) }))
-            };
-            let mut corners = vec![(from, base), (to, base), (to, 0.25 * TAU)];
-            if split > 0.0 {
-                corners.insert(2, (to, end - split));
-                corners.push((from, end - split));
+            for at in [None, Some(false), Some(true)] {
+                let sector = Pointed {
+                    longitudes,
+                    short: (short, short),
+                    split,
+                    off: 0.0,
+                    at,
+                };
+                let (topo, face) = sector.face(&surface);
+                let what = format!("{longitudes:?}, {short} short, split {split}, {at:?}");
+                holds(
+                    &topo,
+                    face,
+                    sector.area(),
+                    sector.area() * RADIUS / 3.0,
+                    &what,
+                );
             }
-            let whole = RADIUS * RADIUS * (to - from) * (1.0 - base.sin());
-            for at in [None, Some(from), Some(to)] {
+        }
+    }
+}
+
+/// One meridian may stop much farther off than the other, on edges that stand
+/// off the dome, and the way over their gap may be the way round the pole or
+/// the way past it, or, half a turn apart, neither.
+#[test]
+fn meridians_come_to_a_pole_however_far_each_stops_short() {
+    let widths = [0.3, 1.5, 3.1, 0.5 * TAU, 3.2, 5.5, 6.2];
+    let gaps = [
+        (4e-3, 1e-3),
+        (1e-3, 4e-3),
+        (1e-4, 1e-4),
+        (0.0, 1e-3),
+        (2e-5, 1e-2),
+    ];
+    for (period, transpose) in [(1.0, false), (TAU, true)] {
+        let surface = restated(&dome(), period, transpose);
+        for (i, wide) in widths.into_iter().enumerate() {
+            for (j, short) in gaps.into_iter().enumerate() {
+                // Every width and every gap meets each of these.
+                let off = [0.0, 1e-5][(i + j) % 2];
+                let at = [None, Some(false), Some(true)][(i + 2 * j) % 3];
+                let sector = Pointed {
+                    longitudes: (2.0, 2.0 + wide),
+                    short,
+                    split: 0.0,
+                    off,
+                    at,
+                };
+                let (topo, face) = sector.face(&surface);
+                let what = format!("{wide} wide, {short:?} short, {off} off, {at:?}, {period}");
+                let area = sector.area();
+                holds(&topo, face, area, area * RADIUS / 3.0, &what);
+            }
+        }
+    }
+}
+
+/// A corner of a strip beside the pole is no visit to it, though its vertex
+/// is loose enough to hold the pole and its edges end a hair apart.
+#[test]
+fn a_loose_corner_beside_a_pole_stays_beside_it() {
+    let surface = restated(&dome(), 1.0, false);
+    let pole = 0.25 * TAU;
+    for (from, to) in [(0.5, 1.5), (-0.8, 0.2), (2.0, 7.5)] {
+        for (upper, lower) in [(0.010, 0.012), (0.001, 0.3)] {
+            // The upper rim or a side stops short, at either end.
+            for (shortened, gap) in [(0, 1e-4), (1, 1e-4), (2, 1e-5), (3, 1e-5)] {
+                let edge = |p: (f64, f64), q: (f64, f64)| {
+                    let (curve, trim) = dome_edge(p, q);
+                    let (a, b) = trim.unwrap();
+                    let rim = p.1 == q.1 && p.1 > pole - 0.5 * (upper + lower);
+                    let trim = match shortened {
+                        0 if rim => (a + (b - a).signum() * gap, b),
+                        1 if rim => (a, b - (b - a).signum() * gap),
+                        2 if p.1 < q.1 => (a, b - gap),
+                        3 if p.1 > q.1 => (a - gap, b),
+                        _ => (a, b),
+                    };
+                    (curve, Some(trim))
+                };
                 let mut drawing = Drawing {
                     topo: Topology::new(),
                     at: &on_dome,
@@ -719,20 +869,30 @@ fn a_loose_vertex_at_a_pole_stands_for_it() {
                     vertices: vec![],
                     edges: vec![],
                 };
-                let wire = drawing.wire(&corners);
+                let (low, high) = (pole - lower, pole - upper);
+                let wire = drawing.wire(&[(from, low), (to, low), (to, high), (from, high)]);
                 let Drawing {
                     mut topo, vertices, ..
                 } = drawing;
                 for (p, vertex) in vertices {
-                    if (p - on_dome(0.0, 0.25 * TAU)).length() < 1e-9 {
-                        let p = at.map_or(p, |a| on_dome(a, end));
-                        *topo.vertex_mut(vertex).unwrap() = Vertex::new(p, 2.5 * RADIUS * short);
-                    }
+                    let beside = (p - on_dome(0.0, pole)).length() < 1.01 * RADIUS * upper;
+                    let stated = if beside { 1.05 * RADIUS * upper } else { 1e-7 };
+                    *topo.vertex_mut(vertex).unwrap() = Vertex::new(p, stated);
                 }
                 let face = Face::new(wire, vec![], FaceSurface::Nurbs(surface.clone()));
                 let face = topo.add_face(face);
-                let what = format!("{from} to {to}, {short} short, split {split}, {at:?}");
-                holds(&topo, face, whole, whole * RADIUS / 3.0, &what);
+                let area = RADIUS * RADIUS * (to - from) * (high.sin() - low.sin());
+                let read = integrate_face(&topo, face, 5).unwrap();
+                // The feet of a rim this near the pole turn by a few 1e-8. Over
+                // the gap the outline runs from the rim's last sample, under
+                // 0.02 rad before its end, to the next edge's first.
+                let cut = 0.02 * RADIUS * RADIUS * upper * gap;
+                for (got, want) in [(read.area, area), (read.volume.abs() * 3.0 / RADIUS, area)] {
+                    assert!(
+                        (got - want).abs() < 1e-6 * want + cut,
+                        "{from} to {to}, {upper} below, edge {shortened}: {got}, not {want}"
+                    );
+                }
             }
         }
     }
