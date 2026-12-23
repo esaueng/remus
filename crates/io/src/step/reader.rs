@@ -13518,8 +13518,15 @@ fn sphere_pole_branches(
 
 /// How far `surface` goes along `u`, or `v`, between two values of it, at the
 /// other parameter of `at`: the length of a polyline with enough points in
-/// each knot span to be zero only where the surface stays in place.
-fn spline_way(surface: &NurbsSurface, along_u: bool, at: Point2, (from, to): (f64, f64)) -> f64 {
+/// each knot span to be zero only where the surface stays in place. Past
+/// `enough` it stops, with a length over that.
+fn spline_way(
+    surface: &NurbsSurface,
+    along_u: bool,
+    at: Point2,
+    (from, to): (f64, f64),
+    enough: f64,
+) -> f64 {
     let (knots, degree) = if along_u {
         (surface.knots_u(), surface.degree_u())
     } else {
@@ -13542,6 +13549,9 @@ fn spline_way(surface: &NurbsSurface, along_u: bool, at: Point2, (from, to): (f6
             let next = (knot - start).mul_add(step as f64 / degree as f64, start);
             let next = (next, point(next));
             length += (next.1 - last.1).length();
+            if length > enough {
+                return length;
+            }
             last = next;
         }
         last.0 = knot;
@@ -13573,9 +13583,9 @@ fn closed_spline_sides(
     /// outward by doublings, to the other vertex.
     const DEEPEST: i32 = 16;
     /// Halvings of the step that left the seam, as many as a parameter has
-    /// digits, until it is shorter than any surface goes round in.
+    /// digits: how far apart its two ends are does not tell whether the edge
+    /// went round the surface between them.
     const HALVINGS: usize = 52;
-    const STEP: f64 = 1e-6;
     let FaceSurface::Nurbs(nurbs) = surface else {
         return principal;
     };
@@ -13652,16 +13662,28 @@ fn closed_spline_sides(
             }
             // The side a point next to the seam is on: the one the surface
             // goes the shorter way to. Its parameter does not tell, it may
-            // move far where the surface does not.
+            // move far where the surface does not, but the way to the side it
+            // is nearer to is measured first: it is most often the shorter
+            // one, and the other then ends as soon as it is longer.
             let is_low = |at: Point2| {
                 let value = across(at);
-                let way = |from: f64, to: f64| spline_way(nurbs, along_u, at, (from, to));
-                value <= low || (value < high && way(low, value) <= way(value, high))
+                let way =
+                    |range: (f64, f64), enough: f64| spline_way(nurbs, along_u, at, range, enough);
+                if value <= low || value >= high {
+                    value <= low
+                } else if value - low <= high - value {
+                    let below = way((low, value), f64::INFINITY);
+                    below <= way((value, high), below)
+                } else {
+                    let above = way((value, high), f64::INFINITY);
+                    way((low, value), above) <= above
+                }
             };
             let nearer = |at: Point2| if is_low(at) { low } else { high };
             // No longer round than a ring as wide as the tolerance.
+            let ring = 4.0 * Tolerance::new().linear;
             let to_point = on(place(uv, 0.5 * (low + high)), vertex)
-                && spline_way(nurbs, along_u, uv, (low, high)) <= 4.0 * Tolerance::new().linear;
+                && spline_way(nurbs, along_u, uv, (low, high), ring) <= ring;
             let own = own_ends.and_then(|(first, last)| {
                 let (one, other) = if at_start { first } else { last };
                 let same = (across(one) - across(other)).abs() <= 0.0
@@ -13699,11 +13721,10 @@ fn closed_spline_sides(
                     // The edge may have gone round the surface since the last
                     // point that was not clear of the seam.
                     for _ in 0..HALVINGS {
-                        let (from, to) = (inward(within, at_start)?, inward(clear, at_start)?);
-                        if (to - from).length() <= STEP {
+                        let middle = 0.5 * (within + clear);
+                        if middle <= within || middle >= clear {
                             break;
                         }
-                        let middle = 0.5 * (within + clear);
                         if let Some(at) = beside(middle).flatten() {
                             (clear, found) = (middle, at);
                         } else {
@@ -18789,6 +18810,30 @@ mod tests {
                     "{found:?}"
                 );
             }
+        }
+        // One that is back beside the seam after a turn between two samples,
+        // 7e-7 apart: how short the step is does not tell what it passed.
+        let mut turn = Edge::new(
+            a,
+            b,
+            polyline(&[
+                (0.0, seam),
+                (2.0_f64.powi(-16), corner(right, 1e-8)),
+                (1.7e-5, corner(right, 1.0)),
+                (2.0e-5, corner(left, 1.0)),
+                (2.3e-5, corner(left, -1.0)),
+                (2.5e-5, corner(right, -1.0)),
+                (3.0e-5, corner(right, -7e-7)),
+                (1.0, corner(right, -5e-7)),
+            ]),
+        );
+        turn.set_trim(Some((0.0, 1.0)));
+        for start in [0.0, 1.0] {
+            let own = (&starting_at(start), None);
+            let ends = (seam, corner(right, -5e-7));
+            let principal = (Point2::new(1.0, 0.0), Point2::new(1.0 - 1e-7, 0.0));
+            let found = closed_spline_sides(&tube, &turn, ends, true, own, principal);
+            assert!(near(found.0.x(), 0.0), "{found:?}");
         }
         // Once round, from the seam to the seam: a trim's two ends are on
         // both sides, and only the edge says which one the use starts on.
