@@ -40,6 +40,8 @@ const VOLUME: f64 = PI * RADIUS * RADIUS * RADIUS / 6.0;
 struct Step {
     data: String,
     next: u64,
+    /// Radius of the circles [`Step::arc`] writes.
+    carrier: f64,
 }
 
 impl Step {
@@ -95,7 +97,7 @@ impl Step {
         uv: ([f64; 2], [f64; 2]),
     ) -> u64 {
         let placement = self.placement(axis, start.map(|x| x / RADIUS));
-        let circle = self.add(&format!("CIRCLE('',#{placement},{RADIUS:?})"));
+        let circle = self.add(&format!("CIRCLE('',#{placement},{:?})", self.carrier));
         let ([u0, v0], [u1, v1]) = uv;
         let between = |t: f64| [u0 + t * (u1 - u0), v0 + t * (v1 - v0)];
         let poles = [uv.0, between(1.0 / 3.0), between(2.0 / 3.0), uv.1];
@@ -154,32 +156,73 @@ FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n{}ENDSEC;\nEND-ISO-10303-21
     }
 }
 
+/// How a ball octant's file departs from the exact one.
+#[derive(Clone, Copy)]
+struct Octant {
+    /// How far round every pcurve on the sphere lies from its arc.
+    turned: f64,
+    /// How far the equator's pcurve lies from its arc besides, in `(u, v)`.
+    equator_off: [f64; 2],
+    /// Longitude of the sphere's reference direction.
+    reference: f64,
+    /// How far below the pole the pcurve from `x` ends.
+    short: f64,
+    /// Radius of the circles the arcs lie on.
+    carrier: f64,
+    /// The file's declared uncertainty.
+    uncertainty: f64,
+}
+
+impl Octant {
+    const EXACT: Self = Self {
+        turned: 0.0,
+        equator_off: [0.0; 2],
+        reference: 0.0,
+        short: 0.0,
+        carrier: RADIUS,
+        uncertainty: 1e-7,
+    };
+}
+
 /// The octant `x, y, z ≥ 0` of a ball about the origin. Every pcurve on the
 /// sphere lies `turned` radians round from the arc it stands for.
 fn octant(turned: f64, uncertainty: f64) -> String {
-    let mut step = Step::default();
+    octant_file(Octant {
+        turned,
+        uncertainty,
+        ..Octant::EXACT
+    })
+}
+
+fn octant_file(octant: Octant) -> String {
+    let mut step = Step {
+        carrier: octant.carrier,
+        ..Step::default()
+    };
     let (x, y, z) = ([RADIUS, 0.0, 0.0], [0.0, RADIUS, 0.0], [0.0, 0.0, RADIUS]);
     let [o, vx, vy, vz] = [[0.0; 3], x, y, z].map(|at| {
         let point = step.point(at);
         step.add(&format!("VERTEX_POINT('',#{point})"))
     });
-    let frame = step.placement([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let (sin, cos) = octant.reference.sin_cos();
+    let frame = step.placement([0.0, 0.0, 1.0], [cos, sin, 0.0]);
     let sphere = step.add(&format!("SPHERICAL_SURFACE('',#{frame},{RADIUS:?})"));
-    let uv = |u: f64, v: f64| [u + turned, v];
+    let uv = |u: f64, v: f64| [u - octant.reference + octant.turned, v];
+    let off = |at: [f64; 2]| [at[0] + octant.equator_off[0], at[1] + octant.equator_off[1]];
     let quarter = FRAC_PI_2;
     let equator = step.arc(
         sphere,
         [0.0, 0.0, 1.0],
         (vx, x),
         vy,
-        (uv(0.0, 0.0), uv(quarter, 0.0)),
+        (off(uv(0.0, 0.0)), off(uv(quarter, 0.0))),
     );
     let from_x = step.arc(
         sphere,
         [0.0, -1.0, 0.0],
         (vx, x),
         vz,
-        (uv(0.0, 0.0), uv(0.0, quarter)),
+        (uv(0.0, 0.0), uv(0.0, quarter - octant.short)),
     );
     let from_y = step.arc(
         sphere,
@@ -202,7 +245,7 @@ fn octant(turned: f64, uncertainty: f64) -> String {
         step.face([(ox, true), (from_x, true), (oz, false)], front),
         step.face([(oz, true), (from_y, false), (oy, false)], side),
     ];
-    step.file(faces, uncertainty)
+    step.file(faces, octant.uncertainty)
 }
 
 /// The sphere face of `solid`, after checking the census: one sphere and
@@ -224,13 +267,18 @@ fn sphere_face(topo: &Topology, solid: SolidId) -> FaceId {
 /// Every use of the sphere face keeps a pcurve that runs between its
 /// oriented vertices within their tolerance, on the lift `turns`.
 fn assert_uses(topo: &Topology, solid: SolidId, turns: i32) {
+    assert_uses_lift(topo, solid, &[(turns, 0); 3]);
+}
+
+/// [`assert_uses`] with each use's own lift count, in loop order.
+fn assert_uses_lift(topo: &Topology, solid: SolidId, turns: &[(i32, i32); 3]) {
     let face = sphere_face(topo, solid);
     let surface = topo.face(face).unwrap().surface();
     let loops = topo.face(face).unwrap().boundary_loops().to_vec();
     assert_eq!(loops.len(), 1);
     let uses = topo.face_loop(loops[0]).unwrap().coedges().to_vec();
     assert_eq!(uses.len(), 3);
-    for id in uses {
+    for (id, &turns) in uses.into_iter().zip(turns) {
         let coedge = topo.coedge(id).unwrap();
         let edge = topo.edge(coedge.edge()).unwrap();
         let pcurve = coedge.pcurve().expect("stored pcurve");
@@ -246,7 +294,7 @@ fn assert_uses(topo: &Topology, solid: SolidId, turns: i32) {
             assert!(gap <= vertex.tolerance(), "{gap:e}");
         }
         let winding = coedge.periodic_winding();
-        assert_eq!((winding.u(), winding.v()), (turns, 0));
+        assert_eq!((winding.u(), winding.v()), turns);
     }
 }
 
@@ -368,4 +416,43 @@ fn a_loose_edge_does_not_loosen_its_pcurve_ends() {
         matches!(&error, IoError::ParseError { reason } if reason.contains("integral lift")),
         "{error}"
     );
+}
+
+/// What imports can be written: an end whose longitude and latitude are each
+/// within the tolerance of its vertex's, but whose point is not, is refused.
+#[test]
+fn an_end_off_in_both_directions_is_held_to_its_whole_distance() {
+    let file = |off: f64| {
+        octant_file(Octant {
+            equator_off: [off, off],
+            ..Octant::EXACT
+        })
+    };
+    // 1.13e-7 mm off, 8e-8 mm along each direction.
+    let error = read_step_with_report(&file(4e-8), &mut Topology::new()).unwrap_err();
+    assert!(
+        matches!(&error, IoError::ParseError { reason } if reason.contains("integral lift")),
+        "{error}"
+    );
+    // 8.5e-8 mm off.
+    let (topo, solid) = import(&file(3e-8));
+    let (again, reread) = import(&write_step(&topo, &[solid]).unwrap());
+    assert_octant(&again, reread, 0);
+}
+
+/// An edge looser than the kernel's tolerance does not change the lift count
+/// its use is written with: a pcurve that stops just short of the pole takes
+/// its lift from the other end, in the reader and in the writer.
+#[test]
+fn a_loose_edge_keeps_its_lift_count_through_a_write() {
+    let (topo, solid) = import(&octant_file(Octant {
+        reference: 0.5,
+        short: 4e-8,
+        carrier: RADIUS + 1e-5,
+        uncertainty: 1e-3,
+        ..Octant::EXACT
+    }));
+    assert_uses_lift(&topo, solid, &[(0, 0), (0, 0), (-1, 0)]);
+    let (again, reread) = import(&write_step(&topo, &[solid]).unwrap());
+    assert_uses_lift(&again, reread, &[(0, 0), (0, 0), (-1, 0)]);
 }

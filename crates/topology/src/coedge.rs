@@ -11,6 +11,7 @@
 //! Direct legacy `Face`/`Wire` mutation can still diverge until the 2.0g
 //! facade-removal gate, and strict validation refuses that state.
 
+use remus_math::tolerance::Tolerance;
 use remus_math::vec::Point2;
 
 use crate::arena;
@@ -62,14 +63,16 @@ impl PeriodicWinding {
     ///
     /// An end is a lift of its vertex when turning it onto the nearest
     /// whole period moves its surface point by at most `tolerance` (a
-    /// length), or when the two differ by no more than rounding. Where the
-    /// whole parallel lies within `tolerance` of the axis (a sphere's pole,
-    /// a cone's apex) an angle that is no such rounding says nothing about
-    /// the lift, and the other end alone decides it. A `tolerance` of zero
-    /// admits rounding only, at a pole or an apex too.
+    /// length), or when the two differ by no more than rounding. Where half
+    /// the parallel of the end or of its vertex is no longer than the linear
+    /// tolerance (a sphere's pole, a cone's apex) an angle that is no such
+    /// rounding says nothing about the lift, and the other end alone decides
+    /// it. A `tolerance` of zero admits rounding only, at a pole or an apex
+    /// too.
     ///
-    /// This is the one rule for STEP import, STEP export and transforms, so
-    /// a count one of them stamps is the count the others derive.
+    /// This is the one rule for STEP import, STEP export and transforms.
+    /// `tolerance` says only whether there is a count, never which one, so a
+    /// count one of them stamps is the count the others derive.
     ///
     /// # Errors
     ///
@@ -81,8 +84,14 @@ impl PeriodicWinding {
         principal: (Point2, Point2),
         tolerance: f64,
     ) -> Result<Self, UncertifiedLift> {
-        let radius_at = |end: Point2| surface.parallel_radius(end.y());
-        let (Some(start_radius), Some(end_radius)) = (radius_at(ends.0), radius_at(ends.1)) else {
+        let parallel = |end: Point2, vertex: Point2| {
+            let radius = surface.parallel_radius(end.y())?;
+            let at_vertex = surface.parallel_radius(vertex.y())?;
+            Some((radius, is_point(radius) || is_point(at_vertex)))
+        };
+        let (Some(start_parallel), Some(end_parallel)) =
+            (parallel(ends.0, principal.0), parallel(ends.1, principal.1))
+        else {
             return Ok(Self::ZERO);
         };
         let agree = |start: Option<i32>, end: Option<i32>| match (start, end) {
@@ -91,14 +100,15 @@ impl PeriodicWinding {
             (Some(_), Some(_)) | (None, None) => 0,
         };
         let u = agree(
-            whole_turns(ends.0.x(), principal.0.x(), start_radius, tolerance)?,
-            whole_turns(ends.1.x(), principal.1.x(), end_radius, tolerance)?,
+            whole_turns(ends.0.x(), principal.0.x(), start_parallel, tolerance)?,
+            whole_turns(ends.1.x(), principal.1.x(), end_parallel, tolerance)?,
         );
         let v = if let FaceSurface::Torus(torus) = surface {
             let radius = torus.minor_radius();
+            let meridian = (radius, is_point(radius));
             agree(
-                whole_turns(ends.0.y(), principal.0.y(), radius, tolerance)?,
-                whole_turns(ends.1.y(), principal.1.y(), radius, tolerance)?,
+                whole_turns(ends.0.y(), principal.0.y(), meridian, tolerance)?,
+                whole_turns(ends.1.y(), principal.1.y(), meridian, tolerance)?,
             )
         } else {
             0
@@ -117,16 +127,22 @@ pub struct UncertifiedLift {
     pub principal: f64,
 }
 
+/// Whether a circle of `radius` is one point to the linear tolerance: no two
+/// of its points lie further apart along it.
+fn is_point(radius: f64) -> bool {
+    radius * std::f64::consts::PI <= Tolerance::new().linear
+}
+
 /// Whole turns from `principal` to `value`, on a circle of `radius`; `None`
-/// where the whole circle lies within `tolerance` and `value` is no lift up
-/// to rounding.
+/// where the angle says nothing (`anywhere`) and `value` is no lift up to
+/// rounding.
 fn whole_turns(
     value: f64,
     principal: f64,
-    radius: f64,
+    (radius, anywhere): (f64, bool),
     tolerance: f64,
 ) -> Result<Option<i32>, UncertifiedLift> {
-    use std::f64::consts::{PI, TAU};
+    use std::f64::consts::TAU;
     /// Angle two evaluations of one lift may differ by, in radians. A
     /// coordinate whose own rounding passes it cannot name a lift.
     const ROUNDING: f64 = 1e-10;
@@ -147,7 +163,7 @@ fn whole_turns(
         if !on_vertex {
             return Err(refused);
         }
-        if radius * PI <= tolerance {
+        if anywhere {
             return Ok(None);
         }
     }
@@ -385,6 +401,21 @@ mod tests {
             )
             .is_err()
         );
+        // Just short of the pole, or of a vertex on it: still no word on the
+        // lift, at any tolerance that admits the end.
+        let small = sphere(2.0);
+        let short = FRAC_PI_2 - 4e-8;
+        for (end, vertex) in [(short, FRAC_PI_2), (FRAC_PI_2, short)] {
+            let ends = (Point2::new(-0.5, 0.0), Point2::new(-0.5, end));
+            let at = (Point2::new(TAU - 0.5, 0.0), Point2::new(0.0, vertex));
+            for tolerance in [1e-7, 1e-5, 1e-3] {
+                assert_eq!(
+                    PeriodicWinding::of_use(&small, ends, at, tolerance),
+                    Ok(PeriodicWinding::new(-1, 0)),
+                    "{end} {vertex} {tolerance}"
+                );
+            }
+        }
         // Both ends at poles, on no lift either end names.
         let at = ((0.0, -FRAC_PI_2), (0.0, FRAC_PI_2));
         assert_eq!(
