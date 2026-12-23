@@ -18,6 +18,7 @@
 //! reading keeps the cell, or refuses the point.
 
 use super::shape::{NONE, Piece, Span, Surface, Vec2, unit};
+use super::spline::{Chart, OPEN};
 use remus_math::vec::Vec3;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
@@ -34,17 +35,17 @@ struct Patch {
 }
 
 #[derive(Debug)]
-pub(super) struct Boundary {
+pub struct Boundary {
     /// Index of the edge's piece.
-    pub(super) edge: usize,
+    pub edge: usize,
     /// Whether the wire runs it towards increasing parameters.
-    pub(super) up: bool,
+    pub up: bool,
     /// The stored vertices at its least and greatest parameter.
-    pub(super) ends: [Vec3; 2],
+    pub ends: [Vec3; 2],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Kind {
+pub enum Kind {
     /// The whole carrier, or the whole of a NURBS patch.
     Whole,
     Parity,
@@ -54,11 +55,15 @@ pub(super) enum Kind {
 }
 
 #[derive(Debug)]
-pub(super) struct Trim {
-    pub(super) kind: Kind,
-    pub(super) boundary: Vec<Boundary>,
+pub struct Trim {
+    pub kind: Kind,
+    pub boundary: Vec<Boundary>,
     /// Rounding of a stored coordinate.
-    pub(super) round: f64,
+    pub round: f64,
+    /// The chart of a NURBS carrier, with every boundary edge followed on it.
+    pub(super) chart: Option<Chart>,
+    /// The most an edge stands off that carrier.
+    pub(super) loose: f64,
     /// The chart boxes read so far, by boundary and node.
     patches: Vec<Vec<Option<Patch>>>,
     /// The parts a reading starts from, and boxes of runs of them: each
@@ -164,7 +169,8 @@ fn still(p: Vec3) -> Span {
 }
 
 /// The chart parameters of a point of the carrier.
-pub(super) fn parameters(surface: &Surface, p: Vec3) -> Vec2 {
+#[must_use]
+pub fn parameters(surface: &Surface, p: Vec3) -> Vec2 {
     chart(surface, &still(p), 0.0).c
 }
 
@@ -278,7 +284,11 @@ impl Reader<'_> {
         let at = |t: f64, bound: f64, vertex: Vec3, low: bool| {
             let own = if low { t <= bound } else { t >= bound };
             let p = if own { vertex } else { piece.jet([t, 0.0]).p };
-            parameters(self.surface, p)
+            match &self.trim.chart {
+                Some(chart) if own => chart.corner(p),
+                Some(chart) => chart.place(part.curve, t, p),
+                None => parameters(self.surface, p),
+            }
         };
         [
             at(node.lo[0], piece.lo[0], b.ends[0], true),
@@ -306,6 +316,21 @@ impl Reader<'_> {
         let b = &self.trim.boundary[part.curve];
         let piece = &self.edges[b.edge];
         let node = &piece.nodes[part.node as usize];
+        if let Some(chart) = &self.trim.chart {
+            let t = node.lo[0].midpoint(node.hi[0]);
+            let (c, h) = chart.patch(part.curve, t, &node.span, self.trim.loose);
+            // The box follows one sheet of the patch: it must hold the ends
+            // the neighbouring boxes share.
+            let mut h = h;
+            for end in self.ends(part) {
+                let off = [0, 1].map(|k| (end[k] - c[k]).abs());
+                if off[0] > 2.0 * h[0] || off[1] > 2.0 * h[1] {
+                    h = [OPEN; 2];
+                }
+                h = [0, 1].map(|k| h[k].max(off[k] * (1.0 + 1e-12)));
+            }
+            return Patch { c, h };
+        }
         let mut patch = chart(self.surface, &node.span, self.trim.round);
         for (own, vertex) in [
             (node.lo[0] <= piece.lo[0], b.ends[0]),
@@ -552,11 +577,14 @@ enum Read {
 }
 
 impl Trim {
-    pub(super) fn new(kind: Kind, round: f64) -> Self {
+    #[must_use]
+    pub fn new(kind: Kind, round: f64) -> Self {
         Self {
             kind,
             boundary: Vec::new(),
             round,
+            chart: None,
+            loose: 0.0,
             patches: Vec::new(),
             parts: Vec::new(),
             levels: Vec::new(),
@@ -576,17 +604,61 @@ impl Trim {
 
     /// `Some(true)` for a chart point proven on the face, `Some(false)` for
     /// one proven off it.
-    pub(super) fn contains(
-        &mut self,
-        surface: &Surface,
-        edges: &mut [Piece],
-        q: Vec2,
-    ) -> Option<bool> {
+    pub fn contains(&mut self, surface: &Surface, edges: &mut [Piece], q: Vec2) -> Option<bool> {
         self.reader(surface, edges).contains(q)
     }
 
+    /// The same for a NURBS carrier's own point at `at`, known within
+    /// `off`.
+    pub(super) fn beside_place(
+        &mut self,
+        surface: &Surface,
+        edges: &mut [Piece],
+        (at, off): (Vec2, Vec2),
+        near: f64,
+    ) -> Option<bool> {
+        if self.kind == Kind::Whole {
+            return Some(true);
+        }
+        let h = self.chart.as_ref()?.around(at, near);
+        let h = [0, 1].map(|k| h[k] + off[k]);
+        if h[0] >= OPEN || h[1] >= OPEN {
+            return None;
+        }
+        let box_ = ([0, 1].map(|i| at[i] - h[i]), [0, 1].map(|i| at[i] + h[i]));
+        self.holds(surface, edges, box_)
+    }
+
+    /// Whether every point of the carrier within `near` of `p` is on the
+    /// face (`Some(true)`), or none is.
+    pub fn beside(
+        &mut self,
+        surface: &Surface,
+        edges: &mut [Piece],
+        p: Vec3,
+        near: f64,
+    ) -> Option<bool> {
+        // A point of a second sheet of the carrier is on no face of it.
+        let own = parameters(surface, p);
+        let round = 64.0 * f64::EPSILON * (surface.size() + p.length());
+        if (surface.jet(own[0], own[1]).p - p).length() > 4.0 * near + round {
+            return Some(false);
+        }
+        if self.kind == Kind::Whole {
+            return Some(true);
+        }
+        let span = Span {
+            er: near,
+            ez: near,
+            ..still(p)
+        };
+        let Patch { c, h } = chart(surface, &span, self.round);
+        let box_ = ([0, 1].map(|i| c[i] - h[i]), [0, 1].map(|i| c[i] + h[i]));
+        self.holds(surface, edges, box_)
+    }
+
     /// The same for every point of a chart box.
-    pub(super) fn holds(
+    pub fn holds(
         &mut self,
         surface: &Surface,
         edges: &mut [Piece],
@@ -608,7 +680,7 @@ impl Trim {
     }
 
     /// The chart extent of the boundary along `axis`.
-    pub(super) fn extent(
+    pub fn extent(
         &mut self,
         surface: &Surface,
         edges: &mut [Piece],
@@ -632,9 +704,51 @@ impl Trim {
         (lo.is_finite() && hi.is_finite() && lo <= hi).then_some((lo, hi))
     }
 
+    /// Whether the boundary runs round the face anticlockwise about the
+    /// carrier's normal, by a point beside it that is proven on the face
+    /// and one across it that is proven off.
+    pub(super) fn facing(&mut self, surface: &Surface, edges: &mut [Piece]) -> Option<bool> {
+        if matches!(self.kind, Kind::Whole | Kind::Superset) {
+            return None;
+        }
+        for k in 0..self.boundary.len().min(8) {
+            let b = &self.boundary[k];
+            let (piece, sign) = (&edges[b.edge], if b.up { 1.0 } else { -1.0 });
+            let (lo, hi) = (piece.lo[0], piece.hi[0]);
+            for share in [0.43, 0.71] {
+                let piece = &edges[self.boundary[k].edge];
+                let t = lo + (hi - lo) * share;
+                let jet = piece.jet([t, 0.0]);
+                let place = |p: Vec3| match &self.chart {
+                    Some(chart) => chart.place(k, t, p),
+                    None => parameters(surface, p),
+                };
+                let partials = {
+                    let at = place(jet.p);
+                    surface.jet(at[0], at[1]).d
+                };
+                let step = jet.d[0] * (sign * (hi - lo));
+                let Some(normal) = unit(partials[0].cross(partials[1])) else {
+                    continue;
+                };
+                let left = normal.cross(step);
+                let beside = [0.03, 1e-3].map(|f| [f, -f].map(|f| place(jet.p + left * f)));
+                for pair in beside {
+                    let found = pair.map(|q| self.contains(surface, edges, q));
+                    if let [Some(a), Some(b)] = found
+                        && a != b
+                    {
+                        return Some(a);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Whether each boundary edge of a sided trim has the face on its left
     /// and not on its right, just beside its midpoint.
-    pub(super) fn consistent(&mut self, surface: &Surface, edges: &mut [Piece]) -> bool {
+    pub fn consistent(&mut self, surface: &Surface, edges: &mut [Piece]) -> bool {
         for k in 0..self.boundary.len() {
             let b = &self.boundary[k];
             let piece = &edges[b.edge];

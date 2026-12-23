@@ -8,8 +8,8 @@
 //! Poincaré–Miranda theorem the two then share a point, whatever the
 //! rounding. Every remainder counts in full and rounding is added to it.
 
-use super::model::{Id, Model};
-use super::shape::{Carrier, NONE, State, Surface, Vec2};
+use remus_check::certified::model::{Id, Model};
+use remus_check::certified::shape::{Carrier, NONE, State, Surface, Vec2};
 use std::f64::consts::TAU;
 
 /// Halvings towards the meeting.

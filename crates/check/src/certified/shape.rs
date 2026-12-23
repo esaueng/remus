@@ -21,27 +21,28 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 /// Sine or tilt below which two directions count as parallel. The error it
 /// allows over the length of a piece is charged to the lower bound.
-pub(super) const PARALLEL: f64 = 1e-11;
+pub const PARALLEL: f64 = 1e-11;
 
-pub(super) type Vec2 = [f64; 2];
+pub type Vec2 = [f64; 2];
 
-pub(super) const ZERO: Vec3 = Vec3::new(0.0, 0.0, 0.0);
+pub const ZERO: Vec3 = Vec3::new(0.0, 0.0, 0.0);
 
 /// `c + s·a + t·b + e`, `|s|, |t| <= 1`, the remainder `e` within `ez` along
 /// the unit direction `z` and within `er` across it.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Span {
-    pub(super) c: Vec3,
-    pub(super) a: Vec3,
-    pub(super) b: Vec3,
-    pub(super) z: Vec3,
-    pub(super) er: f64,
-    pub(super) ez: f64,
+pub struct Span {
+    pub c: Vec3,
+    pub a: Vec3,
+    pub b: Vec3,
+    pub z: Vec3,
+    pub er: f64,
+    pub ez: f64,
 }
 
 impl Span {
     /// The most the remainder contributes along `n` (any length).
-    pub(super) fn err(&self, n: Vec3) -> f64 {
+    #[must_use]
+    pub fn err(&self, n: Vec3) -> f64 {
         if self.er == 0.0 && self.ez == 0.0 {
             return 0.0;
         }
@@ -50,7 +51,8 @@ impl Span {
     }
 
     /// Radius of a ball about `c` that holds the cell.
-    pub(super) fn reach(&self) -> f64 {
+    #[must_use]
+    pub fn reach(&self) -> f64 {
         self.a.length() + self.b.length() + self.er + self.ez
     }
 }
@@ -58,23 +60,23 @@ impl Span {
 /// Every tangent of a cell along one chart direction, up to a factor, lies
 /// within `slack` of `dir`.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Tangent {
-    pub(super) dir: Vec3,
-    pub(super) slack: f64,
+pub struct Tangent {
+    pub dir: Vec3,
+    pub slack: f64,
 }
 
 /// A point with its first and second derivatives. A curve uses the first of
 /// each.
 #[derive(Clone, Copy)]
-pub(super) struct Jet {
-    pub(super) p: Vec3,
-    pub(super) d: [Vec3; 2],
-    pub(super) dd: [Vec3; 3],
+pub struct Jet {
+    pub p: Vec3,
+    pub d: [Vec3; 2],
+    pub dd: [Vec3; 3],
 }
 
 /// Homogeneous Bézier control net of one cell, rows along `u`.
 #[derive(Clone, Debug)]
-pub(super) struct Net {
+pub struct Net {
     rows: usize,
     cols: usize,
     /// Weighted points and weights.
@@ -82,7 +84,7 @@ pub(super) struct Net {
 }
 
 impl Net {
-    fn new(points: &[Vec<Point3>], weights: &[Vec<f64>]) -> Option<Self> {
+    pub(super) fn new(points: &[Vec<Point3>], weights: &[Vec<f64>]) -> Option<Self> {
         let (rows, cols) = (points.len(), points.first()?.len());
         let mut out = Vec::with_capacity(rows * cols);
         for (row, ws) in points.iter().zip(weights) {
@@ -101,6 +103,18 @@ impl Net {
         })
     }
 
+    /// Counts of control points along `u` and `v`.
+    #[must_use]
+    pub fn shape(&self) -> (usize, usize) {
+        (self.rows, self.cols)
+    }
+
+    /// The weighted control points and their weights, rows along `u`.
+    #[must_use]
+    pub fn weighted(&self) -> &[(Vec3, f64)] {
+        &self.points
+    }
+
     fn at(&self, i: usize, j: usize) -> (Vec3, f64) {
         self.points[i * self.cols + j]
     }
@@ -111,7 +125,8 @@ impl Net {
     }
 
     /// Both halves in one direction, by de Casteljau at the midpoint.
-    pub(super) fn halve(&self, along_u: bool) -> [Self; 2] {
+    #[must_use]
+    pub fn halve(&self, along_u: bool) -> [Self; 2] {
         let mut low = self.clone();
         let mut high = self.clone();
         let (lines, count) = if along_u {
@@ -144,7 +159,8 @@ impl Net {
     }
 
     /// Least and greatest weight.
-    pub(super) fn weights(&self) -> (f64, f64) {
+    #[must_use]
+    pub fn weights(&self) -> (f64, f64) {
         self.points
             .iter()
             .fold((f64::INFINITY, 0.0), |(lo, hi), &(_, w)| {
@@ -154,7 +170,8 @@ impl Net {
 
     /// Polynomial degrees along `u` and `v`.
     #[allow(clippy::cast_precision_loss)]
-    pub(super) fn degrees(&self) -> [f64; 2] {
+    #[must_use]
+    pub fn degrees(&self) -> [f64; 2] {
         [(self.rows - 1) as f64, (self.cols - 1) as f64]
     }
 
@@ -242,7 +259,7 @@ impl Net {
 
 /// A surface carrier in local coordinates.
 #[derive(Clone, Debug)]
-pub(super) enum Surface {
+pub enum Surface {
     Plane {
         o: Vec3,
         x: Vec3,
@@ -272,11 +289,11 @@ pub(super) enum Surface {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Frame {
-    pub(super) o: Vec3,
-    pub(super) x: Vec3,
-    pub(super) y: Vec3,
-    pub(super) z: Vec3,
+pub struct Frame {
+    pub o: Vec3,
+    pub x: Vec3,
+    pub y: Vec3,
+    pub z: Vec3,
 }
 
 impl Frame {
@@ -292,7 +309,7 @@ impl Frame {
 
 /// A curve carrier in local coordinates.
 #[derive(Clone, Debug)]
-pub(super) enum Curve {
+pub enum Curve {
     Point(Vec3),
     Line(Vec3, Vec3),
     /// `o + x·a·cos t + y·b·sin t`.
@@ -317,7 +334,7 @@ pub(super) enum Curve {
 
 /// The largest of some bounds, none below zero. A bound that is no number
 /// proves nothing, so it counts as infinite: `f64::max` would drop it.
-pub(super) fn most(bounds: impl IntoIterator<Item = f64>) -> f64 {
+pub fn most(bounds: impl IntoIterator<Item = f64>) -> f64 {
     bounds.into_iter().fold(0.0, |most, x| {
         if x.is_nan() {
             f64::INFINITY
@@ -328,7 +345,7 @@ pub(super) fn most(bounds: impl IntoIterator<Item = f64>) -> f64 {
 }
 
 /// The least of some values, and minus infinity where one is no number.
-pub(super) fn least(values: impl IntoIterator<Item = f64>) -> f64 {
+pub fn least(values: impl IntoIterator<Item = f64>) -> f64 {
     values.into_iter().fold(f64::INFINITY, |least, x| {
         if x.is_nan() {
             f64::NEG_INFINITY
@@ -338,12 +355,13 @@ pub(super) fn least(values: impl IntoIterator<Item = f64>) -> f64 {
     })
 }
 
-/// The power of two that brings the largest weight into `[1, 2)`. A factor
-/// common to all weights leaves the points as they are, but products of
+/// The power of two that brings the largest weight into `[1, 2)`.
+///
+/// A factor common to all weights leaves the points as they are, but products of
 /// weights run out of the range of numbers with it; a power of two costs no
 /// rounding. `None` unless every weight is a positive number that keeps its
 /// digits.
-pub(super) fn level(weights: impl IntoIterator<Item = f64> + Clone) -> Option<f64> {
+pub fn level(weights: impl IntoIterator<Item = f64> + Clone) -> Option<f64> {
     let largest = weights.clone().into_iter().fold(0.0, f64::max);
     if !largest.is_normal() {
         return None;
@@ -357,11 +375,13 @@ pub(super) fn level(weights: impl IntoIterator<Item = f64> + Clone) -> Option<f6
         .then_some(scale)
 }
 
-pub(super) fn vector(p: Point3) -> Vec3 {
+#[must_use]
+pub fn vector(p: Point3) -> Vec3 {
     p - Point3::new(0.0, 0.0, 0.0)
 }
 
-pub(super) fn unit(v: Vec3) -> Option<Vec3> {
+#[must_use]
+pub fn unit(v: Vec3) -> Option<Vec3> {
     let length = v.length();
     (length.is_finite() && length > 0.0).then(|| v * (1.0 / length))
 }
@@ -384,7 +404,7 @@ fn trig_peaks(lo: f64, hi: f64) -> (f64, f64) {
 
 impl Surface {
     /// The carrier relative to `origin`; `on` is a point of its boundary.
-    pub(super) fn read(surface: &FaceSurface, origin: Point3, on: Point3) -> Option<Self> {
+    pub fn read(surface: &FaceSurface, origin: Point3, on: Point3) -> Option<Self> {
         Some(match surface {
             FaceSurface::Plane { normal, d } => {
                 let length = normal.length();
@@ -456,7 +476,8 @@ impl Surface {
         })
     }
 
-    pub(super) fn jet(&self, u: f64, v: f64) -> Jet {
+    #[must_use]
+    pub fn jet(&self, u: f64, v: f64) -> Jet {
         match self {
             Self::Plane { o, x, y, .. } => Jet {
                 p: *o + *x * u + *y * v,
@@ -542,7 +563,8 @@ impl Surface {
 
     /// Bounds of the true partials over an analytic cell: a centre and a
     /// radius for each.
-    pub(super) fn partials(&self, lo: [f64; 2], hi: [f64; 2]) -> [(Vec3, f64); 2] {
+    #[must_use]
+    pub fn partials(&self, lo: [f64; 2], hi: [f64; 2]) -> [(Vec3, f64); 2] {
         let [u, v] = [0, 1].map(|i| lo[i].midpoint(hi[i]));
         let [hu, hv] = [0, 1].map(|i| 0.5 * (hi[i] - lo[i]));
         let jet = self.jet(u, v);
@@ -562,7 +584,8 @@ impl Surface {
 
     /// A length that bounds the numbers behind every point of the carrier
     /// near the origin.
-    pub(super) fn size(&self) -> f64 {
+    #[must_use]
+    pub fn size(&self) -> f64 {
         match self {
             Self::Plane { o, .. } => o.length(),
             Self::Cylinder { frame, r } | Self::Sphere { frame, r } => frame.o.length() + r,
@@ -588,7 +611,8 @@ impl Surface {
 
     /// Whether a straight segment of the surface runs through every one of
     /// its points, ending only on a boundary, a crease or an apex.
-    pub(super) fn ruled(&self) -> bool {
+    #[must_use]
+    pub fn ruled(&self) -> bool {
         match self {
             Self::Plane { .. } | Self::Cylinder { .. } | Self::Cone { .. } => true,
             Self::Nurbs(s) => s.degree_u() == 1 || s.degree_v() == 1,
@@ -598,7 +622,8 @@ impl Surface {
 
     /// An axis of revolution. A plane has every normal line and a sphere
     /// every line through its centre.
-    pub(super) fn axis(&self) -> Axis {
+    #[must_use]
+    pub fn axis(&self) -> Axis {
         match self {
             Self::Plane { n, .. } => Axis::Normal(*n),
             Self::Cylinder { frame, .. } | Self::Cone { frame, .. } | Self::Torus { frame, .. } => {
@@ -612,7 +637,7 @@ impl Surface {
 
 /// The axes a carrier is a surface (or curve) of revolution about.
 #[derive(Clone, Copy, Debug)]
-pub(super) enum Axis {
+pub enum Axis {
     None,
     Line(Vec3, Vec3),
     Normal(Vec3),
@@ -635,7 +660,8 @@ fn plane_offset(n: Vec3, d: f64, p: Point3) -> f64 {
     sum + tail
 }
 
-pub(super) fn point(v: Vec3) -> Point3 {
+#[must_use]
+pub fn point(v: Vec3) -> Point3 {
     Point3::new(v.x(), v.y(), v.z())
 }
 
@@ -730,12 +756,7 @@ fn extrusion(s: &NurbsSurface) -> Option<(Vec3, f64)> {
 }
 
 impl Curve {
-    pub(super) fn read(
-        curve: &EdgeCurve,
-        origin: Point3,
-        start: Point3,
-        end: Point3,
-    ) -> Option<Self> {
+    pub fn read(curve: &EdgeCurve, origin: Point3, start: Point3, end: Point3) -> Option<Self> {
         Some(match curve {
             EdgeCurve::Line => {
                 let (p, q) = (start - origin, end - origin);
@@ -784,7 +805,8 @@ impl Curve {
         })
     }
 
-    pub(super) fn jet(&self, t: f64) -> Jet {
+    #[must_use]
+    pub fn jet(&self, t: f64) -> Jet {
         let flat = |p, d, dd| Jet {
             p,
             d: [d, ZERO],
@@ -865,7 +887,8 @@ impl Curve {
         )
     }
 
-    pub(super) fn size(&self) -> f64 {
+    #[must_use]
+    pub fn size(&self) -> f64 {
         match self {
             Self::Point(p) => p.length(),
             Self::Line(p, q) => p.length().max(q.length()),
@@ -910,7 +933,7 @@ fn flat_net(c: &NurbsCurve) -> Option<(Vec3, f64)> {
 
 /// What a trim says of a cell.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum State {
+pub enum State {
     /// Every point of the cell is on the piece.
     Inside,
     /// Undecided: the cell stays a superset.
@@ -918,57 +941,59 @@ pub(super) enum State {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Kids {
+pub enum Kids {
     Unsplit,
     /// Children, `NONE` for one proven outside the trim.
     Split([u32; 2]),
 }
 
-pub(super) const NONE: u32 = u32::MAX;
+pub const NONE: u32 = u32::MAX;
 
 #[derive(Debug)]
-pub(super) struct Node {
-    pub(super) lo: [f64; 2],
-    pub(super) hi: [f64; 2],
-    pub(super) span: Span,
-    pub(super) tangents: [Tangent; 2],
-    pub(super) state: State,
-    pub(super) kids: Kids,
-    pub(super) net: Option<Box<Net>>,
+pub struct Node {
+    pub lo: [f64; 2],
+    pub hi: [f64; 2],
+    pub span: Span,
+    pub tangents: [Tangent; 2],
+    pub state: State,
+    pub kids: Kids,
+    pub net: Option<Box<Net>>,
 }
 
 impl Node {
-    pub(super) fn centre(&self) -> [f64; 2] {
+    #[must_use]
+    pub fn centre(&self) -> [f64; 2] {
         [0, 1].map(|i| self.lo[i].midpoint(self.hi[i]))
     }
 }
 
 #[derive(Debug)]
-pub(super) enum Carrier {
+pub enum Carrier {
     Surface(Surface),
     Curve(Curve),
 }
 
 /// A face, an edge or a vertex with its tree of cells.
 #[derive(Debug)]
-pub(super) struct Piece {
-    pub(super) carrier: Carrier,
-    pub(super) dims: usize,
-    pub(super) nodes: Vec<Node>,
-    pub(super) roots: Vec<u32>,
-    pub(super) lo: [f64; 2],
-    pub(super) hi: [f64; 2],
-    pub(super) ruling: Option<Vec3>,
-    pub(super) flat: Option<Vec3>,
+pub struct Piece {
+    pub carrier: Carrier,
+    pub dims: usize,
+    pub nodes: Vec<Node>,
+    pub roots: Vec<u32>,
+    pub lo: [f64; 2],
+    pub hi: [f64; 2],
+    pub ruling: Option<Vec3>,
+    pub flat: Option<Vec3>,
     /// How far the piece may be off a carrier that has its ruling or its
     /// plane exactly.
-    pub(super) loose: f64,
+    pub loose: f64,
     /// Whether points of the piece may serve as witnesses.
-    pub(super) proven: bool,
+    pub proven: bool,
 }
 
 impl Piece {
-    pub(super) fn vertex(p: Vec3, proven: bool) -> Self {
+    #[must_use]
+    pub fn vertex(p: Vec3, proven: bool) -> Self {
         let mut piece = Self::bare(Carrier::Curve(Curve::Point(p)), 0, [0.0; 2], [0.0; 2]);
         piece.proven = proven;
         piece.root(None);
@@ -1000,7 +1025,8 @@ impl Piece {
         self.roots.push(id);
     }
 
-    pub(super) fn curve(curve: Curve, lo: f64, hi: f64) -> Option<Self> {
+    #[must_use]
+    pub fn curve(curve: Curve, lo: f64, hi: f64) -> Option<Self> {
         if let Curve::Point(p) = curve {
             return Some(Self::vertex(p, true));
         }
@@ -1037,7 +1063,8 @@ impl Piece {
         (!piece.roots.is_empty()).then_some(piece)
     }
 
-    pub(super) fn surface(surface: Surface, lo: [f64; 2], hi: [f64; 2]) -> Option<Self> {
+    #[must_use]
+    pub fn surface(surface: Surface, lo: [f64; 2], hi: [f64; 2]) -> Option<Self> {
         let mut piece = Self::bare(Carrier::Surface(surface.clone()), 2, lo, hi);
         let Surface::Nurbs(s) = &surface else {
             piece.root(None);
@@ -1057,13 +1084,7 @@ impl Piece {
     }
 
     #[allow(clippy::cast_possible_truncation)]
-    pub(super) fn push(
-        &mut self,
-        lo: [f64; 2],
-        hi: [f64; 2],
-        state: State,
-        net: Option<Box<Net>>,
-    ) -> u32 {
+    pub fn push(&mut self, lo: [f64; 2], hi: [f64; 2], state: State, net: Option<Box<Net>>) -> u32 {
         let (span, tangents) = match (&net, &self.carrier) {
             (Some(net), Carrier::Surface(_)) => net.enclose(self.ruling),
             (Some(net), Carrier::Curve(_)) => net.enclose(self.flat),
@@ -1082,7 +1103,8 @@ impl Piece {
         (self.nodes.len() - 1) as u32
     }
 
-    pub(super) fn jet(&self, at: [f64; 2]) -> Jet {
+    #[must_use]
+    pub fn jet(&self, at: [f64; 2]) -> Jet {
         match &self.carrier {
             Carrier::Surface(s) => s.jet(at[0], at[1]),
             Carrier::Curve(c) => c.jet(at[0]),
@@ -1090,7 +1112,8 @@ impl Piece {
     }
 
     /// Which chart direction to halve, and the chart boxes of both halves.
-    pub(super) fn halves(&self, node: u32) -> (usize, [(Vec2, Vec2); 2]) {
+    #[must_use]
+    pub fn halves(&self, node: u32) -> (usize, [(Vec2, Vec2); 2]) {
         let n = &self.nodes[node as usize];
         let axis = usize::from(self.dims == 2 && n.span.b.length() > n.span.a.length());
         let mid = n.lo[axis].midpoint(n.hi[axis]);
@@ -1101,7 +1124,7 @@ impl Piece {
     }
 
     /// Halve a curve cell, dropping a half outside the trim.
-    pub(super) fn split_curve(&mut self, node: u32) -> [u32; 2] {
+    pub fn split_curve(&mut self, node: u32) -> [u32; 2] {
         if let Kids::Split(kids) = self.nodes[node as usize].kids {
             return kids;
         }

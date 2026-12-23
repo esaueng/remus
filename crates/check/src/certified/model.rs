@@ -2,8 +2,9 @@
 
 use super::off::{self, Side};
 use super::shape::{Axis, Carrier, Curve, Kids, NONE, Piece, State, Surface, Vec2, most};
+use super::spline::Chart;
 use super::trim::{Boundary, Kind, Trim, parameters};
-use crate::OperationsError;
+use crate::CheckError;
 use remus_math::compact_sort::CompactSort;
 use remus_math::det_hash::DetHashMap;
 use remus_math::nurbs::decompose::surface_to_bezier_patches;
@@ -19,38 +20,54 @@ use std::f64::consts::{FRAC_PI_2, PI};
 
 /// The farthest an edge may stand off its carriers, or a vertex off its
 /// edge's end: the linear tolerance. What it does is charged to the bound.
-const STRAY: f64 = 1e-7;
+pub const STRAY: f64 = 1e-7;
 
 /// Faces, edges and spans past which the pair is left alone.
 const MAX_PIECES: usize = 20_000;
 
 /// A piece of a model by kind and index.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Id {
+pub enum Id {
     Face(usize),
     Edge(usize),
     Vertex(usize),
 }
 
-pub(super) struct FaceTrim {
-    pub(super) trim: Trim,
-    pub(super) reversed: bool,
+/// What following a face's edges on its patch tells.
+enum Followed {
+    Trim(Box<Trim>),
+    /// They cannot be followed.
+    Lost,
+    /// They do not close on it: the face has a side with no edge.
+    Open,
+}
+
+pub struct FaceTrim {
+    pub trim: Trim,
+    pub reversed: bool,
+    /// Whether the boundary is proven to run round the face anticlockwise
+    /// about the carrier's own normal, or clockwise.
+    pub facing: Option<bool>,
 }
 
 #[derive(Default)]
-pub(super) struct Model {
-    pub(super) faces: Vec<Piece>,
-    pub(super) trims: Vec<FaceTrim>,
-    pub(super) edges: Vec<Piece>,
-    pub(super) vertices: Vec<Piece>,
+pub struct Model {
+    pub faces: Vec<Piece>,
+    pub trims: Vec<FaceTrim>,
+    pub edges: Vec<Piece>,
+    pub vertices: Vec<Piece>,
     /// The stored vertices that end an edge's curve to rounding.
-    pub(super) stored: Vec<Vec3>,
+    pub stored: Vec<Vec3>,
     /// One boundary point of each connected part of the boundary.
-    pub(super) parts: Vec<Vec3>,
+    pub parts: Vec<Vec3>,
     /// The most any edge or vertex stands off what it should lie on.
-    pub(super) stray: f64,
+    pub stray: f64,
+    /// The most `stray` may be.
+    most: f64,
+    /// Whether to read NURBS faces trimmed inside their patch.
+    pub(super) follow: Vec<(Vec3, Vec3)>,
     /// A bound of every number behind a point of the boundary.
-    pub(super) size: f64,
+    pub size: f64,
     /// Rulings drawn on a face that winds round its carrier with no seam
     /// across it, by edge: the face each is on.
     rulings: DetHashMap<usize, usize>,
@@ -58,7 +75,8 @@ pub(super) struct Model {
 
 impl Model {
     /// A lone point.
-    pub(super) fn point(p: Vec3) -> Self {
+    #[must_use]
+    pub fn point(p: Vec3) -> Self {
         Self {
             vertices: vec![Piece::vertex(p, true)],
             stored: vec![p],
@@ -67,7 +85,8 @@ impl Model {
         }
     }
 
-    pub(super) fn piece(&self, id: Id) -> &Piece {
+    #[must_use]
+    pub fn piece(&self, id: Id) -> &Piece {
         match id {
             Id::Face(i) => &self.faces[i],
             Id::Edge(i) => &self.edges[i],
@@ -75,7 +94,7 @@ impl Model {
         }
     }
 
-    pub(super) fn ids(&self) -> impl Iterator<Item = Id> + '_ {
+    pub fn ids(&self) -> impl Iterator<Item = Id> + '_ {
         (0..self.vertices.len())
             .map(Id::Vertex)
             .chain((0..self.edges.len()).map(Id::Edge))
@@ -83,7 +102,7 @@ impl Model {
     }
 
     /// The certified children of a cell; `NONE` for one off the trim.
-    pub(super) fn split(&mut self, id: Id, node: u32) -> [u32; 2] {
+    pub fn split(&mut self, id: Id, node: u32) -> [u32; 2] {
         let i = match id {
             Id::Vertex(_) => return [node, NONE],
             Id::Edge(i) => {
@@ -124,7 +143,8 @@ impl Model {
     }
 
     /// Whether the piece is a drawn ruling, which only planes need.
-    pub(super) fn drawn(&self, id: Id) -> bool {
+    #[must_use]
+    pub fn drawn(&self, id: Id) -> bool {
         matches!(id, Id::Edge(i) if self.rulings.contains_key(&i))
     }
 
@@ -149,7 +169,7 @@ impl Model {
     }
 
     /// Whether the piece's point at `at` is proven to be on the boundary.
-    pub(super) fn holds(&mut self, id: Id, at: Vec2) -> bool {
+    pub fn holds(&mut self, id: Id, at: Vec2) -> bool {
         if !self.piece(id).proven {
             return false;
         }
@@ -180,12 +200,25 @@ impl Model {
             && self.trims[i].trim.contains(surface, &mut self.edges, own) == Some(true)
     }
 
-    pub(super) fn read(
+    /// Read a solid relative to `origin`. No edge may stray farther than
+    /// `limit` from its faces, nor a vertex from its edges. A NURBS
+    /// face trimmed inside its patch is read too, where it can be, if one of
+    /// the lines of `follow` (relative to `origin`) comes near it.
+    ///
+    /// # Errors
+    /// Only for missing topology. `None` for a boundary with no reading.
+    pub fn read(
         topo: &Topology,
         solid: SolidId,
         origin: Point3,
-    ) -> Result<Option<Self>, OperationsError> {
-        let mut model = Self::default();
+        limit: f64,
+        follow: Vec<(Vec3, Vec3)>,
+    ) -> Result<Option<Self>, CheckError> {
+        let mut model = Self {
+            most: limit,
+            follow,
+            ..Self::default()
+        };
         let ids = solid_faces(topo, solid)?;
         let mut edges: DetHashMap<EdgeId, usize> = DetHashMap::default();
         // Connected parts of the boundary, joined through shared vertices.
@@ -251,7 +284,27 @@ impl Model {
             Carrier::Surface(s) => s.size(),
             Carrier::Curve(c) => c.size(),
         }));
-        Ok((model.size.is_finite() && model.stray <= STRAY).then_some(model))
+        Ok((model.size.is_finite() && model.stray <= limit).then_some(model))
+    }
+
+    /// Read which way every boundary runs round its face. `None` when two
+    /// faces differ: their normals disagree about where the material is.
+    pub fn face(&mut self) -> Option<()> {
+        let mut way = None;
+        for (piece, face) in self.faces.iter().zip(&mut self.trims) {
+            let Carrier::Surface(surface) = &piece.carrier else {
+                return None;
+            };
+            if face.facing.is_none() {
+                face.facing = face.trim.facing(surface, &mut self.edges);
+            }
+            if let Some(facing) = face.facing
+                && *way.get_or_insert(facing) != facing
+            {
+                return None;
+            }
+        }
+        Some(())
     }
 
     fn read_edge(
@@ -259,7 +312,7 @@ impl Model {
         topo: &Topology,
         id: EdgeId,
         origin: Point3,
-    ) -> Result<Option<Piece>, OperationsError> {
+    ) -> Result<Option<Piece>, CheckError> {
         let edge = topo.edge(id)?;
         let start = topo.vertex(edge.start())?.point();
         let end = topo.vertex(edge.end())?.point();
@@ -308,7 +361,7 @@ impl Model {
         origin: Point3,
         corner: Point3,
         edges: &DetHashMap<EdgeId, usize>,
-    ) -> Result<Option<()>, OperationsError> {
+    ) -> Result<Option<()>, CheckError> {
         let Some(surface) = Surface::read(face.surface(), origin, corner) else {
             return Ok(None);
         };
@@ -322,7 +375,7 @@ impl Model {
             );
         }
         if let Surface::Nurbs(s) = &surface {
-            return Ok(self.read_nurbs(s, face, &uses, edges));
+            return self.read_nurbs(topo, s, face, &uses, edges, origin);
         }
         let mut trim = Trim::new(Kind::Whole, 16.0 * f64::EPSILON * surface.size());
         for &(id, forward) in &uses {
@@ -333,7 +386,7 @@ impl Model {
                 continue;
             }
             if let Carrier::Curve(curve) = &piece.carrier {
-                let off = off::surface(&surface, curve, piece.lo[0], piece.hi[0], STRAY);
+                let off = off::surface(&surface, curve, piece.lo[0], piece.hi[0], self.most);
                 self.stray = self.stray.max(off);
             }
             // Used both ways: a seam.
@@ -343,22 +396,10 @@ impl Model {
             {
                 continue;
             }
-            let edge = topo.edge(id)?;
-            let (t0, t1) = edge.strict_domain().unwrap_or((0.0, 1.0));
-            let mut ends = [edge.start(), edge.end()];
-            if t1 < t0 {
-                ends.swap(0, 1);
-            }
-            trim.boundary.push(Boundary {
-                edge: index,
-                up: (t1 > t0) == forward,
-                ends: [
-                    topo.vertex(ends[0])?.point() - origin,
-                    topo.vertex(ends[1])?.point() - origin,
-                ],
-            });
+            trim.boundary
+                .push(boundary(topo, id, forward, index, origin)?);
         }
-        if self.stray > STRAY {
+        if self.stray > self.most {
             return Ok(None);
         }
         if !trim.boundary.is_empty() {
@@ -461,6 +502,7 @@ impl Model {
         self.trims.push(FaceTrim {
             trim,
             reversed: face.is_reversed(),
+            facing: None,
         });
         Ok(Some(()))
     }
@@ -473,7 +515,7 @@ impl Model {
         edges: &DetHashMap<EdgeId, usize>,
         face: &Piece,
         height: f64,
-    ) -> Result<bool, OperationsError> {
+    ) -> Result<bool, CheckError> {
         let Carrier::Surface(surface) = &face.carrier else {
             return Ok(false);
         };
@@ -496,16 +538,115 @@ impl Model {
         Ok(false)
     }
 
+    /// The trim of a NURBS face inside its patch, with every edge followed on
+    /// the patch.
+    fn followed(
+        &mut self,
+        topo: &Topology,
+        surface: &Surface,
+        sides: &[NurbsCurve; 4],
+        uses: &[(EdgeId, bool)],
+        edges: &DetHashMap<EdgeId, usize>,
+        origin: Point3,
+    ) -> Result<Followed, CheckError> {
+        let Surface::Nurbs(s) = surface else {
+            return Ok(Followed::Lost);
+        };
+        let Some(mut chart) = Chart::new(s, sides) else {
+            return Ok(Followed::Lost);
+        };
+        let mut trim = Trim::new(Kind::Parity, 0.0);
+        let mut worst = 0.0_f64;
+        for &(id, forward) in uses {
+            let index = edges[&id];
+            let piece = &self.edges[index];
+            if piece.dims == 0 || uses.contains(&(id, !forward)) {
+                return Ok(Followed::Lost);
+            }
+            let mut stops: Vec<f64> = Vec::new();
+            for &root in &piece.roots {
+                let node = &piece.nodes[root as usize];
+                let (lo, hi) = (node.lo[0].max(piece.lo[0]), node.hi[0].min(piece.hi[0]));
+                stops.extend((0..=8).map(|k| lo + (hi - lo) * f64::from(k) / 8.0));
+            }
+            let points = stops.into_iter().map(|t| (t, piece.jet([t, 0.0]).p));
+            let Some(off) = chart.follow(points, self.most) else {
+                return Ok(Followed::Lost);
+            };
+            worst = worst.max(off);
+            let edge = boundary(topo, id, forward, index, origin)?;
+            if chart.meet(edge.ends, 2.0 * self.most).is_none() {
+                return Ok(Followed::Open);
+            }
+            trim.boundary.push(edge);
+        }
+        for edge in &trim.boundary {
+            let piece = &self.edges[edge.edge];
+            let Carrier::Curve(curve) = &piece.carrier else {
+                return Ok(Followed::Lost);
+            };
+            let bound = off::arcs(curve, piece.lo[0], piece.hi[0])
+                .map_or(f64::INFINITY, |arcs| chart.standoff(arcs, self.most));
+            if bound > self.most {
+                return Ok(Followed::Lost);
+            }
+            worst = worst.max(bound);
+        }
+        self.stray = self.stray.max(worst);
+        trim.loose = 2.0 * worst;
+        trim.chart = Some(chart);
+        Ok(Followed::Trim(Box::new(trim)))
+    }
+
     fn read_nurbs(
         &mut self,
+        topo: &Topology,
         s: &NurbsSurface,
         face: &Face,
         uses: &[(EdgeId, bool)],
         edges: &DetHashMap<EdgeId, usize>,
-    ) -> Option<()> {
-        let sides = sides(s)?;
-        let seams = self.covers(&sides, uses, edges);
+        origin: Point3,
+    ) -> Result<Option<()>, CheckError> {
+        let Some(sides) = sides(s) else {
+            return Ok(None);
+        };
+        let mut ups = DetHashMap::default();
+        for &(id, _) in uses {
+            let (t0, t1) = topo.edge(id)?.strict_domain().unwrap_or((0.0, 1.0));
+            ups.insert(id, t1 > t0);
+        }
+        let seams = self.covers(&sides, uses, edges, &ups);
         let whole = seams.is_some();
+        let trim = if whole {
+            Trim::new(Kind::Whole, 0.0)
+        } else {
+            let surface = Surface::Nurbs(Box::new(s.clone()));
+            let near = |&(o, d): &(Vec3, Vec3)| comes_near(s, (o, d), self.most);
+            let looped = looped(topo, &sides, uses, origin, 2.0 * self.most)?;
+            let read = if looped || self.follow.iter().any(near) {
+                match self.followed(topo, &surface, &sides, uses, edges, origin)? {
+                    Followed::Trim(trim) => Some(*trim),
+                    Followed::Lost if !looped => None,
+                    Followed::Lost | Followed::Open => return Ok(None),
+                }
+            } else {
+                None
+            };
+            read.unwrap_or_else(|| Trim::new(Kind::Superset, 0.0))
+        };
+        Ok(self.lay_nurbs(s, face, &sides, seams, trim))
+    }
+
+    fn lay_nurbs(
+        &mut self,
+        s: &NurbsSurface,
+        face: &Face,
+        sides: &[NurbsCurve; 4],
+        seams: Option<Covered>,
+        trim: Trim,
+    ) -> Option<()> {
+        let whole = seams.is_some();
+        let (seams, facing) = seams.map_or((None, None), |(s, f)| (Some(s), f));
         let mut piece = Piece::surface(Surface::Nurbs(Box::new(s.clone())), start(s), end(s))?;
         // Where the surface is only continuous, its crease is an edge.
         let (us, vs) = (
@@ -546,8 +687,9 @@ impl Model {
         piece.proven = whole;
         self.faces.push(piece);
         self.trims.push(FaceTrim {
-            trim: Trim::new(if whole { Kind::Whole } else { Kind::Superset }, 0.0),
+            trim,
             reversed: face.is_reversed(),
+            facing,
         });
         Some(())
     }
@@ -562,22 +704,26 @@ impl Model {
         sides: &[NurbsCurve; 4],
         uses: &[(EdgeId, bool)],
         edges: &DetHashMap<EdgeId, usize>,
-    ) -> Option<Vec<NurbsCurve>> {
+        ups: &DetHashMap<EdgeId, bool>,
+    ) -> Option<Covered> {
         let carriers: Vec<Side> = sides.iter().map(Side::new).collect::<Option<_>>()?;
         let corners: Vec<Vec3> = [0, 1]
             .iter()
             .flat_map(|&i| [carriers[i].lo, carriers[i].hi].map(|t| carriers[i].curve.jet(t).p))
             .collect();
         let mut seen: Vec<EdgeId> = Vec::new();
-        let mut own: Vec<Stretch> = Vec::new();
-        for &(id, _) in uses {
+        let mut own: Vec<(Stretch, Option<bool>)> = Vec::new();
+        for &(id, forward) in uses {
             let piece = &self.edges[edges[&id]];
             let Carrier::Curve(curve) = &piece.carrier else {
                 return None;
             };
             if piece.dims == 1 && !seen.contains(&id) {
                 seen.push(id);
-                own.extend(at_corners(curve, piece.lo[0], piece.hi[0], &corners));
+                // Which way the wire runs it, unless both ways.
+                let up = (!uses.contains(&(id, !forward))).then_some(forward == ups[&id]);
+                let cut = at_corners(curve, piece.lo[0], piece.hi[0], &corners, self.most);
+                own.extend(cut.into_iter().map(|stretch| (stretch, up)));
             }
         }
         let hulls: Vec<Hull> = carriers
@@ -587,13 +733,21 @@ impl Model {
         let mut worst = 0.0_f64;
         // The stretches of each side an edge runs along.
         let mut under: [Vec<(f64, f64)>; 4] = Default::default();
-        for (curve, lo, hi) in &own {
+        let mut ways: Vec<bool> = Vec::new();
+        for ((curve, lo, hi), up) in &own {
             let mut found = false;
-            for ((side, hull), under) in carriers.iter().zip(&hulls).zip(&mut under) {
-                if let Some((from, to, off)) = along(curve, (*lo, *hi), side, hull) {
+            for (i, ((side, hull), under)) in
+                carriers.iter().zip(&hulls).zip(&mut under).enumerate()
+            {
+                if let Some((from, to, off)) = along(curve, (*lo, *hi), side, hull, self.most) {
                     found = true;
                     worst = worst.max(off);
                     under.push((from.min(to), from.max(to)));
+                    // Anticlockwise runs up the far side of `u` and the near
+                    // side of `v`.
+                    if let Some(up) = up {
+                        ways.push(((to > from) == *up) == matches!(i, 1 | 2));
+                    }
                 }
             }
             if !found {
@@ -611,12 +765,12 @@ impl Model {
                 }
                 at = at.max(to);
             }
-            let open = off > STRAY;
+            let open = off > self.most;
             if open {
                 // No edge, so the patch must close here: on its opposite
                 // side. That is a stratum of the face.
                 off = side.apart(&carriers[i ^ 1]);
-                if off > STRAY {
+                if off > self.most {
                     return None;
                 }
             }
@@ -626,23 +780,28 @@ impl Model {
             worst = worst.max(off);
         }
         self.stray = self.stray.max(worst);
-        Some(seams)
+        let facing = ways.first().copied();
+        Some((seams, facing.filter(|w| ways.iter().all(|x| x == w))))
     }
 }
+
+/// The sides of a whole patch under no edge, and which way its boundary runs
+/// round it.
+type Covered = (Vec<NurbsCurve>, Option<bool>);
 
 /// A curve between two of its parameters.
 type Stretch = (Curve, f64, f64);
 
 /// A curve cut where it passes a corner of the patch.
-fn at_corners(curve: &Curve, lo: f64, hi: f64, corners: &[Vec3]) -> Vec<Stretch> {
+fn at_corners(curve: &Curve, lo: f64, hi: f64, corners: &[Vec3], most: f64) -> Vec<Stretch> {
     let ends = [curve.jet(lo).p, curve.jet(hi).p];
     let mut cuts = vec![lo];
     for &corner in corners {
-        if ends.iter().any(|&p| (p - corner).length() <= STRAY) {
+        if ends.iter().any(|&p| (p - corner).length() <= most) {
             continue;
         }
         let (off, t) = nearest((curve, lo, hi), corner, 0.5);
-        if off <= STRAY && t > lo && t < hi {
+        if off <= most && t > lo && t < hi {
             cuts.push(t);
         }
     }
@@ -656,15 +815,21 @@ fn at_corners(curve: &Curve, lo: f64, hi: f64, corners: &[Vec3]) -> Vec<Stretch>
 
 /// The parameters of a side between which a curve runs along it over its
 /// whole length, and how far off.
-fn along(curve: &Curve, (lo, hi): (f64, f64), side: &Side, hull: &Hull) -> Option<(f64, f64, f64)> {
+fn along(
+    curve: &Curve,
+    (lo, hi): (f64, f64),
+    side: &Side,
+    hull: &Hull,
+    most: f64,
+) -> Option<(f64, f64, f64)> {
     let whole = (side.lo, side.hi);
     let near = |p: Vec3, guess: f64| {
-        let clear = (0..3).any(|k| p.0[k] < hull.0.0[k] - STRAY || p.0[k] > hull.1.0[k] + STRAY);
+        let clear = (0..3).any(|k| p.0[k] < hull.0.0[k] - most || p.0[k] > hull.1.0[k] + most);
         if clear {
             return None;
         }
         let (off, t) = nearest((&side.curve, whole.0, whole.1), p, guess);
-        (off <= STRAY).then_some(t)
+        (off <= most).then_some(t)
     };
     let mid = curve.jet(lo.midpoint(hi)).p;
     // Only a hint of which way round a closed side the curve runs.
@@ -674,7 +839,7 @@ fn along(curve: &Curve, (lo, hi): (f64, f64), side: &Side, hull: &Hull) -> Optio
     let places = |p: Vec3, guess: f64| -> Option<Vec<f64>> {
         let mut out = Vec::new();
         for t in [whole.0, whole.1] {
-            if (side.curve.jet(t).p - p).length() <= STRAY {
+            if (side.curve.jet(t).p - p).length() <= most {
                 out.push(t);
             }
         }
@@ -696,14 +861,38 @@ fn along(curve: &Curve, (lo, hi): (f64, f64), side: &Side, hull: &Hull) -> Optio
                 (lo, hi),
                 (from, to),
                 &|p, a, b| nearest((&side.curve, a, b), p, 0.5),
-                STRAY,
+                most,
             );
-            if off <= STRAY && best.is_none_or(|b| off < b.2) {
+            if off <= most && best.is_none_or(|b| off < b.2) {
                 best = Some((from, to, off));
             }
         }
     }
     best
+}
+
+/// A use of an edge as part of a face's boundary.
+fn boundary(
+    topo: &Topology,
+    id: EdgeId,
+    forward: bool,
+    index: usize,
+    origin: Point3,
+) -> Result<Boundary, CheckError> {
+    let edge = topo.edge(id)?;
+    let (t0, t1) = edge.strict_domain().unwrap_or((0.0, 1.0));
+    let mut ends = [edge.start(), edge.end()];
+    if t1 < t0 {
+        ends.swap(0, 1);
+    }
+    Ok(Boundary {
+        edge: index,
+        up: (t1 > t0) == forward,
+        ends: [
+            topo.vertex(ends[0])?.point() - origin,
+            topo.vertex(ends[1])?.point() - origin,
+        ],
+    })
 }
 
 /// Least and greatest coordinates of a curve.
@@ -888,7 +1077,8 @@ fn settle(c: &Curve, (lo, hi): (f64, f64), p: Vec3, start: (f64, f64)) -> (f64, 
 }
 
 /// The axis of a circle, or the axes of a surface of revolution.
-pub(super) fn axis(piece: &Piece) -> Axis {
+#[must_use]
+pub fn axis(piece: &Piece) -> Axis {
     #[allow(clippy::float_cmp)] // A stored circle has one radius.
     match &piece.carrier {
         Carrier::Surface(s) => s.axis(),
@@ -899,7 +1089,7 @@ pub(super) fn axis(piece: &Piece) -> Axis {
 
 /// Whether the seams of a torus cut it to one disc: a vertex and a face for
 /// every edge.
-fn unrolls(topo: &Topology, uses: &[(EdgeId, bool)]) -> Result<bool, OperationsError> {
+fn unrolls(topo: &Topology, uses: &[(EdgeId, bool)]) -> Result<bool, CheckError> {
     let (mut edges, mut vertices) = (Vec::new(), Vec::new());
     for &(id, _) in uses {
         if !edges.contains(&id) {
@@ -913,4 +1103,68 @@ fn unrolls(topo: &Topology, uses: &[(EdgeId, bool)]) -> Result<bool, OperationsE
         }
     }
     Ok(vertices.len() + 1 == edges.len())
+}
+
+/// Whether a side of the patch leaves a vertex of the face and comes back to
+/// it, on a patch that does not close on itself there. The edges may close at
+/// that vertex and still leave the face open along the side.
+fn looped(
+    topo: &Topology,
+    sides: &[NurbsCurve; 4],
+    uses: &[(EdgeId, bool)],
+    origin: Point3,
+    most: f64,
+) -> Result<bool, CheckError> {
+    for (k, side) in sides.iter().enumerate() {
+        let points = side.control_points();
+        let beside = [&sides[(k & 2) ^ 2], &sides[(k & 2) ^ 3]].map(NurbsCurve::control_points);
+        let closes = beside[0]
+            .iter()
+            .zip(beside[1])
+            .all(|(&p, &q)| (p - q).length() <= most);
+        let (Some(&first), Some(&last)) = (points.first(), points.last()) else {
+            continue;
+        };
+        if closes
+            || (last - first).length() > most
+            || points.iter().all(|&p| (p - first).length() <= most)
+        {
+            continue;
+        }
+        for &(id, _) in uses {
+            let edge = topo.edge(id)?;
+            for vertex in [edge.start(), edge.end()] {
+                let p = topo.vertex(vertex)?.point() - origin;
+                if (Point3::new(p.x(), p.y(), p.z()) - first).length() <= most {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a line meets the box around a patch's poles, and so may meet it.
+fn comes_near(s: &NurbsSurface, (o, d): (Vec3, Vec3), most: f64) -> bool {
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for &p in s.control_points().iter().flatten() {
+        for (k, x) in [p.x(), p.y(), p.z()].into_iter().enumerate() {
+            (lo[k], hi[k]) = (lo[k].min(x), hi[k].max(x));
+        }
+    }
+    let size = (0..3).fold(0.0, |far: f64, k| far.max(lo[k].abs()).max(hi[k].abs()));
+    let guard = 2.0 * most + 1e-9 * size;
+    let (mut from, mut to) = (f64::NEG_INFINITY, f64::INFINITY);
+    for k in 0..3 {
+        let (a, b) = (lo[k] - guard - o.0[k], hi[k] + guard - o.0[k]);
+        if d.0[k] == 0.0 {
+            if a > 0.0 || b < 0.0 {
+                return false;
+            }
+            continue;
+        }
+        let (a, b) = (a / d.0[k], b / d.0[k]);
+        (from, to) = (from.max(a.min(b)), to.min(a.max(b)));
+    }
+    from <= to
 }
