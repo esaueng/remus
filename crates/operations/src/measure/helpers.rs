@@ -459,37 +459,48 @@ fn sample_edge_curve(
     }
 }
 
-/// How far a run round an axis turns, signed, given the angles at points along
-/// it in order, each up to whole turns. The run never turns back and makes at
-/// most one turn. How evenly the points lie on it does not matter.
+/// How far an edge turns about an axis, signed, on its way from the angle
+/// `from` to the angle `to`. The edge runs over `domain`, never turns back and
+/// makes less than one turn. `None` where its ends are so close together that
+/// they do not tell a short arc from nearly a whole turn.
 ///
-/// Each step is read the short way round. Only one of them can really be more
-/// than half a turn. It then reads backwards by what it lacks of a whole one,
-/// which is more than all the others have left between them. So the others
-/// say which way the run goes, and the largest is put right by them.
-pub(super) fn turn_along(angles: &[f64]) -> f64 {
-    use std::f64::consts::{PI, TAU};
-    /// What rounding may leave of steps that stand still.
-    const STILL: f64 = 1e-9;
-    let steps = || {
-        angles
-            .windows(2)
-            .map(|pair| (pair[1] - pair[0] + PI).rem_euclid(TAU) - PI)
-    };
-    let largest = steps().fold(0.0, |largest: f64, step| {
-        if step.abs() > largest.abs() {
-            step
-        } else {
-            largest
-        }
-    });
-    let turn: f64 = steps().sum();
-    let others = turn - largest;
-    if others.abs() > STILL && others * largest < 0.0 {
-        turn + TAU.copysign(others)
-    } else {
-        turn
+/// The ends leave only the way round open. They part the turn into two arcs,
+/// and any point between them lies on the one the edge takes. Where the middle
+/// is still at an end, because the speed is uneven, the search goes on in the
+/// half that has the rest of the run. So the cost does not grow with the knots.
+pub(super) fn turn_between(
+    from: f64,
+    to: f64,
+    domain: (f64, f64),
+    mut angle_at: impl FnMut(f64) -> f64,
+) -> Option<f64> {
+    use std::f64::consts::TAU;
+    /// Halvings that take any domain down to neighbouring numbers.
+    const HALVINGS: u32 = 64;
+    const APART: f64 = 1e-9;
+    let ahead = (to - from).rem_euclid(TAU);
+    // Far enough from both ends to be on neither, whatever the rounding.
+    let margin = ahead.min(TAU - ahead) / 4.0;
+    if margin.is_nan() || margin < APART {
+        return None;
     }
+    let (mut near, mut far) = domain;
+    for _ in 0..HALVINGS {
+        let middle = f64::midpoint(near, far);
+        let turned = (angle_at(middle) - from).rem_euclid(TAU);
+        if turned.min(TAU - turned) < margin {
+            near = middle;
+        } else if (turned - ahead).abs() < margin {
+            far = middle;
+        } else if turned < ahead {
+            return Some(ahead);
+        } else if turned > ahead {
+            return Some(ahead - TAU);
+        } else {
+            return None; // not a number
+        }
+    }
+    None
 }
 
 /// Compute the angular range `(u_start, u_end)` from a set of projected u values.
@@ -657,32 +668,55 @@ pub fn axial_band(
 
 #[cfg(test)]
 mod tests {
-    use super::turn_along;
+    use super::turn_between;
     use std::f64::consts::TAU;
 
-    /// Both ways round, however unevenly the points lie on the arc.
+    /// Both ways round, however unevenly the edge runs over its domain, and
+    /// from one point where it runs evenly.
     #[test]
-    fn a_turn_is_followed_whatever_its_steps() {
-        let runs: [&[f64]; 6] = [
-            &[0.0, 90.0, 180.0, 258.0],
-            &[0.0, 30.0, 55.0, 250.0, 270.0],
-            &[0.0, 0.0, 0.0, 10.0, 90.0],
-            &[0.0, 90.0, 180.0, 270.0, 360.0],
-            &[0.0, 1.0, 182.0, 183.0],
-            &[0.0, 1e-6, 2e-6],
+    fn a_turn_is_told_by_a_point_between_its_ends() {
+        /// The part of the run that is done at a part of the domain.
+        type Pace = fn(f64) -> f64;
+        fn all_at(s: f64, at: f64, within: f64) -> f64 {
+            let creep = 1e-15 * s;
+            creep + (1.0 - 1e-15) * ((s - at) / within).clamp(0.0, 1.0)
+        }
+        let paces: [(Pace, u32); 6] = [
+            (|s| s, 1),
+            (|s| s * s, 3),
+            (|s| 1.0 - (1.0 - s).powi(8), 6),
+            (|s| all_at(s, 0.5, 0.125), 6),
+            (|s| all_at(s, 0.7, 1e-12), 64),
+            (|s| all_at(s, 0.0, 1e-9), 64),
         ];
-        for run in runs {
-            for start in [0.0_f64, 100.0, 359.5] {
-                for sign in [1.0, -1.0] {
-                    let angles: Vec<f64> = run
-                        .iter()
-                        .map(|&at| f64::mul_add(sign, at, start).to_radians().rem_euclid(TAU))
-                        .collect();
-                    let want = (sign * run[run.len() - 1]).to_radians();
-                    let got = turn_along(&angles);
-                    assert!((got - want).abs() < 1e-12, "{run:?} {start} {sign}: {got}");
+        for (at, (pace, most)) in paces.iter().enumerate() {
+            for turn in [1e-6_f64, 1.0, 90.0, 180.0, 195.0, 270.0, 359.999] {
+                for start in [0.0_f64, 100.0, 359.5] {
+                    for sign in [1.0, -1.0] {
+                        let run = (sign * turn).to_radians();
+                        let angle = |s: f64| (start.to_radians() + run * s).rem_euclid(TAU);
+                        for domain in [(0.0, 1.0), (5.0, 2.0)] {
+                            let mut read = 0;
+                            let got = turn_between(angle(0.0), angle(1.0), domain, |t| {
+                                read += 1;
+                                angle(pace((t - domain.0) / (domain.1 - domain.0)))
+                            });
+                            let what = format!("pace {at}, {turn} from {start}, {sign}: {got:?}");
+                            assert!(got.is_some_and(|got| (got - run).abs() < 1e-12), "{what}");
+                            assert!(read <= *most, "{what} took {read} points");
+                        }
+                    }
                 }
             }
         }
+    }
+
+    /// Ends that meet do not tell a point from a whole turn.
+    #[test]
+    fn a_turn_between_ends_that_meet_is_not_read() {
+        assert_eq!(turn_between(1.0, 1.0, (0.0, 1.0), |t| 1.0 + t * TAU), None);
+        assert_eq!(turn_between(1.0, 1.0 + 1e-12, (0.0, 1.0), |_| 1.0), None);
+        assert_eq!(turn_between(1.0, f64::NAN, (0.0, 1.0), |t| t), None);
+        assert_eq!(turn_between(1.0, 2.0, (0.0, 1.0), |_| f64::NAN), None);
     }
 }
