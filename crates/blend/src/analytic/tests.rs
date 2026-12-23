@@ -5905,6 +5905,62 @@ fn contact_direction_without_spine_in_wire_returns_none() {
     );
 }
 
+/// A NURBS arc may cover most of its turn in a sliver of its parameter, so no
+/// station along it says how far it has run.
+#[test]
+fn a_spine_ends_along_an_unevenly_run_arc() {
+    use remus_math::nurbs::curve::NurbsCurve;
+    use std::f64::consts::TAU;
+
+    let at = |degrees: f64, radius: f64| {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        Point3::new(radius * cos, radius * sin, 0.0)
+    };
+    // Whether the angle jumps at the far side or at the x axis.
+    let angles: [fn(Point3) -> f64; 2] = [
+        |p| p.y().atan2(p.x()),
+        |p| p.y().atan2(p.x()).rem_euclid(TAU),
+    ];
+    for stops in [
+        [0.0, 55.0, 152.5, 250.0, 270.0],
+        [0.0, 2.0, 170.0, 338.0, 340.0],
+        [100.0, 101.0, 200.0, 300.0, 459.999],
+        [30.0, 31.0, 32.0, 33.0, 34.0],
+    ] {
+        for sign in [1.0, -1.0] {
+            let mut points = vec![at(sign * stops[0], 2.0)];
+            let mut weights = vec![1.0];
+            for ends in stops.windows(2) {
+                let half = 0.5 * (ends[1] - ends[0]);
+                let weight = half.to_radians().cos();
+                points.push(at(sign * (ends[0] + half), 2.0 / weight));
+                points.push(at(sign * ends[1], 2.0));
+                weights.extend([weight, 1.0]);
+            }
+            let knots = vec![
+                0.0, 0.0, 0.0, 0.5, 0.5, 0.5625, 0.5625, 0.625, 0.625, 1.0, 1.0, 1.0,
+            ];
+            let ends = [points[0], points[8]];
+            let curve = NurbsCurve::new(2, knots, points, weights).unwrap();
+            let mut topo = Topology::new();
+            let ends = ends.map(|point| topo.add_vertex(Vertex::new(point, 1e-7)));
+            let edge = authoritative_edge(ends[0], ends[1], EdgeCurve::NurbsCurve(curve));
+            let edge = topo.add_edge(edge);
+            let spine = Spine::from_single_edge(&topo, edge).unwrap();
+            for angle_at in angles {
+                let first = angle_at(spine.evaluate(&topo, 0.0).unwrap());
+                let end = spine_end_angle(&topo, &spine, first, angle_at).unwrap();
+                let sweep = sign * (stops[4] - stops[0]).to_radians();
+                assert!(
+                    (end - first - sweep).abs() < 1e-9,
+                    "{stops:?} times {sign}: ended {} on",
+                    end - first
+                );
+            }
+        }
+    }
+}
+
 /// A rim's arc runs either way round its axis, over less than half a turn or
 /// more, across the angle's jump or not, and in one edge or several. A very
 /// wide one may end next to its start and still have its ends apart.
@@ -5922,7 +5978,12 @@ fn a_spine_ends_along_its_own_arc() {
     let sweeps = [0.1, 0.5 * PI, 0.9 * PI, 1.1 * PI, 1.5 * PI, 1.9 * PI]
         .map(|sweep| (2.0, sweep))
         .into_iter()
-        .chain([(1e4, 5e-10), (1e4, TAU - 5e-10), (1e10, TAU.next_down())]);
+        .chain([
+            (1e4, 5e-10),
+            (1e4, TAU - 5e-10),
+            (1e10, TAU.next_down()),
+            (2.0, TAU),
+        ]);
     for (radius, sweep) in sweeps {
         // From any other start the last bit short of a turn is rounded away.
         let starts: &[f64] = if sweep < TAU - 1e-12 {
@@ -5933,6 +5994,9 @@ fn a_spine_ends_along_its_own_arc() {
         for &start in starts {
             for backwards in [false, true] {
                 for pieces in [1, 3] {
+                    if pieces == 1 && sweep >= TAU {
+                        continue;
+                    }
                     // An edge runs forward on its own circle, so one that runs
                     // backwards here lies on a circle facing the other way.
                     let sign = if backwards { -1.0 } else { 1.0 };

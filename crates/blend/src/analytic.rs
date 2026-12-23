@@ -6007,9 +6007,9 @@ pub fn cylinder_cylinder_chamfer(
 ///
 /// Both ends alone leave two arcs, one the rest of the other's turn, and a
 /// contact on the wrong one ends on the same two boundary edges and trims all
-/// the same. A rim's edges may run either way round the axis, and nearly all
-/// the way, so the angle is followed along the spine, in steps far short of
-/// the half turn at which their direction would be in doubt.
+/// the same. A rim's edges may run either way round the axis, and the way the
+/// spine sets off says which arc is meant. Stations along it do not: a NURBS
+/// arc may cover most of a turn in a sliver of its parameter.
 fn spine_end_angle(
     topo: &Topology,
     spine: &Spine,
@@ -6017,15 +6017,40 @@ fn spine_end_angle(
     u_at: impl Fn(Point3) -> f64,
 ) -> Result<f64, BlendError> {
     use std::f64::consts::{PI, TAU};
-    const STEPS: u32 = 8;
-    let mut followed = u_start;
-    let mut u = u_start;
-    for step in 1..=STEPS {
-        let station = spine.length() * f64::from(step) / f64::from(STEPS);
-        u = u_at(spine.evaluate(topo, station)?);
-        followed += (u - followed + PI).rem_euclid(TAU) - PI;
+    /// Ends closer than this may have been rounded past one another.
+    const MEETING: f64 = 1e-6;
+    let start = spine.evaluate(topo, 0.0)?;
+    let end = spine.evaluate(topo, spine.length())?;
+    let u_end = u_at(end);
+
+    // A point on the rim's tangent lies less than a quarter turn from the
+    // start, however far out it is taken.
+    let far = 1.0 + (start - Point3::new(0.0, 0.0, 0.0)).length();
+    let onward = u_at(start + spine.tangent(topo, 0.0)? * far) - u_start;
+    let backwards = (onward + PI).rem_euclid(TAU) < PI;
+    let sweep = if backwards {
+        u_start - u_end
+    } else {
+        u_end - u_start
+    };
+    let mut sweep = sweep.rem_euclid(TAU);
+
+    // Where the ends all but meet, the spine is a sliver no longer than the
+    // chord between them, or runs all the way round.
+    if sweep.min(TAU - sweep) < MEETING {
+        let round = spine.length() > 2.0 * (end - start).length();
+        if round && sweep < PI {
+            sweep += TAU;
+        } else if !round && sweep > PI {
+            sweep -= TAU;
+        }
     }
-    Ok(u + ((followed - u) / TAU).round() * TAU)
+    let about = if backwards {
+        u_start - sweep
+    } else {
+        u_start + sweep
+    };
+    Ok(u_end + ((about - u_end) / TAU).round() * TAU)
 }
 
 /// Build a rational quadratic NURBS for an arc on a `Circle3D` from
