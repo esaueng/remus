@@ -1,24 +1,24 @@
 {
   "schema_version": 1,
   "models": 50,
-  "passed": 43,
-  "failed": 7,
+  "passed": 44,
+  "failed": 6,
   "stages": {
     "boolean": {
-      "passed": 43,
-      "failed": 7
+      "passed": 44,
+      "failed": 6
     },
     "read": {
       "passed": 44,
       "failed": 6
     },
     "round_trip": {
-      "passed": 43,
-      "failed": 7
+      "passed": 44,
+      "failed": 6
     },
     "tessellate": {
-      "passed": 43,
-      "failed": 7
+      "passed": 44,
+      "failed": 6
     },
     "validate": {
       "passed": 44,
@@ -26,14 +26,10 @@
     }
   },
   "failure_categories": {
-    "invalid_input": 6,
-    "invalid_topology": 1
+    "invalid_input": 6
   },
   "failure_details": {
     "first_failure_codes": {
-      "boolean": {
-        "operation_invalid_topology": 1
-      },
       "read": {
         "step_parse_error": 6
       }
@@ -44,5 +40,5 @@
     }
   },
   "boolean_exact": 28,
-  "boolean_approximate": 15
+  "boolean_approximate": 16
 }
