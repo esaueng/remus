@@ -99,3 +99,43 @@ fn a_loop_run_the_other_way_bounds_nothing() {
     let (cdt, boundary) = mesh(&[ring]);
     assert!(cdt.triangles_left_of(&boundary).is_empty());
 }
+
+/// A constraint the caller does not name still ends the region, as it ends the
+/// exterior and hole floods.
+#[test]
+fn a_constraint_left_out_of_the_boundary_ends_the_region() {
+    let mut cdt = Cdt::new((Point2::new(0.0, 0.0), Point2::new(8.0, 8.0)));
+    let mut square = |low: f64, high: f64| -> Vec<(usize, usize)> {
+        let corners = [(low, low), (high, low), (high, high), (low, high)];
+        let ids = cdt
+            .insert_points_hilbert(&corners.map(|(x, y)| Point2::new(x, y)))
+            .unwrap();
+        let sides: Vec<_> = (0..4).map(|i| (ids[i], ids[(i + 1) % 4])).collect();
+        for &(a, b) in &sides {
+            cdt.insert_constraint(a, b).unwrap();
+        }
+        sides
+    };
+    let outer = square(0.0, 8.0);
+    let inner = square(3.0, 5.0);
+    let area = |boundary: &[(usize, usize)]| -> f64 {
+        cdt.triangles_left_of(boundary)
+            .into_iter()
+            .map(|t| {
+                let [a, b, c] = t.map(|v| cdt.vertices()[v]);
+                let (ab, ac) = (b - a, c - a);
+                0.5 * ab.x().mul_add(ac.y(), -(ab.y() * ac.x()))
+            })
+            .sum()
+    };
+    let back: Vec<_> = inner.iter().map(|&(a, b)| (b, a)).collect();
+    for (boundary, expected) in [
+        (outer.clone(), 60.0),
+        ([outer.clone(), back].concat(), 60.0),
+        (inner.clone(), 4.0),
+        ([outer, inner].concat(), 64.0),
+    ] {
+        let found = area(&boundary);
+        assert!((found - expected).abs() < 1e-12, "{found} for {expected}");
+    }
+}

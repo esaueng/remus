@@ -4,7 +4,7 @@
 //! segments and triangles on the planes).
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::f64::consts::{PI, TAU};
 
 use remus_math::curves::Circle3D;
@@ -25,7 +25,8 @@ use crate::primitives::{make_box, make_cylinder, make_sphere};
 use crate::tessellate::mesh_audit::audit_display_mesh;
 use crate::tessellate::sphere_region_patch::{fill_sphere_region_patch, test_hooks};
 use crate::tessellate::{
-    MERGE_GRID, PointMergeMap, TriangleMesh, point_merge_key,
+    MERGE_GRID, PointMergeMap, TriangleMesh, is_watertight, point_merge_key, tessellate_solid,
+    tessellate_solid_for_analysis, tessellate_solid_for_boolean,
     tessellate_solid_grouped_with_tolerance, tessellate_with_tolerance,
 };
 use crate::transform::{rotation_degrees, transform_solid};
@@ -939,8 +940,7 @@ fn a_shell_that_winds_its_wires_the_other_way_meshes_alike() {
             axis: bites[0].direction(2.6, 0.7),
         };
         let mut body = bitten(ball, &bites, false);
-        // Edges and all: a neighbour is a face that shares one.
-        let mut copies: HashMap<EdgeId, EdgeId> = HashMap::new();
+        // On the edges of the old faces, which stay in the arena.
         let mut faces = Vec::new();
         for face in solid_faces(&body.topo, body.solid).unwrap() {
             let data = body.topo.face(face).unwrap().clone();
@@ -949,11 +949,7 @@ fn a_shell_that_winds_its_wires_the_other_way_meshes_alike() {
                 let mut uses = body.topo.wire(wire).unwrap().edges().to_vec();
                 uses.reverse();
                 for use_ in &mut uses {
-                    let edge = *copies.entry(use_.edge()).or_insert_with(|| {
-                        let edge = body.topo.edge(use_.edge()).unwrap().clone();
-                        body.topo.add_edge(edge)
-                    });
-                    *use_ = OrientedEdge::new(edge, !use_.is_forward());
+                    *use_ = OrientedEdge::new(use_.edge(), !use_.is_forward());
                 }
                 turned.push(body.topo.add_wire(Wire::new(uses, true).unwrap()));
             }
@@ -969,6 +965,183 @@ fn a_shell_that_winds_its_wires_the_other_way_meshes_alike() {
         for deflection in DEFLECTIONS {
             let found = check(&body, deflection);
             assert!(found.is_ok(), "{bites:?}, {deflection}: {found:?}");
+        }
+    }
+}
+
+/// A loop's edges, each with whether it runs forward.
+type Uses = Vec<(EdgeId, bool)>;
+
+/// The boundary of one part of a ball cut in two: the uses its sphere face and
+/// its flat ones have of the shared edges, wound with the faces on the left,
+/// and the flat faces' outward normals and offsets.
+struct Parting {
+    sphere: Uses,
+    flats: Vec<(Uses, Vec3, f64)>,
+}
+
+/// One of the two parts of a cut unit ball, on wires of its own. `left` winds
+/// its shell the usual way, faces left of their loops.
+fn cut_part(topo: &mut Topology, cut: &Parting, first: bool, left: bool) -> (SolidId, FaceId) {
+    let mut wire = |uses: &[(EdgeId, bool)]| {
+        let along = first == left;
+        let mut uses: Vec<OrientedEdge> = uses
+            .iter()
+            .map(|&(edge, forward)| OrientedEdge::new(edge, forward == along))
+            .collect();
+        if !along {
+            uses.reverse();
+        }
+        topo.add_wire(Wire::new(uses, true).unwrap())
+    };
+    let round = wire(&cut.sphere);
+    let flats: Vec<_> = cut.flats.iter().map(|flat| wire(&flat.0)).collect();
+    let sphere = SphericalSurface::new(ORIGIN, 1.0).unwrap();
+    let round = topo.add_face(Face::new(round, vec![], FaceSurface::Sphere(sphere)));
+    let mut faces = vec![round];
+    let side = if first { 1.0 } else { -1.0 };
+    for (wire, &(_, normal, d)) in flats.into_iter().zip(&cut.flats) {
+        let plane = FaceSurface::Plane {
+            normal: normal * side,
+            d: d * side,
+        };
+        faces.push(topo.add_face(Face::new(wire, vec![], plane)));
+    }
+    let shell = topo.add_shell(Shell::new(faces).unwrap());
+    (topo.add_solid(Solid::new(shell, vec![])), round)
+}
+
+/// The arc of the unit sphere's circle `n . x = d` that runs left round `n`
+/// from one vertex to another.
+fn arc_between(topo: &mut Topology, n: Vec3, d: f64, from: VertexId, to: VertexId) -> EdgeId {
+    let [a, b] = [from, to].map(|v| topo.vertex(v).unwrap().point());
+    let centre = ORIGIN + n * d;
+    let x = (a - centre).normalize().unwrap();
+    let radius = (a - centre).length();
+    let circle = Circle3D::with_axes(centre, n, radius, x, n.cross(x)).unwrap();
+    let turn = (b - centre).dot(n.cross(x)).atan2((b - centre).dot(x));
+    let mut edge = Edge::new(from, to, EdgeCurve::Circle(circle));
+    edge.set_trim(Some((0.0, turn.rem_euclid(TAU))));
+    topo.add_edge(edge)
+}
+
+/// The cap above `z = 0.5`, its rim in four arcs.
+fn cut_by_a_plane(topo: &mut Topology) -> Parting {
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let r = 0.75_f64.sqrt();
+    let corners = [(r, 0.0), (0.0, r), (-r, 0.0), (0.0, -r)]
+        .map(|(x, y)| topo.add_vertex(Vertex::new(Point3::new(x, y, 0.5), 1e-7)));
+    let rim = [0, 1, 2, 3].map(|k| arc_between(topo, up, 0.5, corners[k], corners[(k + 1) % 4]));
+    Parting {
+        sphere: rim.map(|edge| (edge, true)).to_vec(),
+        flats: vec![(
+            [3, 2, 1, 0].map(|k| (rim[k], false)).to_vec(),
+            Vec3::new(0.0, 0.0, -1.0),
+            -0.5,
+        )],
+    }
+}
+
+/// The wedge with `x` and `z` over 0.3, its sphere face between two arcs.
+fn cut_by_a_corner(topo: &mut Topology) -> Parting {
+    let (x, z) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+    let y = 0.82_f64.sqrt();
+    let [low, high] = [-y, y].map(|y| topo.add_vertex(Vertex::new(Point3::new(0.3, y, 0.3), 1e-7)));
+    let level = arc_between(topo, z, 0.3, low, high);
+    let upright = arc_between(topo, x, 0.3, high, low);
+    let crease = topo.add_edge(Edge::new(low, high, EdgeCurve::Line));
+    Parting {
+        sphere: vec![(level, true), (upright, true)],
+        flats: vec![
+            (vec![(level, false), (crease, true)], -z, -0.3),
+            (vec![(upright, false), (crease, false)], -x, -0.3),
+        ],
+    }
+}
+
+/// Which side of its loop a face lies on is told by its own shell, never by
+/// another body's faces on the same edges.
+#[test]
+fn another_body_on_the_same_edges_does_not_turn_a_face() {
+    use remus_check::classify::{
+        ClassifyOptions, PointClassification, classify_point, shell_winds_left,
+    };
+    // The wedge's volume, slice by slice: a disc's segment past a chord.
+    let steps = 4000;
+    let width = (0.91_f64.sqrt() - 0.3) / f64::from(steps);
+    let wedge: f64 = (0..steps)
+        .map(|k| {
+            let x = (f64::from(k) + 0.5).mul_add(width, 0.3);
+            let r = (1.0 - x * x).sqrt();
+            width * (r * r * (0.3 / r).acos() - 0.3 * (r * r - 0.09).sqrt())
+        })
+        .sum();
+    for (k, small) in [PI * 0.25 * 2.5 / 3.0, wedge].into_iter().enumerate() {
+        for (small_first, small_left, large_left) in [
+            (true, false, true),
+            (false, false, true),
+            (true, true, false),
+            (false, true, false),
+            (true, true, true),
+            (true, false, false),
+        ] {
+            let mut topo = Topology::new();
+            let cut = if k == 0 {
+                cut_by_a_plane(&mut topo)
+            } else {
+                cut_by_a_corner(&mut topo)
+            };
+            let mut part = |first: bool| {
+                let left = if first { small_left } else { large_left };
+                let (solid, face) = cut_part(&mut topo, &cut, first, left);
+                let volume = if first { small } else { 4.0 * PI / 3.0 - small };
+                (solid, face, left, volume, first)
+            };
+            let parts = [part(small_first), part(!small_first)];
+            for (solid, face, left, volume, is_small) in parts {
+                let what = format!("cut {k}, {small_first} {small_left} {large_left}, {volume}");
+                assert_eq!(shell_winds_left(&topo, face).unwrap(), Some(left), "{what}");
+                // A lone loop with less than half the ball on its left is never
+                // doubted, other bodies or not: this one meshes as the cap.
+                if !is_small && !left {
+                    continue;
+                }
+                for deflection in [0.05, 0.002] {
+                    let analysis = tessellate_solid_for_analysis(&topo, solid, deflection, ANGULAR);
+                    let meshes = [
+                        tessellate_solid(&topo, solid, deflection).unwrap(),
+                        analysis.unwrap(),
+                        tessellate_solid_for_boolean(&topo, solid, deflection, ANGULAR).unwrap(),
+                    ];
+                    for (kind, mesh) in meshes.iter().enumerate() {
+                        let found = volume_about(mesh, ORIGIN);
+                        assert!(
+                            is_watertight(mesh) && (found - volume).abs() < 4.0 * PI * deflection,
+                            "{what}, {deflection}, mesh {kind}: volume {found}"
+                        );
+                    }
+                }
+                // A cap on one plane is read by the plane, and only where its
+                // shell winds left; the wedge's arcs by the shell's winding.
+                if k == 0 && !left {
+                    continue;
+                }
+                for (x, y, z, in_small) in [
+                    (0.62, 0.02, 0.66, true),
+                    (0.05, 0.02, -0.9, false),
+                    (-0.6, 0.11, 0.1, false),
+                    (0.55, -0.3, -0.4, false),
+                ] {
+                    let at = Point3::new(x, y, z);
+                    let found = classify_point(&topo, solid, at, &ClassifyOptions::default());
+                    let expected = if in_small == is_small {
+                        PointClassification::Inside
+                    } else {
+                        PointClassification::Outside
+                    };
+                    assert_eq!(found.unwrap(), expected, "{what}, at {at:?}");
+                }
+            }
         }
     }
 }

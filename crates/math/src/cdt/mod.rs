@@ -459,17 +459,21 @@ impl Cdt {
     /// segments are edges of the triangulation given by their vertex ids, in
     /// the order and with the corners of [`Self::triangles`].
     ///
-    /// Flood-fills from the triangles on the segments' left, stopping at
-    /// constraint edges, so it costs one pass over the triangles however many
-    /// loops the boundary has. Empty when the region is not closed off.
+    /// Flood-fills from the triangles on the segments' left, stopping at the
+    /// boundary and at every constraint of the triangulation, given in
+    /// `boundary` or not, as [`Self::remove_exterior`] does: what lies past a
+    /// constraint is not reached unless a segment has it on its left. One pass
+    /// over the triangles however many loops the boundary has. Empty when the
+    /// region is not closed off.
     #[must_use]
     pub fn triangles_left_of(&self, boundary: &[(usize, usize)]) -> Vec<[usize; 3]> {
         let directed: DetHashSet<(usize, usize)> = boundary.iter().copied().collect();
-        // Only an edge between two boundary vertices can be a boundary edge.
-        let mut on_boundary = vec![false; self.vertices.len()];
-        for &(a, b) in boundary {
-            on_boundary[a] = true;
-            on_boundary[b] = true;
+        // Only an edge between two such vertices can stop the flood, so most
+        // are never looked up.
+        let mut constrained = vec![false; self.vertices.len()];
+        for &(a, b) in boundary.iter().chain(&self.constraints) {
+            constrained[a] = true;
+            constrained[b] = true;
         }
         let mut inside = vec![false; self.triangles.len()];
         let mut stack: Vec<usize> = Vec::new();
@@ -477,7 +481,7 @@ impl Cdt {
             let left = !tri.removed
                 && (0..3).any(|local| {
                     let (a, b) = (tri.v[(local + 1) % 3], tri.v[(local + 2) % 3]);
-                    on_boundary[a] && on_boundary[b] && directed.contains(&(a, b))
+                    constrained[a] && constrained[b] && directed.contains(&(a, b))
                 });
             if left {
                 inside[i] = true;
@@ -491,8 +495,8 @@ impl Cdt {
             }
             for local in 0..3 {
                 let (a, b) = (tri.v[(local + 1) % 3], tri.v[(local + 2) % 3]);
-                if on_boundary[a]
-                    && on_boundary[b]
+                if constrained[a]
+                    && constrained[b]
                     && (directed.contains(&(a, b))
                         || directed.contains(&(b, a))
                         || self.constraints.contains(&sorted_pair(a, b)))

@@ -10,8 +10,10 @@
 //! The face lies on one side of every one of its loops: the left for boolean
 //! results, the right for some analytic shortcuts (the box-sphere octant),
 //! since no rule fixes a winding. A consistently oriented shell has one side
-//! throughout, so the side is measured exactly on a planar face sharing an
-//! edge, where the loop's Newell normal against the plane normal gives it.
+//! throughout, so the side is measured exactly on a planar face of the same
+//! shell sharing an edge, where the loop's Newell normal against the plane
+//! normal gives it. A face of another shell tells nothing, even one on the
+//! same edges: the two parts of a split body may wind opposite ways.
 //! With no planar neighbour any planar face of the same shell tells it, and in
 //! a shell with none (a cluster of balls) its corners do: read on the wrong
 //! side, two faces run on through each other past the end of an edge they
@@ -81,68 +83,65 @@ impl SphereArcTrim {
 /// Whether faces around `face_id` lie left of their stored loops looking down
 /// their stored surface normals.
 ///
-/// Read off the first planar face that shares an edge with it: its stored
-/// loop's Newell normal points along its stored plane normal exactly when an
-/// outer loop winds the face on its left (an inner loop the other way). The
-/// stored normal, not the effective one: a reversed plane traverses its loop
-/// the other way too (see the module documentation). With no such face, read
-/// off any planar face of the shell, else off its corners, and on the left in
-/// a shell without either; `None` for a face of no shell.
+/// Only the faces of its own shell tell. Read off the first planar one that
+/// shares an edge with it: its stored loop's Newell normal points along its
+/// stored plane normal exactly when an outer loop winds the face on its left
+/// (an inner loop the other way). The stored normal, not the effective one: a
+/// reversed plane traverses its loop the other way too (see the module
+/// documentation). With no such face, read off any planar face of the shell,
+/// else off its corners, and on the left in a shell without either; `None`
+/// for a face of no shell, or of shells that disagree.
 ///
 /// # Errors
 /// Returns an error when a topology lookup fails.
 pub fn shell_winds_left(topo: &Topology, face_id: FaceId) -> Result<Option<bool>, CheckError> {
+    let mut side = None;
+    for (_, shell) in topo.shells().iter() {
+        if !shell.faces().contains(&face_id) {
+            continue;
+        }
+        let left = faces_wind_left(topo, face_id, shell.faces())?;
+        if side.is_some_and(|other| other != left) {
+            return Ok(None);
+        }
+        side = Some(left);
+    }
+    Ok(side)
+}
+
+/// [`shell_winds_left`] in one shell of the face, given by its faces.
+fn faces_wind_left(topo: &Topology, face_id: FaceId, faces: &[FaceId]) -> Result<bool, CheckError> {
     let face = topo.face(face_id)?;
     let mut edges = Vec::new();
     for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
         edges.extend(topo.wire(wire)?.edges().iter().map(OrientedEdge::edge));
     }
-    for (other, face) in topo.faces().iter() {
-        if other == face_id {
-            continue;
-        }
-        let FaceSurface::Plane { normal, .. } = face.surface() else {
-            continue;
-        };
-        for (k, wire) in std::iter::once(face.outer_wire())
-            .chain(face.inner_wires().iter().copied())
-            .enumerate()
-        {
-            if topo
-                .wire(wire)?
-                .edges()
-                .iter()
-                .any(|oriented| edges.contains(&oriented.edge()))
-                && let Some(left) = planar_loop_side(topo, wire, k == 0, *normal)?
+    for beside in [true, false] {
+        for &other in faces {
+            if other == face_id {
+                continue;
+            }
+            let face = topo.face(other)?;
+            let FaceSurface::Plane { normal, .. } = face.surface() else {
+                continue;
+            };
+            for (k, wire) in std::iter::once(face.outer_wire())
+                .chain(face.inner_wires().iter().copied())
+                .enumerate()
             {
-                return Ok(Some(left));
+                let shares = || -> Result<bool, CheckError> {
+                    let uses = topo.wire(wire)?.edges();
+                    Ok(uses.iter().any(|use_| edges.contains(&use_.edge())))
+                };
+                if (!beside || shares()?)
+                    && let Some(left) = planar_loop_side(topo, wire, k == 0, *normal)?
+                {
+                    return Ok(left);
+                }
             }
         }
     }
-    let Some((_, shell)) = topo
-        .shells()
-        .iter()
-        .find(|(_, shell)| shell.faces().contains(&face_id))
-    else {
-        return Ok(None);
-    };
-    for &other in shell.faces() {
-        let face = topo.face(other)?;
-        let FaceSurface::Plane { normal, .. } = face.surface() else {
-            continue;
-        };
-        for (k, wire) in std::iter::once(face.outer_wire())
-            .chain(face.inner_wires().iter().copied())
-            .enumerate()
-        {
-            if let Some(left) = planar_loop_side(topo, wire, k == 0, *normal)? {
-                return Ok(Some(left));
-            }
-        }
-    }
-    Ok(Some(
-        corners_wind_left(topo, shell.faces())?.unwrap_or(true),
-    ))
+    Ok(corners_wind_left(topo, faces)?.unwrap_or(true))
 }
 
 /// The side `faces` lie on of their stored loops, read off the first corner
