@@ -1313,8 +1313,13 @@ impl StepWriteContext {
             }
         }
 
-        let expected_winding =
-            export_pcurve_winding(face.surface(), pcurve, expected_start, expected_end)?;
+        let expected_winding = export_pcurve_winding(
+            face.surface(),
+            pcurve,
+            expected_start,
+            expected_end,
+            tolerance,
+        )?;
         if coedge.periodic_winding() != expected_winding {
             return Err(IoError::InvalidTopology {
                 reason: format!(
@@ -2274,86 +2279,48 @@ fn compute_ref_direction(normal: Vec3) -> Vec3 {
     ref_dir.normalize().unwrap_or(ax)
 }
 
+/// The lift count of `pcurve` between its use's oriented vertices, by
+/// [`PeriodicWinding::of_use`](remus_topology::PeriodicWinding::of_use);
+/// `tolerance` is how far an end may lie from its vertex.
 pub(crate) fn export_pcurve_winding(
     surface: &FaceSurface,
     pcurve: &PCurve,
     start_point: Point3,
     end_point: Point3,
+    tolerance: f64,
 ) -> Result<remus_topology::PeriodicWinding, IoError> {
-    let periods = match surface {
-        FaceSurface::Cylinder(_) | FaceSurface::Cone(_) | FaceSurface::Sphere(_) => {
-            (Some(std::f64::consts::TAU), None)
-        }
-        FaceSurface::Torus(_) => (Some(std::f64::consts::TAU), Some(std::f64::consts::TAU)),
+    let principal = match surface {
         FaceSurface::Plane { .. } | FaceSurface::Nurbs(_) => {
             return Ok(remus_topology::PeriodicWinding::ZERO);
         }
+        FaceSurface::Cone(cone) => cone_vertex_uvs(cone, (start_point, end_point)),
+        FaceSurface::Cylinder(_) | FaceSurface::Sphere(_) | FaceSurface::Torus(_) => {
+            let project = |point| {
+                surface
+                    .project_point(point)
+                    .map(|(u, v)| Point2::new(u, v))
+                    .ok_or_else(|| IoError::InvalidTopology {
+                        reason: format!(
+                            "cannot project pcurve endpoint onto {}",
+                            surface.type_tag()
+                        ),
+                    })
+            };
+            (project(start_point)?, project(end_point)?)
+        }
     };
-    let (principal_start, principal_end) = if let FaceSurface::Cone(cone) = surface {
-        let (start, end) = cone_vertex_uvs(cone, (start_point, end_point));
-        ((start.x(), start.y()), (end.x(), end.y()))
-    } else {
-        let project = |point| {
-            surface
-                .project_point(point)
-                .ok_or_else(|| IoError::InvalidTopology {
-                    reason: format!("cannot project pcurve endpoint onto {}", surface.type_tag()),
-                })
-        };
-        (project(start_point)?, project(end_point)?)
-    };
-    let uv_start = pcurve.evaluate(pcurve.t_start());
-    let uv_end = pcurve.evaluate(pcurve.t_end());
-    let axis_winding = |start: f64,
-                        end: f64,
-                        principal_start: f64,
-                        principal_end: f64,
-                        period: Option<f64>|
-     -> Result<i32, IoError> {
-        let Some(period) = period else {
-            return Ok(0);
-        };
-        let classify = |value: f64, principal: f64| -> Result<i32, IoError> {
-            const BRANCH_TOLERANCE: f64 = 1e-10;
-            let arithmetic_uncertainty =
-                8.0 * f64::EPSILON * value.abs().max(principal.abs()).max(period);
-            let turns = (value - principal) / period;
-            let nearest = turns.round();
-            if !turns.is_finite()
-                || arithmetic_uncertainty > BRANCH_TOLERANCE
-                || (turns - nearest).abs() * period > BRANCH_TOLERANCE
-                || nearest < f64::from(i32::MIN)
-                || nearest > f64::from(i32::MAX)
-            {
-                return Err(IoError::InvalidTopology {
-                    reason: format!(
-                        "pcurve periodic coordinate {value} cannot be certified as an integral lift of principal coordinate {principal}"
-                    ),
-                });
-            }
-            #[allow(clippy::cast_possible_truncation)]
-            Ok(nearest as i32)
-        };
-        let first = classify(start, principal_start)?;
-        let second = classify(end, principal_end)?;
-        Ok(if first == second { first } else { 0 })
-    };
-    Ok(remus_topology::PeriodicWinding::new(
-        axis_winding(
-            uv_start.x(),
-            uv_end.x(),
-            principal_start.0,
-            principal_end.0,
-            periods.0,
-        )?,
-        axis_winding(
-            uv_start.y(),
-            uv_end.y(),
-            principal_start.1,
-            principal_end.1,
-            periods.1,
-        )?,
-    ))
+    let ends = (
+        pcurve.evaluate(pcurve.t_start()),
+        pcurve.evaluate(pcurve.t_end()),
+    );
+    remus_topology::PeriodicWinding::of_use(surface, ends, principal, tolerance).map_err(|lift| {
+        IoError::InvalidTopology {
+            reason: format!(
+                "pcurve periodic coordinate {} cannot be certified as an integral lift of principal coordinate {}",
+                lift.value, lift.principal
+            ),
+        }
+    })
 }
 
 /// Refuse a conic edge whose span its vertices cannot carry.
@@ -2619,6 +2586,7 @@ mod tests {
             &pcurve,
             Point3::new(1.0, 0.0, 0.0),
             Point3::new(1.0, 0.0, 1.0),
+            1e-7,
         )
         .unwrap_err();
         assert!(error.to_string().contains("integral lift"));

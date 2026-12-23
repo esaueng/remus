@@ -144,6 +144,22 @@ impl FaceSurface {
         }
     }
 
+    /// Radius of the circle `v = const` that `u` runs round: how far the
+    /// surface point moves per radian of `u`.
+    ///
+    /// Zero at a sphere's pole and a cone's apex. `None` for planes and
+    /// NURBS surfaces, whose `u` is not an angle.
+    #[must_use]
+    pub fn parallel_radius(&self, v: f64) -> Option<f64> {
+        match self {
+            Self::Plane { .. } | Self::Nurbs(_) => None,
+            Self::Cylinder(c) => Some(c.radius()),
+            Self::Cone(c) => Some(c.radius_at(v).abs()),
+            Self::Sphere(s) => Some((s.radius() * v.cos()).abs()),
+            Self::Torus(t) => Some(t.minor_radius().mul_add(v.cos(), t.major_radius()).abs()),
+        }
+    }
+
     /// Partial derivative ∂S/∂u at parameters `(u, v)`.
     ///
     /// Returns `None` for `Plane` since it has no true UV parameterization.

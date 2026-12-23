@@ -12,7 +12,9 @@
 
 use std::f64::consts::{PI, TAU};
 
+use remus_check::classify::BodyShells;
 use remus_check::distance::face_bounds::edge_span_bound;
+use remus_check::distance::point_to_face_of;
 use remus_math::aabb::Aabb3;
 use remus_math::vec::{Point3, Vec2};
 use remus_topology::Topology;
@@ -56,8 +58,8 @@ impl Obstacle {
         })
     }
 
-    /// Whether the face keeps more than `reach` from `at`.
-    fn clear(&self, topo: &Topology, at: Point3, reach: f64) -> Option<bool> {
+    /// Whether the face, one of `body`'s, keeps more than `reach` from `at`.
+    fn clear(&self, topo: &Topology, body: &BodyShells, at: Point3, reach: f64) -> Option<bool> {
         if let Some(bound) = &self.bound
             && bound.distance_squared_to_point(at) > reach * reach
         {
@@ -68,8 +70,15 @@ impl Obstacle {
         if self.spline {
             return Some(false);
         }
-        let found = crate::distance::point_to_face(topo, at, self.face).ok()?;
-        Some(found.distance > reach)
+        let (distance, _) = point_to_face_of(
+            topo,
+            body,
+            at,
+            self.face,
+            remus_check::distance::DistanceOptions::default(),
+        )
+        .ok()??;
+        Some(distance > reach)
     }
 }
 
@@ -352,18 +361,20 @@ impl Rounds<'_> {
             .into_iter()
             .map(|face| Obstacle::read(topo, face))
             .collect::<Option<Vec<_>>>()?;
+        let body = BodyShells::of_solid(solid);
         for (index, side) in self.cap.sides.iter().enumerate() {
             if !side.named {
                 continue;
             }
             let known = self.cap.carries(index);
             for other in faces.iter().filter(|other| !known.contains(&other.face)) {
-                let clear = |at: Point3, reach: f64| other.clear(topo, at, reach + self.linear);
+                let clear =
+                    |at: Point3, reach: f64| other.clear(topo, &body, at, reach + self.linear);
                 self.filling_clear(side, &clear)?;
             }
             if !self.cap.convex {
                 let stretch = self.rolls(topo, index)?;
-                self.rolls_free(topo, index, stretch, &faces)?;
+                self.rolls_free((topo, &body), index, stretch, &faces)?;
             }
         }
         Some(())
@@ -532,7 +543,7 @@ impl Rounds<'_> {
     /// which share their ends; everything else has to keep off.
     fn rolls_free(
         &self,
-        topo: &Topology,
+        (topo, body): (&Topology, &BodyShells),
         index: usize,
         stretch: Span,
         faces: &[Obstacle],
@@ -564,7 +575,7 @@ impl Rounds<'_> {
                 {
                     return Some(true);
                 }
-                other.clear(topo, at, reach + self.linear)
+                other.clear(topo, body, at, reach + self.linear)
             })?;
         }
         Some(())

@@ -35,8 +35,9 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use remus_blend::BlendResult;
 use remus_check::CheckError;
+use remus_check::classify::BodyShells;
 use remus_check::distance::face_bounds::{edge_span_bound, face_bound};
-use remus_check::distance::point_to_face;
+use remus_check::distance::{point_to_face, point_to_face_of};
 use remus_math::aabb::Aabb3;
 use remus_math::det_hash::DetHashMap;
 use remus_math::vec::{Point3, Vec3};
@@ -118,6 +119,7 @@ fn refuse_crossings(
         return Ok(());
     }
 
+    covers.body = Some(BodyShells::of_solid(result.solid));
     let mut faces = Vec::new();
     for face in solid_faces(topo, result.solid)? {
         faces.push((face, loose_bound(topo, face)?));
@@ -159,6 +161,8 @@ fn refuse_crossings(
 /// The covers of the faces read so far; `None` for one that has none.
 #[derive(Default)]
 struct Covers {
+    /// The body whose faces are read.
+    body: Option<BodyShells>,
     read: DetHashMap<FaceId, Option<Cover>>,
     /// Leave every face to the search, as if none could be read.
     #[cfg(test)]
@@ -177,7 +181,10 @@ impl Covers {
             .entry(face)
             .or_insert_with(|| Cover::of(topo, face).ok().flatten())
             .as_ref()
-            .is_none_or(|cover| cover.may_enter(topo, ring, DEPTH * ring.thinner_side(), effort))
+            .is_none_or(|cover| {
+                let depth = DEPTH * ring.thinner_side();
+                cover.may_enter(topo, self.body.as_ref(), ring, depth, effort)
+            })
     }
 }
 
@@ -210,15 +217,26 @@ fn ends_of(
     Ok(ends)
 }
 
-/// The point of a face nearest to `point`, and how far it is.
+/// The point of a face, of `body` where one is named, nearest to `point`, and
+/// how far it is.
 fn nearest(
     topo: &Topology,
+    body: Option<&BodyShells>,
     point: Point3,
     face: FaceId,
 ) -> Result<Option<(f64, Point3)>, CheckError> {
     #[cfg(test)]
     cover_tests::count_query();
-    point_to_face(topo, point, face)
+    match body {
+        Some(body) => point_to_face_of(
+            topo,
+            body,
+            point,
+            face,
+            remus_check::distance::DistanceOptions::default(),
+        ),
+        None => point_to_face(topo, point, face),
+    }
 }
 
 /// What a search of a ring for one face found.
@@ -646,7 +664,7 @@ impl Ring {
         // One look from the middle settles a face far from the whole ring.
         let middle = self.frame.origin + self.frame.axis * along_low.midpoint(along_high);
         let whole = out_high.hypot((along_high - along_low) * 0.5);
-        if let Ok(Some((distance, _))) = nearest(topo, middle, face)
+        if let Ok(Some((distance, _))) = nearest(topo, covers.body.as_ref(), middle, face)
             && distance > whole
         {
             return Reach::Clear;
@@ -698,7 +716,7 @@ impl Ring {
                     return Reach::Unsettled;
                 }
             }
-            match nearest(topo, self.point(section, at[2]), face) {
+            match nearest(topo, covers.body.as_ref(), self.point(section, at[2]), face) {
                 Ok(Some((distance, nearest))) => {
                     if self.depth(nearest) > DEPTH * thin {
                         return Reach::Crosses(nearest);

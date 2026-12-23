@@ -238,3 +238,27 @@ pub(crate) fn bump_nurbs_trim_projection() {
 pub fn take_nurbs_trim_projections() -> u64 {
     NURBS_TRIM_PROJECTIONS.replace(0)
 }
+
+#[cfg(feature = "perf-counters")]
+std::thread_local! {
+    static SHELL_SIDE_STEPS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Count the faces and edge uses read to tell which side of its loops a face
+/// lies on ([`crate::classify::BodyShells`]), lookups made ready for
+/// later faces included.
+#[inline]
+pub(crate) fn add_shell_side_steps(steps: usize) {
+    #[cfg(feature = "perf-counters")]
+    SHELL_SIDE_STEPS.with(|value| value.set(value.get().saturating_add(steps as u64)));
+    #[cfg(not(feature = "perf-counters"))]
+    let _ = steps;
+}
+
+/// The steps taken to tell faces' sides since the last call, resetting the
+/// count. Only available with `perf-counters`.
+#[cfg(feature = "perf-counters")]
+#[must_use]
+pub fn take_shell_side_steps() -> u64 {
+    SHELL_SIDE_STEPS.replace(0)
+}

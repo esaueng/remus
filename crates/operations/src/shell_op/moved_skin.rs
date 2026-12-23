@@ -722,12 +722,13 @@ fn check_cavity(
             }
         }
     }
-    for (points, faces) in [(&inside, walls), (&outside, skin)] {
+    for (points, of, faces) in [(&inside, solid, walls), (&outside, cavity, skin)] {
+        let body = remus_check::classify::BodyShells::of_solid(of);
         for &face in faces {
             let data = topo.face(face)?;
             let side = Side::new(data.surface().clone(), data.is_reversed());
             for &p in points {
-                if !clear_of(topo, p, face, &side, thickness)? {
+                if !clear_of(topo, p, (&body, face), &side, thickness)? {
                     return Err(unsupported("a wall thinner than the thickness"));
                 }
             }
@@ -767,7 +768,7 @@ fn straight_edges(
 fn clear_of(
     topo: &Topology,
     p: Point3,
-    face: FaceId,
+    (body, face): (&remus_check::classify::BodyShells, FaceId),
     side: &Side,
     thickness: f64,
 ) -> Result<bool, OperationsError> {
@@ -790,7 +791,13 @@ fn clear_of(
         Vec3::new(0.6, -0.64, -0.48),
         Vec3::new(-0.36, -0.48, 0.8),
     ] {
-        match remus_check::distance::point_to_face(topo, p + off * step, face) {
+        match remus_check::distance::point_to_face_of(
+            topo,
+            body,
+            p + off * step,
+            face,
+            remus_check::distance::DistanceOptions::default(),
+        ) {
             // No reading: no foot on the carrier lies on the face, so an edge
             // is nearer, and the face beyond it reads that.
             Ok(reading) if reading.is_none_or(|(d, _)| d >= least + step) => clear += 1,

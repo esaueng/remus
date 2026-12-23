@@ -429,12 +429,15 @@ pub fn reexpress_face_pcurves(
             } else {
                 (edge.end(), edge.start())
             };
-            let (start, end) = (topo.vertex(start)?.point(), topo.vertex(end)?.point());
+            let (start, end) = (topo.vertex(start)?, topo.vertex(end)?);
+            let tolerance = edge.effective_tolerance(start.tolerance().max(end.tolerance()));
+            let (start, end) = (start.point(), end.point());
             let derived = derived_winding(
                 topo.face(face)?.surface(),
                 image.as_ref().unwrap_or(pcurve),
                 start,
                 end,
+                tolerance,
             );
             if derived.is_none() && matches!(topo.face(face)?.surface(), FaceSurface::Cone(_)) {
                 // A cone's apex has no unique angular coordinate. A chart
@@ -482,47 +485,38 @@ fn face_uses(
     Ok(uses)
 }
 
-/// The periodic lift count of a use: per periodic direction, the whole
-/// number of periods between each pcurve endpoint and the principal
-/// projection of its 3D vertex, kept when both endpoints agree and zero
-/// otherwise. The rule the STEP reader stamps and the writer certifies.
+/// The periodic lift count of a use, by [`PeriodicWinding::of_use`]: the
+/// rule the STEP reader stamps and the writer certifies. `tolerance` is how
+/// far a pcurve's end may lie from its vertex.
 ///
 /// `None` when an endpoint is not an integral lift (a use that already
-/// missed its vertex): the stored count is then left alone.
+/// missed its vertex): the stored count is then left alone. A cone's use is
+/// held to rounding, because the caller drops a cone seam's hints as soon as
+/// its ends no longer agree with the moved vertices, the apex among them.
 fn derived_winding(
     surface: &FaceSurface,
     pcurve: &PCurve,
     start: Point3,
     end: Point3,
+    tolerance: f64,
 ) -> Option<PeriodicWinding> {
-    use std::f64::consts::TAU;
-    /// The writer's certification bound on a lift's distance from a whole period.
-    const BRANCH_TOLERANCE: f64 = 1e-10;
-    let v_periodic = matches!(surface, FaceSurface::Torus(_));
-    let principal_start = surface.project_point(start)?;
-    let principal_end = surface.project_point(end)?;
-    let uv_start = pcurve.evaluate(pcurve.t_start());
-    let uv_end = pcurve.evaluate(pcurve.t_end());
-    let lift = |value: f64, principal: f64| -> Option<i32> {
-        let turns = (value - principal) / TAU;
-        let nearest = turns.round();
-        let certified = turns.is_finite()
-            && (turns - nearest).abs() * TAU <= BRANCH_TOLERANCE
-            && nearest.abs() <= f64::from(i32::MAX);
-        #[allow(clippy::cast_possible_truncation)] // Range-checked above.
-        certified.then_some(nearest as i32)
-    };
-    let axis = |a: f64, b: f64, pa: f64, pb: f64| -> Option<i32> {
-        let (first, second) = (lift(a, pa)?, lift(b, pb)?);
-        Some(if first == second { first } else { 0 })
-    };
-    let u = axis(uv_start.x(), uv_end.x(), principal_start.0, principal_end.0)?;
-    let v = if v_periodic {
-        axis(uv_start.y(), uv_end.y(), principal_start.1, principal_end.1)?
+    let principal = |point: Point3| surface.project_point(point).map(|(u, v)| Point2::new(u, v));
+    let ends = (
+        pcurve.evaluate(pcurve.t_start()),
+        pcurve.evaluate(pcurve.t_end()),
+    );
+    let tolerance = if matches!(surface, FaceSurface::Cone(_)) {
+        0.0
     } else {
-        0
+        tolerance
     };
-    Some(PeriodicWinding::new(u, v))
+    PeriodicWinding::of_use(
+        surface,
+        ends,
+        (principal(start)?, principal(end)?),
+        tolerance,
+    )
+    .ok()
 }
 
 #[cfg(test)]
