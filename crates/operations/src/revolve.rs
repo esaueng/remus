@@ -2861,7 +2861,9 @@ fn revolve_impl(
     let mut has_pole = false;
     for edge_id in profile_edges {
         let edge = topo.edge(edge_id)?;
-        if matches!(edge.curve(), EdgeCurve::Line) || meridian::straight(edge, axis_origin, axis)? {
+        if matches!(edge.curve(), EdgeCurve::Line)
+            || meridian::straight(topo, edge, axis_origin, axis)?
+        {
             continue;
         }
         has_curve = true;

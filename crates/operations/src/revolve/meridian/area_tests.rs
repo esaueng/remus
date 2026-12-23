@@ -228,6 +228,7 @@ fn a_spline_is_straight_only_along_its_whole_chord() {
         let curve = NurbsCurve::new(p, knots, poles, weights.to_vec()).unwrap();
         let [use_, _] = closed(&mut topo, &EdgeCurve::NurbsCurve(curve), trim);
         straight(
+            &topo,
             topo.edge(use_.edge()).unwrap(),
             Point3::new(0.0, 0.0, -9.0),
             Vec3::new(1.0, 0.0, 0.0),

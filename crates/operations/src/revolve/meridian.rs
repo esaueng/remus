@@ -33,7 +33,8 @@ const AREA_CUTS: usize = 8192;
 /// Pairs of pieces after which two sides are not proven to cross.
 const CROSSING_PAIRS: usize = 4096;
 
-/// Cuts after which a spline is not proven to stay between its ends.
+/// Cuts of a Bézier piece after which it is not proven to lie where it is
+/// held, and of a spline after which it is not proven to stay between its ends.
 const STRAIGHT_CUTS: usize = 1024;
 
 /// Middle weight, the cosine of half its angle, past which an arc is too
@@ -96,11 +97,6 @@ pub(super) fn pieces(
             topo.add_vertex(Vertex::new(at, lin))
         };
         let poles = (i == 0 && from_pole, i + 1 == count && to_pole);
-        if !clear_of_axis(&form, poles, origin, axis)? {
-            return Err(refusal(
-                "a curved meridian is not proven clear of the axis between its ends",
-            ));
-        }
         // The patch's corners are the vertices themselves where it closes, and
         // where the edge is these same poles.
         let free = matches!(curve, EdgeCurve::NurbsCurve(_));
@@ -110,6 +106,11 @@ pub(super) fn pieces(
             topo.vertex(from)?.point(),
             topo.vertex(to)?.point(),
         )?;
+        if !clear_of_axis(&form, poles, origin, axis)? {
+            return Err(refusal(
+                "a curved meridian is not proven clear of the axis between its ends",
+            ));
+        }
         let forward = !(free && poles.0);
         let (curve, ends) = match (free, forward) {
             (false, _) => (curve, (from, to)),
@@ -332,6 +333,79 @@ fn spans(curve: &NurbsCurve, a: f64, b: f64) -> Result<Vec<NurbsCurve>, Operatio
     breaks.windows(2).map(|w| part(curve, w[0], w[1])).collect()
 }
 
+/// The rational Bézier pieces of the curved `edge` as it is swept, from its
+/// start to its end and on both vertices. What is asked of a profile is asked
+/// of these.
+///
+/// A stored curve may end as far beside its vertex as the two state. The sweep
+/// moves that end onto the vertex for any curve but a circle, whose arc stays:
+/// it is joined to the vertex here over no more than about the distance
+/// between them, and is the arc itself before that.
+fn swept(topo: &Topology, edge: &Edge) -> Result<Vec<NurbsCurve>, OperationsError> {
+    let lin = Tolerance::new().linear;
+    let start = topo.vertex(edge.start())?.point();
+    let end = topo.vertex(edge.end())?.point();
+    let range = crate::authoritative_edge_domain(edge, "revolve meridian")?;
+    let cuts = forms(edge.curve(), range, 1)?;
+    let count = cuts.len();
+    let mut run = Vec::with_capacity(count);
+    for (i, (curve, _, form)) in cuts.into_iter().enumerate() {
+        let at = (i == 0, i + 1 == count);
+        if !matches!(curve, EdgeCurve::Circle(_)) {
+            run.extend(beziers(&held(&form, at, start, end)?)?);
+            continue;
+        }
+        let points = form.control_points();
+        let gaps = [points[0] - start, points[points.len() - 1] - end].map(Vec3::length);
+        let mut arc = beziers(&form)?;
+        for (gap, here, first) in [(gaps[0], at.0, true), (gaps[1], at.1, false)] {
+            if !here || gap <= lin {
+                continue;
+            }
+            for _ in 0..CLEARANCE_DEPTH {
+                let k = if first { 0 } else { arc.len() - 1 };
+                if polygon_length(&arc[k]) <= gap {
+                    break;
+                }
+                let cut = halves(&arc[k])?;
+                arc.splice(k..=k, cut);
+            }
+            let k = if first { 0 } else { arc.len() - 1 };
+            arc[k] = held(&arc[k], (first, !first), start, end)?;
+        }
+        run.extend(arc);
+    }
+    Ok(run)
+}
+
+/// Length of a curve's control polygon, which its own is no longer than.
+fn polygon_length(curve: &NurbsCurve) -> f64 {
+    let points = curve.control_points();
+    points.windows(2).map(|w| (w[1] - w[0]).length()).sum()
+}
+
+/// Whether every point of the Bézier `pieces` is `within` a convex set. Proven
+/// on their hulls, cut until they tell, and disproven by a point of a piece,
+/// so it is an answer about the curve and not about its poles or knots.
+fn lies(pieces: &[NurbsCurve], within: impl Fn(&Point3) -> bool) -> Result<bool, OperationsError> {
+    for piece in pieces {
+        let mut cuts = 0;
+        let mut open = vec![piece.clone()];
+        while let Some(piece) = open.pop() {
+            let points = piece.control_points();
+            if points.iter().all(&within) {
+                continue;
+            }
+            if cuts == STRAIGHT_CUTS || !within(&points[0]) || !within(&points[points.len() - 1]) {
+                return Ok(false);
+            }
+            cuts += 1;
+            open.extend(halves(&piece)?);
+        }
+    }
+    Ok(true)
+}
+
 /// `curve` over `[a, b]`, cut where it may turn a corner, so that each piece
 /// is smooth and sweeps a smooth patch: at a knot repeated as often as the
 /// degree, and either side of a span no longer than the tolerance, as two
@@ -344,10 +418,6 @@ fn smooth_pieces(curve: &NurbsCurve, a: f64, b: f64) -> Result<Vec<NurbsCurve>, 
     curve.validate()?;
     let lin = Tolerance::new().linear;
     let p = curve.degree();
-    let length = |c: &NurbsCurve| -> f64 {
-        let points = c.control_points();
-        points.windows(2).map(|w| (w[1] - w[0]).length()).sum()
-    };
     let inside: Vec<f64> = curve
         .knots()
         .iter()
@@ -367,7 +437,7 @@ fn smooth_pieces(curve: &NurbsCurve, a: f64, b: f64) -> Result<Vec<NurbsCurve>, 
     let least = (b - a) * 2_f64.powi(-20);
     for i in 1..breaks.len() {
         let (from, to) = (breaks[i - 1].0, breaks[i].0);
-        if to - from < least || length(&part(curve, from, to)?) <= lin {
+        if to - from < least || polygon_length(&part(curve, from, to)?) <= lin {
             breaks[i - 1].1 = true;
             breaks[i].1 = true;
         }
@@ -377,7 +447,7 @@ fn smooth_pieces(curve: &NurbsCurve, a: f64, b: f64) -> Result<Vec<NurbsCurve>, 
     let mut left_out = 0.0;
     for cut in cuts.windows(2) {
         let piece = part(curve, cut[0], cut[1])?;
-        left_out += length(&piece);
+        left_out += polygon_length(&piece);
         if left_out > lin {
             pieces.push(piece);
             left_out = 0.0;
@@ -393,18 +463,24 @@ fn smooth_pieces(curve: &NurbsCurve, a: f64, b: f64) -> Result<Vec<NurbsCurve>, 
 /// its ends: it then sweeps what a line between its corners does, and counts
 /// as one.
 ///
-/// Its poles lie on the chord within the rounding of their coordinates, or
-/// within the tolerance of an axis it runs along, as nothing is swept there.
-/// Neither their order nor its weights matter, only where the curve goes: it
-/// is cut until its hulls prove that it stays between its ends. One that meets
+/// It lies on the chord within the rounding of its coordinates, or within the
+/// tolerance of an axis it runs along, as nothing is swept there. Neither its
+/// poles nor its weights matter, only where the curve goes: it is cut until
+/// its hulls prove that, and that it stays between its ends. One that meets
 /// the axis at one end alone and turns back on itself is refused.
-pub(super) fn straight(edge: &Edge, origin: Point3, axis: Vec3) -> Result<bool, OperationsError> {
-    Ok(straight_run(edge, origin, axis)?.is_some())
+pub(super) fn straight(
+    topo: &Topology,
+    edge: &Edge,
+    origin: Point3,
+    axis: Vec3,
+) -> Result<bool, OperationsError> {
+    Ok(straight_run(topo, edge, origin, axis)?.is_some())
 }
 
 /// The spans of a [`straight`] spline between its knots. Each is read in its
 /// own knots, as another's length in the parameter says nothing of it.
 fn straight_run(
+    topo: &Topology,
     edge: &Edge,
     origin: Point3,
     axis: Vec3,
@@ -430,16 +506,19 @@ fn straight_run(
     }
     let along = chord * (1.0 / length);
     let on_axis = |p: &Point3| radial_axial(*p, origin, axis).0 < lin;
+    let start = on_axis(&topo.vertex(edge.start())?.point());
+    let end = on_axis(&topo.vertex(edge.end())?.point());
     let rounding = (16.0 * f64::EPSILON * (super::largest_coordinate(&points) + length)).min(lin);
     let off = |p: &Point3| ((*p - first) - along * (*p - first).dot(along)).length();
-    if !points.iter().all(on_axis) && points.iter().any(|p| off(p) > rounding) {
+    let along_axis = start && end && lies(&swept(topo, edge)?, on_axis)?;
+    if !along_axis && !lies(&spans, |p| off(p) <= rounding)? {
         return Ok(None);
     }
     let at = |p: Point3| (p - first).dot(along);
     if !stays_between(&spans, at, length, false)? {
         return Ok(None);
     }
-    if on_axis(&first) != on_axis(&last) && !stays_between(&spans, at, length, true)? {
+    if start != end && !stays_between(&spans, at, length, true)? {
         return Err(refusal("a side that turns back on itself from the axis"));
     }
     Ok(Some(spans))
@@ -498,7 +577,7 @@ pub(super) fn evened(
     axis: Vec3,
 ) -> Result<Option<OrientedEdge>, OperationsError> {
     let edge = topo.edge(use_.edge())?;
-    let Some(run) = straight_run(edge, origin, axis)? else {
+    let Some(run) = straight_run(topo, edge, origin, axis)? else {
         return Ok(None);
     };
     let ends = [edge.start(), edge.end()];
@@ -574,8 +653,7 @@ impl Stretch {
             Some(b) if b.slack + b.rounding < hull.slack => b,
             Some(_) | None => hull,
         };
-        let points = curve.control_points();
-        let length = points.windows(2).map(|w| (w[1] - w[0]).length()).sum();
+        let length = polygon_length(&curve);
         Self {
             curve,
             from,
@@ -922,43 +1000,42 @@ pub(super) fn signed_area(
 /// The normal, one way or the other, of the plane every edge of a boundary
 /// lies in to the tolerance; `None` where there is no such plane, or no one.
 ///
-/// It is read from the widest of the corners and points along the edges, and
-/// each edge is held to it: a spline by the poles of the stretch it takes,
-/// which lie in a plane wherever the curve does.
+/// It is the plane of the corners, or where they give none that holds, of
+/// points along the edges too. Each edge is held to it as it is swept, all
+/// along: neither its poles, nor its knots, nor where the wires begin matter.
 pub(super) fn boundary_plane(
     topo: &Topology,
     wires: &[WireId],
 ) -> Result<Option<Vec3>, OperationsError> {
     const STEPS: u32 = 32;
-    let mut points = Vec::new();
+    let (mut corners, mut inside, mut pieces) = (Vec::new(), Vec::new(), Vec::new());
     for &wire in wires {
         for use_ in topo.wire(wire)?.edges() {
             let edge = topo.edge(use_.edge())?;
             let start = topo.vertex(edge.start())?.point();
             let end = topo.vertex(edge.end())?.point();
-            points.extend([start, end]);
+            corners.extend([start, end]);
             if matches!(edge.curve(), EdgeCurve::Line) {
                 continue;
             }
             let (a, b) = crate::authoritative_edge_domain(edge, "revolve boundary plane")?;
-            points.extend((0..=STEPS).map(|i| {
+            inside.extend((1..STEPS).map(|i| {
                 let t = (b - a).mul_add(f64::from(i) / f64::from(STEPS), a);
                 edge.curve().evaluate_with_endpoints(t, start, end)
             }));
-            if let EdgeCurve::NurbsCurve(curve) = edge.curve()
-                && let Ok(spans) = spans(curve, a.min(b), a.max(b))
-            {
-                points.extend(
-                    spans
-                        .iter()
-                        .flat_map(|s| s.control_points().iter().copied()),
-                );
-            }
+            pieces.extend(swept(topo, edge)?);
         }
     }
     let lin = Tolerance::new().linear;
-    Ok(plane_normal(&points)
-        .filter(|n| points.iter().all(|&p| (p - points[0]).dot(*n).abs() <= lin)))
+    let points = [corners.as_slice(), inside.as_slice()].concat();
+    for normal in [plane_normal(&corners), plane_normal(&points)] {
+        let Some(normal) = normal else { continue };
+        let level = |p: &Point3| (*p - corners[0]).dot(normal).abs() <= lin;
+        if corners.iter().all(level) && lies(&pieces, level)? {
+            return Ok(Some(normal));
+        }
+    }
+    Ok(None)
 }
 
 /// The normal of the plane through the widest of `points`; `None` for points
@@ -1009,7 +1086,8 @@ pub(super) fn refuse_crossing_curves(
                 let to = *p - about;
                 Point3::new(to.dot(u), to.dot(v), 0.0)
             };
-            let segment = matches!(edge.curve(), EdgeCurve::Line) || straight(edge, origin, axis)?;
+            let segment =
+                matches!(edge.curve(), EdgeCurve::Line) || straight(topo, edge, origin, axis)?;
             curved |= !matches!(edge.curve(), EdgeCurve::Line | EdgeCurve::Circle(_));
             let run = if segment {
                 let poles = vec![start, end];
@@ -1020,12 +1098,7 @@ pub(super) fn refuse_crossing_curves(
                     vec![1.0; 2],
                 )?]
             } else {
-                let range = crate::authoritative_edge_domain(edge, "revolve meridian")?;
-                let mut run = Vec::new();
-                for (_, _, form) in forms(edge.curve(), range, 1)? {
-                    run.extend(beziers(&form)?);
-                }
-                run
+                swept(topo, edge)?
             };
             for piece in run {
                 pieces.push(NurbsCurve::new(
@@ -1085,10 +1158,6 @@ fn one_way(piece: &NurbsCurve) -> bool {
 /// Whether two Bézier pieces in the plane `z = 0` are proven to cross.
 fn cross_over(a: &NurbsCurve, b: &NurbsCurve) -> Result<bool, OperationsError> {
     let lin = Tolerance::new().linear;
-    let length = |c: &NurbsCurve| -> f64 {
-        let points = c.control_points();
-        points.windows(2).map(|w| (w[1] - w[0]).length()).sum()
-    };
     // The poles of one across the other's strip: whether they all lie past one
     // side of it, and whether its ends lie past either.
     let across = |strip: &NurbsCurve, other: &NurbsCurve| -> Option<(bool, bool)> {
@@ -1120,7 +1189,7 @@ fn cross_over(a: &NurbsCurve, b: &NurbsCurve) -> Result<bool, OperationsError> {
         if let (Some((_, true)), Some((_, true))) = (over, under) {
             return Ok(true);
         }
-        let (long, short) = (length(&a), length(&b));
+        let (long, short) = (polygon_length(&a), polygon_length(&b));
         if work > CROSSING_PAIRS || long.max(short) <= lin {
             continue;
         }
@@ -1165,11 +1234,9 @@ pub(super) fn side(
             ends.push(topo.vertex(edge.start())?.point());
             ends.push(topo.vertex(edge.end())?.point());
             if !matches!(edge.curve(), EdgeCurve::Line) {
-                let range = crate::authoritative_edge_domain(edge, "revolve meridian")?;
-                for (_, _, form) in forms(edge.curve(), range, 1)? {
-                    let (low, high) = form.domain();
-                    ends.push(form.evaluate(f64::midpoint(low, high)));
-                    curves.extend(beziers(&form)?);
+                for piece in swept(topo, edge)? {
+                    ends.push(piece.evaluate(0.5));
+                    curves.push(piece);
                 }
             }
         }

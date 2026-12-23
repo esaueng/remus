@@ -1533,12 +1533,22 @@ type Held<'a> = dyn Fn(&str, Topology, Result<SolidId, OperationsError>, f64) + 
 /// Turns the profile `corners` and `drawn` give, on each carrier, from two
 /// corners and both ways round, about `z` by a quarter and all the way.
 fn on_every_carrier(corners: &[[f64; 2]], drawn: &[Option<Drawn>], each: &Held) {
+    on_carriers_with((corners, drawn), &|_, _| (), each);
+}
+
+/// The same, with each face changed by `change` before it is turned.
+fn on_carriers_with(
+    (corners, drawn): (&[[f64; 2]], &[Option<Drawn>]),
+    change: &dyn Fn(&mut Topology, remus_topology::face::FaceId),
+    each: &Held,
+) {
     let on = plane(0.0, 0.0);
     for sweep in [FRAC_PI_2, TAU] {
         for spline_carrier in [false, true] {
             for way in [(0, false), (0, true), (2, false), (2, true)] {
                 let mut topo = Topology::new();
                 let face = sided(&mut topo, &on, corners, drawn, way);
+                change(&mut topo, face);
                 if spline_carrier {
                     on_flat_spline(&mut topo, face, &on);
                 }
@@ -1732,6 +1742,247 @@ fn a_hole_is_a_hole_whichever_way_its_wire_runs() {
                 }
             }
         }
+    }
+}
+
+/// A side whose stored curve ends beside its corner, within the tolerance that
+/// corner states, is swept from the corner itself. Where it ended a little past
+/// the side it meets there, the two were once read as crossing: a spline, an
+/// ellipse and an arc, steep and shallow, at either end.
+///
+/// The volume is that of the outline with the side drawn from the corner. The
+/// first two have it in closed form: `x = 6 + t (1 − t) / 2` over
+/// `z = 4t + 2t²` adds `½ ∫ (x² − 36) dz = 3.025` to the rectangle's
+/// `∬ r dA = 96`.
+#[test]
+fn a_side_that_ends_beside_its_corner_meets_it_there() {
+    let bezier = |poles: Vec<[f64; 2]>| {
+        let p = poles.len() - 1;
+        let knots = [vec![0.0; p + 1], vec![1.0; p + 1]].concat();
+        Drawn::Spline(p, knots, poles, vec![1.0; p + 1], [0.0, 1.0])
+    };
+    let square = [[2.0, 0.0], [6.0, 0.0], [6.0, 6.0], [2.0, 6.0]];
+    let right = |from: [f64; 2], to: [f64; 2]| bezier(vec![from, [6.25, 2.0], to]);
+    let low = |from: [f64; 2]| bezier(vec![from, [5.0, 0.08], [3.0, 1.0], [2.0, 3.0]]);
+    let wedge = [[2.0, 0.0], [6.0, 0.0], [2.0, 3.0]];
+    // An arc and half an ellipse about (6, 3), their ends a hair past the
+    // corners, by the angle `past`.
+    let round = |a: f64, past: f64| {
+        let turn = [-FRAC_PI_2 - past, FRAC_PI_2 + past];
+        Drawn::Arc([6.0, 3.0], [a, 3.0], turn)
+    };
+    // The top as a cubic, for what crosses the arc to be a spline.
+    let top = bezier(vec![[6.0, 6.0], [5.0, 6.5], [3.0, 6.5], [2.0, 6.0]]);
+    let off = [5.999_996, -8e-6];
+    let whole = [[0.0, 0.0], [6.0, 0.0], [6.0, 5.0], [0.0, 6.0]];
+    let dome = |to: [f64; 2]| bezier(vec![whole[2], [4.0, 7.0], [2.0, 7.0], to]);
+    let slope = |to: [f64; 2]| bezier(vec![whole[2], to]);
+    for (name, corners, stored, meant) in [
+        (
+            "steep",
+            square.to_vec(),
+            vec![None, Some(right(off, square[2])), None, None],
+            right(square[1], square[2]),
+        ),
+        (
+            "far end",
+            square.to_vec(),
+            vec![
+                None,
+                Some(right(square[1], [5.999_996, 6.000_008])),
+                None,
+                None,
+            ],
+            right(square[1], square[2]),
+        ),
+        (
+            "shallow",
+            wedge.to_vec(),
+            vec![None, Some(low([6.0, -8e-6])), None],
+            low([6.0, 0.0]),
+        ),
+        (
+            "ellipse",
+            square.to_vec(),
+            vec![None, Some(round(5.0, 3e-6)), Some(top.clone()), None],
+            round(5.0, 0.0),
+        ),
+        // Past the axis its corner lies on, bowed and straight.
+        (
+            "dome",
+            whole.to_vec(),
+            vec![None, None, Some(dome([-8e-6, 6.000_002])), None],
+            dome(whole[3]),
+        ),
+        (
+            "cone",
+            whole.to_vec(),
+            vec![None, None, Some(slope([-8e-6, 6.000_002])), None],
+            slope(whole[3]),
+        ),
+        (
+            "arc",
+            square.to_vec(),
+            vec![None, Some(round(3.0, 3e-6)), Some(top.clone()), None],
+            round(3.0, 0.0),
+        ),
+    ] {
+        // Every side in turn, the one it is about as it is meant.
+        let mut outline = Vec::new();
+        let mut meant = Some(meant);
+        for (i, side) in stored.iter().enumerate() {
+            match side {
+                None => outline.push(corners[i]),
+                Some(side) => {
+                    let drawn = meant.take_if(|_| side.ends() != top.ends());
+                    outline.extend(drawn.as_ref().unwrap_or(side).points(20_000));
+                }
+            }
+        }
+        if ["steep", "far end"].contains(&name) {
+            assert!((pappus(&outline, 1.0) - 99.025).abs() < 1e-7, "{name}");
+        }
+        on_carriers_with(
+            (&corners, &stored),
+            &|topo, face| loosen(topo, face, 3e-5),
+            &|label, topo, body, sweep| {
+                let label = format!("{name}, {label}");
+                let body = body.unwrap_or_else(|e| panic!("{label}: {e}"));
+                holds_mass(&label, &topo, body, pappus(&outline, sweep), 1e-5);
+            },
+        );
+    }
+    // A side that goes on to cross the one it meets is refused all the same.
+    let through = bezier(vec![off, [6.25, 2.0], [4.0, -8.0], [6.0, 6.0]]);
+    let drawn = [None, Some(through), None, None];
+    on_carriers_with(
+        (&square, &drawn),
+        &|topo, face| loosen(topo, face, 3e-5),
+        &|label, topo, body, _| {
+            assert!(body.is_err(), "{label}");
+            assert_eq!(topo.solids().iter().count(), 0, "{label}");
+        },
+    );
+}
+
+/// Has every corner of a face state `tolerance`.
+fn loosen(topo: &mut Topology, face: remus_topology::face::FaceId, tolerance: f64) {
+    let wire = topo.face(face).unwrap().outer_wire();
+    let uses = topo.wire(wire).unwrap().edges().to_vec();
+    for use_ in uses {
+        let start = topo.edge(use_.edge()).unwrap().start();
+        topo.vertex_mut(start)
+            .unwrap()
+            .set_tolerance(tolerance)
+            .unwrap();
+    }
+}
+
+/// Holds a body to a volume to `within` of it, wound outward.
+fn holds_mass(label: &str, topo: &Topology, body: SolidId, volume: f64, within: f64) {
+    let report = validate_solid(topo, body).unwrap();
+    assert!(report.is_valid(), "{label}: {:?}", report.issues);
+    let mass = mass_properties(topo, body).unwrap().mass;
+    assert!(
+        (mass / volume - 1.0).abs() < within,
+        "{label}: {mass}, drawn {volume}"
+    );
+}
+
+/// The Bézier curve on `poles` cut at each of `cuts`, by de Casteljau: the
+/// same curve on more knots.
+fn cut_at(poles: &[Point3], cuts: &[f64]) -> NurbsCurve {
+    let p = poles.len() - 1;
+    let (mut knots, mut points) = (vec![0.0; p + 1], Vec::new());
+    let (mut rest, mut from) = (poles.to_vec(), 0.0);
+    for &cut in cuts {
+        let share = (cut - from) / (1.0 - from);
+        let (mut left, mut right) = (vec![rest[0]], vec![rest[p]]);
+        while rest.len() > 1 {
+            rest = rest
+                .windows(2)
+                .map(|w| w[0] + (w[1] - w[0]) * share)
+                .collect();
+            left.push(rest[0]);
+            right.push(rest[rest.len() - 1]);
+        }
+        points.extend_from_slice(&left[..p]);
+        knots.extend(vec![cut; p]);
+        right.reverse();
+        (rest, from) = (right, cut);
+    }
+    points.extend(rest);
+    knots.extend(vec![1.0; p + 1]);
+    let weights = vec![1.0; points.len()];
+    NurbsCurve::new(p, knots, points, weights).unwrap()
+}
+
+/// A curve is the same curve on more knots, and so is what is said of it: a
+/// side whose poles stray from the plane, or from the axis it runs along, by
+/// more than the tolerance while the curve itself does not, and one that does
+/// stray. Only a curve cut fine enough was once let through.
+///
+/// `θ ∬ r dA`: with `z = −3t (1 − t)` over `x = 2 + 3t + 3t² − 2t³` the bow
+/// adds `3 ∫ t (1 − t) x x′ dt = 8.4` to the rectangle's `∬ r dA = 96`.
+#[test]
+fn more_knots_change_nothing_about_a_side() {
+    let cuts: [&[f64]; 4] = [&[], &[0.5], &[0.25, 0.5, 0.75], &[0.1, 0.11, 0.9]];
+    let bow = |y: f64| {
+        [
+            [2.0, 0.0, 0.0],
+            [3.0, y, -1.0],
+            [5.0, -y, -1.0],
+            [6.0, 0.0, 0.0],
+        ]
+        .map(|[x, y, z]| Point3::new(x, y, z))
+    };
+    let square = [[2.0, 0.0], [6.0, 0.0], [6.0, 6.0], [2.0, 6.0]];
+    let up = |y: f64| {
+        [[0.0, 0.0, 1.0], [y, y, 0.7], [-y, -y, 0.3], [0.0, 0.0, 0.0]]
+            .map(|[x, y, z]| Point3::new(x, y, z))
+    };
+    let disc = [[0.0, 1.0], [0.0, 0.0], [4.0, 0.0], [4.0, 1.0]];
+    for cuts in cuts {
+        let store = |poles: [Point3; 4]| {
+            move |topo: &mut Topology, face| {
+                let wire = topo.face(face).unwrap().outer_wire();
+                let ends = |topo: &Topology, id| {
+                    let edge = topo.edge(id).unwrap();
+                    [edge.start(), edge.end()].map(|v| topo.vertex(v).unwrap().point())
+                };
+                let uses = topo.wire(wire).unwrap().edges().to_vec();
+                let found = uses
+                    .iter()
+                    .find(|u| ends(topo, u.edge()) == [poles[0], poles[3]]);
+                let edge = topo.edge_mut(found.unwrap().edge()).unwrap();
+                edge.set_curve(EdgeCurve::NurbsCurve(cut_at(&poles, cuts)));
+                edge.set_trim(Some((0.0, 1.0)));
+            }
+        };
+        let none = [NONE; 4];
+        on_carriers_with(
+            (&square, &none),
+            &store(bow(2.5e-7)),
+            &|label, topo, body, sweep| {
+                let label = format!("bow cut at {cuts:?}, {label}");
+                let body = body.unwrap_or_else(|e| panic!("{label}: {e}"));
+                hold(&label, &topo, body, sweep * 104.4);
+            },
+        );
+        on_carriers_with(
+            (&disc, &none),
+            &store(up(1.5e-7)),
+            &|label, topo, body, sweep| {
+                let label = format!("axis cut at {cuts:?}, {label}");
+                let body = body.unwrap_or_else(|e| panic!("{label}: {e}"));
+                hold(&label, &topo, body, sweep * 8.0);
+            },
+        );
+        on_carriers_with((&square, &none), &store(bow(4e-7)), &|label, _, body, _| {
+            if label.contains("carried true") {
+                assert!(body.is_err(), "stray bow cut at {cuts:?}, {label}");
+            }
+        });
     }
 }
 
