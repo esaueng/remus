@@ -14,7 +14,9 @@
 //! A face's content enters as the words of [`face_content_words`]: its
 //! reversal, every field of its surface, and every field of the wires,
 //! edges, vertices, loops, coedges and pcurves under it, with handles as
-//! first-occurrence ordinals. That is a superset of what the crossing count
+//! first-occurrence ordinals. A sphere face adds the side of its loops it lies
+//! on in the solid asked about, which its shells tell and its own content
+//! does not. That is a superset of what the crossing count
 //! reads (surface, reversal, and the boundary in wire order; it orders
 //! nothing by handle value). Each distinct content is interned once, under
 //! its whole word list, to an id that is never reused; the count is stored
@@ -47,6 +49,8 @@ use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
+
+use remus_check::classify::BodyShells;
 
 use crate::measure::face_content_words;
 
@@ -292,6 +296,16 @@ pub fn thread_crossing_memo_stats() -> Option<CrossingMemoStats> {
     crossing_memo_stats(&CacheScope::ambient()?)
 }
 
+/// A face's content as its crossing count reads it in `body`: its own words,
+/// and for a sphere face the side of its loops it lies on.
+fn content_in(topo: &Topology, body: &BodyShells, face: FaceId) -> Option<Vec<u64>> {
+    let mut words = face_content_words(topo, face)?;
+    if matches!(topo.face(face).ok()?.surface(), FaceSurface::Sphere(_)) {
+        words.push(u64::from(body.winds_left(topo, face).ok()?));
+    }
+    Some(words)
+}
+
 /// The interned content id of every non-planar face of one solid, for the
 /// classifier to consult the ambient scope's memo with.
 #[derive(Debug)]
@@ -313,6 +327,7 @@ impl SolidCrossingMemo {
         }
         let faces = remus_topology::explorer::solid_faces(topo, solid).ok()?;
         let mut ids = DetHashMap::default();
+        let body = BodyShells::of_solid(solid);
         for face in faces {
             let Ok(data) = topo.face(face) else {
                 continue;
@@ -320,7 +335,7 @@ impl SolidCrossingMemo {
             if matches!(data.surface(), FaceSurface::Plane { .. }) {
                 continue;
             }
-            let Some(words) = face_content_words(topo, face) else {
+            let Some(words) = content_in(topo, &body, face) else {
                 continue;
             };
             let id = leaf
@@ -395,11 +410,12 @@ impl SharedPassCrossings {
     ) -> Result<(PassCrossingMemo, PassCrossingMemo), crate::OperationsError> {
         let words = |(topo, solid): (&Topology, SolidId)| -> Result<Vec<(FaceId, Vec<u64>)>, crate::OperationsError> {
             let mut out = Vec::new();
+            let body = BodyShells::of_solid(solid);
             for face in remus_topology::explorer::solid_faces(topo, solid)? {
                 if matches!(topo.face(face)?.surface(), FaceSurface::Plane { .. }) {
                     continue;
                 }
-                if let Some(words) = face_content_words(topo, face) {
+                if let Some(words) = content_in(topo, &body, face) {
                     out.push((face, words));
                 }
             }

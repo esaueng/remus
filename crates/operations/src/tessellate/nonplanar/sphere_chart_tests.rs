@@ -226,6 +226,7 @@ fn sphere_chart_uses_the_complete_patch_and_keeps_shared_boundary_ids() {
                         assert!(
                             super::tessellate_sphere_cap_shared(
                                 &topo,
+                                None,
                                 &face,
                                 deflection * radius,
                                 0.35,
@@ -576,6 +577,7 @@ fn holed_hemisphere_keeps_both_shared_loops_and_the_selected_side() {
                     assert!(
                         super::tessellate_sphere_cap_shared(
                             &topo,
+                            None,
                             &face,
                             deflection * radius,
                             0.35,
@@ -951,6 +953,7 @@ fn holed_hemisphere_keeps_every_disjoint_hole_open() {
                     assert!(
                         super::tessellate_sphere_cap_shared(
                             &topo,
+                            None,
                             &face,
                             deflection * radius,
                             0.35,

@@ -25,6 +25,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::boolean::face_polygon;
 use crate::dot_normal_point;
+use crate::tessellate::BodyShells;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod qualified;
@@ -390,6 +391,7 @@ pub fn section(
     }
 
     let mut segments: Vec<Piece> = Vec::new();
+    let body = BodyShells::of_solid(solid);
     // The closed-form curves the section's chords sample, by `Trace::Conic`.
     let mut carriers: Vec<Conic> = Vec::new();
     let pieces = |chords: Vec<(Point3, Point3)>, trace: Trace| {
@@ -443,6 +445,7 @@ pub fn section(
                 let mut chords = Vec::new();
                 let laid = cylinder::append_section(
                     topo,
+                    &body,
                     fid,
                     face,
                     cyl,
@@ -462,7 +465,7 @@ pub fn section(
                 let loops = curved::cone_section(topo, fid, cone, normal, d)?;
                 let candidates: Vec<Conic> =
                     curved::cone_conic(cone, normal, d).into_iter().collect();
-                let clipped = curved::clip_loops(topo, fid, &loops, normal, d, tol)?;
+                let clipped = curved::clip_loops(topo, &body, fid, &loops, normal, d, tol)?;
                 segments.extend(traced(&mut carriers, &candidates, &loops, clipped, tol));
             }
             FaceSurface::Sphere(sphere) => {
@@ -470,7 +473,7 @@ pub fn section(
                     remus_math::analytic_intersection::intersect_plane_sphere(sphere, normal, d)?;
                 let loops = section_polylines(&curves);
                 let candidates: Vec<Conic> = sphere_circle(sphere, normal, d).into_iter().collect();
-                let clipped = curved::clip_loops(topo, fid, &loops, normal, d, tol)?;
+                let clipped = curved::clip_loops(topo, &body, fid, &loops, normal, d, tol)?;
                 segments.extend(traced(&mut carriers, &candidates, &loops, clipped, tol));
             }
             FaceSurface::Torus(torus) => {
@@ -478,7 +481,7 @@ pub fn section(
                     remus_math::analytic_intersection::intersect_plane_torus(torus, normal, d)?;
                 let loops = section_polylines(&curves);
                 let candidates = torus_circles(torus, normal, d);
-                let clipped = curved::clip_loops(topo, fid, &loops, normal, d, tol)?;
+                let clipped = curved::clip_loops(topo, &body, fid, &loops, normal, d, tol)?;
                 segments.extend(traced(&mut carriers, &candidates, &loops, clipped, tol));
             }
         }
@@ -2713,6 +2716,7 @@ mod cylinder {
     use remus_topology::face::{Face, FaceId};
 
     use crate::OperationsError;
+    use crate::tessellate::BodyShells;
 
     fn unsupported(reason: &str) -> OperationsError {
         OperationsError::Unsupported {
@@ -3002,6 +3006,7 @@ mod cylinder {
     )]
     pub(super) fn append_section(
         topo: &Topology,
+        body: &BodyShells,
         face_id: FaceId,
         face: &Face,
         cylinder: &CylindricalSurface,
@@ -3036,6 +3041,7 @@ mod cylinder {
             Err(not_a_band) => {
                 return trimmed_rulings(
                     topo,
+                    body,
                     face_id,
                     face,
                     cylinder,
@@ -3126,6 +3132,7 @@ mod cylinder {
     #[allow(clippy::too_many_arguments)]
     fn trimmed_rulings(
         topo: &Topology,
+        body: &BodyShells,
         face_id: FaceId,
         face: &Face,
         cylinder: &CylindricalSurface,
@@ -3157,7 +3164,7 @@ mod cylinder {
         let polylines = rulings(cylinder, normal, plane_point, (low, high), tol)?;
         if !polylines.is_empty() {
             let d = crate::dot_normal_point(normal, plane_point);
-            let kept = super::curved::clip_loops(topo, face_id, &polylines, normal, d, tol)?;
+            let kept = super::curved::clip_loops(topo, body, face_id, &polylines, normal, d, tol)?;
             segments.extend(kept.into_iter().map(|(_, p, q)| (p, q)));
         }
         Ok(Some(Laid::Rulings))
@@ -3218,6 +3225,7 @@ mod curved {
 
     use crate::OperationsError;
     use crate::dot_normal_point;
+    use crate::tessellate::BodyShells;
 
     fn unsupported(reason: String) -> OperationsError {
         OperationsError::Unsupported {
@@ -4312,7 +4320,8 @@ mod curved {
         tol: Tolerance,
         segments: &mut Vec<(Point3, Point3)>,
     ) -> Result<(), OperationsError> {
-        let kept = clip_loops(topo, face, polylines, normal, d, tol)?;
+        let body = BodyShells::of_faces(&[face]);
+        let kept = clip_loops(topo, &body, face, polylines, normal, d, tol)?;
         segments.extend(kept.into_iter().map(|(_, p, q)| (p, q)));
         Ok(())
     }
@@ -4322,6 +4331,7 @@ mod curved {
     /// Each kept piece comes with the index of the polyline it is a part of.
     pub(super) fn clip_loops(
         topo: &Topology,
+        body: &BodyShells,
         face: FaceId,
         polylines: &[Vec<Point3>],
         normal: Vec3,
@@ -4355,8 +4365,8 @@ mod curved {
                 .project_point(p)
                 .and_then(|(u, v)| surface.evaluate(u, v))
                 .unwrap_or(p);
-            Ok(remus_check::classify::surface_point_in_face(
-                topo, face, on_carrier,
+            Ok(remus_check::classify::surface_point_in_face_of(
+                topo, body, face, on_carrier,
             )?)
         };
         for ((&(a, b), mut cut), &k) in chords.iter().zip(cuts).zip(&component) {

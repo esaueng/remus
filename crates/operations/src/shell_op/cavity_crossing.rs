@@ -88,6 +88,7 @@
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
+use remus_check::classify::BodyShells;
 use remus_math::aabb::Aabb3;
 use remus_math::compact_sort::CompactSort;
 use remus_math::det_hash::{DetHashMap, DetHashSet};
@@ -302,6 +303,7 @@ pub(super) fn refuse_crossing_cavity_faces(
     let diag = extent(&points);
     let m = (CONTACT * diag).max(f64::MIN_POSITIVE);
 
+    let body = BodyShells::of_faces(cavity);
     let mut shapes: DetHashMap<usize, Shape> = DetHashMap::default();
     for i in 0..cavity.len() {
         for j in (i + 1)..cavity.len() {
@@ -316,7 +318,7 @@ pub(super) fn refuse_crossing_cavity_faces(
             }
             for k in [i, j] {
                 if let std::collections::hash_map::Entry::Vacant(slot) = shapes.entry(k) {
-                    slot.insert(shape(topo, cavity[k], CLUSTER * diag)?);
+                    slot.insert(shape(topo, &body, cavity[k], CLUSTER * diag)?);
                 }
             }
             let (Some(sa), Some(sb)) = (shapes.get(&i), shapes.get(&j)) else {
@@ -583,16 +585,26 @@ fn boxes_touch(a: &Aabb3, b: &Aabb3, m: f64) -> bool {
         && b.min.z() <= a.max.z() + m
 }
 
-/// The exact model of a face, or what kind of face it is if it has none.
-fn shape(topo: &Topology, fid: FaceId, cluster: f64) -> Result<Shape, crate::OperationsError> {
+/// The exact model of a face of `body`, or what kind of face it is if it has none.
+fn shape(
+    topo: &Topology,
+    body: &BodyShells,
+    fid: FaceId,
+    cluster: f64,
+) -> Result<Shape, crate::OperationsError> {
     let wires = wires(topo, fid)?;
     Ok(match topo.face(fid)?.surface() {
         FaceSurface::Plane { normal, d } => planar(topo, &wires, *normal, *d)?,
         FaceSurface::Cylinder(c) => band(topo, &wires, c, cluster)?,
         FaceSurface::Cone(_) => Shape::Other,
-        FaceSurface::Sphere(sphere) => {
-            cap(topo, fid, &wires, sphere.center(), sphere.radius(), cluster)?
-        }
+        FaceSurface::Sphere(sphere) => cap(
+            topo,
+            (body, fid),
+            &wires,
+            sphere.center(),
+            sphere.radius(),
+            cluster,
+        )?,
         FaceSurface::Torus(_) => Shape::Other,
         FaceSurface::Nurbs(_) => Shape::Other,
     })
@@ -814,7 +826,7 @@ fn band(
 /// twice) bounds nothing; a degenerate edge (a pole) is skipped.
 fn cap(
     topo: &Topology,
-    fid: FaceId,
+    (body, fid): (&BodyShells, FaceId),
     wires: &[WireId],
     c: Point3,
     r: f64,
@@ -890,7 +902,7 @@ fn cap(
     if rims.is_empty() {
         return Ok(Shape::Other);
     }
-    let Ok(mesh) = crate::tessellate::tessellate(topo, fid, 0.02 * r) else {
+    let Ok(mesh) = crate::tessellate::tessellate_face_of(topo, body, fid, 0.02 * r) else {
         return Ok(Shape::Other);
     };
     if !sides_hold(&mesh.positions, &rims, r, cluster) {
@@ -1612,13 +1624,15 @@ mod tests {
         let mut caps = 0;
         let mut poles = [0; 3];
         for (i, solid) in [ball, pocketed, hollow].into_iter().enumerate() {
+            let shells = super::BodyShells::of_solid(solid);
             for fid in remus_topology::explorer::solid_faces(&topo, solid).unwrap() {
                 let FaceSurface::Sphere(sphere) = topo.face(fid).unwrap().surface() else {
                     continue;
                 };
                 let (c, r) = (sphere.center(), sphere.radius());
                 let wires = super::wires(&topo, fid).unwrap();
-                let super::Shape::Cap(cap) = super::cap(&topo, fid, &wires, c, r, 1e-6).unwrap()
+                let super::Shape::Cap(cap) =
+                    super::cap(&topo, (&shells, fid), &wires, c, r, 1e-6).unwrap()
                 else {
                     continue;
                 };

@@ -175,6 +175,8 @@ pub struct PreparedDistanceSolid<'a> {
     solid: SolidId,
     options: DistanceOptions,
     faces: Vec<FaceId>,
+    /// Tells which side of its loops each sphere face lies on.
+    body: crate::classify::BodyShells,
     bounds: Vec<FaceBound>,
     /// Indices into `faces` / `bounds` for unknown-bound faces, in face-list
     /// order (the mandatory exhaustive side path).
@@ -245,6 +247,7 @@ impl<'a> PreparedDistanceSolid<'a> {
             solid,
             options,
             faces,
+            body: crate::classify::BodyShells::of_solid(solid),
             bounds,
             mandatory,
             prunable,
@@ -425,7 +428,13 @@ impl<'a> PreparedDistanceSolid<'a> {
         // the upper-bound witness for branch-and-bound.
         for &idx in &self.mandatory {
             let fid = self.faces[idx];
-            let result = match super::point_to_face_validated(self.topo, point, fid, self.options) {
+            let result = match super::point_to_face_validated(
+                self.topo,
+                point,
+                fid,
+                self.options,
+                Some(&self.body),
+            ) {
                 Ok(result) => result,
                 Err(err) => {
                     scratch.clear();
@@ -456,6 +465,7 @@ impl<'a> PreparedDistanceSolid<'a> {
                 point,
                 candidate.face,
                 self.options,
+                Some(&self.body),
             ) {
                 Ok(result) => result,
                 Err(err) => {

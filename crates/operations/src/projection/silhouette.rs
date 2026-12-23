@@ -410,8 +410,9 @@ pub(super) fn silhouettes_within(
     // Probe the curve itself: a silhouette's chord midpoint can be inside
     // the solid even when the silhouette is visible.
     let mut occlusion = Occlusion::new(topo, solid, view.dir)?;
+    let body = remus_check::classify::BodyShells::of_solid(solid);
     for (faces, curve, ts) in &curves {
-        for run in trimmed_runs(topo, faces, curve, ts, &mut refinement_queries)? {
+        for run in trimmed_runs(topo, &body, faces, curve, ts, &mut refinement_queries)? {
             let points: Vec<Point3> = run.iter().map(|&t| curve.at(t)).collect();
             let seg_hidden = run
                 .windows(2)
@@ -685,12 +686,13 @@ fn axial_range(
     Ok((lo - pad, hi + pad))
 }
 
-/// Parameter runs of `curve` inside any of `faces`, each a sorted list of `t`
+/// Parameter runs of `curve` inside any of `faces`, faces of `body`, each a sorted list of `t`
 /// values starting and ending on a trim crossing (or the curve's ends).
 /// Each crossing spends [`TRIM_BISECTIONS`] queries per face of
 /// `refinement_queries`.
 fn trimmed_runs(
     topo: &Topology,
+    body: &remus_check::classify::BodyShells,
     faces: &[FaceId],
     curve: &Curve,
     ts: &[f64],
@@ -699,7 +701,7 @@ fn trimmed_runs(
     let inside = |t: f64| -> Result<bool, crate::OperationsError> {
         let p = curve.at(t);
         for &face in faces {
-            if remus_check::classify::surface_point_in_face(topo, face, p)? {
+            if remus_check::classify::surface_point_in_face_of(topo, body, face, p)? {
                 return Ok(true);
             }
         }
