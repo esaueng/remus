@@ -8761,7 +8761,31 @@ impl<'a> StepBuilder<'a> {
                 }
                 circle.normal().dot(torus.x_axis().cross(torus.z_axis()))
             }
-            _ => return Ok(false),
+            // Planes, spheres and exact surfaces have returned above, and no
+            // sweep gives the other pairs.
+            (
+                SweptProfile::Circle(_),
+                FaceSurface::Plane { .. }
+                | FaceSurface::Nurbs(_)
+                | FaceSurface::Cone(_)
+                | FaceSurface::Sphere(_),
+            )
+            | (
+                SweptProfile::Line(_),
+                FaceSurface::Plane { .. }
+                | FaceSurface::Nurbs(_)
+                | FaceSurface::Sphere(_)
+                | FaceSurface::Torus(_),
+            )
+            | (
+                SweptProfile::Ellipse(_) | SweptProfile::Nurbs(_),
+                FaceSurface::Plane { .. }
+                | FaceSurface::Nurbs(_)
+                | FaceSurface::Cylinder(_)
+                | FaceSurface::Cone(_)
+                | FaceSurface::Sphere(_)
+                | FaceSurface::Torus(_),
+            ) => return Ok(false),
         };
         Ok(along != 0.0 && (along < 0.0) != reversed)
     }
@@ -8894,20 +8918,26 @@ impl<'a> StepBuilder<'a> {
         );
         let speeds = surface_speeds(nurbs);
         let still = |speed: f64| Tolerance::new().linear / speed;
-        let extent = |arcs: Option<ConicArcs>, (low, high): (f64, f64)| {
+        // The middle and half the width of a parameter, as the file has it.
+        let across = |arcs: Option<ConicArcs>, (low, high): (f64, f64)| {
             arcs.map_or_else(
-                || low.abs().max(high.abs()),
-                |arcs| (arcs.start.abs() + 4.0 * arcs.step) / angle,
+                || (low.midpoint(high), 0.5 * (high - low)),
+                |arcs| {
+                    let half = 2.0 * arcs.step;
+                    ((arcs.start + half) / angle, half / angle)
+                },
             )
         };
+        let (u, v) = (
+            across(arcs.0, nurbs.domain_u()),
+            across(arcs.1, nurbs.domain_v()),
+        );
         Ok(Some(ConicTurns {
             angle,
             arcs,
             still: (still(speeds.0), still(speeds.1)),
-            extent: (
-                extent(arcs.0, nurbs.domain_u()),
-                extent(arcs.1, nurbs.domain_v()),
-            ),
+            middle: Point2::new(u.0, v.0),
+            half: (u.1, v.1),
         }))
     }
 

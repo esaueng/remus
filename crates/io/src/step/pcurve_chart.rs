@@ -89,6 +89,9 @@ pub(super) fn surface_speeds(surface: &NurbsSurface) -> (f64, f64) {
         let span = knots[at + degree + 1] - knots[at + 1];
         if span > 0.0 {
             degree as f64 * leg / span
+        } else if leg > 0.0 {
+            // The surface jumps there.
+            f64::INFINITY
         } else {
             0.0
         }
@@ -130,22 +133,24 @@ pub(super) struct ConicTurns {
     /// surface can move by the kernel's tolerance: a pcurve that strays from
     /// a parameter line by no more is on it.
     pub(super) still: (f64, f64),
-    /// The largest `u` and `v` of the surface, either sign, as the file
-    /// states them.
-    pub(super) extent: (f64, f64),
+    /// The middle of the surface, and half its width in `u` and in `v`, as
+    /// the file states them.
+    pub(super) middle: Point2,
+    pub(super) half: (f64, f64),
 }
 
 impl ConicTurns {
     /// How far a value may be off a whole turn and be on it: the rounding of
-    /// the file's text.
+    /// the file's text, where the surface moves by no more than the kernel's
+    /// tolerance in it.
     const FLAT: f64 = 1e-12;
 
-    fn parameter(self, value: f64, arcs: Option<ConicArcs>) -> f64 {
+    fn parameter(self, value: f64, arcs: Option<ConicArcs>, still: f64) -> f64 {
         arcs.map_or(value, |arcs| {
             let at = arcs.parameter(value * self.angle);
             // The text of a whole turn rounds to either side of it.
             let end = at.clamp(0.0, 1.0);
-            if (at - end).abs() <= Self::FLAT {
+            if (at - end).abs() <= still.min(Self::FLAT) {
                 end
             } else {
                 at
@@ -155,8 +160,8 @@ impl ConicTurns {
 
     pub(super) fn point(self, at: Point2) -> Point2 {
         Point2::new(
-            self.parameter(at.x(), self.arcs.0),
-            self.parameter(at.y(), self.arcs.1),
+            self.parameter(at.x(), self.arcs.0, self.still.0),
+            self.parameter(at.y(), self.arcs.1, self.still.1),
         )
     }
 
@@ -197,36 +202,45 @@ impl ConicTurns {
         };
         match curve {
             Curve2D::Line(line) => {
-                let toward = line.direction();
+                // Where it passes the middle of the surface, and how far it
+                // is aside at the surface's two ends: it may start anywhere.
+                let (toward, from) = (line.direction(), line.origin());
                 let along_u = toward.x().abs() > toward.y().abs();
-                let (ahead, reach) = if along_u {
-                    (toward.x(), line.origin().x().abs() + self.extent.0)
+                let (ahead, middle, aside) = if along_u {
+                    let slope = toward.y() / toward.x();
+                    let at = self.middle.x();
+                    let middle = Point2::new(at, (at - from.x()).mul_add(slope, from.y()));
+                    (
+                        toward.x(),
+                        middle,
+                        Vec2::new(self.half.0, slope * self.half.0),
+                    )
                 } else {
-                    (toward.y(), line.origin().y().abs() + self.extent.1)
+                    let slope = toward.x() / toward.y();
+                    let at = self.middle.y();
+                    let middle = Point2::new((at - from.y()).mul_add(slope, from.x()), at);
+                    (
+                        toward.y(),
+                        middle,
+                        Vec2::new(slope * self.half.1, self.half.1),
+                    )
                 };
-                let ahead = ahead.signum();
-                // From wherever the line starts to either end of the surface.
-                let from = self.point(line.origin());
-                if ![-reach, reach]
+                let origin = self.point(middle);
+                if ![-1.0, 1.0]
                     .iter()
-                    .all(|&t| on_line(self.point(line.evaluate(t)), from, along_u))
+                    .all(|&end| on_line(self.point(middle + aside * end), origin, along_u))
                 {
                     return Err(refuse());
                 }
                 let direction = if along_u {
-                    Vec2::new(ahead, 0.0)
+                    Vec2::new(ahead.signum(), 0.0)
                 } else {
-                    Vec2::new(0.0, ahead)
+                    Vec2::new(0.0, ahead.signum())
                 };
-                let origin = self.point(line.origin());
-                let range = if is_turn(along_u) {
-                    range.map(|(first, last)| {
-                        let at = |t| (self.point(line.evaluate(t)) - origin).dot(direction);
-                        (at(first), at(last))
-                    })
-                } else {
-                    range
-                };
+                let range = range.map(|(first, last)| {
+                    let at = |t| (self.point(line.evaluate(t)) - origin).dot(direction);
+                    (at(first), at(last))
+                });
                 let line = Line2D::new(origin, direction).map_err(invalid)?;
                 Ok((Curve2D::Line(line), range))
             }
@@ -811,6 +825,28 @@ mod tests {
 
     #[test]
     fn a_surface_is_nowhere_faster_than_its_net_says() {
+        // One that jumps at a knot of full multiplicity is as fast as can be.
+        let row = |x: f64| {
+            [0.0, 0.5, 1.0, 1.5, 2.0]
+                .map(|z| Point3::new(x, 0.0, z))
+                .to_vec()
+        };
+        let mut net = vec![row(0.0), row(1.0)];
+        let knots = |jump: bool| {
+            let middle = if jump { vec![0.0; 3] } else { vec![0.0; 2] };
+            [vec![-1.0; 3], middle, vec![1.0; 3]].concat()
+        };
+        let speed = |net: &Vec<Vec<Point3>>, jump: bool| {
+            let weights = net.iter().map(|row| vec![1.0; row.len()]).collect();
+            let ends = vec![0.0, 0.0, 1.0, 1.0];
+            let surface = NurbsSurface::new(1, 2, ends, knots(jump), net.clone(), weights);
+            surface_speeds(&surface.unwrap()).1
+        };
+        assert!(speed(&net, false).is_finite());
+        for row in &mut net {
+            row.push(Point3::new(row[0].x(), 0.0, 9.0));
+        }
+        assert!(speed(&net, true).is_infinite());
         for profile in [
             ARCH,
             // Pulled towards its middle pole, it leaves it at its end faster
@@ -856,7 +892,8 @@ mod tests {
                 None,
             ),
             still: (1e-7 / speeds.0, 1e-7 / speeds.1),
-            extent: ((count.abs() + 1.0) * TAU, 2.0),
+            middle: Point2::new((count + 0.5) * TAU, 1.0),
+            half: (PI, 1.0),
         };
         let bent = |u: f64, off: f64, last: f64| {
             let poles = vec![
@@ -893,11 +930,62 @@ mod tests {
             let off = bent(0.5, share * turns_0.still.0, 0.0);
             assert_eq!(turns_0.curve(&off, None, 1).is_ok(), on);
         }
-        // Noise of a file's text on a line, near its start and far from it.
-        for (v, on) in [(-1.0, true), (-1e9, false)] {
-            let toward = Vec2::new(1e-14, 1.0);
-            let line = Curve2D::Line(Line2D::new(Point2::new(0.5, v), toward).unwrap());
-            assert_eq!(turns_0.curve(&line, None, 1).is_ok(), on);
+        // Beside the start of the turn, where the surface moves farther than
+        // the tolerance in what a file's text rounds to there.
+        let wide = ConicTurns {
+            still: (1e-15, 1.0),
+            ..turns_0
+        };
+        assert!(turns_0.curve(&bent(0.0, -4e-12, 0.0), None, 1).is_ok());
+        assert!(wide.curve(&bent(0.0, -4e-12, 0.0), None, 1).is_err());
+    }
+
+    /// A line is read where it passes the surface, whose `u` is a turn and
+    /// `v` runs from 0 to 2 here, however far off it starts and in whichever
+    /// turn.
+    #[test]
+    fn a_line_is_on_its_parameter_wherever_it_starts() {
+        let turns = |count: f64| ConicTurns {
+            angle: 1.0,
+            arcs: (
+                Some(ConicArcs {
+                    start: count * TAU,
+                    step: 0.5 * PI,
+                }),
+                None,
+            ),
+            still: (1e-11, 1e-11),
+            middle: Point2::new((count + 0.5) * TAU, 1.0),
+            half: (PI, 1.0),
+        };
+        let read = |count: f64, from: (f64, f64), toward: (f64, f64)| {
+            let (from, toward) = (Point2::new(from.0, from.1), Vec2::new(toward.0, toward.1));
+            let line = Curve2D::Line(Line2D::new(from, toward).unwrap());
+            // Its middle, and one unit on.
+            let read = turns(count).curve(&line, None, 1);
+            read.map(|(line, _)| (line.evaluate(0.0), line.evaluate(1.0) - line.evaluate(0.0)))
+        };
+        // A parallel's middle is the kernel's half turn, to the last digit.
+        for start in [0.0, 1e13 * TAU] {
+            let (origin, direction) = read(0.0, (start, 0.75), (-2.0, 0.0)).unwrap();
+            assert!(
+                (origin - Point2::new(0.5, 0.75)).length() < 1e-15,
+                "{origin:?}"
+            );
+            assert!((direction - Vec2::new(-1.0, 0.0)).length() < 1e-15);
         }
+        // Noise of a file's text aside is what it is on the surface, not
+        // from where the line starts or from turn 0.
+        for count in [0.0, 1e6] {
+            let parallel = |noise: f64| read(count, (count * TAU, 0.75), (1.0, noise));
+            assert!(parallel(5e-13).is_ok());
+            assert!(parallel(5e-11).is_err());
+        }
+        let (origin, _) = read(0.0, (0.5, -1e9), (1e-14, 1.0)).unwrap();
+        let expected = turns(0.0).point(Point2::new(0.5 + 1e-5, 1.0));
+        assert!(
+            (origin - expected).length() < 1e-13,
+            "{origin:?} {expected:?}"
+        );
     }
 }
