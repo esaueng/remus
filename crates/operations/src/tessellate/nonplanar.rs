@@ -876,6 +876,11 @@ pub(super) fn revolution_band_shared(
                 emit(merged, a, b, c);
             }
         }
+        // Level rims fold only where two samples share an angle, as at a
+        // joint whose arcs do not share their end; they keep the sweep.
+        RimJoin::Reordered { folded: true, .. } if !has_wavy => {
+            stitch_rings(merged, &lo, &hi, &emit);
+        }
         RimJoin::Reordered { folded: true, .. } if stalled == StalledRims::Decline => {
             return Ok(BandOutcome::Stalled);
         }
