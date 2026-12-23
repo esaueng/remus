@@ -11,8 +11,12 @@
 //! results, the right for some analytic shortcuts (the box-sphere octant),
 //! since no rule fixes a winding. A consistently oriented shell has one side
 //! throughout, so the side is measured exactly on a planar face sharing an
-//! edge, where the loop's Newell normal against the plane normal gives it;
-//! with no planar neighbour the test declines.
+//! edge, where the loop's Newell normal against the plane normal gives it.
+//! With no planar neighbour any planar face of the same shell tells it. A
+//! shell with none (a cluster of balls, a lens of two) is read on the left,
+//! the side every producer winds: its loops alone fit either side, and the
+//! chorded polygon it fell to put points of strongly curved patches on the
+//! wrong one. A face of no shell declines.
 //!
 //! Sides are read the way the shell validator reads orientation: a reversed
 //! face traverses each loop edge the other way and turns its normal over, and
@@ -34,11 +38,12 @@
 //! caller keeps its previous path.
 
 use remus_math::surfaces::SphericalSurface;
-use remus_math::vec::Point3;
+use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::EdgeId;
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::sphere_trim::SphereTrim;
+use remus_topology::wire::WireId;
 
 use crate::CheckError;
 
@@ -82,7 +87,8 @@ impl SphereArcTrim {
 /// plane normal exactly when an outer loop winds the face on its left (an
 /// inner loop the other way). The stored normal, not the effective one: a
 /// reversed plane traverses its loop the other way too (see the module
-/// documentation). `None` when no planar face shares an edge.
+/// documentation). With no such face, read off any planar face of the shell,
+/// and on the left in a shell without one; `None` for a face of no shell.
 fn shell_winds_left(
     topo: &Topology,
     face_id: FaceId,
@@ -99,22 +105,50 @@ fn shell_winds_left(
             .chain(face.inner_wires().iter().copied())
             .enumerate()
         {
-            if !topo
+            if topo
                 .wire(wire)?
                 .edges()
                 .iter()
                 .any(|oriented| edges.contains(&oriented.edge()))
+                && let Some(left) = planar_loop_side(topo, wire, k == 0, *normal)?
             {
-                continue;
+                return Ok(Some(left));
             }
-            let along =
-                crate::util::polygon_normal(&crate::util::wire_polygon(topo, wire)?).dot(*normal);
-            // A degenerate loop's Newell normal is a placeholder.
-            if along.abs() < 0.5 {
-                continue;
-            }
-            return Ok(Some((along > 0.0) == (k == 0)));
         }
     }
-    Ok(None)
+    let Some((_, shell)) = topo
+        .shells()
+        .iter()
+        .find(|(_, shell)| shell.faces().contains(&face_id))
+    else {
+        return Ok(None);
+    };
+    for &other in shell.faces() {
+        let face = topo.face(other)?;
+        let FaceSurface::Plane { normal, .. } = face.surface() else {
+            continue;
+        };
+        for (k, wire) in std::iter::once(face.outer_wire())
+            .chain(face.inner_wires().iter().copied())
+            .enumerate()
+        {
+            if let Some(left) = planar_loop_side(topo, wire, k == 0, *normal)? {
+                return Ok(Some(left));
+            }
+        }
+    }
+    Ok(Some(true))
+}
+
+/// Whether a planar face lies left of one of its loops looking down its
+/// stored `normal`; `None` for a loop with no extent.
+fn planar_loop_side(
+    topo: &Topology,
+    wire: WireId,
+    outer: bool,
+    normal: Vec3,
+) -> Result<Option<bool>, CheckError> {
+    let along = crate::util::polygon_normal(&crate::util::wire_polygon(topo, wire)?).dot(normal);
+    // A degenerate loop's Newell normal is a placeholder.
+    Ok((along.abs() >= 0.5).then_some((along > 0.0) == outer))
 }

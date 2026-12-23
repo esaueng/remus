@@ -2908,40 +2908,9 @@ pub fn count_face_ray_crossings_cached(
             })
         }
         FaceSurface::Sphere(sph) => {
-            // A spherical cap's boundary is planar, and the plane cuts the
-            // sphere in a circle — so the exact trim is a half-space test
-            // against that plane, with no polygon involved. Take it when the
-            // boundary really is planar; fall back to the chorded polygon for a
-            // lune or a boolean-made spherical triangle, whose boundary is not.
             let hits = ray_surface::ray_sphere(origin, direction, sph);
             count_quadric_crossings(origin, direction, &hits, |points| {
-                if let Some(count) =
-                    count_sphere_cap_crossings_with_trim(topo, face_id, trim, points, sph)?
-                {
-                    Ok(count)
-                } else if let Some(count) =
-                    count_great_circle_trim_crossings(topo, face_id, cache, points)?
-                {
-                    Ok(count)
-                } else if let Some(count) =
-                    count_sphere_circle_patch_crossings(topo, face_id, cache, points, sph)?
-                {
-                    Ok(count)
-                } else if let Some(count) =
-                    count_sphere_arc_trim_crossings(topo, face_id, cache, points, sph)?
-                {
-                    Ok(count)
-                } else if let Some(count) =
-                    count_sphere_chart_crossings(topo, face_id, trim, cache, points, sph)?
-                {
-                    Ok(count)
-                } else if let Some(count) =
-                    count_sphere_stereo_crossings(topo, face_id, cache, points, sph)?
-                {
-                    Ok(count)
-                } else {
-                    count_3d_polygon_crossings_with_trim(topo, face_id, trim, points)
-                }
+                count_sphere_hits(topo, face_id, trim, cache, points, sph, false)
             })
         }
         FaceSurface::Torus(tor) => {
@@ -2962,6 +2931,51 @@ pub fn count_face_ray_crossings_cached(
         FaceSurface::Nurbs(surface) => {
             ray_crossings_nurbs_with_trim(topo, face_id, trim, cache, origin, direction, surface)
         }
+    }
+}
+
+/// How many points of a sphere lie on a face of it.
+///
+/// A spherical cap's boundary is planar, and the plane cuts the sphere in a
+/// circle, so its exact trim is a half-space test against that plane. Other
+/// circular boundaries are read arc by arc, the rest in a chart of the
+/// sphere, and only what no chart reads by the chorded 3D polygon.
+///
+/// Beside a chord of its chart a ray abstains from the vote. A `lone` point
+/// has no other ray to ask, and keeps the polygon there.
+fn count_sphere_hits(
+    topo: &Topology,
+    face_id: FaceId,
+    trim: Option<&FaceTrimData>,
+    cache: Option<&FaceCache>,
+    points: &[Point3],
+    sph: &remus_math::surfaces::SphericalSurface,
+    lone: bool,
+) -> Result<u32, CheckError> {
+    if let Some(count) = count_sphere_cap_crossings_with_trim(topo, face_id, trim, points, sph)? {
+        Ok(count)
+    } else if let Some(count) = count_great_circle_trim_crossings(topo, face_id, cache, points)? {
+        Ok(count)
+    } else if let Some(count) =
+        count_sphere_circle_patch_crossings(topo, face_id, cache, points, sph)?
+    {
+        Ok(count)
+    } else if let Some(count) = count_sphere_arc_trim_crossings(topo, face_id, cache, points, sph)?
+    {
+        Ok(count)
+    } else if let Some(count) =
+        count_sphere_chart_crossings(topo, face_id, trim, cache, points, sph)?
+    {
+        Ok(count)
+    } else {
+        match count_sphere_stereo_crossings(topo, face_id, cache, points, sph) {
+            Ok(Some(count)) => return Ok(count),
+            Err(CheckError::ClassificationFailed(_)) if lone => {}
+            other => {
+                other?;
+            }
+        }
+        count_3d_polygon_crossings_with_trim(topo, face_id, trim, points)
     }
 }
 
@@ -3667,25 +3681,7 @@ fn surface_point_in_face_with(
             torus_pole(surface),
         )?,
         FaceSurface::Sphere(surface) => {
-            if let Some(count) =
-                count_sphere_cap_crossings_with_trim(topo, face_id, trim, &hits, surface)?
-            {
-                count
-            } else if let Some(count) =
-                count_great_circle_trim_crossings(topo, face_id, cache, &hits)?
-            {
-                count
-            } else if let Some(count) =
-                count_sphere_circle_patch_crossings(topo, face_id, cache, &hits, surface)?
-            {
-                count
-            } else if let Some(count) =
-                count_sphere_arc_trim_crossings(topo, face_id, cache, &hits, surface)?
-            {
-                count
-            } else {
-                count_3d_polygon_crossings_with_trim(topo, face_id, trim, &hits)?
-            }
+            count_sphere_hits(topo, face_id, trim, cache, &hits, surface, true)?
         }
         FaceSurface::Nurbs(surface) => {
             let (u, v) = surface.project_point(point);
