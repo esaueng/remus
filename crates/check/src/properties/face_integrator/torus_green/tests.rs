@@ -1640,6 +1640,49 @@ fn a_ring_nearly_closed_on_its_axis() {
     }
 }
 
+/// A loop through the waist of a ring all but closed on its axis, far out along
+/// that axis: the coordinates that round do not turn a point about the axis, so
+/// the loop is read on its boundary, on a coordinate axis and on one leaning a
+/// little off it. Control: as far out across the axis the points at the waist
+/// have no ring angle left, and the face is left to the sampled path.
+#[test]
+fn a_ring_nearly_closed_far_along_its_axis() {
+    let patch = plain(vec![Path::oval((0.25, PI - 0.57), (0.75, 0.8))]);
+    let stored = |spans, edges| Storage {
+        edges,
+        spans,
+        ..Storage::default()
+    };
+    let (x, y, z) = (
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    );
+    let ring = |away: Vec3, axis| Ring::new(ORIGIN + away, axis, 10.000_06, 10.0);
+    for axis in [x, y, z, z + x * 6e-4 - y * 8e-4] {
+        for far in [4e7, -8e7, 1.6e8] {
+            let ring = ring(axis * far, axis);
+            // The coarser loop's own fit is 1.1e-8 off.
+            for (stored, limit) in [(stored(96, 1), 1e-9), (stored(40, 40), 2e-8)] {
+                for reference in [ring.surface.center(), ORIGIN] {
+                    let (new, _, boundary, allowed) = compare(&ring, &patch, &stored, reference);
+                    let new = new.unwrap_or(f64::INFINITY);
+                    assert!(
+                        boundary && new <= allowed.min(limit),
+                        "{axis:?}, {far:e} along: {new:e} off"
+                    );
+                }
+            }
+        }
+    }
+    for (axis, away) in [(x, y), (y, z), (z, x), (z, x + y), (x + y + z, x + y + z)] {
+        let ring = ring(away * 1.6e8, axis);
+        let (new, old, boundary, _) = compare(&ring, &patch, &stored(96, 1), ring.surface.center());
+        assert!(!boundary, "{axis:?}, far along {away:?}");
+        assert_eq!(new.map(f64::to_bits), old.map(f64::to_bits));
+    }
+}
+
 /// A patch stored round the wrong way is still taken for the patch, as the
 /// sampled path has it, and read on its boundary.
 #[test]

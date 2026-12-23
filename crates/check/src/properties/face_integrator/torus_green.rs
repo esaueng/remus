@@ -61,10 +61,10 @@ use chart::{Bridge, Foot, Loop, Panel, Run};
 /// radius: the neighbouring surfaces' own bound (`NURBS_ON_SURFACE`).
 const ON_SURFACE: f64 = 1e-3;
 
-/// Largest rounding of a boundary point's coordinates, relative to its distance
-/// from the axis: nearer to it the point no longer has a ring angle. The radii
-/// decide nothing, and what a loop encloses may come nearer, as the densities
-/// are smooth in both angles there.
+/// Largest rounding of a boundary point across the axis, relative to its
+/// distance from the axis: nearer to it the point no longer has a ring angle.
+/// The radii decide nothing, and what a loop encloses may come nearer, as the
+/// densities are smooth in both angles there.
 const ANGLE_GRAIN: f64 = 1e-3;
 
 /// Largest misfit of a reading with the sampled one of the same region: the
@@ -217,6 +217,18 @@ fn terms_mut(acc: &mut Accumulator) -> [&mut f64; 17] {
     ]
 }
 
+/// Each coordinate of `place` times how far its direction leans off the unit
+/// `axis`: a coordinate rounds along its own direction, and along the axis that
+/// turns nothing about it.
+fn across(place: Vec3, axis: Vec3) -> Vec3 {
+    let (x, y, z) = (axis.x(), axis.y(), axis.z());
+    Vec3::new(
+        place.x() * y.hypot(z),
+        place.y() * z.hypot(x),
+        place.z() * x.hypot(y),
+    )
+}
+
 /// The largest difference between two readings, every term an area once
 /// divided by its remaining powers of `length`.
 fn difference(a: &Accumulator, b: &Accumulator, length: f64) -> f64 {
@@ -251,6 +263,8 @@ struct Surface<'a> {
     reference: Point3,
     /// Rounding of a boundary point's coordinates.
     grain: f64,
+    /// The part of it that moves the point across the axis.
+    across: f64,
 }
 
 impl Surface<'_> {
@@ -359,7 +373,9 @@ impl Surface<'_> {
             let (p, dp) = panel.at(half.mul_add(node.x, lo + half))?;
             let foot = Foot::of(self.torus, p);
             let offset = (foot.tube - small).abs();
-            if offset.is_nan() || offset > ON_SURFACE * small || self.grain > ANGLE_GRAIN * foot.rho
+            if offset.is_nan()
+                || offset > ON_SURFACE * small
+                || self.across > ANGLE_GRAIN * foot.rho
             {
                 return None;
             }
@@ -507,6 +523,7 @@ impl<'a> Boundary<'a> {
         let surface = Surface {
             torus,
             grain: GRAIN * (origin.length() + length),
+            across: GRAIN * (across(origin, torus.z_axis()).length() + length),
             reference: Point3::new(from_center.x(), from_center.y(), from_center.z()),
         };
         Ok(Self::integrate(&surface, loops, columns, reference))
