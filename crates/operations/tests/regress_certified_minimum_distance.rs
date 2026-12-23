@@ -477,27 +477,45 @@ fn crossing_and_touching_bodies_measure_zero() {
         let cone = spike(t, s, 2.0 * s).at(t, 1.0 * s, 0.4 * s, 0.3 * s);
         (plate(t, [4.0 * s, 4.0 * s, s], 0.6 * s), cone)
     });
-    // Contacts exact in the stored coordinates.
-    let mut topo = Topology::new();
-    let loop_ = ring(&mut topo, 2.0, 0.5);
-    let bar = rod(&mut topo, 1.5, 3.0);
-    check(
-        &topo,
-        &loop_,
-        &bar,
-        (0.0, 0.0),
-        1e-12,
-        "a rod filling a ring",
-    );
-    let lower = block(&mut topo, [8.0, 8.0, 1.0]).at(&mut topo, 0.0, 0.0, -1.0);
-    check(
-        &topo,
-        &loop_,
-        &lower,
-        (0.0, 0.0),
-        1e-12,
-        "a ring on a block",
-    );
+    // Flush with the wall of a pocket and sunk into its floor: they are found
+    // to meet on the wall, and the overlap is elsewhere.
+    scenes("a post sunk into the floor of its pocket", 0.0, |t, s| {
+        let hole = rod(t, s, 4.0 * s).at(t, 0.0, 0.0, 2.5 * s);
+        let slab = block(t, [6.0 * s, 6.0 * s, 3.0 * s]);
+        let mut body = slab.cut(t, hole, BooleanOp::Cut);
+        body.out = Box::new(move |q| {
+            let [x, y, z] = [q.x().abs(), q.y().abs(), q.z().abs()];
+            let out = (x - 3.0 * s).max(y - 3.0 * s).max(z - 1.5 * s).max(0.0);
+            let hole = (s - q.x().hypot(q.y())).min(q.z() - 0.5 * s);
+            out.max(hole)
+        });
+        (body, rod(t, s, 4.0 * s).at(t, 0.0, 0.0, 1.5 * s))
+    });
+}
+
+#[test]
+fn contact_is_zero_or_refused_never_a_gap() {
+    // Touching along a circle and at a circle's points, with no point the
+    // two are proven to share.
+    let turn = Mat4::translation(37.0, -12.5, 8.25) * Mat4::rotation_x(0.61);
+    for motion in [Mat4::identity(), turn] {
+        let mut topo = Topology::new();
+        let loop_ = ring(&mut topo, 2.0, 0.5).moved(&mut topo, motion);
+        let bar = rod(&mut topo, 1.5, 3.0).moved(&mut topo, motion);
+        let lower = block(&mut topo, [8.0, 8.0, 1.0])
+            .at(&mut topo, 0.0, 0.0, -1.0)
+            .moved(&mut topo, motion);
+        for other in [&bar, &lower] {
+            for (a, b) in [(&loop_, other), (other, &loop_)] {
+                if let Ok(hit) = material_distance(&topo, a.solid, b.solid) {
+                    assert!(hit.distance <= 0.0, "{hit:?}");
+                }
+                if let Ok((_, gap)) = solid_interference(&topo, a.solid, b.solid) {
+                    assert!(gap <= 0.0, "{gap}");
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -983,4 +1001,214 @@ fn unproven_bodies_stay_refused() {
         }
         (a, b)
     });
+}
+
+/// A unit cube on `[0, 1]³` with a notch 0.2 deep in its wall on `y = 0`,
+/// between x = 0.02 and 0.04. One spline edge runs the notched profile at
+/// each level, over a sliver of its knots. The caps are bilinear patches
+/// over the whole square, trimmed by those edges.
+fn notched_cube(topo: &mut Topology, depth: f64) -> SolidId {
+    let knots = vec![0.0, 0.0, 0.02, 0.025, 0.035, 0.04, 1.0, 1.0];
+    let profile = |z: f64| {
+        [
+            (0.0, 0.0),
+            (0.02, 0.0),
+            (0.025, depth),
+            (0.035, depth),
+            (0.04, 0.0),
+            (1.0, 0.0),
+        ]
+        .map(|(x, y)| p(x, y, z))
+        .to_vec()
+    };
+    let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+    let levels = [0.0, 1.0];
+    let vertices =
+        levels.map(|z| corners.map(|(x, y)| topo.add_vertex(Vertex::new(p(x, y, z), 1e-7))));
+    let rims = [0, 1].map(|l| {
+        [0, 1, 2, 3].map(|k| {
+            let ends = (vertices[l][k], vertices[l][(k + 1) % 4]);
+            if k > 0 {
+                return topo.add_edge(Edge::new(ends.0, ends.1, EdgeCurve::Line));
+            }
+            let curve = NurbsCurve::new(1, knots.clone(), profile(levels[l]), vec![1.0; 6]);
+            let curve = EdgeCurve::NurbsCurve(curve.unwrap());
+            let mut edge = Edge::new(ends.0, ends.1, curve);
+            edge.set_trim(Some((0.0, 1.0)));
+            topo.add_edge(edge)
+        })
+    });
+    let posts = [0, 1, 2, 3]
+        .map(|k| topo.add_edge(Edge::new(vertices[0][k], vertices[1][k], EdgeCurve::Line)));
+    let mut faces = Vec::new();
+    for k in 0..4 {
+        let run = vec![
+            OrientedEdge::new(rims[0][k], true),
+            OrientedEdge::new(posts[(k + 1) % 4], true),
+            OrientedEdge::new(rims[1][k], false),
+            OrientedEdge::new(posts[k], false),
+        ];
+        let wire = topo.add_wire(Wire::new(run, true).unwrap());
+        let surface = match k {
+            0 => {
+                let (low, high) = (profile(0.0), profile(1.0));
+                let net = low.iter().zip(&high).map(|(a, b)| vec![*a, *b]).collect();
+                let flat = vec![0.0, 0.0, 1.0, 1.0];
+                let wall = NurbsSurface::new(1, 1, knots.clone(), flat, net, vec![vec![1.0; 2]; 6]);
+                FaceSurface::Nurbs(wall.unwrap())
+            }
+            1 => plane(Vec3::new(1.0, 0.0, 0.0), 1.0),
+            2 => plane(Vec3::new(0.0, 1.0, 0.0), 1.0),
+            _ => plane(Vec3::new(-1.0, 0.0, 0.0), 0.0),
+        };
+        faces.push(topo.add_face(Face::new(wire, vec![], surface)));
+    }
+    for (l, up) in [(0, false), (1, true)] {
+        let mut run = rims[l].map(|e| OrientedEdge::new(e, up)).to_vec();
+        if !up {
+            run.reverse();
+        }
+        let wire = topo.add_wire(Wire::new(run, true).unwrap());
+        let z = levels[l];
+        let mut net = vec![
+            vec![p(0.0, 0.0, z), p(0.0, 1.0, z)],
+            vec![p(1.0, 0.0, z), p(1.0, 1.0, z)],
+        ];
+        if !up {
+            net.reverse();
+        }
+        let flat = vec![0.0, 0.0, 1.0, 1.0];
+        let cap = NurbsSurface::new(1, 1, flat.clone(), flat, net, vec![vec![1.0; 2]; 2]);
+        faces.push(topo.add_face(Face::new(wire, vec![], FaceSurface::Nurbs(cap.unwrap()))));
+    }
+    let shell = topo.add_shell(Shell::new(faces).unwrap());
+    topo.add_solid(Solid::new(shell, vec![]))
+}
+
+fn plane(normal: Vec3, d: f64) -> FaceSurface {
+    FaceSurface::Plane { normal, d }
+}
+
+#[test]
+fn a_notch_in_a_sliver_of_an_edge_is_not_covered() {
+    // Over the middle of the notch the nearest material is the edge of one
+    // of its walls, which lean by 0.005 over 0.2.
+    let gap = 0.5_f64.hypot(0.0075 / 1.0_f64.hypot(0.025));
+    let query = p(0.03, 0.1, 1.5);
+    let near = |read: f64, gap: f64| (read - gap).abs() <= 2.6e-8;
+    let mut topo = Topology::new();
+    let cube = notched_cube(&mut topo, 0.2);
+    let dot = ball(&mut topo, 1e-3).at(&mut topo, 0.03, 0.1, 1.5);
+    if let Ok(hits) = points_to_material_distance(&topo, &[query], cube) {
+        assert!(near(hits[0].distance, gap), "{}", hits[0].distance);
+    }
+    for (a, b) in [(cube, dot.solid), (dot.solid, cube)] {
+        if let Ok(hit) = material_distance(&topo, a, b) {
+            assert!(near(hit.distance, gap - 1e-3), "{}", hit.distance);
+        }
+    }
+    // The same edges with no notch do run round the whole patch.
+    let cube = notched_cube(&mut topo, 0.0);
+    let hits = points_to_material_distance(&topo, &[query], cube).unwrap();
+    assert!(near(hits[0].distance, 0.5), "{}", hits[0].distance);
+}
+
+#[test]
+fn a_rim_that_leaves_its_wall_for_a_sliver_is_refused() {
+    // The lower rim of the rod as a spline that at one point steps out by
+    // `step` and back, over a millionth of its knots.
+    let rim = |topo: &mut Topology, bar: SolidId, step: f64| {
+        let share = 1e-6;
+        let mut net = Vec::new();
+        let mut weights = Vec::new();
+        for k in 0..4 {
+            let from = FRAC_PI_2 * f64::from(k);
+            let (points, w) = arc(from, from + FRAC_PI_2, 0.75, -1.5, 1.0);
+            net.extend([points[0], points[1]]);
+            weights.extend([1.0, w[1]]);
+            if k == 1 {
+                net.extend([points[2], p(-0.75 - step, 0.0, -1.5)]);
+                weights.extend([1.0, 1.0]);
+            }
+        }
+        net.push(net[0]);
+        weights.push(1.0);
+        let mut knots = vec![0.0; 3];
+        for t in [0.25, 0.5, 0.5 + share, 0.75] {
+            knots.extend([t; 2]);
+        }
+        knots.extend([1.0; 3]);
+        let curve = NurbsCurve::new(2, knots, net, weights).unwrap();
+        let start = p(0.75, 0.3, -1.5);
+        let m = Mat4::translation(0.0, 0.3, 0.0);
+        let points = curve.control_points().iter().map(|&q| m.mul_point(q));
+        let curve = NurbsCurve::new(
+            2,
+            curve.knots().to_vec(),
+            points.collect(),
+            curve.weights().to_vec(),
+        );
+        let curve = curve.unwrap();
+        let mut found = false;
+        for id in solid_faces(topo, bar).unwrap() {
+            let wire = topo.face(id).unwrap().outer_wire();
+            let edges: Vec<_> = topo.wire(wire).unwrap().edges().to_vec();
+            for oe in edges {
+                let edge = topo.edge(oe.edge()).unwrap();
+                let at = topo.vertex(edge.start()).unwrap().point();
+                if edge.is_closed() && (at - start).length() < 1e-9 {
+                    let edge = topo.edge_mut(oe.edge()).unwrap();
+                    edge.set_curve(EdgeCurve::NurbsCurve(curve.clone()));
+                    edge.set_trim(Some((0.0, 1.0)));
+                    found = true;
+                }
+            }
+        }
+        assert!(found);
+    };
+    let mut topo = Topology::new();
+    let loop_ = ring(&mut topo, 2.0, 0.5);
+    let bar = rod(&mut topo, 0.75, 3.0).at(&mut topo, 0.0, 0.3, 0.0);
+    rim(&mut topo, bar.solid, 0.0);
+    let hit = material_distance(&topo, loop_.solid, bar.solid).unwrap();
+    assert!((hit.distance - 0.45).abs() <= 2.6e-8, "{}", hit.distance);
+    refused("a rim that steps off its wall", |topo, a, b| {
+        rim(topo, b, 1e-5);
+        (a, b)
+    });
+}
+
+#[test]
+fn a_gap_below_rounding_is_not_contact() {
+    // Coaxial rings, one over the other: the gap is that of their heights.
+    for (big, small, height) in [
+        (20_000.0, [0.5, 0.25], 0.750_000_001),
+        (2.0, [0.5, 0.25], 0.750_000_000_000_1),
+        (2.0, [0.5, 0.25], 0.750_000_000_000_001),
+    ] {
+        let mut topo = Topology::new();
+        let lower = ring(&mut topo, big, small[0]);
+        let upper = ring(&mut topo, big, small[1]).at(&mut topo, 0.0, 0.0, height);
+        let gap = height - 0.75;
+        for (a, b) in [(lower.solid, upper.solid), (upper.solid, lower.solid)] {
+            if let Ok(hit) = material_distance(&topo, a, b) {
+                assert!(
+                    hit.distance > 0.0 && (hit.distance - gap).abs() <= 2.6e-8,
+                    "a gap of {gap:e} at {big} read {:e}",
+                    hit.distance
+                );
+            }
+            // Nor is it a proven gap there.
+            if let Ok((_, read)) = solid_interference(&topo, a, b) {
+                assert!(read > 0.0 && (read - gap).abs() <= 2.6e-8, "{read}");
+            }
+        }
+    }
+    // A point as far over the ring's top.
+    let mut topo = Topology::new();
+    let loop_ = ring(&mut topo, 2.0, 0.5);
+    let query = p(2.0, 0.0, 0.500_000_000_000_1);
+    if let Ok(hits) = points_to_material_distance(&topo, &[query], loop_.solid) {
+        assert!(hits[0].distance > 0.0 && hits[0].distance <= 2.6e-8);
+    }
 }

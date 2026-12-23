@@ -1,6 +1,7 @@
 //! A solid's boundary as pieces: trimmed faces, edges and vertices.
 
-use super::shape::{Axis, Carrier, Curve, Kids, NONE, Piece, State, Surface, Vec2, vector};
+use super::off::{self, Side};
+use super::shape::{Axis, Carrier, Curve, Kids, NONE, Piece, State, Surface, Vec2};
 use super::trim::{Boundary, Kind, Trim, parameters};
 use crate::OperationsError;
 use remus_math::compact_sort::CompactSort;
@@ -42,6 +43,8 @@ pub(super) struct Model {
     pub(super) trims: Vec<FaceTrim>,
     pub(super) edges: Vec<Piece>,
     pub(super) vertices: Vec<Piece>,
+    /// The stored vertices that end an edge's curve to rounding.
+    pub(super) stored: Vec<Vec3>,
     /// One boundary point of each connected part of the boundary.
     pub(super) parts: Vec<Vec3>,
     /// The most any edge or vertex stands off what it should lie on.
@@ -58,6 +61,7 @@ impl Model {
     pub(super) fn point(p: Vec3) -> Self {
         Self {
             vertices: vec![Piece::vertex(p, true)],
+            stored: vec![p],
             size: p.length(),
             ..Self::default()
         }
@@ -271,7 +275,11 @@ impl Model {
         };
         for (t, vertex) in [(t0, start), (t1, end)] {
             let p = curve.jet(t).p;
-            self.stray = self.stray.max((p - (vertex - origin)).length());
+            let off = (p - (vertex - origin)).length();
+            self.stray = self.stray.max(off);
+            if off <= 16.0 * f64::EPSILON * curve.size() {
+                self.stored.push(vertex - origin);
+            }
             self.corner(p, true);
         }
         let (lo, hi) = (t0.min(t1), t0.max(t1));
@@ -328,13 +336,9 @@ impl Model {
             if piece.dims == 0 {
                 continue;
             }
-            #[allow(clippy::cast_precision_loss)]
-            for k in 0..=8 * piece.roots.len() {
-                let f = k as f64 / (8 * piece.roots.len()) as f64;
-                let t = piece.lo[0] + (piece.hi[0] - piece.lo[0]) * f;
-                let p = piece.jet([t, 0.0]).p;
-                let [u, v] = parameters(&surface, p);
-                self.stray = self.stray.max((surface.jet(u, v).p - p).length());
+            if let Carrier::Curve(curve) = &piece.carrier {
+                let off = off::surface(&surface, curve, piece.lo[0], piece.hi[0], STRAY);
+                self.stray = self.stray.max(off);
             }
             // Used both ways: a seam.
             if uses
@@ -553,109 +557,74 @@ impl Model {
     }
 
     /// Whether the face's edges run round the whole natural boundary of its
-    /// patch and nowhere else: every edge on a side, and every side under an
-    /// edge, collapsed to a point, or the same curve as the opposite side.
-    /// Answers with the sides under no edge.
+    /// patch and nowhere else: every edge along sides, and every side under
+    /// edges, collapsed to a point, or the same curve as the opposite side.
+    /// Edges and sides are compared over their whole length ([`off`]), never
+    /// at samples. Answers with the sides under no edge.
     fn covers(
         &mut self,
         sides: &[NurbsCurve; 4],
         uses: &[(EdgeId, bool)],
         edges: &DetHashMap<EdgeId, usize>,
     ) -> Option<Vec<NurbsCurve>> {
-        let carriers: Vec<(Curve, f64, f64)> = sides
+        let carriers: Vec<Side> = sides.iter().map(Side::new).collect::<Option<_>>()?;
+        let corners: Vec<Vec3> = [0, 1]
             .iter()
-            .map(|c| {
-                let (lo, hi) = c.domain();
-                (Curve::Nurbs(Box::new(c.clone())), lo, hi)
-            })
+            .flat_map(|&i| [carriers[i].lo, carriers[i].hi].map(|t| carriers[i].curve.jet(t).p))
             .collect();
-        let own: Vec<(Curve, f64, f64)> = uses
-            .iter()
-            .filter_map(|(id, _)| {
-                let piece = &self.edges[edges[id]];
-                match &piece.carrier {
-                    Carrier::Curve(c) if piece.dims == 1 => {
-                        Some((c.clone(), piece.lo[0], piece.hi[0]))
-                    }
-                    Carrier::Curve(_) | Carrier::Surface(_) => None,
-                }
-            })
-            .collect();
-        let boxes = |curves: &[(Curve, f64, f64)]| -> Vec<Hull> {
-            curves.iter().map(|(c, lo, hi)| hull(c, *lo, *hi)).collect()
-        };
-        let (hulls, own_hulls) = (boxes(&carriers), boxes(&own));
-        // How far a point stands off a curve, if by no more than the
-        // tolerance.
-        let near = |f: f64, p: Vec3, other: &(Curve, f64, f64), hull: &Hull| {
-            if (0..3).any(|k| p.0[k] < hull.0.0[k] - STRAY || p.0[k] > hull.1.0[k] + STRAY) {
-                return f64::INFINITY;
+        let mut seen: Vec<EdgeId> = Vec::new();
+        let mut own: Vec<Stretch> = Vec::new();
+        for &(id, _) in uses {
+            let piece = &self.edges[edges[&id]];
+            let Carrier::Curve(curve) = &piece.carrier else {
+                return None;
+            };
+            if piece.dims == 1 && !seen.contains(&id) {
+                seen.push(id);
+                own.extend(at_corners(curve, piece.lo[0], piece.hi[0], &corners));
             }
-            nearest(other, p, f)
-        };
-        let samples = |(c, lo, hi): &(Curve, f64, f64)| -> Vec<(f64, Vec3)> {
-            (0..=16)
-                .map(|k| f64::from(k) / 16.0)
-                .map(|f| (f, c.jet(lo + (hi - lo) * f).p))
-                .collect()
-        };
+        }
+        let hulls: Vec<Hull> = carriers
+            .iter()
+            .map(|side| hull(&side.curve, side.lo, side.hi))
+            .collect();
         let mut worst = 0.0_f64;
-        // Every edge runs on one side.
-        for edge in &own {
-            let points = samples(edge);
-            let mut best = f64::INFINITY;
-            for (side, hull) in carriers.iter().zip(&hulls) {
-                let mut off = 0.0_f64;
-                for &(f, p) in &points {
-                    off = off.max(near(f, p, side, hull));
-                    if off > STRAY {
-                        break;
-                    }
+        // The stretches of each side an edge runs along.
+        let mut under: [Vec<(f64, f64)>; 4] = Default::default();
+        for (curve, lo, hi) in &own {
+            let mut found = false;
+            for ((side, hull), under) in carriers.iter().zip(&hulls).zip(&mut under) {
+                if let Some((from, to, off)) = along(curve, (*lo, *hi), side, hull) {
+                    found = true;
+                    worst = worst.max(off);
+                    under.push((from.min(to), from.max(to)));
                 }
-                best = best.min(off);
             }
-            worst = worst.max(best);
-            if worst > STRAY {
+            if !found {
                 return None;
             }
         }
         let mut seams = Vec::new();
-        for (i, side) in carriers.iter().enumerate() {
-            let mut off = 0.0_f64;
-            for (f, p) in samples(side) {
-                off = off.max(
-                    own.iter()
-                        .zip(&own_hulls)
-                        .map(|(edge, hull)| near(f, p, edge, hull))
-                        .fold(f64::INFINITY, f64::min),
-                );
-                if off > STRAY {
-                    break;
+        for (i, (side, under)) in carriers.iter().zip(&mut under).enumerate() {
+            under.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
+            // What no edge runs along must be as good as a point.
+            let (mut at, mut off) = (side.lo, 0.0_f64);
+            for (from, to) in under.iter().copied().chain([(side.hi, side.hi)]) {
+                if from > at {
+                    off = off.max(side.reach(at, from, side.curve.jet(at).p));
                 }
+                at = at.max(to);
             }
-            if off > STRAY {
-                // No edge, so the patch must close here: on one point, or
-                // on its opposite side. Either is a stratum of the face.
-                let (c, lo, hi) = side;
-                let first = c.jet(*lo).p;
-                let opposite = &carriers[i ^ 1];
-                let spread = sides[i]
-                    .control_points()
-                    .iter()
-                    .map(|&p| (vector(p) - first).length())
-                    .fold(0.0, f64::max);
-                let gap = (0..=16)
-                    .map(|k| f64::from(k) / 16.0)
-                    .map(|f| {
-                        let p = c.jet(lo + (hi - lo) * f).p;
-                        let q = opposite.0.jet(opposite.1 + (opposite.2 - opposite.1) * f).p;
-                        (p - q).length()
-                    })
-                    .fold(0.0, f64::max);
-                off = spread.min(gap);
+            let open = off > STRAY;
+            if open {
+                // No edge, so the patch must close here: on its opposite
+                // side. That is a stratum of the face.
+                off = side.apart(&carriers[i ^ 1]);
                 if off > STRAY {
                     return None;
                 }
+            }
+            if open || under.is_empty() {
                 seams.push(sides[i].clone());
             }
             worst = worst.max(off);
@@ -663,6 +632,82 @@ impl Model {
         self.stray = self.stray.max(worst);
         Some(seams)
     }
+}
+
+/// A curve between two of its parameters.
+type Stretch = (Curve, f64, f64);
+
+/// A curve cut where it passes a corner of the patch.
+fn at_corners(curve: &Curve, lo: f64, hi: f64, corners: &[Vec3]) -> Vec<Stretch> {
+    let ends = [curve.jet(lo).p, curve.jet(hi).p];
+    let mut cuts = vec![lo];
+    for &corner in corners {
+        if ends.iter().any(|&p| (p - corner).length() <= STRAY) {
+            continue;
+        }
+        let (off, t) = nearest((curve, lo, hi), corner, 0.5);
+        if off <= STRAY && t > lo && t < hi {
+            cuts.push(t);
+        }
+    }
+    cuts.push(hi);
+    cuts.compact_sort_by(f64::total_cmp);
+    cuts.windows(2)
+        .filter(|w| w[0] < w[1])
+        .map(|w| (curve.clone(), w[0], w[1]))
+        .collect()
+}
+
+/// The parameters of a side between which a curve runs along it over its
+/// whole length, and how far off.
+fn along(curve: &Curve, (lo, hi): (f64, f64), side: &Side, hull: &Hull) -> Option<(f64, f64, f64)> {
+    let whole = (side.lo, side.hi);
+    let near = |p: Vec3, guess: f64| {
+        let clear = (0..3).any(|k| p.0[k] < hull.0.0[k] - STRAY || p.0[k] > hull.1.0[k] + STRAY);
+        if clear {
+            return None;
+        }
+        let (off, t) = nearest((&side.curve, whole.0, whole.1), p, guess);
+        (off <= STRAY).then_some(t)
+    };
+    let mid = curve.jet(lo.midpoint(hi)).p;
+    // Only a hint of which way round a closed side the curve runs.
+    let middle = near(mid, 0.5);
+    let (p, q) = (curve.jet(lo).p, curve.jet(hi).p);
+    // An end of the side may be its other end too.
+    let places = |p: Vec3, guess: f64| -> Option<Vec<f64>> {
+        let mut out = Vec::new();
+        for t in [whole.0, whole.1] {
+            if (side.curve.jet(t).p - p).length() <= STRAY {
+                out.push(t);
+            }
+        }
+        if out.is_empty() {
+            out.push(near(p, guess)?);
+        }
+        Some(out)
+    };
+    let (starts, ends) = (places(p, 0.0)?, places(q, 1.0)?);
+    let mut best: Option<(f64, f64, f64)> = None;
+    for &from in &starts {
+        for &to in &ends {
+            #[allow(clippy::float_cmp)] // One place of the side.
+            if from != to && middle.is_some_and(|m| m < from.min(to) || m > from.max(to)) {
+                continue;
+            }
+            let off = side.follows(
+                curve,
+                (lo, hi),
+                (from, to),
+                &|p, a, b| nearest((&side.curve, a, b), p, 0.5),
+                STRAY,
+            );
+            if off <= STRAY && best.is_none_or(|b| off < b.2) {
+                best = Some((from, to, off));
+            }
+        }
+    }
+    best
 }
 
 /// Least and greatest coordinates of a curve.
@@ -767,70 +812,83 @@ fn sides(s: &NurbsSurface) -> Option<[NurbsCurve; 4]> {
     Some([across(0)?, across(rows - 1)?, along(0)?, along(cols - 1)?])
 }
 
-/// The distance from `p` to a point of the curve found by local descent: an
-/// upper bound, so an edge it accepts is that close.
-fn nearest((c, lo, hi): &(Curve, f64, f64), p: Vec3, guess: f64) -> f64 {
-    let mut best = f64::INFINITY;
+/// The distance from `p` to a point of the curve between two parameters
+/// found by local descent, and that point's parameter. The distance bounds
+/// the least one from above.
+fn nearest((c, lo, hi): (&Curve, f64, f64), p: Vec3, guess: f64) -> (f64, f64) {
+    let away = |t: f64| (c.jet(t).p - p).length();
     // Most curves that coincide share their parameters, either way round.
+    let mut best = (f64::INFINITY, lo);
     for f in [guess, 1.0 - guess] {
         let t = lo + (hi - lo) * f;
-        let d = (c.jet(t).p - p).length();
-        if d <= 1e-3 * STRAY {
-            return d;
+        let found = settle(c, (lo, hi), p, (away(t), t));
+        if found.0 < best.0 {
+            best = found;
+        }
+        if best.0 <= 1e-3 * STRAY {
+            return best;
         }
     }
     // Every span has its own pace, however uneven the knots are.
-    let mut stops = vec![*lo];
+    let mut stops = vec![lo];
     if let Curve::Nurbs(curve) = c {
-        stops.extend(curve.knots().iter().copied().filter(|t| t > lo && t < hi));
+        stops.extend(curve.knots().iter().copied().filter(|t| *t > lo && *t < hi));
         #[allow(clippy::float_cmp)] // Equal stored knots.
         stops.dedup_by(|a, b| a == b);
     }
-    stops.push(*hi);
+    stops.push(hi);
     let count = if stops.len() > 2 { 12 } else { 48 };
     let mut starts = Vec::with_capacity(stops.len() * (count + 1));
     for span in stops.windows(2) {
         #[allow(clippy::cast_precision_loss)]
         for k in 0..=count {
             let t = span[0] + (span[1] - span[0]) * k as f64 / count as f64;
-            starts.push(((c.jet(t).p - p).length(), t));
+            starts.push((away(t), t));
         }
     }
     starts.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
-    for &(d, start) in starts.iter().take(4) {
-        let (mut d, mut t) = (d, start);
-        for _ in 0..40 {
-            let jet = c.jet(t);
-            let off = jet.p - p;
-            let slope = off.dot(jet.d[0]);
-            let square = jet.d[0].dot(jet.d[0]);
-            let bend = square + off.dot(jet.dd[0]);
-            let bend = if bend > 0.0 { bend } else { square };
-            if bend <= 0.0 {
-                break;
-            }
-            let mut step = slope / bend;
-            let mut better = None;
-            for _ in 0..12 {
-                let next = (t - step).clamp(*lo, *hi);
-                let e = (c.jet(next).p - p).length();
-                if e < d {
-                    better = Some((e, next));
-                    break;
-                }
-                step *= 0.25;
-            }
-            let Some(found) = better else {
-                break;
-            };
-            (d, t) = found;
+    for &start in starts.iter().take(4) {
+        let found = settle(c, (lo, hi), p, start);
+        if found.0 < best.0 {
+            best = found;
         }
-        best = best.min(d);
-        if best <= 1e-3 * STRAY {
+        if best.0 <= 1e-3 * STRAY {
             break;
         }
     }
     best
+}
+
+/// Newton's method on the squared distance, damped until it descends.
+fn settle(c: &Curve, (lo, hi): (f64, f64), p: Vec3, start: (f64, f64)) -> (f64, f64) {
+    let (mut d, mut t) = start;
+    for _ in 0..40 {
+        let jet = c.jet(t);
+        let off = jet.p - p;
+        let slope = off.dot(jet.d[0]);
+        let square = jet.d[0].dot(jet.d[0]);
+        let bend = square + off.dot(jet.dd[0]);
+        let bend = if bend > 0.0 { bend } else { square };
+        if bend <= 0.0 {
+            break;
+        }
+        let mut step = slope / bend;
+        let mut better = None;
+        for _ in 0..12 {
+            let next = (t - step).clamp(lo, hi);
+            let e = (c.jet(next).p - p).length();
+            if e < d {
+                better = Some((e, next));
+                break;
+            }
+            step *= 0.25;
+        }
+        let Some(found) = better else {
+            break;
+        };
+        (d, t) = found;
+    }
+    (d, t)
 }
 
 /// The axis of a circle, or the axes of a surface of revolution.

@@ -15,7 +15,7 @@ use std::collections::BinaryHeap;
 use std::f64::consts::PI;
 
 /// Cells one containment test may read.
-const BUDGET: usize = 60_000;
+pub(super) const BUDGET: usize = 60_000;
 
 struct Cell {
     error: f64,
@@ -120,8 +120,8 @@ fn cell(model: &Model, face: usize, node: u32, p: Vec3) -> Cell {
 }
 
 /// Whether `p`, a point off the boundary, is in the material. `None` when
-/// the budget or an uncertified trim leaves it open.
-pub(super) fn contains(model: &mut Model, p: Vec3) -> Option<bool> {
+/// `budget` cells or an uncertified trim leave it open.
+pub(super) fn contains(model: &mut Model, p: Vec3, budget: usize) -> Option<bool> {
     if model.faces.is_empty() {
         return Some(false);
     }
@@ -154,7 +154,7 @@ pub(super) fn contains(model: &mut Model, p: Vec3) -> Option<bool> {
         }
     }
     let mut error = totals(&heap).1;
-    for step in 0..BUDGET {
+    for step in 0..budget {
         if step % 1024 == 1023 {
             error = totals(&heap).1;
         }

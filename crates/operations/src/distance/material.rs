@@ -48,7 +48,9 @@ fn common(point: Point3) -> DistanceResult {
 /// a proven pair of points no more than 2.5e-8 (a quarter of the linear
 /// tolerance) above a lower bound over both whole boundaries, plus how far
 /// the stored edges stray from their faces, at most 1e-7 on each body.
-/// Bodies whose edges stray farther keep the refusal.
+/// Bodies whose edges stray farther keep the refusal. There zero is only
+/// ever a proven common point: bodies that rounding cannot tell from touching
+/// are refused without one.
 ///
 /// # Errors
 /// Refuses unsupported global minima or unresolved containment. A failed
@@ -76,7 +78,7 @@ pub fn material_distance(
     if result.is_err()
         && let Ok(Some(hit)) = certified::pair(topo, solid_a, solid_b)
     {
-        return Ok(hit);
+        return Ok(hit.result);
     }
     result
 }

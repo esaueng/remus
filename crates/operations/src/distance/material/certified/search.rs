@@ -31,10 +31,12 @@ const BUDGET: usize = 400_000;
 const HOPELESS: f64 = 1e-3 * ACCURACY;
 
 pub(super) struct Found {
-    /// Zero for a common point.
+    /// Between the two points.
     pub(super) distance: f64,
     pub(super) a: Vec3,
     pub(super) b: Vec3,
+    /// The pieces and chart places of the two points.
+    pub(super) on: [(Id, Vec2); 2],
 }
 
 /// How a pair of strata is searched.
@@ -466,13 +468,16 @@ struct Search<'a> {
 
 /// Why a search ended.
 pub(super) enum Outcome {
-    /// The witnesses, whose distance is zero for a common point.
-    Certified(Found),
+    /// The boundaries are proven apart, and these are their nearest points.
+    Apart(Found),
+    /// These points are nearer than rounding tells apart. That is as good
+    /// as the distance, and proves neither contact nor a gap.
+    Near(Found),
     /// The bounds did not meet.
     Open,
 }
 
-/// The rounding charged to every bound and read as contact.
+/// The rounding charged to every bound.
 pub(super) fn rounding(a: &Model, b: &Model) -> f64 {
     64.0 * f64::EPSILON * (a.size + b.size)
 }
@@ -519,38 +524,35 @@ impl Search<'_> {
         self.upper() <= self.round
     }
 
-    fn offer(&mut self, a: Vec3, b: Vec3) {
+    fn offer(&mut self, a: Vec3, b: Vec3, on: [(Id, Vec2); 2]) {
         let distance = (a - b).length();
         if distance < self.upper() {
-            self.best = Some(Found { distance, a, b });
+            self.best = Some(Found { distance, a, b, on });
         }
     }
 
     fn finish(&mut self) -> Outcome {
         match self.best.take() {
-            Some(mut found) => {
-                if found.distance <= self.round {
-                    found.distance = 0.0;
-                }
-                Outcome::Certified(found)
-            }
+            Some(found) if found.distance <= self.round => Outcome::Near(found),
+            Some(found) => Outcome::Apart(found),
             None => Outcome::Open,
         }
     }
 
     fn run(&mut self) -> Outcome {
-        let points = |model: &Model| -> Vec<Vec3> {
+        let points = |model: &Model| -> Vec<(Id, Vec3)> {
             model
                 .vertices
                 .iter()
-                .filter(|v| v.proven)
-                .map(|v| v.nodes[0].span.c)
+                .enumerate()
+                .filter(|(_, v)| v.proven)
+                .map(|(i, v)| (Id::Vertex(i), v.nodes[0].span.c))
                 .collect()
         };
         let (va, vb) = (points(self.a), points(self.b));
-        for &p in &va {
-            for &q in &vb {
-                self.offer(p, q);
+        for &(i, p) in &va {
+            for &(j, q) in &vb {
+                self.offer(p, q, [(i, [0.0; 2]), (j, [0.0; 2])]);
             }
         }
         if self.touching() {
@@ -739,9 +741,10 @@ impl Search<'_> {
             && !self.b.drawn(q)
         {
             let (x, y) = (s.span.c, t.span.c);
+            let on = [(p, s.centre()), (q, t.centre())];
             // The centres of a Bézier cell are not points of the surface.
             if s.net.is_none() && t.net.is_none() {
-                self.offer(x, y);
+                self.offer(x, y, on);
             }
         }
         // Curvature costs a bound more than a flat extent of the same size.
@@ -785,7 +788,7 @@ impl Search<'_> {
             && self.a.holds(p, at[0])
             && self.b.holds(q, at[1])
         {
-            self.offer(points[0], points[1]);
+            self.offer(points[0], points[1], [(p, at[0]), (q, at[1])]);
         }
     }
 }

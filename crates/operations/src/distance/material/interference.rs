@@ -75,7 +75,7 @@ pub fn direct_interference(
             // Only a certified gap settles the pair here: contact and overlap
             // without a closed form stay refused.
             Err(error) => match super::certified::pair(topo, a, b) {
-                Ok(Some(hit)) if hit.distance > 0.0 => hit.distance,
+                Ok(Some(hit)) if hit.apart => hit.result.distance,
                 Ok(_) | Err(_) => return Err(error),
             },
         };
