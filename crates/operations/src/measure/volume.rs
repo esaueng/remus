@@ -4553,6 +4553,40 @@ fn nurbs_edge_midpoint(
     curve.evaluate(f64::midpoint(t0, t1))
 }
 
+/// Parameters along an edge, from its start to its end, at which to read how
+/// far it has turned. The speed of a NURBS arc may change at every knot, so
+/// each of its spans has its own.
+fn turning_stations(edge: &remus_topology::edge::Edge) -> Option<Vec<f64>> {
+    const PER_SPAN: u32 = 8;
+    let (t0, t1) = edge.strict_domain().ok()?;
+    let mut breaks = vec![t0];
+    match edge.curve() {
+        EdgeCurve::NurbsCurve(curve) => {
+            let inside = |knot: &&f64| **knot > t0.min(t1) && **knot < t0.max(t1);
+            let knots = curve.knots();
+            if t0 <= t1 {
+                breaks.extend(knots.iter().filter(inside));
+            } else {
+                breaks.extend(knots.iter().rev().filter(inside));
+            }
+        }
+        EdgeCurve::Line
+        | EdgeCurve::Circle(_)
+        | EdgeCurve::Ellipse(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_) => {}
+    }
+    breaks.push(t1);
+    breaks.dedup();
+    let mut stations = vec![t0];
+    for span in breaks.windows(2) {
+        stations.extend((1..=PER_SPAN).map(|step| {
+            (span[1] - span[0]).mul_add(f64::from(step) / f64::from(PER_SPAN), span[0])
+        }));
+    }
+    Some(stations)
+}
+
 /// The angles a cylinder or cone wall runs between, read round its boundary, or
 /// `None` unless that is one loop of rulings and parallels that comes back to
 /// the angle it started from.
@@ -4567,7 +4601,6 @@ fn wall_angular_run(
     surface: &FaceSurface,
 ) -> Option<(f64, f64)> {
     use std::f64::consts::TAU;
-    const STEPS: u32 = 16;
     /// How nearly the boundary has to come back to where it started, which is
     /// also how far a ruling may lean.
     const CLOSED: f64 = 1e-9;
@@ -4608,12 +4641,9 @@ fn wall_angular_run(
                 if !edge_is_iso_v_parallel(topo, edge, surface) {
                     return None;
                 }
-                let (t0, t1) = edge.strict_domain().ok()?;
-                let angles: Vec<f64> = (0..=STEPS)
-                    .map(|step| {
-                        let t = (t1 - t0).mul_add(f64::from(step) / f64::from(STEPS), t0);
-                        angle(across(edge.curve().evaluate_with_endpoints(t, start, end)))
-                    })
+                let angles: Vec<f64> = turning_stations(edge)?
+                    .into_iter()
+                    .map(|t| angle(across(edge.curve().evaluate_with_endpoints(t, start, end))))
                     .collect();
                 // The vertices say exactly where it ends, which leaves the
                 // samples to say how often it comes round.

@@ -466,7 +466,7 @@ fn sample_edge_curve(
 /// Each step is read the short way round. Only one of them can really be more
 /// than half a turn. It then reads backwards by what it lacks of a whole one,
 /// which is more than all the others have left between them. So the others
-/// always say which way the run goes, and the largest is put right by them.
+/// say which way the run goes, and the largest is put right by them.
 pub(super) fn turn_along(angles: &[f64]) -> f64 {
     use std::f64::consts::{PI, TAU};
     /// What rounding may leave of steps that stand still.
