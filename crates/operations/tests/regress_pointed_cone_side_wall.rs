@@ -1,4 +1,5 @@
-//! Exact one-rim cone notches and refusal of pinched side-wall contacts.
+//! Exact one-rim cone notches, walls through the apex, and refusal of pinched
+//! side-wall contacts.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
@@ -223,14 +224,70 @@ fn tangent_opening_fails_closed_without_changing_operands() {
     }
 }
 
+/// The wall's plane holds the cone's axis: half the cone, `π r² h / 6`, comes
+/// off the block, along the two rulings the plane meets it in.
 #[test]
-fn unsupported_apex_plane_crossing_stays_fail_closed() {
+fn a_wall_through_the_apex_cuts_exactly() {
     for up in [true, false] {
-        let (mut topo, block, cone) = operands(up, 0.0, 0.0, &Mat4::identity());
-        assert!(matches!(
-            exact_cut(&mut topo, block, cone),
-            Err(remus_operations::OperationsError::ExactOnlyUnattainable { .. })
-        ));
+        for scale in [0.5, 1.0, 2.0] {
+            let placement = Mat4::translation(13.0, -7.0, 9.0) * Mat4::scale(scale, scale, scale);
+            let (mut topo, block, cone) = operands(up, 0.0, 0.0, &placement);
+            let outcome = exact_cut(&mut topo, block, cone).unwrap();
+            assert_eq!(outcome.quality, BooleanQuality::Exact);
+            let report = validate_solid(&topo, outcome.solid, &ValidateOptions::default()).unwrap();
+            assert!(report.is_valid(), "{up} {scale}: {:?}", report.issues);
+
+            let half = PI * 0.25 * 4.0 / 6.0;
+            let volume = remus_operations::measure::mass_properties(&topo, outcome.solid)
+                .unwrap()
+                .mass
+                / scale.powi(3);
+            assert!(
+                (volume - (24.0 - half)).abs() < 1e-9,
+                "{up} {scale}: volume {volume}"
+            );
+            for deflection in [0.01, 0.002] {
+                let mesh = remus_operations::tessellate::tessellate_solid(
+                    &topo,
+                    outcome.solid,
+                    deflection * scale,
+                )
+                .unwrap();
+                let quality = remus_operations::tessellate::welded_mesh_quality(&mesh);
+                assert!(quality.is_watertight(), "{up} {scale}: {quality:?}");
+                assert_eq!(
+                    remus_operations::tessellate::boundary_edge_count(&mesh),
+                    0,
+                    "{up} {scale}: inconsistent triangle winding"
+                );
+            }
+            // The cone is 0.25 wide at half height, whichever way up it is.
+            let z = |z| if up { z } else { 4.0 - z };
+            for (p, expected) in [
+                (Point3::new(0.2, 1.5, 2.0), PointClassification::Outside),
+                (Point3::new(0.3, 1.5, 2.0), PointClassification::Inside),
+                (Point3::new(0.01, 1.7, 2.0), PointClassification::Outside),
+                (Point3::new(0.01, 1.8, 2.0), PointClassification::Inside),
+                (
+                    Point3::new(0.05, 1.5, z(0.25)),
+                    PointClassification::Outside,
+                ),
+                (Point3::new(0.05, 1.5, z(3.75)), PointClassification::Inside),
+                (Point3::new(-0.1, 1.5, 2.0), PointClassification::Outside),
+            ] {
+                assert_eq!(
+                    classify_point(
+                        &topo,
+                        outcome.solid,
+                        placement.mul_point(p),
+                        &ClassifyOptions::default()
+                    )
+                    .unwrap(),
+                    expected,
+                    "{up} {scale}: {p:?}"
+                );
+            }
+        }
     }
 }
 

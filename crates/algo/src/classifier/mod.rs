@@ -7,6 +7,7 @@
 //! - **Ray cast**: Multi-ray fallback for general solids.
 
 mod analytic;
+mod conic_span;
 #[cfg(test)]
 pub(crate) mod pointed_sector_tests;
 mod ray_cast;
@@ -18,7 +19,7 @@ pub use analytic::{
     AnalyticClassifier, classify_analytic, classify_analytic_with_tolerance,
     try_build_analytic_classifier, try_build_analytic_classifier_with_tolerance,
 };
-pub(crate) use ray_cast::{LEAST_U_GAP, is_cone_apex, largest_u_gap, u_in_gap};
+pub(crate) use ray_cast::{LEAST_U_GAP, is_cone_apex, largest_u_gap, u_gaps, u_in_gap};
 pub use ray_cast::{
     RayCastGeoms, classify_ray_cast, classify_ray_cast_cached,
     classify_ray_cast_cached_with_tolerance, classify_ray_cast_with_tolerance, compute_solid_bbox,

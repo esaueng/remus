@@ -5,8 +5,11 @@
 //! the wall's material was not cut, and one in the wedge came back whole from
 //! an intersection.
 //!
-//! Oracle: the sector's own volume `sweep / 6` and the cube's `8e-6`, which
-//! lies wholly in the one or in the other.
+//! An even rim does the same where the wedge is narrower than the steps along
+//! its longest arc, as in a cone or a frustum with a narrow wedge cut out.
+//!
+//! Oracle: the sector's own volume, `sweep / 6` for the pointed one, and the
+//! cube's `8e-6`, which lies wholly in the one or in the other.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -16,9 +19,10 @@ use remus_math::mat::Mat4;
 use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::boolean::{BooleanOp, boolean};
+use remus_operations::extrude::extrude;
 use remus_operations::heal::unify_faces;
 use remus_operations::measure::mass_properties;
-use remus_operations::primitives::make_box;
+use remus_operations::primitives::{make_box, make_cone};
 use remus_operations::revolve::{AxisCorners, RevolveOptions, revolve_with_options};
 use remus_operations::transform::transform_solid;
 use remus_operations::validate::validate_solid;
@@ -147,4 +151,63 @@ fn a_cube_is_cut_from_the_wall_and_not_from_the_wedge() {
             }
         }
     }
+}
+
+/// A cone of height 1, cut off at the radius `top`, with a wedge cut out. Its
+/// rims keep arcs of up to 148 degrees.
+fn cut_beside_narrow_wedges(top: f64) {
+    let whole = top.mul_add(top, 1.0 + top) * TAU / 6.0;
+    for from in [-10.0_f64, 100.0, 200.0] {
+        for gap in [12.0_f64, 16.0, 20.0, 25.0, 30.0, 50.0] {
+            let label = format!("top {top}, {gap} deg from {from}");
+            // One cut in this wall is refused for another reason.
+            let mut spare = u32::from(gap < 13.0 && from > 150.0);
+            let (from, gap) = (from.to_radians(), gap.to_radians());
+            let mut topo = Topology::new();
+            let cone = make_cone(&mut topo, 1.0, top, 1.0).unwrap();
+            let far = |angle: f64| Point3::new(3.0 * angle.cos(), 3.0 * angle.sin(), -1.0);
+            let corners = [Point3::new(0.0, 0.0, -1.0), far(from), far(from + gap)];
+            let wire = make_polygon_wire(&mut topo, &corners, 1e-7).unwrap();
+            let normal = Vec3::new(0.0, 0.0, 1.0);
+            let foot = Face::new(wire, vec![], FaceSurface::Plane { normal, d: -1.0 });
+            let foot = topo.add_face(foot);
+            let wedge = extrude(&mut topo, foot, normal, 3.0).unwrap();
+            let body = boolean(&mut topo, BooleanOp::Cut, cone, wedge).unwrap();
+            let whole = whole * (1.0 - gap / TAU);
+            let own = mass_properties(&topo, body).unwrap().mass;
+            assert!((own - whole).abs() < 1e-9, "{label}: {own}, not {whole}");
+
+            let tool = cube(&mut topo, from + gap / 2.0);
+            let got = volume(&topo, BooleanOp::Intersect, body, tool);
+            assert!(got.is_none_or(|got| got == 0.0), "{label}: shares {got:?}");
+            let got = volume(&topo, BooleanOp::Cut, body, tool);
+            let got = got.unwrap_or_else(|| panic!("{label}: refused"));
+            assert!((got - whole).abs() < 1e-9, "{label}: leaves {got}");
+            for k in 1..12 {
+                let along = (TAU - gap) * f64::from(k) / 12.0;
+                let tool = cube(&mut topo, from + gap + along);
+                let label = format!("{label}, cube at {along}");
+                let got = volume(&topo, BooleanOp::Intersect, body, tool);
+                let got = got.unwrap_or_else(|| panic!("{label}: refused"));
+                assert!((got - 8e-6).abs() < 1e-11, "{label}: shares {got}");
+                let got = volume(&topo, BooleanOp::Cut, body, tool);
+                if got.is_none() && spare > 0 {
+                    spare -= 1;
+                    continue;
+                }
+                let got = got.unwrap_or_else(|| panic!("{label}: refused"));
+                assert!((got - whole + 8e-6).abs() < 1e-9, "{label}: leaves {got}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cube_in_a_narrow_wedge_of_a_cone_shares_nothing_with_it() {
+    cut_beside_narrow_wedges(0.0);
+}
+
+#[test]
+fn a_cube_in_a_narrow_wedge_of_a_frustum_shares_nothing_with_it() {
+    cut_beside_narrow_wedges(0.5);
 }

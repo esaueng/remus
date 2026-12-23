@@ -222,6 +222,7 @@ pub(super) fn build(
             radial: true,
             plane: None,
             reach: None,
+            sweep: None,
         });
     }
     log::debug!(

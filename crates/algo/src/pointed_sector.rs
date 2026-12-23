@@ -1,13 +1,17 @@
-//! The stretch round its axis that a cone wall leaves out when it comes to
-//! the cone's apex along one ruling and leaves it along another.
+//! The stretch round its axis that a cone wall leaves out between two rulings.
 //!
-//! The apex has no angle, so the largest gap between samples along such a
+//! Where it comes to the cone's apex along one ruling and leaves it along
+//! another, the apex has no angle, so the largest gap between samples along such a
 //! wall's boundary says nothing certain: with the angle the apex projects to
 //! it can be cut in two, and without it an edge that runs unevenly in its
 //! parameter can leave a wider gap on the wall itself. The boundary says it
 //! exactly. The wall covers what its rim runs through between the two
 //! rulings, so each edge's own turn about the axis is added up along the wire
-//! and nothing is sampled.
+//! and nothing is sampled ([`pointed_sector_gap`]).
+//!
+//! Any other wall between two rulings, a frustum's or one with a leaning rim,
+//! still has its ends from them. Samples only tell on which side of the two it
+//! lies, never how wide it is ([`gap_between_rulings`]).
 
 use std::f64::consts::{PI, TAU};
 
@@ -265,6 +269,66 @@ pub fn pointed_sector_gap(
     };
     let own = |p| cone.project_point(p).0;
     Some((own(opens), own(shuts)))
+}
+
+/// The stretch that a cone wall with two rulings for its sides leaves out, given
+/// the angles `samples` along its outer wire found: of all the gaps between
+/// them, the one from the one ruling to the other.
+///
+/// A rim's samples lie on the wall, so the wall is on the side of the two
+/// rulings that holds some, however far apart they are. `None` where both
+/// sides or neither do, for a wall with fewer rulings or more, and for one with
+/// a seam.
+pub fn gap_between_rulings(
+    topo: &Topology,
+    face: &Face,
+    cone: &ConicalSurface,
+    samples: &[f64],
+) -> Option<(f64, f64)> {
+    let tol = Tolerance::default().linear;
+    // Each ruling's angle where it is farthest from the axis, and how far off
+    // it an angle may be and still be the ruling's.
+    let mut rulings: Vec<(f64, f64)> = Vec::new();
+    let mut read = Vec::new();
+    for oe in topo.wire(face.outer_wire()).ok()?.edges() {
+        let edge = topo.edge(oe.edge()).ok()?;
+        if !matches!(edge.curve(), EdgeCurve::Line) {
+            continue;
+        }
+        if read.contains(&oe.edge()) {
+            return None;
+        }
+        read.push(oe.edge());
+        let mut widest = (0.0, 0.0);
+        for vertex in [edge.start(), edge.end()] {
+            let p = topo.vertex(vertex).ok()?.point();
+            let arm = p - cone.apex();
+            let out = (arm - cone.axis() * arm.dot(cone.axis())).length();
+            if out > widest.1 {
+                widest = (cone.project_point(p).0, out);
+            }
+        }
+        // An edge no longer than the apex is wide has no angle.
+        if widest.1 > 10.0 * tol {
+            let (angle, slack) = (widest.0, 10.0 * tol / widest.1);
+            let met = |&(other, own): &(f64, f64)| wrapped(other - angle).abs() <= own.max(slack);
+            if !rulings.iter().any(met) {
+                rulings.push((angle, slack));
+            }
+        }
+    }
+    let [one, other] = rulings[..] else {
+        return None;
+    };
+    let on = |angle: f64, ruling: (f64, f64)| wrapped(angle - ruling.0).abs() <= ruling.1;
+    let mut between = crate::classifier::u_gaps(samples)
+        .into_iter()
+        .filter(|&(from, to)| on(from, one) && on(to, other) || on(from, other) && on(to, one));
+    let gap = between.next()?;
+    between
+        .next()
+        .is_none()
+        .then_some((gap.0, gap.1.rem_euclid(TAU)))
 }
 
 /// Whether an edge from the apex to the apex is no more than that point.

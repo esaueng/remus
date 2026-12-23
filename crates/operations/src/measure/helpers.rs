@@ -459,6 +459,91 @@ fn sample_edge_curve(
     }
 }
 
+/// How far an edge turns about an axis, signed, between the angles of its two
+/// `vertices`. The edge runs over `domain`, never turns back and makes at most
+/// one turn. `None` where it does not leave its start by more than `apart`.
+///
+/// The way round comes from the curve alone. A vertex may be a tolerance off
+/// the end of its curve, and a short edge's middle is then not between them.
+pub(super) fn turn_between(
+    vertices: (f64, f64),
+    domain: (f64, f64),
+    apart: f64,
+    mut angle_at: impl FnMut(f64) -> f64,
+) -> Option<f64> {
+    use std::f64::consts::TAU;
+    /// Parts of the domain between which to look for a point off the ends.
+    const PARTS: u32 = 16;
+    let (start, end) = domain;
+    let (from, to) = (angle_at(start), angle_at(end));
+    let turn = if turned_off(from, to) >= apart {
+        open_turn((start, from), (end, to), &mut angle_at)?
+    } else {
+        // A whole turn, or none. The point farthest from where the ends meet
+        // parts a whole one in two that have both their ends apart.
+        let (mut half, mut at) = (start, from);
+        for part in 1..PARTS {
+            let t = (end - start).mul_add(f64::from(part) / f64::from(PARTS), start);
+            let angle = angle_at(t);
+            if turned_off(from, angle) > turned_off(from, at) {
+                (half, at) = (t, angle);
+            }
+        }
+        if turned_off(from, at) < apart || turned_off(at, to) < apart {
+            return None;
+        }
+        open_turn((start, from), (half, at), &mut angle_at)?
+            + open_turn((half, at), (end, to), &mut angle_at)?
+    };
+    let between = vertices.1 - vertices.0;
+    let whole = ((turn - between) / TAU).round();
+    whole.is_finite().then(|| whole.mul_add(TAU, between))
+}
+
+/// The angle between two directions, either way round.
+fn turned_off(from: f64, to: f64) -> f64 {
+    use std::f64::consts::TAU;
+    let turned = (to - from).rem_euclid(TAU);
+    turned.min(TAU - turned)
+}
+
+/// [`turn_between`] two points of the curve, each a parameter and its angle,
+/// that are apart from each other.
+///
+/// They leave only the way round open. They part the turn into two arcs, and
+/// any point between them lies on the one the edge takes. Where the middle is
+/// still at an end, because the speed is uneven, the search goes on in the half
+/// that has the rest of the run. So the cost does not grow with the knots.
+fn open_turn(
+    (mut near, from): (f64, f64),
+    (mut far, to): (f64, f64),
+    angle_at: &mut impl FnMut(f64) -> f64,
+) -> Option<f64> {
+    use std::f64::consts::TAU;
+    /// Halvings that take any domain down to neighbouring numbers.
+    const HALVINGS: u32 = 64;
+    let ahead = (to - from).rem_euclid(TAU);
+    // Far enough from both ends to be on neither, whatever the rounding.
+    let margin = turned_off(from, to) / 4.0;
+    for _ in 0..HALVINGS {
+        let middle = f64::midpoint(near, far);
+        let angle = angle_at(middle);
+        let turned = (angle - from).rem_euclid(TAU);
+        if turned_off(from, angle) < margin {
+            near = middle;
+        } else if turned_off(to, angle) < margin {
+            far = middle;
+        } else if turned < ahead {
+            return Some(ahead);
+        } else if turned > ahead {
+            return Some(ahead - TAU);
+        } else {
+            return None; // not a number
+        }
+    }
+    None
+}
+
 /// Compute the angular range `(u_start, u_end)` from a set of projected u values.
 ///
 /// Detects the largest angular gap and treats it as the boundary between the
@@ -620,4 +705,103 @@ pub fn axial_band(
         high,
         rims: [rims[0].2.clone(), rims[1].2.clone()],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::turn_between;
+    use std::f64::consts::TAU;
+
+    /// Both ways round, however unevenly the edge runs over its domain, and
+    /// from one point where it runs evenly.
+    #[test]
+    fn a_turn_is_told_by_a_point_between_its_ends() {
+        /// The part of the run that is done at a part of the domain.
+        type Pace = fn(f64) -> f64;
+        fn all_at(s: f64, at: f64, within: f64) -> f64 {
+            let creep = 1e-15 * s;
+            creep + (1.0 - 1e-15) * ((s - at) / within).clamp(0.0, 1.0)
+        }
+        let paces: [(Pace, u32); 6] = [
+            (|s| s, 1),
+            (|s| s * s, 3),
+            (|s| 1.0 - (1.0 - s).powi(8), 6),
+            (|s| all_at(s, 0.5, 0.125), 6),
+            (|s| all_at(s, 0.7, 1e-12), 64),
+            (|s| all_at(s, 0.0, 1e-9), 64),
+        ];
+        for (at, (pace, most)) in paces.iter().enumerate() {
+            for turn in [1e-6_f64, 1.0, 90.0, 180.0, 195.0, 270.0, 359.999] {
+                for start in [0.0_f64, 100.0, 359.5] {
+                    for sign in [1.0, -1.0] {
+                        let run = (sign * turn).to_radians();
+                        let angle = |s: f64| (start.to_radians() + run * s).rem_euclid(TAU);
+                        for domain in [(0.0, 1.0), (5.0, 2.0)] {
+                            let mut read = 0;
+                            let got = turn_between((angle(0.0), angle(1.0)), domain, 1e-9, |t| {
+                                read += 1;
+                                angle(pace((t - domain.0) / (domain.1 - domain.0)))
+                            });
+                            let what = format!("pace {at}, {turn} from {start}, {sign}: {got:?}");
+                            assert!(got.is_some_and(|got| (got - run).abs() < 1e-12), "{what}");
+                            assert!(read <= *most + 2, "{what} took {read} points");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A vertex may be a tolerance off its curve. On an arc not much longer
+    /// than that, the curve's middle is then not between its vertices.
+    #[test]
+    fn a_short_arc_keeps_its_way_round_with_its_vertices_off_its_ends() {
+        for radius in [1.0_f64, 10.0, 1e3, 1e6] {
+            let tolerance = 1e-7 / radius;
+            for length in [1.5, 2.5, 10.0] {
+                for sign in [1.0, -1.0] {
+                    let run = sign * length * tolerance;
+                    for gap in [run, run - sign * TAU] {
+                        for (a, b) in [(0.0, 0.0), (0.9, -0.5), (0.9, 0.9), (-0.9, 0.9)] {
+                            let vertices = (a * tolerance, run + b * tolerance);
+                            let got = turn_between(vertices, (0.0, 1.0), tolerance, |t| {
+                                (gap * t).rem_euclid(TAU)
+                            });
+                            let want = gap + (b - a) * tolerance;
+                            let what = format!("{gap} at {radius}, {a} and {b} off: {got:?}");
+                            assert!(got.is_some_and(|got| (got - want).abs() < 1e-14), "{what}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The ends of a whole turn meet, and so do those of an edge that stands
+    /// still.
+    #[test]
+    fn a_whole_turn_is_told_from_none() {
+        type Angle = fn(f64) -> f64;
+        let read = |angle: Angle| turn_between((1.0, 1.0), (0.0, 1.0), 1e-9, angle);
+        let whole: [(Angle, f64); 6] = [
+            (|t| 1.0 + t * TAU, TAU),
+            (|t| 1.0 - t * TAU, -TAU),
+            (|t| 1.0 + t.powi(4) * TAU, TAU),
+            (|t| 1.0 - t.powi(4) * TAU, -TAU),
+            (|t| 1.0 + t * (TAU - 1e-12), TAU),
+            (|t| 1.0 - ((t - 0.5) / 0.125).clamp(0.0, 1.0) * TAU, -TAU),
+        ];
+        for (at, (angle, want)) in whole.into_iter().enumerate() {
+            let got = read(angle);
+            assert!(
+                got.is_some_and(|got| (got - want).abs() < 1e-12),
+                "{at}: {got:?}"
+            );
+        }
+        assert_eq!(read(|_| 1.0), None);
+        assert_eq!(read(|t| 1.0 + 1e-12 * t), None);
+        assert_eq!(read(|_| f64::NAN), None);
+        let broken = |t: f64| if t > 0.0 && t < 1.0 { f64::NAN } else { t };
+        assert_eq!(read(broken), None);
+    }
 }

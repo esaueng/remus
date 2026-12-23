@@ -103,7 +103,8 @@ fn only_a_section_off_the_wall_is_clear_of_it() {
                         let p = curve.evaluate_with_endpoints(t, start, start);
                         (p.y().atan2(p.x()) - from).rem_euclid(TAU) < sweep
                     });
-                    let proven = extent.clear_round_the_axis(&topo, wall, &curve, tol);
+                    let proven =
+                        extent.clear_round_the_axis(&topo, wall, (&curve, [start; 2]), tol);
                     assert!(!(on && proven), "{label}: dropped");
                     // A narrow one half a degree off the wall is proven.
                     let gap = (sweep + half + 0.01, TAU - half - 0.01);
@@ -178,7 +179,42 @@ fn proven(topo: &Topology, face: FaceId, along: f64) -> [bool; 3] {
     let surface = topo.face(face).unwrap().surface();
     let extent = FaceExtent::new(topo, face, surface, Some((0.0, 1.5)), tol);
     let extent = extent.unwrap().unwrap();
-    outlines(along * TAU, 0.1).map(|curve| extent.clear_round_the_axis(topo, face, &curve, tol))
+    let ends = [Point3::new(0.0, 0.0, 0.0); 2];
+    outlines(along * TAU, 0.1)
+        .map(|curve| extent.clear_round_the_axis(topo, face, (&curve, ends), tol))
+}
+
+/// A ruling off the wall shares the apex with it and nothing else. One on the
+/// wall, on a side of it or within a thousandth of a radian of one is kept.
+#[test]
+fn a_ruling_off_the_wall_is_clear_of_it() {
+    let tol = Tolerance::default();
+    for (from, sweep, arcs, frame) in layouts() {
+        let (topo, _, wall) = pointed_sector(from, sweep, arcs, frame);
+        let surface = topo.face(wall).unwrap().surface().clone();
+        let extent = FaceExtent::new(&topo, wall, &surface, Some((0.0, 1.5)), tol);
+        let extent = extent.unwrap().unwrap();
+        let apex = Point3::new(0.0, 0.0, 1.0);
+        for i in 0..240 {
+            let along = TAU * f64::from(i) / 240.0;
+            for off in [0.0, 5e-4, -5e-4] {
+                for at in [along + off, off, sweep + off] {
+                    let rim = Point3::new((from + at).cos(), (from + at).sin(), 0.0);
+                    let middle = apex + (rim - apex) * 0.5;
+                    let at = at.rem_euclid(TAU);
+                    let clear = at > sweep + 2e-3 && at < TAU - 2e-3;
+                    let kept = at < sweep + 9e-4 || at > TAU - 9e-4;
+                    for ends in [[apex, rim], [rim, apex], [middle, rim], [apex, middle]] {
+                        let section = (&EdgeCurve::Line, ends);
+                        let proven = extent.clear_round_the_axis(&topo, wall, section, tol);
+                        let label = format!("{sweep} from {from}, frame {frame}: at {at}");
+                        assert!(!(proven && kept), "{label}: dropped");
+                        assert!(proven || !clear, "{label}: kept");
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A rim that runs round half a turn in the first thousandth of its parameter
@@ -483,9 +519,211 @@ fn rounded_samples_leave_no_gap() {
             let turn = f64::from(i).to_radians();
             let out = Vec3::new(turn.cos(), turn.sin(), 0.0);
             let hole = Circle3D::new(base + up * 2.5 + out * 2.5, out, 0.05).unwrap();
-            let proven = extent.clear_round_the_axis(&topo, wall, &EdgeCurve::Circle(hole), tol);
+            let hole = EdgeCurve::Circle(hole);
+            let proven = extent.clear_round_the_axis(&topo, wall, (&hole, [tip; 2]), tol);
             assert!(!proven, "{far:e} out, at {i} degrees: dropped");
         }
     }
     assert!(gaps > 0, "no placement leaves a seeming gap");
+}
+
+/// The least and greatest height of 720 points along `curve`.
+fn heights(curve: &EdgeCurve) -> (f64, f64) {
+    let start = Point3::new(0.0, 0.0, 0.0);
+    let (t0, t1) = if let EdgeCurve::NurbsCurve(spline) = curve {
+        spline.domain()
+    } else {
+        (0.0, std::f64::consts::TAU)
+    };
+    (0..720).fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), k| {
+        let t = f64::from(k).mul_add((t1 - t0) / 720.0, t0);
+        let z = curve.evaluate_with_endpoints(t, start, start).z();
+        (low.min(z), high.max(z))
+    })
+}
+
+/// Outlines of every make about the height `at`, square to the axis, along it
+/// and leaning.
+fn outlines_at(at: f64, size: f64) -> Vec<EdgeCurve> {
+    let center = Point3::new(0.2, -0.1, at);
+    let mut found = Vec::new();
+    for lean in [0.0_f64, 0.4, 1.2, std::f64::consts::FRAC_PI_2, 2.5] {
+        let normal = Vec3::new(lean.sin(), 0.0, lean.cos());
+        let (level, rising) = (
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(lean.cos(), 0.0, -lean.sin()),
+        );
+        found.push(EdgeCurve::Circle(
+            Circle3D::new(center, normal, size).unwrap(),
+        ));
+        for major in [level, rising, (level + rising).normalize().unwrap()] {
+            let ellipse = Ellipse3D::new_with_ref(center, normal, size, 0.3 * size, major);
+            found.push(EdgeCurve::Ellipse(ellipse.unwrap()));
+        }
+        let corners = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0), (1.0, 0.0)];
+        let poles = corners.map(|(x, y)| center + level * (size * x) + rising * (size * y));
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 3.0, 3.0];
+        let spline = NurbsCurve::new(2, knots, poles.to_vec(), vec![1.0; 5]);
+        found.push(EdgeCurve::NurbsCurve(spline.unwrap()));
+    }
+    found
+}
+
+/// A cylinder of radius 1 from `z = 0` to `z = 1`, its upper rim an inner
+/// wire.
+fn sleeve(topo: &mut Topology) -> FaceId {
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let rims = [0.0, 1.0].map(|z| {
+        let circle = Circle3D::new(Point3::new(0.0, 0.0, z), up, 1.0).unwrap();
+        let foot = topo.add_vertex(Vertex::new(circle.evaluate(0.0), 1e-7));
+        let mut rim = Edge::new(foot, foot, EdgeCurve::Circle(circle));
+        rim.set_trim(Some((0.0, TAU)));
+        let rim = topo.add_edge(rim);
+        topo.add_wire(Wire::new(vec![OrientedEdge::new(rim, z < 0.5)], true).unwrap())
+    });
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let wall = remus_math::surfaces::CylindricalSurface::new(origin, up, 1.0).unwrap();
+    topo.add_face(Face::new(
+        rims[0],
+        vec![rims[1]],
+        FaceSurface::Cylinder(wall),
+    ))
+}
+
+/// A wall reaches from its lowest edge to its highest, or its apex. A section
+/// with a point between them is never read as past them, and one a hundredth
+/// past them always is.
+#[test]
+fn only_a_section_past_the_ends_of_a_wall_is_clear_along_its_axis() {
+    let tol = Tolerance::default();
+    let mut walls: Vec<_> = layouts()
+        .step_by(5)
+        .map(|(from, sweep, arcs, frame)| {
+            let (topo, _, wall) = pointed_sector(from, sweep, arcs, frame);
+            (topo, wall, format!("{sweep} from {from}, frame {frame}"))
+        })
+        .collect();
+    let (mut topo, _, wall) = pointed_sector(0.0, 0.75 * TAU, 1, 0.0);
+    let splined = with_spline_rim(
+        &mut topo,
+        wall,
+        &quarters(3, &[1.0 / 3.0, 2.0 / 3.0]),
+        (0.0, 1.0),
+    );
+    walls.push((topo, splined, "spline rim".into()));
+    let mut topo = Topology::new();
+    let wall = sleeve(&mut topo);
+    walls.push((topo, wall, "sleeve".into()));
+    let (mut past, mut kept) = (0, 0);
+    for (topo, wall, label) in &walls {
+        let surface = topo.face(*wall).unwrap().surface();
+        let extent = FaceExtent::new(topo, *wall, surface, Some((0.0, 1.5)), tol);
+        let extent = extent.unwrap().unwrap();
+        for i in 0..60 {
+            let at = f64::from(i).mul_add(0.05, -1.0);
+            for curve in [0.01, 0.4].iter().flat_map(|&size| outlines_at(at, size)) {
+                let (low, high) = heights(&curve);
+                let ends = [Point3::new(0.0, 0.0, 0.0); 2];
+                let proven = extent.clear_along_the_axis(topo, *wall, (&curve, ends), tol);
+                let label = format!("{label}: {} from {low} to {high}", curve.type_tag());
+                assert!(!proven || high < 0.0 || low > 1.0, "{label}: dropped");
+                // The spline stays inside its poles, by a quarter of its size.
+                let margin = if matches!(curve, EdgeCurve::NurbsCurve(_)) {
+                    0.42
+                } else {
+                    0.01
+                };
+                assert!(
+                    proven || high > -margin && low < 1.0 + margin,
+                    "{label}: kept"
+                );
+                past += u32::from(proven);
+                kept += u32::from(!proven);
+            }
+        }
+    }
+    assert!(past > 1000 && kept > 1000, "{past} past, {kept} kept");
+}
+
+/// A wall reaches as far past its edges as they say they are loose, and
+/// nothing is past one with an open conic for an edge.
+#[test]
+fn a_loose_or_unread_edge_keeps_what_lies_just_past_it() {
+    let tol = Tolerance::default();
+    let (mut topo, _, wall) = pointed_sector(0.3, 1.2, 1, 0.0);
+    let surface = topo.face(wall).unwrap().surface();
+    let extent = FaceExtent::new(&topo, wall, surface, Some((0.0, 1.5)), tol);
+    let extent = extent.unwrap().unwrap();
+    let below = |topo: &Topology, depth: f64| {
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let circle = Circle3D::new(Point3::new(0.0, 0.0, -depth), up, 1.0).unwrap();
+        let section = (&EdgeCurve::Circle(circle), [Point3::new(0.0, 0.0, 0.0); 2]);
+        extent.clear_along_the_axis(topo, wall, section, tol)
+    };
+    assert!(below(&topo, 0.05) && !below(&topo, 5e-4));
+    let first = topo.wire(topo.face(wall).unwrap().outer_wire()).unwrap();
+    let arc = first.edges()[0].edge();
+    topo.edge_mut(arc)
+        .unwrap()
+        .set_tolerance(Some(0.1))
+        .unwrap();
+    assert!(!below(&topo, 0.05) && below(&topo, 0.2));
+    topo.edge_mut(arc).unwrap().set_tolerance(None).unwrap();
+    let foot = topo.edge(arc).unwrap().start();
+    topo.vertex_mut(foot).unwrap().set_tolerance(0.1).unwrap();
+    assert!(!below(&topo, 0.05) && below(&topo, 0.2));
+
+    topo.vertex_mut(foot).unwrap().set_tolerance(1e-7).unwrap();
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let open = remus_math::curves::Hyperbola3D::new(Point3::new(0.0, 0.0, 0.0), up, 1.0, 1.0);
+    let open = EdgeCurve::Hyperbola(open.unwrap());
+    topo.edge_mut(arc).unwrap().set_curve(open);
+    assert!(!below(&topo, 0.05) && !below(&topo, 5.0));
+}
+
+/// Heights along the axis of a wall a billion wide are known to a few
+/// ten-millionths, however low the wall is and near the origin it stands.
+#[test]
+fn a_wide_low_wall_is_past_by_more_than_its_rounding() {
+    let tol = Tolerance {
+        linear: 1e-9,
+        ..Tolerance::default()
+    };
+    let zero = Point3::new(0.0, 0.0, 0.0);
+    let axis = Vec3::new(0.6, 0.48, 0.64);
+    let mut proven = [0; 2];
+    for radius in [1.0, 1e9] {
+        let mut topo = Topology::new();
+        let rims = [0.0, 1e-6].map(|z| {
+            let circle = Circle3D::new(zero + axis * z, axis, radius).unwrap();
+            let foot = topo.add_vertex(Vertex::new(circle.evaluate(0.0), 1e-9));
+            let mut rim = Edge::new(foot, foot, EdgeCurve::Circle(circle));
+            rim.set_trim(Some((0.0, TAU)));
+            let rim = OrientedEdge::new(topo.add_edge(rim), z < 0.5e-6);
+            topo.add_wire(Wire::new(vec![rim], true).unwrap())
+        });
+        let cylinder = remus_math::surfaces::CylindricalSurface::new(zero, axis, radius);
+        let surface = FaceSurface::Cylinder(cylinder.unwrap());
+        let extent = FaceExtent::Analytic {
+            surface: surface.clone(),
+            v0: 0.0,
+            v1: 1e-6,
+            margin: 1e-9,
+            u_gap: None,
+            proof: super::BandProof::Bounded,
+        };
+        let wall = topo.add_face(Face::new(rims[0], vec![rims[1]], surface));
+        for (k, below) in [1e-7, 1e-4].into_iter().enumerate() {
+            let section = Circle3D::new(zero - axis * below, axis, radius).unwrap();
+            let section = EdgeCurve::Circle(section);
+            let clear = extent.clear_along_the_axis(&topo, wall, (&section, [zero; 2]), tol);
+            assert_eq!(
+                clear,
+                radius < 2.0 || k == 1,
+                "{radius:e} wide, {below:e} below"
+            );
+            proven[k] += u32::from(clear);
+        }
+    }
+    assert_eq!(proven, [1, 2]);
 }

@@ -431,3 +431,64 @@ fn a_rim_in_doubt_gives_no_gap() {
     });
     assert!(elliptic.is_none(), "an ellipse");
 }
+
+/// Three samples along one arc of 340 degrees stand 85 degrees apart. The gap is
+/// the 20 degrees between the two rulings all the same, wherever the cone's
+/// own first angle lies. A wall with a third ruling, with a seam or with no
+/// sample to tell its side is not read.
+#[test]
+fn a_wall_between_two_rulings_has_its_gap_from_them() {
+    use crate::pointed_sector::gap_between_rulings;
+    let sweep = 340.0_f64.to_radians();
+    for frame in [0.0, 1.3, 3.1, 6.1] {
+        let (mut topo, _, wall) = pointed_sector(0.4, sweep, 1, frame);
+        let FaceSurface::Cone(cone) = topo.face(wall).unwrap().surface().clone() else {
+            unreachable!()
+        };
+        let at = |along: f64| {
+            let turn = 0.4 + along * sweep;
+            cone.project_point(Point3::new(turn.cos(), turn.sin(), 0.0))
+                .0
+        };
+        let rim = [0.0, 0.25, 0.5, 0.75, 1.0].map(at);
+        let read = |topo: &Topology, samples: &[f64]| {
+            gap_between_rulings(topo, topo.face(wall).unwrap(), &cone, samples)
+        };
+        let wide = super::largest_u_gap(&rim).unwrap();
+        assert!((wide.1 - wide.0).rem_euclid(TAU) > 1.4, "frame {frame}");
+        // The cone's axis points down, so its angles run the other way.
+        let (opens, shuts) = read(&topo, &rim).unwrap();
+        let near = |a: f64, b: f64| (a - b).rem_euclid(TAU).min((b - a).rem_euclid(TAU)) < 1e-9;
+        assert!(
+            near(opens, at(0.0)) && near(shuts, at(1.0)),
+            "frame {frame}"
+        );
+        assert_eq!(read(&topo, &[at(0.0), at(1.0)]), None, "no sample");
+        assert_eq!(
+            read(&topo, &[&rim[..], &[at(1.03)]].concat()),
+            None,
+            "one on either side"
+        );
+
+        let outer = topo.face(wall).unwrap().outer_wire();
+        let uses = topo.wire(outer).unwrap().edges().to_vec();
+        let ruling = uses[1].edge();
+        let (seam, corner) = (
+            OrientedEdge::new(ruling, false),
+            Point3::new(0.4_f64.cos(), 0.4_f64.sin(), 0.0),
+        );
+        let inside = topo.add_vertex(Vertex::new(
+            Point3::new(-corner.x(), -corner.y(), 0.0),
+            1e-7,
+        ));
+        let apex = topo.edge(ruling).unwrap().end();
+        let third = topo.add_edge(Edge::new(inside, apex, EdgeCurve::Line));
+        for extra in [seam, OrientedEdge::new(third, true)] {
+            let edges = [&uses[..], &[extra]].concat();
+            let other = topo.add_wire(Wire::new(edges, true).unwrap());
+            let other = Face::new(other, vec![], FaceSurface::Cone(cone.clone()));
+            let gap = gap_between_rulings(&topo, &other, &cone, &rim);
+            assert_eq!(gap, None, "a seam or a third ruling");
+        }
+    }
+}

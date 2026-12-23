@@ -485,10 +485,12 @@ fn copy_face(
     Ok(copy_id)
 }
 
-/// Carry each boundary use of `from` that `to` keeps unchanged (the same
-/// edge, the same way round, used once on each face) onto `to`: its p-curve
-/// and its periodic winding. Faces built afresh along a cut get none, so a
-/// cut keeps the parameter-space data of the uses it does not touch. A use
+/// Carry each boundary use of `from` that `to` keeps unchanged onto `to`: its
+/// p-curve and its periodic winding.
+///
+/// Unchanged is the same edge, the same way round, used once on each face.
+/// Faces built afresh along a cut get none, so a cut keeps the
+/// parameter-space data of the uses it does not touch. A use
 /// on a new or split edge has no source use and gets nothing; the two uses
 /// of a seam are keyed by their direction and never trade data; a use that
 /// occurs twice on either face is left alone.

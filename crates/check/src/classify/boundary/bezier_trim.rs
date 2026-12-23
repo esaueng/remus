@@ -1,4 +1,5 @@
-//! Rational Bézier spans shared by ray distances and trim membership.
+//! Rational Bézier spans shared by ray distances, trim membership and the
+//! crossing check of sphere loops.
 use super::{CheckError, Point3, Vec3};
 use remus_math::nurbs::NurbsCurve;
 use remus_math::surfaces::ToroidalSurface;
@@ -14,9 +15,9 @@ pub(super) const MAX_BISECTIONS: u32 = 48;
 /// origin. Keeping Euclidean points lets adjacent spans share *identical*
 /// ends even when their homogeneous scales differ.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Control {
-    pub(super) point: Vec3,
-    pub(super) weight: f64,
+pub struct Control {
+    pub point: Vec3,
+    pub weight: f64,
 }
 
 impl Control {
@@ -64,7 +65,7 @@ pub(super) fn wall_spline(
 
 /// One knot interval, possibly clipped. For a point interval all
 /// blossom arguments coincide and only the single value is returned.
-pub(super) fn extract(
+pub fn extract(
     curve: &NurbsCurve,
     origin: Point3,
     k: usize,
@@ -118,7 +119,7 @@ pub(super) fn extract(
 }
 
 /// Both halves start at the original endpoints and run to the midpoint.
-pub(super) fn bisect_controls(control: &[Control]) -> Option<(Vec<Control>, Vec<Control>)> {
+pub fn bisect_controls(control: &[Control]) -> Option<(Vec<Control>, Vec<Control>)> {
     let mut work = control.to_vec();
     let mut left = vec![*control.first()?];
     let mut right = vec![*control.last()?];

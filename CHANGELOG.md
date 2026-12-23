@@ -26,9 +26,11 @@ repository. The
   the wall reorders its vertices, which saved references depend on.
 
   In both layouts the boolean engine reads the wedge a pointed cone sector
-  leaves out from the turns of its rim's edges, no longer from samples and the
-  apex. A tool in the wedge could come back whole from an intersection, and
-  some tools in the wall were refused or cut wrongly.
+  leaves out from the turns of its rim's edges, no longer from samples along
+  them. The wedge between the two sides of any other cone wall, a frustum's
+  too, comes from those sides. A tool in a wedge narrower than a quarter of
+  the longest rim arc could come back whole from an intersection, and some
+  tools in the wall were refused or cut wrongly.
 
 * **Spherical pockets.** A tilted cut can leave a complete circular hole
   inside a spherical face bounded by two arcs. Area, volume and mass
