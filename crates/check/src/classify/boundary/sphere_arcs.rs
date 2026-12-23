@@ -503,16 +503,19 @@ fn tell_anywhere(
     corners_wind_left(topo, faces, splines)
 }
 
-/// The side the first wall of a cylinder, a cone or a ring lies on of its loops
-/// in the wall's own chart, where that is clear.
+/// The side the walls of cylinders, cones and rings lie on of their loops, each
+/// in its own chart, where that is clear and none says otherwise.
 fn walls_tell(topo: &Topology, faces: &[FaceId]) -> Result<Option<bool>, CheckError> {
     crate::perf::add_shell_side_steps(faces.len());
+    let mut told = None;
     for &face in faces {
-        if let Some(left) = crate::properties::face_integrator::wall_lies_left(topo, face)? {
-            return Ok(Some(left));
+        let left = crate::properties::face_integrator::wall_lies_left(topo, face)?;
+        if left.is_some() && told.is_some() && left != told {
+            return Ok(None);
         }
+        told = told.or(left);
     }
-    Ok(None)
+    Ok(told)
 }
 
 /// The side a flat face lies on of its loops, read off the first that tells:

@@ -41,7 +41,6 @@
 //! non-positive total, or a quadrature that does not converge within its
 //! work budget.
 
-use remus_math::det_hash::DetHashSet;
 use remus_math::frame::Frame3;
 use remus_math::quadrature::gauss_legendre_points;
 use remus_math::surfaces::SphericalSurface;
@@ -221,9 +220,11 @@ pub(super) fn ball_area_left_of_loop(
 /// their right. `None` for any other face, where the reduction does not
 /// qualify or the two readings of the area differ, and below a cone's apex.
 ///
-/// A ring closes on itself both ways, so like a ball's its loops bound two
-/// faces, the band between two rims and the rest of the ring. Its own seam, run
-/// both ways, lies in the face and tells; without one the answer is `None`.
+/// A ring closes on itself both ways, so two rims round it bound the rest of
+/// the ring as well as the band between them, and the answer is `None` where a
+/// loop goes round it, with a slit or without. A band closed along its seam and
+/// a sector of one have loops that come back without a turn, and are the
+/// patches inside those.
 ///
 /// # Errors
 ///
@@ -232,15 +233,18 @@ pub(super) fn wall_lies_left(topo: &Topology, face_id: FaceId) -> Result<Option<
     let axis = match topo.face(face_id)?.surface() {
         FaceSurface::Cylinder(wall) => wall.axis(),
         FaceSurface::Cone(wall) => wall.axis(),
-        FaceSurface::Torus(ring) if runs_along_a_seam(topo, face_id)? => ring.z_axis(),
-        FaceSurface::Torus(_)
-        | FaceSurface::Plane { .. }
-        | FaceSurface::Sphere(_)
-        | FaceSurface::Nurbs(_) => return Ok(None),
+        FaceSurface::Torus(ring) => ring.z_axis(),
+        FaceSurface::Plane { .. } | FaceSurface::Sphere(_) | FaceSurface::Nurbs(_) => {
+            return Ok(None);
+        }
     };
     let Some((chart, loops)) = loop_terms(topo, face_id)? else {
         return Ok(None);
     };
+    let ring = matches!(chart.kernel, Kernel::Torus { .. });
+    if ring && loops.iter().any(|&(_, turns)| turns != 0.0) {
+        return Ok(None);
+    }
     let left = -loops.iter().map(|&(term, _)| term).sum::<f64>();
     Ok(combine(&chart, &loops)
         .filter(|&area| {
@@ -249,20 +253,6 @@ pub(super) fn wall_lies_left(topo: &Topology, face_id: FaceId) -> Result<Option<
                 && (left.abs() - area).abs() < 1e-6 * area
         })
         .map(|_| left > 0.0))
-}
-
-/// Whether a face's loops use one edge twice.
-fn runs_along_a_seam(topo: &Topology, face_id: FaceId) -> Result<bool, CheckError> {
-    let face = topo.face(face_id)?;
-    let mut seen = DetHashSet::default();
-    for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
-        for used in topo.wire(wire)?.edges() {
-            if !seen.insert(used.edge()) {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
 }
 
 /// A face's chart and each of its loops' `(∮ G du, turns)` in it, outer first,
