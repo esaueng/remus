@@ -36,7 +36,7 @@ mod derived_pcurve;
 mod extrusion_extent;
 use super::pcurve_chart::{
     AffineTrace, ConicArcs, ConicTurns, PcurveTransform, affine_pcurve_line,
-    cone_line_follows_edge, cone_offset, cone_uv, cone_vertex_uvs, surface_speeds,
+    cone_line_follows_edge, cone_offset, cone_uv, cone_vertex_uvs, surface_reach,
     transform_curve2d,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -8916,8 +8916,6 @@ impl<'a> StepBuilder<'a> {
             arcs.0.map(|arcs| around(arcs, spans.0)),
             arcs.1.map(|arcs| around(arcs, spans.1)),
         );
-        let speeds = surface_speeds(nurbs);
-        let still = |speed: f64| Tolerance::new().linear / speed;
         // The middle and half the width of a parameter, as the file has it.
         let across = |arcs: Option<ConicArcs>, (low, high): (f64, f64)| {
             arcs.map_or_else(
@@ -8935,7 +8933,7 @@ impl<'a> StepBuilder<'a> {
         Ok(Some(ConicTurns {
             angle,
             arcs,
-            still: (still(speeds.0), still(speeds.1)),
+            still: surface_reach(nurbs, Tolerance::new().linear),
             middle: Point2::new(u.0, v.0),
             half: (u.1, v.1),
         }))

@@ -60,14 +60,16 @@ impl ConicArcs {
     }
 }
 
-/// How far `surface` moves at most per unit of `u` and of `v`, from its
-/// control net.
+/// How far `u`, and `v`, may move before `surface` can move by `tolerance`,
+/// from its control net.
 ///
-/// A B-spline `Σ Nᵢ wᵢ Pᵢ / w` moves by `Σ Nᵢ' (wᵢ (Pᵢ - S)) / w`: each leg
-/// of the net adds its own length, and its weights' difference times the
-/// distance to the surface, over the leg's knots.
-pub(super) fn surface_speeds(surface: &NurbsSurface) -> (f64, f64) {
-    let (net, weights) = (surface.control_points(), surface.weights());
+/// A B-spline `S = Σ Nᵢ wᵢ Pᵢ / w` moves by `Σ Nᵢ' (wᵢ (Pᵢ - S)) / w`: each
+/// leg of the net adds its own length, and its weights' difference times the
+/// distance to the surface, over the leg's knots. At a knot of full
+/// multiplicity it can jump, by as much as the poles on its two sides differ,
+/// and the weights once the two sides are brought to one scale.
+pub(super) fn surface_reach(surface: &NurbsSurface, tolerance: f64) -> (f64, f64) {
+    let net = surface.control_points();
     let far = |axis: usize| {
         let values = net.iter().flatten().map(|point| point.0[axis]);
         let ends = values.fold((f64::INFINITY, f64::NEG_INFINITY), |ends, value| {
@@ -76,44 +78,66 @@ pub(super) fn surface_speeds(surface: &NurbsSurface) -> (f64, f64) {
         ends.1 - ends.0
     };
     let across = far(0).hypot(far(1)).hypot(far(2));
-    let lightest = weights
-        .iter()
-        .flatten()
-        .fold(f64::INFINITY, |least, &weight| least.min(weight));
-    let leg = |(i, j): (usize, usize), (k, l): (usize, usize)| {
-        let (from, to) = (weights[i][j], weights[k][l]);
-        let length = (net[k][l] - net[i][j]).length();
-        ((to - from).abs().mul_add(across, to * length)) / lightest
+    let u = (surface.knots_u(), surface.degree_u());
+    let v = (surface.knots_v(), surface.degree_v());
+    let size = (net.len(), net.first().map_or(0, Vec::len));
+    (
+        net_reach(across, tolerance, (u, size.0), (v, size.1), |i, j| {
+            (net[i][j], surface.weights()[i][j])
+        }),
+        net_reach(across, tolerance, (v, size.1), (u, size.0), |i, j| {
+            (net[j][i], surface.weights()[j][i])
+        }),
+    )
+}
+
+/// [`surface_reach`] along one direction of a net `across` wide, whose
+/// `pole(i, j)` is the `i`th along it and the `j`th beside it.
+fn net_reach(
+    across: f64,
+    tolerance: f64,
+    ((knots, degree), count): ((&[f64], usize), usize),
+    ((beside, width), columns): ((&[f64], usize), usize),
+    pole: impl Fn(usize, usize) -> (Point3, f64),
+) -> f64 {
+    // The poles that shape the surface somewhere between two knots.
+    let shaping = |knots: &[f64], degree: usize, count: usize, (from, to): (f64, f64)| {
+        let first = (0..count).find(|&i| knots[i + degree + 1] > from);
+        let last = (0..count).rfind(|&i| knots[i] < to);
+        first.unwrap_or(0)..=last.unwrap_or(0)
     };
-    let speed = |knots: &[f64], degree: usize, at: usize, leg: f64| {
-        let span = knots[at + degree + 1] - knots[at + 1];
-        if span > 0.0 {
-            degree as f64 * leg / span
-        } else if leg > 0.0 {
-            // The surface jumps there.
-            f64::INFINITY
+    let near: Vec<_> = (0..columns)
+        .map(|j| shaping(beside, width, columns, (beside[j], beside[j + width + 1])))
+        .collect();
+    let (mut speed, mut jumps) = (0.0_f64, 0.0_f64);
+    for i in 1..count {
+        let ends = (knots[i], knots[i + degree]);
+        let smooth = ends.1 > ends.0;
+        // The two sides of a jump are brought to one scale; a leg has one.
+        let (rows, scale) = if smooth {
+            (shaping(knots, degree, count, ends), 1.0)
         } else {
-            0.0
+            (i..=i, pole(i, 0).1 / pole(i - 1, 0).1)
+        };
+        let mut moved = 0.0_f64;
+        for (j, near) in near.iter().enumerate() {
+            let lightest = rows
+                .clone()
+                .flat_map(|row| near.clone().map(move |column| (row, column)))
+                .map(|(row, column)| pole(row, column).1)
+                .fold(f64::INFINITY, f64::min);
+            let (from, to) = (pole(i - 1, j), pole(i, j));
+            let turned = scale.mul_add(-from.1, to.1).abs();
+            let leg = turned.mul_add(across, to.1 * (to.0 - from.0).length()) / lightest;
+            moved = moved.max(leg);
         }
-    };
-    let mut speeds = (0.0_f64, 0.0_f64);
-    for (i, row) in net.iter().enumerate() {
-        for j in 0..row.len() {
-            if i + 1 < net.len() {
-                let leg = leg((i, j), (i + 1, j));
-                speeds.0 = speeds
-                    .0
-                    .max(speed(surface.knots_u(), surface.degree_u(), i, leg));
-            }
-            if j + 1 < row.len() {
-                let leg = leg((i, j), (i, j + 1));
-                speeds.1 = speeds
-                    .1
-                    .max(speed(surface.knots_v(), surface.degree_v(), j, leg));
-            }
+        if smooth {
+            speed = speed.max(degree as f64 * moved / (ends.1 - ends.0));
+        } else {
+            jumps += moved;
         }
     }
-    speeds
+    (tolerance - jumps).max(0.0) / speed
 }
 
 /// The parameters of a swept B-spline surface that are angles in the file
@@ -825,28 +849,34 @@ mod tests {
 
     #[test]
     fn a_surface_is_nowhere_faster_than_its_net_says() {
-        // One that jumps at a knot of full multiplicity is as fast as can be.
-        let row = |x: f64| {
-            [0.0, 0.5, 1.0, 1.5, 2.0]
-                .map(|z| Point3::new(x, 0.0, z))
-                .to_vec()
+        // Two halves that meet, or not, at a knot of full multiplicity, each
+        // with its own scale of weights.
+        let halves = |apart: f64, scale: f64| {
+            let knots = [vec![-1.0; 3], vec![0.0; 3], vec![1.0; 3]].concat();
+            let heights = [0.0, 0.5, 1.0, 1.0 + apart, 1.5, 2.0];
+            let row = |x: f64| heights.map(|z| Point3::new(x, 0.0, z)).to_vec();
+            let weights = [scale, scale, scale, 1.0, 1.0, 1.0];
+            NurbsSurface::new(
+                1,
+                2,
+                vec![0.0, 0.0, 1.0, 1.0],
+                knots,
+                vec![row(0.0), row(1.0)],
+                vec![weights.to_vec(); 2],
+            )
+            .unwrap()
         };
-        let mut net = vec![row(0.0), row(1.0)];
-        let knots = |jump: bool| {
-            let middle = if jump { vec![0.0; 3] } else { vec![0.0; 2] };
-            [vec![-1.0; 3], middle, vec![1.0; 3]].concat()
-        };
-        let speed = |net: &Vec<Vec<Point3>>, jump: bool| {
-            let weights = net.iter().map(|row| vec![1.0; row.len()]).collect();
-            let ends = vec![0.0, 0.0, 1.0, 1.0];
-            let surface = NurbsSurface::new(1, 2, ends, knots(jump), net.clone(), weights);
-            surface_speeds(&surface.unwrap()).1
-        };
-        assert!(speed(&net, false).is_finite());
-        for row in &mut net {
-            row.push(Point3::new(row[0].x(), 0.0, 9.0));
+        let reach = |apart, scale| surface_reach(&halves(apart, scale), 0.1);
+        let whole = reach(0.0, 1.0);
+        assert!((whole.1 - 0.1).abs() < 1e-12, "{whole:?}");
+        for scale in [1e-3, 2.0, 1e3] {
+            let scaled = reach(0.0, scale);
+            assert!((scaled.0 - whole.0).abs() < 1e-12, "{scaled:?} {whole:?}");
+            assert!((scaled.1 - whole.1).abs() < 1e-12, "{scaled:?} {whole:?}");
+            // The jump is part of the way.
+            assert!((reach(0.04, scale).1 - 0.06).abs() < 1e-12);
+            assert!(reach(0.2, scale).1 <= 0.0);
         }
-        assert!(speed(&net, true).is_infinite());
         for profile in [
             ARCH,
             // Pulled towards its middle pole, it leaves it at its end faster
@@ -854,7 +884,7 @@ mod tests {
             [(30.0, 2.0, 1.0), (30.0, 2.5, 8.0), (0.0, 3.0, 1.0)],
         ] {
             let surface = turned(profile);
-            let speeds = surface_speeds(&surface);
+            let reach = surface_reach(&surface, 1.0);
             let mut fastest = (0.0_f64, 0.0_f64);
             for i in 0..200 {
                 for j in 0..=50 {
@@ -867,7 +897,7 @@ mod tests {
                 }
             }
             // A bound, and not a useless one.
-            for (fastest, bound) in [(fastest.0, speeds.0), (fastest.1, speeds.1)] {
+            for (fastest, bound) in [(fastest.0, 1.0 / reach.0), (fastest.1, 1.0 / reach.1)] {
                 assert!(
                     fastest <= bound && bound <= 100.0 * fastest,
                     "{fastest} {bound}"
@@ -881,7 +911,7 @@ mod tests {
     /// and not measured where the surface does not move, as on the axis.
     #[test]
     fn a_pcurve_off_a_parameter_line_has_no_counterpart() {
-        let speeds = surface_speeds(&turned(ARCH));
+        let still = surface_reach(&turned(ARCH), 1e-7);
         let turns = |count: f64| ConicTurns {
             angle: 1.0,
             arcs: (
@@ -891,7 +921,7 @@ mod tests {
                 }),
                 None,
             ),
-            still: (1e-7 / speeds.0, 1e-7 / speeds.1),
+            still,
             middle: Point2::new((count + 0.5) * TAU, 1.0),
             half: (PI, 1.0),
         };
