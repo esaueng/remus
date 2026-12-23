@@ -48,7 +48,9 @@ pub(super) fn circle_of_span(curve: &NurbsCurve) -> Option<Circle3D> {
     let (a, b, c) = (-from_start, corner - from_start, end - from_start);
     let square = a.dot(a).midpoint(c.dot(c));
     let radius = square.sqrt();
-    let normal = corner.cross(end).normalize().ok()?;
+    // Square to the bend itself: on an arc that hardly bends, both ways to the
+    // other poles run nearly alike, and their product rounds by far more.
+    let normal = rise.cross(half).normalize().ok()?;
     let centre = p0 + from_start;
     // The tolerance, less how far the curve may stand off the circle's plane,
     // and less what the numbers read here round by: an arc that hardly bends
@@ -201,6 +203,47 @@ mod tests {
             }
         }
         assert!(read > 80, "{read}");
+
+        // Bent by 1.2e-4 over 14 across, on a circle of 1e5, in any plane.
+        let poles = vec![
+            Point3::new(
+                -5.626_883_212_235_043,
+                1.951_344_231_141_433_7,
+                3.675_538_981_093_609_4,
+            ),
+            Point3::new(
+                0.001_326_394_691_545_83,
+                -0.001_109_514_521_999_7,
+                -0.000_216_880_169_546_13,
+            ),
+            Point3::new(
+                5.629_675_239_312_917,
+                -1.954_315_271_624_409_4,
+                -3.675_359_967_688_507_4,
+            ),
+        ];
+        let weights = vec![1.0, 0.999_999_997_55, 1.0];
+        let curve = NurbsCurve::new(2, knots(), poles, weights).unwrap();
+        let circle = circle_of_span(&curve).unwrap();
+        assert!((circle.radius() - 1e5).abs() < 1e-3);
+        for k in 0..400_u32 {
+            let turn = 0.7 * f64::from(k);
+            let up = Vec3::new(turn.cos(), 0.6 * (0.3 * turn).cos(), turn.sin());
+            let up = up.normalize().unwrap();
+            let out = up.cross(Vec3::new(0.3, -0.5, 0.8)).normalize().unwrap();
+            let along = up.cross(out);
+            let half = 7e-5_f64.asin();
+            let end = |side: f64| Point3::new(0.0, 0.0, 0.0) + along * (side * 7.0);
+            let corner = Point3::new(0.0, 0.0, 0.0) + out * (7.0 * half.tan());
+            let poles = vec![end(-1.0), corner, end(1.0)];
+            let curve = NurbsCurve::new(2, knots(), poles, vec![1.0, half.cos(), 1.0]).unwrap();
+            let circle = circle_of_span(&curve);
+            let radius = circle.map(|circle| circle.radius());
+            assert!(
+                radius.is_some_and(|r| (r - 1e5).abs() < 1e-3),
+                "{k}: {radius:?}"
+            );
+        }
     }
 
     /// An arc close to half a turn has a middle pole far away and of little
