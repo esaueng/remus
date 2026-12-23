@@ -46,6 +46,7 @@ pub(crate) mod rim_chain;
 mod shared_chord;
 mod solid;
 mod sphere_pole_patch;
+mod sphere_region_patch;
 pub(crate) mod surface_normal;
 #[cfg(test)]
 mod swept_fixtures;

@@ -14,6 +14,7 @@ use std::f64::consts::TAU;
 use super::PointMergeMap;
 use super::edge_sampling::{sample_edge, segments_for_chord_deviation_a};
 use super::rim_chain::collect_full_turn_rim_cycles;
+use super::sphere_region_patch::{bounds_wide_side, fill_sphere_region_patch, holds_a_pole};
 use super::{MERGE_GRID, TriangleMesh, point_merge_key};
 
 /// Maps a 3D point to its `(u, v)` surface parameters.
@@ -5460,7 +5461,7 @@ fn insert_interior_samples(
 /// The grid is a quality aid rather than part of the constrained boundary.
 /// Bounding it prevents attacker-controlled surface scale and deflection from
 /// causing an unbounded Cartesian-product allocation.
-const MAX_INTERIOR_GRID_POINTS: usize = 1_000_000;
+pub(super) const MAX_INTERIOR_GRID_POINTS: usize = 1_000_000;
 
 /// Maximum boundary-segment tests performed while classifying an interior
 /// grid. Unlike the point limit, this also bounds work when a finely sampled
@@ -6721,41 +6722,36 @@ fn fill_sphere_latitude_cap(
     true
 }
 
-/// Fill a spherical cap as a structured "web": concentric rings slerped from
-/// the boundary loop toward the patch's spherical centroid, closed by a fan to
-/// the centroid vertex.
-///
-/// `boundary` holds the cap's rim as ordered global vertex ids (an open list —
-/// no closing duplicate) whose positions already sit on the sphere of the
-/// given `center`/`radius`. Every generated vertex is evaluated exactly on the
-/// sphere, so no parameterization (and none of the UV pitfalls of the CDT
-/// path) is involved; triangles wind against the outward radial.
-///
-/// Returns `false` without emitting anything when the cap is unsuitable: rim
-/// off the sphere, a degenerate centroid, or a rim spreading beyond ~80° from
-/// its centroid (the slerp toward the centroid is no longer a bijection there).
-fn fill_sphere_cap_web(
+/// The rim of a cap [`fill_sphere_cap_web`] can fill, read from its samples.
+struct CapRim {
+    /// Unit directions of the rim's samples from the sphere's centre, and
+    /// their angles from the centroid, the largest apart.
+    dirs: Vec<Vec3>,
+    centroid: Vec3,
+    thetas: Vec<f64>,
+    theta_max: f64,
+}
+
+/// Read a cap's rim, whichever way it runs; `None` where the web declines.
+fn sphere_cap_rim(
     center: Point3,
     radius: f64,
     boundary: &[u32],
-    deflection: f64,
-    angular_tol: f64,
-    merged: &mut TriangleMesh,
-    point_to_global: &mut PointMergeMap,
-) -> bool {
+    positions: &[Point3],
+) -> Option<CapRim> {
     let n = boundary.len();
     if n < 3 || radius <= 0.0 {
-        return false;
+        return None;
     }
 
     let mut dirs: Vec<Vec3> = Vec::with_capacity(n);
     for &gid in boundary {
-        let d = merged.positions[gid as usize] - center;
+        let d = positions[gid as usize] - center;
         if (d.length() - radius).abs() > radius * 1e-6 {
-            return false;
+            return None;
         }
         let Ok(unit) = d.normalize() else {
-            return false;
+            return None;
         };
         dirs.push(unit);
     }
@@ -6765,7 +6761,7 @@ fn fill_sphere_cap_web(
         centroid_raw += *d;
     }
     let Ok(centroid) = centroid_raw.normalize() else {
-        return false;
+        return None;
     };
 
     // Angle from the centroid per rim vertex; keep the cap comfortably inside
@@ -6775,7 +6771,7 @@ fn fill_sphere_cap_web(
     for d in &dirs {
         let cos = d.dot(centroid).clamp(-1.0, 1.0);
         if cos < 0.17 {
-            return false; // beyond ~80 degrees
+            return None; // beyond ~80 degrees
         }
         let theta = cos.acos();
         theta_max = theta_max.max(theta);
@@ -6803,12 +6799,52 @@ fn fill_sphere_cap_web(
         if orientation == 0 {
             orientation = sign;
         } else if sign != orientation {
-            return false;
+            return None;
         }
     }
     if orientation == 0 {
-        return false;
+        return None;
     }
+    Some(CapRim {
+        dirs,
+        centroid,
+        thetas,
+        theta_max,
+    })
+}
+
+/// Fill a spherical cap as a structured "web": concentric rings slerped from
+/// the boundary loop toward the patch's spherical centroid, closed by a fan to
+/// the centroid vertex.
+///
+/// `boundary` holds the cap's rim as ordered global vertex ids (an open list —
+/// no closing duplicate) whose positions already sit on the sphere of the
+/// given `center`/`radius`. Every generated vertex is evaluated exactly on the
+/// sphere, so no parameterization (and none of the UV pitfalls of the CDT
+/// path) is involved; triangles wind against the outward radial.
+///
+/// Returns `false` without emitting anything when the cap is unsuitable: rim
+/// off the sphere, a degenerate centroid, or a rim spreading beyond ~80° from
+/// its centroid (the slerp toward the centroid is no longer a bijection there).
+fn fill_sphere_cap_web(
+    center: Point3,
+    radius: f64,
+    boundary: &[u32],
+    deflection: f64,
+    angular_tol: f64,
+    merged: &mut TriangleMesh,
+    point_to_global: &mut PointMergeMap,
+) -> bool {
+    let n = boundary.len();
+    let Some(CapRim {
+        dirs,
+        centroid,
+        thetas,
+        theta_max,
+    }) = sphere_cap_rim(center, radius, boundary, &merged.positions)
+    else {
+        return false;
+    };
 
     let rings =
         segments_for_chord_deviation_a(radius, theta_max, deflection, angular_tol, true).max(1);
@@ -8378,6 +8414,52 @@ fn tessellate_sphere_holed_hemisphere_shared(
     }
 }
 
+/// Tessellate a sphere face with inner wires from a point off the face,
+/// whatever poles of the stored frame it holds or its loops go round (see
+/// `sphere_region_patch`). Returns `Ok(false)`, leaving the mesh and the
+/// merge map as they were, for a face it cannot fill.
+#[allow(clippy::too_many_arguments)]
+fn tessellate_sphere_region_shared(
+    topo: &Topology,
+    face: &remus_topology::face::Face,
+    sphere: &remus_math::surfaces::SphericalSurface,
+    deflection: f64,
+    angular_tol: f64,
+    edge_global_indices: &DetHashMap<usize, Vec<u32>>,
+    merged: &mut TriangleMesh,
+    point_to_global: &mut PointMergeMap,
+) -> Result<bool, crate::OperationsError> {
+    let pos_save = merged.positions.len();
+    let result = (|| {
+        let mut loops = Vec::with_capacity(1 + face.inner_wires().len());
+        for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+            loops.push(collect_boundary_loop(
+                topo,
+                topo.wire(wire)?.edges(),
+                deflection,
+                angular_tol,
+                edge_global_indices,
+                merged,
+                point_to_global,
+            )?);
+        }
+        Ok(fill_sphere_region_patch(
+            sphere,
+            &loops,
+            deflection,
+            angular_tol,
+            merged,
+            point_to_global,
+        ))
+    })();
+    if !matches!(result, Ok(true)) && merged.positions.len() > pos_save {
+        merged.positions.truncate(pos_save);
+        merged.normals.truncate(pos_save);
+        point_to_global.retain(|_, gid| (*gid as usize) < pos_save);
+    }
+    result
+}
+
 /// Tessellate qualified spherical caps and holed native hemispheres.
 ///
 /// Constant-latitude polar caps use structured latitude rows. Other suitable
@@ -8413,7 +8495,7 @@ pub(super) fn tessellate_sphere_cap_shared(
         return Ok(false);
     };
     if !face_data.inner_wires().is_empty() {
-        return tessellate_sphere_holed_hemisphere_shared(
+        return Ok(tessellate_sphere_holed_hemisphere_shared(
             topo,
             face_data,
             sphere,
@@ -8422,7 +8504,16 @@ pub(super) fn tessellate_sphere_cap_shared(
             edge_global_indices,
             merged,
             point_to_global,
-        );
+        )? || tessellate_sphere_region_shared(
+            topo,
+            face_data,
+            sphere,
+            deflection,
+            angular_tol,
+            edge_global_indices,
+            merged,
+            point_to_global,
+        )?);
     }
 
     let wire = topo.wire(face_data.outer_wire())?;
@@ -8507,6 +8598,14 @@ pub(super) fn tessellate_sphere_cap_shared(
             )
         })
         .transpose()?;
+    // The web and the hemisphere patch fill the side of the loop that fits a
+    // hemisphere, whichever way the wire runs: a face on the other side goes
+    // to the fillers that follow the wire.
+    let wide = bounds_wide_side(sphere, &boundary, &merged.positions);
+    let fill_region = |merged: &mut TriangleMesh, map: &mut PointMergeMap| {
+        let loops = std::slice::from_ref(&boundary);
+        fill_sphere_region_patch(sphere, loops, deflection, angular_tol, merged, map)
+    };
     if ((allow_latitude_cap || circular_rim)
         && fill_sphere_latitude_cap(
             latitude_sphere.as_ref().unwrap_or(sphere),
@@ -8516,16 +8615,26 @@ pub(super) fn tessellate_sphere_cap_shared(
             merged,
             point_to_global,
         ))
-        || fill_sphere_cap_web(
-            sphere.center(),
-            sphere.radius(),
-            &boundary,
-            deflection,
-            angular_tol,
-            merged,
-            point_to_global,
-        )
-        || match hemisphere_sphere.as_ref() {
+        || (wide
+            && sphere_cap_rim(
+                sphere.center(),
+                sphere.radius(),
+                &boundary,
+                &merged.positions,
+            )
+            .is_some()
+            && fill_region(merged, point_to_global))
+        || (!wide
+            && fill_sphere_cap_web(
+                sphere.center(),
+                sphere.radius(),
+                &boundary,
+                deflection,
+                angular_tol,
+                merged,
+                point_to_global,
+            ))
+        || match hemisphere_sphere.as_ref().filter(|_| !wide) {
             Some(chart) => fill_sphere_hemisphere_patch(
                 chart,
                 &boundary,
@@ -8547,6 +8656,9 @@ pub(super) fn tessellate_sphere_cap_shared(
             merged,
             point_to_global,
         )
+        // The same for a face that holds both poles, or meets one.
+        || (holds_a_pole(sphere, &boundary, &merged.positions).unwrap_or(wide)
+            && fill_region(merged, point_to_global))
     {
         Ok(true)
     } else {
