@@ -151,7 +151,7 @@ pub(super) struct Body<'a> {
 
 /// The unit normal of the stored surface at `at`, and the point of the
 /// surface nearest to it.
-fn normal_at(surface: &FaceSurface, at: Point3) -> Option<(Vec3, Point3)> {
+pub(super) fn normal_at(surface: &FaceSurface, at: Point3) -> Option<(Vec3, Point3)> {
     if let FaceSurface::Plane { normal, d } = surface {
         let length = normal.length();
         let unit = normal.normalize().ok()?;
