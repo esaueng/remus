@@ -4640,10 +4640,6 @@ fn assemble_regions(
         }
     }
 
-    let region_bounds = region_faces
-        .iter()
-        .map(|faces| shell_bounds(topo, faces))
-        .collect::<Result<Vec<_>, _>>()?;
     // Each region as a solid of its outer shell alone, so a cavity can be
     // placed by what contains it; its cavities are added once placed.
     let mut region_solids = Vec::with_capacity(region_faces.len());
@@ -4653,6 +4649,18 @@ fn assemble_regions(
         let outer = topo.add_shell(outer_shell);
         region_solids.push(topo.add_solid(Solid::new(outer, Vec::new())));
     }
+    // A region's box has to hold all of it, or a cavity in it is never read
+    // against it: a ball reaches past every vertex it has.
+    let region_bounds = region_solids
+        .iter()
+        .zip(&region_faces)
+        .map(|(&solid, faces)| {
+            crate::classifier::compute_solid_bbox(topo, solid).map_or_else(
+                |_| shell_bounds(topo, faces),
+                |bounds| Ok((bounds.min.0, bounds.max.0)),
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let mut assigned_holes: Vec<Vec<Vec<FaceId>>> = vec![Vec::new(); region_faces.len()];
 
     // Genuine hole shells (negative signed volume) become inner shells. Same

@@ -110,12 +110,19 @@ pub(super) fn winds_left(
     }
 }
 
-/// Whether a face asked about with no body lies left of its stored loops: read
-/// off the first planar face in the topology that shares an edge with it, else
-/// off any planar face of the first shell that holds it, else off that shell's
-/// corners, and on the left in a shell without either; `None` for a face of no
-/// shell.
-fn lone_face_winds_left(topo: &Topology, face_id: FaceId) -> Result<Option<bool>, CheckError> {
+/// Whether a face asked about with no body lies left of its stored loops, or
+/// `None` for a face of no shell.
+///
+/// Read off the first planar face in the topology that shares an edge with it,
+/// else off any planar face of the first shell that holds it, else off that
+/// shell's corners, and on the left in a shell without either.
+///
+/// It looks through all the topology's faces, so ask only where the answer
+/// decides something, and a body's own ([`BodyShells`]) where one is known.
+///
+/// # Errors
+/// Returns an error when a topology lookup fails.
+pub fn lone_face_winds_left(topo: &Topology, face_id: FaceId) -> Result<Option<bool>, CheckError> {
     let edges = boundary_edges(topo, face_id)?;
     crate::perf::add_shell_side_steps(topo.faces().len());
     for (other, face) in topo.faces().iter() {
