@@ -63,10 +63,10 @@ pub fn solid_ray_distances(
     let mut faces = Vec::new();
     let mut bounds = Vec::new();
     let mut mandatory = Vec::new();
-    let asked = solid_faces(topo, solid)?;
-    for &id in &asked {
+    let body = super::BodyShells::of_solid(solid);
+    for id in solid_faces(topo, solid)? {
         let surface = topo.face(id)?.surface();
-        let trim = Trim::prepare(topo, id, surface, &asked)?;
+        let trim = Trim::prepare(topo, id, surface, &body)?;
         let bound = FaceBound::build(topo, id)?;
         if bound.prunable {
             bounds.push((faces.len(), bound.aabb.expanded(Tolerance::new().linear)));
@@ -621,7 +621,7 @@ impl<'a> Trim<'a> {
         topo: &'a Topology,
         id: FaceId,
         surface: &FaceSurface,
-        asked: &[FaceId],
+        body: &'a super::BodyShells,
     ) -> Result<Self, CheckError> {
         match surface {
             FaceSurface::Nurbs(s) => {
@@ -661,7 +661,9 @@ impl<'a> Trim<'a> {
                 if let Some(planes) = super::sphere_circle_patch_constraints(topo, id, s)? {
                     return Ok(Self::HalfSpaces(planes));
                 }
-                if let Some(arcs) = super::sphere_arcs::SphereArcTrim::build(topo, id, s, asked)? {
+                if let Some(arcs) =
+                    super::sphere_arcs::SphereArcTrim::build(topo, id, s, Some(body))?
+                {
                     return Ok(Self::CircularArcs(Box::new(arcs)));
                 }
                 if let super::sphere_stereo::StereoReading::Chart(chart) =
@@ -727,7 +729,7 @@ impl<'a> Trim<'a> {
                 }
             }
         }
-        let trim = PreparedFaceTrim::new(topo, id)?;
+        let trim = PreparedFaceTrim::of_body(topo, body, id)?;
         prepare_chart(&trim, surface)?;
         Ok(Self::Chart(Box::new(trim)))
     }

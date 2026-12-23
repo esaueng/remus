@@ -993,9 +993,10 @@ fn remote_arc_before_the_nearest_plane() {
     let shell = t.add_shell(Shell::new(faces).unwrap());
     let split = t.add_solid(Solid::new(shell, vec![]));
     let patches = prepare(&t, split).unwrap();
+    let body = BodyShells::of_solid(split);
     assert_eq!(patches[0].id, disk);
     assert!(matches!(
-        patches[0].project(&t, p),
+        patches[0].project(&t, &body, p),
         Err(OperationsError::Check(
             remus_check::CheckError::DistanceFailed(_)
         ))
@@ -1022,7 +1023,7 @@ fn remote_arc_before_the_nearest_plane() {
             .contains_point(q)
     );
     assert!(matches!(
-        patches[0].project(&t, q),
+        patches[0].project(&t, &body, q),
         Err(OperationsError::Check(
             remus_check::CheckError::DistanceFailed(_)
         ))

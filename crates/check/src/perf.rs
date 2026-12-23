@@ -245,7 +245,7 @@ std::thread_local! {
 }
 
 /// Count the faces and edge uses read to tell which side of its loops a face
-/// lies on ([`crate::classify::shell_winds_left_in`]), lookups made ready for
+/// lies on ([`crate::classify::BodyShells`]), lookups made ready for
 /// later faces included.
 #[inline]
 pub(crate) fn add_shell_side_steps(steps: usize) {

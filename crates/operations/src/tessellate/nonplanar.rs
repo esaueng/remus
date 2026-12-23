@@ -17,7 +17,7 @@ use super::rim_chain::collect_full_turn_rim_cycles;
 use super::sphere_region_patch::{
     bounds_wide_side, fill_sphere_region_patch, holds_a_pole, is_stored_turned,
 };
-use super::{MERGE_GRID, TriangleMesh, point_merge_key};
+use super::{BodyShells, MERGE_GRID, TriangleMesh, point_merge_key};
 
 /// Maps a 3D point to its `(u, v)` surface parameters.
 type ProjectFn = Box<dyn Fn(Point3) -> (f64, f64)>;
@@ -8423,7 +8423,7 @@ fn tessellate_sphere_holed_hemisphere_shared(
 #[allow(clippy::too_many_arguments)]
 fn tessellate_sphere_region_shared(
     topo: &Topology,
-    (face_id, asked): (FaceId, &[FaceId]),
+    (face_id, body): (FaceId, &BodyShells),
     face: &remus_topology::face::Face,
     sphere: &remus_math::surfaces::SphericalSurface,
     deflection: f64,
@@ -8446,7 +8446,7 @@ fn tessellate_sphere_region_shared(
                 point_to_global,
             )?);
         }
-        if is_stored_turned(topo, face_id, sphere, &loops, &merged.positions, asked) {
+        if is_stored_turned(topo, face_id, sphere, &loops, &merged.positions, body) {
             for ring in &mut loops {
                 ring.reverse();
             }
@@ -8485,17 +8485,18 @@ fn tessellate_sphere_region_shared(
 /// A complete or clipped equator with qualified disjoint inner loops uses the
 /// bounded hemisphere chart above. Other inner-wire faces defer unchanged.
 ///
-/// `region` names the face, and the faces of the body it is meshed for, when the
-/// general fill over its own loops may take it. A mesh whose rims are sampled apart from the solid's shared samples must
-/// not come from that fill: it would close over a face the shared samples left
-/// open, with nothing to tell the caller.
+/// `region` names the face and the body it is meshed for, when the general fill
+/// over its own loops may take it: a face meshed alone has no neighbours to read
+/// its side off. A mesh whose rims are sampled apart from the solid's shared
+/// samples must not come from that fill either: it would close over a face the
+/// shared samples left open, with nothing to tell the caller.
 ///
 /// Returns `Ok(true)` when the face was tessellated here;
 /// `Ok(false)` defers to the CDT/snap path.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn tessellate_sphere_cap_shared(
     topo: &Topology,
-    region: Option<(FaceId, &[FaceId])>,
+    region: Option<(FaceId, &BodyShells)>,
     face_data: &remus_topology::face::Face,
     deflection: f64,
     angular_tol: f64,
@@ -8620,8 +8621,8 @@ pub(super) fn tessellate_sphere_cap_shared(
     // hemisphere, whichever way the wire runs: a face on the other side goes
     // to the fillers that follow the wire first.
     let mut rings = [boundary.clone()];
-    if region.is_some_and(|(face, asked)| {
-        is_stored_turned(topo, face, sphere, &rings, &merged.positions, asked)
+    if region.is_some_and(|(face, body)| {
+        is_stored_turned(topo, face, sphere, &rings, &merged.positions, body)
     }) {
         rings[0].reverse();
     }
@@ -8724,7 +8725,7 @@ pub(super) fn tessellate_trimmed_sphere_uvs(
     angular_tol: f64,
     try_cdt: bool,
     allow_analytic_hemisphere: bool,
-    region_of: Option<&[FaceId]>,
+    body: Option<&BodyShells>,
 ) -> Option<super::TriangleMeshUV> {
     let empty_pool: DetHashMap<usize, Vec<u32>> = DetHashMap::default();
     let mut merged = TriangleMesh::default();
@@ -8732,7 +8733,7 @@ pub(super) fn tessellate_trimmed_sphere_uvs(
 
     let web_ok = tessellate_sphere_cap_shared(
         topo,
-        region_of.map(|asked| (face_id, asked)),
+        body.map(|body| (face_id, body)),
         face_data,
         deflection,
         angular_tol,

@@ -38,9 +38,10 @@ pub fn write_ply(
         // Walk outer + inner (cavity) shells so hollow solids'
         // cavity surfaces are present in the PLY output.
         let face_ids = solid_faces(topo, solid_id)?;
+        let body = tessellate::BodyShells::of_solid(solid_id);
 
         for &face_id in &face_ids {
-            let mesh = tessellate::tessellate_face_of(topo, &face_ids, face_id, deflection)?;
+            let mesh = tessellate::tessellate_face_of(topo, &body, face_id, deflection)?;
 
             #[allow(clippy::cast_possible_truncation)]
             for (pos, norm) in mesh.positions.iter().zip(mesh.normals.iter()) {

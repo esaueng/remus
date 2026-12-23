@@ -179,7 +179,7 @@ fn coil_wall_mesh_for_the_overlap_veto_stays_within_the_deflection() {
         walls += 1;
         assert!(nurbs_face_is_full_turn_band(&topo, face).unwrap());
         for deflection in [0.05, 0.005] {
-            let mesh = super::super::tessellate_within_trim(&topo, &[], face, deflection).unwrap();
+            let mesh = super::super::tessellate_within_trim(&topo, None, face, deflection).unwrap();
             let p = &mesh.positions;
             let triangles: Vec<[Point3; 3]> = mesh
                 .indices

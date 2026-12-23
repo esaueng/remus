@@ -47,7 +47,7 @@ use remus_topology::face::FaceId;
 use super::edge_sampling::segments_for_chord_deviation_a;
 use super::nonplanar::{MAX_INTERIOR_GRID_POINTS, point_in_polygon_2d};
 use super::sphere_pole_patch::{ChartMesh, ChartVertex, PoleChart};
-use super::{PointMergeMap, TriangleMesh};
+use super::{BodyShells, PointMergeMap, TriangleMesh};
 
 /// A boundary sample or chord this close to the polar axis (in radians, or in
 /// the sweep of its azimuth) has no reliable azimuth.
@@ -124,15 +124,14 @@ pub(super) fn holds_a_pole(
 /// Whether a face's loops are stored with the face on their right: nothing
 /// fixes how a shell winds its wires, only that all its faces' run alike. Loops
 /// that claim to hold more than one region, or a lone one that claims more than
-/// a hemisphere, are read against the face's neighbours in the body with the
-/// faces `asked`.
+/// a hemisphere, are read against the face's neighbours in `body`.
 pub(super) fn is_stored_turned(
     topo: &Topology,
     face: FaceId,
     sphere: &SphericalSurface,
     loops: &[Vec<u32>],
     positions: &[Point3],
-    asked: &[FaceId],
+    body: &BodyShells,
 ) -> bool {
     let doubtful = match loops {
         [] => false,
@@ -140,11 +139,7 @@ pub(super) fn is_stored_turned(
         _ => loop_directions(sphere, loops, positions)
             .is_some_and(|directions| runs_left(loops, &directions) == Some(false)),
     };
-    doubtful
-        && matches!(
-            remus_check::classify::shell_winds_left_in(topo, face, asked),
-            Ok(Some(false))
-        )
+    doubtful && matches!(body.winds_left(topo, face), Ok(false))
 }
 
 /// Whether the face left of a single loop is clearly more than a hemisphere.

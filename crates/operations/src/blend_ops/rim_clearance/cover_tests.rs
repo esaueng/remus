@@ -659,7 +659,7 @@ fn a_face_is_read_past_its_edges() {
                 wide: false,
             };
             // Where nothing is proven the search runs as it does alone.
-            if cover.may_enter(&topo, &ring, DEPTH * ring.thinner_side(), 32) {
+            if cover.may_enter(&topo, None, &ring, DEPTH * ring.thinner_side(), 32) {
                 continue;
             }
             *kept_out.entry(name).or_default() += 1;
@@ -891,7 +891,7 @@ fn no_cover_rests_on_a_tolerance() {
             sweep: None,
             wide: false,
         };
-        assert!(cover.may_enter(&topo, &ring, DEPTH * ring.thinner_side(), 32));
+        assert!(cover.may_enter(&topo, None, &ring, DEPTH * ring.thinner_side(), 32));
     }
 }
 

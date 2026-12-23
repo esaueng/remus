@@ -4921,6 +4921,7 @@ fn circle_crossings(centre: Point3, u: Vec3, v: Vec3, surface: &FaceSurface) -> 
 /// cannot reject a cut by itself. A correct cut normally selects none.
 fn ring_crossing_probes(
     topo: &Topology,
+    body: &remus_check::classify::BodyShells,
     faces: &[FaceId],
     t: &remus_math::surfaces::ToroidalSurface,
 ) -> Vec<(Point3, f64)> {
@@ -4958,7 +4959,7 @@ fn ring_crossing_probes(
         for &(c, u, v) in std::iter::once(&centre).chain(others) {
             for p in circle_crossings(c, u, v, surface) {
                 if trim.is_none() {
-                    trim = Some(PreparedFaceTrim::new(topo, id));
+                    trim = Some(PreparedFaceTrim::of_body(topo, body, id));
                 }
                 if !matches!(&trim, Some(Ok(trim)) if matches!(trim.contains(p), Ok(true))) {
                     continue;
@@ -5021,6 +5022,7 @@ fn kept_ring_material(
     if rings.peek().is_none() {
         return false;
     }
+    let body = &remus_check::classify::BodyShells::of_solid(result);
     let present: HashSet<_> = faces.iter().filter_map(ring).map(key).collect();
     let mut seen = HashSet::default();
     let mut probes = rings
@@ -5036,7 +5038,7 @@ fn kept_ring_material(
             // in the stock itself.
             let survives = present.contains(&key(t));
             let used = if survives { 1 } else { 5 };
-            let crossing = std::iter::once_with(move || ring_crossing_probes(topo, faces, t))
+            let crossing = std::iter::once_with(move || ring_crossing_probes(topo, body, faces, t))
                 .flatten()
                 .map(|(p, depth)| (p, depth, false));
             let tube = (0..8).flat_map(move |i| {
@@ -7619,10 +7621,11 @@ fn intersect_multi_region_semantically_safe(
         return false;
     };
     let classify_tol = tol.linear * 100.0;
-    let Ok(a_faces) = remus_topology::explorer::solid_faces(topo, a) else {
-        return false;
+    let faces_of = |solid| {
+        let faces = remus_topology::explorer::solid_faces(topo, solid).ok()?;
+        Some((crate::tessellate::BodyShells::of_solid(solid), faces))
     };
-    let Ok(b_faces) = remus_topology::explorer::solid_faces(topo, b) else {
+    let (Some(of_a), Some(of_b)) = (faces_of(a), faces_of(b)) else {
         return false;
     };
     let mut distance_checks = 0_usize;
@@ -7640,7 +7643,7 @@ fn intersect_multi_region_semantically_safe(
             ) {
                 continue;
             }
-            let operand_faces = if operand == a { &a_faces } else { &b_faces };
+            let (body, operand_faces) = if operand == a { &of_a } else { &of_b };
             let on_trimmed_boundary = matches!(
                 classification,
                 Ok(crate::classify::PointClassification::Outside)
@@ -7652,7 +7655,7 @@ fn intersect_multi_region_semantically_safe(
                 let in_face_box = remus_check::util::face_aabb(topo, fid)
                     .is_ok_and(|bbox| bbox.expanded(classify_tol).contains_point(point));
                 in_face_box
-                    && crate::distance::point_to_face_distance(topo, point, fid, tol)
+                    && crate::distance::point_to_face_distance(topo, Some(body), point, fid, tol)
                         .ok()
                         .flatten()
                         .is_some_and(|(distance, _)| distance <= classify_tol)

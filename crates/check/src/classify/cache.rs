@@ -84,6 +84,8 @@ struct CacheEntry {
     // Fixed after preparation. The two capacity words saved here pay for
     // the window slice, including on solids with no NURBS faces.
     faces: Box<[FaceId]>,
+    /// Tells which side of its loops each sphere face lies on.
+    body: super::BodyShells,
     bvh: Bvh,
     trims: Box<[Option<super::boundary::FaceTrimData>]>,
     planes: Box<[(usize, FaceCache)]>,
@@ -358,6 +360,7 @@ impl ClassificationCache {
             solid_index: solid.index(),
             max_recovery: options.max_recovery_attempts,
             faces: faces.into_boxed_slice(),
+            body: super::BodyShells::of_solid(solid),
             bvh,
             trims: trims.into_boxed_slice(),
             planes: Box::default(),
@@ -562,7 +565,7 @@ impl ClassifySource for CachedSource<'_> {
                 point,
                 direction,
                 self.entry.skeleton.elliptic_trim(fid),
-                &self.entry.faces,
+                Some(&self.entry.body),
             )?;
         }
         Ok(crossings)

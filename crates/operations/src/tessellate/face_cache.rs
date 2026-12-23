@@ -113,6 +113,7 @@ use remus_topology::Topology;
 use remus_topology::edge::EdgeCurve;
 use remus_topology::face::{FaceId, FaceSurface};
 
+use super::BodyShells;
 use super::PointMergeMap;
 use super::{MERGE_GRID, TriangleMesh, point_merge_key};
 use remus_math::compact_sort::CompactSort;
@@ -654,7 +655,7 @@ pub(super) fn face_key(
     request: MeshRequest,
     edge_chains: &DetHashMap<usize, Vec<u32>>,
     positions: &[Point3],
-    asked: &[FaceId],
+    body: Option<&BodyShells>,
 ) -> Result<(FaceKey, FaceBoundary), crate::OperationsError> {
     let face = topo.face(face_id)?;
     let mut b = KeyBuilder {
@@ -686,8 +687,9 @@ pub(super) fn face_key(
     let mut outer_circle = false;
 
     // Which side of its loops such a face lies on may be read off its
-    // neighbours, which nothing else here records.
-    if let FaceSurface::Sphere(sphere) = face.surface() {
+    // neighbours in the body it is meshed for, which nothing else here records.
+    b.flag(body.is_some());
+    if let (FaceSurface::Sphere(sphere), Some(body)) = (face.surface(), body) {
         let mut loops: Vec<Vec<u32>> = Vec::with_capacity(1 + face.inner_wires().len());
         for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
             let mut ring: Vec<u32> = Vec::new();
@@ -706,7 +708,7 @@ pub(super) fn face_key(
             loops.push(ring);
         }
         b.flag(super::sphere_region_patch::is_stored_turned(
-            topo, face_id, sphere, &loops, positions, asked,
+            topo, face_id, sphere, &loops, positions, body,
         ));
     }
 

@@ -47,6 +47,7 @@
 //! body, so their volumes must add back up to it, and a face on the wrong side
 //! of the cap shows up as material counted twice or not at all.
 
+use remus_check::classify::BodyShells;
 use remus_math::compact_sort::CollectBTreeSet;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -402,6 +403,7 @@ fn split_with_evolution_impl(
     let eps = tol.linear.max(model_span(topo, &all_faces)? * tol.relative);
 
     let mut contact = plane_contact(topo, &all_faces, normal, d, eps)?;
+    let body = BodyShells::of_solid(solid);
     // The edges alone leave a side unreached: a curved face may still bow
     // across the plane between edges clear of it (a sphere's bulge between
     // its equator arcs, a torus between its seams).
@@ -413,7 +415,7 @@ fn split_with_evolution_impl(
         if !want.above && !want.below {
             break;
         }
-        let (lo, hi) = face_interior_reach(topo, fid, normal, d, eps, want)?;
+        let (lo, hi) = face_interior_reach(topo, &body, fid, normal, d, eps, want)?;
         contact.lo = contact.lo.min(lo);
         contact.hi = contact.hi.max(hi);
     }
@@ -579,6 +581,7 @@ struct Reach {
 /// cannot decide proves nothing.
 fn face_interior_reach(
     topo: &Topology,
+    body: &BodyShells,
     fid: FaceId,
     normal: Vec3,
     d: f64,
@@ -632,12 +635,17 @@ fn face_interior_reach(
         }
         FaceSurface::Nurbs(surface) => {
             return Ok(nurbs_interior_reach(
-                topo, fid, surface, normal, d, eps, want,
+                FaceTrim::new(topo, body, fid, NURBS_TRIM_TESTS),
+                surface,
+                normal,
+                d,
+                eps,
+                want,
             ));
         }
     };
 
-    let mut trim = FaceTrim::new(topo, fid, candidates.len());
+    let mut trim = FaceTrim::new(topo, body, fid, candidates.len());
     let mut reach = (f64::INFINITY, f64::NEG_INFINITY);
     for p in candidates {
         let x = at(p);
@@ -649,11 +657,12 @@ fn face_interior_reach(
     Ok(reach)
 }
 
-/// Trim membership of carrier points of one face, its trim read once on first
+/// Trim membership of carrier points of one face of `body`, its trim read once on first
 /// use and at most `tests` points tested. A point the trim test cannot decide,
 /// or one past the budget, is not counted.
 struct FaceTrim<'a> {
     topo: &'a Topology,
+    body: &'a BodyShells,
     fid: FaceId,
     prepared: Prepared<'a>,
     tests: usize,
@@ -668,9 +677,10 @@ enum Prepared<'a> {
 }
 
 impl<'a> FaceTrim<'a> {
-    const fn new(topo: &'a Topology, fid: FaceId, tests: usize) -> Self {
+    const fn new(topo: &'a Topology, body: &'a BodyShells, fid: FaceId, tests: usize) -> Self {
         Self {
             topo,
+            body,
             fid,
             prepared: Prepared::Unread,
             tests,
@@ -683,8 +693,9 @@ impl<'a> FaceTrim<'a> {
         }
         self.tests -= 1;
         if matches!(self.prepared, Prepared::Unread) {
-            self.prepared = match remus_check::classify::PreparedFaceTrim::new(self.topo, self.fid)
-            {
+            self.prepared = match remus_check::classify::PreparedFaceTrim::of_body(
+                self.topo, self.body, self.fid,
+            ) {
                 Ok(trim) => Prepared::Read(Box::new(trim)),
                 Err(_) => Prepared::Unreadable,
             };
@@ -742,8 +753,7 @@ impl Ord for QueuedPatch {
 /// check still stands. (A carrier that reaches past the plane only outside
 /// its face's trim is the case that runs out.)
 fn nurbs_interior_reach(
-    topo: &Topology,
-    fid: FaceId,
+    mut trim: FaceTrim<'_>,
     surface: &NurbsSurface,
     normal: Vec3,
     d: f64,
@@ -788,7 +798,6 @@ fn nurbs_interior_reach(
             });
         }
     }
-    let mut trim = FaceTrim::new(topo, fid, NURBS_TRIM_TESTS);
     let mut tested: BTreeSet<[u64; 3]> = BTreeSet::new();
     let mut budget = NURBS_PATCH_BUDGET;
     // The furthest witnesses seen on each side, `(reach past the plane, u, v)`,
@@ -1266,8 +1275,9 @@ fn planar_split(
     };
     let mut straddled = 0usize;
 
+    let body = BodyShells::of_solid(solid);
     for &fid in all_faces {
-        match face_side(topo, fid, &cuts, normal, d, eps)? {
+        match face_side(topo, &body, fid, &cuts, normal, d, eps)? {
             // Untouched: surface, curved edges, orientation and every inner
             // wire travel through as topology rather than as positions.
             Some(Side::Pos) => {
@@ -1574,6 +1584,7 @@ fn split_edge(
 /// for that, so it is refused here and left to the half-space booleans.
 fn face_side(
     topo: &Topology,
+    body: &BodyShells,
     fid: FaceId,
     cuts: &BTreeMap<usize, EdgeCut>,
     normal: Vec3,
@@ -1587,7 +1598,7 @@ fn face_side(
             above: side == Side::Neg,
             below: side == Side::Pos,
         };
-        let (lo, hi) = face_interior_reach(topo, fid, normal, d, eps, want)?;
+        let (lo, hi) = face_interior_reach(topo, body, fid, normal, d, eps, want)?;
         if lo < -eps || hi > eps {
             return Err(unsupported(format!(
                 "the cutting plane crosses the interior of face {} between its \

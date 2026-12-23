@@ -4351,8 +4351,9 @@ fn volume_from_per_face_tessellation(
     let faces = remus_topology::explorer::solid_faces(topo, solid)?;
 
     let mut meshes = Vec::with_capacity(faces.len());
-    for &fid in &faces {
-        let mesh = tessellate::tessellate_face_of(topo, &faces, fid, deflection)?;
+    let body = tessellate::BodyShells::of_solid(solid);
+    for fid in faces {
+        let mesh = tessellate::tessellate_face_of(topo, &body, fid, deflection)?;
         let idx = &mesh.indices;
         vol_trace(|| format!("per-face face {} tris={}", fid.index(), idx.len() / 3));
         meshes.push(mesh);
@@ -6435,8 +6436,9 @@ pub fn volume_from_direct_face_tessellation(
     let global = remus_check::properties::integration_reference(topo, solid)
         .unwrap_or(Point3::new(0.0, 0.0, 0.0));
 
+    let body = tessellate::BodyShells::of_solid(solid);
     let mut total: f64 = 0.0;
-    for &fid in &faces {
+    for fid in faces {
         let face = topo.face(fid)?;
 
         // Exact analytic volume for UNHOLED analytic faces only. A holed
@@ -6482,7 +6484,7 @@ pub fn volume_from_direct_face_tessellation(
             | FaceSurface::Sphere(_) => {}
         }
 
-        let mesh = tessellate::tessellate_face_of(topo, &faces, fid, deflection)?;
+        let mesh = tessellate::tessellate_face_of(topo, &body, fid, deflection)?;
         for t in mesh.indices.chunks_exact(3) {
             let [p0, p1, p2] = [t[0], t[1], t[2]].map(|i| mesh.positions[i as usize]);
             total += six_tetra_volume(global, p0, p1, p2);
@@ -6859,10 +6861,11 @@ fn solid_center_of_mass_tessellated_legacy(
     // so signed tetrahedra sum is correct without winding heuristics.
     // Outer shell plus every cavity shell.
     let faces = remus_topology::explorer::solid_faces(topo, solid)?;
+    let body = tessellate::BodyShells::of_solid(solid);
 
     let meshes = faces
         .into_iter()
-        .map(|fid| tessellate::tessellate(topo, fid, deflection))
+        .map(|fid| tessellate::tessellate_face_of(topo, &body, fid, deflection))
         .collect::<Result<Vec<_>, _>>()?;
 
     // About one local reference for every face, as in `meshes_six_volume`

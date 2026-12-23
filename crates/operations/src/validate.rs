@@ -916,15 +916,15 @@ struct SurfaceCrossingWork {
 /// ([`crate::tessellate::with_triangle_allowance`]), or when no mesh held to
 /// the deflection is read for a full-turn band (its certified grid declined;
 /// [`crate::tessellate::tessellate_within_trim_held`]), at any level. The face
-/// is one of the `component`'s.
+/// is one of `body` where one is named.
 fn face_triangles(
     topo: &Topology,
-    component: &[FaceId],
+    body: Option<&crate::tessellate::BodyShells>,
     face: FaceId,
     deflection: f64,
     allowance: Option<usize>,
 ) -> Result<Option<Vec<[Point3; 3]>>, crate::OperationsError> {
-    let held = || crate::tessellate::tessellate_within_trim_held(topo, component, face, deflection);
+    let held = || crate::tessellate::tessellate_within_trim_held(topo, body, face, deflection);
     let mesh = match allowance {
         None => held()?,
         Some(allowance) => {
@@ -1075,6 +1075,7 @@ fn component_surfaces_cross(
     boxes: [&remus_math::aabb::Aabb3; 2],
 ) -> Result<bool, crate::OperationsError> {
     let first: remus_math::det_hash::DetHashSet<FaceId> = faces[0].iter().copied().collect();
+    let bodies = faces.map(crate::tessellate::BodyShells::of_faces);
     component_surfaces_cross_within(
         topo,
         faces,
@@ -1082,8 +1083,8 @@ fn component_surfaces_cross(
         SURFACE_CROSSING_BUDGET,
         &mut SurfaceCrossingWork::default(),
         &mut |face, deflection, allowance| {
-            let component = faces[usize::from(!first.contains(&face))];
-            face_triangles(topo, component, face, deflection, allowance)
+            let body = &bodies[usize::from(!first.contains(&face))];
+            face_triangles(topo, Some(body), face, deflection, allowance)
         },
     )
 }
@@ -1275,10 +1276,11 @@ fn component_surface_reaches_into(
     let [deflection, probe_deflection] =
         [faces_box, probe_box].map(|b| (b.max - b.min).length() / 200.0);
     // The surface's triangles, each with how far its face may stand from it.
+    let [body, probed] = [faces, probe_faces].map(crate::tessellate::BodyShells::of_faces);
     let mut surface: Vec<([Point3; 3], f64)> = Vec::new();
     for &face in faces {
         let (off, along) = FaceChord::of(topo, face)?.reach(deflection);
-        let Some(triangles) = face_triangles(topo, faces, face, deflection, None)? else {
+        let Some(triangles) = face_triangles(topo, Some(&body), face, deflection, None)? else {
             return Ok(None);
         };
         surface.extend(triangles.into_iter().map(|t| (t, off + along)));
@@ -1291,7 +1293,8 @@ fn component_surface_reaches_into(
     let mut by_face: Vec<(Vec<[Point3; 3]>, f64)> = Vec::with_capacity(probe_faces.len());
     for &face in probe_faces {
         let (off, _) = FaceChord::of(topo, face)?.reach(probe_deflection);
-        let Some(mut triangles) = face_triangles(topo, probe_faces, face, probe_deflection, None)?
+        let Some(mut triangles) =
+            face_triangles(topo, Some(&probed), face, probe_deflection, None)?
         else {
             return Ok(None);
         };
@@ -1555,7 +1558,7 @@ fn outer_components_internal_wall(
     // Interior samples of `face`: centroids of its own mesh triangles.
     let samples = |fid: FaceId, bbox: &remus_math::aabb::Aabb3| -> Option<Vec<Point3>> {
         let deflection = ((bbox.max - bbox.min).length() / 200.0).max(1e-4);
-        let mesh = crate::tessellate::tessellate_within_trim(topo, &[], fid, deflection).ok()?;
+        let mesh = crate::tessellate::tessellate_within_trim(topo, None, fid, deflection).ok()?;
         let tris: Vec<_> = mesh.indices.chunks_exact(3).collect();
         let stride = tris.len().div_ceil(MAX_SAMPLES_PER_FACE).max(1);
         Some(
@@ -2893,8 +2896,10 @@ pub(crate) fn component_encloses_any_point(
         .ok()?;
     let mut crossings = vec![0usize; points.len()];
     let mut any_triangle = false;
+    let body = crate::tessellate::BodyShells::of_faces(faces);
     for &fid in faces {
-        let mesh = crate::tessellate::tessellate_within_trim(topo, faces, fid, deflection).ok()?;
+        let mesh =
+            crate::tessellate::tessellate_within_trim(topo, Some(&body), fid, deflection).ok()?;
         let pos = &mesh.positions;
         for tri in mesh.indices.chunks_exact(3) {
             let (a, b, c) = (
@@ -2940,8 +2945,10 @@ fn component_encloses_any_point_in_mesh_box(
         .normalize()
         .ok()?;
     let mut triangles = Vec::new();
+    let body = crate::tessellate::BodyShells::of_faces(faces);
     for &fid in faces {
-        let mesh = crate::tessellate::tessellate_within_trim(topo, faces, fid, deflection).ok()?;
+        let mesh =
+            crate::tessellate::tessellate_within_trim(topo, Some(&body), fid, deflection).ok()?;
         let pos = &mesh.positions;
         for tri in mesh.indices.chunks_exact(3) {
             triangles.push([

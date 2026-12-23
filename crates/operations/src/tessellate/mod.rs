@@ -101,6 +101,7 @@ pub use mesh_ops::{
     non_manifold_edge_count, sample_solid_edges, sample_solid_edges_filtered, welded_mesh_quality,
 };
 pub(crate) use nurbs::torus_band_tube_window;
+pub use remus_check::classify::BodyShells;
 pub use reuse::{
     DEFAULT_MESH_REUSE_BYTES, DEFAULT_MESH_REUSE_ENTRIES, MeshReuseStats, clear_mesh_reuse,
     disable_mesh_reuse, enable_mesh_reuse, enable_mesh_reuse_with_limits, mesh_reuse_stats,

@@ -9,8 +9,7 @@ pub(crate) mod boundary;
 #[cfg(not(target_arch = "wasm32"))]
 pub use boundary::ray_distances::solid_ray_distances;
 pub use boundary::{
-    PreparedFaceTrim, shell_winds_left, shell_winds_left_in, surface_point_in_face,
-    surface_point_in_face_of, torus_pole,
+    BodyShells, PreparedFaceTrim, surface_point_in_face, surface_point_in_face_of, torus_pole,
 };
 pub mod cache;
 pub(crate) mod graze;
@@ -92,6 +91,7 @@ pub fn classify_point(
         &OneShotSource {
             topo,
             faces,
+            body: BodyShells::of_solid(solid),
             skeleton,
         },
         point,
@@ -139,6 +139,7 @@ pub(crate) trait ClassifySource {
 pub(crate) struct OneShotSource<'a> {
     pub(crate) topo: &'a Topology,
     pub(crate) faces: Vec<FaceId>,
+    pub(crate) body: BodyShells,
     pub(crate) skeleton: graze::BoundarySkeleton,
 }
 
@@ -148,7 +149,14 @@ impl ClassifySource for OneShotSource<'_> {
     }
 
     fn count_crossings(&self, point: Point3, direction: Vec3) -> Result<u32, CheckError> {
-        count_ray_crossings(self.topo, &self.faces, point, direction, &self.skeleton)
+        count_ray_crossings(
+            self.topo,
+            &self.faces,
+            &self.body,
+            point,
+            direction,
+            &self.skeleton,
+        )
     }
 
     fn ray_grazes_boundary(&self, point: Point3, direction: Vec3) -> Result<bool, CheckError> {
@@ -582,6 +590,7 @@ pub fn classify_point_robust(
 fn count_ray_crossings(
     topo: &Topology,
     faces: &[FaceId],
+    body: &BodyShells,
     origin: Point3,
     direction: Vec3,
     skeleton: &graze::BoundarySkeleton,
@@ -616,7 +625,7 @@ fn count_ray_crossings(
             origin,
             direction,
             skeleton.elliptic_trim(face),
-            faces,
+            Some(body),
         )?;
     }
     Ok(crossings)
