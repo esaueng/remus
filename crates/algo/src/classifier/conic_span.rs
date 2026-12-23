@@ -9,6 +9,7 @@
 use remus_math::curves::Circle3D;
 use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::tolerance::Tolerance;
+use remus_math::vec::Vec3;
 
 /// The least weight read, as a share of the largest: an arc's middle one is
 /// the cosine of half its turn, the outer ones being alike.
@@ -31,6 +32,10 @@ pub(super) fn circle_of_span(curve: &NurbsCurve) -> Option<Circle3D> {
     if curve.degree() != 2 || !clamped || least.is_nan() || least <= LEAST_WEIGHT {
         return None;
     }
+    // Run at another speed, any quadratic has two ends of weight one. Its
+    // weight is then nowhere less than at an end or half way.
+    let middle = w1 / (w0 * w2).sqrt();
+    let least = middle.midpoint(1.0).min(1.0);
     // Both ends are tangent to the circle, so its centre lies across the middle
     // of the chord from where the tangents meet. Taken square to the chord, as
     // the way there from the tangents' corner turns with the least rounding.
@@ -41,28 +46,29 @@ pub(super) fn circle_of_span(curve: &NurbsCurve) -> Option<Circle3D> {
     let (a, b, c) = (p0 - centre, p1 - centre, p2 - centre);
     let square = a.dot(a).midpoint(c.dot(c));
     let radius = square.sqrt();
-    let normal = (p1 - p0).cross(p2 - p1).normalize().ok()?;
-    // Half the tolerance for either way off the circle, less what the numbers
-    // read here round by: an arc that hardly bends has a circle too large to
-    // tell. The curve is no farther off the circle's plane than its poles.
-    let size = [centre, p0, p1, p2]
+    let normal = rise.cross(half).normalize().ok()?;
+    // The tolerance, less how far the curve may stand off the circle's plane,
+    // and less what the numbers read here round by: an arc that hardly bends
+    // has a circle too large to tell. The middle pole counts by its weight, as
+    // it lies far away from an arc of nearly half a turn.
+    let size = [(centre, 1.0), (p0, 1.0), (p1, middle), (p2, 1.0)]
         .iter()
-        .flat_map(|p| [p.x().abs(), p.y().abs(), p.z().abs()])
+        .flat_map(|(p, share)| [p.x(), p.y(), p.z()].map(|x| (x * share).abs()))
         .fold(radius, f64::max);
-    let within = 64.0f64.mul_add(-(f64::EPSILON * size), 0.5 * Tolerance::default().linear);
-    let level = [a, b, c].iter().all(|v| v.dot(normal).abs() <= within);
+    let over = |v: Vec3| v.dot(normal).abs();
+    let over = middle.mul_add(over(b), over(a).max(over(c)));
+    let within = 64.0f64.mul_add(-(f64::EPSILON * size), Tolerance::default().linear - over);
     // `(|curve - centre|² - radius²) · weight²` in Bernstein form: nowhere
-    // larger than its largest coefficient, while the weight is nowhere less
-    // than the least of the three.
+    // larger than its largest coefficient.
     let off = [
-        w0 * w0 * (a.dot(a) - square),
-        w0 * w1 * (a.dot(b) - square),
-        (2.0 * w1 * w1 * (b.dot(b) - square) + w0 * w2 * (a.dot(c) - square)) / 3.0,
-        w1 * w2 * (b.dot(c) - square),
-        w2 * w2 * (c.dot(c) - square),
+        a.dot(a) - square,
+        middle * (a.dot(b) - square),
+        (2.0 * middle * middle * (b.dot(b) - square) + (a.dot(c) - square)) / 3.0,
+        middle * (b.dot(c) - square),
+        c.dot(c) - square,
     ];
     let bound = within * radius * least * least;
-    if level && off.iter().all(|value| value.abs() <= bound) {
+    if off.iter().all(|value| value.abs() <= bound) {
         Circle3D::new(centre, normal, radius).ok()
     } else {
         None
@@ -74,7 +80,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use remus_math::vec::{Point3, Vec3};
+    use remus_math::vec::Point3;
 
     /// A quadratic over `turn` radians about `centre`, half as high as wide by
     /// `squash`, with its middle weight and its outer weights scaled.
@@ -192,6 +198,59 @@ mod tests {
             }
         }
         assert!(read > 80, "{read}");
+    }
+
+    /// An arc close to half a turn has a middle pole far away and of little
+    /// weight, and stays a circle's.
+    #[test]
+    fn an_arc_of_nearly_half_a_turn_is_read_as_its_circle() {
+        let knots = || vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let poles = vec![
+            Point3::new(999.800_000_1, 1000.0002, 0.0),
+            Point3::new(1000.0, 1200.0, 0.0),
+            Point3::new(1_000.199_999_9, 1000.0002, 0.0),
+        ];
+        let curve = NurbsCurve::new(2, knots(), poles, vec![1.0, 0.001, 1.0]).unwrap();
+        let circle = circle_of_span(&curve).unwrap();
+        assert!((circle.center() - Point3::new(1000.0, 1000.0, 0.0)).length() < 1e-7);
+        assert!((circle.radius() - 0.2).abs() < 1e-7);
+
+        for weight in [0.3_f64, 1e-2, 1e-3, 1e-4, 2e-6] {
+            for radius in [0.2, 5.0, 300.0] {
+                for place in [0.0, 1e3, -4e4] {
+                    // The same arc run evenly, and ever faster to one end.
+                    for lean in [1.0, 0.05, 30.0] {
+                        let what = format!("weight {weight}, radius {radius}, {place}, {lean}");
+                        let centre = Point3::new(place, 0.5 * place, -place);
+                        let half = weight.acos();
+                        let (sin, cos) = 0.4_f64.sin_cos();
+                        let along = Vec3::new(cos, sin, 0.0);
+                        let up = Vec3::new(-0.6 * sin, 0.6 * cos, 0.8);
+                        let end = along * (radius * half.sin());
+                        let foot = centre + up * (radius * weight);
+                        let poles = vec![foot - end, centre + up * (radius / weight), foot + end];
+                        let weights = vec![1.0, weight * lean, lean * lean];
+                        let curve = NurbsCurve::new(2, knots(), poles, weights).unwrap();
+                        let least = weight * lean / 1.0_f64.max(lean * lean);
+                        let Some(circle) = circle_of_span(&curve) else {
+                            assert!(least <= LEAST_WEIGHT, "{what}");
+                            continue;
+                        };
+                        assert!((circle.center() - centre).length() < 1e-7, "{what}");
+                        assert!((circle.radius() - radius).abs() < 1e-7, "{what}");
+                        assert!(circle.normal().dot(up.cross(along)) > 1.0 - 1e-9, "{what}");
+                    }
+                }
+            }
+        }
+        // Pulled off its circle by 3e-6 in the middle, it is no circle's.
+        let poles = vec![
+            Point3::new(-0.2, 0.0002, 0.0),
+            Point3::new(0.0, 200.0, 0.0),
+            Point3::new(0.2, 0.0002, 0.0),
+        ];
+        let curve = NurbsCurve::new(2, knots(), poles, vec![1.0, 0.001_015, 1.0]).unwrap();
+        assert!(circle_of_span(&curve).is_none());
     }
 
     #[test]
