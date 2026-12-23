@@ -6007,9 +6007,9 @@ pub fn cylinder_cylinder_chamfer(
 ///
 /// Both ends alone leave two arcs, one the rest of the other's turn, and a
 /// contact on the wrong one ends on the same two boundary edges and trims all
-/// the same. A rim's edges may run either way round the axis, so the spine's
-/// middle says which arc is meant. It lies less than half a turn from the
-/// start, on the side the spine runs to, and half as far as the end.
+/// the same. A rim's edges may run either way round the axis, and nearly all
+/// the way, so the angle is followed along the spine, in steps far short of
+/// the half turn at which their direction would be in doubt.
 fn spine_end_angle(
     topo: &Topology,
     spine: &Spine,
@@ -6017,11 +6017,15 @@ fn spine_end_angle(
     u_at: impl Fn(Point3) -> f64,
 ) -> Result<f64, BlendError> {
     use std::f64::consts::{PI, TAU};
-    let to_middle = u_at(spine.evaluate(topo, spine.length() * 0.5)?) - u_start;
-    let to_middle = (to_middle + PI).rem_euclid(TAU) - PI;
-    let about = 2.0f64.mul_add(to_middle, u_start);
-    let u_end = u_at(spine.evaluate(topo, spine.length())?);
-    Ok(u_end + ((about - u_end) / TAU).round() * TAU)
+    const STEPS: u32 = 8;
+    let mut followed = u_start;
+    let mut u = u_start;
+    for step in 1..=STEPS {
+        let station = spine.length() * f64::from(step) / f64::from(STEPS);
+        u = u_at(spine.evaluate(topo, station)?);
+        followed += (u - followed + PI).rem_euclid(TAU) - PI;
+    }
+    Ok(u + ((followed - u) / TAU).round() * TAU)
 }
 
 /// Build a rational quadratic NURBS for an arc on a `Circle3D` from

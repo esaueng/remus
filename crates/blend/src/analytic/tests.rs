@@ -5922,9 +5922,15 @@ fn a_spine_ends_along_its_own_arc() {
     let sweeps = [0.1, 0.5 * PI, 0.9 * PI, 1.1 * PI, 1.5 * PI, 1.9 * PI]
         .map(|sweep| (2.0, sweep))
         .into_iter()
-        .chain([(1e4, 5e-10), (1e4, TAU - 5e-10)]);
+        .chain([(1e4, 5e-10), (1e4, TAU - 5e-10), (1e10, TAU.next_down())]);
     for (radius, sweep) in sweeps {
-        for start in [0.0, 0.7, 3.0, 6.0] {
+        // From any other start the last bit short of a turn is rounded away.
+        let starts: &[f64] = if sweep < TAU - 1e-12 {
+            &[0.0, 0.7, 3.0, 6.0]
+        } else {
+            &[0.0]
+        };
+        for &start in starts {
             for backwards in [false, true] {
                 for pieces in [1, 3] {
                     // An edge runs forward on its own circle, so one that runs
