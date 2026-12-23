@@ -58,14 +58,11 @@ pub(super) fn exact_use(
     // No point of the conic moves further than its major axis per radian.
     let covers = if let Some((first, last)) = declared {
         let (first, last) = (spline.evaluate(first), spline.evaluate(last));
-        // A trim that ends on a break reads the point beyond it.
-        let limits = [first, last].map(|end| conic.unit(end - conic.center, 1.0));
         arc.is(low, high, tolerance / conic.major)
-            && arc.ends_at(limits, tolerance / conic.major)
             && (gaps((first, last)).is_some() || gaps((last, first)).is_some())
     } else {
         // What separates a vertex from the spline at most.
-        let slack = (tolerance - gap - arc.miss - arc.jump) / conic.major;
+        let slack = (tolerance - gap - arc.miss) / conic.major;
         slack >= 0.0 && arc.contains(low, high, slack)
     };
     covers.then_some(exact)
@@ -130,8 +127,7 @@ impl ChartConic {
 
     /// The parameters of this conic `spline` runs over between the declared
     /// trim's ends, or over its whole domain; `None` unless every point of
-    /// it is within `tolerance` of the conic, and it runs one way without a
-    /// jump.
+    /// it is within `tolerance` of the conic, and it runs one way.
     fn arc_of(
         &self,
         spline: &NurbsCurve2D,
@@ -151,9 +147,26 @@ impl ChartConic {
         if !(domain.0 <= low && low < high && high <= domain.1) {
             return None;
         }
-        let homogeneous = |index: usize| self.unit(poles[index] - self.center, weights[index]);
-        let angle = tolerance / self.major;
-        let mut arc: Option<TracedArc> = None;
+        // A knot counted three times may be a break, which STEP allows a
+        // spline to have at its ends only.
+        let ends = [0, knots.len() - 3];
+        let mut runs = knots.windows(3).enumerate();
+        if runs.any(|(at, run)| run[0] >= run[2] && !ends.contains(&at)) {
+            return None;
+        }
+        let homogeneous = |index: usize| {
+            let (offset, weight) = (poles[index] - self.center, weights[index]);
+            // Coordinates in which the conic is the unit circle and a point
+            // of it at `t` is `(cos t, sin t)`.
+            Homogeneous {
+                x: offset.dot(self.cosine) / (self.major * self.major) * weight,
+                y: offset.dot(self.sine) / (self.minor * self.minor) * weight,
+                w: weight,
+            }
+        };
+        let mut start = None;
+        let mut miss = 0.0_f64;
+        let mut run = Run::default();
         for span in 2..poles.len() {
             let (a, b) = (knots[span].max(low), knots[span + 1].min(high));
             if a >= b {
@@ -170,48 +183,22 @@ impl ChartConic {
                 first.toward(second, ratio(span, span + 1, t))
             };
             let piece = [at(a, a), at(a, b), at(b, b)];
-            let miss = conic_miss(&piece)? * self.major;
-            if miss > tolerance {
-                return None;
-            }
+            miss = miss.max(conic_miss(&piece)? * self.major);
+            start.get_or_insert_with(|| piece[0].y.atan2(piece[0].x));
             // A piece of positive weights on the unit circle turns by less
             // than half a turn, and one way if its poles do.
-            let turn = piece[0].turn_to(piece[2]);
-            let back = |turned: f64| turned * turn.signum() < -angle;
-            if back(piece[0].turn_to(piece[1])) || back(piece[1].turn_to(piece[2])) {
-                return None;
-            }
-            let Some(so_far) = &mut arc else {
-                arc = Some(TracedArc {
-                    start: piece[0].y.atan2(piece[0].x),
-                    sweep: turn,
-                    miss,
-                    jump: 0.0,
-                    ends: [piece[0], piece[2]],
-                });
-                continue;
-            };
-            let jump = so_far.ends[1].apart(piece[0]) * self.major;
-            if jump > tolerance || so_far.sweep * turn < 0.0 {
-                return None;
-            }
-            // What the pieces overlap by is not run over twice.
-            so_far.sweep += so_far.ends[1].turn_to(piece[0]) + turn;
-            so_far.miss = so_far.miss.max(miss);
-            so_far.jump = so_far.jump.max(jump);
-            so_far.ends[1] = piece[2];
+            let from = run.at;
+            run.to(from + piece[0].turn_to(piece[1]));
+            run.to(from + piece[0].turn_to(piece[2]));
         }
-        arc.filter(|arc| arc.start.is_finite() && arc.sweep.is_finite())
-    }
-
-    /// A point `offset` from the center, in coordinates in which the conic is
-    /// the unit circle and its point at `t` is `(cos t, sin t)`.
-    fn unit(&self, offset: Vec2, weight: f64) -> Homogeneous {
-        Homogeneous {
-            x: offset.dot(self.cosine) / (self.major * self.major) * weight,
-            y: offset.dot(self.sine) / (self.minor * self.minor) * weight,
-            w: weight,
-        }
+        let arc = TracedArc {
+            start: start?,
+            sweep: run.at,
+            miss,
+        };
+        let one_way = run.fell.min(run.rose) <= tolerance / self.major;
+        (miss <= tolerance && one_way && arc.start.is_finite() && arc.sweep.is_finite())
+            .then_some(arc)
     }
 
     /// The conic from `from` to `to`, two of the edge's parameters.
@@ -240,37 +227,47 @@ impl ChartConic {
 }
 
 /// The parameters a spline covers on its conic, from `start` on.
+#[derive(Clone, Copy)]
 struct TracedArc {
     start: f64,
     sweep: f64,
     /// The spline's greatest distance from the conic.
     miss: f64,
-    /// The greatest distance between two pieces where they join.
-    jump: f64,
-    /// Where its first piece starts and its last one ends.
-    ends: [Homogeneous; 2],
+}
+
+/// How a trace moves along its conic, in the conic's parameter.
+#[derive(Default)]
+struct Run {
+    at: f64,
+    lowest: f64,
+    highest: f64,
+    /// How far it has gone down from its highest place.
+    fell: f64,
+    /// How far it has gone up from its lowest place.
+    rose: f64,
+}
+
+impl Run {
+    fn to(&mut self, at: f64) {
+        self.at = at;
+        self.lowest = self.lowest.min(at);
+        self.highest = self.highest.max(at);
+        self.fell = self.fell.max(self.highest - at);
+        self.rose = self.rose.max(at - self.lowest);
+    }
 }
 
 impl TracedArc {
     /// Whether this is the arc from `low` to `high`, whole turns aside.
-    fn is(&self, low: f64, high: f64, slack: f64) -> bool {
+    fn is(self, low: f64, high: f64, slack: f64) -> bool {
         let from = self.start.min(self.start + self.sweep);
         let apart = (from - low + PI).rem_euclid(TAU) - PI;
         apart.abs() <= slack && (apart + self.sweep.abs() - (high - low)).abs() <= slack
     }
 
-    /// Whether `limits`, which the spline's evaluation gives at its trim's
-    /// ends, are where the arc starts and ends, in either order.
-    fn ends_at(&self, limits: [Homogeneous; 2], slack: f64) -> bool {
-        let [first, last] = self.ends;
-        let near =
-            |a: Homogeneous, b: Homogeneous| first.apart(a) <= slack && last.apart(b) <= slack;
-        near(limits[0], limits[1]) || near(limits[1], limits[0])
-    }
-
     /// Whether the arc from `low` to `high` is part of this one, whole turns
     /// aside.
-    fn contains(&self, low: f64, high: f64, slack: f64) -> bool {
+    fn contains(self, low: f64, high: f64, slack: f64) -> bool {
         let from = self.start.min(self.start + self.sweep);
         let turns = ((low + slack - from) / TAU).floor() * TAU;
         high - low <= TAU + slack
@@ -300,11 +297,6 @@ impl Homogeneous {
     fn polar(self, other: Self) -> f64 {
         self.x
             .mul_add(other.x, self.y.mul_add(other.y, -(self.w * other.w)))
-    }
-
-    /// The distance between the two points.
-    fn apart(self, other: Self) -> f64 {
-        (self.x / self.w - other.x / other.w).hypot(self.y / self.w - other.y / other.w)
     }
 
     fn turn_to(self, other: Self) -> f64 {
