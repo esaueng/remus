@@ -18,6 +18,9 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 pub mod analyze;
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub mod certified;
 pub mod classify;
 pub mod distance;
 pub mod error;
