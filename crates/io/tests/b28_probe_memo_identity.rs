@@ -50,8 +50,13 @@
 //! four more such octants, each with one circle 1e-9 off the sphere's centre
 //! in the file, which the exact polygon declines and the 128-chord trim had
 //! read with its corner cut off. They now meet the same closed form, and an
-//! independent reading of their stored curves (checked below). The probe sits
-//! 1.6e-7 below the converged 50 245.236 12.
+//! independent reading of their stored curves (checked below). It was
+//! re-recorded again (50 245.228 189 240 92 before, 3.8e-4 lower) when torus
+//! faces with a fitted trim began reading their own boundary: the holder has
+//! four, each with one spline up to 4.9e-4 off its torus, and they now meet an
+//! independent reading of their stored curves to 4e-10 (checked below). Every
+//! other face's term is unchanged. The probe sits 1.7e-7 below the converged
+//! 50 245.236 12.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -78,7 +83,7 @@ const FIXTURES: [(&str, &str, usize, f64); 4] = [
         "hammer holder",
         include_str!("data/shapr3d_hammer_holder.step"),
         160,
-        50_245.228_189_240_92,
+        50_245.227_810_114_34,
     ),
     (
         "bored plate",
@@ -153,6 +158,80 @@ fn fitted_sphere_faces(topo: &Topology, solid: SolidId) -> Vec<(f64, f64)> {
         let (angle, area) = (b + (b - a) / 3.0, v + (v - u) * (1.0 / 3.0));
         let r = sphere.radius();
         let volume = (r * angle + (sphere.center() - origin).dot(area)) * r * r / 3.0;
+        let sign = if face.is_reversed() { -1.0 } else { 1.0 };
+        out.push((term.volume, sign * volume));
+    }
+    out
+}
+
+/// The torus faces of `solid` read on their own boundary, each with the term
+/// the probe sums about the origin and the same term from the stored curves
+/// alone: Green's theorem in the torus's two angles, columns round the tube
+/// summed by Gauss points and the loop by the trapezoidal rule over dense
+/// points at their feet, extrapolated. One loop that winds neither way.
+fn fitted_torus_faces(topo: &Topology, solid: SolidId) -> Vec<(f64, f64)> {
+    use std::f64::consts::TAU;
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let mut out = Vec::new();
+    for id in solid_faces(topo, solid).expect("faces") {
+        let face = topo.face(id).unwrap();
+        let FaceSurface::Torus(torus) = face.surface() else {
+            continue;
+        };
+        let term = integrate_face_volume_about_memoized(topo, id, 5, origin).unwrap();
+        if term.fitted_boundary.is_none() {
+            continue;
+        }
+        assert!(face.inner_wires().is_empty(), "one loop each on this body");
+        let (major, minor) = (torus.major_radius(), torus.minor_radius());
+        let from = torus.center() - origin;
+        let density = |u: f64, v: f64| {
+            let radial = torus.x_axis() * u.cos() + torus.y_axis() * u.sin();
+            let normal = radial * v.cos() + torus.z_axis() * v.sin();
+            let across = minor.mul_add(v.cos(), major);
+            let from_axis = radial * major + normal * minor;
+            (from + from_axis).dot(normal) * minor * across / 3.0
+        };
+        let column = |u: f64, low: f64, high: f64| {
+            let (middle, half) = (f64::midpoint(low, high), 0.5 * (high - low));
+            remus_math::quadrature::gauss_legendre_points(12)
+                .iter()
+                .map(|q| q.w * half * density(u, half.mul_add(q.x, middle)))
+                .sum::<f64>()
+        };
+        let read = |count: u32| {
+            let mut points: Vec<(f64, f64)> = Vec::new();
+            for oe in topo.wire(face.outer_wire()).unwrap().edges() {
+                let edge = topo.edge(oe.edge()).unwrap();
+                let [p, q] = [edge.start(), edge.end()].map(|v| topo.vertex(v).unwrap().point());
+                let (a, b) = edge.strict_domain().unwrap();
+                for i in 0..=count {
+                    let i = if oe.is_forward() { i } else { count - i };
+                    let t = a + (b - a) * f64::from(i) / f64::from(count);
+                    let at = edge.curve().evaluate_with_endpoints(t, p, q) - torus.center();
+                    let (x, y) = (at.dot(torus.x_axis()), at.dot(torus.y_axis()));
+                    let (mut u, mut v) =
+                        (y.atan2(x), at.dot(torus.z_axis()).atan2(x.hypot(y) - major));
+                    if let Some(&(before, beside)) = points.last() {
+                        u += ((before - u) / TAU).round() * TAU;
+                        v += ((beside - v) / TAU).round() * TAU;
+                    }
+                    points.push((u, v));
+                }
+            }
+            let (first, last) = (points[0], points[points.len() - 1]);
+            assert!((first.0 - last.0).hypot(first.1 - last.1) < 1e-3, "closed");
+            let next = points.iter().cycle().skip(1);
+            -points
+                .iter()
+                .zip(next)
+                .map(|(&(u, v), &(to, up))| {
+                    (to - u) * 0.5 * (column(u, first.1, v) + column(to, first.1, up))
+                })
+                .sum::<f64>()
+        };
+        let (coarse, fine) = (read(1024), read(2048));
+        let volume = fine + (fine - coarse) / 3.0;
         let sign = if face.is_reversed() { -1.0 } else { 1.0 };
         out.push((term.volume, sign * volume));
     }
@@ -245,6 +324,20 @@ fn b28_probes_are_identical_with_the_face_cache() {
         }
         assert_eq!(
             spheres.len(),
+            usize::from(label == "hammer holder") * 4,
+            "{label}"
+        );
+
+        // Its four blends with a spline trim.
+        let tori = fitted_torus_faces(&topo, solid);
+        for (kernel, oracle) in &tori {
+            assert!(
+                (kernel - oracle).abs() <= 1e-9,
+                "{label}: {kernel} vs oracle {oracle}"
+            );
+        }
+        assert_eq!(
+            tori.len(),
             usize::from(label == "hammer holder") * 4,
             "{label}"
         );

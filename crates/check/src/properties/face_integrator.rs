@@ -141,7 +141,8 @@ struct IntegrationRule<'a> {
     cone_apex: Option<Point3>,
     /// Where a fixed-rule path that collects the vector area records the
     /// certificate of a reading it took on a fitted boundary
-    /// (`cylinder_green`, `cone_green`, `torus_green`), or on a planar face's chord polygon.
+    /// (`cylinder_green`, `cone_green`, `sphere_green`, `torus_green`), or on
+    /// a planar face's chord polygon.
     boundary: Option<&'a Cell<Option<ReadingCertificate>>>,
 }
 
@@ -894,14 +895,16 @@ pub fn integrate_face_area(
     Ok(integrate_face_impl(true, topo, face_id, rule)?.area)
 }
 
-/// Whether `face` is a cylinder or cone face with a fitted (NURBS) trim, or a
-/// sphere face with a trim read at its projection: the faces whose moment
+/// Whether `face` is a cylinder or cone face with a fitted (NURBS) trim, a
+/// sphere face with a trim read at its projection, or a ring-torus face with
+/// a trim that is neither a parallel nor a meridian: the faces whose moment
 /// readings take their boundary (`cylinder_green`, `cone_green`,
-/// `sphere_green`) with a certificate, where a sampled reading chords the trim.
+/// `sphere_green`, `torus_green`) with a certificate, where a sampled reading
+/// chords the trim.
 /// Unreadable wires and edges answer `false`; the integrator reports them.
 pub(crate) fn has_fitted_curved_trim(face: &Face, topo: &Topology) -> bool {
-    if matches!(face.surface(), FaceSurface::Torus(_)) {
-        return torus_green::has_oval_trim(topo, face);
+    if let FaceSurface::Torus(torus) = face.surface() {
+        return torus_green::has_curved_trim(topo, face, torus);
     }
     if let FaceSurface::Sphere(sphere) = face.surface() {
         return sphere_green::has_fitted_trim(topo, face, sphere);
@@ -1223,6 +1226,12 @@ fn integrate_face_impl(
                 {
                     return Ok(exact);
                 }
+            }
+            if let FaceSurface::Torus(torus) = face.surface()
+                && !area_only
+                && let Some(exact) = torus_boundary_reading(topo, face_id, torus, rule, false)?
+            {
+                return Ok(exact);
             }
             // A full-turn cylinder band whose rims arrive in many arcs (a
             // collar beside flush gear teeth, its rim split at every tip)
@@ -1702,61 +1711,12 @@ fn integrate_face_impl(
             )
         }
         FaceSurface::Torus(s) => {
-            if let Some(band) = integrate_torus_tube_band(area_only, topo, face_id, s, rule, sign)?
-            {
-                return Ok(band);
-            }
-            // Check the disk selected by the ordinary trim reader. Its
-            // default grid suffices as a region check when the boundary
-            // integral agrees. Otherwise keep the original fine-grid path.
-            // Compare about the torus's centre: a far reference multiplies
-            // the grid's vector-area error into its volume.
             if !area_only
-                && rule.requested_refinement().is_none()
-                && torus_green::has_oval_trim(topo, face)
-                && let Some(torus_green::TorusReading { reading, central }) =
-                    torus_green::integrate(topo, face, s, rule, sign)?
-                && let Ok(sampled) = integrate_torus_trim(
-                    false,
-                    topo,
-                    face_id,
-                    s,
-                    IntegrationRule {
-                        reference: s.center(),
-                        ..rule
-                    },
-                    sign,
-                    None,
-                )
-                && reads_sampled_region(&central, &sampled)
+                && let Some(reading) = torus_boundary_reading(topo, face_id, s, rule, true)?
             {
-                rule.record_boundary_reading(reading.flux, reading.fitted);
-                return Ok(reading.contribution);
+                return Ok(reading);
             }
-            // The finest level of trim samples the point budget allows, down
-            // to the default reading (see [`torus_trim_samples`]).
-            let mut level = torus_finest_level(topo, face)?;
-            loop {
-                let loops = torus_trim_samples(topo, face, level)?;
-                if level > TRIM_SAMPLES && loops.is_none() {
-                    level /= 2;
-                    continue;
-                }
-                match integrate_torus_trim(
-                    area_only,
-                    topo,
-                    face_id,
-                    s,
-                    rule,
-                    sign,
-                    loops.as_deref(),
-                ) {
-                    Err(error) if level > TRIM_SAMPLES && is_trim_budget_error(&error) => {
-                        level /= 2;
-                    }
-                    result => return result,
-                }
-            }
+            integrate_torus_sampled(area_only, topo, face_id, s, rule, sign)
         }
         FaceSurface::Nurbs(s) => {
             let rule = IntegrationRule {
@@ -2947,6 +2907,96 @@ fn torus_wire_winds_a_period(
     Ok(du.abs() > PI || dv.abs() > PI)
 }
 
+/// Integrate a torus face over its sampled trim: a band between two rims
+/// slice by slice, anything else in the chart.
+fn integrate_torus_sampled(
+    area_only: bool,
+    topo: &Topology,
+    face_id: FaceId,
+    s: &remus_math::surfaces::ToroidalSurface,
+    rule: IntegrationRule<'_>,
+    sign: f64,
+) -> Result<FaceContribution, CheckError> {
+    if let Some(band) = integrate_torus_tube_band(area_only, topo, face_id, s, rule, sign)? {
+        return Ok(band);
+    }
+    let face = topo.face(face_id)?;
+    // The finest level of trim samples the point budget allows, down
+    // to the default reading (see [`torus_trim_samples`]).
+    let mut level = torus_finest_level(topo, face)?;
+    loop {
+        let loops = torus_trim_samples(topo, face, level)?;
+        if level > TRIM_SAMPLES && loops.is_none() {
+            level /= 2;
+            continue;
+        }
+        match integrate_torus_trim(area_only, topo, face_id, s, rule, sign, loops.as_deref()) {
+            Err(error) if level > TRIM_SAMPLES && is_trim_budget_error(&error) => {
+                level /= 2;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// The torus face's reading on its own boundary when it qualifies (see
+/// `torus_green`). It must agree with the sampled reading to the sampling
+/// error, and answers alone only where that path refuses the face or, with
+/// `sampled` unset, is past its point budget. Explicit refinement requests
+/// keep the quadrature they ask for.
+fn torus_boundary_reading(
+    topo: &Topology,
+    face_id: FaceId,
+    s: &remus_math::surfaces::ToroidalSurface,
+    rule: IntegrationRule<'_>,
+    sampled: bool,
+) -> Result<Option<FaceContribution>, CheckError> {
+    let face = topo.face(face_id)?;
+    if rule.requested_refinement().is_some() {
+        return Ok(None);
+    }
+    let Some(boundary) = torus_green::Boundary::read(topo, face, s, rule.reference)? else {
+        return Ok(None);
+    };
+    let sign = if face.is_reversed() { -1.0 } else { 1.0 };
+    let reading = if sampled {
+        // Compare about the torus's centre: a far reference multiplies the
+        // grid's vector-area error into its volume. The default outline
+        // suffices as a region check where the two agree; the finest decides
+        // where they do not.
+        let central = IntegrationRule {
+            reference: s.center(),
+            flux: None,
+            boundary: None,
+            ..rule
+        };
+        let coarse = match integrate_torus_tube_band(false, topo, face_id, s, central, sign) {
+            Ok(None) => integrate_torus_trim(false, topo, face_id, s, central, sign, None),
+            Ok(Some(band)) => Ok(band),
+            Err(error) => Err(error),
+        };
+        let against = |sampled: &FaceContribution| {
+            boundary.reading(
+                sign,
+                Some(&|exact: &FaceContribution| reads_sampled_region(exact, sampled)),
+            )
+        };
+        match coarse {
+            Ok(sampled) => against(&sampled).or_else(|| {
+                let fine = integrate_torus_sampled(false, topo, face_id, s, central, sign).ok()?;
+                against(&fine)
+            }),
+            Err(_) => boundary.reading(sign, None),
+        }
+    } else {
+        boundary.reading(sign, None)
+    };
+    Ok(reading.map(|reading| {
+        rule.record_boundary_reading(reading.flux, reading.fitted);
+        reading.contribution
+    }))
+}
+
 /// Integrate a torus face that is not a whole tube band, reading each trim
 /// loop with the closed samples `loops` gives it, [`TRIM_SAMPLES`] for every
 /// loop when it is `None`.
@@ -3491,24 +3541,25 @@ pub fn integrate_torus_band_face_about(
     let FaceSurface::Torus(torus) = face.surface() else {
         return Ok(None);
     };
-    integrate_torus_tube_band(
-        false,
-        topo,
-        face_id,
-        torus,
-        IntegrationRule {
-            order: gauss_order,
-            adaptive: None,
-            knots: None,
-            reference,
-            moments: MomentRequest::Full,
-            ruled_guard: false,
-            flux: None,
-            cone_apex: None,
-            boundary: None,
-        },
-        if face.is_reversed() { -1.0 } else { 1.0 },
-    )
+    let rule = IntegrationRule {
+        order: gauss_order,
+        adaptive: None,
+        knots: None,
+        reference,
+        moments: MomentRequest::Full,
+        ruled_guard: false,
+        flux: None,
+        cone_apex: None,
+        boundary: None,
+    };
+    let sign = if face.is_reversed() { -1.0 } else { 1.0 };
+    let Some(band) = integrate_torus_tube_band(false, topo, face_id, torus, rule, sign)? else {
+        return Ok(None);
+    };
+    // The reading `integrate_face` takes of the same face.
+    Ok(Some(
+        torus_boundary_reading(topo, face_id, torus, rule, true)?.unwrap_or(band),
+    ))
 }
 
 /// Integrate between two rims that each wrap one torus angle once, using their

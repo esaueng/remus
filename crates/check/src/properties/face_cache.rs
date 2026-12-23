@@ -229,7 +229,7 @@ pub struct FaceVolumeTerm {
     /// translation changes it.
     pub vector_area: Option<Vec3>,
     /// The certificate of a reading taken on the face's fitted boundary (a
-    /// cylinder, cone or sphere face with a fitted trim), `None` for every
+    /// cylinder, cone, sphere or torus face with a fitted trim), `None` for every
     /// other reading. A qualifying caller checks this reading's convergence and
     /// closure against it instead of an order comparison.
     pub fitted_boundary: Option<FittedBoundaryReading>,
@@ -258,7 +258,7 @@ struct Value {
     /// The chord-polygon bound of a planar face read by its polygon.
     planar_fan: Option<PlanarFanBound>,
     /// Whether the integrator's choice of path turns on the reference (a
-    /// cylinder, cone or sphere face with a fitted trim), or its reading on decisions
+    /// cylinder, cone, sphere or torus face with a fitted trim), or its reading on decisions
     /// against an apex (every cone face; see the module docs): such an entry
     /// answers only a request about its own reference, from identical
     /// content.

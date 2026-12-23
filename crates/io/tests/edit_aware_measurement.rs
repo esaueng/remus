@@ -64,8 +64,8 @@ fn plus_x_face(topo: &Topology, solid: SolidId) -> FaceId {
 }
 
 /// The faces `solid_volume` reads at the projection of their trims onto the
-/// carrier: cylinder and cone faces with a fitted (NURBS) trim, and sphere
-/// faces with a circle that lies off the sphere. The face cache serves such a
+/// carrier: cylinder, cone and torus faces with a fitted (NURBS) trim, and
+/// sphere faces with a circle that lies off the sphere. The face cache serves such a
 /// reading only about the reference it was taken about (whether the
 /// boundary reading is taken turns on it), so an edit integrates them
 /// afresh, and the volume's convergence check takes no order-3 term for
@@ -75,7 +75,10 @@ fn fitted_faces(topo: &Topology, solid: SolidId) -> u64 {
     for face in solid_faces(topo, solid).unwrap() {
         let data = topo.face(face).unwrap();
         let projected = |curve: &EdgeCurve| match (data.surface(), curve) {
-            (FaceSurface::Cylinder(_) | FaceSurface::Cone(_), EdgeCurve::NurbsCurve(_)) => true,
+            (
+                FaceSurface::Cylinder(_) | FaceSurface::Cone(_) | FaceSurface::Torus(_),
+                EdgeCurve::NurbsCurve(_),
+            ) => true,
             (FaceSurface::Sphere(s), EdgeCurve::Circle(c)) => {
                 (c.center() - s.center()).cross(c.normal()).length() > 1e-10
             }
@@ -131,8 +134,9 @@ fn hammer_move_reads_its_unchanged_faces_and_measures_its_volume_once() {
     // 24 integrations once its 8 fitted cylinder and cone faces were read on
     // their boundary. Its 4 sphere octants with a circle 1e-9 off the
     // sphere are read so too since #2938, which takes their 4 order-3 terms
-    // away from the count of hits below.
-    assert_eq!(fitted, 12);
+    // away from the count of hits below, and its 4 torus blends with a spline
+    // trim likewise since they are read on their boundary.
+    assert_eq!(fitted, 16);
     assert!(
         integrated <= 20 + 2 * fitted,
         "the move integrated {integrated} faces afresh"
@@ -178,7 +182,8 @@ fn hammer_move_reads_its_unchanged_faces_and_measures_its_volume_once() {
         2 * faces + curved - fitted - fresh_terms,
         "the probe and the volume each read every face, and the convergence \
          guard each curved face but the fitted ones (8 cylinder and cone faces \
-         and, since #2938, 4 sphere octants) once more"
+         and, since #2938, 4 sphere octants; since then 4 torus blends too) \
+         once more"
     );
     assert_eq!(read.to_bits(), signed.abs().to_bits());
     assert_eq!(

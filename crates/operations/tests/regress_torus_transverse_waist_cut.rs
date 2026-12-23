@@ -24,6 +24,9 @@
 //! elsewhere; at two azimuths the boolean splits the section at its waist,
 //! kept as an ignored repro.
 //!
+//! Such a face is now read on its own boundary, which leaves the bodies
+//! within `1e-7` of the closed forms; the sampled reading is its region check.
+//!
 //! Every reading is held to an independent closed form: the tube beyond the
 //! plane `x = c` is sliced across the axis, each slice an annulus between
 //! the radii `R ± √(r² − z²)` cut by the line `x = c`, whose area and first
@@ -54,11 +57,12 @@ use remus_topology::face::{Face, FaceId, FaceSurface};
 const MAJOR: f64 = 6.0;
 const MINOR: f64 = 2.0;
 
-/// Before the fix the volume readings were off by `1.5e-3` to `2.1e-2`.
-const VOLUME_TOLERANCE: f64 = 5e-4;
+/// Before the fix the volume readings were off by `1.5e-3` to `2.1e-2`, and
+/// by up to `5e-4` while the faces were read on their samples.
+const VOLUME_TOLERANCE: f64 = 1e-7;
 
 /// The first moments must agree within this (before the fix: up to `0.24`).
-const MOMENT_TOLERANCE: f64 = 5e-3;
+const MOMENT_TOLERANCE: f64 = 1e-6;
 
 /// Area and `x` first moment of the part of the disc of radius `rho` about
 /// the origin with `x > c`.
