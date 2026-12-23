@@ -312,9 +312,14 @@ fn halves(curve: &NurbsCurve) -> Result<[NurbsCurve; 2], OperationsError> {
 /// The rational Bézier pieces of `curve`, in order.
 fn beziers(curve: &NurbsCurve) -> Result<Vec<NurbsCurve>, OperationsError> {
     let (low, high) = curve.domain();
-    let mut breaks = vec![low];
-    breaks.extend(curve.knots().iter().filter(|&&k| low < k && k < high));
-    breaks.push(high);
+    spans(curve, low, high)
+}
+
+/// The rational Bézier pieces of `curve` over `[a, b]`, in order.
+fn spans(curve: &NurbsCurve, a: f64, b: f64) -> Result<Vec<NurbsCurve>, OperationsError> {
+    let mut breaks = vec![a];
+    breaks.extend(curve.knots().iter().filter(|&&k| a < k && k < b));
+    breaks.push(b);
     breaks.dedup();
     breaks.windows(2).map(|w| part(curve, w[0], w[1])).collect()
 }
@@ -377,22 +382,30 @@ fn smooth_pieces(curve: &NurbsCurve, a: f64, b: f64) -> Result<Vec<NurbsCurve>, 
 }
 
 /// Whether `edge` is a spline that runs one straight segment between its ends:
-/// every pole of the stretch it takes lies on the chord, within the rounding
-/// of their coordinates. Its weights and parameter only say how fast it runs
-/// there, so it sweeps what the line between its corners does.
+/// every pole of the stretch it takes lies on the chord, each no nearer its
+/// start than the one before, within the rounding of their coordinates. Its
+/// weights and parameter only say how fast it runs there, so it sweeps what
+/// the line between its corners does. One that turns back on the way does
+/// not, and neither does one whose spans cannot be told apart.
 pub(super) fn straight(edge: &Edge) -> Result<bool, OperationsError> {
     Ok(straight_run(edge)?.is_some())
 }
 
-/// The stretch of a [`straight`] spline its edge takes.
-fn straight_run(edge: &Edge) -> Result<Option<NurbsCurve>, OperationsError> {
+/// The spans of a [`straight`] spline between its knots. Each is read in its
+/// own knots, as another's length in the parameter says nothing of it.
+fn straight_run(edge: &Edge) -> Result<Option<Vec<NurbsCurve>>, OperationsError> {
     let EdgeCurve::NurbsCurve(curve) = edge.curve() else {
         return Ok(None);
     };
     curve.validate()?;
     let (a, b) = crate::authoritative_edge_domain(edge, "revolve meridian")?;
-    let run = part(curve, a.min(b), a.max(b))?;
-    let points = run.control_points();
+    let Ok(spans) = spans(curve, a.min(b), a.max(b)) else {
+        return Ok(None);
+    };
+    let points: Vec<Point3> = spans
+        .iter()
+        .flat_map(|span| span.control_points().iter().copied())
+        .collect();
     let lin = Tolerance::new().linear;
     let first = points[0];
     let chord = points[points.len() - 1] - first;
@@ -401,13 +414,17 @@ fn straight_run(edge: &Edge) -> Result<Option<NurbsCurve>, OperationsError> {
         return Ok(None);
     }
     let along = chord * (1.0 / length);
-    let rounding = (16.0 * f64::EPSILON * (super::largest_coordinate(points) + length)).min(lin);
-    let on_chord = points.iter().all(|&p| {
+    let rounding = (16.0 * f64::EPSILON * (super::largest_coordinate(&points) + length)).min(lin);
+    let mut farthest = 0.0_f64;
+    for p in points {
         let off = p - first;
         let at = off.dot(along);
-        (-rounding..=length + rounding).contains(&at) && (off - along * at).length() <= rounding
-    });
-    Ok(on_chord.then_some(run))
+        if at < farthest - rounding || (off - along * at).length() > rounding {
+            return Ok(None);
+        }
+        farthest = farthest.max(at);
+    }
+    Ok((farthest <= length + rounding).then_some(spans))
 }
 
 /// The use of a [`straight`] spline's edge that its ruled wall meets, or
@@ -422,8 +439,10 @@ pub(super) fn evened(
     let Some(run) = straight_run(edge)? else {
         return Ok(None);
     };
-    let weights = run.weights();
-    if weights.len() == 2 && weights.iter().all(|w| w.to_bits() == weights[0].to_bits()) {
+    if let [span] = run.as_slice()
+        && let &[from, to] = span.weights()
+        && from.to_bits() == to.to_bits()
+    {
         return Ok(Some(use_));
     }
     let ends = [edge.start(), edge.end()];
@@ -458,49 +477,42 @@ impl SignedArea {
     }
 }
 
-/// A Bézier stretch of a spline in the plane of its loop, and how far the area
-/// between it and its chord can be from none.
+/// A Bézier stretch of a spline in the plane of its loop, and twice the area
+/// between it and its chord.
 struct Stretch {
     curve: NurbsCurve,
     /// Where the edge it is a stretch of begins, and which way that runs.
     from: Point3,
     sign: f64,
-    slack: f64,
+    bulge: Bulge,
     /// Length of its control polygon, which its own is no longer than.
     length: f64,
 }
 
+/// Twice the area between a Bézier curve and its chord.
+#[derive(Clone, Copy)]
+struct Bulge {
+    value: f64,
+    /// How far from it the true one can be.
+    slack: f64,
+    /// What it may have lost to rounding.
+    rounding: f64,
+}
+
 impl Stretch {
     fn new(curve: NurbsCurve, from: Point3, sign: f64) -> Self {
+        let (hull, series) = (hull_bulge(&curve), series_bulge(&curve));
+        let bulge = match series {
+            Some(b) if b.slack + b.rounding < hull.slack => b,
+            Some(_) | None => hull,
+        };
         let points = curve.control_points();
-        let (first, last) = (points[0], points[points.len() - 1]);
-        // A closed one is measured from a line through its end instead.
-        let far = points.iter().fold(last - first, |far, &p| {
-            let to = p - first;
-            if last == first && to.length() > far.length() {
-                to
-            } else {
-                far
-            }
-        });
-        // Weights are positive: the curve lies in the hull of its poles, and
-        // crosses a line no more often than their polygon does. So it is no
-        // higher over the chord than they are, and runs no longer along it.
-        let (mut high, mut run) = (0.0_f64, 0.0);
-        if let Ok(along) = far.normalize() {
-            for p in points {
-                high = high.max(cross(along, *p - first).abs());
-            }
-            for w in points.windows(2) {
-                run += along.dot(w[1] - w[0]).abs();
-            }
-        }
         let length = points.windows(2).map(|w| (w[1] - w[0]).length()).sum();
         Self {
-            slack: high * run,
             curve,
             from,
             sign,
+            bulge,
             length,
         }
     }
@@ -508,7 +520,150 @@ impl Stretch {
     /// Twice the area its chord sweeps about the start of its edge.
     fn chord(&self) -> f64 {
         let points = self.curve.control_points();
-        self.sign * cross(points[0] - self.from, points[points.len() - 1] - self.from)
+        let run = points[points.len() - 1] - points[0];
+        self.sign * cross(points[0] - self.from, run)
+    }
+}
+
+/// None, and how far from that it can be. Weights are positive: the curve lies
+/// in the hull of its poles, and crosses a line no more often than their
+/// polygon does. So it is no higher over the chord than they are, and runs no
+/// longer along it.
+fn hull_bulge(curve: &NurbsCurve) -> Bulge {
+    let points = curve.control_points();
+    let (first, last) = (points[0], points[points.len() - 1]);
+    // A closed one is measured from a line through its end instead.
+    let far = points.iter().fold(last - first, |far, &p| {
+        let to = p - first;
+        if last == first && to.length() > far.length() {
+            to
+        } else {
+            far
+        }
+    });
+    let (mut high, mut run) = (0.0_f64, 0.0);
+    if let Ok(along) = far.normalize() {
+        for p in points {
+            high = high.max(cross(along, *p - first).abs());
+        }
+        for w in points.windows(2) {
+            run += along.dot(w[1] - w[0]).abs();
+        }
+    }
+    Bulge {
+        value: 0.0,
+        slack: 2.0 * high * run,
+        rounding: 0.0,
+    }
+}
+
+/// Terms kept of the series in [`series_bulge`].
+const TERMS: usize = 6;
+
+/// It in closed form, where the weights are near enough each other to say.
+///
+/// With `(X, Y) / W` the curve about its start it is `∫ (X Y' − Y X') / W²`,
+/// the quotient's own derivative falling out. All but `W` are polynomials,
+/// whose integral over `[0, 1]` is the mean of their Bernstein coefficients.
+/// `W` is a constant times `1 + δ`, where `δ` is within the `d < 1` its own
+/// coefficients are, and `1 / (1 + δ)² = Σ (k + 1) (−δ)^k`. What is left out
+/// after `K` terms comes to at most `Σ_{k ≥ K} (k + 1) d^k` of the mean of the
+/// numerator's size. Equal weights leave nothing out.
+fn series_bulge(curve: &NurbsCurve) -> Option<Bulge> {
+    let p = curve.degree();
+    let weights = curve.weights();
+    let (low, high) = weights
+        .iter()
+        .fold((f64::INFINITY, 0.0_f64), |(a, b), &w| (a.min(w), b.max(w)));
+    let middle = low / 2.0 + high / 2.0;
+    let spread = (high - low) / 2.0 / middle;
+    // Binomials of the degrees met here stay well inside what a float holds.
+    if p > 24 || !spread.is_finite() || spread > 0.5 {
+        return None;
+    }
+    let first = curve.control_points()[0];
+    let along = |of: &dyn Fn(Vec3) -> f64| -> Vec<f64> {
+        let poles = curve.control_points().iter().zip(weights);
+        poles.map(|(&q, w)| of(q - first) * (w / middle)).collect()
+    };
+    let (x, y) = (along(&|v| v.x()), along(&|v| v.y()));
+    #[allow(clippy::cast_precision_loss)]
+    let degree = p as f64;
+    let slope = |c: &[f64]| -> Vec<f64> { c.windows(2).map(|w| degree * (w[1] - w[0])).collect() };
+    let size = |c: &[f64]| -> Vec<f64> { c.iter().map(|v| v.abs()).collect() };
+    #[allow(clippy::cast_precision_loss)]
+    let mean = |c: &[f64]| c.iter().sum::<f64>() / c.len() as f64;
+    let (dx, dy) = (slope(&x), slope(&y));
+    let (one, other) = (product(&x, &dy), product(&y, &dx));
+    let swept: Vec<f64> = one.iter().zip(&other).map(|(a, b)| a - b).collect();
+    let terms = mean(&product(&size(&x), &size(&dy))) + mean(&product(&size(&y), &size(&dx)));
+
+    let mut value = mean(&swept);
+    let slack = if spread > 0.0 {
+        let off: Vec<f64> = weights.iter().map(|w| (w - middle) / middle).collect();
+        let mut term = swept.clone();
+        let (mut factor, mut power) = (1.0, 1.0);
+        for _ in 1..TERMS {
+            term = product(&term, &off).iter().map(|v| -v).collect();
+            factor += 1.0;
+            power *= spread;
+            value += factor * mean(&term);
+        }
+        power *= spread;
+        let left = factor.mul_add(1.0 - spread, 1.0);
+        power * left / (1.0 - spread).powi(2) * mean(&size(&swept))
+    } else {
+        0.0
+    };
+    Some(Bulge {
+        value,
+        slack,
+        rounding: 32.0 * f64::EPSILON * degree * terms / (1.0 - spread).powi(2),
+    })
+}
+
+/// Bernstein coefficients of the product of two polynomials given by theirs.
+fn product(a: &[f64], b: &[f64]) -> Vec<f64> {
+    let row = |n: usize| -> Vec<f64> {
+        let mut row = vec![1.0_f64; n];
+        for k in 1..n {
+            #[allow(clippy::cast_precision_loss)]
+            let step = (n - k) as f64 / k as f64;
+            row[k] = row[k - 1] * step;
+        }
+        row
+    };
+    let (over_a, over_b) = (row(a.len()), row(b.len()));
+    let mut out = vec![0.0; a.len() + b.len() - 1];
+    for (i, (p, m)) in a.iter().zip(&over_a).enumerate() {
+        for (j, (q, n)) in b.iter().zip(&over_b).enumerate() {
+            out[i + j] += (p * m) * (q * n);
+        }
+    }
+    let over = row(out.len());
+    out.iter().zip(over).map(|(c, n)| c / n).collect()
+}
+
+/// A sum of many terms that keeps what each addition drops.
+#[derive(Clone, Copy, Default)]
+struct Sum {
+    value: f64,
+    dropped: f64,
+}
+
+impl Sum {
+    fn add(&mut self, term: f64) {
+        let next = self.value + term;
+        self.dropped += if self.value.abs() >= term.abs() {
+            (self.value - next) + term
+        } else {
+            (term - next) + self.value
+        };
+        self.value = next;
+    }
+
+    fn total(self) -> f64 {
+        self.value + self.dropped
     }
 }
 
@@ -544,10 +699,10 @@ fn past_sine(x: f64, hyperbolic: bool) -> f64 {
 /// changes nothing but the coordinates it is stored with, and how far a
 /// corner is off the plane does not count. Its area is that of the polygon of
 /// its corners, and between each curve and its chord. A conic's is a closed
-/// form. A spline's lies between bounds its poles give, and the spline is cut,
-/// where they are widest, until they leave the sign of the whole in no doubt.
-/// What is left is rounding, which is bounded too, so an unresolved sign is
-/// that of an area lost in it.
+/// form, and so is a spline's of even weights. Any other spline's lies between
+/// bounds, and it is cut, where they are widest, until they leave the sign of
+/// the whole in no doubt. What is left is rounding, which is bounded too, so
+/// an unresolved sign is that of an area lost in it.
 pub(super) fn signed_area(
     topo: &Topology,
     uses: &[OrientedEdge],
@@ -581,18 +736,17 @@ pub(super) fn signed_area(
 
     let origin = Point3::new(0.0, 0.0, 0.0);
     // Twice the area, and what of it is in doubt.
-    let (mut twice, mut doubt) = (0.0, 0.0);
-    let (mut reach, mut length, mut steps) = (0.0_f64, 0.0, 0.0);
+    let (mut twice, mut doubt) = (Sum::default(), 0.0);
+    let (mut reach, mut length) = (0.0_f64, 0.0);
     let mut open = Vec::new();
     for use_ in uses {
         let edge = topo.edge(use_.edge())?;
         let start = laid(topo.vertex(edge.start())?.point());
         let end = laid(topo.vertex(edge.end())?.point());
         let sign = if use_.is_forward() { 1.0 } else { -1.0 };
-        twice += sign * cross(start - origin, end - origin);
+        twice.add(sign * cross(start - origin, end - start));
         reach = reach.max((start - origin).length());
         length += (end - start).length();
-        steps += 1.0;
         let (x, y, scale, hyperbolic) = match edge.curve() {
             EdgeCurve::Line => continue,
             EdgeCurve::Circle(c) => (c.u_axis(), c.v_axis(), c.radius() * c.radius(), false),
@@ -608,7 +762,7 @@ pub(super) fn signed_area(
                 let (a, b) = crate::authoritative_edge_domain(edge, "revolve meridian")?;
                 let handed = sign * p.axis_dir().cross(p.u_axis()).dot(normal);
                 let (run, scale) = (b - a, handed / (12.0 * p.focal_length()));
-                twice -= scale * run * run * run;
+                twice.add(-scale * run * run * run);
                 let shift = (a.abs() + b.abs()).max(run.abs());
                 doubt += 16.0 * f64::EPSILON * scale.abs() * run * run * shift;
                 continue;
@@ -625,23 +779,16 @@ pub(super) fn signed_area(
                     poles,
                     curve.weights().to_vec(),
                 )?;
-                let mut breaks = vec![a];
-                breaks.extend(curve.knots().iter().filter(|&&k| a < k && k < b));
-                breaks.push(b);
-                breaks.dedup();
-                let mut from = None;
-                for w in breaks.windows(2) {
-                    let piece = part(&curve, w[0], w[1])?;
-                    let from = *from.get_or_insert_with(|| piece.control_points()[0]);
-                    open.push(Stretch::new(piece, from, sign));
-                }
+                let pieces = spans(&curve, a, b)?;
+                let from = pieces[0].control_points()[0];
+                open.extend(pieces.into_iter().map(|p| Stretch::new(p, from, sign)));
                 continue;
             }
         };
         let (a, b) = crate::authoritative_edge_domain(edge, "revolve meridian")?;
         let (run, scale) = (b - a, sign * scale * x.cross(y).dot(normal));
         let bulge = past_sine(run, hyperbolic);
-        twice += scale * bulge;
+        twice.add(scale * bulge);
         // The sine's own rounding, where it is not summed, and the trim's.
         let sine = if run.abs() < 1.0 { 0.0 } else { run.abs() };
         let speed = if hyperbolic {
@@ -655,34 +802,37 @@ pub(super) fn signed_area(
             * speed.mul_add(a.abs() + b.abs(), bulge.abs() + sine);
     }
 
-    let mut cuts = 0;
+    let most = AREA_CUTS.max(64 * open.len());
+    let (mut cuts, mut rounds) = (0, 0.0);
     loop {
-        let (mut sum, mut slack, mut far, mut run) = (twice, 0.0, reach, length);
+        let (mut sum, mut slack, mut lost) = (twice, 0.0, doubt);
+        let (mut far, mut run) = (reach, length);
         for stretch in &open {
-            sum += stretch.chord();
-            slack += 2.0 * stretch.slack;
+            sum.add(stretch.chord());
+            sum.add(stretch.sign * stretch.bulge.value);
+            slack += stretch.bulge.slack;
+            lost += stretch.bulge.rounding;
             run += stretch.length;
             for p in stretch.curve.control_points() {
                 far = far.max((*p - origin).length());
             }
         }
-        // Every point rounds by its distance from the first corner a few times
-        // for each term and each cut.
-        #[allow(clippy::cast_precision_loss)]
-        let terms = steps + (open.len() + cuts) as f64;
-        let rounding = 32.0f64.mul_add(f64::EPSILON * terms * far * run, doubt);
+        // Every point is off by a few roundings of its distance from the
+        // first corner, and by as many more each time its curve was cut.
+        // Neighbours share it, so that moves the outline, and no more.
+        let rounding = (8.0 * f64::EPSILON * (rounds + 2.0) * far).mul_add(run, lost);
         let read = SignedArea {
-            value: sum / 2.0,
+            value: sum.total() / 2.0,
             error: f64::midpoint(slack, rounding),
         };
-        if read.turns_ccw().is_some() || slack <= rounding || cuts >= AREA_CUTS {
+        if read.turns_ccw().is_some() || slack <= rounding || cuts >= most {
             return Ok(read);
         }
         #[allow(clippy::cast_precision_loss)]
-        let widest = slack / (4.0 * open.len() as f64);
+        let widest = slack / (2.0 * open.len() as f64);
         let mut next = Vec::with_capacity(open.len() + 1);
         for stretch in open {
-            if stretch.slack < widest {
+            if stretch.bulge.slack < widest {
                 next.push(stretch);
                 continue;
             }
@@ -692,6 +842,7 @@ pub(super) fn signed_area(
             }
         }
         open = next;
+        rounds += 1.0;
     }
 }
 

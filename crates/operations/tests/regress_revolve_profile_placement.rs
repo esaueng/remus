@@ -1306,6 +1306,227 @@ fn a_thin_profile_keeps_its_side_wherever_it_lies() {
     }
 }
 
+/// Puts `face` on a flat bilinear spline over the plane it is drawn in.
+fn on_flat_spline(topo: &mut Topology, face: remus_topology::face::FaceId, on: &Plane) {
+    let corner = |x: f64, z: f64| on.at([x, z]);
+    let carrier = NurbsSurface::new(
+        1,
+        1,
+        vec![0.0, 0.0, 1.0, 1.0],
+        vec![0.0, 0.0, 1.0, 1.0],
+        vec![
+            vec![corner(-20.0, -20.0), corner(-20.0, 20.0)],
+            vec![corner(20.0, -20.0), corner(20.0, 20.0)],
+        ],
+        vec![vec![1.0; 2]; 2],
+    );
+    let data = topo.face_mut(face).unwrap();
+    data.set_surface(FaceSurface::Nurbs(carrier.unwrap()));
+}
+
+/// A rectangle in the plane `y = 2`, from `x = -1` to `1`: its halves sweep
+/// through each other, whatever carries the face and its straight sides. The
+/// half of it on one side of `x = 0` does not.
+#[test]
+fn straight_sides_across_the_axis_are_refused_on_any_carrier() {
+    let on = plane(2.0, 0.0);
+    for (low, whole) in [(-1.0, true), (0.0, false)] {
+        let corners = [[low, 0.0], [1.0, 0.0], [1.0, 1.0], [low, 1.0]];
+        for stored in [false, true] {
+            for spline_carrier in [false, true] {
+                for backwards in [false, true] {
+                    let label = format!(
+                        "from {low}, stored {stored}, carried {spline_carrier}, \
+                         backwards {backwards}"
+                    );
+                    let bottom = segment(corners[0], corners[1], &[0.0, 1.0], &[1.0; 2]);
+                    let drawn = [stored.then_some(bottom), None, None, None];
+                    let mut topo = Topology::new();
+                    let face = sided(&mut topo, &on, &corners, &drawn, (0, backwards));
+                    if spline_carrier {
+                        on_flat_spline(&mut topo, face, &on);
+                    }
+                    let (origin, along) = about_z();
+                    let body = revolve(&mut topo, face, origin, along, FRAC_PI_2);
+                    if whole {
+                        assert!(body.is_err(), "{label}");
+                        assert_eq!(topo.solids().iter().count(), 0, "{label}");
+                        continue;
+                    }
+                    let body = body.unwrap_or_else(|e| panic!("{label}: {e}"));
+                    // A point at `x` turns on a circle of radius `hypot(x, 2)`,
+                    // so the band swept lies between radii 2 and `sqrt 5`.
+                    hold(&label, &topo, body, FRAC_PI_2 / 2.0);
+                }
+            }
+        }
+    }
+}
+
+/// The same with a rounded corner, in a plane holding the axis: lines and an
+/// arc that sweeps an exact torus, from `r = -1` across the axis or from 1.
+#[test]
+fn a_rounded_outline_across_the_axis_is_refused_on_any_carrier() {
+    let on = plane(0.0, 0.0);
+    let round = Drawn::Arc([2.6, 0.6], [0.4, 0.4], [0.0, FRAC_PI_2]);
+    let drawn = [None, None, Some(round), None, None];
+    // The corner taken off a rectangle over radii 1 to 3.
+    let moment = 4.0 - 0.16 * 2.8 + (PI * 0.04).mul_add(2.6, 0.064 / 3.0);
+    for low in [-1.0, 1.0] {
+        let corners = [[low, 0.0], [3.0, 0.0], [3.0, 0.6], [2.6, 1.0], [low, 1.0]];
+        for spline_carrier in [false, true] {
+            for backwards in [false, true] {
+                for sweep in [FRAC_PI_2, TAU] {
+                    let label = format!(
+                        "from {low}, carried {spline_carrier}, backwards {backwards}, \
+                         turned {sweep}"
+                    );
+                    let mut topo = Topology::new();
+                    let face = sided(&mut topo, &on, &corners, &drawn, (0, backwards));
+                    if spline_carrier {
+                        on_flat_spline(&mut topo, face, &on);
+                    }
+                    let (origin, along) = about_z();
+                    let body = revolve(&mut topo, face, origin, along, sweep);
+                    if low < 0.0 {
+                        assert!(body.is_err(), "{label}");
+                        assert_eq!(topo.solids().iter().count(), 0, "{label}");
+                    } else {
+                        let body = body.unwrap_or_else(|e| panic!("{label}: {e}"));
+                        hold(&label, &topo, body, sweep * moment);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A ribbon a ten-thousandth wide along a spline that swings eighty across
+/// sixteen times: the area between its two long sides is all that says which
+/// way it winds, and is known exactly, or as near as it takes for weights
+/// that vary.
+#[test]
+fn a_long_thin_ribbon_keeps_its_winding() {
+    let width = 1e-4;
+    let on = plane(0.0, 0.0);
+    for uneven in [false, true] {
+        let side = |shift: f64| {
+            let (mut knots, mut poles, mut weights) = (vec![0.0; 3], Vec::new(), Vec::new());
+            for i in 0..16 {
+                let z = 10.0 * f64::from(i);
+                if i == 0 {
+                    poles.push([30.0 + shift, z]);
+                    weights.push(1.0);
+                }
+                poles.push([110.0 + shift, z + 5.0]);
+                poles.push([30.0 + shift, z + 10.0]);
+                weights.extend([if uneven { 0.6 } else { 1.0 }, 1.0]);
+                let knot = f64::from(i + 1);
+                knots.extend(vec![knot; if i == 15 { 3 } else { 2 }]);
+            }
+            Drawn::Spline(2, knots, poles, weights, [0.0, 16.0])
+        };
+        let Drawn::Spline(p, knots, poles, weights, _) = side(width) else {
+            unreachable!()
+        };
+        let back = Drawn::Spline(p, knots, poles, weights, [16.0, 0.0]);
+        let corners = [
+            [30.0, 0.0],
+            [30.0, 160.0],
+            [30.0 + width, 160.0],
+            [30.0 + width, 0.0],
+        ];
+        let drawn = [Some(side(0.0)), None, Some(back), None];
+        for sweep in [FRAC_PI_2, TAU] {
+            for start in [(0, false), (2, false), (1, true)] {
+                let label = format!("uneven {uneven}, from {start:?}, turned {sweep}");
+                let mut topo = Topology::new();
+                let face = sided(&mut topo, &on, &corners, &drawn, start);
+                let (origin, along) = about_z();
+                let body = revolve(&mut topo, face, origin, along, sweep)
+                    .unwrap_or_else(|e| panic!("{label}: {e}"));
+                let report = validate_solid(&topo, body).unwrap();
+                assert!(report.is_valid(), "{label}: {:?}", report.issues);
+                let mass = mass_properties(&topo, body).unwrap().mass;
+                if uneven {
+                    // Positive, and no farther out than its widest point.
+                    let most = sweep * 160.0 * width * 110.0;
+                    assert!(mass > 0.0 && mass < most, "{label}: {mass}");
+                } else {
+                    // Its mean radius is `30 + 80 / 3`, and half its width.
+                    let mean = 30.0 + 80.0 / 3.0 + width / 2.0;
+                    let volume = sweep * 160.0 * width * mean;
+                    assert!((mass / volume - 1.0).abs() < 1e-6, "{label}: {mass}");
+                }
+            }
+        }
+    }
+}
+
+/// A straight side whose inner knots lie a rounding of its domain from one
+/// end: its spans are told apart in the knots as stored.
+#[test]
+fn a_straight_side_keeps_spans_next_to_an_end_of_its_domain() {
+    let on = plane(0.0, 0.0);
+    let corners = [[2.0, 0.0], [3.0, 0.0], [3.0, 2.0], [2.0, 2.0]];
+    let side = Drawn::Spline(
+        2,
+        vec![-1.0, -1.0, -1.0, -2e-17, -1e-17, 0.0, 0.0, 0.0],
+        [0.0, 0.5, 1.0, 1.5, 2.0].map(|z| [3.0, z]).to_vec(),
+        vec![1.0; 5],
+        [-1.0, 0.0],
+    );
+    let drawn = [None, Some(side), None, None];
+    for sweep in [FRAC_PI_2, TAU] {
+        for backwards in [false, true] {
+            let label = format!("backwards {backwards}, turned {sweep}");
+            let mut topo = Topology::new();
+            let face = sided(&mut topo, &on, &corners, &drawn, (0, backwards));
+            let (origin, along) = about_z();
+            let body = revolve(&mut topo, face, origin, along, sweep)
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            hold(&label, &topo, body, 5.0 * sweep);
+        }
+    }
+}
+
+/// A side along its chord all the way that turns back on it, to the axis and
+/// out again: it is no line, and a profile that touches the axis between the
+/// ends of an edge is refused.
+#[test]
+fn a_side_that_turns_back_to_the_axis_is_no_line() {
+    let on = plane(0.0, 0.0);
+    let corners = [[0.0, 0.0], [4.0, 0.0], [4.0, 1.0], [0.0, 1.0]];
+    let bottom = |poles: [f64; 4]| {
+        Drawn::Spline(
+            1,
+            vec![0.0, 0.0, 1.0, 2.0, 3.0, 3.0],
+            poles.map(|r| [r, 0.0]).to_vec(),
+            vec![1.0; 4],
+            [0.0, 3.0],
+        )
+    };
+    for sweep in [FRAC_PI_2, TAU] {
+        for backwards in [false, true] {
+            for poles in [[0.0, 3.5, 0.0, 4.0], [0.0, 1.0, 3.0, 4.0]] {
+                let label = format!("{poles:?}, backwards {backwards}, turned {sweep}");
+                let mut topo = Topology::new();
+                let drawn = [Some(bottom(poles)), None, None, None];
+                let face = sided(&mut topo, &on, &corners, &drawn, (0, backwards));
+                let (origin, along) = about_z();
+                let body = revolve(&mut topo, face, origin, along, sweep);
+                if poles[2] < poles[1] {
+                    assert!(body.is_err(), "{label}");
+                } else {
+                    let body = body.unwrap_or_else(|e| panic!("{label}: {e}"));
+                    let mass = mass_properties(&topo, body).unwrap().mass;
+                    assert!((mass / (8.0 * sweep) - 1.0).abs() < 1e-9, "{label}: {mass}");
+                }
+            }
+        }
+    }
+}
+
 /// A quarter of a cone, square corners on its axis, drilled blind into its
 /// round side: the cut is refused, on `main` too, with one edge left free.
 #[test]

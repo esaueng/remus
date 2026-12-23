@@ -13,7 +13,7 @@ use remus_topology::edge::{Edge, EdgeCurve};
 use remus_topology::vertex::Vertex;
 use remus_topology::wire::OrientedEdge;
 
-use super::{signed_area, straight};
+use super::{Stretch, halves, series_bulge, signed_area, straight};
 
 /// `curve` from `a` to `b` closed by its chord: the loop.
 fn closed(topo: &mut Topology, curve: &EdgeCurve, (a, b): (f64, f64)) -> [OrientedEdge; 2] {
@@ -170,6 +170,40 @@ fn a_splines_area_holds_whatever_its_weights() {
     assert!(decided >= 330, "{decided}");
 }
 
+/// A quarter circle as a rational quadratic: what the series leaves out holds
+/// its error at every cut, and is soon lost in the rounding.
+#[test]
+fn a_rational_arc_nears_its_segment_as_it_is_cut() {
+    let at = |x: f64, y: f64| Point3::new(x, y, 0.0);
+    let poles = vec![at(1.0, 0.0), at(1.0, 1.0), at(0.0, 1.0)];
+    let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let weights = vec![1.0, 0.5_f64.sqrt(), 1.0];
+    let arc = NurbsCurve::new(2, knots, poles, weights).unwrap();
+    // Twice the segment, and the triangle it leaves.
+    let wanted = PI / 2.0 - 1.0;
+    let from = at(1.0, 0.0);
+    let mut open = vec![arc];
+    for cuts in 0..5 {
+        let (mut value, mut slack, mut rounding) = (0.0, 0.0, 0.0);
+        for piece in &open {
+            let bulge = series_bulge(piece).unwrap();
+            value += bulge.value + Stretch::new(piece.clone(), from, 1.0).chord();
+            slack += bulge.slack;
+            rounding += bulge.rounding;
+        }
+        let off = (value - wanted).abs();
+        assert!(off <= slack + rounding + 1e-15, "{cuts}: {off} for {slack}");
+        assert!(rounding < 1e-13, "{cuts}: {rounding}");
+        if cuts == 0 {
+            assert!(slack < 1e-3, "{slack}");
+        }
+        if cuts == 4 {
+            assert!(slack < 1e-15, "{slack}");
+        }
+        open = open.iter().flat_map(|c| halves(c).unwrap()).collect();
+    }
+}
+
 /// A curve run out and back encloses nothing, and says so.
 #[test]
 fn a_retraced_curve_has_no_side() {
@@ -207,4 +241,7 @@ fn a_spline_is_straight_only_along_its_whole_chord() {
     let past = [[1.0, 2.0], [6.0, 7.0], [4.0, 5.0]];
     assert!(!spline(&past, &ones, whole));
     assert!(spline(&past, &ones, (0.0, 0.5)));
+    // Within its ends, but not one way between them.
+    let back = [[1.0, 2.0], [4.0, 5.0], [1.5, 2.5], [5.0, 6.0]];
+    assert!(!spline(&back, &[1.0; 4], whole));
 }

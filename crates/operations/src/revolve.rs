@@ -2807,17 +2807,21 @@ fn revolve_impl(
     // the sweep, including the shared end-cap boundary: the meridians of a
     // torus or a sphere, or the edges of its own exact patches. Never sweep
     // the chord between its ends, unless the edge is a spline that runs it:
-    // that sweeps as a line does, with a line's corners.
+    // that sweeps as a line does, with a line's corners. Which side of the axis
+    // it lies on, and in which plane, is asked of it like of any other spline.
     let mut has_curve = false;
+    let mut has_spline = false;
     let mut has_patch = false;
     let mut has_pole = false;
     for edge_id in profile_edges {
         let edge = topo.edge(edge_id)?;
         if !matches!(edge.curve(), EdgeCurve::Line) {
             has_curve = true;
-            if torus_meridian(edge, true, axis_origin, axis, axis_direction).is_none()
-                && !meridian::straight(edge)?
-            {
+            if torus_meridian(edge, true, axis_origin, axis, axis_direction).is_some() {
+                continue;
+            }
+            has_spline = true;
+            if !meridian::straight(edge)? {
                 has_patch = true;
                 for end in [edge.start(), edge.end()] {
                     let (radius, _) = radial_axial(topo.vertex(end)?.point(), axis_origin, axis);
@@ -2951,6 +2955,7 @@ fn revolve_impl(
             });
         }
     }
+    let mut wound = true;
     let input_normal = {
         let unresolved = || meridian::refusal("a curved profile whose winding is unresolved");
         let along_ccw = |normal: Vec3| -> Result<Vec3, crate::OperationsError> {
@@ -2970,11 +2975,14 @@ fn revolve_impl(
             });
         } else if has_curve {
             // The plane the boundary lies in, held to it below. A full turn
-            // of meridians without a patch has no use for it.
+            // of circular meridians can do without it.
             match meridian::plane_normal(&samples) {
-                Some(normal) if has_patch || !is_full => along_ccw(normal)?,
-                Some(normal) => normal,
-                None if is_full && !has_patch => axis,
+                Some(normal) if has_spline || !is_full => along_ccw(normal)?,
+                Some(normal) => along_ccw(normal).unwrap_or_else(|_| {
+                    wound = false;
+                    normal
+                }),
+                None if is_full && !has_spline => axis,
                 None => return Err(unresolved()),
             }
         } else {
@@ -3058,7 +3066,7 @@ fn revolve_impl(
         .collect();
     let planar = if stored_plane_normal.is_some() {
         true
-    } else if has_patch {
+    } else if has_spline {
         // Only a plane profile is known not to sweep through itself: hold
         // this boundary to its own plane, and to not crossing itself there.
         validate_cap_wires_planar(
@@ -3078,7 +3086,16 @@ fn revolve_impl(
         )?;
         true
     } else {
-        false
+        // Edges that lie in one plane sweep it whatever carries them.
+        wound
+            && validate_cap_wires_planar(
+                topo,
+                wire_ids.iter().copied(),
+                samples[0],
+                input_normal,
+                tol.linear,
+            )
+            .is_ok()
     };
 
     // The sweep runs in +θ = axis × e_r, so a profile whose traversal is CCW in
