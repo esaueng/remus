@@ -331,3 +331,79 @@ fn loops_that_take_from_each_other_are_left_to_the_trimmed_rule() {
     let area = integrate_face(&topo, nested, 8).unwrap().area;
     assert!((area - 0.28).abs() < 1e-9, "{area}");
 }
+
+/// Edges that cross between the heights of their ends: a wire that crosses
+/// itself, and two holes that overlap, are the trimmed rule's too.
+#[test]
+fn loops_that_cross_between_their_corners_are_left_to_the_trimmed_rule() {
+    let bow = [(0.1, 0.1), (0.9, 0.1), (0.3, 0.9), (0.7, 0.9)];
+    let around = [(0.1, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9)];
+    let first = [(0.2, 0.2), (0.6, 0.2), (0.2, 0.8)];
+    let second = [(0.4, 0.2), (0.8, 0.2), (0.8, 0.8)];
+    // The triangles share one of base 0.2, 0.15 high.
+    let overlap = 0.64 - (0.12 + 0.12 - 0.015);
+    let cases: [(&[_], &[&[_]], f64); 3] = [
+        (&bow, &[], 4.0 / 15.0),
+        (&around, &[&first, &second], overlap),
+        (&around, &[&second, &first], overlap),
+    ];
+    for turned in [false, true] {
+        let lay = |topo: &mut Topology, points: &[(f64, f64)]| {
+            let points = points
+                .iter()
+                .map(|&(x, y)| if turned { (y, x) } else { (x, y) });
+            outline(topo, &points.collect::<Vec<_>>())
+        };
+        for (outer, holes, exact) in cases {
+            let mut topo = Topology::new();
+            let wire = lay(&mut topo, outer);
+            let holes = holes.iter().map(|hole| lay(&mut topo, hole)).collect();
+            let surface = FaceSurface::Nurbs(square([1.0; 2]));
+            let face = topo.add_face(Face::new(wire, holes, surface));
+            assert_eq!(nurbs_face_area_on_boundary(&topo, face).unwrap(), None);
+            // That rule rounds the corners it finds between its samples.
+            let area = integrate_face(&topo, face, 8).unwrap().area;
+            assert!((area - exact).abs() < 1e-4, "{area}, not {exact}");
+        }
+    }
+}
+
+/// Many holes side by side, no two at one height: each has to do with the
+/// outer loop alone, so their number is no hindrance.
+#[test]
+fn a_row_of_many_holes_is_read_on_its_boundary() {
+    let count = 180;
+    let long = 3.0 * f64::from(count) + 2.0;
+    for turned in [false, true] {
+        let at = |x: f64, y: f64| if turned { (y, x) } else { (x, y) };
+        let corner = |x: f64, y: f64| {
+            let (x, y) = at(x, y);
+            Point3::new(x, y, 1.0)
+        };
+        let knots = vec![0.0, 0.0, 1.0, 1.0];
+        let net = [-1.0, long + 1.0].map(|x| vec![corner(x, -1.0), corner(x, 6.0)]);
+        let weights = vec![vec![1.0; 2]; 2];
+        let surface = NurbsSurface::new(1, 1, knots.clone(), knots, net.to_vec(), weights);
+        let mut topo = Topology::new();
+        let ring = [(0.0, 0.0), (long, 0.0), (long, 5.0), (0.0, 5.0)].map(|(x, y)| at(x, y));
+        let outer = outline(&mut topo, &ring);
+        let holes = (0..count).map(|k| {
+            let centre = corner(3.0 * f64::from(k) + 2.0, 0.001 * f64::from(k) + 2.0);
+            let circle = Circle3D::new(centre, Vec3::new(0.0, 0.0, 1.0), 1.0).unwrap();
+            let vertex = topo.add_vertex(Vertex::new(circle.evaluate(0.0), 1e-7));
+            let mut edge = Edge::new(vertex, vertex, EdgeCurve::Circle(circle));
+            edge.set_trim(Some((0.0, TAU)));
+            let edge = topo.add_edge(edge);
+            topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, turned)], true).unwrap())
+        });
+        let holes = holes.collect();
+        let face = topo.add_face(Face::new(
+            outer,
+            holes,
+            FaceSurface::Nurbs(surface.unwrap()),
+        ));
+        let area = nurbs_face_area_on_boundary(&topo, face).unwrap().unwrap();
+        let exact = f64::from(count).mul_add(-PI, 5.0 * long);
+        assert!((area / exact - 1.0).abs() < 1e-12, "{area}, not {exact}");
+    }
+}

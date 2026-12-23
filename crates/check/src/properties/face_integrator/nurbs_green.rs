@@ -1011,6 +1011,7 @@ impl Reader<'_> {
 }
 
 /// One side of a loop's outline, going up.
+#[derive(Clone, Copy)]
 struct Side {
     low: [f64; 2],
     high: [f64; 2],
@@ -1029,135 +1030,216 @@ impl Side {
     }
 }
 
-/// The sides of the loops' outlines, the outer loop first, each turned so that
-/// all go round one region.
-fn outline_sides(traces: &[Trace]) -> Vec<Side> {
-    let mut sides = Vec::new();
-    for (i, trace) in traces.iter().enumerate() {
+/// The sides of each loop's outline, turned so that all go round one region.
+fn outline_sides(traces: &[Trace]) -> Vec<Vec<Side>> {
+    let outline = |(i, trace): (usize, &Trace)| {
         let count = trace.stations.len();
-        let first = sides.len();
+        let mut sides = Vec::with_capacity(count);
         let mut turned = 0.0;
         for k in 0..count {
             let [a, b] = [k, k + 1].map(|k| trace.stations[k % count].at);
             turned += (b[0] - a[0]) * (0.5 * (a[1] + b[1]) - trace.stations[0].at[1]);
             let (low, high, turn) = if a[1] < b[1] { (a, b, -1) } else { (b, a, 1) };
             if low[1] < high[1] {
-                let down = 0.0;
                 sides.push(Side {
                     low,
                     high,
                     turn,
-                    down,
+                    down: 0.0,
                 });
             }
         }
         // Turned as the outer loop is, going down leads in.
         if (turned > 0.0) == (i == 0) {
-            for side in &mut sides[first..] {
+            for side in &mut sides {
                 side.turn = -side.turn;
             }
         }
-    }
-    sides
+        sides
+    };
+    traces.iter().enumerate().map(outline).collect()
 }
 
-/// Whether the loops wind once round one region and not at all round the rest:
-/// whether, going across them, every way in is followed by a way out. It is
-/// asked of their outlines, between every two heights where one of them has a
-/// point, all the way round a carrier that closes: a loop may lie across the
-/// carrier's seam. Loops that touch pass; `false` also where that is not
-/// settled within [`MOST_MET`].
-#[allow(clippy::cast_possible_truncation)]
+/// The least and the most of both parameters over the sides.
+fn extent<'a>(sides: impl Iterator<Item = &'a Side>) -> [(f64, f64); 2] {
+    let none = (f64::INFINITY, f64::NEG_INFINITY);
+    sides
+        .flat_map(|side| [side.low, side.high])
+        .fold([none; 2], |all, at| {
+            [0, 1].map(|k| (all[k].0.min(at[k]), all[k].1.max(at[k])))
+        })
+}
+
+/// Whether the loops wind once round one region and not at all round the rest.
+/// Loops that touch pass; `false` also where that is not settled within
+/// [`MOST_MET`].
 fn nested(traces: &[Trace], domain: [(f64, f64); 2], period: [Option<f64>; 2]) -> bool {
-    let mut sides = outline_sides(traces);
-    let start = domain[1].0;
-    let mut heights = Vec::new();
-    if let Some(round) = period[1] {
-        // Each side at every height of one period it stands at.
-        let mut all = Vec::with_capacity(sides.len());
-        for side in sides {
-            let [first, last] = [side.low, side.high].map(|end| ((end[1] - start) / round).floor());
-            let more = last - first;
-            if more > 64.0 || !more.is_finite() {
-                return false;
-            }
-            for turn in 0..=more as i32 {
-                all.push(Side {
-                    down: (first + f64::from(turn)) * round,
-                    ..side
-                });
-            }
-        }
-        sides = all;
-        heights.extend([start, start + round]);
-    }
-    let span = |side: &Side| {
-        let [low, high] = [side.low, side.high].map(|end| end[1] - side.down);
-        match period[1] {
-            Some(round) => (low.max(start), high.min(start + round)),
-            None => (low, high),
-        }
+    let mut loops = outline_sides(traces);
+    let all = extent(loops.iter().flatten());
+    let mut way = Across {
+        domain,
+        period,
+        // Sides, and ends of them, nearer than this lie on one another.
+        near: [0, 1].map(|k| 1e-9 * period[k].unwrap_or(all[k].1 - all[k].0)),
+        met: 0,
     };
-    heights.extend(sides.iter().flat_map(|side| {
-        let (low, high) = span(side);
-        [low, high]
-    }));
-    heights.compact_sort_by(f64::total_cmp);
-    heights.dedup();
-    sides.compact_sort_by(|a, b| span(a).0.total_cmp(&span(b).0));
-    let ends = sides.iter().flat_map(|s| [s.low[0], s.high[0]]);
-    let (least, most) = ends.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), u| {
-        (lo.min(u), hi.max(u))
-    });
-    let near = 1e-9 * period[0].unwrap_or(most - least);
-    let flat = 1e-9 * (heights.last().unwrap_or(&start) - heights.first().unwrap_or(&start));
-    let (mut next, mut met) = (0, 0);
-    let mut across: Vec<&Side> = Vec::new();
-    let mut ways: Vec<(f64, i32)> = Vec::new();
-    for slab in heights.windows(2) {
-        across.retain(|side| span(side).1 > slab[0]);
-        while let Some(side) = sides.get(next).filter(|side| span(side).0 <= slab[0]) {
-            if span(side).1 > slab[0] {
-                across.push(side);
+    let closed = period.iter().any(Option::is_some);
+    if closed || loops.len() < 3 {
+        return way.settle(loops.into_iter().flatten().collect(), None);
+    }
+    // Holes whose boxes lie apart have nothing to do with each other: each
+    // group of them is asked about with the outer loop alone.
+    let holes = loops.split_off(1);
+    let outer = loops.remove(0);
+    let boxes: Vec<_> = holes.iter().map(|sides| extent(sides.iter())).collect();
+    let apart = |i: usize, j: usize| {
+        (0..2).any(|k| {
+            let ((a, b), (c, d)) = (boxes[i][k], boxes[j][k]);
+            b + way.near[k] < c || d + way.near[k] < a
+        })
+    };
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut open = vec![true; holes.len()];
+    for first in 0..holes.len() {
+        if !std::mem::take(&mut open[first]) {
+            continue;
+        }
+        let mut group = vec![first];
+        let mut next = 0;
+        while let Some(&i) = group.get(next) {
+            for (j, open) in open.iter_mut().enumerate().skip(first + 1) {
+                if *open && !apart(i, j) {
+                    *open = false;
+                    group.push(j);
+                }
             }
             next += 1;
         }
-        met += across.len();
-        if met > MOST_MET {
+        groups.push(group);
+    }
+    for group in groups {
+        let mut sides: Vec<Side> = Vec::new();
+        for hole in group {
+            sides.extend_from_slice(&holes[hole]);
+        }
+        let (low, high) = extent(sides.iter())[1];
+        let beside = |side: &&Side| side.high[1] > low && side.low[1] < high;
+        sides.extend(outer.iter().filter(beside));
+        if !way.settle(sides, Some((low, high))) {
             return false;
         }
-        // Ends that lie on one another stand at about one height.
-        if slab[1] - slab[0] <= flat {
-            continue;
-        }
-        let middle = 0.5 * (slab[0] + slab[1]);
-        ways.clear();
-        // How often the loops wind round the place the way across starts at.
-        let mut inside = 0;
-        for side in &across {
-            let mut u = side.at(middle);
-            if let Some(round) = period[0] {
-                let turns = ((u - domain[0].0) / round).floor();
-                u -= turns * round;
-                inside -= side.turn * turns as i32;
+    }
+    way.settle(outer, None)
+}
+
+/// A way across outlines, height by height.
+struct Across {
+    domain: [(f64, f64); 2],
+    period: [Option<f64>; 2],
+    near: [f64; 2],
+    /// How many sides have been met.
+    met: usize,
+}
+
+impl Across {
+    /// Whether every way in across `sides` is followed by a way out: between
+    /// every two heights where one of them has an end, `within` two heights if
+    /// any are given, and all the way round a carrier that closes, as a loop
+    /// may lie across its seam.
+    #[allow(clippy::cast_possible_truncation)]
+    fn settle(&mut self, mut sides: Vec<Side>, within: Option<(f64, f64)>) -> bool {
+        let start = self.domain[1].0;
+        let bounds = if let Some(round) = self.period[1] {
+            // Each side at every height of one period it stands at.
+            let mut all = Vec::with_capacity(sides.len());
+            for side in sides {
+                let [first, last] =
+                    [side.low, side.high].map(|end| ((end[1] - start) / round).floor());
+                let more = last - first;
+                if more > 64.0 || !more.is_finite() {
+                    return false;
+                }
+                for turn in 0..=more as i32 {
+                    all.push(Side {
+                        down: (first + f64::from(turn)) * round,
+                        ..side
+                    });
+                }
             }
-            ways.push((u, side.turn));
-        }
-        ways.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
-        for (i, &(u, turn)) in ways.iter().enumerate() {
-            inside += turn;
-            // Sides that lie on one another are crossed at once.
-            let wide = match (ways.get(i + 1), period[0]) {
-                (Some(&(after, _)), _) => after - u,
-                (None, Some(round)) => ways[0].0 + round - u,
-                (None, None) => f64::INFINITY,
-            };
-            if wide > near && !(0..=1).contains(&inside) {
+            sides = all;
+            Some((start, start + round))
+        } else {
+            within
+        };
+        let span = |side: &Side| {
+            let [low, high] = [side.low, side.high].map(|end| end[1] - side.down);
+            bounds.map_or((low, high), |(least, most)| {
+                (low.max(least), high.min(most))
+            })
+        };
+        let mut heights: Vec<f64> = bounds.map_or_else(Vec::new, |(a, b)| vec![a, b]);
+        heights.extend(sides.iter().flat_map(|side| {
+            let (low, high) = span(side);
+            [low, high]
+        }));
+        heights.compact_sort_by(f64::total_cmp);
+        heights.dedup();
+        sides.compact_sort_by(|a, b| span(a).0.total_cmp(&span(b).0));
+        let mut next = 0;
+        let mut across: Vec<&Side> = Vec::new();
+        for slab in heights.windows(2) {
+            across.retain(|side| span(side).1 > slab[0]);
+            while let Some(side) = sides.get(next).filter(|side| span(side).0 <= slab[0]) {
+                if span(side).1 > slab[0] {
+                    across.push(side);
+                }
+                next += 1;
+            }
+            self.met += across.len();
+            if self.met > MOST_MET {
+                return false;
+            }
+            // Ends that lie on one another stand at about one height.
+            if slab[1] - slab[0] > self.near[1] && !self.alternate(&across, slab) {
                 return false;
             }
         }
+        true
     }
-    true
+
+    /// Whether the way across `sides` between two heights goes in and out by
+    /// turns, all the way up: whether it does so half way, and no two of them,
+    /// each straight between the two, change places.
+    #[allow(clippy::cast_possible_truncation)]
+    fn alternate(&self, sides: &[&Side], slab: &[f64]) -> bool {
+        let middle = 0.5 * (slab[0] + slab[1]);
+        let mut ways = Vec::with_capacity(sides.len());
+        // How often the loops wind round the place the way starts at.
+        let mut inside = 0;
+        for side in sides {
+            let mut at = [middle, slab[0], slab[1]].map(|v| side.at(v));
+            if let Some(round) = self.period[0] {
+                let turns = ((at[0] - self.domain[0].0) / round).floor();
+                at = at.map(|u| turns.mul_add(-round, u));
+                inside -= side.turn * turns as i32;
+            }
+            ways.push((at, side.turn));
+        }
+        ways.compact_sort_by(|a, b| a.0[0].total_cmp(&b.0[0]));
+        ways.iter().enumerate().all(|(i, &(at, turn))| {
+            inside += turn;
+            let to_next = |k: usize| match (ways.get(i + 1), self.period[0]) {
+                (Some((after, _)), _) => after[k] - at[k],
+                (None, Some(round)) => ways[0].0[k] + round - at[k],
+                (None, None) => f64::INFINITY,
+            };
+            // Sides that lie on one another are crossed at once.
+            let near = self.near[0];
+            to_next(1) >= -near
+                && to_next(2) >= -near
+                && (to_next(0) <= near || (0..=1).contains(&inside))
+        })
+    }
 }
 
 /// A face's reading on its own boundary, when it can be taken: the outer loop
