@@ -19,15 +19,15 @@ use remus_math::vec::Point3;
 use remus_operations::OperationsError;
 use remus_operations::blend_ops::{BlendResult, chamfer_v2};
 use remus_operations::boolean::{BooleanOp, boolean};
-use remus_operations::chamfer::{chamfer, chamfer_asymmetric};
+use remus_operations::chamfer::{chamfer, chamfer_asymmetric, chamfer_distances};
 use remus_operations::classify::{PointClassification, classify_points};
 use remus_operations::distance::point_to_face;
 use remus_operations::measure::mass_properties;
 use remus_operations::primitives::make_box;
 use remus_operations::transform::transform_solid;
 use remus_topology::Topology;
-use remus_topology::edge::EdgeId;
-use remus_topology::explorer::{edge_to_face_map, solid_faces};
+use remus_topology::edge::{EdgeCurve, EdgeId};
+use remus_topology::explorer::{edge_to_face_map, solid_edges, solid_faces};
 use remus_topology::face::FaceSurface;
 use remus_topology::solid::SolidId;
 use remus_topology::topology::live_state;
@@ -531,5 +531,108 @@ fn a_cavity_is_kept_or_stops_the_cut() {
             assert!(result.is_err());
             assert_eq!(live_state(&topo), before);
         }
+    }
+}
+
+/// The live entities of `topo`, and everything else a caller can see.
+fn seen(topo: &Topology) -> ([usize; 4], String) {
+    let counts = [
+        topo.num_faces(),
+        topo.num_edges(),
+        topo.num_vertices(),
+        topo.num_solids(),
+    ];
+    (counts, live_state(topo))
+}
+
+type Entry = fn(&mut Topology, SolidId, &[EdgeId], (f64, f64)) -> Result<(), OperationsError>;
+
+const THROUGH_V2: Entry =
+    |topo, solid, edges, (d1, d2)| chamfer_v2(topo, solid, edges, d1, d2).map(drop);
+
+/// `edges` refuse at `spans` through every planar entry, and through
+/// `others`, and leave nothing behind.
+fn assert_leaves_nothing(
+    source: &Topology,
+    solid: SolidId,
+    edges: &[EdgeId],
+    spans: (f64, f64),
+    others: &[(&'static str, Entry)],
+) {
+    let planar: [(&str, Entry); 3] = [
+        ("chamfer_asymmetric", |topo, solid, edges, (d1, d2)| {
+            chamfer_asymmetric(topo, solid, edges, d1, d2).map(drop)
+        }),
+        ("chamfer", |topo, solid, edges, (d1, _)| {
+            chamfer(topo, solid, edges, d1).map(drop)
+        }),
+        ("chamfer_distances", |topo, solid, edges, (d1, _)| {
+            chamfer_distances(topo, solid, edges, &vec![d1; edges.len()]).map(drop)
+        }),
+    ];
+    let before = seen(source);
+    for &(name, entry) in planar.iter().chain(others) {
+        let mut topo = source.clone();
+        assert!(
+            entry(&mut topo, solid, edges, spans).is_err(),
+            "{name}: built"
+        );
+        assert_eq!(seen(&topo), before, "{name}: left something behind");
+    }
+}
+
+/// The upper rim of a stadium's prism fits as a whole outline, and is built
+/// before the lower edge named with it, which is none, is reached.
+#[test]
+fn an_outline_built_before_the_selection_refuses_leaves_nothing() {
+    let stadium = vec![
+        line((-4.0, -3.0), (4.0, -3.0)),
+        arc_about((4.0, 0.0), 3.0, -PI / 2.0, PI),
+        line((4.0, 3.0), (-4.0, 3.0)),
+        arc_about((-4.0, 0.0), 3.0, PI / 2.0, PI),
+    ];
+    let mut topo = Topology::new();
+    let solid = built(&mut topo, &[stadium], Kind::Prism, 1.0);
+    let zs = |edge: EdgeId| {
+        let edge = topo.edge(edge).unwrap();
+        [edge.start(), edge.end()].map(|v| topo.vertex(v).unwrap().point().z())
+    };
+    let edges = solid_edges(&topo, solid).unwrap();
+    let height = edges.iter().flat_map(|&e| zs(e)).fold(0.0, f64::max);
+    let on_level = |level: f64| {
+        let level = move |z: f64| (z - level).abs() < 1e-9;
+        edges
+            .iter()
+            .copied()
+            .filter(|&e| zs(e).into_iter().all(level))
+            .collect::<Vec<_>>()
+    };
+    let upper = on_level(height);
+    assert_eq!(upper.len(), 4);
+    // The rim alone fits.
+    chamfer_asymmetric(&mut topo.clone(), solid, &upper, 1.0, 0.7).unwrap();
+    let lower = on_level(0.0)
+        .into_iter()
+        .find(|&e| matches!(topo.edge(e).unwrap().curve(), EdgeCurve::Line))
+        .unwrap();
+    let mut named = upper;
+    named.push(lower);
+    assert_leaves_nothing(&topo, solid, &named, (1.0, 0.7), &[]);
+}
+
+/// The cut across a frustum's top all but reaches the axis, too near it for a
+/// cone's own chart: found out only once the cut of the base is built.
+#[test]
+fn a_section_cut_that_gives_up_half_built_leaves_nothing() {
+    let frustum = polygon(&[(0.0, 0.0), (5.0, 0.0), (1.0, 4.0), (0.0, 4.0)]);
+    let mut topo = Topology::new();
+    let solid = built(&mut topo, &[frustum], Kind::Turned, 1.0);
+    let at = |p: P| edge_at(&topo, solid, lifted(Kind::Turned, p, 1.0, 0.0, 1.1));
+    let (base, top) = (at((5.0, 0.0)), at((1.0, 4.0)));
+    chamfer(&mut topo.clone(), solid, &[base, top], 0.9).unwrap();
+    let d = 1.0 - 5e-7;
+    chamfer(&mut topo.clone(), solid, &[base], d).unwrap();
+    for named in [[base, top], [top, base]] {
+        assert_leaves_nothing(&topo, solid, &named, (d, d), &[("chamfer_v2", THROUGH_V2)]);
     }
 }
