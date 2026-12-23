@@ -19,6 +19,7 @@ use std::f64::consts::TAU;
 use remus_check::classify::{
     ClassifyOptions, PointClassification, PreparedFaceTrim, classify_point, surface_point_in_face,
 };
+use remus_math::compact_sort::CompactSort;
 use remus_math::curves::Circle3D;
 use remus_math::mat::Mat4;
 use remus_math::surfaces::SphericalSurface;
@@ -142,7 +143,7 @@ fn shell_of(topo: &mut Topology, balls: &[Ball], kind: Kind, reversed: bool) -> 
                 .filter(|(of, _, _)| of.contains(&i) && of.contains(&j))
                 .map(|&(_, point, vertex)| (circle.project(point), vertex))
                 .collect();
-            on.sort_by(|p, q| p.0.total_cmp(&q.0));
+            on.compact_sort_by(|p, q| p.0.total_cmp(&q.0));
             if on.is_empty() {
                 on.push((
                     0.0,
