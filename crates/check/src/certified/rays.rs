@@ -30,7 +30,8 @@ use remus_topology::solid::SolidId;
 /// the linear tolerance.
 const WIDE: f64 = 1e-7;
 
-/// The farthest an edge may stand off its faces. A crossing that near an
+/// The farthest an edge may stand off its faces: patches fitted to their
+/// edges miss them by more than the linear tolerance. A crossing that near an
 /// edge is never settled by one face alone.
 const STRAY: f64 = 1e-5;
 

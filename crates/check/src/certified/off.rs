@@ -49,7 +49,7 @@ impl Arc {
     }
 
     /// The control points.
-    fn points(&self) -> impl Iterator<Item = Vec3> + '_ {
+    pub(super) fn points(&self) -> impl Iterator<Item = Vec3> + '_ {
         self.net.iter().map(|&(p, w)| p * (1.0 / w))
     }
 

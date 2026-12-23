@@ -400,10 +400,9 @@ fn what_cannot_be_decided_stays_refused() {
     }
 }
 
-/// A box of side 10 whose bottom is a spline patch that stands `h` above the
-/// edges round it: all of it, or only between its corners.
-fn lifted_cap(topo: &mut Topology, h: f64, corners_too: bool) -> SolidId {
-    let solid = make_box(topo, 10.0, 10.0, 10.0).unwrap();
+/// Put the bottom of a box of side 10 on a spline patch whose control points
+/// `at` gives, with one weight, facing as the plane did.
+fn on_a_patch(topo: &mut Topology, solid: SolidId, at: impl Fn(i32, i32) -> Point3) {
     let bottom = solid_faces(topo, solid)
         .unwrap()
         .into_iter()
@@ -418,14 +417,8 @@ fn lifted_cap(topo: &mut Topology, h: f64, corners_too: bool) -> SolidId {
     let FaceSurface::Plane { normal, .. } = topo.face(bottom).unwrap().surface() else {
         panic!("a box has plane faces");
     };
-    // The patch keeps the plane's normal.
     let up = normal.z() > 0.0;
-    let at = |i: i32, j: i32| {
-        let (u, v) = (5.0 * f64::from(i), 5.0 * f64::from(j));
-        let (x, y) = if up { (u, v) } else { (v, u) };
-        let corner = i != 1 && j != 1;
-        Point3::new(x, y, if corner && !corners_too { 0.0 } else { h })
-    };
+    let at = |i: i32, j: i32| if up { at(i, j) } else { at(j, i) };
     let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
     let patch = NurbsSurface::new(
         2,
@@ -438,6 +431,17 @@ fn lifted_cap(topo: &mut Topology, h: f64, corners_too: bool) -> SolidId {
     .unwrap();
     let face = topo.face_mut(bottom).unwrap();
     face.set_surface(FaceSurface::Nurbs(patch));
+}
+
+/// A box of side 10 whose bottom is a spline patch that stands `h` above the
+/// edges round it: all of it, or only between its corners.
+fn lifted_cap(topo: &mut Topology, h: f64, corners_too: bool) -> SolidId {
+    let solid = make_box(topo, 10.0, 10.0, 10.0).unwrap();
+    on_a_patch(topo, solid, |i, j| {
+        let corner = i != 1 && j != 1;
+        let h = if corner && !corners_too { 0.0 } else { h };
+        Point3::new(5.0 * f64::from(i), 5.0 * f64::from(j), h)
+    });
     solid
 }
 
@@ -448,6 +452,10 @@ fn a_spline_face_off_its_edges_leaves_the_boundary_open() {
         for (h, corners_too, closed) in [
             (0.0, true, true),
             (1e-7, true, true),
+            // The limit is 1e-5: lofts fitted to their sections stand off
+            // their edges by more than the linear tolerance.
+            (5e-6, true, true),
+            (2e-5, true, false),
             (1e-3, true, false),
             (0.25, true, false),
             (-0.25, true, false),
@@ -476,12 +484,175 @@ fn a_spline_face_off_its_edges_leaves_the_boundary_open() {
                 if closed {
                     let hits = hits.unwrap_or_else(|_| panic!("{what}"));
                     assert_eq!(hits[0].len(), 2, "{what}");
-                    let off = (hits[0][0] - 1.0).abs().max((hits[0][1] - 11.0).abs());
-                    assert!(off <= 2e-7, "{what}");
+                    // The cap is met where the patch is.
+                    let first = 1.0 + if along == Z { h } else { 0.0 };
+                    let off = (hits[0][0] - first).abs().max((hits[0][1] - 11.0).abs());
+                    assert!(off <= 1e-7, "{what}");
                 } else {
                     assert!(hits.is_err(), "{what}");
                 }
             }
         }
     }
+}
+
+/// The hits of one ray at a body and at its moved copies, against `wanted`.
+fn hits_everywhere(build: impl Fn(&mut Topology) -> SolidId, rays: &[(Point3, Vec3, &[f64])]) {
+    let turn = Mat4::translation(30.0, -20.0, 10.0) * Mat4::rotation_y(-1.1);
+    let far = Mat4::translation(4e3, 7e3, -5e3) * Mat4::rotation_x(0.7);
+    for place in [Mat4::identity(), turn, far] {
+        let mut topo = Topology::new();
+        let solid = build(&mut topo);
+        let solid = moved(&mut topo, solid, place);
+        for &(from, along, wanted) in rays {
+            let start = place.mul_point(from);
+            let ray = (start, place.mul_point(from + along) - start);
+            let hits = solid_ray_distances(&topo, solid, &[ray]);
+            let what = format!("from {from:?} along {along:?}: {hits:?}");
+            let hits = hits.unwrap_or_else(|_| panic!("{what}"));
+            assert_eq!(hits[0].len(), wanted.len(), "{what}");
+            for (hit, want) in hits[0].iter().zip(wanted) {
+                assert!((hit - want).abs() <= 1e-7, "{what}");
+            }
+        }
+    }
+}
+
+/// A cylinder of radius 2 and height 5 whose wall is a closed rational patch
+/// of that radius and a bit, taller than the wall, its seam at `turn`.
+fn closed_wall(turn: f64, bit: f64) -> impl Fn(&mut Topology) -> SolidId {
+    move |topo: &mut Topology| {
+        let solid = make_cylinder(topo, 2.0, 5.0).unwrap();
+        let wall = solid_faces(topo, solid)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                let surface = topo.face(f).unwrap().surface();
+                matches!(surface, FaceSurface::Cylinder(_))
+            })
+            .unwrap();
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let row = |k: i32| {
+            let (sin, cos) = (f64::from(k) * TAU / 8.0 + turn).sin_cos();
+            let r = (2.0 + bit) / if k % 2 == 0 { 1.0 } else { half };
+            [-0.5, 5.5]
+                .map(|z| Point3::new(r * cos, r * sin, z))
+                .to_vec()
+        };
+        let weight = |k: i32| vec![if k % 2 == 0 { 1.0 } else { half }; 2];
+        let knots = [
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ];
+        let patch = NurbsSurface::new(
+            2,
+            1,
+            knots.to_vec(),
+            vec![0.0, 0.0, 1.0, 1.0],
+            (0..9).map(row).collect(),
+            (0..9).map(weight).collect(),
+        )
+        .unwrap();
+        let face = topo.face_mut(wall).unwrap();
+        face.set_surface(FaceSurface::Nurbs(patch));
+        solid
+    }
+}
+
+/// A rim that crosses the seam of the patch it lies on is on it all the same.
+#[test]
+fn a_rim_across_the_seam_of_its_patch_is_on_it() {
+    let across = |y: f64| (4.0 - y * y).sqrt();
+    let chord = [3.0 - across(0.43), 3.0 + across(0.43)];
+    for turn in [0.31, 1e-6, -1e-9, 1.3, 2.9, -0.8] {
+        hits_everywhere(
+            closed_wall(turn, 0.0),
+            &[
+                (Point3::new(0.65, 0.43, -1.0), Z, &[1.0, 6.0]),
+                (Point3::new(-3.0, 0.43, 2.2), X, &chord),
+            ],
+        );
+        // Off its rims all round, the wall leaves the boundary open.
+        let mut topo = Topology::new();
+        let solid = closed_wall(turn, 2e-5)(&mut topo);
+        let ray = (Point3::new(0.65, 0.43, -1.0), Z);
+        let hits = solid_ray_distances(&topo, solid, &[ray]);
+        assert!(hits.is_err(), "seam at {turn}: {hits:?}");
+    }
+}
+
+/// Edges on a patch with a side run together to one point, the corner of the
+/// face among them.
+#[test]
+fn edges_on_a_patch_with_a_collapsed_side_are_on_it() {
+    let triangle = |bow: f64| {
+        move |topo: &mut Topology| {
+            let solid = make_box(topo, 10.0, 10.0, 10.0).unwrap();
+            on_a_patch(topo, solid, |i, j| {
+                // From the corner out, and from one far corner to the other.
+                let (out, over) = (0.5 * f64::from(i), 0.5 * f64::from(j));
+                let side = out * (1.0 + if j == 1 { bow } else { 0.0 });
+                Point3::new(
+                    side * (30.0 - 40.0 * over),
+                    side * (-10.0 + 40.0 * over),
+                    0.0,
+                )
+            });
+            solid
+        }
+    };
+    let rays: [(Point3, Vec3, &[f64]); 2] = [
+        (Point3::new(-1.0, 3.7, 6.0), X, &[1.0, 11.0]),
+        (Point3::new(4.1, 3.7, -1.0), Z, &[1.0, 11.0]),
+    ];
+    hits_everywhere(triangle(0.0), &rays[..1]);
+    // Its far side bowed, the outline is no polygon.
+    hits_everywhere(triangle(0.2), &rays[..1]);
+}
+
+/// A flat patch that ends short of the edges is off them, however flat.
+#[test]
+fn a_flat_patch_short_of_its_edges_leaves_the_boundary_open() {
+    for (short, closed) in [(0.0, true), (5e-6, true), (2e-5, false), (0.5, false)] {
+        let mut topo = Topology::new();
+        let solid = make_box(&mut topo, 10.0, 10.0, 10.0).unwrap();
+        on_a_patch(&mut topo, solid, |i, j| {
+            let x = if i == 2 {
+                10.0 - short
+            } else {
+                5.0 * f64::from(i)
+            };
+            Point3::new(x, 5.0 * f64::from(j), 0.0)
+        });
+        let ray = (Point3::new(-1.0, 3.7, 6.0), X);
+        let hits = solid_ray_distances(&topo, solid, &[ray]);
+        assert_eq!(hits.is_ok(), closed, "{short} short: {hits:?}");
+    }
+}
+
+/// A flat patch with a hole through it, its outline read off its corners.
+#[test]
+fn a_drilled_box_on_a_flat_patch_is_crossed_like_its_plane() {
+    let build = |topo: &mut Topology| {
+        let solid = make_box(topo, 10.0, 10.0, 10.0).unwrap();
+        let drill = make_cylinder(topo, 1.25, 12.0).unwrap();
+        let drill = moved(topo, drill, Mat4::translation(5.0, 5.0, -1.0));
+        let solid = boolean(topo, BooleanOp::Cut, solid, drill).unwrap();
+        on_a_patch(topo, solid, |i, j| {
+            Point3::new(5.0 * f64::from(i), 5.0 * f64::from(j), 0.0)
+        });
+        solid
+    };
+    let half = (1.25_f64.powi(2) - 0.36).sqrt();
+    hits_everywhere(
+        build,
+        &[
+            (Point3::new(-1.0, 3.7, 6.0), X, &[1.0, 11.0]),
+            (
+                Point3::new(-1.0, 4.4, 6.0),
+                X,
+                &[1.0, 6.0 - half, 6.0 + half, 11.0],
+            ),
+            (Point3::new(1.0, 3.7, -1.0), Z, &[1.0, 11.0]),
+        ],
+    );
 }

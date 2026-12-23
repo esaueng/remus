@@ -7,10 +7,10 @@
 //! small chart box about the place of its centre.
 
 use super::off::{ARCS, Arc, quotient};
-use super::shape::{Net, Span, Vec2, ZERO, least, most, vector};
+use super::shape::{self, Net, Span, Vec2, ZERO, least, most, unit, vector};
 use remus_math::nurbs::NurbsSurface;
 use remus_math::nurbs::decompose::surface_to_bezier_patches;
-use remus_math::vec::Vec3;
+use remus_math::vec::{Point3, Vec3};
 
 /// Half width of a chart box nothing is certain of.
 pub(super) const OPEN: f64 = 1e30;
@@ -93,6 +93,105 @@ pub struct Chart {
     /// Places of the boundary's vertices: one for all edges that meet there.
     corners: Vec<(Vec3, Vec2)>,
     size: f64,
+    flat: Option<Flat>,
+}
+
+/// A patch that fills a plane convex polygon.
+#[derive(Debug)]
+struct Flat {
+    normal: Vec3,
+    corners: Vec<Vec3>,
+    /// How far any point of the polygon may be from the patch.
+    loose: f64,
+}
+
+impl Flat {
+    /// Poles of positive weight in one plane, with those of each side on the
+    /// line between its ends: the patch's outline is the polygon of its
+    /// corners. It winds round every point within once, so the patch, which
+    /// fills its outline, passes through them all.
+    fn new(s: &NurbsSurface) -> Option<Self> {
+        let net = s.control_points();
+        let (first, last) = (net.first()?, net.last()?);
+        let ends = |row: &[Point3]| Some([vector(*row.first()?), vector(*row.last()?)]);
+        let ([a, b], [d, c]) = (ends(first)?, ends(last)?);
+        let round = [a, b, c, d];
+        let size = most(round.map(|p| (p - a).length()));
+        let mut corners: Vec<Vec3> = Vec::new();
+        for (k, &p) in round.iter().enumerate() {
+            // A side run together to a point is one corner.
+            if (p - round[(k + 1) % 4]).length() > 1e-9 * size {
+                corners.push(p);
+            }
+        }
+        if corners.len() < 3
+            || s.weights()
+                .iter()
+                .flatten()
+                .any(|&w| w.is_nan() || w <= 0.0)
+        {
+            return None;
+        }
+        let normal = unit((c - a).cross(d - b))?;
+        let n = corners.len();
+        let convex = (0..n).all(|k| {
+            let [p, q, r] = [0, 1, 2].map(|i| corners[(k + i) % n]);
+            (q - p).cross(r - q).dot(normal) > 1e-9 * (q - p).length() * (r - q).length()
+        });
+        if !convex {
+            return None;
+        }
+        let height = |p: Vec3| (p - corners[0]).dot(normal).abs();
+        // How far the outline strays from the polygon.
+        let mut bent = most(round.map(|p| least(corners.iter().map(|&q| (p - q).length()))));
+        for (row, from, to) in [(first, a, b), (last, d, c)] {
+            bent = most([bent, most(row.iter().map(|&p| beside(vector(p), from, to)))]);
+        }
+        for (col, from, to) in [(0, a, d), (first.len() - 1, b, c)] {
+            let side = net.iter().map(|row| beside(vector(row[col]), from, to));
+            bent = most([bent, most(side)]);
+        }
+        let loose = 2.0 * bent + most(net.iter().flatten().map(|&p| height(vector(p))));
+        Some(Self {
+            normal,
+            corners,
+            loose,
+        })
+    }
+
+    /// A bound of how far any point of an arc is from the patch. Both the
+    /// height over a plane and the distance from a convex polygon are the
+    /// most at control points.
+    fn standoff(&self, arc: &Arc) -> f64 {
+        let n = self.corners.len();
+        let off = |p: Vec3| {
+            let height = (p - self.corners[0]).dot(self.normal);
+            let p = p - self.normal * height;
+            let sides = (0..n).map(|k| (self.corners[k], self.corners[(k + 1) % n]));
+            let within = sides
+                .clone()
+                .all(|(a, b)| (b - a).cross(p - a).dot(self.normal) >= 0.0);
+            let out = if within {
+                0.0
+            } else {
+                least(sides.map(|(a, b)| beside(p, a, b)))
+            };
+            height.abs() + out
+        };
+        self.loose + most(arc.points().map(off))
+    }
+}
+
+/// How far a point is from the segment between two others.
+fn beside(p: Vec3, a: Vec3, b: Vec3) -> f64 {
+    let along = b - a;
+    let run = along.dot(along);
+    let f = if run > 0.0 {
+        ((p - a).dot(along) / run).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (p - a - along * f).length()
 }
 
 /// A standoff not worth cutting an edge further for.
@@ -225,6 +324,7 @@ impl Chart {
             hi: [s.domain_u().1, s.domain_v().1],
             feet: Vec::new(),
             corners: Vec::new(),
+            flat: Flat::new(s),
             size: most(
                 s.control_points()
                     .iter()
@@ -309,26 +409,41 @@ impl Chart {
     /// patch, or infinity where none below `most` is proven. Each arc is
     /// compared with the image of a cubic chart curve through four of its
     /// feet, at one pace, as polynomials: nothing between the feet is missed.
+    /// No such curve crosses a seam of the patch or leaves a side that runs
+    /// together to a point; there the arcs are cut until they are no longer
+    /// than what they may stand off.
     pub(super) fn standoff(&self, arcs: Vec<Arc>, most: f64) -> f64 {
+        let round = 256.0 * f64::EPSILON * self.size;
+        if let Some(flat) = &self.flat {
+            let off = shape::most(arcs.iter().map(|arc| flat.standoff(arc))) + round;
+            if off <= most {
+                return off;
+            }
+        }
         let mut stack: Vec<_> = arcs.into_iter().rev().map(|arc| (arc, 0)).collect();
         let mut last: Option<Vec2> = None;
         let (mut worst, mut count) = (0.0_f64, 0);
         while let Some((arc, depth)) = stack.pop() {
             count += 1;
             let mut feet = [[0.0; 2]; 4];
-            let mut near = 0.0_f64;
+            let (mut near, mut first) = (0.0_f64, None);
             for (f, foot) in [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0].into_iter().zip(&mut feet) {
                 let p = arc.at(f);
                 let found = last
                     .map(|seed| self.foot(p, seed))
-                    .filter(|&(_, off)| off <= most)
+                    .filter(|&(q, off)| off <= 1e-3 * most || off <= most && !self.on_side(q))
+                    // Past a seam the descent stops at the side it came from.
                     .or_else(|| self.search(p, most));
                 let Some((q, off)) = found else {
                     return f64::INFINITY;
                 };
                 (*foot, last, near) = (q, Some(q), near.max(off));
+                first.get_or_insert((p, off));
             }
-            let off = self.apart(&arc, feet);
+            let short = first.map_or(f64::INFINITY, |(p, off)| {
+                off + shape::most(arc.points().map(|q| (q - p).length()))
+            });
+            let off = self.apart(&arc, feet).min(short);
             if off <= CLOSE.min(most) || (off <= most && off <= 4.0 * near) {
                 worst = worst.max(off);
                 continue;
@@ -340,7 +455,13 @@ impl Chart {
             stack.extend([(second, depth + 1), (first, depth + 1)]);
             last = Some(feet[0]);
         }
-        worst + 256.0 * f64::EPSILON * self.size
+        worst + round
+    }
+
+    /// Whether a place is on a side of the chart.
+    #[allow(clippy::float_cmp)] // Clamped to it.
+    fn on_side(&self, q: Vec2) -> bool {
+        (0..2).any(|k| q[k] == self.lo[k] || q[k] == self.hi[k])
     }
 
     /// The most an arc and the image of the cubic chart curve through `feet`
@@ -444,6 +565,41 @@ impl Chart {
             }
         }
         best.filter(|b| b.1 <= most)
+            .or_else(|| self.beside_sides(p, most))
+    }
+
+    /// The same for a point close by a side that runs together to a point.
+    /// The descent cannot start there, so it starts from places ever nearer
+    /// to the side.
+    fn beside_sides(&self, p: Vec3, most: f64) -> Option<(Vec2, f64)> {
+        const ACROSS: u32 = 6;
+        const NEARER: i32 = 24;
+        let mut near = (f64::INFINITY, self.lo);
+        for cell in &self.cells {
+            for k in 0..2 {
+                for far in [false, true] {
+                    let end = if far { cell.hi[k] } else { cell.lo[k] };
+                    #[allow(clippy::float_cmp)] // The same stored knots.
+                    if end != if far { self.hi[k] } else { self.lo[k] } {
+                        continue;
+                    }
+                    for step in 1..=NEARER {
+                        let share = 0.25_f64.powi(step);
+                        for i in 0..=ACROSS {
+                            let mut f = [f64::from(i) / f64::from(ACROSS); 2];
+                            f[k] = if far { 1.0 - share } else { share };
+                            let q = [0, 1]
+                                .map(|k: usize| cell.lo[k] + (cell.hi[k] - cell.lo[k]) * f[k]);
+                            let d = (self.jet(q).p - p).length();
+                            if d < near.0 {
+                                near = (d, q);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some(self.foot(p, near.1)).filter(|found| found.1 <= most)
     }
 
     /// The place of the point at `t` of a boundary edge.
