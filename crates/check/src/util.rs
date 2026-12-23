@@ -399,7 +399,25 @@ pub(crate) fn wire_polygon_curve_sampled_with_junctions(
     open_samples: usize,
     chords: &[remus_topology::edge::EdgeId],
 ) -> Result<(Vec<Point3>, Vec<usize>), CheckError> {
-    let mut junctions = Vec::new();
+    let (points, record) =
+        wire_polygon_curve_walked(topo, wire_id, closed_samples, open_samples, chords)?;
+    Ok((points, record.junctions))
+}
+
+/// [`wire_polygon_curve_sampled_with_junctions`] with where on each edge's
+/// curve its samples lie too.
+///
+/// # Errors
+///
+/// Returns an error if any topology entity referenced by the wire is missing.
+pub(crate) fn wire_polygon_curve_walked(
+    topo: &Topology,
+    wire_id: remus_topology::wire::WireId,
+    closed_samples: usize,
+    open_samples: usize,
+    chords: &[remus_topology::edge::EdgeId],
+) -> Result<(Vec<Point3>, WalkRecord), CheckError> {
+    let mut record = WalkRecord::default();
     let points = walk_polygon_curve_sampled_except(
         topo,
         topo.wire(wire_id)?.edges(),
@@ -407,9 +425,9 @@ pub(crate) fn wire_polygon_curve_sampled_with_junctions(
         open_samples,
         chords,
         CurveSampling::Uniform,
-        Some(&mut junctions),
+        Some(&mut record),
     )?;
-    Ok((points, junctions))
+    Ok((points, record))
 }
 
 /// Count used both to budget and to walk the independent cylinder guard.
@@ -436,7 +454,7 @@ pub(crate) fn cylinder_guard_polygon(
     wire: remus_topology::wire::WireId,
     samples: usize,
 ) -> Result<JunctionPolygon, CheckError> {
-    let mut junctions = Vec::new();
+    let mut record = WalkRecord::default();
     let points = walk_polygon_curve_sampled_except(
         topo,
         topo.wire(wire)?.edges(),
@@ -444,9 +462,27 @@ pub(crate) fn cylinder_guard_polygon(
         samples,
         &[],
         CurveSampling::CylinderGuard,
-        Some(&mut junctions),
+        Some(&mut record),
     )?;
-    Ok((points, junctions))
+    Ok((points, record.junctions))
+}
+
+/// How the sampler walked one edge of a boundary.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Walked {
+    pub(crate) edge: remus_topology::edge::EdgeId,
+    /// The parameters on the edge's curve that its even samples run from and
+    /// to. Past the domain of a closed curve they count on round it. `None`
+    /// where the edge states no domain, or was not sampled evenly.
+    pub(crate) along: Option<(f64, f64)>,
+}
+
+/// What the sampler records of a boundary beside its points.
+#[derive(Debug, Default)]
+pub(crate) struct WalkRecord {
+    /// The index in the polygon where each edge's samples begin.
+    pub(crate) junctions: Vec<usize>,
+    pub(crate) edges: Vec<Walked>,
 }
 
 #[derive(Clone, Copy)]
@@ -468,9 +504,9 @@ enum CurveSampling {
 /// stored wires keep their even samples, refined per closed spline
 /// for cylinder rims.
 ///
-/// With `junctions`, the index in the polygon where each edge's samples
-/// begin is appended for every edge of the walk: the sampler's own record of
-/// where one edge meets the next.
+/// With `record`, the index in the polygon where each edge's samples begin is
+/// appended for every edge of the walk, the sampler's own record of where one
+/// edge meets the next, and where on the edge's curve they lie.
 fn walk_polygon_curve_sampled_except(
     topo: &Topology,
     walk: &[remus_topology::wire::OrientedEdge],
@@ -478,16 +514,18 @@ fn walk_polygon_curve_sampled_except(
     open_samples: usize,
     chords: &[remus_topology::edge::EdgeId],
     sampling: CurveSampling,
-    mut junctions: Option<&mut Vec<usize>>,
+    mut record: Option<&mut WalkRecord>,
 ) -> Result<Vec<Point3>, CheckError> {
     let mut pts: Vec<Point3> = Vec::new();
     let mut prev_end: Option<remus_topology::vertex::VertexId> = None;
 
     let knot_spans = matches!(sampling, CurveSampling::KnotSpans);
     for oe in walk {
-        if let Some(junctions) = junctions.as_deref_mut() {
-            junctions.push(pts.len());
+        if let Some(record) = record.as_deref_mut() {
+            record.junctions.push(pts.len());
         }
+        // Where the edge's own samples run from and to on its curve.
+        let mut along = None;
         let edge = topo.edge(oe.edge())?;
         let curve = edge.curve();
         let start_vid = edge.start();
@@ -537,12 +575,17 @@ fn walk_polygon_curve_sampled_except(
                     period * (i as f64) / (n as f64)
                 })
             };
+            let round = |seam: f64, period: f64| {
+                let ends = (seam, seam + period);
+                Some(if forward { ends } else { (ends.1, ends.0) })
+            };
             match curve {
                 EdgeCurve::Circle(c) => {
                     let (t0, t1) = edge
                         .strict_domain()
                         .map_err(crate::error::edge_domain_validation)?;
                     let seam = c.project(seam_pt);
+                    along = round(seam, t1 - t0);
                     pts.extend(params(closed_samples, t1 - t0).map(|dt| c.evaluate(seam + dt)));
                 }
                 EdgeCurve::Ellipse(e) => {
@@ -550,6 +593,7 @@ fn walk_polygon_curve_sampled_except(
                         .strict_domain()
                         .map_err(crate::error::edge_domain_validation)?;
                     let seam = e.project(seam_pt);
+                    along = round(seam, t1 - t0);
                     pts.extend(params(closed_samples, t1 - t0).map(|dt| e.evaluate(seam + dt)));
                 }
                 EdgeCurve::NurbsCurve(nc) => {
@@ -597,6 +641,7 @@ fn walk_polygon_curve_sampled_except(
                         );
                     } else if span.is_finite() && span > 0.0 {
                         let t0 = nurbs_seam_parameter(nc, seam_pt, u0, u1);
+                        along = round(t0, span);
                         pts.extend(
                             params(closed_samples, span)
                                 .map(|dt| nc.evaluate(u0 + (t0 - u0 + dt).rem_euclid(span))),
@@ -657,17 +702,29 @@ fn walk_polygon_curve_sampled_except(
                 // vertex order. Orient the sampled span positionally to the
                 // actual wire traversal, then leave the far endpoint for the
                 // next edge so the polygon stays half-open.
+                along = Some((t0, t1));
                 if (seq[0] - traversal_start).length_squared()
                     > (seq[seq.len() - 1] - traversal_start).length_squared()
                 {
                     seq.reverse();
+                    along = Some((t1, t0));
                 }
                 seq.pop();
                 pts.extend(seq);
             } else {
                 pts.push(topo.vertex(from_vid)?.point());
+                along = edge
+                    .strict_domain()
+                    .ok()
+                    .map(|(t0, t1)| if forward { (t0, t1) } else { (t1, t0) });
             }
             prev_end = Some(to_vid);
+        }
+        if let Some(record) = record.as_deref_mut() {
+            record.edges.push(Walked {
+                edge: oe.edge(),
+                along,
+            });
         }
     }
 

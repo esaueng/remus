@@ -11,6 +11,7 @@
 use remus_check::properties::face_cache::{
     enable_thread_face_cache, set_thread_face_cache_limits, thread_face_cache_stats,
 };
+use remus_check::properties::face_integrator::nurbs_face_area_on_boundary;
 use remus_io::step::reader::read_step;
 use remus_operations::measure::{
     enable_thread_volume_memo, face_area, set_thread_volume_memo_capacity, solid_volume,
@@ -98,6 +99,20 @@ fn fitted_faces(topo: &Topology, solid: SolidId) -> u64 {
     count
 }
 
+/// The trimmed NURBS faces read on their own boundary, which takes no order-3
+/// term either. The cache moves such a reading with the reference.
+fn followed_faces(topo: &Topology, solid: SolidId) -> u64 {
+    let followed = |&face: &FaceId| {
+        matches!(topo.face(face).unwrap().surface(), FaceSurface::Nurbs(_))
+            && nurbs_face_area_on_boundary(topo, face).unwrap().is_some()
+    };
+    solid_faces(topo, solid)
+        .unwrap()
+        .iter()
+        .filter(|f| followed(f))
+        .count() as u64
+}
+
 /// The strict probe's signed volume and verdict.
 fn probe(topo: &Topology, solid: SolidId) -> (bool, f64) {
     let (report, probes) =
@@ -172,6 +187,7 @@ fn hammer_move_reads_its_unchanged_faces_and_measures_its_volume_once() {
         .iter()
         .filter(|&&f| !matches!(after.face(f).unwrap().surface(), FaceSurface::Plane { .. }))
         .count() as u64;
+    let followed = followed_faces(&after, moved);
     let fresh_terms = end.0.misses - start.0.misses;
     assert!(
         (1..=integrated).contains(&fresh_terms),
@@ -179,11 +195,12 @@ fn hammer_move_reads_its_unchanged_faces_and_measures_its_volume_once() {
     );
     assert_eq!(
         end.0.hits - start.0.hits,
-        2 * faces + curved - fitted - fresh_terms,
+        2 * faces + curved - fitted - followed - fresh_terms,
         "the probe and the volume each read every face, and the convergence \
-         guard each curved face but the fitted ones (8 cylinder and cone faces \
-         and, since #2938, 4 sphere octants; since then 4 torus blends too) \
-         once more"
+         guard once more each curved face but those with a certificate: the \
+         fitted ones (8 cylinder and cone faces, since #2938 4 sphere \
+         octants, and 4 torus blends) and, since #2966, the NURBS faces read \
+         on their boundary"
     );
     assert_eq!(read.to_bits(), signed.abs().to_bits());
     assert_eq!(

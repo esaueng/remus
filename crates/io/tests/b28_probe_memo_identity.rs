@@ -51,12 +51,13 @@
 //! in the file, which the exact polygon declines and the 128-chord trim had
 //! read with its corner cut off. They now meet the same closed form, and an
 //! independent reading of their stored curves (checked below). It was
-//! re-recorded again (50 245.228 189 240 92 before, 3.8e-4 lower) when torus
-//! faces with a fitted trim began reading their own boundary: the holder has
-//! four, each with one spline up to 4.9e-4 off its torus, and they now meet an
-//! independent reading of their stored curves to 4e-10 (checked below). Every
-//! other face's term is unchanged. The probe sits 1.7e-7 below the converged
-//! 50 245.236 12.
+//! re-recorded again (50 245.228 189 240 92 before, 1e-11 of it higher) when
+//! trimmed NURBS faces began reading their own boundary (#2966), and again
+//! (50 245.228 189 744 46 before, 3.8e-4 lower) when torus faces with a fitted
+//! trim began reading theirs: the holder has four, each with one spline up to
+//! 4.9e-4 off its torus, and they now meet an independent reading of their
+//! stored curves to 4e-10 (checked below). Every other face's term is
+//! unchanged. The probe sits 1.7e-7 below the converged 50 245.236 12.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -83,7 +84,7 @@ const FIXTURES: [(&str, &str, usize, f64); 4] = [
         "hammer holder",
         include_str!("data/shapr3d_hammer_holder.step"),
         160,
-        50_245.227_810_114_34,
+        50_245.227_810_617_88,
     ),
     (
         "bored plate",
