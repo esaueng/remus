@@ -28,7 +28,7 @@ use remus_operations::boolean::{BooleanOp, boolean_with_context};
 use remus_operations::classify::{PointClassification, classify_point};
 use remus_operations::measure::{mass_properties, solid_volume};
 use remus_operations::primitives::make_cylinder;
-use remus_operations::revolve::revolve;
+use remus_operations::revolve::{AxisCorners, RevolveOptions, revolve, revolve_with_options};
 use remus_operations::tessellate::tessellate_solid_grouped_with_tolerance;
 use remus_operations::transform::transform_solid;
 use remus_operations::validate::validate_solid;
@@ -143,8 +143,20 @@ fn turned(
     on: &Plane,
     drawn: &Drawn,
     via: &[[f64; 2]],
-    (origin, along): (Point3, Vec3),
+    axis: (Point3, Vec3),
     sweep: f64,
+) -> (Result<SolidId, OperationsError>, f64) {
+    turned_with(topo, on, drawn, via, axis, (sweep, RevolveOptions::new()))
+}
+
+/// The same with options.
+fn turned_with(
+    topo: &mut Topology,
+    on: &Plane,
+    drawn: &Drawn,
+    via: &[[f64; 2]],
+    (origin, along): (Point3, Vec3),
+    (sweep, options): (f64, RevolveOptions),
 ) -> (Result<SolidId, OperationsError>, f64) {
     let mut corners = drawn.points(1);
     if (on.at(corners[0]) - on.at(corners[1])).length() < 1e-9 {
@@ -185,9 +197,20 @@ fn turned(
         })
         .sum();
     (
-        revolve(topo, face, origin, along, sweep),
+        revolve_with_options(topo, face, origin, along, sweep, options),
         swept.abs() * sweep,
     )
+}
+
+/// The options to turn a profile by. One of straight sides alone, swept as
+/// saved references read it, keeps a wall that starts on the axis inside out
+/// unless its corners there are asked to be shared.
+fn layout(straight: bool) -> RevolveOptions {
+    if straight {
+        RevolveOptions::new().with_axis_corners(AxisCorners::Shared)
+    } else {
+        RevolveOptions::new()
+    }
 }
 
 fn about_z() -> (Point3, Vec3) {
@@ -206,7 +229,8 @@ fn check(
 ) -> (Topology, SolidId) {
     let label = format!("{label}, turned {sweep}");
     let mut topo = Topology::new();
-    let (body, volume) = turned(&mut topo, on, drawn, via, axis, sweep);
+    let options = layout(matches!(drawn, Drawn::Straight(..)));
+    let (body, volume) = turned_with(&mut topo, on, drawn, via, axis, (sweep, options));
     let body = body.unwrap_or_else(|e| panic!("{label}: {e}"));
     hold(&label, &topo, body, volume);
     (topo, body)
@@ -726,6 +750,7 @@ fn a_partial_turn_keeps_a_corner_on_the_axis_on_each_ring() {
 /// A wall that starts on the axis faces out of the material whichever way it
 /// leans, on an upright and on a leaning axis: a drum with a cone sunk into
 /// its top, a triangle that touches the axis, a cone and a vase with a sunk top.
+/// The straight ones share their corners there ([`layout`]).
 #[test]
 fn a_wall_that_starts_on_the_axis_faces_out() {
     let vase = Drawn::Spline(
@@ -794,7 +819,8 @@ fn a_wall_that_starts_on_the_axis_faces_out() {
         ),
     ] {
         let mut topo = Topology::new();
-        let (body, _) = turned(&mut topo, &on, side, via, (on.o, on.z), sweep);
+        let by = (sweep, layout(true));
+        let (body, _) = turned_with(&mut topo, &on, side, via, (on.o, on.z), by);
         let mass = mass_properties(&topo, body.unwrap()).unwrap().mass;
         assert!(
             (mass / volume - 1.0).abs() < 1e-9,
@@ -1553,7 +1579,8 @@ fn on_carriers_with(
                     on_flat_spline(&mut topo, face, &on);
                 }
                 let (origin, along) = about_z();
-                let body = revolve(&mut topo, face, origin, along, sweep);
+                let options = layout(drawn.iter().all(Option::is_none));
+                let body = revolve_with_options(&mut topo, face, origin, along, sweep, options);
                 let label = format!("carried {spline_carrier}, {way:?}, turned {sweep}");
                 each(&label, topo, body, sweep);
             }

@@ -18,7 +18,7 @@ use remus_operations::extrude::extrude;
 use remus_operations::measure;
 use remus_operations::push_pull::{move_faces, push_pull_face, resize_cylindrical_face};
 use remus_operations::query::opposing_planar_face_pairs;
-use remus_operations::revolve::revolve;
+use remus_operations::revolve::{RevolveOptions, revolve_with_options};
 use remus_operations::sweep::sweep;
 use remus_operations::transform::transform_solid;
 use remus_topology::edge::EdgeCurve;
@@ -32,8 +32,9 @@ use crate::handles::{
     wire_id_to_u32,
 };
 use crate::helpers::{
-    TOL, classify_to_string, get_bool, get_f64, get_f64_array, get_optional_bool, get_optional_f64,
-    get_u32, get_u32_array, get_u32_array_optional, panic_message, silhouettes_json, try_chamfer,
+    RepeatedKey, TOL, classify_to_string, get_bool, get_f64, get_f64_array, get_optional_bool,
+    get_optional_f64, get_u32, get_u32_array, get_u32_array_optional, panic_message,
+    silhouettes_json, try_chamfer,
 };
 use crate::kernel::{Refusal, RemusKernel};
 use crate::types::SolidOperationDetailedResult;
@@ -436,6 +437,7 @@ fn batch_op_kind(op: &str) -> Option<BatchOpKind> {
         | "cutThreadDetailed"
         | "imprintPlanarPolygon"
         | "revolve"
+        | "revolveWithOptions"
         | "revolveDetailed"
         | "sweep"
         | "sweepWire"
@@ -619,6 +621,17 @@ impl RemusKernel {
             ))];
         }
 
+        // A `Value` has already dropped all but the last of a repeated key.
+        let named = |entry: &serde_json::Value| entry["op"] == "revolveWithOptions";
+        let repeated: Vec<RepeatedKey> = if ops.iter().any(named) {
+            match serde_json::from_str(json) {
+                Ok(keys) => keys,
+                Err(error) => return vec![Err(StructuredWasmError::invalid_json(&error))],
+            }
+        } else {
+            Vec::new()
+        };
+
         ops.iter()
             .enumerate()
             .map(|(operation_index, entry)| {
@@ -636,8 +649,12 @@ impl RemusKernel {
                             .with_operation_context(operation_index, op));
                     }
                 };
-                self.dispatch_with_rollback(kind, op, args)
-                    .map_err(|error| error.with_operation_context(operation_index, op))
+                let repeated = repeated.get(operation_index).filter(|_| named(entry));
+                match repeated.and_then(|keys| keys.0.as_deref()) {
+                    Some(key) => Err(super::operations::repeated_revolve_key(key)),
+                    None => self.dispatch_with_rollback(kind, op, args),
+                }
+                .map_err(|error| error.with_operation_context(operation_index, op))
             })
             .collect()
     }
@@ -2010,7 +2027,13 @@ impl RemusKernel {
                     .map_err(StructuredWasmError::from)?;
                 Ok(serde_json::Value::from(solid_id_to_u32(solid)))
             }
-            "revolve" => {
+            "revolve" | "revolveWithOptions" => {
+                let options = match args.get("options") {
+                    Some(options) if op == "revolveWithOptions" && !options.is_null() => {
+                        super::operations::parse_revolve_options(options)?
+                    }
+                    Some(_) | None => RevolveOptions::new(),
+                };
                 let f = get_u32(args, "face")?;
                 let angle_degrees = get_f64(args, "angle")?;
                 let ox = get_optional_f64(args, "originX")?.unwrap_or(0.0);
@@ -2021,12 +2044,13 @@ impl RemusKernel {
                 let az = get_optional_f64(args, "axisZ")?.unwrap_or(1.0);
                 let face_id = self.resolve_face_structured(f)?;
                 // Convert degrees to radians to match the direct WASM binding.
-                let solid = revolve(
+                let solid = revolve_with_options(
                     self.topo_mut(),
                     face_id,
                     Point3::new(ox, oy, oz),
                     Vec3::new(ax, ay, az),
                     angle_degrees.to_radians(),
+                    options,
                 )
                 .map_err(StructuredWasmError::from)?;
                 Ok(serde_json::Value::from(solid_id_to_u32(solid)))

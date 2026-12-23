@@ -22,7 +22,7 @@ use remus_math::nurbs::surface::NurbsSurface;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::OperationsError;
 use remus_operations::measure::mass_properties;
-use remus_operations::revolve::revolve;
+use remus_operations::revolve::{AxisCorners, RevolveOptions, revolve_with_options};
 use remus_operations::validate::validate_solid;
 use remus_topology::Topology;
 use remus_topology::edge::{Edge, EdgeCurve};
@@ -41,6 +41,7 @@ struct Profile {
     corner_tolerance: f64,
     edge_tolerance: Option<f64>,
     on_spline: bool,
+    axis_corners: AxisCorners,
 }
 
 impl Profile {
@@ -79,7 +80,9 @@ impl Profile {
         };
         let face = topo.add_face(Face::new(wire, vec![], surface));
         let origin = Point3::new(0.0, 0.0, 0.0);
-        let body = revolve(&mut topo, face, origin, Vec3::new(0.0, 0.0, 1.0), sweep);
+        let axis = Vec3::new(0.0, 0.0, 1.0);
+        let options = RevolveOptions::new().with_axis_corners(self.axis_corners);
+        let body = revolve_with_options(&mut topo, face, origin, axis, sweep, options);
         (topo, body)
     }
 
@@ -265,6 +268,7 @@ fn an_arc_that_ends_beside_the_axis_lies_on_its_faces() {
                 corner_tolerance: 1e-3,
                 edge_tolerance,
                 on_spline: false,
+                axis_corners: AxisCorners::PerRing,
             };
             holds(
                 &format!("{past:e} past {corner}, {edge_tolerance:?}"),
@@ -290,6 +294,7 @@ fn a_corner_beside_the_plane_keeps_the_axis_in_it() {
                     corner_tolerance: 1e-7,
                     edge_tolerance: None,
                     on_spline,
+                    axis_corners: AxisCorners::PerRing,
                 };
                 assert!((profile.volume(TAU) - 894.276_789).abs() < 1e-3);
                 holds(
@@ -398,6 +403,13 @@ fn sides_that_end_anywhere_within_their_corners_lie_on_their_faces() {
             corner_tolerance: tolerance,
             edge_tolerance: draws.pick(&[None, Some(1e-7), Some(tolerance)]),
             on_spline: draws.pick(&[false, true]),
+            // A sphere's wedge keeps the faces saved references read, and
+            // then a flat side with a corner beside the axis measures short.
+            axis_corners: if kind == "dome" {
+                AxisCorners::Shared
+            } else {
+                AxisCorners::PerRing
+            },
         };
         let label = format!("case {case}, {kind} from {inner} at {tolerance:e}");
         let sweep = draws.pick(&BOTH);

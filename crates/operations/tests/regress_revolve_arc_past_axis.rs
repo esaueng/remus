@@ -24,7 +24,7 @@ use remus_math::vec::Point3;
 use remus_operations::OperationsError;
 use remus_operations::classify::{PointClassification, classify_point};
 use remus_operations::measure::{mass_properties, solid_surface_area, solid_volume};
-use remus_operations::revolve::revolve;
+use remus_operations::revolve::{AxisCorners, RevolveOptions, revolve_with_options};
 use remus_operations::tessellate::tessellate_solid_grouped_with_tolerance;
 use remus_operations::validate::validate_solid;
 use remus_topology::Topology;
@@ -247,7 +247,16 @@ fn revolved(
     let (normal, axis) = if setup.over { (-up, -ez) } else { (up, ez) };
     let d = normal.dot(origin - Point3::new(0.0, 0.0, 0.0));
     let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Plane { normal, d }));
-    revolve(topo, face, origin, axis, sweep)
+    // A straight profile's walls all face out only where its corners on the
+    // axis are shared; saved references hold the default to the old walls.
+    let straight = profile.iter().all(|side| matches!(side, Seg::Line(..)));
+    let corners = if straight {
+        AxisCorners::Shared
+    } else {
+        AxisCorners::PerRing
+    };
+    let options = RevolveOptions::new().with_axis_corners(corners);
+    revolve_with_options(topo, face, origin, axis, sweep, options)
 }
 
 /// Builds the body and holds it to the drawn profile.

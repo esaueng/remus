@@ -786,7 +786,11 @@ fn sphere_meridian_reading(
 /// - circular-arc edge clearing the axis → `Torus` band
 ///
 /// The returned `reversed` flag orients the analytic surface to agree with the
-/// correctly-wound NURBS band normal.
+/// correctly-wound NURBS band normal, but for a cone whose edge starts on the
+/// axis: with [`AxisCorners::PerRing`] its side is read off the axis itself, as
+/// it always was, and can be the wrong one. The right side reverses the wire,
+/// and no reversed wire lists the wall's corners in the order saved references
+/// were made with.
 ///
 /// Every other curved edge sweeps its own patch ([`meridian::Piece`]) and is
 /// not read here; degenerate on-axis bands keep the NURBS band. The analytic
@@ -802,6 +806,7 @@ fn revolution_band_surface(
     axis_origin: Point3,
     axis: Vec3,
     seg_angle: f64,
+    axis_corners: AxisCorners,
 ) -> Result<(FaceSurface, bool), remus_math::MathError> {
     let nurbs = make_revolution_surface(
         p0_start,
@@ -840,12 +845,8 @@ fn revolution_band_surface(
     let transverse = edge_dir - axis * edge_dir.dot(axis);
     let radial0 = p0_start - (axis_origin + axis * z0);
     let radial1 = p1_start - (axis_origin + axis * z1);
-    // An end that every ring shares is on the axis, however it was rounded.
-    let stays = |start: Point3, end: Point3| (start - end).length_squared() == 0.0;
     let same_meridian = radial0.length() < tol
         || radial1.length() < tol
-        || stays(p0_start, p0_end)
-        || stays(p1_start, p1_end)
         || radial0.cross(radial1).length() <= tol * radial0.length().max(radial1.length());
 
     // A profile edge on the axis (both endpoints at r ≈ 0) sweeps a degenerate
@@ -865,8 +866,12 @@ fn revolution_band_surface(
     // cone faces have a natural radially-outward normal, so they are reversed
     // exactly when this outward direction opposes the consistent band normal.
     // An edge that starts on the axis has no outward direction there: its other
-    // end gives it.
-    let rim = if r0 < tol { p1_start } else { p0_start };
+    // end gives it, where the caller lets the wall change.
+    let rim = if r0 < tol && axis_corners == AxisCorners::Shared {
+        p1_start
+    } else {
+        p0_start
+    };
     let mid = rotate_point(rim, axis_origin, axis, seg_angle / 2.0);
     let mid_radial = mid - (axis_origin + axis * (mid - axis_origin).dot(axis));
     let natural_outward = mid_radial.normalize().unwrap_or(axis);
@@ -2560,8 +2565,112 @@ pub fn revolve(
     axis_direction: Vec3,
     angle_radians: f64,
 ) -> Result<SolidId, crate::OperationsError> {
+    revolve_with_options(
+        topo,
+        face,
+        axis_origin,
+        axis_direction,
+        angle_radians,
+        RevolveOptions::new(),
+    )
+}
+
+/// What a partial turn makes of a profile's corners on the axis
+/// ([`RevolveOptions::axis_corners`]).
+///
+/// Both layouts bound the same solid with different faces, edges and
+/// vertices. A caller that finds faces again by what they measure keeps one
+/// layout for the life of a feature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum AxisCorners {
+    /// Every ring of the sweep has its own copy of a corner on the axis. The
+    /// copies are joined by arcs of no length, and an edge along the axis
+    /// sweeps NURBS bands of no area. A sphere wedge keeps one vertex at its
+    /// pole all the same.
+    ///
+    /// A conical wall whose profile edge starts on the axis can come out
+    /// turned inside out, and the solid then measures wrong. This layout keeps
+    /// it so: turned the right way, the wall lists its vertices in another
+    /// order, and references to it may no longer resolve.
+    #[default]
+    PerRing,
+    /// A corner on the axis stays one vertex, and an edge along the axis one
+    /// edge that the two caps share. This applies where the profile lies on
+    /// one side of the axis, its holes stay clear of it, and each corner is
+    /// within half the linear tolerance of it. Any other profile, and a full
+    /// turn, is swept as with [`PerRing`](Self::PerRing), but every conical
+    /// wall that starts on the axis faces out.
+    Shared,
+}
+
+impl AxisCorners {
+    /// Stable code: `"perRing"` or `"shared"`.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::PerRing => "perRing",
+            Self::Shared => "shared",
+        }
+    }
+
+    /// The layout with this [`code`](Self::code), if any.
+    #[must_use]
+    pub fn from_code(code: &str) -> Option<Self> {
+        [Self::PerRing, Self::Shared]
+            .into_iter()
+            .find(|corners| corners.code() == code)
+    }
+}
+
+/// Caller options of a revolve ([`revolve_with_options`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct RevolveOptions {
+    /// The layout of a profile's corners on the axis of a partial turn.
+    /// Defaults to one copy per ring.
+    pub axis_corners: AxisCorners,
+}
+
+impl RevolveOptions {
+    /// The default options: the contract of [`revolve`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            axis_corners: AxisCorners::PerRing,
+        }
+    }
+
+    /// These options with `corners` as the layout of corners on the axis.
+    #[must_use]
+    pub const fn with_axis_corners(mut self, corners: AxisCorners) -> Self {
+        self.axis_corners = corners;
+        self
+    }
+}
+
+/// [`revolve`] with caller options.
+///
+/// # Errors
+///
+/// As [`revolve`].
+pub fn revolve_with_options(
+    topo: &mut Topology,
+    face: FaceId,
+    axis_origin: Point3,
+    axis_direction: Vec3,
+    angle_radians: f64,
+    options: RevolveOptions,
+) -> Result<SolidId, crate::OperationsError> {
     remus_topology::transaction::run_transacted(topo, |topo| {
-        revolve_impl(topo, face, axis_origin, axis_direction, angle_radians)
+        revolve_impl(
+            topo,
+            face,
+            axis_origin,
+            axis_direction,
+            angle_radians,
+            options.axis_corners,
+        )
     })
 }
 
@@ -2792,6 +2901,7 @@ fn revolve_impl(
     axis_origin: Point3,
     axis_direction: Vec3,
     angle_radians: f64,
+    axis_corners: AxisCorners,
 ) -> Result<SolidId, crate::OperationsError> {
     if let Err(refusal) = crate::extrude::nesting::refuse_nested_profile(topo, face, "revolution") {
         return Err(invalid_or_refusal(topo, face, refusal));
@@ -2872,15 +2982,28 @@ fn revolve_impl(
     let mut has_curve = false;
     let mut has_patch = false;
     let mut has_pole = false;
+    // Faces of a profile of lines and of arcs clear of the axis keep the
+    // layout the caller names, as saved references read them. Beside any other
+    // side, none was ever swept as drawn, and each wall faces out.
+    let mut walls = axis_corners;
     for edge_id in profile_edges {
         let edge = topo.edge(edge_id)?;
-        if matches!(edge.curve(), EdgeCurve::Line)
-            || meridian::straight(topo, edge, axis_origin, axis)?
-        {
+        if matches!(edge.curve(), EdgeCurve::Line) {
+            continue;
+        }
+        if meridian::straight(topo, edge, axis_origin, axis)? {
+            walls = AxisCorners::Shared;
             continue;
         }
         has_curve = true;
-        if torus_meridian(topo, edge, true, axis_origin, axis, axis_direction).is_none() {
+        let arc = torus_meridian(topo, edge, true, axis_origin, axis, axis_direction);
+        if arc.as_ref().is_none_or(|arc| {
+            let reach = radial_axial(arc.circle.center(), axis_origin, axis).0;
+            arc.sphere.is_none() && reach <= arc.circle.radius()
+        }) {
+            walls = AxisCorners::Shared;
+        }
+        if arc.is_none() {
             has_patch = true;
             for end in [edge.start(), edge.end()] {
                 let (radius, _) = radial_axial(topo.vertex(end)?.point(), axis_origin, axis);
@@ -3127,14 +3250,20 @@ fn revolve_impl(
         input_normal
     };
 
-    // A partial sweep of a spherical meridian, or of a patch that ends on the
-    // axis, keeps each point on the axis one vertex, and each edge along the
-    // axis one edge, on every ring: it then meets its pole at a vertex between
-    // two meridians, with no zero-length sweep arc there. Any other keeps one
-    // corner on each ring there, as saved references to its faces read them.
+    // A sweep that meets its axis can keep each point on the axis one vertex,
+    // and each edge along the axis one edge, on every ring: a sphere wedge, a
+    // cone sector or a patch that ends there then meets its pole at a vertex
+    // between two meridians, with no zero-length sweep arc there, and the caps
+    // meet along the axis with no zero-area band between them. A sphere wedge
+    // and a patch can have no other layout; elsewhere the caller asks for it.
+    let shares = if is_full {
+        has_patch
+    } else {
+        has_pole || axis_corners == AxisCorners::Shared
+    };
     let collapse_axis = (has_curve
         && holds_sphere_meridian(topo, face, axis_origin, axis_direction)?)
-        || (if is_full { has_patch } else { has_pole }
+        || (shares
             && caps_planar
             && meets_axis_on_one_side(topo, face, &samples, input_normal, axis_origin, axis)?);
     let (num_segs, seg_angle) = arc_segmentation(angle);
@@ -3513,10 +3642,23 @@ fn revolve_impl(
                 let fwd_seg = data.runs_forward(seg, i);
                 let fwd_next = data.runs_forward(next, i);
 
-                let p0_start = topo.vertex(data.ring_verts[seg][i])?.point();
-                let p0_end = topo.vertex(data.ring_verts[next][i])?.point();
-                let p1_start = topo.vertex(data.ring_verts[seg][next_i])?.point();
-                let p1_end = topo.vertex(data.ring_verts[next][next_i])?.point();
+                // A corner that stays one vertex may lie off the axis by less
+                // than the tolerance, to any side of it. The band is read as
+                // closing on the axis there, whichever ring it is read on.
+                let swept = |ring: usize, index: usize| -> Result<Point3, crate::OperationsError> {
+                    let point = topo.vertex(data.ring_verts[ring][index])?.point();
+                    let (radius, along) = radial_axial(point, axis_origin, axis);
+                    let stays = walls == AxisCorners::Shared
+                        && data.arc_edges[seg][index].is_none()
+                        && radius > ANALYTIC_BAND_TOL_MM;
+                    Ok(if stays {
+                        axis_origin + axis * along
+                    } else {
+                        point
+                    })
+                };
+                let (p0_start, p0_end) = (swept(seg, i)?, swept(next, i)?);
+                let (p1_start, p1_end) = (swept(seg, next_i)?, swept(next, next_i)?);
 
                 let oe = &data.input_oriented[i];
                 let edge = topo.edge(oe.edge())?;
@@ -3556,6 +3698,7 @@ fn revolve_impl(
                         axis_origin,
                         axis,
                         seg_angle,
+                        walls,
                     )?
                 };
 
@@ -5671,6 +5814,54 @@ mod tests {
         assert_eq!(
             nurbs_count, 2,
             "only the degenerate on-axis bands stay NURBS"
+        );
+
+        // Half revolution of a rectangle → genus-0 solid (χ=2).
+        assert_euler_genus0(&topo, solid);
+    }
+
+    #[test]
+    fn revolve_square_half_circle_with_shared_axis_corners() {
+        let mut topo = Topology::new();
+        let face = make_unit_square_face(&mut topo);
+
+        let solid = revolve_with_options(
+            &mut topo,
+            face,
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            PI,
+            RevolveOptions::new().with_axis_corners(AxisCorners::Shared),
+        )
+        .unwrap();
+
+        let solid_data = topo.solid(solid).unwrap();
+        let shell = topo.shell(solid_data.outer_shell()).unwrap();
+
+        // 180° = 2 segments × 3 swept profile edges + 2 planar end caps.
+        // The unit square revolved about the Y axis has an axis-parallel edge
+        // (x=1 wall → Cylinder), two perpendicular edges (disc sectors →
+        // Plane) and an edge on the axis, which sweeps nothing: the two caps
+        // share it.
+        assert_eq!(shell.faces().len(), 8);
+
+        let mut plane_count = 0;
+        let mut cyl_count = 0;
+        for &fid in shell.faces() {
+            match topo.face(fid).unwrap().surface() {
+                FaceSurface::Plane { .. } => plane_count += 1,
+                FaceSurface::Cylinder(_) => cyl_count += 1,
+                FaceSurface::Nurbs(_)
+                | FaceSurface::Cone(_)
+                | FaceSurface::Sphere(_)
+                | FaceSurface::Torus(_) => {}
+            }
+        }
+        // 4 perpendicular-edge disc bands + 2 end caps.
+        assert_eq!(plane_count, 6, "perpendicular bands + end caps are planar");
+        assert_eq!(
+            cyl_count, 2,
+            "the axis-parallel wall's 2 bands are cylinders"
         );
 
         // Half revolution of a rectangle → genus-0 solid (χ=2).

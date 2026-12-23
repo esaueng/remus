@@ -28,6 +28,8 @@
 //! giving mathematically exact G1 continuity with both adjacent faces.
 
 pub(crate) mod arc_torus;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod cap_rim;
 mod conic;
 mod face_round;
 mod foot_torus;
