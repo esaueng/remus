@@ -976,10 +976,11 @@ fn closed_rim_info(
             }
             if widening {
                 // The cause is the setback: the same rim chamfers fine below
-                // the clearance, so report the achievable distance.
+                // the clearance, so report the achievable distance, which is
+                // measured from the rim: a flaring wall is wider at its contact.
                 return Err(BlendError::RadiusTooLarge {
                     edge: rim_edge,
-                    max_radius: (clearance - wall_radius).max(0.0),
+                    max_radius: (clearance - run.circle.radius()).max(0.0),
                 });
             }
             // The shrinking direction keeps its established behaviour: defer to

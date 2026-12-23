@@ -22,7 +22,7 @@ use remus_topology::{
     Topology,
     builder::make_polygon_wire,
     edge::{EdgeCurve, EdgeId},
-    explorer::solid_faces,
+    explorer::{solid_edges, solid_faces},
     face::{Face, FaceId, FaceSurface},
     solid::SolidId,
     vertex::VertexId,
@@ -58,9 +58,11 @@ struct Tool {
 /// third corner lies one setback behind the edge, so that its other two sides
 /// meet no face along a shared carrier. Where the chip is filled in, those two
 /// sides have to stay inside the body, and behind the floor of a blind hole
-/// thinner than the setback they come out below the part. Such a cut is kept
-/// only when neither of them shows in the result, and is otherwise tried again
-/// with the corner nearer the edge ([`Self::DEPTHS`]).
+/// thinner than the setback they come out below the part. A bore that runs
+/// along behind the edge would be filled in between the cutter's ends. Such a
+/// cut is kept only when neither side shows in the result and no edge of the
+/// body runs behind the chip, and is otherwise tried again with the corner
+/// nearer the edge ([`Self::DEPTHS`]).
 #[derive(Clone, Copy)]
 struct Sweep {
     /// The start of the edge.
@@ -109,6 +111,68 @@ impl Sweep {
                 crate::extrude::extrude(topo, profile, direction, length)
             }
         }
+    }
+
+    /// Whether an edge of the solid runs through the part of the cutter behind
+    /// the chip, or across its ends there. The body has to be whole in that
+    /// part, so the edge is of something the cutter fills in, or after the cut
+    /// of the ends it was closed with.
+    fn runs_through(&self, topo: &Topology, solid: SolidId) -> Result<bool, OperationsError> {
+        const SAMPLES: u32 = 8;
+        for edge in solid_edges(topo, solid)? {
+            let edge = topo.edge(edge)?;
+            let (from, to) = crate::authoritative_edge_domain(edge, "chamfer cutter")?;
+            let [start, end] = [edge.start(), edge.end()].map(|v| topo.vertex(v));
+            let (start, end) = (start?.point(), end?.point());
+            for i in 0..=SAMPLES {
+                let t = from + (to - from) * f64::from(i) / f64::from(SAMPLES);
+                if self.is_behind(edge.curve().evaluate_with_endpoints(t, start, end)) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether a point is behind the chip, clear of all its faces and of the
+    /// sides that meet at [`Self::behind`].
+    fn is_behind(&self, point: Point3) -> bool {
+        let margin = 10.0 * Tolerance::new().linear;
+        let [first, second] = self.contacts;
+        // The point moved back along the path to the triangle's plane.
+        let point = match self.path {
+            Path::Turn(centre, axis, angle) => {
+                let v = point - centre;
+                let height = axis * axis.dot(v);
+                let from = self.edge - centre;
+                let from = from - axis * axis.dot(from);
+                let radius = (v - height).length();
+                if radius <= margin {
+                    return false;
+                }
+                let turned = axis.cross(from).dot(v).atan2(from.dot(v)) * angle.signum();
+                let slack = margin / radius;
+                if (turned + slack).rem_euclid(std::f64::consts::TAU) > angle.abs() + 2.0 * slack {
+                    return false;
+                }
+                centre + height + from * (radius / from.length())
+            }
+            Path::Run(direction, length) => {
+                let along = direction.dot(point - self.edge);
+                if along < -margin || along > length + margin {
+                    return false;
+                }
+                point - direction * along
+            }
+        };
+        // How far inside a side of the triangle, walked the way round the chip
+        // that goes from the edge to its first contact, the point lies.
+        let turn = (first - self.edge).cross(second - self.edge);
+        let inside = |from: Point3, to: Point3| {
+            turn.dot((to - from).cross(point - from)) / (turn.length() * (to - from).length())
+        };
+        let in_chip = inside(self.edge, first).min(inside(second, self.edge));
+        inside(self.behind, first).min(inside(second, self.behind)) > margin && in_chip < -margin
     }
 
     /// Whether two points are the same point of the triangle, each somewhere
@@ -507,8 +571,7 @@ fn cut_with(
 }
 
 /// Apply a cutter, and where it fills an edge in, with its corner behind the
-/// edge as deep as it can lie with the two sides that meet there staying out
-/// of the result.
+/// edge as deep as it can lie with nothing but whole material around it.
 fn swept_cut(
     topo: &mut Topology,
     current: SolidId,
@@ -520,20 +583,29 @@ fn swept_cut(
     };
     let mut refusal = None;
     for depth in Sweep::DEPTHS {
-        // Only a side that shows is a reason to move the corner. A cutter that
-        // cannot be joined at all is refused as it stands: something is in the
-        // way of the bevel, and trying it four more times only takes longer.
-        let mut showed = refusal.is_some();
+        // Only a corner that lies too deep is a reason to move it. A cutter
+        // that cannot be joined at all is refused as it stands: something is in
+        // the way of the bevel, and trying it four more times only takes
+        // longer.
+        let mut too_deep = refusal.is_some();
         let attempt = remus_topology::transaction::run_transacted(topo, |t| {
             let sweep = sweep.at_depth(depth);
+            if depth > 0.0 && sweep.runs_through(t, current)? {
+                too_deep = true;
+                return Err(super::unsupported(
+                    "the part is hollow behind the chamfered edge",
+                ));
+            }
             let cutter = if refusal.is_none() {
                 tool.solid
             } else {
                 sweep.solid(t)?
             };
             let cut = cut_with(t, current, tool, cutter, origins)?;
-            if depth > 0.0 && sweep.shows_a_side(t, cutter, &cut)? {
-                showed = true;
+            if depth > 0.0
+                && (sweep.shows_a_side(t, cutter, &cut)? || sweep.runs_through(t, cut.solid)?)
+            {
+                too_deep = true;
                 return Err(super::unsupported(
                     "the part is thinner behind the chamfered edge than the cutter",
                 ));
@@ -542,7 +614,7 @@ fn swept_cut(
         });
         match attempt {
             Ok(cut) => return Ok(cut),
-            Err(error) if showed => {
+            Err(error) if too_deep => {
                 log::debug!("analytic cutter {depth} setbacks deep refused: {error}");
                 refusal = Some(error);
             }

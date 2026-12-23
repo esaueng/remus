@@ -5906,7 +5906,8 @@ fn contact_direction_without_spine_in_wire_returns_none() {
 }
 
 /// A rim's arc runs either way round its axis, over less than half a turn or
-/// more, across the angle's jump or not, and in one edge or several.
+/// more, across the angle's jump or not, and in one edge or several. A very
+/// wide one may end next to its start and still have its ends apart.
 #[test]
 fn a_spine_ends_along_its_own_arc() {
     use remus_math::curves::Circle3D;
@@ -5918,9 +5919,13 @@ fn a_spine_ends_along_its_own_arc() {
             .atan2(p.x() - centre.x())
             .rem_euclid(TAU)
     };
-    for backwards in [false, true] {
+    let sweeps = [0.1, 0.5 * PI, 0.9 * PI, 1.1 * PI, 1.5 * PI, 1.9 * PI]
+        .map(|sweep| (2.0, sweep))
+        .into_iter()
+        .chain([(1e4, 5e-10), (1e4, TAU - 5e-10)]);
+    for (radius, sweep) in sweeps {
         for start in [0.0, 0.7, 3.0, 6.0] {
-            for sweep in [0.1, 0.5 * PI, 0.9 * PI, 1.1 * PI, 1.5 * PI, 1.9 * PI] {
+            for backwards in [false, true] {
                 for pieces in [1, 3] {
                     // An edge runs forward on its own circle, so one that runs
                     // backwards here lies on a circle facing the other way.
@@ -5928,7 +5933,7 @@ fn a_spine_ends_along_its_own_arc() {
                     let circle = Circle3D::with_axes(
                         centre,
                         Vec3::new(0.0, 0.0, sign),
-                        2.0,
+                        radius,
                         Vec3::new(1.0, 0.0, 0.0),
                         Vec3::new(0.0, sign, 0.0),
                     )
@@ -5942,7 +5947,7 @@ fn a_spine_ends_along_its_own_arc() {
                     let vertices: Vec<_> = (0..=pieces)
                         .map(|k| {
                             let (sin, cos) = at(k).sin_cos();
-                            let point = centre + Vec3::new(2.0 * cos, 2.0 * sin, 0.0);
+                            let point = centre + Vec3::new(radius * cos, radius * sin, 0.0);
                             topo.add_vertex(Vertex::new(point, 1e-7))
                         })
                         .collect();

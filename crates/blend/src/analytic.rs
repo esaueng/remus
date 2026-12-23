@@ -6008,26 +6008,20 @@ pub fn cylinder_cylinder_chamfer(
 /// Both ends alone leave two arcs, one the rest of the other's turn, and a
 /// contact on the wrong one ends on the same two boundary edges and trims all
 /// the same. A rim's edges may run either way round the axis, so the spine's
-/// middle says which arc is meant: ahead of the start, or behind it.
+/// middle says which arc is meant. It lies less than half a turn from the
+/// start, on the side the spine runs to, and half as far as the end.
 fn spine_end_angle(
     topo: &Topology,
     spine: &Spine,
     u_start: f64,
     u_at: impl Fn(Point3) -> f64,
 ) -> Result<f64, BlendError> {
-    use std::f64::consts::TAU;
-    let length = spine.length();
-    let u_end = u_at(spine.evaluate(topo, length)?);
-    let ahead = if u_end > u_start { u_end } else { u_end + TAU };
-    let sweep = ahead - u_start;
-    let to_middle = (u_at(spine.evaluate(topo, length * 0.5)?) - u_start).rem_euclid(TAU);
-    // A run of edges that closes on itself has one arc, the whole turn.
-    let closes = sweep.min(TAU - sweep) <= ANALYTIC_TOL_ANG;
-    Ok(if to_middle <= sweep || closes {
-        ahead
-    } else {
-        ahead - TAU
-    })
+    use std::f64::consts::{PI, TAU};
+    let to_middle = u_at(spine.evaluate(topo, spine.length() * 0.5)?) - u_start;
+    let to_middle = (to_middle + PI).rem_euclid(TAU) - PI;
+    let about = 2.0f64.mul_add(to_middle, u_start);
+    let u_end = u_at(spine.evaluate(topo, spine.length())?);
+    Ok(u_end + ((about - u_end) / TAU).round() * TAU)
 }
 
 /// Build a rational quadratic NURBS for an arc on a `Circle3D` from

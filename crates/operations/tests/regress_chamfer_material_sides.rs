@@ -19,9 +19,11 @@
 use std::collections::HashMap;
 use std::f64::consts::PI;
 
+use remus_blend::BlendError;
 use remus_check::properties::{PropertiesOptions, solid_properties};
 use remus_math::mat::Mat4;
 use remus_math::vec::{Point3, Vec3};
+use remus_operations::OperationsError;
 use remus_operations::blend_ops::{chamfer_v2, fillet_v2};
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::measure::solid_bounding_box;
@@ -582,6 +584,65 @@ fn a_milled_step_is_filled_without_showing_behind_it() {
                 .unwrap_or_else(|e| panic!("{what}: {e}"));
             // The bevel ends square to the edge, 10 long.
             before.assert_changed_by(&topo, result.solid, d1 * d2 / 2.0 * 10.0, &what);
+        }
+    }
+}
+
+/// A narrow bore along the edge, behind the floor and the wall it joins. The
+/// cutter's hidden part took it in, and the cutter's ends closed it.
+#[test]
+fn a_bore_behind_the_edge_is_left_open() {
+    for (radius, at) in [(0.1, 0.25), (0.1, 0.4), (0.02, 0.05)] {
+        let mut topo = Topology::new();
+        let blank = block(&mut topo, [-9.0, -9.0, -4.0], [9.0, 9.0, 6.0]);
+        let round = bar(&mut topo, [5.0, 0.0], [5.0, 8.0]);
+        let flat = block(&mut topo, [1.0, -9.0, -1.0], [9.0, 9.0, 9.0]);
+        let pocket = cut(&mut topo, round, flat);
+        let blind = cut(&mut topo, blank, pocket);
+        let bore = make_cylinder(&mut topo, radius, 40.0).unwrap();
+        let place = Mat4::translation(1.0 + at, 20.0, -at) * Mat4::rotation_x(PI / 2.0);
+        transform_solid(&mut topo, bore, &place).unwrap();
+        let solid = cut(&mut topo, blind, bore);
+        let edges = edges_at_the_floor(&topo, solid, |curve| matches!(curve, EdgeCurve::Line));
+        for (d1, d2) in [(0.5, 0.5), (0.5, 1.2)] {
+            let mut topo = topo.clone();
+            let what = format!("bore {radius} at {at}, {d1} x {d2}");
+            let before = Before::of(&topo, solid);
+            let result = chamfer_v2(&mut topo, solid, &edges, d1, d2)
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            before.assert_changed_by(&topo, result.solid, d1 * d2 * 24.0_f64.sqrt(), &what);
+        }
+    }
+}
+
+/// A post on a plate barely wider than its foot. The room the error names is
+/// measured from the rim, not from where a flaring wall has widened to.
+#[test]
+fn a_foot_chamfer_past_its_plate_names_the_room_there_is() {
+    for top in [2.0, 8.0] {
+        let mut topo = Topology::new();
+        let plate = bar(&mut topo, [5.1, -2.0], [5.1, 0.0]);
+        let post = make_cone(&mut topo, 4.0, top, 8.0).unwrap();
+        let solid = boolean(&mut topo, BooleanOp::Fuse, plate, post).unwrap();
+        let foot: Vec<EdgeId> = solid_edges(&topo, solid)
+            .unwrap()
+            .into_iter()
+            .filter(|&edge| {
+                let start = topo.edge(edge).unwrap().start();
+                let p = topo.vertex(start).unwrap().point();
+                p.z().abs() < 1e-9 && p.x().hypot(p.y()) < 4.5
+            })
+            .collect();
+        chamfer_v2(&mut topo.clone(), solid, &foot, 1.0, 3.0).unwrap();
+        match chamfer_v2(&mut topo, solid, &foot, 1.2, 3.0) {
+            Err(OperationsError::Blend(BlendError::RadiusTooLarge { max_radius, .. })) => {
+                assert!(
+                    (max_radius - 1.1).abs() < 1e-9,
+                    "flaring to {top}: {max_radius}"
+                );
+            }
+            Err(error) => panic!("flaring to {top}: {error}"),
+            Ok(_) => panic!("flaring to {top}: 1.2 does not fit in 1.1"),
         }
     }
 }
