@@ -2962,8 +2962,9 @@ fn revolve_impl(
         meridian::boundary_plane(topo, &wire_ids, axis_origin, axis)?
     };
     if let (None, Some(normal)) = (stored_plane_normal, plane_normal) {
-        let corner = topo.wire(input_wire_id)?.edges()[0].edge();
-        let point = topo.vertex(topo.edge(corner)?.start())?.point();
+        let first = topo.wire(input_wire_id)?.edges()[0];
+        let corner = first.oriented_start(topo.edge(first.edge())?);
+        let point = topo.vertex(corner)?.point();
         let d = dot_normal_point(normal, point);
         let carrier = topo.face(face)?.surface().clone();
         topo.face_mut(face)?
@@ -3403,8 +3404,18 @@ fn revolve_impl(
             }
         }
 
+        // Where a patch ends beside its corner its rim is the patch's own, and
+        // the corner's ball holds it.
+        let rims: Vec<Option<Point3>> = (0..n)
+            .map(|i| {
+                let after = pieces[i].as_ref().map(|piece| piece.ends()[0]);
+                after.or_else(|| Some(pieces[(i + n - 1) % n].as_ref()?.ends()[1]))
+            })
+            .collect();
         for seg in 0..num_segs {
             let next = next_ring_index(seg, num_segs, is_full);
+            #[allow(clippy::cast_precision_loss)]
+            let turned = seg_angle * seg as f64;
             let mut seg_edges = Vec::with_capacity(n);
             for (i, (&start_vid, &end_vid)) in
                 ring_verts[seg].iter().zip(&ring_verts[next]).enumerate()
@@ -3415,8 +3426,12 @@ fn revolve_impl(
                 }
                 let start_pos = topo.vertex(start_vid)?.point();
                 let end_pos = topo.vertex(end_vid)?.point();
-                let (radius, z) = radial_axial(start_pos, axis_origin, axis);
+                let (radius, _) = radial_axial(start_pos, axis_origin, axis);
                 if circle_rim[i] && radius >= tol.linear {
+                    let start_pos = rims[i].map_or(start_pos, |end| {
+                        rotate_point(end, axis_origin, axis, turned)
+                    });
+                    let (radius, z) = radial_axial(start_pos, axis_origin, axis);
                     let rim =
                         remus_math::curves::Circle3D::new(axis_origin + axis * z, axis, radius)?;
                     let start = rim.project(start_pos);
@@ -3432,8 +3447,7 @@ fn revolve_impl(
                     continue;
                 }
                 if let Some(point) = seam_point {
-                    #[allow(clippy::cast_precision_loss)]
-                    let start_pos = rotate_point(point, axis_origin, axis, seg_angle * seg as f64);
+                    let start_pos = rotate_point(point, axis_origin, axis, turned);
                     let (radius, z) = radial_axial(start_pos, axis_origin, axis);
                     let seam =
                         remus_math::curves::Circle3D::new(axis_origin + axis * z, axis, radius)?;

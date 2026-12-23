@@ -12,6 +12,7 @@ use std::f64::consts::{FRAC_PI_2, PI};
 use remus_math::aabb::Aabb3;
 use remus_math::bvh::Bvh;
 use remus_math::nurbs::curve::NurbsCurve;
+use remus_math::nurbs::knot_ops::curve_knot_insert;
 use remus_math::nurbs::surface::NurbsSurface;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
@@ -102,9 +103,14 @@ pub(super) fn pieces(
         // The patch's corners are the vertices themselves where it closes, and
         // where the edge is these same poles.
         let ends = [topo.vertex(from)?.point(), topo.vertex(to)?.point()];
-        let free = matches!(curve, EdgeCurve::NurbsCurve(_)) || leaves(&form, poles, ends);
+        let spline = matches!(curve, EdgeCurve::NurbsCurve(_));
+        let free = spline || leaves(&form, poles, ends);
         let trim = if free { form.domain() } else { trim };
-        let form = held(&form, (free || poles.0, free || poles.1), ends[0], ends[1])?;
+        let form = if spline {
+            held(&form, (true, true), ends[0], ends[1])?
+        } else {
+            closed(&form, poles, ends, origin, axis)?
+        };
         if !clear_of_axis(&form, poles, origin, axis)? {
             return Err(refusal(
                 "a curved meridian is not proven clear of the axis between its ends",
@@ -337,8 +343,8 @@ fn spans(curve: &NurbsCurve, a: f64, b: f64) -> Result<Vec<NurbsCurve>, Operatio
 /// of these.
 ///
 /// A stored curve may end as far beside its vertex as the two state. The sweep
-/// moves that end onto the vertex for any curve but a circle, whose arc stays
-/// unless it ends on the axis: it is joined to the vertex here over no more
+/// moves that end onto the vertex for any curve but a circle, whose arc only
+/// closes on the axis: another end is joined to its vertex here over no more
 /// than about the distance between them, and is the arc itself before that.
 fn swept(
     topo: &Topology,
@@ -357,10 +363,11 @@ fn swept(
     for (i, (curve, _, form)) in cuts.into_iter().enumerate() {
         let at = (i == 0, i + 1 == count);
         let poles = (at.0 && poles[0], at.1 && poles[1]);
-        if !matches!(curve, EdgeCurve::Circle(_)) || leaves(&form, poles, [start, end]) {
+        if !matches!(curve, EdgeCurve::Circle(_)) {
             run.extend(beziers(&held(&form, at, start, end)?)?);
             continue;
         }
+        let form = closed(&form, poles, [start, end], origin, axis)?;
         let points = form.control_points();
         let gaps = [points[0] - start, points[points.len() - 1] - end].map(Vec3::length);
         let mut arc = beziers(&form)?;
@@ -1065,7 +1072,11 @@ pub(super) fn boundary_plane(
             let edge = topo.edge(use_.edge())?;
             let start = topo.vertex(edge.start())?.point();
             let end = topo.vertex(edge.end())?.point();
-            corners.extend([start, end]);
+            // In the order the wire runs: the caps' planes hold its first corner.
+            let walked = [use_.oriented_start(edge), use_.oriented_end(edge)];
+            for corner in walked {
+                corners.push(topo.vertex(corner)?.point());
+            }
             if matches!(edge.curve(), EdgeCurve::Line) {
                 continue;
             }
@@ -1409,9 +1420,65 @@ fn held(
     )?)
 }
 
+/// An arc of at most a quarter turn with the ends `at` names, which are on the
+/// axis, moved onto their vertices.
+///
+/// Only the last stretch before such an end moves, a few times as long as the
+/// end is far from its vertex, and leaves the arc along its tangent; the rest
+/// is the arc itself. The stretch is longer where only so it stays clear of
+/// the axis, up to the whole arc.
+fn closed(
+    form: &NurbsCurve,
+    at: (bool, bool),
+    ends: [Point3; 2],
+    origin: Point3,
+    axis: Vec3,
+) -> Result<NurbsCurve, OperationsError> {
+    let whole = held(form, at, ends[0], ends[1])?;
+    let points = form.control_points();
+    let last = points.len() - 1;
+    let (a, b) = form.domain();
+    // Of the arc, for each end that moves.
+    let share = |named: bool, i: usize, next: usize, vertex: Point3| {
+        let gap = (points[i] - vertex).length();
+        let moves = leaves(form, (named && i == 0, named && i > 0), ends);
+        moves.then(|| 4.0 * gap / (points[i] - points[next]).length())
+    };
+    let shares = [
+        share(at.0, 0, 1, ends[0]),
+        share(at.1, last, last - 1, ends[1]),
+    ];
+    if shares == [None, None] {
+        return Ok(whole);
+    }
+    for longer in [1.0, 8.0, 64.0, 512.0] {
+        let shares = shares.map(|share| share.map(|share| share * longer));
+        if shares.iter().flatten().any(|&share| share > 0.25) {
+            break;
+        }
+        let mut arc = form.clone();
+        for (share, from, to) in [(shares[0], a, b), (shares[1], b, a)] {
+            if let Some(share) = share {
+                arc = curve_knot_insert(&arc, share.mul_add(to - from, from), form.degree())?;
+            }
+        }
+        let arc = held(&arc, at, ends[0], ends[1])?;
+        if clear_of_axis(&arc, at, origin, axis)? {
+            return Ok(arc);
+        }
+    }
+    Ok(whole)
+}
+
 impl Piece {
     pub(super) fn poles(&self) -> [bool; 2] {
         [self.poles.0, self.poles.1]
+    }
+
+    /// The ends of the piece itself, which may be beside its vertices.
+    pub(super) fn ends(&self) -> [Point3; 2] {
+        let points = self.curve.control_points();
+        [points[0], points[points.len() - 1]]
     }
 
     /// The poles turned by `turn`, an end on the axis staying where it is.

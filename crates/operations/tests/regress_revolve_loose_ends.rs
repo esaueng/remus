@@ -8,6 +8,10 @@
 //! profile was refused. One as far off the axis swept its flat side as a
 //! freeform disc that measured a fourteenth of the body short.
 //!
+//! Closing such an arc at the axis moved its other end too, 3.2e-4 off the
+//! arc as drawn, and a side stored backward left both caps 1.8e-7 off the
+//! boundary, which had been held to a plane through another corner.
+//!
 //! Oracle: `θ/2 ∮ ρ² dz` on the sides as drawn, corner to corner, by fine
 //! chords, and the distance of every edge of the body from the faces it
 //! bounds, on their own equations.
@@ -34,31 +38,69 @@ use remus_topology::wire::{OrientedEdge, Wire};
 
 const BOTH: [f64; 2] = [FRAC_PI_2, TAU];
 
-/// A profile of four corners whose third side is a curve, the others straight.
+/// A profile whose third side may be a curve, the others straight.
 struct Profile {
-    corners: [Point3; 4],
+    corners: Vec<Point3>,
     top: (EdgeCurve, Option<(f64, f64)>),
     corner_tolerance: f64,
     edge_tolerance: Option<f64>,
     on_spline: bool,
     axis_corners: AxisCorners,
+    /// The sides stored from their far corner, by bit.
+    backward: u32,
+    /// Whether the wire runs the other way round, over the same edges.
+    unwound: bool,
+}
+
+/// The curve stored from its other end.
+fn reversed((curve, trim): &(EdgeCurve, Option<(f64, f64)>)) -> (EdgeCurve, Option<(f64, f64)>) {
+    match curve {
+        EdgeCurve::Circle(c) => {
+            let (axis, v) = (-c.normal(), -c.v_axis());
+            let turned = Circle3D::with_axes(c.center(), axis, c.radius(), c.u_axis(), v);
+            let trim = trim.map(|(a, b)| (-b, -a));
+            (EdgeCurve::Circle(turned.unwrap()), trim)
+        }
+        EdgeCurve::Ellipse(c) => {
+            let (axis, v) = (-c.normal(), -c.v_axis());
+            let (long, short) = (c.semi_major(), c.semi_minor());
+            let turned = Ellipse3D::with_axes(c.center(), axis, long, short, c.u_axis(), v);
+            let trim = trim.map(|(a, b)| (-b, -a));
+            (EdgeCurve::Ellipse(turned.unwrap()), trim)
+        }
+        EdgeCurve::NurbsCurve(c) => (EdgeCurve::NurbsCurve(c.reversed()), *trim),
+        other => (other.clone(), *trim),
+    }
 }
 
 impl Profile {
     fn turned(&self, sweep: f64) -> (Topology, Result<SolidId, OperationsError>) {
         let mut topo = Topology::new();
-        let corners = self
+        let corners: Vec<_> = self
             .corners
-            .map(|p| topo.add_vertex(Vertex::new(p, self.corner_tolerance)));
+            .iter()
+            .map(|&p| topo.add_vertex(Vertex::new(p, self.corner_tolerance)))
+            .collect();
         let mut uses = Vec::new();
-        for i in 0..4 {
-            let (from, to) = (corners[i], corners[(i + 1) % 4]);
-            let mut edge = Edge::new(from, to, EdgeCurve::Line);
+        for i in 0..corners.len() {
+            let (mut from, mut to) = (corners[i], corners[(i + 1) % corners.len()]);
+            let mut side = (EdgeCurve::Line, None);
             if i == 2 {
-                edge = Edge::with_tolerance(from, to, self.top.0.clone(), self.edge_tolerance);
-                edge.set_trim(self.top.1);
+                side = self.top.clone();
             }
-            uses.push(OrientedEdge::new(topo.add_edge(edge), true));
+            let backward = self.backward >> i & 1 == 1;
+            if backward {
+                (from, to, side) = (to, from, reversed(&side));
+            }
+            let mut edge = Edge::with_tolerance(from, to, side.0, self.edge_tolerance);
+            edge.set_trim(side.1);
+            uses.push(OrientedEdge::new(topo.add_edge(edge), !backward));
+        }
+        if self.unwound {
+            uses.reverse();
+            for use_ in &mut uses {
+                *use_ = OrientedEdge::new(use_.edge(), !use_.is_forward());
+            }
         }
         let wire = topo.add_wire(Wire::new(uses, true).unwrap());
         let surface = if self.on_spline {
@@ -89,15 +131,15 @@ impl Profile {
     /// `θ/2 ∮ ρ² dz`, the third side by chords from corner to corner.
     fn volume(&self, sweep: f64) -> f64 {
         const STEPS: u32 = 20_000;
-        let [a, b, from, to] = self.corners;
-        let mut outline = vec![a, b, from];
+        let mut outline = self.corners[..3].to_vec();
+        let (from, to) = (outline[2], self.corners[3 % self.corners.len()]);
         if let Some((low, high)) = self.top.1 {
             outline.extend((1..STEPS).map(|i| {
                 let t = (high - low).mul_add(f64::from(i) / f64::from(STEPS), low);
                 self.top.0.evaluate_with_endpoints(t, from, to)
             }));
         }
-        outline.push(to);
+        outline.extend(&self.corners[3..]);
         let ends = outline.iter().zip(outline.iter().cycle().skip(1));
         let moment: f64 = ends
             .map(|(p, q)| (p.x() * q.z() - q.x() * p.z()) * (p.x() + q.x()) / 6.0)
@@ -263,12 +305,14 @@ fn an_arc_that_ends_beside_the_axis_lies_on_its_faces() {
         for edge_tolerance in [None, Some(1e-7)] {
             let end = f64::acos((-past - 2.0) / 4.0);
             let profile = Profile {
-                corners: [at(0.0, 0.0), at(6.0, 0.0), at(6.0, 5.0), at(0.0, corner)],
+                corners: vec![at(0.0, 0.0), at(6.0, 0.0), at(6.0, 5.0), at(0.0, corner)],
                 top: (EdgeCurve::Circle(circle.clone()), Some((0.0, end))),
                 corner_tolerance: 1e-3,
                 edge_tolerance,
                 on_spline: false,
                 axis_corners: AxisCorners::PerRing,
+                backward: 0,
+                unwound: false,
             };
             holds(
                 &format!("{past:e} past {corner}, {edge_tolerance:?}"),
@@ -289,12 +333,14 @@ fn a_corner_beside_the_plane_keeps_the_axis_in_it() {
                 let on = |x: f64, y: f64, z: f64| Point3::new(x, y, z);
                 let to = on(0.0, last, 6.0);
                 let profile = Profile {
-                    corners: [on(0.0, first, 0.0), at(6.0, 0.0), at(6.0, 5.0), to],
+                    corners: vec![on(0.0, first, 0.0), at(6.0, 0.0), at(6.0, 5.0), to],
                     top: bezier(vec![at(6.0, 5.0), at(5.0, 10.0), at(3.0, 10.0), to]),
                     corner_tolerance: 1e-7,
                     edge_tolerance: None,
                     on_spline,
                     axis_corners: AxisCorners::PerRing,
+                    backward: 0,
+                    unwound: false,
                 };
                 assert!((profile.volume(TAU) - 894.276_789).abs() < 1e-3);
                 holds(
@@ -302,6 +348,108 @@ fn a_corner_beside_the_plane_keeps_the_axis_in_it() {
                     &profile,
                     &BOTH,
                     1e-7,
+                );
+            }
+        }
+    }
+}
+
+/// An arc that ends beside its corner on the axis, and beside its other one.
+/// Only the end on the axis moves, and only near it: the edges of both caps
+/// are the arc as drawn, whichever end is the one on the axis.
+#[test]
+fn an_arc_closed_at_the_axis_is_the_drawn_arc_elsewhere() {
+    let center = at(2.0, 5.0);
+    let circle = Circle3D::with_axes(
+        center,
+        Vec3::new(0.0, -1.0, 0.0),
+        4.0,
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    );
+    let circle = circle.unwrap();
+    let trim = (0.8_f64, 2.094_372_008_536_384);
+    for past in [8e-4, -8e-4, 0.0] {
+        let far = circle.evaluate(trim.0) + Vec3::new(past, 0.0, 0.0);
+        let pole = at(0.0, 8.464_101_615);
+        for arrangement in 0..32_u32 {
+            let profile = Profile {
+                corners: vec![at(0.0, 0.0), at(far.x(), 0.0), far, pole],
+                top: (EdgeCurve::Circle(circle.clone()), Some(trim)),
+                corner_tolerance: 1e-3,
+                edge_tolerance: Some(1e-7),
+                on_spline: false,
+                axis_corners: AxisCorners::PerRing,
+                backward: arrangement & 15,
+                unwound: arrangement > 15,
+            };
+            let label = format!("{past:e}, sides stored {arrangement:05b}");
+            let (topo, body) = profile.turned(FRAC_PI_2);
+            let body = body.unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert!(validate_solid(&topo, body).unwrap().is_valid(), "{label}");
+            let mass = mass_properties(&topo, body).unwrap().mass;
+            let drawn = profile.volume(FRAC_PI_2);
+            // A ring as wide as the end is loose is left between rim and corner.
+            assert!((mass / drawn - 1.0).abs() < 2e-4, "{label}: {mass} {drawn}");
+            if arrangement % 31 == 0 {
+                holds_edges(&label, &topo, body);
+            }
+            let mut arcs = 0;
+            for index in edge_to_face_map(&topo, body).unwrap().into_keys() {
+                let edge = topo.edge(topo.edge_id_from_index(index).unwrap()).unwrap();
+                let [a, b] = [edge.start(), edge.end()].map(|v| topo.vertex(v).unwrap().point());
+                // From the corner on the axis to the other, in either cap.
+                let is =
+                    |p: Point3, r: f64, z: f64| (p.x().hypot(p.y()) - r).hypot(p.z() - z) < 2e-3;
+                let joins = |a, b| is(a, 0.0, pole.z()) && is(b, far.x(), far.z());
+                if !joins(a, b) && !joins(b, a) {
+                    continue;
+                }
+                arcs += 1;
+                let (low, high) = edge.strict_domain().unwrap();
+                for i in 0..=200 {
+                    let t = (high - low).mul_add(f64::from(i) / 200.0, low);
+                    let p = edge.curve().evaluate_with_endpoints(t, a, b);
+                    let r = p.x().hypot(p.y());
+                    let off = ((r - 2.0).hypot(p.z() - 5.0) - 4.0).abs();
+                    assert!(r < 2e-3 || off < 1e-9, "{label}: {off:e} off at {r}");
+                }
+            }
+            assert_eq!(arcs, 2, "{label}");
+        }
+    }
+}
+
+/// A triangle whose corners step across the plane through the axis by less
+/// than the tolerance each and by more in all. Its caps hold its boundary
+/// whichever way its sides are stored and its wire runs.
+#[test]
+fn a_side_stored_backward_keeps_the_caps_on_their_boundary() {
+    let d = 8.940_696_716e-8;
+    for d in [d, -d, 4e-8] {
+        for first in 0..3 {
+            for arrangement in 0..16_u32 {
+                let on = |x: f64, y: f64, z: f64| Point3::new(x, y, z);
+                let mut corners = vec![on(3.0, -d, 0.0), on(8.0, 0.0, 4.0), on(3.0, d, 8.0)];
+                corners.rotate_left(first);
+                let profile = Profile {
+                    corners,
+                    top: (EdgeCurve::Line, None),
+                    corner_tolerance: 1e-7,
+                    edge_tolerance: Some(1e-7),
+                    on_spline: true,
+                    axis_corners: AxisCorners::PerRing,
+                    backward: arrangement & 7,
+                    unwound: arrangement > 7,
+                };
+                // Pappus: a triangle of area 20 about 14/3 from the axis.
+                let volume = 20.0 * 14.0 / 3.0;
+                assert!((profile.volume(1.0) - volume).abs() < 1e-9);
+                holds(
+                    &format!("{d:e} from corner {first}, sides stored {arrangement:04b}"),
+                    &profile,
+                    &[FRAC_PI_2],
+                    1e-9,
                 );
             }
         }
@@ -342,8 +490,8 @@ impl Draws {
 fn sides_that_end_anywhere_within_their_corners_lie_on_their_faces() {
     let mut draws = Draws(2931);
     let mut domes = 0;
-    for case in 0..40 {
-        let kind = ["straight", "cubic", "arc", "ellipse", "dome"][case % 5];
+    for case in 0..40_u32 {
+        let kind = ["straight", "cubic", "arc", "ellipse", "dome"][case as usize % 5];
         let tolerance = draws.pick(&[1e-7, 1e-5, 1e-3]);
         let inner = draws.pick(&[0.0, 0.0, 2.0]);
         let mut corners = [at(inner, 0.0), at(6.0, 0.0), at(6.0, 5.0), at(inner, 6.0)];
@@ -398,7 +546,7 @@ fn sides_that_end_anywhere_within_their_corners_lie_on_their_faces() {
             }
         };
         let profile = Profile {
-            corners,
+            corners: corners.to_vec(),
             top,
             corner_tolerance: tolerance,
             edge_tolerance: draws.pick(&[None, Some(1e-7), Some(tolerance)]),
@@ -410,6 +558,8 @@ fn sides_that_end_anywhere_within_their_corners_lie_on_their_faces() {
             } else {
                 AxisCorners::PerRing
             },
+            backward: case * 7 % 16,
+            unwound: case % 3 == 1,
         };
         let label = format!("case {case}, {kind} from {inner} at {tolerance:e}");
         let sweep = draws.pick(&BOTH);
