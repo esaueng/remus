@@ -9,7 +9,7 @@ pub(crate) mod boundary;
 #[cfg(not(target_arch = "wasm32"))]
 pub use boundary::ray_distances::solid_ray_distances;
 pub use boundary::{
-    BodyShells, PreparedFaceTrim, lone_face_winds_left, surface_point_in_face,
+    BodyShells, PreparedFaceTrim, lone_face_told_left, surface_point_in_face,
     surface_point_in_face_of, torus_pole,
 };
 pub mod cache;

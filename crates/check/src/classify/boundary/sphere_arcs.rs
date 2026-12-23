@@ -110,26 +110,52 @@ pub(super) fn winds_left(
     }
 }
 
-/// Whether a face asked about with no body lies left of its stored loops, or
+/// Whether a face asked about with no body lies left of its stored loops: as
+/// [`lone_face_side`] tells, and on the left in a shell where nothing does;
 /// `None` for a face of no shell.
+fn lone_face_winds_left(topo: &Topology, face_id: FaceId) -> Result<Option<bool>, CheckError> {
+    Ok(match lone_face_side(topo, face_id)? {
+        LoneSide::Told(left) => Some(left),
+        LoneSide::Untold => Some(true),
+        LoneSide::NoShell => None,
+    })
+}
+
+/// Whether a face asked about with no body lies left of its stored loops, where
+/// the faces about it tell: `None` where nothing does.
 ///
 /// Read off the first planar face in the topology that shares an edge with it,
 /// else off any planar face of the first shell that holds it, else off that
-/// shell's corners, and on the left in a shell without either.
+/// shell's corners.
 ///
 /// It looks through all the topology's faces, so ask only where the answer
 /// decides something, and a body's own ([`BodyShells`]) where one is known.
 ///
 /// # Errors
 /// Returns an error when a topology lookup fails.
-pub fn lone_face_winds_left(topo: &Topology, face_id: FaceId) -> Result<Option<bool>, CheckError> {
+pub fn lone_face_told_left(topo: &Topology, face_id: FaceId) -> Result<Option<bool>, CheckError> {
+    Ok(match lone_face_side(topo, face_id)? {
+        LoneSide::Told(left) => Some(left),
+        LoneSide::Untold | LoneSide::NoShell => None,
+    })
+}
+
+/// What the faces about a lone face say of its side.
+enum LoneSide {
+    Told(bool),
+    /// Its shell says nothing.
+    Untold,
+    NoShell,
+}
+
+fn lone_face_side(topo: &Topology, face_id: FaceId) -> Result<LoneSide, CheckError> {
     let edges = boundary_edges(topo, face_id)?;
     crate::perf::add_shell_side_steps(topo.faces().len());
     for (other, face) in topo.faces().iter() {
         if other != face_id
             && let Some(left) = flat_face_side(topo, face, Some(&edges), false)?
         {
-            return Ok(Some(left));
+            return Ok(LoneSide::Told(left));
         }
     }
     let Some((_, shell)) = topo
@@ -137,16 +163,14 @@ pub fn lone_face_winds_left(topo: &Topology, face_id: FaceId) -> Result<Option<b
         .iter()
         .find(|(_, shell)| shell.faces().contains(&face_id))
     else {
-        return Ok(None);
+        return Ok(LoneSide::NoShell);
     };
     for &other in shell.faces() {
         if let Some(left) = flat_face_side(topo, topo.face(other)?, None, false)? {
-            return Ok(Some(left));
+            return Ok(LoneSide::Told(left));
         }
     }
-    Ok(Some(
-        corners_wind_left(topo, shell.faces(), false)?.unwrap_or(true),
-    ))
+    Ok(corners_wind_left(topo, shell.faces(), false)?.map_or(LoneSide::Untold, LoneSide::Told))
 }
 
 /// The shells of one body, for telling which side of its stored loops each of
@@ -250,6 +274,16 @@ impl BodyShells {
                 Err(_) => Self::of_solid(*solid).winds_left(topo, face),
             };
         }
+        Ok(self.told_left(topo, face)?.unwrap_or(true))
+    }
+
+    /// Whether `face` lies left of its stored loops looking down its stored
+    /// surface normal, where the shell that holds it says: `None` where nothing
+    /// does, and for a face of none of the shells.
+    ///
+    /// # Errors
+    /// Returns an error when a topology lookup fails.
+    pub fn told_left(&self, topo: &Topology, face: FaceId) -> Result<Option<bool>, CheckError> {
         let shells = if let Some(shells) = self.shells.get() {
             shells
         } else {
@@ -257,14 +291,11 @@ impl BodyShells {
             self.shells.get_or_init(|| read)
         };
         let Some((faces, flats)) = shells.of.get(&face).map(|&k| &shells.shells[k]) else {
-            return Ok(true);
+            return Ok(None);
         };
-        let told = flats.get_or_init(|| Flats::of(topo, faces)).tell(
-            topo,
-            faces,
-            &boundary_edges(topo, face)?,
-        )?;
-        Ok(told.unwrap_or(true))
+        flats
+            .get_or_init(|| Flats::of(topo, faces))
+            .tell(topo, faces, &boundary_edges(topo, face)?)
     }
 
     fn read(&self, topo: &Topology) -> Result<Shells, CheckError> {

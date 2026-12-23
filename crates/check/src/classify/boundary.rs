@@ -1648,7 +1648,7 @@ pub use torus_discs::contact as torus_trim_contact;
 /// Unknown/overflowed arithmetic never decides a containment sign.
 mod sphere_arcs;
 mod sphere_stereo;
-pub use sphere_arcs::{BodyShells, lone_face_winds_left};
+pub use sphere_arcs::{BodyShells, lone_face_told_left};
 
 mod spherical_trim_math {
     use super::{Point3, Vec3};

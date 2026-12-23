@@ -164,6 +164,63 @@ pub(super) fn analytic_face_area(
     topo: &Topology,
     face_id: FaceId,
 ) -> Result<Option<f64>, CheckError> {
+    let Some((chart, loops)) = loop_terms(topo, face_id)? else {
+        return Ok(None);
+    };
+    let area = combine(&chart, &loops);
+    Ok(area.filter(|area| area.is_finite() && *area > 0.0))
+}
+
+/// The area of the ball on the left of a sphere face's only loop, looking down
+/// the outward normal, or `None` for any other face and where the reduction
+/// does not qualify.
+///
+/// Both sides of one loop on a ball are finite, and [`analytic_face_area`]
+/// reads the lesser one where the loop does not wind round the ball's axis. A
+/// ball with a rod out of its side is all of the ball but the inside of the
+/// rod's rim once its halves are merged. This is the side `sphere_green`
+/// measures for the volume.
+///
+/// # Errors
+///
+/// Returns an error only when a topology lookup fails.
+pub(super) fn ball_area_left_of_loop(
+    topo: &Topology,
+    face_id: FaceId,
+) -> Result<Option<f64>, CheckError> {
+    let face = topo.face(face_id)?;
+    if !matches!(face.surface(), FaceSurface::Sphere(_)) || !face.inner_wires().is_empty() {
+        return Ok(None);
+    }
+    let Some((chart, loops)) = loop_terms(topo, face_id)? else {
+        return Ok(None);
+    };
+    let (Kernel::Sphere { r, .. }, &[(term, turns)]) = (chart.kernel, loops.as_slice()) else {
+        return Ok(None);
+    };
+    // With the pole on its left closing it, a loop that winds round the axis
+    // leaves `r² ∮ du` less its own integral on that side, whichever way it
+    // runs. One that winds round neither pole has both on one side of it, the
+    // left one when it runs clockwise. A sliver of a loop, whose direction is
+    // rounding, holds none.
+    let half = TAU * r * r;
+    let area = if turns != 0.0 {
+        half - term
+    } else if term > half * SLIVER {
+        2.0f64.mul_add(half, -term)
+    } else {
+        term.abs()
+    };
+    Ok(Some(area).filter(|area| area.is_finite()))
+}
+
+/// A face's chart and each of its loops' `(∮ G du, turns)` in it, outer first,
+/// or `None` outside the qualified family.
+#[allow(clippy::type_complexity)]
+fn loop_terms(
+    topo: &Topology,
+    face_id: FaceId,
+) -> Result<Option<(Chart, Vec<(f64, f64)>)>, CheckError> {
     let face = topo.face(face_id)?;
     let mut wire_ids = Vec::with_capacity(1 + face.inner_wires().len());
     wire_ids.push(face.outer_wire());
@@ -206,8 +263,7 @@ pub(super) fn analytic_face_area(
         }
         loops.push((sum.area_term, turns));
     }
-    let area = combine(&chart, &loops);
-    Ok(area.filter(|area| area.is_finite() && *area > 0.0))
+    Ok(Some((chart, loops)))
 }
 
 /// The face's area from its loops' `(∮ G du, turns)`, outer loop first.
@@ -226,22 +282,14 @@ pub(super) fn analytic_face_area(
 /// * one winding loop on a cone bounds the patch towards the apex (`G = 0`),
 ///   `|∮ G du|`.
 ///
-/// A sphere face's only loop is the exception: both its sides are finite, and
-/// its direction alone tells them apart (see [`left_of_loop`]).
-///
-/// Among several loops, the one place the quadrature reads orientation is a
-/// sphere cap: a loop winding `+u` keeps the north pole, as it does in the
-/// quadrature's chart. In the fallback clearance chart, used when the
-/// quadrature's own axis touches the boundary, only a region within a
-/// hemisphere qualifies, read as the side the loop encloses (the quadrature
-/// integrates over its boundary's own UV extent).
+/// The one place the quadrature reads orientation is a sphere cap: a loop
+/// winding `+u` keeps the north pole, as it does in the quadrature's chart.
+/// In the fallback clearance chart, used when the quadrature's own axis
+/// touches the boundary, only a region within a hemisphere qualifies, read
+/// as the side the loop encloses (the quadrature integrates over its
+/// boundary's own UV extent).
 fn combine(chart: &Chart, loops: &[(f64, f64)]) -> Option<f64> {
     let (&(outer_term, outer_turns), inner) = loops.split_first()?;
-    if let Kernel::Sphere { r, .. } = chart.kernel
-        && inner.is_empty()
-    {
-        return Some(left_of_loop(r, outer_term, outer_turns));
-    }
     let mut holes = 0.0;
     // `(∮ G du in +u, turns)` of each loop that winds around the axis.
     let mut winding_terms = Vec::new();
@@ -314,27 +362,6 @@ fn combine(chart: &Chart, loops: &[(f64, f64)]) -> Option<f64> {
         _ => return None,
     };
     Some(region - holes)
-}
-
-/// The area of a ball of radius `r` on the left of one loop, looking down the
-/// outward normal, from its `(∮ G du, turns)`: the side `sphere_green` measures
-/// for the volume, too. A ball with a rod out of its side is all of the ball
-/// but the inside of the rod's rim once its halves are merged.
-///
-/// With the pole on its left closing it, a loop that winds round the axis
-/// leaves `r² ∮ du` less its own integral on that side, whichever way it runs.
-/// One that winds round neither pole has both on one side of it, the left one
-/// when it runs clockwise. A sliver of a loop, whose direction is rounding,
-/// holds none.
-fn left_of_loop(r: f64, term: f64, turns: f64) -> f64 {
-    let half = TAU * r * r;
-    if turns != 0.0 {
-        half - term
-    } else if term > half * SLIVER {
-        2.0f64.mul_add(half, -term)
-    } else {
-        term.abs()
-    }
 }
 
 /// The local frame and integrand of `surface`, or `None` for a surface or

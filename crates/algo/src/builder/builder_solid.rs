@@ -3951,7 +3951,9 @@ fn shell_bounds(topo: &Topology, faces: &[FaceId]) -> Result<([f64; 3], [f64; 3]
 
 /// A point that lies where a closed shell lies: inside another shell
 /// wholly or not at all, since the shells of one result do not meet. For a
-/// whole torus, the middle of its tube; otherwise the first vertex of its
+/// whole torus, a point of its tube away from the circles it is widest and
+/// highest on, where it may touch another (its middle is not on the shell: a
+/// ring in the ring's own void holds it); otherwise the first vertex of its
 /// first face.
 fn shell_probe(topo: &Topology, shell: &[FaceId]) -> Result<Point3, AlgoError> {
     let first = *shell
@@ -3961,7 +3963,7 @@ fn shell_probe(topo: &Topology, shell: &[FaceId]) -> Result<Point3, AlgoError> {
     if let ([_], FaceSurface::Torus(torus)) = (shell, face.surface())
         && super::fill_images_faces::closed_torus_face(topo, first)?
     {
-        return Ok(torus.center() + torus.x_axis() * torus.major_radius());
+        return Ok(torus.evaluate(0.7, 0.6));
     }
     let wire = topo.wire(face.outer_wire())?;
     let edge = wire

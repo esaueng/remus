@@ -11,18 +11,23 @@
 use std::f64::consts::{PI, TAU};
 
 use remus_math::context::{FallbackPolicy, OperationContext};
+use remus_math::curves::Circle3D;
 use remus_math::mat::Mat4;
-use remus_math::vec::Point3;
+use remus_math::surfaces::SphericalSurface;
+use remus_math::vec::{Point3, Vec3};
 use remus_operations::boolean::{BooleanOp, boolean_with_context};
+use remus_operations::copy::copy_face;
 use remus_operations::heal::unify_faces;
 use remus_operations::transform::transform_solid;
 use remus_operations::{measure, primitives, tessellate, validate};
-use remus_topology::Topology;
+use remus_topology::edge::{Edge, EdgeCurve};
 use remus_topology::explorer::solid_faces;
 use remus_topology::face::{Face, FaceId, FaceSurface};
 use remus_topology::shell::Shell;
 use remus_topology::solid::{Solid, SolidId};
+use remus_topology::vertex::Vertex;
 use remus_topology::wire::{OrientedEdge, Wire};
+use remus_topology::{BodyClass, Topology};
 
 /// The ball's radius, the rod's and how far the rod reaches from the ball's
 /// centre, all before scaling.
@@ -158,8 +163,6 @@ fn a_merged_ball_has_its_own_area() {
                 let merged = body.ball_faces().len();
                 assert!(merged == if across { 1 } else { 2 }, "{what}: {merged}");
                 body.check(&format!("{what}, merged"));
-                // A face asked alone is taken at its loop's word where that
-                // makes it the smaller side; its body knows better.
                 body.wind_the_other_way();
                 body.check_whole(&format!("{what}, merged, wound the other way"));
             }
@@ -189,6 +192,58 @@ fn the_cap_a_rod_shares_with_a_ball_has_the_small_side() {
                 body.wind_the_other_way();
             }
         }
+    }
+}
+
+/// The areas of a copy of `face` in no shell, and in a sheet of its own.
+fn alone(topo: &mut Topology, face: FaceId) -> [f64; 2] {
+    let copy = copy_face(topo, face).unwrap();
+    let by_itself = measure::face_area(topo, copy, 0.01).unwrap();
+    let sheet = topo.add_shell(Shell::new(vec![copy]).unwrap());
+    topo.set_shell_body_class(sheet, BodyClass::Sheet).unwrap();
+    [
+        by_itself,
+        measure::sheet_surface_area(topo, sheet, 0.01).unwrap(),
+    ]
+}
+
+/// A ball face with nothing beside it to tell which way its loop runs reads as
+/// it always has: by the loop's direction round the ball's axis, else as the
+/// lesser side.
+#[test]
+fn a_ball_face_by_itself_is_read_without_its_body() {
+    // A circle round the ball's axis, run either way: most of the ball above
+    // it, or the rest below.
+    let mut topo = Topology::new();
+    let ball = SphericalSurface::new(Point3::new(0.0, 0.0, 0.0), BALL).unwrap();
+    let (low, up) = (Point3::new(0.0, 0.0, -1.6), Vec3::new(0.0, 0.0, 1.0));
+    let rim = Circle3D::new(low, up, 1.2).unwrap();
+    let start = topo.add_vertex(Vertex::new(rim.evaluate(0.0), 1e-7));
+    let mut rim = Edge::new(start, start, EdgeCurve::Circle(rim));
+    rim.set_trim(Some((0.0, TAU)));
+    let rim = topo.add_edge(rim);
+    for (forward, height) in [(true, BALL + 1.6), (false, BALL - 1.6)] {
+        let rim = Wire::new(vec![OrientedEdge::new(rim, forward)], true).unwrap();
+        let rim = topo.add_wire(rim);
+        let cap = topo.add_face(Face::new(rim, vec![], FaceSurface::Sphere(ball.clone())));
+        let want = TAU * BALL * height;
+        for got in alone(&mut topo, cap) {
+            assert!((got - want).abs() < 1e-9 * want, "{got} for {want}");
+        }
+    }
+
+    // The cap a rod shares with a ball, off the ball's axis, run either way.
+    let c = ROD.mul_add(-ROD, BALL * BALL).sqrt();
+    let want = TAU * BALL * (BALL - c);
+    let mut body = Body::new(BooleanOp::Intersect, 1.0, PI / 2.0, 0.0);
+    unify_faces(&mut body.topo, body.solid).unwrap();
+    for _ in 0..2 {
+        let faces = body.ball_faces();
+        assert_eq!(faces.len(), 1);
+        for got in alone(&mut body.topo, faces[0]) {
+            assert!((got - want).abs() < 1e-9 * want, "{got} for {want}");
+        }
+        body.wind_the_other_way();
     }
 }
 

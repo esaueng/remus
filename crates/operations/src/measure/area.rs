@@ -33,11 +33,11 @@ use super::helpers::{collect_solid_face_ids, collect_wire_positions};
 /// of the face's trimmed tessellation are summed: the region bounded by the
 /// outer wire minus the inner wires, never the whole carrier patch.
 ///
-/// A ball face with one loop may be either side of it. Its loop's direction
-/// tells which, as every producer winds one, and where that leaves more than
-/// half the ball, the loops of the faces beside it are asked first: a shell
-/// may wind all its loops the other way. A face of no shell is then the lesser
-/// side. [`solid_surface_area`] asks the solid's own shells throughout.
+/// A ball face with one loop may be either side of it. The loop's direction
+/// tells which once the faces beside it, or the shell that holds it, tell which
+/// way they wind. Where nothing does, as for a face by itself, a loop round the
+/// ball's axis is read by its direction and any other as bounding the lesser
+/// side. [`solid_surface_area`] asks the solid's own shells.
 ///
 /// The result is deflection-independent on every path except the NURBS-face
 /// tessellation and the sampled planar fallback; both are documented at the
@@ -68,7 +68,7 @@ pub fn face_area(
     on_its_side(topo, face_id, area, None)
 }
 
-/// [`face_area`] from the face alone, on the left of a ball face's only loop.
+/// [`face_area`] from the face alone.
 /// A kept reading is good wherever the same face turns up again.
 fn face_area_by_its_loops(
     topo: &Topology,
@@ -80,51 +80,51 @@ fn face_area_by_its_loops(
     })
 }
 
-/// The areas of all `faces` of one body.
+/// The areas of all `faces` of one body, whose faces lie left of their loops as
+/// `untold` says where the body itself does not tell.
 fn body_face_areas(
     topo: &Topology,
     faces: &[FaceId],
     body: &BodyShells,
+    untold: Option<bool>,
     deflection: f64,
 ) -> Result<f64, crate::OperationsError> {
     let mut total = 0.0;
     for &face in faces {
         let area = face_area_by_its_loops(topo, face, deflection)?;
-        total += on_its_side(topo, face, area, Some(body))?;
+        total += on_its_side(topo, face, area, Some((body, untold)))?;
     }
     Ok(total)
 }
 
-/// `area`, read on the left of a ball face's only loop, or the rest of the ball
-/// where the face lies on the right. Any other face has its own area already.
+/// `area`, or the area of the side of a ball face's only loop the face lies on,
+/// where the faces about it tell. Any other face has one side of finite area.
 fn on_its_side(
     topo: &Topology,
     face_id: FaceId,
     area: f64,
-    body: Option<&BodyShells>,
+    body: Option<(&BodyShells, Option<bool>)>,
 ) -> Result<f64, crate::OperationsError> {
-    use remus_check::{classify::lone_face_winds_left, properties::face_integrator};
+    use remus_check::{classify::lone_face_told_left, properties::face_integrator};
 
-    let face = topo.face(face_id)?;
-    let FaceSurface::Sphere(ball) = face.surface() else {
+    let FaceSurface::Sphere(ball) = topo.face(face_id)?.surface() else {
         return Ok(area);
     };
     let half = std::f64::consts::TAU * ball.radius() * ball.radius();
-    let over = area - half;
-    // The two halves of a ball measure the same.
-    if !face.inner_wires().is_empty() || over.abs() <= half * 1e-12 {
+    let Some(on_the_left) = face_integrator::ball_area_left_of_loop(topo, face_id)? else {
         return Ok(area);
-    }
-    let left = match body {
-        Some(body) => body.winds_left(topo, face_id)?,
-        None => over < 0.0 || lone_face_winds_left(topo, face_id)?.unwrap_or(false),
     };
-    if left {
-        return Ok(area);
-    }
-    // Only the reduction to the boundary is known to read the left.
-    let left = face_integrator::boundary_face_area(topo, face_id)?;
-    Ok(left.map_or(area, |left| 2.0f64.mul_add(half, -left)))
+    let left = match body {
+        Some((body, untold)) => body.told_left(topo, face_id)?.or(untold),
+        // `area` is the lesser side already.
+        None if on_the_left < half * (1.0 + 1e-12) => None,
+        None => lone_face_told_left(topo, face_id)?,
+    };
+    Ok(match left {
+        Some(true) => on_the_left,
+        Some(false) => 2.0f64.mul_add(half, -on_the_left),
+        None => area,
+    })
 }
 
 fn face_area_uncached(
@@ -434,7 +434,13 @@ pub fn solid_surface_area(
     deflection: f64,
 ) -> Result<f64, crate::OperationsError> {
     let faces = collect_solid_face_ids(topo, solid)?;
-    body_face_areas(topo, &faces, &BodyShells::of_solid(solid), deflection)
+    body_face_areas(
+        topo,
+        &faces,
+        &BodyShells::of_solid(solid),
+        Some(true),
+        deflection,
+    )
 }
 
 /// Integrate ruled walls, whole bicubic patches and complete circular loft bands.
@@ -874,7 +880,7 @@ pub fn sheet_surface_area(
     }
 
     let faces = topo.shell(sheet)?.faces();
-    body_face_areas(topo, faces, &BodyShells::of_faces(faces), deflection)
+    body_face_areas(topo, faces, &BodyShells::of_faces(faces), None, deflection)
 }
 
 /// Compute the area-weighted center of a first-class sheet body.
