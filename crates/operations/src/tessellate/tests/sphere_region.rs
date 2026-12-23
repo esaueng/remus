@@ -14,7 +14,7 @@ use remus_math::surfaces::SphericalSurface;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
-use remus_topology::explorer::solid_faces;
+use remus_topology::explorer::{solid_edges, solid_faces};
 use remus_topology::face::{Face, FaceId, FaceSurface};
 use remus_topology::shell::Shell;
 use remus_topology::solid::{Solid, SolidId};
@@ -2320,6 +2320,100 @@ fn holed_halves_of_a_ball_never_reach_the_fill() {
                 sound && reached == 0,
                 "{what}, {deflection}: {sound}, {reached}"
             );
+        }
+    }
+}
+
+/// Every edge of a body made a straight line between its ends, as older STEP
+/// exports wrote the rims of a ball's halves.
+fn straighten(topo: &mut Topology, solid: SolidId) {
+    for edge in solid_edges(topo, solid).unwrap() {
+        topo.edge_mut(edge).unwrap().set_curve(EdgeCurve::Line);
+    }
+}
+
+/// A straight edge between points of the sphere sags past a fine deflection
+/// however the face beside it is meshed. Its triangles are let off by as much,
+/// and the ones beside them step by step less, where refinement used to go on
+/// to its limit from every projection point and leave the face, holes and all,
+/// to the mesh that ignores holes.
+#[test]
+fn a_ball_with_straight_rims_meshes_whole_in_a_few_passes() {
+    let (radius, drill_radius) = (6.0, 1.0);
+    for (what, tilt) in [
+        ("whole", None),
+        ("drilled aslant", Some(30.0)),
+        ("drilled steeply", Some(60.0)),
+    ] {
+        let mut topo = Topology::new();
+        let ball = make_sphere(&mut topo, radius, 32).unwrap();
+        straighten(&mut topo, ball);
+        let (solid, across) = match tilt {
+            None => (ball, radius),
+            Some(degrees) => {
+                let drill = make_cylinder(&mut topo, drill_radius, 20.0).unwrap();
+                transform_solid(&mut topo, drill, &Mat4::translation(0.0, 0.0, -10.0)).unwrap();
+                let turn = rotation_degrees(Vec3::new(1.0, 0.0, 0.0), degrees, ORIGIN).unwrap();
+                transform_solid(&mut topo, drill, &turn).unwrap();
+                let half = drill_radius.mul_add(-drill_radius, radius * radius).sqrt();
+                let solid = boolean(&mut topo, BooleanOp::Cut, ball, drill).unwrap();
+                (solid, half)
+            }
+        };
+        let volume = 4.0 / 3.0 * PI * across.powi(3);
+        for deflection in [0.1, 0.01, 0.0024] {
+            let ((audit, passes), faces) = test_hooks::counting(|| {
+                test_hooks::refining(|| audit_display_mesh(&topo, solid, deflection, ANGULAR))
+            });
+            assert!(
+                audit.sound(deflection, volume),
+                "{what}, {deflection}: {audit:?}"
+            );
+            assert!(
+                faces > 0 && passes <= 4 * faces,
+                "{what}, {deflection}: {passes} passes for {faces} faces"
+            );
+        }
+    }
+}
+
+/// Straight rims of few segments and many, round a hemisphere, less and more
+/// of the ball, wherever the stored poles lie, alone and beside another.
+#[test]
+fn bites_with_straight_rims_mesh_whole() {
+    let a = aslant();
+    for count in [5, 8, 16, 32] {
+        for (what, bites) in [
+            ("half", vec![Bite::arcs(a, 0.5 * PI, count)]),
+            ("most", vec![Bite::arcs(a, 0.7, count)]),
+            (
+                "two",
+                vec![Bite::arcs(a, 0.9, count), Bite::arcs(-a, 0.4, count)],
+            ),
+        ] {
+            for axis in [a, Vec3::new(0.0, 0.0, 1.0), bites[0].direction(1.1, 2.0)] {
+                for reversed in [false, true] {
+                    let ball = Ball {
+                        center: ORIGIN,
+                        radius: 1.0,
+                        axis,
+                    };
+                    let mut body = bitten(ball, &bites, reversed);
+                    straighten(&mut body.topo, body.solid);
+                    for deflection in DEFLECTIONS {
+                        let audit = audit_display_mesh(&body.topo, body.solid, deflection, ANGULAR);
+                        assert_eq!(
+                            (
+                                audit.boundary_edges,
+                                audit.non_manifold_edges,
+                                audit.inverted
+                            ),
+                            (0, 0, 0),
+                            "{what} of {count}, {axis:?}, {reversed}, {deflection}: {audit:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 }
