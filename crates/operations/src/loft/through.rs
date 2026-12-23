@@ -1,4 +1,5 @@
-//! Smooth circular sections in a common angular frame.
+//! Smooth circular sections in a common angular frame, and equal sections of
+//! any outline.
 
 use std::f64::consts::TAU;
 
@@ -14,10 +15,17 @@ use super::{
 };
 use crate::OperationsError;
 
+mod equal;
+
 /// Loft parallel circular faces in order of increasing height along the
 /// first face's effective normal.
 ///
-/// Each loop must trace a single full circle.
+/// Sections that all bound one region, moved along that normal, give its
+/// extrusion from the first height to the last. The region may have any
+/// outline and holes. Where a loop starts, how it is cut, which way it runs
+/// and the order of the holes make no difference.
+///
+/// Of other sections each loop must trace a single full circle.
 /// Holes correspond by unique overlap after projection along that normal.
 ///
 /// Transverse centers and radii interpolate with a cubic of zero end slope
@@ -48,6 +56,15 @@ pub fn loft_through(topo: &mut Topology, profiles: &[FaceId]) -> Result<SolidId,
     } else {
         axis
     };
+    // Anything the comparison cannot read is left to the circular sections,
+    // which name what is wrong with it.
+    if let Ok(Some(height)) = equal::height(topo, profiles, axis) {
+        return remus_topology::transaction::run_validated(
+            topo,
+            |topo| equal::raise(topo, profiles[0], height, axis, cap_normal),
+            |topo, solid| validate_loft_result(topo, *solid),
+        );
+    }
     let mut sections = Vec::with_capacity(profiles.len());
     for &id in profiles {
         let mut next = section(topo, id, axis)?;
