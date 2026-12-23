@@ -1,0 +1,334 @@
+//! #2027: pcurve ends on curved analytic surfaces, held to their vertices
+//! by distance rather than by angle.
+//!
+//! - A vertex at a sphere's pole has no longitude of its own, so an
+//!   untrimmed B-spline `PCURVE` that reaches the pole at any other than
+//!   the projection's arbitrary one was refused as a miss of a radian.
+//! - An end a few billionths of a radian from its vertex, nanometres' less
+//!   than the linear tolerance on the surface, passed the endpoint check
+//!   and was then refused as no lift of the vertex.
+//!
+//! The files this was found in are not committed. The fixture is a
+//! hand-written STEP octant of a ball in the same entity pattern: its three
+//! arcs are `SURFACE_CURVE`s whose only pcurve is a cubic B-spline on the
+//! sphere with no declared trim, and two of them meet at the pole.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::fmt::Write as _;
+
+use remus_io::IoError;
+use remus_io::step::read_step_with_report;
+use remus_io::step::writer::write_step;
+use remus_math::mat::Mat4;
+use remus_operations::measure::solid_volume;
+use remus_operations::tessellate::{
+    boundary_edge_count, non_manifold_edge_count, tessellate_solid,
+};
+use remus_operations::transform::transform_solid;
+use remus_operations::validate::validate_solid;
+use remus_topology::Topology;
+use remus_topology::explorer::solid_faces;
+use remus_topology::face::{FaceId, FaceSurface};
+use remus_topology::solid::SolidId;
+
+const RADIUS: f64 = 2.0;
+const VOLUME: f64 = PI * RADIUS * RADIUS * RADIUS / 6.0;
+
+/// A STEP data section under construction: entities numbered from `#1`.
+#[derive(Default)]
+struct Step {
+    data: String,
+    next: u64,
+}
+
+impl Step {
+    fn add(&mut self, body: &str) -> u64 {
+        self.next += 1;
+        writeln!(self.data, "#{} = {body};", self.next).unwrap();
+        self.next
+    }
+
+    fn list(&mut self, bodies: impl IntoIterator<Item = String>) -> String {
+        bodies
+            .into_iter()
+            .map(|body| format!("#{}", self.add(&body)))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    fn point(&mut self, [x, y, z]: [f64; 3]) -> u64 {
+        self.add(&format!("CARTESIAN_POINT('',({x:?},{y:?},{z:?}))"))
+    }
+
+    fn direction(&mut self, [x, y, z]: [f64; 3]) -> u64 {
+        self.add(&format!("DIRECTION('',({x:?},{y:?},{z:?}))"))
+    }
+
+    /// A placement at the origin.
+    fn placement(&mut self, axis: [f64; 3], reference: [f64; 3]) -> u64 {
+        let origin = self.point([0.0; 3]);
+        let axis = self.direction(axis);
+        let reference = self.direction(reference);
+        self.add(&format!(
+            "AXIS2_PLACEMENT_3D('',#{origin},#{axis},#{reference})"
+        ))
+    }
+
+    /// The straight edge from the ball's centre to `to`, on the sphere.
+    fn spoke(&mut self, centre: u64, (vertex, to): (u64, [f64; 3])) -> u64 {
+        let origin = self.point([0.0; 3]);
+        let direction = self.direction(to.map(|x| x / RADIUS));
+        let vector = self.add(&format!("VECTOR('',#{direction},1.)"));
+        let line = self.add(&format!("LINE('',#{origin},#{vector})"));
+        self.add(&format!("EDGE_CURVE('',#{centre},#{vertex},#{line},.T.)"))
+    }
+
+    /// The quarter circle about `axis` from `from` to `to`, whose one
+    /// pcurve on `sphere` is a straight cubic B-spline between `uv`.
+    fn arc(
+        &mut self,
+        sphere: u64,
+        axis: [f64; 3],
+        (from, start): (u64, [f64; 3]),
+        to: u64,
+        uv: ([f64; 2], [f64; 2]),
+    ) -> u64 {
+        let placement = self.placement(axis, start.map(|x| x / RADIUS));
+        let circle = self.add(&format!("CIRCLE('',#{placement},{RADIUS:?})"));
+        let ([u0, v0], [u1, v1]) = uv;
+        let between = |t: f64| [u0 + t * (u1 - u0), v0 + t * (v1 - v0)];
+        let poles = [uv.0, between(1.0 / 3.0), between(2.0 / 3.0), uv.1];
+        let poles = self.list(poles.map(|[u, v]| format!("CARTESIAN_POINT('',({u:?},{v:?}))")));
+        let spline = self.add(&format!(
+            "B_SPLINE_CURVE_WITH_KNOTS('',3,({poles}),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.)"
+        ));
+        let context = self.add(
+            "( GEOMETRIC_REPRESENTATION_CONTEXT(2) PARAMETRIC_REPRESENTATION_CONTEXT() \
+REPRESENTATION_CONTEXT('2D SPACE','') )",
+        );
+        let representation = self.add(&format!(
+            "DEFINITIONAL_REPRESENTATION('',(#{spline}),#{context})"
+        ));
+        let pcurve = self.add(&format!("PCURVE('',#{sphere},#{representation})"));
+        let curve = self.add(&format!(
+            "SURFACE_CURVE('',#{circle},(#{pcurve}),.PCURVE_S1.)"
+        ));
+        self.add(&format!("EDGE_CURVE('',#{from},#{to},#{curve},.T.)"))
+    }
+
+    /// A face bounded by one loop of `(edge, forward)` uses.
+    fn face(&mut self, uses: [(u64, bool); 3], surface: u64) -> u64 {
+        let uses = self.list(uses.map(|(edge, forward)| {
+            let sense = if forward { ".T." } else { ".F." };
+            format!("ORIENTED_EDGE('',*,*,#{edge},{sense})")
+        }));
+        let edge_loop = self.add(&format!("EDGE_LOOP('',({uses}))"));
+        let bound = self.add(&format!("FACE_OUTER_BOUND('',#{edge_loop},.T.)"));
+        self.add(&format!("ADVANCED_FACE('',(#{bound}),#{surface},.T.)"))
+    }
+
+    fn file(mut self, faces: [u64; 4], uncertainty: f64) -> String {
+        let faces = faces.map(|id| format!("#{id}")).join(",");
+        let shell = self.add(&format!("CLOSED_SHELL('',({faces}))"));
+        let brep = self.add(&format!("MANIFOLD_SOLID_BREP('octant',#{shell})"));
+        let length = self.add("( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) )");
+        let angle = self.add("( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) )");
+        let solid_angle = self.add("( NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT() )");
+        let uncertainty = self.add(&format!(
+            "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({uncertainty:?}),#{length},'distance_accuracy_value','')"
+        ));
+        let context = self.add(&format!(
+            "( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{uncertainty})) \
+GLOBAL_UNIT_ASSIGNED_CONTEXT((#{length},#{angle},#{solid_angle})) REPRESENTATION_CONTEXT('','') )"
+        ));
+        self.add(&format!(
+            "ADVANCED_BREP_SHAPE_REPRESENTATION('octant',(#{brep}),#{context})"
+        ));
+        format!(
+            "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\n\
+FILE_NAME('octant.stp','2026-12-23T00:00:00',(''),(''),'','','');\n\
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n{}ENDSEC;\nEND-ISO-10303-21;\n",
+            self.data
+        )
+    }
+}
+
+/// The octant `x, y, z ≥ 0` of a ball about the origin. Every pcurve on the
+/// sphere lies `turned` radians round from the arc it stands for.
+fn octant(turned: f64, uncertainty: f64) -> String {
+    let mut step = Step::default();
+    let (x, y, z) = ([RADIUS, 0.0, 0.0], [0.0, RADIUS, 0.0], [0.0, 0.0, RADIUS]);
+    let [o, vx, vy, vz] = [[0.0; 3], x, y, z].map(|at| {
+        let point = step.point(at);
+        step.add(&format!("VERTEX_POINT('',#{point})"))
+    });
+    let frame = step.placement([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let sphere = step.add(&format!("SPHERICAL_SURFACE('',#{frame},{RADIUS:?})"));
+    let uv = |u: f64, v: f64| [u + turned, v];
+    let quarter = FRAC_PI_2;
+    let equator = step.arc(
+        sphere,
+        [0.0, 0.0, 1.0],
+        (vx, x),
+        vy,
+        (uv(0.0, 0.0), uv(quarter, 0.0)),
+    );
+    let from_x = step.arc(
+        sphere,
+        [0.0, -1.0, 0.0],
+        (vx, x),
+        vz,
+        (uv(0.0, 0.0), uv(0.0, quarter)),
+    );
+    let from_y = step.arc(
+        sphere,
+        [1.0, 0.0, 0.0],
+        (vy, y),
+        vz,
+        (uv(quarter, 0.0), uv(quarter, quarter)),
+    );
+    let [ox, oy, oz] = [(vx, x), (vy, y), (vz, z)].map(|to| step.spoke(o, to));
+    let mut plane = |normal: [f64; 3], reference: [f64; 3]| {
+        let frame = step.placement(normal, reference);
+        step.add(&format!("PLANE('',#{frame})"))
+    };
+    let floor = plane([0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+    let front = plane([0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+    let side = plane([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let faces = [
+        step.face([(equator, true), (from_y, true), (from_x, false)], sphere),
+        step.face([(oy, true), (equator, false), (ox, false)], floor),
+        step.face([(ox, true), (from_x, true), (oz, false)], front),
+        step.face([(oz, true), (from_y, false), (oy, false)], side),
+    ];
+    step.file(faces, uncertainty)
+}
+
+/// The sphere face of `solid`, after checking the census: one sphere and
+/// three planes.
+fn sphere_face(topo: &Topology, solid: SolidId) -> FaceId {
+    let mut spheres = Vec::new();
+    let mut planes = 0;
+    for face in solid_faces(topo, solid).unwrap() {
+        match topo.face(face).unwrap().surface() {
+            FaceSurface::Sphere(_) => spheres.push(face),
+            FaceSurface::Plane { .. } => planes += 1,
+            other => panic!("unexpected carrier {other:?}"),
+        }
+    }
+    assert_eq!((spheres.len(), planes), (1, 3));
+    spheres[0]
+}
+
+/// Every use of the sphere face keeps a pcurve that runs between its
+/// oriented vertices within their tolerance, on the lift `turns`.
+fn assert_uses(topo: &Topology, solid: SolidId, turns: i32) {
+    let face = sphere_face(topo, solid);
+    let surface = topo.face(face).unwrap().surface();
+    let loops = topo.face(face).unwrap().boundary_loops().to_vec();
+    assert_eq!(loops.len(), 1);
+    let uses = topo.face_loop(loops[0]).unwrap().coedges().to_vec();
+    assert_eq!(uses.len(), 3);
+    for id in uses {
+        let coedge = topo.coedge(id).unwrap();
+        let edge = topo.edge(coedge.edge()).unwrap();
+        let pcurve = coedge.pcurve().expect("stored pcurve");
+        let (start, end) = if coedge.is_forward() {
+            (edge.start(), edge.end())
+        } else {
+            (edge.end(), edge.start())
+        };
+        for (t, vertex) in [(pcurve.t_start(), start), (pcurve.t_end(), end)] {
+            let uv = pcurve.evaluate(t);
+            let vertex = topo.vertex(vertex).unwrap();
+            let gap = (surface.evaluate(uv.x(), uv.y()).unwrap() - vertex.point()).length();
+            assert!(gap <= vertex.tolerance(), "{gap:e}");
+        }
+        let winding = coedge.periodic_winding();
+        assert_eq!((winding.u(), winding.v()), (turns, 0));
+    }
+}
+
+fn assert_octant(topo: &Topology, solid: SolidId, turns: i32) {
+    assert_uses(topo, solid, turns);
+    let validation = validate_solid(topo, solid).unwrap();
+    assert!(validation.is_valid(), "{:?}", validation.issues);
+    let volume = solid_volume(topo, solid, 0.001).unwrap();
+    assert!((volume - VOLUME).abs() <= 1e-6 * VOLUME, "{volume}");
+    let mesh = tessellate_solid(topo, solid, 0.01).unwrap();
+    assert_eq!(boundary_edge_count(&mesh), 0);
+    assert_eq!(non_manifold_edge_count(&mesh), 0);
+}
+
+fn import(step: &str) -> (Topology, SolidId) {
+    let mut topo = Topology::new();
+    let report = read_step_with_report(step, &mut topo).unwrap();
+    assert_eq!(report.solids().len(), 1);
+    assert!(
+        report.diagnostics().is_empty(),
+        "{:?}",
+        report.diagnostics()
+    );
+    let solid = report.solids()[0];
+    (topo, solid)
+}
+
+/// Pcurves that reach the pole at their own longitude import, on any lift,
+/// and survive a write, a move and a write of the moved solid.
+#[test]
+fn pcurves_that_meet_at_a_pole_import_on_every_lift() {
+    for (turned, turns) in [(0.0, 0), (TAU, 1), (-2.0 * TAU, -2)] {
+        let (mut topo, solid) = import(&octant(turned, 1e-7));
+        assert_octant(&topo, solid, turns);
+
+        let written = write_step(&topo, &[solid]).unwrap();
+        let (again, reread) = import(&written);
+        assert_octant(&again, reread, turns);
+
+        let moved = Mat4::translation(3.0, -4.0, 5.0) * Mat4::rotation_x(0.7);
+        transform_solid(&mut topo, solid, &moved).unwrap();
+        assert_octant(&topo, solid, turns);
+        let written = write_step(&topo, &[solid]).unwrap();
+        let (again, reread) = import(&written);
+        assert_octant(&again, reread, turns);
+    }
+}
+
+/// Ends `5e-9` rad off their vertices lie `1e-8` mm from them, a tenth of
+/// the linear tolerance: the solid imports, writes and moves like the exact
+/// one.
+#[test]
+fn an_end_within_tolerance_of_its_vertex_is_a_lift_of_it() {
+    for (turned, turns) in [(5e-9, 0), (-5e-9, 0), (TAU + 5e-9, 1)] {
+        let (mut topo, solid) = import(&octant(turned, 1e-7));
+        assert_octant(&topo, solid, turns);
+        let moved = Mat4::translation(-1.0, 2.0, 0.5) * Mat4::rotation_y(1.1);
+        transform_solid(&mut topo, solid, &moved).unwrap();
+        assert_octant(&topo, solid, turns);
+        let (again, reread) = import(&write_step(&topo, &[solid]).unwrap());
+        assert_octant(&again, reread, turns);
+    }
+}
+
+/// The distance decides, and a file cannot loosen it: ends `9e-8` rad off
+/// lie `1.8e-7` mm from their vertices, past the linear tolerance, and are
+/// refused also when the file declares a looser uncertainty. So is an end
+/// on no lift at all.
+#[test]
+fn an_end_past_its_vertex_tolerance_is_still_refused() {
+    for (turned, reason) in [
+        (9e-8, "integral lift"),
+        (1e-6, "misses its endpoint"),
+        (1.0, "misses its endpoint"),
+    ] {
+        for uncertainty in [1e-7, 1.0] {
+            let error = read_step_with_report(&octant(turned, uncertainty), &mut Topology::new())
+                .unwrap_err();
+            assert!(
+                matches!(&error, IoError::ParseError { reason: got } if got.contains(reason)),
+                "{turned} {uncertainty}: {error}"
+            );
+        }
+    }
+}
