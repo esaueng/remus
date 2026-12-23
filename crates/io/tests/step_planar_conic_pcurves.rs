@@ -1,0 +1,454 @@
+//! Spline pcurves of circles and ellipses on plane faces.
+//!
+//! Exporters state the 2D image of a planar arc as a rational quadratic
+//! spline. It traces the arc at a speed of its own, and when it is the whole
+//! conic both its ends sit on one vertex of the arc, so its ends alone do not
+//! say which arc is meant. Import restates such a pcurve as the conic, in the
+//! edge's own parameter.
+
+#![allow(clippy::unwrap_used)]
+
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::fmt::Write as _;
+
+use remus_io::step::{read_step, write_step};
+use remus_math::curves2d::Curve2D;
+use remus_math::frame::Frame3;
+use remus_math::vec::Point3;
+use remus_topology::Topology;
+use remus_topology::edge::EdgeCurve;
+use remus_topology::explorer::solid_faces;
+use remus_topology::face::FaceSurface;
+use remus_topology::solid::SolidId;
+use remus_topology::validation::validate_boundary_authority;
+
+const CAPS: &str = include_str!("data/periodic_bspline_cap_cylinder.step");
+
+/// A sheet in the plane `z = 3`, bounded by one arc and its chord.
+#[derive(Clone, Copy)]
+struct Sheet {
+    /// Semi-axes; equal ones are written as a `CIRCLE`.
+    axes: (f64, f64),
+    /// The conic's axis is the plane's normal, or opposite to it.
+    upright: bool,
+    /// Where the arc starts and how far it runs, in the conic's parameter.
+    arc: (f64, f64),
+    /// Whether the face's loop runs along the edge.
+    forward: bool,
+}
+
+/// The conic's center in its plane, and the turn of its major axis there.
+const CENTER: (f64, f64) = (5.0, -2.0);
+const TURN: f64 = 0.4;
+
+impl Sheet {
+    /// The point of the conic at `t`, `out` times as far from its center.
+    fn at(&self, t: f64, out: f64) -> (f64, f64) {
+        let side = if self.upright { 1.0 } else { -1.0 };
+        let (along, across) = (self.axes.0 * t.cos() * out, self.axes.1 * t.sin() * out);
+        let (sin, cos) = TURN.sin_cos();
+        (
+            CENTER.0 + along * cos - side * across * sin,
+            CENTER.1 + along * sin + side * across * cos,
+        )
+    }
+
+    /// The arc of this conic from `from` over `sweep`, as exporters write it:
+    /// quadratic pieces of a third of a turn at most, `lean` times their
+    /// proper middle weight.
+    fn spline(&self, from: f64, sweep: f64, lean: f64) -> String {
+        let pieces = (sweep.abs() / (TAU / 3.0) - 1e-9).ceil().max(1.0);
+        self.pieces(from, &vec![sweep / pieces; pieces as usize], lean)
+    }
+
+    /// One quadratic piece for each of `turns`.
+    fn pieces(&self, from: f64, turns: &[f64], lean: f64) -> String {
+        let (mut poles, mut weights) = (vec![self.at(from, 1.0)], vec!["1.".to_string()]);
+        let mut at = from;
+        for turn in turns {
+            let half = turn / 2.0;
+            poles.push(self.at(at + half, 1.0 / half.cos()));
+            poles.push(self.at(at + turn, 1.0));
+            weights.extend([format!("{:?}", half.cos() * lean), "1.".into()]);
+            at += turn;
+        }
+        let mut text = String::new();
+        for (k, (x, y)) in poles.iter().enumerate() {
+            let _ = writeln!(text, "#{} = CARTESIAN_POINT('',({x:?},{y:?}));", 200 + k);
+        }
+        let refs: Vec<_> = (0..poles.len()).map(|k| format!("#{}", 200 + k)).collect();
+        let inner = poles.len() / 2 - 1;
+        let counts = [vec!["3"], vec!["2"; inner], vec!["3"]].concat().join(",");
+        let knots: Vec<_> = (0..=inner + 1).map(|k| format!("{k}.")).collect();
+        let _ = writeln!(
+            text,
+            "#100 = ( BOUNDED_CURVE() B_SPLINE_CURVE(2,({}),.UNSPECIFIED.,.F.,.F.) \
+             B_SPLINE_CURVE_WITH_KNOTS(({counts}),({}),.UNSPECIFIED.) CURVE() \
+             GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_CURVE(({})) \
+             REPRESENTATION_ITEM('') );",
+            refs.join(","),
+            knots.join(","),
+            weights.join(",")
+        );
+        text
+    }
+
+    /// The file, with `pcurve` defining `#101`, or `#100` when untrimmed.
+    fn step(&self, pcurve: &str) -> String {
+        let (start, end) = (self.arc.0, self.arc.0 + self.arc.1);
+        let ((sx, sy), (ex, ey)) = (self.at(start, 1.0), self.at(end, 1.0));
+        let (sin, cos) = TURN.sin_cos();
+        let up = if self.upright { "1." } else { "-1." };
+        let (a, b) = self.axes;
+        let conic = if (a - b).abs() > 0.0 {
+            format!("ELLIPSE('',#30,{a:?},{b:?})")
+        } else {
+            format!("CIRCLE('',#30,{a:?})")
+        };
+        let used = if pcurve.contains("#101 =") { 101 } else { 100 };
+        let (first, second) = if self.forward {
+            (".T.", ".T.")
+        } else {
+            (".F.", ".F.")
+        };
+        let order = if self.forward { "#50,#51" } else { "#51,#50" };
+        format!(
+            "ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION((''),'2;1');
+FILE_NAME('','',(''),(''),'','','');
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN {{ 1 0 10303 214 1 1 1 1 }}'));
+ENDSEC;
+DATA;
+#1 = (LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));
+#2 = (NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.));
+#3 = (NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT());
+#4 = UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-7),#1,'distance_accuracy_value','');
+#5 = (GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#4)) \
+GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2,#3)) REPRESENTATION_CONTEXT('',''));
+#6 = ADVANCED_BREP_SHAPE_REPRESENTATION('',(#7),#5);
+#7 = MANIFOLD_SOLID_BREP('',#8);
+#8 = CLOSED_SHELL('',(#9));
+#9 = ADVANCED_FACE('',(#10),#20,.T.);
+#10 = FACE_OUTER_BOUND('',#11,.T.);
+#11 = EDGE_LOOP('',({order}));
+#20 = PLANE('',#21);
+#21 = AXIS2_PLACEMENT_3D('',#22,#23,#24);
+#22 = CARTESIAN_POINT('',(0.,0.,3.));
+#23 = DIRECTION('',(0.,0.,1.));
+#24 = DIRECTION('',(1.,0.,0.));
+#30 = AXIS2_PLACEMENT_3D('',#31,#32,#33);
+#31 = CARTESIAN_POINT('',({:?},{:?},3.));
+#32 = DIRECTION('',(0.,0.,{up}));
+#33 = DIRECTION('',({cos:?},{sin:?},0.));
+#34 = {conic};
+#40 = CARTESIAN_POINT('',({sx:?},{sy:?},3.));
+#41 = CARTESIAN_POINT('',({ex:?},{ey:?},3.));
+#42 = VERTEX_POINT('',#40);
+#43 = VERTEX_POINT('',#41);
+#44 = EDGE_CURVE('',#42,#43,#45,.T.);
+#45 = SURFACE_CURVE('',#34,(#46),.CURVE_3D.);
+#46 = PCURVE('',#20,#47);
+#47 = DEFINITIONAL_REPRESENTATION('',(#{used}),#48);
+#48 = (GEOMETRIC_REPRESENTATION_CONTEXT(2) PARAMETRIC_REPRESENTATION_CONTEXT() \
+REPRESENTATION_CONTEXT('2D SPACE',''));
+#50 = ORIENTED_EDGE('',*,*,#44,{first});
+#51 = ORIENTED_EDGE('',*,*,#52,{second});
+#52 = EDGE_CURVE('',#43,#42,#53,.T.);
+#53 = LINE('',#41,#54);
+#54 = VECTOR('',#55,1.);
+#55 = DIRECTION('',({:?},{:?},0.));
+{pcurve}ENDSEC;
+END-ISO-10303-21;
+",
+            CENTER.0,
+            CENTER.1,
+            sx - ex,
+            sy - ey,
+        )
+    }
+
+    /// The spline over `[low, high]` of its knots `0, 1, 2, …`.
+    fn trimmed(spline: &str, low: f64, high: f64, along: bool) -> String {
+        let (from, to, sense) = if along {
+            (low, high, ".T.")
+        } else {
+            (high, low, ".F.")
+        };
+        format!(
+            "{spline}#101 = TRIMMED_CURVE('',#100,(PARAMETER_VALUE({from:?})),\
+             (PARAMETER_VALUE({to:?})),{sense},.PARAMETER.);\n"
+        )
+    }
+}
+
+fn import(step: &str) -> (Topology, SolidId) {
+    let mut topo = Topology::new();
+    let solids = read_step(step, &mut topo).unwrap();
+    assert_eq!(solids.len(), 1);
+    (topo, solids[0])
+}
+
+/// What became of the pcurves of the conics on the solid's planes: the kind
+/// of each, and the largest gap between it and its edge at equal fractions.
+fn conics(topo: &Topology, solid: SolidId) -> Vec<(&'static str, f64)> {
+    let mut found = Vec::new();
+    for face_id in solid_faces(topo, solid).unwrap() {
+        let FaceSurface::Plane { normal, d } = topo.face(face_id).unwrap().surface() else {
+            continue;
+        };
+        let chart = Frame3::from_normal(Point3::new(0.0, 0.0, 0.0) + *normal * *d, *normal);
+        let chart = chart.unwrap();
+        for (edge_id, forward, pcurve) in topo.pcurves_for_face(face_id) {
+            let edge = topo.edge(edge_id).unwrap();
+            if !matches!(edge.curve(), EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_)) {
+                continue;
+            }
+            let end = |vertex| topo.vertex(vertex).unwrap().point();
+            let (start, stop) = (end(edge.start()), end(edge.end()));
+            let (e0, e1) = edge.strict_domain().unwrap();
+            let (e0, e1) = if forward { (e0, e1) } else { (e1, e0) };
+            let (p0, p1) = (pcurve.t_start(), pcurve.t_end());
+            let gap = (0..=64)
+                .map(|k| f64::from(k) / 64.0)
+                .map(|at| {
+                    let uv = pcurve.evaluate((p1 - p0).mul_add(at, p0));
+                    let on_edge = edge.curve().evaluate_with_endpoints(
+                        (e1 - e0).mul_add(at, e0),
+                        start,
+                        stop,
+                    );
+                    (chart.origin + chart.x * uv.x() + chart.y * uv.y() - on_edge).length()
+                })
+                .fold(0.0, f64::max);
+            let kind = match pcurve.curve() {
+                Curve2D::Line(_) => "line",
+                Curve2D::Circle(_) => "circle",
+                Curve2D::Ellipse(_) => "ellipse",
+                Curve2D::Nurbs(_) => "spline",
+            };
+            found.push((kind, gap));
+        }
+    }
+    found
+}
+
+fn assert_exact(step: &str, count: usize, label: &str) {
+    let (topo, solid) = import(step);
+    let check = |topo: &Topology, solid, label: &str| {
+        let found = conics(topo, solid);
+        assert_eq!(found.len(), count, "{label}");
+        for (kind, gap) in found {
+            assert_ne!(kind, "spline", "{label}");
+            assert!(gap <= 1e-9, "{label}: {gap}");
+        }
+    };
+    check(&topo, solid, label);
+    let again = import(&write_step(&topo, &[solid]).unwrap());
+    check(&again.0, again.1, &format!("{label}, written and read"));
+}
+
+/// Every orientation of an open arc: a circle or an ellipse, whose axis runs
+/// with or against the plane's, used along or against its edge, short, long
+/// or across the conic's own zero.
+fn sheets() -> Vec<Sheet> {
+    let mut sheets = Vec::new();
+    for axes in [(4.0, 4.0), (4.0, 1.5)] {
+        for upright in [true, false] {
+            for forward in [true, false] {
+                for arc in [(0.3, 1.1), (2.0, 4.0), (5.5, 2.5), (FRAC_PI_2, PI)] {
+                    sheets.push(Sheet {
+                        axes,
+                        upright,
+                        arc,
+                        forward,
+                    });
+                }
+            }
+        }
+    }
+    sheets
+}
+
+fn label(sheet: &Sheet, what: &str) -> String {
+    format!(
+        "{:?} from {:?}, upright {}, forward {}: {what}",
+        sheet.axes, sheet.arc, sheet.upright, sheet.forward
+    )
+}
+
+/// A closed circle's caps, as an exporter writes them, are certified.
+#[test]
+fn a_whole_circle_is_read_at_the_edges_speed() {
+    assert_exact(CAPS, 2, "caps");
+    let (topo, _) = import(CAPS);
+    validate_boundary_authority(&topo).unwrap();
+}
+
+/// A spline of the arc alone, along it or against it.
+#[test]
+fn an_arc_is_read_at_the_edges_speed() {
+    for sheet in sheets() {
+        let (from, sweep) = sheet.arc;
+        for (from, sweep) in [(from, sweep), (from + sweep, -sweep)] {
+            let step = sheet.step(&sheet.spline(from, sweep, 1.0));
+            assert_exact(&step, 1, &label(&sheet, "its own arc"));
+        }
+    }
+}
+
+/// A spline of the whole conic whose seam is a vertex of the arc: that
+/// vertex is at both ends of it, one on the arc and one on the rest of the
+/// conic.
+#[test]
+fn a_whole_conic_that_starts_on_the_arcs_vertex_gives_the_arc() {
+    for sheet in sheets() {
+        let (from, sweep) = sheet.arc;
+        for (what, seam) in [("start", from), ("end", from + sweep), ("else", from - 0.2)] {
+            for turn in [TAU, -TAU] {
+                let step = sheet.step(&sheet.spline(seam, turn, 1.0));
+                let label = label(&sheet, &format!("seam at {what}, turn {turn}"));
+                assert_exact(&step, 1, &label);
+            }
+        }
+    }
+}
+
+/// A stated trim is the arc it says. The arc's own is restated; the rest of
+/// the conic between the same two vertices is not the edge, and stays.
+#[test]
+fn a_declared_trim_has_to_be_the_arc() {
+    for sheet in sheets() {
+        let (from, sweep) = sheet.arc;
+        // One piece for each third of a turn, seam at the arc's start.
+        let whole = sheet.spline(from, TAU, 1.0);
+        let at = knot_of(sweep);
+        for along in [true, false] {
+            let own = Sheet::trimmed(&whole, 0.0, at, along);
+            assert_exact(&sheet.step(&own), 1, &label(&sheet, "its trim"));
+        }
+        // The same trim of a spline that runs the other way round.
+        let back = sheet.spline(from + sweep, -TAU, 1.0);
+        let own = Sheet::trimmed(&back, 0.0, at, true);
+        assert_exact(&sheet.step(&own), 1, &label(&sheet, "its trim, backwards"));
+        let rest = Sheet::trimmed(&whole, at, 3.0, true);
+        let (topo, solid) = import(&sheet.step(&rest));
+        let found = conics(&topo, solid);
+        assert_eq!(found[0].0, "spline", "{}", label(&sheet, "the rest"));
+        assert!(found[0].1 > 1.0);
+        // Nor is a trim that runs on past the arc's end.
+        let beyond = Sheet::trimmed(&whole, 0.0, 3.0, true);
+        let refused = read_step(&sheet.step(&beyond), &mut Topology::new()).unwrap_err();
+        assert!(refused.to_string().contains("declared range"), "{refused}");
+    }
+}
+
+/// A trim stated by its points is held to them.
+#[test]
+fn a_trim_by_points_has_to_meet_them() {
+    for sheet in sheets() {
+        let (from, sweep) = sheet.arc;
+        let by_points = |start: f64, end: f64| {
+            let ((sx, sy), (ex, ey)) = (sheet.at(start, 1.0), sheet.at(end, 1.0));
+            format!(
+                "{}#110 = CARTESIAN_POINT('',({sx:?},{sy:?}));
+#111 = CARTESIAN_POINT('',({ex:?},{ey:?}));
+#101 = TRIMMED_CURVE('',#100,(#110),(#111),.T.,.CARTESIAN.);
+",
+                sheet.spline(from, sweep, 1.0)
+            )
+        };
+        let (along, against) = ((from, from + sweep), (from + sweep, from));
+        let (start, end) = if sheet.forward { along } else { against };
+        import(&sheet.step(&by_points(start, end)));
+        let short = sheet.step(&by_points(start, f64::midpoint(start, end)));
+        let refused = read_step(&short, &mut Topology::new()).unwrap_err();
+        assert!(refused.to_string().contains("Cartesian trim"), "{refused}");
+    }
+}
+
+/// The parameter at which three rational pieces of a third of a turn each
+/// have turned by `sweep`.
+fn knot_of(sweep: f64) -> f64 {
+    let third = TAU / 3.0;
+    let piece = (sweep / third).floor();
+    let past = sweep - piece * third;
+    // On one piece the tangent of half the angle is a ratio of its two ends'
+    // shares, `sin(past / 2) : sin((third - past) / 2)`.
+    let (after, before) = ((past / 2.0).sin(), ((third - past) / 2.0).sin());
+    piece + after / (after + before)
+}
+
+/// A curve through both vertices that is not the edge's conic stays as it is
+/// written, however slight the difference.
+#[test]
+fn another_curve_through_the_vertices_stays() {
+    for sheet in sheets() {
+        let (from, sweep) = sheet.arc;
+        for lean in [1.0 + 1e-6, 1.0 - 1e-6, 1.1] {
+            let step = sheet.step(&sheet.spline(from, sweep, lean));
+            let (topo, solid) = import(&step);
+            let found = conics(&topo, solid);
+            assert_eq!(found[0].0, "spline", "{}", label(&sheet, "leaning"));
+        }
+    }
+}
+
+/// A trace that runs past the arc and turns back is not the arc's.
+#[test]
+fn a_trace_that_turns_back_stays() {
+    for sheet in sheets() {
+        let (from, sweep) = sheet.arc;
+        let turns = [sweep / 3.0, sweep / 3.0, sweep / 3.0 + 0.2, -0.2];
+        let (topo, solid) = import(&sheet.step(&sheet.pieces(from, &turns, 1.0)));
+        let found = conics(&topo, solid);
+        assert_eq!(found[0].0, "spline", "{}", label(&sheet, "turning back"));
+    }
+}
+
+/// An arc hinged out of the plane on its two vertices has the same image
+/// there to well within the tolerance, but does not lie in it.
+#[test]
+fn an_arc_that_leaves_the_plane_keeps_its_spline() {
+    for sheet in sheets() {
+        let half_turn = Sheet {
+            arc: (0.0, PI),
+            ..sheet
+        };
+        let step = half_turn.step(&half_turn.spline(0.0, PI, 1.0));
+        assert_exact(&step, 1, &label(&half_turn, "flat"));
+        let up = if sheet.upright { 1.0 } else { -1.0 };
+        let (sin, cos) = TURN.sin_cos();
+        // Turned about the major axis, on which both vertices lie.
+        let tilt = 1e-6;
+        let flat = format!("#32 = DIRECTION('',(0.,0.,{}.));", up as i32);
+        assert!(step.contains(&flat));
+        let tilted = format!(
+            "#32 = DIRECTION('',({:?},{:?},{up:?}));",
+            sin * tilt,
+            -cos * tilt
+        );
+        let (topo, solid) = import(&step.replace(&flat, &tilted));
+        let found = conics(&topo, solid);
+        assert_eq!(found[0].0, "spline", "{}", label(&half_turn, "tilted"));
+    }
+}
+
+/// Restating the pcurve does not excuse a conic that misses its vertex.
+#[test]
+fn a_conic_that_misses_its_vertex_is_refused_as_before() {
+    for sheet in sheets() {
+        let (from, sweep) = sheet.arc;
+        let step = sheet.step(&sheet.spline(from, sweep, 1.0));
+        let (x, y) = sheet.at(from, 1.0);
+        let (off_x, off_y) = sheet.at(from, 1.0 + 1e-6);
+        let vertex = |x: f64, y: f64| format!("#40 = CARTESIAN_POINT('',({x:?},{y:?},3.));");
+        assert!(step.contains(&vertex(x, y)) && step.contains("LENGTH_MEASURE(1.E-7)"));
+        // A context coarse enough for the edge itself to be read.
+        let off = step
+            .replace(&vertex(x, y), &vertex(off_x, off_y))
+            .replace("LENGTH_MEASURE(1.E-7)", "LENGTH_MEASURE(1.E-4)");
+        let refused = read_step(&off, &mut Topology::new()).unwrap_err();
+        assert!(refused.to_string().contains("PCURVE #46"), "{refused}");
+    }
+}

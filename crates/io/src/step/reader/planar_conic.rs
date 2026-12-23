@@ -1,0 +1,279 @@
+//! Exact pcurves for the circles and ellipses that trim a plane face.
+//!
+//! Exporters state such a pcurve as a rational quadratic spline. The spline
+//! traces the conic, but at a speed of its own, so equal fractions of the
+//! edge and of its pcurve are different points; and a closed one passes the
+//! edge's vertex at both ends of its domain, so projecting the vertices onto
+//! it can pick the other arc. Stated as the conic itself, in the edge's own
+//! parameter, the pcurve has neither problem.
+//!
+//! A spline is replaced only where it is proved, over its whole length, to
+//! trace the edge's conic and to pass every point of the use.
+
+use std::f64::consts::{PI, TAU};
+
+use remus_math::curves2d::{Circle2D, Curve2D, Ellipse2D, NurbsCurve2D};
+use remus_math::frame::Frame3;
+use remus_math::tolerance::Tolerance;
+use remus_math::vec::{Point2, Vec2, Vec3};
+use remus_topology::edge::{Edge, EdgeCurve};
+use remus_topology::pcurve::PCurve;
+
+/// The use of `edge` that `spline` traces in the plane chart `frame`, in the
+/// edge's own parameter; `None` unless the edge is a circle or an ellipse in
+/// that plane and the spline provably covers the use.
+///
+/// `declared` is the trim the file states for the spline. It has to be the
+/// use's own arc; an untrimmed spline only has to contain it.
+pub(super) fn exact_use(
+    frame: &Frame3,
+    edge: &Edge,
+    forward: bool,
+    spline: &NurbsCurve2D,
+    declared: Option<(f64, f64)>,
+) -> Option<PCurve> {
+    let tolerance = Tolerance::new().linear;
+    let conic = ChartConic::of(edge.curve(), frame, tolerance)?;
+    let (t0, t1) = edge.strict_domain().ok()?;
+    let arc = conic.arc_of(spline, declared, tolerance)?;
+    // No point of the conic moves further than this per radian.
+    let slack = tolerance / conic.major;
+    let covers = if declared.is_some() {
+        arc.is(t0.min(t1), t0.max(t1), slack)
+    } else {
+        arc.contains(t0.min(t1), t0.max(t1), slack)
+    };
+    if !covers {
+        return None;
+    }
+    let (from, to) = if forward { (t0, t1) } else { (t1, t0) };
+    conic.pcurve(from, to)
+}
+
+/// A circle or an ellipse in a plane's chart, in the parameter of the edge
+/// it comes from: `center + cosine * cos(t) + sine * sin(t)`.
+struct ChartConic {
+    center: Point2,
+    cosine: Vec2,
+    sine: Vec2,
+    major: f64,
+    minor: f64,
+    round: bool,
+}
+
+impl ChartConic {
+    fn of(curve: &EdgeCurve, frame: &Frame3, tolerance: f64) -> Option<Self> {
+        let (center, cosine, sine, major, minor, round) = match curve {
+            EdgeCurve::Circle(circle) => {
+                let radius = circle.radius();
+                (
+                    circle.center(),
+                    circle.u_axis() * radius,
+                    circle.v_axis() * radius,
+                    radius,
+                    radius,
+                    true,
+                )
+            }
+            EdgeCurve::Ellipse(ellipse) => (
+                ellipse.center(),
+                ellipse.u_axis() * ellipse.semi_major(),
+                ellipse.v_axis() * ellipse.semi_minor(),
+                ellipse.semi_major(),
+                ellipse.semi_minor(),
+                false,
+            ),
+            EdgeCurve::Line
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => return None,
+        };
+        // How far the conic leaves the plane, which its chart image loses.
+        let height = |along: Vec3| along.dot(frame.z).abs();
+        let off = height(center - frame.origin) + height(cosine) + height(sine);
+        let sizes = major >= minor && minor > 0.0 && major.is_finite();
+        if !(off <= tolerance && sizes) {
+            return None;
+        }
+        let in_chart = |along: Vec3| Vec2::new(along.dot(frame.x), along.dot(frame.y));
+        let center = in_chart(center - frame.origin);
+        Some(Self {
+            center: Point2::new(center.x(), center.y()),
+            cosine: in_chart(cosine),
+            sine: in_chart(sine),
+            major,
+            minor,
+            round,
+        })
+    }
+
+    /// The parameters of this conic `spline` runs over between the declared
+    /// trim's ends, or over its whole domain; `None` unless every point of
+    /// it is within `tolerance` of the conic.
+    fn arc_of(
+        &self,
+        spline: &NurbsCurve2D,
+        declared: Option<(f64, f64)>,
+        tolerance: f64,
+    ) -> Option<TracedArc> {
+        let (knots, poles, weights) = (spline.knots(), spline.control_points(), spline.weights());
+        if spline.degree() != 2
+            || poles.len() < 3
+            || weights.len() != poles.len()
+            || knots.len() != poles.len() + 3
+        {
+            return None;
+        }
+        let domain = (knots[2], knots[poles.len()]);
+        let (low, high) = declared.map_or(domain, |(from, to)| (from.min(to), from.max(to)));
+        if !(domain.0 <= low && low < high && high <= domain.1) {
+            return None;
+        }
+        let homogeneous = |index: usize| {
+            let (offset, weight) = (poles[index] - self.center, weights[index]);
+            // Coordinates in which the conic is the unit circle and a point
+            // of it at `t` is `(cos t, sin t)`.
+            Homogeneous {
+                x: offset.dot(self.cosine) / (self.major * self.major) * weight,
+                y: offset.dot(self.sine) / (self.minor * self.minor) * weight,
+                w: weight,
+            }
+        };
+        let mut arc: Option<TracedArc> = None;
+        for span in 2..poles.len() {
+            let (a, b) = (knots[span].max(low), knots[span + 1].min(high));
+            if a >= b {
+                continue;
+            }
+            // The Bezier poles of the piece over `[a, b]`, by blossoming.
+            let local = [span - 2, span - 1, span].map(homogeneous);
+            let at = |s: f64, t: f64| {
+                let ratio = |from: usize, to: usize, at: f64| {
+                    (at - knots[from]) / (knots[to] - knots[from])
+                };
+                let first = local[0].toward(local[1], ratio(span - 1, span + 1, s));
+                let second = local[1].toward(local[2], ratio(span, span + 2, s));
+                first.toward(second, ratio(span, span + 1, t))
+            };
+            let piece = [at(a, a), at(a, b), at(b, b)];
+            // A piece of positive weights on the unit circle turns by less
+            // than half a turn, and only one way.
+            if conic_miss(&piece)? * self.major > tolerance {
+                return None;
+            }
+            let turn = piece[0].turn_to(piece[2]);
+            arc = Some(match arc {
+                None => TracedArc {
+                    start: piece[0].y.atan2(piece[0].x),
+                    sweep: turn,
+                },
+                Some(so_far) if so_far.sweep * turn >= 0.0 => TracedArc {
+                    sweep: so_far.sweep + turn,
+                    ..so_far
+                },
+                Some(_) => return None,
+            });
+        }
+        arc.filter(|arc| arc.start.is_finite() && arc.sweep.is_finite())
+    }
+
+    /// The conic from `from` to `to`, two of the edge's parameters.
+    fn pcurve(&self, from: f64, to: f64) -> Option<PCurve> {
+        let phase = self.cosine.y().atan2(self.cosine.x());
+        // The chart's own circles and ellipses turn one way only.
+        let turns: f64 = if self.cosine.x() * self.sine.y() - self.cosine.y() * self.sine.x() > 0.0
+        {
+            1.0
+        } else {
+            -1.0
+        };
+        let (curve, zero) = if self.round {
+            let circle = Circle2D::new(self.center, self.major).ok()?;
+            (Curve2D::Circle(circle), phase)
+        } else {
+            let ellipse = Ellipse2D::new(self.center, self.major, self.minor, phase).ok()?;
+            (Curve2D::Ellipse(ellipse), 0.0)
+        };
+        Some(PCurve::new(
+            curve,
+            turns.mul_add(from, zero),
+            turns.mul_add(to, zero),
+        ))
+    }
+}
+
+/// The parameters a spline covers on its conic, from `start` on.
+#[derive(Clone, Copy)]
+struct TracedArc {
+    start: f64,
+    sweep: f64,
+}
+
+impl TracedArc {
+    /// Whether this is the arc from `low` to `high`, whole turns aside.
+    fn is(self, low: f64, high: f64, slack: f64) -> bool {
+        let from = self.start.min(self.start + self.sweep);
+        let apart = (from - low + PI).rem_euclid(TAU) - PI;
+        apart.abs() <= slack && (self.sweep.abs() - (high - low)).abs() <= slack
+    }
+
+    /// Whether the arc from `low` to `high` is part of this one, whole turns
+    /// aside.
+    fn contains(self, low: f64, high: f64, slack: f64) -> bool {
+        let from = self.start.min(self.start + self.sweep);
+        let turns = ((low + slack - from) / TAU).floor() * TAU;
+        high - low <= TAU + slack
+            && (self.sweep.abs() >= TAU - slack || high <= from + turns + self.sweep.abs() + slack)
+    }
+}
+
+/// A weighted point, in coordinates where the conic is the unit circle.
+#[derive(Clone, Copy)]
+struct Homogeneous {
+    x: f64,
+    y: f64,
+    w: f64,
+}
+
+impl Homogeneous {
+    fn toward(self, other: Self, ratio: f64) -> Self {
+        let mix = |a: f64, b: f64| (b - a).mul_add(ratio, a);
+        Self {
+            x: mix(self.x, other.x),
+            y: mix(self.y, other.y),
+            w: mix(self.w, other.w),
+        }
+    }
+
+    /// `x x' + y y' - w w'`, zero for a point on the circle with itself.
+    fn polar(self, other: Self) -> f64 {
+        self.x
+            .mul_add(other.x, self.y.mul_add(other.y, -(self.w * other.w)))
+    }
+
+    fn turn_to(self, other: Self) -> f64 {
+        (self.x * other.y - self.y * other.x).atan2(self.x.mul_add(other.x, self.y * other.y))
+    }
+}
+
+/// How far a quadratic piece can leave the unit circle anywhere on it.
+///
+/// With homogeneous coordinates `x`, `y`, `w` the quartic `x^2 + y^2 - w^2`
+/// lies within its Bernstein coefficients, and dividing by the least `w^2`
+/// bounds `|r^2 - 1|`, which is at least `|r - 1|`.
+fn conic_miss(piece: &[Homogeneous; 3]) -> Option<f64> {
+    let [a, b, c] = *piece;
+    let least = a.w.min(b.w).min(c.w);
+    let most = [
+        a.polar(a),
+        a.polar(b),
+        (a.polar(c) + 2.0 * b.polar(b)) / 3.0,
+        b.polar(c),
+        c.polar(c),
+    ]
+    .into_iter()
+    .map(f64::abs)
+    .fold(0.0, f64::max);
+    let miss = most / (least * least);
+    (least > 0.0 && miss.is_finite()).then_some(miss)
+}
