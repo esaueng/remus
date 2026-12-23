@@ -4,8 +4,13 @@
 //! standoff is a polynomial along an arc, or a ratio of two, so its Bernstein
 //! coefficients bound it over the whole arc: nothing between two samples is
 //! missed. An arc whose coefficients say too little is halved.
+//!
+//! The coefficients are products of weights. Each arc's weights are scaled so
+//! that the largest is about one, which keeps those products in range however
+//! small or large the stored weights are, and a quotient that is no number, or
+//! whose divisor has lost its digits, bounds nothing: it counts as infinite.
 
-use super::shape::{Curve, Surface, ZERO, vector};
+use super::shape::{Curve, Surface, ZERO, least, level, most, unit, vector};
 use remus_math::nurbs::NurbsCurve;
 use remus_math::nurbs::decompose::curve_to_bezier_segments;
 use remus_math::vec::Vec3;
@@ -27,13 +32,14 @@ pub(super) struct Arc {
 
 impl Arc {
     fn new(points: &[Vec3], weights: &[f64], lo: f64, hi: f64) -> Option<Self> {
+        let scale = level(weights.iter().copied())?;
         let net: Vec<_> = points
             .iter()
             .zip(weights)
-            .map(|(&p, &w)| (p * w, w))
+            .map(|(&p, &w)| (p * (w * scale), w * scale))
             .collect();
         net.iter()
-            .all(|(p, w)| *w > 0.0 && w.is_finite() && p.0.iter().all(|x| x.is_finite()))
+            .all(|(p, _)| p.0.iter().all(|x| x.is_finite()))
             .then_some(Self { net, lo, hi })
     }
 
@@ -90,17 +96,24 @@ impl Arc {
     }
 
     /// The same points run at another pace, its middle where the share `f`
-    /// of the arc was.
-    fn paced(&self, f: f64) -> Self {
-        let mut out = self.clone();
-        let (mut scale, step) = (1.0, f / (1.0 - f));
-        if step.is_normal() && step > 0.0 {
-            for (p, w) in &mut out.net {
-                (*p, *w) = (*p * scale, *w * scale);
-                scale *= step;
-            }
+    /// of the arc was. `None` where the weights part too far for that.
+    fn paced(&self, f: f64) -> Option<Self> {
+        let step = f / (1.0 - f);
+        if !(step.is_normal() && step > 0.0) {
+            return None;
         }
-        out
+        let mut pace = 1.0;
+        let mut paces = Vec::with_capacity(self.net.len());
+        for &(_, w) in &self.net {
+            paces.push((pace, w * pace));
+            pace *= step;
+        }
+        let scale = level(paces.iter().map(|p| p.1))?;
+        let mut out = self.clone();
+        for ((p, w), (pace, _)) in out.net.iter_mut().zip(paces) {
+            (*p, *w) = (*p * pace * scale, *w * pace * scale);
+        }
+        Some(out)
     }
 
     fn turned(mut self) -> Self {
@@ -229,16 +242,28 @@ fn product(a: &[f64], b: &[f64]) -> Vec<f64> {
     times(a, b, 0.0, |x, y, share| x * y * share)
 }
 
-/// The most a ratio of two polynomials can be, the lower one positive.
-fn ratio(over: &[f64], under: &[f64]) -> f64 {
-    over.iter()
-        .zip(under)
-        .map(|(a, b)| a.abs() / b)
-        .fold(0.0, f64::max)
+/// A quotient of coefficients that bounds something: infinite where the
+/// divisor is not a positive number with all its digits.
+fn quotient(over: f64, under: f64) -> f64 {
+    if under > 0.0 && under.is_normal() && over.is_finite() {
+        over / under
+    } else {
+        f64::INFINITY
+    }
 }
 
-/// A bound of how far an arc stands off a surface.
+/// The most a ratio of two polynomials can be, the lower one positive.
+fn ratio(over: &[f64], under: &[f64]) -> f64 {
+    most(over.iter().zip(under).map(|(a, &b)| quotient(a.abs(), b)))
+}
+
+/// A bound of how far an arc stands off a surface, infinite where there is
+/// none.
 fn standoff(surface: &Surface, arc: &Arc) -> f64 {
+    most([bound(surface, arc)])
+}
+
+fn bound(surface: &Surface, arc: &Arc) -> f64 {
     let w: Vec<f64> = arc.net.iter().map(|n| n.1).collect();
     let along = |o: Vec3, d: Vec3| -> Vec<f64> {
         arc.net.iter().map(|&(p, w)| (p - o * w).dot(d)).collect()
@@ -269,17 +294,10 @@ fn standoff(surface: &Surface, arc: &Arc) -> f64 {
         Surface::Cone { frame, sin, cos } => {
             let [x, y, z] = [frame.x, frame.y, frame.z].map(|d| along(frame.o, d));
             // The apex is on the cone.
-            let apex = arc
-                .points()
-                .map(|p| (p - frame.o).length())
-                .fold(0.0, f64::max);
-            let least = z
-                .iter()
-                .zip(&w)
-                .map(|(z, w)| z / w)
-                .fold(f64::INFINITY, f64::min)
-                * cos;
-            if least <= 0.0 || sin * cos <= 0.0 {
+            let apex = most(arc.points().map(|p| (p - frame.o).length()));
+            let least = least(z.iter().zip(&w).map(|(z, w)| z / w)) * cos;
+            // Neither holds for a value that is no number.
+            if !(least > 0.0 && least.is_finite() && sin * cos > 0.0) {
                 return apex;
             }
             let s = sin * sin;
@@ -290,47 +308,39 @@ fn standoff(surface: &Surface, arc: &Arc) -> f64 {
             let [x, y, z] = [frame.x, frame.y, frame.z].map(|d| along(frame.o, d));
             // With `d` the distance to the centre circle and `e` to the
             // point of it across the axis, `(d² − r²)(e² − r²)` is
-            // `(|p|² + R² − r²)² − 4R²ρ²`.
-            let level = (big - small) * (big + small);
-            let sum = squares(&[(&x, 1.0), (&y, 1.0), (&z, 1.0), (&w, level)]);
-            let radial = squares(&[(&x, 1.0), (&y, 1.0)]);
-            let four = product(&radial, &square);
-            let off: Vec<f64> = product(&sum, &sum)
+            // `(|p|² + R² − r²)² − 4R²ρ²`, or `m² + 4R²(z² − r²)` with
+            // `m = |p|² − R² − r²`: that has no fourth power of a large
+            // `R` to cancel.
+            let level = -(big * big + small * small);
+            let m = squares(&[(&x, 1.0), (&y, 1.0), (&z, 1.0), (&w, level)]);
+            let tall = squares(&[(&z, 1.0), (&w, -small * small)]);
+            let off: Vec<f64> = product(&m, &m)
                 .iter()
-                .zip(&four)
-                .map(|(a, b)| a - 4.0 * big * big * b)
+                .zip(product(&tall, &square))
+                .map(|(a, b)| a + 4.0 * big * big * b)
                 .collect();
             let fourth = product(&square, &square);
-            let bound = |c: &[f64], d: &[f64]| {
-                c.iter()
-                    .zip(d)
-                    .zip(&w)
-                    .map(|((a, b), w)| (a / w, b / w))
-                    .collect::<Vec<_>>()
-            };
-            let flat = bound(&x, &y);
+            let flat: Vec<_> = x
+                .iter()
+                .zip(&y)
+                .zip(&w)
+                .map(|((a, b), w)| (a / w, b / w))
+                .collect();
             let middle = flat
                 .iter()
                 .fold((0.0, 0.0), |(a, b), (x, y)| (a + x, b + y));
             let length = f64::hypot(middle.0, middle.1);
             let rho = if length > 0.0 {
-                flat.iter()
-                    .map(|(x, y)| (x * middle.0 + y * middle.1) / length)
-                    .fold(f64::INFINITY, f64::min)
-                    .max(0.0)
+                let along = |(x, y): &(f64, f64)| (x * middle.0 + y * middle.1) / length;
+                least(flat.iter().map(along)).max(0.0)
             } else {
                 0.0
             };
-            let (low, high) = z
-                .iter()
-                .zip(&w)
-                .map(|(z, w)| z / w)
-                .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), h| {
-                    (a.min(h), b.max(h))
-                });
-            let height = low.max(-high).max(0.0);
+            let above = least(z.iter().zip(&w).map(|(z, w)| z / w));
+            let below = least(z.iter().zip(&w).map(|(z, w)| -z / w));
+            let height = above.max(below).max(0.0);
             let least = (rho + big - small) * (rho + big + small) + height * height;
-            if least > 0.0 {
+            if least > 0.0 && least.is_finite() {
                 ratio(&off, &fourth) / least / small
             } else {
                 f64::INFINITY
@@ -359,7 +369,7 @@ fn round(surface: &Surface, curve: &Curve) -> Option<f64> {
     let tilt = c.z.cross(frame.z).length();
     let along = side.length() + a * tilt + ((a - big).hypot(height) - small).abs();
     // Round the tube.
-    let across = super::shape::unit(side).map_or(f64::INFINITY, |e| {
+    let across = unit(side).map_or(f64::INFINITY, |e| {
         let tilt = c.z.cross(frame.z.cross(e)).length();
         (side.length() - big).hypot(height) + (a - small).abs() + a * tilt
     });
@@ -368,8 +378,8 @@ fn round(surface: &Surface, curve: &Curve) -> Option<f64> {
 }
 
 /// How far any point of a curve stands off a surface: a proven bound, and
-/// infinite where there is none below `most`.
-pub(super) fn surface(surface: &Surface, curve: &Curve, lo: f64, hi: f64, most: f64) -> f64 {
+/// infinite where there is none below `limit`.
+pub(super) fn surface(surface: &Surface, curve: &Curve, lo: f64, hi: f64, limit: f64) -> f64 {
     let rounding = 16.0 * f64::EPSILON * (surface.size() + curve.size());
     if let Some(off) = round(surface, curve) {
         return off + rounding;
@@ -390,13 +400,13 @@ pub(super) fn surface(surface: &Surface, curve: &Curve, lo: f64, hi: f64, most: 
             worst = worst.max(off);
             continue;
         }
-        let near = [0.0, 0.5, 1.0].map(point).into_iter().fold(0.0, f64::max);
-        if off <= 2.0 * near && off <= most {
+        let near = most([0.0, 0.5, 1.0].map(point));
+        if off <= 2.0 * near && off <= limit {
             worst = worst.max(off);
             continue;
         }
-        if count + stack.len() > ARCS || near > most {
-            if off > most {
+        if count + stack.len() > ARCS || near > limit {
+            if off > limit {
                 return f64::INFINITY;
             }
             worst = worst.max(off);
@@ -451,11 +461,8 @@ impl Side {
 
     /// The farthest any point of a stretch of the side is from `p`.
     pub(super) fn reach(&self, from: f64, to: f64, p: Vec3) -> f64 {
-        self.between(from, to)
-            .iter()
-            .flat_map(Arc::points)
-            .map(|q| (q - p).length())
-            .fold(0.0, f64::max)
+        let arcs = self.between(from, to);
+        most(arcs.iter().flat_map(Arc::points).map(|q| (q - p).length()))
     }
 
     /// The most two sides over the same knots differ at one parameter.
@@ -463,30 +470,26 @@ impl Side {
         if self.spans.len() != other.spans.len() {
             return f64::INFINITY;
         }
-        self.spans
-            .iter()
-            .zip(&other.spans)
-            .map(|(a, b)| difference(a, b))
-            .fold(0.0, f64::max)
+        let pairs = self.spans.iter().zip(&other.spans);
+        most(pairs.map(|(a, b)| difference(a, b)))
     }
 
     /// A bound of how far a curve and the stretch of the side between two
     /// parameters stand off one another: every point of either is that close
-    /// to a point of the other. Infinite where none below `most` is proven.
+    /// to a point of the other. Infinite where none below `limit` is proven.
     pub(super) fn follows(
         &self,
         curve: &Curve,
         (lo, hi): (f64, f64),
         (from, to): (f64, f64),
         nearest: &dyn Fn(Vec3, f64, f64) -> (f64, f64),
-        most: f64,
+        limit: f64,
     ) -> f64 {
         let rounding = 16.0 * f64::EPSILON * (curve.size() + self.curve.size());
-        let ends = [(lo, from), (hi, to)]
-            .map(|(t, s)| (curve.jet(t).p - self.curve.jet(s).p).length())
-            .into_iter()
-            .fold(0.0, f64::max);
-        if ends > most {
+        let ends = most(
+            [(lo, from), (hi, to)].map(|(t, s)| (curve.jet(t).p - self.curve.jet(s).p).length()),
+        );
+        if ends > limit {
             return f64::INFINITY;
         }
         let off = match curve {
@@ -496,23 +499,20 @@ impl Side {
                 let (p, q) = (curve.jet(lo).p, curve.jet(hi).p);
                 let d = q - p;
                 let square = d.dot(d);
-                self.between(from, to)
-                    .iter()
-                    .flat_map(Arc::points)
-                    .map(|c| {
-                        let f = ((c - p).dot(d) / square).clamp(0.0, 1.0);
-                        (c - p - d * f).length()
-                    })
-                    .fold(0.0, f64::max)
+                let arcs = self.between(from, to);
+                most(arcs.iter().flat_map(Arc::points).map(|c| {
+                    let f = ((c - p).dot(d) / square).clamp(0.0, 1.0);
+                    (c - p - d * f).length()
+                }))
             }
             Curve::Ellipse { .. } => self
-                .sweeps(curve, (lo, hi), (from, to), most)
-                .unwrap_or_else(|| self.matches(curve, (lo, hi), (from, to), nearest, most)),
+                .sweeps(curve, (lo, hi), (from, to), limit)
+                .unwrap_or_else(|| self.matches(curve, (lo, hi), (from, to), nearest, limit)),
             Curve::Parabola { .. } | Curve::Hyperbola { .. } | Curve::Nurbs(_) => {
-                self.matches(curve, (lo, hi), (from, to), nearest, most)
+                self.matches(curve, (lo, hi), (from, to), nearest, limit)
             }
         };
-        if off <= most {
+        if off <= limit {
             off.max(ends) + rounding
         } else {
             f64::INFINITY
@@ -526,7 +526,7 @@ impl Side {
         curve: &Curve,
         (lo, hi): (f64, f64),
         (from, to): (f64, f64),
-        most: f64,
+        limit: f64,
     ) -> Option<f64> {
         let Curve::Ellipse { frame, a, b } = curve else {
             return None;
@@ -538,7 +538,7 @@ impl Side {
         };
         // An angle past an end of the arc by this much moves less than the
         // tolerance.
-        let over = most / a.max(b);
+        let over = limit / a.max(b);
         let mut angle = lo;
         let mut worst = 0.0_f64;
         let mut stack = self.between(from, to);
@@ -589,7 +589,7 @@ impl Side {
                 .collect();
             let level = ratio(&coordinate(frame.z, 1.0), &w);
             worst = worst.max((ratio(&off, &square) * a.max(b)).hypot(level));
-            if worst > most {
+            if worst > limit {
                 return None;
             }
         }
@@ -604,7 +604,7 @@ impl Side {
         (lo, hi): (f64, f64),
         (from, to): (f64, f64),
         nearest: &dyn Fn(Vec3, f64, f64) -> (f64, f64),
-        most: f64,
+        limit: f64,
     ) -> f64 {
         let Some(arcs) = arcs(curve, lo, hi) else {
             return f64::INFINITY;
@@ -616,7 +616,7 @@ impl Side {
                 return Some(guess);
             }
             let (off, s) = nearest(p, a.min(b), a.max(b));
-            (off <= most).then(|| self.snap(s))
+            (off <= limit).then(|| self.snap(s))
         };
         let mut stack = Vec::new();
         let mut at = from;
@@ -643,9 +643,9 @@ impl Side {
             #[allow(clippy::float_cmp)] // One stored place.
             if a == b {
                 let p = self.curve.jet(a).p;
-                let off = arc.points().map(|q| (q - p).length()).fold(0.0, f64::max);
+                let off = most(arc.points().map(|q| (q - p).length()));
                 worst = worst.max(off);
-                if worst > most {
+                if worst > limit {
                     return f64::INFINITY;
                 }
                 continue;
@@ -674,9 +674,10 @@ impl Side {
                 return f64::INFINITY;
             };
             // Both run at the same pace where the middles meet too.
-            let off = difference(&arc, &own.paced((s - a) / (b - a)));
+            let paced = own.paced((s - a) / (b - a));
+            let off = paced.map_or(f64::INFINITY, |own| difference(&arc, &own));
             let near = (self.curve.jet(s).p - mid).length();
-            if off <= FINE.max(3.0 * near).min(most) {
+            if off <= FINE.max(3.0 * near).min(limit) {
                 worst = worst.max(off);
                 continue;
             }
@@ -694,9 +695,10 @@ fn difference(a: &Arc, b: &Arc) -> f64 {
     let apart = times(&a.net, &b.net, ZERO, |p, q, share| {
         (p.0 * q.1 - q.0 * p.1) * share
     });
-    apart
-        .iter()
-        .zip(&weights)
-        .map(|(d, w)| d.length() / w)
-        .fold(0.0, f64::max)
+    most(
+        apart
+            .iter()
+            .zip(&weights)
+            .map(|(d, &w)| quotient(d.length(), w)),
+    )
 }

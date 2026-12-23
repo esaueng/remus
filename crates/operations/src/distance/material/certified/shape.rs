@@ -88,7 +88,7 @@ impl Net {
         for (row, ws) in points.iter().zip(weights) {
             for (p, &w) in row.iter().zip(ws) {
                 let v = vector(*p) * w;
-                if !(w > 0.0 && w.is_finite() && v.0.iter().all(|x| x.is_finite())) {
+                if !(w > 0.0 && w.is_normal() && v.0.iter().all(|x| x.is_finite())) {
                     return None;
                 }
                 out.push((v, w));
@@ -226,10 +226,11 @@ impl Net {
                 }
             }
             let dir = sum * (1.0 / differences.len() as f64);
-            let slack = differences
-                .iter()
-                .map(|&(d, turn)| (d - dir).length() + turn)
-                .fold(0.0, f64::max);
+            let slack = most(
+                differences
+                    .iter()
+                    .map(|&(d, turn)| (d - dir).length() + turn),
+            );
             Tangent {
                 dir,
                 slack: slack + grain,
@@ -314,6 +315,48 @@ pub(super) enum Curve {
     Nurbs(Box<NurbsCurve>),
 }
 
+/// The largest of some bounds, none below zero. A bound that is no number
+/// proves nothing, so it counts as infinite: `f64::max` would drop it.
+pub(super) fn most(bounds: impl IntoIterator<Item = f64>) -> f64 {
+    bounds.into_iter().fold(0.0, |most, x| {
+        if x.is_nan() {
+            f64::INFINITY
+        } else {
+            most.max(x)
+        }
+    })
+}
+
+/// The least of some values, and minus infinity where one is no number.
+pub(super) fn least(values: impl IntoIterator<Item = f64>) -> f64 {
+    values.into_iter().fold(f64::INFINITY, |least, x| {
+        if x.is_nan() {
+            f64::NEG_INFINITY
+        } else {
+            least.min(x)
+        }
+    })
+}
+
+/// The power of two that brings the largest weight into `[1, 2)`. A factor
+/// common to all weights leaves the points as they are, but products of
+/// weights run out of the range of numbers with it; a power of two costs no
+/// rounding. `None` unless every weight is a positive number that keeps its
+/// digits.
+pub(super) fn level(weights: impl IntoIterator<Item = f64> + Clone) -> Option<f64> {
+    let largest = weights.clone().into_iter().fold(0.0, f64::max);
+    if !largest.is_normal() {
+        return None;
+    }
+    // The exponent bits alone; two steps reach where one power would not.
+    let power = f64::from_bits(largest.to_bits() & 0x7FF0_0000_0000_0000);
+    let scale = 1.0 / power;
+    weights
+        .into_iter()
+        .all(|w| w.is_normal() && w > 0.0 && (w * scale).is_normal())
+        .then_some(scale)
+}
+
 pub(super) fn vector(p: Point3) -> Vec3 {
     p - Point3::new(0.0, 0.0, 0.0)
 }
@@ -395,7 +438,20 @@ impl Surface {
                     .iter()
                     .map(|row| row.iter().map(|&p| point(p - origin)).collect())
                     .collect();
-                Self::Nurbs(Box::new(s.with_control_points(points).ok()?))
+                let scale = level(s.weights().iter().flatten().copied())?;
+                let weights = s.weights().iter();
+                let weights = weights.map(|row| row.iter().map(|w| w * scale).collect());
+                Self::Nurbs(Box::new(
+                    NurbsSurface::new(
+                        s.degree_u(),
+                        s.degree_v(),
+                        s.knots_u().to_vec(),
+                        s.knots_v().to_vec(),
+                        points,
+                        weights.collect(),
+                    )
+                    .ok()?,
+                ))
             }
         })
     }
@@ -512,12 +568,10 @@ impl Surface {
             Self::Cylinder { frame, r } | Self::Sphere { frame, r } => frame.o.length() + r,
             Self::Cone { frame, .. } => frame.o.length(),
             Self::Torus { frame, big, small } => frame.o.length() + big + small,
-            Self::Nurbs(s) => s
-                .control_points()
-                .iter()
-                .flatten()
-                .map(|&p| vector(p).length())
-                .fold(0.0, f64::max),
+            Self::Nurbs(s) => {
+                let points = s.control_points().iter().flatten();
+                most(points.map(|&p| vector(p).length()))
+            }
         }
     }
 
@@ -721,9 +775,10 @@ impl Curve {
                     .iter()
                     .map(|&p| point(p - origin))
                     .collect();
+                let scale = level(c.weights().iter().copied())?;
+                let weights = c.weights().iter().map(|w| w * scale).collect();
                 Self::Nurbs(Box::new(
-                    NurbsCurve::new(c.degree(), c.knots().to_vec(), points, c.weights().to_vec())
-                        .ok()?,
+                    NurbsCurve::new(c.degree(), c.knots().to_vec(), points, weights).ok()?,
                 ))
             }
         })
@@ -817,11 +872,7 @@ impl Curve {
             Self::Ellipse { frame, a, b } => frame.o.length() + a.abs() + b.abs(),
             Self::Parabola { frame, .. } => frame.o.length(),
             Self::Hyperbola { frame, a, b } => frame.o.length() + a.abs() + b.abs(),
-            Self::Nurbs(c) => c
-                .control_points()
-                .iter()
-                .map(|&p| vector(p).length())
-                .fold(0.0, f64::max),
+            Self::Nurbs(c) => most(c.control_points().iter().map(|&p| vector(p).length())),
         }
     }
 
@@ -853,10 +904,7 @@ fn flat_net(c: &NurbsCurve) -> Option<(Vec3, f64)> {
         .map(|&p| far.cross(p - first))
         .max_by(|a, b| a.length().total_cmp(&b.length()))?;
     let n = unit(normal)?;
-    let off = points
-        .iter()
-        .map(|&p| (p - first).dot(n).abs())
-        .fold(0.0, f64::max);
+    let off = most(points.iter().map(|&p| (p - first).dot(n).abs()));
     (off <= LOOSE).then_some((n, off))
 }
 

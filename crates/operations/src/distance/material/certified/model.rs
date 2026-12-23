@@ -1,7 +1,7 @@
 //! A solid's boundary as pieces: trimmed faces, edges and vertices.
 
 use super::off::{self, Side};
-use super::shape::{Axis, Carrier, Curve, Kids, NONE, Piece, State, Surface, Vec2};
+use super::shape::{Axis, Carrier, Curve, Kids, NONE, Piece, State, Surface, Vec2, most};
 use super::trim::{Boundary, Kind, Trim, parameters};
 use crate::OperationsError;
 use remus_math::compact_sort::CompactSort;
@@ -246,15 +246,11 @@ impl Model {
                 return Ok(None);
             }
         }
-        model.size = model
-            .faces
-            .iter()
-            .chain(&model.edges)
-            .map(|p| match &p.carrier {
-                Carrier::Surface(s) => s.size(),
-                Carrier::Curve(c) => c.size(),
-            })
-            .fold(0.0, f64::max);
+        let pieces = model.faces.iter().chain(&model.edges);
+        model.size = most(pieces.map(|p| match &p.carrier {
+            Carrier::Surface(s) => s.size(),
+            Carrier::Curve(c) => c.size(),
+        }));
         Ok((model.size.is_finite() && model.stray <= STRAY).then_some(model))
     }
 
@@ -276,7 +272,7 @@ impl Model {
         for (t, vertex) in [(t0, start), (t1, end)] {
             let p = curve.jet(t).p;
             let off = (p - (vertex - origin)).length();
-            self.stray = self.stray.max(off);
+            self.stray = most([self.stray, off]);
             if off <= 16.0 * f64::EPSILON * curve.size() {
                 self.stored.push(vertex - origin);
             }

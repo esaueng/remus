@@ -14,9 +14,12 @@
 //! that cannot be certified has to stay refused, never be guessed.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use remus_math::curves::Circle3D;
 use remus_math::mat::Mat4;
 use remus_math::nurbs::{NurbsCurve, NurbsSurface};
-use remus_math::surfaces::{ConicalSurface, CylindricalSurface, SphericalSurface, ToroidalSurface};
+use remus_math::surfaces::{
+    ConicalSurface, CylindricalSurface, SphericalSurface, SweptCurve, ToroidalSurface,
+};
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::distance::{
@@ -1005,22 +1008,41 @@ fn unproven_bodies_stay_refused() {
 
 /// A unit cube on `[0, 1]³` with a notch 0.2 deep in its wall on `y = 0`,
 /// between x = 0.02 and 0.04. One spline edge runs the notched profile at
-/// each level, over a sliver of its knots. The caps are bilinear patches
-/// over the whole square, trimmed by those edges.
+/// each level, over a sliver of its knots.
 fn notched_cube(topo: &mut Topology, depth: f64) -> SolidId {
+    let profile = [
+        (0.0, 0.0),
+        (0.02, 0.0),
+        (0.025, depth),
+        (0.035, depth),
+        (0.04, 0.0),
+        (1.0, 0.0),
+    ];
     let knots = vec![0.0, 0.0, 0.02, 0.025, 0.035, 0.04, 1.0, 1.0];
-    let profile = |z: f64| {
-        [
-            (0.0, 0.0),
-            (0.02, 0.0),
-            (0.025, depth),
-            (0.035, depth),
-            (0.04, 0.0),
-            (1.0, 0.0),
-        ]
-        .map(|(x, y)| p(x, y, z))
-        .to_vec()
-    };
+    cube_with_a_side(topo, 1, &knots, &profile)
+}
+
+/// A unit cube on `[0, 1]³` whose wall on `y = 0` has two hollows, 0.2 deep,
+/// with `y = 3.2 x (1 - x) (1 - 2x)²`: one Bézier arc that is back on
+/// `y = 0` at both its ends and its middle.
+fn hollowed_cube(topo: &mut Topology) -> SolidId {
+    let y = [0.0, 0.8, -3.2 / 3.0, 0.8, 0.0];
+    let profile = [0, 1, 2, 3, 4].map(|k| (0.25 * f64::from(k), y[k as usize]));
+    let knots = [[0.0; 5], [1.0; 5]].concat();
+    cube_with_a_side(topo, 4, &knots, &profile)
+}
+
+/// A unit cube on `[0, 1]³` whose wall on `y = 0` follows a spline from
+/// `x = 0` to 1. The caps are bilinear patches over the whole square, trimmed
+/// by its edges.
+fn cube_with_a_side(
+    topo: &mut Topology,
+    degree: usize,
+    knots: &[f64],
+    profile: &[(f64, f64)],
+) -> SolidId {
+    let count = profile.len();
+    let profile = |z: f64| -> Vec<Point3> { profile.iter().map(|&(x, y)| p(x, y, z)).collect() };
     let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
     let levels = [0.0, 1.0];
     let vertices =
@@ -1031,7 +1053,8 @@ fn notched_cube(topo: &mut Topology, depth: f64) -> SolidId {
             if k > 0 {
                 return topo.add_edge(Edge::new(ends.0, ends.1, EdgeCurve::Line));
             }
-            let curve = NurbsCurve::new(1, knots.clone(), profile(levels[l]), vec![1.0; 6]);
+            let curve =
+                NurbsCurve::new(degree, knots.to_vec(), profile(levels[l]), vec![1.0; count]);
             let curve = EdgeCurve::NurbsCurve(curve.unwrap());
             let mut edge = Edge::new(ends.0, ends.1, curve);
             edge.set_trim(Some((0.0, 1.0)));
@@ -1054,7 +1077,8 @@ fn notched_cube(topo: &mut Topology, depth: f64) -> SolidId {
                 let (low, high) = (profile(0.0), profile(1.0));
                 let net = low.iter().zip(&high).map(|(a, b)| vec![*a, *b]).collect();
                 let flat = vec![0.0, 0.0, 1.0, 1.0];
-                let wall = NurbsSurface::new(1, 1, knots.clone(), flat, net, vec![vec![1.0; 2]; 6]);
+                let weights = vec![vec![1.0; 2]; count];
+                let wall = NurbsSurface::new(degree, 1, knots.to_vec(), flat, net, weights);
                 FaceSurface::Nurbs(wall.unwrap())
             }
             1 => plane(Vec3::new(1.0, 0.0, 0.0), 1.0),
@@ -1111,6 +1135,224 @@ fn a_notch_in_a_sliver_of_an_edge_is_not_covered() {
     let cube = notched_cube(&mut topo, 0.0);
     let hits = points_to_material_distance(&topo, &[query], cube).unwrap();
     assert!(near(hits[0].distance, 0.5), "{}", hits[0].distance);
+}
+
+/// The same body with every weight of its splines times `factor`.
+fn reweigh(topo: &mut Topology, solid: SolidId, factor: f64) {
+    let mut seen: Vec<EdgeId> = Vec::new();
+    for id in solid_faces(topo, solid).unwrap() {
+        let face = topo.face(id).unwrap();
+        let wires: Vec<_> = std::iter::once(face.outer_wire())
+            .chain(face.inner_wires().iter().copied())
+            .collect();
+        if let FaceSurface::Nurbs(s) = face.surface().clone() {
+            let weights = s.weights().iter();
+            let weights = weights.map(|row| row.iter().map(|w| w * factor).collect());
+            let same = NurbsSurface::new(
+                s.degree_u(),
+                s.degree_v(),
+                s.knots_u().to_vec(),
+                s.knots_v().to_vec(),
+                s.control_points().to_vec(),
+                weights.collect(),
+            );
+            let face = topo.face_mut(id).unwrap();
+            face.set_surface(FaceSurface::Nurbs(same.unwrap()));
+        }
+        for wire in wires {
+            for oe in topo.wire(wire).unwrap().edges().to_vec() {
+                let id = oe.edge();
+                let EdgeCurve::NurbsCurve(c) = topo.edge(id).unwrap().curve().clone() else {
+                    continue;
+                };
+                if seen.contains(&id) {
+                    continue;
+                }
+                seen.push(id);
+                let weights = c.weights().iter().map(|w| w * factor).collect();
+                let points = c.control_points().to_vec();
+                let same = NurbsCurve::new(c.degree(), c.knots().to_vec(), points, weights);
+                let edge = topo.edge_mut(id).unwrap();
+                let trim = edge.trim();
+                edge.set_curve(EdgeCurve::NurbsCurve(same.unwrap()));
+                edge.set_trim(trim);
+            }
+        }
+    }
+}
+
+const FACTORS: [f64; 8] = [1e-300, 1e-170, 1e-85, 1e-20, 1.0, 1e85, 1e170, 1e300];
+
+/// One factor common to all weights of a spline moves none of its points, so
+/// it changes no answer and no refusal.
+#[test]
+fn a_common_factor_of_the_weights_changes_nothing() {
+    // Cubes with a notch, with hollows and with neither, and a round bar whose
+    // wall and rims are rational, each against a ball and a point.
+    let builds: [&dyn Fn(&mut Topology) -> SolidId; 4] = [
+        &|topo| notched_cube(topo, 0.2),
+        &hollowed_cube,
+        &|topo| notched_cube(topo, 0.0),
+        &|topo| spline_bar(topo, 0.75, 3.0, 1.0, FRAC_PI_2).solid,
+    ];
+    let slant = 0.5_f64.hypot(0.0075 / 1.0_f64.hypot(0.025));
+    // Over a hollow, the distance across it to its rim.
+    let across = (0..=2_000_000)
+        .map(|k| {
+            let x = 0.5e-6 * f64::from(k);
+            let y = 3.2 * x * (1.0 - x) * (1.0 - 2.0 * x).powi(2);
+            (x - 0.146).hypot(y - 0.1)
+        })
+        .fold(f64::INFINITY, f64::min);
+    let scenes = [
+        (p(0.03, 0.1, 1.5), slant),
+        (p(0.146, 0.1, 1.5), 0.5_f64.hypot(across)),
+        (p(0.03, 0.1, 1.5), 0.5),
+        (p(1.5, 0.3, 0.2), 1.5_f64.hypot(0.3) - 0.75),
+    ];
+    for (k, (build, (query, gap))) in builds.iter().zip(scenes).enumerate() {
+        let read = |factor: f64| {
+            let mut topo = Topology::new();
+            let body = build(&mut topo);
+            reweigh(&mut topo, body, factor);
+            let dot = ball(&mut topo, 1e-3).at(&mut topo, query.x(), query.y(), query.z());
+            let hits = points_to_material_distance(&topo, &[query], body);
+            [
+                hits.ok().map(|h| h[0].distance),
+                material_distance(&topo, body, dot.solid)
+                    .ok()
+                    .map(|h| h.distance + 1e-3),
+                material_distance(&topo, dot.solid, body)
+                    .ok()
+                    .map(|h| h.distance + 1e-3),
+            ]
+        };
+        let plain = read(1.0);
+        assert!(k < 2 || plain.iter().all(Option::is_some), "{k}: {plain:?}");
+        for factor in FACTORS {
+            let found = read(factor);
+            for (found, plain) in found.iter().zip(&plain) {
+                assert_eq!(found.is_some(), plain.is_some(), "{k} times {factor}");
+                if let Some(d) = found {
+                    assert!(
+                        (d - gap).abs() <= 2.6e-8,
+                        "{k} times {factor}: {d}, not {gap}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The whole torus as one exact biquadratic patch, about z.
+fn rational_torus(t: &ToroidalSurface) -> NurbsSurface {
+    let quarter = [1.0, FRAC_1_SQRT_2];
+    // A unit circle's control polygon is the square round it.
+    let square = [
+        (1, 0),
+        (1, 1),
+        (0, 1),
+        (-1, 1),
+        (-1, 0),
+        (-1, -1),
+        (0, -1),
+        (1, -1),
+        (1, 0),
+    ]
+    .map(|(x, y)| (f64::from(x), f64::from(y)));
+    let mut knots = vec![0.0; 3];
+    for t in [0.25, 0.5, 0.75] {
+        knots.extend([t; 2]);
+    }
+    knots.extend([1.0; 3]);
+    let (o, big, small) = (t.center(), t.major_radius(), t.minor_radius());
+    let net = square.map(|(x, y)| {
+        let row = square.map(|(out, up)| {
+            let far = big + small * out;
+            p(o.x() + far * x, o.y() + far * y, o.z() + small * up)
+        });
+        row.to_vec()
+    });
+    let weights = (0..9).map(|i| (0..9).map(|j| quarter[i % 2] * quarter[j % 2]).collect());
+    NurbsSurface::new(2, 2, knots.clone(), knots, net.to_vec(), weights.collect()).unwrap()
+}
+
+/// A ring whose seams are exact rational circles, on the torus itself or on
+/// its exact rational patch, beside a ball. The thin rings are where the
+/// rounding of a torus of large radius shows.
+#[test]
+fn a_ring_with_rational_seams_is_measured() {
+    let sizes = [
+        (2.0, 0.5),
+        (2e-3, 5e-4),
+        (2.0, 1.9),
+        (300.0, 0.5),
+        (2e4, 0.5),
+    ];
+    for (patch, seams) in [(false, true), (true, false), (true, true)] {
+        for (big, small) in sizes {
+            for factor in FACTORS {
+                let mut topo = Topology::new();
+                let loop_ = ring(&mut topo, big, small).solid;
+                rational_ring(&mut topo, loop_, patch, seams, 0.0);
+                reweigh(&mut topo, loop_, factor);
+                let ball = ball(&mut topo, small).at(&mut topo, big + 3.0 * small, 0.0, 0.0);
+                let what = format!("({big}, {small}), patch {patch}, seams {seams}, {factor:e}");
+                let hit = material_distance(&topo, loop_, ball.solid);
+                let hit = hit.unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert!(
+                    (hit.distance - small).abs() <= 2.6e-8,
+                    "{what}: {}",
+                    hit.distance
+                );
+            }
+        }
+    }
+    // Seams that leave the torus between their ends prove nothing.
+    for factor in FACTORS {
+        refused("a seam off its torus", |topo, a, b| {
+            rational_ring(topo, a, false, true, 1e-5);
+            reweigh(topo, a, factor);
+            (a, b)
+        });
+    }
+}
+
+/// Give a ring's edges, its face, or both an exact rational form, then move
+/// one inner control point of each edge by `off`. The primitive's seams are
+/// placeholders at one vertex: the circles through it round the axis and
+/// round the tube.
+fn rational_ring(topo: &mut Topology, ring: SolidId, patch: bool, seams: bool, off: f64) {
+    for id in solid_faces(topo, ring).unwrap() {
+        let face = topo.face(id).unwrap();
+        let FaceSurface::Torus(t) = face.surface().clone() else {
+            panic!("a ring is one torus");
+        };
+        let uses = topo.wire(face.outer_wire()).unwrap().edges().to_vec();
+        if patch {
+            let whole = FaceSurface::Nurbs(rational_torus(&t));
+            topo.face_mut(id).unwrap().set_surface(whole);
+        }
+        if !seams {
+            continue;
+        }
+        let (big, small) = (t.major_radius(), t.minor_radius());
+        let (x, y, z) = (t.x_axis(), t.y_axis(), t.z_axis());
+        let round = Circle3D::with_axes(t.center(), z, big + small, x, y);
+        let tube = Circle3D::with_axes(t.center() + x * big, x.cross(z), small, x, z);
+        for (oe, circle) in uses.iter().zip([round, tube]) {
+            let arc = SweptCurve::Circle(circle.unwrap());
+            let arc = arc.to_nurbs(0.0, TAU).unwrap();
+            let domain = arc.domain();
+            let mut points = arc.control_points().to_vec();
+            points[3] = points[3] + Vec3::new(off, off, off);
+            let knots = arc.knots().to_vec();
+            let arc = NurbsCurve::new(arc.degree(), knots, points, arc.weights().to_vec());
+            let edge = topo.edge_mut(oe.edge()).unwrap();
+            edge.set_curve(EdgeCurve::NurbsCurve(arc.unwrap()));
+            edge.set_trim(Some(domain));
+        }
+    }
 }
 
 #[test]
@@ -1172,10 +1414,13 @@ fn a_rim_that_leaves_its_wall_for_a_sliver_is_refused() {
     rim(&mut topo, bar.solid, 0.0);
     let hit = material_distance(&topo, loop_.solid, bar.solid).unwrap();
     assert!((hit.distance - 0.45).abs() <= 2.6e-8, "{}", hit.distance);
-    refused("a rim that steps off its wall", |topo, a, b| {
-        rim(topo, b, 1e-5);
-        (a, b)
-    });
+    for factor in FACTORS {
+        refused("a rim that steps off its wall", |topo, a, b| {
+            rim(topo, b, 1e-5);
+            reweigh(topo, b, factor);
+            (a, b)
+        });
+    }
 }
 
 #[test]
