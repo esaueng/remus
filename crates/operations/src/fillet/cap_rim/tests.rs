@@ -1269,36 +1269,166 @@ fn a_wall_that_curls_round_in_front_of_the_ball_stops_it() {
     }
 }
 
-/// A next wall too short for the ball to come to rest against lets it roll on
-/// towards the corner, where a pin may stand in its way.
+/// The same boundary seen in a mirror across `x = 0`.
+fn mirrored(run: &Loop) -> Loop {
+    let flip = |p: P| (-p.0, p.1);
+    let segs = run
+        .segs
+        .iter()
+        .rev()
+        .map(|seg| match *seg {
+            Seg::Line(a, b) => Seg::Line(flip(b), flip(a)),
+            Seg::Arc { c, r, start, sweep } => Seg::Arc {
+                c: flip(c),
+                r,
+                start: PI - (start + sweep),
+                sweep,
+            },
+        })
+        .collect();
+    Loop {
+        segs,
+        named: run.named.iter().rev().copied().collect(),
+    }
+}
+
+/// A pocket whose straight edge from `(−6, 0)` ends at the origin, where a
+/// circle of three goes on under it and round for `sweep`, then on through
+/// `rest`.
+fn keyhole(sweep: f64, rest: &[P], named: &[usize]) -> Loop {
+    let c = (1.5, 1.5 * 3.0_f64.sqrt());
+    let start = 4.0 * PI / 3.0;
+    let arc = Seg::Arc {
+        c,
+        r: 3.0,
+        start,
+        sweep,
+    };
+    let mut corners = vec![(-6.0, 0.0, 0.0), (0.0, 0.0, 0.1)];
+    corners.push((arc.at(1.0).0, arc.at(1.0).1, 0.0));
+    corners.extend(rest.iter().map(|p| (p.0, p.1, 0.0)));
+    let mut run = plan(&corners, named);
+    run.segs[1] = arc;
+    run
+}
+
+/// The next wall may cross the edge's line, or come round over the edge
+/// itself: it is in the way only where it comes within a radius of a place
+/// the ball's centre takes.
 #[test]
-fn a_ball_that_rolls_on_past_a_short_wall_is_not_taken_to_have_stopped() {
+fn a_wall_the_ball_never_reaches_stops_nothing() {
+    let built = |name: String, run: &Loop, radius: f64, scale: f64| {
+        let both = [run.clone(), mirrored(run)].map(|run| {
+            let case = Case {
+                name: name.clone(),
+                kind: Kind::Floor,
+                loops: vec![run],
+                radius,
+            };
+            attempt_at(&case, scale, |_, solid| solid)
+        });
+        assert_eq!(both[0], both[1], "{name}: mirrored");
+        both[0]
+    };
+    for scale in [1e-2, 1.0, 1e2] {
+        // Up past the edge's line only beyond `x = 3`; the ball reaches one.
+        // Rounded with the edge, the arc needs a wall to end at.
+        let (open, shut) = ([(8.0, 8.0), (-6.0, 8.0)], [(-6.0, 8.0)]);
+        for (rest, named) in [
+            (&open[..], &[0][..]),
+            (&open, &[4, 0]),
+            (&shut, &[0]),
+            (&shut, &[0, 1]),
+            (&shut, &[3, 0]),
+            (&shut, &[3, 0, 1]),
+        ] {
+            let name = format!("{named:?} of {} at {scale}", rest.len() + 3);
+            let run = keyhole(1.8, rest, named);
+            assert!(built(name.clone(), &run, 1.0, scale), "{name}");
+        }
+        // Round until its end stands over the edge, `2 + hair` above it: the
+        // ball passes under it, or does not.
+        for hair in [1e-2, 1e-4, -1e-4, -1e-2, 0.5, -0.5] {
+            let high = (2.0 + hair - 1.5 * 3.0_f64.sqrt()) / 3.0;
+            let sweep = (3.0 * PI - high.asin()) - 4.0 * PI / 3.0;
+            let run = keyhole(sweep, &[(-6.0, 5.0)], &[0]);
+            let name = format!("over the edge by {hair} at {scale}");
+            assert_eq!(built(name.clone(), &run, 1.0, scale), hair > 0.0, "{name}");
+        }
+    }
+}
+
+/// A next wall too short for the ball to come to rest against lets it roll on
+/// until it touches the wall's end: right where nothing else stops it, and
+/// refused where a pin does before it gets there.
+#[test]
+fn a_ball_rolls_on_past_a_short_wall_to_its_end() {
     // The wall leaves the edge at thirty degrees and ends 2.05 on, past where
     // it cuts the round. The ball would touch its carrier 3.73 along, but
     // rolls on almost a radius further, to the wall's end.
     let (x, y) = (3.0 - 2.05 * 0.75_f64.sqrt(), 1.025);
-    let case = Case {
-        name: "short next wall".into(),
-        kind: Kind::Floor,
-        loops: vec![plan(
+    let far = [(9.0, 3.0), (9.0, 9.0)];
+    let one = |named: &[usize]| {
+        plan(
             &[
                 (-6.0, 0.0, 0.0),
                 (3.0, 0.0, 0.0),
                 (x, y, 0.0),
-                (9.0, 3.0, 0.0),
-                (9.0, 9.0, 0.0),
+                (far[0].0, far[0].1, 0.0),
+                (far[1].0, far[1].1, 0.0),
                 (-6.0, 9.0, 0.0),
             ],
+            named,
+        )
+    };
+    // The same at both ends of an edge `long`: the ball needs the two walls'
+    // ends to stand apart by as much as it is wide there, though between
+    // their carriers it would never come down to the edge.
+    let two = |long: f64| {
+        let half = 0.5 * long;
+        let x = half - 2.05 * 0.75_f64.sqrt();
+        plan(
+            &[
+                (-half, 0.0, 0.0),
+                (half, 0.0, 0.0),
+                (x, y, 0.0),
+                (9.0, 3.0, 0.0),
+                (9.0, 9.0, 0.0),
+                (-9.0, 9.0, 0.0),
+                (-9.0, 3.0, 0.0),
+                (-x, y, 0.0),
+            ],
             &[0],
-        )],
+        )
+    };
+    let case = |name: String, run: Loop| Case {
+        name,
+        kind: Kind::Floor,
+        loops: vec![run],
         radius: 1.0,
     };
-    let pin = |topo: &mut Topology, solid| {
-        let pin = make_cylinder(topo, 0.1, 3.0).unwrap();
-        transform_solid(topo, pin, &Mat4::translation(0.6, 1.9, FLOOR - 1.0)).unwrap();
-        boolean(topo, BooleanOp::Fuse, solid, pin).unwrap()
-    };
-    assert!(!attempt(&case, pin));
+    for scale in [1e-2, 1.0, 1e2] {
+        for run in [one(&[0]), mirrored(&one(&[0]))] {
+            let case = case(format!("short next wall at {scale}"), run);
+            assert!(attempt_at(&case, scale, |_, solid| solid), "{}", case.name);
+        }
+        let snug = 2.0 * 2.05f64.mul_add(0.75_f64.sqrt(), (1.0_f64 - 0.025 * 0.025).sqrt());
+        for hair in [1e-2, 1e-3, -1e-3, -1e-2] {
+            let case = case(format!("between short walls, {hair}"), two(snug + hair));
+            let built = attempt_at(&case, scale, |_, solid| solid);
+            assert_eq!(built, hair > 0.0, "{} at {scale}", case.name);
+        }
+    }
+    // The ball touches the wall's end with its centre at `(0.225, 1)`.
+    for (at, clear) in [((0.6, 1.9), false), ((1.4, 2.2), true)] {
+        let pin = |topo: &mut Topology, solid| {
+            let pin = make_cylinder(topo, 0.1, 3.0).unwrap();
+            transform_solid(topo, pin, &Mat4::translation(at.0, at.1, FLOOR - 1.0)).unwrap();
+            boolean(topo, BooleanOp::Fuse, solid, pin).unwrap()
+        };
+        let case = case(format!("pin at {at:?}"), one(&[0]));
+        assert_eq!(attempt(&case, pin), clear, "{}", case.name);
+    }
 }
 
 /// An edge of another body named beside one of this body's is not dropped and

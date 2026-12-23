@@ -21,6 +21,7 @@ use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
 use super::corner::{Corner, Meeting, cross};
+use super::gap::Piece;
 use super::read::{Cap, Shape, Side};
 
 /// Halvings a single question may take before it is left unproven.
@@ -69,18 +70,6 @@ impl Obstacle {
         }
         let found = crate::distance::point_to_face(topo, at, self.face).ok()?;
         Some(found.distance > reach)
-    }
-}
-
-/// Where along its way a ball is not proven clear of a wall it ends at.
-enum Unproven {
-    Nowhere,
-    Over(Span),
-}
-
-impl From<Option<Span>> for Unproven {
-    fn from(span: Option<Span>) -> Self {
-        span.map_or(Self::Nowhere, Self::Over)
     }
 }
 
@@ -367,18 +356,14 @@ impl Rounds<'_> {
             if !side.named {
                 continue;
             }
-            let stretch = if self.cap.convex {
-                None
-            } else {
-                Some(self.rolls(topo, index)?)
-            };
             let known = self.cap.carries(index);
             for other in faces.iter().filter(|other| !known.contains(&other.face)) {
                 let clear = |at: Point3, reach: f64| other.clear(topo, at, reach + self.linear);
                 self.filling_clear(side, &clear)?;
-                if let Some(stretch) = stretch {
-                    self.ball_clear(side, stretch, &clear)?;
-                }
+            }
+            if !self.cap.convex {
+                let stretch = self.rolls(topo, index)?;
+                self.rolls_free(topo, index, stretch, &faces)?;
             }
         }
         Some(())
@@ -427,177 +412,162 @@ impl Rounds<'_> {
     /// The stretch of a side, along its foot, over which the ball rolls: up to
     /// the edge's own ends, or to where it comes to rest against the next
     /// wall. `None` where it comes to rest against both before it touches the
-    /// side at all, so that no ball rolls there and there is no round; or
-    /// where one of those walls is not proven clear of the ball on the way.
+    /// side at all, so that no ball rolls there and there is no round.
     fn rolls(&self, topo: &Topology, index: usize) -> Option<Span> {
         let side = self.side(index);
         let mut stretch = [0.0, side.shape.length()];
-        let mut rests = [None; 2];
         for end in 0..2 {
-            let corner = side.corners[end]?;
-            if corner.meeting == Meeting::Smooth {
-                continue;
-            }
-            // At rest it stands one radius from both walls.
-            let rest = Corner {
-                meeting: Meeting::Mitre,
-                ..corner
-            };
-            if !rest.crosses(self.radius) {
-                continue;
-            }
-            let slid = side.slides(end, rest.at(self.radius)?)?;
-            if (end == 0 && slid > 0.0) || (end == 1 && slid < 0.0) {
-                stretch[end] += slid;
-                rests[end] = Some(rest);
-            }
+            stretch[end] = self.rests(topo, index, end)?;
         }
         let long = (stretch[1] - stretch[0]) * side.shape.speed(self.radius);
-        (long > 10.0 * self.linear).then_some(())?;
-        let stretch = (stretch[0], stretch[1]);
-        for end in 0..2 {
-            let beside = side.beside[end];
-            if side.corners[end]?.meeting == Meeting::Smooth {
-                // The ball rolls on along the next wall, which must not come
-                // back past the corner.
-                if self.side(beside).wall != side.wall {
-                    self.beyond(topo, index, end)?;
-                }
-                continue;
-            }
-            let near = match rests[end] {
-                Some(rest) => self.near_rest(topo, index, end, rest, stretch)?,
-                None => self.near_turn(topo, index, end, stretch)?,
-            };
-            if let Unproven::Over(near) = near {
-                let wall = Obstacle::read(topo, self.side(beside).wall)?;
-                let clear = |at: Point3, reach: f64| wall.clear(topo, at, reach + self.linear);
-                self.ball_clear(side, near, &clear)?;
-            }
-        }
-        Some(stretch)
+        (long > 10.0 * self.linear).then_some((stretch[0], stretch[1]))
     }
 
-    /// Where the ball has come to rest against the wall at `end`, it keeps one
-    /// radius from the whole carrier of that wall from there on, until it
-    /// stands one radius from it again: the part of the stretch, if any, past
-    /// which only the wall's own bounds can keep it clear.
-    fn near_rest(
-        &self,
-        topo: &Topology,
-        index: usize,
-        end: usize,
-        rest: Corner,
-        stretch: Span,
-    ) -> Option<Unproven> {
-        let side = self.side(index);
-        let beside = side.beside[end];
-        let next = self.side(beside);
-        let p = rest.at(self.radius)?;
-        // It touches the wall itself, not the wall's carrier past its end.
-        let slid = next.slides(1 - end, p)?;
-        let at = if end == 0 {
-            next.shape.length() + slid
-        } else {
-            slid
-        };
-        let slack = self.linear / next.shape.speed(0.0);
-        (at >= -slack && at <= next.shape.length() + slack).then_some(())?;
-        let touch = self.cap.lifted(next.point(at, 0.0), self.radius);
-        let found = crate::distance::point_to_face(topo, touch, next.wall).ok()?;
-        (found.distance <= self.linear).then_some(())?;
-        // It leaves the wall as it rolls away from the corner.
-        let [own, other] = [rest.traces[1 - end], rest.traces[end]].map(|trace| trace.gradient(p));
-        let away = if end == 0 {
-            cross(other, own)
-        } else {
-            cross(own, other)
-        };
-        (away > 0.0).then_some(())?;
-        let pair = if end == 0 {
-            [beside, index]
-        } else {
-            [index, beside]
-        };
-        if pair.iter().all(|&index| centre(self.side(index)).is_none()) {
-            return Some(Unproven::Nowhere);
-        }
-        let again = self.image(pair, rest, side, self.radius)?;
-        let slack = self.linear / side.shape.speed(self.radius);
-        // Where one wall runs from end to end of the side, the ball stands
-        // there again at its rest against the other end.
-        let far = if end == 0 { stretch.1 } else { stretch.0 };
-        if side.beside[0] == side.beside[1] && (again - far).abs() <= slack {
-            return Some(Unproven::Nowhere);
-        }
-        let over = if end == 0 {
-            let from = (again - slack).max(stretch.0);
-            (again + slack >= stretch.0 && from <= stretch.1).then_some((from, stretch.1))
-        } else {
-            let to = (again + slack).min(stretch.1);
-            (again - slack <= stretch.1 && to >= stretch.0).then_some((stretch.0, to))
-        };
-        Some(over.into())
-    }
-
-    /// Where the wall at `end` turns away from the side, the ball rolls up to
-    /// the corner itself. The wall is clear of it while all of the wall lies
-    /// behind the side's tangent where the ball touches: the part of the
-    /// stretch, if any, where that does not hold.
-    fn near_turn(
-        &self,
-        topo: &Topology,
-        index: usize,
-        end: usize,
-        stretch: Span,
-    ) -> Option<Unproven> {
+    /// How far along a side towards `end` the ball rolls before the wall
+    /// there stops it, as a parameter of the side.
+    fn rests(&self, topo: &Topology, index: usize, end: usize) -> Option<f64> {
         let side = self.side(index);
         let corner = side.corners[end]?;
-        let next = self.side(side.beside[end]);
-        let long = self.beyond(topo, index, end)?;
-        let [own, other] = [corner.traces[1 - end], corner.traces[end]];
-        // Angles from the side's direction on past the corner, positive into
-        // the cap; the wall leaves the corner at `leaves`, and a chord of it
-        // turns half as far as its arc.
-        let turn = if end == 0 {
-            cross(other.inward, own.inward)
-        } else {
-            cross(own.inward, other.inward)
-        };
-        let leaves = turn.atan2(own.inward.dot(other.inward));
-        let bend = match next.shape {
-            Shape::Round { sweep, .. } => 0.5 * long * sweep.signum(),
-            Shape::Straight { .. } => 0.0,
-            Shape::Other => return None,
-        };
-        let (low, high) = (leaves + bend.min(0.0), leaves + bend.max(0.0));
-        (high <= 0.0 && low >= -PI).then_some(())?;
-        // A ball inside an arc, or on a line, lies ahead of the tangent at the
-        // corner wherever it stands. One outside an arc turns with it.
-        if own.curvature <= 0.0 {
-            return Some(Unproven::Nowhere);
+        let own = if end == 0 { 0.0 } else { side.shape.length() };
+        let [before, after] = corner.traces.map(|trace| trace.inward);
+        // Past a wall that turns away the ball rolls on to the corner.
+        if corner.meeting == Meeting::Smooth || cross(before, after) <= 0.0 {
+            return Some(own);
         }
-        let holds = low + PI;
-        let over = if end == 0 {
-            (holds < stretch.1).then_some((stretch.0.max(holds), stretch.1))
-        } else {
-            let to = side.shape.length() - holds;
-            (to > stretch.0).then_some((stretch.0, stretch.1.min(to)))
+        let next = self.side(side.beside[end]);
+        // Parameters of the next wall, counted from the corner on.
+        let on = |at: f64| {
+            if end == 0 {
+                next.shape.length() - at
+            } else {
+                at
+            }
         };
-        Some(over.into())
+        let stands = |at: f64| -> Option<bool> {
+            let touch = self.cap.lifted(next.point(on(at), 0.0), self.radius);
+            let found = crate::distance::point_to_face(topo, touch, next.wall).ok()?;
+            Some(found.distance <= self.linear)
+        };
+        // At rest it stands one radius from both walls.
+        let rest = Corner {
+            meeting: Meeting::Mitre,
+            ..corner
+        };
+        if rest.crosses(self.radius) {
+            let p = rest.at(self.radius)?;
+            let touch = next.slides(1 - end, p)?;
+            if stands(if end == 0 { -touch } else { touch })? {
+                let slid = side.slides(end, p)?;
+                // Never on past the edge itself.
+                return Some(
+                    own + if end == 0 {
+                        slid.max(0.0)
+                    } else {
+                        slid.min(0.0)
+                    },
+                );
+            }
+        }
+        // The wall ends before the ball could touch it: the ball rolls on
+        // until it touches that end.
+        let long = match self.cap.reach(topo, next) {
+            Some((low, high)) => {
+                if end == 0 {
+                    next.shape.length() - low
+                } else {
+                    high
+                }
+            }
+            None => next.shape.length(),
+        };
+        stands(long)?.then_some(())?;
+        let [near, far] = self.meets(side, next.point(on(long), 0.0))?;
+        // It comes from the side's far end.
+        Some(if end == 0 {
+            near.max(far).max(own)
+        } else {
+            near.min(far).min(own)
+        })
     }
 
-    /// How far the wall at `end` reaches from the corner there, in its edge's
-    /// parameter. `None` unless all of it lies on its edge's side.
-    fn beyond(&self, topo: &Topology, index: usize, end: usize) -> Option<f64> {
-        let next = self.side(self.side(index).beside[end]);
-        let (low, high) = self.cap.reach(topo, next)?;
-        let (behind, long) = if end == 0 {
-            (next.shape.length() - high, next.shape.length() - low)
-        } else {
-            (low, high)
+    /// The parameters of a side at which the ball rolling along it touches an
+    /// upright line at `p`.
+    fn meets(&self, side: &Side, p: Vec2) -> Option<[f64; 2]> {
+        let (middle, half) = match side.shape {
+            Shape::Straight { along, .. } => {
+                let from = p - side.point(0.0, self.radius);
+                let off = cross(along, from);
+                let half = (self.radius - off) * (self.radius + off);
+                (along.dot(from), half.sqrt())
+            }
+            Shape::Round { centre, sweep, .. } => {
+                let (own, from) = (side.shape.speed(self.radius), p - centre);
+                let far = from.length();
+                let half =
+                    (far - self.radius).mul_add(far + self.radius, own * own) / (2.0 * own * far);
+                let start = side.point(0.0, self.radius) - centre;
+                let turned = cross(start, from).atan2(start.dot(from)) * sweep.signum();
+                // Read in the turn centred on the edge's middle.
+                let middle = 0.5 * sweep.abs();
+                let at = middle + (turned - middle + PI).rem_euclid(TAU) - PI;
+                (at, half.acos())
+            }
+            Shape::Other => return None,
         };
-        (behind * next.shape.speed(0.0) >= -self.linear).then_some(long)
+        half.is_finite().then_some([middle - half, middle + half])
+    }
+
+    /// The line or arc of the plan the wall of `side` stands on, over all the
+    /// wall reaches. `None` for a wall that is not upright.
+    fn stands_on(&self, topo: &Topology, side: &Side) -> Option<Piece> {
+        self.cap.upright(topo, side, self.linear).then_some(())?;
+        match self.cap.reach(topo, side) {
+            Some(reach) => Piece::of(side, reach, 0.0),
+            None => Piece::whole(side),
+        }
+    }
+
+    /// The ball rolling over a `stretch` of the side meets none of `faces`. It
+    /// may touch the walls it comes to rest on, and the ones after those,
+    /// which share their ends; everything else has to keep off.
+    fn rolls_free(
+        &self,
+        topo: &Topology,
+        index: usize,
+        stretch: Span,
+        faces: &[Obstacle],
+    ) -> Option<()> {
+        let side = self.side(index);
+        let [before, after] = side.beside;
+        let near = [
+            before,
+            after,
+            self.side(before).beside[0],
+            self.side(after).beside[1],
+        ]
+        .map(|index| self.side(index).wall);
+        for other in faces {
+            // It lies on the cap and its own wall all the way.
+            if other.face == self.cap.face || other.face == side.wall {
+                continue;
+            }
+            let wall = self.cap.sides.iter().find(|side| side.wall == other.face);
+            let wall = wall.and_then(|wall| self.stands_on(topo, wall));
+            let least = if near.contains(&other.face) {
+                self.radius - self.linear
+            } else {
+                self.radius + self.linear
+            };
+            self.ball_clear(side, stretch, &|span, at, reach| {
+                if let Some(wall) = &wall
+                    && Piece::of(side, span, self.radius)?.gap(wall) >= least
+                {
+                    return Some(true);
+                }
+                other.clear(topo, at, reach + self.linear)
+            })?;
+        }
+        Some(())
     }
 
     /// The whole ball is clear over a `stretch` of the side.
@@ -605,7 +575,7 @@ impl Rounds<'_> {
         &self,
         side: &Side,
         stretch: Span,
-        clear: &dyn Fn(Point3, f64) -> Option<bool>,
+        clear: &dyn Fn(Span, Point3, f64) -> Option<bool>,
     ) -> Option<()> {
         // No stretch is no proof.
         (stretch.0 <= stretch.1).then_some(())?;
@@ -615,7 +585,8 @@ impl Rounds<'_> {
         while let Some((from, to)) = open.pop() {
             let half = 0.5 * (to - from) * speed;
             let at = side.point(from.midpoint(to), self.radius);
-            if clear(self.cap.lifted(at, self.radius), self.radius + half)? {
+            let at = self.cap.lifted(at, self.radius);
+            if clear((from, to), at, self.radius + half)? {
                 continue;
             }
             steps += 1;

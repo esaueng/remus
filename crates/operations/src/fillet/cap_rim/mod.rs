@@ -19,6 +19,7 @@
 mod apply;
 mod clear;
 mod corner;
+mod gap;
 mod read;
 #[cfg(test)]
 mod tests;

@@ -317,6 +317,11 @@ impl Cap {
         Some(())
     }
 
+    /// Whether the wall of `side` stands square on the cap.
+    pub(super) fn upright(&self, topo: &Topology, side: &Side, linear: f64) -> bool {
+        self.wall_facing(topo, side, self.rise, linear).is_some()
+    }
+
     /// `1` where the wall of `side` stands square on the cap and faces into
     /// it, `−1` where it faces away, along the whole edge.
     fn wall_facing(&self, topo: &Topology, side: &Side, up: Vec3, linear: f64) -> Option<f64> {
