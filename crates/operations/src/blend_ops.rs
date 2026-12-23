@@ -1,5 +1,9 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Thin wrappers around `remus-blend` for the operations API.
 
+/// The boss-corner record a fitted carrier holds, when the cap reader trusts
+/// it: the check the STEP writer and reader apply before they keep a record.
+pub use remus_blend::cap_reblend::verified_corner_record;
 use remus_blend::chamfer_builder::ChamferBuilder;
 use remus_blend::fillet_builder::FilletBuilder;
 pub use remus_blend::{BlendEngine, BlendError, BlendFaceOrigins, BlendResult, BlendSkip};
@@ -13,8 +17,17 @@ use remus_topology::solid::SolidId;
 
 use crate::OperationsError;
 use crate::evolution::EvolutionMap;
+use crate::fillet::RollingBallMode;
 
 pub(crate) mod preview_checks;
+mod refusal_location;
+pub(crate) mod ridge_continuation;
+mod rim_clearance;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use rim_clearance::loose_bound;
+mod runout_clearance;
+
+pub use refusal_location::{RefusalSite, locate_blend_refusal};
 
 thread_local! {
     static DISPLAY_ONLY_BLENDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -108,7 +121,32 @@ fn dedup_seed_edges(edges: &[EdgeId]) -> Vec<EdgeId> {
     unique
 }
 
-/// Reject a seed selection that names more distinct edges than the solid has.
+/// Two straight edges must share a positive length, not just a vertex.
+/// Test collinearity in both projections containing an axis of overlap.
+/// No distance allowance: even a very narrow gap separates two ridges.
+fn share_line_segment(
+    [a, b]: [remus_math::vec::Point3; 2],
+    [c, d]: [remus_math::vec::Point3; 2],
+) -> bool {
+    use remus_math::predicates::orient2d;
+    use remus_math::vec::{Point2, Point3};
+
+    let Some(axis) = (0..3).find(|&i| {
+        a.0[i].min(b.0[i]).max(c.0[i].min(d.0[i])) < a.0[i].max(b.0[i]).min(c.0[i].max(d.0[i]))
+    }) else {
+        return false;
+    };
+    (0..3).filter(|&i| i != axis).all(|i| {
+        let project = |p: Point3| Point2::new(p.0[axis], p.0[i]);
+        [c, d]
+            .into_iter()
+            .all(|p| orient2d(project(a), project(b), project(p)) == 0.)
+    })
+}
+
+/// Validate before any engine or fallback can build a subset of a request.
+/// Distinct edge IDs can each name two faces yet occupy the same segment.
+/// At such a self-contact there is no unique pair of faces to blend.
 ///
 /// The only defensible ceiling on a blend selection is the body itself.
 /// "Blend every edge" is everyday work — baseplates, heat sinks, lattices run
@@ -117,13 +155,18 @@ fn dedup_seed_edges(edges: &[EdgeId]) -> Vec<EdgeId> {
 /// edge count cannot be naming its geometry and is bounded input abuse.
 ///
 /// Call with an already de-duplicated selection.
-fn reject_seed_selection_larger_than_solid(
+fn validate_seed_selection(
     topo: &Topology,
     solid: SolidId,
     operation: &str,
     edges: &[EdgeId],
 ) -> Result<(), OperationsError> {
-    let available = remus_topology::explorer::solid_edges(topo, solid)?.len();
+    use remus_math::aabb::Aabb3;
+    use remus_math::bvh::Bvh;
+
+    // Count and visit the solid's edges in stable order, including cavities.
+    let incident = remus_topology::explorer::edge_to_face_map(topo, solid)?;
+    let available = incident.len();
     if edges.len() > available {
         return Err(OperationsError::InvalidInput {
             reason: format!(
@@ -131,6 +174,66 @@ fn reject_seed_selection_larger_than_solid(
                 edges.len()
             ),
         });
+    }
+
+    let refuse = |edge: EdgeId| OperationsError::InvalidInput {
+        reason: format!(
+            "{operation} edge {} lies on a self-contact shared by four faces",
+            edge.index()
+        ),
+    };
+    // Index only selected straight segments. Even a whole-body selection
+    // need only compare overlapping boxes, and a curved selection stops here.
+    let mut lines = Vec::new();
+    let mut bounds = Vec::new();
+    for &edge in edges {
+        let Some(SeedCarrier::Line(a, b)) = SeedCarrier::of(topo, edge) else {
+            continue;
+        };
+        let Some(faces) = incident.get(&edge.index()) else {
+            continue;
+        };
+        if a == b {
+            continue;
+        }
+        if faces.len() >= 4 && faces.iter().collect::<DetHashSet<_>>().len() >= 4 {
+            return Err(refuse(edge));
+        }
+        if let &[first, second] = faces.as_slice()
+            && first != second
+        {
+            bounds.push((lines.len(), Aabb3::from_points([a, b])));
+            lines.push((edge, [a, b], first, second));
+        }
+    }
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let tree = Bvh::build(&bounds);
+    let mut hits = Vec::new();
+    for (index, faces) in incident {
+        let &[left, right] = faces.as_slice() else {
+            continue;
+        };
+        if left == right {
+            continue;
+        }
+        let Some(SeedCarrier::Line(c, d)) = topo
+            .edge_id_from_index(index)
+            .and_then(|id| SeedCarrier::of(topo, id))
+        else {
+            continue;
+        };
+        tree.query_overlap_into(&Aabb3::from_points([c, d]), &mut hits);
+        for &hit in &hits {
+            let (edge, segment, first, second) = lines[hit];
+            if !faces.contains(&first)
+                && !faces.contains(&second)
+                && share_line_segment(segment, [c, d])
+            {
+                return Err(refuse(edge));
+            }
+        }
     }
     Ok(())
 }
@@ -453,6 +556,13 @@ impl<'a> BlendBaseline<'a> {
 /// every attempt because it overflows the scoped mesh memo — and that mesh
 /// and its winding sums were 90% of such a fillet's time.
 ///
+/// A probe that comes out on the far side of a plate thinner than itself
+/// reads a post's foot as a corner. So the edge's own two faces are asked as
+/// well, by their outward normals and the sides of the edge they lie on. That
+/// reading depends on nothing behind them, but it does on the winding of the
+/// input's wires, which need not be right. Where the two differ, the closest
+/// probe that can tell decides.
+///
 /// An edge the exact probe cannot classify (an error from a trim it cannot
 /// sample) is retried on the robust mesh classifier, built at most once, so
 /// every edge that was classified before still is.
@@ -478,48 +588,57 @@ fn blended_edge_convexities(
         EdgeConcavity::Tangent => Some(None),
         EdgeConcavity::Unknown => None,
     };
+    // The answer of a probe sequence for an edge its faces read as `faces`.
+    let settle =
+        |faces: Option<bool>,
+         verdict_at: &mut dyn FnMut(f64) -> Result<EdgeConcavity, crate::OperationsError>|
+         -> Result<Option<bool>, crate::OperationsError> {
+            let mut closest = None;
+            for probe in probes {
+                match decide(verdict_at(probe)?) {
+                    Some(Some(convex)) => {
+                        closest = Some(convex);
+                        if faces.is_none_or(|faces| faces == convex) {
+                            break;
+                        }
+                    }
+                    Some(None) if closest.is_none() => return Ok(None),
+                    Some(None) => break,
+                    None => {}
+                }
+            }
+            Ok(closest)
+        };
     let mut exact = crate::query::ConcavityProbe::new(topo, input_solid);
     let mut robust: Option<crate::classify::RobustClassifier<'_>> = None;
     edges
         .iter()
         .filter_map(|&edge| {
-            let exact_answer = match *adjacency.faces_for_edge(edge) {
-                [face_a, face_b] if face_a != face_b => {
-                    let mut answer = Ok(None);
-                    for probe in probes {
-                        match exact.concavity(edge, face_a, face_b, probe) {
-                            Ok(verdict) => {
-                                if let Some(decided) = decide(verdict) {
-                                    answer = Ok(decided);
-                                    break;
-                                }
-                            }
-                            Err(error) => {
-                                answer = Err(error);
-                                break;
-                            }
-                        }
-                    }
-                    answer
-                }
-                // Non-manifold or a self-seam: Unknown on either classifier.
-                _ => Ok(None),
+            // Non-manifold or a self-seam: Unknown on either classifier.
+            let [face_a, face_b] = *adjacency.faces_for_edge(edge) else {
+                return None;
             };
-            if let Ok(answer) = exact_answer {
+            if face_a == face_b {
+                return None;
+            }
+            let faces = remus_blend::query::edge_material_frames_at(topo, edge, face_a, face_b)
+                .ok()
+                .flatten()
+                .and_then(|frames| frames.concave())
+                .map(|concave| !concave);
+            if let Ok(answer) = settle(faces, &mut |probe| {
+                exact.concavity(edge, face_a, face_b, probe)
+            }) {
                 return answer;
             }
             let classifier = robust.get_or_insert_with(|| {
                 crate::classify::RobustClassifier::new(topo, input_solid, 0.01, 1.0e-7)
             });
-            for probe in probes {
-                let verdict =
-                    crate::query::edge_concavity_with(topo, adjacency, edge, probe, classifier)
-                        .ok()?;
-                if let Some(answer) = decide(verdict) {
-                    return answer;
-                }
-            }
-            None
+            settle(faces, &mut |probe| {
+                crate::query::edge_concavity_with(topo, adjacency, edge, probe, classifier)
+            })
+            .ok()
+            .flatten()
         })
         .collect()
 }
@@ -727,6 +846,20 @@ fn error_magnitudes(
 /// on closed circle edges) do not fail the blend; only regressions do. Then
 /// apply [`validate_blend_volume`] on the same baseline.
 fn validate_complete_blend(
+    topo: &Topology,
+    operation: &'static str,
+    input_solid: SolidId,
+    result: &BlendResult,
+    edges: &[EdgeId],
+    size: BlendSize,
+) -> Result<(), OperationsError> {
+    validate_blend_result(topo, operation, input_solid, result, edges, size)?;
+    rim_clearance::refuse_rim_band_crossings(topo, operation, result)
+}
+
+/// [`validate_complete_blend`] without its search round circular rims, for an
+/// engine that has proven its bands clear of the rest of the body.
+fn validate_blend_result(
     topo: &Topology,
     operation: &'static str,
     input_solid: SolidId,
@@ -1060,6 +1193,12 @@ pub(crate) fn fillet_contact_setback(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Rim bands `reject_blend_into_hole` has read.
+    static RIM_BAND_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Refuse a blend whose setback would run into a hole in one of its own
 /// neighbouring faces.
 ///
@@ -1084,6 +1223,16 @@ pub(crate) fn fillet_contact_setback(
 /// along a polyline whose chords are an eighth of the reach. A closed rim
 /// edge IS an inner loop, and the analytic rim assemblers have their own
 /// clearance guard.
+///
+/// A circular rim between a cap and a coaxial cylindrical wall is checked on
+/// the wall as well, closed or split into arcs: the blend rounds it all the
+/// way round, so no other boundary of the wall (a cross-hole, a step where
+/// the wall stops being exposed) may reach into the band its contact cuts
+/// off ([`remus_blend::query::rim_wall_band_obstruction`]). The rolling-ball
+/// rebuild rounded a rim of arcs in the wall's outer wire straight through a
+/// cross-hole and shipped a valid, open body (#2129). A rim is read once
+/// however many of its arcs are selected, and each read answers to the
+/// blend governor's cancellation.
 fn reject_blend_into_hole(
     topo: &Topology,
     solid: SolidId,
@@ -1091,13 +1240,48 @@ fn reject_blend_into_hole(
     radius: f64,
 ) -> Result<(), OperationsError> {
     let adjacency = topo.build_adjacency(solid)?;
+    // Rims whose band was read clear, with their walls: the band depends on
+    // the rim, wall and radius alone, so another arc of the same rim on the
+    // same wall reads the same answer, and a rim of many arcs is read once.
+    let mut clear_rims: Vec<(FaceId, Vec<EdgeId>)> = Vec::new();
     for &edge_id in edges {
         let e = topo.edge(edge_id)?;
+        let neighbours = adjacency.faces_for_edge(edge_id);
+        // A rim round a cylindrical wall is rounded all the way round, its
+        // wall contact `radius` along the axis from the rim (the cap is
+        // square to the wall). A wall boundary in that band, such as a
+        // cross-hole under a boss's top rim, has no wall for the band to lie
+        // on, and every engine that takes a rim of arcs in the wall's outer
+        // wire would leave it open (#2129).
+        let read = clear_rims.iter().any(|(wall, rim)| {
+            neighbours.contains(wall)
+                && rim
+                    .binary_search_by_key(&edge_id.index(), |e| e.index())
+                    .is_ok()
+        });
+        if matches!(e.curve(), EdgeCurve::Circle(_)) && !read {
+            remus_blend::governor::checkpoint()?;
+            #[cfg(test)]
+            RIM_BAND_READS.with(|reads| reads.set(reads.get() + 1));
+            match remus_blend::query::rim_wall_band_obstruction(topo, edge_id, neighbours, radius)?
+            {
+                Some((wall, _, Some(reach))) => {
+                    return Err(OperationsError::Blend(BlendError::CliffEncountered {
+                        edge: edge_id,
+                        face: wall,
+                        requested_radius: radius,
+                        available_radius: reach.clamp(0.0, radius),
+                        margin_only: false,
+                    }));
+                }
+                Some((wall, rim, None)) => clear_rims.push((wall, rim)),
+                None => {}
+            }
+        }
         let straight = matches!(e.curve(), EdgeCurve::Line);
         if !straight && e.is_closed() {
             continue;
         }
-        let neighbours = adjacency.faces_for_edge(edge_id);
         // The rolling-ball rebuild places contacts at the exact setback only
         // when it can classify the edge's material side; otherwise it trims
         // `radius` away. So the shorter setback of an obtuse edge is not a
@@ -1456,10 +1640,10 @@ fn planar_fillet_result(
     solid: SolidId,
     edges: &[EdgeId],
     radius: f64,
-    close_runouts: bool,
+    mode: RollingBallMode,
 ) -> Result<BlendResult, OperationsError> {
     let (result_solid, face_origins) =
-        crate::fillet::fillet_rolling_ball_with_origins(topo, solid, edges, radius, close_runouts)?;
+        crate::fillet::fillet_rolling_ball_with_origins(topo, solid, edges, radius, mode)?;
     // The fast path gets the same postconditions as the walking path — and
     // needs the volume guard more since it learned to rebuild holed caps: a
     // setback that crosses an inner loop folds the cap through itself and
@@ -1808,6 +1992,10 @@ impl ConvexMaterialGuard {
     }
 }
 
+// Share the guard and rollback code across engines. Dispatch once per
+// build attempt, outside the geometry loops, with the closure on the stack.
+type FilletAttempt<'a> = dyn Fn(&mut Topology) -> Result<BlendResult, OperationsError> + 'a;
+
 /// Run the common analytic result once, without cloning the input or ray
 /// classifying every selected edge. A newly NURBS result is rolled back and
 /// rebuilt with the pristine-input guard before it can be committed.
@@ -1816,7 +2004,7 @@ fn attempt_with_lazy_material_guard(
     solid: SolidId,
     edges: &[EdgeId],
     radius: f64,
-    build: impl Fn(&mut Topology) -> Result<BlendResult, OperationsError>,
+    build: &FilletAttempt<'_>,
 ) -> Result<BlendResult, OperationsError> {
     enum ProbeError {
         Build(OperationsError),
@@ -1827,7 +2015,7 @@ fn attempt_with_lazy_material_guard(
     // to rebuild under.
     if display_only_blends() {
         let pristine = preview_checks::active().then(|| topo.clone());
-        let result = transactional(topo, |t| build(t))?;
+        let result = transactional(topo, build)?;
         if let Some(pristine) = pristine {
             preview_checks::material(pristine, topo, solid, result.solid, edges, radius);
         }
@@ -1901,8 +2089,8 @@ fn fillet_group(
         // through to the walking builder, whose stitched planar assembly
         // handles those shapes. Each attempt is transactional, so the
         // fall-through starts from a clean arena.
-        match attempt_with_lazy_material_guard(topo, solid, edges, radius, |t| {
-            planar_fillet_result(t, solid, edges, radius, false)
+        match attempt_with_lazy_material_guard(topo, solid, edges, radius, &|t| {
+            planar_fillet_result(t, solid, edges, radius, RollingBallMode::Standard)
         }) {
             Ok(result) => return Ok(result),
             Err(
@@ -1920,8 +2108,8 @@ fn fillet_group(
     // Preserve the fork's constant-radius compatibility route as the next
     // choice. Run it transactionally as well so a failed legacy attempt can
     // never contaminate the repaired concave fallback below.
-    let legacy_refusal = match attempt_with_lazy_material_guard(topo, solid, edges, radius, |t| {
-        walking_fillet(t, solid, edges, radius, |builder| {
+    let legacy_refusal = match attempt_with_lazy_material_guard(topo, solid, edges, radius, &|t| {
+        walking_fillet(t, solid, edges, radius, &|builder| {
             builder.add_edges(edges, radius);
         })
     }) {
@@ -1953,8 +2141,8 @@ fn fillet_group(
         return Err(legacy_refusal);
     }
 
-    attempt_with_lazy_material_guard(topo, solid, edges, radius, |t| {
-        walking_fillet(t, solid, edges, radius, |builder| {
+    attempt_with_lazy_material_guard(topo, solid, edges, radius, &|t| {
+        walking_fillet(t, solid, edges, radius, &|builder| {
             builder.add_edges_with_law(edges, remus_blend::radius_law::RadiusLaw::Constant(radius));
         })
     })
@@ -1974,15 +2162,29 @@ fn walking_fillet(
     solid: SolidId,
     edges: &[EdgeId],
     radius: f64,
-    configure: impl Fn(&mut FilletBuilder<'_>),
+    configure: &dyn Fn(&mut FilletBuilder<'_>),
 ) -> Result<BlendResult, OperationsError> {
+    // A band that runs out at both ends has no stripe end or vertex blend to
+    // stop a radius too large for the part; its clearance is read from the
+    // band itself.
+    let runs_out = remus_blend::query::fillet_runs_out_at_both_ends(topo, solid, edges)?;
     let build = |t: &mut Topology, rail_chains: bool| {
         let mut builder = FilletBuilder::new(t, solid);
         configure(&mut builder);
         if !rail_chains {
             builder.without_rail_chains();
         }
+        if runs_out {
+            builder.with_runout_bands();
+        }
         let result = builder.build()?;
+        // The clearance proof first: a radius too large for the part shows
+        // there by name (a contact past its support's end), where the
+        // postconditions would only see what the misplaced band did to the
+        // volume.
+        if runs_out {
+            runout_clearance::refuse_band_off_input(t, "fillet", solid, &result, radius)?;
+        }
         validate_complete_blend(
             t,
             "fillet",
@@ -2242,8 +2444,13 @@ pub fn fillet_v2(
     edges: &[EdgeId],
     radius: f64,
 ) -> Result<BlendResult, OperationsError> {
+    if radius.is_finite() && radius > 0. && !edges.is_empty() {
+        validate_seed_selection(topo, solid, "fillet", &dedup_seed_edges(edges))?;
+    }
     crate::measure::volume_memo::scoped(|| {
-        independent_hollow_fillet(topo, solid, |t| fillet_v2_attempts(t, solid, edges, radius))
+        independent_hollow_fillet(topo, solid, &|t| {
+            fillet_v2_attempts(t, solid, edges, radius)
+        })
     })
 }
 
@@ -2253,11 +2460,18 @@ pub fn fillet_v2(
 fn independent_hollow_fillet(
     topo: &mut Topology,
     solid: SolidId,
-    build: impl FnOnce(&mut Topology) -> Result<BlendResult, OperationsError>,
+    build: &FilletAttempt<'_>,
 ) -> Result<BlendResult, OperationsError> {
     if topo.solid(solid)?.inner_shells().is_empty() {
         return build(topo);
     }
+    independent_fillet(topo, build)
+}
+
+fn independent_fillet(
+    topo: &mut Topology,
+    build: &FilletAttempt<'_>,
+) -> Result<BlendResult, OperationsError> {
     let mark = remus_topology::transaction::RollbackSnapshot::capture(topo);
     let capture = build(topo).and_then(|result| {
         let plan = crate::copy::build_copy_plan(topo, result.solid)?;
@@ -2305,7 +2519,6 @@ fn fillet_v2_attempts(
     }
     let deduped = dedup_seed_edges(edges);
     let edges = deduped.as_slice();
-    reject_seed_selection_larger_than_solid(topo, solid, "fillet", edges)?;
     reject_blend_into_hole(topo, solid, edges, radius)?;
 
     // The whole selection on one engine, first and unchanged: everything that
@@ -2435,11 +2648,38 @@ pub fn fillet_cascade(
     edges: &[EdgeId],
     radius: f64,
 ) -> Result<BlendResult, OperationsError> {
+    if radius.is_finite() && radius > 0. && !edges.is_empty() {
+        validate_seed_selection(topo, solid, "fillet", &dedup_seed_edges(edges))?;
+    }
     // Every attempt's volume guard measures the same input, and a rolled-back
     // attempt rebuilt under the material guard measures an identical result.
     crate::classify::mesh_memo::scoped(|| {
         crate::measure::volume_memo::scoped(|| {
-            independent_hollow_fillet(topo, solid, |topo| {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some((roof, plane, rims)) = affine_fillet_support(topo, solid, edges) {
+                // Use a temporary representation with the original face and edge
+                // IDs. Commit only the independent result and its remapped history.
+                return independent_fillet(topo, &|t| {
+                    t.face_mut(roof)?.set_surface(plane.clone());
+                    for &id in &rims {
+                        let uses: Vec<_> = t
+                            .pcurves_for_edge(id)
+                            .into_iter()
+                            .map(|(face, forward, _)| (face, forward))
+                            .collect();
+                        for (face, forward) in uses {
+                            t.remove_pcurve_oriented(id, face, forward)?;
+                        }
+                        let edge = t.edge_mut(id)?;
+                        if !matches!(edge.curve(), EdgeCurve::Line) {
+                            edge.set_curve(EdgeCurve::Line);
+                            edge.set_trim(None);
+                        }
+                    }
+                    fillet_cascade_attempts(t, solid, &edges[..1], radius)
+                });
+            }
+            independent_hollow_fillet(topo, solid, &|topo| {
                 let refusal = match fillet_cascade_attempts(topo, solid, edges, radius) {
                     Ok(result) => return Ok(result),
                     Err(error) => error,
@@ -2448,11 +2688,286 @@ pub fn fillet_cascade(
                 // cavity-free analytic family is attempted only after their final
                 // refusal, outside the outer-shell proxy used by cavity carrying.
                 crate::fillet::arc_torus::inner_tangent_tab_fillet(topo, solid, edges, radius)
+                    .or_else(|_| section_round_attempt(topo, solid, edges, radius))
                     .or(Err(refusal))
             })
         })
     })
 }
+
+/// The section round ([`crate::fillet::section_round`]) under the guards
+/// every engine's result passes.
+fn section_round_attempt(
+    topo: &mut Topology,
+    solid: SolidId,
+    edges: &[EdgeId],
+    radius: f64,
+) -> Result<BlendResult, OperationsError> {
+    // A cancelled or spent run gets no further attempt.
+    remus_blend::governor::checkpoint()?;
+    let edges = dedup_seed_edges(edges);
+    transactional(topo, |topo| {
+        let result = crate::fillet::section_round::section_round(topo, solid, &edges, radius)
+            .ok_or_else(|| OperationsError::Unsupported {
+                operation: "fillet",
+                reason: "no constant section holds the round".into(),
+            })?;
+        reject_open_shell(topo, result.solid)?;
+        validate_complete_blend(
+            topo,
+            "fillet",
+            solid,
+            &result,
+            &edges,
+            BlendSize::Fillet { radius },
+        )?;
+        Ok(result)
+    })
+}
+
+/// Round straight edges on planar supports, joining rectangular turns
+/// at an elliptical mitre.
+///
+/// Both runs use the same radius in model units.
+/// The radius must be finite and greater than the kernel's linear tolerance.
+///
+/// Select at least one two-edge corner. At an outside rim or a pocket
+/// floor the runs trim back. At a reflex rim or a post foot they extend
+/// past the vertex. The ordinary fillet cascade keeps its smooth corners.
+///
+/// # Errors
+/// Refuses invalid picks, unsupported junctions, insufficient clearance
+/// and unqualified trims. A refusal preserves the live input and does
+/// not retry with a different corner convention.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn fillet_mitered(
+    topo: &mut Topology,
+    solid: SolidId,
+    edges: &[EdgeId],
+    radius: f64,
+) -> Result<BlendResult, OperationsError> {
+    let minimum = remus_math::tolerance::Tolerance::new().linear;
+    if !(radius.is_finite() && radius > minimum) {
+        return Err(OperationsError::InvalidInput {
+            reason: format!(
+                "mitered fillet radius must be finite and greater than the linear tolerance ({minimum}), got {radius}"
+            ),
+        });
+    }
+    let edges = dedup_seed_edges(edges);
+    validate_seed_selection(topo, solid, "fillet", &edges)?;
+    attempt_with_lazy_material_guard(topo, solid, &edges, radius, &|t| {
+        let result = planar_fillet_result(t, solid, &edges, radius, RollingBallMode::Mitered)?;
+        reject_open_shell(t, result.solid)?;
+        Ok(result)
+    })
+}
+
+/// Use elliptical mitres on rectangular two-edge turns and the ordinary
+/// [fillet_cascade] for other constant-radius selections.
+///
+/// The radius is in model units. The expanded selection must consist of
+/// straight planar ridges on a solid without cavity shells for mitres to
+/// apply. Every selected junction must be a perpendicular pair of like
+/// convexity with a single sharp third edge.
+///
+/// A turn whose walls are square to each other but lean off the face the
+/// runs share (a pocket's leaning end wall) is tried as a mitre too: the
+/// runs meet on their bisector up to where the lower one leaves its wall.
+/// When that mitre does not apply, the ordinary cascade builds the corner.
+///
+/// # Errors
+/// Propagates the selected construction's error. When every selected turn
+/// is rectangular, an infeasible mitre leaves the live topology unchanged
+/// and never retries a smooth corner. Selections that include an oblique
+/// turn can fall back to the ordinary cascade for the entire selection.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn fillet_cascade_mitered(
+    topo: &mut Topology,
+    solid: SolidId,
+    edges: &[EdgeId],
+    radius: f64,
+) -> Result<BlendResult, OperationsError> {
+    mitered_engines(topo, solid, edges, radius)
+        .or_else(|refusal| cap_rim_attempt(topo, solid, edges, radius).or(Err(refusal)))
+}
+
+/// The engines [`fillet_cascade_mitered`] tries, in their order.
+#[cfg(not(target_arch = "wasm32"))]
+fn mitered_engines(
+    topo: &mut Topology,
+    solid: SolidId,
+    edges: &[EdgeId],
+    radius: f64,
+) -> Result<BlendResult, OperationsError> {
+    if edges.len() >= 2 && radius.is_finite() && radius > 0. {
+        let seeds = dedup_seed_edges(edges);
+        // A failed read cannot establish a mitre. Leave the ordinary
+        // cascade in charge of its own diagnostics in that case.
+        if seeds.len() >= 2 {
+            match rectangular_turns(topo, solid, &seeds) {
+                Ok(Turns::Rectangular) => return fillet_mitered(topo, solid, &seeds, radius),
+                // A refused oblique mitre leaves the topology as it was.
+                Ok(Turns::Oblique) => {
+                    if let Ok(result) = fillet_mitered(topo, solid, &seeds, radius) {
+                        return Ok(result);
+                    }
+                }
+                Ok(Turns::None) | Err(_) => {}
+            }
+        }
+    }
+    fillet_cascade(topo, solid, edges, radius)
+}
+
+/// Rounds along flat caps joined in closed form
+/// ([`crate::fillet::cap_rim`]), under the guards every engine's result
+/// passes.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn cap_rim_attempt(
+    topo: &mut Topology,
+    solid: SolidId,
+    edges: &[EdgeId],
+    radius: f64,
+) -> Result<BlendResult, OperationsError> {
+    // A cancelled or spent run gets no further attempt.
+    remus_blend::governor::checkpoint()?;
+    let edges = dedup_seed_edges(edges);
+    transactional(topo, |topo| {
+        let result =
+            crate::fillet::cap_rim::cap_rims(topo, solid, &edges, radius).ok_or_else(|| {
+                OperationsError::Unsupported {
+                    operation: "fillet",
+                    reason: "no flat cap holds the rounds".into(),
+                }
+            })?;
+        reject_open_shell(topo, result.solid)?;
+        validate_blend_result(
+            topo,
+            "fillet",
+            solid,
+            &result,
+            &edges,
+            BlendSize::Fillet { radius },
+        )?;
+        Ok(result)
+    })
+}
+
+/// How the selected turns of [`fillet_cascade_mitered`] qualify.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turns {
+    /// Some turn is no square planar corner.
+    None,
+    /// Every turn's two runs and three faces are mutually square.
+    Rectangular,
+    /// Every turn's runs and walls are square to each other, but some wall
+    /// leans off the face both runs share.
+    Oblique,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn rectangular_turns(
+    topo: &Topology,
+    solid: SolidId,
+    seeds: &[EdgeId],
+) -> Result<Turns, OperationsError> {
+    use remus_math::tolerance::Tolerance;
+
+    if has_cavity_shells(topo, solid)? {
+        return Ok(Turns::None);
+    }
+    let mut oblique = false;
+    let tol = Tolerance::new();
+    let adjacency = topo.build_adjacency(solid)?;
+    let mut runs = DetHashMap::default();
+    let mut corners = DetHashSet::default();
+    for &id in seeds {
+        let edge = topo.edge(id)?;
+        let &[a, b] = adjacency.faces_for_edge(id) else {
+            return Ok(Turns::None);
+        };
+        if !matches!(edge.curve(), EdgeCurve::Line) || a == b {
+            return Ok(Turns::None);
+        }
+        let normal = |f| -> Result<_, OperationsError> {
+            Ok(topo
+                .face(f)?
+                .effective_plane_normal()
+                .and_then(|n| n.normalize().ok()))
+        };
+        let (Some(na), Some(nb)) = (normal(a)?, normal(b)?) else {
+            return Ok(Turns::None);
+        };
+        let (start, end) = (edge.start(), edge.end());
+        let Ok(dir) = (topo.vertex(end)?.point() - topo.vertex(start)?.point()).normalize() else {
+            return Ok(Turns::None);
+        };
+        for (vertex, away) in [(start, dir), (end, -dir)] {
+            let Some((prev, faces)) = runs.insert(vertex, (away, [(a, na), (b, nb)])) else {
+                continue;
+            };
+            if !corners.insert(vertex) || prev.dot(away).abs() > tol.angular {
+                return Ok(Turns::None);
+            }
+            // The unshared walls must lie on the same side of both
+            // departing runs. Opposite signs mean a mixed-convexity pair.
+            let [(f, n), (g, m)] = faces;
+            // An isolated ridge has no corner to qualify. At a rectangular
+            // turn both ridges have mutually perpendicular supports; at an
+            // oblique one only the walls are square to each other.
+            if na.dot(nb).abs() > tol.angular || n.dot(m).abs() > tol.angular {
+                oblique = true;
+            }
+            let (opposite, other) = if a == f {
+                (nb, m)
+            } else if a == g {
+                (nb, n)
+            } else if b == f {
+                (na, m)
+            } else if b == g {
+                (na, n)
+            } else {
+                return Ok(Turns::None);
+            };
+            if opposite.dot(other).abs() > tol.angular || prev.dot(opposite) * away.dot(other) <= 0.
+            {
+                return Ok(Turns::None);
+            }
+        }
+    }
+    if corners.is_empty() {
+        return Ok(Turns::None);
+    }
+    let mut degree = DetHashMap::default();
+    for (id, _) in adjacency.edge_faces_iter() {
+        let edge = topo.edge(id)?;
+        for vertex in [edge.start(), edge.end()] {
+            if corners.contains(&vertex) {
+                if !matches!(edge.curve(), EdgeCurve::Line) {
+                    return Ok(Turns::None);
+                }
+                *degree.entry(vertex).or_insert(0usize) += 1;
+            }
+        }
+    }
+    // A G1 continuation would introduce a collinear or curved join.
+    // Only expand after the cheap exclusions (including all-edge rounds).
+    if !(corners.iter().all(|v| degree.get(v) == Some(&3))
+        && remus_blend::g1_chain::expand_g1_chain(topo, solid, seeds, tol)?.len() == seeds.len())
+    {
+        return Ok(Turns::None);
+    }
+    Ok(if oblique {
+        Turns::Oblique
+    } else {
+        Turns::Rectangular
+    })
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod mitered_tests;
 
 /// [`fillet_cascade`] with a radius of its own for each edge set: one
 /// feature whose edges are rounded at different radii.
@@ -2507,7 +3022,7 @@ pub fn fillet_cascade_radii(
             reason: "an edge is named in more than one radius set".into(),
         });
     }
-    reject_seed_selection_larger_than_solid(topo, solid, "fillet", &edges)?;
+    validate_seed_selection(topo, solid, "fillet", &edges)?;
     for (set, radius) in sets {
         if !set.is_empty() {
             reject_blend_into_hole(topo, solid, set, *radius)?;
@@ -2516,8 +3031,8 @@ pub fn fillet_cascade_radii(
     }
     crate::classify::mesh_memo::scoped(|| {
         crate::measure::volume_memo::scoped(|| {
-            independent_hollow_fillet(topo, solid, |topo| {
-                attempt_with_lazy_material_guard(topo, solid, &edges, largest, |t| {
+            independent_hollow_fillet(topo, solid, &|topo| {
+                attempt_with_lazy_material_guard(topo, solid, &edges, largest, &|t| {
                     transactional(t, |t| {
                         let mut builder = FilletBuilder::new(t, solid);
                         for (set, radius) in sets {
@@ -2546,7 +3061,598 @@ pub fn fillet_cascade_radii(
     })
 }
 
+/// A complete Bézier graph can be an affine map. In that case
+/// walking the spline as a curved support fits a different runout on each
+/// end plane. Qualify the whole control net and its four parameter edges
+/// before using the same circular section as for a planar polyhedron.
+///
+/// The net may have any degree in either direction (a bicubic height field,
+/// or the bilinear patch a STEP file writes for a flat roof); its sides are
+/// its four rims, each the matching NURBS row or a straight line between its
+/// corners (within the corner vertices' tolerances).
+#[cfg(not(target_arch = "wasm32"))]
+fn affine_fillet_support(
+    t: &Topology,
+    solid: SolidId,
+    edges: &[EdgeId],
+) -> Option<(FaceId, FaceSurface, Vec<EdgeId>)> {
+    use remus_math::{tolerance::Tolerance, vec::Point3};
+    use remus_topology::explorer::solid_faces;
+
+    let &seed = edges.first()?;
+    if !matches!(
+        t.edge(seed).ok()?.curve(),
+        EdgeCurve::NurbsCurve(_) | EdgeCurve::Line
+    ) || edges.iter().any(|&id| id != seed)
+        || !t.solid(solid).ok()?.inner_shells().is_empty()
+    {
+        return None;
+    }
+    let mut roof = None;
+    for fid in solid_faces(t, solid).ok()? {
+        let f = t.face(fid).ok()?;
+        if !f.inner_wires().is_empty() {
+            return None;
+        }
+        match f.surface() {
+            FaceSurface::Plane { .. } => (),
+            FaceSurface::Nurbs(s) if roof.is_none() => roof = Some((fid, s)),
+            FaceSurface::Nurbs(_)
+            | FaceSurface::Cylinder(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_) => return None,
+        }
+    }
+    let (fid, s) = roof?;
+    let (du, dv) = (s.degree_u(), s.degree_v());
+    let bezier = |degree: usize| -> Vec<f64> {
+        std::iter::repeat_n(0., degree + 1)
+            .chain(std::iter::repeat_n(1., degree + 1))
+            .collect()
+    };
+    let (knots_u, knots_v) = (bezier(du), bezier(dv));
+    if du == 0
+        || dv == 0
+        || s.knots_u() != knots_u
+        || s.knots_v() != knots_v
+        || s.weights()
+            .iter()
+            .flatten()
+            .any(|&w| w.to_bits() != 1_f64.to_bits())
+    {
+        return None;
+    }
+    let p = s.control_points();
+    let origin = p[0][0];
+    let u = p[du][0] - origin;
+    let v = p[0][dv] - origin;
+    let cross = u.cross(v);
+    let span = u.length().max(v.length());
+    if cross.length() <= Tolerance::new().linear * span {
+        return None;
+    }
+    let normal = cross.normalize().ok()?;
+    let zero = Point3::new(0., 0., 0.);
+    let d = normal.dot(origin - zero);
+    if !d.is_finite() {
+        return None;
+    }
+    // Nonnegative Bernstein coefficients sum to one, so deviations
+    // from the degree-elevated plane are bounded by the worst pole.
+    // Charge the local arithmetic plus the rounding already present in
+    // the placed poles and in the plane offset. Neither term can raise
+    // the allowance above a small fraction of linear tolerance.
+    let local = 32. * f64::EPSILON * (u.length() + v.length());
+    let storage = 4. * f64::EPSILON * (origin - zero).length();
+    let bound = (local + storage).min(Tolerance::new().linear / 64.);
+    for (i, row) in p.iter().enumerate() {
+        for (j, &pole) in row.iter().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            let gap = (pole - origin) - u * (i as f64 / du as f64) - v * (j as f64 / dv as f64);
+            let error = gap.length();
+            if !error.is_finite() || error > bound || (normal.dot(pole - zero) - d).abs() > bound {
+                return None;
+            }
+        }
+    }
+    // The four rims as pole rows: v = 0, u = 1, v = 1, u = 0.
+    let rows: [Vec<Point3>; 4] = [
+        (0..=du).map(|i| p[i][0]).collect(),
+        (0..=dv).map(|j| p[du][j]).collect(),
+        (0..=du).map(|i| p[i][dv]).collect(),
+        (0..=dv).map(|j| p[0][j]).collect(),
+    ];
+    let sides = t.wire(t.face(fid).ok()?.outer_wire()).ok()?.edges();
+    let mut rims = vec![seed; 4];
+    let mut seen = [false; 4];
+    if sides.len() != 4 {
+        return None;
+    }
+    for side in sides {
+        let edge = t.edge(side.edge()).ok()?;
+        let start = t.vertex(edge.start()).ok()?;
+        let end = t.vertex(edge.end()).ok()?;
+        let rim = match edge.curve() {
+            EdgeCurve::NurbsCurve(c) => {
+                let poles = c.control_points();
+                if edge.trim() != Some((0., 1.))
+                    || c.knots() != bezier(c.degree())
+                    || c.weights().iter().any(|&w| w.to_bits() != 1_f64.to_bits())
+                    || Some(&start.point()) != poles.first()
+                    || Some(&end.point()) != poles.last()
+                {
+                    return None;
+                }
+                (0..4).find(|&k| rows[k].as_slice() == poles)?
+            }
+            // A straight side between a rim's two corners: the rim of an
+            // affine net is that segment.
+            EdgeCurve::Line => {
+                let near = |vertex: &remus_topology::vertex::Vertex, corner: Point3| {
+                    (vertex.point() - corner).length()
+                        <= vertex.tolerance().max(Tolerance::new().linear)
+                };
+                (0..4).find(|&k| {
+                    let (a, b) = (rows[k][0], rows[k][rows[k].len() - 1]);
+                    (near(start, a) && near(end, b)) || (near(start, b) && near(end, a))
+                })?
+            }
+            EdgeCurve::Circle(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => return None,
+        };
+        if seen[rim] {
+            return None;
+        }
+        seen[rim] = true;
+        rims[rim] = side.edge();
+    }
+    for id in remus_topology::explorer::solid_edges(t, solid).ok()? {
+        if !rims.contains(&id) && !matches!(t.edge(id).ok()?.curve(), EdgeCurve::Line) {
+            return None;
+        }
+    }
+    rims.contains(&seed)
+        .then_some((fid, FaceSurface::Plane { normal, d }, rims))
+}
+
 fn fillet_cascade_attempts(
+    topo: &mut Topology,
+    solid: SolidId,
+    edges: &[EdgeId],
+    radius: f64,
+) -> Result<BlendResult, OperationsError> {
+    let refusal = match fillet_cascade_attempts_as_given(topo, solid, edges, radius) {
+        Ok(result) => return Ok(result),
+        Err(error) => error,
+    };
+    // A boss the boolean left in pieces: the same attempts with the pieces
+    // the selection runs along merged into one face. Last, so every
+    // selection that builds as given keeps its result.
+    match preview_checks::optional(|| {
+        transactional(topo, |t| fillet_on_merged_boss(t, solid, edges, radius))
+    }) {
+        Ok(Some(result)) => Ok(result),
+        Ok(None) | Err(_) => Err(refusal),
+    }
+}
+
+/// Whether `face`, a cylinder face, shares an edge with another face on the
+/// same cylinder and of the same orientation: one piece of a face a boolean
+/// left split.
+fn split_cylinder_piece(
+    topo: &Topology,
+    adjacency: &remus_topology::adjacency::AdjacencyIndex,
+    face: FaceId,
+) -> Result<bool, OperationsError> {
+    let data = topo.face(face)?;
+    if !matches!(data.surface(), FaceSurface::Cylinder(_)) {
+        return Ok(false);
+    }
+    for edge in remus_topology::explorer::face_edges(topo, face)? {
+        for &other in adjacency.faces_for_edge(edge) {
+            if other == face {
+                continue;
+            }
+            let neighbour = topo.face(other)?;
+            if neighbour.is_reversed() == data.is_reversed()
+                && crate::heal::surfaces_equivalent_pub(neighbour.surface(), data.surface())
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The cascade with the pieces of a boss the selection runs along merged
+/// into one face first, or `None` when no selected edge borders such a piece
+/// (or merging them changes nothing).
+///
+/// A boolean keeps a fused boss's side in the pieces its trimming left, each
+/// valid on its own. With a cylinder's parameter seam where a block's corner
+/// cuts it, the side comes out as one face; turned so the seam is anywhere
+/// else, the part above the block's top and the part beside the block (split
+/// again at the seam) stay separate faces on one cylinder, and the concave
+/// arc between the boss and the top is cut where they meet. The seam blend
+/// wants one face carrying the whole concave chain, and the boss corner one
+/// boss face bordering both its bands, so a selection that builds on the
+/// first body was refused on the second (`unsupported-vertex-blend`) though
+/// the two are the same solid.
+///
+/// Only the groups of same-cylinder faces that hold a face the selection
+/// runs along are merged, on a new shell over the input's faces: the input
+/// keeps its own faces and shell. The retry stands only when it honours the
+/// selection as given and keeps a usable face record; otherwise everything
+/// it made is rolled back and the selection stays refused:
+///
+/// - a selection that stops partway along an edge the boolean cut in pieces
+///   (part of the top arc) is refused, since on the merged body the band
+///   would run on over the pieces left out;
+/// - the record composes the merge with the blend's, so it reads from the
+///   input's faces, and a face the blend built on the merged boss names only
+///   the pieces bordering the selected edges it was built along
+///   ([`trace_merged_pieces`]); a blend without a record is refused.
+///
+/// The private merged body and the intermediate solids of the retry are
+/// retired once the result stands; if one cannot be, the retry stands down
+/// and is rolled back like any other.
+fn fillet_on_merged_boss(
+    topo: &mut Topology,
+    solid: SolidId,
+    edges: &[EdgeId],
+    radius: f64,
+) -> Result<Option<BlendResult>, OperationsError> {
+    let source = topo.solid(solid)?;
+    if !source.inner_shells().is_empty() {
+        return Ok(None);
+    }
+    let faces = topo.shell(source.outer_shell())?.faces().to_vec();
+    let adjacency = topo.build_adjacency(solid)?;
+    let mut pieces: DetHashSet<FaceId> = DetHashSet::default();
+    for &edge in edges {
+        for &face in adjacency.faces_for_edge(edge) {
+            if split_cylinder_piece(topo, &adjacency, face)? {
+                pieces.insert(face);
+            }
+        }
+    }
+    if pieces.is_empty() {
+        return Ok(None);
+    }
+    // Nothing the retry makes outlives a retry that does not stand.
+    let scaffold = remus_topology::transaction::RollbackSnapshot::capture(topo);
+    match merged_boss_attempt(topo, solid, faces, &pieces, &adjacency, edges, radius) {
+        Ok(Some(result)) => {
+            drop(scaffold);
+            Ok(Some(result))
+        }
+        Ok(None) => {
+            scaffold.restore(topo);
+            Ok(None)
+        }
+        Err(error) => {
+            scaffold.restore(topo);
+            Err(error)
+        }
+    }
+}
+
+/// The body of [`fillet_on_merged_boss`], run under its rollback snapshot:
+/// `Ok(None)` and every error leave the snapshot to restore, and only a
+/// result whose scratch solids are all retired stands.
+fn merged_boss_attempt(
+    topo: &mut Topology,
+    solid: SolidId,
+    faces: Vec<FaceId>,
+    pieces: &DetHashSet<FaceId>,
+    adjacency: &remus_topology::adjacency::AdjacencyIndex,
+    edges: &[EdgeId],
+    radius: f64,
+) -> Result<Option<BlendResult>, OperationsError> {
+    use remus_topology::shell::Shell;
+    use remus_topology::solid::Solid;
+
+    let live_before: DetHashSet<SolidId> = topo.solids().iter().map(|(id, _)| id).collect();
+    let shell = topo.add_shell(Shell::new(faces)?);
+    let work = topo.add_solid(Solid::new(shell, Vec::new()));
+    let history = crate::heal::unify_faces_with_history_selecting(topo, work, |topo, group| {
+        // The merged face keeps the carrier of a piece the selection runs
+        // along; groups the selection does not touch stay as they are.
+        let keep = group.iter().copied().find(|face| pieces.contains(face))?;
+        matches!(topo.face(keep).ok()?.surface(), FaceSurface::Cylinder(_)).then(|| {
+            std::iter::once(keep)
+                .chain(group.iter().copied().filter(|&face| face != keep))
+                .collect()
+        })
+    })?;
+    splice_merged_boss_cycles(topo, &history.modified)?;
+    // A selected edge between two pieces is gone; that selection is not this.
+    let merged = topo.build_adjacency(work)?;
+    if history.faces_merged == 0
+        || edges
+            .iter()
+            .any(|&edge| merged.faces_for_edge(edge).len() != 2)
+        || stops_partway(topo, &merged, edges)?
+    {
+        return Ok(None);
+    }
+    let mut result = fillet_cascade_attempts_as_given(topo, work, edges, radius)?;
+    let merge = BlendFaceOrigins {
+        survived: history.modified.clone(),
+        ..BlendFaceOrigins::default()
+    };
+    let Some(mut origins) = result
+        .face_origins
+        .as_ref()
+        .and_then(|origins| merge.then(origins))
+    else {
+        return Ok(None);
+    };
+    trace_merged_pieces(&mut origins, &history.modified, adjacency, edges);
+    result.face_origins = Some(origins);
+    validate_complete_blend(
+        topo,
+        "fillet",
+        solid,
+        &result,
+        edges,
+        BlendSize::Fillet { radius },
+    )?;
+    // Retire the private merged body and the retry's intermediates; the
+    // result keeps every entity it shares with them.
+    let made: Vec<SolidId> = topo
+        .solids()
+        .iter()
+        .map(|(id, _)| id)
+        .filter(|id| *id != result.solid && !live_before.contains(id))
+        .collect();
+    for scratch in made {
+        // A scratch solid that cannot be retired (an arena problem the
+        // deletion trips over) would stay live beside the result: the
+        // retry does not stand, and its caller rolls everything back.
+        if let Err(error) = topo.delete_solid(scratch) {
+            log::debug!(
+                "fillet_on_merged_boss: scratch solid not retired, retry withdrawn: {error}"
+            );
+            return Ok(None);
+        }
+    }
+    Ok(Some(result))
+}
+
+/// Give each merged boss wall one boundary walk.
+///
+/// Unification stores a cylinder wall that stands partly outside the block
+/// and rises above its top as touching cycles (the part beside the block,
+/// the seam slit and the ring above it, meeting at the seam's vertices; see
+/// [`remus_topology::touching_cycles`]), and chart readers splice them on
+/// read. The boss-corner construction reads the stored wires and refuses a
+/// boss face with inner wires, so on the retry's private merged body each
+/// merged cylinder face whose cycles all splice into its outer walk gets that
+/// walk as its only wire: the same oriented edges, so the same region. Faces
+/// with a cycle that does not splice are left as stored. Only faces the merge
+/// built are touched, never the input's.
+///
+/// The cycles a face gives up are handed to a holder face of the same carrier
+/// in a scratch solid of its own, never left as standalone wires (which
+/// solid deletion keeps as roots, with their edges and vertices). The retry's
+/// cleanup deletes that solid with its other scratch solids, and a retry that
+/// does not stand rolls it back with everything else.
+fn splice_merged_boss_cycles(
+    topo: &mut Topology,
+    modified: &[(FaceId, FaceId)],
+) -> Result<(), OperationsError> {
+    let mut merged: Vec<FaceId> = modified
+        .iter()
+        .filter(|(from, into)| from != into)
+        .map(|&(_, into)| into)
+        .collect();
+    merged.compact_sort_unstable_by_key(|face| face.index());
+    merged.dedup();
+    for face in merged {
+        let data = topo.face(face)?;
+        if data.inner_wires().is_empty() || !matches!(data.surface(), FaceSurface::Cylinder(_)) {
+            continue;
+        }
+        let walks = remus_topology::touching_cycles::chart_walks(topo, data, true)?;
+        if !walks.spliced || !walks.holes.is_empty() {
+            continue;
+        }
+        let (outer, inner, surface) = (
+            data.outer_wire(),
+            data.inner_wires().to_vec(),
+            data.surface().clone(),
+        );
+        let holder = if data.is_reversed() {
+            remus_topology::face::Face::new_reversed(outer, inner, surface)
+        } else {
+            remus_topology::face::Face::new(outer, inner, surface)
+        };
+        let wire = topo.add_wire(remus_topology::wire::Wire::new(walks.outer, true)?);
+        topo.set_face_boundary_wires(face, wire, Vec::new())?;
+        let holder = topo.add_face(holder);
+        let shell = topo.add_shell(remus_topology::shell::Shell::new(vec![holder])?);
+        topo.add_solid(remus_topology::solid::Solid::new(shell, Vec::new()));
+    }
+    Ok(())
+}
+
+/// Whether a selected edge runs on, past one of its ends, into an edge that
+/// is not selected but lies on the same line or circle between the same two
+/// faces of the merged body: the selection stops partway along an edge the
+/// boolean cut in pieces.
+fn stops_partway(
+    topo: &Topology,
+    merged: &remus_topology::adjacency::AdjacencyIndex,
+    edges: &[EdgeId],
+) -> Result<bool, OperationsError> {
+    let mut at_vertex: DetHashMap<usize, Vec<EdgeId>> = DetHashMap::default();
+    for (edge, _) in merged.edge_faces_iter() {
+        let data = topo.edge(edge)?;
+        for vertex in [data.start(), data.end()] {
+            at_vertex.entry(vertex.index()).or_default().push(edge);
+        }
+    }
+    let pair = |edge: EdgeId| {
+        let mut faces = merged.faces_for_edge(edge).to_vec();
+        faces.compact_sort_unstable_by_key(|face| face.index());
+        faces
+    };
+    for &edge in edges {
+        let data = topo.edge(edge)?;
+        let faces = pair(edge);
+        for vertex in [data.start(), data.end()] {
+            for &other in at_vertex
+                .get(&vertex.index())
+                .map_or(&[][..], Vec::as_slice)
+            {
+                if other != edge
+                    && !edges.contains(&other)
+                    && pair(other) == faces
+                    && same_carrier(topo, edge, other)?
+                {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether two edges may lie on one carrier curve, for [`stops_partway`].
+///
+/// Lines and circles are compared exactly. Every other pairing that could
+/// share a carrier answers `true`: a wrong `false` here would let
+/// [`stops_partway`] accept a selection that stops partway along a cut edge,
+/// whereas a wrong `true` only stands the merged-boss retry down and keeps
+/// the original refusal. Only pairings that can never share a carrier (a
+/// line beside a conic, a circle beside a line or an open conic) answer
+/// `false`.
+fn same_carrier(topo: &Topology, a: EdgeId, b: EdgeId) -> Result<bool, OperationsError> {
+    let tolerance = remus_math::tolerance::Tolerance::new().linear * 100.0;
+    let (ea, eb) = (topo.edge(a)?, topo.edge(b)?);
+    Ok(match ea.curve() {
+        EdgeCurve::Line => match eb.curve() {
+            EdgeCurve::Line => {
+                let p = topo.vertex(ea.start())?.point();
+                let q = topo.vertex(ea.end())?.point();
+                let Ok(along) = (q - p).normalize() else {
+                    return Ok(true);
+                };
+                let mut on = true;
+                for vertex in [eb.start(), eb.end()] {
+                    let d = topo.vertex(vertex)?.point() - p;
+                    on &= (d - along * d.dot(along)).length() <= tolerance;
+                }
+                on
+            }
+            EdgeCurve::Circle(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => false,
+            // A NURBS curve may be a straight line in disguise.
+            EdgeCurve::NurbsCurve(_) => true,
+        },
+        EdgeCurve::Circle(ca) => match eb.curve() {
+            EdgeCurve::Circle(cb) => {
+                (ca.center() - cb.center()).length() <= tolerance
+                    && (ca.radius() - cb.radius()).abs() <= tolerance
+                    && ca.normal().cross(cb.normal()).length() <= 1e-9
+            }
+            EdgeCurve::Line | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => false,
+            // An ellipse with equal axes or a rational NURBS may be this
+            // circle in another form.
+            EdgeCurve::Ellipse(_) | EdgeCurve::NurbsCurve(_) => true,
+        },
+        // Carriers not compared here: assume the selection may run on, so
+        // the retry stands down rather than widen it.
+        EdgeCurve::NurbsCurve(_)
+        | EdgeCurve::Ellipse(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_) => true,
+    })
+}
+
+/// Trace the faces a merged-boss retry built back to the boss pieces they
+/// really meet.
+///
+/// Composed through the merge, a face built on the merged boss names every
+/// piece the merge consumed, including pieces nowhere near it. Each built
+/// face keeps, of each merged group, the pieces that border a selected edge
+/// whose other face is among its own sources (a band's run lies between its
+/// support and those pieces); failing that, the group's pieces that border
+/// any selected edge; failing that, the group's pieces it names.
+fn trace_merged_pieces(
+    origins: &mut BlendFaceOrigins,
+    modified: &[(FaceId, FaceId)],
+    adjacency: &remus_topology::adjacency::AdjacencyIndex,
+    edges: &[EdgeId],
+) {
+    let mut consumed: DetHashMap<usize, usize> = DetHashMap::default();
+    for &(from, into) in modified {
+        if from != into {
+            *consumed.entry(into.index()).or_default() += 1;
+        }
+    }
+    let group_of: DetHashMap<usize, usize> = modified
+        .iter()
+        .filter(|(from, into)| from != into && consumed.get(&into.index()) > Some(&1))
+        .map(|(from, into)| (from.index(), into.index()))
+        .collect();
+    let borders = |piece: FaceId, others: &[FaceId]| {
+        edges.iter().any(|&edge| {
+            let faces = adjacency.faces_for_edge(edge);
+            faces.contains(&piece)
+                && (others.is_empty() || faces.iter().any(|face| others.contains(face)))
+        })
+    };
+    for (_, sources) in &mut origins.created {
+        let others: Vec<FaceId> = sources
+            .iter()
+            .copied()
+            .filter(|face| !group_of.contains_key(&face.index()))
+            .collect();
+        let mut keep: DetHashSet<usize> = DetHashSet::default();
+        let mut groups: Vec<usize> = sources
+            .iter()
+            .filter_map(|face| group_of.get(&face.index()).copied())
+            .collect();
+        groups.compact_sort_unstable();
+        groups.dedup();
+        for group in groups {
+            let members: Vec<FaceId> = sources
+                .iter()
+                .copied()
+                .filter(|face| group_of.get(&face.index()) == Some(&group))
+                .collect();
+            let mut chosen: Vec<FaceId> = members
+                .iter()
+                .copied()
+                .filter(|&piece| !others.is_empty() && borders(piece, &others))
+                .collect();
+            if chosen.is_empty() {
+                chosen = members
+                    .iter()
+                    .copied()
+                    .filter(|&piece| borders(piece, &[]))
+                    .collect();
+            }
+            if chosen.is_empty() {
+                chosen = members;
+            }
+            keep.extend(chosen.iter().map(|face| face.index()));
+        }
+        sources
+            .retain(|face| !group_of.contains_key(&face.index()) || keep.contains(&face.index()));
+    }
+}
+
+/// [`fillet_cascade_attempts`] on the body as it stands: every engine and
+/// reordering, without merging a boss's pieces.
+fn fillet_cascade_attempts_as_given(
     topo: &mut Topology,
     solid: SolidId,
     edges: &[EdgeId],
@@ -2701,8 +3807,10 @@ impl SeedCarrier {
 /// unless every named edge built, and the finished body is checked against
 /// the input as one blend.
 ///
-/// Returns `Ok(None)` when the selection is not several touching features,
-/// or when some feature does not build in any order.
+/// `Ok(None)` is reserved for declining before any step runs. Once the
+/// first step can have built a solid, return an error on every refusal so
+/// the caller's transaction rolls back all earlier steps. The cascade
+/// still reports the original walking engine's refusal.
 fn fillet_touching_features_in_steps(
     topo: &mut Topology,
     solid: SolidId,
@@ -2813,7 +3921,10 @@ fn fillet_touching_features_in_steps(
                 .filter(|&edge| live(edge) && carriers[i].carries(topo, edge, tolerance))
                 .collect();
             let [edge] = found.as_slice() else {
-                return Ok(None);
+                return Err(OperationsError::Unsupported {
+                    operation: "fillet",
+                    reason: "cannot identify a unique edge after an earlier fillet step".into(),
+                });
             };
             step_edges.push(*edge);
         }
@@ -2840,11 +3951,11 @@ fn fillet_touching_features_in_steps(
                     queue.push_front(vec![i]);
                 }
             }
-            Err(_) => {
+            Err(error) => {
                 queue.push_back(group);
                 waiting += 1;
                 if waiting > queue.len() {
-                    return Ok(None);
+                    return Err(error);
                 }
             }
         }
@@ -2944,7 +4055,7 @@ fn fillet_carrying_cavities(
 /// peaks on its wire, which their fallback box covers, and the patch never
 /// leaves its carrier: the box around the carrier's discs at those axial
 /// extremes contains it.
-fn face_containment_box(
+pub(super) fn face_containment_box(
     topo: &Topology,
     face: FaceId,
 ) -> Result<Option<remus_math::aabb::Aabb3>, OperationsError> {
@@ -3005,8 +4116,8 @@ fn fillet_cascade_engines(
         // Only here may a straight stripe that runs into a step close with a
         // section facet: the walking engine has already refused the
         // selection, so no result it would have produced is replaced.
-        let result = attempt_with_lazy_material_guard(t, solid, edges, radius, |t| {
-            planar_fillet_result(t, solid, edges, radius, true)
+        let result = attempt_with_lazy_material_guard(t, solid, edges, radius, &|t| {
+            planar_fillet_result(t, solid, edges, radius, RollingBallMode::CloseRunouts)
         })?;
         reject_open_shell(t, result.solid)?;
         Ok(result)
@@ -3101,9 +4212,16 @@ pub fn chamfer_v2(
         Ok(result) => return Ok(result),
         Err(refusal) => refusal,
     };
-    // Size verdicts and malformed requests stand; so does a selection that
-    // is already its whole tangent chain.
-    if chamfer_refusal_stands(&refusal) || edges.is_empty() {
+    // The planar fit check can reject a setback at an artificial split
+    // even though it fits on the full straight ridge. Only probe this
+    // refusal for one valid seed. The probe must still build the chain.
+    let check_split = matches!(refusal, OperationsError::InvalidInput { .. })
+        && d1.is_finite()
+        && d2.is_finite()
+        && d1 > 0.0
+        && d2 > 0.0
+        && dedup_seed_edges(edges).len() == 1;
+    if edges.is_empty() || (chamfer_refusal_stands(&refusal) && !check_split) {
         return Err(refusal);
     }
     let tolerance = remus_math::tolerance::Tolerance::new();
@@ -3118,6 +4236,27 @@ pub fn chamfer_v2(
     }
     if chain.len() <= dedup_seed_edges(edges).len() || edges.iter().any(|e| !chain.contains(e)) {
         return Err(refusal);
+    }
+    if check_split {
+        let Ok(adjacency) = topo.build_adjacency(solid) else {
+            return Err(refusal);
+        };
+        let [a, b] = adjacency.faces_for_edge(edges[0]) else {
+            return Err(refusal);
+        };
+        if a == b
+            || !chain.iter().all(|&id| {
+                let faces = adjacency.faces_for_edge(id);
+                faces.len() == 2
+                    && faces.contains(a)
+                    && faces.contains(b)
+                    && topo
+                        .edge(id)
+                        .is_ok_and(|e| matches!(e.curve(), EdgeCurve::Line))
+            })
+        {
+            return Err(refusal);
+        }
     }
     // Name the chain only when its chamfer builds: probed, then rolled back.
     let snapshot = remus_topology::transaction::RollbackSnapshot::capture(topo);
@@ -3158,12 +4297,26 @@ fn chamfer_v2_selection(
     if !d1.is_finite() || !d2.is_finite() || d1 <= 0.0 || d2 <= 0.0 || edges.is_empty() {
         return chamfer_v2_engines(topo, solid, edges, d1, d2);
     }
+    // A smooth join can also be the line where a second pair of faces
+    // touches. Check the requested seeds before dropping tangent joins.
+    validate_seed_selection(topo, solid, "chamfer", &dedup_seed_edges(edges))?;
     // Seams and tangent joins have no dihedral to bevel and are dropped here;
     // the result names them in `skipped`, so a caller that asked for them
     // can tell they were not chamfered without the result being partial.
     let selection = crate::query::normalize_chamfer_selection_with_skips(topo, solid, edges)?;
     let normalized = dedup_seed_edges(&selection.kept);
+    // A selection that ends inside a ridge must not come back bevelled along
+    // the rest of it (#2443).
+    let continuations = ridge_continuation::RidgeContinuations::capture(topo, solid, &normalized)?;
+    let snapshot = (!continuations.is_empty())
+        .then(|| remus_topology::transaction::RollbackSnapshot::capture(topo));
     let mut result = chamfer_v2_normalized(topo, solid, &normalized, d1, d2)?;
+    if let Some(snapshot) = snapshot
+        && let Err(refusal) = continuations.require_kept(topo, result.solid, &normalized)
+    {
+        snapshot.restore(topo);
+        return Err(refusal);
+    }
     result.skipped = selection.skipped;
     Ok(result)
 }
@@ -3224,6 +4377,171 @@ fn chamfer_v2_normalized(
         }
     }
     Err(refusal)
+}
+
+/// Chamfer a chain of edges with equal setback on both faces.
+///
+/// Follow each seed in both directions. At a junction take the closest
+/// continuation of the same convexity, up to `max_turn` radians inclusive.
+/// Exact ties prefer the lower edge ID. Convexity is read at the edge
+/// midpoint and must be consistent along the edge. Closed seeds stand alone.
+///
+/// # Errors
+/// Rejects empty or foreign selections, nonpositive or nonfinite distance,
+/// and turn limits outside 0 to π. Refuses unresolved tangents or material
+/// frames, and propagates the selected chamfer builder's errors.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn chamfer_angle_chain(
+    topo: &mut Topology,
+    solid: SolidId,
+    seeds: &[EdgeId],
+    distance: f64,
+    max_turn: f64,
+) -> Result<BlendResult, OperationsError> {
+    if !(distance.is_finite() && distance > 0.) {
+        return Err(OperationsError::InvalidInput {
+            reason: "chain chamfer distance must be finite and positive".into(),
+        });
+    }
+    let edges = chamfer_chain_edges(topo, solid, seeds, max_turn)?;
+    chamfer_v2_selection(topo, solid, &edges, distance, distance)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn chamfer_chain_edges(
+    topo: &Topology,
+    solid: SolidId,
+    seeds: &[EdgeId],
+    max_turn: f64,
+) -> Result<Vec<EdgeId>, OperationsError> {
+    use remus_math::vec::Vec3;
+    use remus_topology::vertex::VertexId;
+
+    let invalid = |reason: &str| OperationsError::InvalidInput {
+        reason: reason.into(),
+    };
+    let unresolved = |reason: &str| OperationsError::Unsupported {
+        operation: "chamfer_angle_chain",
+        reason: reason.into(),
+    };
+    if seeds.is_empty() || !(0.0..=std::f64::consts::PI).contains(&max_turn) {
+        return Err(invalid(
+            "expected seeds and a turn limit in [0, pi] radians",
+        ));
+    }
+    let adjacency = topo.build_adjacency(solid)?;
+    let mut incident: DetHashMap<VertexId, Vec<EdgeId>> = DetHashMap::default();
+    for (id, faces) in adjacency.edge_faces_iter() {
+        let edge = topo.edge(id)?;
+        if edge.is_closed() || matches!(faces, [a,b] if a == b) {
+            continue;
+        }
+        for end in [edge.start(), edge.end()] {
+            incident.entry(end).or_default().push(id);
+        }
+    }
+    let side = |id| -> Result<Option<bool>, OperationsError> {
+        let [a, b] = adjacency.faces_for_edge(id) else {
+            return Err(unresolved("chain requires a two-sided edge"));
+        };
+        // The generic evaluator uses a placeholder direction at a
+        // stationary spline point. Require a real tangent for convexity.
+        let edge = topo.edge(id)?;
+        if let EdgeCurve::NurbsCurve(n) = edge.curve() {
+            let (lo, hi) = edge
+                .strict_domain()
+                .map_err(|_| unresolved("missing chain edge domain"))?;
+            n.tangent(lo.midpoint(hi))
+                .map_err(|_| unresolved("cannot resolve chain tangent"))?;
+        }
+        let frame = remus_blend::query::edge_material_frames_at(topo, id, *a, *b)?
+            .ok_or_else(|| unresolved("cannot resolve edge material frames"))?;
+        match frame.concave() {
+            Some(kind) => Ok(Some(kind)),
+            None if frame.outward1.dot(frame.outward2) > 0.0
+                && frame.outward1.cross(frame.outward2).length()
+                    <= remus_math::tolerance::Tolerance::new().angular =>
+            {
+                Ok(None)
+            }
+            None => Err(unresolved("cannot resolve the edge convexity")),
+        }
+    };
+    // Tangent pointing away from this vertex, irrespective of edge storage.
+    let away = |id, end| -> Result<Vec3, OperationsError> {
+        let e = topo.edge(id)?;
+        let start = e.start() == end;
+        let (a, b) = e
+            .strict_domain()
+            .map_err(|_| unresolved("missing chain edge domain"))?;
+        let t = if start { a } else { b };
+        let v = match e.curve() {
+            EdgeCurve::NurbsCurve(n) => n.tangent(t),
+            EdgeCurve::Line => {
+                (topo.vertex(e.end())?.point() - topo.vertex(e.start())?.point()).normalize()
+            }
+            curve => curve
+                .tangent_with_endpoints(
+                    t,
+                    topo.vertex(e.start())?.point(),
+                    topo.vertex(e.end())?.point(),
+                )
+                .normalize(),
+        }
+        .map_err(|_| unresolved("cannot resolve chain tangent"))?;
+        Ok(if start == (a < b) { v } else { -v })
+    };
+
+    let mut ordered = Vec::new();
+    let mut included = DetHashSet::default();
+    let mut visited = DetHashSet::default();
+    for &seed in seeds {
+        if adjacency.faces_for_edge(seed).is_empty() {
+            return Err(invalid("chamfer seed does not belong to this solid"));
+        }
+        if included.insert(seed) {
+            ordered.push(seed);
+        }
+        let edge = topo.edge(seed)?;
+        if edge.is_closed() {
+            continue;
+        }
+        let Some(kind) = side(seed)? else {
+            return Err(invalid("a smooth seam has no chamfer convexity"));
+        };
+        for mut end in [edge.start(), edge.end()] {
+            let mut current = seed;
+            while visited.insert((current, end)) {
+                let incoming = -away(current, end)?;
+                let mut best: Option<(f64, EdgeId)> = None;
+                for &id in incident.get(&end).into_iter().flatten() {
+                    if id == current {
+                        continue;
+                    }
+                    let v = away(id, end)?;
+                    let turn = incoming.cross(v).length().atan2(incoming.dot(v));
+                    if turn <= max_turn
+                        && side(id)? == Some(kind)
+                        && best.is_none_or(|(angle, prev)| {
+                            turn.total_cmp(&angle)
+                                .then_with(|| id.index().cmp(&prev.index()))
+                                .is_lt()
+                        })
+                    {
+                        best = Some((turn, id));
+                    }
+                }
+                let Some((_, next)) = best else { break };
+                if included.insert(next) {
+                    ordered.push(next);
+                }
+                let e = topo.edge(next)?;
+                end = if end == e.start() { e.end() } else { e.start() };
+                current = next;
+            }
+        }
+    }
+    Ok(ordered)
 }
 
 /// [`chamfer_v2`] of the whole tangent-continuous chain through each seed.
@@ -3368,7 +4686,6 @@ fn chamfer_v2_engines(
     // shell, so collapse repeats here for the same reason fillet does.
     let deduped = dedup_seed_edges(edges);
     let edges = deduped.as_slice();
-    reject_seed_selection_larger_than_solid(topo, solid, "chamfer", edges)?;
     let walking = |t: &mut Topology, ridge_chains: bool| {
         let mut builder = ChamferBuilder::new(t, solid);
         builder.add_edges_asymmetric(edges, d1, d2);
@@ -3619,6 +4936,152 @@ pub fn chamfer_with_evolution(
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn affine_roof_round_has_the_circular_section_on_all_four_sides() {
+        check_affine_round(false);
+        check_affine_round(true);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn check_affine_round(placed: bool) {
+        use crate::measure::{mass_properties, solid_area_with_ruled_walls};
+        use remus_topology::{Topology, explorer::solid_faces, face::FaceSurface};
+        let mut t = Topology::new();
+        let q = [0., 0., 0., 0., 1., 1., 1., 1.];
+        let heights = (0..4)
+            .map(|i| {
+                (0..4)
+                    .map(|j| 4. + 0.5 * i as f64 + 0.2 * j as f64)
+                    .collect()
+            })
+            .collect::<Vec<Vec<f64>>>();
+        let s = crate::primitives::make_height_field(&mut t, [12., 9.], &q, &q, &heights).unwrap();
+        if placed {
+            crate::transform::transform_solid(
+                &mut t,
+                s,
+                &remus_math::mat::Mat4::translation(1400., -1200., 1050.),
+            )
+            .unwrap();
+        }
+        let roof = solid_faces(&t, s)
+            .unwrap()
+            .into_iter()
+            .find(|&f| matches!(t.face(f).unwrap().surface(), FaceSurface::Nurbs(_)))
+            .unwrap();
+        let edges = t
+            .wire(t.face(roof).unwrap().outer_wire())
+            .unwrap()
+            .edges()
+            .to_vec();
+        let (a, b) = (1.0_f64 / 8., 1.0_f64 / 15.);
+        let slope = (1. + a * a + b * b).sqrt();
+        let v = 12. * 9. * 5.05;
+        let area = 12. * 9. * (1. + slope) + 2. * (12. + 9.) * 5.05;
+        let r = 0.75;
+        for (oe, (dot, length, along)) in
+            edges
+                .iter()
+                .zip([(b, 12., a), (-a, 9., b), (-b, 12., a), (a, 9., b)])
+        {
+            let edge = oe.edge();
+            assert!(
+                super::affine_fillet_support(&t, s, &[edge]).is_some(),
+                "placed {placed}"
+            );
+            let picks = [edge, edge];
+            let selection = if dot < 0. { &picks[..] } else { &picks[..1] };
+            let result = super::fillet_cascade(&mut t, s, selection, r).unwrap();
+            let dst = result.solid;
+            assert!(crate::validate::validate_solid(&t, dst).unwrap().is_valid());
+            // An oblique extrusion of a tangent wedge minus its circular sector.
+            let angle = (dot / slope).acos();
+            let setback = r * (angle / 2.).tan();
+            let cut = r * setback - r * r * angle / 2.;
+            let sec = (1. + along * along).sqrt();
+            let want_v = v - cut * length * sec;
+            let want_a = area + (r * angle - 2. * setback) * length * sec - 2. * cut * sec;
+            let got_v = mass_properties(&t, dst).unwrap().mass;
+            let got_a = solid_area_with_ruled_walls(&t, dst, 1e-4).unwrap();
+            assert!((got_v - want_v).abs() < 1e-8, "{got_v} vs {want_v}");
+            assert!((got_a - want_a).abs() < 1e-8, "{got_a} vs {want_a}");
+            assert_eq!(result.succeeded, [edge]);
+            let history = result.face_origins.unwrap();
+            let output = solid_faces(&t, dst).unwrap();
+            assert!(
+                history
+                    .survived
+                    .iter()
+                    .any(|&(src, target)| src == roof && output.contains(&target))
+            );
+            assert!(
+                history
+                    .created
+                    .iter()
+                    .any(|(target, parents)| parents.contains(&roof) && output.contains(target))
+            );
+            assert!(matches!(
+                t.face(roof).unwrap().surface(),
+                FaceSurface::Nurbs(_)
+            ));
+            assert!(matches!(
+                t.edge(edge).unwrap().curve(),
+                super::EdgeCurve::NurbsCurve(_)
+            ));
+            assert!(t.pcurve(edge, roof).unwrap().is_some());
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn affine_support_requires_whole_straight_rims_and_an_affine_interior() {
+        use remus_topology::{
+            Topology, explorer::solid_faces, face::FaceSurface, topology::live_state,
+        };
+        let mut t = Topology::new();
+        let q = [0., 0., 0., 0., 1., 1., 1., 1.];
+        for bump in [0., 1e-9] {
+            let mut heights = vec![vec![4.; 4]; 4];
+            heights[1][2] += bump;
+            let s =
+                crate::primitives::make_height_field(&mut t, [12., 9.], &q, &q, &heights).unwrap();
+            let roof = solid_faces(&t, s)
+                .unwrap()
+                .into_iter()
+                .find(|&f| matches!(t.face(f).unwrap().surface(), FaceSurface::Nurbs(_)))
+                .unwrap();
+            let rims = t.wire(t.face(roof).unwrap().outer_wire()).unwrap().edges();
+            let edge = rims[0].edge();
+            let opposite = rims[2].edge();
+            let reads_plane = |t: &Topology| super::affine_fillet_support(t, s, &[edge]).is_some();
+            if bump != 0. {
+                // All four sides are still straight.
+                assert!(!reads_plane(&t));
+                continue;
+            }
+            assert!(reads_plane(&t));
+            let before = live_state(&t);
+            let error = super::fillet_cascade(&mut t, s, &[edge], 50.)
+                .err()
+                .unwrap();
+            let mut control = Topology::new();
+            let body = crate::primitives::make_box(&mut control, 12., 9., 4.).unwrap();
+            let line = remus_topology::explorer::solid_edges(&control, body).unwrap()[0];
+            let expected = super::fillet_cascade(&mut control, body, &[line], 50.)
+                .err()
+                .unwrap();
+            assert_eq!(
+                std::mem::discriminant(&error),
+                std::mem::discriminant(&expected)
+            );
+            assert_eq!(error.refusal_kind(), expected.refusal_kind());
+            assert_eq!(live_state(&t), before);
+            t.edge_mut(opposite).unwrap().set_trim(Some((0.25, 1.)));
+            assert!(!reads_plane(&t));
+        }
+    }
+
     /// A result that is a copy of the input passes every shell, Euler, and
     /// orientation check and both the volume budget and the sign rule (Δ = 0
     /// is within budget and on neither side of the noise band). Only the
@@ -3744,6 +5207,212 @@ mod tests {
         let face = remus_topology::builder::make_face_from_wire(topo, wire).unwrap();
         crate::extrude::extrude(topo, face, remus_math::vec::Vec3::new(0.0, 0.0, 1.0), depth)
             .unwrap()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn chamfer_chain_limits_turns_in_both_directions() {
+        let mut topo = Topology::new();
+        let p = |x, y| Point3::new(x, y, 0.);
+        let low = 4_f64.to_radians();
+        let high = 7_f64.to_radians();
+        let a = 4. * low.tan();
+        let b = 4. * high.tan();
+        let body = prism(
+            &mut topo,
+            &[
+                p(-4., a),
+                p(0., 0.),
+                p(4., 0.),
+                p(8., b),
+                p(8., 6.),
+                p(-4., 6.),
+            ],
+            3.,
+        );
+        let seed = edge_at(&topo, body, p(2., 0.));
+        let left = edge_at(&topo, body, p(-2., a / 2.));
+        let right = edge_at(&topo, body, p(6., b / 2.));
+        let limit = 5_f64.to_radians();
+        assert_eq!(
+            chamfer_chain_edges(&topo, body, &[seed], limit).unwrap(),
+            vec![seed, left]
+        );
+        assert_eq!(
+            chamfer_chain_edges(&topo, body, &[left, left], limit).unwrap(),
+            vec![left, seed]
+        );
+        assert_eq!(
+            chamfer_chain_edges(&topo, body, &[right], limit).unwrap(),
+            vec![right]
+        );
+        let all = chamfer_chain_edges(&topo, body, &[seed], 8_f64.to_radians()).unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(all.contains(&left) && all.contains(&right));
+        let count = topo.allocated_slot_count();
+        for angle in [-1., f64::NAN, f64::INFINITY, 4.] {
+            assert!(matches!(
+                chamfer_angle_chain(&mut topo, body, &[seed], 0.2, angle),
+                Err(OperationsError::InvalidInput { .. })
+            ));
+        }
+        assert_eq!(topo.allocated_slot_count(), count);
+        chamfer_angle_chain(&mut topo, body, &[seed], 0.2, 0.).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn chamfer_chain_ignores_opposite_convexity_and_rejects_foreign_seeds() {
+        let mut topo = Topology::new();
+        let p = |x, y| Point3::new(x, y, 0.);
+        let body = prism(
+            &mut topo,
+            &[
+                p(0., 0.),
+                p(8., 0.),
+                p(8., 3.),
+                p(3., 3.),
+                p(3., 8.),
+                p(0., 8.),
+            ],
+            4.,
+        );
+        let concave = edge_at(&topo, body, Point3::new(3., 3., 2.));
+        assert_eq!(
+            chamfer_chain_edges(&topo, body, &[concave], std::f64::consts::PI).unwrap(),
+            vec![concave]
+        );
+        let other = crate::primitives::make_box(&mut topo, 1., 1., 1.).unwrap();
+        let before = topo.allocated_slot_count();
+        assert!(matches!(
+            chamfer_angle_chain(&mut topo, other, &[concave], 0.1, 0.),
+            Err(OperationsError::InvalidInput { .. })
+        ));
+        assert_eq!(topo.allocated_slot_count(), before);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn chamfer_chain_uses_each_edge_once_on_a_rounded_rim() {
+        use std::f64::consts::PI;
+        let mut topo = Topology::new();
+        let block = crate::primitives::make_box(&mut topo, 20., 20., 20.).unwrap();
+        let verticals = [(0., 0.), (20., 0.), (20., 20.), (0., 20.)]
+            .map(|(x, y)| edge_at(&topo, block, Point3::new(x, y, 10.)));
+        let body = fillet_cascade(&mut topo, block, &verticals, 3.)
+            .unwrap()
+            .solid;
+        let seed = edge_at(&topo, body, Point3::new(10., 0., 20.));
+        let limit = PI / 36.;
+        let chain = chamfer_chain_edges(&topo, body, &[seed], limit).unwrap();
+        assert_eq!(chain.len(), 8);
+        let cut = chamfer_angle_chain(&mut topo, body, &[seed], 1., limit).unwrap();
+        let expected = (400. - (4. - PI) * 9.) * 20. - (28. + 3. * PI) + PI / 3.;
+        let volume = crate::measure::solid_volume(&topo, cut.solid, 0.01).unwrap();
+        assert!((volume - expected).abs() < 1e-8, "{volume} vs {expected}");
+
+        // Change the representation of a trim without changing its traversal.
+        let mut arcs = 0;
+        for &edge in &chain {
+            let data = topo.edge_mut(edge).unwrap();
+            if let EdgeCurve::Circle(c) = data.curve() {
+                let (a, b) = data.strict_domain().unwrap();
+                let backwards = c.reversed();
+                data.set_curve(EdgeCurve::Circle(backwards));
+                data.set_trim(Some((-a, -b)));
+                arcs += 1;
+            }
+        }
+        assert_eq!(arcs, 4);
+        assert_eq!(
+            chamfer_chain_edges(&topo, body, &[seed, chain[3]], limit).unwrap(),
+            chain
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn chamfer_chain_declines_a_stationary_spline_tangent() {
+        use remus_math::nurbs::curve::NurbsCurve;
+        let mut topo = Topology::new();
+        let body = crate::primitives::make_box(&mut topo, 2., 2., 2.).unwrap();
+        let seed = edge_at(&topo, body, Point3::new(1., 0., 0.));
+        let next = edge_at(&topo, body, Point3::new(2., 1., 0.));
+        let p = Point3::new(2., 0., 0.);
+        let ascending = topo
+            .vertex(topo.edge(next).unwrap().start())
+            .unwrap()
+            .point()
+            == p;
+        let spline = NurbsCurve::new(
+            2,
+            vec![0., 0., 0., 1., 1., 1.],
+            vec![p, p, Point3::new(2., 2., 0.)],
+            vec![1.; 3],
+        )
+        .unwrap();
+        assert!(spline.tangent(0.).is_err());
+        let edge = topo.edge_mut(next).unwrap();
+        edge.set_curve(EdgeCurve::NurbsCurve(spline));
+        edge.set_trim(Some(if ascending { (0., 1.) } else { (1., 0.) }));
+        let result = chamfer_chain_edges(&topo, body, &[seed], 5_f64.to_radians());
+        assert!(
+            matches!(&result,Err(OperationsError::Unsupported{reason,..}) if reason=="cannot resolve chain tangent"),
+            "{result:?}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn chamfer_chain_declines_a_stationary_midpoint() {
+        use remus_math::nurbs::curve::NurbsCurve;
+        let mut topo = Topology::new();
+        let body = crate::primitives::make_box(&mut topo, 2., 2., 2.).unwrap();
+        let seed = edge_at(&topo, body, Point3::new(1., 0., 0.));
+        let edge = topo.edge(seed).unwrap();
+        let a = topo.vertex(edge.start()).unwrap().point();
+        let b = topo.vertex(edge.end()).unwrap().point();
+        let curve = NurbsCurve::new(
+            3,
+            vec![0., 0., 0., 0., 1., 1., 1., 1.],
+            vec![a, b, a, b],
+            vec![1.; 4],
+        )
+        .unwrap();
+        assert!(curve.tangent(0.).is_ok() && curve.tangent(1.).is_ok());
+        assert!(curve.tangent(0.5).is_err());
+        let edge = topo.edge_mut(seed).unwrap();
+        edge.set_curve(EdgeCurve::NurbsCurve(curve));
+        edge.set_trim(Some((0., 1.)));
+        let result = chamfer_chain_edges(&topo, body, &[seed], 5_f64.to_radians());
+        assert!(
+            matches!(&result,Err(OperationsError::Unsupported{reason,..}) if reason=="cannot resolve chain tangent"),
+            "{result:?}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn chamfer_chain_prefers_the_nearest_same_convexity_exit() {
+        let mut topo = Topology::new();
+        let origin = Point3::new(0., 0., 0.);
+        let seed_end = Point3::new(-4., 0., 0.);
+        let near = Point3::new(4., 0., 4. * 2_f64.to_radians().tan());
+        let far = Point3::new(4., 4. * 4_f64.to_radians().tan(), 0.);
+        for pair in [[far, near], [near, far]] {
+            let body = crate::primitives::make_convex_hull(
+                &mut topo,
+                &[seed_end, origin, pair[0], pair[1]],
+            )
+            .unwrap();
+            let mid = |p| origin + (p - origin) * 0.5;
+            let seed = edge_at(&topo, body, mid(seed_end));
+            let next = edge_at(&topo, body, mid(near));
+            assert_eq!(
+                chamfer_chain_edges(&topo, body, &[seed], 5_f64.to_radians()).unwrap(),
+                vec![seed, next]
+            );
+        }
     }
 
     /// Two parallel 60° edges 3r apart bound one floor face. Each band runs
@@ -3966,7 +5635,7 @@ mod tests {
         let mut topo = Topology::new();
         let solid = crate::primitives::make_box(&mut topo, 2.0, 2.0, 2.0).unwrap();
         let builds = std::cell::Cell::new(0);
-        let result = attempt_with_lazy_material_guard(&mut topo, solid, &[], 0.2, |_| {
+        let result = attempt_with_lazy_material_guard(&mut topo, solid, &[], 0.2, &|_| {
             builds.set(builds.get() + 1);
             Ok(BlendResult {
                 solid,
@@ -3996,7 +5665,7 @@ mod tests {
         ])
         .unwrap();
         let builds = std::cell::Cell::new(0);
-        let result = attempt_with_lazy_material_guard(&mut topo, solid, &[], 0.2, |t| {
+        let result = attempt_with_lazy_material_guard(&mut topo, solid, &[], 0.2, &|t| {
             builds.set(builds.get() + 1);
             if builds.get() == 2 {
                 assert!(matches!(
@@ -4024,6 +5693,88 @@ mod tests {
             topo.face(face).unwrap().surface(),
             FaceSurface::Nurbs(_)
         ));
+    }
+
+    /// Force the external common tangent on a convex rim. This is a
+    /// deliberately wrong candidate, independent of normal branch choice.
+    /// Exercise the same speculative rebuild and material check as `fillet_v2`.
+    #[test]
+    fn cross_drilled_hole_rim_fillet_refuses_wrong_side_material() {
+        use crate::boolean::{BooleanOp, boolean};
+        use crate::primitives::make_cylinder;
+        use crate::transform::transform_solid;
+        use remus_io::arena_io::serialize_solid;
+        use remus_math::mat::Mat4;
+
+        let live = |t: &Topology| {
+            [
+                t.num_vertices(),
+                t.num_edges(),
+                t.num_wires(),
+                t.num_faces(),
+                t.num_shells(),
+                t.num_solids(),
+                t.num_loops(),
+                t.num_coedges(),
+                t.num_pcurves(),
+            ]
+        };
+        for (scale, bore, height) in [
+            (1.0, 1.0, 12.0),
+            (0.1, 1.0, 12.0),
+            (10.0, 1.0, 12.0),
+            (1.0, 2.0, 30.0),
+        ] {
+            let mut topo = Topology::new();
+            let shaft = make_cylinder(&mut topo, 3.0 * scale, height * scale).unwrap();
+            let tool = make_cylinder(&mut topo, bore * scale, 10.0 * scale).unwrap();
+            transform_solid(
+                &mut topo,
+                tool,
+                &Mat4::rotation_y(std::f64::consts::FRAC_PI_2),
+            )
+            .unwrap();
+            transform_solid(
+                &mut topo,
+                tool,
+                &Mat4::translation(-5.0 * scale, 0.0, height * scale / 2.0),
+            )
+            .unwrap();
+            let solid = boolean(&mut topo, BooleanOp::Cut, shaft, tool).unwrap();
+            let adj = topo.build_adjacency(solid).unwrap();
+            let edge = remus_topology::explorer::solid_edges(&topo, solid)
+                .unwrap()
+                .into_iter()
+                .find(|e| {
+                    let faces = adj.faces_for_edge(*e);
+                    faces.len() == 2
+                        && faces[0] != faces[1]
+                        && faces.iter().all(|f| {
+                            matches!(topo.face(*f).unwrap().surface(), FaceSurface::Cylinder(_))
+                        })
+                })
+                .unwrap();
+            let before = (serialize_solid(&topo, solid).unwrap(), live(&topo));
+            let radius = 0.15 * scale;
+            let err = attempt_with_lazy_material_guard(&mut topo, solid, &[edge], radius, &|t| {
+                let mut builder = FilletBuilder::new(t, solid);
+                builder
+                    .use_external_support_side()
+                    .add_edges(&[edge], radius);
+                Ok(builder.build()?)
+            })
+            .err()
+            .unwrap();
+            assert!(
+                err.to_string().contains("convex edges added")
+                    && err.to_string().contains("outside the input"),
+                "scale {scale}, bore {bore}: {err}"
+            );
+            assert_eq!(
+                (serialize_solid(&topo, solid).unwrap(), live(&topo)),
+                before
+            );
+        }
     }
 
     #[test]
@@ -4236,6 +5987,136 @@ mod tests {
     }
 
     #[test]
+    fn shared_segment_requires_exact_overlap_beyond_one_point() {
+        let p = |x| Point3::new(x, x, -x);
+        let line = [p(0.), p(2.)];
+        assert!(share_line_segment(line, [p(2.), p(0.)]));
+        assert!(share_line_segment(line, [p(3.), p(1.)]));
+        assert!(!share_line_segment(line, [p(2.), p(3.)]));
+        assert!(!share_line_segment(line, [p(0.), Point3::new(1., 1., 0.)]));
+        assert!(!share_line_segment(line, [p(1.), p(1.)]));
+        let offset = Vec3::new(0., 1e-12, 0.);
+        assert!(!share_line_segment(line, [p(0.) + offset, p(2.) + offset]));
+    }
+
+    #[test]
+    fn tangent_skip_cannot_hide_a_shared_chamfer_seed() {
+        use remus_topology::builder::{make_face_from_wire, make_polygon_wire};
+
+        // The right wall runs straight through (8, 8). A notch from the
+        // left ends on the same upright, with a second pair of faces.
+        let mut topo = Topology::new();
+        let points = [
+            (0., 0.),
+            (8., 0.),
+            (8., 8.),
+            (8., 16.),
+            (0., 16.),
+            (0., 12.),
+            (8., 8.),
+            (0., 4.),
+        ]
+        .map(|(x, y)| Point3::new(x, y, 0.));
+        let wire = make_polygon_wire(&mut topo, &points, 1e-7).unwrap();
+        let face = make_face_from_wire(&mut topo, wire).unwrap();
+        let solid =
+            crate::extrude::extrude_preserving_curves(&mut topo, face, Vec3::new(0., 0., 1.), 8.)
+                .unwrap();
+        let separate = edge_at(&topo, solid, Point3::new(0., 0., 4.));
+        let shared = remus_topology::explorer::solid_edges(&topo, solid)
+            .unwrap()
+            .into_iter()
+            .filter(|&e| {
+                matches!(SeedCarrier::of(&topo, e),
+                    Some(SeedCarrier::Line(a, b)) if a + (b - a)*0.5 == Point3::new(8., 8., 4.)
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(shared.len(), 2);
+        let selection = crate::query::normalize_chamfer_selection_with_skips(
+            &topo,
+            solid,
+            &[shared[0], shared[1], separate],
+        )
+        .unwrap();
+        assert_eq!(selection.skipped.len(), 1);
+        let (skip, kind) = &selection.skipped[0];
+        assert!(matches!(kind, remus_blend::BlendSkip::Tangent));
+        let before = remus_topology::topology::live_state(&topo);
+        let result = chamfer_v2(&mut topo, solid, &[*skip, separate], 0.5, 0.5).map(|b| b.engine);
+        assert!(
+            matches!(result, Err(OperationsError::InvalidInput { ref reason })
+            if reason.contains("four faces")),
+            "{result:?}"
+        );
+        assert_eq!(remus_topology::topology::live_state(&topo), before);
+        chamfer_v2(&mut topo, solid, &[separate], 0.5, 0.5).unwrap();
+    }
+
+    #[test]
+    fn touching_prisms_refuse_only_the_shared_upright() {
+        use remus_topology::builder::{make_face_from_wire, make_polygon_wire};
+
+        // One closed walk visits (8, 8) twice. Its extrusion has two distinct
+        // upright edges there, each apparently shared by just two faces.
+        let mut topo = Topology::new();
+        let points = [
+            (0., 0.),
+            (8., 0.),
+            (8., 8.),
+            (16., 8.),
+            (16., 16.),
+            (8., 16.),
+            (8., 8.),
+            (0., 8.),
+        ]
+        .map(|(x, y)| Point3::new(x, y, 0.));
+        let wire = make_polygon_wire(&mut topo, &points, 1e-7).unwrap();
+        let face = make_face_from_wire(&mut topo, wire).unwrap();
+        let solid =
+            crate::extrude::extrude_preserving_curves(&mut topo, face, Vec3::new(0., 0., 1.), 8.)
+                .unwrap();
+        let adjacency = topo.build_adjacency(solid).unwrap();
+        let separate = edge_at(&topo, solid, Point3::new(0., 0., 4.));
+        let shared: Vec<_> = remus_topology::explorer::solid_edges(&topo, solid)
+            .unwrap()
+            .into_iter()
+            .filter(|&id| {
+                matches!(
+                    SeedCarrier::of(&topo, id),
+                    Some(SeedCarrier::Line(a, b)) if a + (b - a) * 0.5 == Point3::new(8., 8., 4.)
+                )
+            })
+            .collect();
+        assert_eq!(shared.len(), 2);
+        let faces: DetHashSet<_> = shared
+            .iter()
+            .flat_map(|&e| adjacency.faces_for_edge(e))
+            .collect();
+        assert_eq!(faces.len(), 4);
+        for fillet in [true, false] {
+            let blend = |t: &mut Topology, edges: &[EdgeId]| {
+                if fillet {
+                    fillet_cascade(t, solid, edges, 1.)
+                } else {
+                    chamfer_v2(t, solid, edges, 1., 1.)
+                }
+            };
+            let mut t = topo.clone();
+            let before = remus_topology::topology::live_state(&t);
+            for edges in [&shared[..1], &shared[1..], &[separate, shared[0]]] {
+                let result = blend(&mut t, edges).map(|b| b.engine);
+                assert!(
+                    matches!(result, Err(OperationsError::InvalidInput { ref reason }) if reason.contains("four faces")),
+                    "fillet={fillet}, selection={edges:?}: {result:?}"
+                );
+                assert_eq!(remus_topology::topology::live_state(&t), before);
+            }
+            blend(&mut t, &[separate]).unwrap();
+        }
+    }
+
+    #[test]
     fn fillet_cascade_refusal_leaves_the_arena_unchanged() {
         let mut topo = Topology::new();
         let bx = crate::primitives::make_box(&mut topo, 10.0, 10.0, 10.0).unwrap();
@@ -4264,3 +6145,9 @@ mod grouping_oracle_tests;
 
 #[cfg(test)]
 mod governed_fillet_tests;
+
+#[cfg(test)]
+mod merged_boss_tests;
+
+#[cfg(test)]
+mod rim_band_tests;

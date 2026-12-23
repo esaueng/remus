@@ -28,7 +28,7 @@ pub(super) fn entity_evolution_json(evolution: &EntityEvolution) -> serde_json::
         .faces
         .iter()
         .map(|&(face, source)| {
-            serde_json::json!({
+            crate::json_out::json_object!({
                 "face": index_u32(face),
                 "source": source.map(index_u32),
             })
@@ -40,19 +40,19 @@ pub(super) fn entity_evolution_json(evolution: &EntityEvolution) -> serde_json::
         .map(|(edge, event)| {
             let edge = index_u32(*edge);
             match event {
-                EdgeEvent::Preserved(from) => serde_json::json!({
+                EdgeEvent::Preserved(from) => crate::json_out::json_object!({
                     "edge": edge, "event": "preserved", "from": index_u32(*from),
                 }),
-                EdgeEvent::Modified(from) => serde_json::json!({
+                EdgeEvent::Modified(from) => crate::json_out::json_object!({
                     "edge": edge, "event": "modified", "from": index_u32(*from),
                 }),
-                EdgeEvent::Generated { face_a, face_b } => serde_json::json!({
+                EdgeEvent::Generated { face_a, face_b } => crate::json_out::json_object!({
                     "edge": edge,
                     "event": "generated",
                     "faceA": face_a.map(index_u32),
                     "faceB": face_b.map(index_u32),
                 }),
-                EdgeEvent::Unresolved => serde_json::json!({
+                EdgeEvent::Unresolved => crate::json_out::json_object!({
                     "edge": edge, "event": "unresolved",
                 }),
             }
@@ -64,16 +64,16 @@ pub(super) fn entity_evolution_json(evolution: &EntityEvolution) -> serde_json::
         .map(|(vertex, event)| {
             let vertex = index_u32(*vertex);
             match event {
-                VertexEvent::Preserved(from) => serde_json::json!({
+                VertexEvent::Preserved(from) => crate::json_out::json_object!({
                     "vertex": vertex, "event": "preserved", "from": index_u32(*from),
                 }),
-                VertexEvent::Created => serde_json::json!({
+                VertexEvent::Created => crate::json_out::json_object!({
                     "vertex": vertex, "event": "created",
                 }),
             }
         })
         .collect();
-    serde_json::json!({ "faces": faces, "edges": edges, "vertices": vertices })
+    crate::json_out::json_object!({ "faces": faces, "edges": edges, "vertices": vertices })
 }
 
 /// The stable JSON encoding of result-aware face, edge and vertex history
@@ -113,13 +113,14 @@ fn entity_history_json(
     for (output, mut inputs) in modified {
         inputs.compact_sort_unstable();
         inputs.dedup();
-        let event = match inputs.as_slice() {
-            [single] => serde_json::json!({
+        let event = if let [single] = inputs.as_slice() {
+            crate::json_out::json_object!({
                 "face": index_u32(output), "event": "modified", "from": index_u32(*single),
-            }),
-            _ => serde_json::json!({
+            })
+        } else {
+            crate::json_out::json_object!({
                 "face": index_u32(output), "event": "merged", "from": indices(&inputs),
-            }),
+            })
         };
         face_events.insert(output, event);
     }
@@ -128,7 +129,7 @@ fn entity_history_json(
         inputs.dedup();
         face_events.insert(
             output,
-            serde_json::json!({
+            crate::json_out::json_object!({
                 "face": index_u32(output), "event": "generated", "faces": indices(&inputs),
             }),
         );
@@ -136,7 +137,7 @@ fn entity_history_json(
     for (&output, candidates) in &faces.unresolved {
         face_events.insert(
             output,
-            serde_json::json!({
+            crate::json_out::json_object!({
                 "face": index_u32(output),
                 "event": "unresolved",
                 "candidates": indices(candidates),
@@ -153,35 +154,35 @@ fn entity_history_json(
             .map(|(&subject, event)| {
                 let mut value = match event {
                     BoundaryEvent::Modified { from } => {
-                        serde_json::json!({ "event": "modified", "from": index_u32(*from) })
+                        crate::json_out::json_object!({ "event": "modified", "from": index_u32(*from) })
                     }
                     BoundaryEvent::Merged { from } => {
-                        serde_json::json!({ "event": "merged", "from": indices(from) })
+                        crate::json_out::json_object!({ "event": "merged", "from": indices(from) })
                     }
                     BoundaryEvent::Generated { faces } => {
-                        serde_json::json!({ "event": "generated", "faces": indices(faces) })
+                        crate::json_out::json_object!({ "event": "generated", "faces": indices(faces) })
                     }
-                    BoundaryEvent::Unresolved { candidates, reason } => serde_json::json!({
+                    BoundaryEvent::Unresolved { candidates, reason } => crate::json_out::json_object!({
                         "event": "unresolved",
                         "candidates": indices(candidates),
                         "reason": reason.as_str(),
                     }),
                 };
-                value[kind] = serde_json::json!(index_u32(subject));
+                value[kind] = serde_json::Value::from(index_u32(subject));
                 value
             })
             .collect::<Vec<_>>()
     };
 
     let report = |report: &remus_operations::evolution::CompletenessReport| {
-        serde_json::json!({
+        crate::json_out::json_object!({
             "omitted": indices(&report.omitted),
             "phantom": indices(&report.phantom),
             "unresolved": indices(&report.unresolved_outputs),
         })
     };
 
-    serde_json::json!({
+    crate::json_out::json_object!({
         "origin": faces.origin.as_str(),
         "faces": face_events.into_values().collect::<Vec<_>>(),
         "deleted": indices(&deleted),
@@ -314,8 +315,8 @@ impl RemusKernel {
         a: u32,
         b: u32,
     ) -> Result<serde_json::Value, StructuredWasmError> {
-        let a_id = self.resolve_solid(a).map_err(StructuredWasmError::from)?;
-        let b_id = self.resolve_solid(b).map_err(StructuredWasmError::from)?;
+        let a_id = self.resolve_solid_structured(a)?;
+        let b_id = self.resolve_solid_structured(b)?;
         let (solid, evolution) = remus_operations::boolean::boolean_with_entity_evolution(
             self.topo_mut(),
             op,
@@ -323,7 +324,7 @@ impl RemusKernel {
             b_id,
         )
         .map_err(StructuredWasmError::from)?;
-        Ok(serde_json::json!({
+        Ok(crate::json_out::json_object!({
             "solid": crate::handles::solid_id_to_u32(solid),
             "evolution": entity_evolution_json(&evolution),
         }))
@@ -335,16 +336,14 @@ impl RemusKernel {
         edges: &[u32],
         radius: f64,
     ) -> Result<serde_json::Value, StructuredWasmError> {
-        let solid_id = self
-            .resolve_solid(solid)
-            .map_err(StructuredWasmError::from)?;
-        let edge_ids = edges
-            .iter()
-            .map(|&handle| self.resolve_edge(handle))
-            .collect::<Result<Vec<_>, _>>()
+        let solid_id = self.resolve_solid_structured(solid)?;
+        let edge_ids = self
+            .resolve_edges(edges)
             .map_err(StructuredWasmError::from)?;
         let journaled = journal_ops::fillet_journaled(self.topo_mut(), solid_id, &edge_ids, radius)
-            .map_err(StructuredWasmError::blend_failure)?;
+            .map_err(|error| {
+                StructuredWasmError::blend_failure_at(error, self.topo(), solid_id, &edge_ids)
+            })?;
         Ok(Self::blend_json(&journaled))
     }
 
@@ -355,22 +354,21 @@ impl RemusKernel {
         d1: f64,
         d2: f64,
     ) -> Result<serde_json::Value, StructuredWasmError> {
-        let solid_id = self
-            .resolve_solid(solid)
-            .map_err(StructuredWasmError::from)?;
-        let edge_ids = edges
-            .iter()
-            .map(|&handle| self.resolve_edge(handle))
-            .collect::<Result<Vec<_>, _>>()
+        let solid_id = self.resolve_solid_structured(solid)?;
+        let edge_ids = self
+            .resolve_edges(edges)
             .map_err(StructuredWasmError::from)?;
         let journaled =
-            journal_ops::chamfer_journaled(self.topo_mut(), solid_id, &edge_ids, d1, d2)
-                .map_err(StructuredWasmError::blend_failure)?;
+            journal_ops::chamfer_journaled(self.topo_mut(), solid_id, &edge_ids, d1, d2).map_err(
+                |error| {
+                    StructuredWasmError::blend_failure_at(error, self.topo(), solid_id, &edge_ids)
+                },
+            )?;
         Ok(Self::blend_json(&journaled))
     }
 
     fn blend_json(journaled: &journal_ops::JournaledBlend) -> serde_json::Value {
-        serde_json::json!({
+        crate::json_out::json_object!({
             "solid": crate::handles::solid_id_to_u32(journaled.result.solid),
             "op": u32::try_from(journaled.op.value()).unwrap_or(u32::MAX),
             "isPartial": journaled.result.is_partial,
@@ -383,6 +381,13 @@ impl RemusKernel {
         })
     }
 
+    fn pattern_json(journaled: &journal_ops::JournaledPattern) -> serde_json::Value {
+        crate::json_out::json_object!({
+            "compound": crate::handles::compound_id_to_u32(journaled.compound),
+            "op": u32::try_from(journaled.op.value()).unwrap_or(u32::MAX),
+        })
+    }
+
     fn linear_pattern_journaled_json(
         &mut self,
         solid: u32,
@@ -392,9 +397,7 @@ impl RemusKernel {
     ) -> Result<serde_json::Value, StructuredWasmError> {
         let count =
             crate::error::validate_work_count(count, "count").map_err(StructuredWasmError::from)?;
-        let solid_id = self
-            .resolve_solid(solid)
-            .map_err(StructuredWasmError::from)?;
+        let solid_id = self.resolve_solid_structured(solid)?;
         let journaled = journal_ops::linear_pattern_journaled(
             self.topo_mut(),
             solid_id,
@@ -403,10 +406,7 @@ impl RemusKernel {
             count,
         )
         .map_err(StructuredWasmError::from)?;
-        Ok(serde_json::json!({
-            "compound": crate::handles::compound_id_to_u32(journaled.compound),
-            "op": u32::try_from(journaled.op.value()).unwrap_or(u32::MAX),
-        }))
+        Ok(Self::pattern_json(&journaled))
     }
 
     fn circular_pattern_journaled_json(
@@ -417,9 +417,7 @@ impl RemusKernel {
     ) -> Result<serde_json::Value, StructuredWasmError> {
         let count =
             crate::error::validate_work_count(count, "count").map_err(StructuredWasmError::from)?;
-        let solid_id = self
-            .resolve_solid(solid)
-            .map_err(StructuredWasmError::from)?;
+        let solid_id = self.resolve_solid_structured(solid)?;
         let journaled = journal_ops::circular_pattern_journaled(
             self.topo_mut(),
             solid_id,
@@ -427,10 +425,7 @@ impl RemusKernel {
             count,
         )
         .map_err(StructuredWasmError::from)?;
-        Ok(serde_json::json!({
-            "compound": crate::handles::compound_id_to_u32(journaled.compound),
-            "op": u32::try_from(journaled.op.value()).unwrap_or(u32::MAX),
-        }))
+        Ok(Self::pattern_json(&journaled))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -475,9 +470,7 @@ impl RemusKernel {
         ] {
             validate_finite(value, name).map_err(StructuredWasmError::from)?;
         }
-        let solid_id = self
-            .resolve_solid(solid)
-            .map_err(StructuredWasmError::from)?;
+        let solid_id = self.resolve_solid_structured(solid)?;
         let journaled = journal_ops::grid_pattern_journaled(
             self.topo_mut(),
             solid_id,
@@ -489,10 +482,7 @@ impl RemusKernel {
             count_y as usize,
         )
         .map_err(StructuredWasmError::from)?;
-        Ok(serde_json::json!({
-            "compound": crate::handles::compound_id_to_u32(journaled.compound),
-            "op": u32::try_from(journaled.op.value()).unwrap_or(u32::MAX),
-        }))
+        Ok(Self::pattern_json(&journaled))
     }
 
     fn imprint_json(
@@ -500,15 +490,11 @@ impl RemusKernel {
         target: u32,
         tool: u32,
     ) -> Result<serde_json::Value, StructuredWasmError> {
-        let target_id = self
-            .resolve_solid(target)
-            .map_err(StructuredWasmError::from)?;
-        let tool_id = self
-            .resolve_solid(tool)
-            .map_err(StructuredWasmError::from)?;
+        let target_id = self.resolve_solid_structured(target)?;
+        let tool_id = self.resolve_solid_structured(tool)?;
         let result = remus_operations::imprint::imprint(self.topo_mut(), target_id, tool_id)
             .map_err(StructuredWasmError::from)?;
-        Ok(serde_json::json!({
+        Ok(crate::json_out::json_object!({
             "solid": crate::handles::solid_id_to_u32(result.solid),
             "op": u32::try_from(result.op.value()).unwrap_or(u32::MAX),
         }))
@@ -523,11 +509,11 @@ impl RemusKernel {
             .fix_shape_report_impl(solid, config, true)
             .map_err(StructuredWasmError::from)?;
         let mut value = serde_json::to_value(report)?;
-        value["op"] = serde_json::json!(
-            op.ok_or_else(|| StructuredWasmError::operation_failed(
-                "healing journal entry missing"
-            ))?
-            .value()
+        value["op"] = serde_json::Value::from(
+            op.ok_or_else(|| {
+                StructuredWasmError::operation_failed("healing journal entry missing")
+            })?
+            .value(),
         );
         Ok(value)
     }
@@ -541,11 +527,11 @@ impl RemusKernel {
             .heal_pipeline_report_impl(solid, steps, true)
             .map_err(StructuredWasmError::from)?;
         let mut value = serde_json::to_value(report)?;
-        value["op"] = serde_json::json!(
-            op.ok_or_else(|| StructuredWasmError::operation_failed(
-                "healing journal entry missing"
-            ))?
-            .value()
+        value["op"] = serde_json::Value::from(
+            op.ok_or_else(|| {
+                StructuredWasmError::operation_failed("healing journal entry missing")
+            })?
+            .value(),
         );
         Ok(value)
     }
@@ -557,17 +543,13 @@ impl RemusKernel {
     ) -> Result<serde_json::Value, StructuredWasmError> {
         super::operations::validate_defeature_face_count(faces.len())
             .map_err(StructuredWasmError::from)?;
-        let solid_id = self
-            .resolve_solid(solid)
-            .map_err(StructuredWasmError::from)?;
-        let face_ids = faces
-            .iter()
-            .map(|&face| self.resolve_face(face))
-            .collect::<Result<Vec<_>, _>>()
+        let solid_id = self.resolve_solid_structured(solid)?;
+        let face_ids = self
+            .resolve_faces(faces)
             .map_err(StructuredWasmError::from)?;
         let result = journal_ops::defeature_journaled(self.topo_mut(), solid_id, &face_ids)
             .map_err(StructuredWasmError::from)?;
-        Ok(serde_json::json!({
+        Ok(crate::json_out::json_object!({
             "solid": crate::handles::solid_id_to_u32(result.solid),
             "op": u32::try_from(result.op.value()).unwrap_or(u32::MAX),
         }))
@@ -598,13 +580,9 @@ impl RemusKernel {
         };
         let [dx, dy, dz] = vector(pull_direction, "pullDirection")?;
         let [nx, ny, nz] = vector(neutral_point, "neutralPoint")?;
-        let solid_id = self
-            .resolve_solid(solid)
-            .map_err(StructuredWasmError::from)?;
-        let face_ids = faces
-            .iter()
-            .map(|&face| self.resolve_face(face))
-            .collect::<Result<Vec<_>, _>>()
+        let solid_id = self.resolve_solid_structured(solid)?;
+        let face_ids = self
+            .resolve_faces(faces)
             .map_err(StructuredWasmError::from)?;
         let result = journal_ops::draft_journaled(
             self.topo_mut(),
@@ -615,7 +593,7 @@ impl RemusKernel {
             angle_radians,
         )
         .map_err(StructuredWasmError::from_edit)?;
-        Ok(serde_json::json!({
+        Ok(crate::json_out::json_object!({
             "solid": crate::handles::solid_id_to_u32(result.solid),
             "op": u32::try_from(result.op.value()).unwrap_or(u32::MAX),
         }))
@@ -628,10 +606,8 @@ impl RemusKernel {
         expected_radius: f64,
         new_radius: f64,
     ) -> Result<serde_json::Value, StructuredWasmError> {
-        let solid_id = self
-            .resolve_solid(solid)
-            .map_err(StructuredWasmError::from)?;
-        let face_id = self.resolve_face(face).map_err(StructuredWasmError::from)?;
+        let solid_id = self.resolve_solid_structured(solid)?;
+        let face_id = self.resolve_face_structured(face)?;
         let (result, route) = journal_ops::resize_blend_journaled_routed(
             self.topo_mut(),
             solid_id,
@@ -640,7 +616,7 @@ impl RemusKernel {
             new_radius,
         )
         .map_err(StructuredWasmError::from_edit)?;
-        Ok(serde_json::json!({
+        Ok(crate::json_out::json_object!({
             "solid": crate::handles::solid_id_to_u32(result.solid),
             "op": u32::try_from(result.op.value()).unwrap_or(u32::MAX),
             "route": route.as_str(),
@@ -652,17 +628,13 @@ impl RemusKernel {
         solid: u32,
         seeds: &[u32],
     ) -> Result<serde_json::Value, StructuredWasmError> {
-        let solid_id = self
-            .resolve_solid(solid)
-            .map_err(StructuredWasmError::from)?;
-        let faces = seeds
-            .iter()
-            .map(|&face| self.resolve_face(face))
-            .collect::<Result<Vec<_>, _>>()
+        let solid_id = self.resolve_solid_structured(solid)?;
+        let faces = self
+            .resolve_faces(seeds)
             .map_err(StructuredWasmError::from)?;
         let result = journal_ops::remove_blends_journaled(self.topo_mut(), solid_id, &faces)
             .map_err(StructuredWasmError::from_edit)?;
-        Ok(serde_json::json!({
+        Ok(crate::json_out::json_object!({
             "solid": crate::handles::solid_id_to_u32(result.solid),
             "op": u32::try_from(result.op.value()).unwrap_or(u32::MAX),
         }))
@@ -675,10 +647,8 @@ impl RemusKernel {
         radius: f64,
     ) -> Result<serde_json::Value, StructuredWasmError> {
         crate::error::validate_resize_radius(radius, "new_radius")?;
-        let solid_id = self
-            .resolve_solid(solid)
-            .map_err(StructuredWasmError::from)?;
-        let face_id = self.resolve_face(face).map_err(StructuredWasmError::from)?;
+        let solid_id = self.resolve_solid_structured(solid)?;
+        let face_id = self.resolve_face_structured(face)?;
         let (result, route) = journal_ops::resize_cylindrical_face_journaled_routed(
             self.topo_mut(),
             solid_id,
@@ -686,7 +656,7 @@ impl RemusKernel {
             radius,
         )
         .map_err(StructuredWasmError::from_edit)?;
-        Ok(serde_json::json!({
+        Ok(crate::json_out::json_object!({
             "solid": crate::handles::solid_id_to_u32(result.solid),
             "op": u32::try_from(result.op.value()).unwrap_or(u32::MAX),
             "route": route.as_str(),
@@ -700,10 +670,8 @@ impl RemusKernel {
         replacement: &serde_json::Value,
     ) -> Result<serde_json::Value, StructuredWasmError> {
         (|| {
-            let solid_id = self
-                .resolve_solid(solid)
-                .map_err(StructuredWasmError::from)?;
-            let face_id = self.resolve_face(face).map_err(StructuredWasmError::from)?;
+            let solid_id = self.resolve_solid_structured(solid)?;
+            let face_id = self.resolve_face_structured(face)?;
             let source = self
                 .topo()
                 .face(face_id)
@@ -719,7 +687,7 @@ impl RemusKernel {
                 replacement,
             )
             .map_err(StructuredWasmError::from_edit)?;
-            Ok(serde_json::json!({
+            Ok(crate::json_out::json_object!({
                 "solid": crate::handles::solid_id_to_u32(result.solid),
                 "op": u32::try_from(result.op.value()).unwrap_or(u32::MAX),
             }))
@@ -736,20 +704,16 @@ impl RemusKernel {
         let face_count = u32::try_from(faces.len()).unwrap_or(u32::MAX);
         crate::error::validate_work_count(face_count, "faces")
             .map_err(StructuredWasmError::from)?;
-        let solid_id = self
-            .resolve_solid(solid)
-            .map_err(StructuredWasmError::from)?;
-        let face_ids = faces
-            .iter()
-            .map(|&handle| self.resolve_face(handle))
-            .collect::<Result<Vec<_>, _>>()
+        let solid_id = self.resolve_solid_structured(solid)?;
+        let face_ids = self
+            .resolve_faces(faces)
             .map_err(StructuredWasmError::from)?;
         super::operations::validate_move_faces_topology_work(self.topo(), solid_id, &face_ids)
             .map_err(StructuredWasmError::from)?;
         let result =
             journal_ops::move_faces_journaled(self.topo_mut(), solid_id, &face_ids, distance)
                 .map_err(StructuredWasmError::from_edit)?;
-        Ok(serde_json::json!({
+        Ok(crate::json_out::json_object!({
             "solid": crate::handles::solid_id_to_u32(result.solid),
             "op": u32::try_from(result.op.value()).unwrap_or(u32::MAX),
         }))
@@ -766,13 +730,9 @@ impl RemusKernel {
         let permission = super::modifier_detailed::face_move_permission(corner_stations)?;
         crate::error::validate_work_count(u32::try_from(faces.len()).unwrap_or(u32::MAX), "faces")
             .map_err(StructuredWasmError::from)?;
-        let solid_id = self
-            .resolve_solid(solid)
-            .map_err(StructuredWasmError::from)?;
-        let face_ids = faces
-            .iter()
-            .map(|&face| self.resolve_face(face))
-            .collect::<Result<Vec<_>, _>>()
+        let solid_id = self.resolve_solid_structured(solid)?;
+        let face_ids = self
+            .resolve_faces(faces)
             .map_err(StructuredWasmError::from)?;
         super::operations::validate_move_faces_topology_work(self.topo(), solid_id, &face_ids)
             .map_err(StructuredWasmError::from)?;
@@ -786,8 +746,8 @@ impl RemusKernel {
         .map_err(StructuredWasmError::from_edit)?;
         let mut value = super::modifier_detailed::face_move_quality_json(quality);
         value["faceEvolution"] = super::modifier_detailed::face_move_evolution_json(&result.map);
-        value["solid"] = serde_json::json!(crate::handles::solid_id_to_u32(result.solid));
-        value["op"] = serde_json::json!(u32::try_from(result.op.value()).unwrap_or(u32::MAX));
+        value["solid"] = serde_json::Value::from(crate::handles::solid_id_to_u32(result.solid));
+        value["op"] = serde_json::Value::from(u32::try_from(result.op.value()).unwrap_or(u32::MAX));
         Ok(value)
     }
 
@@ -796,13 +756,11 @@ impl RemusKernel {
         solid: u32,
         distance: f64,
     ) -> Result<serde_json::Value, StructuredWasmError> {
-        let solid_id = self
-            .resolve_solid(solid)
-            .map_err(StructuredWasmError::from)?;
+        let solid_id = self.resolve_solid_structured(solid)?;
         let journaled =
             journal_ops::offset_journaled_with_entities(self.topo_mut(), solid_id, distance)
                 .map_err(StructuredWasmError::from)?;
-        Ok(serde_json::json!({
+        Ok(crate::json_out::json_object!({
             "solid": crate::handles::solid_id_to_u32(journaled.solid),
             "op": u32::try_from(journaled.op.value()).unwrap_or(u32::MAX),
             "evolution": entity_history_json(
@@ -823,7 +781,7 @@ impl RemusKernel {
         validate_finite(direction[1], "dir_y").map_err(StructuredWasmError::from)?;
         validate_finite(direction[2], "dir_z").map_err(StructuredWasmError::from)?;
         validate_finite(distance, "distance").map_err(StructuredWasmError::from)?;
-        let face_id = self.resolve_face(face).map_err(StructuredWasmError::from)?;
+        let face_id = self.resolve_face_structured(face)?;
         let journaled = journal_ops::extrude_journaled(
             self.topo_mut(),
             face_id,
@@ -831,7 +789,7 @@ impl RemusKernel {
             distance,
         )
         .map_err(StructuredWasmError::from)?;
-        Ok(serde_json::json!({
+        Ok(crate::json_out::json_object!({
             "solid": crate::handles::solid_id_to_u32(journaled.solid),
             "op": u32::try_from(journaled.op.value()).unwrap_or(u32::MAX),
             "evolution": entity_history_json(
@@ -857,7 +815,7 @@ impl RemusKernel {
             validate_finite(value, name).map_err(StructuredWasmError::from)?;
         }
         validate_finite(angle_degrees, "angle").map_err(StructuredWasmError::from)?;
-        let face = self.resolve_face(face).map_err(StructuredWasmError::from)?;
+        let face = self.resolve_face_structured(face)?;
         let journaled = journal_ops::revolve_journaled(
             self.topo_mut(),
             face,
@@ -866,7 +824,7 @@ impl RemusKernel {
             angle_degrees.to_radians(),
         )
         .map_err(StructuredWasmError::from)?;
-        Ok(serde_json::json!({
+        Ok(crate::json_out::json_object!({
             "solid": crate::handles::solid_id_to_u32(journaled.solid),
             "op": u32::try_from(journaled.op.value()).unwrap_or(u32::MAX),
             "evolution": entity_history_json(
@@ -885,17 +843,20 @@ impl RemusKernel {
                 let (entry_type, detail) = match entry.payload() {
                     EntryPayload::Evolution { origin, events, .. } => (
                         "evolution",
-                        serde_json::json!({
+                        crate::json_out::json_object!({
                             "origin": origin.as_str(),
                             "events": events.len(),
                         }),
                     ),
-                    EntryPayload::Barrier { affected } => {
-                        ("barrier", serde_json::json!({ "affected": affected.len() }))
+                    EntryPayload::Barrier { affected } => (
+                        "barrier",
+                        crate::json_out::json_object!({ "affected": affected.len() }),
+                    ),
+                    EntryPayload::GlobalBarrier => {
+                        ("globalBarrier", crate::json_out::json_object!({}))
                     }
-                    EntryPayload::GlobalBarrier => ("globalBarrier", serde_json::json!({})),
                 };
-                serde_json::json!({
+                crate::json_out::json_object!({
                     "op": entry.op().value(),
                     "kind": entry.kind(),
                     "type": entry_type,
@@ -1478,7 +1439,7 @@ impl RemusKernel {
 
     /// Move faces with construction history.
     ///
-    /// Planar re-limitation and coaxial bore moves include edge and vertex
+    /// Planar re-limitation and coaxial bore and boss moves include edge and vertex
     /// history. Blend moves retain copy-derived history or a complete, unique
     /// boundary correspondence anchored on construction face identities.
     /// Ambiguous reconstructed boundaries retain faces-only history.

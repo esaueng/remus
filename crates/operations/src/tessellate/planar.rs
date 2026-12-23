@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Planar and simple analytic face tessellation.
 
 use remus_math::compact_sort::CompactSort;
@@ -424,7 +425,7 @@ impl<'a> PocketIndex<'a> {
 fn sample_cylinder_wire(
     topo: &Topology,
     wire: &remus_topology::wire::Wire,
-    cyl: &impl remus_math::traits::ParametricSurface,
+    cyl: &dyn remus_math::traits::ParametricSurface,
     deflection: f64,
     angular_tol: f64,
     edge_points: Option<&DetHashMap<usize, Vec<Point3>>>,
@@ -480,7 +481,7 @@ fn clip_cylinder_pocket(
     samples: &[CylinderSample],
     boundary_u: f64,
     keep_greater: bool,
-    cyl: &impl remus_math::traits::ParametricSurface,
+    cyl: &dyn remus_math::traits::ParametricSurface,
 ) -> Vec<CylinderSample> {
     let Some(&last) = samples.last() else {
         return Vec::new();
@@ -542,7 +543,7 @@ fn cylinder_pocket_pieces(
     positions: &[Point3],
     uvs: &[CylinderUv],
     outer_u: (f64, f64),
-    cyl: &impl remus_math::traits::ParametricSurface,
+    cyl: &dyn remus_math::traits::ParametricSurface,
 ) -> Vec<CylinderLoop> {
     if uvs.len() < 3 {
         return Vec::new();
@@ -708,7 +709,7 @@ fn is_closed_full_turn_circle_rim(
 pub(super) fn tessellate_revolved_with_holes(
     topo: &Topology,
     face_data: &remus_topology::face::Face,
-    cyl: &impl remus_math::traits::ParametricSurface,
+    cyl: &dyn remus_math::traits::ParametricSurface,
     radius: f64,
     deflection: f64,
     angular_tol: f64,
@@ -722,6 +723,7 @@ pub(super) fn tessellate_revolved_with_holes(
     // Only a doubled use of the same edge is a removable chart seam. Two
     // distinct generator edges can bound a partial cone and must remain.
     let rim_only;
+    let sector = remus_check::util::cone_sector_walk(topo, face_data)?;
     let outer_wire = if let Some((_, apex_point)) = apex {
         let tol = remus_math::tolerance::Tolerance::default().linear;
         let boundary = full_outer_wire.edges();
@@ -752,7 +754,11 @@ pub(super) fn tessellate_revolved_with_holes(
             .zip(omit)
             .filter_map(|(&oriented, omit)| (!omit).then_some(oriented))
             .collect();
-        if kept.len() == boundary.len() || !is_closed_full_turn_circle_rim(topo, &kept)? {
+        if let Some(walk) = &sector {
+            // From the apex round to it, so the lift never runs through it.
+            rim_only = remus_topology::wire::Wire::new(walk.clone(), true)?;
+            &rim_only
+        } else if kept.len() == boundary.len() || !is_closed_full_turn_circle_rim(topo, &kept)? {
             full_outer_wire
         } else {
             rim_only = remus_topology::wire::Wire::new(kept, true)?;
@@ -777,7 +783,7 @@ pub(super) fn tessellate_revolved_with_holes(
     };
     let is_single_rim = |(lo, hi): (f64, f64)| hi - lo <= 1e-9 * (hi.abs() + lo.abs() + 1.0);
     let mut rim_v = v_span(&outer_uvs);
-    if !std::ptr::eq(outer_wire, full_outer_wire) && !is_single_rim(rim_v) {
+    if sector.is_none() && !std::ptr::eq(outer_wire, full_outer_wire) && !is_single_rim(rim_v) {
         // The rim check accepts arcs whose carriers agree within the linear
         // tolerance; one that sits off the others along the axis can still
         // spread the rim over more `v` than the apex synthesis below admits.
@@ -797,7 +803,18 @@ pub(super) fn tessellate_revolved_with_holes(
         rim_v = v_span(&outer_uvs);
     }
     let single_rim = is_single_rim(rim_v);
-    let mut collapse_apex_v: Option<f64> = None;
+    let mut collapse_apex_v: Option<f64> =
+        if let (Some(_), Some((v_apex, apex_point))) = (&sector, apex) {
+            // The apex is a segment of a sector's chart, from the ruling the walk
+            // arrives along to the one it left by.
+            outer_uvs[0] = (outer_uvs[1].0, v_apex);
+            let arriving = outer_uvs[outer_uvs.len() - 1].0;
+            all_positions.push(apex_point);
+            outer_uvs.push((arriving, v_apex));
+            Some(v_apex)
+        } else {
+            None
+        };
     let mut outer_u = outer_uvs
         .iter()
         .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &(u, _)| {
@@ -1221,6 +1238,93 @@ impl AnalyticGridSurface for ToroidalSurface {
     }
 }
 
+thread_local! {
+    /// The triangles a face's mesh may still take on this thread, while a
+    /// caller holds an allowance ([`with_triangle_allowance`]), and whether a
+    /// mesh was declined for it.
+    static TRIANGLE_ALLOWANCE: std::cell::Cell<Option<(usize, bool)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Restores the allowance held before [`with_triangle_allowance`] on any exit.
+struct TriangleAllowanceScope(Option<(usize, bool)>);
+
+impl Drop for TriangleAllowanceScope {
+    fn drop(&mut self) {
+        TRIANGLE_ALLOWANCE.set(self.0);
+    }
+}
+
+/// Run `mesh` holding `allowance` triangles for the meshes it makes whose size
+/// is known before they are made: the analytic grids every cylinder, cone,
+/// sphere and torus band is meshed into ([`tessellate_analytic`]), exactly,
+/// and the triangulations of planar faces ([`tessellate_planar`]), as many as
+/// a simple outline of their samples (and simple holes in it) takes. One that
+/// would take them past it is declined, with an error, before it is made, and
+/// the second value says one was. A planar outline that is not simple, which
+/// the triangulation may cut with vertices of its own, is charged what it took
+/// once made, and declined then if that passes the allowance. Meshes made
+/// otherwise (NURBS patches, chart triangulations of curved faces) are not held
+/// to it: their size is known only once they are made. Outside a scope nothing
+/// is held, and every mesh is made as without one.
+pub fn with_triangle_allowance<T>(allowance: usize, mesh: impl FnOnce() -> T) -> (T, bool) {
+    let scope = TriangleAllowanceScope(TRIANGLE_ALLOWANCE.replace(Some((allowance, false))));
+    let result = mesh();
+    let declined = TRIANGLE_ALLOWANCE
+        .get()
+        .is_some_and(|(_, declined)| declined);
+    drop(scope);
+    (result, declined)
+}
+
+/// The triangles left in the allowance held on this thread, if any.
+pub(super) fn held_triangle_allowance() -> Option<usize> {
+    TRIANGLE_ALLOWANCE.get().map(|(left, _)| left)
+}
+
+/// Take `triangles` from the allowance held on this thread, if any: `false`
+/// (and the allowance marked declined) when they do not fit.
+pub(super) fn take_triangle_allowance(triangles: usize) -> bool {
+    match TRIANGLE_ALLOWANCE.get() {
+        None => true,
+        Some((left, declined)) if triangles <= left => {
+            TRIANGLE_ALLOWANCE.set(Some((left - triangles, declined)));
+            true
+        }
+        Some((left, _)) => {
+            TRIANGLE_ALLOWANCE.set(Some((left, true)));
+            false
+        }
+    }
+}
+
+/// Mark the allowance held on this thread, if any, declined.
+pub(super) fn decline_triangle_allowance() {
+    if let Some((left, _)) = TRIANGLE_ALLOWANCE.get() {
+        TRIANGLE_ALLOWANCE.set(Some((left, true)));
+    }
+}
+
+/// Settle a reservation of `reserved` triangles once `made` are: return what
+/// was not taken, or take the excess (`false` when it does not fit).
+fn settle_triangle_allowance(reserved: usize, made: usize) -> bool {
+    if made <= reserved {
+        if let Some((left, declined)) = TRIANGLE_ALLOWANCE.get() {
+            TRIANGLE_ALLOWANCE.set(Some((left + (reserved - made), declined)));
+        }
+        true
+    } else {
+        take_triangle_allowance(made - reserved)
+    }
+}
+
+/// The error a mesh past the caller's triangle allowance is declined with.
+pub(super) fn past_triangle_allowance(what: &str, triangles: usize) -> crate::OperationsError {
+    crate::OperationsError::InvalidInput {
+        reason: format!("{what} of {triangles} triangles exceeds the caller's triangle allowance"),
+    }
+}
+
 /// Mesh the `(nu + 1) × (nv + 1)` iso-parametric grid of an analytic surface
 /// over `u_range × v_range`.
 ///
@@ -1256,6 +1360,23 @@ pub(super) fn tessellate_analytic(
     // cylinder, cone, sphere and torus alike.
     super::nonplanar::validate_interior_grid_size(nu + 1, nv + 1)?;
 
+    let v_min_degenerate = matches!(kind, AnalyticKind::SpherePole | AnalyticKind::ConeApex);
+    let v_max_degenerate = matches!(kind, AnalyticKind::SpherePole | AnalyticKind::VMaxPole);
+    // The triangles emitted below: a fan of `nu` on a degenerate row, two per
+    // quad on every other.
+    let fans = if nv == 1 {
+        usize::from(v_min_degenerate || v_max_degenerate)
+    } else {
+        usize::from(v_min_degenerate) + usize::from(v_max_degenerate)
+    };
+    let triangles = nu * (2 * nv - fans);
+    if !take_triangle_allowance(triangles) {
+        return Err(past_triangle_allowance(
+            "analytic face tessellation grid",
+            triangles,
+        ));
+    }
+
     let num_verts = (nu + 1) * (nv + 1);
     let num_indices = nu * nv * 6;
     let mut positions = Vec::with_capacity(num_verts);
@@ -1286,9 +1407,6 @@ pub(super) fn tessellate_analytic(
             uvs.push([u, v]);
         }
     }
-
-    let v_min_degenerate = matches!(kind, AnalyticKind::SpherePole | AnalyticKind::ConeApex);
-    let v_max_degenerate = matches!(kind, AnalyticKind::SpherePole | AnalyticKind::VMaxPole);
 
     // Vertices are pushed row by row, so `(iu, iv)` sits at
     // `iv * (nu + 1) + iu`. Wrap u only for periodic seams (full circles):
@@ -1501,7 +1619,12 @@ pub(super) fn tessellate_planar(
                 }
                 .clamp(8, 4096);
                 let forward = oe.is_forward()
-                    != super::edge_sampling::nurbs_runs_end_to_start(topo, edge, nurbs)?;
+                    != super::edge_sampling::nurbs_trim_runs_backwards(
+                        topo,
+                        edge,
+                        nurbs,
+                        (u0, u1),
+                    )?;
                 #[allow(clippy::cast_precision_loss)]
                 sample_curve(
                     &|t| nurbs.evaluate(t),
@@ -1544,24 +1667,38 @@ pub(super) fn tessellate_planar(
     }
 
     if face_data.inner_wires().is_empty() {
+        // A simple outline of `n` samples triangulates into `n - 2` triangles,
+        // with no vertex of its own (the ear-clipping and fan fallbacks alike).
+        let reserved = n - 2;
+        if !take_triangle_allowance(reserved) {
+            return Err(past_triangle_allowance(
+                "planar face triangulation",
+                reserved,
+            ));
+        }
         let normals_out = vec![normal; n];
         let mut indices = cdt_triangulate_simple(&positions, normal);
+        if !settle_triangle_allowance(reserved, indices.len() / 3) {
+            return Err(past_triangle_allowance(
+                "planar face triangulation",
+                indices.len() / 3,
+            ));
+        }
 
         // Ensure triangle winding matches the face normal.
         // cdt_triangulate_simple forces CCW in 2D projection, which may
         // disagree with the face normal for faces whose normal opposes
         // the projection direction.
-        if indices.len() >= 3 {
-            let i0 = indices[0] as usize;
-            let i1 = indices[1] as usize;
-            let i2 = indices[2] as usize;
-            let a = positions[i1] - positions[i0];
-            let b = positions[i2] - positions[i0];
-            let tri_normal = a.cross(b);
-            if tri_normal.dot(normal) < 0.0 {
-                for t in 0..indices.len() / 3 {
-                    indices.swap(t * 3 + 1, t * 3 + 2);
-                }
+        let triangles = indices.chunks_exact(3).map(|t| {
+            (
+                positions[t[0] as usize],
+                positions[t[1] as usize],
+                positions[t[2] as usize],
+            )
+        });
+        if winding_opposes_normal(triangles, normal) {
+            for t in 0..indices.len() / 3 {
+                indices.swap(t * 3 + 1, t * 3 + 2);
             }
         }
 
@@ -1573,6 +1710,27 @@ pub(super) fn tessellate_planar(
     } else {
         tessellate_planar_with_holes(topo, face_data, &positions, normal, deflection, angular_tol)
     }
+}
+
+/// Whether a planar face's triangulation runs against `normal`.
+///
+/// Every triangle of one 2D triangulation has the same winding in the
+/// projection, so the face's triangles all agree. This decides on the sum of
+/// their area vectors along `normal`, never on one triangle: the first
+/// triangle can be a sliver between nearly collinear boundary samples whose
+/// 3D winding, read at coordinates far from the origin, is rounding noise,
+/// and reading that one sign wound a whole face backwards (#2091, a thin
+/// planar face 1e3 out). A face whose total vanishes keeps its winding, as
+/// an empty triangulation does.
+pub(super) fn winding_opposes_normal(
+    triangles: impl IntoIterator<Item = (Point3, Point3, Point3)>,
+    normal: Vec3,
+) -> bool {
+    let along: f64 = triangles
+        .into_iter()
+        .map(|(p0, p1, p2)| (p1 - p0).cross(p2 - p0).dot(normal))
+        .sum();
+    along < 0.0
 }
 
 /// Project a 3D point to 2D by dropping the dominant normal axis.
@@ -1639,6 +1797,16 @@ fn tessellate_planar_with_holes(
         inner_wire_ranges.push((start, end));
     }
 
+    // A simple outline with `h` simple holes in it, `v` samples in all,
+    // triangulates into `v + 2h - 2` triangles with no vertex of its own.
+    let reserved = (all_positions.len() + 2 * inner_wire_ranges.len()).saturating_sub(2);
+    if !take_triangle_allowance(reserved) {
+        return Err(past_triangle_allowance(
+            "holed planar face triangulation",
+            reserved,
+        ));
+    }
+
     let pts2d: Vec<Point2> = all_positions
         .iter()
         .map(|&p| project_by_normal(p, normal))
@@ -1703,6 +1871,12 @@ fn tessellate_planar_with_holes(
     let cdt_triangles = cdt.triangles();
     let cdt_verts = cdt.vertices();
     let num_tris = cdt_triangles.len();
+    if !settle_triangle_allowance(reserved, num_tris) {
+        return Err(past_triangle_allowance(
+            "holed planar face triangulation",
+            num_tris,
+        ));
+    }
     let mut positions_out = Vec::with_capacity(cdt_verts.len());
     let mut normals_out = Vec::with_capacity(cdt_verts.len());
     let mut indices_out = Vec::with_capacity(num_tris * 3);
@@ -1743,17 +1917,16 @@ fn tessellate_planar_with_holes(
     }
 
     // Ensure winding matches face normal.
-    if indices_out.len() >= 3 {
-        let i0 = indices_out[0] as usize;
-        let i1 = indices_out[1] as usize;
-        let i2 = indices_out[2] as usize;
-        let a = positions_out[i1] - positions_out[i0];
-        let b = positions_out[i2] - positions_out[i0];
-        let tri_normal = a.cross(b);
-        if tri_normal.dot(normal) < 0.0 {
-            for t in 0..indices_out.len() / 3 {
-                indices_out.swap(t * 3 + 1, t * 3 + 2);
-            }
+    let triangles = indices_out.chunks_exact(3).map(|t| {
+        (
+            positions_out[t[0] as usize],
+            positions_out[t[1] as usize],
+            positions_out[t[2] as usize],
+        )
+    });
+    if winding_opposes_normal(triangles, normal) {
+        for t in 0..indices_out.len() / 3 {
+            indices_out.swap(t * 3 + 1, t * 3 + 2);
         }
     }
 
@@ -2452,16 +2625,16 @@ pub(super) fn tessellate_planar_shared_with_holes(
         }
     }
 
-    let needs_flip = if let Some(&(v0, v1, v2)) = cdt_triangles.first() {
-        let g0 = cdt_to_global[&v0] as usize;
-        let g1 = cdt_to_global[&v1] as usize;
-        let g2 = cdt_to_global[&v2] as usize;
-        let a = merged.positions[g1] - merged.positions[g0];
-        let b = merged.positions[g2] - merged.positions[g0];
-        a.cross(b).dot(normal) < 0.0
-    } else {
-        false
-    };
+    let needs_flip = winding_opposes_normal(
+        cdt_triangles.iter().map(|&(v0, v1, v2)| {
+            (
+                merged.positions[cdt_to_global[&v0] as usize],
+                merged.positions[cdt_to_global[&v1] as usize],
+                merged.positions[cdt_to_global[&v2] as usize],
+            )
+        }),
+        normal,
+    );
 
     for &(v0, v1, v2) in &cdt_triangles {
         let g0 = cdt_to_global[&v0];
@@ -2584,6 +2757,113 @@ pub(super) fn run_planar_cdt(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::{MAX_CONSTRAINT_INDEX_ENTRIES, MAX_CYLINDER_GRID_POINTS, cylinder_grid_rows};
+
+    /// #2375 review (round 6): an analytic grid held to a triangle allowance
+    /// knows its triangles before it makes them. For every row kind (quads,
+    /// a fan at either or both ends) and one to three rows, the grid meshes
+    /// bit for bit as without an allowance given exactly its triangles, and
+    /// one fewer declines it before anything is made; outside a scope it is
+    /// held to nothing, and two grids in one scope share it.
+    #[test]
+    fn analytic_grid_allowance_is_exact_and_taken_before_the_mesh() {
+        use super::{AnalyticKind, tessellate_analytic, with_triangle_allowance};
+        type Kind = fn() -> AnalyticKind;
+        use remus_math::surfaces::SphericalSurface;
+        use remus_math::vec::Point3;
+        let sphere = SphericalSurface::new(Point3::new(1.0, -2.0, 0.5), 3.0).unwrap();
+        let (u, v) = ((0.0, 5.0), (-1.2, 1.4));
+        let kinds: [(&str, Kind); 4] = [
+            ("quads", || AnalyticKind::General),
+            ("apex", || AnalyticKind::ConeApex),
+            ("top pole", || AnalyticKind::VMaxPole),
+            ("poles", || AnalyticKind::SpherePole),
+        ];
+        for (name, kind) in kinds {
+            for nv in 1..=3 {
+                let free = tessellate_analytic(&sphere, u, v, 7, nv, kind()).unwrap();
+                let triangles = free.mesh.indices.len() / 3;
+                let (held, declined) = with_triangle_allowance(triangles, || {
+                    tessellate_analytic(&sphere, u, v, 7, nv, kind())
+                });
+                let held = held.unwrap();
+                assert!(!declined, "{name}, {nv} rows");
+                assert_eq!(held.mesh.indices, free.mesh.indices);
+                assert_eq!(held.mesh.positions, free.mesh.positions);
+                let (short, declined) = with_triangle_allowance(triangles - 1, || {
+                    tessellate_analytic(&sphere, u, v, 7, nv, kind())
+                });
+                assert!(short.is_err() && declined, "{name}, {nv} rows");
+                let (twice, declined) = with_triangle_allowance(2 * triangles - 1, || {
+                    tessellate_analytic(&sphere, u, v, 7, nv, kind())?;
+                    tessellate_analytic(&sphere, u, v, 7, nv, kind())
+                });
+                assert!(twice.is_err() && declined, "{name}, {nv} rows");
+            }
+        }
+        assert!(tessellate_analytic(&sphere, u, v, 7, 2, AnalyticKind::General).is_ok());
+        // A scope restores the one around it, also once it declined.
+        let (inner, outer_declined) = with_triangle_allowance(100, || {
+            let (_, declined) = with_triangle_allowance(0, || {
+                tessellate_analytic(&sphere, u, v, 7, 2, AnalyticKind::General)
+            });
+            assert!(declined);
+            tessellate_analytic(&sphere, u, v, 7, 2, AnalyticKind::General)
+        });
+        assert!(inner.is_ok() && !outer_declined);
+    }
+
+    /// #2375 review (round 6): a planar face held to a triangle allowance takes
+    /// its outline's samples less two (and two more for each hole) before it
+    /// is triangulated. A cylinder's cap and a block's top bored through by a
+    /// cylinder, at two deflections: given exactly the triangles each meshes
+    /// into they mesh bit for bit as without an allowance, and one fewer
+    /// declines them before they are triangulated.
+    #[test]
+    fn planar_triangle_allowance_is_exact_and_taken_before_the_mesh() {
+        #![allow(clippy::unwrap_used)]
+        use super::with_triangle_allowance;
+        use remus_math::mat::Mat4;
+        use remus_topology::Topology;
+        use remus_topology::face::FaceSurface;
+        let mut topo = Topology::new();
+        let rod = crate::primitives::make_cylinder(&mut topo, 2.0, 5.0).unwrap();
+        let block = crate::primitives::make_box(&mut topo, 10.0, 10.0, 4.0).unwrap();
+        let bore = crate::primitives::make_cylinder(&mut topo, 1.5, 6.0).unwrap();
+        crate::transform::transform_solid(&mut topo, bore, &Mat4::translation(5.0, 5.0, -1.0))
+            .unwrap();
+        let bored = crate::boolean::boolean(&mut topo, crate::boolean::BooleanOp::Cut, block, bore)
+            .unwrap();
+        let mut planes = Vec::new();
+        for solid in [rod, bored] {
+            for face in remus_topology::explorer::solid_faces(&topo, solid).unwrap() {
+                if matches!(
+                    topo.face(face).unwrap().surface(),
+                    FaceSurface::Plane { .. }
+                ) {
+                    planes.push(face);
+                }
+            }
+        }
+        let holed = planes
+            .iter()
+            .filter(|&&f| !topo.face(f).unwrap().inner_wires().is_empty())
+            .count();
+        assert!(planes.len() >= 4 && holed >= 2, "{planes:?}");
+        for &face in &planes {
+            for deflection in [0.1, 0.01] {
+                let mesh = || crate::tessellate::tessellate_with_uvs(&topo, face, deflection);
+                let free = mesh().unwrap();
+                let triangles = free.mesh.indices.len() / 3;
+                let (held, declined) = with_triangle_allowance(triangles, mesh);
+                let held = held.unwrap();
+                assert!(!declined, "{face:?} at {deflection}");
+                assert_eq!(held.mesh.indices, free.mesh.indices);
+                assert_eq!(held.mesh.positions, free.mesh.positions);
+                let (short, declined) = with_triangle_allowance(triangles - 1, mesh);
+                assert!(short.is_err() && declined, "{face:?} at {deflection}");
+            }
+        }
+    }
 
     #[test]
     fn native_apex_rim_requires_one_connected_non_backtracking_full_turn() {
@@ -3213,5 +3493,146 @@ mod polygon_oracle_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod winding_tests {
+    use super::{cdt_triangulate_simple, winding_opposes_normal};
+    use remus_math::vec::{Point3, Vec3};
+
+    /// A face of a mesh-fallback fuse (#2091): a 0.24 × 1.46 rectangle
+    /// 2e3 from the origin, its long sides sampled at seven collinear
+    /// points each, and its stored plane normal. The outline runs with the
+    /// normal (positive Newell area along it).
+    // Coordinates as the fallback wrote them, bit for bit.
+    #[allow(clippy::inconsistent_digit_grouping)]
+    fn thin_far_rectangle() -> (Vec<Point3>, Vec3) {
+        let p = |x, y, z| Point3::new(x, y, z);
+        let outline = vec![
+            p(
+                1001.150_572_995_979_6,
+                -2002.342_846_668_141_9,
+                500.668_975_447_733_94,
+            ),
+            p(
+                1001.150_572_995_979_4,
+                -2002.554_587_595_665,
+                500.978_476_303_325_07,
+            ),
+            p(
+                1001.150_572_995_979_6,
+                -2002.766_328_523_188_1,
+                501.287_977_158_916_25,
+            ),
+            p(
+                1000.961_910_313_256_9,
+                -2002.928_629_520_771,
+                501.176_941_072_439_43,
+            ),
+            p(
+                1000.961_910_313_256_8,
+                -2002.716_888_593_247_9,
+                500.867_440_216_848_3,
+            ),
+            p(
+                1000.961_910_313_256_9,
+                -2002.505_147_665_725,
+                500.557_939_361_257_2,
+            ),
+            p(
+                1000.961_910_313_256_8,
+                -2002.293_406_738_201_4,
+                500.248_438_505_665_94,
+            ),
+            p(
+                1000.961_910_313_256_9,
+                -2002.081_665_810_678_7,
+                499.938_937_650_074_9,
+            ),
+            p(
+                1000.961_910_313_256_8,
+                -2001.869_924_883_155_1,
+                499.629_436_794_483_7,
+            ),
+            p(
+                1000.961_910_313_256_9,
+                -2001.658_183_955_631_8,
+                499.319_935_938_892_5,
+            ),
+            p(
+                1001.150_572_995_979_8,
+                -2001.495_882_958_049_6,
+                499.430_972_025_369_44,
+            ),
+            p(
+                1001.150_572_995_979_4,
+                -2001.707_623_885_572_5,
+                499.740_472_880_960_57,
+            ),
+            p(
+                1001.150_572_995_979_6,
+                -2001.919_364_813_095_6,
+                500.049_973_736_551_75,
+            ),
+            p(
+                1001.150_572_995_979_5,
+                -2002.131_105_740_618_5,
+                500.359_474_592_142_7,
+            ),
+        ];
+        let normal = Vec3::new(
+            0.721_607_020_161_612_6,
+            -0.571_382_241_526_379,
+            -0.390_903_623_060_427_86,
+        );
+        (outline, normal)
+    }
+
+    fn along(points: &[Point3], indices: &[u32], normal: Vec3) -> f64 {
+        indices
+            .chunks_exact(3)
+            .map(|t| {
+                let (a, b, c) = (
+                    points[t[0] as usize],
+                    points[t[1] as usize],
+                    points[t[2] as usize],
+                );
+                (b - a).cross(c - a).dot(normal)
+            })
+            .sum()
+    }
+
+    #[test]
+    fn a_thin_far_face_is_wound_by_its_whole_triangulation() {
+        let (outline, normal) = thin_far_rectangle();
+        let indices = cdt_triangulate_simple(&outline, normal);
+        assert_eq!(indices.len(), 3 * (outline.len() - 2));
+        let total = along(&outline, &indices, normal);
+        // The triangulation runs with the normal, as the outline does: its
+        // whole area says so (twice 0.613).
+        assert!(total > 1.0, "total {total}");
+        assert!(!winding_opposes_normal(
+            indices.chunks_exact(3).map(|t| (
+                outline[t[0] as usize],
+                outline[t[1] as usize],
+                outline[t[2] as usize]
+            )),
+            normal
+        ));
+        // Read alone, the first triangle (a sliver between collinear
+        // samples) says the opposite: the reading that wound the face
+        // backwards.
+        let first = along(&outline, &indices[..3], normal);
+        assert!(first < 0.0, "first triangle {first}");
+    }
+
+    #[test]
+    fn an_empty_triangulation_keeps_its_winding() {
+        assert!(!winding_opposes_normal(
+            std::iter::empty(),
+            Vec3::new(0.0, 0.0, 1.0)
+        ));
     }
 }

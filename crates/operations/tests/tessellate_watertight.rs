@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Mesh-watertightness regression guard for solid tessellation.
 //!
 //! Each primitive's triangle mesh must be a closed 2-manifold: after welding

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Face fixing — wire orientation, small-area removal, duplicate detection.
 //!
 //! The fix sequence:

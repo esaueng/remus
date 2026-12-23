@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Edge curve sampling and parametrization.
 
 use remus_math::vec::{Point3, Vec3};
@@ -473,7 +474,7 @@ fn closed_start_param(
 ///
 /// Returns an error if endpoint lookup fails, stored curved authority is
 /// missing or invalid, or the sampling budget is exceeded.
-pub(super) fn sample_edge(
+pub fn sample_edge(
     topo: &Topology,
     edge: &remus_topology::edge::Edge,
     deflection: f64,
@@ -559,7 +560,7 @@ pub(super) fn sample_edge_with_params(
         EdgeCurve::NurbsCurve(nurbs) => {
             let (t0, t1) = crate::authoritative_edge_domain(edge, "NURBS sampling")?;
             let (u0, u1) = nurbs.domain();
-            let is_subspan = (t0 - u0).abs() > 1e-12 || (t1 - u1).abs() > 1e-12;
+            let is_subspan = nurbs_is_subspan((t0, t1), (u0, u1));
             if !is_subspan && edge.is_closed() {
                 let sp = topo.vertex(edge.start())?.point();
                 let width = u1 - u0;
@@ -589,6 +590,62 @@ pub(super) fn sample_edge_with_params(
     }
 
     Ok((points, params))
+}
+
+/// Whether a trim leaves out part of a curve's knot domain. Knots have no unit,
+/// so a short domain is read in proportion to its own length.
+fn nurbs_is_subspan((t0, t1): (f64, f64), (u0, u1): (f64, f64)) -> bool {
+    let slack = 1e-12 * (u1 - u0).abs().min(1.0);
+    (t0 - u0).abs() > slack || (t1 - u1).abs() > slack
+}
+
+/// Sample a curved edge and evaluate its curve midway between each pair of
+/// sample parameters. The polyline keeps the exact topology vertices at its
+/// ends, while the midpoints follow the curve even when its traversal runs
+/// backward or crosses the seam of a closed NURBS.
+pub fn sample_curved_edge_with_midpoints(
+    topo: &Topology,
+    edge: &remus_topology::edge::Edge,
+    deflection: f64,
+    angular_tol: f64,
+) -> Result<(Vec<Point3>, Vec<Point3>), crate::OperationsError> {
+    use remus_topology::edge::EdgeCurve;
+
+    let (points, params) = sample_edge_with_params(topo, edge, deflection, angular_tol, false)?;
+    let curve = edge.curve();
+    let (anchor, period) = if let EdgeCurve::NurbsCurve(nurbs) = curve {
+        let domain = nurbs.domain();
+        let wraps = edge.is_closed() && !nurbs_is_subspan(edge_param_span(topo, edge)?, domain);
+        (AnchoredNurbsCurve::new(nurbs), wraps.then_some(domain))
+    } else {
+        (None, None)
+    };
+    let start = points[0];
+    let end = points[points.len() - 1];
+    let midpoints = params
+        .windows(2)
+        .map(|pair| {
+            let [Some(a), Some(b)] = pair else {
+                return Err(crate::OperationsError::InvalidInput {
+                    reason: "projection sample lacks an edge parameter".into(),
+                });
+            };
+            let t = if let Some((lo, hi)) = period
+                && b < a
+            {
+                let width = (hi - lo).max(1e-300);
+                let half_step = (hi - a + (b - lo)) * 0.5;
+                lo + (a - lo + half_step).rem_euclid(width)
+            } else {
+                a.midpoint(*b)
+            };
+            Ok(anchor.as_ref().map_or_else(
+                || curve.evaluate_with_endpoints(t, start, end),
+                |anchored| anchored.evaluate(t),
+            ))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((points, midpoints))
 }
 
 /// Sample the authoritative span in edge traversal order, including both vertices.
@@ -641,7 +698,7 @@ pub(super) fn sample_edge_at_count(
             let sp = topo.vertex(edge.start())?.point();
             let (t0, t1) = crate::authoritative_edge_domain(edge, "NURBS sampling")?;
             let (u0, u1) = nurbs.domain();
-            let is_subspan = (t0 - u0).abs() > 1e-12 || (t1 - u1).abs() > 1e-12;
+            let is_subspan = nurbs_is_subspan((t0, t1), (u0, u1));
             let anchored = AnchoredNurbsCurve::new(nurbs);
             let eval = |t: f64| {
                 anchored
@@ -716,6 +773,24 @@ pub(super) fn nurbs_runs_end_to_start(
     let aligned = (p0 - s).length() + (p1 - e).length();
     let flipped = (p0 - e).length() + (p1 - s).length();
     Ok(flipped < aligned)
+}
+
+/// Whether walking `range`, an edge's stored trim, from its first parameter to
+/// its second goes from the edge's end vertex to its start.
+///
+/// A sub-span is stored from the start vertex to the end one, descending where
+/// the curve runs the other way, so it never does. Only a whole knot domain can
+/// lie under traversal-order vertices (see [`nurbs_runs_end_to_start`]).
+pub(super) fn nurbs_trim_runs_backwards(
+    topo: &Topology,
+    edge: &remus_topology::edge::Edge,
+    nurbs: &remus_math::nurbs::curve::NurbsCurve,
+    range: (f64, f64),
+) -> Result<bool, crate::OperationsError> {
+    if nurbs_is_subspan(range, nurbs.domain()) {
+        return Ok(false);
+    }
+    nurbs_runs_end_to_start(topo, edge, nurbs)
 }
 
 /// Sample a wire into a list of 3D positions, skipping consecutive duplicates.
@@ -863,8 +938,6 @@ pub fn sample_wire_positions(
                 // Endpoint-trimmed convention: sample only the edge's own
                 // sub-span of the stored curve (see `sample_edge`).
                 let (u0, u1) = crate::authoritative_edge_domain(edge, "NURBS wire sampling")?;
-                let full = nurbs.domain();
-                let is_subspan = (u0 - full.0).abs() > 1e-12 || (u1 - full.1).abs() > 1e-12;
                 let n_spans = nurbs
                     .control_points()
                     .len()
@@ -892,12 +965,8 @@ pub fn sample_wire_positions(
                     sag_n.max(turn_n)
                 }
                 .clamp(8, 4096);
-                let forward = if is_subspan {
-                    // Sub-spans are already endpoint-ordered start→end.
-                    oe.is_forward()
-                } else {
-                    oe.is_forward() != nurbs_runs_end_to_start(topo, edge, nurbs)?
-                };
+                let forward =
+                    oe.is_forward() != nurbs_trim_runs_backwards(topo, edge, nurbs, (u0, u1))?;
                 #[allow(clippy::cast_precision_loss)]
                 sample_curve_into(
                     &|t| nurbs.evaluate(t),
@@ -937,3 +1006,19 @@ pub fn sample_wire_positions(
 #[cfg(test)]
 #[path = "edge_measure_oracle_tests.rs"]
 mod measure_oracle_tests;
+
+#[cfg(test)]
+mod trim_tests {
+    use super::nurbs_is_subspan;
+
+    /// The same arc with its knots counted in other units keeps its trim.
+    #[test]
+    fn a_trim_is_read_in_proportion_to_its_domain() {
+        for unit in [1e-12, 1.0, 1e6] {
+            let domain = (0.0, unit);
+            assert!(!nurbs_is_subspan(domain, domain));
+            assert!(nurbs_is_subspan((0.25 * unit, unit), domain));
+            assert!(nurbs_is_subspan((unit, 0.25 * unit), domain));
+        }
+    }
+}

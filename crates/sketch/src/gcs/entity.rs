@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Generational arena and geometric entity types for the GCS.
 
 use std::marker::PhantomData;

@@ -167,7 +167,7 @@ body's volume reads 40 548.186 instead of 40 548.363 (see *Accuracy*).
 ## Reproduce
 
 ```sh
-cargo build --profile profiling -p remus --example offset_face_perf
+cargo build --profile profiling -p remus-kernel --example offset_face_perf
 F=crates/io/tests/data/shapr3d_hammer_holder.step
 OFFSET_PERF_MEMOS=3 target/profiling/examples/offset_face_perf $F -6 1045.93
 OFFSET_PERF_ONLY_MOVE=5 target/profiling/examples/offset_face_perf $F -6 1045.93

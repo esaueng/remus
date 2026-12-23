@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use remus_math::mat::Mat4;
@@ -372,6 +373,103 @@ fn transform_direction_unit_z_identity_unchanged() {
     assert!(tol.approx_eq(result.z(), 1.0), "z should remain 1.0");
     assert!(tol.approx_eq(result.x(), 0.0), "x should remain 0.0");
     assert!(tol.approx_eq(result.y(), 0.0), "y should remain 0.0");
+}
+
+#[test]
+fn placed_direction_distinguishes_roundoff_from_a_lost_axis() {
+    let z = Vec3::new(0.0, 0.0, 1.0);
+    let rotation = Mat4::rotation_y(std::f64::consts::FRAC_PI_2);
+    // As in a cross-drilled shaft, the last component rounds to zero
+    // in the two placed points. Keep the exact axial seam in that case.
+    let near = Mat4::translation(-5.0, 0.0, 6.0) * rotation;
+    let axis = transform_direction(&near, z).unwrap();
+    assert_eq!(axis, Vec3::new(1.0, 0.0, 0.0));
+    assert!((axis - linear_direction(&near, z).unwrap()).length() <= f64::EPSILON);
+
+    // The points can also coincide. Their difference then carries no
+    // information about the axis, but the rotation remains well-defined.
+    let far = Mat4::translation(1e18, 1e18, 1e18) * rotation;
+    assert_eq!(
+        far.mul_point(Point3::new(0.0, 0.0, 0.0)),
+        far.mul_point(Point3::new(0.0, 0.0, 1.0))
+    );
+    assert_eq!(
+        transform_direction(&far, z).unwrap(),
+        linear_direction(&rotation, z).unwrap()
+    );
+}
+
+/// A direction that loses precision uses the linear part: a translation 5e4
+/// out changes nothing, bit for bit. Subtracting two translated points
+/// rounded the axis at the translation's magnitude, so a placed cylinder's
+/// axis leaned about 1e-12 off its own cap planes and a cap-plane section
+/// of it came out as an ellipse (far cone x cylinder booleans drifted).
+#[test]
+fn transform_direction_ignores_translation() {
+    let x = [
+        0.167_937_674_699_637_38,
+        0.963_364_237_015_073_9,
+        0.209_108_307_479_266_31,
+    ];
+    let y = [
+        0.954_556_726_665_924_5,
+        -0.211_893_286_690_612_25,
+        0.209_577_409_642_084_02,
+    ];
+    let z = [
+        0.246_208_027_881_534_7,
+        0.164_409_798_661_195_12,
+        -0.955_170_678_523_409_8,
+    ];
+    let placed = |o: [f64; 3]| {
+        Mat4([
+            [x[0], y[0], z[0], o[0]],
+            [x[1], y[1], z[1], o[1]],
+            [x[2], y[2], z[2], o[2]],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+    };
+    let far = placed([
+        13_246.554_629_274_38,
+        -3_944.860_024_690_967_7,
+        -55_908.839_291_808_545,
+    ]);
+    let near = placed([0.0; 3]);
+    for dir in [
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.3, -0.4, 0.5),
+    ] {
+        let a = super::transform_direction(&far, dir).unwrap();
+        let b = super::transform_direction(&near, dir).unwrap();
+        assert_eq!(
+            (a.x().to_bits(), a.y().to_bits(), a.z().to_bits()),
+            (b.x().to_bits(), b.y().to_bits(), b.z().to_bits()),
+            "direction {dir:?} moved by the translation"
+        );
+    }
+
+    // The placed cylinder's axis is square to its cap planes.
+    let mut topo = Topology::new();
+    let solid = crate::primitives::make_cylinder(&mut topo, 6.5, 12.0).unwrap();
+    transform_solid(&mut topo, solid, &far).unwrap();
+    let mut axis = None;
+    let mut normals = Vec::new();
+    for fid in remus_topology::explorer::solid_faces(&topo, solid).unwrap() {
+        match topo.face(fid).unwrap().surface() {
+            FaceSurface::Cylinder(c) => axis = Some(c.axis()),
+            FaceSurface::Plane { normal, .. } => normals.push(*normal),
+            _ => {}
+        }
+    }
+    let axis = axis.unwrap();
+    assert_eq!(normals.len(), 2);
+    for n in normals {
+        assert!(
+            axis.cross(n).length() <= 4.0 * f64::EPSILON,
+            "cap normal {n:?} leans off the axis {axis:?}"
+        );
+    }
 }
 
 /// Revolving a face produces NURBS surfaces; translating the result

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Geometry type conversion (e.g. analytic curves/surfaces to NURBS and back).
 //!
 //! # Modules

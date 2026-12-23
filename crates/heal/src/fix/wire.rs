@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Wire fixing — reorder, close gaps, remove degenerate/small edges.
 //!
 //! The fix sequence follows a standard wire-repair pipeline:

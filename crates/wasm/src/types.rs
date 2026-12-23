@@ -1,8 +1,10 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Typed result structs for structured WASM returns.
 //!
 //! Types annotated with `Tsify` automatically generate TypeScript definitions
 //! and can be serialized via `serde-wasm-bindgen` for zero-copy JS interop.
 
+use crate::helpers::TryCollectVec;
 use std::collections::HashSet;
 
 use remus_math::compact_sort::CompactSort;
@@ -381,7 +383,7 @@ impl FaceEvolutionPayloadV1 {
                     .iter()
                     .copied()
                     .map(index_to_u32)
-                    .collect::<Result<Vec<_>, _>>()?,
+                    .try_collect_vec()?,
             );
             let mut unresolved_results: Vec<UnresolvedEvolutionResultV1> = map
                 .unresolved

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Entity handle resolution and ID conversion helpers.
 //!
 //! The `resolve_*` methods convert raw `u32` handles from JavaScript
@@ -6,7 +7,7 @@
 
 #![allow(clippy::missing_errors_doc)]
 
-use crate::error::WasmError;
+use crate::error::{StructuredWasmError, WasmError};
 use crate::kernel::RemusKernel;
 
 // ── resolve_* methods ─────────────────────────────────────────────
@@ -94,6 +95,69 @@ impl RemusKernel {
                 index,
             })
     }
+}
+
+// ── Structured and plural resolution ──────────────────────────────
+
+/// One out-of-line resolver per handle kind for the structured (batch and
+/// detailed) bindings. Each returns exactly the error
+/// `StructuredWasmError::from(resolve_*(handle).unwrap_err())` would, but
+/// the hundreds of call sites no longer each carry a full-width
+/// [`WasmError`] result and its conversion.
+macro_rules! structured_resolvers {
+    ($($one:ident => $resolve:ident -> $id:ty;)*) => {
+        impl RemusKernel {
+            $(
+                #[inline(never)]
+                pub(crate) fn $one(&self, handle: u32) -> Result<$id, StructuredWasmError> {
+                    self.$resolve(handle).map_err(StructuredWasmError::from)
+                }
+            )*
+        }
+    };
+}
+
+structured_resolvers! {
+    resolve_face_structured => resolve_face -> remus_topology::face::FaceId;
+    resolve_vertex_structured => resolve_vertex -> remus_topology::vertex::VertexId;
+    resolve_edge_structured => resolve_edge -> remus_topology::edge::EdgeId;
+    resolve_solid_structured => resolve_solid -> remus_topology::solid::SolidId;
+    resolve_wire_structured => resolve_wire -> remus_topology::wire::WireId;
+    resolve_shell_structured => resolve_shell -> remus_topology::shell::ShellId;
+    resolve_compound_structured => resolve_compound -> remus_topology::compound::CompoundId;
+}
+
+/// Resolve every handle of one kind in order, out of line: the first
+/// invalid handle is the error, as with a `collect` of the single resolver.
+macro_rules! plural_resolvers {
+    ($($many:ident => $resolve:ident -> $id:ty, $error:ty;)*) => {
+        impl RemusKernel {
+            $(
+                #[inline(never)]
+                pub(crate) fn $many(&self, handles: &[u32]) -> Result<Vec<$id>, $error> {
+                    let mut ids = Vec::with_capacity(handles.len());
+                    for &handle in handles {
+                        ids.push(self.$resolve(handle)?);
+                    }
+                    Ok(ids)
+                }
+            )*
+        }
+    };
+}
+
+plural_resolvers! {
+    resolve_faces => resolve_face -> remus_topology::face::FaceId, WasmError;
+    resolve_edges => resolve_edge -> remus_topology::edge::EdgeId, WasmError;
+    resolve_solids => resolve_solid -> remus_topology::solid::SolidId, WasmError;
+    resolve_wires => resolve_wire -> remus_topology::wire::WireId, WasmError;
+    resolve_shells => resolve_shell -> remus_topology::shell::ShellId, WasmError;
+    resolve_faces_structured => resolve_face_structured
+        -> remus_topology::face::FaceId, StructuredWasmError;
+    resolve_edges_structured => resolve_edge_structured
+        -> remus_topology::edge::EdgeId, StructuredWasmError;
+    resolve_solids_structured => resolve_solid_structured
+        -> remus_topology::solid::SolidId, StructuredWasmError;
 }
 
 // ── ID-to-u32 converters ──────────────────────────────────────────

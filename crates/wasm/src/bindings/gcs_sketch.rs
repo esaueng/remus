@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Typed 2D constraint-sketch bindings over the GCS entity API.
 //!
 //! Unlike the legacy `sketch*` bindings (point-index based, system rebuilt on

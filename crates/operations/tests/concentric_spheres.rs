@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Concentric-sphere scenarios for boolean robustness.
 //!
 //! Sphere same-domain requires matching center and radius; the SD
@@ -259,4 +260,108 @@ fn spheres_sub_tolerance_shifted_fuse() {
     let expected = sphere_volume(1.0);
     let got = vol(&topo, r);
     assert!(approx_eq(got, expected, 0.05));
+}
+
+/// The cone of chords through the common circle can read negative even
+/// for the outer shell. A translated lens also defeats a flux estimate
+/// over the patches' longitude/latitude boxes.
+#[test]
+fn unequal_sphere_caps_keep_their_material_in_both_orders() {
+    use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
+    use remus_math::vec::Point3;
+    use remus_operations::measure::mass_properties;
+    use std::collections::BTreeMap;
+
+    for (r, s, d) in [
+        (
+            8.269_211_969_280_01_f64,
+            5.806_485_995_280_002_f64,
+            7.932_163_809_019_979_f64,
+        ),
+        // Nearly externally tangent, then nearly internally tangent.
+        (
+            8.473_578_331_402_852,
+            4.454_027_123_624_663,
+            12.927_601_001_000_39,
+        ),
+        (
+            4.005_890_519_521_733,
+            6.201_967_021_747_942,
+            2.196_080_508_116_728_5,
+        ),
+    ] {
+        let lens = PI * (r + s - d).powi(2) * (d * d + 2.0 * d * (r + s) - 3.0 * (r - s).powi(2))
+            / (12.0 * d);
+        for placement in [
+            Mat4::identity(),
+            Mat4::translation(31.0, 43.0, 37.0) * Mat4::rotation_z(0.72) * Mat4::rotation_y(-0.82),
+        ] {
+            let mut base = Topology::new();
+            let a = sphere_at(&mut base, 0.0, 0.0, 0.0, r);
+            let b = sphere_at(&mut base, d, 0.0, 0.0, s);
+            for solid in [a, b] {
+                transform_solid(&mut base, solid, &placement).unwrap();
+            }
+            for (left, right, radius) in [(a, b, r), (b, a, s)] {
+                for (op, expected) in [
+                    (BooleanOp::Cut, sphere_volume(radius) - lens),
+                    (BooleanOp::Intersect, lens),
+                    (BooleanOp::Fuse, sphere_volume(r) + sphere_volume(s) - lens),
+                ] {
+                    let mut topo = base.clone();
+                    let solid = boolean(&mut topo, op, left, right).expect("exact spherical caps");
+                    let report = remus_operations::validate::validate_solid(&topo, solid).unwrap();
+                    assert!(report.is_valid(), "{op:?} {report:?}");
+                    let mass = mass_properties(&topo, solid).unwrap().mass;
+                    assert!(
+                        mass > 0.0 && (mass - expected).abs() < 1e-8_f64.min(expected * 1e-3),
+                        "{op:?} {mass} vs {expected}"
+                    );
+
+                    let mut uses = BTreeMap::new();
+                    for id in solid_faces(&topo, solid).unwrap() {
+                        let face = topo.face(id).unwrap();
+                        assert!(matches!(face.surface(), FaceSurface::Sphere(_)));
+                        assert!(face.inner_wires().is_empty());
+                        for oe in topo.wire(face.outer_wire()).unwrap().edges() {
+                            uses.entry(oe.edge().index())
+                                .or_insert_with(Vec::new)
+                                .push(oe.is_forward() != face.is_reversed());
+                        }
+                    }
+                    assert!(!uses.is_empty());
+                    assert!(uses.values().all(|u| u.len() == 2 && u[0] != u[1]));
+
+                    // Successive intervals along the line of centres.
+                    for (x, in_a, in_b) in [
+                        ((-r + d - s) * 0.5, true, false),
+                        ((r + d - s) * 0.5, true, true),
+                        ((r + d + s) * 0.5, false, true),
+                        (d + s + 1.0, false, false),
+                    ] {
+                        let inside = match op {
+                            BooleanOp::Cut if left == a => in_a && !in_b,
+                            BooleanOp::Cut => in_b && !in_a,
+                            BooleanOp::Intersect => in_a && in_b,
+                            BooleanOp::Fuse => in_a || in_b,
+                        };
+                        let point = placement.mul_point(Point3::new(x, 0.0, 0.0));
+                        let options = ClassifyOptions {
+                            tolerance: 1e-7,
+                            ..Default::default()
+                        };
+                        assert_eq!(
+                            classify_point(&topo, solid, point, &options).unwrap(),
+                            if inside {
+                                PointClassification::Inside
+                            } else {
+                                PointClassification::Outside
+                            },
+                            "{op:?} at {point:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Closed-form point-to-surface distance for analytic surfaces.
 //!
 //! These are thin wrappers around `remus_geometry::extrema` that extract
@@ -14,6 +15,7 @@ use remus_topology::Topology;
 use remus_topology::edge::EdgeCurve;
 use remus_topology::face::FaceSurface;
 use remus_topology::solid::SolidId;
+use remus_topology::sphere_trim::circular_sphere_equator_partition;
 
 use super::DistanceResult;
 use crate::CheckError;
@@ -21,8 +23,11 @@ use crate::CheckError;
 /// Qualify the native two-hemisphere representation as a complete sphere.
 /// Cropped spherical faces, holes, extra shells and incomplete ring traversals
 /// do not authorize a whole-carrier extremum.
+///
+/// # Errors
+/// Returns a topology error when a referenced entity cannot be resolved.
 #[allow(clippy::cast_precision_loss, clippy::float_cmp, clippy::too_many_lines)]
-pub(super) fn complete_sphere(
+pub fn complete_sphere(
     topo: &Topology,
     solid_id: SolidId,
 ) -> Result<Option<SphericalSurface>, CheckError> {
@@ -30,7 +35,23 @@ pub(super) fn complete_sphere(
     if !solid.inner_shells().is_empty() {
         return Ok(None);
     }
-    let shell = topo.shell(solid.outer_shell())?;
+    complete_sphere_shell(topo, solid.outer_shell())
+}
+
+/// Qualify one shell as the native two-hemisphere representation of a
+/// complete sphere, as [`complete_sphere`] does for a solid's only shell.
+///
+/// Says nothing of the faces' orientation: a cavity's sphere qualifies as a
+/// ball's does.
+///
+/// # Errors
+/// Returns a topology error when a referenced entity cannot be resolved.
+#[allow(clippy::float_cmp)]
+pub fn complete_sphere_shell(
+    topo: &Topology,
+    shell_id: remus_topology::shell::ShellId,
+) -> Result<Option<SphericalSurface>, CheckError> {
+    let shell = topo.shell(shell_id)?;
     let [north_id, south_id] = shell.faces() else {
         return Ok(None);
     };
@@ -139,118 +160,6 @@ pub(super) fn native_sphere_equator(
         a.z_axis(),
         a.radius(),
     )?))
-}
-
-/// Certify the new native Circle partition without broadening the legacy
-/// polygonal seam rule. Shared frames and directed native intervals, rather
-/// than just their endpoint polygon, prove coverage of the actual equator.
-#[allow(clippy::cast_precision_loss, clippy::float_cmp, clippy::too_many_lines)]
-fn circular_sphere_equator_partition(
-    topo: &Topology,
-    sphere: &remus_math::surfaces::SphericalSurface,
-    edges: &[remus_topology::wire::OrientedEdge],
-    roundoff: f64,
-) -> bool {
-    use std::f64::consts::{FRAC_PI_2, TAU};
-    let Some(first) = edges.first().and_then(|oe| topo.edge(oe.edge()).ok()) else {
-        return false;
-    };
-    let EdgeCurve::Circle(reference) = first.curve() else {
-        return false;
-    };
-    let angular_roundoff = 128.0 * f64::EPSILON;
-    let (u, v, normal) = (reference.u_axis(), reference.v_axis(), reference.normal());
-    if !reference.radius().is_finite()
-        || !sphere.radius().is_finite()
-        || !roundoff.is_finite()
-        || reference.radius() <= 0.0
-        || sphere.radius() <= 0.0
-        || ![u, v, normal, sphere.z_axis()]
-            .iter()
-            .all(|axis| axis.0.iter().all(|value| value.is_finite()))
-        || !reference.center().0.iter().all(|value| value.is_finite())
-        || reference.center() != sphere.center()
-        || (reference.radius() - sphere.radius()).abs() > angular_roundoff * sphere.radius()
-        || (u.length_squared() - 1.0).abs() > angular_roundoff
-        || (v.length_squared() - 1.0).abs() > angular_roundoff
-        || (normal.length_squared() - 1.0).abs() > angular_roundoff
-        || u.dot(v).abs() > angular_roundoff
-        || (u.cross(v) - normal).length() > angular_roundoff
-        // Reuse the parent's physical equator allowance: the sphere and
-        // circle frame writers can accrue different transform roundoff.
-        || normal.cross(sphere.z_axis()).length() * sphere.radius() > roundoff
-    {
-        return false;
-    }
-    let near = |a: Point3, b: Point3| {
-        let offset = a - b;
-        let distance = offset.x().hypot(offset.y()).hypot(offset.z());
-        distance.is_finite() && distance <= roundoff
-    };
-    let mut turn = 0.0_f64;
-    let mut sign = 0.0_f64;
-    for (index, oriented) in edges.iter().enumerate() {
-        let (Ok(edge), Ok(next)) = (
-            topo.edge(oriented.edge()),
-            topo.edge(edges[(index + 1) % edges.len()].edge()),
-        ) else {
-            return false;
-        };
-        let EdgeCurve::Circle(circle) = edge.curve() else {
-            return false;
-        };
-        if circle.center() != reference.center()
-            || circle.radius().to_bits() != reference.radius().to_bits()
-            || circle.normal() != normal
-            || circle.u_axis() != u
-            || circle.v_axis() != v
-            || oriented.oriented_end(edge) != edges[(index + 1) % edges.len()].oriented_start(next)
-        {
-            return false;
-        }
-        let (Ok((a, b)), Ok((next_a, next_b))) = (edge.strict_domain(), next.strict_domain())
-        else {
-            return false;
-        };
-        let (start, end) = if oriented.is_forward() {
-            (a, b)
-        } else {
-            (b, a)
-        };
-        let next_start = if edges[(index + 1) % edges.len()].is_forward() {
-            next_a
-        } else {
-            next_b
-        };
-        let delta = end - start;
-        if start.abs() > 64.0 * TAU
-            || end.abs() > 64.0 * TAU
-            || !delta.is_finite()
-            || delta.abs() <= f64::EPSILON
-            || delta.abs() > FRAC_PI_2 + angular_roundoff
-            || (sign != 0.0 && delta.signum() != sign)
-        {
-            return false;
-        }
-        let (Ok(start_vertex), Ok(end_vertex)) = (
-            topo.vertex(oriented.oriented_start(edge)),
-            topo.vertex(oriented.oriented_end(edge)),
-        ) else {
-            return false;
-        };
-        if !near(circle.evaluate(start), start_vertex.point())
-            || !near(circle.evaluate(end), end_vertex.point())
-        {
-            return false;
-        }
-        let gap = (end - next_start).rem_euclid(TAU);
-        if gap.min(TAU - gap) > angular_roundoff * TAU {
-            return false;
-        }
-        sign = delta.signum();
-        turn += delta;
-    }
-    (turn.abs() - TAU).abs() <= angular_roundoff * TAU * edges.len() as f64
 }
 
 /// Global boundary extrema of two complete spheres, including nested and

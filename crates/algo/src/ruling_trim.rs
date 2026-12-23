@@ -322,6 +322,159 @@ impl RulingTrim {
         Some(levels.iter().filter(|&&level| level < v).count() % 2 == 1)
     }
 
+    /// Whether the chart point `(u, v)` lies on one of the face's boundary
+    /// arcs: an arc at a level within `band` plus the margin of `v` covers
+    /// `u`. `None` within `band` plus the margin of a ruling edge or an arc
+    /// end, or where the ruling at `u` crosses the boundary an odd number of
+    /// times.
+    #[must_use]
+    pub fn on_arc(&self, (u, v): (f64, f64), band: f64) -> Option<bool> {
+        let levels = self.crossings(u, band)?;
+        Some(
+            levels
+                .iter()
+                .any(|&level| (level - v).abs() <= band + self.margin),
+        )
+    }
+
+    /// Whether the stretch of level `v` running from chart angle `from` with
+    /// `u` through `sweep`, from one boundary of the face to another, lies
+    /// off the face.
+    ///
+    /// Along a level the reading only changes at a ruling edge or an arc
+    /// end (the stops), so it is constant across each gap between them. The
+    /// stretch is off when each of its ends lies on a stop past which the
+    /// face resumes at this level (the gap beyond decided on) and the middle
+    /// of every gap along it is decided off by [`Self::contains`]. Only stops within the
+    /// margin (the face's stated tolerances and the reading's rounding, as
+    /// an angle, the chord it spans) of each other, or of the stretch's
+    /// ends, are one point, and only while their whole chain lies within the
+    /// margin: a wider gap is read whatever its width, so a sliver of the
+    /// face narrower than `band` beside an end or between two stops, which
+    /// [`Self::contains`] cannot decide, makes the stretch undecided rather
+    /// than off. A stop between two gaps off the face carries no material at
+    /// this level either: a ruling used once has the face on one side, one
+    /// used once each way on both, and an arc's end lies off the level.
+    /// A stretch ending off the face but not where the face resumes (on no
+    /// stop, or on one at another level) ends on some other curve there
+    /// (another section crossing the level), which this reading says
+    /// nothing of; it is left undecided, so a caller dropping the stretch
+    /// never leaves that curve hanging.
+    /// `false` when the stretch is no wider than twice `band` plus the margin
+    /// (as an angle) or makes a whole turn, the face is not decided to
+    /// resume past either end, or a gap is not decided off.
+    #[must_use]
+    pub fn level_stretch_off(&self, from: f64, sweep: f64, v: f64, band: f64) -> bool {
+        let chord_angle = |length: f64| 2.0 * (length / (2.0 * self.radius)).min(1.0).asin();
+        let slack = chord_angle(band + self.margin);
+        let merge = chord_angle(self.margin);
+        if !(slack.is_finite() && merge.is_finite() && sweep > 2.0 * slack && sweep < TAU) {
+            return false;
+        }
+        let arc_ends = self
+            .arcs
+            .iter()
+            .filter(|arc| arc.sweep < TAU)
+            .flat_map(|arc| [arc.start, arc.end]);
+        // Each stop's angle along the stretch.
+        let along: Vec<f64> = self
+            .rulings
+            .iter()
+            .copied()
+            .chain(arc_ends)
+            .map(|stop| wrap(stop - from))
+            .collect();
+        // Both ends on the face's boundary at this level: on a stop, with
+        // the face resuming past it (a stop at another level, such as an
+        // arc end below the stretch, has no face beside it here).
+        if !(self.face_resumes_past(&along, sweep, 1.0, from, v, band, merge)
+            && self.face_resumes_past(&along, 0.0, -1.0, from, v, band, merge))
+        {
+            return false;
+        }
+        // Those past its end (before its start) are left out.
+        let mut stops: Vec<f64> = along
+            .into_iter()
+            .filter(|&a| a <= sweep)
+            .chain([0.0, sweep])
+            .collect();
+        stops.compact_sort_unstable_by(f64::total_cmp);
+        // Stops chained within `merge` of each other are one point only
+        // while the whole chain is: a longer chain (stops staggered across
+        // the stretch, from boundaries at other levels) hides what lies
+        // between them, so it leaves the stretch undecided.
+        let mut chain_start = 0.0;
+        let mut read = 0usize;
+        for pair in stops.windows(2) {
+            if pair[1] - pair[0] <= merge {
+                if pair[1] - chain_start > merge {
+                    return false;
+                }
+                continue;
+            }
+            if self.contains((wrap(from + 0.5 * (pair[0] + pair[1])), v), band) != Some(false) {
+                return false;
+            }
+            read += 1;
+            chain_start = pair[1];
+        }
+        read > 0
+    }
+
+    /// Whether the end of a stretch at `at` along it (stops `along`, angles
+    /// from `from`) lies on a stop whose gap on the far side, read away from
+    /// the stretch (`outward` `+1` past its end, `-1` before its start), is
+    /// decided on the face at level `v`. Stops chained within `merge` of
+    /// each other through the end, on both its sides, are one point while
+    /// the whole chain is; a longer chain, or an end on no stop, is not
+    /// read.
+    #[allow(clippy::too_many_arguments)]
+    fn face_resumes_past(
+        &self,
+        along: &[f64],
+        at: f64,
+        outward: f64,
+        from: f64,
+        v: f64,
+        band: f64,
+        merge: f64,
+    ) -> bool {
+        // Each stop's distance past the end, away from the stretch, and
+        // behind it, into the stretch.
+        let mut past: Vec<f64> = along.iter().map(|&a| wrap(outward * (a - at))).collect();
+        past.compact_sort_unstable_by(f64::total_cmp);
+        let mut behind: Vec<f64> = past.iter().map(|&d| TAU - d).collect();
+        behind.compact_sort_unstable_by(f64::total_cmp);
+        // The chain of stops through the end, both ways: it is one point
+        // only while its whole width is within `merge`, inside the stretch
+        // as well as past it.
+        let mut inner = None;
+        for &w in behind.iter().take_while(|&&w| w <= merge) {
+            if w - inner.unwrap_or(0.0) > merge {
+                break;
+            }
+            inner = Some(w);
+        }
+        let mut edge = None;
+        for &d in &past {
+            if d - edge.unwrap_or(0.0) <= merge {
+                edge = Some(d);
+                continue;
+            }
+            // No stop at the end, or a chain wider than `merge`.
+            if inner.is_none() && edge.is_none() {
+                return false;
+            }
+            let outer = edge.unwrap_or(0.0);
+            if inner.unwrap_or(0.0) + outer > merge {
+                return false;
+            }
+            let probe = at + outward * 0.5 * (outer + d);
+            return self.contains((wrap(from + probe), v), band) == Some(true);
+        }
+        false
+    }
+
     /// A point on the face, decided by [`Self::contains`] at `band`: on the
     /// ruling midway across a gap between ruling edges and arc ends, at the
     /// middle of the longest stretch of the face along it. The gaps are
@@ -767,5 +920,59 @@ pub mod tests {
         assert_eq!(slit.contains((1.0, 6.0), 1e-9), Some(true));
         assert_eq!(slit.contains((1.0, 4.0), 1e-9), None);
         assert_eq!(slit.contains((0.5, 6.0), 1e-9), None);
+    }
+
+    /// Stops staggered across a stretch, each within the margin of the next
+    /// (slits at another level, every end a stop) but the chain far wider
+    /// than it: no gap is wide enough to read, and the wall the stretch runs
+    /// along is not read as off it (#2533 re-check).
+    #[test]
+    fn stops_staggered_across_a_stretch_leave_it_undecided() {
+        let step = 2.5e-7;
+        let mut arcs = vec![(0.0, TAU, 0.0), (0.0, TAU, 10.0)];
+        for k in 0..8 {
+            let start = 2.0 + 2.0 * step * f64::from(k);
+            arcs.push((start, step, 2.0));
+            arcs.push((start, step, 2.0));
+        }
+        let mut wall = trim(&arcs, &[]);
+        wall.margin = 1e-6;
+        let merge = 2.0 * (wall.margin / (2.0 * wall.radius)).asin();
+        assert!(step < merge);
+        // The level the stretch runs along is the wall's (read clear of the
+        // stops, which it cannot be within their band).
+        assert_eq!(wall.contains((3.0, 8.0), 1e-9), Some(true));
+        assert_eq!(wall.contains((2.0 + 8.0 * step, 8.0), 1e-9), None);
+        assert!(!wall.level_stretch_off(2.0, 16.0 * step, 8.0, 1e-9));
+        assert!(!wall.level_stretch_off(2.0 - 4.0 * step, 24.0 * step, 8.0, 1e-9));
+    }
+
+    /// A stretch ending a hair past the notch's side, with arc ends at
+    /// another level just inside and just past its end: each stop within
+    /// the margin of the next, but the chain through the end wider than it,
+    /// so the sliver of wall between the side and the end is not hidden
+    /// (#2533 re-check). Read from side to side before those arc ends are
+    /// added, the stretch is off.
+    #[test]
+    fn a_chain_through_a_stretch_end_counts_its_inner_stops() {
+        let mut wall = trim(
+            &[
+                (0.5, 5.5, 0.0),
+                (0.5, 1.5, 10.0),
+                (3.0, 3.0, 10.0),
+                (2.0, 1.0, 6.0),
+            ],
+            &[0.5, 6.0, 2.0, 3.0],
+        );
+        wall.margin = 1e-6;
+        let merge = 2.0 * (wall.margin / (2.0 * wall.radius)).asin();
+        assert!(wall.level_stretch_off(2.0, 1.0, 8.0, 1e-9));
+        wall.arcs.push(Arc {
+            start: 3.0 + 0.5 * merge,
+            end: 3.0 + 1.5 * merge,
+            sweep: merge,
+            v: 2.0,
+        });
+        assert!(!wall.level_stretch_off(2.0, 1.0 + 0.75 * merge, 8.0, 1e-9));
     }
 }

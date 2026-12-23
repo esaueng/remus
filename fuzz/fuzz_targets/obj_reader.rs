@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! OBJ parsing, then the `import_mesh` step every OBJ import ends in.
 
 #![no_main]

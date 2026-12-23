@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Face splitting via 2D wire construction.
 //!
 //! For each face, collects boundary edges and section edges, converts
@@ -22,6 +23,9 @@ mod chart_certificate;
 mod closed_form_split_tests;
 #[cfg(test)]
 mod closed_loops_separation_tests;
+#[cfg(test)]
+mod cone_apex_cap_tests;
+mod cone_rulings;
 mod containment;
 mod conversion;
 mod edge_splitting;
@@ -37,6 +41,8 @@ mod rim_chain_oracle_tests;
 mod sampling;
 #[cfg(test)]
 mod section_clearance_tests;
+#[cfg(test)]
+mod sphere_loops_separation_tests;
 // Shadow differential of the legacy emitters against the arrangement
 // adapters (O2.3d step 0). Measures only; absent from normal builds.
 #[cfg(any(test, feature = "perf-counters"))]
@@ -47,7 +53,7 @@ pub(in crate::builder) use special_cases::cylinder_cone_remainder_interior;
 
 pub use conversion::collect_wire_points;
 
-use remus_math::compact_sort::CompactSort;
+use remus_math::compact_sort::{CollectBTreeSet, CompactSort};
 use remus_math::context::OperationContext;
 use remus_math::det_hash::{DetHashMap, DetHashSet};
 use remus_math::vec::{Point2, Point3, Vec3};
@@ -61,7 +67,9 @@ use super::pcurve_compute::{
 };
 use super::plane_frame::PlaneFrame;
 use super::split_types::{OrientedPCurveEdge, SectionEdge, SplitSubFace, SurfaceInfo};
-use super::wire_builder::{build_wire_loops, build_wire_loops_dcel, build_wire_loops_with_winding};
+use super::wire_builder::{
+    WireMetric, build_wire_loops, build_wire_loops_dcel, build_wire_loops_with_winding,
+};
 
 thread_local! {
     /// Set while [`split_face_2d`] retries a planar face whose established
@@ -89,7 +97,8 @@ use sampling::{sample_wire_loop_uv, sample_wire_loop_uv_periodic, sample_wire_lo
 use special_cases::{
     split_closed_torus_into_bands, split_converted_wall_into_bands, split_face_with_internal_loops,
     split_noseam_face_direct, split_periodic_face_into_bands, split_periodic_face_into_sectors,
-    split_torus_band_by_arrangement, try_split_crossing_plane_face, try_split_disk_by_chords,
+    split_torus_band_by_arrangement, split_torus_meridian_bands, try_split_crossing_plane_face,
+    try_split_disk_by_chords,
 };
 
 /// Number of probe points (plus one for the closing sample) walked along a
@@ -122,6 +131,34 @@ fn boundary_weld_band(edges: &[OrientedPCurveEdge], linear: f64) -> f64 {
     )
     .map_or(0.0, |bounds| (bounds.max - bounds.min).length());
     local_weld_band(linear, extent)
+}
+
+/// A chord anchored at a rim corner must retain its other exact split
+/// on the arc. Use the input endpoints: snapping the first of two near
+/// misses must not turn it into evidence for keeping the second.
+fn anchored_rim_split(
+    boundary: &[OrientedPCurveEdge],
+    sections: &[SectionEdge],
+    start: bool,
+) -> bool {
+    let [chord] = sections else {
+        return false;
+    };
+    if !matches!(chord.curve_3d, EdgeCurve::Line) {
+        return false;
+    }
+    let corner = if start { chord.end } else { chord.start };
+    let incident = |e: &OrientedPCurveEdge, x: Point3| {
+        (x - e.start_3d).length() <= 1e-12 || (x - e.end_3d).length() <= 1e-12
+    };
+    boundary
+        .iter()
+        .any(|e| matches!(e.curve_3d, EdgeCurve::Line) && incident(e, corner))
+        && [chord.start, chord.end].iter().all(|&x| {
+            boundary
+                .iter()
+                .any(|e| matches!(e.curve_3d, EdgeCurve::Circle(_)) && incident(e, x))
+        })
 }
 
 /// Parameter `t` in `(0,1)` along segment `a0->a1` where it crosses segment
@@ -199,7 +236,11 @@ fn split_sections_at_t_junctions(
                 (-1..=1).any(|dy| {
                     (-1..=1).any(|dz| {
                         fine_grid
-                            .get(&(cx + dx, cy + dy, cz + dz))
+                            .get(&(
+                                cx.saturating_add(dx),
+                                cy.saturating_add(dy),
+                                cz.saturating_add(dz),
+                            ))
                             .is_some_and(|pts| pts.iter().any(|q| (*q - p).length() < tol))
                     })
                 })
@@ -2719,6 +2760,198 @@ fn winding_section_chains(
     (!chains.is_empty()).then_some(chains)
 }
 
+/// The closed chains the sections form among themselves (see
+/// [`sections_form_closed_chains`]): the connected groups of sections that
+/// share endpoints, as section indices. `None` when they do not all close,
+/// and when an end lies where its key at `tol` is not exact: past `2⁵⁰`
+/// tolerances from the origin a coordinate's quotient loses its units, and
+/// past `i64::MAX` the cast saturates, so two ends 4 apart near x = 1e12
+/// share a key at a tolerance of 1e-7 (re-check of remus#2322).
+fn closed_section_chains(sections: &[SectionEdge], tol: f64) -> Option<Vec<Vec<usize>>> {
+    // Union-find over the sections, joined through their shared endpoints.
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let limit = tol.max(1e-12) * 2.0_f64.powi(50);
+    if !sections.iter().all(|s| {
+        [s.start, s.end]
+            .into_iter()
+            .all(|p| p.x().abs() < limit && p.y().abs() < limit && p.z().abs() < limit)
+    }) {
+        return None;
+    }
+    if !sections_form_closed_chains(sections, tol) {
+        return None;
+    }
+    let qscale = 1.0 / tol.max(1e-12);
+    let q3 = |p: Point3| -> (i64, i64, i64) {
+        (
+            (p.x() * qscale).round() as i64,
+            (p.y() * qscale).round() as i64,
+            (p.z() * qscale).round() as i64,
+        )
+    };
+    let mut parent: Vec<usize> = (0..sections.len()).collect();
+    let mut owner: DetHashMap<(i64, i64, i64), usize> = DetHashMap::default();
+    for (i, s) in sections.iter().enumerate() {
+        for key in [q3(s.start), q3(s.end)] {
+            if let Some(&j) = owner.get(&key) {
+                let (a, b) = (root(&mut parent, i), root(&mut parent, j));
+                parent[a] = b;
+            } else {
+                owner.insert(key, i);
+            }
+        }
+    }
+    let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
+    for i in 0..sections.len() {
+        let r = root(&mut parent, i);
+        match groups.iter_mut().find(|(root, _)| *root == r) {
+            Some((_, members)) => members.push(i),
+            None => groups.push((r, vec![i])),
+        }
+    }
+    Some(groups.into_iter().map(|(_, members)| members).collect())
+}
+
+/// Whether the closed loops `loops` (section indices) on a sphere face lie in
+/// pairwise disjoint caps, each under a quarter turn across, so that each
+/// bounds a cap of its own and none lies inside another.
+///
+/// Conservative and exact for circle arcs: a loop's cap is centred on the
+/// mean direction of its arc ends and reaches the farthest of its arc ends
+/// and, on each arc, the arc's farthest point from that direction (where
+/// `(p − o) · a` is least: `t = atan2(v·a, u·a) + π` for `p(t) = c + ρ(u cos
+/// t + v sin t)`), if the arc holds it. A loop whose arcs all lie on one
+/// circle reaches at least that rim's own angular radius. Angles are read as
+/// `atan2(|a × b|, a · b)`: `acos` of a dot product near 1 resolves nothing
+/// under about 1.5e-8, so two coaxial rims 0.003 and 0.005 across on a
+/// sphere of radius 1e6 read as caps of no reach 1.5e-8 apart (re-check of
+/// remus#2322). Each cap is also charged a bound on the rounding of the
+/// directions it is read from, which grows with the coordinates' size over
+/// the radius, and two caps must stand apart by their reaches and both
+/// bounds. Any other section kind, a cap a quarter turn across or more, or
+/// two caps nearer than that, answer `false`. Two loops one inside the
+/// other (the two rims of a tube through the sphere, review of remus#2322)
+/// must not take the disc-per-loop split: it would carve both discs and put
+/// both holes on the remainder.
+fn sphere_loops_separate(
+    surface: &FaceSurface,
+    sections: &[SectionEdge],
+    loops: &[Vec<usize>],
+) -> bool {
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
+    let FaceSurface::Sphere(sphere) = surface else {
+        return false;
+    };
+    let origin = sphere.center();
+    let radius = sphere.radius();
+    let eps = f64::EPSILON;
+    let angle = |a: Vec3, b: Vec3| a.cross(b).length().atan2(a.dot(b));
+    let magnitude = |p: Point3| p.x().abs().max(p.y().abs()).max(p.z().abs());
+    let origin_size = magnitude(origin);
+    let mut caps: Vec<(Vec3, f64, f64)> = Vec::with_capacity(loops.len());
+    for members in loops {
+        let mut sum = Vec3::new(0.0, 0.0, 0.0);
+        for &i in members {
+            for p in [sections[i].start, sections[i].end] {
+                let Ok(d) = (p - origin).normalize() else {
+                    return false;
+                };
+                sum += d;
+            }
+        }
+        let Ok(axis) = sum.normalize() else {
+            return false;
+        };
+        let mut reach = 0.0_f64;
+        // The largest coordinate an arc point is computed from.
+        let mut size = origin_size + radius;
+        let mut one_circle: Option<&remus_math::curves::Circle3D> = None;
+        let mut same_circle = true;
+        for &i in members {
+            let EdgeCurve::Circle(circle) = &sections[i].curve_3d else {
+                return false;
+            };
+            match one_circle {
+                None => one_circle = Some(circle),
+                Some(first) => {
+                    same_circle &= first.center() == circle.center()
+                        && first.normal() == circle.normal()
+                        && first.radius().to_bits() == circle.radius().to_bits();
+                }
+            }
+            let (t0, t1) = sections[i].domain();
+            let (lo, hi) = (t0.min(t1), t0.max(t1));
+            let span = hi - lo;
+            if !lo.is_finite() || !hi.is_finite() || span > TAU + 1e-12 {
+                return false;
+            }
+            size = size.max(magnitude(circle.center()) + circle.radius() * (1.0 + hi.abs()));
+            let farthest = circle.v_axis().dot(axis).atan2(circle.u_axis().dot(axis)) + PI;
+            let mut points = vec![circle.evaluate(lo), circle.evaluate(hi)];
+            if (farthest - lo).rem_euclid(TAU) <= span {
+                points.push(circle.evaluate(farthest));
+            }
+            for p in points {
+                let Ok(d) = (p - origin).normalize() else {
+                    return false;
+                };
+                reach = reach.max(angle(d, axis));
+            }
+        }
+        if same_circle && let Some(rim) = one_circle {
+            // The rim's own angular radius about its axis: no cap holding
+            // the whole rim reaches less.
+            reach = reach.max(rim.radius().atan2((rim.center() - origin).length()));
+        }
+        // A computed point is off by a few roundings of its largest
+        // coordinate, and its direction by that over the radius; the axis
+        // and the angles add a few more.
+        let rounding = 64.0 * eps * (size + origin_size) / radius + 64.0 * eps;
+        if reach.is_nan() || reach + rounding >= FRAC_PI_2 - 1e-6 {
+            return false;
+        }
+        caps.push((axis, reach, rounding));
+    }
+    caps.iter().enumerate().all(|(i, &(a, ra, ea))| {
+        caps[i + 1..]
+            .iter()
+            .all(|&(b, rb, eb)| angle(a, b) > ra + rb + ea + eb)
+    })
+}
+
+/// Whether `split_face_with_internal_loops`, which chains section ends
+/// within `100 · tol` of each other, can only trace the chains
+/// [`closed_section_chains`] certified at `tol`: every two section ends
+/// within twice that chaining reach of each other are one end, by distance
+/// (two tolerances) as well as by key, which never decides alone. A rim with
+/// an arc whose ends stand 5e-6 apart, at `tol` 1e-7, closes that arc on its
+/// own in the emitter and splits the rim into two wires the gate never saw
+/// (re-check of remus#2322).
+fn emitter_chains_agree(sections: &[SectionEdge], tol: f64) -> bool {
+    let reach = 2.0 * 100.0 * tol;
+    let qscale = 1.0 / tol.max(1e-12);
+    let q3 = |p: Point3| -> (i64, i64, i64) {
+        (
+            (p.x() * qscale).round() as i64,
+            (p.y() * qscale).round() as i64,
+            (p.z() * qscale).round() as i64,
+        )
+    };
+    let ends: Vec<Point3> = sections.iter().flat_map(|s| [s.start, s.end]).collect();
+    ends.iter().enumerate().all(|(i, &p)| {
+        ends[i + 1..].iter().all(|&q| {
+            let gap = (p - q).length();
+            gap > reach || (gap <= 2.0 * tol && q3(p) == q3(q))
+        })
+    })
+}
+
 /// Whether every section endpoint is shared by exactly two sections — the
 /// sections form closed chains among themselves and reach nothing else.
 fn sections_form_closed_chains(sections: &[SectionEdge], tol: f64) -> bool {
@@ -3086,7 +3319,8 @@ fn loops_orphan_boundary_edges(
             (b, a, kind, mid)
         })
     };
-    let covered: std::collections::BTreeSet<_> = loops.iter().flatten().filter_map(&key).collect();
+    let covered: std::collections::BTreeSet<_> =
+        loops.iter().flatten().filter_map(&key).collect_btree_set();
     boundary
         .iter()
         .filter_map(&key)
@@ -5710,6 +5944,24 @@ fn loops_have_out_and_back(loops: &[Vec<OrientedPCurveEdge>], tol: f64) -> bool 
     false
 }
 
+/// Whether a loop of three or more edges runs one edge both ways: two of its
+/// edges are one curve traversed in opposite directions. A region of a
+/// subdivision runs each edge once, on one side; the angular walker emits
+/// both twins of a section in one loop when it has woven past a junction.
+#[cfg(not(target_arch = "wasm32"))]
+fn loops_run_both_twins(loops: &[Vec<OrientedPCurveEdge>], tol: f64) -> bool {
+    loops.iter().filter(|lp| lp.len() >= 3).any(|lp| {
+        lp.iter().enumerate().any(|(i, a)| {
+            (a.start_3d - a.end_3d).length() > tol
+                && lp[i + 1..].iter().any(|b| {
+                    (a.start_3d - b.end_3d).length() <= tol
+                        && (a.end_3d - b.start_3d).length() <= tol
+                        && loop_edges_coincide(a, b, tol)
+                })
+        })
+    })
+}
+
 /// Whether a loop is a straight section run out and back on itself and
 /// nothing else: two line pcurves, each the other reversed. It encloses no
 /// area; [`loops_have_out_and_back`] reads only loops of three or more
@@ -5811,6 +6063,29 @@ pub fn split_face_2d(
         return Ok(parts);
     };
     let surface = face.surface().clone();
+    // A bicubic roof can lose a spline section across a corner,
+    // even if another section split the face. No chart can rescue this
+    // partition. A grid cannot exclude the missing piece: a crossing
+    // arbitrarily near the corner can lie between all its probes.
+    if matches!(&surface, FaceSurface::Nurbs(n) if n.degree_u() == 3 && n.degree_v() == 3) {
+        if bicubic_sections_left_out(sections, &parts, tol.linear, || {
+            split_face_2d_impl(
+                topo,
+                face_id,
+                &[],
+                rank,
+                tol,
+                frame,
+                info,
+                edge_images,
+                context,
+                None,
+            )
+        })? {
+            crate::gfa::note_unrescued_partition();
+        }
+        return Ok(parts);
+    }
     if !matches!(
         surface,
         FaceSurface::Plane { .. } | FaceSurface::Cylinder(_) | FaceSurface::Cone(_)
@@ -5941,6 +6216,25 @@ pub fn split_face_2d(
         log::debug!("split_face_2d: face {face_id:?} rescue admitted but not certified");
         crate::gfa::note_uncertified_rescue();
     }
+    // A plane can lose a spline even when other sections made a split.
+    // Assembly can then discard an open fragment and close back onto the
+    // plane. A tangent can also look like a missed section, so wait for
+    // evidence from assembly before reporting an incomplete partition.
+    if left_out
+        && matches!(surface, FaceSurface::Plane { .. })
+        && matches!(rescued, chart_arrangement::ChartSplit::Unsupported)
+    {
+        // Only mixed partitions need a second pass over the sub-face edges.
+        let splines = sections
+            .iter()
+            .filter(|s| matches!(s.curve_3d, EdgeCurve::NurbsCurve(_)));
+        let count = splines.clone().count();
+        if count > 0 && (count == sections.len() || sections_left_out(splines, &parts, tol.linear))
+        {
+            log::debug!("split_face_2d: plane {face_id:?} partition leaves out a spline section");
+            crate::gfa::note_omitted_plane_spline();
+        }
+    }
     // A cylinder lateral no chart admits keeps the established result. The
     // checks above are estimates, and a section left out is often a sliver
     // welded away by design (`regress_parallel_cylinder_thin_lens.rs`). But
@@ -5960,7 +6254,193 @@ pub fn split_face_2d(
         log::debug!("split_face_2d: face {face_id:?} failed partition has no chart rescue");
         crate::gfa::note_unrescued_partition();
     }
+    // A cone lateral the established splitter returned nothing for, while a
+    // section not proved clear of it divides it and the wire builder threw a
+    // loop away, has no partition at all: the caller would keep the whole
+    // lateral and classify it by one point. A tilted plane cutting a closed
+    // ellipse round a pointed cone's apex lost both regions this way, and
+    // an intersection with a box holding all but the tip came back as the
+    // whole cone. Report it to the operation's gate. (The established
+    // result a cone keeps unreported above is a partition with pieces.)
+    // Only a section across the cone's parallels counts: a circle about the
+    // axis (a ball resting in the cone, touching it along a parallel) is the
+    // contact the whole lateral is rightly kept for.
+    if !spur
+        && parts.is_empty()
+        && discarded_loops
+        && !matches!(rescued, chart_arrangement::ChartSplit::Certified(_))
+        && let FaceSurface::Cone(cone) = &surface
+        && sections
+            .iter()
+            .any(|section| !is_cone_parallel(cone, &section.curve_3d, tol.linear))
+    {
+        log::debug!("split_face_2d: cone face {face_id:?} has no partition for its sections");
+        crate::gfa::note_unrescued_partition();
+    }
+    // A cone lateral whose parts leave out a section across its parallels
+    // has lost the region that section bounds just the same: a box whose
+    // side plane splits the lateral, while its tilted top cuts a closed
+    // ellipse round the apex, kept the tip in the intersection and was
+    // accepted as exact. Report it too. A section along a parallel divides
+    // nothing, as above, and does not count.
+    if !spur
+        && left_out
+        && !parts.is_empty()
+        && let FaceSurface::Cone(cone) = &surface
+        && dividing.iter().any(|&section| {
+            !is_cone_parallel(cone, &section.curve_3d, tol.linear)
+                && sections_left_out(std::iter::once(section), &parts, tol.linear)
+        })
+    {
+        log::debug!("split_face_2d: cone face {face_id:?} partition leaves out a section");
+        crate::gfa::note_unrescued_partition();
+    }
     Ok(parts)
+}
+
+/// An empty split means the caller keeps the original face. Compare
+/// against its actual wires too: a section retracing a spline trim is
+/// already carried, even when no new part was emitted.
+fn bicubic_sections_left_out(
+    sections: &[SectionEdge],
+    parts: &[SplitSubFace],
+    tol: f64,
+    unsplit: impl FnOnce() -> Result<Vec<SplitSubFace>, AlgoError>,
+) -> Result<bool, AlgoError> {
+    let whole;
+    let checked = if parts.is_empty() {
+        whole = unsplit()?;
+        &whole[..]
+    } else {
+        parts
+    };
+    Ok(sections
+        .iter()
+        .any(|s| bicubic_section_left_out(s, checked, tol)))
+}
+
+/// A corner section can leave a face and return between any two samples.
+/// Compare the stored carrier and its full interval instead. A retained
+/// spline may have been split into multiple trims in either direction.
+/// For a line, the tolerance tube around the finite segment is convex:
+/// it contains the entire positive-weight spline if it contains its net.
+/// Decline different curve representations for which neither proof holds.
+fn bicubic_section_left_out(section: &SectionEdge, parts: &[SplitSubFace], tol: f64) -> bool {
+    let EdgeCurve::NurbsCurve(curve) = &section.curve_3d else {
+        return false;
+    };
+    // Never reconstruct a short or closed spline's interval from
+    // endpoints: they need not distinguish its parameter branches.
+    let Some((a, b)) = section.trim else {
+        return true;
+    };
+    let (lo, hi) = (a.min(b), a.max(b));
+    if lo >= hi || !lo.is_finite() || !hi.is_finite() {
+        return true;
+    }
+    let mut spans = Vec::new();
+    let mut lines = Vec::new();
+    for part in parts {
+        for wire in std::iter::once(&part.outer_wire).chain(&part.inner_wires) {
+            for edge in wire {
+                if let EdgeCurve::NurbsCurve(retained) = &edge.curve_3d {
+                    if retained == curve
+                        && let Some((u, v)) = edge.trim
+                        && u.is_finite()
+                        && v.is_finite()
+                    {
+                        spans.push((u.min(v), u.max(v)));
+                    }
+                } else if matches!(edge.curve_3d, EdgeCurve::Line) {
+                    lines.push((edge.start_3d, edge.end_3d));
+                }
+            }
+        }
+    }
+    !interval_covered(&mut spans, lo, hi) && !spline_on_lines(curve, lo, hi, &lines, tol)
+}
+
+/// No parameter slack: a gap of even one ulp may hide a whole knot span.
+fn interval_covered(spans: &mut [(f64, f64)], mut end: f64, goal: f64) -> bool {
+    spans.compact_sort_by(|x, y| x.0.total_cmp(&y.0));
+    for &(start, stop) in spans.iter() {
+        if start > end {
+            break;
+        }
+        end = end.max(stop);
+    }
+    end >= goal
+}
+
+/// Trim before reading the hull: a remote span can leave the rim. A
+/// knot split can snap to a nearby knot. A larger hull still bounds
+/// the entire requested trim, but a shorter one could omit a bow.
+fn spline_on_lines(
+    curve: &remus_math::nurbs::NurbsCurve,
+    lo: f64,
+    hi: f64,
+    lines: &[(Point3, Point3)],
+    tol: f64,
+) -> bool {
+    use remus_math::nurbs::knot_ops::curve_split;
+    if lines.is_empty() || curve.validate_weights().is_err() {
+        return false;
+    }
+    let mut span = curve.clone();
+    if hi < span.domain().1 {
+        let Ok((left, _)) = curve_split(&span, hi) else {
+            return false;
+        };
+        span = left;
+    }
+    if lo > span.domain().0 {
+        let Ok((_, right)) = curve_split(&span, lo) else {
+            return false;
+        };
+        span = right;
+    }
+    let (start, stop) = span.domain();
+    if !(start <= lo && hi <= stop) {
+        return false;
+    }
+    let net = span.control_points();
+    if lines
+        .iter()
+        .any(|&(a, b)| net.iter().all(|&p| segment_distance_3d(p, a, b) <= tol))
+    {
+        return true;
+    }
+    // A split rim must cover the entire hull along one world coordinate
+    // without gaps. At the same coordinate each control and each line
+    // endpoint must stay within half a tolerance of the chord's line;
+    // convexity then bounds their separation by one tolerance.
+    let origin = net[0];
+    let d = net[net.len() - 1] - origin;
+    let k = (0..3)
+        .max_by(|&i, &j| d.0[i].abs().total_cmp(&d.0[j].abs()))
+        .unwrap_or(0);
+    if d.0[k] == 0.0 {
+        return false;
+    }
+    let near = |p: Point3| {
+        let v = p - origin;
+        (v - d * (v.0[k] / d.0[k])).length() <= 0.5 * tol
+    };
+    let (mut min, mut max) = (origin.0[k], origin.0[k]);
+    for &p in net {
+        if !near(p) {
+            return false;
+        }
+        min = min.min(p.0[k]);
+        max = max.max(p.0[k]);
+    }
+    let mut spans = Vec::new();
+    for &(a, b) in lines {
+        if near(a) && near(b) {
+            spans.push((a.0[k].min(b.0[k]), a.0[k].max(b.0[k])));
+        }
+    }
+    interval_covered(&mut spans, min, max)
 }
 
 /// Traversal samples of one sub-face wire edge.
@@ -5985,6 +6465,118 @@ fn wire_edge_samples(e: &OrientedPCurveEdge, n: usize) -> Vec<Point3> {
                 .evaluate_with_endpoints(from + (to - from) * f, ns, ne)
         })
         .collect()
+}
+
+/// An interior point of a cone sub-face that surrounds its carrier's apex:
+/// the only boundary edges reaching the apex are one ruling, run out to the
+/// apex and back (the seam of a pointed cone cut off by a loop that winds
+/// round the axis). The face then covers a whole punctured neighbourhood of
+/// the apex, out to its nearest other boundary point, so the carrier point
+/// halfway there (on any ruling) is inside it.
+///
+/// The chart polygon cannot say this: the apex is a whole line `v = 0` of the
+/// `(u, v)` chart but one point of the wire, so the lifted loop closes across
+/// the far end of the seam instead of along the apex, and its interior is
+/// the band on the other side of the loop.
+///
+/// Only a cap whose rim is not wholly parallels (circles square to the axis,
+/// centred on it) is read here: an oblique plane's conic or a marched
+/// section. A cap rimmed by a parallel, the cut of an ordinary pointed cone
+/// square to its axis, keeps the established chart reading.
+///
+/// `None` for any other sub-face.
+fn cone_apex_cap_interior(sub_face: &SplitSubFace) -> Option<Point3> {
+    /// Samples per curved boundary edge for the nearest boundary point.
+    const SAMPLES: usize = 64;
+    let FaceSurface::Cone(cone) = &sub_face.surface else {
+        return None;
+    };
+    let apex = cone.apex();
+    let reach = sub_face
+        .outer_wire
+        .iter()
+        .flat_map(|e| [e.start_3d, e.end_3d])
+        .map(|p| (p - apex).length())
+        .fold(0.0_f64, f64::max);
+    // The linear tolerance, the rounding of a large cone's size, or the
+    // rounding of the apex's own coordinates where the part lies far out.
+    let placement = (apex - Point3::new(0.0, 0.0, 0.0)).length();
+    let near = 1e-7_f64
+        .max(1e-9 * reach)
+        .max(64.0 * f64::EPSILON * placement);
+    let at_apex = |p: Point3| (p - apex).length() <= near;
+    let axis = cone.axis();
+    let off_axis = |p: Point3| {
+        let d = p - apex;
+        (d - axis * d.dot(axis)).length()
+    };
+    let parallel = |e: &OrientedPCurveEdge| match &e.curve_3d {
+        EdgeCurve::Circle(circle) => {
+            off_axis(circle.center()) <= near
+                && circle.normal().cross(axis).length() * circle.radius() <= near
+        }
+        EdgeCurve::Line
+        | EdgeCurve::NurbsCurve(_)
+        | EdgeCurve::Ellipse(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_) => false,
+    };
+    // The edges meeting the apex: exactly one ruling, out and back.
+    let touching: Vec<&OrientedPCurveEdge> = sub_face
+        .outer_wire
+        .iter()
+        .chain(sub_face.inner_wires.iter().flatten())
+        .filter(|e| at_apex(e.start_3d) || at_apex(e.end_3d))
+        .collect();
+    let [out, back] = touching.as_slice() else {
+        return None;
+    };
+    let foot = |e: &OrientedPCurveEdge| {
+        if at_apex(e.start_3d) {
+            e.end_3d
+        } else {
+            e.start_3d
+        }
+    };
+    let (foot_out, foot_back) = (foot(out), foot(back));
+    // One runs into the apex and the other out of it, from one foot.
+    if !matches!(out.curve_3d, EdgeCurve::Line)
+        || !matches!(back.curve_3d, EdgeCurve::Line)
+        || at_apex(out.end_3d) == at_apex(back.end_3d)
+        || at_apex(foot_out)
+        || (foot_out - foot_back).length() > near
+    {
+        return None;
+    }
+    let rim = || {
+        sub_face
+            .outer_wire
+            .iter()
+            .chain(sub_face.inner_wires.iter().flatten())
+            .filter(|e| !std::ptr::eq(*e, *out) && !std::ptr::eq(*e, *back))
+    };
+    if rim().all(parallel) {
+        return None;
+    }
+    // Nearest boundary point other than the apex, as a parameter along the
+    // rulings: every boundary sample's `v` has the seam foot's sign.
+    let (u_seam, v_foot) = cone.project_point(foot_out);
+    let mut v_near = v_foot.abs();
+    for e in rim() {
+        for p in wire_edge_samples(e, SAMPLES) {
+            let (_, v) = cone.project_point(p);
+            if v * v_foot <= 0.0 {
+                return None;
+            }
+            v_near = v_near.min(v.abs());
+        }
+    }
+    // A quarter turn off the seam: `evaluate` places a negative `v` half a
+    // turn round, which stays off the seam too.
+    Some(cone.evaluate(
+        u_seam + std::f64::consts::FRAC_PI_2,
+        0.5 * v_near * v_foot.signum(),
+    ))
 }
 
 /// Retry the established split of a planar face whose first result failed
@@ -6071,7 +6663,17 @@ fn established_partition_holds(
         && partition_tiles_face(topo, face_id, parts)
 }
 
-/// A wire of some sub-face traverses one edge both ways.
+/// Some sub-face traverses one edge both ways, within one wire or across
+/// its wires.
+///
+/// Across wires it is an edge of the outline run back in a hole: the
+/// sub-face's material lies on both sides of it, so the edge divides
+/// nothing. The greedy walker leaves this when a section leaves a junction
+/// on both sides of the travel: a pin circle split into halves where it
+/// meets a straight section through its centre traced each half into the
+/// other half's region, and the disc between them became a hole running
+/// one half back (a pin whose axis lies in a slot's side plane, cut
+/// through a block's bottom face).
 fn subfaces_have_out_and_back(parts: &[SplitSubFace], tol: f64) -> bool {
     let q = 1.0 / tol.max(1e-9);
     #[allow(clippy::cast_possible_truncation)]
@@ -6095,18 +6697,15 @@ fn subfaces_have_out_and_back(parts: &[SplitSubFace], tol: f64) -> bool {
         }
     };
     parts.iter().any(|part| {
-        std::iter::once(&part.outer_wire)
-            .chain(part.inner_wires.iter())
-            .any(|wire| {
-                let seen: DetHashSet<_> = wire
-                    .iter()
-                    .map(|e| (key(e.start_3d), key(e.end_3d), key(mid(e))))
-                    .collect();
-                wire.iter().any(|e| {
-                    (e.start_3d - e.end_3d).length() > tol
-                        && seen.contains(&(key(e.end_3d), key(e.start_3d), key(mid(e))))
-                })
-            })
+        let wires = || std::iter::once(&part.outer_wire).chain(part.inner_wires.iter());
+        let seen: DetHashSet<_> = wires()
+            .flatten()
+            .map(|e| (key(e.start_3d), key(e.end_3d), key(mid(e))))
+            .collect();
+        wires().flatten().any(|e| {
+            (e.start_3d - e.end_3d).length() > tol
+                && seen.contains(&(key(e.end_3d), key(e.start_3d), key(mid(e))))
+        })
     })
 }
 
@@ -6881,6 +7480,42 @@ fn loops_cross(loops: &[Vec<Point2>]) -> bool {
     false
 }
 
+/// Whether `curve` runs along one of `cone`'s parallels: a circle centred
+/// on the axis in a plane square to it, or a positive-weight NURBS whose
+/// control points (and so, by the hull property, the whole curve) lie
+/// within `linear` of one height along the axis.
+fn is_cone_parallel(
+    cone: &remus_math::surfaces::ConicalSurface,
+    curve: &EdgeCurve,
+    linear: f64,
+) -> bool {
+    let axis = cone.axis();
+    match curve {
+        EdgeCurve::Circle(circle) => {
+            let offset = circle.center() - cone.apex();
+            let off_axis = offset - axis * offset.dot(axis);
+            let tilt = circle.normal().cross(axis).length() * circle.radius();
+            off_axis.length() <= linear && tilt <= linear
+        }
+        EdgeCurve::NurbsCurve(nurbs) => {
+            if !nurbs.weights().iter().all(|w| w.is_finite() && *w > 0.0) {
+                return false;
+            }
+            let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+            for point in nurbs.control_points() {
+                let height = (*point - cone.apex()).dot(axis);
+                low = low.min(height);
+                high = high.max(height);
+            }
+            high - low <= linear
+        }
+        EdgeCurve::Line
+        | EdgeCurve::Ellipse(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_) => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn split_face_2d_established(
     topo: &Topology,
@@ -7465,6 +8100,7 @@ fn split_face_2d_impl(
                 })
                 .collect())
         };
+        let cone_trim = crate::cone_trim::ConeTrim::of_face(face_id, &surface, *tol);
         filtered_sections = Vec::with_capacity(sections.len());
         for s in sections {
             let mut uniform_in_hole = true;
@@ -7473,7 +8109,14 @@ fn split_face_2d_impl(
                 let t = i as f64 / HOLE_PROBE_SAMPLES as f64;
                 let p = evaluate_edge_at_t(&s.curve_3d, s.start, s.end, s.domain(), t);
                 let uv = to_uv(p)?;
-                if !is_inside_any_hole(&uv, &original_inner_wires) {
+                // A hole across a cone's chart seam has its corners on two
+                // turns of the axis, and its polygon takes in the rest of
+                // the turn: a point proved on the face is in no hole.
+                if !is_inside_any_hole(&uv, &original_inner_wires)
+                    || cone_trim
+                        .as_ref()
+                        .is_some_and(|trim| trim.includes(topo, p))
+                {
                     uniform_in_hole = false;
                     break;
                 }
@@ -7548,6 +8191,22 @@ fn split_face_2d_impl(
     } else {
         sections
     };
+
+    // A cone face cut by rulings alone (planes through its apex) falls into
+    // the sectors between them.
+    if original_inner_wires.is_empty()
+        && let Some(sectors) = cone_rulings::split_cone_by_rulings(
+            &surface,
+            &boundary_edges,
+            sections,
+            rank,
+            reversed,
+            face_id,
+            tol.linear,
+        )?
+    {
+        return Ok(sectors);
+    }
 
     // If no section edges, the face is unsplit -- return as-is with original holes.
     let relocated_cone_seam = if original_inner_wires.is_empty()
@@ -7624,7 +8283,30 @@ fn split_face_2d_impl(
         .any(|s| (s.start - s.end).length() > tol.linear);
     let exact_sphere_equator = original_inner_wires.is_empty()
         && special_cases::is_sphere_equator_partition(&surface, &boundary_edges, tol.linear);
-    if (all_boundary_line || exact_sphere_equator) && !is_plane && has_open_section {
+    // So do open arcs that close among themselves into SEVERAL loops, every
+    // end clear of the equator: `split_noseam_face_direct` chains its arcs
+    // into one loop or builds on their boundary crossings, and these have
+    // neither. A box minus a sphere whose corner edges leave the sphere under
+    // the top face cuts four three-arc triangles into the upper hemisphere
+    // (remus#2305); the shortcut kept the hemisphere whole and the corner
+    // slivers came back as open shells. The internal-loops path carves each
+    // loop as its own cap.
+    let separate_interior_loops = exact_sphere_equator
+        && closed_section_chains(sections, tol.linear).is_some_and(|loops| {
+            loops.len() > 1
+                && sphere_loops_separate(&surface, sections, &loops)
+                && emitter_chains_agree(sections, tol.linear)
+        })
+        && sections.iter().all(|s| {
+            [s.start, s.end]
+                .into_iter()
+                .all(|p| !is_point_on_boundary_uv(p, &surface, &boundary_edges, 0.01))
+        });
+    if (all_boundary_line || exact_sphere_equator)
+        && !is_plane
+        && has_open_section
+        && !separate_interior_loops
+    {
         return split_noseam_face_direct(
             &surface,
             &boundary_edges,
@@ -7692,6 +8374,27 @@ fn split_face_2d_impl(
             tol.linear,
         )
     {
+        return Ok(bands);
+    }
+
+    // A torus band along the ring (two end meridian loops) cut across by
+    // sections that wind the tube: consecutive bands, never discs.
+    if !is_plane
+        && let Some(bands) = split_torus_meridian_bands(
+            &surface,
+            &boundary_edges,
+            &original_inner_wires,
+            sections,
+            rank,
+            reversed,
+            face_id,
+            tol.linear,
+        )
+    {
+        log::debug!(
+            "split_face_2d: face {face_id:?} split into {} torus bands across the ring",
+            bands.len()
+        );
         return Ok(bands);
     }
 
@@ -8203,6 +8906,9 @@ fn split_face_2d_impl(
             let mut moved = false;
             for pick_start in [true, false] {
                 let p = if pick_start { s.start } else { s.end };
+                if anchored_rim_split(&boundary_edges, sections, pick_start) {
+                    continue;
+                }
                 let snapped = anchors
                     .iter()
                     .find(|a| {
@@ -8783,6 +9489,9 @@ fn split_face_2d_impl(
                 (p.z() * inv).floor() as i64,
             )
         };
+        // A far placement can saturate a cell coordinate at either i64
+        // limit. Saturate neighbor probes too. A repeated end bucket is
+        // harmless because points must still pass the distance test.
         let mut ep_grid: DetHashMap<(i64, i64, i64), Vec<Point3>> = DetHashMap::default();
         let mut section_endpoints: Vec<Point3> = Vec::new();
         for e in &all_edges[n_boundary_edges..] {
@@ -8792,7 +9501,11 @@ fn split_face_2d_impl(
                     (-1..=1).any(|dy| {
                         (-1..=1).any(|dz| {
                             ep_grid
-                                .get(&(cx + dx, cy + dy, cz + dz))
+                                .get(&(
+                                    cx.saturating_add(dx),
+                                    cy.saturating_add(dy),
+                                    cz.saturating_add(dz),
+                                ))
                                 .is_some_and(|pts| {
                                     pts.iter().any(|q| (*q - p).length() < tol.linear)
                                 })
@@ -9203,8 +9916,16 @@ fn split_face_2d_impl(
         all_edges
     };
 
+    let metric = WireMetric {
+        tol: tol.linear,
+        cylinder_radius: if let FaceSurface::Cylinder(cyl) = &surface {
+            Some(cyl.radius())
+        } else {
+            None
+        },
+    };
     // Build wire loops via angular-sorting traversal.
-    let mut loops = build_wire_loops(&all_edges, tol.linear, u_periodic, v_periodic);
+    let mut loops = build_wire_loops(&all_edges, metric, u_periodic, v_periodic);
     // A promoted hole's pieces bound regions on both sides of the turn rule's
     // convention: the tooth spaces between internal gear teeth meet the bore
     // circle at the tip corners, where the default rule turns back up the
@@ -9216,7 +9937,7 @@ fn split_face_2d_impl(
             .any(|l| l.len() > 1 && loop_retraces_itself(l, tol.linear))
     {
         let mirrored =
-            build_wire_loops_with_winding(&all_edges, tol.linear, u_periodic, v_periodic, true);
+            build_wire_loops_with_winding(&all_edges, metric, u_periodic, v_periodic, true);
         if !mirrored
             .iter()
             .any(|l| l.len() > 1 && loop_retraces_itself(l, tol.linear))
@@ -9243,9 +9964,8 @@ fn split_face_2d_impl(
         if signed_area_2d(&boundary_pts) < 0.0 {
             cw_loops = true;
             if loops.len() <= 1 {
-                let retry = build_wire_loops_with_winding(
-                    &all_edges, tol.linear, u_periodic, v_periodic, true,
-                );
+                let retry =
+                    build_wire_loops_with_winding(&all_edges, metric, u_periodic, v_periodic, true);
                 if retry.len() > loops.len() {
                     loops = retry;
                 }
@@ -9284,7 +10004,7 @@ fn split_face_2d_impl(
         let area_of =
             |lp: &[OrientedPCurveEdge]| signed_area_2d(&sample_wire_loop_uv_via_frame(lp, frame));
         let boundary = &all_edges[..n_boundary_edges];
-        let dcel = build_wire_loops_dcel(&all_edges, tol.linear, false, false);
+        let dcel = build_wire_loops_dcel(&all_edges, metric, false, false);
         let min_area = tol.linear * tol.linear;
         let regions = loops
             .iter()
@@ -9298,6 +10018,54 @@ fn split_face_2d_impl(
         if boundary_area.abs() > min_area
             && dcel.len() > regions
             && wound_like_boundary
+            && !loops_have_out_and_back(&dcel, tol.linear)
+            && !loops_have_line_slit(&dcel, tol.linear)
+            && !loops_orphan_boundary_edges(&dcel, boundary, tol.linear)
+            && !wire_loops_duplicate_cover(&dcel, tol.linear)
+            && !wire_loops_have_degenerate_area(&dcel, tol.linear)
+            && !wire_loops_self_cross(&dcel, tol.linear)
+        {
+            loops = dcel;
+        }
+    }
+
+    // The same failure on a non-periodic NURBS face, where a section can end
+    // on another inside the face: a right ruled wall's level section cut to
+    // a cap ends on the ruling that crosses the cap's outline (or on a
+    // ruling another plane leaves whole). When that stem turns right of the
+    // walker's travel, the straight continuation it ranks last is the only
+    // way round the region, so the walk takes the stem and comes back over
+    // its twin, and one loop runs both twins of a section edge. The DCEL
+    // trace enumerates the subdivision; adopt it under the planar rescue's
+    // checks, loops read on their own pcurves.
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(surface, FaceSurface::Nurbs(_))
+        && !u_periodic
+        && !v_periodic
+        && original_inner_wires.is_empty()
+        && all_edges.len() > n_boundary_edges
+        && loops_run_both_twins(&loops, tol.linear)
+        && crate::pave_filler::ruled_crossings::whole_right_wall(topo, face_id, tol.linear)
+            .is_some()
+    {
+        let area_of = |lp: &[OrientedPCurveEdge]| signed_area_2d(&sample_wire_loop_uv(lp));
+        let boundary = &all_edges[..n_boundary_edges];
+        let dcel = build_wire_loops_dcel(&all_edges, metric, false, false);
+        let min_area = tol.linear * tol.linear;
+        let boundary_area = area_of(boundary);
+        let areas: Vec<f64> = dcel.iter().map(|lp| area_of(lp)).collect();
+        let wound_like_boundary = areas
+            .iter()
+            .all(|&area| area.abs() > min_area && (area > 0.0) == (boundary_area > 0.0));
+        // A subdivision's regions add up to the face (each section is read
+        // once each way, on its own pcurve).
+        let covers_the_face =
+            (areas.iter().sum::<f64>() - boundary_area).abs() <= 1e-6 * boundary_area.abs();
+        if boundary_area.abs() > min_area
+            && dcel.len() > loops.len()
+            && wound_like_boundary
+            && covers_the_face
+            && !loops_run_both_twins(&dcel, tol.linear)
             && !loops_have_out_and_back(&dcel, tol.linear)
             && !loops_have_line_slit(&dcel, tol.linear)
             && !loops_orphan_boundary_edges(&dcel, boundary, tol.linear)
@@ -9702,7 +10470,7 @@ fn split_face_2d_impl(
         } else {
             all_edges.clone()
         };
-        let dcel = build_wire_loops_dcel(&dcel_input, tol.linear, u_periodic, v_periodic);
+        let dcel = build_wire_loops_dcel(&dcel_input, metric, u_periodic, v_periodic);
         // No pinch-split on the DCEL result: this branch is u-periodic by its
         // gate, and on a full-period face the band orbit legitimately
         // revisits the glued seam node with both visits stored at the same
@@ -9759,7 +10527,7 @@ fn split_face_2d_impl(
             // when it is strictly healthier — more loops and none of the broken
             // signatures.
             let retry =
-                build_wire_loops_with_winding(&all_edges, tol.linear, u_periodic, v_periodic, true);
+                build_wire_loops_with_winding(&all_edges, metric, u_periodic, v_periodic, true);
             // Adoption bar: zero degenerate areas, NO NEW broken flags relative to
             // the greedy result, and a strict improvement — either the greedy had
             // degenerate loops (which the retry cleared) or the retry partitions
@@ -9816,7 +10584,7 @@ fn split_face_2d_impl(
         // deleting the notch strip). The DCEL face trace enumerates the true
         // subdivision; adopt it only when it strictly refines the greedy
         // partition and is clean by every loop-health signature.
-        let dcel = build_wire_loops_dcel(&all_edges, tol.linear, u_periodic, v_periodic);
+        let dcel = build_wire_loops_dcel(&all_edges, metric, u_periodic, v_periodic);
         // This branch is u-periodic by its gate: the pinch splitter is
         // unsafe on the glued seam graph (see the DCEL consult above), so
         // the trace is used as-is. The broken-loop flags are RELATIVE to the
@@ -9858,7 +10626,7 @@ fn split_face_2d_impl(
         // every boundary edge and is clean by the same health bars as the
         // duplicated-ring adoption (period-aware area, no duplicate cover, no
         // new self-cross or nesting); otherwise the greedy result stands.
-        let dcel = build_wire_loops_dcel(&all_edges, tol.linear, u_periodic, v_periodic);
+        let dcel = build_wire_loops_dcel(&all_edges, metric, u_periodic, v_periodic);
         let boundary = &all_edges[..n_boundary_edges.min(all_edges.len())];
         if !loops_orphan_boundary_edges(&dcel, boundary, tol.linear)
             && !wire_loops_duplicate_cover(&dcel, tol.linear)
@@ -9891,7 +10659,7 @@ fn split_face_2d_impl(
         && (original_inner_wires.is_empty()
             || line_sections_clear_of_round_holes(sections, &original_inner_wires, tol.linear))
     {
-        let dcel = build_wire_loops_dcel(&all_edges, tol.linear, false, false);
+        let dcel = build_wire_loops_dcel(&all_edges, metric, false, false);
         if dcel.len() > loops.len()
             && !wire_loops_have_degenerate_area(&dcel, tol.linear)
             && !wire_loops_self_cross(&dcel, tol.linear)
@@ -9921,7 +10689,7 @@ fn split_face_2d_impl(
         && matches!(&surface, FaceSurface::Cylinder(_))
         && wire_loops_self_cross(&loops, tol.linear)
     {
-        let dcel = build_wire_loops_dcel(&all_edges, tol.linear, false, false);
+        let dcel = build_wire_loops_dcel(&all_edges, metric, false, false);
         if dcel.len() > loops.len()
             && !wire_loops_have_degenerate_area(&dcel, tol.linear)
             && !wire_loops_self_cross(&dcel, tol.linear)
@@ -10530,10 +11298,93 @@ pub fn face_has_curved_lens_holes(topo: &Topology, face_id: FaceId) -> bool {
     })
 }
 
+/// A plane sub-face's interior sample read again from denser samples of its
+/// curved edges when the sample from eight samples per edge does not clear
+/// that polygon by twice the chords' measured deviation from their curves.
+///
+/// A thin region between two curved edges (the lens two nearly parallel
+/// spline prisms leave on a cap between neighbouring wall crossings, a few
+/// ten-thousandths wide) can be narrower than the sagitta of its chords: the
+/// polygon's interior then lies partly outside the region, its sample landed
+/// in the neighbouring material, and the lens was classified with it and left
+/// out of the shell. Each refinement quadruples the samples on every curved
+/// edge, up to 512; the first sample that clears its polygon by twice that
+/// polygon's measured deviation is taken. `None` when the first sample already
+/// clears it (it is kept as it was), when the wire has no curved edge, or when
+/// no refinement clears it.
+#[cfg(not(target_arch = "wasm32"))]
+fn plane_interior_clear_of_chords(
+    wire: &[OrientedPCurveEdge],
+    frame: &PlaneFrame,
+    sample: Point2,
+) -> Option<Point2> {
+    use super::classify_2d::{distance_to_polygon_boundary, point_in_polygon_2d};
+    // The refinement scans the whole polygon once per candidate chord; keep
+    // it to faces whose densest polygon stays small.
+    const MAX_POINTS: usize = 1 << 15;
+    let clears = |uv: Point2, pts: &[Point2], deviation: f64| {
+        point_in_polygon_2d(uv, pts) && distance_to_polygon_boundary(uv, pts) > 2.0 * deviation
+    };
+    // Cap the work before evaluating any new points. Each straight
+    // edge contributes one point and each curve contributes the full grid.
+    let curved = wire
+        .iter()
+        .filter(|edge| !matches!(edge.curve_3d, EdgeCurve::Line))
+        .count();
+    let fits =
+        |n: usize| (wire.len() - curved).saturating_add(curved.saturating_mul(n)) <= MAX_POINTS;
+    if curved == 0 || !fits(8) {
+        return None;
+    }
+    let (pts, deviation) = sampling::sample_wire_loop_uv_via_frame_measured(wire, frame, 8);
+    if deviation == 0.0 || clears(sample, &pts, deviation) {
+        return None;
+    }
+    for samples in [32, 128, 512] {
+        if !fits(samples) {
+            return None;
+        }
+        let (pts, deviation) =
+            sampling::sample_wire_loop_uv_via_frame_measured(wire, frame, samples);
+        let uv = sample_interior_point(&pts);
+        if clears(uv, &pts, deviation) {
+            return Some(uv);
+        }
+    }
+    None
+}
+
+/// Whether a plane cell trimmed by `edge` has its interior sample read again
+/// by [`plane_interior_clear_of_chords`]: a spline, or a conic other than a
+/// circle (the ellipse, parabola or hyperbola a plane cuts from a cylinder or
+/// cone it crosses at a slant).
+///
+/// A noncircular conic bows past its eight-sample chords like a spline: a
+/// box face crossing an inclined frustum leaves a strip about 0.76 wide
+/// between an ellipse arc and the box's edge, whose chords miss the arc by
+/// 1.25e-2, and the polygon's centroid landed 4.2e-3 past the arc, in the
+/// neighbouring material, so the strip was classified with it and the
+/// union refused. Cells bounded only by lines and circles keep their
+/// first sample. A circular rim can be a tangent contact (a boss tangent to a
+/// block side) whose original material witness must stand.
+#[cfg(not(target_arch = "wasm32"))]
+const fn retries_plane_witness(edge: &OrientedPCurveEdge) -> bool {
+    match edge.curve_3d {
+        EdgeCurve::NurbsCurve(_)
+        | EdgeCurve::Ellipse(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::Hyperbola(_) => true,
+        EdgeCurve::Line | EdgeCurve::Circle(_) => false,
+    }
+}
+
 /// Get a point guaranteed inside a sub-face's outer wire (in UV space),
 /// not inside any inner wire (hole), then evaluate it to 3D via the surface.
 #[allow(clippy::too_many_lines)]
 pub fn interior_point_3d(sub_face: &SplitSubFace, frame: Option<&PlaneFrame>) -> Point3 {
+    if let Some(point) = cone_apex_cap_interior(sub_face) {
+        return point;
+    }
     if sub_face.inner_wires.is_empty()
         && !sub_face.outer_wire.is_empty()
         && sub_face
@@ -10573,6 +11424,14 @@ pub fn interior_point_3d(sub_face: &SplitSubFace, frame: Option<&PlaneFrame>) ->
         sample_wire_loop_uv(&sub_face.outer_wire)
     };
     let mut interior_uv = sample_interior_point(&pts_2d);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let (FaceSurface::Plane { .. }, Some(f)) = (&sub_face.surface, frame)
+        && sub_face.inner_wires.is_empty()
+        && sub_face.outer_wire.iter().any(retries_plane_witness)
+        && let Some(uv) = plane_interior_clear_of_chords(&sub_face.outer_wire, f, interior_uv)
+    {
+        interior_uv = uv;
+    }
 
     // Periodic lateral walls (cone/cylinder): the closed boundary circles
     // share a seam, and `sample_wire_loop_uv` can emit a lopsided uv polygon
@@ -10584,23 +11443,13 @@ pub fn interior_point_3d(sub_face: &SplitSubFace, frame: Option<&PlaneFrame>) ->
     // cavity face on a Cut). Snap v to the axial midpoint, which is interior
     // between the two bounding circles at the sampled u. Mirrors the
     // sphere-cap fix above.
+    // Prefer a clear local chord if the middle meets the boundary. See
+    // `axial_middle_sample`.
     if matches!(
         &sub_face.surface,
         FaceSurface::Cone(_) | FaceSurface::Cylinder(_)
-    ) && !pts_2d.is_empty()
-    {
-        let v_min = pts_2d.iter().map(|p| p.y()).fold(f64::INFINITY, f64::min);
-        let v_max = pts_2d
-            .iter()
-            .map(|p| p.y())
-            .fold(f64::NEG_INFINITY, f64::max);
-        let range = v_max - v_min;
-        if range > 1e-9 {
-            let margin = 0.05 * range;
-            if interior_uv.y() < v_min + margin || interior_uv.y() > v_max - margin {
-                interior_uv = Point2::new(interior_uv.x(), 0.5 * (v_min + v_max));
-            }
-        }
+    ) {
+        interior_uv = super::classify_2d::axial_middle_sample(interior_uv, &pts_2d);
     }
 
     // Sphere cap fix: sphere sub-faces with degenerate UV boundaries (thin
@@ -10804,12 +11653,29 @@ fn plane_closed_loops_separate(
         }
     };
 
-    // Multiple-loop shortcut is limited to closed analytic conics whose exact
-    // projected bounds are available. Sampled/NURBS bounds are insufficient
-    // to prove separation.
+    // Multiple-loop shortcut is limited to sections whose projected bounds
+    // are proven: closed analytic conics exactly, and positive-weight splines
+    // (a plane's section of a torus through its axis) by the box of their
+    // control net, which holds the whole curve. Sampled bounds are
+    // insufficient to prove separation.
+    let section_bounds = |curve: &EdgeCurve| -> Option<Bounds> {
+        match curve {
+            EdgeCurve::NurbsCurve(spline)
+                if spline.weights().iter().all(|w| w.is_finite() && *w > 0.0) =>
+            {
+                point_bounds(spline.control_points())
+            }
+            EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Line
+            | EdgeCurve::Circle(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => analytic_bounds(curve),
+        }
+    };
     let Some(boxes): Option<Vec<Bounds>> = sections
         .iter()
-        .map(|section| analytic_bounds(&section.curve_3d))
+        .map(|section| section_bounds(&section.curve_3d))
         .collect()
     else {
         return false;
@@ -11285,8 +12151,299 @@ fn plane_internal_line_loops(
                 }
             }
         }
+        // A hole bounded by curves (a drilled hole's circle) is crossed the
+        // same way: a spoke footprint spanning a round opening runs its two
+        // long sides straight across it. Carved as an inner wire, the loop
+        // would bound material over the opening.
+        if inner_wires.iter().any(|wire| {
+            wire.iter()
+                .filter(|edge| !matches!(edge.curve_3d, EdgeCurve::Line))
+                .any(|edge| {
+                    deduped.iter().any(|section| {
+                        segment_crosses_curved_hole_edge(
+                            section.start,
+                            section.end,
+                            edge,
+                            frame,
+                            tol_linear,
+                        )
+                    })
+                })
+        }) {
+            return None;
+        }
     }
     Some(deduped)
+}
+
+/// Whether the straight segment `start`→`end` may cross a curved hole edge
+/// of a planar face transversally. Circles and ellipses are solved exactly
+/// (a crossing kept only inside the edge's arc and clear of the segment's
+/// ends by more than `tol_linear`, and a touch within `tol_linear` of
+/// tangency no crossing); a NURBS edge is taken to cross wherever the
+/// segment meets the box of its control points (which holds the curve
+/// while its weights are positive), and any other curve always.
+fn segment_crosses_curved_hole_edge(
+    start: Point3,
+    end: Point3,
+    edge: &OrientedPCurveEdge,
+    frame: &PlaneFrame,
+    tol_linear: f64,
+) -> bool {
+    let (lo, hi) = edge.native_domain();
+    let within_arc = |t: f64| lo + (t - lo).rem_euclid(std::f64::consts::TAU) <= hi;
+    // A root lies somewhere on the conic between the parameters `a` and `b`
+    // (less than half a turn apart), widened by `margin` either way: it is
+    // certainly off the arc only when `a` is off it and neither of the
+    // arc's ends lies between them.
+    let root_may_lie_on_arc = |a: f64, b: f64, margin: f64| {
+        use std::f64::consts::{PI, TAU};
+        let (mut from, mut sweep) = (a, (b - a).rem_euclid(TAU));
+        if sweep > PI {
+            (from, sweep) = (b, TAU - sweep);
+        }
+        let pad = 64.0f64.mul_add(f64::EPSILON * TAU, margin);
+        let swept = |t: f64| (t - from + pad).rem_euclid(TAU) <= sweep + 2.0 * pad;
+        swept(lo) || swept(hi) || within_arc(from)
+    };
+    match &edge.curve_3d {
+        EdgeCurve::Line => false,
+        EdgeCurve::Circle(circle) => {
+            let r = circle.radius();
+            let conic = Conic {
+                center: circle.center(),
+                axes: (circle.u_axis(), circle.v_axis()),
+                radii: (r, r),
+            };
+            conic_crossings(start, end, &conic, tol_linear).is_none_or(|roots| {
+                roots
+                    .into_iter()
+                    .any(|(a, b, margin)| root_may_lie_on_arc(a, b, margin))
+            })
+        }
+        EdgeCurve::Ellipse(ellipse) => {
+            let conic = Conic {
+                center: ellipse.center(),
+                axes: (ellipse.u_axis(), ellipse.v_axis()),
+                radii: (ellipse.semi_major(), ellipse.semi_minor()),
+            };
+            conic_crossings(start, end, &conic, tol_linear).is_none_or(|roots| {
+                roots
+                    .into_iter()
+                    .any(|(a, b, margin)| root_may_lie_on_arc(a, b, margin))
+            })
+        }
+        EdgeCurve::NurbsCurve(curve) => {
+            if curve
+                .weights()
+                .iter()
+                .any(|&w| w.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater))
+            {
+                return true;
+            }
+            let (mut min, mut max) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+            for &q in curve.control_points() {
+                let q = frame.project(q);
+                min = [min[0].min(q.x()), min[1].min(q.y())];
+                max = [max[0].max(q.x()), max[1].max(q.y())];
+            }
+            let (a, b) = (frame.project(start), frame.project(end));
+            segment_meets_box(
+                [a.x(), a.y()],
+                [b.x(), b.y()],
+                [min[0] - tol_linear, min[1] - tol_linear],
+                [max[0] + tol_linear, max[1] + tol_linear],
+            )
+        }
+        EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => true,
+    }
+}
+
+/// An ellipse (a circle when its radii are equal): its centre, the unit
+/// axes of its plane and its radius along each.
+struct Conic {
+    center: Point3,
+    axes: (Vec3, Vec3),
+    radii: (f64, f64),
+}
+
+/// Where the straight segment `start`→`end`, in the conic's plane, crosses
+/// it transversally, or `None` when rounding leaves that undecided: read in
+/// the conic's frame scaled to a unit circle, with the half chord taken from
+/// the line's distance `h` to the centre as `(1 − h)(1 + h)`, so a crossing
+/// near tangency is not lost to the cancellation of `b² − c` on a long
+/// segment. The distance and the foot carry the rounding of the scaled ends
+/// (about `1e-11` of the radius on a segment 2e6 long about a unit circle,
+/// enough to read a half chord of `1e-6` as a miss, and more where the
+/// ends' offsets from a far centre are long beside the minor radius: a
+/// `2⁵⁴` by 1 ellipse whose ends both round onto one chart point), so each
+/// root is placed
+/// only within an interval along the line (its half chord read from `h`
+/// less and plus that bound): a root whose interval lies inside the segment
+/// (clear of `tol_linear` at either end) is a crossing, one whose interval
+/// lies outside it is none, and one whose interval meets either end's
+/// window is undecided, as is every root when the bound reaches a quarter
+/// of the radius or the chart span is within the ends' rounding. A line
+/// whose largest possible half chord is within `tol_linear` (at the larger
+/// radius, stretched by the frame's axes together) only touches the conic.
+///
+/// Each crossing is returned as the conic's own parameters (the angle about
+/// its centre in the unit-circle frame of its axes, a circle's or an
+/// ellipse's parameter) at the ends of its interval, read in that frame and
+/// never through model coordinates, whose rounding far from the origin can
+/// move them by more than the interval, with a margin: the root lies on the
+/// conic between them, less than half a turn apart (the interval stays on
+/// one side of the centre), widened by the margin either way.
+fn conic_crossings(
+    start: Point3,
+    end: Point3,
+    conic: &Conic,
+    tol_linear: f64,
+) -> Option<Vec<(f64, f64, f64)>> {
+    let len = (end - start).length();
+    if len <= tol_linear {
+        return Some(Vec::new());
+    }
+    let (u, v) = conic.axes;
+    let (a, b) = conic.radii;
+    // The chart's coordinates `(x, y)` solve `d = a x u + b y v` for an
+    // offset `d` in the conic's plane, through the inverse of the frame's
+    // Gram matrix, so the conic is the unit circle and `atan2(y, x)` its own
+    // parameter whatever the stored axes' lengths and angle (curves built
+    // with explicit axes are not checked for an orthonormal frame). Axes
+    // closer than 60° apart, sizes that are not finite and positive, or a
+    // frame whose scales (`u·u`, `v·v`, the determinant and its products
+    // with the radii) are not normal numbers (axes `2²⁵⁵` long overflow
+    // `det a` and collapse the chart), are not read.
+    let (uu, uv, vv) = (u.dot(u), u.dot(v), v.dot(v));
+    let det = uu.mul_add(vv, -(uv * uv));
+    let sizes_ok = a.is_finite() && b.is_finite() && a > 0.0 && b > 0.0;
+    if !sizes_ok || !det.is_finite() || det <= 0.75 * uu * vv {
+        return None;
+    }
+    let (det_a, det_b) = (det * a, det * b);
+    if ![uu, vv, det, det_a, det_b].iter().all(|x| x.is_normal()) {
+        return None;
+    }
+    // An end's chart point, and a bound on how far the rounding of its
+    // offset from the centre (relative to the offset's own length, which is
+    // long beside a minor radius when the centre lies far from the segment)
+    // and of its dot products moves it.
+    let longest = uu.max(vv).sqrt();
+    let scaled = |p: Point3| {
+        let d = p - conic.center;
+        let (du, dv) = (d.dot(u), d.dot(v));
+        // Relative to the offset's length, with an absolute floor for
+        // offsets and dot products in the subnormal range.
+        let offset = (8.0 * f64::EPSILON * (d.x().abs() + d.y().abs() + d.z().abs()))
+            .mul_add(longest, 8.0 * f64::MIN_POSITIVE);
+        let chart = (
+            vv.mul_add(du, -(uv * dv)) / det_a,
+            uu.mul_add(dv, -(uv * du)) / det_b,
+        );
+        let moved = (vv + uv.abs()).mul_add(
+            offset,
+            4.0 * f64::EPSILON * vv.mul_add(du.abs(), uv.abs() * dv.abs()),
+        ) / det_a
+            + (uu + uv.abs()).mul_add(
+                offset,
+                4.0 * f64::EPSILON * uu.mul_add(dv.abs(), uv.abs() * du.abs()),
+            ) / det_b;
+        (chart, moved)
+    };
+    let ((s, s_moved), (e, e_moved)) = (scaled(start), scaled(end));
+    let moved = s_moved.max(e_moved);
+    let (dx, dy) = (e.0 - s.0, e.1 - s.1);
+    let span = dx.hypot(dy);
+    // A segment longer than the tolerance whose chart span rounds away (or
+    // is within the ends' rounding) is not read.
+    if span.is_nan() || span <= f64::MIN_POSITIVE || span <= 2.0 * moved {
+        return None;
+    }
+    let (ux, uy) = (dx / span, dy / span);
+    // The line's distance from the centre, and the foot's place along it,
+    // each within `err` of its exact value: the rounding of the chart's own
+    // arithmetic, and the ends' rounding carried into the line (moving an
+    // end by `moved` moves the distance by at most `3 moved reach / span`
+    // and the foot by `moved (1 + 4 reach / span)`).
+    let h = s.0.mul_add(uy, -(s.1 * ux)).abs();
+    let reach = s.0.abs() + s.1.abs() + e.0.abs() + e.1.abs();
+    let err = 32.0 * f64::EPSILON * (reach + 1.0) * (1.0 + reach / span)
+        + moved * 4.0f64.mul_add(reach / span, 2.0);
+    if !(reach.is_finite() && err.is_finite()) {
+        return None;
+    }
+    if h - err >= 1.0 {
+        return Some(Vec::new());
+    }
+    // Past a quarter of the radius the interval no longer keeps to one side
+    // of the centre, and nothing is read.
+    if err > 0.25 {
+        return None;
+    }
+    let half_chord = |h: f64| {
+        let h = h.clamp(0.0, 1.0);
+        ((1.0 - h) * (1.0 + h)).sqrt()
+    };
+    let (half_lo, half_hi) = (half_chord(h + err), half_chord(h - err));
+    // A chart vector `(x, y)` is `a x u + b y v` in the model, no longer
+    // than `max(a, b) √(u·u + v·v)` times its own length.
+    if half_hi * a.max(b) * (uu + vv).sqrt() <= tol_linear {
+        return Some(Vec::new());
+    }
+    let along = -s.0.mul_add(ux, s.1 * uy);
+    // The root lies on the unit circle within `err` of the point of the
+    // read line at its place along it, which lies between the interval's
+    // ends: its parameter within `asin(err) < 1.25 err` of the angles read
+    // there.
+    let margin = 1.25f64.mul_add(err, 64.0 * f64::EPSILON);
+    // Distances from `start` in model units, and the segment's interior.
+    let to_model = |at: f64| at / span * len;
+    let (lo, hi) = (tol_linear, len - tol_linear);
+    let mut crossings = Vec::with_capacity(2);
+    for (near, far) in [
+        (along - half_hi - err, along - half_lo + err),
+        (along + half_lo - err, along + half_hi + err),
+    ] {
+        let (near, far) = (to_model(near), to_model(far));
+        if far <= lo || near >= hi {
+            continue;
+        }
+        if near <= lo || far >= hi {
+            return None;
+        }
+        let angle = |at: f64| {
+            let t = at / len;
+            dy.mul_add(t, s.1).atan2(dx.mul_add(t, s.0))
+        };
+        crossings.push((angle(near), angle(far), margin));
+    }
+    Some(crossings)
+}
+
+/// Whether the 2D segment `a`→`b` meets the closed box `min`..`max`
+/// (Liang–Barsky clipping).
+fn segment_meets_box(a: [f64; 2], b: [f64; 2], min: [f64; 2], max: [f64; 2]) -> bool {
+    let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
+    for k in 0..2 {
+        let d = b[k] - a[k];
+        if d == 0.0 {
+            if a[k] < min[k] || a[k] > max[k] {
+                return false;
+            }
+            continue;
+        }
+        let (mut near, mut far) = ((min[k] - a[k]) / d, (max[k] - a[k]) / d);
+        if near > far {
+            std::mem::swap(&mut near, &mut far);
+        }
+        t0 = t0.max(near);
+        t1 = t1.min(far);
+        if t0 > t1 {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -12380,5 +13537,598 @@ mod tests {
                 "notch [{theta1}, {theta2}]: seam pair placement"
             );
         }
+    }
+
+    /// A whole closed hole edge on `curve`, for the internal-loop guard.
+    fn hole_edge(curve: EdgeCurve, domain: (f64, f64)) -> OrientedPCurveEdge {
+        let seam = curve.evaluate_with_endpoints(
+            domain.0,
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(0.0, 0.0, 0.0),
+        );
+        OrientedPCurveEdge {
+            curve_3d: curve,
+            trim: Some(domain),
+            pcurve: remus_math::curves2d::Curve2D::Line(
+                Line2D::new(Point2::new(0.0, 0.0), Vec2::new(1.0, 0.0)).unwrap(),
+            ),
+            start_uv: Point2::new(0.0, 0.0),
+            end_uv: Point2::new(0.0, 0.0),
+            start_3d: seam,
+            end_3d: seam,
+            forward: true,
+            source_edge_idx: None,
+            pave_block_id: None,
+            source_topo_edge: None,
+        }
+    }
+
+    fn z_frame() -> PlaneFrame {
+        PlaneFrame::from_normal_and_point(Vec3::new(0.0, 0.0, 1.0), Point3::new(0.0, 0.0, 0.0))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn plane_retry_caps_the_grid_before_sampling() {
+        let circle = remus_math::curves::Circle3D::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            1.0,
+        )
+        .unwrap();
+        // A point outside the circle forces a retry. The first grid fits
+        // exactly at 4096 arcs. At 1025 arcs the retry is already too large.
+        for (count, expected) in [(4097, 0), (4096, 8), (1025, 8)] {
+            let angle = |i: i32| std::f64::consts::TAU * f64::from(i) / f64::from(count);
+            let wire: Vec<_> = (0..count)
+                .map(|i| {
+                    let mut arc =
+                        hole_edge(EdgeCurve::Circle(circle.clone()), (angle(i), angle(i + 1)));
+                    arc.end_3d = circle.evaluate(angle(i + 1));
+                    arc
+                })
+                .collect();
+            sampling::LAST_MEASURED_GRID.set(0);
+            let p = plane_interior_clear_of_chords(&wire, &z_frame(), Point2::new(2.0, 0.0));
+            assert!(p.is_none());
+            assert_eq!(sampling::LAST_MEASURED_GRID.get(), expected, "{count} arcs");
+        }
+    }
+
+    /// A strip `x ∈ [arc(y), 0]`, `y ∈ [0, 6.29]` on `z = 0` whose left side
+    /// is a conic arc bowing towards `x = 0` (the cell a box face keeps
+    /// beside an inclined frustum): the centroid of its eight-sample
+    /// polygon lies between a chord and the arc, outside the strip. The
+    /// retried sample must lie in the strip, clear of the arc.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_strip_beside_a_noncircular_conic_is_witnessed_inside_it() {
+        use remus_math::curves::{Ellipse3D, Hyperbola3D, Parabola3D};
+        /// The conic's name, curve, native trim, traversal sense, and its
+        /// implicit reading: positive in the strip, negative past the arc.
+        type Case = (
+            &'static str,
+            EdgeCurve,
+            (f64, f64),
+            bool,
+            Box<dyn Fn(Point3) -> f64>,
+        );
+        const H: f64 = 6.29;
+        let (x, y, z) = (
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        // Ellipse: centre (−1.75, H/2 + 0.4), semi-axis 4 along y, 1 along x.
+        let ellipse_centre = Point3::new(-1.75, 0.5 * H + 0.4, 0.0);
+        let ellipse = Ellipse3D::with_axes(ellipse_centre, z, 4.0, 1.0, y, x).unwrap();
+        let in_ellipse = move |p: Point3| {
+            let (dx, dy) = (p.x() - ellipse_centre.x(), p.y() - ellipse_centre.y());
+            dx * dx + (dy / 4.0) * (dy / 4.0) - 1.0
+        };
+        let e_top = ((H - ellipse_centre.y()) / 4.0).acos();
+        let e_bottom = (-ellipse_centre.y() / 4.0).acos();
+        // Hyperbola: vertex (−0.75, H/2 + 1.95), opening towards −x,
+        // semi-axes 1.5 and 2.5.
+        let hyperbola_centre = Point3::new(0.75, 0.5 * H + 1.95, 0.0);
+        let hyperbola = Hyperbola3D::with_axes(hyperbola_centre, -z, -x, 1.5, 2.5).unwrap();
+        let in_hyperbola = move |p: Point3| {
+            let (dx, dy) = (p.x() - hyperbola_centre.x(), p.y() - hyperbola_centre.y());
+            // Positive between the branch and x = 0, like the ellipse's
+            // reading outside the ellipse.
+            1.0 - (dx / 1.5) * (dx / 1.5) + (dy / 2.5) * (dy / 2.5)
+        };
+        let h_top = ((H - hyperbola_centre.y()) / 2.5).asinh();
+        let h_bottom = (-hyperbola_centre.y() / 2.5).asinh();
+        // Parabola x = -1.70 - (y - cy)² / 10. The centroid lies
+        // just past the arc, between its two central samples.
+        let cy = 0.5 * H + 0.4;
+        let parabola = Parabola3D::with_axes(Point3::new(-1.70, cy, 0.0), -x, y, 2.5).unwrap();
+        let cases: [Case; 3] = [
+            (
+                "parabola",
+                EdgeCurve::Parabola(parabola),
+                (-cy, H - cy),
+                false,
+                Box::new(move |p| p.x() + 1.70 + (p.y() - cy).powi(2) / 10.0),
+            ),
+            (
+                "ellipse",
+                EdgeCurve::Ellipse(ellipse),
+                (e_top, e_bottom),
+                true,
+                Box::new(in_ellipse),
+            ),
+            (
+                "hyperbola",
+                EdgeCurve::Hyperbola(hyperbola),
+                (h_bottom, h_top),
+                false,
+                Box::new(in_hyperbola),
+            ),
+        ];
+        let frame = z_frame();
+        for (name, curve, trim, forward, conic) in cases {
+            let (t_top, t_bottom) = if forward { trim } else { (trim.1, trim.0) };
+            let origin = Point3::new(0.0, 0.0, 0.0);
+            let top = curve.evaluate_with_endpoints(t_top, origin, origin);
+            let bottom = curve.evaluate_with_endpoints(t_bottom, origin, origin);
+            let line = |a: Point3, b: Point3| OrientedPCurveEdge {
+                curve_3d: EdgeCurve::Line,
+                trim: None,
+                pcurve: dummy_pcurve(),
+                start_uv: frame.project(a),
+                end_uv: frame.project(b),
+                start_3d: a,
+                end_3d: b,
+                forward: true,
+                source_edge_idx: None,
+                pave_block_id: None,
+                source_topo_edge: None,
+            };
+            let mut arc = line(top, bottom);
+            arc.curve_3d = curve;
+            arc.trim = Some(trim);
+            arc.forward = forward;
+            // Lower the right corner for the parabola so the centroid is
+            // between sample heights instead of at the middle node.
+            let right = if name == "parabola" { H - 2.2 } else { H };
+            let (o, up) = (Point3::new(0.0, 0.0, 0.0), Point3::new(0.0, right, 0.0));
+            // Widen the strip so its first sample already clears the chords.
+            let (a, b) = (o + x * 10.0, up + x * 10.0);
+            let wide = [line(a, b), line(b, top), arc.clone(), line(bottom, a)];
+            let initial =
+                sample_interior_point(&sampling::sample_wire_loop_uv_via_frame(&wide, &frame));
+            assert!(
+                plane_interior_clear_of_chords(&wide, &frame, initial).is_none(),
+                "{name}"
+            );
+            let wire = vec![line(o, up), line(up, top), arc, line(bottom, o)];
+            // The first sample lies past the arc: the case needs the retry.
+            let first =
+                sample_interior_point(&sampling::sample_wire_loop_uv_via_frame(&wire, &frame));
+            let first = frame.evaluate(first.x(), first.y());
+            assert!(
+                conic(first) < 0.0,
+                "{name}: first sample {first:?} in the strip"
+            );
+            let sub_face = SplitSubFace {
+                surface: FaceSurface::Plane { normal: z, d: 0.0 },
+                outer_wire: wire,
+                inner_wires: Vec::new(),
+                reversed: false,
+                parent: make_unit_square_face(&mut Topology::new()),
+                rank: Rank::A,
+                precomputed_interior: None,
+            };
+            let p = interior_point_3d(&sub_face, Some(&frame));
+            assert!(
+                conic(p) > 1e-3 && p.x() < -1e-3 && p.y() > 1e-3 && p.y() < H - 1e-3,
+                "{name}: witness {p:?} outside the strip"
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_section_just_inside_a_round_hole_crosses_it() {
+        // An R18 hole and a section 2e6 long, 1e-6 inside its top: the half
+        // chord (6e-3) is far past the tolerance, but `b² − c` at 1e12
+        // rounded it to nothing and read a graze.
+        let circle = remus_math::curves::Circle3D::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            18.0,
+        )
+        .unwrap();
+        let edge = hole_edge(EdgeCurve::Circle(circle), (0.0, std::f64::consts::TAU));
+        let frame = z_frame();
+        // A line tangent to the hole is taken to cross it: the rounding of
+        // its distance allows a half chord past the tolerance, and the
+        // shortcut is only ever declined by it.
+        for (y, crosses) in [
+            (17.999_999, true),
+            (18.0, true),
+            (18.001, false),
+            (0.0, true),
+        ] {
+            for reach in [30.0, 1e6] {
+                let (a, b) = (Point3::new(-reach, y, 0.0), Point3::new(reach, y, 0.0));
+                assert_eq!(
+                    segment_crosses_curved_hole_edge(a, b, &edge, &frame, 1e-7),
+                    crosses,
+                    "y {y}, reach {reach}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_section_near_tangency_crosses_a_small_hole() {
+        // The line `y = x + 1` crosses a circle of radius `1/√2 + 1e-12`
+        // with a half chord of 1.19e-6; a segment 2e6 long along it rounded
+        // the line's distance past the radius.
+        let circle = remus_math::curves::Circle3D::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            0.707_106_781_187_547_4,
+        )
+        .unwrap();
+        let edge = hole_edge(EdgeCurve::Circle(circle), (0.0, std::f64::consts::TAU));
+        let crosses = |c: f64| {
+            let (a, b) = (
+                Point3::new(-1e6, c - 1e6, 0.0),
+                Point3::new(1e6, c + 1e6, 0.0),
+            );
+            segment_crosses_curved_hole_edge(a, b, &edge, &z_frame(), 1e-7)
+        };
+        assert!(crosses(1.0));
+        // Clear of the circle by 1e-3, the same line misses it.
+        assert!(!crosses(1.001_414_213_563_787_3));
+    }
+
+    #[test]
+    fn a_root_near_a_section_end_within_rounding_is_not_dropped() {
+        // A unit circle and the line `y = 1 − 2⁻⁵⁰` from `x = 1e-8` to 2:
+        // its crossing at `x ≈ 4.2e-8` lies 3.2e-8 inside the segment, past
+        // the 1e-9 end window, but closer to the line's foot (`x = 0`) than
+        // the rounding of the line's distance can tell. Read at the foot,
+        // the crossing fell outside the segment and the hole was passed.
+        let circle = remus_math::curves::Circle3D::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            1.0,
+        )
+        .unwrap();
+        let edge = hole_edge(EdgeCurve::Circle(circle), (0.0, std::f64::consts::TAU));
+        let y = 1.0 - 2f64.powi(-50);
+        let (a, b) = (Point3::new(1e-8, y, 0.0), Point3::new(2.0, y, 0.0));
+        assert!(segment_crosses_curved_hole_edge(
+            a,
+            b,
+            &edge,
+            &z_frame(),
+            1e-9
+        ));
+        assert!(segment_crosses_curved_hole_edge(
+            b,
+            a,
+            &edge,
+            &z_frame(),
+            1e-9
+        ));
+        // A crossing well inside a segment is still found, and a segment
+        // well clear of the circle still misses it.
+        let inside = (Point3::new(-2.0, 0.5, 0.0), Point3::new(0.0, 0.5, 0.0));
+        assert!(segment_crosses_curved_hole_edge(
+            inside.0,
+            inside.1,
+            &edge,
+            &z_frame(),
+            1e-9
+        ));
+        let clear = (Point3::new(-2.0, 1.5, 0.0), Point3::new(2.0, 1.5, 0.0));
+        assert!(!segment_crosses_curved_hole_edge(
+            clear.0,
+            clear.1,
+            &edge,
+            &z_frame(),
+            1e-9
+        ));
+    }
+
+    #[test]
+    fn a_root_read_within_its_rounding_keeps_its_arc_and_its_diameter() {
+        let circle = remus_math::curves::Circle3D::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            1.0,
+        )
+        .unwrap();
+        // The line `y = 1 − 2⁻⁵⁰` across the circle: its crossing at
+        // `x ≈ 4.2e-8` lies on a short arc about it, which a point read
+        // anywhere else in the root's rounding interval misses.
+        let y = 1.0 - 2f64.powi(-50);
+        let (a, b) = (Point3::new(-1.0, y, 0.0), Point3::new(1.0, y, 0.0));
+        let root = circle.project(Point3::new(4.215e-8, y, 0.0));
+        for (lo, hi) in [(root - 1e-8, root + 1e-8), (root - 2e-8, root - 1e-8)] {
+            let edge = hole_edge(EdgeCurve::Circle(circle.clone()), (lo, hi));
+            assert!(segment_crosses_curved_hole_edge(
+                a,
+                b,
+                &edge,
+                &z_frame(),
+                1e-9
+            ));
+            assert!(segment_crosses_curved_hole_edge(
+                b,
+                a,
+                &edge,
+                &z_frame(),
+                1e-9
+            ));
+        }
+        // An arc a tenth of a radian off both roots is still passed.
+        let far = hole_edge(EdgeCurve::Circle(circle.clone()), (root + 0.1, root + 0.2));
+        assert!(!segment_crosses_curved_hole_edge(
+            a,
+            b,
+            &far,
+            &z_frame(),
+            1e-9
+        ));
+        // A diameter 2e15 long: its ends' rounding exceeds the radius, so
+        // the crossings at `x = ±1` are undecided, never passed.
+        let whole = hole_edge(EdgeCurve::Circle(circle), (0.0, std::f64::consts::TAU));
+        let (a, b) = (Point3::new(-1e15, 0.0, 0.0), Point3::new(1e15, 0.0, 0.0));
+        assert!(segment_crosses_curved_hole_edge(
+            a,
+            b,
+            &whole,
+            &z_frame(),
+            1e-9
+        ));
+    }
+
+    #[test]
+    fn a_root_far_from_the_origin_is_read_on_its_own_arc() {
+        // A unit circle `2⁵²` out, where model coordinates are whole units:
+        // the line `y = 0.5` crosses it at `x = 2⁵² ± √3/2`, which points
+        // rebuilt in model coordinates would both round onto `x = 2⁵² + 1`.
+        let far = 2f64.powi(52);
+        let circle = remus_math::curves::Circle3D::new(
+            Point3::new(far, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            1.0,
+        )
+        .unwrap();
+        let (a, b) = (
+            Point3::new(far - 2.0, 0.5, 0.0),
+            Point3::new(far + 2.0, 0.5, 0.0),
+        );
+        // The roots' parameters, read on offsets from the centre.
+        let angle = |d: Vec3| {
+            d.dot(circle.v_axis())
+                .atan2(d.dot(circle.u_axis()))
+                .rem_euclid(std::f64::consts::TAU)
+        };
+        let half = 0.75_f64.sqrt();
+        let (near, far_root) = (
+            angle(Vec3::new(half, 0.5, 0.0)),
+            angle(Vec3::new(-half, 0.5, 0.0)),
+        );
+        for (trim, crosses) in [
+            ((near - 0.005, near + 0.005), true),
+            ((far_root - 0.005, far_root + 0.005), true),
+            ((near + 0.08, near + 0.18), false),
+            ((far_root + 0.08, far_root + 0.18), false),
+        ] {
+            let edge = hole_edge(EdgeCurve::Circle(circle.clone()), trim);
+            for (s, e) in [(a, b), (b, a)] {
+                assert_eq!(
+                    segment_crosses_curved_hole_edge(s, e, &edge, &z_frame(), 1e-9),
+                    crosses,
+                    "trim {trim:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_that_is_not_orthonormal_is_read_on_its_own_parameter() {
+        use remus_math::curves::{Circle3D, Ellipse3D};
+        let (o, z) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let crosses = |curve: EdgeCurve, trim: (f64, f64), a: Point3, b: Point3, tol: f64| {
+            let edge = hole_edge(curve, trim);
+            [(a, b), (b, a)]
+                .map(|(s, e)| segment_crosses_curved_hole_edge(s, e, &edge, &z_frame(), tol))
+        };
+        // A "circle" whose stored u axis is twice too long traces an
+        // ellipse; its root at `π/6` lies at `x = √3`, not at `√3/4`.
+        let long_u = Circle3D::with_axes(
+            o,
+            z,
+            1.0,
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let (a, b) = (Point3::new(0.75, 0.5, 0.0), Point3::new(2.0, 0.5, 0.0));
+        assert_eq!(
+            crosses(EdgeCurve::Circle(long_u.clone()), (0.0, 1.0), a, b, 1e-9),
+            [true; 2]
+        );
+        assert_eq!(
+            crosses(EdgeCurve::Circle(long_u), (1.0, 2.0), a, b, 1e-9),
+            [false; 2]
+        );
+        // Axes 5e-10 from square: the x axis crosses the circle at its
+        // parameter 0, inside a trim 2e-10 wide.
+        let leaning_v = Circle3D::with_axes(
+            o,
+            z,
+            1.0,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(5e-10, 1.0, 0.0),
+        )
+        .unwrap();
+        let (a, b) = (Point3::new(0.5, 0.0, 0.0), Point3::new(1.5, 0.0, 0.0));
+        assert_eq!(
+            crosses(EdgeCurve::Circle(leaning_v), (-1e-10, 1e-10), a, b, 1e-9),
+            [true; 2]
+        );
+        // A u axis 5e-10 long: the half chord along it is 1 + 5e-10, past
+        // a tolerance of 1.
+        let stretched = Circle3D::with_axes(
+            o,
+            z,
+            1.0,
+            Vec3::new(1.0 + 5e-10, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let (a, b) = (Point3::new(-3.0, 0.0, 0.0), Point3::new(3.0, 0.0, 0.0));
+        assert_eq!(
+            crosses(EdgeCurve::Circle(stretched), (-0.1, 0.1), a, b, 1.0),
+            [true; 2]
+        );
+        // Semi-axes 1e155 and 1e-155, whose ratio overflows: the minor axis
+        // crosses at `π/2`.
+        let thin = Ellipse3D::with_axes(
+            o,
+            z,
+            1e155,
+            1e-155,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let (a, b) = (
+            Point3::new(0.0, 0.5e-155, 0.0),
+            Point3::new(0.0, 1.5e-155, 0.0),
+        );
+        assert_eq!(
+            crosses(EdgeCurve::Ellipse(thin), (1.5, 1.6), a, b, 1e-160),
+            [true; 2]
+        );
+        // A `2⁵⁴` by 1 ellipse about a centre `2⁵⁴` away on skew axes: both
+        // ends' offsets round onto one chart point, but the segment crosses
+        // at parameter 0.
+        let far = 2f64.powi(54);
+        let skew_far = Ellipse3D::with_axes(
+            Point3::new(-far, 0.0, 0.0),
+            z,
+            far,
+            1.0,
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(1.0, -1.0, 0.0),
+        )
+        .unwrap();
+        let (a, b) = (Point3::new(-0.75, far, 0.0), Point3::new(0.75, far, 0.0));
+        assert_eq!(
+            crosses(EdgeCurve::Ellipse(skew_far), (-0.1, 0.1), a, b, 1e-9),
+            [true; 2]
+        );
+        // Axes 63° apart: the chart diameter along `(1, 1)` crosses at `π/4`,
+        // `√(13/8) ≈ 1.275` from the centre, past a tolerance of 1.2 though
+        // each axis alone stretches it by at most `√1.25 ≈ 1.118`.
+        let skew = Circle3D::with_axes(
+            o,
+            z,
+            1.0,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.5, 1.0, 0.0),
+        )
+        .unwrap();
+        let (a, b) = (Point3::new(-3.0, -2.0, 0.0), Point3::new(3.0, 2.0, 0.0));
+        assert_eq!(
+            crosses(EdgeCurve::Circle(skew), (0.7, 0.9), a, b, 1.2),
+            [true; 2]
+        );
+        // Axes `2²⁵⁵` and `2²⁵⁶` long: their Gram determinant is finite, its
+        // product with the radius is not. The segment crosses at
+        // `acos(0.75)`.
+        let huge = Ellipse3D::with_axes(
+            o,
+            z,
+            4.0,
+            1.0,
+            Vec3::new(2f64.powi(255), 0.0, 0.0),
+            Vec3::new(0.0, 2f64.powi(256), 0.0),
+        )
+        .unwrap();
+        let (a, b) = (
+            Point3::new(3.0 * 2f64.powi(255), 0.5 * 2f64.powi(256), 0.0),
+            Point3::new(3.0 * 2f64.powi(255), 0.75 * 2f64.powi(256), 0.0),
+        );
+        assert_eq!(
+            crosses(EdgeCurve::Ellipse(huge), (0.7, 0.8), a, b, 1e-9),
+            [true; 2]
+        );
+    }
+
+    #[test]
+    fn a_section_between_an_ellipse_and_its_chords_crosses_it() {
+        // A tilted 10 × 4 ellipse; a section 1e-4 under its highest point
+        // crosses it twice, though a chord polygon of it can lie wholly below.
+        let ellipse = remus_math::curves::Ellipse3D::new_with_ref(
+            Point3::new(3.0, -2.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            10.0,
+            4.0,
+            Vec3::new(1.0, 0.7, 0.0),
+        )
+        .unwrap();
+        let top = (0..200_000)
+            .map(|k| {
+                ellipse
+                    .evaluate(f64::from(k) * std::f64::consts::TAU / 200_000.0)
+                    .y()
+            })
+            .fold(f64::NEG_INFINITY, f64::max);
+        let edge = hole_edge(EdgeCurve::Ellipse(ellipse), (0.0, std::f64::consts::TAU));
+        let frame = z_frame();
+        for (y, crosses) in [(top - 1e-4, true), (top + 1e-3, false), (-2.0, true)] {
+            let (a, b) = (Point3::new(-40.0, y, 0.0), Point3::new(40.0, y, 0.0));
+            assert_eq!(
+                segment_crosses_curved_hole_edge(a, b, &edge, &frame, 1e-7),
+                crosses,
+                "y {y}"
+            );
+        }
+        // A section ending inside the ellipse crosses it once.
+        let (a, b) = (Point3::new(3.0, -2.0, 0.0), Point3::new(40.0, -2.0, 0.0));
+        assert!(segment_crosses_curved_hole_edge(a, b, &edge, &frame, 1e-7));
+    }
+
+    #[test]
+    fn a_nurbs_hole_edge_is_read_by_its_control_box() {
+        let curve = remus_math::nurbs::curve::NurbsCurve::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 2.0, 0.0),
+                Point3::new(2.0, 0.0, 0.0),
+            ],
+            vec![1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let edge = hole_edge(EdgeCurve::NurbsCurve(curve), (0.0, 1.0));
+        let frame = z_frame();
+        let crosses = |a: (f64, f64), b: (f64, f64)| {
+            segment_crosses_curved_hole_edge(
+                Point3::new(a.0, a.1, 0.0),
+                Point3::new(b.0, b.1, 0.0),
+                &edge,
+                &frame,
+                1e-7,
+            )
+        };
+        // Through the arch, and over it inside the box (taken as crossing).
+        assert!(crosses((-1.0, 0.5), (3.0, 0.5)));
+        assert!(crosses((-1.0, 1.5), (3.0, 1.5)));
+        // Clear of the box.
+        assert!(!crosses((-1.0, 2.5), (3.0, 2.5)));
+        assert!(!crosses((3.0, -1.0), (3.0, 3.0)));
     }
 }

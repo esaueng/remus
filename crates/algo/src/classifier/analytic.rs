@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Analytic O(1) point-in-solid classification (canonical implementation).
 //!
 //! For convex solids composed entirely of analytic surfaces (plane,
@@ -732,9 +733,7 @@ fn try_build_box_classifier(
         return None;
     }
     // hot: 65,536+ calls in one criterion --test + native perf pass.
-    #[allow(clippy::disallowed_methods)]
-    let sort =
-        |v: &mut Vec<f64>| v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let sort = |v: &mut Vec<f64>| remus_math::sort_by_partial_order(v);
     sort(&mut x_vals);
     sort(&mut y_vals);
     sort(&mut z_vals);

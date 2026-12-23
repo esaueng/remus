@@ -115,6 +115,23 @@ impl Branch<'_> {
     }
 }
 
+/// Fraction of a branch's angular span within which a turning point past
+/// either end takes the branch out of the regular domain.
+const TURNING_REACH: f64 = 1.0 / 64.0;
+
+/// Whether the branch pair turns (`disc` reaches zero, the two roots meet)
+/// within [`TURNING_REACH`] of the angular span past either end. Near a
+/// turning point the branch's angular slope is unbounded like a square root,
+/// so no cubic subdivision certifies the end span: a closed section split by
+/// a face boundary keeps its turning point as an endpoint (the reversed
+/// oblique cutter's oval on the plate's tunnel wall starts on the cutter's
+/// seam there), and its refit exhausted the subdivision depth. Such a span
+/// lies outside the regular-branch domain, so the refit declines it.
+fn turns_near_an_end(branch: &Branch<'_>, u0: f64, delta: f64) -> bool {
+    let reach = delta * TURNING_REACH;
+    branch.roots(u0 - reach).is_none() || branch.roots(u0 + delta + reach).is_none()
+}
+
 fn controls(a: Station, b: Station) -> [Point3; 4] {
     let step = (b.u - a.u) / 3.0;
     [
@@ -389,6 +406,7 @@ pub(super) fn needs_anchor_recovery(
     branch.index = index;
     if branch.station(u0, 0.0).is_none()
         || branch.station(u0 + delta, 1.0).is_none()
+        || turns_near_an_end(&branch, u0, delta)
         || !guide_has_branch_identity(&branch, guide, range, u0, delta, context)?
     {
         return Ok(false);
@@ -460,6 +478,7 @@ pub(super) fn fit_open_cylinder_section(
     if branch.nearest_branch(old_u0 + old_delta, anchors[1], tolerance) != Some(old_index)
         || branch.station(old_u0, 0.0).is_none()
         || branch.station(old_u0 + old_delta, 1.0).is_none()
+        || turns_near_an_end(&branch, old_u0, old_delta)
     {
         return Ok(None);
     }
@@ -481,6 +500,9 @@ pub(super) fn fit_open_cylinder_section(
     let raw_end = first.project_point(anchors[1]).0;
     let delta = (raw_end - u0 + PI).rem_euclid(TAU) - PI;
     if !delta.is_finite() || delta == 0.0 || delta.abs() > FRAC_PI_2 {
+        return Ok(None);
+    }
+    if turns_near_an_end(&branch, u0, delta) {
         return Ok(None);
     }
     let u1 = u0 + delta;

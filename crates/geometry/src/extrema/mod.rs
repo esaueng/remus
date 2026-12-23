@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Distance and extrema computation between geometry primitives.
 //!
 //! # Result types

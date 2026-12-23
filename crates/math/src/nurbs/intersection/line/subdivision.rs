@@ -107,9 +107,19 @@ pub(super) struct SpanHull {
     /// Whether [`line_misses_surface`] may certify against this hull: see
     /// [`hull_bound_holds`].
     certifiable: bool,
+    #[cfg(test)]
+    force_generic: bool,
 }
 
 impl SpanHull {
+    fn quadratic_strip(&self) -> bool {
+        #[cfg(test)]
+        if self.force_generic {
+            return false;
+        }
+        (self.degree_u, self.degree_v) == (2, 1)
+    }
+
     pub(super) fn for_surface(surface: &NurbsSurface) -> Self {
         let degree_u = surface.degree_u();
         let degree_v = surface.degree_v();
@@ -127,6 +137,8 @@ impl SpanHull {
             rows: cps.len(),
             cols: cps.first().map_or(0, Vec::len),
             certifiable: hull_bound_holds(surface),
+            #[cfg(test)]
+            force_generic: false,
         };
         let root = hull.root();
         if root.leaves() > 0 {
@@ -574,6 +586,7 @@ struct AffineFit {
     range: f64,
 }
 
+#[inline]
 fn affine_fit(net: &[f64], p: usize, q: usize) -> AffineFit {
     let at = |i: usize, j: usize| net[i * (q + 1) + j];
     let (c00, c10, c01, c11) = (at(0, 0), at(p, 0), at(0, q), at(p, q));
@@ -631,6 +644,7 @@ fn affine_excludes_root(f: &AffineFit, g: &AffineFit) -> bool {
 /// Range `[lo, hi]` of each partial derivative of a tensor Bézier net over
 /// its box: the derivative is a Bézier net of the scaled forward
 /// differences, so its convex hull bounds it.
+#[inline]
 fn derivative_ranges(net: &[f64], p: usize, q: usize) -> ((f64, f64), (f64, f64)) {
     let at = |i: usize, j: usize| net[i * (q + 1) + j];
     let (mut ds, mut dr) = (
@@ -672,6 +686,7 @@ fn interval_mul(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
 /// is singular (the interval determinant excludes zero), `F(x) = F(y)`
 /// forces `x = y`. Nearly affine nets alone do not suffice: two nearly
 /// parallel components can each be nearly affine and still share two zeros.
+#[inline]
 fn at_most_one_root(fnet: &[f64], gnet: &[f64], p: usize, q: usize) -> bool {
     let (fs, fr) = derivative_ranges(fnet, p, q);
     let (gs, gr) = derivative_ranges(gnet, p, q);
@@ -683,6 +698,7 @@ fn at_most_one_root(fnet: &[f64], gnet: &[f64], p: usize, q: usize) -> bool {
 
 /// Halve a tensor Bézier net at the parameter midpoint along u (`along_u`) or
 /// v, writing the two halves into `low` and `high`.
+#[inline]
 fn split_net(net: &[f64], p: usize, q: usize, along_u: bool, low: &mut [f64], high: &mut [f64]) {
     let (outer, degree) = if along_u { (q + 1, p) } else { (p + 1, q) };
     let index = |line: usize, k: usize| {
@@ -717,6 +733,7 @@ fn split_net(net: &[f64], p: usize, q: usize, along_u: bool, low: &mut [f64], hi
 }
 
 /// Total variation of a net along u and along v.
+#[inline]
 fn variation(net: &[f64], p: usize, q: usize) -> (f64, f64) {
     let at = |i: usize, j: usize| net[i * (q + 1) + j];
     let (mut along_u, mut along_v) = (0.0, 0.0);
@@ -928,6 +945,23 @@ impl Completion<'_> {
                     kv - hull.degree_v - cols.start,
                 );
                 let scratch = &mut self.scratch;
+                // A span's additional rescaling divides by a factor in
+                // [0, 1]. Strict separation survives that division, even
+                // if the factor underflows (nonzero values become infinities).
+                // Most spans of a fillet block can skip gathering weights.
+                if hull.quadratic_strip() {
+                    let a = row0 * width + col0;
+                    let b = a + width;
+                    let c = b + width;
+                    let separated = |v: &[f64], slack| {
+                        one_signed(&[v[a], v[a + 1], v[b], v[b + 1], v[c], v[c + 1]], slack)
+                    };
+                    if separated(&scratch.window_f, slack_f)
+                        || separated(&scratch.window_g, slack_g)
+                    {
+                        continue;
+                    }
+                }
                 scratch.f.clear();
                 scratch.g.clear();
                 for a in 0..=hull.degree_u {
@@ -977,6 +1011,39 @@ impl Completion<'_> {
         let (ku, kv) = (hull.u_spans[ui], hull.v_spans[vi]);
         let len = (p + 1) * (q + 1);
 
+        let knots_u = self.surface.knots_u();
+        let knots_v = self.surface.knots_v();
+        let root = BezierBox {
+            u: (knots_u[ku], knots_u[ku + 1]),
+            v: (knots_v[kv], knots_v[kv + 1]),
+            depth: 0,
+            offset: 0,
+        };
+        // A rolling fillet is often a quadratic arc swept along hundreds
+        // of linear spans. With fully repeated ends its span already is a
+        // Bézier net. Keep the two degrees visible to the subdivision loop.
+        // Only exact knot repeats make the extraction matrix the identity.
+        #[allow(clippy::float_cmp)]
+        if hull.quadratic_strip()
+            && knots_u[ku - 1] == root.u.0
+            && knots_u[ku + 2] == root.u.1
+            && root.u.1 > root.u.0
+            && root.v.1 > root.v.0
+            && (root.u.1 - root.u.0).is_finite()
+            && (root.v.1 - root.v.0).is_finite()
+            && self
+                .scratch
+                .f
+                .iter()
+                .chain(&self.scratch.g)
+                .all(|&x| x.is_finite() && x != 0.0)
+        {
+            let Scratch { nets, f, g, .. } = &mut self.scratch;
+            nets.clear();
+            nets.extend_from_slice(f);
+            nets.extend_from_slice(g);
+            return self.isolate::<true>(root, workspace, results);
+        }
         // Bézier nets of the span: C_u · H · C_vᵀ, pushed as the first entry
         // of the stack of pending boxes, each holding its `f` and `g` nets.
         let Scratch {
@@ -989,10 +1056,7 @@ impl Completion<'_> {
             cv_slots,
             cv_keys,
             deboor,
-            pending,
             nets,
-            fg,
-            halves,
             ..
         } = &mut self.scratch;
         if *cu_key != Some(ui) {
@@ -1031,15 +1095,31 @@ impl Completion<'_> {
                 }
             }
         }
-        let knots_u = self.surface.knots_u();
-        let knots_v = self.surface.knots_v();
+        self.isolate::<false>(root, workspace, results)
+    }
+
+    /// Isolate on the same stack with the same budgets for both layouts.
+    fn isolate<const STRIP: bool>(
+        &mut self,
+        root: BezierBox,
+        workspace: &mut NewtonWorkspace,
+        results: &mut Vec<IntersectionPoint>,
+    ) -> bool {
+        let (p, q) = if STRIP {
+            (2, 1)
+        } else {
+            (self.hull.degree_u, self.hull.degree_v)
+        };
+        let len = (p + 1) * (q + 1);
+        let Scratch {
+            pending,
+            nets,
+            fg,
+            halves,
+            ..
+        } = &mut self.scratch;
         pending.clear();
-        pending.push(BezierBox {
-            u: (knots_u[ku], knots_u[ku + 1]),
-            v: (knots_v[kv], knots_v[kv + 1]),
-            depth: 0,
-            offset: 0,
-        });
+        pending.push(root);
         fg.resize(2 * len, 0.0);
         halves.resize(4 * len, 0.0);
 
@@ -1230,6 +1310,75 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn quadratic_strips_match_generic_roots_bit_for_bit() {
+        // Sweep a rational arch through nonuniform spans. Exercise both
+        // the repeated ends and the ordinary interior quadratic knot.
+        for rows in [3, 4] {
+            let mut knots = vec![0., 0., 0., 1., 1., 1.];
+            if rows == 4 {
+                knots.insert(3, 0.4);
+            }
+            let surface = NurbsSurface::new(
+                2,
+                1,
+                knots,
+                vec![0., 0., 0.12, 0.5, 0.75, 1., 1.],
+                (0..rows)
+                    .map(|i| {
+                        let x = 2. * i as f64 / (rows - 1) as f64 - 1.;
+                        (0..5)
+                            .map(|j| Point3::new(x, f64::from(j), 1. - x * x + 0.03 * f64::from(j)))
+                            .collect()
+                    })
+                    .collect(),
+                (0..rows)
+                    .map(|i| (0..5).map(|j| 1. + ((i + j) % 3) as f64 * 0.2).collect())
+                    .collect(),
+            )
+            .unwrap();
+            let mut hull = SpanHull::for_surface(&surface);
+            let mut hits = 0;
+            for i in 0..160 {
+                let origin = Point3::new(-2., f64::from(i % 20) * 0.2, f64::from(i / 20) * 0.1);
+                let direction = if i % 3 == 0 {
+                    Vec3::new(1., 0., 0.)
+                } else {
+                    Vec3::new(1., 0.017, -0.013)
+                };
+                let line = LineQuery {
+                    origin,
+                    direction,
+                    dir_len_sq: direction.dot(direction),
+                };
+                let mut run = |generic| {
+                    hull.force_generic = generic;
+                    let mut roots = Vec::new();
+                    complete_line_roots(
+                        &surface,
+                        &hull,
+                        line,
+                        &mut NewtonWorkspace::default(),
+                        &[],
+                        &mut roots,
+                    );
+                    roots
+                        .into_iter()
+                        .map(|r| {
+                            let [x, y, z] = r.point.0;
+                            [x, y, z, r.param1.0, r.param1.1, r.param2.0, r.param2.1]
+                                .map(f64::to_bits)
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let actual = run(false);
+                assert_eq!(actual, run(true), "rows {rows}, line {i}");
+                hits += actual.len();
+            }
+            assert!(hits > 100, "only {hits} roots");
+        }
+    }
 
     /// Extraction reproduces the span's polynomial: evaluating the Bézier
     /// form of every span of a non-uniform cubic matches the B-spline.

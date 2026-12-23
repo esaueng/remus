@@ -780,6 +780,109 @@ fn refine_pieces(pieces: Vec<Piece>, refine: Vec<bool>, carrier: &Carrier) -> Ve
     next
 }
 
+/// Spans of a section in its traversal direction.
+fn section_spans(
+    curve: &EdgeCurve,
+    (t0, t1): (f64, f64),
+    carrier: &Carrier,
+) -> Option<Vec<Vec<Hom>>> {
+    match curve {
+        EdgeCurve::Circle(circle) => circle_spans(circle, t0, t1, carrier),
+        EdgeCurve::NurbsCurve(nurbs) => nurbs_spans(nurbs, t0, t1, carrier),
+        // B24: exhaustive over `EdgeCurve` — only the carriers the lift
+        // certifies are read; decline any other curve.
+        EdgeCurve::Line
+        | EdgeCurve::Ellipse(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_) => None,
+    }
+}
+
+/// Whether every point of `curve` over `t0 → t1` is proved to lie where
+/// `outside` holds, `outside` being a test on a piece's proved `(u, v)`
+/// ranges (each in the piece's own branch) that is true only when every
+/// point of those ranges lies off some region.
+///
+/// The curve is cut as a boundary edge is (rational Bezier spans, exact
+/// quarter-turn arcs) and a span `outside` does not settle is halved by
+/// exact de Casteljau subdivision. `false` as soon as a span's first point,
+/// a point of the curve, is not itself settled (the curve then reaches the
+/// region, or comes within its rounding of it), and whenever the depth or
+/// the piece budget runs out, or the carrier is one the lift does not read
+/// (lines, ellipses, hyperbolas, parabolas, invalid NURBS data). Samples
+/// decide nothing.
+pub(super) fn curve_proved(
+    curve: &EdgeCurve,
+    (t0, t1): (f64, f64),
+    carrier: &Carrier,
+    outside: &dyn Fn((f64, f64), (f64, f64)) -> bool,
+) -> bool {
+    fn settle(
+        cps: Vec<Hom>,
+        depth: u32,
+        carrier: &Carrier,
+        outside: &dyn Fn((f64, f64), (f64, f64)) -> bool,
+        budget: &mut usize,
+    ) -> bool {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        if let Some(enclosure) = enclose(&cps, carrier) {
+            if outside(enclosure.u, enclosure.v) {
+                return true;
+            }
+            let (u, v) = enclosure.start;
+            let (pu, pv) = enclosure.pad;
+            if !outside((u - pu, u + pu), (v - pv, v + pv)) {
+                return false;
+            }
+        }
+        if depth >= MAX_DEPTH {
+            return false;
+        }
+        let (left, right) = split(&cps);
+        settle(left, depth + 1, carrier, outside, budget)
+            && settle(right, depth + 1, carrier, outside, budget)
+    }
+    let Some(spans) = section_spans(curve, (t0, t1), carrier) else {
+        return false;
+    };
+    let mut budget = MAX_PIECES;
+    spans
+        .into_iter()
+        .all(|span| settle(span, 0, carrier, outside, &mut budget))
+}
+
+/// Winding of a section loop before the splitter has made topology edges.
+/// Read the traversal trims, including their direction. A zero winding in
+/// both angles is necessary for a loop to bound a disc on a ring torus.
+pub fn torus_section_winding<'a>(
+    torus: &ToroidalSurface,
+    edges: impl Iterator<Item = (&'a EdgeCurve, (f64, f64))>,
+) -> Option<(i64, i64)> {
+    let carrier = Carrier::new(torus)?;
+    let mut spans = Vec::new();
+    for (curve, trim) in edges {
+        spans.extend(section_spans(curve, trim, &carrier)?);
+        if spans.len() > MAX_PIECES {
+            return None;
+        }
+    }
+    let pieces = resolve_loop(spans, &carrier)?;
+    Some(chain(&pieces, carrier.major)?.winding)
+}
+
+fn resolve_loop(spans: Vec<Vec<Hom>>, carrier: &Carrier) -> Option<Vec<Piece>> {
+    let mut pieces = Vec::new();
+    for span in bridge_gaps(spans)? {
+        if !resolve(span, 0, carrier, &mut pieces) {
+            return None;
+        }
+    }
+    Some(pieces)
+}
+
 /// The certified lift of the loop `wire` on the torus `carrier`, `Ok(None)`
 /// when it cannot be certified (an unsupported or invalid edge carrier, a
 /// piece whose hull keeps meeting the axis or the tube centre, a junction
@@ -798,15 +901,9 @@ pub(super) fn lift_loop(
         };
         spans.extend(edge);
     }
-    let Some(spans) = bridge_gaps(spans) else {
+    let Some(mut pieces) = resolve_loop(spans, carrier) else {
         return Ok(None);
     };
-    let mut pieces = Vec::new();
-    for span in spans {
-        if !resolve(span, 0, carrier, &mut pieces) {
-            return Ok(None);
-        }
-    }
     let mut best = None;
     for _ in 0..MAX_ROUNDS {
         let Some(chain) = chain(&pieces, carrier.major) else {

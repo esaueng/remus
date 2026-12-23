@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! NURBS face untrimming: convert a trimmed NURBS face to an untrimmed
 //! tensor-product patch.
 //!

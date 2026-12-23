@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! STL import: convert triangle meshes into B-Rep topology.
 //!
 //! Takes a [`TriangleMesh`] (from [`read_stl`](super::reader::read_stl))
@@ -499,7 +500,7 @@ fn edge_key(a: VertexId, b: VertexId) -> (usize, usize) {
 
 /// Build a single triangular planar face from three vertex IDs, reusing the
 /// edges already created for neighbouring triangles.
-fn build_triangle_face(
+pub(crate) fn build_triangle_face(
     topo: &mut Topology,
     edge_map: &mut HashMap<(usize, usize), EdgeId>,
     v0: VertexId,

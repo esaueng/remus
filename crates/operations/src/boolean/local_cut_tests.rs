@@ -686,3 +686,146 @@ fn ruled_face_bound_encloses_every_meshed_point() {
     }
     assert!(checked >= 12, "checked only {checked} faces");
 }
+
+fn drill_grid(side: u32) -> (Topology, SolidId, Vec<SolidId>) {
+    let mut topo = Topology::new();
+    let blank = plate(&mut topo);
+    let mut tools = Vec::new();
+    let first = 20. - 1.25 * f64::from(side - 1);
+    for y in 0..side {
+        for x in 0..side {
+            tools.push(drill(
+                &mut topo,
+                0.5,
+                20.,
+                &Mat4::translation(first + 2.5 * f64::from(x), first + 2.5 * f64::from(y), -5.),
+            ));
+        }
+    }
+    (topo, blank, tools)
+}
+
+#[test]
+#[ignore = "native compound cut timing, including the legacy 256-tool solve"]
+#[allow(clippy::print_stdout)]
+fn disjoint_grid_timing() {
+    for side in [2, 4, 8, 16] {
+        let (mut topo, blank, tools) = drill_grid(side);
+        let legacy = std::env::var_os("REMUS_GRID_GENERAL").is_some();
+        DISABLED.with(|d| d.set(legacy));
+        let faces = topo.num_faces();
+        let start = std::time::Instant::now();
+        let result =
+            super::compound_cut(&mut topo, blank, &tools, super::BooleanOptions::default())
+                .unwrap();
+        let elapsed = start.elapsed();
+        DISABLED.with(|d| d.set(false));
+        println!(
+            "{} holes {elapsed:?} new faces {}",
+            tools.len(),
+            topo.num_faces() - faces
+        );
+        let expected = 16000. - PI * 2.5 * f64::from(side * side);
+        assert!((volume(&topo, result) - expected).abs() < expected * 1e-6);
+    }
+}
+
+#[test]
+fn disjoint_grid_matches_general_cut_and_material() {
+    use crate::classify::{PointClassification, classify_point};
+    use remus_math::vec::Point3;
+    for (scale, angle) in [(1., 0.), (0.125, 0.2), (8., 0.)] {
+        let (mut source, blank, tools) = drill_grid(2);
+        let frame = Mat4::rotation_z(angle) * Mat4::scale(scale, scale, scale);
+        for &id in tools.iter().chain([&blank]) {
+            placed(&mut source, id, &frame);
+        }
+        let mut general = source.clone();
+        DISABLED.with(|d| d.set(true));
+        let reference = super::compound_cut(
+            &mut general,
+            blank,
+            &tools,
+            super::BooleanOptions::default(),
+        );
+        DISABLED.with(|d| d.set(false));
+        let reference = reference.unwrap();
+        for reverse in [false, true] {
+            let mut topo = source.clone();
+            let mut order = tools.clone();
+            if reverse {
+                order.reverse();
+            }
+            let before = BUILT.with(std::cell::Cell::get);
+            let result =
+                super::compound_cut(&mut topo, blank, &order, super::BooleanOptions::default())
+                    .unwrap();
+            assert_eq!(BUILT.with(std::cell::Cell::get), before + tools.len());
+            assert_eq!(shape(&topo, result), shape(&general, reference));
+            assert_sound(&topo, result, "batch drill");
+            let expected = (16000. - PI * 10.) * scale.powi(3);
+            assert!((volume(&topo, result) - expected).abs() < expected * 1e-6);
+            for &id in tools.iter().chain([&blank]) {
+                assert_eq!(dump(&topo, id), dump(&source, id));
+            }
+            for x in [18.75, 21.25] {
+                for y in [18.75, 21.25] {
+                    for (dx, expected) in [
+                        (0., PointClassification::Outside),
+                        (0.75, PointClassification::Inside),
+                    ] {
+                        let p = frame.mul_point(Point3::new(x + dx, y, 5.));
+                        assert_eq!(
+                            classify_point(&topo, result, p, 0.01, 1e-7).unwrap(),
+                            expected
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn disjoint_grid_declines_conflicts_and_rolls_back() {
+    let (mut topo, blank, tools) = drill_grid(2);
+    let overlap = drill(&mut topo, 0.5, 20., &Mat4::translation(19.25, 18.75, -5.));
+    let blind = drill(&mut topo, 0.5, 10., &Mat4::translation(12., 12., 5.));
+    let block = make_box(&mut topo, 1., 1., 1.).unwrap();
+    let counts = |t: &Topology| (t.num_faces(), t.num_vertices(), t.num_solids());
+    let before = counts(&topo);
+    for other in [overlap, blind, block, tools[0]] {
+        let mut mixed = tools.clone();
+        mixed.push(other);
+        assert!(
+            super::local_cut::try_disjoint_drills(
+                &mut topo,
+                blank,
+                &mixed,
+                remus_math::tolerance::Tolerance::new()
+            )
+            .is_none()
+        );
+        assert_eq!(counts(&topo), before);
+    }
+    let aborted = remus_topology::transaction::run_transacted(&mut topo, |t| {
+        let _result =
+            super::compound_cut(t, blank, &tools, super::BooleanOptions::default()).unwrap();
+        assert!(t.num_faces() > before.0);
+        Err::<(), _>(())
+    });
+    assert!(aborted.is_err());
+    assert_eq!(counts(&topo), before);
+    for n in [400, 1024] {
+        assert!(
+            super::compound_cut(
+                &mut topo,
+                blank,
+                &vec![tools[0]; n],
+                super::BooleanOptions::default()
+            )
+            .is_err()
+        );
+        assert_eq!(counts(&topo), before);
+    }
+}

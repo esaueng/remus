@@ -111,10 +111,7 @@ impl RemusKernel {
         }
         validate_work_count(u32::try_from(faces.len()).unwrap_or(u32::MAX), "faces")?;
         let solid_id = self.resolve_solid(solid)?;
-        let face_ids = faces
-            .iter()
-            .map(|&face| self.resolve_face(face))
-            .collect::<Result<Vec<_>, _>>()?;
+        let face_ids = self.resolve_faces(faces)?;
         super::operations::validate_move_faces_topology_work(self.topo(), solid_id, &face_ids)?;
         Ok((solid_id, face_ids))
     }
@@ -175,7 +172,7 @@ impl RemusKernel {
             distances,
         )
         .map_err(|error| input.refusal(error))?;
-        Ok(serde_json::json!({
+        Ok(crate::json_out::json_object!({
             "solid": solid_id_to_u32(result.solid),
             "op": u32::try_from(result.op.value()).unwrap_or(u32::MAX),
         }))

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use remus_math::tolerance::Tolerance;
@@ -2076,4 +2077,21 @@ fn oblique_circle_loft_requires_the_original_full_turn_domain() {
         (0.25, 1.0),
     );
     assert!(super::face_full_circle_section(&topo, face).is_none());
+}
+
+#[test]
+fn taper_checks_the_whole_cycle_when_two_corners_are_close() {
+    let d = 2.0_f64.powi(-26);
+    let base = [
+        Point3::new(1., 0., 0.),
+        Point3::new(1. + d, d, 0.),
+        Point3::new(1. + d, 1., 0.),
+        Point3::new(0., 1., 0.),
+        Point3::new(0., 0., 0.),
+    ];
+    let expected = base.map(|p| p + Vec3::new(0., 0., 1.));
+    let mut top = expected;
+    top.rotate_left(1);
+    align_taper(&base, &mut top, 1., 1.).unwrap();
+    assert_eq!(top, expected);
 }

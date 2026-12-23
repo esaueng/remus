@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression tests for faces built with inner (hole) wires and then
 //! extruded — the `addHolesToFace` / `makeFaceFromWires` → `extrude` path.
 //!
@@ -1567,7 +1568,8 @@ fn batch_nonuniform_nurbs_circle_extrudes_outward_in_both_directions() {
             .atan2(fixture["endX"].as_f64().unwrap());
     let expected_volume = 0.5 * (span - span.sin());
     for forward in [true, false] {
-        for dz in [-1.0, 1.0] {
+        // Axial and oblique sweeps have the same perpendicular height.
+        for (dx, dz) in [(0., -1.), (0., 1.), (1., -1.), (1., 1.)] {
             let mut args = fixture.clone();
             if !forward {
                 let controls: Vec<f64> = args["controlPoints"]
@@ -1644,7 +1646,7 @@ fn batch_nonuniform_nurbs_circle_extrudes_outward_in_both_directions() {
                 &[op(
                     "extrude",
                     serde_json::json!({
-                        "face": as_u32(&face[0]), "dx": 0, "dy": 0, "dz": dz,
+                        "face": as_u32(&face[0]), "dx": dx, "dy": 0, "dz": dz,
                     }),
                 )],
             );
@@ -1654,7 +1656,11 @@ fn batch_nonuniform_nurbs_circle_extrudes_outward_in_both_directions() {
                 k.resolve_solid(solid).unwrap(),
             )
             .unwrap();
-            assert!(report.is_valid(), "{forward}, {dz}: {:?}", report.issues);
+            assert!(
+                report.is_valid(),
+                "{forward}, {dx}, {dz}: {:?}",
+                report.issues
+            );
             for deflection in [1e-4, 5e-5] {
                 let measured = run_all_ok(
                     &mut k,
@@ -1668,7 +1674,7 @@ fn batch_nonuniform_nurbs_circle_extrudes_outward_in_both_directions() {
                 let volume = measured[0].as_f64().unwrap();
                 assert!(
                     (volume - expected_volume).abs() < expected_volume * 2e-4,
-                    "forward={forward}, dz={dz}, deflection={deflection}: {volume} vs {expected_volume}"
+                    "forward={forward}, dx={dx}, dz={dz}, deflection={deflection}: {volume} vs {expected_volume}"
                 );
             }
         }

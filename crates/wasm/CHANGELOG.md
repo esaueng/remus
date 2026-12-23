@@ -5,6 +5,67 @@ retained as historical records. See [Remus versioning](../../docs/VERSIONING.md)
 
 ## Unreleased
 
+## 2026.3.3 (release candidate)
+
+* **Rim fillets (#2129).** A fillet that reaches a cross-hole or
+  another boundary on the boss wall now fails before changing the
+  model. Earlier builds could return an open mesh and lose the hole.
+  Reduce the radius below the available clearance or move the hole.
+* **Oblique circular extrusions (#2400).** Sweeping a circle at an
+  angle now produces an exact ruled B-spline wall. Axial sweeps still
+  produce cylinders. If an edit selects the side by its cylinder type,
+  update the selector to accept the ruled wall and verify saved face
+  references after replay.
+* **Boss edits (#2410).** A fillet beside a smooth boss corner can be
+  resized again when its generating record matches both the stored
+  corner surface and the rolling-ball radius. Keep the record when
+  saving the model.
+* **Session snapshots.** Upgrading from an earlier rehearsal or Git
+  build, including 2026.3.2, changes the WASM build identity. On
+  `build_mismatch`, rebuild from modeling history and save a fresh
+  snapshot. Review the STEP and saved-face migration notes below too.
+
+## 2026.3.1 (rehearsal)
+
+* **STEP and arena documents (#2025).** The writer now refuses an edge
+  or vertex tolerance outside the reader's existing range. A STEP import
+  that needs more than the arena limit now reports the offending entity
+  and limit at import time. Previously it could return bytes that failed
+  on load or export. Correct the source geometry or work with the native
+  STEP reader if you need its wider file-specific uncertainty. The writer
+  never clamps a tolerance.
+* **Upgrading from 2026.2.x.** The migration notes below still apply.
+  Smooth boss corners can change the measured perimeter of a cylinder
+  by enough to change a saved face fingerprint. Check rebuilt edits
+  against the original model before exporting it.
+
+## 2026.3.0 (rehearsal)
+
+The kernel now handles exact concentric sphere cuts across a torus seam,
+separates display triangles on nearly tangent cylinder walls, and accounts
+for cylindrical walls in hidden-line views. Shallow drill breakthroughs
+in the mesh fallback remain approximate. See the
+[kernel changelog](../../CHANGELOG.md) for details.
+
+**Migration from 2026.2.x (#2361).** Use the kernel and translator from
+the same build. Session snapshots now use format 2. Older kernels cannot
+read them. On `build_mismatch`, rebuild the session from modeling history.
+Equal-radius boss corners now use a smooth, approximate fit. Preserve the
+optional `generator` array on NURBS face surfaces in arena JSON for later
+cap edits. A STEP round trip drops that record.
+
+## 2026.2.15 (rehearsal)
+
+Since the 2026.2.2 rehearsal, this pair improves small-scale boolean
+intersections, volume measurements and fillets at boss walls. Failed stepped
+fillets roll back their edits. STEP import now rejects closed shells with
+overshared edges. See the [kernel changelog](../../CHANGELOG.md) for details.
+
+The kernel and translator packages share the Rust release version. The Git
+packages keep their existing names. The registry packages are
+`@esaueng/remus` and `@esaueng/remus-io`. Rebuild sessions from modeling
+history when a cached snapshot belongs to an earlier kernel build.
+
 ### Added
 
 * `resizeCylindricalFaceJournaled`, `resizeBlendJournaled` and

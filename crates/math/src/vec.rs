@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Vector and point types for geometric computation.
 //!
 //! [`Vector`] represents directions and displacements; [`Position`] represents
@@ -40,6 +41,17 @@ impl<const N: usize> Vector<N> {
     /// Squared Euclidean length (avoids a sqrt).
     #[must_use]
     pub fn length_squared(self) -> f64 {
+        // The qualified dot evaluates its last product first. Reverse the
+        // axes so x² rounds first, then y² and z² accumulate in loop order.
+        #[cfg(all(
+            target_arch = "wasm32",
+            target_feature = "simd128",
+            feature = "wasm-fused-arithmetic"
+        ))]
+        if N == 3 {
+            let [x, y, z] = [self.0[0], self.0[1], self.0[2]];
+            return crate::fma::dispatch::dot3(z, z, y, y, x, x);
+        }
         let mut sum = 0.0;
         let mut i = 0;
         while i < N {
@@ -139,6 +151,16 @@ impl Vector<3> {
     }
 
     /// Dot product of two 3D vectors.
+    // Let other crates pass scalar operands directly to the shared WASM
+    // implementation, without staging two temporary vectors on the stack.
+    #[cfg_attr(
+        all(
+            target_arch = "wasm32",
+            target_feature = "simd128",
+            feature = "wasm-fused-arithmetic"
+        ),
+        inline
+    )]
     #[must_use]
     pub fn dot(self, rhs: Self) -> f64 {
         #[cfg(all(
@@ -146,10 +168,19 @@ impl Vector<3> {
             target_feature = "simd128",
             feature = "wasm-fused-arithmetic"
         ))]
-        if let Some(value) = crate::fma::dispatch::finite_dot3(self.0, rhs.0) {
-            return value;
+        {
+            let [x, y, z] = self.0;
+            let [a, b, c] = rhs.0;
+            crate::fma::dispatch::dot3(x, a, y, b, z, c)
         }
-        self.0[0].fma(rhs.0[0], self.0[1].fma(rhs.0[1], self.0[2] * rhs.0[2]))
+        #[cfg(not(all(
+            target_arch = "wasm32",
+            target_feature = "simd128",
+            feature = "wasm-fused-arithmetic"
+        )))]
+        {
+            self.0[0].fma(rhs.0[0], self.0[1].fma(rhs.0[1], self.0[2] * rhs.0[2]))
+        }
     }
 
     /// Cross product of two 3D vectors.

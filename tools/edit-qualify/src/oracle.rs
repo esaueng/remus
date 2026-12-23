@@ -27,7 +27,9 @@ use remus_topology::explorer::{solid_edges, solid_entity_counts, solid_faces, so
 use remus_topology::solid::SolidId;
 use serde::{Deserialize, Serialize};
 
-use crate::build::{Body, BuildFailure, StepRun, apply_step, build_twin, construct};
+use crate::build::{
+    Body, BuildFailure, StepRun, apply_step, build_twin, construct, step_round_trip,
+};
 use crate::probe::{Soup, offset};
 use crate::recipe::{BlockFace, Edit, Feature, Params, Recipe, Step, Target};
 use crate::rng::SplitMix64;
@@ -136,6 +138,10 @@ pub struct Refusal {
     /// The error's message.
     pub message: String,
 }
+
+/// The step name a gap carries when the finished part fails to go through
+/// STEP (`block-boss-step`).
+pub const STEP_ROUND_TRIP: &str = "step-round-trip";
 
 /// What the twin did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -380,7 +386,7 @@ pub fn refusal_of(error: &OperationsError, step: &Step) -> Refusal {
         OperationsError::InvalidInput { reason } | OperationsError::EditRefused { reason, .. } => {
             ("invalid_argument".into(), Some(normalize_reason(reason)))
         }
-        OperationsError::ExactOnlyUnattainable => ("exact_only_unattainable".into(), None),
+        OperationsError::ExactOnlyUnattainable { .. } => ("exact_only_unattainable".into(), None),
         _ => match step {
             Step::Edit(crate::recipe::Edit::BlendRadius { .. }) => (
                 remus_operations::resize_blend::resize_blend_failure_code(error).into(),
@@ -608,6 +614,17 @@ fn run_edit_side(topo: &mut Topology, recipe: &Recipe) -> EditOutcome {
     let mut radii = BTreeMap::new();
     let last = steps.len() - 1;
     for (index, step) in steps.iter().enumerate() {
+        if index == last && recipe.through_step() {
+            crate::phase("step round trip");
+            if let Err(failure) = step_round_trip(topo, &mut body) {
+                return EditOutcome {
+                    result: Err((index, EditFailure::Step(failure))),
+                    edit_ms: None,
+                    prior_edit_ms,
+                    rim_resolution,
+                };
+            }
+        }
         crate::phase(&format!("edit step {index} {}", step.name()));
         let step_started = Instant::now();
         let run = if matches!(step, Step::Edit(Edit::MoveFace { .. })) {
@@ -684,7 +701,9 @@ fn twin_failure(failure: &BuildFailure) -> (TwinStatus, String) {
             )
         }
         BuildFailure::Kernel(error) => (TwinStatus::Failed, normalize_reason(&error.to_string())),
-        BuildFailure::Selection(reason) => (TwinStatus::Failed, normalize_reason(reason)),
+        BuildFailure::Selection(reason) | BuildFailure::Import(reason) => {
+            (TwinStatus::Failed, normalize_reason(reason))
+        }
     }
 }
 
@@ -820,6 +839,7 @@ fn evaluate_with_edit(
                         normalize_reason(&error.to_string())
                     ),
                     BuildFailure::Selection(reason) => format!("selection: {reason}"),
+                    BuildFailure::Import(reason) => format!("import: {reason}"),
                 });
                 return finish(row);
             }
@@ -836,6 +856,20 @@ fn evaluate_with_edit(
                 BuildFailure::Impossible(reason) => {
                     row.verdict = Verdict::Skipped;
                     row.reason = Some(format!("construction_impossible: {reason}"));
+                    return finish(row);
+                }
+                BuildFailure::Import(reason) => {
+                    // The part did not survive STEP, so the edit never ran:
+                    // an import gap, whatever the edit would have done.
+                    row.step_op = Some(STEP_ROUND_TRIP.to_owned());
+                    row.verdict = Verdict::Gap;
+                    row.reason = Some("step_round_trip_failed".to_owned());
+                    row.refusal = Some(Refusal {
+                        kind: "import".to_owned(),
+                        code: "step_round_trip".to_owned(),
+                        cause: Some(normalize_reason(&reason)),
+                        message: reason,
+                    });
                     return finish(row);
                 }
             };

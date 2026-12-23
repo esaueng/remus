@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Per-face state accumulated during PaveFiller.
 
 use std::collections::BTreeSet;

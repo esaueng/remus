@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Transform, copy, mirror, and pattern bindings.
 
 #![allow(clippy::missing_errors_doc, clippy::too_many_arguments)]
@@ -14,6 +15,19 @@ use crate::error::{
 };
 use crate::handles::{compound_id_to_u32, face_id_to_u32, solid_id_to_u32, wire_id_to_u32};
 use crate::kernel::RemusKernel;
+
+/// A hint for a transform refused on a matrix that was meant as a rotation
+/// but is not one to `f64` precision (typically `cos`/`sin` typed with a few
+/// digits), naming what to use instead. `None` for every other matrix.
+pub fn near_rotation_hint(matrix: &Mat4) -> Option<String> {
+    let defect = remus_operations::transform::near_rotation_defect(matrix)?;
+    Some(format!(
+        "Hint: the matrix is close to a rotation but not exact (its columns are \
+         orthonormal only to about {defect:.0e}), so the kernel reads it as a slight \
+         stretch. Use the rotate operation (axis, degrees, optional about point) \
+         instead of writing the matrix, or compute cos and sin to full double precision"
+    ))
+}
 
 #[wasm_bindgen]
 impl RemusKernel {
@@ -50,6 +64,67 @@ impl RemusKernel {
         let rows = std::array::from_fn(|i| std::array::from_fn(|j| matrix[i * 4 + j]));
         let mat = Mat4(rows);
 
+        self.with_topology_transaction(|topo| transform_solid(topo, solid_id, &mat))
+            .map_err(|error| match near_rotation_hint(&mat) {
+                Some(hint) => JsError::new(&format!("{}. {hint}", WasmError::from(error))),
+                None => WasmError::from(error).into(),
+            })?;
+        Ok(())
+    }
+
+    /// Move a solid (in place) by `(dx, dy, dz)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the solid handle is invalid or an offset is not
+    /// finite.
+    #[wasm_bindgen(js_name = "translateSolid")]
+    pub fn translate_solid(
+        &mut self,
+        solid: u32,
+        dx: f64,
+        dy: f64,
+        dz: f64,
+    ) -> Result<(), JsError> {
+        validate_all_finite(&[dx, dy, dz], "translation")?;
+        let solid_id = self.resolve_solid(solid)?;
+        let mat = Mat4::translation(dx, dy, dz);
+        self.with_topology_transaction(|topo| transform_solid(topo, solid_id, &mat))?;
+        Ok(())
+    }
+
+    /// Rotate a solid (in place) by `degrees` about the line through
+    /// `(pivotX, pivotY, pivotZ)` along `(axisX, axisY, axisZ)`, by the
+    /// right-hand rule.
+    ///
+    /// The kernel builds the rotation, so it is exact: every analytic face
+    /// keeps its exact carrier, and quarter turns about a coordinate axis are
+    /// exact bit for bit. Prefer this to `transformSolid` with a hand-written
+    /// matrix, whose rounded `cos`/`sin` reads as a slight stretch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the solid handle is invalid, the axis has zero
+    /// length, or any value is not finite.
+    #[wasm_bindgen(js_name = "rotateSolid")]
+    pub fn rotate_solid(
+        &mut self,
+        solid: u32,
+        axis_x: f64,
+        axis_y: f64,
+        axis_z: f64,
+        degrees: f64,
+        pivot_x: f64,
+        pivot_y: f64,
+        pivot_z: f64,
+    ) -> Result<(), JsError> {
+        let mat = remus_operations::transform::rotation_degrees(
+            Vec3::new(axis_x, axis_y, axis_z),
+            degrees,
+            Point3::new(pivot_x, pivot_y, pivot_z),
+        )
+        .map_err(WasmError::from)?;
+        let solid_id = self.resolve_solid(solid)?;
         self.with_topology_transaction(|topo| transform_solid(topo, solid_id, &mat))?;
         Ok(())
     }
@@ -410,6 +485,10 @@ impl RemusKernel {
         Ok(count as u32)
     }
 }
+
+#[cfg(test)]
+#[path = "placement_tests.rs"]
+mod placement_tests;
 
 #[cfg(test)]
 mod tests {

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Property tests for coincident-face boolean robustness.
 //!
 //! Targets invariants that must hold across random rotations,

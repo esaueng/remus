@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Flat-array AABB tree for broad-phase spatial queries.
 //!
 //! Uses SAH (Surface Area Heuristic) for tree construction, consistent
@@ -260,13 +261,7 @@ fn build_recursive(
     let mut best_split = indices.len() / 2;
 
     for axis in 0..3 {
-        // hot: BVH build sorts every primitive per axis per node; 1,024+ calls in one criterion --test + native perf pass.
-        #[allow(clippy::disallowed_methods)]
-        indices.sort_by(|&a, &b| {
-            let ca = centroid_axis(aabbs[a].1, axis);
-            let cb = centroid_axis(aabbs[b].1, axis);
-            ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal)
-        });
+        sort_by_centroid(aabbs, indices, axis);
 
         let n = indices.len();
 
@@ -295,13 +290,7 @@ fn build_recursive(
     }
 
     // Re-sort by the best axis.
-    // hot: BVH build re-sort per node; 321+ calls in one criterion --test + native perf pass.
-    #[allow(clippy::disallowed_methods)]
-    indices.sort_by(|&a, &b| {
-        let ca = centroid_axis(aabbs[a].1, best_axis);
-        let cb = centroid_axis(aabbs[b].1, best_axis);
-        ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal)
-    });
+    sort_by_centroid(aabbs, indices, best_axis);
 
     // Allocate internal node.
     nodes.push(BvhNode {
@@ -317,6 +306,21 @@ fn build_recursive(
     nodes[node_idx].end = nodes.len();
 
     node_idx
+}
+
+/// Sorts `indices` by their boxes' centroid coordinate along `axis` (the
+/// standard stable sort). The per-axis sorts and the re-sort by the best axis
+/// share this one instance of the sort.
+fn sort_by_centroid(aabbs: &[(usize, Aabb3)], indices: &mut [usize], axis: usize) {
+    // hot: BVH build sorts every primitive per axis per node, and re-sorts by
+    // the best axis; 1,024+ and 321+ calls in one criterion --test + native
+    // perf pass.
+    #[allow(clippy::disallowed_methods)]
+    indices.sort_by(|&a, &b| {
+        let ca = centroid_axis(aabbs[a].1, axis);
+        let cb = centroid_axis(aabbs[b].1, axis);
+        ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal)
+    });
 }
 
 /// Get the centroid coordinate along a specific axis.

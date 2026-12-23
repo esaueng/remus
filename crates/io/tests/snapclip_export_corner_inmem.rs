@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Guard for the plane×cone exact CIRCLE arc at a relief-cutter back corner
 //! (the snapClip export-variant op-cut-3 root).
 //!

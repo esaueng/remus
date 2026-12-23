@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Faithful regression guard: the fractional-width halfSockets corner
 //! crescent (the post-loft `1.5×6 halfSockets` family — bnd=104 on every
 //! tilt variant of the compartment manifold matrix).

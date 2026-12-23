@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Tessellation: convert B-Rep faces to triangle meshes.
 
 #![allow(
@@ -20,7 +21,10 @@
 )]
 
 pub(crate) mod boundary_plan;
+pub(crate) mod certified_grid;
 mod cone_chart;
+#[cfg(not(target_arch = "wasm32"))]
+mod display;
 #[cfg(test)]
 pub(crate) use cone_chart::chart_decisions;
 pub(crate) use cone_chart::chart_face;
@@ -39,6 +43,7 @@ mod planar_crossings;
 mod pool_index;
 mod reuse;
 pub(crate) mod rim_chain;
+mod shared_chord;
 mod solid;
 mod sphere_pole_patch;
 pub(crate) mod surface_normal;
@@ -52,7 +57,12 @@ use remus_topology::Topology;
 use remus_topology::face::FaceId;
 
 // Re-export all public items.
+#[cfg(not(target_arch = "wasm32"))]
+pub use display::{DisplayEdge, SolidDisplay, solid_display};
 pub use edge_sampling::edge_param_span;
+#[cfg(test)]
+pub(crate) use nonplanar::LADDERS as NARROW_BAND_LADDERS;
+pub(crate) use planar::with_triangle_allowance;
 pub use planar::{MAX_EAR_CLIP_POINT_TESTS, triangulate_polygon};
 
 /// Fixed-count samples in edge traversal order. Lines have two points. Closed
@@ -78,12 +88,13 @@ pub fn sample_edge_fixed(
     Ok(points)
 }
 pub use face::{tessellate_with_uvs, tessellate_with_uvs_a};
+pub(crate) use face::{tessellate_within_trim, tessellate_within_trim_held};
 pub use face_cache::{
     DEFAULT_FACE_MESH_CACHE_BYTES, DEFAULT_FACE_MESH_CACHE_ENTRIES, FaceMeshCacheStats,
     clear_face_mesh_cache, disable_face_mesh_cache, enable_face_mesh_cache,
     enable_face_mesh_cache_with_limits, face_mesh_cache_stats,
 };
-pub(crate) use mesh_ops::COINCIDENT_DEDUPE_GRID;
+pub(crate) use mesh_ops::{COINCIDENT_DEDUPE_GRID, is_wireframe_edge};
 pub use mesh_ops::{
     EdgeLines, MeshEdgeCensus, WeldedMeshQuality, boundary_edge_count, edge_census, is_watertight,
     non_manifold_edge_count, sample_solid_edges, sample_solid_edges_filtered, welded_mesh_quality,
@@ -100,8 +111,18 @@ pub use solid::{
     tessellate_solid_with_tolerance,
 };
 pub(crate) use solid::{
-    tessellate_closed_face_set, tessellate_face_for_measurement, tessellate_solid_for_measurement,
+    tessellate_closed_face_set, tessellate_face_for_measurement,
+    tessellate_solid_for_boolean_with_faces, tessellate_solid_for_measurement,
 };
+
+/// The pole of a horn torus (major radius equal to the minor, as a
+/// foot-corner fillet builds): its centre, where the inner equator closes on
+/// the axis and `u` is undefined. `None` for any other torus, however near:
+/// a ring torus's inner equator is a real circle (see
+/// [`remus_check::classify::torus_pole`]).
+pub(crate) fn horn_torus_pole(torus: &remus_math::surfaces::ToroidalSurface) -> Option<Point3> {
+    remus_check::classify::torus_pole(torus).map(|_| torus.center())
+}
 
 /// The tessellation merge map from a [`point_merge_key`] cell to its global
 /// vertex id. It is only ever looked up, inserted into and filtered, never

@@ -28,9 +28,13 @@ use wasm_bindgen::prelude::*;
 use crate::kernel::RemusKernel;
 use crate::state::{CheckpointStore, HandleStore};
 
-/// The build identity stamped into snapshots: the kernel crate and its
-/// version. A snapshot is restored only by the identical identity; the
-/// consumer additionally keys stored snapshots by its package version.
+/// The build identity stamped into snapshots: the kernel crate, its version
+/// and the snapshot format. A snapshot is restored only by the identical
+/// identity, so this API refuses a snapshot from any other build as
+/// `build_mismatch` before decoding it: a format 1 snapshot from an earlier
+/// build included (the io crate still decodes format 1 payloads, for the
+/// build that wrote them). The consumer rebuilds on `build_mismatch`, and
+/// additionally keys stored snapshots by its package version.
 #[must_use]
 pub fn build_identity() -> String {
     format!(
@@ -40,7 +44,7 @@ pub fn build_identity() -> String {
     )
 }
 
-/// Session words in format 1, in order.
+/// Session words in snapshot formats 1 and 2, in order.
 const SESSION_WORDS: usize = 4;
 
 /// Why a snapshot was refused. The message starts `snapshot:<code>:`.

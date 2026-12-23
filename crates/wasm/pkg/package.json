@@ -15,6 +15,7 @@
     "remus_wasm.d.ts",
     "LICENSE-APACHE",
     "NOTICE",
+    "THIRD-PARTY-NOTICES.txt",
     "remus_wasm_node.cjs"
   ],
   "keywords": [
@@ -38,6 +39,6 @@
   ],
   "type": "module",
   "types": "remus_wasm.d.ts",
-  "version": "2026.1.209",
+  "version": "2026.3.51",
   "homepage": "https://github.com/esaueng/remus"
 }

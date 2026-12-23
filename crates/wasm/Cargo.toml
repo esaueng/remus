@@ -2,12 +2,24 @@
 categories = ["wasm", "mathematics", "science"]
 description = "WebAssembly bindings for remus — browser-native B-Rep solid modeling"
 edition.workspace = true
+include = [
+  "/src/**/*.rs",
+  "!/src/**/tests/**",
+  "!/src/**/tests.rs",
+  "!/src/**/*_tests.rs",
+  "!/src/**/*_fixtures.rs",
+  "/LICENSE-APACHE",
+  "/NOTICE",
+  "/README.md",
+  "/examples/w9-native.rs",
+]
 keywords = ["cad", "brep", "wasm", "geometry", "solid-modeling"]
 license.workspace = true
 name = "remus-wasm"
+readme.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-version = "2026.1.0"
+version = "2026.3.3"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -33,7 +45,7 @@ remus-check.workspace = true
 remus-geometry.workspace = true
 remus-heal.workspace = true
 # Explicit path: an inherited dependency cannot switch default features off.
-remus-io = {path = "../io", version = "=2026.1.0", default-features = false}
+remus-io = {path = "../io", version = "=2026.3.3", default-features = false}
 remus-math = {workspace = true, features = ["wasm-fused-arithmetic"]}
 remus-offset.workspace = true
 remus-operations.workspace = true
@@ -53,7 +65,7 @@ name = "w9-native"
 required-features = ["workflow-probes"]
 
 [dev-dependencies]
-remus = {path = "../remus"}
+remus.workspace = true
 remus-topology = {workspace = true, features = ["test-utils"]}
 
 [lints]

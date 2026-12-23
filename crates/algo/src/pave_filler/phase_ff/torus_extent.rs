@@ -58,6 +58,7 @@ use remus_topology::face::FaceId;
 use crate::error::AlgoError;
 
 mod lift;
+pub use lift::torus_section_winding;
 
 use lift::{Carrier, LoopLift};
 
@@ -384,20 +385,131 @@ fn boundary_tolerance(
 /// cylinder.
 const MIN_U_GAP: f64 = 0.2;
 
-/// The `u` arc a certified torus disc does not reach, for
-/// [`super::FaceExtent`]'s membership tests: the complement of its outer
-/// loop's lifted `u` hull (a superset of the face's `u` range, so no point
-/// of the face falls in it). `None` (no `u` restriction) for any face that
-/// does not certify, or whose hull leaves less than [`MIN_U_GAP`] uncovered.
+/// The `u` arc a certified torus face does not reach, for
+/// [`super::FaceExtent`]'s membership tests: for a certified disc, the
+/// complement of its outer loop's lifted `u` hull; for a certified meridian
+/// band (see [`meridian_band_u`]), the complement of the `u` window between
+/// its two loops. Either is a superset of the face's `u` range, so no point
+/// of the face falls in the gap. `None` (no `u` restriction) for any face
+/// that does not certify, or whose window leaves less than [`MIN_U_GAP`]
+/// uncovered.
 pub(super) fn torus_u_gap(
     topo: &Topology,
     face_id: FaceId,
     torus: &ToroidalSurface,
 ) -> Result<Option<(f64, f64)>, AlgoError> {
-    Ok(certified_disc(topo, face_id, torus)?.and_then(|outer| {
-        let (lo, hi) = outer.u;
-        (hi - lo <= TAU - MIN_U_GAP).then_some((hi, lo + TAU))
-    }))
+    let window = match certified_disc(topo, face_id, torus)? {
+        Some(outer) => Some(outer.u),
+        None => meridian_band_u(topo, face_id, torus)?,
+    };
+    Ok(window.and_then(|(lo, hi)| (hi - lo <= TAU - MIN_U_GAP).then_some((hi, lo + TAU))))
+}
+
+/// Margin the `u` gap test keeps from the gap's ends, the one
+/// [`crate::classifier::u_in_gap`] keeps.
+const GAP_MARGIN: f64 = 1e-6;
+
+/// Whether every point of `curve` over `t_range` is proved off a torus face
+/// whose extent is the `u` gap `u_gap` (a face reaches no `u` in it) and the
+/// minor-angle band `v_band` (read periodically, as `super::torus_v_in_band`
+/// reads it): each piece of the curve, by its proved `(u, v)` ranges (see
+/// [`lift`]), lies wholly inside the gap, more than [`GAP_MARGIN`] from its
+/// ends, or wholly outside the band. A curve on the face, near its extent's
+/// edge, or on a carrier the lift does not read is never proved off.
+pub(super) fn section_proved_off_face(
+    torus: &ToroidalSurface,
+    curve: &EdgeCurve,
+    t_range: (f64, f64),
+    u_gap: Option<(f64, f64)>,
+    (band_lo, band_hi): (f64, f64),
+) -> bool {
+    let Some(carrier) = Carrier::new(torus) else {
+        return false;
+    };
+    let band_span = band_hi - band_lo;
+    let in_gap = |(lo, hi): (f64, f64)| {
+        u_gap.is_some_and(|(g0, g1)| {
+            let (start, end) = (g0 + GAP_MARGIN, g1 - GAP_MARGIN);
+            let shifted = start + (lo - start).rem_euclid(TAU);
+            hi >= lo && shifted + (hi - lo) < end
+        })
+    };
+    let off_band = |(lo, hi): (f64, f64)| {
+        if !(band_span.is_finite() && (0.0..TAU).contains(&band_span) && hi >= lo) {
+            return false;
+        }
+        let shifted = band_hi + (lo - band_hi).rem_euclid(TAU);
+        shifted > band_hi && shifted + (hi - lo) < band_lo + TAU
+    };
+    lift::curve_proved(curve, t_range, &carrier, &|u, v| in_gap(u) || off_band(v))
+}
+
+/// The lifted `u` window `(lo, hi)` holding a torus face that is a band
+/// round the tube between two loops: exactly two boundary loops, each
+/// winding once round the tube (`v`) and not round the axis (`u`), the two
+/// the opposite way (a torus cut through its axis by a plane, as a handle
+/// arching over a lid: the half ring between two meridian circles, stored
+/// with no seam).
+///
+/// Neither loop bounds a disc, so the disc certificate declines such a face
+/// and it took the whole carrier: every section of the carrier's other half
+/// was then kept on it (a lid's bottom plane, which crosses only the half
+/// below the lid, sectioned the arch above it, and the fuse was refused).
+///
+/// Which of the two bands between the loops is the face follows from the
+/// kernel's wire contract (see [`disc_sign`]): the face lies left of each of
+/// its stored loops about the stored surface normal, so in the `(u, v)`
+/// chart a loop running up `v` has the face on its `−u` side when the
+/// chart's sense agrees with the normal. The face therefore runs in `+u`
+/// from one loop (its start) to the first copy of the other (its end); the
+/// window spans from the start loop's lifted `u` hull to that copy's,
+/// taking the first copy whose hull lies wholly past the start's, so it
+/// holds the face even where the two hulls interleave. `None` for any other
+/// face, a horn or spindle torus, or loops whose hulls meet round the turn.
+fn meridian_band_u(
+    topo: &Topology,
+    face_id: FaceId,
+    torus: &ToroidalSurface,
+) -> Result<Option<(f64, f64)>, AlgoError> {
+    let Some(carrier) = Carrier::new(torus) else {
+        return Ok(None);
+    };
+    let face = topo.face(face_id)?;
+    let [inner] = face.inner_wires() else {
+        return Ok(None);
+    };
+    let (Some(a), Some(b)) = (
+        lift::lift_loop(topo, face.outer_wire(), &carrier)?,
+        lift::lift_loop(topo, *inner, &carrier)?,
+    ) else {
+        return Ok(None);
+    };
+    if a.winding.0 != 0 || b.winding.0 != 0 || a.winding.1.abs() != 1 || a.winding.1 != -b.winding.1
+    {
+        return Ok(None);
+    }
+    // The loop the face leaves in `+u`: running up `v`, its left is `−u`
+    // when the chart's sense agrees with the stored normal.
+    #[allow(clippy::cast_precision_loss)]
+    let leaves_up = |l: &LoopLift| -(l.winding.1 as f64) * carrier.parameter_sense() > 0.0;
+    let (start, end) = if leaves_up(&a) {
+        (a.u, b.u)
+    } else {
+        (b.u, a.u)
+    };
+    let finite = |(lo, hi): (f64, f64)| lo.is_finite() && hi.is_finite() && hi >= lo;
+    if !(finite(start) && finite(end)) || start.1 - start.0 >= TAU || end.1 - end.0 >= TAU {
+        return Ok(None);
+    }
+    // The first copy of the end loop's hull wholly past the start's.
+    let turns = ((start.1 - end.0) / TAU).ceil();
+    let end_hi = turns.mul_add(TAU, end.1);
+    // That copy must also clear the start loop's next copy: hulls meeting
+    // round the turn leave no gap to certify.
+    if end_hi > start.0 + TAU {
+        return Ok(None);
+    }
+    Ok(Some((start.0, end_hi)))
 }
 
 /// A lifted band `(lo, hi)` written in `project_point`'s `[0, 2π)` range,

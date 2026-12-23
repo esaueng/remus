@@ -10,7 +10,7 @@
   },
   "source": {
     "path": "crates/io/tests/data/shapr3d_hammer_holder.step",
-    "sha256": "2403b4c9868cbb56292a09ec2f2d37baca16cc4b789d11e97ff8df3f1e46bef8",
+    "sha256": "62120c37def6b2dfef386483e40af06795b288d1fc0ff8a21a15cc8015c56e3b",
     "faces": 160,
     "nurbsFaces": 42
   },

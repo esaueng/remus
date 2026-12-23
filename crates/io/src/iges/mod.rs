@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! IGES (Initial Graphics Exchange Specification) import and export.
 //!
 //! [`read_iges`] / [`write_iges`] are a declared lossy preview (planes and

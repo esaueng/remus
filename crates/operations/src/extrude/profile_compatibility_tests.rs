@@ -279,19 +279,10 @@ const MAIN_COUNTS: [[Option<(usize, usize, usize)>; 5]; 8] = [
     ],
 ];
 
-// Existing curved revolutions are construction compatibility checks only.
-// Their measured volumes already disagree with Pappus on main. Keeping
-// those observations separate avoids claiming geometric qualification.
-const MAIN_REVOLVE_MASS: [f64; 8] = [
-    9_551.999_999_982_721,
-    9_562.709_709_073_653,
-    504.469_703_258_701,
-    4_181.250_595_000_443,
-    9_761.538_999_444_214,
-    9_541.597_698_164_831,
-    9_589.597_698_164_616,
-    9_572.220_009_191_311,
-];
+// Mixed ellipse and spline walls are still construction compatibility
+// checks only. Their measured volumes disagree with Pappus on main.
+const MAIN_ELLIPSE_MASS: f64 = 4_181.250_595_000_443;
+const MAIN_SPLINE_MASS: f64 = 9_761.538_999_444_214;
 
 fn verify_family(family: usize, sweeps: std::ops::Range<usize>) {
     for sweep in sweeps {
@@ -318,7 +309,15 @@ fn verify_family(family: usize, sweeps: std::ops::Range<usize>) {
         }
         let solid = result.unwrap();
         let counts = solid_entity_counts(&t, solid).unwrap();
-        assert_eq!(Some(counts), MAIN_COUNTS[family][sweep]);
+        // Complete circular holes now have one toroidal wall and one seam
+        // each, like the single-edge walls of the straight extrusions.
+        let meridians = sweep == 4 && matches!(family, 1 | 2 | 5..=7);
+        let expected_counts = if meridians {
+            MAIN_COUNTS[family][0]
+        } else {
+            MAIN_COUNTS[family][sweep]
+        };
+        assert_eq!(Some(counts), expected_counts);
         let volume = remus_check::properties::solid_properties(
             &t,
             solid,
@@ -331,8 +330,23 @@ fn verify_family(family: usize, sweeps: std::ops::Range<usize>) {
             4 => 6.,
             _ => 2.,
         };
-        if sweep == 4 && family > 0 {
-            assert!((volume - MAIN_REVOLVE_MASS[family]).abs() < 1e-7);
+        if meridians {
+            // Symmetry places the centroid 30 units from the axis. A
+            // rotation by 0.2 radians carries it six units along its arc.
+            assert!(
+                (volume - area * 6.).abs() < 1e-7,
+                "family={family} volume={volume}"
+            );
+            assert!(
+                crate::validate::validate_solid(&t, solid)
+                    .unwrap()
+                    .issues
+                    .is_empty()
+            );
+        } else if sweep == 4 && family == 3 {
+            assert!((volume - MAIN_ELLIPSE_MASS).abs() < 1e-7);
+        } else if sweep == 4 && family == 4 {
+            assert!((volume - MAIN_SPLINE_MASS).abs() < 1e-7);
         } else {
             assert!(
                 (volume - area * factor).abs() < 1e-8 * area,

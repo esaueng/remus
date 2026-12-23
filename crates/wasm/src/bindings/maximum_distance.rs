@@ -38,8 +38,8 @@ impl RemusKernel {
         a: u32,
         b: u32,
     ) -> Result<Vec<f64>, StructuredWasmError> {
-        let a = self.resolve_solid(a).map_err(StructuredWasmError::from)?;
-        let b = self.resolve_solid(b).map_err(StructuredWasmError::from)?;
+        let a = self.resolve_solid_structured(a)?;
+        let b = self.resolve_solid_structured(b)?;
         let result = remus_operations::distance::solid_to_solid_maximum_distance(&self.topo, a, b)
             .map_err(failure)?;
         Ok(vec![

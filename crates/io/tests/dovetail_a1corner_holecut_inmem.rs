@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Faithful guard for the A1-corner dovetail connector-recess hole cuts.
 //!
 //! The export chain cuts two rotated recess boxes into the fused corner plate.

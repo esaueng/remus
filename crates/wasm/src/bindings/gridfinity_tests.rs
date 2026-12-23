@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Reproducer tests for gridfinity-layout-tool dual-kernel failures.
 //!
 //! These tests reproduce the scenarios from issues #258, #259, #260 using

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: `draft` must not fill the holes in the faces it rebuilds.
 //!
 //! `draft` rebuilt every face of the solid from a list of outer-wire vertex

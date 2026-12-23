@@ -306,9 +306,20 @@ impl<'a> PreparedSolid<'a> {
                     )
                     | Err(_) => (None, false, false),
                 };
-            let trim_window = match (&trim, topo.face(fid)) {
-                (Some(trim), Ok(face)) => TrimWindow::of(face.surface(), trim),
-                _ => None,
+            // A full sector can bulge beyond its rim's projection.
+            let trim_window = if let (Some(trim), Ok(face)) = (&trim, topo.face(fid)) {
+                let is_sector = if let FaceSurface::Nurbs(s) = face.surface() {
+                    crate::nurbs_cap::polar_sector(topo, fid, s)
+                } else {
+                    false
+                };
+                if is_sector {
+                    None
+                } else {
+                    TrimWindow::of(face.surface(), trim)
+                }
+            } else {
+                None
             };
             let prefilter = prefilter && trim.is_some();
             let strip_prefilter = strip_prefilter && trim.is_some();
@@ -479,12 +490,13 @@ impl<'a> PreparedSolid<'a> {
                     owned_trim = super::boundary::FaceTrimData::build(self.topo, prepared.fid)?;
                     &owned_trim
                 };
-                if super::face_trim_contains(
+                if super::on_face_trim(
                     self.topo,
                     prepared.fid,
                     trim,
                     Some(&prepared.cache),
                     point,
+                    tolerance,
                 )? {
                     return Ok(true);
                 }
@@ -539,12 +551,13 @@ impl<'a> PreparedSolid<'a> {
                     owned_trim = super::boundary::FaceTrimData::build(self.topo, prepared.fid)?;
                     &owned_trim
                 };
-                if super::face_trim_contains(
+                if super::on_face_trim(
                     self.topo,
                     prepared.fid,
                     trim,
                     Some(&prepared.cache),
                     point,
+                    tolerance,
                 )? {
                     return Ok(true);
                 }
@@ -613,10 +626,15 @@ impl PreparedSolid<'_> {
                 skipped();
                 continue;
             }
-            if let Some(count) = self
+            let elliptic_trim = self.skeleton.elliptic_trim(prepared.fid);
+            // The memo keys on face and ray. Another solid can qualify
+            // this same face against different incident walls and caps.
+            let memo = self
                 .crossing_memo
                 .as_ref()
-                .and_then(|memo| memo.crossings(prepared.fid, origin, direction))
+                .filter(|_| elliptic_trim == super::boundary::EllipticTrim::Independent);
+            if let Some(count) =
+                memo.and_then(|memo| memo.crossings(prepared.fid, origin, direction))
             {
                 crossings += count;
                 continue;
@@ -635,8 +653,9 @@ impl PreparedSolid<'_> {
                 Some(&prepared.cache),
                 origin,
                 direction,
+                elliptic_trim,
             )?;
-            if let Some(memo) = &self.crossing_memo {
+            if let Some(memo) = memo {
                 memo.record(prepared.fid, origin, direction, count);
             }
             crossings += count;
@@ -675,6 +694,7 @@ impl PreparedSolid<'_> {
                 Some(&prepared.cache),
                 origin,
                 direction,
+                self.skeleton.elliptic_trim(prepared.fid),
             )?;
         }
         Ok(crossings)
@@ -893,8 +913,14 @@ mod tests {
 
         // The prepared on-demand fallback (None trim) reports exactly what the
         // one-shot path reports for the same broken reference.
-        let fallback_err = super::super::boundary::count_face_ray_crossings_with_trim(
-            &empty, fid, None, origin, direction,
+        let fallback_err = super::super::boundary::count_face_ray_crossings_cached(
+            &empty,
+            fid,
+            None,
+            Some(&super::super::boundary::FaceCache::default()),
+            origin,
+            direction,
+            super::super::boundary::EllipticTrim::Independent,
         )
         .unwrap_err();
         let oneshot_err =

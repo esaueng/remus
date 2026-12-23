@@ -4,8 +4,8 @@
 //! refinement, weld, coincident-triangle dedupe, gap fill) were rewritten
 //! for speed without changing their output. This pins the complete mesh
 //! (indices, face offsets, position and normal bits) of the source body and
-//! of the OpenZCAD offset edit at two deflections against digests recorded
-//! from the implementation before the rewrite.
+//! of the OpenZCAD offset edit at two deflections. The geometry checks
+//! run independently of the reference bytes.
 //!
 //! The digests depend on the platform's `libm` (`sin`, `cos`, `atan2` are
 //! not correctly rounded and differ in the last bit between C libraries), so
@@ -18,7 +18,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use remus_io::step::reader::read_step;
-use remus_operations::measure::face_area;
+use remus_math::nurbs::projection::{SurfaceSeedGrid, project_point_to_surface_with_grid};
+use remus_operations::measure::{face_area, solid_volume};
 use remus_operations::push_pull::move_faces;
 use remus_operations::tessellate::{
     TriangleMesh, boundary_edge_count, disable_face_mesh_cache, non_manifold_edge_count,
@@ -31,19 +32,22 @@ use remus_topology::solid::SolidId;
 
 const HAMMER_HOLDER: &str = include_str!("data/shapr3d_hammer_holder.step");
 const ANGULAR: f64 = 0.06;
+const COLLAPSED_BLEND: usize = 76;
 
-/// `(deflection, source digest, moved digest)` recorded on aarch64 macOS.
-///
-/// History: recorded first from the passes before PERF-D07 and unchanged by
-/// their rewrite. Translation-exact edge sampling and the NURBS frame chart
-/// (PERF-D01) then changed them: identical vertex, triangle and face
-/// counts and identical triangles (same vertex ids and winding) on every
-/// face; 34 NURBS faces emit their triangles in another order; about 7 150
-/// positions moved by at most 2.2e-14 (circle, ellipse and NURBS edge
-/// samples, NURBS interior points) and NURBS normals by at most 1.9e-12.
-const EXPECTED: [(f64, u64, u64); 2] = [
-    (0.0148, 0x9875_a3dc_bd84_0ee8, 0x0acd_5a65_b372_035a),
-    (0.1, 0xfdbd_f3b1_19cc_6895, 0x4625_53fb_d5d8_4b72),
+/// The two source/moved pairs in DEFLECTIONS order. PERF-D01 changed
+/// the samples, #1534 redistributed collapsed NURBS boundaries (four
+/// fewer triangles on face 76 at 0.0148), and #1619 changed diagonals
+/// by scaling the triangulation chart in surface lengths. The last bits
+/// of positions and normals differ between test and ci-test even with
+/// identical connectivity. Require a complete matching profile.
+const DEFLECTIONS: [f64; 2] = [0.0148, 0.1];
+const TEST: [(u64, u64); 2] = [
+    (0x910e_1a77_539c_1c96, 0x8959_5ef8_5342_99af),
+    (0x8dff_98d9_0119_ea40, 0x1aa8_d6e1_fd09_5562),
+];
+const CI_TEST: [(u64, u64); 2] = [
+    (0xa617_2a05_962a_d0ee, 0xbab4_fde9_af16_c717),
+    (0xfca0_68bb_d4c9_b3fe, 0xaadb_401a_c927_7458),
 ];
 
 /// FNV-1a over the mesh bytes: deterministic on every platform.
@@ -94,6 +98,64 @@ fn edited_face(topo: &Topology, solid: SolidId) -> FaceId {
     best.expect("a +X planar face").0
 }
 
+/// Check the geometry independently of the byte pins. Sample triangle
+/// interiors on each NURBS patch, including every triangle of the blend
+/// where redistributing collapsed boundary samples changed the count.
+fn check_geometry(
+    topo: &Topology,
+    solid: SolidId,
+    mesh: &TriangleMesh,
+    offsets: &[u32],
+    deflection: f64,
+) {
+    let faces = solid_faces(topo, solid).unwrap();
+    assert_eq!(faces.len() + 1, offsets.len());
+    assert!(matches!(
+        topo.face(faces[COLLAPSED_BLEND]).unwrap().surface(),
+        FaceSurface::Nurbs(_)
+    ));
+    assert!(offsets[COLLAPSED_BLEND + 1] > offsets[COLLAPSED_BLEND]);
+    let origin = mesh.positions[0];
+    let mut volume = 0.0;
+    for (i, &fid) in faces.iter().enumerate() {
+        let triangles = mesh.indices[offsets[i] as usize..offsets[i + 1] as usize].chunks_exact(3);
+        let carrier = if let FaceSurface::Nurbs(surface) = topo.face(fid).unwrap().surface() {
+            Some((surface, SurfaceSeedGrid::for_surface_spans(surface)))
+        } else {
+            None
+        };
+        let stride = if i == COLLAPSED_BLEND {
+            1
+        } else {
+            (triangles.len() / 16).max(1)
+        };
+        for (j, t) in triangles.enumerate() {
+            let [a, b, c] = [0, 1, 2].map(|k| mesh.positions[t[k] as usize]);
+            volume += (a - origin).dot((b - origin).cross(c - origin)) / 6.0;
+            if let Some((surface, grid)) = &carrier
+                && j % stride == 0
+            {
+                let centre = a + ((b - a) + (c - a)) * (1.0 / 3.0);
+                let sample = project_point_to_surface_with_grid(surface, centre, 1e-9, grid)
+                    .unwrap_or_else(|err| panic!("face {i} triangle {j}: {err}"));
+                assert!(
+                    sample.distance <= deflection,
+                    "face {i} triangle {j}: {} > {deflection}",
+                    sample.distance
+                );
+            }
+        }
+    }
+    // The B-Rep integral itself uses sampled trim outlines on this STEP
+    // model. Use the fixture's existing volume budget (see
+    // regress_shapr3d_reversed_nurbs_faces), including its sign.
+    let expected = solid_volume(topo, solid, deflection).unwrap();
+    assert!(
+        (volume - expected).abs() < expected * 0.001,
+        "mesh {volume}, solid {expected}"
+    );
+}
+
 fn mesh_digest(topo: &Topology, solid: SolidId, deflection: f64) -> u64 {
     let (mesh, offsets) =
         tessellate_solid_grouped_with_tolerance(topo, solid, deflection, ANGULAR).unwrap();
@@ -103,6 +165,7 @@ fn mesh_digest(topo: &Topology, solid: SolidId, deflection: f64) -> u64 {
         0,
         "branching mesh at {deflection}"
     );
+    check_geometry(topo, solid, &mesh, &offsets, deflection);
     let again = tessellate_solid_grouped_with_tolerance(topo, solid, deflection, ANGULAR).unwrap();
     let d = digest(&mesh, &offsets);
     assert_eq!(d, digest(&again.0, &again.1), "nondeterministic mesh");
@@ -117,22 +180,16 @@ fn hammer_holder_display_mesh_digest_is_pinned() {
     let face = edited_face(&topo, solid);
     let moved = move_faces(&mut topo, solid, &[face], -6.0).unwrap();
 
-    let mut actual = Vec::new();
-    for (deflection, _, _) in EXPECTED {
-        actual.push((
-            deflection,
+    let actual = DEFLECTIONS.map(|deflection| {
+        (
             mesh_digest(&topo, solid, deflection),
             mesh_digest(&topo, moved, deflection),
-        ));
-    }
+        )
+    });
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        for (expected, got) in EXPECTED.iter().zip(&actual) {
-            assert_eq!(
-                (expected.1, expected.2),
-                (got.1, got.2),
-                "Hammer Holder mesh digest changed at deflection {}: {actual:#x?}",
-                expected.0
-            );
-        }
+        assert!(
+            actual == TEST || actual == CI_TEST,
+            "Hammer Holder mesh digest changed: {actual:#x?}"
+        );
     }
 }

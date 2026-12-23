@@ -95,6 +95,18 @@ pub(super) fn closed_disc(topo: &Topology, face_id: FaceId, tol: Tolerance) -> O
     Some(circle.clone())
 }
 
+/// A circle's stored normal can differ from the cross product of its
+/// axes. Bound the height of the evaluated rim about the rounded limit
+/// h, including roundoff in the projection of its centre and both axes.
+fn rim_within_height(circle: &Circle3D, cyl: &CylindricalSurface, h: f64, linear: f64) -> bool {
+    let axis = vector(cyl.axis());
+    let offset = dot(difference(circle.center(), cyl.origin()), axis).sub(I::point(h));
+    let room = I::point(linear).sub(offset.abs());
+    let u = dot(vector(circle.u_axis()), axis).scale(circle.radius());
+    let v = dot(vector(circle.v_axis()), axis).scale(circle.radius());
+    room.lo >= 0.0 && u.mul(u).add(v.mul(v)).hi <= room.mul(room).lo
+}
+
 pub(super) fn cylinder_limits(
     topo: &Topology,
     face_id: FaceId,
@@ -125,6 +137,7 @@ pub(super) fn cylinder_limits(
                 if radial.length() > tol.linear
                     || (circle.radius() - cyl.radius()).abs() > tol.linear
                     || circle.radius() * circle.normal().cross(cyl.axis()).length() > tol.linear
+                    || !rim_within_height(circle, cyl, v, tol.linear)
                 {
                     return None;
                 }
@@ -174,6 +187,20 @@ fn owned_caps(
     lateral: FaceId,
     context: &OperationContext,
 ) -> Result<Option<Vec<FaceId>>, AlgoError> {
+    owned_caps_in(
+        topo,
+        || topo.faces().iter().map(|(fid, _)| fid),
+        lateral,
+        context,
+    )
+}
+
+pub(super) fn owned_caps_in<I: Iterator<Item = FaceId>>(
+    topo: &Topology,
+    candidates: impl Fn() -> I,
+    lateral: FaceId,
+    context: &OperationContext,
+) -> Result<Option<Vec<FaceId>>, AlgoError> {
     let face = topo.face(lateral)?;
     let wire = topo.wire(face.outer_wire())?;
     let mut caps = Vec::new();
@@ -183,8 +210,9 @@ fn owned_caps(
             continue;
         }
         let mut owner = None;
-        for (candidate, face) in topo.faces().iter() {
+        for candidate in candidates() {
             context.check_cancelled()?;
+            let face = topo.face(candidate)?;
             if candidate == lateral || !matches!(face.surface(), FaceSurface::Plane { .. }) {
                 continue;
             }

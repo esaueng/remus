@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Faithful regression guard for the baseplate dovetail groove cut.
 //!
 //! The gridfinity tool builds connecting baseplate tiles with dovetail joints:

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: corner and perimeter fillets on a boolean-result plate.
 //!
 //! The canonical part is an 80 x 60 x 6 plate with four 4.5 mm holes. On the

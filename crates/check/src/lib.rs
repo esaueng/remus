@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! # remus-check
 //!
 //! Topology algorithms for remus B-Rep models.
@@ -20,6 +21,7 @@ pub mod analyze;
 pub mod classify;
 pub mod distance;
 pub mod error;
+mod nurbs_cap;
 pub mod perf;
 pub mod properties;
 pub mod util;

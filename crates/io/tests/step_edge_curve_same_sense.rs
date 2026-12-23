@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! `EDGE_CURVE.same_sense` — ISO 10303-42's flag for an edge that runs
 //! start → end *against* its curve's own parameterization.
 //!

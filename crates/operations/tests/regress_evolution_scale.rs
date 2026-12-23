@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Face provenance must not depend on the unit a body is modelled in.
 //!
 //! The same body at 1x, 1000x and 0.001x is the same body: the map from input

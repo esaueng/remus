@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression guard for `remus_check` property integration on curved
 //! analytic surfaces.
 //!

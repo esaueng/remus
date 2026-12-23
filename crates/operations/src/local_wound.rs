@@ -7,7 +7,9 @@
 //! which is rejected unless the strict p-curve validator proves a full-interval
 //! error bound at the kernel's standard tolerance.
 
-use remus_math::compact_sort::CompactSort;
+use crate::boundary_evolution::CollectEntityKeys;
+use crate::boundary_evolution::CollectEntityMap;
+use remus_math::compact_sort::{CollectBTreeSet, CompactSort};
 use std::collections::{BTreeMap, BTreeSet};
 
 use remus_algo::{PlaneFrame, compute_pcurve_on_surface_in_domain};
@@ -284,7 +286,7 @@ fn classify_sphere_end(
     if band_edges.len() != 4 {
         return Ok(None);
     }
-    let spring_set: BTreeSet<_> = springs.into_iter().collect();
+    let spring_set: BTreeSet<_> = springs.into_iter().collect_btree_set();
     let crosses: Vec<_> = band_edges
         .iter()
         .map(OrientedEdge::edge)
@@ -347,7 +349,7 @@ fn classify_sphere_end(
     let cross_edges: BTreeSet<_> = [planar_cross, sphere_cross]
         .into_iter()
         .chain(springs)
-        .collect();
+        .collect_btree_set();
     let solid_edges = remus_topology::explorer::solid_edges(topo, solid)?;
     let mut planar_vertices = Vec::new();
     let mut sphere_vertices = Vec::new();
@@ -777,7 +779,7 @@ fn splice_face(
         .chain(crosses.iter())
         .chain(replacements.keys())
         .copied()
-        .collect();
+        .collect_btree_set();
     if !sequence.iter().any(|edge| wound.contains(&edge.edge())) {
         return Err(reconstruction(format!(
             "face {} has no sphere-termination wound on its outer wire",
@@ -1255,14 +1257,18 @@ fn heal_cylinder_plane_band_sphere_end_impl(
         .zip(planar_boundaries)
         .chain(plan.sphere_boundaries.iter().zip(sphere_boundaries))
         .map(|(source, copied_source)| (source.index(), replacements[&copied_source]))
-        .collect();
-    let spring_sources: BTreeSet<_> = plan.springs.iter().map(|edge| edge.index()).collect();
+        .collect_entity_map();
+    let spring_sources: BTreeSet<_> = plan
+        .springs
+        .iter()
+        .map(|edge| edge.index())
+        .collect_btree_set();
     let cross_sources: BTreeSet<_> = [plan.planar_cross.index(), plan.sphere_cross.index()]
         .into_iter()
-        .collect();
+        .collect_btree_set();
     let live_edges: BTreeSet<_> = remus_topology::explorer::solid_edges(topo, healed)?
         .into_iter()
-        .collect();
+        .collect_btree_set();
     let mut copied_edges: Vec<_> = copied.edge_map.into_iter().collect();
     copied_edges.compact_sort_unstable_by_key(|(source, _)| *source);
     let mut boundary_history = Vec::new();
@@ -1289,15 +1295,16 @@ fn heal_cylinder_plane_band_sphere_end_impl(
         .planar_vertices
         .iter()
         .map(|vertex| vertex.index())
-        .collect();
+        .collect_btree_set();
     let sphere_source_vertices: BTreeSet<_> = plan
         .sphere_vertices
         .iter()
         .map(|vertex| vertex.index())
-        .collect();
-    let live_vertices: BTreeSet<_> = remus_topology::explorer::solid_vertices(topo, healed)?
-        .into_iter()
-        .collect();
+        .collect_btree_set();
+    // By insertion: `BTreeSet::from_iter` would sort first, compiling a copy
+    // of the standard sort for vertex handles.
+    let mut live_vertices = BTreeSet::new();
+    live_vertices.extend(remus_topology::explorer::solid_vertices(topo, healed)?);
     let mut copied_vertices: Vec<_> = copied.vertex_map.into_iter().collect();
     copied_vertices.compact_sort_unstable_by_key(|(source, _)| *source);
     for (source, copied_vertex) in copied_vertices {
@@ -1320,7 +1327,7 @@ fn heal_cylinder_plane_band_sphere_end_impl(
     let history_targets: BTreeSet<_> = boundary_history
         .iter()
         .filter_map(|(_, target)| *target)
-        .collect();
+        .collect_entity_keys();
     let live_targets: BTreeSet<_> = live_edges
         .iter()
         .map(|edge| EntityKey::edge(edge.index()))
@@ -1329,7 +1336,7 @@ fn heal_cylinder_plane_band_sphere_end_impl(
                 .iter()
                 .map(|vertex| EntityKey::vertex(vertex.index())),
         )
-        .collect();
+        .collect_entity_keys();
     if history_targets != live_targets {
         return Err(reconstruction(
             "sphere termination boundary history does not cover the exact result census",

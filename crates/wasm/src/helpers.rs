@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Shared free functions and constants used across WASM binding modules.
 
 #![allow(
@@ -20,6 +21,104 @@ use crate::shapes::JsMesh;
 /// Default tolerance for vertices created by the kernel.
 pub const TOL: f64 = 1e-7;
 
+/// The first object key a JSON text gives twice in one object, at any depth.
+///
+/// Reading the text into a [`serde_json::Value`] keeps the last value of such
+/// a key and drops the others, so an unknown one would pass unseen.
+#[derive(Default)]
+pub struct RepeatedKey(pub Option<String>);
+
+impl<'de> serde::Deserialize<'de> for RepeatedKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Scan;
+        impl<'de> serde::de::Visitor<'de> for Scan {
+            type Value = RepeatedKey;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON value")
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<RepeatedKey, E> {
+                Ok(RepeatedKey::default())
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<RepeatedKey, E> {
+                Ok(RepeatedKey::default())
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<RepeatedKey, E> {
+                Ok(RepeatedKey::default())
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<RepeatedKey, E> {
+                Ok(RepeatedKey::default())
+            }
+            fn visit_str<E>(self, _: &str) -> Result<RepeatedKey, E> {
+                Ok(RepeatedKey::default())
+            }
+            fn visit_unit<E>(self) -> Result<RepeatedKey, E> {
+                Ok(RepeatedKey::default())
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut items: A,
+            ) -> Result<RepeatedKey, A::Error> {
+                let mut found = None;
+                while let Some(RepeatedKey(inner)) = items.next_element()? {
+                    found = found.or(inner);
+                }
+                Ok(RepeatedKey(found))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut entries: A,
+            ) -> Result<RepeatedKey, A::Error> {
+                let mut keys = std::collections::BTreeSet::new();
+                let mut found = None;
+                while let Some(key) = entries.next_key::<String>()? {
+                    let RepeatedKey(inner) = entries.next_value()?;
+                    if keys.contains(&key) {
+                        found = found.or(Some(key));
+                    } else {
+                        keys.insert(key);
+                    }
+                    found = found.or(inner);
+                }
+                Ok(RepeatedKey(found))
+            }
+        }
+        deserializer.deserialize_any(Scan)
+    }
+}
+
+/// Collect fallible items into a `Vec` without compiling the standard
+/// library's `try_process` and `GenericShunt` adapters for each iterator. As
+/// with `collect::<Result<Vec<_>, _>>()`, items are taken in order, the
+/// iterator is not advanced past the first error, and that error is returned.
+pub trait TryCollectVec<T, E>: Iterator<Item = Result<T, E>> + Sized {
+    fn try_collect_vec(self) -> Result<Vec<T>, E> {
+        // Grown as `collect` grows it: `GenericShunt` reports no lower bound,
+        // so the standard collect also starts from empty.
+        let mut items = Vec::new();
+        for item in self {
+            items.push(item?);
+        }
+        Ok(items)
+    }
+}
+
+impl<T, E, I: Iterator<Item = Result<T, E>>> TryCollectVec<T, E> for I {}
+
+/// [`TryCollectVec`] for optional items: `None` as soon as one item is
+/// `None`, as with `collect::<Option<Vec<_>>>()`.
+pub trait CollectSomeVec<T>: Iterator<Item = Option<T>> + Sized {
+    fn collect_some_vec(self) -> Option<Vec<T>> {
+        let mut items = Vec::new();
+        for item in self {
+            items.push(item?);
+        }
+        Some(items)
+    }
+}
+
+impl<T, I: Iterator<Item = Option<T>>> CollectSomeVec<T> for I {}
+
 /// The JSON shape of `projectSilhouettes`, shared by its direct and batch
 /// forms: flat `[x, y, …]` polylines as `projectEdges` returns them, the
 /// faces left out by handle and surface tag, and the handles of the NURBS
@@ -36,14 +135,14 @@ pub fn silhouettes_json(
     let unsupported: Vec<serde_json::Value> = result
         .unsupported
         .iter()
-        .map(|u| serde_json::json!({ "face": face_id_to_u32(u.face), "surface": u.surface }))
+        .map(|u| crate::json_out::json_object!({ "face": face_id_to_u32(u.face), "surface": u.surface }))
         .collect();
     let approximate: Vec<u32> = result
         .approximate
         .iter()
         .map(|&face| face_id_to_u32(face))
         .collect();
-    serde_json::json!({
+    crate::json_out::json_object!({
         "visible": flatten(&result.visible),
         "hidden": flatten(&result.hidden),
         "unsupported": unsupported,
@@ -730,7 +829,7 @@ pub fn serialize_feature(f: &remus_operations::feature_recognition::Feature) -> 
             faces,
             diameter,
             through,
-        } => serde_json::json!({
+        } => crate::json_out::json_object!({
             "type": "hole",
             "faces": faces.iter().map(|f| face_id_to_u32(*f)).collect::<Vec<_>>(),
             "diameter": diameter,
@@ -740,18 +839,18 @@ pub fn serialize_feature(f: &remus_operations::feature_recognition::Feature) -> 
             face,
             adjacent,
             angle,
-        } => serde_json::json!({
+        } => crate::json_out::json_object!({
             "type": "chamfer",
             "face": face_id_to_u32(*face),
             "adjacent": [face_id_to_u32(adjacent.0), face_id_to_u32(adjacent.1)],
             "angle": angle,
         }),
-        Feature::FilletLike { face, area } => serde_json::json!({
+        Feature::FilletLike { face, area } => crate::json_out::json_object!({
             "type": "filletLike",
             "face": face_id_to_u32(*face),
             "area": area,
         }),
-        Feature::Pocket { floor, walls } => serde_json::json!({
+        Feature::Pocket { floor, walls } => crate::json_out::json_object!({
             "type": "pocket",
             "floor": face_id_to_u32(*floor),
             "walls": walls.iter().map(|f| face_id_to_u32(*f)).collect::<Vec<_>>(),
@@ -761,14 +860,14 @@ pub fn serialize_feature(f: &remus_operations::feature_recognition::Feature) -> 
             pattern_type,
             count,
             spacing,
-        } => serde_json::json!({
+        } => crate::json_out::json_object!({
             "type": "pattern",
             "featureIndices": feature_indices,
             "patternType": format!("{pattern_type:?}").to_lowercase(),
             "count": count,
             "spacing": spacing,
         }),
-        _ => serde_json::json!({ "type": "unknown" }),
+        _ => crate::json_out::json_object!({ "type": "unknown" }),
     }
 }
 

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! End-to-end checks for the `EdgeCurve::Hyperbola` / `EdgeCurve::Parabola`
 //! variants against HAND-DERIVED closed forms.
 //!

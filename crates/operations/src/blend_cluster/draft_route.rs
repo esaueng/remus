@@ -40,6 +40,7 @@ use std::collections::BTreeMap;
 
 use remus_blend::BlendError;
 use remus_math::compact_sort::CompactSort;
+use remus_math::det_hash::DetLookupHashMap;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
@@ -166,7 +167,7 @@ struct SharpBody {
     evolution: Option<EvolutionMap>,
     /// Each face of [`Self::solid`], by index, as the face of the copy it
     /// derives from.
-    on_copy: BTreeMap<usize, FaceId>,
+    on_copy: DetLookupHashMap<usize, FaceId>,
 }
 
 impl SharpBody {
@@ -191,7 +192,7 @@ impl SharpBody {
             Err(error) => return Err(error),
         };
 
-        let image: BTreeMap<usize, FaceId> = restoration
+        let image: DetLookupHashMap<usize, FaceId> = restoration
             .faces
             .iter()
             .map(|&(source, result)| (source.index(), result))
@@ -205,7 +206,7 @@ impl SharpBody {
             })?;
         }
         // The sharp edges earlier removals restored, through this one.
-        let edge_image: BTreeMap<usize, usize> = restoration
+        let edge_image: DetLookupHashMap<usize, usize> = restoration
             .boundary_history
             .iter()
             .filter_map(|(source, target)| {

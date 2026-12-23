@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Repro: chamfering a CLOSED circular edge (a cylinder rim).
 //!
 //! Run: `cargo run --release --example debug_chamfer_rim -p remus-operations`

@@ -322,7 +322,7 @@ fn cut_gear_teeth_joined(
             // Something in the band (a cross hole, a slot) meets the tube in
             // a way the exact boolean cannot resolve; the band is not proven
             // solid, so it is not rebuilt.
-            Err(OperationsError::ExactOnlyUnattainable) => {
+            Err(OperationsError::ExactOnlyUnattainable { .. }) => {
                 return Err(GearError::refused(
                     GearRefusal::FeaturesInToothRegion,
                     "the tooth band could not be proven free of holes, slots or other features",

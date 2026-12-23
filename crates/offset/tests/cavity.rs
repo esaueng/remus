@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Offsetting a solid that bounds its volume with cavity shells.
 //!
 //! Every figure asserted here is a closed form, not a recorded output. The

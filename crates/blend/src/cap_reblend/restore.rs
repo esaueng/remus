@@ -182,9 +182,11 @@ fn restore(
                 return Err(refusal("full corner endpoint leaves its analytic supports"));
             }
         }
+        // A boundary row of the carrier as stored: ruled (degree 1) or an
+        // equal-radius boss corner's smooth carrier (degree 3).
         let rail = |row: usize| {
             NurbsCurve::new(
-                1,
+                surface.degree_v(),
                 surface.knots_v().to_vec(),
                 surface.control_points()[row].clone(),
                 surface.weights()[row].clone(),

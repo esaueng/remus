@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 // Walking engine infrastructure — used progressively as more blend paths are wired up.
 #![allow(dead_code)]
 //! Analytic fast paths for common surface pairs.
@@ -896,9 +897,14 @@ fn plane_plane_chamfer(
 /// Returns `None` (walker fallback) for cases the analytic path
 /// doesn't cover:
 ///   - the cylinder axis isn't parallel to the plane normal,
-///   - the spine geometry is too short or degenerate,
-///   - an OUTWARD plate contact (`major = r_c + r`) with a radius at or
-///     past `r_c`.
+///   - the radius reaches the cylinder radius on an edge whose material sides
+///     do not confirm an outward plate contact, or
+///   - the spine geometry is too short or degenerate.
+///
+/// An OUTWARD plate contact (`major = r_c + r`: a boss foot, or the mouth of
+/// a hole) is not bounded by the cylinder radius. What bounds it is the room
+/// on the plate and along the wall, which the rim assembler checks against
+/// the actual faces.
 ///
 /// An INWARD, CONVEX plate contact (`major = r_c - r`: a bare disc cap's
 /// own rim) is bounded by `r < r_c` — the radius at which the rolling ball
@@ -989,10 +995,15 @@ pub fn plane_cylinder_fillet(
 
     // 3) Radius bound depends on which way the plate contact runs.
     //
-    //    Outward (major = `r_c + r`): always > minor = `r`, so the only regime
-    //    rejected here is `r ≥ r_c`. The binding constraints for a hole rim are
-    //    the plate's own boundary and its thickness, which the rim assembler
-    //    checks against the actual face.
+    //    Outward (major = `r_c + r`): always > minor = `r`, so the torus is a
+    //    ring at every radius and there is nothing to bound here, `r ≥ r_c`
+    //    included. The binding constraints for a boss foot or a hole rim are
+    //    the plate's own boundary and the wall's length, which the rim
+    //    assembler checks against the actual faces. `plane_bounded` tells the
+    //    pairings apart for a full rim, but reads a rounded corner of a larger
+    //    outline as outward whichever way it runs, so past `r_c`, where the
+    //    two directions no longer resemble each other, the edge's own material
+    //    sides have to agree.
     //
     //    Inward and CONVEX (major = `r_c − r`: a bare disc cap's own rim): the
     //    ball has to fit inside the cylinder, which is exactly `r < r_c`. That
@@ -1039,11 +1050,8 @@ pub fn plane_cylinder_fillet(
     // that no longer reproduces (the r = 3 hole rounded at r = 1 now ADDS
     // its exact 3.746 collar, pinned by `blind_hole_floor_rim_*` in
     // fillet/tests.rs), so both inward lanes refuse past `r_c` by name.
-    let max_radius = if inward { r_c - cap_floor } else { r_c };
-    if radius >= max_radius {
-        if !inward {
-            return Ok(None);
-        }
+    let max_radius = r_c - cap_floor;
+    if inward && radius >= max_radius {
         // Keep the qualified clearance bound in the diagnostic and record
         // whether the contact circle actually collapses or only gets too small
         // for the current construction.
@@ -1057,6 +1065,13 @@ pub fn plane_cylinder_fillet(
             available_radius: max_radius,
             margin_only: radius < r_c,
         });
+    }
+    if !inward && radius >= r_c {
+        let concave =
+            edge_material_frames(topo, spine, face_plane, face_cyl)?.and_then(|f| f.concave());
+        if concave != Some(mat_inside_cyl) {
+            return Ok(None);
+        }
     }
 
     // 4) Project the cylinder origin onto the plane along axis_c. The
@@ -1117,13 +1132,9 @@ pub fn plane_cylinder_fillet(
     let u_end = if is_closed_spine {
         u_start + 2.0 * std::f64::consts::PI
     } else {
-        let p_spine_end = spine.evaluate(topo, spine_len)?;
-        let u_end_raw = ParametricSurface::project_point(cyl, p_spine_end).0;
-        if u_end_raw > u_start {
-            u_end_raw
-        } else {
-            u_end_raw + 2.0 * std::f64::consts::PI
-        }
+        spine_end_angle(topo, spine, u_start, |p| {
+            ParametricSurface::project_point(cyl, p).0
+        })?
     };
 
     // 9) 3D contact curves.
@@ -1500,15 +1511,15 @@ fn plane_is_bounded_disc_cone(
 }
 
 /// Chamfer between a plane and a cylinder whose axis is parallel to the
-/// plane normal, for the convex bottom-rim case.
+/// plane normal: a post's end or foot, a hole's mouth or floor.
 ///
-/// `d1` is the chamfer distance on the plane (radially inward from the
-/// spine on the plate face); `d2` is the distance on the cylinder lateral
-/// (axially into the material from the spine).
+/// `d1` is the chamfer distance on the plane (radially from the spine on the
+/// plate face); `d2` is the distance on the cylinder lateral (axially along
+/// the wall from the spine).
 ///
 /// # Geometry
 ///
-/// The chamfer surface is a frustum of a cone:
+/// The chamfer surface is a frustum of a cone. At a post's end:
 ///   - axis = cylinder axis (the cone's `+axis_c` direction points toward
 ///     the cylinder material; `v` grows from apex into the material);
 ///   - half-angle `α = atan2(d1, d2)` (45° for symmetric `d1 = d2`),
@@ -1520,13 +1531,18 @@ fn plane_is_bounded_disc_cone(
 ///     offset `+d2` into the material.
 ///
 /// Both contacts are circles around the cylinder axis. The chamfer face
-/// connects them with a flat cone (ruled surface).
+/// connects them with a flat cone (ruled surface). The other three rims differ
+/// in the side of the spine each contact lies on, which the edge's own
+/// material sides say; how thick the material behind the two faces is plays
+/// no part.
 ///
 /// Returns `None` (walker fallback) when:
 ///   - the cylinder axis isn't parallel to the plane normal,
-///   - the cylinder face is reversed (concave / hole),
-///   - either chamfer distance is non-positive or `d1 >= r_c` (would
-///     pass through the cylinder axis), or
+///   - either chamfer distance is non-positive,
+///   - `d1 >= r_c`, except on a plate around the rim (a hole's mouth, a post's
+///     foot): there the plate contact runs outwards, at `r_c + d1`, and only
+///     the plate's own boundary bounds it, which the rim assembler checks. On
+///     a plate inside the rim it would pass through the cylinder axis, or
 ///   - the spine is too short.
 ///
 /// # Errors
@@ -1563,17 +1579,26 @@ pub fn plane_cylinder_chamfer(
     //    path. The geometry differs only in a single signed factor.
     let concave = topo.face(face_cyl)?.is_reversed();
     let signed_offset: f64 = if concave { -1.0 } else { 1.0 };
+    //    That flag names the wall, not the edge. A post's own rim and a hole's
+    //    mouth are corners of the material; a post's foot and a blind hole's
+    //    floor share the walls but are filled in instead, so that the plate
+    //    lies on the other side of the wall and the wall on the other side of
+    //    the plate.
+    let filled = edge_material_frames(topo, spine, face_plane, face_cyl)?.and_then(|f| f.concave());
+    let material_corner = filled == Some(false);
+    let filled = filled == Some(true);
+    let plate_side = if concave == filled { -1.0 } else { 1.0 };
 
-    // 3) Both distances must be positive. The convex case additionally
-    //    requires `d1 < r_c` (so the plate-side contact at radial
-    //    `r_c − d1` doesn't pass through the cylinder axis); the concave
-    //    case has no upper bound from the cylinder geometry since plate
-    //    contact lives at `r_c + d1` (always outside the spine).
+    // 3) Both distances must be positive. A plate inside the rim (a post's
+    //    end, a blind hole's floor) also requires `d1 < r_c`, so that the
+    //    contact at radial `r_c − d1` doesn't pass through the cylinder axis.
+    //    One around the rim (a hole's mouth, a post's foot) has no upper bound
+    //    from the cylinder geometry: its contact lives at `r_c + d1`.
     let r_c = cyl.radius();
     if d1 <= tol_lin || d2 <= tol_lin {
         return Ok(None);
     }
-    if !concave && d1 >= r_c {
+    if d1 >= r_c && !(plate_side > 0.0 && (material_corner || filled)) {
         return Ok(None);
     }
 
@@ -1583,27 +1608,23 @@ pub fn plane_cylinder_chamfer(
     let p_axis_on_plane = o_c + n_p_inward * step;
 
     // 5) The chamfer dispatcher does NOT apply `orient_plane_surface`, so
-    //    `n_p_inward` here is the face's raw geometric outward normal.
-    //    Material lives on `-n_p_inward` for both convex AND concave cases,
-    //    so the cylinder-side contact (at axial offset `d2 along
-    //    -n_p_inward`) is built identically. The chamfer cone's apex
-    //    sits in the `−ẑ` direction in absolute coords for *both* cases,
-    //    but expressed relative to `n_p_inward` it differs:
-    //      * Convex (`s = +1`): apex direction = `+n_p_inward` (the
-    //        empty-wedge side, where the rolling-ball-equivalent lives).
-    //      * Concave (`s = -1`): apex direction = `-n_p_inward` (the
-    //        material side; the cone *opens* upward through the plate
-    //        toward the empty wedge inside the hole).
-    //    We bake this into a single `apex_dir = s · n_p_inward` factor.
-    //    KNOWN GAP: this reads the surface normal only, so on a `reversed`
-    //    plane face — a counterbore's seat, for one — it picks the side the
-    //    material is NOT on and puts the cylinder contact above the seat
-    //    instead of down the bore. `closed_rim_info`'s axial check refuses
-    //    that outright rather than assembling a band attached to nothing.
-    //    Correcting the direction here needs the radial sign fixed with it
-    //    (the fillet path's `plane_bounded`/`mat_inside_cyl` taxonomy); done
-    //    alone it merely trades one wrong band for another.
-    let axis_toward_material = -n_p_inward;
+    //    `n_p_inward` is the face's raw surface normal. It is the plate's
+    //    outward normal unless the face is `reversed`, as the seat a cut
+    //    leaves is (a counterbore's, a pocket's floor, a milled step). The
+    //    wall runs from the rim into the material (`-outward`) at a corner,
+    //    and up from the plate at a filled-in edge. The chamfer cone's apex
+    //    is on `s · outward` in all four cases:
+    //      * a post (`s = +1`): its end's band narrows outward to an apex in
+    //        the empty wedge beyond it, its foot's narrows up inside the post;
+    //      * a hole (`s = -1`): both its mouth's and its floor's bands widen
+    //        outward, from an apex below.
+    //    Where the material sides are not known the raw normal stands.
+    let outward = if (material_corner || filled) && topo.face(face_plane)?.is_reversed() {
+        -n_p_inward
+    } else {
+        n_p_inward
+    };
+    let axis_toward_wall = if filled { outward } else { -outward };
 
     // 6) Spine: detect closed-circle case so we can spin a full 2π.
     let edges = spine.edges();
@@ -1626,16 +1647,12 @@ pub fn plane_cylinder_chamfer(
     //    Δr and Δz both flip together going from convex to concave).
     //    So `β = atan2(d2, d1)` for either case.
     let half_angle = d2.atan2(d1);
-    // Plate-side contact radius:
-    //   - convex (s = +1): r_c − d1 (inside the spine, into post material)
-    //   - concave (s = −1): r_c + d1 (outside the spine, into surrounding
-    //     plate material around the hole)
-    let plate_contact_radius = r_c - signed_offset * d1;
+    // Plate-side contact radius: outside the spine on a plate around the rim,
+    // inside it on a plate the rim bounds.
+    let plate_contact_radius = r_c + plate_side * d1;
     // Apex magnitude (always positive): plate_contact_radius · d2 / d1.
-    // The factor (r_c − s·d1) is exactly `plate_contact_radius`, so the
-    // formula is uniform across cases.
     let apex_offset = plate_contact_radius * d2 / d1;
-    let apex_dir = n_p_inward * signed_offset;
+    let apex_dir = outward * signed_offset;
     let apex_pos = p_axis_on_plane + apex_dir * apex_offset;
     // Cone opens in the opposite direction from the apex so v grows from
     // apex through the plate toward (in convex) or past (in concave) the
@@ -1653,7 +1670,7 @@ pub fn plane_cylinder_chamfer(
         cyl_x,
         cone_y,
     )?;
-    let cyl_contact_center = p_axis_on_plane + axis_toward_material * d2;
+    let cyl_contact_center = p_axis_on_plane + axis_toward_wall * d2;
     let contact_cyl_circle =
         remus_math::curves::Circle3D::with_axes(cyl_contact_center, axis_c, r_c, cyl_x, cone_y)?;
 
@@ -1664,13 +1681,9 @@ pub fn plane_cylinder_chamfer(
     let u_end = if is_closed_spine {
         u_start + 2.0 * PI
     } else {
-        let p_spine_end = spine.evaluate(topo, spine_len)?;
-        let u_end_raw = ParametricSurface::project_point(cyl, p_spine_end).0;
-        if u_end_raw > u_start {
-            u_end_raw
-        } else {
-            u_end_raw + 2.0 * PI
-        }
+        spine_end_angle(topo, spine, u_start, |p| {
+            ParametricSurface::project_point(cyl, p).0
+        })?
     };
 
     let contact_plane = circle_arc_to_nurbs(&contact_plane_circle, u_start, u_end)?;
@@ -1682,7 +1695,7 @@ pub fn plane_cylinder_chamfer(
         let (cu, cv) = plane_adapter.project_point(p_axis_on_plane);
         Curve2D::Circle(remus_math::curves2d::Circle2D::new(
             remus_math::vec::Point2::new(cu, cv),
-            r_c - d1,
+            plate_contact_radius,
         )?)
     };
     let v_cyl = cyl_v_at_point(cyl, cyl_contact_center);
@@ -1963,13 +1976,7 @@ pub fn plane_cone_fillet(
     let u_end = if is_closed_spine {
         u_start + 2.0 * PI
     } else {
-        let p_spine_end = spine.evaluate(topo, spine_len)?;
-        let u_end_raw = u_at(p_spine_end);
-        if u_end_raw > u_start {
-            u_end_raw
-        } else {
-            u_end_raw + 2.0 * PI
-        }
+        spine_end_angle(topo, spine, u_start, u_at)?
     };
 
     // 10) 3D contact curves.
@@ -2105,10 +2112,9 @@ pub fn plane_cone_fillet(
 ///
 /// Returns `None` (walker fallback) for any case the analytic path
 /// doesn't yet cover:
-///   - cone axis not anti-parallel to the inward plane normal,
-///   - cone face reversed (concave / "tapered hole"),
+///   - cone axis not parallel to the plane normal,
 ///   - half-angle α too close to 0 or π/2 (degenerate),
-///   - apex on the plate-material side (`step >= 0`),
+///   - rim not on the cone's own nappe,
 ///   - either chamfer distance non-positive,
 ///   - `d1 >= r_p` (would pass through cone axis),
 ///   - `d1 - d2·cos α <= 0` (chamfer "flares outward" on the cone — apex
@@ -2132,38 +2138,50 @@ pub fn plane_cone_chamfer(
     let tol_ang = ANALYTIC_TOL_ANG;
     let tol_lin = ANALYTIC_TOL_LIN;
 
-    // 1) Cone axis must be (anti)parallel to the raw plate normal. The
-    //    chamfer dispatcher does NOT apply `orient_plane_surface`, so
-    //    `n_p_inward` here is actually the face's raw geometric (outward)
-    //    normal. Two configurations are accepted:
-    //      • convex (frustum-as-post-on-plate): axis_c ∥ n_p_inward
-    //        (`axis_c · n_p_inward ≈ +1`); cone primitive's apex sits on
-    //        the +n_p_inward side of the plate.
-    //      • concave (frustum-as-hole-tool, top rim): axis_c ⫯ n_p_inward
-    //        (`axis_c · n_p_inward ≈ -1`); cone primitive's apex sits on
-    //        the -n_p_inward side of the plate.
+    // 1) Cone axis must be (anti)parallel to the plate normal. The chamfer
+    //    dispatcher does NOT apply `orient_plane_surface`, so `n_p_inward`
+    //    here is the face's raw geometric normal, and the plate's outward one
+    //    unless the face is `reversed`, as one a cut leaves is. Two
+    //    configurations are accepted:
+    //      • convex (frustum-as-post-on-plate): axis_c ∥ outward
+    //        (`axis_c · outward ≈ +1`); cone primitive's apex sits on
+    //        the -outward side of the plate.
+    //      • concave (frustum-as-hole-tool, top rim): axis_c ⫯ outward
+    //        (`axis_c · outward ≈ -1`); cone primitive's apex sits on
+    //        the +outward side of the plate.
     //    The sign of `n_dot` distinguishes these and drives the
     //    `signed_offset = ±1` factor that flips contact-radius and
     //    apex-direction signs throughout.
+    let outward = if topo.face(face_plane)?.is_reversed() {
+        -n_p_inward
+    } else {
+        n_p_inward
+    };
     let axis_c = cone.axis();
-    let n_dot = axis_c.dot(n_p_inward);
+    let n_dot = axis_c.dot(outward);
     if n_dot.abs() < 1.0 - tol_ang {
         return Ok(None);
     }
     let signed_offset: f64 = if n_dot > 0.0 { 1.0 } else { -1.0 };
     let concave = signed_offset < 0.0;
+    // Both are corners of the material. A post standing on its narrow end and
+    // the floor of a hole that widens downward show the same two signs, but
+    // are filled in.
+    let filled = edge_material_frames(topo, spine, face_plane, face_cone)?
+        .and_then(|f| f.concave())
+        == Some(true);
     // Cross-check geometric sign against the topological flag — if a
     // caller hands us a non-reversed face whose cone axis happens to be
     // antiparallel to the plate normal (or vice versa), the geometry-only
     // detection above would silently apply the wrong formula. Hard-bail
     // (release + debug) on disagreement so callers fall back to the
     // walker rather than getting a malformed analytic stripe.
-    if concave != topo.face(face_cone)?.is_reversed() {
+    if filled || concave != topo.face(face_cone)?.is_reversed() {
         // The orientations this closed form was written for disagree; a
         // plate reaching past the rim (a countersink's entry face, a boss
-        // foot) has its own meridian construction.
+        // foot) and a hole's floor have their own meridian construction.
         return plane_cone_chamfer_past_rim(
-            n_p_inward, d_plane, cone, spine, topo, d1, d2, face_plane, face_cone,
+            n_p_inward, d_plane, cone, spine, topo, d1, d2, face_plane, face_cone, filled,
         );
     }
 
@@ -2176,20 +2194,15 @@ pub fn plane_cone_chamfer(
         return Ok(None);
     }
 
-    // 3) Apex projection onto the plate. With raw normals, `step` is
-    //    positive for convex (apex on +n_p_inward side) and negative for
-    //    concave; we require the magnitude exceed the linear tol and
-    //    cross-check that its sign agrees with `signed_offset`.
+    // 3) Apex projection onto the plate. The rim lies on the cone's own nappe,
+    //    ahead of the apex along the axis.
     let apex = cone.apex();
     let step = d_plane - n_p_inward.dot(Vec3::new(apex.x(), apex.y(), apex.z()));
-    if step.abs() <= tol_lin {
-        return Ok(None);
-    }
-    if step * signed_offset <= 0.0 {
-        return Ok(None);
-    }
-    let apex_height = step.abs();
     let p_axis_on_plane = apex + n_p_inward * step;
+    let apex_height = axis_c.dot(p_axis_on_plane - apex);
+    if apex_height <= tol_lin {
+        return Ok(None);
+    }
 
     // 4) Spine radius from cone-plate intersection.
     let r_p = apex_height * (alpha.cos() / alpha.sin());
@@ -2233,9 +2246,9 @@ pub fn plane_cone_chamfer(
     //    Plate-contact radius = `r_p − signed_offset · d1`, generator slope
     //    `dr/dz = (d1 − d2·cos α)/(d2·sin α)` (same magnitude in both
     //    cases). The chamfer-cone apex lands on the same side of the plate
-    //    as the cone primitive's "open" side (i.e. on the +n_p_inward side
-    //    for convex and the −n_p_inward side for concave); both reduce to
-    //    `axis_toward_apex = n_p_inward · signed_offset`. Note that
+    //    as the cone primitive's "open" side (i.e. on the +outward side
+    //    for convex and the −outward side for concave); both reduce to
+    //    `axis_toward_apex = outward · signed_offset`. Note that
     //    `axis_toward_apex` and `axis_toward_material` only coincide in
     //    sign for the convex case — for concave the chamfer apex sits on
     //    the OPPOSITE side from the plate material it tucks into, so we
@@ -2245,21 +2258,21 @@ pub fn plane_cone_chamfer(
     //        −axis_toward_apex, so it grows from apex through the plate
     //        into the empty wedge)
     //      • `axis_into_material` — direction from spine into plate
-    //        material; always equal to `−n_p_inward` (NOT
+    //        material; always equal to `−outward` (NOT
     //        `−axis_toward_apex`, which differs from this in concave).
     let plate_contact_radius = r_p - signed_offset * d1;
     let chamfer_apex_offset = plate_contact_radius * dz / dr;
-    let axis_toward_apex = n_p_inward * signed_offset;
+    let axis_toward_apex = outward * signed_offset;
     let chamfer_apex_pos = p_axis_on_plane + axis_toward_apex * chamfer_apex_offset;
     let chamfer_axis = -axis_toward_apex;
-    let axis_into_material = -n_p_inward;
+    let axis_into_material = -outward;
 
     // 10) 3D contact circles. Both lie around the cone axis.
     //     Concave flips the cone-side contact circle's radius: instead of
     //     `r_p − d2·cos α` (post case, contact moves inward toward axis)
     //     it becomes `r_p + d2·cos α` (hole case, contact moves outward
     //     into surrounding plate material). The axial offset direction
-    //     `axis_into_material` is always `−n_p_inward` regardless of
+    //     `axis_into_material` is always `−outward` regardless of
     //     convex/concave.
     let cone_contact_radius = r_p - signed_offset * d2 * cos_a;
     let cone_contact_axial_offset = d2 * sin_a;
@@ -2285,22 +2298,23 @@ pub fn plane_cone_chamfer(
     )
 }
 
-/// Chamfer of a plane–cone rim whose plate reaches past the rim: a
+/// Chamfer of a plane–cone rim whose plate reaches past the rim, a
 /// countersink's entry edge (convex, the cone a reversed hole wall) or the
-/// foot of a frustum boss standing on a plate (concave).
+/// foot of a frustum boss standing on a plate (concave), or of a tapered
+/// hole's floor (`filled`), whose plate the rim bounds.
 ///
 /// Work in the meridian half-plane `(ρ, s)`, `s` measured from the plate
 /// into its material and the wall the line `ρ = r_p + k·s` with
 /// `k = σ·cot α`, `σ = axis · n_into_material`. The plate contact is `d1`
-/// out along the plate, at `(r_p + d1, 0)`; the wall contact is `d2` along
-/// the wall from the rim, into the material for a convex rim and into the
-/// void for a concave one: `s2 = ±d2·sin α`, `ρ2 = r_p + k·s2`. The chamfer
-/// is the cone through both circles, its apex where their generator meets
-/// the axis.
+/// out along the plate, at `(r_p + d1, 0)`, or in along a floor, at
+/// `(r_p - d1, 0)`; the wall contact is `d2` along the wall from the rim, into
+/// the material for a convex rim and into the void for a concave one:
+/// `s2 = ±d2·sin α`, `ρ2 = r_p + k·s2`. The chamfer is the cone through both
+/// circles, its apex where their generator meets the axis.
 ///
-/// Returns `None` for a bounded plate (the frustum-cap family
-/// [`plane_cone_chamfer`] owns), a degenerate cone, or a chamfer whose
-/// generator runs parallel to the axis (a cylinder) or reaches it.
+/// Returns `None` for a frustum's cap (the family [`plane_cone_chamfer`]
+/// owns), a degenerate cone, or a chamfer whose generator runs parallel to the
+/// axis (a cylinder) or reaches it.
 #[allow(clippy::too_many_arguments)]
 fn plane_cone_chamfer_past_rim(
     n_raw: Vec3,
@@ -2312,6 +2326,7 @@ fn plane_cone_chamfer_past_rim(
     d2: f64,
     face_plane: FaceId,
     face_cone: FaceId,
+    filled: bool,
 ) -> Result<Option<StripeResult>, BlendError> {
     let tol_ang = ANALYTIC_TOL_ANG;
     let tol_lin = ANALYTIC_TOL_LIN;
@@ -2340,16 +2355,21 @@ fn plane_cone_chamfer_past_rim(
         return Ok(None);
     }
     let r_p = rim_height * cos_a / sin_a;
-    if plane_is_bounded_disc_cone(topo, face_plane, p_axis_on_plane, axis_c, r_p)? {
+    let bounded = plane_is_bounded_disc_cone(topo, face_plane, p_axis_on_plane, axis_c, r_p)?;
+    let mat_inside_cone = !topo.face(face_cone)?.is_reversed();
+    // Past the rim, the edge is convex exactly when the cone is a hole wall. A
+    // plate the rim bounds is a hole's floor, or a frustum's cap.
+    if bounded && (mat_inside_cone || !filled) {
         return Ok(None);
     }
-    let mat_inside_cone = !topo.face(face_cone)?.is_reversed();
-    // Past the rim, the edge is convex exactly when the cone is a hole wall.
-    let convex = !mat_inside_cone;
+    let convex = !mat_inside_cone && !bounded;
     let sigma = axis_c.dot(n_into_material).signum();
     let k_slope = sigma * cos_a / sin_a;
 
-    let plate_contact_radius = r_p + d1;
+    let plate_contact_radius = if bounded { r_p - d1 } else { r_p + d1 };
+    if plate_contact_radius <= tol_lin {
+        return Ok(None);
+    }
     let s2 = if convex { d2 * sin_a } else { -d2 * sin_a };
     let cone_contact_radius = k_slope.mul_add(s2, r_p);
     if cone_contact_radius <= tol_lin {
@@ -2487,13 +2507,7 @@ fn plane_cone_chamfer_stripe(
     let u_end = if is_closed_spine {
         u_start + 2.0 * PI
     } else {
-        let p_spine_end = spine.evaluate(topo, spine_len)?;
-        let u_end_raw = u_at(p_spine_end);
-        if u_end_raw > u_start {
-            u_end_raw
-        } else {
-            u_end_raw + 2.0 * PI
-        }
+        spine_end_angle(topo, spine, u_start, u_at)?
     };
 
     let contact_plane = circle_arc_to_nurbs(&contact_plane_circle, u_start, u_end)?;
@@ -2751,13 +2765,7 @@ pub fn plane_sphere_fillet(
     let u_end = if is_closed_spine {
         u_start + 2.0 * PI
     } else {
-        let p_spine_end = spine.evaluate(topo, spine_len)?;
-        let u_end_raw = u_at(p_spine_end);
-        if u_end_raw > u_start {
-            u_end_raw
-        } else {
-            u_end_raw + 2.0 * PI
-        }
+        spine_end_angle(topo, spine, u_start, u_at)?
     };
 
     // 9) Contact circles.
@@ -3062,13 +3070,7 @@ pub fn plane_sphere_chamfer(
     let u_end = if is_closed_spine {
         u_start + 2.0 * PI
     } else {
-        let p_spine_end = spine.evaluate(topo, spine_len)?;
-        let u_end_raw = u_at(p_spine_end);
-        if u_end_raw > u_start {
-            u_end_raw
-        } else {
-            u_end_raw + 2.0 * PI
-        }
+        spine_end_angle(topo, spine, u_start, u_at)?
     };
 
     // 9) 3D contact circles around the n_p_inward axis.
@@ -3317,13 +3319,7 @@ pub fn sphere_sphere_fillet(
     let u_end = if is_closed_spine {
         u_start + 2.0 * PI
     } else {
-        let p_spine_end = spine.evaluate(topo, spine_len)?;
-        let u_end_raw = u_at(p_spine_end);
-        if u_end_raw > u_start {
-            u_end_raw
-        } else {
-            u_end_raw + 2.0 * PI
-        }
+        spine_end_angle(topo, spine, u_start, u_at)?
     };
 
     // 3D contact circles. Each is a small circle on its sphere in a
@@ -3588,13 +3584,7 @@ pub fn sphere_cylinder_fillet(
     let u_end = if is_closed_spine {
         u_start + 2.0 * PI
     } else {
-        let p_spine_end = spine.evaluate(topo, spine_len)?;
-        let u_end_raw = u_at(p_spine_end);
-        if u_end_raw > u_start {
-            u_end_raw
-        } else {
-            u_end_raw + 2.0 * PI
-        }
+        spine_end_angle(topo, spine, u_start, u_at)?
     };
 
     // Sphere contact: sphere_center + R_s · (ball − sphere_center) / Q_s.
@@ -3907,13 +3897,7 @@ pub fn sphere_cone_fillet(
     let u_end = if is_closed_spine {
         u_start + 2.0 * PI
     } else {
-        let p_spine_end = spine.evaluate(topo, spine_len)?;
-        let u_end_raw = u_at(p_spine_end);
-        if u_end_raw > u_start {
-            u_end_raw
-        } else {
-            u_end_raw + 2.0 * PI
-        }
+        spine_end_angle(topo, spine, u_start, u_at)?
     };
 
     // Sphere contact: sphere_center + R_s · (ball − sphere_center) / |ball − sphere_center|.
@@ -4215,13 +4199,7 @@ pub fn sphere_sphere_chamfer(
     let u_end = if is_closed_spine {
         u_start + 2.0 * PI
     } else {
-        let p_spine_end = spine.evaluate(topo, spine_len)?;
-        let u_end_raw = u_at(p_spine_end);
-        if u_end_raw > u_start {
-            u_end_raw
-        } else {
-            u_end_raw + 2.0 * PI
-        }
+        spine_end_angle(topo, spine, u_start, u_at)?
     };
 
     let contact1_center = c1 + axis * p1_z_from_c1;
@@ -4342,9 +4320,6 @@ pub fn sphere_cylinder_chamfer(
     face_sphere: FaceId,
     face_cyl: FaceId,
 ) -> Result<Option<StripeResult>, BlendError> {
-    use remus_math::surfaces::ConicalSurface;
-    use std::f64::consts::PI;
-
     let tol_lin = ANALYTIC_TOL_LIN;
     let tol_ang = ANALYTIC_TOL_ANG;
 
@@ -4435,119 +4410,22 @@ pub fn sphere_cylinder_chamfer(
     let r_cyl = r_c;
     let z_cyl = a_spine - spine_sign * s_cyl * d2;
 
-    // Chamfer line P_sph → P_cyl in (r, axial) coords.
-    let dr = r_cyl - r_sph;
-    let dz = z_cyl - z_sph;
-    if dr.abs() <= tol_lin || dz.abs() <= tol_lin {
-        return Ok(None);
-    }
-
-    // Apex on cyl axis at the line's r=0 intersection.
-    let z_apex = z_sph - r_sph * dz / dr;
-    let mid_z = 0.5 * (z_sph + z_cyl);
-    let chamfer_axis = if mid_z > z_apex { cyl_axis } else { -cyl_axis };
-    let r_avg = 0.5 * (r_sph + r_cyl);
-    let cone_half_angle = ((mid_z - z_apex).abs() / r_avg).atan();
-    if cone_half_angle <= 1e-3 || cone_half_angle >= std::f64::consts::FRAC_PI_2 - 1e-3 {
-        return Ok(None);
-    }
-
-    let chamfer_apex_pos = c_s + cyl_axis * z_apex;
-
-    // Build chamfer cone using the cyl frame as ref dir.
-    // `cyl.x_axis()` is always perpendicular to `cyl_axis` by
-    // construction, so we don't need a fallback to `cyl_y`.
-    let ref_dir = cyl.x_axis();
-    let chamfer_cone =
-        ConicalSurface::with_ref_dir(chamfer_apex_pos, chamfer_axis, cone_half_angle, ref_dir)?;
-
-    let spine_plane_center = c_s + cyl_axis * a_spine;
-    let perp_y = cyl_axis.cross(ref_dir).normalize()?;
-    let u_at = |p: Point3| {
-        let v = p - spine_plane_center;
-        perp_y.dot(v).atan2(ref_dir.dot(v))
-    };
-    let u_start = u_at(p_spine_sample);
-    let u_end = if is_closed_spine {
-        u_start + 2.0 * PI
-    } else {
-        let p_spine_end = spine.evaluate(topo, spine_len)?;
-        let u_end_raw = u_at(p_spine_end);
-        if u_end_raw > u_start {
-            u_end_raw
-        } else {
-            u_end_raw + 2.0 * PI
-        }
-    };
-
-    let sph_contact_center = c_s + cyl_axis * z_sph;
-    let contact_sph_circle = remus_math::curves::Circle3D::with_axes(
-        sph_contact_center,
-        cyl_axis,
-        r_sph,
-        ref_dir,
-        perp_y,
-    )?;
-    let cyl_contact_center = c_s + cyl_axis * z_cyl;
-    let contact_cyl_circle = remus_math::curves::Circle3D::with_axes(
-        cyl_contact_center,
-        cyl_axis,
-        r_cyl,
-        ref_dir,
-        perp_y,
-    )?;
-    let contact_sph = circle_arc_to_nurbs(&contact_sph_circle, u_start, u_end)?;
-    let contact_cyl = circle_arc_to_nurbs(&contact_cyl_circle, u_start, u_end)?;
-
-    // PCurves on each surface, derived in the surface's own u frame.
-    let sample_sph = contact_sph_circle.evaluate(u_start);
-    let (u_sph_start, v_sph) = ParametricSurface::project_point(sph, sample_sph);
-    let pcurve_sph = Curve2D::Line(Line2D::new(
-        remus_math::vec::Point2::new(u_sph_start, v_sph),
-        remus_math::vec::Vec2::new(u_end - u_start, 0.0),
-    )?);
-    let sample_cyl = contact_cyl_circle.evaluate(u_start);
-    let u_cyl_start = ParametricSurface::project_point(cyl, sample_cyl).0;
-    let v_cyl = cyl_v_at_point(cyl, sample_cyl);
-    let pcurve_cyl = Curve2D::Line(Line2D::new(
-        remus_math::vec::Point2::new(u_cyl_start, v_cyl),
-        remus_math::vec::Vec2::new(u_end - u_start, 0.0),
-    )?);
-
-    let p_sph_at = |u: f64| contact_sph_circle.evaluate(u);
-    let p_cyl_at = |u: f64| contact_cyl_circle.evaluate(u);
-    let section_at = |u: f64, t: f64| {
-        let p1 = p_sph_at(u);
-        let p2 = p_cyl_at(u);
-        let mid = midpoint_3d(p1, p2);
-        CircSection {
-            p1,
-            p2,
-            center: mid,
-            radius: (p1 - p2).length() * 0.5,
-            uv1: (u_sph_start + (u - u_start), v_sph),
-            uv2: (u_cyl_start + (u - u_start), v_cyl),
-            t,
-        }
-    };
-    let section_start = section_at(u_start, 0.0);
-    let section_end = section_at(u_end, 1.0);
-
-    let stripe = Stripe {
-        spine: spine.clone(),
-        surface: FaceSurface::Cone(chamfer_cone),
-        pcurve1: pcurve_sph,
-        pcurve2: pcurve_cyl,
-        contact1: contact_sph,
-        contact2: contact_cyl,
-        face1: face_sphere,
-        face2: face_cyl,
-        sections: vec![section_start, section_end],
-    };
-    Ok(Some(StripeResult {
-        stripe,
-        new_edges: Vec::new(),
-    }))
+    coaxial_sphere_chamfer(
+        sph,
+        &|p| {
+            (
+                ParametricSurface::project_point(cyl, p).0,
+                cyl_v_at_point(cyl, p),
+            )
+        },
+        spine,
+        topo,
+        [face_sphere, face_cyl],
+        (c_s, cyl_axis, cyl.x_axis()),
+        a_spine,
+        (is_closed_spine, p_spine_sample),
+        [(r_sph, z_sph), (r_cyl, z_cyl)],
+    )
 }
 
 /// Chamfer between a sphere and a cone whose axis passes through the
@@ -4608,9 +4486,6 @@ pub fn sphere_cone_chamfer(
     face_sphere: FaceId,
     face_cone: FaceId,
 ) -> Result<Option<StripeResult>, BlendError> {
-    use remus_math::surfaces::ConicalSurface;
-    use std::f64::consts::PI;
-
     let tol_lin = ANALYTIC_TOL_LIN;
     let tol_ang = ANALYTIC_TOL_ANG;
 
@@ -4738,37 +4613,74 @@ pub fn sphere_cone_chamfer(
         return Ok(None);
     }
 
-    // Chamfer line from sphere-contact to cone-contact in (r, z).
-    let dr = r_cone - r_sph;
-    let dz = z_cone - z_sph;
+    coaxial_sphere_chamfer(
+        sph,
+        &|p| ParametricSurface::project_point(cone, p),
+        spine,
+        topo,
+        [face_sphere, face_cone],
+        (c_s, cone_axis, cone.x_axis()),
+        spine_z,
+        (is_closed_spine, p_spine_sample),
+        [(r_sph, z_sph), (r_cone, z_cone)],
+    )
+}
+
+/// The cone band of [`sphere_cylinder_chamfer`] and [`sphere_cone_chamfer`]
+/// once both contacts are known: the chamfer line from the sphere's contact
+/// `(r_sph, z_sph)` to the other support's `(r_other, z_other)`, in
+/// `(radius, axial)` about the sphere centre `c_s` along `axis`, swept round
+/// the axis over the spine (closed, or from `p_spine_sample` to its end).
+/// `ref_dir` is the other support's frame direction across the axis,
+/// `spine_axial` the spine's axial level and `other_uv` the other support's
+/// parameters at a point on it. `None` for a degenerate chamfer line or cone.
+///
+/// # Errors
+///
+/// Returns `BlendError` if topology lookups or NURBS construction fails.
+#[allow(clippy::too_many_arguments)]
+fn coaxial_sphere_chamfer(
+    sph: &remus_math::surfaces::SphericalSurface,
+    other_uv: &dyn Fn(Point3) -> (f64, f64),
+    spine: &Spine,
+    topo: &Topology,
+    [face_sphere, face_other]: [FaceId; 2],
+    (c_s, axis, ref_dir): (Point3, Vec3, Vec3),
+    spine_axial: f64,
+    (is_closed_spine, p_spine_sample): (bool, Point3),
+    [(r_sph, z_sph), (r_other, z_other)]: [(f64, f64); 2],
+) -> Result<Option<StripeResult>, BlendError> {
+    use remus_math::surfaces::ConicalSurface;
+    use std::f64::consts::PI;
+
+    let tol_lin = ANALYTIC_TOL_LIN;
+
+    // Chamfer line P_sph → P_other in (r, axial) coords.
+    let dr = r_other - r_sph;
+    let dz = z_other - z_sph;
     if dr.abs() <= tol_lin || dz.abs() <= tol_lin {
         return Ok(None);
     }
 
-    // Apex of chamfer cone on axis at line P_sph→P_cone extrapolated to r=0.
-    let z_apex_chamfer = z_sph - r_sph * dz / dr;
-    let mid_z = 0.5 * (z_sph + z_cone);
-    let chamfer_axis = if mid_z > z_apex_chamfer {
-        cone_axis
-    } else {
-        -cone_axis
-    };
-    let r_avg = 0.5 * (r_sph + r_cone);
-    let cone_half_angle = ((mid_z - z_apex_chamfer).abs() / r_avg).atan();
+    // Apex on the axis at the line's r=0 intersection.
+    let z_apex = z_sph - r_sph * dz / dr;
+    let mid_z = 0.5 * (z_sph + z_other);
+    let chamfer_axis = if mid_z > z_apex { axis } else { -axis };
+    let r_avg = 0.5 * (r_sph + r_other);
+    let cone_half_angle = ((mid_z - z_apex).abs() / r_avg).atan();
     if cone_half_angle <= 1e-3 || cone_half_angle >= std::f64::consts::FRAC_PI_2 - 1e-3 {
         return Ok(None);
     }
 
-    let chamfer_apex_pos = c_s + cone_axis * z_apex_chamfer;
+    let chamfer_apex_pos = c_s + axis * z_apex;
 
-    // Build chamfer cone using cone's frame as ref dir (cone.x_axis()
-    // is always perpendicular to cone_axis).
-    let ref_dir = cone.x_axis();
+    // Build the chamfer cone in the other support's frame: its `x_axis()`
+    // is always perpendicular to its axis.
     let chamfer_cone =
         ConicalSurface::with_ref_dir(chamfer_apex_pos, chamfer_axis, cone_half_angle, ref_dir)?;
 
-    let spine_plane_center = c_s + cone_axis * spine_z;
-    let perp_y = cone_axis.cross(ref_dir).normalize()?;
+    let spine_plane_center = c_s + axis * spine_axial;
+    let perp_y = axis.cross(ref_dir).normalize()?;
     let u_at = |p: Point3| {
         let v = p - spine_plane_center;
         perp_y.dot(v).atan2(ref_dir.dot(v))
@@ -4777,53 +4689,42 @@ pub fn sphere_cone_chamfer(
     let u_end = if is_closed_spine {
         u_start + 2.0 * PI
     } else {
-        let p_spine_end = spine.evaluate(topo, spine_len)?;
-        let u_end_raw = u_at(p_spine_end);
-        if u_end_raw > u_start {
-            u_end_raw
-        } else {
-            u_end_raw + 2.0 * PI
-        }
+        spine_end_angle(topo, spine, u_start, u_at)?
     };
 
-    let sph_contact_center = c_s + cone_axis * z_sph;
-    let contact_sph_circle = remus_math::curves::Circle3D::with_axes(
-        sph_contact_center,
-        cone_axis,
-        r_sph,
-        ref_dir,
-        perp_y,
-    )?;
-    let cone_contact_center = c_s + cone_axis * z_cone;
-    let contact_cone_circle = remus_math::curves::Circle3D::with_axes(
-        cone_contact_center,
-        cone_axis,
-        r_cone,
+    let sph_contact_center = c_s + axis * z_sph;
+    let contact_sph_circle =
+        remus_math::curves::Circle3D::with_axes(sph_contact_center, axis, r_sph, ref_dir, perp_y)?;
+    let other_contact_center = c_s + axis * z_other;
+    let contact_other_circle = remus_math::curves::Circle3D::with_axes(
+        other_contact_center,
+        axis,
+        r_other,
         ref_dir,
         perp_y,
     )?;
     let contact_sph = circle_arc_to_nurbs(&contact_sph_circle, u_start, u_end)?;
-    let contact_cone = circle_arc_to_nurbs(&contact_cone_circle, u_start, u_end)?;
+    let contact_other = circle_arc_to_nurbs(&contact_other_circle, u_start, u_end)?;
 
-    // PCurves on each surface — derive u in surface's own frame.
+    // PCurves on each surface, derived in the surface's own u frame.
     let sample_sph = contact_sph_circle.evaluate(u_start);
     let (u_sph_start, v_sph) = ParametricSurface::project_point(sph, sample_sph);
     let pcurve_sph = Curve2D::Line(Line2D::new(
         remus_math::vec::Point2::new(u_sph_start, v_sph),
         remus_math::vec::Vec2::new(u_end - u_start, 0.0),
     )?);
-    let sample_cone = contact_cone_circle.evaluate(u_start);
-    let (u_cone_start, v_cone) = ParametricSurface::project_point(cone, sample_cone);
-    let pcurve_cone = Curve2D::Line(Line2D::new(
-        remus_math::vec::Point2::new(u_cone_start, v_cone),
+    let sample_other = contact_other_circle.evaluate(u_start);
+    let (u_other_start, v_other) = other_uv(sample_other);
+    let pcurve_other = Curve2D::Line(Line2D::new(
+        remus_math::vec::Point2::new(u_other_start, v_other),
         remus_math::vec::Vec2::new(u_end - u_start, 0.0),
     )?);
 
     let p_sph_at = |u: f64| contact_sph_circle.evaluate(u);
-    let p_cone_at = |u: f64| contact_cone_circle.evaluate(u);
+    let p_other_at = |u: f64| contact_other_circle.evaluate(u);
     let section_at = |u: f64, t: f64| {
         let p1 = p_sph_at(u);
-        let p2 = p_cone_at(u);
+        let p2 = p_other_at(u);
         let mid = midpoint_3d(p1, p2);
         CircSection {
             p1,
@@ -4831,7 +4732,7 @@ pub fn sphere_cone_chamfer(
             center: mid,
             radius: (p1 - p2).length() * 0.5,
             uv1: (u_sph_start + (u - u_start), v_sph),
-            uv2: (u_cone_start + (u - u_start), v_cone),
+            uv2: (u_other_start + (u - u_start), v_other),
             t,
         }
     };
@@ -4842,11 +4743,11 @@ pub fn sphere_cone_chamfer(
         spine: spine.clone(),
         surface: FaceSurface::Cone(chamfer_cone),
         pcurve1: pcurve_sph,
-        pcurve2: pcurve_cone,
+        pcurve2: pcurve_other,
         contact1: contact_sph,
-        contact2: contact_cone,
+        contact2: contact_other,
         face1: face_sphere,
-        face2: face_cone,
+        face2: face_other,
         sections: vec![section_start, section_end],
     };
     Ok(Some(StripeResult {
@@ -4855,68 +4756,40 @@ pub fn sphere_cone_chamfer(
     }))
 }
 
-/// Fillet between two cylinders with **parallel axes**, intersecting in
-/// a pair of straight lines (not circles). The rolling-ball blend is an
-/// exact cylinder around an axis parallel to the original cylinder axes.
-///
-/// This is the only cylinder × cylinder configuration with a clean
-/// closed-form blend — perpendicular or oblique-axis cylinders intersect
-/// in a 4th-degree curve and require the walker.
-///
-/// Handles all four convex/concave combinations via per-face
-/// `signed_offset_i = ±1`.
-///
-/// # Geometry
-///
-/// Place cyl1 axis = +z through origin (axis-aligned in cyl1's frame).
-/// cyl2 axis is parallel; project its origin offset onto the perpendicular
-/// plane to get displacement vector `d_perp` of length `D`. The two cyls
-/// intersect when `|r1 − r2| < D < r1 + r2`; their intersection consists
-/// of two straight lines parallel to the cyl axes at perpendicular
-/// position
-///   x_spine = (r1² − r2² + D²) / (2D)   along d_perp from cyl1 axis,
-///   y_spine = ±√(r1² − x_spine²)        perpendicular to both.
-///
-/// With `Q1 = r1 + s1·r`, `Q2 = r2 + s2·r`, the rolling-ball position
-/// follows the same algebra:
-///   x_ball = (Q1² − Q2² + D²) / (2D),
-///   y_ball = sign(spine_y) · √(Q1² − x_ball²).
-///
-/// The fillet surface is the cylinder of radius `r` around the ball
-/// trajectory line `(x_ball, y_ball, z)`. Cyl1-side contact line at
-/// `(R1·x_ball/Q1, R1·y_ball/Q1, z)`, cyl2-side at `(D + R2·(x_ball−D)/Q2,
-/// R2·y_ball/Q2, z)`.
-///
-/// # Returns
-///
-/// `Ok(None)` (walker fallback) when:
-///   - cylinder axes aren't parallel (general cyl-cyl is non-analytic),
-///   - cylinders don't intersect (`D ≤ |r1−r2|` or `D ≥ r1+r2`),
-///   - effective radii collapse (`Q_i ≤ tol`),
-///   - the spine isn't on one of the two intersection lines, or
-///   - the spine is degenerate.
-///
-/// # Errors
-///
-/// Returns `BlendError` if topology lookups or NURBS construction fails.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub fn cylinder_cylinder_fillet(
-    cyl1: &remus_math::surfaces::CylindricalSurface,
-    cyl2: &remus_math::surfaces::CylindricalSurface,
+/// The shared frame of two cylinders on parallel axes that cross along a
+/// straight spine: the faces' senses, radii, the common axis, the in-plane
+/// frame from the first axis toward the second, and where the spine runs.
+struct ParallelCylinders {
+    s1: f64,
+    s2: f64,
+    r1: f64,
+    r2: f64,
+    a_cyl: Vec3,
+    o1: Point3,
+    big_d: f64,
+    x_hat: Vec3,
+    y_hat: Vec3,
+    x_spine: f64,
+    y_spine: f64,
+    y_sign: f64,
+    spine_len: f64,
+    p_spine_sample: Point3,
+}
+
+/// The prologue of [`cylinder_cylinder_fillet`] and
+/// [`cylinder_cylinder_chamfer`]: `None` unless the cylinders' axes are
+/// parallel, they cross, and `spine` runs along one of their crossing lines.
+fn parallel_cylinders(
+    cyl1: &CylindricalSurface,
+    cyl2: &CylindricalSurface,
     spine: &Spine,
     topo: &Topology,
-    radius: f64,
     face1: FaceId,
     face2: FaceId,
-) -> Result<Option<StripeResult>, BlendError> {
-    use remus_math::surfaces::CylindricalSurface;
-
+) -> Result<Option<ParallelCylinders>, BlendError> {
     let tol_lin = ANALYTIC_TOL_LIN;
     let tol_ang = ANALYTIC_TOL_ANG;
 
-    if radius <= tol_lin {
-        return Ok(None);
-    }
     let s1: f64 = if topo.face(face1)?.is_reversed() {
         -1.0
     } else {
@@ -5002,6 +4875,103 @@ pub fn cylinder_cylinder_fillet(
         return Ok(None);
     };
     let y_sign = if y_spine >= 0.0 { 1.0 } else { -1.0 };
+
+    Ok(Some(ParallelCylinders {
+        s1,
+        s2,
+        r1,
+        r2,
+        a_cyl,
+        o1,
+        big_d,
+        x_hat,
+        y_hat,
+        x_spine,
+        y_spine,
+        y_sign,
+        spine_len,
+        p_spine_sample,
+    }))
+}
+
+/// Fillet between two cylinders with **parallel axes**, intersecting in
+/// a pair of straight lines (not circles). The rolling-ball blend is an
+/// exact cylinder around an axis parallel to the original cylinder axes.
+///
+/// This is the only cylinder × cylinder configuration with a clean
+/// closed-form blend — perpendicular or oblique-axis cylinders intersect
+/// in a 4th-degree curve and require the walker.
+///
+/// Handles all four convex/concave combinations via per-face
+/// `signed_offset_i = ±1`.
+///
+/// # Geometry
+///
+/// Place cyl1 axis = +z through origin (axis-aligned in cyl1's frame).
+/// cyl2 axis is parallel; project its origin offset onto the perpendicular
+/// plane to get displacement vector `d_perp` of length `D`. The two cyls
+/// intersect when `|r1 − r2| < D < r1 + r2`; their intersection consists
+/// of two straight lines parallel to the cyl axes at perpendicular
+/// position
+///   x_spine = (r1² − r2² + D²) / (2D)   along d_perp from cyl1 axis,
+///   y_spine = ±√(r1² − x_spine²)        perpendicular to both.
+///
+/// With `Q1 = r1 + s1·r`, `Q2 = r2 + s2·r`, the rolling-ball position
+/// follows the same algebra:
+///   x_ball = (Q1² − Q2² + D²) / (2D),
+///   y_ball = sign(spine_y) · √(Q1² − x_ball²).
+///
+/// The fillet surface is the cylinder of radius `r` around the ball
+/// trajectory line `(x_ball, y_ball, z)`. Cyl1-side contact line at
+/// `(R1·x_ball/Q1, R1·y_ball/Q1, z)`, cyl2-side at `(D + R2·(x_ball−D)/Q2,
+/// R2·y_ball/Q2, z)`.
+///
+/// # Returns
+///
+/// `Ok(None)` (walker fallback) when:
+///   - cylinder axes aren't parallel (general cyl-cyl is non-analytic),
+///   - cylinders don't intersect (`D ≤ |r1−r2|` or `D ≥ r1+r2`),
+///   - effective radii collapse (`Q_i ≤ tol`),
+///   - the spine isn't on one of the two intersection lines, or
+///   - the spine is degenerate.
+///
+/// # Errors
+///
+/// Returns `BlendError` if topology lookups or NURBS construction fails.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn cylinder_cylinder_fillet(
+    cyl1: &remus_math::surfaces::CylindricalSurface,
+    cyl2: &remus_math::surfaces::CylindricalSurface,
+    spine: &Spine,
+    topo: &Topology,
+    radius: f64,
+    face1: FaceId,
+    face2: FaceId,
+) -> Result<Option<StripeResult>, BlendError> {
+    let tol_lin = ANALYTIC_TOL_LIN;
+    let tol_ang = ANALYTIC_TOL_ANG;
+
+    if radius <= tol_lin {
+        return Ok(None);
+    }
+    let Some(ParallelCylinders {
+        s1,
+        s2,
+        r1,
+        r2,
+        a_cyl,
+        o1,
+        big_d,
+        x_hat,
+        y_hat,
+        y_sign,
+        spine_len,
+        p_spine_sample,
+        ..
+    }) = parallel_cylinders(cyl1, cyl2, spine, topo, face1, face2)?
+    else {
+        return Ok(None);
+    };
 
     let q1 = r1 + s1 * radius;
     let q2 = r2 + s2 * radius;
@@ -5286,13 +5256,7 @@ pub fn cone_cone_coaxial_fillet(
     let u_end = if is_closed_spine {
         u_start + 2.0 * PI
     } else {
-        let p_spine_end = spine.evaluate(topo, spine_len)?;
-        let u_end_raw = u_at(p_spine_end);
-        if u_end_raw > u_start {
-            u_end_raw
-        } else {
-            u_end_raw + 2.0 * PI
-        }
+        spine_end_angle(topo, spine, u_start, u_at)?
     };
 
     // Cone i contact: foot of perpendicular from ball (R_t, z_b) onto
@@ -5564,13 +5528,7 @@ pub fn cone_cone_coaxial_chamfer(
     let u_end = if is_closed_spine {
         u_start + 2.0 * PI
     } else {
-        let p_spine_end = spine.evaluate(topo, spine_len)?;
-        let u_end_raw = u_at(p_spine_end);
-        if u_end_raw > u_start {
-            u_end_raw
-        } else {
-            u_end_raw + 2.0 * PI
-        }
+        spine_end_angle(topo, spine, u_start, u_at)?
     };
 
     let c1_center = apex1 + a_cone * z_c1;
@@ -5807,12 +5765,7 @@ pub fn cylinder_cone_coaxial_chamfer(
     let u_end = if is_closed_spine {
         u_start + 2.0 * PI
     } else {
-        let u_end_raw = u_at(spine.evaluate(topo, spine_len)?);
-        if u_end_raw > u_start {
-            u_end_raw
-        } else {
-            u_end_raw + 2.0 * PI
-        }
+        spine_end_angle(topo, spine, u_start, u_at)?
     };
 
     let contact1_circle =
@@ -5926,82 +5879,25 @@ pub fn cylinder_cylinder_chamfer(
     if d1 <= tol_lin || d2 <= tol_lin {
         return Ok(None);
     }
-    let s1: f64 = if topo.face(face1)?.is_reversed() {
-        -1.0
-    } else {
-        1.0
-    };
-    let s2: f64 = if topo.face(face2)?.is_reversed() {
-        -1.0
-    } else {
-        1.0
-    };
-
-    let r1 = cyl1.radius();
-    let r2 = cyl2.radius();
-    let a1 = cyl1.axis();
-    let a2 = cyl2.axis();
-
-    // Cylinder axes must be parallel.
-    if a1.dot(a2).abs() < 1.0 - tol_ang {
-        return Ok(None);
-    }
-    let a_cyl = a1;
-
-    // Perpendicular displacement between cyl axes.
-    let o1 = cyl1.origin();
-    let o2 = cyl2.origin();
-    let d_axes = o2 - o1;
-    let d_axes_v = Vec3::new(d_axes.x(), d_axes.y(), d_axes.z());
-    let perp = d_axes_v - a_cyl * d_axes_v.dot(a_cyl);
-    let big_d = perp.length();
-    if big_d <= tol_lin {
-        return Ok(None);
-    }
-    if big_d <= (r1 - r2).abs() + tol_lin || big_d >= r1 + r2 - tol_lin {
-        return Ok(None);
-    }
-
-    let x_hat = perp * (1.0 / big_d);
-    let y_hat = a_cyl.cross(x_hat).normalize()?;
-
-    // Spine intersection lines.
-    let x_spine = (r1 * r1 - r2 * r2 + big_d * big_d) / (2.0 * big_d);
-    let y_spine_sq = r1 * r1 - x_spine * x_spine;
-    if y_spine_sq <= tol_lin * tol_lin {
-        return Ok(None);
-    }
-    let y_spine_abs = y_spine_sq.sqrt();
-
-    // Spine-line validation.
-    let edges = spine.edges();
-    if edges.len() == 1 {
-        let e = topo.edge(edges[0])?;
-        if e.start() == e.end() {
-            return Ok(None);
-        }
-    }
-    let spine_len = spine.length();
-    if spine_len < tol_lin {
-        return Ok(None);
-    }
-    let p_spine_sample = spine.evaluate(topo, 0.0)?;
-    let to_sample = p_spine_sample - o1;
-    let to_sample_v = Vec3::new(to_sample.x(), to_sample.y(), to_sample.z());
-    let sample_x = to_sample_v.dot(x_hat);
-    let sample_y = to_sample_v.dot(y_hat);
-    let spine_match_tol = tol_lin * 1e3;
-    if (sample_x - x_spine).abs() > spine_match_tol {
-        return Ok(None);
-    }
-    let y_spine = if (sample_y - y_spine_abs).abs() < spine_match_tol {
-        y_spine_abs
-    } else if (sample_y + y_spine_abs).abs() < spine_match_tol {
-        -y_spine_abs
-    } else {
+    let Some(ParallelCylinders {
+        s1,
+        s2,
+        r1,
+        r2,
+        a_cyl,
+        o1,
+        big_d,
+        x_hat,
+        y_hat,
+        x_spine,
+        y_spine,
+        y_sign,
+        spine_len,
+        p_spine_sample,
+    }) = parallel_cylinders(cyl1, cyl2, spine, topo, face1, face2)?
+    else {
         return Ok(None);
     };
-    let y_sign = if y_spine >= 0.0 { 1.0 } else { -1.0 };
 
     let p_spine_start = p_spine_sample;
     let p_spine_end = spine.evaluate(topo, spine_len)?;
@@ -6104,6 +6000,106 @@ pub fn cylinder_cylinder_chamfer(
         stripe,
         new_edges: Vec::new(),
     }))
+}
+
+/// The angle about its axis at which a partial rim's `spine` ends, unwrapped
+/// from the angle `u_start` it starts at.
+///
+/// Both ends alone leave two arcs, one the rest of the other's turn, and a
+/// contact on the wrong one ends on the same two boundary edges and trims all
+/// the same. A rim's edges may run either way round the axis, so the angle is
+/// followed along the spine ([`turn_along`]).
+fn spine_end_angle(
+    topo: &Topology,
+    spine: &Spine,
+    u_start: f64,
+    u_at: impl Fn(Point3) -> f64,
+) -> Result<f64, BlendError> {
+    use std::f64::consts::TAU;
+    let mut angles = Vec::new();
+    for (&edge, &forward) in spine.edges().iter().zip(spine.forward()) {
+        let edge = topo.edge(edge)?;
+        let start = topo.vertex(edge.start())?.point();
+        let end = topo.vertex(edge.end())?.point();
+        let mut stations = turning_stations(edge)?;
+        if !forward {
+            stations.reverse();
+        }
+        angles.extend(
+            stations
+                .into_iter()
+                .map(|t| u_at(edge.curve().evaluate_with_endpoints(t, start, end))),
+        );
+    }
+    let about = u_start + turn_along(&angles);
+    let u_end = u_at(spine.evaluate(topo, spine.length())?);
+    Ok(u_end + ((about - u_end) / TAU).round() * TAU)
+}
+
+/// Parameters along an edge, from its start to its end, at which to read how
+/// far it has turned. The speed of a NURBS arc may change at every knot, so
+/// each of its spans has its own.
+fn turning_stations(edge: &remus_topology::edge::Edge) -> Result<Vec<f64>, BlendError> {
+    use remus_topology::edge::EdgeCurve;
+    const PER_SPAN: u32 = 8;
+    let (t0, t1) = edge.strict_domain().map_err(crate::edge_domain_input)?;
+    let mut breaks = vec![t0];
+    match edge.curve() {
+        EdgeCurve::NurbsCurve(curve) => {
+            let inside = |knot: &&f64| **knot > t0.min(t1) && **knot < t0.max(t1);
+            let knots = curve.knots();
+            if t0 <= t1 {
+                breaks.extend(knots.iter().filter(inside));
+            } else {
+                breaks.extend(knots.iter().rev().filter(inside));
+            }
+        }
+        EdgeCurve::Line
+        | EdgeCurve::Circle(_)
+        | EdgeCurve::Ellipse(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_) => {}
+    }
+    breaks.push(t1);
+    breaks.dedup();
+    let mut stations = vec![t0];
+    for span in breaks.windows(2) {
+        stations.extend((1..=PER_SPAN).map(|step| {
+            (span[1] - span[0]).mul_add(f64::from(step) / f64::from(PER_SPAN), span[0])
+        }));
+    }
+    Ok(stations)
+}
+
+/// How far a run round an axis turns, signed, given the angles at stations
+/// along it, each up to whole turns. The run never turns back and makes at most
+/// one turn. The stations need not lie evenly on it.
+///
+/// Each step is read the short way round. Only one of them can really be more
+/// than half a turn. It then reads backwards by what it lacks of a whole one,
+/// which is more than all the others have left between them. So the others say
+/// which way the run goes, and the largest is put right by them.
+fn turn_along(angles: &[f64]) -> f64 {
+    use std::f64::consts::{PI, TAU};
+    let steps = || {
+        angles
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0] + PI).rem_euclid(TAU) - PI)
+    };
+    let largest = steps().fold(0.0, |largest: f64, step| {
+        if step.abs() > largest.abs() {
+            step
+        } else {
+            largest
+        }
+    });
+    let turn: f64 = steps().sum();
+    let others = turn - largest;
+    if others.abs() > ANALYTIC_TOL_ANG && others * largest < 0.0 {
+        turn + TAU.copysign(others)
+    } else {
+        turn
+    }
 }
 
 /// Build a rational quadratic NURBS for an arc on a `Circle3D` from

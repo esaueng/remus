@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! # remus-operations
 //!
 //! CAD modeling operations for B-Rep solids. Layer L3, depending on
@@ -50,6 +51,7 @@ pub mod mesh_boolean;
 
 pub(crate) mod affine_blend_caps;
 pub mod blend_cluster;
+pub mod blend_face;
 pub(crate) mod blend_material;
 pub mod blend_ops;
 pub mod chamfer;
@@ -81,12 +83,55 @@ pub mod split;
 pub mod thicken;
 
 pub mod defeature;
+pub mod delete_faces;
+pub mod feature_model;
 pub mod heal;
 pub mod sew;
 pub mod untrim;
 
 pub mod classify;
-pub mod distance;
+/// Distance and material measurements between shapes.
+#[allow(
+    clippy::many_single_char_names,
+    clippy::similar_names,
+    clippy::suboptimal_flops,
+    clippy::needless_range_loop,
+    clippy::cast_precision_loss,
+    clippy::doc_markdown,
+    clippy::module_name_repetitions,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation,
+    clippy::manual_let_else,
+    clippy::needless_pass_by_value,
+    clippy::imprecise_flops
+)]
+pub mod distance {
+    // The facade combines lower-level queries with a native operation
+    // that also needs the boolean engine (RFC 0007).
+    mod boundary;
+    pub(crate) mod exact_trim;
+    mod material;
+    #[cfg(test)]
+    mod maximum_tests;
+    #[path = "../distance.rs"]
+    mod queries;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub use crate::boolean::interference::solid_interference;
+    pub use boundary::{nearest_boundary_curvatures, solid_boundary_normals};
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) use material::interference::direct_interference;
+    pub(crate) use material::native_torus;
+    pub use material::{
+        material_distance, point_to_material_distance, points_to_material_distance,
+    };
+    pub use queries::{
+        DistanceResult, MaximumDistanceError, MaximumDistanceResult, point_to_edge, point_to_face,
+        point_to_solid_batch, point_to_solid_distance, solid_to_solid_distance,
+        solid_to_solid_maximum_distance, solid_to_solid_maximum_distance_with_context,
+    };
+    pub(crate) use queries::{point_in_polygon_3d, point_to_face_distance, point_within_edge};
+}
 pub mod feature_recognition;
 pub mod measure;
 pub mod performance;
@@ -314,11 +359,20 @@ pub enum OperationsError {
     /// The exact pipeline could not produce this result and the caller's
     /// fallback policy is `ExactOnly`, so the approximate path was declined
     /// (kernel operation contract; taxonomy category `quality_refused`).
+    ///
+    /// `cause` names what the exact pipeline stopped on when that is known
+    /// (the engine's own error, or the gate that refused its result). It is
+    /// diagnostic text only, kept out of the message, which stays the same
+    /// whatever the cause (callers compare it verbatim): match on the
+    /// variant, never on the cause.
     #[error(
         "exact-only policy: the exact boolean pipeline could not produce \
          this result and the approximate fallback was declined"
     )]
-    ExactOnlyUnattainable,
+    ExactOnlyUnattainable {
+        /// What the exact pipeline stopped on, when known.
+        cause: Option<String>,
+    },
 
     /// The input shape is invalid for this operation.
     #[error("invalid input: {reason}")]
@@ -581,6 +635,14 @@ pub enum OperationsError {
     #[error("blend cluster: {0}")]
     BlendCluster(#[from] error_payloads::BlendClusterError),
 
+    /// A face-set delete was refused.
+    #[error("delete faces: {0}")]
+    DeleteFaces(#[from] error_payloads::DeleteFacesError),
+
+    /// A feature-model read or feature edit was refused.
+    #[error("feature: {0}")]
+    FeatureEdit(#[from] error_payloads::FeatureEditError),
+
     /// A check (classification/validation/distance) error occurred.
     #[error("check: {0}")]
     Check(#[from] remus_check::CheckError),
@@ -671,6 +733,8 @@ impl OperationsError {
             Self::Offset(error) => error.refusal_kind(),
             Self::ResizeBlend(error) => error.refusal_kind(),
             Self::BlendCluster(error) => error.refusal_kind(),
+            Self::DeleteFaces(error) => error.refusal_kind(),
+            Self::FeatureEdit(error) => error.refusal_kind(),
             Self::OffsetInterference { interference, .. } => interference.kind.refusal_kind(),
             Self::InvalidInput { .. } | Self::BodyClassMeasureMismatch { .. } => {
                 RefusalKind::InvalidInput
@@ -681,7 +745,7 @@ impl OperationsError {
             Self::Unsupported { .. }
             | Self::BodyClassOperationUnsupported { .. }
             | Self::ChamferTangentChainRequired { .. }
-            | Self::ExactOnlyUnattainable => RefusalKind::Unsupported,
+            | Self::ExactOnlyUnattainable { .. } => RefusalKind::Unsupported,
             Self::Blend(error) => match error {
                 BlendError::InvalidInput { .. } | BlendError::SetbackMismatch { .. } => {
                     RefusalKind::InvalidInput
@@ -699,7 +763,8 @@ impl OperationsError {
                 | BlendError::UnsupportedSetbackCorner { .. }
                 | BlendError::UnsupportedSeamCrossing { .. }
                 | BlendError::UnsupportedVariableSupport { .. }
-                | BlendError::UnsupportedSurface { .. } => RefusalKind::Unsupported,
+                | BlendError::UnsupportedSurface { .. }
+                | BlendError::UnrecordedCorner { .. } => RefusalKind::Unsupported,
                 BlendError::StartSolutionFailure { .. }
                 | BlendError::WalkingFailure { .. }
                 | BlendError::TwistedSurface { .. }

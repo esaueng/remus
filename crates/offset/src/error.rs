@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Error types for the offset engine.
 
 use remus_topology::edge::EdgeId;
@@ -85,8 +86,8 @@ pub enum OffsetError {
         reason: String,
     },
 
-    /// The move failed a check for preserving source adjacency.
-    #[error("move-face would change topology at face {face:?}, edge {edge:?}: {reason}")]
+    /// The operation cannot preserve the source adjacency.
+    #[error("operation would change topology at face {face:?}, edge {edge:?}: {reason}")]
     TopologyChange {
         /// Evidence available at the refusal site.
         kind: RefusalKind,
@@ -154,7 +155,7 @@ pub enum OffsetError {
         curve: &'static str,
     },
 
-    /// The offset distance exceeds the local curvature, collapsing the solid.
+    /// The offset distance leaves no solid thickness within tolerance.
     #[error("offset distance collapses the solid")]
     CollapsedSolid,
 }
@@ -252,7 +253,8 @@ pub enum UnsupportedMoveCause {
     ReplacementSurfacePair,
     /// The selected carrier no longer matches the cylindrical move plan.
     CylindricalMoveClassificationChanged,
-    /// The radial move route admits only inward-facing bore walls.
+    /// The radial move route admits bore walls, and outward walls only as a
+    /// full turn between two circles square to the axis.
     RadialMoveOutwardWall,
     /// A moved bore wall has inner trim wires.
     BoreInnerTrim,

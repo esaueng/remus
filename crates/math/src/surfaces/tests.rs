@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 use super::*;
 use std::f64::consts::{FRAC_PI_2, PI};
 
@@ -707,5 +708,34 @@ fn cone_with_reversed_axis_charts_the_lower_nappe() {
         let du = (cone.evaluate(u + PI + h, v) - cone.evaluate(u + PI - h, v)) * (0.5 / h);
         let dv = (cone.evaluate(u + PI, v + h) - cone.evaluate(u + PI, v - h)) * (0.5 / h);
         assert!(off_axis(&cone, du.cross(dv)));
+    }
+}
+
+#[test]
+fn projection_angle_matches_euclidean_remainder_bit_for_bit() {
+    let values = [
+        0.0_f64,
+        -0.0,
+        f64::from_bits(1),
+        -f64::from_bits(1),
+        f64::EPSILON,
+        -f64::EPSILON,
+        1.0,
+        -1.0,
+        f64::MAX,
+        -f64::MAX,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ];
+    for y in values {
+        for x in values {
+            let expected = y.atan2(x).rem_euclid(std::f64::consts::TAU);
+            let actual = super::projection_angle(y, x);
+            assert!(
+                actual.to_bits() == expected.to_bits() || (actual.is_nan() && expected.is_nan()),
+                "atan2({y}, {x}): {actual} vs {expected}"
+            );
+        }
     }
 }

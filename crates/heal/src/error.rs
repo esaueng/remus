@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Error types for the heal crate.
 
 /// Errors that can occur during shape healing operations.

@@ -8,6 +8,7 @@ use super::{
     Frame, Ring, SEAM_DEPTH, ThreadEnd, ThreadEndSide, ThreadError, ThreadFaceRole, ThreadForm,
     ThreadHand, ThreadKind, default_tolerance, require_storable_tolerances, thread_ring,
 };
+use crate::boundary_evolution::CollectEntityMap;
 use crate::push_pull::{DirectEditEvolution, MoveFacesResult};
 use crate::{
     OperationsError,
@@ -223,7 +224,7 @@ pub fn rebuild(
         distance,
     )?;
     let moved_boundary: std::collections::BTreeMap<_, _> =
-        moved_boundary.pairs.into_iter().collect();
+        moved_boundary.pairs.into_iter().collect_entity_map();
     let mut boundary = filled
         .boundary_history
         .into_iter()

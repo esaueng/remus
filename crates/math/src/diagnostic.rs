@@ -134,8 +134,15 @@ impl Diagnostic {
     /// Appends one machine-actionable detail.
     #[must_use]
     pub fn with_detail(mut self, key: &'static str, value: impl Into<DetailValue>) -> Self {
-        self.details.push((key, value.into()));
+        self.push_detail(key, value.into());
         self
+    }
+
+    /// The push behind [`Self::with_detail`], kept out of line so the many
+    /// error paths that add details share one copy instead of inlining it.
+    #[inline(never)]
+    fn push_detail(&mut self, key: &'static str, value: DetailValue) {
+        self.details.push((key, value));
     }
 
     /// The coarse failure category.

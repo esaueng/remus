@@ -574,11 +574,68 @@ fn fillet_seam_top_edges_and_corner_edge_as_one_selection() {
     }
 }
 
-/// A selection the steps cannot split keeps its typed refusal and leaves the
-/// input untouched: the block's front top edge with the corner edge it meets,
-/// one convex run whose top edge, alone, cannot end against the boss.
+/// The block's front top edge with the corner edge it meets is one convex
+/// run: its far end turns the block's corner and its near end runs into the
+/// boss wall. The two ends do not see each other, so the run takes what the
+/// top edge alone takes on this body plus what the corner adds on a bare
+/// block.
 #[test]
-fn convex_corner_into_the_boss_refuses_atomically() {
+fn convex_corner_into_the_boss_rounds_both_ends() {
+    let p = Point3::new;
+    let r = 2.0;
+    let top = |from: f64| (p(from, 0.0, BLOCK.2), p(BLOCK.0, 0.0, BLOCK.2));
+    let corner = (p(BLOCK.0, 0.0, 0.0), p(BLOCK.0, 0.0, BLOCK.2));
+    // What a fillet of the listed edges removes, on the imported body or on
+    // a bare block.
+    let removed = |with_boss: bool, with_corner: bool| {
+        let mut topo = Topology::new();
+        let body = if with_boss {
+            imported_body(&mut topo)
+        } else {
+            make_box(&mut topo, BLOCK.0, BLOCK.1, BLOCK.2).unwrap()
+        };
+        let (a, b) = top(if with_boss { BOSS } else { 0.0 });
+        let mut edges = vec![edge_between(&topo, body, a, b)];
+        if with_corner {
+            edges.push(edge_between(&topo, body, corner.0, corner.1));
+        }
+        let before = solid_volume(&topo, body, MEASURE_DEFLECTION).unwrap();
+        let result = fillet_cascade(&mut topo, body, &edges, r).unwrap();
+        let label = format!("boss {with_boss}, corner {with_corner}");
+        assert_eq!(result.succeeded, edges, "{label}");
+        assert_valid(&topo, result.solid, &label);
+        if with_boss {
+            // The band ends on the boss wall, not at the sharp corner.
+            assert!(!has_vertex(&topo, result.solid, a), "{label}");
+            assert!(
+                has_vertex(&topo, result.solid, p(BOSS, 0.0, BLOCK.2 - r)),
+                "{label}: wall contact"
+            );
+            assert!(
+                has_vertex(
+                    &topo,
+                    result.solid,
+                    p(BOSS.mul_add(BOSS, -(r * r)).sqrt(), r, BLOCK.2)
+                ),
+                "{label}: top contact"
+            );
+        }
+        before - solid_volume(&topo, result.solid, MEASURE_DEFLECTION).unwrap()
+    };
+    let run = removed(true, true);
+    let expected = removed(true, false) + removed(false, true) - removed(false, false);
+    assert!(
+        (run - expected).abs() < 5e-3,
+        "the run removed {run}, its two ends apart {expected}"
+    );
+}
+
+/// A selection the steps cannot split keeps its typed refusal and leaves the
+/// input untouched: the same convex run at a radius so close to the boss's
+/// own that the band would only graze the wall, where the top edge, alone,
+/// cannot end against the boss.
+#[test]
+fn convex_corner_grazing_the_boss_refuses_atomically() {
     let p = Point3::new;
     let mut topo = Topology::new();
     let body = imported_body(&mut topo);
@@ -588,8 +645,8 @@ fn convex_corner_into_the_boss_refuses_atomically() {
     ];
     let counts = solid_entity_counts(&topo, body).unwrap();
     let volume = solid_volume(&topo, body, MEASURE_DEFLECTION).unwrap();
-    let Err(error) = fillet_cascade(&mut topo, body, &edges, 2.0) else {
-        panic!("the top edge cannot yet end against the boss");
+    let Err(error) = fillet_cascade(&mut topo, body, &edges, 5.995) else {
+        panic!("a band grazing the boss cannot end against it");
     };
     assert_eq!(
         blend_failure_code(&error),

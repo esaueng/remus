@@ -267,3 +267,287 @@ fn hole(x: f64) -> Circle3D {
     )
     .unwrap()
 }
+
+/// A square carried by a bicubic parameterization. Its straight world
+/// edges are also the boundary that an empty split result keeps.
+fn bicubic_square(topo: &mut Topology) -> FaceId {
+    use remus_math::nurbs::NurbsSurface;
+    let face = remus_topology::test_utils::make_unit_square_face(topo);
+    let knots = vec![0., 0., 0., 0., 1., 1., 1., 1.];
+    let net = (0..4)
+        .map(|i| {
+            (0..4)
+                .map(|j| Point3::new(f64::from(i) / 3., f64::from(j) / 3., 0.))
+                .collect()
+        })
+        .collect();
+    let n = NurbsSurface::new(3, 3, knots.clone(), knots, net, vec![vec![1.; 4]; 4]).unwrap();
+    topo.face_mut(face)
+        .unwrap()
+        .set_surface(FaceSurface::Nurbs(n));
+    face
+}
+
+fn spline(points: [Point3; 4]) -> SectionEdge {
+    let curve = remus_math::nurbs::NurbsCurve::new(
+        3,
+        vec![0., 0., 0., 0., 1., 1., 1., 1.],
+        points.to_vec(),
+        vec![1.; 4],
+    )
+    .unwrap();
+    let uv = remus_math::curves2d::NurbsCurve2D::new(
+        3,
+        curve.knots().to_vec(),
+        points.map(|p| Point2::new(p.x(), p.y())).to_vec(),
+        vec![1.; 4],
+    )
+    .unwrap();
+    let mut s = section(
+        EdgeCurve::NurbsCurve(curve),
+        Some((0., 1.)),
+        points[0],
+        points[3],
+    );
+    s.pcurve_a = Curve2D::Nurbs(uv.clone());
+    s.pcurve_b = Curve2D::Nurbs(uv);
+    s
+}
+
+#[test]
+fn bicubic_section_beside_a_straight_rim_needs_its_own_edge() {
+    let mut topo = Topology::new();
+    let face = bicubic_square(&mut topo);
+    let mut tile = part(vec![line((0., 0., 0.), (4., 0., 0.))]);
+    tile.surface = topo.face(face).unwrap().surface().clone();
+    let along = |y| spline([0., 1., 3., 4.].map(|x| Point3::new(x, y, 0.)));
+    for y in [0., 0.5 * TOL] {
+        assert!(!bicubic_section_left_out(
+            &along(y),
+            std::slice::from_ref(&tile),
+            TOL
+        ));
+    }
+    let mut other = tile.clone();
+    other.outer_wire = vec![line((0., 1., 0.), (4., 1., 0.))];
+    // A second partition elsewhere does not account for the missing rim.
+    let parts = [tile.clone(), other];
+    for y in [0.01, 1e-5, 2. * TOL] {
+        assert!(bicubic_section_left_out(&along(y), &parts, TOL));
+    }
+    tile.outer_wire.push(line((0., 0.01, 0.), (4., 0.01, 0.)));
+    assert!(!bicubic_section_left_out(&along(0.01), &[tile], TOL));
+}
+
+#[test]
+fn bicubic_sections_on_the_rim_and_bowing_away_from_it() {
+    let mut topo = Topology::new();
+    let face = bicubic_square(&mut topo);
+    let p = |x, y| Point3::new(x, y, 0.);
+    // The modelled section leaves the rim and returns within one linear
+    // tolerance of its start, but rises three eighths of a unit.
+    for (trace, missing) in [
+        (
+            spline([p(0., 0.), p(0.25, 0.), p(0.75, 0.), p(1., 0.)]),
+            false,
+        ),
+        (
+            spline([
+                p(0.5, 0.),
+                p(0.25, 0.5),
+                p(0.75, 0.5),
+                p(0.5 + 0.5 * TOL, 0.),
+            ]),
+            true,
+        ),
+    ] {
+        let scope = crate::gfa::SectionDropScope::enter();
+        let parts = split_face_2d(
+            &topo,
+            face,
+            &[trace],
+            Rank::A,
+            &remus_math::tolerance::Tolerance::new(),
+            None,
+            None,
+            &DetHashMap::default(),
+            &OperationContext::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            scope.unrescued_partitions() > 0,
+            missing,
+            "parts = {}",
+            parts.len()
+        );
+    }
+}
+
+#[test]
+fn an_empty_bicubic_split_keeps_the_original_spline_trim() {
+    let mut topo = Topology::new();
+    let face = bicubic_square(&mut topo);
+    // A nonuniform speed along a straight trace adds no geometric slack.
+    let trace = |y| spline([0., 0.1, 0.3, 1.].map(|x| Point3::new(x, y, 0.)));
+    let edge = topo
+        .wire(topo.face(face).unwrap().outer_wire())
+        .unwrap()
+        .edges()[0]
+        .edge();
+    let edge = topo.edge_mut(edge).unwrap();
+    edge.set_curve(trace(0.).curve_3d);
+    edge.set_trim(Some((0., 1.)));
+    let unsplit = || {
+        split_face_2d_impl(
+            &topo,
+            face,
+            &[],
+            Rank::A,
+            &remus_math::tolerance::Tolerance::new(),
+            None,
+            None,
+            &DetHashMap::default(),
+            &OperationContext::new(),
+            None,
+        )
+    };
+    assert!(!bicubic_sections_left_out(&[trace(0.)], &[], TOL, unsplit).unwrap());
+    for y in [0.01, 1e-5, 2. * TOL] {
+        assert!(bicubic_sections_left_out(&[trace(y)], &[], TOL, unsplit).unwrap());
+    }
+}
+
+#[test]
+fn a_bow_in_a_single_knot_span_cannot_hide_on_the_rim() {
+    use remus_math::nurbs::NurbsCurve;
+    let mut topo = Topology::new();
+    let face = bicubic_square(&mut topo);
+    let mut tile = part(vec![line((0., 0., 0.), (1., 0., 0.))]);
+    tile.surface = topo.face(face).unwrap().surface().clone();
+    // Piecewise-linear spline. Only [0.14,0.18] leaves the rim. All
+    // ninths of the parameter and its midpoint are on the rim.
+    let p = |x, y| Point3::new(x, y, 0.);
+    let poles = vec![
+        p(0., 0.),
+        p(0.2, 0.),
+        p(0.3, 0.4),
+        p(0.4, 0.),
+        p(TOL * 0.5, 0.),
+    ];
+    let carrier = NurbsCurve::new(
+        1,
+        vec![0., 0., 0.14, 0.16, 0.18, 1., 1.],
+        poles,
+        vec![1.; 5],
+    )
+    .unwrap();
+    let bow = section(
+        EdgeCurve::NurbsCurve(carrier),
+        Some((0., 1.)),
+        p(0., 0.),
+        p(TOL * 0.5, 0.),
+    );
+    assert!(bicubic_section_left_out(&bow, &[tile], TOL));
+}
+
+#[test]
+fn a_subspan_through_an_inflection_is_carried_even_with_zero_midpoint_sag() {
+    let mut topo = Topology::new();
+    let face = bicubic_square(&mut topo);
+    // Bernstein form of (t, 0.5 + 3(t-c)^3). The chord over the
+    // central cell meets the graph at its midpoint and deviates on
+    // either side. Trim identity is independent of that chord.
+    let c = 32.5 / 64.;
+    let d = 1. - c;
+    let s = spline([
+        Point3::new(0., 0.5 - 3. * c * c * c, 0.),
+        Point3::new(1. / 3., 0.5 + 3. * c * c * d, 0.),
+        Point3::new(2. / 3., 0.5 - 3. * c * d * d, 0.),
+        Point3::new(1., 0.5 + 3. * d * d * d, 0.),
+    ]);
+    let at = |t| s.curve_3d.evaluate_with_endpoints(t, s.start, s.end);
+    let lo = c + 1. / 256.;
+    let retrace = section(s.curve_3d.clone(), Some((lo, 1.)), at(lo), s.end);
+    let mut tile = part(vec![edge(s.curve_3d.clone(), s.trim, s.start, s.end)]);
+    tile.surface = topo.face(face).unwrap().surface().clone();
+    assert!(!bicubic_section_left_out(
+        &retrace,
+        std::slice::from_ref(&tile),
+        TOL
+    ));
+    tile.outer_wire = vec![
+        edge(s.curve_3d.clone(), Some((0.75, 0.)), at(0.75), s.start),
+        edge(s.curve_3d.clone(), Some((0.75, 1.)), at(0.75), s.end),
+    ];
+    assert!(!bicubic_section_left_out(
+        &retrace,
+        std::slice::from_ref(&tile),
+        TOL
+    ));
+    tile.outer_wire[1].trim = Some((0.75_f64.next_up(), 1.));
+    assert!(bicubic_section_left_out(
+        &retrace,
+        std::slice::from_ref(&tile),
+        TOL
+    ));
+    tile.outer_wire[1].trim = None;
+    assert!(bicubic_section_left_out(&retrace, &[tile], TOL));
+}
+
+#[test]
+fn trimmed_line_proof_excludes_unused_poles_and_respects_rim_gaps() {
+    use remus_math::nurbs::NurbsCurve;
+    let p = |x, y| Point3::new(x, y, 0.);
+    let curve = NurbsCurve::new(
+        1,
+        vec![0., 0., 0.5, 1., 1.],
+        vec![p(0., 0.), p(1., 0.), p(2., 1.)],
+        vec![1.; 3],
+    )
+    .unwrap();
+    let trace = |end| {
+        section(
+            EdgeCurve::NurbsCurve(curve.clone()),
+            Some((end, 0.)),
+            curve.evaluate(end),
+            p(0., 0.),
+        )
+    };
+    let rim = |x, y| line((x, 0., 0.), (y, 0., 0.));
+    let whole = part(vec![rim(0., 1.)]);
+    assert!(!bicubic_section_left_out(
+        &trace(0.5),
+        std::slice::from_ref(&whole),
+        TOL
+    ));
+    assert!(!bicubic_section_left_out(
+        &trace(0.25),
+        std::slice::from_ref(&whole),
+        TOL
+    ));
+    // Knot splitting snaps both of these parameters to 0.5. A
+    // conservative hull may include extra material, never omit a span.
+    assert!(!bicubic_section_left_out(
+        &trace(0.5_f64.next_down()),
+        std::slice::from_ref(&whole),
+        TOL
+    ));
+    assert!(bicubic_section_left_out(
+        &trace(0.5_f64.next_up()),
+        std::slice::from_ref(&whole),
+        TOL
+    ));
+    assert!(bicubic_section_left_out(&trace(0.51), &[whole], TOL));
+    let straight = spline([0., 0.25, 0.75, 1.].map(|x| p(x, 0.)));
+    let split = |start| part(vec![rim(1., start), rim(0., 0.5)]);
+    assert!(!bicubic_section_left_out(&straight, &[split(0.5)], TOL));
+    assert!(bicubic_section_left_out(
+        &straight,
+        &[split(0.5_f64.next_up())],
+        TOL
+    ));
+    assert!(bicubic_section_left_out(&straight, &[split(0.51)], TOL));
+    let bowed = part(vec![rim(0., 0.5), line((0.5, 0., 0.), (1., 0.01, 0.))]);
+    assert!(bicubic_section_left_out(&straight, &[bowed], TOL));
+}

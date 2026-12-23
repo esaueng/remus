@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::*;
@@ -559,6 +560,130 @@ fn plane_cylinder_fillet_inward_is_bounded_by_the_cylinder_radius() {
             matches!(outcome, Err(BlendError::CliffEncountered { .. })),
             "a blind-hole floor must refuse r = {radius} >= r_c by name"
         );
+    }
+}
+
+/// A radius 2 rim in the plane `z = 0`, an inner loop of a 20 x 20 plate whose
+/// material fills `z < 0`: a hole drilled down through it (`hole`), or a post
+/// standing up on it. The plate's face is stored with its outward normal, or
+/// `flipped` and marked reversed.
+fn plate_rim(
+    topo: &mut Topology,
+    hole: bool,
+    flipped: bool,
+) -> (
+    Spine,
+    remus_math::surfaces::CylindricalSurface,
+    Vec3,
+    FaceId,
+    FaceId,
+) {
+    use remus_math::curves::Circle3D;
+    use remus_math::surfaces::CylindricalSurface;
+
+    let (origin, up) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+    let circle = Circle3D::new(origin, up, 2.0).unwrap();
+    let v = topo.add_vertex(Vertex::new(circle.evaluate(0.0), 1e-7));
+    let rim = topo.add_edge(authoritative_edge(v, v, EdgeCurve::Circle(circle)));
+    let spine = Spine::from_single_edge(topo, rim).unwrap();
+
+    let corners = [(-10.0, -10.0), (10.0, -10.0), (10.0, 10.0), (-10.0, 10.0)]
+        .map(|(x, y)| topo.add_vertex(Vertex::new(Point3::new(x, y, 0.0), 1e-7)));
+    // Round the outside the plate runs counter-clockwise seen from above, and
+    // round the rim clockwise; a reversed face stores both the other way.
+    let sides: Vec<OrientedEdge> = (0..4)
+        .map(|i| {
+            let i = if flipped { 3 - i } else { i };
+            let side = authoritative_edge(corners[i], corners[(i + 1) % 4], EdgeCurve::Line);
+            OrientedEdge::new(topo.add_edge(side), !flipped)
+        })
+        .collect();
+    let outer = topo.add_wire(Wire::new(sides, true).unwrap());
+    let inner = topo.add_wire(Wire::new(vec![OrientedEdge::new(rim, flipped)], true).unwrap());
+    let normal = if flipped { -up } else { up };
+    let mut plate = Face::new(outer, vec![inner], FaceSurface::Plane { normal, d: 0.0 });
+    plate.set_reversed(flipped);
+    let plate = topo.add_face(plate);
+
+    // The wall uses the rim against the plate, and a hole's wall is reversed.
+    let cylinder = CylindricalSurface::new(origin, up, 2.0).unwrap();
+    let wall_wire = topo.add_wire(Wire::new(vec![OrientedEdge::new(rim, !hole)], true).unwrap());
+    let mut wall = Face::new(wall_wire, vec![], FaceSurface::Cylinder(cylinder.clone()));
+    wall.set_reversed(hole);
+    let wall = topo.add_face(wall);
+    (spine, cylinder, normal, plate, wall)
+}
+
+/// Around a post's foot and a hole's mouth the ball's centre circle has radius
+/// `r_c + r`, so the cylinder's radius bounds neither (#2918).
+#[test]
+fn plane_cylinder_fillet_outward_passes_the_cylinder_radius() {
+    for hole in [false, true] {
+        for flipped in [false, true] {
+            let mut topo = Topology::new();
+            let (spine, cyl, normal, plate, wall) = plate_rim(&mut topo, hole, flipped);
+            // The fillet dispatcher hands over the plate's inward normal.
+            let inward = if flipped { normal } else { -normal };
+            for radius in [1.9, 2.0, 5.0] {
+                let what = format!("hole {hole}, flipped {flipped}, r {radius}");
+                let stripe =
+                    plane_cylinder_fillet(inward, 0.0, &cyl, &spine, &topo, radius, plate, wall)
+                        .unwrap()
+                        .unwrap_or_else(|| panic!("{what}: declined"))
+                        .stripe;
+                let FaceSurface::Torus(torus) = &stripe.surface else {
+                    panic!("{what}: a torus expected");
+                };
+                assert!(
+                    (torus.major_radius() - 2.0 - radius).abs() < 1e-12,
+                    "{what}"
+                );
+                // In the material under a hole's mouth, over the plate at a
+                // post's foot.
+                let height = if hole { -radius } else { radius };
+                assert!((torus.center().z() - height).abs() < 1e-12, "{what}");
+            }
+        }
+    }
+}
+
+/// A hole's mouth chamfers out to `r_c + d1` on the plate at any size (#2919)
+/// and down into the material on the wall, however the plate is stored. A
+/// post's foot chamfers out as far, and up the wall (#2915).
+#[test]
+fn plane_cylinder_chamfer_around_a_rim_follows_the_plate_outward_normal() {
+    for (mouth, flipped) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut topo = Topology::new();
+        let (spine, cyl, normal, plate, wall) = plate_rim(&mut topo, mouth, flipped);
+        for (d1, d2) in [(0.4, 0.4), (1.9, 0.7), (2.0, 2.0), (5.0, 3.0)] {
+            let what = format!("mouth {mouth}, flipped {flipped}, {d1} x {d2}");
+            let stripe =
+                plane_cylinder_chamfer(normal, 0.0, &cyl, &spine, &topo, d1, d2, plate, wall)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{what}: declined"))
+                    .stripe;
+            let FaceSurface::Cone(cone) = &stripe.surface else {
+                panic!("{what}: a cone expected");
+            };
+            let Curve2D::Circle(on_plate) = &stripe.pcurve1 else {
+                panic!("{what}: a circle on the plate expected");
+            };
+            assert!((on_plate.radius() - 2.0 - d1).abs() < 1e-12, "{what}");
+            let on_wall = if mouth { -d2 } else { d2 };
+            for (contact, radius, height) in [
+                (&stripe.contact1, 2.0 + d1, 0.0),
+                (&stripe.contact2, 2.0, on_wall),
+            ] {
+                for t in [0.0, 0.3, 0.8] {
+                    let p = contact.evaluate(t);
+                    assert!((p.x().hypot(p.y()) - radius).abs() < 1e-9, "{what}: {p:?}");
+                    assert!((p.z() - height).abs() < 1e-9, "{what}: {p:?}");
+                    let (u, v) = ParametricSurface::project_point(cone, p);
+                    let on_cone = ParametricSurface::evaluate(cone, u, v);
+                    assert!((on_cone - p).length() < 1e-9, "{what}: {p:?} off the band");
+                }
+            }
+        }
     }
 }
 
@@ -5778,4 +5903,214 @@ fn contact_direction_without_spine_in_wire_returns_none() {
         material_contact_direction(&topo, elsewhere, &spine, n1, tangent).is_none(),
         "a face without the spine edge must yield no traversal side"
     );
+}
+
+/// The end of a one-edge spine on `curve`, its angle read about `centre`.
+fn end_of_a_lone_arc(
+    curve: remus_math::nurbs::curve::NurbsCurve,
+    centre: Point3,
+    whole_turns: bool,
+) -> f64 {
+    let angle_at = |p: Point3| {
+        let angle = (p.y() - centre.y()).atan2(p.x() - centre.x());
+        if whole_turns {
+            angle.rem_euclid(std::f64::consts::TAU)
+        } else {
+            angle
+        }
+    };
+    let (t0, t1) = curve.domain();
+    let ends = [curve.evaluate(t0), curve.evaluate(t1)];
+    let mut topo = Topology::new();
+    let ends = ends.map(|point| topo.add_vertex(Vertex::new(point, 1e-7)));
+    let edge = authoritative_edge(ends[0], ends[1], EdgeCurve::NurbsCurve(curve));
+    let edge = topo.add_edge(edge);
+    let spine = Spine::from_single_edge(&topo, edge).unwrap();
+    let first = angle_at(spine.evaluate(&topo, 0.0).unwrap());
+    spine_end_angle(&topo, &spine, first, angle_at).unwrap() - first
+}
+
+/// A quarter turn whose parameter sets off from a standstill, and one so large
+/// that a step the size of its own coordinates is lost in rounding.
+#[test]
+fn a_spine_ends_along_its_arc_from_a_standstill_and_at_any_size() {
+    use remus_math::nurbs::curve::NurbsCurve;
+    use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
+
+    for sign in [1.0, -1.0] {
+        for (radius, centre) in [(2.0_f64, 0.0_f64), (1e16, 1e16), (1e-3, 1e4)] {
+            for whole_turns in [false, true] {
+                // The rational quadratic of a quarter turn, in homogeneous
+                // coordinates: [x, y, w] at the start, the corner and the end.
+                let w = FRAC_1_SQRT_2;
+                let at = |x: f64, y: f64, w: f64| {
+                    [radius.mul_add(x, centre) * w, sign * radius * y * w, w]
+                };
+                let [p0, p1, p2] = [at(-1.0, 0.0, 1.0), at(-1.0, 1.0, w), at(0.0, 1.0, 1.0)];
+                // The same curve run at t = s^2, as a quartic in s.
+                let quartic = [
+                    [0.0_f64, 0.0_f64],
+                    [0.0, 0.0],
+                    [1.0 / 6.0, 0.0],
+                    [0.5, 0.0],
+                    [1.0, 1.0],
+                ]
+                .map(|[square, fourth]| {
+                    [0, 1, 2].map(|k: usize| {
+                        let second = 2.0 * (p1[k] - p0[k]);
+                        let last = 2.0f64.mul_add(-p1[k], p0[k]) + p2[k];
+                        second.mul_add(square, p0[k]) + last * fourth
+                    })
+                });
+                for (degree, poles) in [(2, vec![p0, p1, p2]), (4, quartic.to_vec())] {
+                    let knots = [vec![0.0; degree + 1], vec![1.0; degree + 1]].concat();
+                    let points = poles
+                        .iter()
+                        .map(|[x, y, w]| Point3::new(x / w, y / w, 0.0))
+                        .collect();
+                    let weights = poles.iter().map(|pole| pole[2]).collect();
+                    let curve = NurbsCurve::new(degree, knots, points, weights).unwrap();
+                    let centre = Point3::new(centre, 0.0, 0.0);
+                    let run = end_of_a_lone_arc(curve, centre, whole_turns);
+                    assert!(
+                        (run + sign * FRAC_PI_2).abs() < 1e-7,
+                        "degree {degree}, radius {radius}, {sign}, {whole_turns}: {run}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A NURBS arc may cover most of its turn in a sliver of its parameter, or all
+/// but a few ten-thousandths of a unit of it, so even stations along it do not
+/// say how far it has run.
+#[test]
+fn a_spine_ends_along_an_unevenly_run_arc() {
+    use remus_math::nurbs::curve::NurbsCurve;
+
+    let at = |degrees: f64, radius: f64| {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        Point3::new(radius * cos, radius * sin, 0.0)
+    };
+    for (radius, stops) in [
+        (2.0, [0.0, 55.0, 152.5, 250.0, 270.0]),
+        (2.0, [0.0, 2.0, 170.0, 338.0, 340.0]),
+        (2.0, [100.0, 101.0, 200.0, 300.0, 459.999]),
+        (2.0, [30.0, 31.0, 32.0, 33.0, 34.0]),
+        (5e5, [0.0, 2.3e-8, 135.0, 270.0, 270.0 + 2.3e-8]),
+    ] {
+        for sign in [1.0, -1.0] {
+            let mut points = vec![at(sign * stops[0], radius)];
+            let mut weights = vec![1.0];
+            for ends in stops.windows(2) {
+                let half = 0.5 * (ends[1] - ends[0]);
+                let weight = half.to_radians().cos();
+                points.push(at(sign * (ends[0] + half), radius / weight));
+                points.push(at(sign * ends[1], radius));
+                weights.extend([weight, 1.0]);
+            }
+            let knots = vec![
+                0.0, 0.0, 0.0, 0.5, 0.5, 0.5625, 0.5625, 0.625, 0.625, 1.0, 1.0, 1.0,
+            ];
+            let curve = NurbsCurve::new(2, knots, points, weights).unwrap();
+            let origin = Point3::new(0.0, 0.0, 0.0);
+            for whole_turns in [false, true] {
+                let run = end_of_a_lone_arc(curve.clone(), origin, whole_turns);
+                let sweep = sign * (stops[4] - stops[0]).to_radians();
+                assert!(
+                    (run - sweep).abs() < 1e-9,
+                    "{stops:?} times {sign}: ended {run} on"
+                );
+            }
+        }
+    }
+}
+
+/// A rim's arc runs either way round its axis, over less than half a turn or
+/// more, across the angle's jump or not, and in one edge or several. A very
+/// wide one may end next to its start and still have its ends apart.
+#[test]
+fn a_spine_ends_along_its_own_arc() {
+    use remus_math::curves::Circle3D;
+    use std::f64::consts::{PI, TAU};
+
+    let centre = Point3::new(1.0, -2.0, 3.0);
+    let angle_at = |p: Point3| {
+        (p.y() - centre.y())
+            .atan2(p.x() - centre.x())
+            .rem_euclid(TAU)
+    };
+    let sweeps = [0.1, 0.5 * PI, 0.9 * PI, 1.1 * PI, 1.5 * PI, 1.9 * PI]
+        .map(|sweep| (2.0, sweep))
+        .into_iter()
+        .chain([
+            (1e4, 5e-10),
+            (1e4, TAU - 5e-10),
+            (1e10, TAU.next_down()),
+            (2.0, TAU),
+        ]);
+    for (radius, sweep) in sweeps {
+        // From any other start the last bit short of a turn is rounded away.
+        let starts: &[f64] = if sweep < TAU - 1e-12 {
+            &[0.0, 0.7, 3.0, 6.0]
+        } else {
+            &[0.0]
+        };
+        for &start in starts {
+            for backwards in [false, true] {
+                for pieces in [1, 3] {
+                    if pieces == 1 && sweep >= TAU {
+                        continue;
+                    }
+                    // An edge runs forward on its own circle, so one that runs
+                    // backwards here lies on a circle facing the other way.
+                    let sign = if backwards { -1.0 } else { 1.0 };
+                    let circle = Circle3D::with_axes(
+                        centre,
+                        Vec3::new(0.0, 0.0, sign),
+                        radius,
+                        Vec3::new(1.0, 0.0, 0.0),
+                        Vec3::new(0.0, sign, 0.0),
+                    )
+                    .unwrap();
+                    let mut topo = Topology::new();
+                    let at = |k: usize| {
+                        #[allow(clippy::cast_precision_loss)]
+                        let along = sweep * k as f64 / pieces as f64;
+                        start + sign * along
+                    };
+                    let vertices: Vec<_> = (0..=pieces)
+                        .map(|k| {
+                            let (sin, cos) = at(k).sin_cos();
+                            let point = centre + Vec3::new(radius * cos, radius * sin, 0.0);
+                            topo.add_vertex(Vertex::new(point, 1e-7))
+                        })
+                        .collect();
+                    let edges: Vec<EdgeId> = vertices
+                        .windows(2)
+                        .map(|ends| {
+                            let curve = EdgeCurve::Circle(circle.clone());
+                            let mut edge = authoritative_edge(ends[0], ends[1], curve);
+                            let [from, to] =
+                                [ends[0], ends[1]].map(|v| topo.vertex(v).unwrap().point());
+                            let from = circle.project(from).rem_euclid(TAU);
+                            let run = (circle.project(to) - from).rem_euclid(TAU);
+                            edge.set_trim(Some((from, from + run)));
+                            topo.add_edge(edge)
+                        })
+                        .collect();
+                    let spine = Spine::from_chain(&topo, edges).unwrap();
+                    let first = angle_at(spine.evaluate(&topo, 0.0).unwrap());
+                    let end = spine_end_angle(&topo, &spine, first, angle_at).unwrap();
+                    assert!(
+                        (end - first - sign * sweep).abs() < 1e-9,
+                        "{sweep} from {start}, backwards: {backwards}, {pieces} edges: \
+                         ended {} on",
+                        end - first
+                    );
+                }
+            }
+        }
+    }
 }

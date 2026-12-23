@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Curve projection onto surfaces.
 //!
 //! Projects 3D edge curves into a face's (u, v) parameter space to produce

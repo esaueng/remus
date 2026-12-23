@@ -847,8 +847,9 @@ mod placed_sphere_box {
     /// Immutable baseline2026.1.70 already gives both spherical faces the
     /// same equator traversal at h=2.45. This fails before tessellation and
     /// is a separate GFA orientation foil, retained at full acceptance strength.
+    /// Un-ignored 2026-12-13: green at full strength on main at `e1ddc04b8`;
+    /// the ignore had gone stale.
     #[test]
-    #[ignore = "open: pre-mesh sphere equator coedges have equal sense at h=2.45"]
     fn f13_upstream_deeper_bite_equator_orientation() {
         for op in [BooleanOp::Cut, BooleanOp::Fuse] {
             check(
@@ -865,8 +866,9 @@ mod placed_sphere_box {
 
     /// The literal1000x pair has the same independent upstream defect on
     /// baseline2026.1.70. The nearby h=2.55 large-scale control above is healthy.
+    /// Un-ignored 2026-12-13: green at full strength on main at `e1ddc04b8`;
+    /// the ignore had gone stale.
     #[test]
-    #[ignore = "open: pre-mesh sphere equator coedges have equal sense at1000x"]
     fn f13_upstream_large_literal_equator_orientation() {
         for op in [BooleanOp::Cut, BooleanOp::Fuse] {
             check(

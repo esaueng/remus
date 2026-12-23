@@ -3,6 +3,7 @@
 use remus_math::curves::{Circle3D, Ellipse3D, Hyperbola3D, Parabola3D};
 use remus_math::curves2d::{Circle2D, Curve2D, Ellipse2D, Line2D, NurbsCurve2D};
 use remus_math::nurbs::curve::NurbsCurve;
+use remus_math::nurbs::generator::{BossCornerBall, SurfaceGenerator};
 use remus_math::nurbs::surface::NurbsSurface;
 use remus_math::surfaces::{ConicalSurface, CylindricalSurface, SphericalSurface, ToroidalSurface};
 use remus_math::vec::{Point2, Point3, Vec2, Vec3};
@@ -93,11 +94,66 @@ fn pcurves() -> Vec<Curve2D> {
 /// A session holding every carrier, attributes, journal history, retired
 /// tombstones from a checkpoint restore and an unjournaled mutation.
 fn session() -> Topology {
+    session_with(surfaces())
+}
+
+/// A generating record; the snapshot checks its form, not its geometry.
+fn record() -> SurfaceGenerator {
+    SurfaceGenerator::BossCornerBall(BossCornerBall {
+        origin: Point3::new(3.0, -7.0, 2.0),
+        x: Vec3::new(1.0, 0.0, 0.0),
+        y: Vec3::new(0.0, 1.0, 0.0),
+        z: Vec3::new(0.0, 0.0, 1.0),
+        boss_radius: 6.0,
+        radius: 4.0,
+        target: 1e-7,
+        stations: vec![0.0, 0.25, 0.5, 1.0],
+    })
+}
+
+/// The session with its NURBS face surface also carried twice with a
+/// generating record, so interning must keep the two apart.
+fn recorded_session() -> Topology {
+    let mut list = surfaces();
+    let recorded: Vec<_> = list
+        .iter()
+        .filter_map(|surface| match surface {
+            FaceSurface::Nurbs(nurbs) => {
+                Some(FaceSurface::Nurbs(nurbs.clone().with_generator(record())))
+            }
+            FaceSurface::Plane { .. }
+            | FaceSurface::Cylinder(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_) => None,
+        })
+        .collect();
+    assert_eq!(recorded.len(), 1);
+    list.extend(recorded.iter().cloned());
+    list.extend(recorded);
+    session_with(list)
+}
+
+fn generators(topo: &Topology) -> Vec<Option<SurfaceGenerator>> {
+    topo.faces()
+        .iter()
+        .filter_map(|(_, face)| match face.surface() {
+            FaceSurface::Nurbs(nurbs) => Some(nurbs.generator().cloned()),
+            FaceSurface::Plane { .. }
+            | FaceSurface::Cylinder(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_) => None,
+        })
+        .collect()
+}
+
+fn session_with(surfaces: Vec<FaceSurface>) -> Topology {
     let mut topo = Topology::new();
     let curves = curves();
     let pcurves = pcurves();
     let mut faces = Vec::new();
-    for (index, surface) in surfaces().into_iter().enumerate() {
+    for (index, surface) in surfaces.into_iter().enumerate() {
         let z = index as f64;
         let points = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
         let vertices: Vec<_> = points
@@ -294,15 +350,22 @@ fn framing_refusals_are_typed() {
     );
     assert_eq!(read(&[]).unwrap_err(), SnapshotError::NotASnapshot);
 
-    let mut other = bytes.clone();
-    other[8] = 2;
-    assert_eq!(
-        read(&other).unwrap_err(),
-        SnapshotError::UnsupportedFormat {
-            found: 2,
-            expected: SNAPSHOT_FORMAT_VERSION
-        }
-    );
+    for version in [0, SNAPSHOT_FORMAT_VERSION + 1, u32::MAX] {
+        let mut other = bytes.clone();
+        other[8..12].copy_from_slice(&version.to_le_bytes());
+        let refused = SnapshotError::UnsupportedFormat {
+            found: version,
+            expected: SNAPSHOT_FORMAT_VERSION,
+        };
+        assert_eq!(read(&other).unwrap_err(), refused);
+        assert_eq!(read(&other).unwrap_err().code(), "unsupported_format");
+        // The frame alone already refuses, so an older build's digest and
+        // build lookups refuse a newer snapshot the same way.
+        assert_eq!(snapshot_digest(&other).unwrap_err(), refused);
+        assert_eq!(snapshot_build(&other).unwrap_err(), refused);
+        reseal(&mut other);
+        assert_eq!(read(&other).unwrap_err(), refused);
+    }
 
     let error = read_snapshot(&bytes, "remus-test/2", ImportLimits::default()).unwrap_err();
     assert_eq!(error.code(), "build_mismatch");
@@ -512,4 +575,122 @@ fn resealed_edits_never_panic() {
         reseal(&mut truncated);
         assert_eq!(read(&truncated).unwrap_err().code(), "corrupt");
     }
+}
+
+#[test]
+fn generating_records_round_trip_in_format_2() {
+    let topo = recorded_session();
+    let bytes = write(&topo);
+    assert_eq!(bytes[8..12], 2u32.to_le_bytes());
+    let restored = read(&bytes).unwrap();
+    let kept = generators(&restored.topology);
+    assert_eq!(kept, generators(&topo));
+    assert_eq!(kept, vec![None, Some(record()), Some(record())]);
+    assert_eq!(write(&restored.topology), bytes);
+
+    // The two recorded copies are interned together, apart from the plain one.
+    let nurbs: Vec<_> = restored
+        .topology
+        .faces()
+        .iter()
+        .filter_map(|(_, face)| match face.surface() {
+            FaceSurface::Nurbs(nurbs) => Some(nurbs.knots_u().as_ptr()),
+            FaceSurface::Plane { .. }
+            | FaceSurface::Cylinder(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_) => None,
+        })
+        .collect();
+    assert_ne!(nurbs[0], nurbs[1]);
+    assert_eq!(nurbs[1], nurbs[2]);
+}
+
+#[test]
+fn format_1_snapshots_still_read() {
+    // Format 1 is format 2 without generating records: a session without
+    // records, stamped 1, is a format 1 snapshot.
+    let topo = session();
+    let bytes = write(&topo);
+    let mut old = bytes.clone();
+    old[8..12].copy_from_slice(&1u32.to_le_bytes());
+    reseal(&mut old);
+    let restored = read(&old).unwrap();
+    assert_eq!(restored.session, vec![3, 0, u64::MAX]);
+    assert!(generators(&restored.topology).iter().all(Option::is_none));
+    // Rewriting upgrades it to format 2 with the same payload.
+    assert_eq!(write(&restored.topology), bytes);
+    assert_eq!(snapshot_build(&old).unwrap(), BUILD);
+}
+
+#[test]
+fn format_1_has_no_generating_records() {
+    let mut bytes = write(&recorded_session());
+    bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+    reseal(&mut bytes);
+    assert_eq!(read(&bytes).unwrap_err().code(), "corrupt");
+}
+
+#[test]
+fn malformed_generating_records_are_refused() {
+    let bytes = write(&recorded_session());
+    let values = record().to_values();
+    let flat: Vec<u8> = values
+        .iter()
+        .flat_map(|value| value.to_bits().to_le_bytes())
+        .collect();
+    let at = (payload_start(&bytes)..bytes.len() - flat.len())
+        .find(|&at| bytes[at..at + flat.len()] == flat[..])
+        .expect("the record is written as its flat numbers");
+    // Another record kind, a negative radius, stations out of order.
+    for (index, value) in [(0, 2.0), (14, -4.0), (17, 0.75)] {
+        let mut edited = bytes.clone();
+        let place = at + 8 * index;
+        edited[place..place + 8].copy_from_slice(&f64::to_bits(value).to_le_bytes());
+        reseal(&mut edited);
+        let error = read(&edited).unwrap_err();
+        assert_eq!(error.code(), "corrupt", "value {index}");
+        assert!(
+            error.to_string().contains("invalid surface generator"),
+            "value {index}: {error}"
+        );
+    }
+}
+
+/// Records that differ only by a signed zero are not interned as one: each
+/// surface restores with its own record's bits.
+#[test]
+fn records_intern_bit_for_bit() {
+    let with_x = |x: f64| {
+        let SurfaceGenerator::BossCornerBall(mut ball) = record() else {
+            panic!("a boss corner record")
+        };
+        ball.x = Vec3::new(1.0, x, 0.0);
+        SurfaceGenerator::BossCornerBall(ball)
+    };
+    let (positive, negative) = (with_x(0.0), with_x(-0.0));
+    assert_eq!(positive, negative);
+    let mut list = surfaces();
+    let twins: Vec<_> = list
+        .iter()
+        .filter_map(|surface| match surface {
+            FaceSurface::Nurbs(nurbs) => Some([
+                FaceSurface::Nurbs(nurbs.clone().with_generator(positive.clone())),
+                FaceSurface::Nurbs(nurbs.clone().with_generator(negative.clone())),
+            ]),
+            FaceSurface::Plane { .. }
+            | FaceSurface::Cylinder(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_) => None,
+        })
+        .flatten()
+        .collect();
+    list.extend(twins);
+    let topo = session_with(list);
+    let restored = read(&write(&topo)).unwrap();
+    let kept = generators(&restored.topology);
+    assert_eq!(kept.len(), 3);
+    assert!(kept[1].as_ref().unwrap().same_bits(&positive));
+    assert!(kept[2].as_ref().unwrap().same_bits(&negative));
 }

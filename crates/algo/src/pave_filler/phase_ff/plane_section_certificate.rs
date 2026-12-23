@@ -1621,9 +1621,10 @@ pub(super) struct EnteredPoint {
 /// Points of a closed `section` lying in its plane's face `face`, more than
 /// `depth` clear of every loop: one for each stretch of the section that
 /// runs inside the outline between two of its crossings (a gap of the
-/// outline's certificate decided inside), probed at its middle and kept
-/// when it lies farther than `depth` inside the outline and outside every
-/// hole. Each comes with the clearance proven for it.
+/// outline's certificate decided inside), probed at its middle, then each of
+/// `candidates` (points the caller evaluated on `section`), each kept when it
+/// lies farther than `depth` inside the outline and outside every hole. Each
+/// comes with the clearance proven for it.
 ///
 /// This is the exact form of "the section enters the face by more than
 /// `depth`". A section that only touches the outline, runs along it, stays
@@ -1636,6 +1637,7 @@ pub(super) fn points_entered_through_outline(
     section: &EdgeCurve,
     depth: f64,
     tol: Tolerance,
+    candidates: &[Point3],
 ) -> Vec<EnteredPoint> {
     let Some(conic) = SectionConic::of_curve(section) else {
         return Vec::new();
@@ -1680,6 +1682,7 @@ pub(super) fn points_entered_through_outline(
         .iter()
         .filter(|gap| gap.side == Some(true))
         .map(|gap| conic.point(f64::midpoint(gap.span.lo, gap.span.hi)))
+        .chain(candidates.iter().copied())
         .filter_map(|point| {
             let uv = frame.project(point);
             if !clear_by(uv, clearance) {
@@ -1822,6 +1825,18 @@ impl PlaneSectionCertificate {
                     .iter()
                     .any(|&(t0, t1)| !zone.span.overlaps(t0, t1).is_empty())
             })
+    }
+
+    /// Whether the whole section lies inside one hole that was read: it
+    /// comes nowhere within the band of that hole's edges (no zone), and
+    /// the one gap it is, the whole turn, is decided inside the hole. Such
+    /// a section holds no point of the face.
+    pub(super) fn section_inside_a_hole(&self) -> bool {
+        self.holes.iter().any(|hole| {
+            !hole.coincident
+                && hole.zones.is_empty()
+                && matches!(hole.gaps.as_slice(), [gap] if gap.side == Some(true))
+        })
     }
 
     /// Whether `p`, a point of the face's plane, lies inside one of the

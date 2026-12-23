@@ -2,7 +2,8 @@
 //! the moved face, for moves whose result does not have the source's
 //! topology, accepted only when it matches the edit's reading point by
 //! point. This module reads an outward move; a move into the body past a
-//! boss it uncovers is read by [`inward`].
+//! boss it uncovers is read by [`inward`], and a face moved until it is
+//! flush with the face it reaches by [`flush`], tried first.
 //!
 //! The topology-preserving rebuild (`remus_offset`'s planar move) keeps every
 //! face, edge and vertex, so it cannot build a move that takes the face past
@@ -104,7 +105,9 @@
 //! journaled move reports a one-to-one face map, which a topology change
 //! does not have.
 
+use crate::boundary_evolution::CollectEntityMap;
 use remus_check::classify::{ClassifyOptions, PointClassification, PreparedSolid};
+use remus_math::compact_sort::CollectBTreeSet;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
@@ -114,8 +117,10 @@ use remus_topology::explorer::{face_edges, solid_faces};
 use remus_topology::face::{Face, FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
+use super::hull_sweep::FaceHull;
 use super::wall_boolean::{Side, SourceReader, connected_like_source, side};
 
+mod flush;
 mod inward;
 use super::wall_witness::clip;
 use crate::boolean::{BooleanOp, boolean};
@@ -183,6 +188,18 @@ impl Slab {
             .map(|&[a, b, c]| a.mul_add(s, b * t) - c)
             .fold((-w).max(w - self.distance), f64::max)
     }
+}
+
+/// The move of one planar face until it is flush with the face it reaches
+/// ([`flush`]), under the same acceptance.
+pub(super) fn flush_rung(
+    source: &Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+    distance: f64,
+    seed: u64,
+) -> Result<(Topology, SolidId), Disagreement> {
+    flush::rung(source, solid, faces, distance, seed)
 }
 
 /// Build the outward move of the coplanar planar `faces` of `solid` by
@@ -355,7 +372,7 @@ fn read_section(
     };
     let n = normal(first)?;
     let selected: std::collections::BTreeSet<usize> =
-        faces.iter().map(|face| face.index()).collect();
+        faces.iter().map(|face| face.index()).collect_btree_set();
     let mut points: Vec<Point3> = Vec::new();
     for &face in faces {
         if normal(face)?.dot(n) < 1.0 - tolerance.angular {
@@ -560,7 +577,7 @@ fn read_section(
     // A chamfer or round on a face the move extends, or across one, would
     // be re-solved by a fresh part along the extended edges (a rounded top
     // edge carried on past the boss), which the union does not do.
-    let mut extended: std::collections::BTreeSet<usize> = sides.keys().copied().collect();
+    let mut extended: std::collections::BTreeSet<usize> = sides.keys().copied().collect_btree_set();
     extended.extend(walls.iter().map(|wall| wall.index()));
     extended.extend(faces.iter().map(|face| face.index()));
     let mut near = extended.clone();
@@ -608,6 +625,28 @@ fn read_section(
         edges: selection_edges,
         notches,
     })
+}
+
+/// A bound on how far rounding moves the level of a plane read about
+/// `origin` from the plane's stored offset, on a part `scale` across: a few
+/// roundings of the products that make it up.
+fn rounding_at(origin: Point3, scale: f64) -> f64 {
+    let reach = origin.0.iter().fold(scale, |sum, value| sum + value.abs());
+    8.0 * f64::EPSILON * reach
+}
+
+/// How far `hull` is kept from the prism over the slab's section between the
+/// levels `lo` and `hi`: negative when no plane tried separates them.
+fn gap(hull: &FaceHull, slab: &Slab, lo: f64, hi: f64) -> f64 {
+    let corners: Vec<Point3> = slab
+        .section
+        .iter()
+        .flat_map(|&[s, t]| [slab.world([s, t, lo]), slab.world([s, t, hi])])
+        .collect();
+    let directions: Vec<Vec3> = std::iter::once(slab.n)
+        .chain(slab.sides.iter().map(|&[a, b, _]| slab.u * a + slab.v * b))
+        .collect();
+    hull.gap(&corners, &directions)
 }
 
 /// The section the half-planes `sides` bound: a square of half-width
@@ -788,7 +827,7 @@ fn left_out_is_material(
     // The faces that may reach `L`: everything but the selection and the
     // sides, whose planes bound the section.
     let mut skip: std::collections::BTreeSet<usize> =
-        faces.iter().map(|face| face.index()).collect();
+        faces.iter().map(|face| face.index()).collect_btree_set();
     skip.extend(slab.side_faces.iter().copied());
     let mut boxes = Vec::new();
     for face in solid_faces(topo, solid)? {
@@ -958,7 +997,7 @@ fn witness_depth(
 ) -> Result<f64, Disagreement> {
     let on = slab.on;
     let mut skip: std::collections::BTreeSet<usize> =
-        faces.iter().map(|face| face.index()).collect();
+        faces.iter().map(|face| face.index()).collect_btree_set();
     skip.extend(slab.side_faces.iter().copied());
     let mut clearance = slab.distance;
     for face in solid_faces(topo, solid)? {
@@ -1507,54 +1546,81 @@ impl Finish {
         fused: SolidId,
         descents: &std::collections::BTreeMap<usize, Descent>,
     ) -> Result<(Topology, SolidId), Disagreement> {
-        let mut topo = Topology::new();
-        let copied = crate::copy::copy_solid_between_with_entity_map(fused_topo, &mut topo, fused)?;
-        let (keep_band_seam, planar_only) = match self {
-            Self::Unified => (true, false),
-            Self::PlanesUnified => (false, true),
-            Self::Fused => return Ok((topo, copied.solid)),
+        let planar_only = match self {
+            Self::Unified => false,
+            Self::PlanesUnified => true,
+            Self::Fused => {
+                let mut topo = Topology::new();
+                let copied =
+                    crate::copy::copy_solid_between_with_entity_map(fused_topo, &mut topo, fused)?;
+                return Ok((topo, copied.solid));
+            }
         };
-        // The copy's faces, keyed by index, to the fused body's descents.
-        let copied_descent: std::collections::BTreeMap<usize, Descent> = copied
-            .face_map
-            .iter()
-            .map(|(&from, to)| {
-                (
-                    to.index(),
-                    descents.get(&from).copied().unwrap_or(Descent::Unknown),
-                )
-            })
-            .collect();
-        let allow = |group: &[FaceId]| {
+        unified(fused_topo, fused, descents, planar_only, &|group| {
             let mut origin = None;
-            for face in group {
-                match copied_descent.get(&face.index()) {
-                    Some(Descent::Slab) => {}
-                    Some(Descent::Source(from)) => {
+            for descent in group {
+                match descent {
+                    Descent::Slab => {}
+                    Descent::Source(from) => {
                         if origin.is_some_and(|known| known != *from) {
                             return false;
                         }
                         origin = Some(*from);
                     }
-                    Some(Descent::Unknown) | None => return false,
+                    Descent::Unknown => return false,
                 }
             }
             true
-        };
-        let scope = crate::heal::UnifyScope {
-            keep_band_seam,
-            planar_only,
-            allow: &allow,
-        };
-        let report = crate::heal::unify_faces_checked_scoped(&mut topo, copied.solid, &scope)
-            .map_err(|error| Disagreement(format!("move boolean unify: {error}")))?;
-        if report.reverted {
-            // A reverted merge leaves the fused body, which is a later
-            // finish in its own right.
-            return disagree("the merge failed strict validation");
-        }
-        Ok((topo, copied.solid))
+        })
     }
+}
+
+/// `body` unified on a private arena, each group of co-surface faces merged
+/// only where `allow` accepts the [`Descent`]s of its faces.
+fn unified(
+    body_topo: &Topology,
+    body: SolidId,
+    descents: &std::collections::BTreeMap<usize, Descent>,
+    planar_only: bool,
+    allow: &dyn Fn(&[Descent]) -> bool,
+) -> Result<(Topology, SolidId), Disagreement> {
+    let mut topo = Topology::new();
+    let copied = crate::copy::copy_solid_between_with_entity_map(body_topo, &mut topo, body)?;
+    // The copy's faces, keyed by index, to the body's descents.
+    let copied_descent: std::collections::BTreeMap<usize, Descent> = copied
+        .face_map
+        .iter()
+        .map(|(&from, to)| {
+            (
+                to.index(),
+                descents.get(&from).copied().unwrap_or(Descent::Unknown),
+            )
+        })
+        .collect_entity_map();
+    let allow = |group: &[FaceId]| {
+        let group: Vec<Descent> = group
+            .iter()
+            .map(|face| {
+                copied_descent
+                    .get(&face.index())
+                    .copied()
+                    .unwrap_or(Descent::Unknown)
+            })
+            .collect();
+        allow(&group)
+    };
+    let scope = crate::heal::UnifyScope {
+        planar_only,
+        allow: &allow,
+    };
+    let report = crate::heal::unify_faces_checked_scoped(&mut topo, copied.solid, &scope)
+        .map_err(|error| Disagreement(format!("move boolean unify: {error}")))?;
+    if report.reverted {
+        // A reverted merge leaves the body as it was, which is a later
+        // finish in its own right.
+        return disagree("the merge failed strict validation");
+    }
+    Ok((topo, copied.solid))
 }
 
 /// A planar face on the slab's far level, within its `on` band, facing back
@@ -1658,7 +1724,7 @@ fn construction_understands(
 ) -> Result<(), Disagreement> {
     let angular = Tolerance::new().angular;
     let selected: std::collections::BTreeSet<usize> =
-        faces.iter().map(|face| face.index()).collect();
+        faces.iter().map(|face| face.index()).collect_btree_set();
     let mut neighbours = std::collections::BTreeSet::new();
     let adjacency = AdjacencyIndex::build(topo, solid)?;
     for &face in faces {

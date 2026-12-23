@@ -712,6 +712,29 @@ fn separated_pairs_cost_grows_linearly() {
     assert!(large.work * 8 < large.work_limit, "{large:?}");
 }
 
+/// Diagonal slots side by side: every box lies over every other, over four
+/// million pairs, and no slot is in another. Only pairs of a loop and one
+/// that contains it are held, so the answer stays exact.
+#[test]
+fn thousands_of_slots_with_overlapping_boxes_are_flat() {
+    let mut t = Topology::new();
+    let slots: Vec<WireId> = (0..2_900)
+        .map(|i| {
+            let x = f64::from(i);
+            let along = 10_000.0;
+            let corners = [
+                p(1.0, x, -x),
+                p(1.0, x + 0.4, -x),
+                p(1.0, x + 0.4 + along, along - x),
+                p(1.0, x + along, along - x),
+            ];
+            make_polygon_wire(&mut t, &corners, 1e-9).unwrap()
+        })
+        .collect();
+    let report = nesting_of(&t, &slots, UP);
+    assert_eq!(report.nesting, InnerLoopNesting::Flat, "{report:?}");
+}
+
 #[test]
 fn certified_parents_keep_distinct_branches_in_wire_order() {
     for s in SCALES {

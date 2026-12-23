@@ -47,14 +47,17 @@ class WildcardRatchetTests(unittest.TestCase):
     def check_repo_tree(self, mutate=None):
         """Run the gate against a copy of THIS repo tree (proves it can fail)."""
         import shutil
+        repo = pathlib.Path(__file__).parent.parent
         with tempfile.TemporaryDirectory(prefix="wildcard-ratchet-repo-") as directory:
             root = pathlib.Path(directory)
-            for name in ("scripts", "crates"):
-                shutil.copytree(
-                    pathlib.Path(__file__).parent.parent / name,
-                    root / name,
-                    ignore=shutil.ignore_patterns("target"),
-                )
+            # Only copy the gate inputs (scripts + crates/*/src) so the fixture
+            # does not clone 90+ MB of committed WASM binaries and test data.
+            (root / "scripts").mkdir()
+            for name in ("check-wildcard-arms.sh", "wildcard-arms-baseline.txt"):
+                (root / "scripts" / name).write_bytes((repo / "scripts" / name).read_bytes())
+            for src_dir in sorted((repo / "crates").glob("*/src")):
+                rel = src_dir.relative_to(repo)
+                shutil.copytree(src_dir, root / rel)
             subprocess.run(["git", "init", "-q", directory], check=True)
             subprocess.run(["git", "-C", directory, "add", "."], check=True)
             if mutate is not None:

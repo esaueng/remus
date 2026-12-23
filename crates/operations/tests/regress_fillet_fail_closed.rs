@@ -19,13 +19,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, deprecated)]
 
 use remus_check::validate::{ValidateOptions, validate_solid};
-use remus_operations::blend_ops::blend_failure_code;
+use remus_math::vec::Point3;
+use remus_operations::blend_ops::{blend_failure_code, fillet_cascade};
 use remus_operations::chamfer::chamfer;
 use remus_operations::fillet::{FilletRadiusLaw, fillet, fillet_rolling_ball, fillet_variable};
 use remus_operations::measure::solid_volume;
 use remus_operations::primitives::{make_box, make_cylinder};
 use remus_topology::Topology;
 use remus_topology::attributes::EntityAttributes;
+use remus_topology::edge::EdgeId;
 use remus_topology::explorer::{solid_edges, solid_faces};
 use remus_topology::solid::SolidId;
 use remus_topology::validation::validate_shell_closed;
@@ -530,4 +532,146 @@ fn variable_fillet_duplicate_specs_blend_once() {
     );
     let report = validate_solid(&topo, doubled, &ValidateOptions::default()).unwrap();
     assert!(report.is_valid(), "the deduped result must validate");
+}
+
+/// Extrude a rib with a 4 mm wide end. Pick both long edges of that end
+/// and one adjacent side edge, also in a rotated and translated frame.
+fn rib(topo: &mut Topology, flare: f64, placed: bool) -> (SolidId, [EdgeId; 3]) {
+    rib_with_outline(topo, flare, placed, false)
+}
+
+fn rib_with_outline(
+    topo: &mut Topology,
+    flare: f64,
+    placed: bool,
+    split: bool,
+) -> (SolidId, [EdgeId; 3]) {
+    use remus_topology::builder::{make_planar_face_from_wire, make_polygon_wire};
+
+    let point = |x, y, z| {
+        if placed {
+            Point3::new(
+                50.0 + 0.6 * x - 0.8 * z,
+                -60.0 + 0.8 * x + 0.6 * z,
+                20.0 - y,
+            )
+        } else {
+            Point3::new(x, y, z)
+        }
+    };
+    let mut outline = vec![
+        point(-flare, 0.0, 0.0),
+        point(4.0 + flare, 0.0, 0.0),
+        point(4.0, 7.0, 0.0),
+        point(0.0, 7.0, 0.0),
+    ];
+    if split {
+        outline.insert(3, point(2.0, 7.0, 0.0));
+    }
+    let wire = make_polygon_wire(topo, &outline, 1e-7).unwrap();
+    let face = make_planar_face_from_wire(topo, wire).unwrap();
+    let direction = point(0.0, 0.0, 1.0) - point(0.0, 0.0, 0.0);
+    let solid =
+        remus_operations::extrude::extrude_preserving_curves(topo, face, direction, 6.0).unwrap();
+    let edges = solid_edges(topo, solid).unwrap();
+    let selected = [
+        point(4.0, 7.0, 1.0),
+        point(0.0, 7.0, 1.0),
+        point(4.0 + flare * 0.5, 3.5, 0.0),
+    ]
+    .map(|p| {
+        *edges
+            .iter()
+            .find(|&&edge| {
+                remus_operations::distance::point_to_edge(topo, p, edge)
+                    .unwrap()
+                    .distance
+                    < 1e-7
+            })
+            .unwrap()
+    });
+    (solid, selected)
+}
+
+#[test]
+fn opposed_rounds_past_half_width_are_a_typed_noop() {
+    for placed in [false, true] {
+        let mut topo = Topology::new();
+        let (solid, [a, b, _]) = rib(&mut topo, 0.0, placed);
+        for edges in [[a, b], [b, a]] {
+            assert_typed_noop_failure("crossed contacts", &mut topo, solid, |t, s| {
+                fillet_cascade(t, s, &edges, 2.0001)
+                    .inspect_err(|error| {
+                        let remus_operations::OperationsError::Blend(
+                            remus_blend::BlendError::RadiusTooLarge { edge, max_radius },
+                        ) = error
+                        else {
+                            panic!("expected the opposing walls to limit the radius, got {error}");
+                        };
+                        assert!(edges.contains(edge));
+                        assert!((*max_radius - 2.0).abs() < 1e-12);
+                    })
+                    .map(|result| result.solid)
+            });
+        }
+    }
+}
+
+#[test]
+fn opposed_round_limit_only_applies_where_both_contacts_consume_the_span() {
+    for placed in [false, true] {
+        let mut topo = Topology::new();
+        let (solid, [a, b, side]) = rib(&mut topo, 0.0, placed);
+        for (edges, radius) in [
+            (&[a, b][..], 1.9999),
+            (&[a][..], 2.0001),
+            (&[a, side][..], 2.0001),
+        ] {
+            let result = fillet_cascade(&mut topo, solid, edges, radius).unwrap();
+            assert!(fingerprint(&topo, result.solid).valid);
+            assert_eq!(result.succeeded.len(), edges.len());
+        }
+        // At equality the contacts coincide. Building the full round can
+        // still fail shell validation, but the radius fits.
+        match fillet_cascade(&mut topo, solid, &[a, b], 2.0) {
+            Ok(result) => assert!(fingerprint(&topo, result.solid).valid),
+            Err(error) => assert!(
+                matches!(
+                    error,
+                    remus_operations::OperationsError::PostconditionFailed { .. }
+                ),
+                "{error}"
+            ),
+        }
+        // On the flared rib the obtuse corners consume less than a radius.
+        let (solid, [a, b, _]) = rib(&mut topo, 3.5, placed);
+        let result = fillet_cascade(&mut topo, solid, &[a, b], 2.1).unwrap();
+        assert!(fingerprint(&topo, result.solid).valid);
+    }
+}
+
+/// Split the two end connectors without changing either planar support.
+/// The selected stripes still meet the same uninterrupted four-unit span.
+#[test]
+fn opposed_rounds_across_subdivided_connectors() {
+    let mut topo = Topology::new();
+    let (solid, [a, b, _]) = rib_with_outline(&mut topo, 0., false, true);
+    assert!(fingerprint(&topo, solid).valid);
+    assert_eq!(solid_edges(&topo, solid).unwrap().len(), 15);
+    // Each stripe already overruns its first two-unit edge. Keep the
+    // earlier, more specific cliff diagnosis and its actual reach.
+    assert_typed_noop_failure("subdivided span", &mut topo, solid, |t, s| {
+        fillet_cascade(t, s, &[a, b], 2.0001)
+            .inspect_err(|error| {
+                assert!(
+                    matches!(error,
+                        remus_operations::OperationsError::Blend(
+                            remus_blend::BlendError::CliffEncountered { available_radius, .. }
+                        ) if (available_radius - 2.).abs() < 1e-12
+                    ),
+                    "{error}"
+                );
+            })
+            .map(|result| result.solid)
+    });
 }

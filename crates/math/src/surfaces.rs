@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Analytic surface types for exact geometric computations.
 //!
 //! These surfaces complement NURBS surfaces by providing exact parameterizations
@@ -17,6 +18,19 @@ pub use swept::{
     ProjectionConvergence, SurfaceOfLinearExtrusion, SurfaceOfRevolution, SweptCurve,
     SweptCurveProjection, SweptProjection,
 };
+
+/// Wrap an atan2 result as in `rem_euclid(TAU)`. Every finite result
+/// lies in [-π, π], so the remainder step is the identity. Keep the strict
+/// comparison to preserve negative zero and the same rounding near the seam.
+#[inline]
+fn projection_angle(y: f64, x: f64) -> f64 {
+    let angle = y.atan2(x);
+    if angle < 0.0 {
+        angle + std::f64::consts::TAU
+    } else {
+        angle
+    }
+}
 
 /// An infinite cylindrical surface.
 ///
@@ -184,7 +198,7 @@ impl CylindricalSurface {
         let radial = to_pt - self.axis * v;
         let x = self.x_axis.dot(radial);
         let y = self.y_axis.dot(radial);
-        let u = y.atan2(x).rem_euclid(std::f64::consts::TAU);
+        let u = projection_angle(y, x);
         (u, v)
     }
 
@@ -442,7 +456,7 @@ impl ConicalSurface {
         let x = self.x_axis.dot(radial);
         let y = self.y_axis.dot(radial);
 
-        let u = y.atan2(x).rem_euclid(std::f64::consts::TAU);
+        let u = projection_angle(y, x);
 
         let sin_a = self.half_angle.sin();
         let v = if sin_a.abs() > 1e-15 {
@@ -732,7 +746,7 @@ impl SphericalSurface {
         let x = self.x_axis.dot(to_pt);
         let y = self.y_axis.dot(to_pt);
         let z = self.z_axis.dot(to_pt);
-        let u = y.atan2(x).rem_euclid(std::f64::consts::TAU);
+        let u = projection_angle(y, x);
         let v = (z / r).clamp(-1.0, 1.0).asin();
         (u, v)
     }
@@ -1047,7 +1061,7 @@ impl ToroidalSurface {
 
         let x_comp = self.x_axis.dot(to_pt);
         let y_comp = self.y_axis.dot(to_pt);
-        let u = y_comp.atan2(x_comp).rem_euclid(std::f64::consts::TAU);
+        let u = projection_angle(y_comp, x_comp);
 
         let (sin_u, cos_u) = u.sin_cos();
         let tube_center = self.center
@@ -1064,7 +1078,7 @@ impl ToroidalSurface {
         let r_comp = radial_dir.dot(to_tube);
         let z_comp = self.z_axis.dot(to_tube);
 
-        let v = z_comp.atan2(r_comp).rem_euclid(std::f64::consts::TAU);
+        let v = projection_angle(z_comp, r_comp);
         (u, v)
     }
 

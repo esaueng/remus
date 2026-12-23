@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Faithful guard for the snap-slot hole cut into a socketed plate edge.
 //!
 //! A snapClip baseplate cuts 44 plain-box slot cutters into its join edges

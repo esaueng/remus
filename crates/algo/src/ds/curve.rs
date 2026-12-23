@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Intersection curve from face-face intersection.
 
 use remus_math::aabb::Aabb3;

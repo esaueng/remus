@@ -22,8 +22,8 @@ use remus_topology::Topology;
 use remus_topology::face::{FaceId, FaceSurface};
 
 use super::{
-    Box2, Ctx, EPS, Fail, Loop, MARGIN_ULPS, P2, Piece, Plane, box_holds, crossing_parity,
-    first_vertex, midpoint, norm1, overlapping_pairs, read_loop, same_point, split,
+    Box2, Ctx, EPS, Fail, Loop, MARGIN_ULPS, P2, Piece, Plane, Sweep, box_holds, crossing_parity,
+    first_vertex, for_overlapping_pairs, midpoint, norm1, read_loop, same_point, split,
 };
 
 /// Work one face may spend: a piece read, a probe against a piece, a
@@ -142,7 +142,14 @@ fn decide(
     }
 
     let inner = &loops[1..];
-    for (i, j) in overlapping_pairs(ctx, inner)? {
+    // The whole sweep is charged before any pair is probed, so what is
+    // reported does not depend on the order the pairs come in.
+    for_overlapping_pairs(ctx, inner, Sweep::Charged, |_, _, _| Ok(()))?;
+    let mut crossing = None;
+    for_overlapping_pairs(ctx, inner, Sweep::Repeated, |ctx, i, j| {
+        if crossing.is_some() {
+            return Ok(());
+        }
         for (a, b) in [(i, j), (j, i)] {
             let (mut inside, mut outside) = (false, false);
             for probe in &probes[a + 1] {
@@ -153,12 +160,14 @@ fn decide(
                     None => {}
                 }
                 if inside && outside {
-                    return Ok(Some(LoopContainmentDefect::InnerLoopsCross { a, b }));
+                    crossing = Some(LoopContainmentDefect::InnerLoopsCross { a, b });
+                    return Ok(());
                 }
             }
         }
-    }
-    Ok(None)
+        Ok(())
+    })?;
+    Ok(crossing)
 }
 
 /// Whether `p` is inside `l`, certified for every point within `radius` of

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Split self-intersecting (figure-8 / pinched) wires into simple cycles.
 //!
 //! After mesh-fallback boolean assembly, a face's inner wire can pass

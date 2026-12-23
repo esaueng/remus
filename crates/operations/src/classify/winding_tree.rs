@@ -169,6 +169,33 @@ impl WindingTree {
         }
     }
 
+    /// Whether some triangle of `mesh` comes within `band` of `point`,
+    /// skipping every cluster whose box lies farther away.
+    pub(super) fn reaches(&self, mesh: &TriangleMesh, point: Point3, band: f64) -> bool {
+        self.reaches_node(self.root, mesh, point, band * band)
+    }
+
+    fn reaches_node(
+        &self,
+        id: usize,
+        mesh: &TriangleMesh,
+        point: Point3,
+        band_squared: f64,
+    ) -> bool {
+        let node = &self.nodes[id];
+        if node.bounds.distance_squared_to_point(point) > band_squared {
+            return false;
+        }
+        if let Some((left, right)) = node.children {
+            self.reaches_node(left, mesh, point, band_squared)
+                || self.reaches_node(right, mesh, point, band_squared)
+        } else {
+            node.range
+                .clone()
+                .any(|i| super::triangle_within(mesh, i, point, band_squared))
+        }
+    }
+
     pub(super) fn retained_bytes(&self) -> usize {
         self.nodes.capacity() * std::mem::size_of::<Node>()
     }
@@ -269,6 +296,37 @@ mod tests {
             }
         }
         mesh
+    }
+
+    /// The tree's band query against every triangle, at four scales and a
+    /// far placement, for bands from below a face's distance to past it.
+    #[test]
+    fn band_reach_matches_every_triangle() {
+        let mut near = 0;
+        for (scale, offset) in [(1e-3, 0.), (1., 0.), (1e3, 0.), (1., 1e9)] {
+            let mesh = subdivided_cube(24, scale, offset);
+            let tree = WindingTree::new(&mesh).unwrap();
+            for i in 0..96 {
+                let t = f64::from(i) / 96.;
+                let point = Point3::new(
+                    offset + scale * (1.2 * t - 0.1),
+                    offset + scale * (1.2 * (7. * t).fract() - 0.1),
+                    offset + scale * (1.2 * (13. * t).fract() - 0.1),
+                );
+                for band in [1e-4, 1e-2, 0.05, 0.3] {
+                    let band = band * scale;
+                    let every = (0..mesh.indices.len() / 3)
+                        .any(|i| crate::classify::triangle_within(&mesh, i, point, band * band));
+                    assert_eq!(
+                        tree.reaches(&mesh, point, band),
+                        every,
+                        "scale {scale} offset {offset} point {point:?} band {band}"
+                    );
+                    near += usize::from(every);
+                }
+            }
+        }
+        assert!(near > 100, "only {near} probes within a band");
     }
 
     #[test]

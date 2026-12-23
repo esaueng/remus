@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Phase EF: Edge-face intersection detection.
 //!
 //! For each (edge, face) pair across solids, finds points where the
@@ -191,6 +192,9 @@ struct FaceContainment {
         crate::periodic_chart::ChartCarrier,
         crate::periodic_chart::PeriodicChart,
     )>,
+    /// Certified trim of a cone face: only a crossing it proves off the
+    /// face is dropped.
+    cone: Option<crate::cone_trim::ConeTrim>,
 }
 
 struct NurbsContainment {
@@ -256,7 +260,7 @@ struct PlanarContainment {
 }
 
 impl FaceContainment {
-    fn accepts(&self, pt: Point3) -> bool {
+    fn accepts(&self, topo: &Topology, pt: Point3) -> bool {
         if self
             .bbox
             .as_ref()
@@ -269,6 +273,9 @@ impl FaceContainment {
         }
         if let Some((carrier, chart)) = &self.torus {
             return chart.contains_carrier_point(carrier, pt, 1e-9);
+        }
+        if let Some(cone) = &self.cone {
+            return !cone.excludes(topo, pt);
         }
         let Some(planar) = &self.planar else {
             return true;
@@ -393,7 +400,8 @@ fn build_face_containment(
     // end of this function), so sampling it is wasted: every hole wall of a
     // drilled plate paid for it on every cut. The sampling cannot fail
     // either — `perform` validated every edge domain of both solids first —
-    // so returning early changes nothing.
+    // so returning early changes nothing. A cone face's certified trim reads
+    // its wires only when a crossing asks for it.
     if matches!(
         surface,
         FaceSurface::Cylinder(_)
@@ -408,6 +416,7 @@ fn build_face_containment(
             torus: matches!(surface, FaceSurface::Torus(_))
                 .then(|| crate::periodic_chart::face_chart(topo, fid))
                 .flatten(),
+            cone: crate::cone_trim::ConeTrim::of_face(fid, &surface, tol),
         });
     }
 
@@ -433,6 +442,7 @@ fn build_face_containment(
             planar: None,
             nurbs: None,
             torus: None,
+            cone: None,
         });
     };
     let diag = (bbox.max - bbox.min).length();
@@ -462,6 +472,7 @@ fn build_face_containment(
                 }),
                 nurbs: None,
                 torus: None,
+                cone: None,
             });
         }
         return Ok(FaceContainment {
@@ -469,6 +480,7 @@ fn build_face_containment(
             planar: None,
             nurbs: None,
             torus: None,
+            cone: None,
         });
     }
 
@@ -527,6 +539,7 @@ fn build_face_containment(
                         margin: max_boundary_error.max(tol.linear * 10.0),
                     }),
                     torus: None,
+                    cone: None,
                 });
             }
         }
@@ -538,6 +551,7 @@ fn build_face_containment(
         planar: None,
         nurbs: None,
         torus: None,
+        cone: None,
     })
 }
 
@@ -617,6 +631,11 @@ fn check_edge_face_pairs(
         });
         carrier_gates.push(super::helpers::CarrierGate::of(&surface));
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    let right_walls: Vec<Option<super::ruled_crossings::RightWall>> = faces
+        .iter()
+        .map(|&fid| super::ruled_crossings::whole_right_wall(topo, fid, tol.linear))
+        .collect();
     // Every threshold the crossing scan compares a distance against is at
     // most 4 x linear tolerance (the tangent-contact trigger); gate at twice
     // that so float slack in the box arithmetic can never matter.
@@ -829,8 +848,31 @@ fn check_edge_face_pairs(
                 (FaceSurface::Torus(torus), _) if containments[face_idx].torus.is_some() => {
                     find_edge_torus_crossings(&curve, start_pos, end_pos, t0, t1, torus, tol)
                 }
-                (FaceSurface::Nurbs(_), None)
-                | (
+                // Match the level line and spline crossings used to clip
+                // the cap section in phase FF, including short chords.
+                #[cfg(not(target_arch = "wasm32"))]
+                (FaceSurface::Nurbs(_), None) => {
+                    let ruled = right_walls[face_idx].as_ref().and_then(|wall| {
+                        super::ruled_crossings::profile_crossings(
+                            &curve,
+                            start_pos,
+                            end_pos,
+                            (t0, t1),
+                            wall,
+                            4.0 * tol.linear,
+                        )
+                    });
+                    ruled.unwrap_or_else(|| {
+                        find_edge_surface_crossings(
+                            &curve, start_pos, end_pos, t0, t1, surface, tol, grid,
+                        )
+                    })
+                }
+                #[cfg(target_arch = "wasm32")]
+                (FaceSurface::Nurbs(_), None) => find_edge_surface_crossings(
+                    &curve, start_pos, end_pos, t0, t1, surface, tol, grid,
+                ),
+                (
                     FaceSurface::Cylinder(_)
                     | FaceSurface::Cone(_)
                     | FaceSurface::Sphere(_)
@@ -939,7 +981,7 @@ fn check_edge_face_pairs(
                         // the window away from it.
                         |p| {
                             distance_to_surface(p, surface, grid) <= tol.linear
-                                && containments[face_idx].accepts(p)
+                                && containments[face_idx].accepts(topo, p)
                         },
                     )
                     // B53: the grazing contact can also coincide with a vertex
@@ -977,7 +1019,7 @@ fn check_edge_face_pairs(
             for (((t, pt), (start_window, end_window, _)), snap) in
                 crossings.into_iter().zip(endpoint_windows).zip(snaps)
             {
-                if !containments[face_idx].accepts(pt) {
+                if !containments[face_idx].accepts(topo, pt) {
                     log::debug!(
                         "EF: dropping crossing of edge {eid:?} at t={t:.6} — outside face {fid:?} boundary",
                     );

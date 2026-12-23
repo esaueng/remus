@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! OBJ file reader.
 
 use crate::limits::{ImportLimits, ensure_input_size, ensure_limit};

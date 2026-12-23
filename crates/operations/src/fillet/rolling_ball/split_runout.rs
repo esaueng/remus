@@ -1,5 +1,5 @@
 //! A lone straight stripe ending at a strictly convex or strictly concave
-//! planar corner, or a concave one ending under two convex rim edges.
+//! planar corner, or one ending at a rim or foot of the opposite sense.
 //!
 //! When every face at the stripe's end vertex is a plane and every edge
 //! there is convex, the material near the vertex is the intersection of
@@ -12,10 +12,12 @@
 //! edges there are convex rims (an undercut pocket's top corner), the air
 //! near the vertex is the walls' wedge joined with the air beyond `P`; the
 //! ball rolls in the wedge, and the band is the part of its cylinder on
-//! `P`'s material side. Two cells:
+//! `P`'s material side. At a boss foot the senses reverse: the convex
+//! stripe lies on the air side of `P` and its two foot edges are concave.
+//! Two cells:
 //!
 //! - **Three planes** (`f1`, `f2` and one side `P`), convex, concave, or
-//!   concave under convex rims: both contacts run out on `P`. The pre-pass
+//!   mixed at a rim or foot: both contacts run out on `P`. The pre-pass
 //!   already does this when both reach `P` within the edge's own span;
 //!   [`qualify_single`] covers the contacts that reach it beyond the vertex
 //!   — a chamfer's upper contact line, whose chamfer contact runs on to the
@@ -123,6 +125,9 @@ enum Sense {
     /// between the walls (the intersection of their inward half-spaces)
     /// joined with the air beyond `P`.
     UnderRim { stripe: usize },
+    /// The material/air dual of UnderRim: a convex boss stripe rises
+    /// from a plane whose two edges against its walls are concave.
+    AboveFoot { stripe: usize },
 }
 
 /// The planar faces and straight edges around one vertex, qualified as a
@@ -213,10 +218,10 @@ fn inner_corner(
 /// intersection of the planes' half-spaces. [`Sense::Concave`]: the air
 /// near the vertex is exactly the intersection of the planes' inward
 /// half-spaces, and a concave stripe's ball rolls in it.
-/// [`Sense::UnderRim`]: see there.
+/// [`Sense::UnderRim`] and [`Sense::AboveFoot`]: see there.
 ///
 /// The vertex is a corner of each face's outer wire, except that under
-/// [`Sense::UnderRim`] it may instead be a corner of one of a face's inner
+/// either mixed sense it may instead be a corner of one of a face's inner
 /// wires (a hole's corner, such as a pocket's mouth in the top face).
 fn planar_cone(
     topo: &Topology,
@@ -271,7 +276,7 @@ fn planar_cone(
                     ],
                 )
             }
-            [] if matches!(sense, Sense::UnderRim { .. }) => {
+            [] if matches!(sense, Sense::UnderRim { .. } | Sense::AboveFoot { .. }) => {
                 match inner_corner(topo, face, vertex_index)? {
                     Some(corner) => corner,
                     None => return Ok(None),
@@ -325,6 +330,7 @@ fn planar_cone(
             Sense::Convex => false,
             Sense::Concave => true,
             Sense::UnderRim { stripe } => e.id != stripe,
+            Sense::AboveFoot { stripe } => e.id == stripe,
         };
         for &(f, normal, _) in &planes {
             let along = normal.dot(e.dir);
@@ -337,7 +343,7 @@ fn planar_cone(
             }
         }
     }
-    if let Sense::UnderRim { stripe } = sense {
+    if let Sense::UnderRim { stripe } | Sense::AboveFoot { stripe } = sense {
         // The stripe's two walls turn convex corners at the vertex and the
         // side plane a reflex one: its face wraps around the walls' wedge.
         let Some(walls) = edges.iter().find(|e| e.id == stripe).map(|e| e.faces) else {
@@ -381,7 +387,7 @@ fn run_out(
 
 /// The three-plane end of the lone straight stripe `edge` at vertex
 /// `vertex_index`, convex or (with `concave`) concave, at a cone of the same
-/// sense or, for a concave stripe, under convex rims ([`Sense::UnderRim`]):
+/// sense or at a rim or foot of the opposite sense:
 /// both contacts (`contacts`, on `f1`, `f2` at the vertex section) run out
 /// on the one side plane, wherever they meet it. `None` outside the cell.
 #[allow(clippy::too_many_arguments)]
@@ -406,7 +412,12 @@ pub(super) fn qualify_single(
             },
         ]
     } else {
-        &[Sense::Convex]
+        &[
+            Sense::Convex,
+            Sense::AboveFoot {
+                stripe: edge.index(),
+            },
+        ]
     };
     let mut cone = None;
     for &sense in senses {

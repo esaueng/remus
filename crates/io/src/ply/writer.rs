@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! PLY file writer (ASCII and binary little-endian).
 
 use std::fmt::Write as FmtWrite;

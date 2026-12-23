@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -2186,7 +2187,6 @@ fn unify_still_reverts_a_merge_that_breaks_a_valid_input() {
                 all_face_ids: faces.clone(),
                 edge_face_map,
                 merge_groups: vec![vec![a, b]],
-                keep_band_seam: false,
             };
             let mut topo = base.clone();
             let ((history, verdict), probes) =
@@ -2758,4 +2758,176 @@ fn strip_wire_spurs_keeps_pairs_the_predicate_pins() {
     assert_eq!(removed, 2);
     let kept: Vec<_> = wire.iter().map(|oe| (oe.edge(), oe.is_forward())).collect();
     assert_eq!(kept, vec![(seam, true), (rim, true), (seam, false)]);
+}
+
+/// A pointed cone (base radius 8, height 8) whose lateral face is split into
+/// two bands by a rim at half its height: the lower one a frustum's wall,
+/// the upper one running up its own seam to the apex and back. The apex's
+/// band comes first in the shell.
+fn cone_split_at_half_height(topo: &mut Topology) -> SolidId {
+    use remus_topology::vertex::Vertex;
+
+    let solid = crate::primitives::make_cone(topo, 8.0, 0.0, 8.0).unwrap();
+    let shell_id = topo.solid(solid).unwrap().outer_shell();
+    let faces = topo.shell(shell_id).unwrap().faces().to_vec();
+    let lateral = faces
+        .iter()
+        .copied()
+        .find(|&face| matches!(topo.face(face).unwrap().surface(), FaceSurface::Cone(_)))
+        .unwrap();
+    let (surface, reversed) = {
+        let face = topo.face(lateral).unwrap();
+        (face.surface().clone(), face.is_reversed())
+    };
+    // The whole wall: its base rim, then the seam up to the apex and back.
+    let wire = topo
+        .wire(topo.face(lateral).unwrap().outer_wire())
+        .unwrap()
+        .edges()
+        .to_vec();
+    let rim = wire[0];
+    let (foot, apex) = {
+        let seam = topo.edge(wire[1].edge()).unwrap();
+        (seam.start(), seam.end())
+    };
+
+    let half = topo.add_vertex(Vertex::new(Point3::new(4.0, 0.0, 4.0), 1e-7));
+    let circle = remus_math::curves::Circle3D::new(
+        Point3::new(0.0, 0.0, 4.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        4.0,
+    )
+    .unwrap();
+    let start = circle.project(Point3::new(4.0, 0.0, 4.0));
+    let mut ring = Edge::new(half, half, EdgeCurve::Circle(circle));
+    ring.set_trim(Some((start, start + std::f64::consts::TAU)));
+    let ring = topo.add_edge(ring);
+    let low = topo.add_edge(Edge::new(foot, half, EdgeCurve::Line));
+    let high = topo.add_edge(Edge::new(half, apex, EdgeCurve::Line));
+
+    let mut band = |edges: Vec<OrientedEdge>| {
+        let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+        let face = if reversed {
+            Face::new_reversed(wire, vec![], surface.clone())
+        } else {
+            Face::new(wire, vec![], surface.clone())
+        };
+        topo.add_face(face)
+    };
+    let lower = band(vec![
+        rim,
+        OrientedEdge::new(low, true),
+        OrientedEdge::new(ring, !rim.is_forward()),
+        OrientedEdge::new(low, false),
+    ]);
+    let upper = band(vec![
+        OrientedEdge::new(ring, rim.is_forward()),
+        OrientedEdge::new(high, true),
+        OrientedEdge::new(high, false),
+    ]);
+    let split: Vec<FaceId> = faces
+        .into_iter()
+        .filter(|&face| face != lateral)
+        .chain([upper, lower])
+        .collect();
+    *topo.shell_mut(shell_id).unwrap() = Shell::new(split).unwrap();
+    solid
+}
+
+fn cone_walls(topo: &Topology, solid: SolidId) -> usize {
+    remus_topology::explorer::solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter(|&face| matches!(topo.face(face).unwrap().surface(), FaceSurface::Cone(_)))
+        .count()
+}
+
+/// The two bands of a split pointed cone merge back into its one wall. The
+/// merged seam runs up to the apex and turns back there with nothing else
+/// of the boundary passing, which is where a cone's seam ends: a merge that
+/// must not be mistaken for one that leaves a seam hanging inside a face.
+#[test]
+fn unify_merges_a_pointed_cone_split_at_half_height() {
+    let mut topo = Topology::new();
+    let solid = cone_split_at_half_height(&mut topo);
+    let closed_form = std::f64::consts::PI * 64.0 * 8.0 / 3.0;
+
+    assert_eq!(cone_walls(&topo, solid), 2);
+    let mesh = crate::tessellate::tessellate_solid(&topo, solid, 0.01).unwrap();
+    assert!(crate::tessellate::is_watertight(&mesh), "the split cone");
+    let before = crate::measure::solid_volume(&topo, solid, 0.001).unwrap();
+    assert!(
+        (before - closed_form).abs() < 1e-2 * closed_form,
+        "{before}"
+    );
+
+    assert_eq!(unify_faces(&mut topo, solid).unwrap(), 1);
+
+    assert_eq!(cone_walls(&topo, solid), 1);
+    let report = crate::validate::validate_solid(&topo, solid).unwrap();
+    assert!(report.is_valid(), "{:?}", report.issues);
+    let mesh = crate::tessellate::tessellate_solid(&topo, solid, 0.01).unwrap();
+    assert!(crate::tessellate::is_watertight(&mesh), "the merged cone");
+    let after = crate::measure::solid_volume(&topo, solid, 0.001).unwrap();
+    eprintln!("split cone volume: {before} before, {after} after, {closed_form} closed form");
+    assert!(
+        (after - before).abs() < 1e-6 * closed_form,
+        "{after} against {before}"
+    );
+}
+
+/// The boundary walk uses directed endpoints only. Exercise both the
+/// retained ruling of two half-patches and a pre-existing split seam with
+/// closed rims, with a separate opening in the wall. Order must not matter.
+#[test]
+fn unify_band_walk_includes_both_rims_from_every_start() {
+    use remus_topology::vertex::Vertex;
+
+    let mut topo = Topology::new();
+    let points = (0..8)
+        .map(|i| topo.add_vertex(Vertex::new(Point3::new(f64::from(i), 0.0, 0.0), 1e-7)))
+        .collect::<Vec<_>>();
+    let mut edge = |a: usize, b: usize| {
+        OrientedEdge::new(
+            topo.add_edge(Edge::new(points[a], points[b], EdgeCurve::Line)),
+            true,
+        )
+    };
+    let reverse = |oe: OrientedEdge| OrientedEdge::new(oe.edge(), false);
+    let opening = [edge(5, 6), edge(6, 7), edge(7, 5)];
+    let seam = edge(0, 1);
+    let halves = [
+        seam,
+        edge(1, 2),
+        edge(3, 0),
+        reverse(seam),
+        edge(2, 1),
+        edge(0, 3),
+    ];
+    let upper = edge(1, 4);
+    let stacked = [
+        edge(0, 0),
+        seam,
+        upper,
+        edge(4, 4),
+        reverse(upper),
+        reverse(seam),
+    ];
+    for band in [halves, stacked] {
+        let mut input = [band.as_slice(), &opening].concat();
+        for _ in 0..input.len() {
+            let loops = order_edges_into_loops(&topo, &input, true).unwrap();
+            assert_eq!(loops.len(), 2, "{loops:?}");
+            let wall = loops
+                .iter()
+                .find(|l| l.iter().any(|e| e.edge() == seam.edge()))
+                .unwrap();
+            assert_eq!(wall.len(), band.len());
+            assert!(band.iter().all(|oe| {
+                wall.iter()
+                    .any(|e| e.edge() == oe.edge() && e.is_forward() == oe.is_forward())
+            }));
+            input.rotate_left(1);
+        }
+    }
 }

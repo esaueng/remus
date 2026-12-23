@@ -265,6 +265,7 @@ const fn requested_groups(moments: MomentRequest, area_only: bool) -> [bool; GRO
     }
     match moments {
         MomentRequest::SignedVolume => [false, true, false, false, false, false],
+        MomentRequest::BoundaryArea => [true, false, false, false, false, false],
         MomentRequest::VolumeAreaAndFlux => [true, true, false, false, false, true],
         MomentRequest::Full => [true; GROUPS],
     }

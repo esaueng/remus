@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Every face of a result must be claimed by exactly one lineage record.
 //!
 //! An [`EvolutionMap`] is the only thing standing between a stored face

@@ -216,7 +216,7 @@ fn collapsed_or_intersecting_bore_moves_restore_every_temporary_entity() {
 }
 
 #[test]
-fn radial_moves_reject_mixed_groups_and_outward_facing_cylinders() {
+fn radial_moves_reject_mixed_groups_and_widen_a_boss() {
     let mut topo = Topology::new();
     let source = drilled_plate(&mut topo);
     let bore = bore_face(&topo, source);
@@ -248,11 +248,10 @@ fn radial_moves_reject_mixed_groups_and_outward_facing_cylinders() {
             )
         })
         .expect("boss wall");
-    let unsupported = move_faces(&mut topo, boss, &[wall], 1.0).expect_err("boss radial move");
-    assert!(matches!(
-        unsupported,
-        OperationsError::Offset(OffsetError::UnsupportedMoveFace { .. })
-    ));
+    // A boss's wall faces away from its axis: moved out by 1, r 3 → 4.
+    let moved = move_faces(&mut topo, boss, &[wall], 1.0).expect("boss radial move");
+    let volume = solid_volume(&topo, moved, 0.01).expect("volume");
+    assert!((volume - std::f64::consts::PI * 160.0).abs() < 1e-9 * volume);
 }
 
 /// A 40×40×10 plate whose corner at the origin is cut by an r 10 cylinder:

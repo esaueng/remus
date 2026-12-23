@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Fillet builder: orchestrates the full fillet pipeline.
 //!
 //! Spine construction, analytic/walking stripe computation, face trimming,
@@ -23,11 +24,12 @@ use crate::analytic;
 use crate::blend_func::{BorrowedEvolRadBlend, ConstRadBlend};
 use crate::body_edit::{BodyEdit, EditScope};
 use crate::builder_utils::{
-    FlippedNormalSurface, RimRun, add_certified_curve_edge, add_contact_circle, cylinder_of,
-    face_axial_range, plane_of, project_onto_axis, radial_distance, rebuild_rim_wall,
+    FlippedNormalSurface, RimRun, add_certified_curve_edge, add_contact_circle, crossed_cap_loop,
+    cylinder_of, face_axial_range, plane_of, project_onto_axis, radial_distance, rebuild_rim_wall,
     refuse_non_line_rim_neighbors, refuse_non_line_rim_run_neighbors, rim_wire,
     surface_ref_or_adapter, wall_band_obstruction, wire_radial_extremum,
 };
+use crate::closed_walk::cross_drill::EndPolicy;
 use crate::corner;
 use crate::g1_chain;
 use crate::radius_law::RadiusLaw;
@@ -54,6 +56,9 @@ pub struct FilletBuilder<'a> {
     /// Whether a chain refused as a seam crossing may be built as one band
     /// along a shared face (`rail_chain`).
     rail_chains: bool,
+    /// Whether chains that run out at both ends may be built as one band
+    /// each (`ridge_chain`); see [`Self::with_runout_bands`].
+    runout_bands: bool,
 }
 
 impl<'a> FilletBuilder<'a> {
@@ -66,6 +71,7 @@ impl<'a> FilletBuilder<'a> {
             edge_sets: Vec::new(),
             external_support_side: false,
             rail_chains: true,
+            runout_bands: false,
         }
     }
 
@@ -87,6 +93,21 @@ impl<'a> FilletBuilder<'a> {
     /// rail chain only for the seam-crossing refusal.
     pub fn without_rail_chains(&mut self) -> &mut Self {
         self.rail_chains = false;
+        self
+    }
+
+    /// Build chains whose two faces are tangent at both of their ends (the
+    /// halves of an equal-diameter pipe tee's seam) as one band each, running
+    /// out to nothing at those ends.
+    ///
+    /// Off by default: such a band has no stripe end or vertex blend to stop
+    /// a radius too large for the part, so it can run through another face or
+    /// off its support, and this builder does not check that. A caller that
+    /// turns it on must prove the band clear of the part before accepting it,
+    /// as the operations crate's fillet does. Without it such a selection is
+    /// refused as before, at the vertices the chains share.
+    pub fn with_runout_bands(&mut self) -> &mut Self {
+        self.runout_bands = true;
         self
     }
 
@@ -128,6 +149,7 @@ impl<'a> FilletBuilder<'a> {
     pub fn build(self) -> Result<BlendResult, BlendError> {
         let external_support_side = self.external_support_side;
         let rail_chains = self.rail_chains;
+        let runout_bands = self.runout_bands;
         // Keep each edge set beside its RadiusLaw via a shared index.
         let mut seeds_by_law: Vec<Vec<EdgeId>> = Vec::with_capacity(self.edge_sets.len());
         let mut laws: Vec<RadiusLaw> = Vec::with_capacity(self.edge_sets.len());
@@ -180,7 +202,7 @@ impl<'a> FilletBuilder<'a> {
 
         let mut succeeded: Vec<EdgeId> = Vec::new();
         let mut failed: Vec<(EdgeId, BlendError)> = Vec::new();
-        let mut stripe_results: Vec<StripeResult> = Vec::new();
+        let mut stripe_results = Vec::new();
 
         // Blend whole G1 ridgelines, not the individual edges the caller
         // happened to name. A tangent-continuous run that is split into
@@ -237,6 +259,35 @@ impl<'a> FilletBuilder<'a> {
                 &requested,
             )? {
                 return Ok(result);
+            }
+        }
+
+        // Chains whose two faces are tangent at both of their ends (the two
+        // halves of an equal-diameter pipe tee's seam) run out there: each
+        // band narrows to nothing at its end vertices, so chains meeting at
+        // those vertices need no vertex blend, and a stripe could not end
+        // there either. Each is one band from end to end. No other route
+        // builds such a chain, so it is taken on the first pass too, but only
+        // for a caller that checks the band's clearance.
+        if runout_bands
+            && !external_support_side
+            && let [RadiusLaw::Constant(radius)] = laws.as_slice()
+        {
+            let chains: Vec<Vec<EdgeId>> =
+                chain_work.iter().map(|(chain, _)| chain.clone()).collect();
+            if crate::ridge_chain::all_run_out_at_both_ends(topo, &adjacency, &chains)? {
+                let requested: Vec<EdgeId> = seeds_by_law.iter().flatten().copied().collect();
+                if let Some(result) = crate::ridge_chain::blend_all(
+                    topo,
+                    self.solid,
+                    &chains,
+                    crate::ridge_chain::RidgeBlend::Fillet(*radius),
+                    &original_faces,
+                    &inner_shells,
+                    &requested,
+                )? {
+                    return Ok(result);
+                }
             }
         }
 
@@ -333,10 +384,11 @@ impl<'a> FilletBuilder<'a> {
                 &laws[*law_idx],
                 external_support_side,
             ) {
-                Ok(sr) => {
+                Ok(prepared) => {
+                    let sr = &prepared.result;
                     touched_faces.insert(sr.stripe.face1);
                     touched_faces.insert(sr.stripe.face2);
-                    stripe_results.push(sr);
+                    stripe_results.push(prepared);
                     succeeded.extend(requested.iter().copied());
                 }
                 // A radius the geometry cannot accommodate is a verdict on the
@@ -445,7 +497,33 @@ impl<'a> FilletBuilder<'a> {
         let mut blend_face_origins: Vec<(FaceId, Vec<FaceId>)> = Vec::new();
         let mut face_replacements: DetHashMap<FaceId, FaceId> = DetHashMap::default();
         let mut regular_results: Vec<&StripeResult> = Vec::new();
-        for sr in &stripe_results {
+        // Assemble end rounds before the openings on their wall. Otherwise
+        // a loose control hull of an already installed bore contact can
+        // block the cap even though the entire fitted curve clears it.
+        let mut cap_walls = HashSet::new();
+        for item in &stripe_results {
+            let s = &item.result.stripe;
+            if matches!(s.surface, FaceSurface::Torus(_)) {
+                for (wall, cap) in [(s.face1, s.face2), (s.face2, s.face1)] {
+                    if matches!(topo.face(cap)?.surface(), FaceSurface::Plane { .. })
+                        && matches!(topo.face(wall)?.surface(), FaceSurface::Cylinder(_))
+                    {
+                        cap_walls.insert(wall);
+                    }
+                }
+            }
+        }
+        let mut ordered = Vec::with_capacity(stripe_results.len());
+        let mut after_caps = Vec::new();
+        for item in &stripe_results {
+            if item.after_caps(topo, &cap_walls)? {
+                after_caps.push(item);
+            } else {
+                ordered.push(item);
+            }
+        }
+        for item in ordered.into_iter().chain(after_caps) {
+            let sr = &item.result;
             if let Some(rim) = closed_rim_info(topo, &sr.stripe)? {
                 match assemble_closed_rim(topo, &sr.stripe, &rim, &mut face_replacements) {
                     Ok(band) => {
@@ -483,6 +561,7 @@ impl<'a> FilletBuilder<'a> {
                     }
                 }
             } else if closed_walking_rim_info(topo, &sr.stripe)? {
+                item.recheck_ends(topo, &face_replacements)?;
                 match assemble_closed_walking_rim(topo, &sr.stripe, &mut face_replacements) {
                     Ok(band) => {
                         blend_face_ids.push(band);
@@ -714,7 +793,8 @@ impl<'a> FilletBuilder<'a> {
 /// Whether a wire lies in the arc edge's plane: every vertex of every use
 /// sits within one blend radius of the plane through the arc's start point
 /// spanned by its circle normal (`make_end_arc` always mints circles, so a
-/// line arc refuses here).
+/// line arc refuses here). An ellipse is an oblique cap's cut, which lies in
+/// that cap's plane: every vertex must lie in the ellipse's own plane.
 ///
 /// `stitch_end` searches the live body wires for a corner run through the
 /// spine-end vertex; without a plane gate it matches wall wires that merely
@@ -732,6 +812,9 @@ fn wire_in_arc_plane(
     let start_point = topo.vertex(arc_edge.start())?.point();
     // A chamfer closes its end with a straight chord: the end plane is the
     // spine's normal plane through it.
+    // How far a cap vertex may stand off the arc's plane: as far as the
+    // material the circle's section plane may reach, or, for an oblique
+    // cap's ellipse, which lies in the cap's own plane, not at all.
     let (normal, radius) = match arc_edge.curve() {
         EdgeCurve::Circle(circle) => (circle.normal(), circle.radius()),
         EdgeCurve::Line => {
@@ -741,10 +824,11 @@ fn wire_in_arc_plane(
             let end_point = topo.vertex(arc_edge.end())?.point();
             (normal, (end_point - start_point).length())
         }
-        EdgeCurve::NurbsCurve(_)
-        | EdgeCurve::Ellipse(_)
-        | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => return Ok(false),
+        // An oblique cap's cut across a fillet cylinder.
+        EdgeCurve::Ellipse(ellipse) => (ellipse.normal(), 0.0),
+        EdgeCurve::NurbsCurve(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+            return Ok(false);
+        }
     };
     for oe in oes {
         let edge = topo.edge(oe.edge())?;
@@ -771,6 +855,33 @@ fn wire_traversal_of(topo: &Topology, face: FaceId, edge: EdgeId) -> Option<bool
         .map(|oe| oe.is_forward() != face.is_reversed())
 }
 
+/// The span of `circle` that [`make_end_arc`] gives the arc between `pa` and
+/// `pb` on it: whether it starts at `pa`, its start parameter and its sweep.
+/// Of the two arcs between them it is the one whose midpoint is nearer
+/// `v_pt`.
+pub(crate) fn end_arc_span(
+    circle: &Circle3D,
+    pa: Point3,
+    pb: Point3,
+    v_pt: Point3,
+) -> (bool, f64, f64) {
+    use remus_math::traits::ParametricCurve;
+    const TAU: f64 = std::f64::consts::TAU;
+
+    let span = |from: Point3, to: Point3| -> (f64, f64) {
+        let a0 = circle.project(from);
+        let delta = (circle.project(to) - a0).rem_euclid(TAU);
+        (a0, if delta < 1e-12 { TAU } else { delta })
+    };
+    let mid_of = |from: Point3, to: Point3| -> Point3 {
+        let (a0, delta) = span(from, to);
+        ParametricCurve::evaluate(circle, a0 + delta / 2.0)
+    };
+    let from_a = (mid_of(pa, pb) - v_pt).length() <= (mid_of(pb, pa) - v_pt).length();
+    let (start, delta) = if from_a { span(pa, pb) } else { span(pb, pa) };
+    (from_a, start, delta)
+}
+
 /// Create the circular end-arc edge of a straight-spine fillet, ordered so
 /// the CCW span from the edge's start vertex traces the quarter arc nearest
 /// the removed corner vertex `v_pt` (Circle edges sample the CCW span from
@@ -784,29 +895,13 @@ pub(crate) fn make_end_arc(
     radius: f64,
     v_pt: Point3,
 ) -> Result<Option<EdgeId>, BlendError> {
-    use remus_math::traits::ParametricCurve;
-    const TAU: f64 = std::f64::consts::TAU;
-
     let pa = topo.vertex(c_a)?.point();
     let pb = topo.vertex(c_b)?.point();
     let Ok(circle) = Circle3D::new(center, axis, radius) else {
         return Ok(None);
     };
-    let mid_of = |from: Point3, to: Point3| -> Point3 {
-        let a0 = circle.project(from);
-        let delta = (circle.project(to) - a0).rem_euclid(TAU);
-        let delta = if delta < 1e-12 { TAU } else { delta };
-        ParametricCurve::evaluate(&circle, a0 + delta / 2.0)
-    };
-    let (start, end, start_point, end_point) =
-        if (mid_of(pa, pb) - v_pt).length() <= (mid_of(pb, pa) - v_pt).length() {
-            (c_a, c_b, pa, pb)
-        } else {
-            (c_b, c_a, pb, pa)
-        };
-    let start_parameter = circle.project(start_point);
-    let delta = (circle.project(end_point) - start_parameter).rem_euclid(TAU);
-    let delta = if delta < 1e-12 { TAU } else { delta };
+    let (from_a, start_parameter, delta) = end_arc_span(&circle, pa, pb, v_pt);
+    let (start, end) = if from_a { (c_a, c_b) } else { (c_b, c_a) };
     let edge = add_certified_curve_edge(
         topo,
         start,
@@ -1942,6 +2037,47 @@ fn assemble_closed_rim(
         }
     }
 
+    // The same for the cap's loops: the contact has to clear them as the rims
+    // assembled so far have left them.
+    let current_cap = face_replacements
+        .get(&rim.plane_face)
+        .copied()
+        .unwrap_or(rim.plane_face);
+    let rim_loop = {
+        let cap = topo.face(current_cap)?;
+        if rim.rim_is_inner {
+            *cap.inner_wires()
+                .iter()
+                .find(|&&wid| {
+                    topo.wire(wid)
+                        .is_ok_and(|w| w.edges().iter().any(|oe| oe.edge() == rim.rim.first()))
+                })
+                .ok_or(BlendError::TrimmingFailure {
+                    face: rim.plane_face,
+                })?
+        } else {
+            cap.outer_wire()
+        }
+    };
+    if let Some(reach) = crossed_cap_loop(
+        topo,
+        current_cap,
+        rim_loop,
+        (rim.plate_circle.center(), rim.plate_circle.normal()),
+        rim.plate_circle.radius(),
+        rim.rim_is_inner,
+    )? {
+        let requested_radius = torus.minor_radius();
+        let overlap = (rim.plate_circle.radius() - reach).abs();
+        return Err(BlendError::CliffEncountered {
+            edge: rim.rim.first(),
+            face: rim.plane_face,
+            requested_radius,
+            available_radius: (requested_radius - overlap).max(0.0),
+            margin_only: false,
+        });
+    }
+
     // The contacts: two closed contact circles (start == end → degenerate)
     // and the minor-circle seam between them. A rim the fuse split into arcs
     // (left in an inner wire of a unified wall, see `RimRun::rebuilds_on`)
@@ -1993,27 +2129,9 @@ fn assemble_closed_rim(
     // rebuilt face an empty inner-wire list would fill in every hole — a
     // drilled flange's rim cap would lose its bore and bolt openings, and each
     // bore wall would lose the face it pairs with, opening the shell.
-    let cap_orig = topo.face(
-        face_replacements
-            .get(&rim.plane_face)
-            .copied()
-            .unwrap_or(rim.plane_face),
-    )?;
+    let cap_orig = topo.face(current_cap)?;
     let cap_orig_outer = cap_orig.outer_wire();
     let cap_orig_inner = cap_orig.inner_wires().to_vec();
-    let rim_loop = if rim.rim_is_inner {
-        *cap_orig_inner
-            .iter()
-            .find(|&&wid| {
-                topo.wire(wid)
-                    .is_ok_and(|w| w.edges().iter().any(|oe| oe.edge() == rim.rim.first()))
-            })
-            .ok_or(BlendError::TrimmingFailure {
-                face: rim.plane_face,
-            })?
-    } else {
-        cap_orig_outer
-    };
     // The sense the cap runs round the rim, against the rim circle the
     // contacts were built on: for a single closed edge, its use flag.
     let cap_forward = rim
@@ -2917,6 +3035,55 @@ fn recognize_closed_cylinder_cone_torus(
     Ok(Some(torus))
 }
 
+// Keep the construction's end assumptions with its result through
+// scheduling and assembly, including when a cap has replaced a wall.
+struct PreparedStripe {
+    result: StripeResult,
+    policy: EndPolicy,
+}
+
+impl PreparedStripe {
+    fn after_caps(&self, topo: &Topology, walls: &HashSet<FaceId>) -> Result<bool, BlendError> {
+        let s = &self.result.stripe;
+        Ok(s.spine.is_closed()
+            && matches!(s.surface, FaceSurface::Nurbs(_))
+            && ((walls.contains(&s.face1)
+                && crate::closed_walk::cross_drill::transverse(
+                    topo,
+                    s.face1,
+                    s.face2,
+                    self.policy,
+                )?)
+                || (walls.contains(&s.face2)
+                    && crate::closed_walk::cross_drill::transverse(
+                        topo,
+                        s.face2,
+                        s.face1,
+                        self.policy,
+                    )?)))
+    }
+
+    fn recheck_ends(
+        &self,
+        topo: &Topology,
+        replacements: &DetHashMap<FaceId, FaceId>,
+    ) -> Result<(), BlendError> {
+        let s = &self.result.stripe;
+        for (face, other) in [(s.face1, s.face2), (s.face2, s.face1)] {
+            if let Some(&current) = replacements.get(&face) {
+                crate::closed_walk::cross_drill::recheck_ends(
+                    topo,
+                    s,
+                    current,
+                    other,
+                    self.policy,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Compute a stripe for a single edge using the adjacency index.
 ///
 /// # Errors
@@ -2930,7 +3097,7 @@ fn compute_stripe_for_spine(
     spine: Spine,
     law: &RadiusLaw,
     external_support_side: bool,
-) -> Result<StripeResult, BlendError> {
+) -> Result<PreparedStripe, BlendError> {
     // Every edge on a G1 chain shares one face pair (that is what makes it a
     // ridgeline), so the first edge speaks for the whole spine.
     let edge_id = spine.edges().first().copied().ok_or(BlendError::Topology(
@@ -3024,8 +3191,40 @@ fn compute_stripe_for_spine(
             face1,
             face2,
         )? {
-            return Ok(result);
+            return Ok(PreparedStripe {
+                result,
+                policy: EndPolicy::BoreOnly,
+            });
         }
+    }
+
+    if let RadiusLaw::Constant(radius) = law
+        && !external_support_side
+        && spine.is_closed()
+        && let Some(fit) =
+            crate::closed_walk::cross_drill::fit(topo, &spine, face1, face2, *radius)?
+    {
+        log::debug!(
+            target: "remus_approx",
+            "fillet: transverse cylinder rolling-ball sections (measured NURBS fit)"
+        );
+        return Ok(PreparedStripe {
+            result: StripeResult {
+                stripe: Stripe {
+                    spine,
+                    surface: FaceSurface::Nurbs(fit.surface),
+                    pcurve1: fit.pcurve1,
+                    pcurve2: fit.pcurve2,
+                    contact1: fit.contact1,
+                    contact2: fit.contact2,
+                    face1,
+                    face2,
+                    sections: fit.sections,
+                },
+                new_edges: Vec::new(),
+            },
+            policy: EndPolicy::TransverseFit,
+        });
     }
 
     log::debug!(
@@ -3078,7 +3277,26 @@ fn compute_stripe_for_spine(
     }
 
     let mut spine = spine;
-    let band = if let RadiusLaw::Constant(r) = law {
+    let band = if let RadiusLaw::Constant(r) = law
+        && spine.is_closed()
+    {
+        // A closed rim on curved supports (a hole through a cylinder's
+        // wall) tilts the support normals out of the plane square to the
+        // spine, where `ConstRadBlend`'s projected centres leave the
+        // rolling ball (2e-4 off at R0.3 round a cone meeting a cylinder);
+        // the true ball's sections are exact there, and the same where the
+        // normals stay in that plane.
+        let blend = crate::blend_func::RollingBallBlend { radius: *r };
+        let origin = {
+            let walker = Walker::new(&blend, ps1, ps2, &spine, topo, config);
+            support_seam_origin(&walker, topo, &spine, [face1, face2], [ps1, ps2])?
+        };
+        if let Some(origin) = origin {
+            spine = spine.with_origin(origin);
+        }
+        let walker = Walker::new(&blend, ps1, ps2, &spine, topo, config);
+        walked_band(&walker, [(ps1, &surf1), (ps2, &surf2)], topo, radius)?
+    } else if let RadiusLaw::Constant(r) = law {
         let blend = ConstRadBlend { radius: *r };
         let origin = {
             let walker = Walker::new(&blend, ps1, ps2, &spine, topo, config);
@@ -3122,9 +3340,12 @@ fn compute_stripe_for_spine(
         sections,
     };
 
-    Ok(StripeResult {
-        stripe,
-        new_edges: Vec::new(),
+    Ok(PreparedStripe {
+        result: StripeResult {
+            stripe,
+            new_edges: Vec::new(),
+        },
+        policy: EndPolicy::BoreOnly,
     })
 }
 
@@ -3150,9 +3371,21 @@ fn walked_band<F: crate::blend_func::BlendFunction>(
     topo: &Topology,
     radius: f64,
 ) -> Result<WalkedBand, BlendError> {
-    let spine = walker.spine();
     let start = walker.find_start(0.0)?;
-    let mut walk_result = walker.walk(start, 0.0, spine.length())?;
+    let walk_result = walker.walk(start, 0.0, walker.spine().length())?;
+    band_from_walk(walker, walk_result, supports, topo, radius)
+}
+
+/// [`walked_band`] once `walker` has walked: the band through `walk_result`,
+/// built once for every blend function.
+fn band_from_walk(
+    walker: &dyn crate::walker::Stations,
+    mut walk_result: crate::walker::WalkResult,
+    supports: [(&dyn remus_math::traits::ParametricSurface, &FaceSurface); 2],
+    topo: &Topology,
+    radius: f64,
+) -> Result<WalkedBand, BlendError> {
+    let spine = walker.spine();
     let [(ps1, surf1), (ps2, surf2)] = supports;
 
     // A closed walk returns to its first station. Close it exactly: the band
@@ -3251,6 +3484,21 @@ fn walked_band<F: crate::blend_func::BlendFunction>(
     };
     let contact1 = sections_to_contact_curve(&walk_result.sections, |s| s.p1)?;
     let contact2 = sections_to_contact_curve(&walk_result.sections, |s| s.p2)?;
+    // The open band's rows are the march's sections used as control points:
+    // between them it can leave the rolling ball by far more than its
+    // sections do (a support whose curvature jumps at a knot the spine
+    // crosses bent one 1.1e-2 off at R1, every contact polyline sagging with
+    // it). Such a band would ship as a wrong round: refuse it.
+    if !spine.is_closed() {
+        let (reach, t) = open_band_deviation(walker, &walk_result.sections, [ps1, ps2], &surface);
+        if reach.is_nan() || reach > OPEN_BAND_REACH {
+            return Err(BlendError::WalkingFailure {
+                edge: spine.edges()[0],
+                t,
+                residual: reach,
+            });
+        }
+    }
     Ok(WalkedBand {
         surface: FaceSurface::Nurbs(surface),
         pcurve1: build_pcurve_from_contact(ps1, surf1, &contact1)?,
@@ -3260,6 +3508,127 @@ fn walked_band<F: crate::blend_func::BlendFunction>(
         sections: walk_result.sections,
     })
 }
+
+/// How far an open walked band strays from the rolling ball between the
+/// walk's own stations, as a fraction of the ball's radius, and the spine
+/// parameter where it strays most: at the middle station of every pair of
+/// consecutive sections the section is solved afresh, and its arc's
+/// midpoint is measured to the band surface and its contacts to the chords
+/// the contact curves follow there.
+///
+/// The band's rows are the walk's sections used as control points, so it
+/// meets the true ball only where the sections lie on the band; between them
+/// it can stand off by much more than the linear tolerance on a support whose
+/// curvature changes along the spine. Each station is seeded from the two
+/// sections' parameters averaged across any closed support's seam, then, if
+/// that does not solve within the reach, from either section's own; the
+/// nearest solution counts. `f64::INFINITY` when no seed solves.
+fn open_band_deviation(
+    walker: &dyn crate::walker::Stations,
+    sections: &[crate::section::CircSection],
+    supports: [&dyn remus_math::traits::ParametricSurface; 2],
+    surface: &remus_math::nurbs::surface::NurbsSurface,
+) -> (f64, f64) {
+    use remus_math::traits::ParametricSurface;
+    let length = walker.spine().length();
+    let pairs = sections.len().saturating_sub(1);
+    if pairs == 0 || length.is_nan() || length <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let chord_gap = |p: Point3, a: Point3, b: Point3| {
+        let ab = b - a;
+        let span = ab.dot(ab);
+        let f = if span > 0.0 {
+            ((p - a).dot(ab) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (p - (a + ab * f)).length()
+    };
+    let params = |uv1: (f64, f64), uv2: (f64, f64)| crate::blend_func::BlendParams {
+        u1: uv1.0,
+        v1: uv1.1,
+        u2: uv2.0,
+        v2: uv2.1,
+    };
+    let mut worst = (0.0_f64, 0.0_f64);
+    for index in 0..pairs {
+        let (a, b) = (&sections[index], &sections[index + 1]);
+        let t = f64::midpoint(a.t, b.t);
+        let middle_params = params(
+            seam_midpoint(supports[0], a.uv1, b.uv1),
+            seam_midpoint(supports[1], a.uv2, b.uv2),
+        );
+        let seeds = [middle_params, params(a.uv1, a.uv2), params(b.uv1, b.uv2)];
+        let mut nearest: Option<f64> = None;
+        for seed in seeds {
+            let Some((_, section)) = walker.solve_section_polished(length * t, Some(seed)) else {
+                continue;
+            };
+            let radius = section.radius.abs();
+            let bisector = (section.p1 - section.center) + (section.p2 - section.center);
+            let middle = match bisector.normalize() {
+                Ok(direction) if radius > 0.0 => section.center + direction * radius,
+                _ => Point3::new(
+                    f64::midpoint(section.p1.x(), section.p2.x()),
+                    f64::midpoint(section.p1.y(), section.p2.y()),
+                    f64::midpoint(section.p1.z(), section.p2.z()),
+                ),
+            };
+            let (u, v) = surface.project_point(middle);
+            let off = (surface.evaluate(u, v) - middle).length();
+            let gap = chord_gap(section.p1, a.p1, b.p1).max(chord_gap(section.p2, a.p2, b.p2));
+            let reach = off.max(gap) / radius;
+            if !reach.is_finite() {
+                continue;
+            }
+            nearest = Some(nearest.map_or(reach, |r| r.min(reach)));
+            if reach <= OPEN_BAND_REACH {
+                break;
+            }
+        }
+        let Some(reach) = nearest else {
+            return (f64::INFINITY, t);
+        };
+        if reach > worst.0 {
+            worst = (reach, t);
+        }
+    }
+    worst
+}
+
+/// The parameters halfway between a support's two contacts `a` and `b`:
+/// across the seam of a closed NURBS direction, the way round that is
+/// shorter, brought back into the knot domain. (A walk keeps such a
+/// direction inside its domain, so neighbouring sections can sit a whole
+/// period apart, and their plain average half a turn round from both.)
+fn seam_midpoint(
+    support: &dyn remus_math::traits::ParametricSurface,
+    a: (f64, f64),
+    b: (f64, f64),
+) -> (f64, f64) {
+    let halfway = |x: f64, y: f64, closed: bool, (lo, hi): (f64, f64)| {
+        let period = hi - lo;
+        if !closed || period.is_nan() || period <= 0.0 {
+            return f64::midpoint(x, y);
+        }
+        let turn = (y - x + 0.5 * period).rem_euclid(period) - 0.5 * period;
+        x + 0.5 * turn
+    };
+    let Some(nurbs) = support.as_nurbs() else {
+        return (f64::midpoint(a.0, b.0), f64::midpoint(a.1, b.1));
+    };
+    let u = halfway(a.0, b.0, nurbs.is_periodic_u(), nurbs.domain_u());
+    let v = halfway(a.1, b.1, nurbs.is_periodic_v(), nurbs.domain_v());
+    crate::walker::wrap_closed(support, u, v)
+}
+
+/// How far an open walked band may stray from the rolling ball between its
+/// sections, as a fraction of the radius. A stopgap, not a tolerance: bands
+/// marched on smooth supports stay within about `1e-3` of the radius (a
+/// ball against a plane, `1e-8` between cylinders), while a support's knot
+/// the spine crosses bent the band `6e-3` to `1.3e-2` off.
+const OPEN_BAND_REACH: f64 = 5e-3;
 
 /// Station at which a closed walking band must start so that its contact on
 /// a periodic cylindrical support closes on that support's line seam.
@@ -3271,7 +3640,8 @@ fn walked_band<F: crate::blend_func::BlendFunction>(
 /// than the seam vertex it started from, and the rebuilt seam line would
 /// leave the cylinder. Solve for the station whose wall contact lies on the
 /// seam's azimuth instead. `None` when no support is such a cylinder, the
-/// spine is open, or the spine already starts on the seam azimuth.
+/// spine is open, or the spine already starts at the seam vertex with its
+/// contact there on the seam.
 fn support_seam_origin<F: crate::blend_func::BlendFunction>(
     walker: &Walker<'_, F>,
     topo: &Topology,
@@ -3312,19 +3682,16 @@ fn support_seam_origin_with(
         // `u`-boundary iso-curve of a NURBS face closed in `u` (a swept
         // circle's tube). Each is used twice by its face's wire.
         let seam_curve_fits = |curve: &EdgeCurve| match face.surface() {
-            FaceSurface::Cylinder(_) => matches!(curve, EdgeCurve::Line),
+            FaceSurface::Cylinder(_) | FaceSurface::Cone(_) => matches!(curve, EdgeCurve::Line),
             FaceSurface::Nurbs(surface) => {
                 surface.is_periodic_u() && matches!(curve, EdgeCurve::NurbsCurve(_))
             }
-            // Only those two supports carry a seam this search re-starts on.
-            FaceSurface::Plane { .. }
-            | FaceSurface::Cone(_)
-            | FaceSurface::Sphere(_)
-            | FaceSurface::Torus(_) => false,
+            // Only those supports carry a seam this search re-starts on.
+            FaceSurface::Plane { .. } | FaceSurface::Sphere(_) | FaceSurface::Torus(_) => false,
         };
         if !matches!(
             face.surface(),
-            FaceSurface::Cylinder(_) | FaceSurface::Nurbs(_)
+            FaceSurface::Cylinder(_) | FaceSurface::Cone(_) | FaceSurface::Nurbs(_)
         ) {
             continue;
         }
@@ -3392,6 +3759,47 @@ fn support_seam_origin_with(
                     cylinder.radius(),
                 )
             }
+            // A cone's seam is a ruling through its apex: a contact at the
+            // seam vertex's azimuth about the axis lies on it, so the rebuilt
+            // seam line stays on the cone (a rim round a conical hole).
+            FaceSurface::Cone(cone) => {
+                let Ok(axis) = cone.axis().normalize() else {
+                    continue;
+                };
+                let x_axis = cone.x_axis();
+                let y_axis = axis.cross(x_axis);
+                let apex = cone.apex();
+                let azimuth = move |point: Point3| {
+                    let offset = point - apex;
+                    offset.dot(y_axis).atan2(offset.dot(x_axis))
+                };
+                let from_axis = move |point: Point3| {
+                    let offset = point - apex;
+                    (offset - axis * offset.dot(axis)).length()
+                };
+                let seam_point = topo.vertex(vertex)?.point();
+                let radius = from_axis(seam_point);
+                if radius <= remus_math::tolerance::Tolerance::new().linear {
+                    continue;
+                }
+                let target = azimuth(seam_point);
+                // A turn of the azimuth moves the contact by its own distance
+                // from the axis, which on a cone can be far more than the
+                // seam vertex's (a rim near the apex, its contact a radius
+                // up the cone): measure the gap where it is widest.
+                let (u, v) = contact(station)?;
+                let reach = radius.max(from_axis(surface.evaluate(u, v)));
+                (
+                    Box::new(move |s| {
+                        let (u, v) = contact(s)?;
+                        Ok(signed_turn(
+                            azimuth(surface.evaluate(u, v)) - target,
+                            std::f64::consts::TAU,
+                        ))
+                    }),
+                    reach,
+                )
+            }
             FaceSurface::Nurbs(nurbs) => {
                 // The seam is the surface's own `u` boundary; the walker
                 // keeps a closed direction's parameter inside its domain.
@@ -3407,14 +3815,19 @@ fn support_seam_origin_with(
                     speed,
                 )
             }
-            FaceSurface::Plane { .. }
-            | FaceSurface::Cone(_)
-            | FaceSurface::Sphere(_)
-            | FaceSurface::Torus(_) => continue,
+            FaceSurface::Plane { .. } | FaceSurface::Sphere(_) | FaceSurface::Torus(_) => continue,
         };
         let at_vertex = mismatch(station)?;
         if (at_vertex * scale).abs() <= remus_math::tolerance::Tolerance::new().linear {
-            return Ok(None);
+            // The contact at the seam vertex already lies on the seam: start
+            // the walk there. The spine need not start at that vertex: a rim
+            // split in two (a bore meeting a bore) starts at whichever split
+            // vertex its edges' orientation puts first, and a STEP import
+            // reverses curves stored with descending trims. Left at the other
+            // vertex, the closed contact's one vertex lands off the seam and
+            // the rebuilt seam line cuts across the bore.
+            let station = station.rem_euclid(length);
+            return Ok((station > 0.0).then_some(station));
         }
         // Bracket the root next to the seam vertex, then bisect.
         let step = length / 512.0;
@@ -3821,9 +4234,9 @@ fn orient_plane_surface(
 /// Build a degree-1 NURBS curve from section contact points.
 pub(crate) fn sections_to_contact_curve(
     sections: &[crate::section::CircSection],
-    pick: impl Fn(&crate::section::CircSection) -> remus_math::vec::Point3,
+    pick: fn(&crate::section::CircSection) -> remus_math::vec::Point3,
 ) -> Result<remus_math::nurbs::curve::NurbsCurve, BlendError> {
-    let pts: Vec<remus_math::vec::Point3> = sections.iter().map(&pick).collect();
+    let pts: Vec<remus_math::vec::Point3> = sections.iter().map(pick).collect();
     if pts.len() < 2 {
         return Err(BlendError::Math(remus_math::MathError::EmptyInput));
     }
@@ -4063,6 +4476,43 @@ mod tests {
             edge.curve()
                 .evaluate_with_endpoints(f64::midpoint(range.0, range.1), start, end);
         assert!((midpoint - selected_midpoint).length() < 1e-12);
+    }
+
+    #[test]
+    fn an_oblique_caps_ellipse_takes_only_wires_in_its_plane() {
+        // A quarter of the ellipse an oblique cap cuts from a fillet cylinder
+        // (semi-axes 4 and 1) in the plane z = 0. A wire in that plane is its
+        // cap; one whose vertices stand 0.5 off it, well within the major
+        // radius, is some other face's and must not take the arc.
+        let mut topo = Topology::new();
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let y = Vec3::new(0.0, 1.0, 0.0);
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let ellipse =
+            remus_math::curves::Ellipse3D::with_axes(Point3::new(0.0, 0.0, 0.0), z, 4.0, 1.0, x, y)
+                .unwrap();
+        let from = topo.add_vertex(Vertex::new(Point3::new(4.0, 0.0, 0.0), 1e-7));
+        let to = topo.add_vertex(Vertex::new(Point3::new(0.0, 1.0, 0.0), 1e-7));
+        let arc = crate::builder_utils::add_certified_curve_edge(
+            &mut topo,
+            from,
+            to,
+            EdgeCurve::Ellipse(ellipse),
+            (0.0, std::f64::consts::FRAC_PI_2),
+        )
+        .unwrap();
+        let wire = |topo: &mut Topology, height: f64| {
+            let corner = topo.add_vertex(Vertex::new(Point3::new(4.0, 1.0, height), 1e-7));
+            [
+                topo.add_edge(Edge::new(from, corner, EdgeCurve::Line)),
+                topo.add_edge(Edge::new(corner, to, EdgeCurve::Line)),
+            ]
+            .map(|edge| OrientedEdge::new(edge, true))
+        };
+        let on = wire(&mut topo, 0.0);
+        let off = wire(&mut topo, 0.5);
+        assert!(wire_in_arc_plane(&topo, &on, arc, z).unwrap());
+        assert!(!wire_in_arc_plane(&topo, &off, arc, z).unwrap());
     }
 
     #[test]
@@ -4390,6 +4840,62 @@ mod tests {
     }
 
     #[test]
+    fn generic_walk_keeps_its_end_policy_through_cap_scheduling_and_recheck() {
+        use remus_math::curves::{Circle3D, Ellipse3D};
+        use remus_math::surfaces::CylindricalSurface;
+        let mut topo = Topology::new();
+        let solid = make_unit_cube_manifold(&mut topo);
+        let adjacency = AdjacencyIndex::build(&topo, solid).unwrap();
+        let edge = remus_topology::explorer::solid_edges(&topo, solid).unwrap()[0];
+        let spine = Spine::from_single_edge(&topo, edge).unwrap();
+        let law = RadiusLaw::Custom(Box::new(|t| 0.1 + 0.05 * t * t));
+        let mut item = compute_stripe_for_spine(&topo, &adjacency, spine, &law, false).unwrap();
+
+        // Exercise the generic result on a closed branch with an oblique
+        // stock end. Only the supports, closure and surface kind enter
+        // scheduling. The circular-end check would reject the ellipse
+        // before inspecting either contact curve.
+        let mut ring = |curve: EdgeCurve, p| {
+            let v = topo.add_vertex(Vertex::new(p, 1e-7));
+            let mut edge = Edge::new(v, v, curve);
+            edge.set_trim(Some((0., std::f64::consts::TAU)));
+            let e = topo.add_edge(edge);
+            topo.add_wire(Wire::new(vec![OrientedEdge::new(e, true)], true).unwrap())
+        };
+        let x = Vec3::new(1., 0., 0.);
+        let z = Vec3::new(0., 0., 1.);
+        let origin = Point3::new(0., 0., 0.);
+        let oblique = Ellipse3D::new(origin + x * 15., x + z, 6. * 2f64.sqrt(), 6.).unwrap();
+        let end = ring(EdgeCurve::Ellipse(oblique.clone()), oblique.evaluate(0.));
+        let cap = Circle3D::new(origin + z * 14., z, 3.).unwrap();
+        let rim = ring(EdgeCurve::Circle(cap.clone()), cap.evaluate(0.));
+        let stock = CylindricalSurface::new(origin, x, 6.).unwrap();
+        let wall = topo.add_face(Face::new(end, vec![rim], FaceSurface::Cylinder(stock)));
+        let branch = topo.add_face(Face::new(
+            rim,
+            vec![],
+            FaceSurface::Cylinder(CylindricalSurface::new(origin, z, 3.).unwrap()),
+        ));
+        let ring_edge = topo.wire(rim).unwrap().edges()[0].edge();
+        let stripe = &mut item.result.stripe;
+        stripe.spine = Spine::from_single_edge(&topo, ring_edge).unwrap();
+        stripe.face1 = wall;
+        stripe.face2 = branch;
+        let walls = HashSet::from([wall]);
+        let mut replacements = DetHashMap::default();
+        let new_wall = topo.add_face(topo.face(wall).unwrap().clone());
+        replacements.insert(wall, new_wall);
+        assert!(!item.after_caps(&topo, &walls).unwrap());
+        item.recheck_ends(&topo, &replacements).unwrap();
+
+        item.policy = EndPolicy::TransverseFit;
+        assert!(item.after_caps(&topo, &walls).unwrap());
+        assert!(
+            matches!(item.recheck_ends(&topo,&replacements),Err(BlendError::TrimmingFailure{face}) if face==new_wall)
+        );
+    }
+
+    #[test]
     fn stripe_walk_preserves_custom_law_instead_of_linearizing_endpoints() {
         let mut topo = Topology::new();
         let solid = make_unit_cube_manifold(&mut topo);
@@ -4398,7 +4904,9 @@ mod tests {
         let spine = Spine::from_single_edge(&topo, edge).unwrap();
         let law = RadiusLaw::Custom(Box::new(|t| 0.1 + 0.05 * t * t));
 
-        let result = compute_stripe_for_spine(&topo, &adjacency, spine, &law, false).unwrap();
+        let result = compute_stripe_for_spine(&topo, &adjacency, spine, &law, false)
+            .unwrap()
+            .result;
         let interior = result
             .stripe
             .sections
@@ -4885,5 +5393,53 @@ mod closed_rim_oracles {
         let zc = 2.0 - r * (k.atan() / 2.0).tan();
         assert_rolling_ball_torus(&torus, zc, 2.0 - r, r);
         assert_band_normals_continuous(&topo, result.solid);
+    }
+}
+
+#[cfg(test)]
+mod seam_midpoint_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use remus_math::surfaces::CylindricalSurface;
+    use remus_math::traits::ParametricSurface;
+    use remus_math::vec::{Point3, Vec3};
+
+    use super::seam_midpoint;
+
+    /// Two contacts either side of a closed NURBS tube's seam are averaged
+    /// round the seam, not half a turn away; across the open direction, and
+    /// away from the seam, the plain average stands.
+    #[test]
+    fn contacts_across_a_closed_seam_meet_at_the_seam() {
+        let cylinder =
+            CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 2.0)
+                .unwrap();
+        let tube = cylinder.to_nurbs(0.0, 5.0).unwrap();
+        assert!(tube.is_periodic_u());
+        let (lo, hi) = tube.domain_u();
+        let span = hi - lo;
+        let support: &dyn ParametricSurface = &tube;
+
+        let (u, v) = seam_midpoint(support, (hi - 0.02 * span, 1.0), (lo + 0.04 * span, 3.0));
+        let to_seam = (u - lo).abs().min((hi - u).abs());
+        assert!(
+            (to_seam - 0.01 * span).abs() <= 1e-12 * span,
+            "u {u} in [{lo}, {hi}]"
+        );
+        assert!((lo..=hi).contains(&u));
+        assert!((v - 2.0).abs() <= 1e-12);
+        // Its point lies between the two contacts' points, by the short way.
+        let p = tube.evaluate(u, v);
+        let a = tube.evaluate(hi - 0.02 * span, 1.0);
+        assert!((p - a).length() < 0.5, "{p:?} far from {a:?}");
+
+        let (u, v) = seam_midpoint(support, (lo + 0.2 * span, 1.0), (lo + 0.4 * span, 2.0));
+        assert!((u - (lo + 0.3 * span)).abs() <= 1e-12 * span);
+        assert!((v - 1.5).abs() <= 1e-12);
+
+        // An analytic support is left to the plain average: its walk keeps
+        // its angle continuous.
+        let analytic: &dyn ParametricSurface = &cylinder;
+        assert_eq!(seam_midpoint(analytic, (6.0, 1.0), (6.5, 2.0)), (6.25, 1.5));
     }
 }

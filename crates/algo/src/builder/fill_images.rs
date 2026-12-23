@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Map original edges to their split images (leaf pave blocks).
 //!
 //! After the PaveFiller has split edges at intersection points, each

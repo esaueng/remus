@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Guard for the gridfinity stacking-lip corner near-duplicate vertices,
 //! replayed from the tool's literal kernel operands (captured via the arena
 //! serializer during a tool export probe).

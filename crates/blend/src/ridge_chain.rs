@@ -30,12 +30,31 @@
 //! the ball sweeps round the cylinder's axis. Each such run, wherever it
 //! falls along the march, is stored as that exact face, trimmed along lines
 //! or arcs on its supports, and the walked stretches meet it on the circle
-//! it starts or ends on (`exact_runs`).
+//! it starts or ends on (`exact_runs`). A walked stretch beside a run gains
+//! one station next to that circle, the circle carried a short way along
+//! the run, so it leaves the circle tangent to the exact face (G1) instead
+//! of along the chord to its next station (`walked_band`).
 //!
 //! A chamfer is the ruled surface between the contacts of the ball whose
 //! chord it is, which sets back the requested distance from a right-angled
 //! edge and runs out with the fillet's contacts.
+//!
+//! A chain that keeps one face on each side may run out at both ends: each
+//! half of an equal-diameter pipe tee's seam, whose walls are tangent where
+//! the two half-ellipses cross. There is no section to start from, so the
+//! march starts in the middle and walks out to both vertices, and the band
+//! is a lune between its two contacts, convex or concave. Where a face's own
+//! periodic seam (the branch wall's ruling) stands on the chain, the contact
+//! crosses it: the seam is split there and the face is cut in two pieces
+//! either side of it. Several such chains meet only at their run-out
+//! vertices, so they need no vertex blend. A fillet along such a chain is
+//! walked as a true rolling ball ([`RollingBallBlend`]: both contacts one
+//! radius along their faces' unit normals from one centre), since the
+//! section-plane form of the other walks drifts off the ball as the faces
+//! turn tangent toward the run-out ends.
 
+use remus_math::compact_sort::CompactSort;
+use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::nurbs::surface::NurbsSurface;
 use remus_math::traits::ParametricSurface;
 use remus_math::vec::{Point3, Vec3};
@@ -49,10 +68,14 @@ use remus_topology::vertex::{Vertex, VertexId};
 use remus_topology::wire::{OrientedEdge, Wire};
 
 use crate::analytic::edge_material_frames_at;
-use crate::blend_func::{BallChordChamferBlend, BlendFunction, BlendParams, ConstRadBlend};
+use crate::blend_func::{
+    BallChordChamferBlend, BlendContext, BlendFunction, BlendParams, ConstRadBlend,
+    RollingBallBlend,
+};
 use crate::body_edit::EditScope;
 use crate::builder_utils::{
-    FlippedNormalSurface, PlaneAdapter, add_certified_curve_edge, surface_ref_or_adapter,
+    FlippedNormalSurface, PlaneAdapter, add_certified_curve_edge, recurve_certified_edge,
+    surface_ref_or_adapter,
 };
 use crate::fillet_builder::{
     ball_side, live_boundary_wires, make_end_arc, sections_to_contact_curve, stitch_end,
@@ -64,12 +87,15 @@ use crate::rail_chain::{
 use crate::section::CircSection;
 use crate::spine::Spine;
 use crate::trimmer::{self, CutPiece};
-use crate::walker::{Walker, WalkerConfig, approximate_blend_surface_linear_v};
+use crate::walker::{Walker, WalkerConfig, approximate_blend_surface_linear_v, section_arc};
 use crate::{BlendError, BlendFaceOrigins, BlendResult};
 
+mod crossed_crease;
 mod exact_runs;
+mod join_certificate;
 
 use exact_runs::{Piece, band_pieces};
+use join_certificate::Join;
 
 /// The blend to put along the ridge.
 #[derive(Debug, Clone, Copy)]
@@ -121,8 +147,34 @@ struct Ridge {
     concave: bool,
     /// The march runs from the spine's end to its start.
     reversed: bool,
+    /// Where the band runs out.
+    run_out: RunOut,
+}
+
+/// Which chain ends are run-out vertices, where the chain's two faces are
+/// tangent and the band narrows to a point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunOut {
+    /// Neither: the band ends in a section at both ends.
+    Neither,
+    /// The end the march stops at.
+    AtEnd,
+    /// Both (one face on each side throughout): the march starts in the
+    /// middle and walks out to both vertices, and the band is a lune between
+    /// its two contacts.
+    AtBothEnds,
+}
+
+impl Ridge {
     /// The chain end the march stops at is a run-out vertex.
-    runout: bool,
+    fn runs_out(&self) -> bool {
+        self.run_out != RunOut::Neither
+    }
+
+    /// Both chain ends are run-out vertices.
+    fn runs_out_at_both_ends(&self) -> bool {
+        self.run_out == RunOut::AtBothEnds
+    }
 }
 
 /// The sections of the march.
@@ -162,7 +214,14 @@ pub fn blend_all(
         let adjacency = topo.build_adjacency(solid)?;
         for chain in chains {
             let spine = Spine::from_chain(topo, chain.clone())?;
-            if detect(topo, &adjacency, &spine)?.is_none() {
+            let Some(ridge) = detect(topo, &adjacency, &spine)? else {
+                return Ok(None);
+            };
+            // Only the fillet's lune is qualified for a band that runs out at
+            // both ends; a chamfer there keeps the routes it had before.
+            if matches!(blend, RidgeBlend::Chamfer(_))
+                && (ridge.runs_out_at_both_ends() || ridge.concave)
+            {
                 return Ok(None);
             }
         }
@@ -195,7 +254,11 @@ pub fn blend_all(
             Some(before) => compose(&before, &step),
         });
         current = result.solid;
-        current_faces = remus_topology::explorer::solid_faces(topo, current)?;
+        // The next chain rebuilds the outer shell from these faces and keeps
+        // the inner shells as they stand, so only the outer shell's faces go
+        // here: a cavity face listed too would land in both shells.
+        let outer = topo.solid(current)?.outer_shell();
+        current_faces = topo.shell(outer)?.faces().to_vec();
     }
     Ok(Some(BlendResult {
         solid: current,
@@ -206,6 +269,32 @@ pub fn blend_all(
         face_origins: origins,
         engine: crate::BlendEngine::Walking,
     }))
+}
+
+/// Whether every chain in `chains` runs out at both ends: it keeps one face
+/// on each side, and those faces are tangent at both of its end vertices, so
+/// the band narrows to nothing there (each half of an equal-diameter pipe
+/// tee's seam). Such a chain needs no stripe end or vertex blend, even where
+/// several of them meet at one vertex, and [`blend_all`] builds it.
+///
+/// # Errors
+///
+/// Returns [`BlendError`] when a chain's spine or a topology lookup fails.
+pub fn all_run_out_at_both_ends(
+    topo: &Topology,
+    adjacency: &AdjacencyIndex,
+    chains: &[Vec<EdgeId>],
+) -> Result<bool, BlendError> {
+    if chains.is_empty() {
+        return Ok(false);
+    }
+    for chain in chains {
+        let spine = Spine::from_chain(topo, chain.clone())?;
+        if !detect(topo, adjacency, &spine)?.is_some_and(|ridge| ridge.runs_out_at_both_ends()) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The face lineage of two blends applied one after the other.
@@ -285,7 +374,8 @@ fn blend_one(
     };
     if let RidgeBlend::Fillet(radius) = blend
         && !ridge.concave
-        && ridge.runout
+        && ridge.runs_out()
+        && !ridge.runs_out_at_both_ends()
         && let Some(result) =
             crate::equal_radius_boss_corner::blend(topo, solid, adjacency, spine, radius)?
     {
@@ -294,6 +384,18 @@ fn blend_one(
     let spine_edges = spine.edges();
     let length = spine.length();
     let size = blend.size();
+    // A fillet that runs up onto the crease between two earlier rounds of
+    // one radius whose axes cross has its sections there in closed form.
+    let crease = match blend {
+        RidgeBlend::Fillet(radius) => {
+            let crease = crossed_crease::locate(topo, adjacency, &ridge, spine)?;
+            if let Some(crease) = &crease {
+                crease.admit(radius, spine_edges[0])?;
+            }
+            crease
+        }
+        RidgeBlend::Chamfer(_) => None,
+    };
     let (spine_start, spine_end) = chain_ends(topo, spine_edges)?;
     let (v_start, v_end) = if ridge.reversed {
         (spine_end, spine_start)
@@ -301,8 +403,22 @@ fn blend_one(
         (spine_start, spine_end)
     };
     let s_of = |d: f64| if ridge.reversed { length - d } else { d };
+    // A concave upright that leans and runs down onto a crease one side
+    // reaches early (a room's leaning end wall) starts under a cap that is
+    // not square to it. Only that family starts on an exact cylinder run cut
+    // by its cap (below); every other ridge keeps the start it had.
+    let oblique_cap = if ridge.concave && crease.as_ref().is_some_and(crossed_crease::Crease::leans)
+    {
+        let tangent = spine.tangent(topo, s_of(0.0))?;
+        start_cap(topo, adjacency, &ridge, v_start, original_faces)?.filter(|cap| {
+            let along = cap.plane.0.dot(tangent).abs();
+            1.0 - along > exact_runs::SQUARE && along >= exact_runs::MIN_ALONG
+        })
+    } else {
+        None
+    };
 
-    let march = {
+    let (march, crossings) = {
         let mut surfaces: [Vec<(FaceSurface, bool)>; 2] = [Vec::new(), Vec::new()];
         for (side, list) in ridge.sides.iter().zip(surfaces.iter_mut()) {
             for &face in &side.faces {
@@ -360,28 +476,87 @@ fn blend_one(
             sides: &sides,
             config,
             s_of: &s_of,
+            span: length,
         };
-        match blend {
-            RidgeBlend::Fillet(radius) => march(&context, &ConstRadBlend { radius }, size)?,
-            RidgeBlend::Chamfer(distance) => {
-                march(&context, &BallChordChamferBlend { distance }, size)?
+        // A band that runs out at both ends rolls on curved supports away
+        // from its spine (the tee's two walls), where only the true rolling
+        // ball keeps the band on the ball's surface: the projected-normal
+        // section stands off it by an error growing as `R³`.
+        let run = |context: &MarchContext<'_>| match blend {
+            RidgeBlend::Fillet(radius) if ridge.runs_out_at_both_ends() => {
+                march(context, &RollingBallBlend { radius }, size)
             }
+            RidgeBlend::Fillet(radius) => march(context, &ConstRadBlend { radius }, size),
+            RidgeBlend::Chamfer(distance) => {
+                march(context, &BallChordChamferBlend { distance }, size)
+            }
+        };
+        if ridge.runs_out_at_both_ends() {
+            // From the middle, where the band is widest, out to each end;
+            // the backward half reversed, then the forward half after the
+            // section they share.
+            let middle = 0.5 * length;
+            let backward_s = |d: f64| middle - d;
+            let forward_s = |d: f64| middle + d;
+            let backward = run(&MarchContext {
+                s_of: &backward_s,
+                span: middle,
+                ..context
+            })?;
+            let forward = run(&MarchContext {
+                s_of: &forward_s,
+                span: length - middle,
+                ..context
+            })?;
+            let mut sections = backward.sections;
+            sections.reverse();
+            sections.extend(forward.sections.into_iter().skip(1));
+            let crossings = match blend {
+                RidgeBlend::Fillet(radius) => {
+                    seam_crossings(&context, &RollingBallBlend { radius }, &mut sections)?
+                }
+                RidgeBlend::Chamfer(distance) => {
+                    seam_crossings(&context, &BallChordChamferBlend { distance }, &mut sections)?
+                }
+            };
+            (
+                March {
+                    sections,
+                    switches: [Vec::new(), Vec::new()],
+                },
+                crossings,
+            )
+        } else {
+            let march = if let (Some(crease), RidgeBlend::Fillet(radius)) = (&crease, blend) {
+                crease.march(&context, radius, size, run)?
+            } else {
+                run(&context)?
+            };
+            (march, [Vec::new(), Vec::new()])
         }
     };
     let mut sections = march.sections;
     let mut switches = march.switches;
     let count = sections.len();
-    if ridge.runout {
-        // The ball's contacts close onto the end vertex.
-        let point = topo.vertex(v_end)?.point();
-        let last = &sections[count - 1];
+    // The ball's contacts close onto each run-out vertex: the end one, and
+    // the start one too when the chain runs out at both ends.
+    let mut closures = Vec::with_capacity(2);
+    if ridge.runs_out() {
+        closures.push((count - 1, v_end));
+    }
+    if ridge.runs_out_at_both_ends() {
+        closures.push((0, v_start));
+    }
+    for (at, vertex) in closures {
+        let point = topo.vertex(vertex)?.point();
+        let last = &sections[at];
         let chord_mid = Point3::new(
             f64::midpoint(last.p1.x(), last.p2.x()),
             f64::midpoint(last.p1.y(), last.p2.y()),
             f64::midpoint(last.p1.z(), last.p2.z()),
         );
         let center = point + (last.center - chord_mid);
-        sections[count - 1] = CircSection {
+        sections[at] = CircSection {
             p1: point,
             p2: point,
             center,
@@ -403,6 +578,8 @@ fn blend_one(
     let runs = loop {
         let from_start_only = walked.is_none();
         let runs = match blend {
+            // A band that runs out at both ends is walked throughout.
+            _ if ridge.runs_out_at_both_ends() => Vec::new(),
             RidgeBlend::Fillet(radius) => exact_runs::find(
                 topo,
                 &ridge,
@@ -412,6 +589,7 @@ fn blend_one(
                 radius,
                 touch,
                 from_start_only,
+                oblique_cap.is_some(),
             )?,
             RidgeBlend::Chamfer(_) => Vec::new(),
         };
@@ -433,7 +611,7 @@ fn blend_one(
             for (run, &at) in switches[k].iter().enumerate() {
                 stops.push((at, faces[run]));
             }
-            if !ridge.runout {
+            if !ridge.runs_out() {
                 stops.push((count - 1, faces[faces.len() - 1]));
             }
             for (at, face) in stops {
@@ -493,6 +671,108 @@ fn blend_one(
     };
     let count = sections.len();
     let pieces = band_pieces(&runs, count);
+    // A band that starts on two planes against a planar cap not square to
+    // it (a leaning upright under a level top) runs on and is cut by the
+    // cap's plane: its contacts slide along their rulings onto the cap, and
+    // its start edge is the ellipse the cap cuts from the band's cylinder.
+    // The cut must stay on the faces it trims; otherwise the ridge is left
+    // to the routes it had before this family was recognised.
+    let oblique_start = match &oblique_cap {
+        None => None,
+        Some(cap) => {
+            let cut = match pieces.first() {
+                Some(piece) if piece.start == 0 && piece.end > 0 => piece
+                    .form
+                    .as_ref()
+                    .and_then(|form| form.oblique_cut(cap.plane, &sections[0]))
+                    .map(|cut| (piece.end, cut)),
+                _ => None,
+            };
+            let Some((end, (contacts, ellipse))) = cut else {
+                return Ok(None);
+            };
+            let ends = [sections[end].p1, sections[end].p2];
+            let walls = [ridge.sides[0].faces[0], ridge.sides[1].faces[0]];
+            if !cap.holds_cut(
+                topo,
+                v_start,
+                walls,
+                contacts,
+                ends,
+                sections[0].center,
+                [linear, touch],
+            )? {
+                return Ok(None);
+            }
+            Some((cap.plane, contacts, ellipse))
+        }
+    };
+    if let Some((_, [p1, p2], _)) = &oblique_start {
+        sections[0].p1 = *p1;
+        sections[0].p2 = *p2;
+    }
+    // A walked piece beside an exact run leaves their shared circle along
+    // the run's own tangent (`walked_band`), with contacts of its own; one
+    // with no exact neighbour is built as before, on the band's contact
+    // polylines.
+    //
+    // Its column beside each run is certified against the faces its contact
+    // edges trim there: the face each side is on for the segment leaving the
+    // shared circle, which at a handover is the next face, not the run's
+    // support. The faces are read as the trims below assign them.
+    let trimmed = |k: usize, segment: usize| -> Result<&FaceSurface, BlendError> {
+        let face = switches[k].iter().filter(|&&at| at <= segment).count();
+        let face = *ridge.sides[k]
+            .faces
+            .get(face)
+            .ok_or(BlendError::TrimmingFailure {
+                face: ridge.sides[k].faces[0],
+            })?;
+        Ok(topo.face(face)?.surface())
+    };
+    // The neighbouring runs of each walked piece, start then end, and owned
+    // copies of the faces its joins trim, which outlive the trims below.
+    let neighbours = |index: usize| -> [Option<&exact_runs::RunForm>; 2] {
+        if pieces[index].form.is_some() {
+            return [None, None];
+        }
+        [
+            index.checked_sub(1).and_then(|i| pieces[i].form.as_ref()),
+            pieces.get(index + 1).and_then(|next| next.form.as_ref()),
+        ]
+    };
+    let join_faces = pieces
+        .iter()
+        .enumerate()
+        .map(|(index, piece)| {
+            let mut faces = [None, None];
+            for (end, segment) in [(0, piece.start), (1, piece.end - 1)] {
+                if neighbours(index)[end].is_some() {
+                    faces[end] = Some([trimmed(0, segment)?.clone(), trimmed(1, segment)?.clone()]);
+                }
+            }
+            Ok(faces)
+        })
+        .collect::<Result<Vec<_>, BlendError>>()?;
+    let joins: Vec<[Option<Join<'_>>; 2]> = join_faces
+        .iter()
+        .enumerate()
+        .map(|(index, faces)| {
+            let forms = neighbours(index);
+            [0, 1].map(|end| {
+                let (form, faces) = (forms[end]?, faces[end].as_ref()?);
+                Some(Join {
+                    form,
+                    supports: [&faces[0], &faces[1]],
+                })
+            })
+        })
+        .collect();
+    let mut meeting = pieces
+        .iter()
+        .zip(&joins)
+        .map(|(piece, &meets)| walked_band(&sections[piece.start..=piece.end], meets, linear))
+        .collect::<Result<Vec<_>, BlendError>>()?;
 
     #[allow(clippy::cast_precision_loss)]
     let station = |index: usize| index as f64 / (count - 1) as f64;
@@ -517,10 +797,11 @@ fn blend_one(
     let current = |replacements: &remus_math::det_hash::DetHashMap<FaceId, FaceId>,
                    face: FaceId| replacements.get(&face).copied().unwrap_or(face);
     let pick = |section: &CircSection, k: usize| if k == 0 { section.p1 } else { section.p2 };
-    let piece_of = |from: usize| -> Option<&Piece> {
+    let piece_of = |from: usize| -> Option<(usize, &Piece)> {
         pieces
             .iter()
-            .find(|piece| piece.start <= from && from < piece.end)
+            .enumerate()
+            .find(|(_, piece)| piece.start <= from && from < piece.end)
     };
 
     // Each side's faces, in march order: each run ends where the next one
@@ -576,6 +857,25 @@ fn blend_one(
                 let (Some(from), Some(to)) = (from, to) else {
                     return Err(failure);
                 };
+                // Where the contact crosses the face's own periodic seam,
+                // the seam is split and the contact meets it there.
+                for &at in &crossings[k] {
+                    if first < at && at < last {
+                        let Some(vertex) = trimmer::boundary_vertex_at(
+                            topo,
+                            &mut edit,
+                            face,
+                            &mut wire,
+                            pick(&sections[at], k),
+                            touch,
+                            spine_edges,
+                        )?
+                        else {
+                            return Err(failure);
+                        };
+                        vertices[k].insert(at, vertex);
+                    }
+                }
                 (from, to)
             };
             // A handover's vertex is the one both faces' trims meet at.
@@ -594,21 +894,27 @@ fn blend_one(
                 pieces
                     .iter()
                     .map(|piece| piece.start)
+                    .chain(crossings[k].iter().copied())
                     .filter(|&at| first < at && at < last),
             );
+            stops.compact_sort_unstable();
+            stops.dedup();
             stops.push(last);
-            let mut run_edges = Vec::with_capacity(stops.len() - 1);
+            let mut run_edges: Vec<(usize, usize, EdgeId)> = Vec::with_capacity(stops.len() - 1);
             for pair in stops.windows(2) {
                 let (from, to) = (pair[0], pair[1]);
                 let from_v = vertices[k][&from];
                 let to_v = if to == last {
                     to_vertex
+                } else if let Some(&known) = vertices[k].get(&to) {
+                    known
                 } else {
                     let split = topo.add_vertex(Vertex::new(pick(&sections[to], k), linear));
                     vertices[k].insert(to, split);
                     split
                 };
-                let piece = piece_of(from).ok_or(BlendError::TrimmingFailure { face: original })?;
+                let (index, piece) =
+                    piece_of(from).ok_or(BlendError::TrimmingFailure { face: original })?;
                 let edge = match &piece.form {
                     Some(form) => form.contact_edge(
                         topo,
@@ -617,49 +923,71 @@ fn blend_one(
                         to_v,
                         pick(&sections[usize::midpoint(from, to)], k),
                     )?,
-                    None => add_certified_curve_edge(
-                        topo,
-                        from_v,
-                        to_v,
-                        EdgeCurve::NurbsCurve(contacts[k].clone()),
-                        (station(from), station(to)),
-                    )?,
+                    None => match &meeting[index] {
+                        Some(band) => add_certified_curve_edge(
+                            topo,
+                            from_v,
+                            to_v,
+                            EdgeCurve::NurbsCurve(band.contacts[k].clone()),
+                            (
+                                band.station(from - piece.start),
+                                band.station(to - piece.start),
+                            ),
+                        )?,
+                        None => add_certified_curve_edge(
+                            topo,
+                            from_v,
+                            to_v,
+                            EdgeCurve::NurbsCurve(contacts[k].clone()),
+                            (station(from), station(to)),
+                        )?,
+                    },
                 };
-                run_edges.push(edge);
+                run_edges.push((from, to, edge));
                 segments[k].push((from, to, edge, original));
             }
-            let (Some(from), Some(to)) = (
-                trimmer::vertex_occurrence(
-                    topo,
-                    face,
-                    &wire,
-                    from_vertex,
-                    pick(&sections[first + 1], k),
-                )?,
-                trimmer::vertex_occurrence(
-                    topo,
-                    face,
-                    &wire,
-                    to_vertex,
-                    pick(&sections[last - 1], k),
-                )?,
-            ) else {
-                return Err(failure);
-            };
-            let trimmed = trimmer::cut_face(
-                topo,
-                face,
-                &wire,
-                &[CutPiece {
+            // One cut piece from each boundary vertex the contact meets to
+            // the next: the run's ends, and the seam crossings between them.
+            let mut bounds = vec![first];
+            bounds.extend(
+                crossings[k]
+                    .iter()
+                    .copied()
+                    .filter(|&at| first < at && at < last),
+            );
+            bounds.push(last);
+            let mut cut_pieces = Vec::with_capacity(bounds.len() - 1);
+            for pair in bounds.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                let (Some(from), Some(to)) = (
+                    trimmer::vertex_occurrence(
+                        topo,
+                        face,
+                        &wire,
+                        vertices[k][&a],
+                        pick(&sections[a + 1], k),
+                    )?,
+                    trimmer::vertex_occurrence(
+                        topo,
+                        face,
+                        &wire,
+                        vertices[k][&b],
+                        pick(&sections[b - 1], k),
+                    )?,
+                ) else {
+                    return Err(failure);
+                };
+                cut_pieces.push(CutPiece {
                     from,
                     to,
                     edges: run_edges
                         .iter()
-                        .map(|&edge| OrientedEdge::new(edge, true))
+                        .filter(|&&(from, to, _)| a <= from && to <= b)
+                        .map(|&(_, _, edge)| OrientedEdge::new(edge, true))
                         .collect(),
-                }],
-                spine_edges,
-            )?;
+                });
+            }
+            let trimmed = trimmer::cut_face(topo, face, &wire, &cut_pieces, spine_edges)?;
             replacements.insert(original, trimmed);
             first_vertex.get_or_insert(from_vertex);
             last_vertex = Some(to_vertex);
@@ -671,7 +999,9 @@ fn blend_one(
         };
         side_ends[k] = (first, last);
     }
-    if ridge.runout && side_ends[0].1 != side_ends[1].1 {
+    if (ridge.runs_out() && side_ends[0].1 != side_ends[1].1)
+        || (ridge.runs_out_at_both_ends() && side_ends[0].0 != side_ends[1].0)
+    {
         return Err(BlendError::TrimmingFailure {
             face: ridge.sides[0].faces[ridge.sides[0].faces.len() - 1],
         });
@@ -682,19 +1012,33 @@ fn blend_one(
     let (first_section, last_section) = (&sections[0], &sections[count - 1]);
     let start_tangent = spine.tangent(topo, s_of(0.0))?;
     let end_tangent = spine.tangent(topo, s_of(length))?;
-    let start_edge = end_edge(
-        topo,
-        blend,
-        side_ends[1].0,
-        side_ends[0].0,
-        first_section,
-        start_tangent,
-        spine.evaluate(topo, s_of(0.0))?,
-    )?
-    .ok_or(BlendError::TrimmingFailure {
-        face: ridge.sides[0].faces[0],
-    })?;
-    let end = if ridge.runout {
+    let start_edge = if ridge.runs_out_at_both_ends() {
+        None
+    } else if let Some((_, _, ellipse)) = &oblique_start {
+        Some(oblique_end_edge(
+            topo,
+            side_ends[1].0,
+            side_ends[0].0,
+            ellipse,
+            spine.evaluate(topo, s_of(0.0))?,
+        )?)
+    } else {
+        Some(
+            end_edge(
+                topo,
+                blend,
+                side_ends[1].0,
+                side_ends[0].0,
+                first_section,
+                start_tangent,
+                spine.evaluate(topo, s_of(0.0))?,
+            )?
+            .ok_or(BlendError::TrimmingFailure {
+                face: ridge.sides[0].faces[0],
+            })?,
+        )
+    };
+    let end = if ridge.runs_out() {
         None
     } else {
         Some(
@@ -737,10 +1081,33 @@ fn blend_one(
         circles.insert(at, arc);
     }
 
+    // Each kept column was certified on the section's own contacts; the
+    // circle it meets is now assembled, between the vertices the trims gave
+    // it (`settle_assembled_joins`).
+    let contact_edges = segments.each_ref().map(|side| {
+        side.iter()
+            .map(|&(from, to, edge, _)| (from, to, edge))
+            .collect::<Vec<_>>()
+    });
+    settle_assembled_joins(
+        topo,
+        &pieces,
+        &joins,
+        &mut meeting,
+        &circles,
+        &contact_edges,
+        &sections,
+        &contacts,
+        linear,
+    )?;
+
     // Each piece's loop: along side 0, across the circle it ends on (the end
     // section, none at a run-out), back along side 1, and across the circle
     // it starts from (the start section).
-    let start_forward = topo.edge(start_edge)?.start() == side_ends[1].0;
+    let start_forward = match start_edge {
+        Some(edge) => topo.edge(edge)?.start() == side_ends[1].0,
+        None => false,
+    };
     let mut loops: Vec<Vec<OrientedEdge>> = Vec::with_capacity(pieces.len());
     for piece in &pieces {
         let within = |&&(from, to, ..): &&(usize, usize, EdgeId, FaceId)| {
@@ -773,7 +1140,9 @@ fn blend_one(
                 .map(|&(_, _, edge, _)| OrientedEdge::new(edge, false)),
         );
         if piece.start == 0 {
-            edges.push(OrientedEdge::new(start_edge, start_forward));
+            if let Some(start_edge) = start_edge {
+                edges.push(OrientedEdge::new(start_edge, start_forward));
+            }
         } else {
             let arc = circles[&piece.start];
             edges.push(OrientedEdge::new(
@@ -838,16 +1207,24 @@ fn blend_one(
         let (surface, reversed) = match &piece.form {
             None => {
                 let span = &sections[piece.start..=piece.end];
-                let band = match blend {
-                    RidgeBlend::Fillet(_) => {
+                let band = match (blend, &meeting[index]) {
+                    (RidgeBlend::Fillet(_), Some(band)) => FaceSurface::Nurbs(band.surface.clone()),
+                    (RidgeBlend::Fillet(_), None) => {
                         FaceSurface::Nurbs(approximate_blend_surface_linear_v(span)?)
                     }
-                    RidgeBlend::Chamfer(_) => FaceSurface::Nurbs(ruled_band(span)?),
+                    (RidgeBlend::Chamfer(_), _) => FaceSurface::Nurbs(ruled_band(span)?),
                 };
                 let walked = span.len();
                 let middle = &span[walked / 2];
                 #[allow(clippy::cast_precision_loss)]
-                let (u, v) = (0.5, (walked / 2) as f64 / (walked - 1) as f64);
+                let (u, v) = (
+                    0.5,
+                    meeting[index]
+                        .as_ref()
+                        .map_or((walked / 2) as f64 / (walked - 1) as f64, |band| {
+                            band.station(walked / 2)
+                        }),
+                );
                 let point = band.evaluate(u, v).ok_or_else(trim_failure)?;
                 let ridge_point = spine.evaluate(topo, middle.t * length)?;
                 let toward_ridge = band.normal(u, v).dot(ridge_point - point) > 0.0;
@@ -870,7 +1247,9 @@ fn blend_one(
         if reversed {
             edges = reversed_loop(&edges);
         }
-        if piece.start == 0 {
+        if piece.start == 0
+            && let Some(start_edge) = start_edge
+        {
             start_from = Some(effective_from(topo, &edges, reversed, start_edge)?);
         }
         if piece.end == count - 1
@@ -892,16 +1271,18 @@ fn blend_one(
         face.set_reversed(reversed);
         created.push((topo.add_face(face), supports));
     }
-    let start_from = start_from.ok_or_else(trim_failure)?;
-    let mut ends = vec![(
-        v_start,
-        start_edge,
-        start_from,
-        side_ends[0].0,
-        side_ends[1].0,
-        start_tangent,
-        [ridge.sides[0].faces[0], ridge.sides[1].faces[0]],
-    )];
+    let mut ends = Vec::with_capacity(2);
+    if let Some(start_edge) = start_edge {
+        ends.push((
+            v_start,
+            start_edge,
+            start_from.ok_or_else(trim_failure)?,
+            side_ends[0].0,
+            side_ends[1].0,
+            oblique_start.map_or(start_tangent, |((normal, _), ..)| normal),
+            [ridge.sides[0].faces[0], ridge.sides[1].faces[0]],
+        ));
+    }
     if let (Some(end), Some(end_from)) = (end, end_from) {
         ends.push((
             v_end,
@@ -980,6 +1361,318 @@ fn end_edge(
     }
 }
 
+/// Keep each walked piece's tangent column only where the public G1 query
+/// takes its join for smooth on the circle edge as assembled.
+///
+/// A column is certified ([`walked_band`]) on the section's own contacts,
+/// but the circle is assembled between the vertices the trims gave it,
+/// which at a handover may be a boundary vertex the trimmer reused a short
+/// way off (4e-8 has been seen); the query samples that edge, and its
+/// projection onto the band can then settle elsewhere. So the query's own
+/// test is run again on each assembled circle (`circles`, by the section it
+/// lies on) a column meets ([`join_certificate::assembled_join_is_g1`]), and
+/// a column that fails it is dropped: the piece is built again without it
+/// (its other column certified afresh), and its contact edges (`segments`,
+/// each side's, with the sections they span), already trimmed into their
+/// faces, take the new band's contacts, or the band's own contact polylines
+/// (`contacts`) when no column is left. Either runs through the same section
+/// contacts, so every face using an edge stays bounded by it.
+///
+/// # Errors
+///
+/// A topology lookup or NURBS construction failure, or a new contact curve
+/// that misses its edge's vertices.
+#[allow(clippy::too_many_arguments)]
+fn settle_assembled_joins(
+    topo: &mut Topology,
+    pieces: &[Piece],
+    joins: &[[Option<Join<'_>>; 2]],
+    meeting: &mut [Option<MeetingBand>],
+    circles: &remus_math::det_hash::DetHashMap<usize, EdgeId>,
+    segments: &[Vec<(usize, usize, EdgeId)>; 2],
+    sections: &[CircSection],
+    contacts: &[NurbsCurve; 2],
+    linear: f64,
+) -> Result<(), BlendError> {
+    #[allow(clippy::cast_precision_loss)]
+    let station = |index: usize| index as f64 / (sections.len() - 1) as f64;
+    for (index, piece) in pieces.iter().enumerate() {
+        let mut meets = joins[index];
+        while let Some(band) = &meeting[index] {
+            let surface = FaceSurface::Nurbs(band.surface.clone());
+            let mut refused = false;
+            for (end, at) in [(0, piece.start), (1, piece.end)] {
+                let Some(join) = meets[end] else {
+                    continue;
+                };
+                if !band.carries(end) {
+                    continue;
+                }
+                let circle = *circles.get(&at).ok_or_else(|| BlendError::InvalidInput {
+                    reason: format!("ridge chain: no circle assembled at section {at}"),
+                })?;
+                if !join_certificate::assembled_join_is_g1(
+                    topo,
+                    circle,
+                    &join.form.surface()?,
+                    &surface,
+                )? {
+                    log::debug!(
+                        "ridge chain: the tangent column at end {end} of a walked piece fails the G1 query on its assembled circle; that join keeps its chord"
+                    );
+                    meets[end] = None;
+                    refused = true;
+                }
+            }
+            if !refused {
+                break;
+            }
+            meeting[index] = walked_band(&sections[piece.start..=piece.end], meets, linear)?;
+            for (k, side) in segments.iter().enumerate() {
+                for &(from, to, edge) in side {
+                    if !(piece.start <= from && to <= piece.end) {
+                        continue;
+                    }
+                    let (curve, domain) = match &meeting[index] {
+                        Some(band) => (
+                            band.contacts[k].clone(),
+                            (
+                                band.station(from - piece.start),
+                                band.station(to - piece.start),
+                            ),
+                        ),
+                        None => (contacts[k].clone(), (station(from), station(to))),
+                    };
+                    recurve_certified_edge(topo, edge, EdgeCurve::NurbsCurve(curve), domain)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A walked piece of a fillet band beside an exact run, with a column
+/// inserted next to each circle it shares with one ([`walked_band`]).
+struct MeetingBand {
+    surface: NurbsSurface,
+    /// Side 0's and side 1's contact curves, the surface's boundary rows.
+    contacts: [NurbsCurve; 2],
+    /// Columns inserted after the piece's first section: 0 or 1.
+    lead: usize,
+    /// The piece's sections.
+    sections: usize,
+    /// The surface's columns in all: the sections and those inserted.
+    columns: usize,
+}
+
+impl MeetingBand {
+    /// Whether the band has a column inserted beside its start (`end` 0)
+    /// or its end (`end` 1).
+    fn carries(&self, end: usize) -> bool {
+        if end == 0 {
+            self.lead == 1
+        } else {
+            self.columns - self.sections - self.lead == 1
+        }
+    }
+
+    /// The parameter, on the surface and its contacts, of the piece's
+    /// section `local` (counted from the piece's start).
+    #[allow(clippy::cast_precision_loss)]
+    fn station(&self, local: usize) -> f64 {
+        let column = if local == 0 {
+            0
+        } else if local + 1 == self.sections {
+            self.columns - 1
+        } else {
+            local + self.lead
+        };
+        column as f64 / (self.columns - 1) as f64
+    }
+}
+
+/// The walked surface of a fillet band's piece `span` that meets an exact
+/// run where it starts (`meets[0]`), where it ends (`meets[1]`), or both;
+/// `None` when no end keeps a column.
+///
+/// A walked surface linear between stations leaves the circle it shares
+/// with a run along the chord to the next station, a crease of about half a
+/// station's turn against the run's exact face, which the public G1 query
+/// reads as a sharp edge. Next to each such circle this one has one more
+/// column: the circle's own control column moved a short step along the
+/// run's [`exact_runs::RunForm::march_field`], with the same weights
+/// ([`exact_runs::RunForm::tangent_column`]). The field is affine, so the
+/// moved column is the circle carried along it, and the span between them
+/// leaves every point of the circle along the field there: a tangent of the
+/// exact face across the circle, so the two meet G1. The surface stays
+/// linear in V and its contact rows are polylines (side rows weigh 1), the
+/// contacts the supports are trimmed along. The crease the chord made moves
+/// to the inserted station, inside the walked face.
+///
+/// `tangent_column` sizes the column and turns down what it can judge
+/// cheaply; the authority is [`join_certificate::certify`], run on the band
+/// actually built. A column is kept only when its contact rows are simple
+/// and run on along the run, its new trims lie on the faces they trim, and
+/// the public G1 query's test passes at the shared circle. Where any of
+/// those fails, that join keeps its chord, the crease the band had before
+/// the column, and is not G1: G1 is guaranteed only where certified.
+///
+/// # Errors
+///
+/// Fewer than two sections, or a NURBS construction failure.
+fn walked_band(
+    span: &[CircSection],
+    meets: [Option<Join<'_>>; 2],
+    linear: f64,
+) -> Result<Option<MeetingBand>, BlendError> {
+    let n = span.len();
+    if n < 2 {
+        return Err(BlendError::Math(remus_math::MathError::EmptyInput));
+    }
+    // Each section's control column, start / apex / end, with weights.
+    let columns: Vec<[(Point3, f64); 3]> = span
+        .iter()
+        .map(|section| {
+            let (start, apex, end, weight) = section_arc(section);
+            [(start, 1.0), (apex, weight), (end, 1.0)]
+        })
+        .collect();
+    // The columns carried along each end's run, from the end section toward
+    // its neighbour.
+    let mut carried = [
+        meets[0].and_then(|join| {
+            join.form.tangent_column(
+                &columns[0],
+                span[0].center,
+                &columns[1],
+                span[1].center,
+                linear,
+            )
+        }),
+        meets[1].and_then(|join| {
+            join.form.tangent_column(
+                &columns[n - 1],
+                span[n - 1].center,
+                &columns[n - 2],
+                span[n - 2].center,
+                linear,
+            )
+        }),
+    ];
+    // Build with the columns left, certify each on the band built, and
+    // drop the ones that fail; the band changes with each one dropped, so
+    // the rest are certified again on the new one.
+    loop {
+        let Some(band) = meeting_band(&columns, carried, n)? else {
+            return Ok(None);
+        };
+        let count = band.columns;
+        let inserted: Vec<usize> = [
+            (band.lead == 1).then_some(1),
+            carried[1].is_some().then_some(count - 2),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let ends = [
+            join_certificate::End {
+                join: 0,
+                carried: 1,
+                next: 2,
+                away: 1.0,
+                v: 0.0,
+            },
+            join_certificate::End {
+                join: count - 1,
+                carried: count - 2,
+                next: count - 3,
+                away: -1.0,
+                v: 1.0,
+            },
+        ];
+        let sections = [(&span[0], &span[1]), (&span[n - 1], &span[n - 2])];
+        let mut dropped = false;
+        for end in 0..2 {
+            let (Some(join), Some(_)) = (meets[end], carried[end]) else {
+                continue;
+            };
+            let (section, neighbour) = sections[end];
+            if let Err(failure) = join_certificate::certify(
+                join,
+                ends[end],
+                &band.surface,
+                &inserted,
+                section,
+                neighbour,
+                linear,
+            ) {
+                log::debug!(
+                    "ridge chain: the tangent column at end {end} of a walked piece fails its {failure:?} certificate; that join keeps its chord"
+                );
+                carried[end] = None;
+                dropped = true;
+            }
+        }
+        if !dropped {
+            return Ok(Some(band));
+        }
+    }
+}
+
+/// The band of a walked piece's section `columns` (`sections` of them) with
+/// the `carried` columns inserted beside its ends; `None` when neither end
+/// has one.
+fn meeting_band(
+    columns: &[[(Point3, f64); 3]],
+    carried: [Option<[(Point3, f64); 3]>; 2],
+    sections: usize,
+) -> Result<Option<MeetingBand>, BlendError> {
+    if carried.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    let mut columns = columns.to_vec();
+    let lead = usize::from(carried[0].is_some());
+    if let Some(column) = carried[0] {
+        columns.insert(1, column);
+    }
+    if let Some(column) = carried[1] {
+        let last = columns.len() - 1;
+        columns.insert(last, column);
+    }
+    let count = columns.len();
+    let mut knots = vec![0.0; 2];
+    for i in 1..count - 1 {
+        #[allow(clippy::cast_precision_loss)]
+        knots.push(i as f64 / (count - 1) as f64);
+    }
+    knots.extend([1.0; 2]);
+    let rows: Vec<Vec<Point3>> = (0..3)
+        .map(|row| columns.iter().map(|column| column[row].0).collect())
+        .collect();
+    let weights: Vec<Vec<f64>> = (0..3)
+        .map(|row| columns.iter().map(|column| column[row].1).collect())
+        .collect();
+    let contacts = [
+        NurbsCurve::new(1, knots.clone(), rows[0].clone(), vec![1.0; count])?,
+        NurbsCurve::new(1, knots.clone(), rows[2].clone(), vec![1.0; count])?,
+    ];
+    let surface = NurbsSurface::new(
+        2,
+        1,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        knots,
+        rows,
+        weights,
+    )?;
+    Ok(Some(MeetingBand {
+        surface,
+        contacts,
+        lead,
+        sections,
+        columns: count,
+    }))
+}
+
 /// The ruled surface between the two contacts of every section, linear
 /// between stations.
 fn ruled_band(sections: &[CircSection]) -> Result<NurbsSurface, BlendError> {
@@ -1015,7 +1708,7 @@ fn detect(
     spine: &Spine,
 ) -> Result<Option<Ridge>, BlendError> {
     let edges = spine.edges();
-    if edges.len() < 2 || spine.is_closed() {
+    if edges.is_empty() || spine.is_closed() {
         return Ok(None);
     }
     let mut pairs: Vec<[FaceId; 2]> = Vec::with_capacity(edges.len());
@@ -1072,11 +1765,42 @@ fn detect(
             }
         }
     }
-    // Faces change on both sides. A chain that keeps one face is a rail
-    // chain, or a box edge running over an earlier band, which the cascade
-    // rebuilds exactly.
-    if faces[0].len() < 2 || faces[1].len() < 2 {
-        return Ok(None);
+    // A run-out end: the chain's end faces are tangent there.
+    let (v_start, v_end) = chain_ends(topo, edges)?;
+    let tangent_at = |vertex: VertexId, a: FaceId, b: FaceId| -> Result<bool, BlendError> {
+        let point = topo.vertex(vertex)?.point();
+        Ok(
+            match (
+                outward_normal(topo, a, point),
+                outward_normal(topo, b, point),
+            ) {
+                (Some(na), Some(nb)) => 1.0 - na.dot(nb) < TANGENT_END,
+                _ => false,
+            },
+        )
+    };
+    let start_runs_out = tangent_at(v_start, faces[0][0], faces[1][0])?;
+    let end_runs_out = tangent_at(
+        v_end,
+        faces[0][faces[0].len() - 1],
+        faces[1][faces[1].len() - 1],
+    )?;
+    // Both ends run out (the outer seam of an equal-diameter pipe tee, whose
+    // walls are tangent where the two half-ellipses cross): the band
+    // narrows to nothing at both vertices, so no stripe end, corner or vertex
+    // blend is needed. Only a chain that keeps one face on each side.
+    let both_ends = start_runs_out && end_runs_out;
+    if both_ends {
+        if faces[0].len() != 1 || faces[1].len() != 1 {
+            return Ok(None);
+        }
+    } else {
+        // Faces change on both sides. A chain that keeps one face is a rail
+        // chain, or a box edge running over an earlier band, which the
+        // cascade rebuilds exactly.
+        if edges.len() < 2 || faces[0].len() < 2 || faces[1].len() < 2 {
+            return Ok(None);
+        }
     }
     if !faces[0].iter().all(|face| !faces[1].contains(face)) {
         return Ok(None);
@@ -1106,38 +1830,30 @@ fn detect(
         }
     }
     // A concave chain over earlier bands (a notch edge into a mitred convex
-    // pair) is rebuilt exactly by the cascade; only a convex one is a ridge.
-    let Some(concave @ false) = concave else {
+    // pair) is rebuilt exactly by the cascade; only a convex one is a ridge,
+    // but for the one below. A chain that runs out at both ends has no exact
+    // rebuild, either way.
+    let Some(concave) = concave else {
         return Ok(None);
     };
+    // The one concave ridge that runs out at one end is the room around a
+    // box's rounded corner: a concave upright running onto the crease of two
+    // rounds that hold the air, checked once the sides are known.
+    let concave_crease = concave && !both_ends;
 
-    // A run-out end: the chain's end faces are tangent there. The march
-    // starts from the other end.
-    let (v_start, v_end) = chain_ends(topo, edges)?;
-    let tangent_at = |vertex: VertexId, a: FaceId, b: FaceId| -> Result<bool, BlendError> {
-        let point = topo.vertex(vertex)?.point();
-        Ok(
-            match (
-                outward_normal(topo, a, point),
-                outward_normal(topo, b, point),
-            ) {
-                (Some(na), Some(nb)) => 1.0 - na.dot(nb) < TANGENT_END,
-                _ => false,
-            },
-        )
-    };
-    let start_runs_out = tangent_at(v_start, faces[0][0], faces[1][0])?;
-    let end_runs_out = tangent_at(
-        v_end,
-        faces[0][faces[0].len() - 1],
-        faces[1][faces[1].len() - 1],
-    )?;
-    // It runs out at one end, so it has nowhere else to stop.
-    if start_runs_out == end_runs_out {
+    // Otherwise it runs out at one end, so it has nowhere else to stop; the
+    // march starts from the other end.
+    if !both_ends && start_runs_out == end_runs_out {
         return Ok(None);
     }
-    let reversed = start_runs_out;
-    let runout = start_runs_out || end_runs_out;
+    let reversed = start_runs_out && !both_ends;
+    let run_out = if both_ends {
+        RunOut::AtBothEnds
+    } else if start_runs_out || end_runs_out {
+        RunOut::AtEnd
+    } else {
+        RunOut::Neither
+    };
     if reversed {
         for k in 0..2 {
             faces[k].reverse();
@@ -1163,12 +1879,254 @@ fn detect(
     let [side_a, side_b]: [Side; 2] = sides
         .try_into()
         .map_err(|_| BlendError::TrimmingFailure { face: faces[0][0] })?;
-    Ok(Some(Ridge {
+    let ridge = Ridge {
         sides: [side_a, side_b],
         concave,
         reversed,
-        runout,
+        run_out,
+    };
+    if concave_crease && crossed_crease::locate(topo, adjacency, &ridge, spine)?.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(ridge))
+}
+
+/// The cap a leaning upright's band starts under: a planar face, other
+/// than the sides' first faces, with a straight edge from the march's start
+/// vertex along each side's first face.
+struct StartCap {
+    /// Unit normal and offset of its plane.
+    plane: (Vec3, f64),
+    /// Its straight edge along side 0's first face, then side 1's, each as
+    /// the far end from the start vertex.
+    far: [Point3; 2],
+    /// Its other edges.
+    others: Vec<EdgeId>,
+}
+
+/// The one face, other than the sides' first faces, whose boundary passes
+/// through the march's start vertex `vertex`, when it is a [`StartCap`];
+/// `None` when there is not exactly one such face or it is no cap.
+///
+/// # Errors
+///
+/// Returns a topology lookup's error.
+fn start_cap(
+    topo: &Topology,
+    adjacency: &AdjacencyIndex,
+    ridge: &Ridge,
+    vertex: VertexId,
+    faces: &[FaceId],
+) -> Result<Option<StartCap>, BlendError> {
+    let mut found = None;
+    for &face in faces {
+        if ridge.sides.iter().any(|side| side.faces[0] == face) {
+            continue;
+        }
+        let data = topo.face(face)?;
+        let mut touches = false;
+        for &wire in std::iter::once(&data.outer_wire()).chain(data.inner_wires()) {
+            for oriented in topo.wire(wire)?.edges() {
+                let edge = topo.edge(oriented.edge())?;
+                touches |= edge.start() == vertex || edge.end() == vertex;
+            }
+        }
+        if touches && found.replace(face).is_some() {
+            return Ok(None);
+        }
+    }
+    let Some(face) = found else {
+        return Ok(None);
+    };
+    let data = topo.face(face)?;
+    let FaceSurface::Plane { normal, d } = data.surface() else {
+        return Ok(None);
+    };
+    let Ok(unit) = normal.normalize() else {
+        return Ok(None);
+    };
+    let mut far = [None; 2];
+    let mut others = Vec::new();
+    for &wire in std::iter::once(&data.outer_wire()).chain(data.inner_wires()) {
+        for oriented in topo.wire(wire)?.edges() {
+            let id = oriented.edge();
+            let edge = topo.edge(id)?;
+            let other = if edge.start() == vertex {
+                edge.end()
+            } else if edge.end() == vertex {
+                edge.start()
+            } else {
+                others.push(id);
+                continue;
+            };
+            let along: Vec<usize> = (0..2)
+                .filter(|&k| {
+                    adjacency
+                        .faces_for_edge(id)
+                        .contains(&ridge.sides[k].faces[0])
+                })
+                .collect();
+            let &[k] = along.as_slice() else {
+                return Ok(None);
+            };
+            if !matches!(edge.curve(), EdgeCurve::Line)
+                || far[k].replace(topo.vertex(other)?.point()).is_some()
+            {
+                return Ok(None);
+            }
+        }
+    }
+    let [Some(far0), Some(far1)] = far else {
+        return Ok(None);
+    };
+    Ok(Some(StartCap {
+        plane: (unit, d / normal.length()),
+        far: [far0, far1],
+        others,
     }))
+}
+
+impl StartCap {
+    /// Whether a band cut by this cap stays on the faces it trims: each
+    /// contact `contacts[k]` lies strictly inside the cap's straight edge
+    /// along side `k` (from `vertex`), and before the run's end contact
+    /// `ends[k]` along the march (from the start section's centre `centre`
+    /// toward theirs); the straight contact between them crosses no edge of
+    /// side `k`'s wall `walls[k]` (it is read `margin` in from both ends,
+    /// where it meets the cap's edge and its handover); and no other edge of
+    /// the cap comes near the triangle of `vertex` and the two contacts,
+    /// which holds the cut's arc. Every clearance must pass `linear`; a
+    /// curved edge is read by a certified box.
+    ///
+    /// # Errors
+    ///
+    /// Returns a topology lookup's error.
+    #[allow(clippy::too_many_arguments)]
+    fn holds_cut(
+        &self,
+        topo: &Topology,
+        vertex: VertexId,
+        walls: [FaceId; 2],
+        contacts: [Point3; 2],
+        ends: [Point3; 2],
+        centre: Point3,
+        [linear, margin]: [f64; 2],
+    ) -> Result<bool, BlendError> {
+        let corner = topo.vertex(vertex)?.point();
+        let ends_centre = Point3::new(
+            f64::midpoint(ends[0].x(), ends[1].x()),
+            f64::midpoint(ends[0].y(), ends[1].y()),
+            f64::midpoint(ends[0].z(), ends[1].z()),
+        );
+        let Ok(onward) = (ends_centre - centre).normalize() else {
+            return Ok(false);
+        };
+        for k in 0..2 {
+            let run = self.far[k] - corner;
+            let length = run.length();
+            let offset = contacts[k] - corner;
+            let along = offset.dot(run) / length;
+            let off_line = (offset - run * (along / length)).length();
+            if off_line > linear
+                || along <= linear
+                || along >= length - linear
+                || (ends[k] - contacts[k]).dot(onward) <= linear
+            {
+                return Ok(false);
+            }
+        }
+        // The contacts run straight down each wall to the run's end.
+        for k in 0..2 {
+            let run = ends[k] - contacts[k];
+            let length = run.length();
+            if length <= 2.0 * margin {
+                return Ok(false);
+            }
+            let inset = run * (margin / length);
+            let (from, to) = (contacts[k] + inset, ends[k] - inset);
+            let data = topo.face(walls[k])?;
+            for &wire in std::iter::once(&data.outer_wire()).chain(data.inner_wires()) {
+                for oriented in topo.wire(wire)?.edges() {
+                    if !Self::clear_of(topo, oriented.edge(), &[from, to], linear)? {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        for &edge in &self.others {
+            if !Self::clear_of(topo, edge, &[corner, contacts[0], contacts[1]], linear)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether `edge` stays more than `linear` from the segment or triangle
+    /// with corners `points`: a straight edge from a segment by their exact
+    /// distance, anything else by a certified box.
+    ///
+    /// # Errors
+    ///
+    /// Returns a topology lookup's error.
+    fn clear_of(
+        topo: &Topology,
+        edge: EdgeId,
+        points: &[Point3],
+        linear: f64,
+    ) -> Result<bool, BlendError> {
+        let data = topo.edge(edge)?;
+        if let (EdgeCurve::Line, &[a, b]) = (data.curve(), points) {
+            let (distance, _, _) = remus_geometry::extrema::segment_segment_distance(
+                a,
+                b,
+                topo.vertex(data.start())?.point(),
+                topo.vertex(data.end())?.point(),
+            );
+            return Ok(distance > linear);
+        }
+        let region = remus_math::aabb::Aabb3::from_points(points.iter().copied()).expanded(linear);
+        let bound = crate::chamfer_clearance::edge_bound(topo, edge)?;
+        Ok(bound.is_prunable() && !bound.aabb().expanded(linear).intersects(region))
+    }
+}
+
+/// The start edge of a band cut by an oblique cap: the arc of `ellipse`
+/// from `from` to `to` that passes nearer `corner`, the sharp edge's end.
+///
+/// # Errors
+///
+/// Returns a topology lookup's error, or a curve edge that misses its
+/// vertices.
+fn oblique_end_edge(
+    topo: &mut Topology,
+    from: VertexId,
+    to: VertexId,
+    ellipse: &remus_math::curves::Ellipse3D,
+    corner: Point3,
+) -> Result<EdgeId, BlendError> {
+    use std::f64::consts::TAU;
+    let start = ellipse.project(topo.vertex(from)?.point());
+    let turn = (ellipse.project(topo.vertex(to)?.point()) - start).rem_euclid(TAU);
+    let miss = |delta: f64| (ellipse.evaluate(start + 0.5 * delta) - corner).length();
+    if miss(turn) <= miss(turn - TAU) {
+        return add_certified_curve_edge(
+            topo,
+            from,
+            to,
+            EdgeCurve::Ellipse(ellipse.clone()),
+            (start, start + turn),
+        );
+    }
+    // The arc runs against the ellipse's sense: trace the ellipse the other
+    // way round, so the trim ascends.
+    let reversed = ellipse.reversed();
+    add_certified_curve_edge(
+        topo,
+        from,
+        to,
+        EdgeCurve::Ellipse(reversed),
+        (-start, TAU - turn - start),
+    )
 }
 
 /// The nearest point of `face`'s outer boundary to `point`, when it lies
@@ -1204,7 +2162,249 @@ fn outward_normal(topo: &Topology, face: FaceId, point: Point3) -> Option<Vec3> 
         .ok()
 }
 
+/// Where each side's contact crosses a periodic seam of its face that comes
+/// down to a vertex inside the chain (a cylinder wall's seam ruling standing
+/// on the seam it blends), for a band that runs out at both ends: a section
+/// is solved on each such seam and put in `sections`, its contact on the
+/// seam, and the indices of those sections are returned per side.
+///
+/// The face is then cut in two pieces either side of the seam, which the
+/// contact meets at the vertex the seam is split at.
+///
+/// # Errors
+///
+/// [`BlendError::TrimmingFailure`] when such a seam is not crossed exactly
+/// once, a walking failure when its section does not solve, or a topology
+/// lookup failure.
+fn seam_crossings(
+    context: &MarchContext<'_>,
+    func: &dyn BlendFunction,
+    sections: &mut Vec<CircSection>,
+) -> Result<[Vec<usize>; 2], BlendError> {
+    let func = &DynBlend(func);
+    let MarchContext {
+        topo,
+        spine,
+        sides,
+        config,
+        ..
+    } = *context;
+    let walker = Walker::new(func, sides[0][0], sides[1][0], spine, topo, config);
+    seam_crossings_with(
+        context,
+        &|s, guess| walker.solve_section(s, guess),
+        sections,
+    )
+}
+
+/// [`seam_crossings`] with a section at a spine station solved by `solve`
+/// from an optional seed, built once for every blend function.
+fn seam_crossings_with(
+    context: &MarchContext<'_>,
+    solve: &dyn Fn(f64, Option<BlendParams>) -> Option<(BlendParams, CircSection)>,
+    sections: &mut Vec<CircSection>,
+) -> Result<[Vec<usize>; 2], BlendError> {
+    let MarchContext {
+        topo,
+        ridge,
+        spine,
+        config,
+        ..
+    } = *context;
+    let edges = spine.edges();
+    let length = spine.length();
+    let mut interior = Vec::with_capacity(edges.len().saturating_sub(1));
+    for pair in edges.windows(2) {
+        interior.push(shared_vertex(topo, pair[0], pair[1])?);
+    }
+    let pick = |section: &CircSection, k: usize| if k == 0 { section.p1 } else { section.p2 };
+    let params_of = |section: &CircSection| BlendParams {
+        u1: section.uv1.0,
+        v1: section.uv1.1,
+        u2: section.uv2.0,
+        v2: section.uv2.1,
+    };
+    let resolution = 1e-13 * length.max(1.0);
+    let mut crossings: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+    for k in 0..2 {
+        let face = ridge.sides[k].faces[0];
+        let failure = || BlendError::TrimmingFailure { face };
+        let uses = topo.wire(topo.face(face)?.outer_wire())?.edges().to_vec();
+        let mut seams: Vec<OrientedEdge> = Vec::new();
+        for oriented in &uses {
+            let edge = oriented.edge();
+            if edges.contains(&edge)
+                || seams.iter().any(|seam| seam.edge() == edge)
+                || uses.iter().filter(|other| other.edge() == edge).count() != 2
+            {
+                continue;
+            }
+            let data = topo.edge(edge)?;
+            if interior.contains(&data.start()) || interior.contains(&data.end()) {
+                seams.push(*oriented);
+            }
+        }
+        for seam in seams {
+            let seam = SupportSeam {
+                next: face,
+                edge: seam,
+            };
+            let offset = |section: &CircSection| -> Result<f64, BlendError> {
+                seam_offset(topo, &seam, pick(section, k))?
+                    .ok_or(BlendError::TrimmingFailure { face })
+            };
+            let distance = |section: &CircSection| -> Result<f64, BlendError> {
+                Ok(trimmer::closest_on_oriented_edge(topo, seam.edge, pick(section, k))?.2)
+            };
+            // The bracket the contact crosses the seam in: the sign change
+            // nearest the seam (away from it the seam's frame says nothing).
+            let mut bracket: Option<(usize, f64)> = None;
+            for i in 0..sections.len() - 1 {
+                let (a, b) = (offset(&sections[i])?, offset(&sections[i + 1])?);
+                if (a < 0.0) == (b < 0.0) {
+                    continue;
+                }
+                let near = distance(&sections[i])? + distance(&sections[i + 1])?;
+                if bracket.is_none_or(|(_, best)| near < best) {
+                    bracket = Some((i, near));
+                }
+            }
+            let Some((i, _)) = bracket else {
+                return Err(failure());
+            };
+            // A walked section whose contact already lies on the seam (within
+            // the walk's own tolerance) is the crossing: the contact is split
+            // there. Bisecting would only find that section again, and a copy
+            // inserted beside it is a zero-length span of the contacts and a
+            // zero-width strip of the band, whose duplicated samples fold the
+            // face's mesh. A symmetric part's middle section lies on a seam
+            // through its plane of symmetry (an equal tee's branch ruling).
+            let inner = 1..sections.len() - 1;
+            let mut on_seam: Option<(usize, f64)> = None;
+            for j in [i, i + 1] {
+                if !inner.contains(&j) {
+                    continue;
+                }
+                let gap = distance(&sections[j])?;
+                if gap <= config.tol_3d && on_seam.is_none_or(|(_, best)| gap < best) {
+                    on_seam = Some((j, gap));
+                }
+            }
+            if let Some((at, _)) = on_seam {
+                let (_, foot, _) =
+                    trimmer::closest_on_oriented_edge(topo, seam.edge, pick(&sections[at], k))?;
+                if k == 0 {
+                    sections[at].p1 = foot;
+                } else {
+                    sections[at].p2 = foot;
+                }
+                if !crossings[k].contains(&at) {
+                    crossings[k].push(at);
+                }
+                continue;
+            }
+            let mut low = (sections[i].t * length, sections[i].clone());
+            let mut high = sections[i + 1].t * length;
+            let below = offset(&low.1)? < 0.0;
+            let mut found = None;
+            for _ in 0..BISECTIONS {
+                let mid = f64::midpoint(low.0, high);
+                let (_, section) = solve(mid, Some(params_of(&low.1)))
+                    .or_else(|| solve(mid, None))
+                    .ok_or(BlendError::WalkingFailure {
+                        edge: edges[0],
+                        t: mid / length,
+                        residual: f64::NAN,
+                    })?;
+                let value = offset(&section)?;
+                let done = value == 0.0 || high - low.0 <= resolution;
+                if (value < 0.0) == below {
+                    low = (mid, section.clone());
+                } else {
+                    high = mid;
+                }
+                found = Some(section);
+                if done {
+                    break;
+                }
+            }
+            let mut section = found.ok_or_else(failure)?;
+            // On the seam itself, so the vertex the seam is split at is the
+            // contact's.
+            let (_, foot, _) =
+                trimmer::closest_on_oriented_edge(topo, seam.edge, pick(&section, k))?;
+            if k == 0 {
+                section.p1 = foot;
+            } else {
+                section.p2 = foot;
+            }
+            let at = i + 1;
+            sections.insert(at, section);
+            for list in &mut crossings {
+                for index in list.iter_mut() {
+                    if *index >= at {
+                        *index += 1;
+                    }
+                }
+            }
+            crossings[k].push(at);
+        }
+    }
+    for list in &mut crossings {
+        list.compact_sort_unstable();
+    }
+    Ok(crossings)
+}
+
+/// A blend function behind a pointer, which the march and the seam search
+/// hand their walkers.
+///
+/// Both are large and walk three blend kinds (the section-plane and rolling
+/// ball fillets and the ball-chord chamfer); through this one type they, and
+/// the walker they drive, are compiled once for all of them instead of once
+/// per kind, which keeps the browser kernel's code small. The functions'
+/// arithmetic is unchanged: each call is forwarded as is, and every one of
+/// them already reaches its supports through `dyn` surfaces.
+struct DynBlend<'a>(&'a dyn BlendFunction);
+
+impl BlendFunction for DynBlend<'_> {
+    fn validate_context(&self, ctx: &BlendContext) -> Result<(), BlendError> {
+        self.0.validate_context(ctx)
+    }
+
+    fn value(
+        &self,
+        surf1: &dyn ParametricSurface,
+        surf2: &dyn ParametricSurface,
+        params: &BlendParams,
+        ctx: &BlendContext,
+    ) -> [f64; 4] {
+        self.0.value(surf1, surf2, params, ctx)
+    }
+
+    fn jacobian(
+        &self,
+        surf1: &dyn ParametricSurface,
+        surf2: &dyn ParametricSurface,
+        params: &BlendParams,
+        ctx: &BlendContext,
+    ) -> [[f64; 4]; 4] {
+        self.0.jacobian(surf1, surf2, params, ctx)
+    }
+
+    fn section(
+        &self,
+        surf1: &dyn ParametricSurface,
+        surf2: &dyn ParametricSurface,
+        params: &BlendParams,
+        ctx: &BlendContext,
+    ) -> CircSection {
+        self.0.section(surf1, surf2, params, ctx)
+    }
+}
+
 /// What the march needs besides the blend function.
+#[derive(Clone, Copy)]
 struct MarchContext<'a> {
     topo: &'a Topology,
     ridge: &'a Ridge,
@@ -1214,16 +2414,20 @@ struct MarchContext<'a> {
     config: WalkerConfig,
     /// Spine parameter of a distance along the march.
     s_of: &'a dyn Fn(f64) -> f64,
+    /// Distance the march covers: the spine's length, or the part of it on
+    /// one side of the middle for a chain that runs out at both ends.
+    span: f64,
 }
 
 /// Walk the ball from the march's start to its end, handing each side over
 /// to its next face where the contact crosses onto it.
 #[allow(clippy::too_many_lines)]
-fn march<F: BlendFunction>(
+fn march(
     context: &MarchContext<'_>,
-    func: &F,
+    func: &dyn BlendFunction,
     size: f64,
 ) -> Result<March, BlendError> {
+    let func = &DynBlend(func);
     let MarchContext {
         topo,
         ridge,
@@ -1231,6 +2435,7 @@ fn march<F: BlendFunction>(
         sides,
         config,
         s_of,
+        span,
     } = *context;
     let length = spine.length();
     let report_edge = spine.edges()[0];
@@ -1293,8 +2498,8 @@ fn march<F: BlendFunction>(
     let mut ran_out = false;
 
     #[allow(clippy::while_float)]
-    while length - d > min_step {
-        let next_d = (d + step).min(length);
+    while span - d > min_step {
+        let next_d = (d + step).min(span);
         let guess = previous.map_or(params, |(previous_d, previous_params)| {
             let ratio = (next_d - d) / (d - previous_d);
             BlendParams {
@@ -1306,12 +2511,12 @@ fn march<F: BlendFunction>(
         });
         let solved = solve(index, next_d, guess).filter(|(_, next)| {
             // Past the run-out the system has no ball on the right side.
-            !ridge.runout || width(next) <= 2.0 * width(&current) + runout_width
+            !ridge.runs_out() || width(next) <= 2.0 * width(&current) + runout_width
         });
         let Some((next_params, next)) = solved else {
             step *= 0.5;
             if step < min_step {
-                if ridge.runout && width(&current) <= runout_width {
+                if ridge.runs_out() && width(&current) <= runout_width {
                     ran_out = true;
                     break;
                 }
@@ -1431,20 +2636,20 @@ fn march<F: BlendFunction>(
         d = next_d;
         current = next;
         step = (step * 1.5).min(max_step);
-        if ridge.runout && width(&current) <= runout_width {
+        if ridge.runs_out() && width(&current) <= runout_width {
             ran_out = true;
             break;
         }
     }
-    if ridge.runout {
+    if ridge.runs_out() {
         if !ran_out && width(&current) > runout_width {
-            return Err(failure(length));
+            return Err(failure(span));
         }
         // The run-out section, which the caller closes onto the end vertex:
         // the last walked one when the march reached the vertex, else one
         // more beyond it (a repeated section would leave the band a span of
         // zero length).
-        if length - d > min_step {
+        if span - d > min_step {
             march.sections.push(current);
         }
     }
@@ -1462,4 +2667,130 @@ fn march<F: BlendFunction>(
         }
     }
     Ok(march)
+}
+
+#[cfg(test)]
+mod start_cap_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// A unit-normal cap in `z = 0` with straight edges from the origin
+    /// along x (side 0) and y (side 1), `length` long, two walls through
+    /// those edges (`y = 0` and `x = 0`, each a quad from the cap down to
+    /// `z = −10`), and an extra cap edge from `extra` when given.
+    fn cap(
+        topo: &mut Topology,
+        length: f64,
+        extra: Option<[Point3; 2]>,
+    ) -> (StartCap, VertexId, [FaceId; 2]) {
+        let point = |x: f64, y: f64, z: f64| Point3::new(x, y, z);
+        let corner = topo.add_vertex(Vertex::new(point(0.0, 0.0, 0.0), 1e-7));
+        let mut others = Vec::new();
+        if let Some([a, b]) = extra {
+            let a = topo.add_vertex(Vertex::new(a, 1e-7));
+            let b = topo.add_vertex(Vertex::new(b, 1e-7));
+            others.push(topo.add_edge(Edge::new(a, b, EdgeCurve::Line)));
+        }
+        let mut walls = Vec::new();
+        for along in [point(length, 0.0, 0.0), point(0.0, length, 0.0)] {
+            let below = |p: Point3| point(p.x(), p.y(), -10.0);
+            let quad = [
+                corner,
+                topo.add_vertex(Vertex::new(along, 1e-7)),
+                topo.add_vertex(Vertex::new(below(along), 1e-7)),
+                topo.add_vertex(Vertex::new(below(point(0.0, 0.0, 0.0)), 1e-7)),
+            ];
+            let edges = (0..4)
+                .map(|i| {
+                    let edge = Edge::new(quad[i], quad[(i + 1) % 4], EdgeCurve::Line);
+                    OrientedEdge::new(topo.add_edge(edge), true)
+                })
+                .collect();
+            let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+            let normal = if along.x() > 0.0 {
+                Vec3::new(0.0, 1.0, 0.0)
+            } else {
+                Vec3::new(1.0, 0.0, 0.0)
+            };
+            let surface = FaceSurface::Plane { normal, d: 0.0 };
+            walls.push(topo.add_face(Face::new(wire, Vec::new(), surface)));
+        }
+        let start = StartCap {
+            plane: (Vec3::new(0.0, 0.0, 1.0), 0.0),
+            far: [point(length, 0.0, 0.0), point(0.0, length, 0.0)],
+            others,
+        };
+        (start, corner, [walls[0], walls[1]])
+    }
+
+    /// Whether the cut whose contacts lie at `a` along x and `b` along y
+    /// holds, the run ending 5 down from each contact.
+    fn holds(topo: &Topology, cap: &(StartCap, VertexId, [FaceId; 2]), a: f64, b: f64) -> bool {
+        holds_to(topo, cap, [a, b], [5.0, 0.0])
+    }
+
+    /// [`holds`] with the run ending `drop` down from each contact, and the
+    /// march starting from a section centred `rise` over the cap.
+    fn holds_to(
+        topo: &Topology,
+        (start, corner, walls): &(StartCap, VertexId, [FaceId; 2]),
+        [a, b]: [f64; 2],
+        [drop, rise]: [f64; 2],
+    ) -> bool {
+        let contacts = [Point3::new(a, 0.0, 0.0), Point3::new(0.0, b, 0.0)];
+        let ends = contacts.map(|c| Point3::new(c.x(), c.y(), -drop));
+        let centre = Point3::new(a, b, rise);
+        start
+            .holds_cut(topo, *corner, *walls, contacts, ends, centre, [1e-7, 1e-5])
+            .unwrap()
+    }
+
+    #[test]
+    fn a_cut_holds_only_inside_the_caps_finite_edges() {
+        let mut topo = Topology::new();
+        let short = cap(&mut topo, 3.0, None);
+        assert!(holds(&topo, &short, 1.0, 1.2));
+        // A steep cap slides a contact ten past its three-unit edge, or back
+        // past the corner: the cut would leave the cap.
+        assert!(!holds(&topo, &short, 10.0, 1.2));
+        assert!(!holds(&topo, &short, 1.0, 3.0));
+        assert!(!holds(&topo, &short, -0.1, 1.2));
+        // A contact off the edge's line is off the cap.
+        let (start, corner, walls) = &short;
+        let contacts = [Point3::new(1.0, 0.0, 1e-3), Point3::new(0.0, 1.0, 0.0)];
+        let ends = contacts.map(|c| Point3::new(c.x(), c.y(), -5.0));
+        let centre = Point3::new(1.0, 1.0, 0.0);
+        assert!(
+            !start
+                .holds_cut(&topo, *corner, *walls, contacts, ends, centre, [1e-7, 1e-5])
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn a_cut_holds_only_before_the_runs_end() {
+        let mut topo = Topology::new();
+        let short = cap(&mut topo, 3.0, None);
+        assert!(holds_to(&topo, &short, [1.0, 1.0], [5.0, 0.0]));
+        // The march runs down from a section above the cap, which its
+        // contacts slide down onto, past where the run ends: the contacts
+        // would turn back.
+        assert!(!holds_to(&topo, &short, [1.0, 1.0], [-5.0, 10.0]));
+        // Or ends past its wall's lower edge, which its contact would cross.
+        assert!(!holds_to(&topo, &short, [1.0, 1.0], [12.0, 0.0]));
+    }
+
+    #[test]
+    fn a_cut_holds_only_clear_of_the_caps_other_edges() {
+        let mut topo = Topology::new();
+        // An edge of the cap (a hole's) crossing the corner's triangle.
+        let crossing = [Point3::new(0.2, 0.2, 0.0), Point3::new(0.4, 0.2, 0.0)];
+        let holed = cap(&mut topo, 3.0, Some(crossing));
+        assert!(!holds(&topo, &holed, 1.0, 1.0));
+        // One clear of it.
+        let clear = [Point3::new(2.0, 2.0, 0.0), Point3::new(2.5, 2.0, 0.0)];
+        let holed = cap(&mut topo, 3.0, Some(clear));
+        assert!(holds(&topo, &holed, 1.0, 1.0));
+    }
 }

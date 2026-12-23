@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Cutting ONE mitsukude lattice panel out of a 2x2x6 bin body must stay
 //! analytic and watertight. Today the raw GFA cut succeeds in ~200 ms with
 //! every cone and cylinder preserved but leaves 8 free edges, so the ops

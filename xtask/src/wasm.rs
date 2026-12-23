@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 use anyhow::{Context, Result, anyhow, bail};
 use std::fs;
 use std::io::Write;
@@ -9,6 +10,7 @@ use std::process::Command;
 const WASM_BINDGEN_VERSION: &str = "0.2.126";
 
 /// Attribution and license text included in every distributable npm package.
+const THIRD_PARTY: &str = "THIRD-PARTY-NOTICES.txt";
 const PACKAGE_METADATA_FILES: [&str; 2] = ["LICENSE-APACHE", "NOTICE"];
 
 /// Smallest plausible `.wasm` (bytes): anything smaller is a truncated or
@@ -299,12 +301,39 @@ pub fn build_both_targets(spec: &PackageSpec, simd: bool) -> Result<()> {
 }
 
 /// Merge nodejs target into bundler package with proper package.json exports.
-pub fn merge_packages(spec: &PackageSpec) -> Result<()> {
+pub fn merge_packages(spec: &PackageSpec, notices: &[u8]) -> Result<()> {
     let root = project_root()?;
     let pkg = spec.pkg_dir()?;
     merge_at(&pkg, &spec.pkg_node_dir()?, spec)?;
     append_class_aliases(&pkg, spec)?;
-    copy_package_metadata(&root, &pkg)
+    copy_package_metadata(&root, &pkg)?;
+    fs::write(pkg.join(THIRD_PARTY), notices).context("writing WASM dependency notices")
+}
+
+/// Use the same locked dependency inventory for Git, candidate and registry packages.
+pub fn dependency_notices(spec: &PackageSpec) -> Result<Vec<u8>> {
+    let mut cmd = Command::new("python3");
+    cmd.current_dir(project_root()?)
+        .args(["scripts/wasm_notices.py", spec.name]);
+    if spec.name == KERNEL.name && spec.cargo_args.is_empty() {
+        cmd.arg("--kernel-io");
+    }
+    let output = cmd.output().context("generating WASM dependency notices")?;
+    if !output.status.success() || output.stdout.is_empty() {
+        bail!(
+            "WASM notice generation failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(output.stdout)
+}
+
+fn check_dependency_notices(pkg: &Path, expected: &[u8]) -> Result<()> {
+    let actual = fs::read(pkg.join(THIRD_PARTY)).context("reading WASM dependency notices")?;
+    if actual != expected {
+        bail!("{THIRD_PARTY} differs from the locked WASM dependency notices");
+    }
+    Ok(())
 }
 
 /// The text that exports `alias` as a deprecated name of `spec.class`, per
@@ -353,9 +382,13 @@ fn append_class_aliases(pkg: &Path, spec: &PackageSpec) -> Result<()> {
 }
 
 fn copy_package_metadata(root: &Path, pkg: &Path) -> Result<()> {
-    let stale_mit_license = pkg.join("LICENSE-MIT");
-    if stale_mit_license.exists() {
-        fs::remove_file(&stale_mit_license).context("removing stale MIT package license")?;
+    // wasm-pack copies Cargo's workspace README. npm implicitly packs it even
+    // when unlisted, breaking the Git consumer's explicit file inventory.
+    for name in ["LICENSE-MIT", "README.md"] {
+        let path = pkg.join(name);
+        if path.exists() {
+            fs::remove_file(&path).with_context(|| format!("removing {name} from WASM package"))?;
+        }
     }
     for name in PACKAGE_METADATA_FILES {
         fs::copy(root.join(name), pkg.join(name))
@@ -442,11 +475,11 @@ fn patch_package_json(pkg_json: &mut serde_json::Value, spec: &PackageSpec) -> R
             .as_array_mut()
             .context("package.json files is not an array")?;
 
-        files.retain(|entry| entry.as_str() != Some("LICENSE-MIT"));
+        files.retain(|entry| !matches!(entry.as_str(), Some("LICENSE-MIT" | "README.md")));
 
         // Keep a clean package identical to an incremental build, where
         // wasm-pack may already include the previously copied metadata.
-        for entry in ["LICENSE-APACHE", "NOTICE", node_entry.as_str()] {
+        for entry in ["LICENSE-APACHE", "NOTICE", THIRD_PARTY, node_entry.as_str()] {
             let entry = serde_json::json!(entry);
             if !files.contains(&entry) {
                 files.push(entry);
@@ -470,12 +503,12 @@ fn patch_package_json(pkg_json: &mut serde_json::Value, spec: &PackageSpec) -> R
 }
 
 /// Validate the output package meets all quality criteria.
-pub fn validate_output(spec: &PackageSpec) -> Result<()> {
-    validate_at(&spec.pkg_dir()?, spec)
+pub fn validate_output(spec: &PackageSpec, notices: &[u8]) -> Result<()> {
+    validate_at(&spec.pkg_dir()?, spec, notices)
 }
 
 /// Core validation logic, parameterised on the package directory for testability.
-fn validate_at(pkg: &Path, spec: &PackageSpec) -> Result<()> {
+fn validate_at(pkg: &Path, spec: &PackageSpec, notices: &[u8]) -> Result<()> {
     println!("\nValidating {} output...", spec.name);
 
     let mut errors = Vec::new();
@@ -503,6 +536,10 @@ fn validate_at(pkg: &Path, spec: &PackageSpec) -> Result<()> {
         errors.push("stale LICENSE-MIT present in Apache-only package".into());
     }
     validate_package_metadata(&project_root()?, pkg, &mut errors);
+
+    if let Err(error) = check_dependency_notices(pkg, notices) {
+        errors.push(error.to_string());
+    }
 
     // 2. WASM binary size
     let wasm_path = pkg.join(format!("{stem}_bg.wasm"));
@@ -805,7 +842,7 @@ fn validate_package_json(
     }
 
     if let Some(files) = pkg_json.get("files").and_then(|v| v.as_array()) {
-        for required in [node_entry.as_str(), "LICENSE-APACHE", "NOTICE"] {
+        for required in [node_entry.as_str(), "LICENSE-APACHE", "NOTICE", THIRD_PARTY] {
             if !files.iter().any(|v| v.as_str() == Some(required)) {
                 errors.push(format!("files array missing '{required}'"));
             } else {
@@ -901,45 +938,26 @@ pub fn run_package_tests(simd: bool) -> Result<()> {
     }
 }
 
-/// Publish the kernel WASM package to npm.
-pub fn publish(dry_run: bool) -> Result<()> {
-    let pkg = KERNEL.pkg_dir()?;
-
-    let tag_name =
-        std::env::var("TAG_NAME").context("TAG_NAME env var not set — required for publish")?;
-    let tag_version = tag_name.strip_prefix('v').unwrap_or(&tag_name);
-
-    let pkg_json: serde_json::Value = serde_json::from_str(
-        &fs::read_to_string(pkg.join("package.json"))
-            .context("reading package.json for version check")?,
-    )?;
-    let pkg_version = pkg_json
-        .get("version")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-
-    if pkg_version != tag_version {
-        bail!("Version mismatch: package.json={pkg_version}, tag={tag_version}");
+/// The release workflow alone can write to the registries. Keep the local
+/// dry run on exactly the same pack and consumer path.
+pub fn check_release_tag() -> Result<String> {
+    let tag = std::env::var("TAG_NAME").context("TAG_NAME must be set for the release dry run")?;
+    let manifest = fs::read_to_string(project_root()?.join(KERNEL.crate_dir).join("Cargo.toml"))?;
+    let version = manifest_version(&manifest).context("missing kernel version")?;
+    if tag != format!("v{version}") {
+        bail!("Expected TAG_NAME=v{version}, got {tag}");
     }
+    Ok(tag)
+}
 
-    println!("\nPublishing remus-wasm@{pkg_version}...");
-
-    let mut cmd = Command::new("npm");
-    cmd.args(["publish", "--provenance", "--access", "public"]);
-    if dry_run {
-        cmd.arg("--dry-run");
-    }
-    cmd.current_dir(&pkg);
-
-    run_cmd(&mut cmd).context("npm publish failed")?;
-
-    if dry_run {
-        println!("  Dry run complete (nothing published)");
-    } else {
-        println!("  Published remus-wasm@{pkg_version}");
-    }
-
-    Ok(())
+pub fn pack_release(tag: &str) -> Result<()> {
+    let root = project_root()?;
+    run_cmd(
+        Command::new("node")
+            .current_dir(&root)
+            .arg("scripts/pack-wasm-release.mjs")
+            .arg(tag),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1086,15 +1104,15 @@ mod tests {
         );
         assert!(findings.warnings.is_empty() && findings.failures.is_empty());
 
-        // Over the raw hard limit (16 MiB): exit status 1 still yields the
+        // Over the raw hard limit (24 MiB): exit status 1 still yields the
         // report.
-        let over = 16 * 1024 * 1024 + 1;
+        let over = 24 * 1024 * 1024 + 1;
         bytes.resize(over, 0);
         fs::write(&wasm, &bytes).unwrap();
         let findings = size_policy_findings(&run_size_policy(&wasm).unwrap()).unwrap();
         assert_eq!(findings.failures.len(), 1);
         assert!(findings.failures[0].starts_with(&format!(
-            "kernel-raw-hard: raw bytes {over} (budget 16777216)"
+            "kernel-raw-hard: raw bytes {over} (budget 25165824)"
         )));
 
         fs::write(&wasm, b"not wasm").unwrap();
@@ -1231,7 +1249,7 @@ mod tests {
 
         patch_package_json(&mut pkg, &KERNEL).unwrap();
 
-        assert_eq!(pkg["files"].as_array().unwrap().len(), 4);
+        assert_eq!(pkg["files"].as_array().unwrap().len(), 5);
     }
 
     #[test]
@@ -1241,10 +1259,11 @@ mod tests {
         patch_package_json(&mut pkg, &KERNEL).unwrap();
 
         let files = pkg["files"].as_array().unwrap();
-        assert_eq!(files.len(), 3);
+        assert_eq!(files.len(), 4);
         assert_eq!(files[0], "LICENSE-APACHE");
         assert_eq!(files[1], "NOTICE");
-        assert_eq!(files[2], "remus_wasm_node.cjs");
+        assert_eq!(files[2], THIRD_PARTY);
+        assert_eq!(files[3], "remus_wasm_node.cjs");
     }
 
     // -- validate_package_json tests --------------------------------------
@@ -1325,6 +1344,28 @@ mod tests {
         let mut errors = Vec::new();
         validate_package_json(&pkg, &KERNEL, &mut errors);
         assert_eq!(errors, ["files array missing 'NOTICE'"]);
+    }
+
+    #[test]
+    fn dependency_notices_must_be_present_current_and_packed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(THIRD_PARTY);
+        let expected = b"module attribution\n";
+        assert!(check_dependency_notices(dir.path(), expected).is_err());
+        fs::write(&path, b"stale").unwrap();
+        assert!(check_dependency_notices(dir.path(), expected).is_err());
+        fs::write(path, expected).unwrap();
+        check_dependency_notices(dir.path(), expected).unwrap();
+        for spec in [KERNEL, TRANSLATORS] {
+            let mut pkg = json!({"files": [THIRD_PARTY]});
+            patch_package_json(&mut pkg, &spec).unwrap();
+            let files = pkg["files"].as_array_mut().unwrap();
+            assert_eq!(files.iter().filter(|f| *f == THIRD_PARTY).count(), 1);
+            files.retain(|f| f != THIRD_PARTY);
+            let mut errors = Vec::new();
+            validate_package_json(&pkg, &spec, &mut errors);
+            assert!(errors.contains(&format!("files array missing '{THIRD_PARTY}'")));
+        }
     }
 
     #[test]
@@ -1409,18 +1450,26 @@ export class RemusKernel {
                     format!("{}_bg.js", spec.stem),
                     format!("{}.d.ts", spec.stem),
                 ];
+                fs::write(dir.path().join("README.md"), "workspace guide\n").unwrap();
+                fs::copy(dir.path().join("README.md"), pkg.join("README.md")).unwrap();
                 if existing_license {
                     files.push("LICENSE-APACHE".to_owned());
                     files.push("NOTICE".to_owned());
                     fs::write(pkg.join("LICENSE-APACHE"), "fixture license\n").unwrap();
                     fs::write(pkg.join("NOTICE"), "stale attribution\n").unwrap();
                 }
-                let initial = json!({
+                let mut initial = json!({
                     "name": spec.name,
                     "version": "2026.1.0",
                     "files": files,
                     "module": format!("{}.js", spec.stem),
                 });
+                if existing_license {
+                    initial["files"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!("README.md"));
+                }
                 fs::write(
                     pkg.join("package.json"),
                     serde_json::to_vec(&initial).unwrap(),
@@ -1434,11 +1483,17 @@ export class RemusKernel {
 
                 merge_at(&pkg, &pkg_node, &spec).unwrap();
                 copy_package_metadata(dir.path(), &pkg).unwrap();
+                assert!(!pkg.join("README.md").exists());
+                assert_eq!(
+                    fs::read_to_string(dir.path().join("README.md")).unwrap(),
+                    "workspace guide\n"
+                );
                 let contract = fs::read(pkg.join("package.json")).unwrap();
                 let parsed: serde_json::Value = serde_json::from_slice(&contract).unwrap();
                 for required in [
                     "LICENSE-APACHE".to_owned(),
                     "NOTICE".to_owned(),
+                    THIRD_PARTY.to_owned(),
                     spec.node_entry(),
                 ] {
                     if !files.contains(&required) {
@@ -1568,7 +1623,9 @@ export class RemusKernel {
         append_class_aliases(dir.path(), &KERNEL).unwrap();
         fs::write(dir.path().join("remus_wasm_node.cjs"), "").unwrap();
 
-        let err = validate_at(dir.path(), &KERNEL).unwrap_err().to_string();
+        let err = validate_at(dir.path(), &KERNEL, b"fixture")
+            .unwrap_err()
+            .to_string();
         assert!(
             err.contains("remus_wasm_node.cjs missing the deprecated 'BrepKernel' alias"),
             "got: {err}"

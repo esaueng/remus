@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! NURBS curve fitting: interpolation and approximation from data points.
 
 #![allow(

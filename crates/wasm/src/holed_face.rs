@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Validation and construction for faces carrying inner (hole) wires.
 //!
 //! `addHolesToFace` and `makeFaceFromWires` are the only two entry points in
@@ -50,6 +51,7 @@
 //! builds correct side faces for either, so requiring CW here would reject
 //! input the kernel already handles.
 
+use crate::helpers::TryCollectVec;
 use remus_check::util::wire_polygon_curve_sampled;
 use remus_geometry::extrema::{
     point_to_cone, point_to_cylinder, point_to_sphere, point_to_surface, point_to_torus,
@@ -336,7 +338,7 @@ pub fn validate_hole_wires(
     let new_polys = new_holes
         .iter()
         .map(|&h| wire_outline(topo, h))
-        .collect::<Result<Vec<_>, _>>()?;
+        .try_collect_vec()?;
 
     let mut scale = coordinate_scale(&outer_poly);
     for poly in &new_polys {
@@ -449,7 +451,7 @@ pub fn validate_hole_wires(
     let existing_polys = existing_inner
         .iter()
         .map(|&w| wire_outline(topo, w).map(|p| ProjectedHole::new(&p, normal, surf_tol)))
-        .collect::<Result<Vec<_>, _>>()?;
+        .try_collect_vec()?;
 
     for (i, hole) in holes.iter().enumerate() {
         // Conflicts are symmetric. A conflict with an earlier new wire

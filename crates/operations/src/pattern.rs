@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Pattern operations: linear and circular arrays of solids.
 //!
 //! Creates multiple copies of a solid arranged in a pattern.
@@ -716,13 +717,11 @@ mod tests {
     }
 
     #[test]
-    fn pattern_unresolved_material_candidates_keep_typed_refusal_and_isolation() {
+    fn pattern_separated_parallel_boxes_share_one_isolated_probe() {
         let mut topo = Topology::new();
         let mut solids = Vec::new();
-        // Parallel thin boxes rotated 45 degrees have overlapping AABBs in
-        // all three axes. Their perpendicular spacing exceeds their width,
-        // but this exact intersection family is currently unqualified. The
-        // optimization must retain its typed refusal, not accept the pattern.
+        // All three world bounds overlap. The short face normal proves
+        // separation because sqrt(2) units exceed the half-unit width.
         for index in 0..3 {
             let solid = crate::primitives::make_box(&mut topo, 4.0, 0.5, 1.0).unwrap();
             let shift = f64::from(index);
@@ -734,10 +733,55 @@ mod tests {
         let before = format!("{topo:?}");
         OVERLAP_SCRATCH_CLONES.with(|count| count.set(0));
 
-        assert!(matches!(
-            refuse_material_overlap(&topo, &solids),
-            Err(crate::OperationsError::ExactOnlyUnattainable)
-        ));
+        refuse_material_overlap(&topo, &solids).unwrap();
+        assert_eq!(OVERLAP_SCRATCH_CLONES.with(std::cell::Cell::get), 1);
+        assert_eq!(format!("{topo:?}"), before, "the probe must stay isolated");
+    }
+
+    fn crossed_rods(rise: f64) -> (Topology, Vec<SolidId>) {
+        let mut topo = Topology::new();
+        let mut solids = Vec::new();
+        // Cross two rods at different heights. The square sections are
+        // rolled 45 degrees. The separation axis is an edge cross product, not a face
+        // normal. The final common tilt also hides it from the world bounds.
+        let q = std::f64::consts::FRAC_PI_4;
+        let turn =
+            rotation_matrix(Vec3::new(1., 0., 0.), q) * rotation_matrix(Vec3::new(0., 1., 0.), q);
+        for i in 0..2 {
+            let rod = crate::primitives::make_box(&mut topo, 6., 0.5, 0.5).unwrap();
+            let matrix = turn
+                * Mat4::translation(0., 0., rise * f64::from(i))
+                * rotation_matrix(Vec3::new(0., 0., 1.), f64::from(i) * 2. * q)
+                * rotation_matrix(Vec3::new(1., 0., 0.), q)
+                * Mat4::translation(-3., -0.25, -0.25);
+            crate::transform::transform_solid(&mut topo, rod, &matrix).unwrap();
+            solids.push(rod);
+        }
+        (topo, solids)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pattern_crossed_rods_with_clear_gap_share_one_isolated_probe() {
+        let (topo, solids) = crossed_rods(1.);
+        let before = format!("{topo:?}");
+        OVERLAP_SCRATCH_CLONES.with(|count| count.set(0));
+        refuse_material_overlap(&topo, &solids).unwrap();
+        assert_eq!(OVERLAP_SCRATCH_CLONES.with(std::cell::Cell::get), 1);
+        assert_eq!(format!("{topo:?}"), before, "the probe must stay isolated");
+    }
+
+    #[test]
+    fn pattern_rods_a_hair_apart_are_certified_clear_in_isolation() {
+        // The gap beyond the two circumradii, `5e-8`, is smaller than the
+        // linear tolerance. The exact intersection once refused here; it is
+        // now proven empty (the rods' interiors do not meet), so the
+        // instances are clear, still through one isolated probe.
+        let (topo, solids) = crossed_rods(std::f64::consts::FRAC_1_SQRT_2 + 5e-8);
+        let before = format!("{topo:?}");
+        OVERLAP_SCRATCH_CLONES.with(|count| count.set(0));
+
+        refuse_material_overlap(&topo, &solids).unwrap();
 
         assert_eq!(OVERLAP_SCRATCH_CLONES.with(std::cell::Cell::get), 1);
         assert_eq!(format!("{topo:?}"), before, "the probe must stay isolated");

@@ -1,6 +1,7 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Shape query utilities.
 
-use remus_math::compact_sort::CompactSort;
+use remus_math::compact_sort::{CollectBTreeSet, CompactSort};
 use std::collections::{HashMap, HashSet};
 
 use remus_math::polygon_boolean::{BooleanOp as PolygonBooleanOp, polygon_boolean_with_budget};
@@ -464,72 +465,7 @@ pub fn effective_face_normal(topo: &Topology, face: FaceId, point: Point3) -> Op
     FaceCharts::default().normal(topo, face, point)
 }
 
-/// The carriers faces are charted on for normal queries, decided at most
-/// once per face over the life of the value.
-///
-/// A cone wall below its carrier's apex is charted, as the tessellator
-/// charts it, on the reversed-axis carrier, where projection and evaluation
-/// agree; its normal there points off the axis as the face's parametric
-/// normal does (below the apex the stored carrier's projection answers the
-/// point's own longitude while its chart puts that longitude half a turn
-/// away). Deciding the chart samples the face's boundary, so it is read
-/// only for a point behind the apex: a point on
-/// the upper nappe reads the stored carrier directly, which is that face's
-/// chart unless the face is charted below the apex and the point is off its
-/// nappe.
-#[derive(Default)]
-pub struct FaceCharts {
-    /// Per cone face read below its apex: the charted carrier when it
-    /// differs from the stored one.
-    charted: std::cell::RefCell<remus_math::det_hash::DetHashMap<FaceId, Option<FaceSurface>>>,
-}
-
-impl FaceCharts {
-    /// [`effective_face_normal`], with `face`'s chart decided at most once
-    /// for this value.
-    #[must_use]
-    pub fn normal(&self, topo: &Topology, face: FaceId, point: Point3) -> Option<Vec3> {
-        let face_data = topo.face(face).ok()?;
-        let normal = if let Some(normal) = face_data.effective_plane_normal() {
-            // `effective_plane_normal` has already applied the reversed flag.
-            normal
-        } else {
-            let stored = face_data.surface();
-            let mut charted = None;
-            if let FaceSurface::Cone(cone) = stored
-                && crate::tessellate::surface_normal::cone_point_below_apex(cone, point)
-            {
-                charted = self.charted_surface(topo, face).ok()?;
-            }
-            let surface = charted.as_ref().unwrap_or(stored);
-            let (u, v) = surface.project_point(point)?;
-            let normal = surface.normal(u, v);
-            if face_data.is_reversed() {
-                -normal
-            } else {
-                normal
-            }
-        };
-        normal.normalize().ok()
-    }
-
-    /// `face`'s charted carrier when it is not the stored one, decided once.
-    fn charted_surface(
-        &self,
-        topo: &Topology,
-        face: FaceId,
-    ) -> Result<Option<FaceSurface>, OperationsError> {
-        if let Some(known) = self.charted.borrow().get(&face) {
-            return Ok(known.clone());
-        }
-        let charted = match crate::tessellate::chart_face(topo, face)? {
-            std::borrow::Cow::Owned(charted) => Some(charted.surface().clone()),
-            std::borrow::Cow::Borrowed(_) => None,
-        };
-        self.charted.borrow_mut().insert(face, charted.clone());
-        Ok(charted)
-    }
-}
+pub use crate::tessellate::surface_normal::FaceCharts;
 
 fn edge_samples(topo: &Topology, edge: EdgeId) -> Result<Vec<Point3>, OperationsError> {
     let edge_data = topo.edge(edge)?;
@@ -543,6 +479,30 @@ fn edge_samples(topo: &Topology, edge: EdgeId) -> Result<Vec<Point3>, Operations
             edge_data.curve().evaluate_with_endpoints(t, start, end)
         })
         .collect())
+}
+
+/// How far a face's vertices reach from the line through `point` along the
+/// unit `along`: the face's depth away from an edge there.
+fn face_depth(
+    topo: &Topology,
+    face: FaceId,
+    point: Point3,
+    along: Vec3,
+) -> Result<f64, OperationsError> {
+    let face_data = topo.face(face)?;
+    let mut depth = 0.0_f64;
+    for wire_id in
+        std::iter::once(face_data.outer_wire()).chain(face_data.inner_wires().iter().copied())
+    {
+        for oriented in topo.wire(wire_id)?.edges() {
+            let edge = topo.edge(oriented.edge())?;
+            for vertex in [edge.start(), edge.end()] {
+                let offset = topo.vertex(vertex)?.point() - point;
+                depth = depth.max((offset - along * offset.dot(along)).length());
+            }
+        }
+    }
+    Ok(depth)
 }
 
 fn face_vertex_span(topo: &Topology, face: FaceId) -> Result<f64, OperationsError> {
@@ -976,13 +936,19 @@ impl<'a> ConcavityProbe<'a> {
             match classifier {
                 ProbeClassifier::Prepared(prepared) => {
                     let options = remus_check::classify::ClassifyOptions {
-                        tolerance: 1.0e-7,
+                        tolerance: CONCAVITY_CLASSIFY_TOLERANCE,
                         ..Default::default()
                     };
                     Ok(prepared.classify_point(point, &options)?.into())
                 }
                 ProbeClassifier::Unprepared | ProbeClassifier::OneShot => {
-                    crate::classify::classify_point(topo, solid, point, 0.01, 1.0e-7)
+                    crate::classify::classify_point(
+                        topo,
+                        solid,
+                        point,
+                        0.01,
+                        CONCAVITY_CLASSIFY_TOLERANCE,
+                    )
                 }
             }
         })
@@ -1076,7 +1042,7 @@ impl<'a> EdgeRelationContext<'a> {
         }
         let samples = sampled_normals(self.topo, &self.charts, edge, face_a, face_b)?;
         let options = remus_check::classify::ClassifyOptions {
-            tolerance: 1.0e-7,
+            tolerance: CONCAVITY_CLASSIFY_TOLERANCE,
             ..Default::default()
         };
         let concavity = edge_concavity_with_samples(
@@ -1091,6 +1057,9 @@ impl<'a> EdgeRelationContext<'a> {
         Ok((concavity, samples_normal_angle(&samples)))
     }
 }
+
+/// The on-boundary band of the classifications the concavity probes read.
+const CONCAVITY_CLASSIFY_TOLERANCE: f64 = 1.0e-7;
 
 /// Concavity of a non-self-seam edge from its already-sampled normals.
 ///
@@ -1130,6 +1099,80 @@ fn edge_concavity_with_samples(
         -inward_a + inward_b,
         -inward_a - inward_b,
     ];
+    let verdict = quadrant_verdict(point, quadrants, &mut classify)?;
+    if verdict != EdgeConcavity::Unknown {
+        return Ok(verdict);
+    }
+    // Where the faces nearly fold onto each other (a knife edge a fraction
+    // of a degree wide), the two offsets along the wedge's bisector,
+    // `±(inward_a + inward_b)`, shrink to `2 · probe · sin(θ/2)`: their
+    // points land within the classifier's tolerance of the edge and read as
+    // on the boundary. Only then, ask again with that pair taken out along
+    // the bisector, as far as the probe (or the reach that clears the
+    // classifier's tolerance, if farther) and never past a quarter of either
+    // face's extent, so each point stays between the faces it reads (inside
+    // the wedge, or in the air beyond its edge). The pair across the faces
+    // keeps its length. A nearly flat edge is not asked again: its short
+    // pair, `±(inward_a − inward_b)`, runs along the faces, and stretched it
+    // would cross them into whatever lies beyond (a wall beside a shallow
+    // ridge read the ridge concave). A decided verdict is never asked again.
+    if normal_a.dot(normal_b) >= 0.0 {
+        return Ok(EdgeConcavity::Unknown);
+    }
+    let Ok(along) = normal_a.cross(normal_b).normalize() else {
+        return Ok(EdgeConcavity::Unknown);
+    };
+    let depth =
+        face_depth(topo, face_a, point, along)?.min(face_depth(topo, face_b, point, along)?);
+    // Out along the bisector the wedge's half width grows as
+    // `|n_a + n_b| / 2` per unit: go at least far enough for it to clear the
+    // classifier's tolerance tenfold, so the verdict does not hang on the
+    // part's scale.
+    let opening = (normal_a + normal_b).length() * 0.5;
+    let clear = if opening > 0.0 {
+        10.0 * CONCAVITY_CLASSIFY_TOLERANCE / opening
+    } else {
+        f64::INFINITY
+    };
+    let reach = probe.max(clear).min(depth * 0.25);
+    // Only the bisector pair, `quadrants[0]` and `quadrants[3]`, is taken
+    // out. The pair across the faces, `±(inward_a − inward_b)`, is nearly
+    // `2 · probe` long on a fold; stretched to a reach far past the probe it
+    // would run square to the faces into whatever stands beside the wedge
+    // (a slot wall beside a fin read the fin concave). That pair still
+    // reaches about `probe` either side of the edge, so a probe wider than
+    // half the clearance to a wall beside the wedge still misreads it (a
+    // fin of half width `1e-5` with walls at `±0.01` reads concave at a
+    // probe of `0.01`); the first pass has the same limit on any wedge.
+    let mut stretched = quadrants;
+    let mut changed = false;
+    for index in [0, 3] {
+        let offset = &mut stretched[index];
+        if offset.length() >= 0.5 * reach {
+            continue;
+        }
+        match offset.normalize() {
+            Ok(direction) => {
+                *offset = direction * reach;
+                changed = true;
+            }
+            Err(_) => return Ok(EdgeConcavity::Unknown),
+        }
+    }
+    if !changed {
+        return Ok(EdgeConcavity::Unknown);
+    }
+    quadrant_verdict(point, stretched, &mut classify)
+}
+
+/// The concavity the four quadrant points about `point` read: one inside is
+/// convex, three concave, anything else (or a point on the boundary)
+/// unknown.
+fn quadrant_verdict(
+    point: Point3,
+    quadrants: [Vec3; 4],
+    classify: &mut impl FnMut(Point3) -> Result<PointClassification, OperationsError>,
+) -> Result<EdgeConcavity, OperationsError> {
     let mut inside = 0;
     for offset in quadrants {
         match classify(point + offset)? {
@@ -1627,8 +1670,8 @@ pub fn solid_edge_relations_subset(
     let members: std::collections::BTreeSet<_> =
         remus_topology::explorer::solid_edges(topo, solid)?
             .into_iter()
-            .collect();
-    let unique: std::collections::BTreeSet<_> = edges.iter().copied().collect();
+            .collect_btree_set();
+    let unique: std::collections::BTreeSet<_> = edges.iter().copied().collect_btree_set();
     if unique.len() != edges.len() || !unique.is_subset(&members) {
         return Err(OperationsError::InvalidInput {
             reason: "edge relation batch must contain unique live edges of the selected solid"

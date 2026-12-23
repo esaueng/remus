@@ -140,6 +140,173 @@ fn hits_and_misses_return_the_unmemoized_box_bits() {
 }
 
 #[test]
+fn complementary_circular_caps_do_not_share_a_pole_box() {
+    use remus_math::curves::Circle3D;
+    use remus_math::surfaces::SphericalSurface;
+    use std::f64::consts::TAU;
+
+    let _reset = fresh_memo();
+    let mut topo = Topology::new();
+    let sphere = SphericalSurface::new(Point3::new(0., 0., 0.), 1.).unwrap();
+    let h = 0.99_f64;
+    let circle = Circle3D::new(
+        Point3::new(h, 0., 0.),
+        Vec3::new(1., 0., 0.),
+        (1. - h * h).sqrt(),
+    )
+    .unwrap();
+    for (count, rounded) in [(1, false), (4, false), (4, true)] {
+        let step = TAU / f64::from(count);
+        let mut v = Vec::new();
+        for i in 0..count {
+            v.push(topo.add_vertex(Vertex::new(circle.evaluate(f64::from(i) * step), 1e-7)));
+        }
+        let mut edges = Vec::new();
+        for i in 0..v.len() {
+            let arc = if rounded && i == 2 {
+                Circle3D::new(circle.center(), circle.normal(), circle.radius().next_up()).unwrap()
+            } else {
+                circle.clone()
+            };
+            let mut e = Edge::new(v[i], v[(i + 1) % v.len()], EdgeCurve::Circle(arc));
+            e.set_trim(Some((i as f64 * step, (i + 1) as f64 * step)));
+            edges.push(topo.add_edge(e));
+        }
+        for small in [true, false] {
+            let mut uses: Vec<_> = edges.iter().map(|&e| OrientedEdge::new(e, small)).collect();
+            if !small {
+                uses.reverse();
+            }
+            let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+            let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Sphere(sphere.clone())));
+            assert_box_bits(&topo, face);
+            let bounds = face_bounding_box(&topo, face).unwrap();
+            if small {
+                assert!(bounds.min.x() > 0.9 && bounds.max.z() < 0.2, "{bounds:?}");
+            } else {
+                for p in [
+                    Point3::new(-1., 0., 0.),
+                    Point3::new(0., 1., 0.),
+                    Point3::new(0., 0., 1.),
+                    Point3::new(0., 0., -1.),
+                ] {
+                    assert!(
+                        bounds.expanded(1e-12).contains_point(p),
+                        "{p:?} outside {bounds:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn meridian_hemispheres_include_their_axial_extrema() {
+    use remus_math::curves::Circle3D;
+    use remus_math::surfaces::SphericalSurface;
+    use std::f64::consts::TAU;
+
+    let mut topo = Topology::new();
+    let origin = Point3::new(0., 0., 0.);
+    let x = Vec3::new(1., 0., 0.);
+    let z = Vec3::new(0., 0., 1.);
+    let circle = Circle3D::new_with_ref(origin, x, 1., z).unwrap();
+    let v = topo.add_vertex(Vertex::new(circle.evaluate(0.), 1e-7));
+    let mut edge = Edge::new(v, v, EdgeCurve::Circle(circle));
+    edge.set_trim(Some((0., TAU)));
+    let e = topo.add_edge(edge);
+    for forward in [false, true] {
+        let w = topo.add_wire(Wire::new(vec![OrientedEdge::new(e, forward)], true).unwrap());
+        let sphere = SphericalSurface::new(origin, 1.).unwrap();
+        let face = topo.add_face(Face::new(w, vec![], FaceSurface::Sphere(sphere)));
+        assert_box_bits(&topo, face);
+        let bounds = face_bounding_box(&topo, face).unwrap();
+        let extreme = origin + x * if forward { 1. } else { -1. };
+        assert!(
+            bounds.expanded(1e-12).contains_point(extreme),
+            "{extreme:?} outside {bounds:?}"
+        );
+    }
+}
+
+#[test]
+fn circular_sphere_trim_vertex_tolerance_is_part_of_the_key() {
+    let mut topo = Topology::new();
+    let a = crate::primitives::make_sphere(&mut topo, 2.0, 16).unwrap();
+    let b = crate::primitives::make_sphere(&mut topo, 3.0, 16).unwrap();
+    translate(&mut topo, b, 4.999_998, 0.0, 0.0);
+    let union = boolean(&mut topo, BooleanOp::Fuse, a, b).unwrap();
+    let face = solid_faces(&topo, union).unwrap()[0];
+    let wire = topo.wire(topo.face(face).unwrap().outer_wire()).unwrap();
+    let vertex = topo.edge(wire.edges()[0].edge()).unwrap().start();
+    let _reset = fresh_memo();
+    assert_box_bits(&topo, face);
+    topo.vertex_mut(vertex)
+        .unwrap()
+        .set_tolerance(1e-5)
+        .unwrap();
+    assert_box_bits(&topo, face);
+    assert_eq!(thread_face_box_memo_stats().unwrap().misses, 2);
+}
+
+/// A cone face's vertex tolerances decide whether its boundary reaches the
+/// apex, so whether its box takes the apex in: a vertex about `1e-8` from
+/// the apex of a triangle round it counts as on the apex at tolerance `1e-7`
+/// and not at `1e-9`, where the face holds the apex and its box reaches it.
+#[test]
+fn cone_vertex_tolerance_is_part_of_the_key() {
+    let mut topo = Topology::new();
+    let apex = Point3::new(1.0, -2.0, 3.0);
+    let cone =
+        remus_math::surfaces::ConicalSurface::new(apex, Vec3::new(0.0, 0.0, 1.0), 0.4).unwrap();
+    let r = 2.0 * 0.4_f64.tan();
+    let rim = |t: f64| {
+        Point3::new(
+            apex.x() + r * t.cos(),
+            apex.y() + r * t.sin(),
+            apex.z() + 2.0,
+        )
+    };
+    // Seen along the axis the apex lies inside the triangle, `1e-8` from
+    // this vertex, which stands `1e-8` up the axis so the vertex box misses
+    // the apex: a tolerance of `1e-7` reaches the apex, one of `1e-9` not.
+    let (sin_b, cos_b) = (std::f64::consts::PI + 0.25).sin_cos();
+    let beside = Point3::new(
+        apex.x() + 1e-8 * cos_b,
+        apex.y() + 1e-8 * sin_b,
+        apex.z() + 1e-8,
+    );
+    let vertices: Vec<_> = [beside, rim(0.0), rim(0.5)]
+        .iter()
+        .map(|&p| topo.add_vertex(Vertex::new(p, 1e-7)))
+        .collect();
+    let edges = (0..3)
+        .map(|i| {
+            let e = topo.add_edge(Edge::new(
+                vertices[i],
+                vertices[(i + 1) % 3],
+                EdgeCurve::Line,
+            ));
+            OrientedEdge::new(e, true)
+        })
+        .collect();
+    let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+    let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Cone(cone)));
+    let _reset = fresh_memo();
+    assert!(!remus_check::util::cone_face_may_hold_apex(&topo, face).unwrap());
+    assert!(!face_bounding_box(&topo, face).unwrap().contains_point(apex));
+    assert_box_bits(&topo, face);
+    topo.vertex_mut(vertices[0])
+        .unwrap()
+        .set_tolerance(1e-9)
+        .unwrap();
+    assert!(remus_check::util::cone_face_may_hold_apex(&topo, face).unwrap());
+    assert!(face_bounding_box(&topo, face).unwrap().contains_point(apex));
+    assert_box_bits(&topo, face);
+    assert_eq!(thread_face_box_memo_stats().unwrap().misses, 2);
+}
+
+#[test]
 fn copies_hit_and_edits_miss() {
     let _reset = fresh_memo();
     let (mut topo, solids) = corpus();
@@ -357,7 +524,15 @@ fn key_reads_every_geometry_field() {
         size_of::<NurbsSurface>(),
         // The trailing `F` is the one-byte exact-form record (#1824), padded to
         // the struct's alignment: provenance, which no cached value reads.
-        2 * F + 4 * size_of::<std::sync::Arc<Vec<f64>>>() + LOCK_F64 + LOCK_BOOL + LOCK_GRID + F
+        // So is the generating record before it (read only by cap
+        // reconstruction): a face's box depends on the net alone.
+        2 * F
+            + 4 * size_of::<std::sync::Arc<Vec<f64>>>()
+            + LOCK_F64
+            + LOCK_BOOL
+            + LOCK_GRID
+            + size_of::<Option<std::sync::Arc<remus_math::nurbs::generator::SurfaceGenerator>>>()
+            + F
     );
     assert_eq!(
         size_of::<NurbsCurve>(),

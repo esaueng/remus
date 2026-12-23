@@ -30,13 +30,16 @@ impl Drop for Scope {
 
 /// Share successful coarse and fine cylinder-trim readings for the duration
 /// of an operation. Nested calls share the outer scope.
+///
+/// Native builds also share order-independent boundary readings for exact trims
+/// and every trim's index and certified limits.
 pub fn with_fitted_edge_readings<T>(run: impl FnOnce() -> T) -> T {
     if ENTRIES.with_borrow(Option::is_some) {
         return run();
     }
     ENTRIES.with_borrow_mut(|entries| *entries = Some(Entries::new()));
     let _scope = Scope;
-    run()
+    super::exact_readings::with_exact_trim_readings(run)
 }
 
 // These are the inputs to Reading::edge for a fitted trim. Its normalized axis,

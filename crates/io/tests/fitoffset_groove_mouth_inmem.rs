@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Faithful guard for the fit-offset groove-mouth sliver family.
 //!
 //! A fit-offset baseplate export cuts six connector grooves into the plate's

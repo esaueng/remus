@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Thicken a face into a solid by offsetting it along its own normal field.
 //!
 //! A planar face extrudes along its outward normal. A curved analytic face
@@ -21,6 +22,9 @@ use remus_topology::wire::{OrientedEdge, Wire, WireId};
 
 use crate::OperationsError;
 use crate::extrude::extrude;
+
+mod selected;
+pub use selected::thicken_faces;
 
 /// Thicken a face into a solid along its outward normal.
 ///

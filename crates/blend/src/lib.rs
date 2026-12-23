@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Walking-based fillet and chamfer engine.
 //!
 //! This crate implements blend surface computation using a
@@ -33,12 +34,15 @@ pub mod radius_law;
 pub(crate) mod rail_chain;
 pub(crate) mod ridge_chain;
 pub(crate) mod seam_chain;
+pub(crate) mod seam_slit;
 pub(crate) mod section;
 pub(crate) mod spherical_triangle;
 pub(crate) mod spine;
 pub(crate) mod stripe;
 pub(crate) mod trimmer;
 pub(crate) mod walker;
+
+pub use body_edit::carry_unchanged_uses;
 
 #[cfg(feature = "bench-internals")]
 #[doc(hidden)]
@@ -226,6 +230,18 @@ pub enum BlendError {
         face: FaceId,
         /// A description of the unsupported surface type.
         surface_tag: String,
+    },
+
+    /// A fitted blend corner reached cap reconstruction without the
+    /// generating record its builder attaches: imported from a file that
+    /// does not carry it (STEP carries it only as Remus's surface-generator
+    /// property, and only while it verifies) or rebuilt since. Its exact
+    /// sections are not
+    /// inferred from the fitted surface, so the edit is refused.
+    #[error("fitted blend corner carries no generating record: {reason}")]
+    UnrecordedCorner {
+        /// Why the record is missing or does not match the face.
+        reason: &'static str,
     },
 
     /// Topology error from underlying operations.

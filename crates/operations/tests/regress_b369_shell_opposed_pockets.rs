@@ -211,16 +211,13 @@ fn assert_closed_mesh(topo: &Topology, solid: SolidId, s: f64, what: &str) {
     }
 }
 
-/// Strict errors other than the disconnected-shell report every closed
-/// `shell` result carries (B368).
-fn strict_errors_beyond_disconnection(topo: &Topology, solid: SolidId) -> Vec<String> {
+fn strict_errors(topo: &Topology, solid: SolidId) -> Vec<String> {
     validate_solid(topo, solid)
         .unwrap()
         .issues
         .into_iter()
         .filter(|i| i.severity == Severity::Error)
         .map(|i| i.description)
-        .filter(|d| !d.starts_with("shell is disconnected"))
         .collect()
 }
 
@@ -254,7 +251,7 @@ fn assert_refused(topo: &mut Topology, body: SolidId, t: f64, what: &str) {
     assert_refused_as(topo, body, t, &[], "cavity skin crosses itself", what);
 }
 
-/// The hollow is strictly valid beyond B368, closed, and of the expected
+/// The hollow is strictly valid, closed, and of the expected
 /// mass to `bound` (relative).
 fn assert_hollow(
     topo: &mut Topology,
@@ -266,7 +263,7 @@ fn assert_hollow(
     what: &str,
 ) -> SolidId {
     let hollow = shell(topo, body, t, &[]).expect(what);
-    let errors = strict_errors_beyond_disconnection(topo, hollow);
+    let errors = strict_errors(topo, hollow);
     assert!(errors.is_empty(), "{what}: {errors:?}");
     assert_closed_mesh(topo, hollow, s, what);
     let m = mass_properties(topo, hollow).unwrap().mass;
@@ -541,7 +538,7 @@ fn a_partial_cylinder_is_decided_exactly() {
         let mut topo = Topology::new();
         let body = d_pocket(&mut topo);
         let hollow = shell(&mut topo, body, t, &[]).expect(&what);
-        let errors = strict_errors_beyond_disconnection(&topo, hollow);
+        let errors = strict_errors(&topo, hollow);
         assert!(errors.is_empty(), "{what}: {errors:?}");
         assert_closed_mesh(&topo, hollow, 1.0, &what);
     }
@@ -581,7 +578,7 @@ fn bores_on_skew_axes_refuse_once_their_walls_cross() {
         let mut topo = Topology::new();
         let body = crossed_bores(&mut topo);
         let hollow = shell(&mut topo, body, t, &[]).expect(&what);
-        let errors = strict_errors_beyond_disconnection(&topo, hollow);
+        let errors = strict_errors(&topo, hollow);
         assert!(errors.is_empty(), "{what}: {errors:?}");
         assert_closed_mesh(&topo, hollow, 1.0, &what);
     }
@@ -752,7 +749,7 @@ const LEGAL: [(&str, f64, Option<f64>, f64); 7] = [
 /// The second fix refused these legal hollows, which `main` builds, as
 /// pairs outside its exact cases, and whether it did depended on how the
 /// body was turned about z. Each now builds, turned or not and about two
-/// skew axes, strictly valid beyond B368: unturned at `main`'s volume up to
+/// skew axes, strictly valid: unturned at `main`'s volume up to
 /// B367's rounding there (under 1e-7 relative), and turned at the unturned
 /// volume to 1e-9.
 #[test]
@@ -845,7 +842,7 @@ fn outcome_at(
     }
     match result {
         Ok(hollow) => {
-            let errors = strict_errors_beyond_disconnection(topo, hollow);
+            let errors = strict_errors(topo, hollow);
             assert!(errors.is_empty(), "{what}: {errors:?}");
             Outcome::Hollow(solid_volume(topo, hollow, 1e-3 * s).unwrap())
         }

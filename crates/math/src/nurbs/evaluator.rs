@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Cached evaluator for repeated NURBS surface evaluation.
 //!
 //! [`SurfaceEvaluator`] wraps a `&NurbsSurface` and lazily precomputes

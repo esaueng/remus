@@ -866,7 +866,7 @@ fn polar_cap_is_fitted_disclosed_or_exact_only_refused() {
         assert!(
             matches!(
                 result,
-                Err(remus_operations::OperationsError::ExactOnlyUnattainable)
+                Err(remus_operations::OperationsError::ExactOnlyUnattainable { .. })
             ),
             "cap must refuse exact-only, got {result:?}"
         );
@@ -978,7 +978,7 @@ fn exact_only_refuses_projection_drift_during_execution() {
     assert!(
         matches!(
             result,
-            Err(remus_operations::OperationsError::ExactOnlyUnattainable)
+            Err(remus_operations::OperationsError::ExactOnlyUnattainable { .. })
         ),
         "execution must refuse a post-preflight fit, got {result:?}"
     );
@@ -1020,7 +1020,7 @@ fn exact_only_refuses_projection_drift_during_execution() {
     assert!(
         matches!(
             copy_result,
-            Err(remus_operations::OperationsError::ExactOnlyUnattainable)
+            Err(remus_operations::OperationsError::ExactOnlyUnattainable { .. })
         ),
         "copy execution must refuse a post-preflight fit, got {copy_result:?}"
     );
@@ -1086,7 +1086,7 @@ fn latitude_band_is_fitted_disclosed_or_exact_only_refused() {
         assert!(
             matches!(
                 result,
-                Err(remus_operations::OperationsError::ExactOnlyUnattainable)
+                Err(remus_operations::OperationsError::ExactOnlyUnattainable { .. })
             ),
             "band must refuse exact-only, got {result:?}"
         );

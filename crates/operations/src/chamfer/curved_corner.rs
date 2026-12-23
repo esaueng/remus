@@ -7,6 +7,8 @@
 //! An isolated ridge uses one such plane, including its cylindrical end
 //! rounds. This is a bounded addition: other selections keep their route.
 
+use crate::boundary_evolution::CollectEntityMap;
+use remus_math::compact_sort::CollectBTreeSet;
 use std::collections::{BTreeMap, BTreeSet};
 
 use remus_blend::BlendFaceOrigins;
@@ -101,7 +103,7 @@ fn try_single_edge(
     if supports[0].1.dot(supports[1].1).abs() > angular {
         return Ok(None);
     }
-    let mut allowed: BTreeSet<_> = incident.iter().map(|f| f.index()).collect();
+    let mut allowed: BTreeSet<_> = incident.iter().map(|f| f.index()).collect_btree_set();
     let mut cylinders = BTreeSet::new();
     for id in solid_edges(topo, solid)? {
         let edge = topo.edge(id)?;
@@ -209,7 +211,7 @@ fn qualify(
     edges: &[EdgeId],
     distance: f64,
 ) -> Result<Option<Corner>, OperationsError> {
-    if edges.len() != 3 || edges.iter().collect::<BTreeSet<_>>().len() != 3 {
+    if edges.len() != 3 || edges.iter().collect_btree_set().len() != 3 {
         return Ok(None);
     }
     let first = topo.edge(edges[0])?;
@@ -274,7 +276,7 @@ fn qualify(
     }
     // No unselected fourth ridge may share the corner. At the far ends,
     // only planar caps and convex cylindrical rounds are qualified here.
-    let mut allowed: BTreeSet<_> = supports.iter().map(|(f, _)| f.index()).collect();
+    let mut allowed: BTreeSet<_> = supports.iter().map(|(f, _)| f.index()).collect_btree_set();
     for eid in solid_edges(topo, solid)? {
         let edge = topo.edge(eid)?;
         if (edge.start() == vertex || edge.end() == vertex) && !edges.contains(&eid) {
@@ -390,7 +392,7 @@ fn build_cuts(
     let mut origins: BTreeMap<usize, Origin> = input_faces
         .iter()
         .map(|&f| (f.index(), Origin::Input(f)))
-        .collect();
+        .collect_entity_map();
     let before = solid_volume(topo, solid, super::VOLUME_DEFLECTION)?;
     let bounds = conservative_solid_bounding_box(topo, solid)?;
     let center = bounds.min + (bounds.max - bounds.min) * 0.5;
@@ -537,7 +539,7 @@ pub(super) fn clip(
     let input: BTreeSet<_> = solid_faces(topo, solid)?
         .into_iter()
         .map(remus_topology::arena::Id::index)
-        .collect();
+        .collect_btree_set();
     let mut faces = Vec::new();
     for (out, source) in origins {
         let source = source.ok_or_else(|| {
@@ -559,7 +561,7 @@ pub(super) fn clip(
 /// This compares complete analytic geometry and authoritative trim domains,
 /// not samples. The result's face identity already comes from construction;
 /// this predicate only certifies that an unrelated patch stayed unchanged.
-fn same_curve(a: &EdgeCurve, b: &EdgeCurve) -> bool {
+pub fn same_curve(a: &EdgeCurve, b: &EdgeCurve) -> bool {
     match a {
         EdgeCurve::Line => matches!(b, EdgeCurve::Line),
         EdgeCurve::Circle(a) => {

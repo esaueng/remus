@@ -452,9 +452,14 @@ mod tests;
 
 mod partition_sampling;
 
+/// Over-budget sphere trims sampled with their carriers coalesced. Each
+/// polygon carries the indices where the sampler began a boundary arc or
+/// edge, as the in-budget samplers report them, so the trim keeps reading
+/// between junctions on its curved limits rather than on its chords.
 pub(super) struct PartitionSamples {
     pub(super) outer: Vec<Point3>,
-    pub(super) holes: Vec<Vec<Point3>>,
+    pub(super) outer_junctions: Vec<usize>,
+    pub(super) holes: Vec<crate::util::JunctionPolygon>,
 }
 
 pub(super) fn partition_samples(

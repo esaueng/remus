@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Solid-level tessellation orchestration.
 
 use remus_math::compact_sort::CompactSort;
@@ -5,7 +6,7 @@ use remus_math::det_hash::{DetHashMap, DetHashSet};
 use remus_math::nurbs::projection::SurfaceSeedGrid as SeedGrid;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
-use remus_topology::edge::EdgeCurve;
+use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
 use remus_topology::face::{Face, FaceId, FaceSurface};
 use remus_topology::shell::ShellId;
 use remus_topology::solid::SolidId;
@@ -23,9 +24,9 @@ use super::mesh_ops::fill_sub_deflection_triangular_gaps;
 use super::nonplanar::{
     BandOutcome, StalledRims, revolution_band_shared, tessellate_cone_apex_fan_shared,
     tessellate_converted_wall_band_shared, tessellate_latitude_band_shared,
-    tessellate_nonplanar_cdt, tessellate_nonplanar_snap, tessellate_nurbs_blend_band_shared,
-    tessellate_nurbs_pole_cap_shared, tessellate_sphere_cap_shared, tessellate_torus_notch_band,
-    tessellate_torus_two_rim_band,
+    tessellate_narrow_ruled_band_shared, tessellate_nonplanar_cdt, tessellate_nonplanar_snap,
+    tessellate_nurbs_blend_band_shared, tessellate_nurbs_pole_cap_shared,
+    tessellate_sphere_cap_shared, tessellate_torus_notch_band, tessellate_torus_two_rim_band,
 };
 use super::nurbs::{compute_angular_range, compute_v_param_range};
 use super::planar::{
@@ -34,7 +35,11 @@ use super::planar::{
     unproject_point,
 };
 use super::reuse;
+use super::shared_chord::{FaceTriangles, split_shared_interior_chords};
 use super::{MERGE_GRID, point_merge_key};
+
+#[cfg(test)]
+mod open_circle_tests;
 
 const MAX_PLANAR_CONTACT_CANDIDATE_PAIRS: usize = 4_000_000;
 
@@ -466,6 +471,32 @@ pub fn tessellate_solid_for_boolean(
     .map(|(mesh, _, _)| mesh)
 }
 
+/// [`tessellate_solid_for_boolean`] with each triangle's face: the index,
+/// into [`remus_topology::explorer::solid_faces`] of `solid`, of the face
+/// that made it. The mesh is the untracked one bit for bit (attribution is
+/// a side list the pipeline carries along, never read to build the mesh).
+///
+/// # Errors
+///
+/// Exactly the errors of [`tessellate_solid_for_boolean`].
+pub fn tessellate_solid_for_boolean_with_faces(
+    topo: &Topology,
+    solid: SolidId,
+    deflection: f64,
+    angular_tol: f64,
+) -> Result<(TriangleMesh, Vec<u32>), crate::OperationsError> {
+    tessellate_solid_core(
+        topo,
+        solid,
+        deflection,
+        angular_tol,
+        true,
+        true,
+        RetentionClass::Quantity,
+    )
+    .map(|(mesh, faces, _)| (mesh, faces.unwrap_or_default()))
+}
+
 /// Tessellate a solid with explicit linear and angular tolerances.
 ///
 /// `angular_tol` (radians) caps the per-segment tangent turn; pass `0.0` to
@@ -571,6 +602,136 @@ pub fn tessellate_face_for_measurement(
         RetentionClass::Quantity,
     )
     .map(|(mesh, _, _)| mesh)
+}
+
+/// A torus face that is a periodic band, a piece of the tube between two
+/// cuts across it, meshed alone by the band mesher the solid path takes for
+/// it ([`tessellate_torus_notch_band`]), on the face's own boundary plan.
+///
+/// The band's two boundary loops each wind the tube once and the ring not at
+/// all, so in the chart one of them is a hole that winds a period: the chart
+/// triangulation cannot bound it and refuses it, though the face is sound.
+/// The face qualifies only when it has exactly one inner wire, and the shared
+/// samples of each wire, read in the order the wire runs them, step strictly
+/// one way round the tube (so the mesher's tube-sorted rings are the wires'
+/// own chains) through one whole turn, the two loops opposite ways (they bound
+/// one band), with no net turn round the ring. `None` for any other face, and
+/// when the mesher declines: the caller keeps its chart path and its refusals.
+pub(super) fn tessellate_torus_band_face(
+    topo: &Topology,
+    face_id: FaceId,
+    deflection: f64,
+    angular_tol: f64,
+    circle_floor: bool,
+) -> Result<Option<TriangleMesh>, crate::OperationsError> {
+    use std::f64::consts::{PI, TAU};
+    let face = topo.face(face_id)?;
+    let FaceSurface::Torus(torus) = face.surface() else {
+        return Ok(None);
+    };
+    let [inner] = face.inner_wires() else {
+        return Ok(None);
+    };
+    if torus.major_radius() <= torus.minor_radius() {
+        return Ok(None);
+    }
+    for id in [face.outer_wire(), *inner] {
+        let wire = topo.wire(id)?;
+        if !wire.is_closed() {
+            return Ok(None);
+        }
+        let edges = wire.edges();
+        for (oe, next) in edges.iter().zip(edges.iter().cycle().skip(1)) {
+            if oe.oriented_end(topo.edge(oe.edge())?)
+                != next.oriented_start(topo.edge(next.edge())?)
+            {
+                return Ok(None);
+            }
+        }
+    }
+    let faces = [face_id];
+    let edge_face_map = remus_topology::explorer::edge_to_face_map_for_faces(topo, &faces)?;
+    let edge_indices: Vec<usize> = edge_face_map.keys().copied().collect();
+    // A non-band face may still admit the existing chart triangulation
+    // even when it cannot use the shared boundary plan.
+    let Ok(mut plan) = build_boundary_plan(
+        topo,
+        &edge_face_map,
+        &faces,
+        &edge_indices,
+        None,
+        deflection,
+        angular_tol,
+        circle_floor,
+        None,
+    ) else {
+        return Ok(None);
+    };
+
+    // Net turns (round the ring, round the tube) of one wire's samples, or
+    // `None` when a step does not go the same way round the tube as the
+    // others (a step within rounding of zero included).
+    let turns = |wire_id| -> Result<Option<(f64, f64)>, crate::OperationsError> {
+        let wrap = |d: f64| d - TAU * ((d + PI) / TAU).floor();
+        let mut gids: Vec<u32> = Vec::new();
+        for oe in topo.wire(wire_id)?.edges() {
+            let Some(chain) = plan.edge_chains.get(&oe.edge().index()) else {
+                return Ok(None);
+            };
+            if oe.is_forward() {
+                gids.extend(chain.iter().copied());
+            } else {
+                gids.extend(chain.iter().rev().copied());
+            }
+        }
+        gids.dedup();
+        if gids.len() > 1 && gids.first() == gids.last() {
+            gids.pop();
+        }
+        if gids.len() < 3 {
+            return Ok(None);
+        }
+        let uv: Vec<(f64, f64)> = gids
+            .iter()
+            .map(|&g| torus.project_point(plan.merged.positions[g as usize]))
+            .collect();
+        let (mut ring, mut tube, mut sign) = (0.0, 0.0, 0.0_f64);
+        for (i, &(u, v)) in uv.iter().enumerate() {
+            let (nu, nv) = uv[(i + 1) % uv.len()];
+            let dv = wrap(nv - v);
+            if dv == 0.0 || dv * sign < 0.0 {
+                return Ok(None);
+            }
+            sign = dv.signum();
+            tube += dv;
+            ring += wrap(nu - u);
+        }
+        Ok(Some((ring, tube)))
+    };
+    let (Some(outer), Some(inner)) = (turns(face.outer_wire())?, turns(*inner)?) else {
+        return Ok(None);
+    };
+    let whole_turn = |t: f64| (t.abs() - TAU).abs() <= 1e-6;
+    if !(whole_turn(outer.1)
+        && whole_turn(inner.1)
+        && outer.1 * inner.1 < 0.0
+        && outer.0.abs() <= 1e-6
+        && inner.0.abs() <= 1e-6)
+    {
+        return Ok(None);
+    }
+    if !tessellate_torus_notch_band(
+        topo,
+        face,
+        deflection,
+        angular_tol,
+        &plan.edge_chains,
+        &mut plan.merged,
+        &mut plan.point_to_global,
+    )? {
+        return Ok(None);
+    }
+    Ok(Some(plan.merged))
 }
 
 /// Tessellate a first-class sheet body into a merged, boundary-preserving
@@ -835,9 +996,328 @@ fn tessellate_solid_core(
     )
 }
 
+/// Check the emitted chords in the carrier's frame, including the pinned
+/// seam. Radius is largest at an endpoint and smallest at the foot of the
+/// axis on the segment. Bound the height separately by its endpoint maximum.
+fn loft_chords_fit(
+    points: &[Point3],
+    carrier: &remus_math::curves::Circle3D,
+    deflection: f64,
+) -> bool {
+    let project = |p: Point3| {
+        let v = p - carrier.center();
+        let h = v.dot(carrier.normal());
+        (v - carrier.normal() * h, h.abs())
+    };
+    points.windows(2).all(|pair| {
+        let (a, ha) = project(pair[0]);
+        let (b, hb) = project(pair[1]);
+        let ab = b - a;
+        let t = (-a.dot(ab) / ab.length_squared()).clamp(0., 1.);
+        let inner = carrier.radius() - (a + ab * t).length();
+        let outer = a.length().max(b.length()) - carrier.radius();
+        t.is_finite() && inner.max(outer).hypot(ha.max(hb)) <= deflection
+    })
+}
+
+/// Chord-qualified options in preference order. Defer an expensive
+/// refinement when the original already meets a nearly spent budget.
+enum LoftChain {
+    Original,
+    Refined(Vec<Point3>),
+    Deferred,
+    Unavailable,
+}
+
+struct LoftCirclePlan {
+    row: usize,
+    choices: [LoftChain; 2],
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_loft_circle(
+    topo: &Topology,
+    surface: &remus_math::nurbs::NurbsSurface,
+    edge: &Edge,
+    neighbor: &Face,
+    points: &[Point3],
+    deflection: f64,
+    angular_tol: f64,
+    circle_floor: bool,
+    defer_dense: bool,
+) -> Result<Option<LoftCirclePlan>, crate::OperationsError> {
+    let EdgeCurve::Circle(trim) = edge.curve() else {
+        return Ok(None);
+    };
+    if !edge.is_closed() {
+        return Ok(None);
+    }
+    let vertex = topo.vertex(edge.start())?;
+    let tolerance = edge.effective_tolerance(vertex.tolerance());
+    let (start, end) = circle_param_range(edge)?;
+    if ((end - start).abs() - std::f64::consts::TAU).abs()
+        > remus_math::tolerance::Tolerance::new().angular
+    {
+        return Ok(None);
+    }
+    for row in 0..2 {
+        let radius = (surface.control_points()[row][0] - trim.center()).length();
+        let offset = (radius - trim.radius()).abs();
+        if !radius.is_finite()
+            || radius <= 0.
+            || offset <= 0.
+            || offset > tolerance
+            || offset > vertex.tolerance()
+        {
+            continue;
+        }
+        let carrier = remus_math::curves::Circle3D::with_axes(
+            trim.center(),
+            trim.normal(),
+            radius,
+            trim.u_axis(),
+            trim.v_axis(),
+        )?;
+        if !super::nonplanar::is_loft_circle_row(surface, row, &carrier) {
+            continue;
+        }
+        let seam_gap = (carrier.evaluate(start) - vertex.point())
+            .length()
+            .max((carrier.evaluate(end) - vertex.point()).length());
+        if !seam_gap.is_finite() || seam_gap > vertex.tolerance().min(deflection) {
+            continue;
+        }
+        // The outer radial bound is attained at an endpoint. For the
+        // inner bound, project onto the angular bisector. Each endpoint
+        // reaches at least R cos(step/2) minus its inward displacement,
+        // including the pinned seam. An outward trim consumes no sag.
+        let remaining = deflection - (radius - trim.radius()).max(seam_gap);
+        // The wall re-evaluates each projected station in model space.
+        // An outward rim at the limit can round outside the slab even
+        // when the radii alone fit. Reserve that roundoff before either
+        // face reads the chain, without relaxing the wall's gap test.
+        let trim_fits = remaining > 0. && offset <= deflection;
+        let prefer_carrier = !trim_fits
+            || (trim.radius() > radius
+                && deflection.min(tolerance) - offset
+                    <= super::nonplanar::loft_circle_roundoff(trim));
+        // The common circle is only available for an exact disk and
+        // seam. A displaced pin can still require a denser trim chain.
+        let use_carrier = prefer_carrier
+            && matches!(neighbor.surface(), FaceSurface::Plane { normal, d }
+                if normal.cross(trim.normal()).length() == 0.
+                    && (normal.dot(trim.center() - Point3::new(0., 0., 0.)) - d).abs() == 0.)
+            && neighbor.inner_wires().is_empty()
+            && topo.wire(neighbor.outer_wire())?.edges().len() == 1
+            && seam_gap <= 32. * f64::EPSILON * radius;
+        let (circle, budget) = if use_carrier {
+            (&carrier, deflection - seam_gap)
+        } else if trim_fits {
+            (trim, remaining)
+        } else {
+            continue;
+        };
+        let original_fits = loft_chords_fit(points, &carrier, deflection);
+        // A nearly spent budget can predict thousands of points even
+        // when the existing chain fits. Try it before allocating a retry.
+        if defer_dense && budget <= super::nonplanar::loft_circle_roundoff(trim) && original_fits {
+            return Ok(Some(LoftCirclePlan {
+                row,
+                choices: [LoftChain::Original, LoftChain::Deferred],
+            }));
+        }
+        let refine = || -> Result<_, crate::OperationsError> {
+            let sample_count = |sag| {
+                segments_for_chord_deviation_a(
+                    radius.max(trim.radius()),
+                    (end - start).abs(),
+                    sag,
+                    angular_tol,
+                    circle_floor,
+                ) + 1
+            };
+            let mut count = sample_count(budget).max(points.len());
+            super::edge_sampling::enforce_edge_sample_limit(count)?;
+            // At a segment threshold the inverse cosine can round the count
+            // down. Check the forward sag and allow one bounded correction.
+            let sag = |n: usize| {
+                #[allow(clippy::cast_precision_loss)]
+                let half = (end - start).abs() / (4. * (n - 1) as f64);
+                2. * radius.max(trim.radius()) * half.sin().powi(2)
+            };
+            if sag(count) > budget {
+                count += 1;
+                super::edge_sampling::enforce_edge_sample_limit(count)?;
+                if sag(count) > budget {
+                    return Err(crate::OperationsError::InvalidInput {
+                        reason: "loft rim chord exceeds the remaining deflection budget".into(),
+                    });
+                }
+            }
+            let sample = |n| {
+                let mut chain = super::edge_sampling::sample_circle_uniform(circle, start, end, n);
+                chain[0] = vertex.point();
+                chain[n - 1] = vertex.point();
+                chain
+            };
+            let mut candidate = (use_carrier || count > points.len()).then(|| sample(count));
+            if !loft_chords_fit(candidate.as_deref().unwrap_or(points), &carrier, deflection) {
+                // Rounding a translated point can use up the last fraction of
+                // the sag budget. Retry once with room for rounding all three
+                // coordinates, then require the new chain itself to pass.
+                let scale = circle
+                    .center()
+                    .0
+                    .into_iter()
+                    .map(f64::abs)
+                    .fold(0., f64::max);
+                let reserved = 2. * f64::EPSILON * (scale + circle.radius());
+                count = (count + 1).max(sample_count(budget - reserved));
+                super::edge_sampling::enforce_edge_sample_limit(count)?;
+                let chain = sample(count);
+                if !loft_chords_fit(&chain, &carrier, deflection) {
+                    return Err(crate::OperationsError::InvalidInput {
+                        reason: "rounded loft rim chord exceeds deflection".into(),
+                    });
+                }
+                candidate = Some(chain);
+            }
+            Ok(candidate)
+        };
+        let choices = match refine() {
+            Ok(None) => return Ok(None),
+            Ok(Some(chain)) => [
+                LoftChain::Refined(chain),
+                if original_fits {
+                    LoftChain::Original
+                } else {
+                    LoftChain::Unavailable
+                },
+            ],
+            Err(_) if original_fits => [LoftChain::Original, LoftChain::Unavailable],
+            Err(error) => return Err(error),
+        };
+        return Ok(Some(LoftCirclePlan { row, choices }));
+    }
+    Ok(None)
+}
+
+struct LoftRim<'a> {
+    id: EdgeId,
+    edge: &'a Edge,
+    neighbor: Option<FaceId>,
+    original: &'a [Point3],
+    row: Option<usize>,
+    choices: [LoftChain; 2],
+}
+
+/// Qualify a band as a unit. Neither cap can see a replacement until
+/// both rim choices and the resulting station source are known.
+fn plan_loft_band(
+    topo: &Topology,
+    surface: &remus_math::nurbs::NurbsSurface,
+    contacts: &[(EdgeId, Option<FaceId>)],
+    pools: &SampleChains,
+    deflection: f64,
+    angular_tol: f64,
+    circle_floor: bool,
+) -> Result<Vec<(EdgeId, Vec<Point3>)>, crate::OperationsError> {
+    let prepare = |id: EdgeId, neighbor: Option<FaceId>, defer| {
+        let Some(neighbor) = neighbor else {
+            return Ok(None);
+        };
+        plan_loft_circle(
+            topo,
+            surface,
+            topo.edge(id)?,
+            topo.face(neighbor)?,
+            &pools[&id.index()],
+            deflection,
+            angular_tol,
+            circle_floor,
+            defer,
+        )
+    };
+    let mut rims = Vec::with_capacity(contacts.len());
+    for &(id, neighbor) in contacts {
+        let (row, choices) = match prepare(id, neighbor, true)? {
+            Some(plan) => (Some(plan.row), plan.choices),
+            None => (None, [LoftChain::Original, LoftChain::Unavailable]),
+        };
+        rims.push(LoftRim {
+            id,
+            edge: topo.edge(id)?,
+            neighbor,
+            original: &pools[&id.index()],
+            row,
+            choices,
+        });
+    }
+    // A recognized carrier row anchors both pools. Resolve equal
+    // preferences by surface order, independent of wire start.
+    rims.compact_sort_by_key(|rim| rim.row.unwrap_or(2));
+    let Some(row) = rims[0].row else {
+        return Ok(Vec::new());
+    };
+    // Try both preferred chains, then each single fallback, then both.
+    // At most four pairs and one refinement per rim, without resampling
+    // a chain when only the opposite choice changes.
+    'pair: for choices in [[0, 0], [0, 1], [1, 0], [1, 1]] {
+        if rims.len() == 1 && choices[1] == 1 {
+            continue;
+        }
+        if rims
+            .iter()
+            .zip(choices)
+            .any(|(rim, i)| matches!(rim.choices[i], LoftChain::Unavailable))
+        {
+            continue;
+        }
+        let mut selected = Vec::with_capacity(rims.len());
+        for (rim, i) in rims.iter_mut().zip(choices) {
+            if matches!(rim.choices[i], LoftChain::Deferred) {
+                rim.choices[i] = match prepare(rim.id, rim.neighbor, false)? {
+                    Some(LoftCirclePlan {
+                        choices: [LoftChain::Refined(chain), _],
+                        ..
+                    }) => LoftChain::Refined(chain),
+                    _ => LoftChain::Unavailable,
+                };
+            }
+            let points = match &rim.choices[i] {
+                LoftChain::Original => rim.original,
+                LoftChain::Refined(chain) => chain.as_slice(),
+                LoftChain::Unavailable | LoftChain::Deferred => continue 'pair,
+            };
+            selected.push((rim.edge, points));
+        }
+        if super::nonplanar::loft_stations_fit(
+            topo,
+            surface,
+            row,
+            selected[0],
+            selected.get(1).copied(),
+            deflection,
+            angular_tol,
+        ) {
+            let mut replacements = Vec::new();
+            for (rim, i) in rims.into_iter().zip(choices) {
+                if let Some(LoftChain::Refined(chain)) = rim.choices.into_iter().nth(i) {
+                    replacements.push((rim.id, chain));
+                }
+            }
+            return Ok(replacements);
+        }
+    }
+    Err(crate::OperationsError::InvalidInput {
+        reason: "refined loft rim does not project onto its wall".into(),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_boundary_plan(
     topo: &Topology,
+    edge_faces: &std::collections::BTreeMap<usize, impl std::ops::Deref<Target = [FaceId]>>,
     all_faces: &[FaceId],
     edge_indices: &[usize],
     edge_keys: Option<&[Vec<u64>]>,
@@ -922,6 +1402,63 @@ fn build_boundary_plan(
                 FaceSurface::Cylinder(_) | FaceSurface::Cone(_)
             ) && !face_data.inner_wires().is_empty()
             {
+                continue;
+            }
+            if let FaceSurface::Nurbs(surface) = face_data.surface()
+                && surface.degree_u() == 1
+                && surface.degree_v() == 2
+                && surface.control_points().len() == 2
+                && surface.control_points()[0].len() == 9
+                && face_data.inner_wires().is_empty()
+                && surface.is_periodic_v()
+            {
+                let wire = topo.wire(face_data.outer_wire())?;
+                if wire.edges().len() != 4 {
+                    continue;
+                }
+                let neighbor = |id: EdgeId| {
+                    let [a, b] = &**edge_faces.get(&id.index())? else {
+                        return None;
+                    };
+                    (a != b).then_some(if *a == face_id { *b } else { *a })
+                };
+                for (slot, oe) in wire.edges().iter().enumerate() {
+                    let id = oe.edge();
+                    if !topo.edge(id)?.is_closed() || !edge_points.contains_key(&id.index()) {
+                        continue;
+                    }
+                    let mut rims = vec![(id, neighbor(id))];
+                    let opposite = wire.edges()[(slot + 2) % 4].edge();
+                    let seam = wire.edges()[(slot + 1) % 4].edge();
+                    if seam == wire.edges()[(slot + 3) % 4].edge()
+                        && opposite != id
+                        && !topo.edge(seam)?.is_closed()
+                        && topo.edge(opposite)?.is_closed()
+                        && edge_points.contains_key(&opposite.index())
+                    {
+                        if slot >= 2 {
+                            continue;
+                        }
+                        rims.push((opposite, neighbor(opposite)));
+                    }
+                    let replacements = plan_loft_band(
+                        topo,
+                        surface,
+                        &rims,
+                        &edge_points,
+                        deflection,
+                        angular_tol,
+                        circle_floor,
+                    )?;
+                    for (edge, chain) in replacements {
+                        let index = edge.index();
+                        let (start, end) = circle_param_range(topo.edge(edge)?)?;
+                        circle_sync_upsampled +=
+                            usize::from(chain.len() > edge_points[&index].len());
+                        edge_params.insert(index, uniform_edge_params(start, end, chain.len()));
+                        edge_points.insert(index, chain);
+                    }
+                }
                 continue;
             }
             let (face_nu, face_span) = match face_data.surface() {
@@ -1422,6 +1959,7 @@ fn build_boundary_plan(
             }
         }
 
+        let circle_owners = CircleOwners::new(topo, edge_indices, &plan)?;
         // Built on first use: a body without circle edges never pays for it.
         let mut pool_index: Option<Option<super::pool_index::PoolIndex>> = None;
         for &edge_idx in edge_indices {
@@ -1492,8 +2030,7 @@ fn build_boundary_plan(
             // trim authority from endpoints. Edges the plan never sampled
             // (no authority) fall back to a direct query; lines never reach
             // this arm, so a missing domain there skips the edge.
-            let (t_min, t_max, is_closed) = if let Some(authority) = plan.authorities.get(&edge_idx)
-            {
+            let (start, end, is_closed) = if let Some(authority) = plan.authorities.get(&edge_idx) {
                 let Some(domain) = authority.domain else {
                     continue;
                 };
@@ -1514,7 +2051,28 @@ fn build_boundary_plan(
             let index = pool_index.get_or_insert_with(|| {
                 super::pool_index::PoolIndex::new(&plan.merged.positions, refine_tol)
             });
-            let range = (!is_closed && t_min < t_max).then_some((t_min - 1e-8, t_max + 1e-8));
+            // project returns a principal angle. An open trim is a directed
+            // interval of at most one turn, even when it descends or crosses
+            // the atan2 cut. Measure progress from its stored start. Reduce
+            // a lifted start as the sampler does (sin/cos), so even a large
+            // phase cannot swallow a small angular offset in subtraction.
+            let span = end - start;
+            let phase = if is_closed || start.abs() <= std::f64::consts::PI {
+                start
+            } else {
+                start.sin().atan2(start.cos())
+            };
+            let progress =
+                |angle: f64| ((angle - phase) * span.signum()).rem_euclid(std::f64::consts::TAU);
+            let ends = OpenArcEnds {
+                start: (start_pos, circle.tangent(start) * span.signum()),
+                end: (end_pos, circle.tangent(end) * span.signum()),
+                span: span.abs(),
+            };
+            let range = (!is_closed).then_some((
+                phase.min(phase + span) - 1e-8,
+                phase.max(phase + span) + 1e-8,
+            ));
             let candidates = index
                 .as_ref()
                 .and_then(|index| index.circle_candidates(circle, range));
@@ -1524,7 +2082,9 @@ fn build_boundary_plan(
             #[allow(clippy::cast_possible_truncation)]
             let candidates: Vec<u32> =
                 candidates.unwrap_or_else(|| (0..plan.merged.positions.len() as u32).collect());
-            let mut insertions: Vec<(f64, u32)> = Vec::new();
+            let mut insertions: Vec<(ArcPlace, u32)> = Vec::new();
+            #[cfg(test)]
+            SCAN_VISITS.with(|visits| visits.set(visits.get() + candidates.len()));
             for gid32 in candidates {
                 let pos = &plan.merged.positions[gid32 as usize];
                 if existing_gids.contains(&gid32) {
@@ -1542,15 +2102,18 @@ fn build_boundary_plan(
                 if dist >= refine_tol {
                     continue;
                 }
-                let in_range = if is_closed {
-                    true
-                } else if t_min < t_max {
-                    t >= t_min - 1e-8 && t <= t_max + 1e-8
+                let key = if is_closed {
+                    (t, 0.0)
+                } else if let Some(place) = ends.place(progress(t), *pos) {
+                    // Only split the interior. The angular padding on the
+                    // index walk can reach past a vertex by more than the
+                    // linear weld tolerance on a large circle.
+                    place
                 } else {
-                    t >= t_min - 1e-8 || t <= t_max + 1e-8
+                    continue;
                 };
-                if in_range {
-                    insertions.push((t, gid32));
+                if !circle_owners.apart(edge_idx, gid32, dist, tol_linear) {
+                    insertions.push((key, gid32));
                 }
             }
 
@@ -1558,9 +2121,52 @@ fn build_boundary_plan(
                 continue;
             }
 
-            insertions.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
-            insertions.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-8);
+            insertions.compact_sort_by(|a, b| compare_places(a.0, b.0));
+            insertions.dedup_by(|a, b| (a.0.0 - b.0.0).abs() < 1e-8);
 
+            plan.metrics.contact_circle_insertions += insertions.len();
+            if !is_closed {
+                // The sampled chain already runs start to end, including
+                // pinned vertices. Merge in that order. Only a geometric
+                // seam split can lack a retained sample parameter.
+                let params = &plan.edge_params[&edge_idx];
+                let mut refined = Vec::with_capacity(existing_gids_vec.len() + insertions.len());
+                let mut contacts = insertions.into_iter().peekable();
+                for (i, &gid) in existing_gids_vec.iter().enumerate() {
+                    let pos = plan.merged.positions[gid as usize];
+                    let angle = params[i].unwrap_or_else(|| circle.project(pos));
+                    let offset = if params[i].is_some() {
+                        (angle - start).abs()
+                    } else {
+                        let offset = progress(angle);
+                        ends.place(offset, pos).map_or(offset, |place| place.0)
+                    };
+                    // Within the rounding of their angles, only the
+                    // difference of the two points tells which comes first.
+                    // On a short arc of a huge circle that is every sample.
+                    let precedes = |at: f64, id: u32| {
+                        if (at - offset).abs() > 2.0 * ANGLE_ROUNDING {
+                            return at < offset;
+                        }
+                        let ahead = plan.merged.positions[id as usize] - pos;
+                        ahead.dot(circle.tangent(angle)) * span.signum() < 0.0
+                    };
+                    // Nothing comes before the start vertex or after the
+                    // end vertex, though either may be pinned a little
+                    // inside the trim.
+                    let at_end = i + 1 == existing_gids_vec.len();
+                    while let Some((_, id)) =
+                        contacts.next_if(|&((at, _), id)| i > 0 && (at_end || precedes(at, id)))
+                    {
+                        refined.push(id);
+                    }
+                    refined.push(gid);
+                }
+                plan.edge_chains.insert(edge_idx, refined);
+                continue;
+            }
+
+            // Keep the established cyclic ordering for closed circles.
             let mut all_with_t: Vec<(f64, u32)> = existing_gids_vec
                 .iter()
                 .map(|&gid| {
@@ -1568,8 +2174,7 @@ fn build_boundary_plan(
                     (circle.project(pos), gid)
                 })
                 .collect();
-            plan.metrics.contact_circle_insertions += insertions.len();
-            all_with_t.extend(insertions);
+            all_with_t.extend(insertions.into_iter().map(|((t, _), gid)| (t, gid)));
             all_with_t.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut seen_gids = DetHashSet::default();
             all_with_t.retain(|(_, gid)| seen_gids.insert(*gid));
@@ -1580,6 +2185,222 @@ fn build_boundary_plan(
     }
 
     Ok(plan)
+}
+
+/// How far the rounding of two projected angles can move their difference.
+const ANGLE_ROUNDING: f64 = 4.0 * f64::EPSILON * std::f64::consts::TAU;
+
+/// Where a point lies along an open arc: its angular progress from the
+/// start, then, where that rounds onto an end, its signed length from the
+/// end's vertex along the arc.
+type ArcPlace = (f64, f64);
+
+fn compare_places(a: ArcPlace, b: ArcPlace) -> std::cmp::Ordering {
+    a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
+}
+
+/// The vertices of a directed open arc, each with the unit tangent there
+/// in the direction of travel, and the angle between them.
+struct OpenArcEnds {
+    start: (Point3, Vec3),
+    end: (Point3, Vec3),
+    span: f64,
+}
+
+impl OpenArcEnds {
+    /// Place a point on the arc's circle at angular progress `offset`, or
+    /// `None` when it lies outside the arc.
+    ///
+    /// An angle rounds by a few units in the last place, 1e-4 on a radius of
+    /// 5e10, so within that of a vertex it cannot say on which side of it the
+    /// point lies. The difference of two nearby points can.
+    fn place(&self, offset: f64, pos: Point3) -> Option<ArcPlace> {
+        use std::f64::consts::{PI, TAU};
+        let at_start = offset <= ANGLE_ROUNDING || offset >= TAU - ANGLE_ROUNDING;
+        let at_end = (offset - self.span).abs() <= ANGLE_ROUNDING;
+        let past_start = (pos - self.start.0).dot(self.start.1);
+        let past_end = (pos - self.end.0).dot(self.end.1);
+        let (after, before) = (past_start > 0.0, past_end < 0.0);
+        let inside = match (at_start, at_end) {
+            (false, false) => return (offset < self.span).then_some((offset, 0.0)),
+            (true, false) => after,
+            (false, true) => before,
+            // The ends meet across the gap of an almost full turn, or
+            // across the arc itself when it is shorter than the rounding.
+            (true, true) if self.span > PI => after || before,
+            (true, true) => after && before,
+        };
+        inside.then_some(if at_end && before {
+            (self.span, past_end)
+        } else {
+            (0.0, past_start)
+        })
+    }
+}
+
+/// The circle edges each pool sample was sampled on, so the contact
+/// refinement can tell a sample of a circle running alongside the one it
+/// refines from a contact.
+///
+/// Two circles in parallel planes more than the linear tolerance apart share
+/// no point. Where one bounds a band with the other (the rims of a run 2e-7
+/// long swept between two rounds, #2423), every sample of one lies within
+/// the refinement's reach of the other; merged into its chain they zigzag
+/// both rims across the band, and the faces either side are stitched to rims
+/// they do not bound (open and non-manifold meshes). So a candidate sampled
+/// on such a circle is left out, but only when it lies off the circle being
+/// refined by more than every tolerance stated at it (the linear tolerance,
+/// the refined edge's, and each owner circle's edge and, where the sample
+/// ends that edge, vertex tolerance): a vertex pinned onto the other circle
+/// within its tolerance is a contact and stays, whatever any other circle
+/// through it states (#2423 rechecks: a seam vertex on a circle 3e-7 above
+/// the other's plane, stated to 1e-6, beside a third circle through it
+/// stated to 1e-7). Circles in one plane can cross and are left to the
+/// refinement.
+///
+/// Each candidate is read against the few circles it was sampled on, never
+/// circle against circle, so the work is linear in the samples however many
+/// arcs a circle is split into. The tolerances stated at a sample are read
+/// once for all its owners; a candidate within them is a contact without
+/// reading an owner, and one past them reads its owners only until one runs
+/// alongside (#2423 sixth recheck: a seam sample owned by 64 parallel
+/// circles and queried by 64 tangent ones read every owner per query).
+struct CircleOwners {
+    /// Pool sample to the circle edges whose chains hold it.
+    owners: DetHashMap<u32, Vec<usize>>,
+    /// Pool sample to the largest tolerance its owner circles state there
+    /// (each edge's, and its vertex's where the sample ends it), read once.
+    stated: DetHashMap<u32, f64>,
+    /// Circle edge to its carrier, stated tolerance and chain ends.
+    circles: DetHashMap<usize, OwnerCircle>,
+}
+
+/// One circle edge as [`CircleOwners`] reads it.
+struct OwnerCircle {
+    centre: Point3,
+    normal: Vec3,
+    radius: f64,
+    /// The edge's stated tolerance (zero when it inherits its vertices').
+    tolerance: f64,
+    /// The chain's first and last samples with their vertices' tolerances.
+    ends: [(u32, f64); 2],
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Owner circles read by [`CircleOwners::apart`] on this thread (a work
+    /// count for the tests).
+    pub(super) static OWNER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Owner circles read once per sample by [`CircleOwners::new`] for the
+    /// tolerances stated there (a work count for the tests, apart from the
+    /// reads per query).
+    pub(super) static STATED_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Pool candidates the circle contact refinement visited on this thread,
+    /// from the spatial index or its full-scan fallback (a work count for the
+    /// tests, apart from the owner reads).
+    pub(super) static SCAN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl CircleOwners {
+    fn new(
+        topo: &Topology,
+        edge_indices: &[usize],
+        plan: &BoundaryPlan,
+    ) -> Result<Self, crate::OperationsError> {
+        let mut owners: DetHashMap<u32, Vec<usize>> = DetHashMap::default();
+        let mut circles = DetHashMap::default();
+        for &edge_idx in edge_indices {
+            let Some(edge_id) = topo.edge_id_from_index(edge_idx) else {
+                continue;
+            };
+            let edge = topo.edge(edge_id)?;
+            let EdgeCurve::Circle(circle) = edge.curve() else {
+                continue;
+            };
+            let Some(chain) = plan.edge_chains.get(&edge_idx) else {
+                continue;
+            };
+            let (Some(&first), Some(&last)) = (chain.first(), chain.last()) else {
+                continue;
+            };
+            let ends = [
+                (first, topo.vertex(edge.start())?.tolerance()),
+                (last, topo.vertex(edge.end())?.tolerance()),
+            ];
+            circles.insert(
+                edge_idx,
+                OwnerCircle {
+                    centre: circle.center(),
+                    normal: circle.normal(),
+                    radius: circle.radius(),
+                    tolerance: edge.tolerance().unwrap_or(0.0),
+                    ends,
+                },
+            );
+            for &gid in chain {
+                let list = owners.entry(gid).or_default();
+                if list.last() != Some(&edge_idx) {
+                    list.push(edge_idx);
+                }
+            }
+        }
+        let stated = owners
+            .iter()
+            .map(|(&gid, list)| {
+                let most = list.iter().fold(0.0_f64, |most, other| {
+                    #[cfg(test)]
+                    STATED_READS.with(|reads| reads.set(reads.get() + 1));
+                    circles.get(other).map_or(most, |circle: &OwnerCircle| {
+                        circle
+                            .ends
+                            .iter()
+                            .filter(|end| end.0 == gid)
+                            .fold(most.max(circle.tolerance), |m, end| m.max(end.1))
+                    })
+                });
+                (gid, most)
+            })
+            .collect();
+        Ok(Self {
+            owners,
+            stated,
+            circles,
+        })
+    }
+
+    /// Whether `gid`, `distance` off the circle of edge `edge_idx`, was
+    /// sampled on a circle in a parallel plane more than `linear` from its
+    /// own and lies off it past every tolerance stated there: the linear
+    /// tolerance, the refined edge's, and those of every circle the sample
+    /// was taken on (each edge's, and its vertex's where the sample ends
+    /// it). One owner stating a tolerance that reaches the circle makes the
+    /// sample a contact whatever the others state (#2423 fifth recheck: a
+    /// seam vertex pinned within 1e-6 was dropped once a second circle
+    /// through it stated 1e-7).
+    fn apart(&self, edge_idx: usize, gid: u32, distance: f64, linear: f64) -> bool {
+        let (Some(owners), Some(own)) = (self.owners.get(&gid), self.circles.get(&edge_idx)) else {
+            return false;
+        };
+        let stated = linear
+            .max(own.tolerance)
+            .max(self.stated.get(&gid).copied().unwrap_or(0.0));
+        // Within a stated tolerance, or not a number.
+        if distance.partial_cmp(&stated) != Some(std::cmp::Ordering::Greater) {
+            return false;
+        }
+        owners.iter().any(|&other| {
+            #[cfg(test)]
+            OWNER_READS.with(|reads| reads.set(reads.get() + 1));
+            if other == edge_idx {
+                return false;
+            }
+            self.circles.get(&other).is_some_and(|circle| {
+                let tilt = own.normal.cross(circle.normal).length() * own.radius.max(circle.radius);
+                let gap = (circle.centre - own.centre).dot(own.normal).abs();
+                tilt <= linear && gap > linear
+            })
+        })
+    }
 }
 
 /// The boundary-only mesher takes one cylindrical wire with two circular rims
@@ -1692,6 +2513,7 @@ fn tessellate_faces_core(
     } else {
         let plan = build_boundary_plan(
             topo,
+            &edge_face_map,
             all_faces,
             &edge_indices,
             edge_keys.as_deref(),
@@ -1984,17 +2806,16 @@ fn tessellate_faces_core(
             }
         };
 
-        let needs_flip = if let Some(&(i0, i1, i2)) = staged_job.tris.first() {
-            let p0 = pos_of(i0);
-            let p1 = pos_of(i1);
-            let p2 = pos_of(i2);
-            let a = p1 - p0;
-            let b = p2 - p0;
-            let winding_matches = a.cross(b).dot(staged_job.normal) > 0.0;
-            winding_matches == staged_job.is_reversed
-        } else {
-            false
-        };
+        // Decided on the whole triangulation, not its first triangle
+        // (see `winding_opposes_normal`).
+        let needs_flip = !staged_job.tris.is_empty()
+            && super::planar::winding_opposes_normal(
+                staged_job
+                    .tris
+                    .iter()
+                    .map(|&(i0, i1, i2)| (pos_of(i0), pos_of(i1), pos_of(i2))),
+                staged_job.normal,
+            ) != staged_job.is_reversed;
 
         for &(i0, i1, i2) in &staged_job.tris {
             let g0 = gid_of(i0);
@@ -2055,8 +2876,22 @@ fn tessellate_faces_core(
     let allow_analytic_hemisphere =
         !circle_floor && is_analytic_sphere(topo, all_faces, deflection, angular_tol)?;
     let mut cache_session = face_cache::Session::begin(retention);
+    // Vertices below `pool_len` are the shared boundary pool (and planar
+    // Steiner points); each curved face's own vertices follow.
+    let pool_len = plan.merged.positions.len();
+    let mut curved_ranges: Vec<FaceTriangles> = Vec::with_capacity(other_face_indices.len());
     for &fi in &other_face_indices {
         let face_id = all_faces[fi];
+        let face_start = plan.merged.indices.len() / 3;
+        #[allow(clippy::cast_possible_truncation)]
+        let mut record = |merged: &TriangleMesh| {
+            curved_ranges.push(FaceTriangles {
+                face: face_id,
+                face_index: fi as u32,
+                start: face_start,
+                end: merged.indices.len() / 3,
+            });
+        };
         let cylinder_strip = if matches!(boundary_mode, MeshBoundaryMode::ClosedDisplayPositions)
             && !plan.policy.circle_floor
             && angular_tol > 0.0
@@ -2097,6 +2932,7 @@ fn tessellate_faces_core(
                         #[allow(clippy::cast_possible_truncation)]
                         tf.resize(plan.merged.indices.len() / 3, fi as u32);
                     }
+                    record(&plan.merged);
                     continue;
                 }
                 Err(boundary) => {
@@ -2139,7 +2975,19 @@ fn tessellate_faces_core(
             #[allow(clippy::cast_possible_truncation)]
             tf.resize(plan.merged.indices.len() / 3, fi as u32);
         }
+        record(&plan.merged);
     }
+    // Faces bounding a sliver thinner than the deflection may both draw the
+    // same chord between two shared boundary vertices (#2375): split it in
+    // all but one of them, on their own carriers. A no-op on every mesh
+    // whose pool edges are each used at most twice.
+    split_shared_interior_chords(
+        topo,
+        &mut plan.merged,
+        pool_len,
+        &curved_ranges,
+        tri_faces.as_mut(),
+    )?;
 
     drop(curved);
     if !matches!(
@@ -2574,8 +3422,9 @@ fn tessellate_revolved_wall_stored(
     let band_handled = band == BandOutcome::Meshed;
     // A point-tipped cone has only one rim, so the two-rim band path
     // declines it. The apex fan also qualifies a connected full-turn
-    // mixed rim, preserving its shared side-wall section vertices.
-    let apex_handled = band_eligible
+    // mixed rim, preserving its shared side-wall section vertices, and an
+    // oblique section's conics winding once round the apex.
+    let apex_handled = !band_handled
         && tessellate_cone_apex_fan_shared(
             topo,
             face_data,
@@ -2980,25 +3829,45 @@ pub(super) fn tessellate_face_with_shared_edges(
             return Ok(false);
         }
 
-        let local_positions: Vec<Point3> = boundary_global_ids
+        let mut local_positions: Vec<Point3> = boundary_global_ids
             .iter()
             .map(|&gid| merged.positions[gid as usize])
             .collect();
 
         if face_data.inner_wires().is_empty() {
+            // A disk with a pinned seam off its trim can be concave near
+            // the seam. Chart it about the circle center so cancellation
+            // in the polygon area cannot reject a valid triangulation and
+            // fall back to an overlapping fan. Keep the shared ids intact.
+            if let [rim] = wire.edges()
+                && let EdgeCurve::Circle(circle) = topo.edge(rim.edge())?.curve()
+            {
+                let center = circle.center();
+                let scale = center
+                    .0
+                    .into_iter()
+                    .map(f64::abs)
+                    .fold(circle.radius(), f64::max);
+                if ((local_positions[0] - center).length() - circle.radius()).abs()
+                    > 32. * f64::EPSILON * scale
+                {
+                    for p in &mut local_positions {
+                        *p = Point3::new(0., 0., 0.) + (*p - center);
+                    }
+                }
+            }
             let mut local_indices = cdt_triangulate_simple(&local_positions, normal);
 
-            if local_indices.len() >= 3 {
-                let i0 = local_indices[0] as usize;
-                let i1 = local_indices[1] as usize;
-                let i2 = local_indices[2] as usize;
-                let a = local_positions[i1] - local_positions[i0];
-                let b = local_positions[i2] - local_positions[i0];
-                let tri_normal = a.cross(b);
-                if tri_normal.dot(normal) < 0.0 {
-                    for t in 0..local_indices.len() / 3 {
-                        local_indices.swap(t * 3 + 1, t * 3 + 2);
-                    }
+            let triangles = local_indices.chunks_exact(3).map(|t| {
+                (
+                    local_positions[t[0] as usize],
+                    local_positions[t[1] as usize],
+                    local_positions[t[2] as usize],
+                )
+            });
+            if super::planar::winding_opposes_normal(triangles, normal) {
+                for t in 0..local_indices.len() / 3 {
+                    local_indices.swap(t * 3 + 1, t * 3 + 2);
                 }
             }
 
@@ -3018,43 +3887,33 @@ pub(super) fn tessellate_face_with_shared_edges(
             )?;
         }
     } else if matches!(face_data.surface(), FaceSurface::Nurbs(_)) {
-        // The converted-wall band mesher only fires on the GFA band wire
-        // shape ([closed NURBS rim, Line, closed Circle, Line]); a converted
-        // PRIMITIVE wall (two NURBS rims + two seam lines, no section) must
-        // keep the established CDT path the seam-wall regression test pins.
-        let is_gfa_band = remus_algo::wall_chart(face_data.surface()).is_some_and(|_| {
-            topo.wire(face_data.outer_wire()).is_ok_and(|w| {
-                w.edges().iter().any(|oe| {
-                    topo.edge(oe.edge())
-                        .is_ok_and(|e| matches!(e.curve(), EdgeCurve::Circle(_)))
-                })
-            })
-        });
-        let handled = (is_gfa_band
-            && tessellate_converted_wall_band_shared(
-                topo,
-                face_data,
-                edge_global_indices,
-                merged,
-            )?)
-            || tessellate_nurbs_pole_cap_shared(
-                topo,
-                face_data,
-                deflection,
-                angular_tol,
-                edge_global_indices,
-                merged,
-                point_to_global,
-            )?
-            || tessellate_nurbs_blend_band_shared(
-                topo,
-                face_data,
-                deflection,
-                angular_tol,
-                edge_global_indices,
-                merged,
-                point_to_global,
-            )?;
+        let handled =
+            tessellate_converted_wall_band_shared(topo, face_data, edge_global_indices, merged)?
+                || tessellate_narrow_ruled_band_shared(
+                    topo,
+                    face_data,
+                    deflection,
+                    edge_global_indices,
+                    merged,
+                )?
+                || tessellate_nurbs_pole_cap_shared(
+                    topo,
+                    face_data,
+                    deflection,
+                    angular_tol,
+                    edge_global_indices,
+                    merged,
+                    point_to_global,
+                )?
+                || tessellate_nurbs_blend_band_shared(
+                    topo,
+                    face_data,
+                    deflection,
+                    angular_tol,
+                    edge_global_indices,
+                    merged,
+                    point_to_global,
+                )?;
         if !handled {
             let pos_save = merged.positions.len();
             let nrm_save = merged.normals.len();
@@ -3539,7 +4398,7 @@ mod inner_tangent_runout_tests {
             }
             for (deflection, angular) in [(0.002, 0.01), (0.0005, 0.005)] {
                 let mut plan = build_boundary_plan(
-                    &topo, &faces, &edges, None, deflection, angular, false, None,
+                    &topo, &map, &faces, &edges, None, deflection, angular, false, None,
                 )
                 .unwrap();
                 let mut front_areas = Vec::new();

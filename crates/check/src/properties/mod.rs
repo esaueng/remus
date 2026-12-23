@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Geometric properties: volume, area, center of mass, inertia tensor.
 
 pub mod accumulator;
@@ -254,6 +255,137 @@ pub fn center_of_mass(
     Ok(reference + Vec3::new(mx / total_volume, my / total_volume, mz / total_volume))
 }
 
+// Only schedule substantial, independent analytic trims. In particular, leave
+// fitted edges (which can share a thread-local reading), complex wires,
+// and explicit refinement requests on the calling thread.
+#[cfg(not(target_arch = "wasm32"))]
+fn round_patch(topo: &Topology, id: FaceId) -> bool {
+    use remus_topology::{edge::EdgeCurve, face::FaceSurface};
+    let Ok(face) = topo.face(id) else {
+        return false;
+    };
+    if !matches!(
+        face.surface(),
+        FaceSurface::Cylinder(_) | FaceSurface::Sphere(_)
+    ) || !face.inner_wires().is_empty()
+    {
+        return false;
+    }
+    let Ok(wire) = topo.wire(face.outer_wire()) else {
+        return false;
+    };
+    if !(3..=16).contains(&wire.edges().len()) {
+        return false;
+    }
+    let mut arcs = 0;
+    for oe in wire.edges() {
+        match topo.edge(oe.edge()).map(remus_topology::edge::Edge::curve) {
+            Ok(EdgeCurve::Circle(_)) => arcs += 1,
+            Ok(EdgeCurve::Line) => {}
+            Ok(
+                EdgeCurve::NurbsCurve(_)
+                | EdgeCurve::Ellipse(_)
+                | EdgeCurve::Hyperbola(_)
+                | EdgeCurve::Parabola(_),
+            )
+            | Err(_) => return false,
+        }
+    }
+    arcs >= 2
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type FaceReading = Result<face_integrator::FaceContribution, CheckError>;
+
+/// Compute individual faces ahead, never partial sums. The jobs are indexed
+/// in shell order, even when a short patch finishes before a longer one.
+/// The caller handles missing results and consumes errors in that same order.
+#[cfg(not(target_arch = "wasm32"))]
+fn round_readings(
+    topo: &Topology,
+    faces: &[FaceId],
+    options: &PropertiesOptions,
+    reference: Point3,
+    parallelism: impl FnOnce() -> usize,
+) -> Vec<(usize, std::sync::OnceLock<FaceReading>)> {
+    use std::sync::{
+        OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    // Amortize thread startup over at least two substantial patches per
+    // worker. Keep non-default refinement and small orders serial.
+    const MIN_PATCHES: usize = 8;
+    let defaults = PropertiesOptions::default();
+    if faces.len() < MIN_PATCHES
+        || options.gauss_order < defaults.gauss_order
+        || options.max_depth != defaults.max_depth
+        || options.adaptive_eps.to_bits() != defaults.adaptive_eps.to_bits()
+    {
+        return Vec::new();
+    }
+    let jobs: Vec<_> = faces
+        .iter()
+        .enumerate()
+        .filter(|&(_, &id)| round_patch(topo, id))
+        .map(|(i, _)| (i, OnceLock::new()))
+        .collect();
+    if jobs.len() < MIN_PATCHES {
+        return Vec::new();
+    }
+    let workers = parallelism().min(4);
+    if workers < 2 {
+        return Vec::new();
+    }
+    // Each index has a single writer. The counter only assigns work; the
+    // scope joins all workers before the caller consumes the slots.
+    let next = AtomicUsize::new(0);
+    let read = || {
+        while let Some(&(i, ref slot)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let _ = slot.set(face_integrator::integrate_face_about(
+                topo, faces[i], options, reference,
+            ));
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            // The calling thread drains the queue even if spawning fails.
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, read)
+                .is_err()
+            {
+                break;
+            }
+        }
+        read();
+    });
+    jobs
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn face_readings<'a>(
+    topo: &'a Topology,
+    faces: &'a [FaceId],
+    options: &'a PropertiesOptions,
+    reference: Point3,
+    parallelism: impl Fn() -> usize + 'a,
+) -> impl Iterator<Item = FaceReading> + 'a {
+    // Bound scratch space and work ahead of a possible error on large solids.
+    faces.chunks(64).flat_map(move |batch| {
+        let mut ready = round_readings(topo, batch, options, reference, &parallelism)
+            .into_iter()
+            .peekable();
+        batch.iter().enumerate().map(move |(i, &fid)| {
+            ready
+                .next_if(|&(at, _)| at == i)
+                .and_then(|(_, slot)| slot.into_inner())
+                .unwrap_or_else(|| {
+                    face_integrator::integrate_face_about(topo, fid, options, reference)
+                })
+        })
+    })
+}
+
 /// Compute volume, center of mass, and inertia for a uniform-density solid.
 ///
 /// The returned mass is the signed enclosed volume (density `1`). The inertia
@@ -291,7 +423,14 @@ pub fn solid_properties(
     let mut qxz = 0.0;
     let mut qyz = 0.0;
 
+    #[cfg(not(target_arch = "wasm32"))]
+    let faces = face_readings(topo, &faces, options, reference, || {
+        std::thread::available_parallelism().map_or(1, usize::from)
+    });
     for fid in faces {
+        #[cfg(not(target_arch = "wasm32"))]
+        let contribution = fid?;
+        #[cfg(target_arch = "wasm32")]
         let contribution = face_integrator::integrate_face_about(topo, fid, options, reference)?;
         volume += contribution.volume;
         mx += contribution.volume_moment_x;

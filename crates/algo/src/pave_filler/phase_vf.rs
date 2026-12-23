@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Phase VF: Vertex-on-face interference detection.
 //!
 //! For each (vertex, face) pair across solids, checks if the vertex

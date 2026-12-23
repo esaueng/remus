@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Shell sewing — close an open shell by sharing coincident free edges.
 //!
 //! A shell assembled patch-by-patch (a mesh import, a set of separately
@@ -128,8 +129,7 @@ fn sew_shell_impl(
         .map(|(&eid, _)| eid)
         .collect();
     // hot: ~18,000 n*log2(n) work, n up to 400 in one criterion --test + native perf pass.
-    #[allow(clippy::disallowed_methods)]
-    free_ids.sort_unstable();
+    remus_topology::edge::sort_edge_ids(&mut free_ids);
 
     if free_ids.len() < 2 {
         return Ok(SewReport::default());

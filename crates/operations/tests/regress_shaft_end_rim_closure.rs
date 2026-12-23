@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: an end cap and the wall it meets must share the rim between
 //! them, on a body whose wall was pushed off the structured band path.
 //!

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Edge filleting (rounding edges with a constant or variable radius).
 //!
 //! Replaces sharp edges with a smooth cylindrical fillet surface.
@@ -27,6 +28,11 @@
 //! giving mathematically exact G1 continuity with both adjacent faces.
 
 pub(crate) mod arc_torus;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod cap_rim;
+mod conic;
+mod face_round;
+mod foot_torus;
 mod geometry;
 mod helpers;
 mod mitre;
@@ -35,16 +41,23 @@ mod oblique_arc;
 #[cfg(test)]
 mod retained_support_tests;
 mod rolling_ball;
+pub(crate) mod section_round;
+#[cfg(not(target_arch = "wasm32"))]
+mod setback;
+#[cfg(not(target_arch = "wasm32"))]
+pub use setback::{fillet_setback, fillet_setback_g2};
 #[cfg(test)]
 mod tests;
 mod vertex_snap;
 
 pub(crate) use crate::tessellate::surface_normal::face_surface_normal_at;
+pub use conic::{fillet_conic, fillet_g2};
+pub use face_round::{fillet_faces, full_round};
 pub use remus_blend::radius_law::StandardRadiusLaw as FilletRadiusLaw;
 pub use remus_blend::radius_law::StationBlend as FilletStationBlend;
 #[allow(deprecated)]
 pub use rolling_ball::fillet_rolling_ball;
-pub(crate) use rolling_ball::fillet_rolling_ball_with_origins;
+pub(crate) use rolling_ball::{RollingBallMode, fillet_rolling_ball_with_origins};
 
 use remus_math::compact_sort::CompactSort;
 use remus_math::det_hash::{DetHashMap as HashMap, DetHashSet as HashSet, DetState};

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Ray-cast point-in-solid classification (canonical implementation).
 //!
 //! Shoots rays from a sample point and counts boundary crossings
@@ -51,6 +52,12 @@ enum FaceGeom {
     TrimmedTorus {
         surface: remus_math::surfaces::ToroidalSurface,
         trim: super::torus_patch::TorusTrim,
+    },
+    /// Exact torus crossings on a band along the ring between two loops that
+    /// each wind the tube (see [`super::torus_patch::TorusBandTrim`]).
+    TorusBand {
+        surface: remus_math::surfaces::ToroidalSurface,
+        trim: Box<super::torus_patch::TorusBandTrim>,
     },
     /// A planar (or planar-approximated) face: the supporting plane, and the
     /// boundary and hole polygons projected into it.
@@ -132,6 +139,16 @@ enum FaceGeom {
         v_max: f64,
         u_gap: Option<(f64, f64)>,
     },
+    /// A conical face with holes, or whose outline is not a rectangle in its
+    /// `(u, v)` chart: a frustum's lateral under a label wrapped onto it, or
+    /// that label's cap. Crossings are the exact ray/cone roots inside the
+    /// outer outline and outside every hole. The planar fallback flattened a
+    /// holed lateral into the disc of its rim, and points well inside the
+    /// frustum read as outside.
+    TrimmedCone {
+        surface: remus_math::surfaces::ConicalSurface,
+        outlines: Box<crate::cone_trim::ConeOutlines>,
+    },
     /// A toroidal face covering the full major (u) revolution: either the
     /// whole torus (degenerate fundamental-polygon boundary — previously
     /// dropped from parity counting entirely) or a tube-angle band bounded
@@ -193,6 +210,30 @@ struct ChordArc {
     radius: f64,
     /// How far the arc stands off its chord.
     sagitta: f64,
+    /// Whether the circle was read in the face's own plane, as a spline arc's
+    /// is ([`super::conic_span::circle_of_span`]).
+    level: bool,
+}
+
+/// The circle an edge runs along, and whether the plane of its face gave it.
+type EdgeCircle = (remus_math::curves::Circle3D, bool);
+
+/// Those of `arcs` that lie in the plane `normal . x = d`.
+///
+/// A native circle states its own plane. One read in the face's plane has that
+/// normal, and lies as close to the plane as its edge does.
+fn arcs_in_plane(arcs: Vec<Option<ChordArc>>, normal: Vec3, d: f64) -> Vec<Option<ChordArc>> {
+    arcs.into_iter()
+        .map(|arc| {
+            arc.filter(|arc| {
+                let off = (dot_normal_point(normal, arc.center) - d).abs();
+                if arc.level {
+                    return off <= (2e-9 * arc.radius).max(Tolerance::default().linear);
+                }
+                arc.axis.cross(normal).length() <= 1e-9 && off <= 1e-9 * arc.radius.max(1.0)
+            })
+        })
+        .collect()
 }
 
 /// The coordinate plane a planar face's polygons are projected into: the one
@@ -1068,9 +1109,9 @@ fn cast_rays_unculled(
 /// tests are closed-form quadratics no cheaper to cull than to run.
 fn line_clears_carrier(geom: &FaceGeom, origin: Point3, ray_dir: Vec3) -> bool {
     match geom {
-        FaceGeom::Torus { surface, .. } | FaceGeom::TrimmedTorus { surface, .. } => {
-            torus_line_is_clear(surface, origin, ray_dir)
-        }
+        FaceGeom::Torus { surface, .. }
+        | FaceGeom::TrimmedTorus { surface, .. }
+        | FaceGeom::TorusBand { surface, .. } => torus_line_is_clear(surface, origin, ray_dir),
         FaceGeom::Planar { .. }
         | FaceGeom::TrimmedSphere { .. }
         | FaceGeom::Cylinder { .. }
@@ -1078,6 +1119,7 @@ fn line_clears_carrier(geom: &FaceGeom, origin: Point3, ray_dir: Vec3) -> bool {
         | FaceGeom::ChartTrimmedCylinder { .. }
         | FaceGeom::RulingCylinder { .. }
         | FaceGeom::FullDomainNurbs(_)
+        | FaceGeom::TrimmedCone { .. }
         | FaceGeom::Cone { .. } => false,
     }
 }
@@ -1206,8 +1248,12 @@ fn geom_kind(geom: &FaceGeom) -> String {
         FaceGeom::RulingCylinder { .. } => "RulingCylinder".into(),
         FaceGeom::FullDomainNurbs(_) => "FullDomainNurbs".into(),
         FaceGeom::Cone { .. } => "Cone".into(),
+        FaceGeom::TrimmedCone { outlines, .. } => {
+            format!("TrimmedCone({} holes)", outlines.hole_count())
+        }
         FaceGeom::Torus { .. } => "Torus".into(),
         FaceGeom::TrimmedTorus { .. } => "TrimmedTorus".into(),
+        FaceGeom::TorusBand { .. } => "TorusBand".into(),
         FaceGeom::TrimmedSphere { .. } => "TrimmedSphere".into(),
     }
 }
@@ -1247,22 +1293,25 @@ fn segment_distance(p: Point3, a: Point3, b: Point3) -> f64 {
 /// the polylines are chained by endpoint matching. Closed curved edges
 /// (full circles) get dense sampling; open curved edges get interior
 /// samples for better coverage.
-fn wire_polygon(
+pub(super) fn wire_polygon(
     topo: &Topology,
     wire_id: remus_topology::wire::WireId,
 ) -> Result<Vec<Point3>, AlgoError> {
-    wire_polygon_arcs(topo, wire_id).map(|(verts, _)| verts)
+    wire_polygon_arcs(topo, wire_id, None).map(|(verts, _)| verts)
 }
 
 /// [`wire_polygon`] with, for each segment from `verts[i]` to the next
-/// vertex, the circle it is a chord of when its edge is a circular arc.
+/// vertex, the circle it is a chord of when its edge is a circular arc. A
+/// spline edge's is read in the plane of the face, given by its `normal`.
 fn wire_polygon_arcs(
     topo: &Topology,
     wire_id: remus_topology::wire::WireId,
+    normal: Option<Vec3>,
 ) -> Result<(Vec<Point3>, Vec<Option<ChordArc>>), AlgoError> {
     let wire = topo.wire(wire_id)?;
 
-    let mut polylines: Vec<(Vec<Point3>, Option<remus_math::curves::Circle3D>)> =
+    // Each edge's points, and its circle.
+    let mut polylines: Vec<(Vec<Point3>, Option<EdgeCircle>)> =
         Vec::with_capacity(wire.edges().len());
     for oe in wire.edges() {
         let edge = topo.edge(oe.edge())?;
@@ -1291,7 +1340,11 @@ fn wire_polygon_arcs(
             pts.reverse();
         }
         let circle = if let remus_topology::edge::EdgeCurve::Circle(circle) = edge.curve() {
-            Some(circle.clone())
+            Some((circle.clone(), false))
+        } else if let (remus_topology::edge::EdgeCurve::NurbsCurve(curve), Some(normal)) =
+            (edge.curve(), normal)
+        {
+            super::conic_span::circle_of_span(curve, normal).map(|circle| (circle, true))
         } else {
             None
         };
@@ -1299,7 +1352,7 @@ fn wire_polygon_arcs(
     }
 
     // `segs[i]` is the circle of the segment ending at `verts[i + 1]`.
-    let mut segs: Vec<Option<remus_math::curves::Circle3D>> = Vec::new();
+    let mut segs: Vec<Option<EdgeCircle>> = Vec::new();
     let join_tol = 1e-6;
     let mut used = vec![false; polylines.len()];
     let mut verts: Vec<Point3> =
@@ -1373,7 +1426,7 @@ fn wire_polygon_arcs(
             .iter()
             .enumerate()
             .map(|(i, &a)| {
-                let circle = segs[i].as_ref()?;
+                let (circle, level) = segs[i].as_ref()?;
                 let b = verts[(i + 1) % verts.len()];
                 let radius = circle.radius();
                 let half = (b - a).length() / 2.0;
@@ -1383,6 +1436,7 @@ fn wire_polygon_arcs(
                     axis: circle.normal(),
                     radius,
                     sagitta,
+                    level: *level,
                 })
             })
             .collect()
@@ -1397,9 +1451,14 @@ fn collect_face_geoms(topo: &Topology, solid: SolidId) -> Result<Vec<FaceGeom>, 
     crate::perf::bump_ray_geom_build();
     let faces = remus_topology::explorer::solid_faces(topo, solid)?;
     let mut result = Vec::with_capacity(faces.len());
-    // Which side of its loops the shell's faces lie on, read once from its
-    // planar faces when a sphere face needs it.
-    let mut shell_left: Option<Option<bool>> = None;
+    // Which side of its loops each shell's faces lie on, read once from the
+    // shells holding a sphere face when the first sphere face needs it.
+    let mut sphere_windings: Option<
+        remus_math::det_hash::DetHashMap<
+            remus_topology::face::FaceId,
+            super::sphere_patch::ShellWinding,
+        >,
+    > = None;
 
     for &fid in &faces {
         let face = topo.face(fid)?;
@@ -1617,6 +1676,21 @@ fn collect_face_geoms(topo: &Topology, solid: SolidId) -> Result<Vec<FaceGeom>, 
             continue;
         }
 
+        if let remus_topology::face::FaceSurface::Cone(cone) = face.surface()
+            && let Some(outlines) = crate::cone_trim::ConeOutlines::of_trimmed_face(
+                topo,
+                face,
+                cone,
+                Tolerance::default(),
+            )
+        {
+            result.push(FaceGeom::TrimmedCone {
+                surface: cone.clone(),
+                outlines: Box::new(outlines),
+            });
+            continue;
+        }
+
         // Conical faces without inner wires: collect analytically. `v` is the
         // slant distance from the apex, so projecting the boundary polygon
         // yields the patch's `[v_min, v_max]`; a closed circle edge marks a
@@ -1645,17 +1719,30 @@ fn collect_face_geoms(topo: &Topology, solid: SolidId) -> Result<Vec<FaceGeom>, 
                     let (u, v) = cone.project_point(*p);
                     pv_min = pv_min.min(v);
                     pv_max = pv_max.max(v);
-                    u_samples.push(u);
+                    if !is_cone_apex(face.surface(), *p) {
+                        u_samples.push(u);
+                    }
                 }
                 if pv_min.is_finite() && pv_max > pv_min {
                     // As in the cylinder path above: no closed circle edge
                     // plus no angular gap in the samples is a full-period band
                     // with arc-chained rims, not a partial patch — `None` from
                     // `largest_u_gap` means "no trim", never "fall back".
+                    //
+                    // A wall between two rulings has its gap from them, never
+                    // from how far apart the samples lie: an edge has three
+                    // between its ends, so a long arc leaves wider gaps on
+                    // the wall than a narrow wedge does beside it.
                     let u_gap = if has_closed_circle {
                         None
                     } else {
-                        largest_u_gap(&u_samples)
+                        crate::pointed_sector::pointed_sector_gap(topo, face, cone)
+                            .or_else(|| {
+                                crate::pointed_sector::gap_between_rulings(
+                                    topo, face, cone, &u_samples,
+                                )
+                            })
+                            .or_else(|| largest_u_gap(&u_samples))
                     };
                     result.push(FaceGeom::Cone {
                         surface: cone.clone(),
@@ -1668,6 +1755,21 @@ fn collect_face_geoms(topo: &Topology, solid: SolidId) -> Result<Vec<FaceGeom>, 
             }
         }
 
+        // A torus band along the ring between two loops that wind the tube
+        // (a half-ring handle): its outer and inner wires are its two ends,
+        // so no polygon of the outer wire stands for it.
+        if let remus_topology::face::FaceSurface::Torus(t) = face.surface()
+            && face.inner_wires().len() == 1
+            && let Some(trim) =
+                super::torus_patch::meridian_band_trim(topo, fid, Tolerance::default())
+        {
+            result.push(FaceGeom::TorusBand {
+                surface: t.clone(),
+                trim: Box::new(trim),
+            });
+            continue;
+        }
+
         // Toroidal faces without inner wires: the whole torus (degenerate
         // fundamental-polygon boundary yields < 3 distinct polygon points and
         // previously fell out of parity counting entirely) or a full-major-
@@ -1677,6 +1779,20 @@ fn collect_face_geoms(topo: &Topology, solid: SolidId) -> Result<Vec<FaceGeom>, 
             && face.inner_wires().is_empty()
         {
             use std::f64::consts::TAU;
+            // The untrimmed fundamental polygon `a b a⁻¹ b⁻¹` of zero-length
+            // seam lines at one vertex. Its polygon lists that one point once
+            // per seam end, enough points to pass as a planar face of no area
+            // that no ray crosses: a point in the tube of a torus cavity read
+            // as material, the section face across the tube was kept, and the
+            // opened half of the cavity was dropped from the result (#2304).
+            if crate::builder::fill_images_faces::closed_torus_face(topo, fid)? {
+                result.push(FaceGeom::Torus {
+                    surface: t.clone(),
+                    v_band: None,
+                    u_band: None,
+                });
+                continue;
+            }
             if let Some((u_band, v_band)) =
                 super::rectangular_torus_domain(topo, fid, Tolerance::default())
             {
@@ -1766,15 +1882,15 @@ fn collect_face_geoms(topo: &Topology, solid: SolidId) -> Result<Vec<FaceGeom>, 
         }
 
         if let remus_topology::face::FaceSurface::Sphere(sphere) = face.surface() {
-            let left = match shell_left {
-                Some(left) => left,
-                None => *shell_left.insert(super::sphere_patch::shell_winds_left(
-                    topo,
-                    &faces,
-                    |wire| wire_polygon(topo, wire),
-                )?),
-            };
-            if let Some(left) = left
+            if sphere_windings.is_none() {
+                let mut windings = remus_math::det_hash::DetHashMap::default();
+                super::sphere_patch::sphere_face_windings(topo, solid, &mut windings)?;
+                sphere_windings = Some(windings);
+            }
+            if let Some(left) = sphere_windings
+                .as_ref()
+                .and_then(|windings| windings.get(&fid))
+                .and_then(|winding| winding.left())
                 && let Some(trim) =
                     super::sphere_patch::SphereTrim::build(topo, face, sphere, left)?
             {
@@ -1786,7 +1902,13 @@ fn collect_face_geoms(topo: &Topology, solid: SolidId) -> Result<Vec<FaceGeom>, 
             }
         }
 
-        let (verts, outer_arcs) = wire_polygon_arcs(topo, face.outer_wire())?;
+        let plane_normal =
+            if let remus_topology::face::FaceSurface::Plane { normal, .. } = face.surface() {
+                Some(*normal)
+            } else {
+                None
+            };
+        let (verts, outer_arcs) = wire_polygon_arcs(topo, face.outer_wire(), plane_normal)?;
         if verts.len() < 3 {
             continue;
         }
@@ -1830,18 +1952,12 @@ fn collect_face_geoms(topo: &Topology, solid: SolidId) -> Result<Vec<FaceGeom>, 
 
         let mut holes = Vec::with_capacity(face.inner_wires().len());
         for &iw in face.inner_wires() {
-            let hole = wire_polygon_arcs(topo, iw)?;
+            let hole = wire_polygon_arcs(topo, iw, plane_normal)?;
             if hole.0.len() >= 3 {
                 holes.push(hole);
             }
         }
 
-        let plane_normal =
-            if let remus_topology::face::FaceSurface::Plane { normal, .. } = face.surface() {
-                Some(*normal)
-            } else {
-                None
-            };
         let raw_normal = plane_normal.unwrap_or_else(|| newell_normal(&verts));
         let normal = if face.is_reversed() {
             -raw_normal
@@ -1856,15 +1972,7 @@ fn collect_face_geoms(topo: &Topology, solid: SolidId) -> Result<Vec<FaceGeom>, 
             if plane_normal.is_none() {
                 return Vec::new();
             }
-            arcs.into_iter()
-                .map(|arc| {
-                    arc.filter(|arc| {
-                        arc.axis.cross(normal).length() <= 1e-9
-                            && (dot_normal_point(normal, arc.center) - d).abs()
-                                <= 1e-9 * arc.radius.max(1.0)
-                    })
-                })
-                .collect()
+            arcs_in_plane(arcs, normal, d)
         };
         let outer = (verts, coplanar(outer_arcs));
         let holes = holes
@@ -2085,8 +2193,14 @@ fn ray_geom_crossings(
             v_max,
             u_gap,
         } => ray_cone_crossings(origin, ray_dir, surface, (*v_min, *v_max), *u_gap, tol),
+        FaceGeom::TrimmedCone { surface, outlines } => {
+            ray_trimmed_cone_crossings(origin, ray_dir, surface, outlines, tol)
+        }
         FaceGeom::TrimmedTorus { surface, trim } => {
             ray_trimmed_torus_crossings(origin, ray_dir, surface, trim, tol)
+        }
+        FaceGeom::TorusBand { surface, trim } => {
+            ray_torus_band_crossings(origin, ray_dir, surface, trim, tol)
         }
         FaceGeom::TrimmedSphere { surface, trim } => {
             ray_trimmed_sphere_crossings(origin, ray_dir, surface, trim, tol)
@@ -2570,6 +2684,55 @@ fn ray_trimmed_torus_crossings(
     (count, suspicious)
 }
 
+/// Count ray crossings with a torus band along the ring, as
+/// [`ray_trimmed_torus_crossings`] counts a local patch: a hit counts when its
+/// `(u, v)` lies on the band, and a hit near a loop flags the ray.
+fn ray_torus_band_crossings(
+    origin: Point3,
+    ray_dir: Vec3,
+    surface: &remus_math::surfaces::ToroidalSurface,
+    trim: &super::torus_patch::TorusBandTrim,
+    tol: Tolerance,
+) -> (i32, bool) {
+    let Ok(dir) = ray_dir.normalize() else {
+        return (0, false);
+    };
+    let hits = remus_math::ray::ray_torus(origin, dir, surface);
+    let mut count = 0;
+    let mut suspicious = false;
+    let near = 10.0 * tol.linear;
+    let metric = surface
+        .minor_radius()
+        .min(surface.major_radius() - surface.minor_radius());
+    for (index, hit) in hits.iter().enumerate() {
+        match torus_hit_place(hit, tol) {
+            TorusHitPlace::Behind => continue,
+            TorusHitPlace::AtOrigin => {
+                suspicious = true;
+                continue;
+            }
+            TorusHitPlace::Ahead => {}
+        }
+        suspicious |= hits[index + 1..]
+            .iter()
+            .any(|other| (other.t - hit.t).abs() <= near);
+        let (samples, sample_count) = torus_hit_samples(hit);
+        let mut inside = false;
+        for &t in &samples[..sample_count] {
+            let (u, v) = surface.project_point(origin + dir * t);
+            let (within, distance) = trim.contains(u, v);
+            inside |= within;
+            suspicious |= distance <= trim.margin + near / metric;
+        }
+        if inside {
+            let (crossing, uncertain) = torus_contact_parity(hit.kind);
+            count += crossing;
+            suspicious |= uncertain;
+        }
+    }
+    (count, suspicious)
+}
+
 /// Count ray crossings with a full-major-revolution toroidal face.
 ///
 /// The hits are the qualified contacts of [`remus_math::ray::ray_torus`],
@@ -2731,6 +2894,40 @@ fn ray_cone_crossings(
     (crossings, suspicious)
 }
 
+/// Crossings with a [`FaceGeom::TrimmedCone`]: the ray/double-cone roots its
+/// outlines put on the face. A root too near the boundary to decide flags the
+/// ray as suspicious and is not counted.
+fn ray_trimmed_cone_crossings(
+    origin: Point3,
+    ray_dir: Vec3,
+    surface: &remus_math::surfaces::ConicalSurface,
+    outlines: &crate::cone_trim::ConeOutlines,
+    tol: Tolerance,
+) -> (i32, bool) {
+    use crate::cone_trim::Side;
+    let hits = remus_math::ray::ray_cone_with(
+        origin,
+        ray_dir,
+        surface,
+        TangentPolicy::DropRelative {
+            scale: outlines.largest_radius(surface),
+        },
+    );
+    let mut crossings = 0;
+    let mut suspicious = false;
+    for t in hits.iter().map(|hit| hit.t) {
+        if t <= tol.linear {
+            continue;
+        }
+        match outlines.side(surface, origin + ray_dir * t) {
+            Side::Inside => crossings += 1,
+            Side::Outside => {}
+            Side::Unknown => suspicious = true,
+        }
+    }
+    (crossings, suspicious)
+}
+
 /// Whether circumferential parameter `u` lies in the excluded angular gap
 /// `(lo, hi)` (CCW from `lo` to `hi`, possibly wrapping past 2π).
 pub fn u_in_gap(u: f64, gap: (f64, f64)) -> bool {
@@ -2745,34 +2942,46 @@ pub fn u_in_gap(u: f64, gap: (f64, f64)) -> bool {
     }
 }
 
+/// Whether `p` lies on the apex of a cone, to the linear tolerance. The apex
+/// has no longitude: the one its projection answers is arbitrary, and must not
+/// count among the angles a face's boundary covers.
+pub fn is_cone_apex(surface: &remus_topology::face::FaceSurface, p: Point3) -> bool {
+    matches!(surface, remus_topology::face::FaceSurface::Cone(cone)
+        if (p - cone.apex()).length() <= Tolerance::default().linear)
+}
+
+/// Samples along a boundary leave gaps of their own up to this angle, so a
+/// narrower one is not told from them.
+pub const LEAST_U_GAP: f64 = 0.2;
+
+/// The gaps between circumferential samples, each from its lower end to its
+/// upper in the sense of growing angles. None for fewer than two samples.
+pub fn u_gaps(u_samples: &[f64]) -> Vec<(f64, f64)> {
+    use std::f64::consts::TAU;
+    let mut us: Vec<f64> = u_samples.iter().map(|&u| u.rem_euclid(TAU)).collect();
+    // hot: n up to 260, ~600k n*log2(n) work in one criterion --test + native perf pass.
+    remus_math::sort_by_partial_order(&mut us);
+    us.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+    if us.len() < 2 {
+        return Vec::new();
+    }
+    let next = us.iter().skip(1).copied().chain([us[0] + TAU]);
+    us.iter().copied().zip(next).collect()
+}
+
 /// Largest angular gap between sorted circumferential samples — the arc the
 /// partial-cylinder face does NOT cover. `None` for too-few samples or a gap
 /// too small to be a genuine partial arc.
 pub fn largest_u_gap(u_samples: &[f64]) -> Option<(f64, f64)> {
-    use std::f64::consts::TAU;
-    let mut us: Vec<f64> = u_samples.iter().map(|&u| u.rem_euclid(TAU)).collect();
-    // hot: n up to 260, ~600k n*log2(n) work in one criterion --test + native perf pass.
-    #[allow(clippy::disallowed_methods)]
-    us.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    us.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
-    if us.len() < 2 {
-        return None;
-    }
     let mut best = 0.0_f64;
     let mut gap = (0.0, 0.0);
-    for i in 0..us.len() {
-        let lo = us[i];
-        let hi = if i + 1 < us.len() {
-            us[i + 1]
-        } else {
-            us[0] + TAU
-        };
+    for (lo, hi) in u_gaps(u_samples) {
         if hi - lo > best {
             best = hi - lo;
-            gap = (lo, hi.rem_euclid(TAU));
+            gap = (lo, hi.rem_euclid(std::f64::consts::TAU));
         }
     }
-    if best > 0.2 { Some(gap) } else { None }
+    if best > LEAST_U_GAP { Some(gap) } else { None }
 }
 
 /// Test if a 3D point lies inside a planar face polygon by projecting to 2D.
@@ -2991,6 +3200,61 @@ mod tests {
         ));
         let shell = topo.add_shell(Shell::new(vec![face]).unwrap());
         topo.add_solid(Solid::new(shell, vec![]))
+    }
+
+    /// An arc that bends by a hundred thousandth of its length tells its own
+    /// plane to a billionth of a turn at best. It corrects the chords of the
+    /// flat face it bounds all the same, as it is read in the face's plane.
+    #[test]
+    fn a_shallow_spline_arc_corrects_the_face_it_bounds() {
+        let poles = [
+            Point3::new(
+                4.600_195_691_958_739_5,
+                0.242_475_044_828_509_32,
+                -1.426_153_674_757_420_8,
+            ),
+            Point3::new(
+                0.264_711_450_757_353_5,
+                -0.449_795_092_618_123_84,
+                0.211_905_249_210_282_92,
+            ),
+            Point3::new(
+                -4.070_933_844_602_567,
+                -1.142_648_932_670_757_4,
+                1.849_290_975_434_830_1,
+            ),
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let weights = vec![1.0, 0.999_999_995_333_085_7, 1.0];
+        let curve =
+            remus_math::nurbs::curve::NurbsCurve::new(2, knots, poles.to_vec(), weights).unwrap();
+        let normal = Vec3::new(
+            0.335_183_216_877_445_07,
+            -0.750_052_624_807_675_6,
+            0.570_151_971_971_336_9,
+        );
+        let inward = normal.cross(poles[2] - poles[0]).normalize().unwrap() * 3.0;
+        // Turned about its chord the plane still holds it, turned across not.
+        let across = poles[2] - poles[0];
+        for (tilt, held) in [(inward * 0.0, 4), (inward * 1e-6, 4), (across * 1e-6, 0)] {
+            let normal = (normal + tilt).normalize().unwrap();
+            let mut topo = Topology::new();
+            let [a, b, c, d] = [poles[0], poles[2], poles[2] + inward, poles[0] + inward]
+                .map(|p| topo.add_vertex(Vertex::new(p, 1e-7)));
+            let mut arc = Edge::new(a, b, EdgeCurve::NurbsCurve(curve.clone()));
+            arc.set_trim(Some((0.0, 1.0)));
+            let sides = [
+                arc,
+                Edge::new(b, c, EdgeCurve::Line),
+                Edge::new(c, d, EdgeCurve::Line),
+                Edge::new(d, a, EdgeCurve::Line),
+            ]
+            .map(|edge| OrientedEdge::new(topo.add_edge(edge), true));
+            let wire = topo.add_wire(Wire::new(sides.to_vec(), true).unwrap());
+            let (verts, arcs) = wire_polygon_arcs(&topo, wire, Some(normal)).unwrap();
+            let arcs = arcs_in_plane(arcs, normal, dot_normal_point(normal, verts[0]));
+            assert_eq!(arcs.iter().flatten().count(), held, "tilted by {tilt:?}");
+        }
     }
 
     #[test]
@@ -3465,6 +3729,69 @@ mod tests {
         assert_eq!(above, crate::builder::face_class::FaceClass::Outside);
     }
 
+    /// The whole torus as `make_torus` builds it: the fundamental polygon
+    /// `a b a⁻¹ b⁻¹` of two zero-length seam lines at one vertex. Its polygon
+    /// is that one point listed four times, which passed for a planar face
+    /// of no area: no ray crossed it, and a point in the tube of a torus
+    /// cavity read as material (#2304). Inside the stock and as a cavity of
+    /// it, the tube reads as the tube.
+    #[test]
+    fn seam_polygon_torus_classifies_its_tube() {
+        use crate::builder::face_class::FaceClass;
+        use remus_math::surfaces::ToroidalSurface;
+        let mut topo = Topology::default();
+        let t = ToroidalSurface::new(Point3::new(0.0, 0.0, 0.0), 3.0, 1.0).unwrap();
+        let v0 = topo.add_vertex(Vertex::new(t.evaluate(0.0, 0.0), 1e-7));
+        let a = topo.add_edge(Edge::new(v0, v0, EdgeCurve::Line));
+        let b = topo.add_edge(Edge::new(v0, v0, EdgeCurve::Line));
+        let wire = Wire::new(
+            vec![
+                OrientedEdge::new(a, true),
+                OrientedEdge::new(b, true),
+                OrientedEdge::new(a, false),
+                OrientedEdge::new(b, false),
+            ],
+            true,
+        )
+        .unwrap();
+        let wire = topo.add_wire(wire);
+        let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Torus(t.clone())));
+        let shell = topo.add_shell(Shell::new(vec![face]).unwrap());
+        let ring = topo.add_solid(Solid::new(shell, vec![]));
+
+        let tube = Point3::new(3.0, 0.0, 0.0);
+        let classify = |topo: &Topology, solid, p| classify_ray_cast(topo, solid, p).unwrap();
+        assert_eq!(classify(&topo, ring, tube), FaceClass::Inside);
+        assert_eq!(
+            classify(&topo, ring, Point3::new(0.0, 0.0, 0.0)),
+            FaceClass::Outside
+        );
+        assert_eq!(
+            classify(&topo, ring, Point3::new(3.0, 0.0, 1.5)),
+            FaceClass::Outside
+        );
+
+        // The same torus face reversed, as the cavity of a box about it.
+        let stock = make_box(&mut topo, [-6.0, -6.0, -3.0], [6.0, 6.0, 3.0]);
+        let cavity_face = topo.add_face(Face::new_reversed(wire, vec![], FaceSurface::Torus(t)));
+        let cavity = topo.add_shell(Shell::new(vec![cavity_face]).unwrap());
+        let outer = topo.solid(stock).unwrap().outer_shell();
+        let ringed = topo.add_solid(Solid::new(outer, vec![cavity]));
+        assert_eq!(classify(&topo, ringed, tube), FaceClass::Outside);
+        assert_eq!(
+            classify(&topo, ringed, Point3::new(-3.0, 0.5, 0.2)),
+            FaceClass::Outside
+        );
+        assert_eq!(
+            classify(&topo, ringed, Point3::new(0.0, 0.0, 0.0)),
+            FaceClass::Inside
+        );
+        assert_eq!(
+            classify(&topo, ringed, Point3::new(5.0, 5.0, 2.0)),
+            FaceClass::Inside
+        );
+    }
+
     /// A closed cylinder (r = 2, h = 1 about (0.5, −1.5)) whose two rims are
     /// single full-circle edges starting at `seam` radians. The lateral face's
     /// outer wire is the bottom rim, the seam generator, the top rim, and the
@@ -3884,5 +4211,92 @@ mod chart_trim_tests {
             Tolerance::default(),
         );
         assert_eq!(away, (0, false));
+    }
+}
+
+#[cfg(test)]
+mod cone_trim_tests {
+    //! A frustum's lateral with a rectangular hole across its seam: a ray
+    //! from the axis meets it once in every direction but the hole's.
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::cone_trim::ConeOutlines;
+    use crate::cone_trim::fixtures::{cone, face, lift_first_arc, turn_wire};
+
+    #[test]
+    fn a_ray_through_a_frustums_hole_does_not_cross_its_lateral() {
+        let mut topo = Topology::new();
+        let surface = cone(Point3::new(0.0, 0.0, 0.0));
+        // Slant distances 2 to 10; the hole is `u ∈ [-0.4, 0.3]`, `v ∈ [5, 8]`.
+        let outer = turn_wire(&mut topo, &surface, 2.0, 10.0);
+        let id = face(&mut topo, &surface, outer, &[((-0.4, 0.3), (5.0, 8.0))]);
+        let outlines = ConeOutlines::of_trimmed_face(
+            &topo,
+            topo.face(id).unwrap(),
+            &surface,
+            Tolerance::default(),
+        )
+        .unwrap();
+        let radial = |u: f64, v: f64| {
+            let hit = surface.evaluate(u, v);
+            let from = Point3::new(0.0, 0.0, hit.z());
+            let dir = (hit - from).normalize().unwrap();
+            ray_trimmed_cone_crossings(from, dir, &surface, &outlines, Tolerance::default())
+        };
+        for u in [0.1, 6.0] {
+            assert_eq!(radial(u, 6.5), (0, false), "through the hole at {u}");
+            assert_eq!(radial(u, 3.5), (1, false), "below the hole at {u}");
+            assert_eq!(radial(u, 9.0), (1, false), "above the hole at {u}");
+        }
+        for u in [0.6, 3.0, 5.7] {
+            assert_eq!(radial(u, 6.5), (1, false), "beside the hole at {u}");
+        }
+        // Past the rims there is no lateral, and on the hole's edge no answer.
+        assert_eq!(radial(3.0, 11.0), (0, false));
+        assert_eq!(radial(3.0, 1.0), (0, false));
+        assert!(radial(0.3, 6.5).1);
+        assert!(radial(0.1, 5.0).1);
+    }
+
+    /// A hole's rim 5e-8 off a nearly flat cone, inside its vertices' 1e-7:
+    /// rays through the cone a few microns either side of the hole's edge
+    /// (the review of #2910) are counted right or not relied on.
+    #[test]
+    fn a_shallow_cones_hole_is_not_misplaced_by_its_rims_tolerance() {
+        let surface = remus_math::surfaces::ConicalSurface::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            1e-3,
+        )
+        .unwrap();
+        for off in [5e-8, -5e-8] {
+            let mut topo = Topology::new();
+            let outer = turn_wire(&mut topo, &surface, 2.0, 10.0);
+            let id = face(&mut topo, &surface, outer, &[((1.499, 1.501), (5.0, 8.0))]);
+            let hole = topo.face(id).unwrap().inner_wires()[0];
+            lift_first_arc(&mut topo, hole, &surface, off);
+            let outlines = ConeOutlines::of_trimmed_face(
+                &topo,
+                topo.face(id).unwrap(),
+                &surface,
+                Tolerance::default(),
+            )
+            .unwrap();
+            let down = |v: f64| {
+                let hit = surface.evaluate(1.5, v);
+                let from = hit + Vec3::new(0.0, 0.0, 1.0);
+                let dir = Vec3::new(0.0, 0.0, -1.0);
+                // The ray meets the lower nappe as well, off the face.
+                ray_trimmed_cone_crossings(from, dir, &surface, &outlines, Tolerance::default())
+            };
+            for step in [1e-5, 2e-5, 3e-5, 1e-4, 6e-4] {
+                let (hole, wall) = (down(5.0 + step), down(5.0 - step));
+                assert!(hole == (0, false) || hole.1, "{step} in the hole: {hole:?}");
+                assert!(wall == (1, false) || wall.1, "{step} on the wall: {wall:?}");
+            }
+            assert_eq!(down(6.5), (0, false));
+            assert_eq!(down(4.0), (1, false));
+        }
     }
 }

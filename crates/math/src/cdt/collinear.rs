@@ -259,8 +259,7 @@ impl Cdt {
         }
         // The plain scan pushes in `vi` order and sorts stably by `t`.
         // hot: 6,656+ calls in one criterion --test + native perf pass.
-        #[allow(clippy::disallowed_methods)]
-        hits.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        crate::sort_keyed_indices(&mut hits);
         hits
     }
 

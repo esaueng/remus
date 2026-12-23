@@ -141,9 +141,108 @@ pub fn intersect_triangles(
     }]
 }
 
-/// Returns whether two tessellated triangles have a non-empty intersection.
-pub fn triangles_intersect(a: [Point3; 3], b: [Point3; 3], tolerance: f64) -> bool {
-    !intersect_triangles(a[0], a[1], a[2], b[0], b[1], b[2], tolerance).is_empty()
+/// Closest point on a triangle to a point (Ericson, Real-Time Collision
+/// Detection, 5.1.5).
+#[allow(clippy::many_single_char_names)]
+pub fn closest_point_on_triangle(p: Point3, a: Point3, b: Point3, c: Point3) -> Point3 {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+
+    let vc = d1.mul_add(d4, -(d3 * d2));
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let t = d1 / (d1 - d3);
+        return lerp_point(a, b, t);
+    }
+
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+
+    let vb = d5.mul_add(d2, -(d1 * d6));
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let t = d2 / (d2 - d6);
+        return lerp_point(a, c, t);
+    }
+
+    let va = d3.mul_add(d6, -(d5 * d4));
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let t = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return lerp_point(b, c, t);
+    }
+
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    Point3::new(
+        ac.x().mul_add(w, ab.x().mul_add(v, a.x())),
+        ac.y().mul_add(w, ab.y().mul_add(v, a.y())),
+        ac.z().mul_add(w, ab.z().mul_add(v, a.z())),
+    )
+}
+
+/// Whether two triangles cross through each other: each has a vertex farther
+/// than `depth` on either side of the other's plane, and their spans on the
+/// line the planes share overlap by more than `span` (a length along the line,
+/// whichever way it runs).
+///
+/// Triangles that only touch, along an edge in the other's plane or lying in
+/// one plane, never cross. Degenerate triangles cross nothing.
+pub fn triangles_cross(a: [Point3; 3], b: [Point3; 3], depth: f64, span: f64) -> bool {
+    let na = (a[1] - a[0]).cross(a[2] - a[0]);
+    let nb = (b[1] - b[0]).cross(b[2] - b[0]);
+    let (na_len, nb_len) = (na.length(), nb.length());
+    if !(na_len > 0.0 && nb_len > 0.0) {
+        return false;
+    }
+    let db = b.map(|p| orient3d(a[0], a[1], a[2], p) / na_len);
+    let da = a.map(|p| orient3d(b[0], b[1], b[2], p) / nb_len);
+    let straddles = |d: [f64; 3]| d.iter().any(|&x| x > depth) && d.iter().any(|&x| x < -depth);
+    if !straddles(db) || !straddles(da) {
+        return false;
+    }
+    let line_dir = na.cross(nb);
+    let (ax, ay, az) = (line_dir.x().abs(), line_dir.y().abs(), line_dir.z().abs());
+    if ax.max(ay).max(az) == 0.0 {
+        return false;
+    }
+    let project = |p: Point3| -> f64 {
+        if ax >= ay && ax >= az {
+            p.x()
+        } else if ay >= az {
+            p.y()
+        } else {
+            p.z()
+        }
+    };
+    let Some((ta_min, ta_max)) = triangle_interval(a[0], a[1], a[2], da[0], da[1], da[2], &project)
+    else {
+        return false;
+    };
+    let Some((tb_min, tb_max)) = triangle_interval(b[0], b[1], b[2], db[0], db[1], db[2], &project)
+    else {
+        return false;
+    };
+    // The spans are read along the line's dominant axis, which shortens them
+    // by the cosine between the two: compare the true length of the overlap.
+    let dominant = ax.max(ay).max(az);
+    ta_max.min(tb_max) - ta_min.max(tb_min) > span * (dominant / line_dir.length())
 }
 
 /// Imprint a grazing contact: `touching`'s edge that lies in `host`'s plane

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Guard for cut results whose tool solid carries faces stored with
 //! `is_reversed = true`, replayed from the gridfinity tool's literal kernel
 //! operands (captured via the arena serializer during a tool probe).

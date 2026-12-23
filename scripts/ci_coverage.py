@@ -99,7 +99,7 @@ def main():
     parser.add_argument("--profiles", required=True, type=Path)
     parser.add_argument("--artifacts", required=True, type=Path)
     parser.add_argument("--shard", type=int)
-    parser.add_argument("--total", type=int, default=4)
+    parser.add_argument("--total", type=int, required=True)
     args = parser.parse_args()
     source = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     inventory = json.loads(args.inventory.read_text())

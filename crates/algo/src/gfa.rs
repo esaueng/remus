@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Top-level GFA orchestrator.
 //!
 //! Runs the complete General Fuse Algorithm pipeline:
@@ -33,6 +34,72 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
     /// Open [`ThinCapLensKeep`] guards on this thread.
     static THIN_CAP_LENS_KEEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Open [`TouchingResults`] guards on this thread.
+    static TOUCHING_RESULTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Times a [`TouchingResults`] guard let a touching result through on
+    /// this thread (see [`TouchingResults::note_relaxed`]).
+    static TOUCHING_RELAXED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Lets the GFA runs on this thread build results whose material touches
+/// itself with zero thickness (see
+/// [`OperationContext::allow_touching_results`]) while it is held.
+///
+/// Only shell assembly reads it: a cavity shell that touches the growth
+/// shell holding it, at points or along lines, can put the one point
+/// assembly probes it at on that shell, where the point classifier cannot
+/// say which region holds it. With the guard held, a cavity assembly cannot
+/// place that way is read again at pairs of points either side of its faces
+/// (see `touching_hole_region` in the solid builder). Without it, assembly
+/// is exactly what it was before the guard existed.
+#[derive(Debug)]
+pub struct TouchingResults {
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl TouchingResults {
+    /// Hold the guard on this thread until it drops.
+    #[must_use]
+    pub fn enter() -> Self {
+        TOUCHING_RESULTS.with(|held| held.set(held.get() + 1));
+        Self {
+            _not_send: std::marker::PhantomData,
+        }
+    }
+
+    /// The guard, entered only when `context` allows touching results.
+    #[must_use]
+    pub fn enter_if(context: &OperationContext) -> Option<Self> {
+        context.allow_touching_results.then(Self::enter)
+    }
+
+    /// Whether a guard is held on this thread.
+    #[must_use]
+    pub fn active() -> bool {
+        TOUCHING_RESULTS.with(|held| held.get() > 0)
+    }
+
+    /// Record that a step built a result only because the guard was held
+    /// (a cavity placed by points beside it, an edge split between material
+    /// sectors, a
+    /// tangent contact let through), so the caller holds the result to full
+    /// validation.
+    pub fn note_relaxed() {
+        TOUCHING_RELAXED.with(|count| count.set(count.get().wrapping_add(1)));
+    }
+
+    /// How many times [`Self::note_relaxed`] has run on this thread; compare
+    /// two readings to learn whether a call between them relaxed anything.
+    #[must_use]
+    pub fn relaxed_count() -> u64 {
+        TOUCHING_RELAXED.with(std::cell::Cell::get)
+    }
+}
+
+impl Drop for TouchingResults {
+    fn drop(&mut self) {
+        TOUCHING_RESULTS.with(|held| held.set(held.get().saturating_sub(1)));
+    }
 }
 
 /// Turns on phase FF's thin cap-lens keep (#1742) for the GFA runs on this
@@ -123,7 +190,9 @@ pub struct MaterialProbe {
 pub struct CrossingProbes {
     /// The certified crossing: a point of both faces.
     pub crossing: Point3,
-    /// The first step across the partner's surface, in the planar face.
+    /// The first step across the partner's surface: along its normal at the
+    /// crossing, or the section circle's radius in the planar face where
+    /// that normal is unread or nearly the plane's.
     pub across: Vec3,
     /// The first step off the planar face, along its normal, as long as
     /// `across`.
@@ -215,6 +284,9 @@ const MAX_SCOPE_CROSSINGS: usize = 1024;
 #[derive(Debug, Default)]
 struct ScopeState {
     counts: ScopeCounts,
+    // Pending only until assembly of this face partition. A missed spline
+    // may be tangent, so it does not by itself count as a lost region.
+    plane_spline_omitted: bool,
     crossings: Vec<CrossingProbes>,
     /// A certified crossing left no points here: it yielded none, or the
     /// scope was full.
@@ -373,9 +445,10 @@ impl SectionDropScope {
         self.counts().uncertified_rescues
     }
 
-    /// Cylinder laterals whose established partition failed its consistency
-    /// checks, whose split discarded an incomplete wire loop, and which no
-    /// certified re-partition admits, since this scope opened. The
+    /// Failed partitions no certified re-partition admits since this scope
+    /// opened: cylinder laterals whose split discarded an incomplete wire
+    /// loop, bicubic faces missing a spline section, and planes missing a
+    /// spline section when assembly discarded an open shell fragment. The
     /// established result was kept with a region of the face missing from
     /// it. Assembly can still close such a shell by dropping the open
     /// fragment the lost region leaves, and return a valid solid with
@@ -480,11 +553,44 @@ pub(crate) fn note_uncertified_rescue() {
     note(|c| c.uncertified_rescues = c.uncertified_rescues.saturating_add(1));
 }
 
-/// Count one cylinder lateral whose failed established partition lost a
-/// discarded loop and which no certified re-partition admits (see
+/// Count one failed partition missing a loop or section which no
+/// certified re-partition admits (see
 /// [`SectionDropScope::unrescued_partitions`]).
 pub(crate) fn note_unrescued_partition() {
     note(|c| c.unrescued_partitions = c.unrescued_partitions.saturating_add(1));
+}
+
+/// A partition belongs to a single build. Only the innermost operation
+/// pairs its split and assembly observations, even during a compound fold.
+pub(crate) fn begin_partition() {
+    SECTION_DROP_SCOPES.with(|scopes| {
+        if let Some(scope) = scopes.borrow_mut().last_mut() {
+            scope.plane_spline_omitted = false;
+        }
+    });
+}
+
+pub(crate) fn note_omitted_plane_spline() {
+    SECTION_DROP_SCOPES.with(|scopes| {
+        if let Some(scope) = scopes.borrow_mut().last_mut() {
+            scope.plane_spline_omitted = true;
+        }
+    });
+}
+
+/// A small open shell may be a harmless duplicate. With a lost spline
+/// section it could be the only trace of the region on the other side.
+/// Report the failed partition once to every caller of this operation.
+pub(crate) fn note_discarded_fragment() {
+    let omitted = SECTION_DROP_SCOPES.with(|scopes| {
+        scopes
+            .borrow_mut()
+            .last_mut()
+            .is_some_and(|s| std::mem::take(&mut s.plane_spline_omitted))
+    });
+    if omitted {
+        note_unrescued_partition();
+    }
 }
 
 /// Count one thin cap-lens circle dropped without a [`ThinCapLensKeep`]
@@ -596,7 +702,7 @@ pub fn boolean_with_context(
     context: &OperationContext,
 ) -> Result<SolidId, AlgoError> {
     remus_topology::transaction::run_transacted(topo, |topo| {
-        boolean_with_context_impl(topo, op, solid_a, solid_b, context)
+        boolean_with_context_impl(topo, op, solid_a, solid_b, context, None)
     })
 }
 
@@ -621,14 +727,79 @@ pub fn boolean_with_tolerance(
     boolean_with_context(topo, op, solid_a, solid_b, &context)
 }
 
+/// Final assembly check for a candidate undergoing same-domain healing.
+///
+/// The raw intersection can still have overlapping sphere faces sharing
+/// a rim three ways. Check the chord and orientations on the healed shell.
+#[must_use]
+pub struct AssemblyCheck {
+    selection: Option<(SolidId, SolidId)>,
+    chord: Option<crate::builder::sphere_cap::Chord>,
+    tol: Tolerance,
+}
+
+impl AssemblyCheck {
+    /// # Errors
+    /// Refuses crossing caps whose final shell lost the chord or its orientation.
+    pub fn verify(&self, topo: &Topology, solid: SolidId) -> Result<(), AlgoError> {
+        if let Some((a, b)) = self.selection {
+            crate::builder::sphere_cap::verify_selection(topo, a, b, &[solid], self.tol)?;
+        }
+        crate::builder::sphere_cap::verify(topo, &[solid], self.chord, self.tol)
+    }
+}
+
+/// Return the GFA candidate together with its required post-healing check.
+///
+/// # Errors
+/// Propagates failures of the intersection, splitting and assembly stages.
+pub fn boolean_for_healing(
+    topo: &mut Topology,
+    op: BooleanOp,
+    solid_a: SolidId,
+    solid_b: SolidId,
+    context: &OperationContext,
+) -> Result<(SolidId, AssemblyCheck), AlgoError> {
+    remus_topology::transaction::run_transacted(topo, |topo| {
+        let tol = context.tolerance;
+        let chord = crate::builder::sphere_cap::chord(topo, solid_a, solid_b, tol);
+        // With both discs on the minor side, the union leaves a
+        // single spherical region. Its raw loop can be reversed before
+        // healing. A larger cap can also leave a complementary patch,
+        // so retain the pre-healing check there.
+        let defer = op == BooleanOp::Intersect
+            || (op == BooleanOp::Fuse && chord.is_some_and(|c| c.minor_caps));
+        let selection = crate::builder::sphere_cap::disconnected(topo, solid_a, solid_b, tol)
+            .then_some((solid_a, solid_b));
+        let result = boolean_with_context_impl(
+            topo,
+            op,
+            solid_a,
+            solid_b,
+            context,
+            Some((defer, selection.is_some())),
+        )?;
+        Ok((
+            result,
+            AssemblyCheck {
+                selection,
+                chord,
+                tol,
+            },
+        ))
+    })
+}
+
 fn boolean_with_context_impl(
     topo: &mut Topology,
     op: BooleanOp,
     solid_a: SolidId,
     solid_b: SolidId,
     context: &OperationContext,
+    healing: Option<(bool, bool)>,
 ) -> Result<SolidId, AlgoError> {
     context.check_cancelled()?;
+    let _touching = TouchingResults::enter_if(context);
     // Refuse unsupported curve types up front, by name. The pave filler,
     // face splitter and classifier all lack hyperbola/parabola support;
     // letting such an input through would make them fall back to a chord
@@ -667,7 +838,12 @@ fn boolean_with_context_impl(
 
     // Stage 3: BOP selection + assembly
     context.check_cancelled()?;
-    let (store_topo, store_result) = builder.build_result(op)?;
+    let (store_topo, store_result) = if let Some((defer_chord, defer_selection)) = healing {
+        builder.defer_cap_selection = defer_selection;
+        builder.build_candidate(op, defer_chord)?
+    } else {
+        builder.build_result(op)?
+    };
     store.topo = store_topo;
 
     // Export result solid back to the caller's topology
@@ -1213,7 +1389,7 @@ pub fn boolean_with_face_origins(
     solid_b: SolidId,
 ) -> Result<(SolidId, FaceOriginIndices), AlgoError> {
     remus_topology::transaction::run_transacted(topo, |topo| {
-        boolean_with_face_origins_impl(topo, op, solid_a, solid_b)
+        boolean_with_face_origins_impl(topo, op, solid_a, solid_b, false)
     })
 }
 
@@ -1227,6 +1403,7 @@ fn boolean_with_face_origins_impl(
     op: BooleanOp,
     solid_a: SolidId,
     solid_b: SolidId,
+    defer_selection: bool,
 ) -> Result<(SolidId, FaceOriginIndices), AlgoError> {
     // Same up-front refusal as `boolean_with_tolerance`; see that function.
     reject_unsupported_curves(topo, solid_a)?;
@@ -1251,6 +1428,7 @@ fn boolean_with_face_origins_impl(
         store.solid_b,
         tol,
     );
+    builder.defer_cap_selection = defer_selection;
     builder.perform()?;
 
     let (store_topo, store_result, store_origins, _lineage) =
@@ -1521,19 +1699,21 @@ fn section_pairs_by_incidence(
     incident_sources: &std::collections::BTreeMap<usize, (usize, usize)>,
     lineage: &EntityLineage,
 ) -> std::collections::BTreeMap<usize, (usize, usize)> {
-    let intersected: std::collections::BTreeMap<(usize, usize), (usize, usize)> = lineage
-        .section_origins
-        .values()
-        .map(|&(a, b)| ((a.min(b), a.max(b)), (a, b)))
-        .collect();
-    incident_sources
-        .iter()
-        .filter_map(|(&edge, &(a, b))| {
-            intersected
-                .get(&(a.min(b), a.max(b)))
-                .map(|&pair| (edge, pair))
-        })
-        .collect()
+    // Built by insertion, not `collect`: `BTreeMap::from_iter` sorts first,
+    // and that sort compiled a copy of the standard sort for each element
+    // type. A repeated key keeps its last value either way.
+    let mut intersected: std::collections::BTreeMap<(usize, usize), (usize, usize)> =
+        std::collections::BTreeMap::new();
+    for &(a, b) in lineage.section_origins.values() {
+        intersected.insert((a.min(b), a.max(b)), (a, b));
+    }
+    let mut pairs = std::collections::BTreeMap::new();
+    for (&edge, &(a, b)) in incident_sources {
+        if let Some(&pair) = intersected.get(&(a.min(b), a.max(b))) {
+            pairs.insert(edge, pair);
+        }
+    }
+    pairs
 }
 
 /// The input source faces of the two result faces each result edge bounds.
@@ -1815,6 +1995,11 @@ fn export_with_edge_events(
         .collect();
     vertices.compact_sort_by_key(|(index, _)| *index);
 
+    #[cfg(test)]
+    if let Some(error) = export_failpoint::fire(topo, result) {
+        return Err(error);
+    }
+
     Ok((
         result,
         EntityEvolution {
@@ -1823,6 +2008,66 @@ fn export_with_edge_events(
             vertices,
         },
     ))
+}
+
+/// Test-only failpoint at the last step of [`export_with_edge_events`]: the
+/// result is already copied into the caller's arena when it fires, so a
+/// rollback test reaches the latest allocation its transaction must undo.
+/// Inert unless a test holds an [`export_failpoint::Armed`] guard on its own
+/// thread.
+#[cfg(test)]
+mod export_failpoint {
+    use std::cell::RefCell;
+
+    use remus_topology::Topology;
+    use remus_topology::solid::SolidId;
+
+    use crate::error::AlgoError;
+
+    /// One record per firing: the exported solid and the caller arena's live
+    /// solid count when the refusal was raised.
+    pub(super) type Firing = (SolidId, usize);
+
+    thread_local! {
+        static ARMED: RefCell<Option<Vec<Firing>>> = const { RefCell::new(None) };
+    }
+
+    /// Arms the failpoint on this thread until dropped.
+    pub(super) struct Armed {
+        _not_send: std::marker::PhantomData<*const ()>,
+    }
+
+    impl Armed {
+        pub(super) fn arm() -> Self {
+            ARMED.with(|armed| *armed.borrow_mut() = Some(Vec::new()));
+            Self {
+                _not_send: std::marker::PhantomData,
+            }
+        }
+
+        pub(super) fn firings(self) -> Vec<Firing> {
+            let recorded = ARMED.take().unwrap_or_default();
+            drop(self);
+            recorded
+        }
+    }
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            ARMED.with(|armed| *armed.borrow_mut() = None);
+        }
+    }
+
+    pub(super) fn fire(topo: &Topology, result: SolidId) -> Option<AlgoError> {
+        ARMED.with(|armed| {
+            let mut armed = armed.borrow_mut();
+            let firings = armed.as_mut()?;
+            firings.push((result, topo.num_solids()));
+            Some(AlgoError::AssemblyFailed(
+                "test failpoint: refused after the export".into(),
+            ))
+        })
+    }
 }
 
 /// Run a GFA boolean, returning construction-derived vertex, edge, and face
@@ -1848,8 +2093,80 @@ pub fn boolean_with_entity_evolution(
     solid_b: SolidId,
 ) -> Result<(SolidId, EntityEvolution), AlgoError> {
     remus_topology::transaction::run_transacted(topo, |topo| {
-        boolean_with_entity_evolution_impl(topo, op, solid_a, solid_b)
+        boolean_with_entity_evolution_impl(topo, op, solid_a, solid_b, false)
     })
+}
+
+/// A boolean whose caller checks the selected material after export.
+///
+/// The oriented rim inventory alone cannot detect a hole in the wrong
+/// spherical patch. Keep raw builder checks for callers without this
+/// additional check. A refusal rolls back the export and its history.
+pub struct CheckedSelection<F> {
+    /// Boolean to perform.
+    pub op: BooleanOp,
+    /// First operand.
+    pub a: SolidId,
+    /// Second operand.
+    pub b: SolidId,
+    /// Verify all output regions together against both operands.
+    pub check: F,
+}
+
+impl<F: FnOnce(&Topology, &[SolidId]) -> Result<(), AlgoError>> CheckedSelection<F> {
+    fn run<T>(
+        self,
+        topo: &mut Topology,
+        build: impl FnOnce(&mut Topology, bool) -> Result<(T, Vec<SolidId>), AlgoError>,
+    ) -> Result<T, AlgoError> {
+        remus_topology::transaction::run_transacted(topo, |topo| {
+            let tol = Tolerance::default();
+            let defer = crate::builder::sphere_cap::disconnected(topo, self.a, self.b, tol);
+            let (value, solids) = build(topo, defer)?;
+            if defer {
+                crate::builder::sphere_cap::verify_selection(topo, self.a, self.b, &solids, tol)?;
+            }
+            (self.check)(topo, &solids)?;
+            Ok(value)
+        })
+    }
+
+    /// As [`boolean_with_face_origins`], with the caller's material check.
+    ///
+    /// # Errors
+    /// Returns an error on GFA, provenance or material check failure.
+    pub fn faces(self, topo: &mut Topology) -> Result<(SolidId, FaceOriginIndices), AlgoError> {
+        let (op, a, b) = (self.op, self.a, self.b);
+        self.run(topo, |topo, defer| {
+            let (solid, origins) = boolean_with_face_origins_impl(topo, op, a, b, defer)?;
+            Ok(((solid, origins), vec![solid]))
+        })
+    }
+
+    /// As [`boolean_with_entity_evolution`], with the caller's material check.
+    ///
+    /// # Errors
+    /// Returns an error on GFA, provenance or material check failure.
+    pub fn entities(self, topo: &mut Topology) -> Result<(SolidId, EntityEvolution), AlgoError> {
+        let (op, a, b) = (self.op, self.a, self.b);
+        self.run(topo, |topo, defer| {
+            let (solid, evolution) = boolean_with_entity_evolution_impl(topo, op, a, b, defer)?;
+            Ok(((solid, evolution), vec![solid]))
+        })
+    }
+
+    /// As [`boolean_regions_with_entity_evolution`], checking all regions together.
+    ///
+    /// # Errors
+    /// Returns an error on GFA, provenance or material check failure.
+    pub fn regions(self, topo: &mut Topology) -> Result<Vec<BooleanRegion>, AlgoError> {
+        let (op, a, b) = (self.op, self.a, self.b);
+        self.run(topo, |topo, defer| {
+            let regions = boolean_regions_with_entity_evolution_impl(topo, op, a, b, defer)?;
+            let solids = regions.iter().map(|r| r.solid).collect();
+            Ok((regions, solids))
+        })
+    }
 }
 
 /// [`boolean_with_entity_evolution`] without the transaction wrapper.
@@ -1861,6 +2178,7 @@ fn boolean_with_entity_evolution_impl(
     op: BooleanOp,
     solid_a: SolidId,
     solid_b: SolidId,
+    defer_selection: bool,
 ) -> Result<(SolidId, EntityEvolution), AlgoError> {
     reject_unsupported_curves(topo, solid_a)?;
     reject_unsupported_curves(topo, solid_b)?;
@@ -1886,6 +2204,7 @@ fn boolean_with_entity_evolution_impl(
         store.solid_b,
         tol,
     );
+    builder.defer_cap_selection = defer_selection;
     builder.perform()?;
 
     // The returned log includes both the perform-phase records and the
@@ -1922,7 +2241,7 @@ pub fn boolean_regions_with_entity_evolution(
     solid_b: SolidId,
 ) -> Result<Vec<BooleanRegion>, AlgoError> {
     remus_topology::transaction::run_transacted(topo, |topo| {
-        boolean_regions_with_entity_evolution_impl(topo, op, solid_a, solid_b)
+        boolean_regions_with_entity_evolution_impl(topo, op, solid_a, solid_b, false)
     })
 }
 
@@ -1935,6 +2254,7 @@ fn boolean_regions_with_entity_evolution_impl(
     op: BooleanOp,
     solid_a: SolidId,
     solid_b: SolidId,
+    defer_selection: bool,
 ) -> Result<Vec<BooleanRegion>, AlgoError> {
     reject_unsupported_curves(topo, solid_a)?;
     reject_unsupported_curves(topo, solid_b)?;
@@ -1957,6 +2277,7 @@ fn boolean_regions_with_entity_evolution_impl(
         store.solid_b,
         tolerance,
     );
+    builder.defer_cap_selection = defer_selection;
     builder.perform()?;
     let (store_topo, store_regions, store_origins, builder_lineage) =
         builder.build_result_regions_with_origins(op)?;
@@ -2514,6 +2835,126 @@ mod entity_evolution_tests {
             "refused evolution boolean must not allocate"
         );
     }
+
+    use remus_topology::topology::live_state;
+
+    /// A refusal raised after the export has copied the result into the
+    /// caller's arena (the latest mutation the boolean makes) must roll back
+    /// everything: every live entity, the journal, the undo scopes, and the
+    /// handles the attempt allocated, while every handle issued before it
+    /// keeps resolving. The deleted-operand test above stops before any
+    /// allocation, so it cannot see a leak from this phase.
+    #[test]
+    fn evolution_boolean_refused_after_export_rolls_back_the_arena() {
+        use remus_topology::journal::EntityKey;
+
+        let mut topo = Topology::new();
+        let a = make_unit_cube_manifold_at(&mut topo, 0.0, 0.0, 0.0);
+        let b = make_unit_cube_manifold_at(&mut topo, 0.5, 0.5, 0.5);
+        // A non-empty journal, so a refusal that appended to it or dropped
+        // an entry would show.
+        let faces_a: Vec<FaceId> = remus_topology::explorer::solid_faces(&topo, a).unwrap();
+        let pending = topo.journal_begin("seed");
+        topo.journal_record_barrier(
+            pending,
+            faces_a.iter().map(|f| EntityKey::face(f.index())).collect(),
+        );
+        assert!(!topo.journal().is_empty());
+
+        let state_before = live_state(&topo);
+        let journal_before = topo.journal().snapshot();
+        let solids_before = topo.num_solids();
+        assert_eq!(topo.undo_record_count(), 0, "no scope open before the call");
+
+        let firings = {
+            let armed = export_failpoint::Armed::arm();
+            let err = boolean_with_entity_evolution(&mut topo, BooleanOp::Fuse, a, b).unwrap_err();
+            assert!(
+                matches!(&err, AlgoError::AssemblyFailed(reason) if reason.contains("test failpoint")),
+                "expected the failpoint's refusal, got {err:?}"
+            );
+            armed.firings()
+        };
+
+        // The refusal really came after allocation: the exported result
+        // was live in the caller's arena when it was raised.
+        assert_eq!(firings.len(), 1, "the export runs once: {firings:?}");
+        let (exported, live_solids_at_failure) = firings[0];
+        assert!(
+            live_solids_at_failure > solids_before,
+            "the failpoint must fire after the export allocated the result \
+             ({live_solids_at_failure} live solids, {solids_before} before)"
+        );
+
+        assert_eq!(
+            live_state(&topo),
+            state_before,
+            "a refusal after the export must leave every live entity as it was"
+        );
+        assert_eq!(
+            topo.journal().snapshot(),
+            journal_before,
+            "a refusal after the export must not touch the journal"
+        );
+        assert_eq!(topo.num_solids(), solids_before);
+        assert_eq!(
+            topo.undo_record_count(),
+            0,
+            "the boolean's transaction scope must be closed"
+        );
+        // Handles: the attempt's result is stale for good; the operands and
+        // their faces still resolve.
+        assert!(
+            topo.solid(exported).is_err(),
+            "the rolled-back result handle must not resolve"
+        );
+        assert!(topo.solid(a).is_ok() && topo.solid(b).is_ok());
+        for face in &faces_a {
+            assert!(topo.face(*face).is_ok());
+        }
+
+        // The arena is still usable, and the failpoint is disarmed: the same
+        // boolean now succeeds, on slots past the rolled-back ones.
+        let (result, _) = boolean_with_entity_evolution(&mut topo, BooleanOp::Fuse, a, b).unwrap();
+        assert_ne!(
+            result, exported,
+            "a later result never aliases a rolled-back handle"
+        );
+        assert!(result.index() > exported.index());
+    }
+
+    /// The same late refusal inside a caller's open transaction leaves that
+    /// outer scope open and intact: restoring it afterwards lands on the
+    /// state before both.
+    #[test]
+    fn evolution_boolean_refused_after_export_keeps_an_outer_scope_open() {
+        use remus_topology::transaction::RollbackSnapshot;
+
+        let mut topo = Topology::new();
+        let a = make_unit_cube_manifold_at(&mut topo, 0.0, 0.0, 0.0);
+        let b = make_unit_cube_manifold_at(&mut topo, 0.5, 0.5, 0.5);
+        let state_before = live_state(&topo);
+
+        let outer = RollbackSnapshot::capture(&mut topo);
+        let inside = make_unit_cube_manifold_at(&mut topo, 5.0, 0.0, 0.0);
+        let state_inside = live_state(&topo);
+        {
+            let armed = export_failpoint::Armed::arm();
+            assert!(boolean_with_entity_evolution(&mut topo, BooleanOp::Fuse, a, b).is_err());
+            assert_eq!(armed.firings().len(), 1);
+        }
+        assert!(
+            outer.is_open_in(&topo),
+            "the refused boolean must not close the caller's scope"
+        );
+        assert_eq!(live_state(&topo), state_inside);
+        assert!(topo.solid(inside).is_ok());
+
+        outer.restore(&mut topo);
+        assert_eq!(live_state(&topo), state_before);
+        assert!(topo.solid(inside).is_err());
+        assert_eq!(topo.undo_record_count(), 0);
+    }
 }
 
 #[cfg(test)]
@@ -2523,6 +2964,34 @@ mod nary_oracle_tests;
 #[cfg(test)]
 mod drop_scope_tests {
     use super::*;
+
+    #[test]
+    fn a_lost_plane_spline_and_discarded_fragment_must_share_a_partition() {
+        let outer = SectionDropScope::enter();
+        note_omitted_plane_spline();
+        {
+            let inner = SectionDropScope::enter();
+            note_discarded_fragment();
+            assert_eq!(inner.unrescued_partitions(), 0);
+            note_omitted_plane_spline();
+            begin_partition();
+            note_discarded_fragment();
+            assert_eq!(inner.unrescued_partitions(), 0);
+            note_omitted_plane_spline();
+            note_discarded_fragment();
+            note_discarded_fragment();
+            assert_eq!(inner.unrescued_partitions(), 1);
+        }
+        assert_eq!(outer.unrescued_partitions(), 1);
+        note_discarded_fragment();
+        assert_eq!(outer.unrescued_partitions(), 2);
+        {
+            let _inner = SectionDropScope::enter();
+            note_omitted_plane_spline();
+        }
+        note_discarded_fragment();
+        assert_eq!(outer.unrescued_partitions(), 2);
+    }
 
     #[test]
     fn chart_diagnostics_count_in_every_open_scope_separately_from_drops() {

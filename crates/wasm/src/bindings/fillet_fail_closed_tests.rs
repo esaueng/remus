@@ -574,21 +574,12 @@ fn batch_fillet_v2_support_cliff_names_the_cause() {
     );
 }
 
-/// A refused mixed selection stays a whole-selection refusal on the batch
-/// path, preserving the engine's primary cause rather than returning a subset
-/// or labelling untested edges as unblendable.
-///
-/// The fixture is the OpenZCAD plate case: one straight top-perimeter edge
-/// plus a circular bore rim. At r4 every engine refuses the pair. The batch
-/// error must retain the primary trimming failure, without claiming either
-/// subset was tested. A subsequent r2 perimeter fillet proves the unchanged
-/// input remains usable.
-#[test]
-fn batch_fillet_mixed_selection_is_refused_as_a_whole() {
-    let mut k = RemusKernel::new();
-    // Plate with a through bore: straight perimeter edges + the bore rim.
+/// The OpenZCAD plate case: an 80 x 60 x 6 plate with a through bore of radius
+/// 2.25 at `(40, y)`. Returns the plate, one straight top-perimeter edge and
+/// one circular bore rim.
+fn bored_plate(k: &mut RemusKernel, y: f64) -> (u32, u32, u32) {
     let out = run(
-        &mut k,
+        k,
         &[
             op(
                 "makeBox",
@@ -600,7 +591,7 @@ fn batch_fillet_mixed_selection_is_refused_as_a_whole() {
             ),
             op(
                 "transform",
-                serde_json::json!({"solid": 1, "matrix": [1.0,0.0,0.0,40.0, 0.0,1.0,0.0,30.0, 0.0,0.0,1.0,-4.0, 0.0,0.0,0.0,1.0]}),
+                serde_json::json!({"solid": 1, "matrix": [1.0,0.0,0.0,40.0, 0.0,1.0,0.0,y, 0.0,0.0,1.0,-4.0, 0.0,0.0,0.0,1.0]}),
             ),
             op("cut", serde_json::json!({"solidA": 0, "solidB": 1})),
         ],
@@ -608,7 +599,7 @@ fn batch_fillet_mixed_selection_is_refused_as_a_whole() {
     let plate = u32::try_from(out[3]["ok"].as_u64().unwrap()).unwrap();
 
     // One straight z=6 top-perimeter edge plus one bore rim circle.
-    let edges = edge_handles(&mut k, plate);
+    let edges = edge_handles(k, plate);
     let mut perimeter = None;
     let mut rim = None;
     for &handle in &edges {
@@ -629,10 +620,55 @@ fn batch_fillet_mixed_selection_is_refused_as_a_whole() {
     }
     let perimeter = perimeter.expect("plate must have a straight top-perimeter edge");
     let rim = rim.expect("plate must have a circular bore rim");
+    (plate, perimeter, rim)
+}
 
-    // r=4: at r=2 the per-feature path rounds both features legitimately
-    // (that is the covered case); at r=4 the rim blends are beyond the bore's
-    // clearance and every engine refuses the pair.
+/// The bore's radius does not bound its rim's fillet (#2918): with the bore in
+/// the middle of the plate both features round at r4 and up to the plate's
+/// thickness, by exactly the closed-form volumes.
+#[test]
+fn batch_fillet_mixed_selection_rounds_past_the_bore_radius() {
+    use std::f64::consts::PI;
+    for r in [2.0, 4.0, 5.9] {
+        let mut k = RemusKernel::new();
+        let (plate, perimeter, rim) = bored_plate(&mut k, 30.0);
+        let before = volume(&mut k, plate);
+        let out = run(
+            &mut k,
+            &[op(
+                "fillet",
+                serde_json::json!({"solid": plate, "radius": r, "edges": [perimeter, rim]}),
+            )],
+        );
+        let rounded = u32::try_from(out[0]["ok"].as_u64().expect("both features fit")).unwrap();
+        let removed = before - volume(&mut k, rounded);
+        // The corner square less its quarter disc, run along the edge and
+        // round the bore's axis (Pappus).
+        let area = r * r * (1.0 - PI / 4.0);
+        let moment = r * r * r / 2.0 - PI * r * r / 4.0 * (r - 4.0 * r / (3.0 * PI));
+        let want = 80.0 * area + 2.0 * PI * (2.25 * area + moment);
+        assert!(
+            (removed - want).abs() < 1e-6 * before,
+            "r{r}: removed {removed}, not {want}"
+        );
+    }
+}
+
+/// A refused mixed selection stays a whole-selection refusal on the batch
+/// path, preserving the engine's primary cause rather than returning a subset
+/// or labelling untested edges as unblendable.
+///
+/// The bore stands 5 from the plate's far edge, so an r4 fillet of its rim,
+/// which reaches 6.25 from its axis, runs off the plate, while the near
+/// perimeter edge would round on its own. The batch error must retain the
+/// cliff the engine met, without claiming either subset was tested. A
+/// subsequent r4 perimeter fillet proves that the unchanged input remains
+/// usable and that a subset could have been returned.
+#[test]
+fn batch_fillet_mixed_selection_is_refused_as_a_whole() {
+    let mut k = RemusKernel::new();
+    let (plate, perimeter, rim) = bored_plate(&mut k, 55.0);
+
     let before = volume(&mut k, plate);
     let before_bytes = k.serialize_solids(&[plate]).unwrap();
     let structured = run_v2(
@@ -644,14 +680,14 @@ fn batch_fillet_mixed_selection_is_refused_as_a_whole() {
     );
     let error = &structured[0]["error"];
     assert_eq!(
-        error["details"]["kernelCode"], "trimming-failure",
+        error["details"]["kernelCode"], "cliff-encountered",
         "the whole-selection refusal must preserve the engine's cause: {error}"
     );
     assert!(
         error["message"]
             .as_str()
             .unwrap()
-            .contains("trimming failure"),
+            .contains("requested radius 4"),
         "the message must retain the actual cause: {error}"
     );
     assert!(
@@ -671,13 +707,13 @@ fn batch_fillet_mixed_selection_is_refused_as_a_whole() {
         "the refused mixed fillet must leave the plate exactly as it was: {before} -> {after_vol}"
     );
 
-    // The refused request leaves the original body usable for a subsequent
-    // smaller perimeter fillet.
+    // The refused request leaves the original body usable for the perimeter
+    // fillet alone.
     let solo = run(
         &mut k,
         &[op(
             "fillet",
-            serde_json::json!({"solid": plate, "radius": 2.0, "edges": [perimeter]}),
+            serde_json::json!({"solid": plate, "radius": 4.0, "edges": [perimeter]}),
         )],
     );
     let solo_handle = u32::try_from(
@@ -774,4 +810,94 @@ fn batch_journaled_fillet_refusal_leaves_no_trace() {
         journal_before[0]["ok"], journal_after[0]["ok"],
         "a refused journaled fillet must not append to the journal"
     );
+}
+
+/// The #2129 part: a 60 × 40 × 20 block fused with an r8 boss 45 tall on its
+/// back face, faces unified (the boss's top rim four arcs in the wall's outer
+/// wire), an r1 hole drilled along x 1 below the rim.
+fn boss_with_cross_hole(kernel: &mut RemusKernel) -> (u32, Vec<u32>) {
+    use remus_math::mat::Mat4;
+    use remus_operations::boolean::{BooleanOp, boolean};
+    use remus_operations::compound_ops::fuse_solids;
+    use remus_operations::heal::unify_faces_checked;
+    use remus_operations::primitives::{make_box, make_cylinder};
+    use remus_operations::transform::transform_solid;
+    use remus_topology::edge::EdgeCurve;
+    use remus_topology::explorer::solid_edges;
+
+    let topo = kernel.topo_mut();
+    let block = make_box(topo, 60.0, 40.0, 20.0).unwrap();
+    let boss = make_cylinder(topo, 8.0, 45.0).unwrap();
+    transform_solid(topo, boss, &Mat4::translation(30.0, 40.0, 0.0)).unwrap();
+    let fused = fuse_solids(topo, &[block, boss]).unwrap();
+    unify_faces_checked(topo, fused).unwrap();
+    let hole = make_cylinder(topo, 1.0, 32.0).unwrap();
+    transform_solid(topo, hole, &Mat4::rotation_y(std::f64::consts::FRAC_PI_2)).unwrap();
+    transform_solid(topo, hole, &Mat4::translation(14.0, 40.0, 43.0)).unwrap();
+    let part = boolean(topo, BooleanOp::Cut, fused, hole).unwrap();
+    let rim: Vec<u32> = solid_edges(topo, part)
+        .unwrap()
+        .into_iter()
+        .filter(|&edge| {
+            let EdgeCurve::Circle(circle) = topo.edge(edge).unwrap().curve() else {
+                return false;
+            };
+            (circle.radius() - 8.0).abs() < 1e-9 && (circle.center().z() - 45.0).abs() < 1e-9
+        })
+        .map(crate::handles::edge_id_to_u32)
+        .collect();
+    assert!(rim.len() > 1, "the rim is split into arcs");
+    (crate::handles::solid_id_to_u32(part), rim)
+}
+
+/// A round of the #2129 rim that reaches the cross-hole is refused through the
+/// batch with the cause named and the session unchanged; one that clears the
+/// hole still builds through the cascade.
+#[test]
+fn batch_fillet_rim_round_into_a_cross_hole_is_refused() {
+    for operation in ["fillet", "filletV2"] {
+        let mut k = RemusKernel::new();
+        let (solid, rim) = boss_with_cross_hole(&mut k);
+        let before = volume(&mut k, solid);
+        let counts = live_counts(&k);
+        let out = run_v2(
+            &mut k,
+            &[op(
+                operation,
+                serde_json::json!({"solid": solid, "edges": rim.clone(), "radius": 1.5}),
+            )],
+        );
+        let error = &out[0]["error"];
+        assert_eq!(
+            error["details"]["kernelCode"], "cliff-encountered",
+            "{operation}: {error}"
+        );
+        assert_eq!(live_counts(&k), counts, "{operation}");
+        assert!((volume(&mut k, solid) - before).abs() < 1e-9, "{operation}");
+
+        // `filletV2` is the walking engine alone, which refuses this rim at
+        // any radius (as it did before #2129); the cascade builds the safe one.
+        if operation != "fillet" {
+            continue;
+        }
+        let out = run(
+            &mut k,
+            &[op(
+                operation,
+                serde_json::json!({"solid": solid, "edges": rim, "radius": 0.5}),
+            )],
+        );
+        let rounded = u32::try_from(
+            out[0]["ok"]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{operation} r0.5: {}", out[0])),
+        )
+        .unwrap();
+        let removed = before - volume(&mut k, rounded);
+        let expected = convex_fillet_removed(0.5, std::f64::consts::TAU * 8.0);
+        assert!(
+            removed > 0.0 && (removed - expected).abs() < 0.05 * expected,
+            "{operation}: {removed} vs {expected}"
+        );
+    }
 }

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Face classification -- determines if a sub-face is inside/outside
 //! the opposing solid.
 //!
@@ -6,8 +7,11 @@
 //! - **Ray cast**: Multi-ray fallback for general solids.
 
 mod analytic;
+mod conic_span;
+#[cfg(test)]
+pub(crate) mod pointed_sector_tests;
 mod ray_cast;
-mod sphere_patch;
+pub(crate) mod sphere_patch;
 mod torus_patch;
 pub(crate) use torus_patch::{TorusTrim, rectangular_torus_domain};
 
@@ -15,6 +19,7 @@ pub use analytic::{
     AnalyticClassifier, classify_analytic, classify_analytic_with_tolerance,
     try_build_analytic_classifier, try_build_analytic_classifier_with_tolerance,
 };
+pub(crate) use ray_cast::{LEAST_U_GAP, is_cone_apex, largest_u_gap, u_gaps, u_in_gap};
 pub use ray_cast::{
     RayCastGeoms, classify_ray_cast, classify_ray_cast_cached,
     classify_ray_cast_cached_with_tolerance, classify_ray_cast_with_tolerance, compute_solid_bbox,
@@ -22,7 +27,7 @@ pub use ray_cast::{
     ray_cast_inside_votes_cached, ray_cast_inside_votes_cached_with_tolerance,
     ray_cast_inside_votes_with_tolerance, ray_cast_rays_cached,
 };
-pub(crate) use ray_cast::{largest_u_gap, u_in_gap};
+pub(crate) use sphere_patch::{ShellWinding, sphere_face_windings};
 
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};

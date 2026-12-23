@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! NURBS adaptive quadtree tessellation.
 
 use remus_math::compact_sort::CompactSort;
@@ -391,6 +392,17 @@ pub(super) fn compute_angular_range<F>(
 where
     F: Fn(Point3) -> (f64, f64),
 {
+    compute_projected_range(topo, face_data, &project)
+}
+
+// Share the wire walk and full-turn handling across the analytic carriers
+// in the browser kernel. Keep native projection calls statically dispatched.
+fn compute_projected_range(
+    topo: &Topology,
+    face_data: &remus_topology::face::Face,
+    #[cfg(target_arch = "wasm32")] project: &dyn Fn(Point3) -> (f64, f64),
+    #[cfg(not(target_arch = "wasm32"))] project: &impl Fn(Point3) -> (f64, f64),
+) -> Result<(f64, f64), crate::OperationsError> {
     use remus_topology::edge::EdgeCurve;
     use std::f64::consts::TAU;
 

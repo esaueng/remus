@@ -332,7 +332,7 @@ fn place_box(
 fn stable_diagnostic(error: &remus::OperationsError) -> String {
     match error {
         remus::OperationsError::EmptyResult { reason } => format!("EmptyResult: {reason}"),
-        remus::OperationsError::ExactOnlyUnattainable => "ExactOnlyUnattainable".to_string(),
+        remus::OperationsError::ExactOnlyUnattainable { .. } => "ExactOnlyUnattainable".to_string(),
         remus::OperationsError::Unsupported { operation, reason } => {
             format!("Unsupported({operation}): {reason}")
         }

@@ -53,6 +53,31 @@ fn disjoint_pairs_split_into_one_component_each() {
 }
 
 #[test]
+fn first_parameter_orders_components_even_when_constraints_arrive_backwards() {
+    let mut sys = GcsSystem::new();
+    let anchor = fixed_pt(&mut sys, 0., 0.);
+    let a = free_pt(&mut sys, 1., 0.);
+    let b = free_pt(&mut sys, 2., 0.);
+    let c = free_pt(&mut sys, 3., 0.);
+    let _free = free_pt(&mut sys, 4., 0.);
+    let later = sys
+        .add_constraint(Constraint::Distance(anchor, b, 2.))
+        .unwrap();
+    let first = sys
+        .add_constraint(Constraint::Distance(anchor, c, 3.))
+        .unwrap();
+    let join = sys.add_constraint(Constraint::Distance(c, a, 2.)).unwrap();
+    let d = decompose(&mut sys);
+    assert_eq!(d.components.len(), 3);
+    assert_eq!(d.components[0].params, [0, 1, 4, 5]);
+    assert_eq!(d.components[0].constraint_ids, [first, join]);
+    assert_eq!(d.components[1].params, [2, 3]);
+    assert_eq!(d.components[1].constraint_ids, [later]);
+    assert!(d.components[2].is_free());
+    assert_eq!(d.components[2].params, [6, 7]);
+}
+
+#[test]
 fn shared_free_point_joins() {
     let mut sys = GcsSystem::new();
     let a = fixed_pt(&mut sys, 0.0, 0.0);

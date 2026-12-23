@@ -57,7 +57,7 @@ impl RemusKernel {
         v: f64,
         pull: Vec3,
     ) -> Result<DraftAngleResult, StructuredWasmError> {
-        let face = self.resolve_face(face).map_err(StructuredWasmError::from)?;
+        let face = self.resolve_face_structured(face)?;
         let result = draft::surface_draft_angle(&self.topo, face, u, v, pull).map_err(failure)?;
         Ok(DraftAngleResult {
             angle_radians: result.angle_radians,
@@ -74,9 +74,7 @@ impl RemusKernel {
         solid: u32,
         pull: Vec3,
     ) -> Result<Vec<PlanarFaceDraftResult>, StructuredWasmError> {
-        let solid = self
-            .resolve_solid(solid)
-            .map_err(StructuredWasmError::from)?;
+        let solid = self.resolve_solid_structured(solid)?;
         let result = draft::planar_solid_draft(&self.topo, solid, pull).map_err(failure)?;
         Ok(result
             .into_iter()

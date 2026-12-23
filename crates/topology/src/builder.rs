@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Builder utilities for edges and wires.
 //!
 //! Provides ergonomic functions for creating topology from geometry.

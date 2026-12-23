@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: phase EF must not pave an edge that crosses a planar face's
 //! HOLE rather than its material.
 //!

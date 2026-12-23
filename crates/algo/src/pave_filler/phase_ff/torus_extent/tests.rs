@@ -275,3 +275,146 @@ fn nurbs_sided_patch_box_reaches_its_ridge_through_the_broad_phase() {
     };
     assert!(bbox.expanded(tol.linear).intersects(plane));
 }
+
+/// The rational quadratic full circle of radius `radius` about the `z` axis
+/// at height `z`.
+fn nurbs_circle(radius: f64, z: f64) -> remus_math::nurbs::curve::NurbsCurve {
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let corners = [
+        (1.0, 0.0),
+        (1.0, 1.0),
+        (0.0, 1.0),
+        (-1.0, 1.0),
+        (-1.0, 0.0),
+        (-1.0, -1.0),
+        (0.0, -1.0),
+        (1.0, -1.0),
+        (1.0, 0.0),
+    ];
+    let points = corners
+        .iter()
+        .map(|&(x, y)| Point3::new(radius * x, radius * y, z))
+        .collect();
+    let weights = (0..9).map(|i| if i % 2 == 0 { 1.0 } else { s }).collect();
+    let knots = vec![
+        0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+    ];
+    remus_math::nurbs::curve::NurbsCurve::new(2, knots, points, weights).unwrap()
+}
+
+/// A section is dropped as off a torus face only when the whole curve is
+/// proved off its extent (#2502 review): a parallel crossing a narrow `u`
+/// window that falls between any 25 evenly spaced samples of it is kept,
+/// as is a parallel inside the `v` band; an arc wholly in the `u` gap and a
+/// parallel outside the band are proved off, read as a circle or as a
+/// rational spline alike.
+#[test]
+fn a_section_reaching_a_narrow_face_between_samples_is_not_proved_off() {
+    use remus_math::curves::Circle3D;
+    use std::f64::consts::{PI, TAU};
+    let torus = ToroidalSurface::with_axis(
+        Point3::new(0.0, 0.0, 0.0),
+        5.0,
+        1.0,
+        Vec3::new(0.0, 0.0, 1.0),
+    )
+    .unwrap();
+    let outer = Circle3D::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 6.0).unwrap();
+    let u_at = |t: f64| torus.project_point(outer.evaluate(t)).0;
+    // A window 0.01 wide about the parallel's point halfway between its
+    // first two samples (24 steps over the turn).
+    let middle = u_at(PI / 24.0);
+    let window = (middle - 0.005, middle + 0.005);
+    let gap = (window.1, window.0 + TAU);
+    let in_window = |u: f64| (u - window.0).rem_euclid(TAU) <= window.1 - window.0;
+    assert!(
+        (0..=24).all(|k| !in_window(u_at(TAU * f64::from(k) / 24.0))),
+        "no sample of the parallel lies in the window"
+    );
+    let whole_tube = (0.0, TAU);
+    let circle = EdgeCurve::Circle(outer.clone());
+    assert!(!section_proved_off_face(
+        &torus,
+        &circle,
+        (0.0, TAU),
+        Some(gap),
+        whole_tube
+    ));
+    let spline = EdgeCurve::NurbsCurve(nurbs_circle(6.0, 0.0));
+    assert!(!section_proved_off_face(
+        &torus,
+        &spline,
+        (0.0, 1.0),
+        Some(gap),
+        whole_tube
+    ));
+    // The arc a quarter to three quarters of a turn past the window lies in
+    // the gap.
+    assert!(section_proved_off_face(
+        &torus,
+        &circle,
+        (PI / 24.0 + 0.5 * PI, PI / 24.0 + 1.5 * PI),
+        Some(gap),
+        whole_tube
+    ));
+
+    // A face on the band `v ∈ [0.5, 1]` (the top of the tube, outward).
+    let band = (0.5, 1.0);
+    let inner = EdgeCurve::Circle(
+        Circle3D::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 4.0).unwrap(),
+    );
+    assert!(section_proved_off_face(
+        &torus,
+        &inner,
+        (0.0, TAU),
+        None,
+        band
+    ));
+    let inner_spline = EdgeCurve::NurbsCurve(nurbs_circle(4.0, 0.0));
+    assert!(section_proved_off_face(
+        &torus,
+        &inner_spline,
+        (0.0, 1.0),
+        None,
+        band
+    ));
+    let v = 0.75_f64;
+    let parallel = EdgeCurve::Circle(
+        Circle3D::new(
+            Point3::new(0.0, 0.0, v.sin()),
+            Vec3::new(0.0, 0.0, 1.0),
+            5.0 + v.cos(),
+        )
+        .unwrap(),
+    );
+    assert!(!section_proved_off_face(
+        &torus,
+        &parallel,
+        (0.0, TAU),
+        None,
+        band
+    ));
+    let parallel_spline = EdgeCurve::NurbsCurve(nurbs_circle(5.0 + v.cos(), v.sin()));
+    assert!(!section_proved_off_face(
+        &torus,
+        &parallel_spline,
+        (0.0, 1.0),
+        None,
+        band
+    ));
+    // The whole tube proves nothing off; neither does a line.
+    assert!(!section_proved_off_face(
+        &torus,
+        &inner,
+        (0.0, TAU),
+        None,
+        whole_tube
+    ));
+    assert!(!section_proved_off_face(
+        &torus,
+        &EdgeCurve::Line,
+        (0.0, 1.0),
+        Some(gap),
+        band
+    ));
+}

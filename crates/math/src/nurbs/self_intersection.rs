@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! NURBS surface self-intersection detection.
 //!
 //! Detects regions where a single NURBS surface folds back on itself,

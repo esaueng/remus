@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Degrees-of-freedom analysis via QR rank detection.
 
 use super::qr::QrResult;

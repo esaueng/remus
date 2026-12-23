@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Sectioning (slicing) solids with planes.
 //!
 //! Computes the cross-section of a solid at a given cutting plane,
@@ -25,7 +26,10 @@ use std::collections::{HashMap, HashSet};
 use crate::boolean::face_polygon;
 use crate::dot_normal_point;
 
-// Finite-band certification stays private to the section module.
+#[cfg(not(target_arch = "wasm32"))]
+mod qualified;
+#[cfg(not(target_arch = "wasm32"))]
+pub use qualified::{solid_section_area, solid_section_curves};
 
 /// The closed-form curve a curved face's plane section lies on.
 ///
@@ -615,6 +619,7 @@ fn group_wires_by_containment(
 
 /// A circle or ellipse arc of a section wire, in the affine chart that maps
 /// its curve to the unit circle: `chart(p) = ((p − c)·u / a, (p − c)·v / b)`.
+#[derive(Clone)]
 struct OutlineArc {
     center: Point3,
     /// The curve's axes over their semi-axis lengths.
@@ -835,6 +840,10 @@ impl LoopOutline {
     /// area about the normal plus every arc's signed segment, exact for
     /// lines, circles and ellipses.
     fn area(&self, normal: Vec3) -> f64 {
+        self.signed_area(normal).abs()
+    }
+
+    fn signed_area(&self, normal: Vec3) -> f64 {
         let polygon = self.polygon.first().map_or(0.0, |&origin| {
             let doubled = self
                 .polygon
@@ -846,7 +855,7 @@ impl LoopOutline {
             0.5 * doubled.dot(normal)
         });
         let segments: f64 = self.arcs.iter().map(OutlineArc::segment_area).sum();
-        (polygon + segments).abs()
+        polygon + segments
     }
 }
 
@@ -2712,114 +2721,15 @@ mod cylinder {
         }
     }
 
-    /// A complete two-rim band: its rims' levels along the axis, low then
-    /// high, and their circles in the same order.
-    struct Band {
-        low: f64,
-        high: f64,
-        rims: [Circle3D; 2],
-    }
+    use crate::measure::helpers::AxialBand as Band;
 
-    /// Recognize a periodic band bounded by two full circular rims and a paired
-    /// axial seam. Closed endpoint identity alone does not certify a full turn:
-    /// each authoritative circle span, carrier, endpoint and wire use is checked.
-    fn axial_band(
+    pub(super) fn axial_band(
         topo: &Topology,
         face: &Face,
         cylinder: &CylindricalSurface,
         tol: Tolerance,
     ) -> Result<Band, OperationsError> {
-        let refuse =
-            || unsupported("cylindrical section requires a complete two-rim band without holes");
-        if !face.inner_wires().is_empty() {
-            return Err(refuse());
-        }
-        let wire = topo.wire(face.outer_wire())?;
-        let uses = wire.edges();
-        if uses.len() != 4 || !wire.is_closed() {
-            return Err(refuse());
-        }
-        let mut rims = Vec::new();
-        let mut seam_uses = Vec::new();
-        let mut winding = 0.0;
-        for (i, oriented) in uses.iter().enumerate() {
-            let edge = topo.edge(oriented.edge())?;
-            let next = uses[(i + 1) % uses.len()];
-            if oriented.oriented_end(edge) != next.oriented_start(topo.edge(next.edge())?) {
-                return Err(refuse());
-            }
-            let start = topo.vertex(edge.start())?.point();
-            let end = topo.vertex(edge.end())?.point();
-            let (lo, hi) = crate::authoritative_edge_domain(edge, "cylindrical section boundary")?;
-            if (edge.curve().evaluate_with_endpoints(lo, start, end) - start).length() > tol.linear
-                || (edge.curve().evaluate_with_endpoints(hi, start, end) - end).length()
-                    > tol.linear
-            {
-                return Err(refuse());
-            }
-            match edge.curve() {
-                EdgeCurve::Circle(circle) => {
-                    if edge.start() != edge.end()
-                        || ((hi - lo).abs() - TAU).abs() > tol.angular
-                        || !circle.radius().is_finite()
-                        || circle.center().0.iter().any(|x| !x.is_finite())
-                        || circle.normal().0.iter().any(|x| !x.is_finite())
-                        || (circle.radius() - cylinder.radius()).abs() > tol.linear
-                        || circle.normal().cross(cylinder.axis()).length() > tol.angular
-                    {
-                        return Err(refuse());
-                    }
-                    let delta = circle.center() - cylinder.origin();
-                    let level = delta.dot(cylinder.axis());
-                    if !level.is_finite() || (delta - cylinder.axis() * level).length() > tol.linear
-                    {
-                        return Err(refuse());
-                    }
-                    rims.push((edge.start(), level, circle));
-                    winding += (hi - lo).signum()
-                        * circle.normal().dot(cylinder.axis()).signum()
-                        * if oriented.is_forward() { 1.0 } else { -1.0 };
-                }
-                EdgeCurve::Line => {
-                    if edge.start() == edge.end()
-                        || (end - start).cross(cylinder.axis()).length() > tol.linear
-                    {
-                        return Err(refuse());
-                    }
-                    seam_uses.push(*oriented);
-                }
-                EdgeCurve::Ellipse(_)
-                | EdgeCurve::NurbsCurve(_)
-                | EdgeCurve::Parabola(_)
-                | EdgeCurve::Hyperbola(_) => return Err(refuse()),
-            }
-        }
-        if rims.len() != 2
-            || seam_uses.len() != 2
-            || winding.abs() > tol.angular
-            || seam_uses[0].edge() != seam_uses[1].edge()
-            || seam_uses[0].is_forward() == seam_uses[1].is_forward()
-        {
-            return Err(refuse());
-        }
-        let seam = topo.edge(seam_uses[0].edge())?;
-        if !rims.iter().any(|&(vertex, _, _)| vertex == seam.start())
-            || !rims.iter().any(|&(vertex, _, _)| vertex == seam.end())
-        {
-            return Err(refuse());
-        }
-        if rims[1].1 < rims[0].1 {
-            rims.swap(0, 1);
-        }
-        let (low, high) = (rims[0].1, rims[1].1);
-        if high - low <= tol.linear {
-            return Err(refuse());
-        }
-        Ok(Band {
-            low,
-            high,
-            rims: [rims[0].2.clone(), rims[1].2.clone()],
-        })
+        crate::measure::helpers::axial_band(topo, face, cylinder, tol, "section")
     }
 
     /// What [`append_section`] laid down.

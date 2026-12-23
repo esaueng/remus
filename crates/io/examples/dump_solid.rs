@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Print every face of a serialized solid: surface type, outer-wire vertex
 //! count, and the outer wire's vertex positions.
 //!

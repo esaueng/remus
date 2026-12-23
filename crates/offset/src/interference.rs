@@ -23,7 +23,8 @@
 //! the argument certifies an empty result for any direction and any shape.
 //! It only needs `[lo, hi]` to *contain* the shell's true extent, which the
 //! support intervals below guarantee for planes, cylinders and cones bounded
-//! by straight and circular edges. Everything else is left unjudged.
+//! by straight and circular edges, plus elliptic rims on cylinders.
+//! Everything else is left unjudged.
 //!
 //! # The carrier argument
 //!
@@ -41,8 +42,10 @@
 //! that does not clear `K` leaves the separation unproven, not refuted.
 
 use remus_math::aabb::Aabb3;
+use remus_math::surfaces::CylindricalSurface;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
+use remus_topology::adjacency::AdjacencyIndex;
 use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::shell::ShellId;
@@ -224,10 +227,13 @@ fn edge_support(
             let reach = circle.radius() * sine_between(n, axis);
             (centre - reach, centre + reach)
         }),
-        EdgeCurve::Ellipse(_)
-        | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_)
-        | EdgeCurve::NurbsCurve(_) => None,
+        EdgeCurve::Ellipse(ellipse) => {
+            let centre = n.dot(vec(ellipse.center()));
+            let reach = (ellipse.semi_major() * n.dot(ellipse.u_axis()))
+                .hypot(ellipse.semi_minor() * n.dot(ellipse.v_axis()));
+            Some((centre - reach, centre + reach))
+        }
+        EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) | EdgeCurve::NurbsCurve(_) => None,
     })
 }
 
@@ -300,22 +306,28 @@ pub(crate) fn face_support(
         Ok(Some((base + a.min(b) - radial, base + a.max(b) + radial)))
     };
     match topo.face(face_id)?.surface() {
-        FaceSurface::Plane { .. } => {
-            let mut interval = None;
-            for edge_id in face_edges(topo, face_id)? {
-                let Some((lo, hi)) = edge_support(topo, edge_id, n)? else {
-                    return Ok(None);
-                };
-                widen(&mut interval, lo, hi);
-            }
-            Ok(interval)
-        }
+        FaceSurface::Plane { .. } => boundary_support(topo, face_id, n),
         FaceSurface::Cylinder(cylinder) => {
             ruled(cylinder.origin(), cylinder.axis(), Some(cylinder.radius()))
         }
         FaceSurface::Cone(cone) => ruled(cone.apex(), cone.axis(), None),
         FaceSurface::Sphere(_) | FaceSurface::Torus(_) | FaceSurface::Nurbs(_) => Ok(None),
     }
+}
+
+fn boundary_support(
+    topo: &Topology,
+    face: FaceId,
+    n: Vec3,
+) -> Result<Option<(f64, f64)>, OffsetError> {
+    let mut interval = None;
+    for edge_id in face_edges(topo, face)? {
+        let Some((lo, hi)) = edge_support(topo, edge_id, n)? else {
+            return Ok(None);
+        };
+        widen(&mut interval, lo, hi);
+    }
+    Ok(interval)
 }
 
 /// An axis-aligned box containing a face, from its support along the three
@@ -358,6 +370,28 @@ fn outward_plane(topo: &Topology, face_id: FaceId) -> Result<Option<(Vec3, f64)>
     Ok(Some((*normal * (sign / length), sign * d / length)))
 }
 
+/// Project the whole plane/cylinder section onto n. For a radial vector
+/// u, the ruling through origin + u hits the plane m.x = d at station
+/// (d - m.(origin + u)) / m.axis. Its projection is affine in u, with
+/// the linear part perpendicular to the axis, so its extrema on the disk
+/// are the centre value plus and minus the radius times that part's norm.
+fn cylinder_section_support(
+    wall: &CylindricalSurface,
+    radius: f64,
+    (m, d): (Vec3, f64),
+    n: Vec3,
+) -> Option<(f64, f64)> {
+    let axial = m.dot(wall.axis());
+    if axial == 0.0 {
+        return None;
+    }
+    let origin = vec(wall.origin());
+    let ratio = n.dot(wall.axis()) / axial;
+    let centre = n.dot(origin) + ratio * (d - m.dot(origin));
+    let reach = radius * (n - m * ratio).length();
+    Some((centre - reach, centre + reach))
+}
+
 /// A certified upper bound on a shell's smallest width, or `None` when the
 /// shell is outside the bounded class.
 ///
@@ -372,9 +406,14 @@ fn outward_plane(topo: &Topology, face_id: FaceId) -> Result<Option<(Vec3, f64)>
 /// Returns [`OffsetError::Topology`] if the shell references missing
 /// topology.
 pub fn shell_slab_thickness(topo: &Topology, shell: ShellId) -> Result<Option<f64>, OffsetError> {
-    let faces = topo.shell(shell)?.faces().to_vec();
+    let faces = topo.shell(shell)?.faces();
     let mut directions: Vec<Vec3> = Vec::new();
-    for &face_id in &faces {
+    let mut walls = Vec::new();
+    for &face_id in faces {
+        if let FaceSurface::Cylinder(wall) = topo.face(face_id)?.surface() {
+            walls.push((face_id, wall));
+            continue;
+        }
         let Some((normal, _)) = outward_plane(topo, face_id)? else {
             continue;
         };
@@ -386,14 +425,58 @@ pub fn shell_slab_thickness(topo: &Topology, shell: ShellId) -> Result<Option<f6
             directions.push(normal);
         }
     }
+    // A tolerant rim can be displaced along a ruling. Include the plane
+    // and cylinder intersection in every direction, not just along that
+    // cap's normal. A straight ruling does not define a cap section.
+    let mut sections = Vec::new();
+    if !walls.is_empty() {
+        let index = AdjacencyIndex::build_from_faces(topo, faces)?;
+        for (face, wall) in walls {
+            for edge in face_edges(topo, face)? {
+                if !matches!(
+                    topo.edge(edge)?.curve(),
+                    EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_)
+                ) {
+                    continue;
+                }
+                for &other in index.faces_for_edge(edge) {
+                    if let Some(plane) = outward_plane(topo, other)? {
+                        sections.push((wall, plane));
+                    }
+                }
+            }
+        }
+    }
     let mut thickness: Option<f64> = None;
     for n in directions {
         let mut interval = None;
-        for &face_id in &faces {
-            let Some((lo, hi)) = face_support(topo, face_id, n)? else {
+        for &(wall, plane) in &sections {
+            if let Some((lo, hi)) = cylinder_section_support(wall, wall.radius(), plane, n) {
+                widen(&mut interval, lo, hi);
+            }
+        }
+        for &face_id in faces {
+            // A cylinder's rulings run between boundary points. Project
+            // those directly: combining independent radial and axial
+            // bounds loses the actual spacing of oblique elliptic caps.
+            let support = if matches!(topo.face(face_id)?.surface(), FaceSurface::Cylinder(_)) {
+                boundary_support(topo, face_id, n)?
+            } else {
+                face_support(topo, face_id, n)?
+            };
+            let Some((lo, hi)) = support else {
                 return Ok(None);
             };
             widen(&mut interval, lo, hi);
+            // A tolerant rim can sit slightly inside its own cap. Keep
+            // both the boundary and the parallel carrier in the slab:
+            // the offset moves the plane, not the stored vertices.
+            if let Some((normal, d)) = outward_plane(topo, face_id)?
+                && sine_between(normal, n) <= f64::EPSILON
+            {
+                let station = d * normal.dot(n).signum();
+                widen(&mut interval, station, station);
+            }
         }
         let Some((lo, hi)) = interval else {
             return Ok(None);
@@ -407,12 +490,210 @@ pub fn shell_slab_thickness(topo: &Topology, shell: ShellId) -> Result<Option<f6
     Ok(thickness)
 }
 
+/// Separation along the cylinder's rulings, over the reduced disk.
+/// Both caps move towards each other by a combined `required` distance.
+struct CapClearance {
+    face: FaceId,
+    rim: EdgeId,
+    minimum: f64,
+    maximum: f64,
+    required: f64,
+}
+
+/// A slab bounds the *source* width. As the radius shrinks, tilted caps
+/// can cross before that slab closes. Measure the two extreme separations
+/// on the new rim. Read the source carriers so prediction and construction
+/// can share this check before allocating any topology.
+fn shrinking_cylinder_caps(
+    topo: &Topology,
+    shell: ShellId,
+    distance: f64,
+) -> Result<Option<CapClearance>, OffsetError> {
+    let faces = topo.shell(shell)?.faces();
+    if faces.len() != 3 {
+        return Ok(None);
+    }
+    // An inward offset shrinks the outer shell. An outward offset shrinks
+    // a cavity, whose material normals point into the region being shrunk.
+    let cavity = distance > 0.0;
+    let inset = distance.abs();
+    let mut cylinder = None;
+    let mut caps = Vec::new();
+    for &face in faces {
+        let source = topo.face(face)?;
+        let reversed = source.is_reversed() != cavity;
+        if let FaceSurface::Cylinder(wall) = source.surface() {
+            if reversed || wall.radius() <= inset {
+                return Ok(None);
+            }
+            cylinder = Some(wall);
+        } else if let FaceSurface::Plane { normal, d } = source.surface() {
+            // A wedge may already have an edge shared by its two planes.
+            // The whole-disk test is only for two complete cap rims.
+            let &[rim] = face_edges(topo, face)?.as_slice() else {
+                return Ok(None);
+            };
+            let edge = topo.edge(rim)?;
+            if edge.start() != edge.end() {
+                return Ok(None);
+            }
+            let sign = if reversed { -1.0 } else { 1.0 };
+            caps.push((face, rim, *normal * sign, *d * sign));
+        }
+    }
+    let (Some(wall), &[(face, rim, m, d), (_, _, n, bound)]) = (cylinder, caps.as_slice()) else {
+        return Ok(None);
+    };
+    let along_m = m.dot(wall.axis());
+    let along_n = n.dot(wall.axis());
+    if along_m * along_n >= 0.0 {
+        return Ok(None);
+    }
+    let Some((lo, hi)) = cylinder_section_support(wall, wall.radius() - inset, (m, d), n) else {
+        return Ok(None);
+    };
+    // Project the first rim onto the second normal, then convert both
+    // clearances and cap travel to model units along a ruling.
+    Ok(Some(CapClearance {
+        face,
+        rim,
+        minimum: (bound - hi) / along_n.abs(),
+        maximum: (bound - lo) / along_n.abs(),
+        required: inset / along_m.abs() + inset / along_n.abs(),
+    }))
+}
+
+pub(crate) fn check_cylinder_caps(
+    topo: &Topology,
+    shell: ShellId,
+    data: &crate::data::OffsetData,
+) -> Result<(), OffsetError> {
+    let Some(caps) = shrinking_cylinder_caps(topo, shell, data.distance)? else {
+        return Ok(());
+    };
+    if caps.maximum - caps.required <= data.options.tolerance.linear {
+        return Err(OffsetError::CollapsedSolid);
+    }
+    if caps.minimum - caps.required <= data.options.tolerance.linear {
+        return Err(OffsetError::TopologyChange {
+            kind: crate::RefusalKind::Limit,
+            face: Some(caps.face),
+            edge: Some(caps.rim),
+            reason: "inward offset makes the cylinder caps meet along the rim".into(),
+        });
+    }
+    Ok(())
+}
+
+/// A prism can empty before its narrowest slab closes (a triangle at its
+/// inradius), or lose just one face (a chamfer). The intersection builder
+/// keeps the source adjacencies. If two corners meet or exchange order
+/// along their common edge, that construction is no longer possible.
+///
+/// Work in each face's ordered wire. An edge lies on the intersection
+/// of the face and its neighbour. Its two ends are cut by the neighbours
+/// across the preceding and following edges. This selects the relevant
+/// triple at a corner even when more than three planes meet there.
+pub(crate) fn check_planar_edge_survival(
+    topo: &Topology,
+    shell: ShellId,
+    data: &crate::data::OffsetData,
+) -> Result<(), OffsetError> {
+    let faces = topo.shell(shell)?.faces();
+    let plane = |id| {
+        let FaceSurface::Plane { normal, d } = data.offset_faces.get(&id)?.surface else {
+            return None;
+        };
+        Some((normal, d))
+    };
+    if !faces.iter().all(|&id| plane(id).is_some()) {
+        return Ok(());
+    }
+    let adjacency = AdjacencyIndex::build_from_faces(topo, faces)?;
+    for &face in faces {
+        let Some(base) = plane(face) else { continue };
+        let neighbour = |edge| {
+            let &[a, b] = adjacency.faces_for_edge(edge) else {
+                return None;
+            };
+            plane(if a == face { b } else { a })
+        };
+        for wire in remus_topology::explorer::face_wires(topo, face)? {
+            let edges = topo.wire(wire)?.edges();
+            let count = edges.len();
+            for (i, usage) in edges.iter().enumerate() {
+                let id = usage.edge();
+                let edge = topo.edge(id)?;
+                if !matches!(edge.curve(), EdgeCurve::Line) {
+                    continue;
+                }
+                let (Some(side), Some(prev), Some(next)) = (
+                    neighbour(id),
+                    neighbour(edges[(i + count - 1) % count].edge()),
+                    neighbour(edges[(i + 1) % count].edge()),
+                ) else {
+                    continue;
+                };
+                let start = topo.vertex(usage.oriented_start(edge))?.point();
+                let end = topo.vertex(usage.oriented_end(edge))?.point();
+                if let Some(remaining) = signed_edge_length(base, side, prev, next, start, end)
+                    && remaining <= data.options.tolerance.linear
+                {
+                    return Err(OffsetError::TopologyChange {
+                        kind: crate::RefusalKind::Limit,
+                        face: Some(face),
+                        edge: Some(id),
+                        reason: format!(
+                            "inward offset of {} collapses edge {} (remaining signed length {remaining})",
+                            data.distance,
+                            id.index()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Intersect the actual translated planes. Stored vertices can be anywhere
+/// in their tolerance balls: use them only to pick a nearby origin and the
+/// traversal sense, never as the original length. The caller's angular
+/// tolerance for classifying tangencies cannot turn off this test.
+fn signed_edge_length(
+    (a, da): (Vec3, f64),
+    (b, db): (Vec3, f64),
+    prev: (Vec3, f64),
+    next: (Vec3, f64),
+    start: Point3,
+    end: Point3,
+) -> Option<f64> {
+    // A point on the section of a and b, relative to start. The guard
+    // only excludes numerically parallel planes.
+    let cross = a.cross(b);
+    let sine = cross.length();
+    let floor = 64.0 * f64::EPSILON;
+    if sine <= floor {
+        return None;
+    }
+    let axis = cross * (1.0 / sine);
+    let origin = vec(start);
+    let point = (b * (da - a.dot(origin)) - a * (db - b.dot(origin))).cross(axis) * (1.0 / sine);
+    let station = |(normal, d): (Vec3, f64)| {
+        let along = normal.dot(axis);
+        (along.abs() > floor).then(|| ((d - normal.dot(origin)) - normal.dot(point)) / along)
+    };
+    let length = (station(next)? - station(prev)?) * axis.dot(end - start).signum();
+    length.is_finite().then_some(length)
+}
+
 /// Predict, before construction, a shell interference the offset would
 /// create on a solid whose cavities are sound as given.
 ///
 /// - Outward (`distance > 0`): a cavity whose certified thickness
 ///   ([`shell_slab_thickness`], or its extent along a world axis) does not
-///   exceed `2 * distance` passes through itself.
+///   exceed `2 * distance` passes through itself. Tilted cylinder caps
+///   can also meet on the shrinking rim before those widths close.
 /// - Inward (`distance < 0`): each wall closes by `2 * |distance|`, so a
 ///   cavity nearer than that to the outer shell's extent, or to another
 ///   cavity's, is refused. Extents are boxes, so this side can refuse a pair
@@ -450,20 +731,12 @@ pub fn predict_shell_interference(
     }
 
     if distance > 0.0 {
-        let required = 2.0 * distance;
         for (&shell, extent) in cavities.iter().zip(&extents) {
             let spans = (extent.max.x() - extent.min.x())
                 .min(extent.max.y() - extent.min.y())
                 .min(extent.max.z() - extent.min.z());
-            let available = shell_slab_thickness(topo, shell)?.map_or(spans, |t| t.min(spans));
-            if available <= required + floor {
-                return Ok(Some(ShellInterference {
-                    kind: ShellInterferenceKind::CavityCollapse,
-                    shell: shell.index(),
-                    other_shell: None,
-                    available: Some(available),
-                    required,
-                }));
+            if let Some(found) = cavity_collapse(topo, shell, distance, floor, Some(spans))? {
+                return Ok(Some(found));
             }
         }
         return Ok(None);
@@ -511,9 +784,41 @@ pub fn predict_shell_interference(
     Ok(None)
 }
 
-/// A cavity's slab collapse under an outward offset, for the engine's own
-/// input check (the direction-independent part of
-/// [`predict_shell_interference`]).
+/// When even one ruling closes, the cavity can no longer retain both
+/// complete rims. Report the limiting source clearance and the combined
+/// travel along that ruling, in the same units.
+fn cavity_collapse(
+    topo: &Topology,
+    shell: ShellId,
+    distance: f64,
+    floor: f64,
+    axis_span: Option<f64>,
+) -> Result<Option<ShellInterference>, OffsetError> {
+    let collapse = |available, required| ShellInterference {
+        kind: ShellInterferenceKind::CavityCollapse,
+        shell: shell.index(),
+        other_shell: None,
+        available: Some(available),
+        required,
+    };
+    let width = shell_slab_thickness(topo, shell)?
+        .into_iter()
+        .chain(axis_span)
+        .reduce(f64::min);
+    if let Some(width) = width
+        && width <= 2.0 * distance + floor
+    {
+        return Ok(Some(collapse(width, 2.0 * distance)));
+    }
+    if let Some(caps) = shrinking_cylinder_caps(topo, shell, distance)?
+        && caps.minimum - caps.required <= floor
+    {
+        return Ok(Some(collapse(caps.minimum, caps.required)));
+    }
+    Ok(None)
+}
+
+/// The engine has already checked the world-axis spans for survival.
 pub(crate) fn certified_cavity_collapse(
     topo: &Topology,
     solid: SolidId,
@@ -523,19 +828,9 @@ pub(crate) fn certified_cavity_collapse(
     if distance <= 0.0 {
         return Ok(None);
     }
-    let required = 2.0 * distance;
     for &shell in topo.solid(solid)?.inner_shells() {
-        let Some(available) = shell_slab_thickness(topo, shell)? else {
-            continue;
-        };
-        if available <= required + floor {
-            return Ok(Some(ShellInterference {
-                kind: ShellInterferenceKind::CavityCollapse,
-                shell: shell.index(),
-                other_shell: None,
-                available: Some(available),
-                required,
-            }));
+        if let Some(found) = cavity_collapse(topo, shell, distance, floor, None)? {
+            return Ok(Some(found));
         }
     }
     Ok(None)

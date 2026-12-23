@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! `solid_volume` must measure the body, not just its outer shell.
 //!
 //! `measure::solid_volume` tries a ladder of fast paths. The first,

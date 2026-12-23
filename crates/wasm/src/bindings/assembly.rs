@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Assembly management bindings.
 
 #![allow(clippy::missing_errors_doc)]
@@ -86,7 +87,7 @@ impl RemusKernel {
         let entries: Vec<serde_json::Value> = flat
             .iter()
             .map(|(solid_id, mat)| {
-                serde_json::json!({
+                crate::json_out::json_object!({
                     "solid": solid_id_to_u32(*solid_id),
                     "matrix": mat4_to_array(mat),
                 })
@@ -111,8 +112,8 @@ impl RemusKernel {
         let entries: Vec<serde_json::Value> = bom
             .iter()
             .map(|entry| {
-                serde_json::json!({
-                    "name": entry.name,
+                crate::json_out::json_object!({
+                    "name": &entry.name,
                     "solidIndex": entry.solid_index,
                     "instanceCount": entry.instance_count,
                 })

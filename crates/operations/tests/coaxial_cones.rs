@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Coaxial-cone scenarios for boolean robustness.
 //!
 //! Cone same-domain requires matching apex, axis (parallel or

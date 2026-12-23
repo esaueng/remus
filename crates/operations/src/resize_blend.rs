@@ -7,6 +7,8 @@
 //! the topology arena is restored to its pre-call state.
 
 mod axial_clearance;
+mod bounded_band;
+pub(crate) use bounded_band::read_band as read_bounded_band;
 mod cap_chamfer;
 mod curved_termination;
 mod planar_travel;
@@ -24,7 +26,8 @@ pub use sphere_seam::{
     ReblendPolicy, ReblendQuality, ReblendedResize, resize_cylindrical_face_reblended,
 };
 
-use remus_math::compact_sort::CompactSort;
+use crate::boundary_evolution::CollectEntityMap;
+use remus_math::compact_sort::{CollectBTreeSet, CompactSort};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
@@ -57,6 +60,45 @@ pub struct ResizeBlendResult {
     pub solid: SolidId,
     /// Face evolution from the caller's input solid to [`Self::solid`].
     pub evolution: EvolutionMap,
+}
+
+/// How a blend resize read the band it replaced.
+///
+/// The imported-feature-editing exactness policy reports every edit's
+/// quality: an edit that starts from a band read within a bound, rather than
+/// exactly, says so and by how much.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum ResizeBlendQuality {
+    /// The band's form and radius were read by [`resize_blend`]'s exact
+    /// analytic or blend-group routes (including measured sampled members
+    /// and joined-cap groups, which are reported under this variant).
+    Exact,
+    /// The band was a NURBS fit that [`crate::blend_face`] bounds within the
+    /// policy's tiers but no exact read proves (a run-out band of an
+    /// imported pipe tee). It was replaced whole: deleted to its sharp edge
+    /// and filleted again, so the old surface left nothing in the result but
+    /// its measured radius. Native builds only.
+    Approximate {
+        /// The radius measured on the band; the bound holds for it.
+        measured_radius: f64,
+        /// The largest whole-face bound among the replaced faces
+        /// ([`crate::blend_face::BlendFaceReading::bound`]).
+        max_deviation: f64,
+        /// The tier of the loosest replaced face.
+        tier: crate::blend_face::BlendFaceTier,
+        /// The replaced faces of the input solid.
+        sources: Vec<FaceId>,
+    },
+}
+
+/// A [`ResizeBlendResult`] with the quality of the band it replaced.
+#[derive(Debug)]
+pub struct QualifiedBlendResize {
+    /// The resized solid and its face evolution.
+    pub result: ResizeBlendResult,
+    /// How the replaced band was read.
+    pub quality: ResizeBlendQuality,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,7 +182,59 @@ pub fn resize_blend(
     expected_radius: f64,
     new_radius: f64,
 ) -> Result<ResizeBlendResult, OperationsError> {
-    resize_blend_with(topo, solid, face, expected_radius, new_radius, |topo| {
+    // The legacy browser binding has no quality field and promises an
+    // exact edit. Only editFeature can disclose a bounded reconstruction.
+    resize_qualified(
+        topo,
+        solid,
+        face,
+        expected_radius,
+        new_radius,
+        !cfg!(target_arch = "wasm32"),
+    )
+    .map(|qualified| qualified.result)
+}
+
+/// [`resize_blend`], reporting how the replaced band was read.
+///
+/// After the exact band and blend-group routes, a NURBS seed that
+/// [`crate::blend_face`] reads as a bounded rolling-ball band (in either
+/// tier) is resized by delete plus rebuild. The
+/// faces touching it are read again now, every one that continues the band
+/// (the same supports' carriers, convexity, and a radius within both
+/// bounds) is deleted with it by [`crate::delete_faces::delete_faces`], and
+/// the restored sharp edge is filleted at `new_radius` by
+/// [`crate::blend_ops::fillet_cascade`] (zero keeps the sharp edge). The
+/// witness `expected_radius` must lie within the reading's bound of the
+/// measured radius. Such a result reports
+/// [`ResizeBlendQuality::Approximate`]; every other result
+/// [`ResizeBlendQuality::Exact`].
+///
+/// # Errors
+///
+/// As [`resize_blend`]; a bounded band that touches a face not reading as
+/// the same band, does not delete or fillet, or fails a postcondition
+/// (strict validation, a closed mesh, the volume change its convexity calls
+/// for) refuses with a reconstruction error. Failure is a true no-op.
+pub fn resize_blend_with_quality(
+    topo: &mut Topology,
+    solid: SolidId,
+    face: FaceId,
+    expected_radius: f64,
+    new_radius: f64,
+) -> Result<QualifiedBlendResize, OperationsError> {
+    resize_qualified(topo, solid, face, expected_radius, new_radius, true)
+}
+
+fn resize_qualified(
+    topo: &mut Topology,
+    solid: SolidId,
+    face: FaceId,
+    expected_radius: f64,
+    new_radius: f64,
+    allow_bounded: bool,
+) -> Result<QualifiedBlendResize, OperationsError> {
+    let refusal = match resize_blend_with(topo, solid, face, expected_radius, new_radius, |topo| {
         crate::blend_cluster::resize_band_through_group(
             topo,
             solid,
@@ -148,7 +242,28 @@ pub fn resize_blend(
             expected_radius,
             new_radius,
         )
-    })
+    }) {
+        Ok(result) => {
+            return Ok(QualifiedBlendResize {
+                result,
+                quality: ResizeBlendQuality::Exact,
+            });
+        }
+        Err(refusal) => refusal,
+    };
+    if allow_bounded
+        && group_route_applies(&refusal)
+        && new_radius.is_finite()
+        && (new_radius == 0.0 || new_radius > Tolerance::new().linear)
+        && let Some(qualified) = crate::performance::timed("resize_blend.bounded", || {
+            remus_topology::transaction::run_transacted(topo, |topo| {
+                bounded_band::resize(topo, solid, face, expected_radius, new_radius)
+            })
+        })?
+    {
+        return Ok(qualified);
+    }
+    Err(refusal)
 }
 
 /// [`resize_blend`] with its blend-group route supplied by the caller (the
@@ -283,17 +398,7 @@ pub(crate) fn resize_blend_with_entity_evolution(
             "resized band does not have total one-to-one face history",
         ));
     }
-    let face_map = map
-        .modified
-        .iter()
-        .map(|(&source, outputs)| {
-            let [output] = outputs.as_slice() else {
-                return None;
-            };
-            topo.face_id_from_index(*output)
-                .map(|target| (source, target))
-        })
-        .collect::<Option<BTreeMap<_, _>>>()
+    let face_map = crate::boundary_evolution::modified_face_map(topo, &map)
         .ok_or_else(|| reconstruction("resized band has ambiguous face history"))?;
     let pairs = construction_boundary_pairs(topo, solid, result.solid, &face_map)?;
     if pairs.is_empty() {
@@ -493,8 +598,8 @@ pub(crate) fn defeature_curved_band(
         {
             return Ok(None);
         }
-        let selection: std::collections::BTreeSet<_> = selected.iter().copied().collect();
-        let members: std::collections::BTreeSet<_> = band.faces.iter().copied().collect();
+        let selection: std::collections::BTreeSet<_> = selected.iter().copied().collect_btree_set();
+        let members: std::collections::BTreeSet<_> = band.faces.iter().copied().collect_btree_set();
         if selection != members {
             return Err(reconstruction(
                 "delete-face selection must contain exactly the complete analytic blend band",
@@ -527,8 +632,8 @@ pub(crate) fn defeature_curved_band(
         return Ok(None);
     }
     let band = describe_band(topo, solid, seed)?;
-    let selection: std::collections::BTreeSet<_> = selected.iter().copied().collect();
-    let members: std::collections::BTreeSet<_> = band.faces.iter().copied().collect();
+    let selection: std::collections::BTreeSet<_> = selected.iter().copied().collect_btree_set();
+    let members: std::collections::BTreeSet<_> = band.faces.iter().copied().collect_btree_set();
     if selection != members {
         return Err(reconstruction(
             "delete-face selection must contain exactly the complete analytic blend band",
@@ -722,8 +827,7 @@ fn face_edges(topo: &Topology, face: FaceId) -> Result<Vec<EdgeId>, OperationsEr
         edges.extend(topo.wire(wire)?.edges().iter().map(OrientedEdge::edge));
     }
     // hot: 1,024+ calls in one criterion --test + native perf pass.
-    #[allow(clippy::disallowed_methods)]
-    edges.sort_unstable_by_key(|edge| edge.index());
+    remus_topology::edge::sort_edge_ids(&mut edges);
     edges.dedup();
     Ok(edges)
 }
@@ -732,7 +836,7 @@ fn distinct_faces(faces: &[FaceId]) -> Vec<FaceId> {
     let mut result = faces.to_vec();
     // hot: 4,608+ calls in one criterion --test + native perf pass.
     #[allow(clippy::disallowed_methods)]
-    result.sort_unstable_by_key(|face| face.index());
+    result.sort_unstable();
     result.dedup();
     result
 }
@@ -949,6 +1053,7 @@ fn blend_region_supports(
     let band: HashSet<FaceId> = faces.iter().copied().collect();
     let mut supports = HashSet::new();
     for &band_face in faces {
+        let band_radius = blend_surface(topo.face(band_face)?.surface()).map(|(_, radius)| radius);
         for edge in face_edges(topo, band_face)? {
             let adjacent = distinct_faces(adjacency.faces_for_edge(edge));
             let others: Vec<FaceId> = adjacent
@@ -958,6 +1063,13 @@ fn blend_region_supports(
             for other in others {
                 let surface = topo.face(other)?.surface();
                 let tangent = tangent_across(topo, edge, band_face, other)?;
+                if tangent
+                    && band_radius.is_some_and(|radius| is_recorded_ball_corner(surface, radius))
+                {
+                    // The band rolls on into its own fitted corner: neither
+                    // a support nor foreign freeform (see the helper).
+                    continue;
+                }
                 if tangent && matches!(surface, FaceSurface::Nurbs(_)) {
                     return Err(ResizeBlendError::BandTouchesFreeform.into());
                 }
@@ -971,6 +1083,46 @@ fn blend_region_supports(
     let mut supports: Vec<FaceId> = supports.into_iter().collect();
     supports.compact_sort_unstable_by_key(|support| support.index());
     Ok(supports)
+}
+
+/// Whether `surface` is a fitted rolling-ball corner of a ball of `radius`:
+/// a NURBS carrier holding the generating record its fillet attached (the
+/// equal-radius boss corner, `SurfaceGenerator::BossCornerBall`) for that
+/// ball, verified against the carrier as the cap reader verifies it
+/// ([`remus_blend::cap_reblend::verified_corner_record`]).
+///
+/// A band of that radius tangent to such a corner meets the envelope of its
+/// own ball where the fillet closed the corner, so the corner is neither a
+/// support the ball rolls on nor freeform geometry the band closes into. It
+/// stays out of the region and out of its supports, as a sharp neighbour
+/// does, and the edit that needs it rebuilt (the blend-group route) reads it
+/// from its record. Before the corner became a smooth G1 carrier its ruled
+/// band was not G1 to the band within [`tangent_across`]'s gate, so it was
+/// already left out this way; a G1 corner without its record (imported from
+/// a file that does not carry it, or carried by a map that is not a
+/// similarity), or with one that no
+/// longer regenerates its net, has no closed form left to rebuild it from
+/// and still refuses as freeform.
+fn is_recorded_ball_corner(surface: &FaceSurface, radius: f64) -> bool {
+    use remus_math::nurbs::generator::SurfaceGenerator;
+    match surface {
+        // Only a record that regenerates the stored net, under the cap
+        // reader's own check: a stale record of the same radius describes
+        // another surface, so the face is a G1 NURBS neighbour like any.
+        // The radius first: verifying regenerates the whole net.
+        FaceSurface::Nurbs(nurbs) => {
+            matches!(
+                nurbs.generator(),
+                Some(SurfaceGenerator::BossCornerBall(ball))
+                    if Tolerance::new().approx_eq(ball.radius, radius)
+            ) && remus_blend::cap_reblend::verified_corner_record(nurbs).is_some()
+        }
+        FaceSurface::Plane { .. }
+        | FaceSurface::Cylinder(_)
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Cone(_)
+        | FaceSurface::Torus(_) => false,
+    }
 }
 
 /// A selection that is exactly one closed conical chamfer band between a
@@ -2090,7 +2242,7 @@ fn remove_rebuild_suffix(
                 &construction_map
                     .iter()
                     .map(|(&source, &target)| (source, target))
-                    .collect(),
+                    .collect_entity_map(),
             )?
         } else {
             Vec::new()
@@ -3006,14 +3158,25 @@ fn translated_face_surface(
                 .iter()
                 .map(|row| row.iter().map(|point| *point + delta).collect())
                 .collect();
-            FaceSurface::Nurbs(remus_math::nurbs::surface::NurbsSurface::new(
+            let translated = remus_math::nurbs::surface::NurbsSurface::new(
                 surface.degree_u(),
                 surface.degree_v(),
                 surface.knots_u().to_vec(),
                 surface.knots_v().to_vec(),
                 control_points,
                 surface.weights().to_vec(),
-            )?)
+            )?;
+            // A translation carries a fitted corner's generating record
+            // while it verifies against the translated net.
+            let record = surface
+                .generator()
+                .and_then(|record| record.placed(|point| point + delta, |vector| vector));
+            FaceSurface::Nurbs(match record {
+                Some(record) => {
+                    remus_blend::cap_reblend::placed_carrier(surface, translated, record, 1.0)
+                }
+                None => translated,
+            })
         }
     })
 }
@@ -3398,6 +3561,7 @@ fn translated_solid_copy(
     topo: &mut Topology,
     solid: SolidId,
     translation: &BlendTranslation,
+    source_faces: &[FaceId],
 ) -> Result<crate::copy::CopiedSolidEntities, OperationsError> {
     // The result is the copy of the translated solid, written straight from
     // the input with the translated geometry in place of the old: no
@@ -3438,7 +3602,104 @@ fn translated_solid_copy(
             })
             .collect::<Result<_, OperationsError>>()?,
     )?;
+    trim_stretched_uses(topo, source_faces, translation, &copied)?;
     Ok(copied)
+}
+
+/// A stretched line has exactly one moving end. Rebuild its UV segment
+/// from the copied endpoints: an imported line need not have unit speed,
+/// and extrapolating even a small angular error can exceed the tolerance.
+fn trim_stretched_uses(
+    topo: &mut Topology,
+    faces: &[FaceId],
+    translation: &BlendTranslation,
+    copied: &crate::copy::CopiedSolidEntities,
+) -> Result<(), OperationsError> {
+    use remus_math::curves2d::{Curve2D, Line2D};
+    use remus_math::vec::Point2;
+    use remus_topology::pcurve::PCurve;
+    let mut uses = Vec::new();
+    let mut images = Vec::new();
+    for &face in faces {
+        if translation.faces.contains(&face) {
+            continue;
+        }
+        if !matches!(
+            topo.face(face)?.surface(),
+            FaceSurface::Plane { .. } | FaceSurface::Cylinder(_)
+        ) {
+            continue;
+        }
+        // The copy preserves loop and use order. Match by position, so
+        // even the two branches of a seam keep their own trim and winding.
+        crate::copy::face_coedges_into(topo, face, &mut uses)?;
+        let image_face = copied
+            .face_map
+            .get(&face.index())
+            .copied()
+            .ok_or_else(|| reconstruction("missing face in blend translation copy"))?;
+        crate::copy::face_coedges_into(topo, image_face, &mut images)?;
+        if uses.len() != images.len() {
+            return Err(reconstruction("blend translation changed face use count"));
+        }
+        for (&id, &image) in uses.iter().zip(&images) {
+            let coedge = topo.coedge(id)?;
+            let Some(pc) = coedge.pcurve() else {
+                continue;
+            };
+            let Curve2D::Line(line) = pc.curve() else {
+                continue;
+            };
+            let edge = topo.edge(coedge.edge())?;
+            let start = translation.vertices.contains(&edge.start());
+            if start == translation.vertices.contains(&edge.end())
+                || !matches!(edge.curve(), EdgeCurve::Line)
+            {
+                continue;
+            }
+            let new_id = topo.coedge(image)?.edge();
+            let new_edge = topo.edge(new_id)?;
+            let first = topo.vertex(new_edge.start())?.point();
+            let last = topo.vertex(new_edge.end())?.point();
+            let (a, b) = match topo.face(image_face)?.surface() {
+                FaceSurface::Plane { normal, d } => {
+                    // Match the plane chart used by SameParameter and STEP.
+                    // The stored equation need not have a unit normal.
+                    let square = normal.dot(*normal);
+                    let origin = Point3::new(
+                        normal.x() * d / square,
+                        normal.y() * d / square,
+                        normal.z() * d / square,
+                    );
+                    if !square.is_finite() || !origin.0.iter().all(|v| v.is_finite()) {
+                        return Err(reconstruction("invalid plane in blend translation"));
+                    }
+                    let frame = remus_algo::PlaneFrame::from_normal_and_point(*normal, origin);
+                    (frame.project(first), frame.project(last))
+                }
+                FaceSurface::Cylinder(c) if line.direction().x() == 0.0 => {
+                    // Project only along the axis. The stored angle distinguishes
+                    // the two periodic uses of the same generator.
+                    let project = |p| Point2::new(line.origin().x(), c.axis().dot(p - c.origin()));
+                    (project(first), project(last))
+                }
+                FaceSurface::Cylinder(_)
+                | FaceSurface::Cone(_)
+                | FaceSurface::Sphere(_)
+                | FaceSurface::Torus(_)
+                | FaceSurface::Nurbs(_) => continue,
+            };
+            let span = (b - a).length();
+            let curve = Curve2D::Line(Line2D::new(a, b - a)?);
+            let (u, v) = if coedge.is_forward() {
+                (0., span)
+            } else {
+                (span, 0.)
+            };
+            topo.set_coedge_pcurve(image, PCurve::new(curve, u, v))?;
+        }
+    }
+    Ok(())
 }
 
 /// The distance-dependent half of [`move_translation_invariant_blend_region`]
@@ -3471,7 +3732,7 @@ fn execute_translation(
         faces: entities.faces.clone(),
         delta: analysis.direction * distance,
     };
-    let copied = translated_solid_copy(topo, solid, &translation)?;
+    let copied = translated_solid_copy(topo, solid, &translation, source_faces)?;
     let result = copied.solid;
     // A display-only frame (`crate::blend_ops::set_display_only_blends`)
     // keeps the analytic refusals above and the structural checks below (a
@@ -7065,7 +7326,7 @@ pub fn resize_blend_failure_code(error: &OperationsError) -> &'static str {
         // every non-resize-blend error maps to the generic code. Spelled per
         // variant so a new `OperationsError` variant is a compile error here
         // rather than an inherited string.
-        OperationsError::ExactOnlyUnattainable
+        OperationsError::ExactOnlyUnattainable { .. }
         | OperationsError::InvalidInput { .. }
         | OperationsError::EditRefused { .. }
         | OperationsError::NonManifoldResult
@@ -7087,6 +7348,8 @@ pub fn resize_blend_failure_code(error: &OperationsError) -> &'static str {
         | OperationsError::Algo(_)
         | OperationsError::Blend(_)
         | OperationsError::ChamferTangentChainRequired { .. }
+        | OperationsError::DeleteFaces(_)
+        | OperationsError::FeatureEdit(_)
         | OperationsError::Check(_)
         | OperationsError::Geometry(_)
         | OperationsError::Heal(_)

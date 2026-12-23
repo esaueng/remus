@@ -1,9 +1,12 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! NURBS surface evaluation via tensor-product De Boor.
 
 use crate::MathError;
 use crate::aabb::Aabb3;
+use crate::nurbs::PlainCache;
 use crate::nurbs::basis;
 use crate::nurbs::evaluator::SurfaceEvaluator;
+use crate::nurbs::generator::SurfaceGenerator;
 use crate::nurbs::projection::SurfaceSeedGrid;
 use crate::vec::{Point3, Vec3};
 
@@ -30,15 +33,16 @@ pub struct NurbsSurface {
     /// common factor (e.g. 1e-300) cannot destabilize the perspective divide.
     /// The struct is immutable after construction, so the cache never goes
     /// stale; it is filled in `new` and lazily after deserialization.
+    /// Never dropped: it owns no memory (see [`PlainCache`]).
     #[cfg_attr(feature = "serde", serde(skip))]
-    max_weight: std::sync::OnceLock<f64>,
+    max_weight: PlainCache<f64>,
     /// Whether every weight carries the same bits, cached like `max_weight`.
     /// Then each normalized weight `w / max_weight` is exactly `1.0`, so the
     /// first-order solve may skip the per-term weight division and product
     /// without changing a bit (see [`Self::point_and_partials_with_spans`]).
     #[cfg_attr(feature = "serde", serde(skip))]
     #[cfg_attr(feature = "simd", allow(dead_code))]
-    uniform_weights: std::sync::OnceLock<bool>,
+    uniform_weights: PlainCache<bool>,
     /// Projection seed grids and the periodicity flags, built individually
     /// on first use and shared by clones (see [`Self::seed_grid`],
     /// [`Self::span_seed_grid`] and [`Self::is_periodic_u`]).
@@ -52,6 +56,14 @@ pub struct NurbsSurface {
     /// serialized, so a deserialized surface reads `None`.
     #[cfg_attr(feature = "serde", serde(skip))]
     exact_form: Option<ExactForm>,
+    /// The closed form a fitted surface approximates, as the engine that
+    /// fitted it recorded it (see [`Self::with_generator`]). `None` from
+    /// every constructor, so an edited, refitted or imported net never
+    /// inherits it; clones keep it. Provenance, not geometry: it takes no
+    /// part in equality, and the derived serialization skips it (the arena
+    /// and snapshot codecs store it themselves).
+    #[cfg_attr(feature = "serde", serde(skip))]
+    generator: Option<std::sync::Arc<SurfaceGenerator>>,
 }
 
 /// A closed-form surface that a rational [`NurbsSurface`] represents exactly.
@@ -89,8 +101,21 @@ pub enum ExactForm {
 /// here it is not counted by memory estimates (about 3.3 KB for the coarse
 /// grid, at most 2.6 MB for the optional span grid, and under a hundred
 /// bytes for a surface that was only asked whether it is periodic).
+///
+/// The cell is emptied by its own `Drop` and never dropped itself, for the
+/// reason [`PlainCache`] gives: the surface's drop glue then has one shape
+/// in every crate.
 #[derive(Default)]
-struct SeedGridCache(std::sync::OnceLock<std::sync::Arc<ProjectionGrids>>);
+struct SeedGridCache(std::mem::ManuallyDrop<std::sync::OnceLock<std::sync::Arc<ProjectionGrids>>>);
+
+impl Drop for SeedGridCache {
+    // One out-of-line copy for every crate that drops a surface.
+    #[inline(never)]
+    fn drop(&mut self) {
+        // Releases the shared grids; the emptied cell owns nothing more.
+        drop(self.0.take());
+    }
+}
 
 #[derive(Default)]
 struct ProjectionGrids {
@@ -129,6 +154,7 @@ impl Clone for NurbsSurface {
             uniform_weights: self.uniform_weights.clone(),
             seed_grid: self.seed_grid.clone(),
             exact_form: self.exact_form,
+            generator: self.generator.clone(),
         }
     }
 }
@@ -679,10 +705,11 @@ impl NurbsSurface {
             knots_v: knots_v.into(),
             control_points: control_points.into(),
             weights: weights.into(),
-            max_weight: std::sync::OnceLock::new(),
-            uniform_weights: std::sync::OnceLock::new(),
+            max_weight: PlainCache::default(),
+            uniform_weights: PlainCache::default(),
             seed_grid: SeedGridCache::default(),
             exact_form: None,
+            generator: None,
         };
         let _ = surface.max_weight();
         Ok(surface)
@@ -714,11 +741,12 @@ impl NurbsSurface {
             knots_v: self.knots_v.clone(),
             control_points: control_points.into(),
             weights: self.weights.clone(),
-            max_weight: std::sync::OnceLock::new(),
-            uniform_weights: std::sync::OnceLock::new(),
+            max_weight: PlainCache::default(),
+            uniform_weights: PlainCache::default(),
             seed_grid: SeedGridCache::default(),
             // A new net is a new surface, whatever this one was.
             exact_form: None,
+            generator: None,
         };
         let _ = surface.max_weight();
         Ok(surface)
@@ -764,6 +792,24 @@ impl NurbsSurface {
     #[must_use]
     pub const fn exact_form(&self) -> Option<ExactForm> {
         self.exact_form
+    }
+
+    /// This surface, recorded as generated by `generator`.
+    ///
+    /// For the engine that fits the net, with the parameters it fitted it
+    /// to, and for the codecs that restore a stored record; never for a
+    /// net built otherwise.
+    #[must_use]
+    pub fn with_generator(mut self, generator: SurfaceGenerator) -> Self {
+        self.generator = Some(std::sync::Arc::new(generator));
+        self
+    }
+
+    /// The closed form this fitted surface approximates, as recorded by
+    /// the engine that fitted it (see [`Self::with_generator`]).
+    #[must_use]
+    pub fn generator(&self) -> Option<&SurfaceGenerator> {
+        self.generator.as_deref()
     }
 
     /// Polynomial degree in the u direction.
@@ -2481,6 +2527,23 @@ mod tests {
     }
 
     #[test]
+    fn dropping_surfaces_releases_their_shared_seed_grids() {
+        let surface = bicubic_surface();
+        let _ = SurfaceSeedGrid::for_surface_spans(&surface);
+        let _ = surface.seed_grid();
+        let grids = std::sync::Arc::clone(surface.seed_grid.0.get().expect("grids are built"));
+        let clone = surface.clone();
+        assert_eq!(std::sync::Arc::strong_count(&grids), 3);
+        drop(surface);
+        assert_eq!(std::sync::Arc::strong_count(&grids), 2);
+        drop(clone);
+        assert_eq!(std::sync::Arc::strong_count(&grids), 1);
+        assert!(grids.coarse.get().is_some() && grids.spans.get().is_some());
+        // A surface whose grids were never built drops cleanly too.
+        drop(bicubic_surface());
+    }
+
+    #[test]
     fn span_projection_grid_is_lazy_shared_and_geometry_neutral() {
         use crate::nurbs::projection::project_point_to_surface_with_grid;
 
@@ -3204,7 +3267,7 @@ mod weight_cache_tests {
     fn equality_ignores_the_cache_cell() {
         let a = rational_patch(0.5);
         let mut b = a.clone();
-        b.max_weight = std::sync::OnceLock::new();
+        b.max_weight = PlainCache::default();
         assert!(b.max_weight.get().is_none());
         assert_eq!(a, b);
         assert_eq!(a.max_weight().to_bits(), b.max_weight().to_bits());
@@ -4238,6 +4301,46 @@ mod exact_form_tests {
         );
     }
 
+    /// The generating record is provenance like the exact form: clones
+    /// keep it, a new net drops it, equality ignores it.
+    #[test]
+    fn only_the_fitting_engine_records_a_generator() {
+        use crate::nurbs::generator::BossCornerBall;
+        let plain = quarter_cylinder();
+        assert!(plain.generator().is_none(), "new records nothing");
+        let record = SurfaceGenerator::BossCornerBall(BossCornerBall {
+            origin: Point3::new(0.0, 0.0, 0.0),
+            x: Vec3::new(1.0, 0.0, 0.0),
+            y: Vec3::new(0.0, 1.0, 0.0),
+            z: Vec3::new(0.0, 0.0, 1.0),
+            boss_radius: 12.0,
+            radius: 1.0,
+            target: 1e-7,
+            stations: vec![0.0, 1.0],
+        });
+        let fitted = plain.clone().with_generator(record.clone());
+        assert_eq!(fitted.generator(), Some(&record));
+        assert_eq!(fitted, plain, "provenance is not geometry");
+        let copy = fitted.clone();
+        drop(fitted);
+        assert_eq!(
+            copy.generator(),
+            Some(&record),
+            "a clone is the same surface"
+        );
+        let net = copy.control_points().to_vec();
+        assert!(
+            copy.with_control_points(net).unwrap().generator().is_none(),
+            "a new net is a new surface"
+        );
+        #[cfg(feature = "serde")]
+        {
+            let json = serde_json::to_string(&copy).unwrap();
+            let back: NurbsSurface = serde_json::from_str(&json).unwrap();
+            assert!(back.generator().is_none(), "the derived form skips it");
+        }
+    }
+
     #[cfg(feature = "serde")]
     #[test]
     fn a_deserialized_surface_records_nothing() {
@@ -4253,7 +4356,7 @@ mod exact_form_tests {
 mod borrowed_validation_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
-    use std::sync::{Arc, OnceLock};
+    use std::sync::Arc;
 
     fn raw() -> NurbsSurface {
         NurbsSurface {
@@ -4263,10 +4366,11 @@ mod borrowed_validation_tests {
             knots_v: Arc::new(vec![0., 0., 1., 1.]),
             control_points: Arc::new(vec![vec![Point3::new(0., 0., 0.); 2]; 2]),
             weights: Arc::new(vec![vec![1.; 2]; 2]),
-            max_weight: OnceLock::new(),
-            uniform_weights: OnceLock::new(),
+            max_weight: PlainCache::default(),
+            uniform_weights: PlainCache::default(),
             seed_grid: SeedGridCache::default(),
             exact_form: None,
+            generator: None,
         }
     }
 

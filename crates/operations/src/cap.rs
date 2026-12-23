@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Shared loft/sweep/pipe/revolve end-cap construction.
 //!
 //! A swept/lofted/revolved end is closed by filling its section *boundary* — a

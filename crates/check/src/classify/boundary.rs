@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! UV boundary polygon construction and containment tests for face trimming.
 //!
 //! Provides the core algorithms for determining whether a ray-surface hit
@@ -73,11 +74,26 @@ fn build_uv_boundary<F>(
 where
     F: Fn(Point3) -> (f64, f64),
 {
-    let mut uv: Vec<(f64, f64)> = verts.iter().map(|&p| project(p)).collect();
+    let uv = verts.iter().map(|&p| project(p)).collect();
+    unwrap_uv_boundary(uv, u_period, v_period, u_pole)
+}
 
+fn unwrap_uv_boundary(
+    mut uv: Vec<(f64, f64)>,
+    u_period: Option<f64>,
+    v_period: Option<f64>,
+    u_pole: Option<f64>,
+) -> Vec<(f64, f64)> {
     if let Some(pole_v) = u_pole
-        && let Some(with_poles) = insert_pole_segments(&uv, pole_v, u_period)
+        && let Some(mut with_poles) = insert_pole_segments(&uv, pole_v, u_period)
     {
+        // A pole on a surface closed in `v` too (a horn torus's inner
+        // equator) still needs its `v` unwrapped; on a cone there is none.
+        if let Some(period) = v_period {
+            for i in 1..with_poles.len() {
+                with_poles[i].1 = unwrap_periodic(with_poles[i - 1].1, with_poles[i].1, period);
+            }
+        }
         return with_poles;
     }
 
@@ -96,6 +112,307 @@ where
 /// `ConicalSurface::project_point` measures `v` along the generator from the
 /// apex, so the apex — where `u` is undefined — sits at `v = 0`.
 const CONE_APEX_V: f64 = 0.0;
+
+// A projected circular trim can end at a slightly different parameter
+// from the next arc's start: a + (b - a) need not round back to b. On
+// doubled seams only, replay every stored trim from its actual vertices.
+// In a single circle frame one descent of the projected angles then
+// proves one turn. No angular gap or tolerance is added to the trims.
+fn projected_seam_circle<'a>(
+    topo: &'a Topology,
+    cycle: &[remus_topology::wire::OrientedEdge],
+) -> Result<Option<&'a remus_math::curves::Circle3D>, CheckError> {
+    let Some(first) = cycle.first() else {
+        return Ok(None);
+    };
+    let first_edge = topo.edge(first.edge())?;
+    let EdgeCurve::Circle(circle) = first_edge.curve() else {
+        return Ok(None);
+    };
+    let start = first.oriented_start(first_edge);
+    let mut vertex = start;
+    let mut turns = 0;
+    for oe in cycle {
+        let edge = topo.edge(oe.edge())?;
+        let EdgeCurve::Circle(c) = edge.curve() else {
+            return Ok(None);
+        };
+        if oe.is_forward() != first.is_forward()
+            || oe.oriented_start(edge) != vertex
+            || c.center() != circle.center()
+            || c.radius().to_bits() != circle.radius().to_bits()
+            || c.u_axis() != circle.u_axis()
+            || c.v_axis() != circle.v_axis()
+        {
+            return Ok(None);
+        }
+        let p = topo.vertex(edge.start())?;
+        let q = topo.vertex(edge.end())?;
+        let a = c.project(p.point());
+        let b = c.project(q.point());
+        let span = (b - a).rem_euclid(std::f64::consts::TAU);
+        let domain = edge
+            .strict_domain()
+            .map_err(crate::error::edge_domain_validation)?;
+        if !(span > 0. && span < std::f64::consts::TAU) || domain != (a, a + span) {
+            return Ok(None);
+        }
+        for (v, parameter) in [(p, domain.0), (q, domain.1)] {
+            let gap = (c.evaluate(parameter) - v.point()).length();
+            let tol = edge.tolerance().unwrap_or_else(|| v.tolerance());
+            if !gap.is_finite() || !tol.is_finite() || gap > tol {
+                return Ok(None);
+            }
+        }
+        turns += usize::from(b < a);
+        vertex = oe.oriented_end(edge);
+    }
+    Ok((vertex == start && turns == 1).then_some(circle))
+}
+
+// A perforated whole torus has a fundamental polygon A B A^-1 B^-1.
+// Require both complete seam cycles and their actual inverse uses.
+fn paired_seams(
+    topo: &Topology,
+    t: &remus_math::surfaces::ToroidalSurface,
+    edges: &[remus_topology::wire::OrientedEdge],
+) -> Result<bool, CheckError> {
+    use crate::distance::plane_trim::{CompleteConic, complete_conic_cycle};
+    use remus_math::tolerance::Tolerance;
+    if edges.len() < 4 || !edges.len().is_multiple_of(2) {
+        return Ok(false);
+    }
+    let (first, back) = edges.split_at(edges.len() / 2);
+    let start = first[0].oriented_start(topo.edge(first[0].edge())?);
+    let mut split = 0;
+    for oe in first {
+        split += 1;
+        if oe.oriented_end(topo.edge(oe.edge())?) == start {
+            break;
+        }
+    }
+    let (a, b) = first.split_at(split);
+    let mut meridians = 0;
+    for (cycle, inverse) in [(a, &back[..split]), (b, &back[split..])] {
+        let c = if let Some(CompleteConic::Circle(c)) =
+            complete_conic_cycle(topo, cycle.iter().copied(), true)?
+        {
+            c
+        } else if let Some(c) = projected_seam_circle(topo, cycle)? {
+            c
+        } else {
+            return Ok(false);
+        };
+        if cycle[0].oriented_start(topo.edge(cycle[0].edge())?) != start
+            || cycle
+                .iter()
+                .zip(inverse.iter().rev())
+                .any(|(x, y)| x.edge() != y.edge() || x.is_forward() == y.is_forward())
+        {
+            return Ok(false);
+        }
+        // Prove the entire circle lies on this torus. Two seam
+        // circles can share a vertex and have the right normals even
+        // when the far side of one leaves the carrier. Rotating the
+        // circle normal to its target (up to sign) moves a point by
+        // at most twice the radius times the sine of the tilt.
+        let z = t.z_axis();
+        let d = c.center() - t.center();
+        let h = d.dot(z);
+        let radial = d - z * h;
+        let r = radial.length();
+        let error = if c.normal().dot(z).abs() <= Tolerance::new().angular {
+            meridians += 1;
+            if !r.is_finite() || r <= 0. {
+                return Ok(false);
+            }
+            let tangent = z.cross(radial) * r.recip();
+            h.hypot(r - t.major_radius())
+                + (c.radius() - t.minor_radius()).abs()
+                + 2. * c.radius() * c.normal().cross(tangent).length()
+        } else {
+            let tilt = c.normal().cross(z).length();
+            if tilt > Tolerance::new().angular {
+                return Ok(false);
+            }
+            r + ((c.radius() - t.major_radius()).hypot(h) - t.minor_radius()).abs()
+                + 2. * c.radius() * tilt
+        };
+        if !error.is_finite() || error > Tolerance::new().linear {
+            return Ok(false);
+        }
+    }
+    Ok(meridians == 1)
+}
+
+/// Recognize the two doubled seam cycles of a perforated horn torus.
+/// A cyclic shift may start midway along a circle. Start the same
+/// complete-cycle test used by ray distances at a change of circles.
+pub fn paired_horn_seams(
+    topo: &Topology,
+    torus: &remus_math::surfaces::ToroidalSurface,
+    wire: &remus_topology::wire::Wire,
+) -> Result<bool, CheckError> {
+    if torus_pole(torus).is_none() {
+        return Ok(false);
+    }
+    paired_torus_seams(topo, torus, wire)
+}
+
+/// A complete torus chart, with both seams traversed in each direction.
+pub fn paired_torus_seams(
+    topo: &Topology,
+    torus: &remus_math::surfaces::ToroidalSurface,
+    wire: &remus_topology::wire::Wire,
+) -> Result<bool, CheckError> {
+    let edges = wire.edges();
+    if !wire.is_closed() || edges.len() < 4 {
+        return Ok(false);
+    }
+    let EdgeCurve::Circle(first) = topo.edge(edges[0].edge())?.curve() else {
+        return Ok(false);
+    };
+    for (i, edge) in edges.iter().enumerate().skip(1) {
+        let EdgeCurve::Circle(circle) = topo.edge(edge.edge())?.curve() else {
+            return Ok(false);
+        };
+        if first.normal().dot(circle.normal()).abs()
+            <= remus_math::tolerance::Tolerance::new().angular
+        {
+            let mut cycles = edges.to_vec();
+            cycles.rotate_left(i);
+            return paired_seams(topo, torus, &cycles);
+        }
+    }
+    Ok(false)
+}
+
+/// A horn torus (major radius equal to the minor, a foot-corner fillet's
+/// patch) touches its own axis along its inner equator, `v = π`, where `u` is
+/// undefined: that equator is a pole as a cone's apex is.
+///
+/// The radii must be exactly equal, as the fillet builds them (both from its
+/// radius, and a rigid or scaling transform keeps them so). Any other torus,
+/// however near, has a real inner equator, a circle of radius
+/// `major − minor`: on a torus of major radius `1e6` a relative slack of
+/// `1e-12` would read a circle ten linear tolerances across as a pole.
+#[must_use]
+pub fn torus_pole(torus: &remus_math::surfaces::ToroidalSurface) -> Option<f64> {
+    (torus.major_radius().to_bits() == torus.minor_radius().to_bits())
+        .then_some(std::f64::consts::PI)
+}
+
+/// A torus point's `(u, v)`. On a horn torus `v` is read in `[0, 2π)`, so
+/// the pole's samples, which `atan2` puts at `π` or `−π` as the rounding of
+/// their height falls, all land on the pole.
+pub fn torus_uv(torus: &remus_math::surfaces::ToroidalSurface, point: Point3) -> (f64, f64) {
+    let (u, v) = torus.project_point(point);
+    if torus_pole(torus).is_some() {
+        (u, v.rem_euclid(std::f64::consts::TAU))
+    } else {
+        (u, v)
+    }
+}
+
+/// Invert a point on the torus for trim containment.
+fn torus_contact_uv(torus: &remus_math::surfaces::ToroidalSurface, point: Point3) -> (f64, f64) {
+    // On a spindle the quartic also meets the sheet where the signed
+    // radius s = R + r cos(v) is negative. At either contact
+    // |p - centre|² = r² - R² + 2 R s. Recover the sign before projecting:
+    // the negative sheet uses the opposite meridian. Projecting both as
+    // positive folds the inner crossing into a rim fillet's outer trim.
+    if torus.major_radius() < torus.minor_radius() && spindle_residual(torus, point) < 0. {
+        return torus_inner_uv(torus, point);
+    }
+    torus_uv(torus, point)
+}
+
+// A point's world-coordinate rounding enters its squared distance with
+// coefficient 2*d. Charge the affected components only. An unresolved
+// sign is no evidence for switching away from the ordinary chart.
+fn spindle_residual(t: &remus_math::surfaces::ToroidalSurface, p: Point3) -> f64 {
+    let (major, minor) = (t.major_radius(), t.minor_radius());
+    let d = p - t.center();
+    let squared = d.length_squared();
+    let divider = (minor - major) * (minor + major);
+    let residual = squared - divider;
+    // Scale before summing so the bound cannot overflow on squares near MAX.
+    let storage = |delta: f64, x: f64| delta.abs() * (x.abs() * f64::EPSILON);
+    let placed = storage(d.x(), p.x()) + storage(d.y(), p.y()) + storage(d.z(), p.z());
+    let uncertainty = 2. * placed + 8. * (f64::EPSILON * squared + f64::EPSILON * divider);
+    if residual.abs() > uncertainty {
+        residual
+    } else {
+        0.
+    }
+}
+
+fn torus_inner_uv(torus: &remus_math::surfaces::ToroidalSurface, point: Point3) -> (f64, f64) {
+    let d = point - torus.center();
+    let x = torus.x_axis().dot(d);
+    let y = torus.y_axis().dot(d);
+    let z = torus.z_axis().dot(d);
+    let u = (-y).atan2(-x);
+    let v = z.atan2(-x.hypot(y) - torus.major_radius());
+    (
+        u.rem_euclid(std::f64::consts::TAU),
+        v.rem_euclid(std::f64::consts::TAU),
+    )
+}
+
+// A connected regular patch cannot cross from one sheet to the other
+// without meeting the singular axis. Read its chart at the sampled rim
+// point farthest from the sheet divider. A translated rim next to the axis
+// can round to the wrong side, so don't decide each vertex independently.
+fn inner_spindle_trim(
+    t: &remus_math::surfaces::ToroidalSurface,
+    trim: &FaceTrimData,
+    cache: Option<&FaceCache>,
+) -> bool {
+    let (major, minor) = (t.major_radius(), t.minor_radius());
+    if major >= minor {
+        return false;
+    }
+    if let Some(uv) = cache.and_then(|c| c.analytic_uv_trim.get()) {
+        return uv.inner_spindle;
+    }
+    let mut best = 0.0_f64;
+    for &p in trim.outer.iter().chain(trim.holes.iter().flatten()) {
+        let residual = spindle_residual(t, p);
+        if residual.abs() > best.abs() {
+            best = residual;
+        }
+    }
+    best < 0.
+}
+
+// Only the boundary prefilter consumes this distance. A distant query
+// should not pay for the trim, and a point close to both sheets still
+// needs the foot on the sheet of the face.
+pub(super) fn torus_face_distance(
+    topo: &Topology,
+    fid: FaceId,
+    t: &remus_math::surfaces::ToroidalSurface,
+    p: Point3,
+    tolerance: f64,
+    cache: Option<&FaceCache>,
+) -> Result<f64, CheckError> {
+    let (u, v) = t.project_point(p);
+    let outer = (p - t.evaluate(u, v)).length();
+    if t.major_radius() >= t.minor_radius() {
+        return Ok(outer);
+    }
+    let (u, v) = torus_inner_uv(t, p);
+    let inner = (p - t.evaluate(u, v)).length();
+    if outer.min(inner) >= tolerance {
+        return Ok(outer);
+    }
+    let on_inner = match cache.and_then(|c| c.analytic_uv_trim.get()) {
+        Some(uv) => uv.inner_spindle,
+        None => inner_spindle_trim(t, &FaceTrimData::build(topo, fid)?, None),
+    };
+    Ok(if on_inner { inner } else { outer })
+}
 
 /// Samples within this fraction of the loop's `v` extent of the pole are the
 /// pole itself; relative so it holds at any model scale.
@@ -560,6 +877,7 @@ impl FaceTrimData {
     /// Returns an error if any topology entity referenced by the face is missing.
     pub fn build(topo: &Topology, face_id: FaceId) -> Result<Self, CheckError> {
         crate::perf::bump_classify_trim_build();
+        torus_discs::check_sampling(topo, face_id)?;
         let (outer, holes) = crate::util::face_trim_polygons(topo, face_id)?;
         Ok(Self { outer, holes })
     }
@@ -605,7 +923,7 @@ const NURBS_RAY_SAMPLES: usize = 20;
 /// prepared face and then shared by every later query (O06).
 ///
 /// Each value is a pure function of the face's support surface and its trim
-/// polygons, so a cached value is bit-for-bit what the one-shot path
+/// curves and polygons, so a cached value is bit-for-bit what the one-shot path
 /// recomputes on every ray: for a NURBS face the line-intersection seed grid
 /// behind `ray_nurbs` ([`LineSurfaceSeedGrid`]), the point-projection seed
 /// grid behind `project_point_to_surface` ([`SurfaceSeedGrid`]) and the UV
@@ -616,8 +934,11 @@ const NURBS_RAY_SAMPLES: usize = 20;
 pub struct FaceCache {
     line_grid: OnceLock<LineSurfaceSeedGrid>,
     projection_grid: OnceLock<SurfaceSeedGrid>,
+    complete_nurbs_cap: OnceLock<bool>,
     uv_trim: OnceLock<NurbsUvTrim>,
     analytic_uv_trim: OnceLock<AnalyticUvTrim>,
+    torus_discs: OnceLock<Option<Box<torus_discs::Trim>>>,
+    cylinder_cap_band: OnceLock<Option<cylinder_cap_band::CylinderCapBand>>,
     spherical_trim: OnceLock<Option<GreatCircleTrim>>,
     /// The exact trim of a planar face with a curved edge.
     plane_trim: OnceLock<Option<PlanarTrim>>,
@@ -628,23 +949,32 @@ pub struct FaceCache {
     /// Re-centred stereographic trim of a sphere face whose trim holds a pole
     /// of the sphere's chart or winds its axis.
     sphere_stereo_trim: OnceLock<sphere_stereo::StereoReading>,
+    /// The chart that reads a lone point's trim on a sphere face.
+    sphere_lone_chart: OnceLock<SphereChart>,
 }
+
+type UvLoop = Vec<(f64, f64)>;
 
 /// UV images of a cylinder, cone or torus face's trim polygons, as
 /// [`count_analytic_crossings_with_trim`] builds them.
 #[derive(Debug, Clone)]
 struct AnalyticUvTrim {
+    /// The trim and off-surface boundary queries must use the same chart.
+    inner_spindle: bool,
     /// The outer loop in UV, or `None` for a full-surface face.
-    uv_boundary: Option<Vec<(f64, f64)>>,
+    uv_boundary: Option<UvLoop>,
     /// [`uv_loop_center`] of `uv_boundary`.
     boundary_center: Option<(f64, f64)>,
     /// Hole loops in UV.
-    holes: Vec<Vec<(f64, f64)>>,
+    holes: Vec<UvLoop>,
     /// [`uv_loop_center`] of each hole.
     hole_centers: Vec<(f64, f64)>,
     /// Whether some loop wraps a period of a doubly periodic surface, so
     /// containment is decided by orientation rather than parity.
     wraps: bool,
+    /// The outer loop of a cone face that holds its apex, closed through
+    /// the apex line (see [`pole_cap_loop`]); `None` for any other face.
+    pole_cap: Option<UvLoop>,
 }
 
 impl AnalyticUvTrim {
@@ -657,6 +987,30 @@ impl AnalyticUvTrim {
     where
         F: Fn(Point3) -> (f64, f64),
     {
+        // Every analytic surface here parameterizes u as an angle with period
+        // 2pi; v is angular only for the torus.
+        let u_period = Some(std::f64::consts::TAU);
+        let v_period = v_periodic.then_some(std::f64::consts::TAU);
+        let mut uv = Self::build_loops(
+            trim_data,
+            &|verts| build_uv_boundary(verts, project, u_period, v_period, u_pole),
+            v_period,
+        );
+        // Only a surface with a pole and no period in `v`: the cone.
+        if let (Some(pole_v), None, Some(outer)) = (u_pole, v_period, uv.uv_boundary.as_ref()) {
+            uv.pole_cap = pole_cap_loop(outer, &uv.holes, pole_v);
+        }
+        uv
+    }
+
+    // Share the trim builder in the browser, dispatching once per loop.
+    // The projection of each vertex stays statically dispatched.
+    fn build_loops(
+        trim_data: &FaceTrimData,
+        #[cfg(target_arch = "wasm32")] boundary: &dyn Fn(&[Point3]) -> UvLoop,
+        #[cfg(not(target_arch = "wasm32"))] boundary: &impl Fn(&[Point3]) -> UvLoop,
+        v_period: Option<f64>,
+    ) -> Self {
         let verts = &trim_data.outer;
 
         // Detect degenerate boundary: a "full-surface" face whose wire has
@@ -668,33 +1022,119 @@ impl AnalyticUvTrim {
                 .iter()
                 .all(|v| (*v - ref_pt).length_squared() < COINCIDENT_SQ)
         };
-        // Every analytic surface here parameterizes u as an angle with period
-        // 2pi; v is angular only for the torus.
-        let u_period = Some(std::f64::consts::TAU);
-        let v_period = v_periodic.then_some(std::f64::consts::TAU);
-        let uv_boundary = (!is_full_surface)
-            .then(|| build_uv_boundary(verts, project, u_period, v_period, u_pole));
-        let holes =
-            hole_uv_boundaries_from_cached(&trim_data.holes, project, u_period, v_period, u_pole);
+        let uv_boundary = (!is_full_surface).then(|| boundary(verts));
+        let holes: Vec<_> = trim_data.holes.iter().map(|hole| boundary(hole)).collect();
 
         // A loop that wraps a period bounds no polygon: decide by orientation.
         // Only on the torus. Booleans bound cylinder and cone walls with
         // doubled seams, whose loops close in `(u, v)`, so parity stays exact
         // there; a seamless two-ring wall (outer rim, inner rim) still reads
         // as empty.
-        let wraps = v_periodic
+        let wraps = v_period.is_some()
             && uv_boundary
                 .iter()
                 .chain(&holes)
-                .any(|uv_loop| uv_loop_wraps(uv_loop, u_period, v_period));
+                .any(|uv_loop| uv_loop_wraps(uv_loop, Some(std::f64::consts::TAU), v_period));
         Self {
+            inner_spindle: false,
             boundary_center: uv_boundary.as_deref().map(uv_loop_center),
             hole_centers: holes.iter().map(|hole| uv_loop_center(hole)).collect(),
             uv_boundary,
             holes,
             wraps,
+            pole_cap: None,
         }
     }
+}
+
+/// The outer loop of a cone face that holds its apex, closed through the
+/// apex, or `None` when the face is not such a cap.
+///
+/// A cap an oblique section cuts off a pointed cone, or one a tool's faces
+/// cut round its point after the cone's seam was cut away, is bounded by one
+/// loop winding once round the axis and reaches the apex nowhere: no seam
+/// runs to it, so [`insert_pole_segments`] finds no sample there and the
+/// unwrapped loop ends a whole period from where it began. Such a loop
+/// bounds no polygon of the `(u, v)` chart, and the polygon its last sample
+/// closes back to its first is no part of the face.
+///
+/// One nappe of the cone less its apex is a punctured plane, and a loop
+/// winding once round the puncture divides it into a disc holding the
+/// puncture and an unbounded annulus. A face is bounded, so a face whose
+/// whole boundary is that loop (and holes winding round nothing) is the
+/// disc: every point of the nappe between the apex and the loop. In the
+/// chart that is the strip between the loop and the apex line `v = pole_v`,
+/// and one period of it is the loop closed down to the apex line and back
+/// along it, which [`point_in_pole_cap`] reads with its period translates.
+///
+/// Declined (`None`) unless the loop winds exactly once, every sample lies
+/// strictly on one side of the apex (one nappe, none at the apex) and no
+/// hole winds round the axis (a band between two winding loops is no cap).
+fn pole_cap_loop(outer: &[(f64, f64)], holes: &[UvLoop], pole_v: f64) -> Option<UvLoop> {
+    let period = std::f64::consts::TAU;
+    if outer.len() < 3
+        || holes
+            .iter()
+            .any(|hole| uv_loop_wraps(hole, Some(period), None))
+    {
+        return None;
+    }
+    let (u0, v0) = outer[0];
+    let (closing_u, _) = closing_point(outer, Some(period), None)?;
+    let turns = ((closing_u - u0) / period).round();
+    let side = v0 - pole_v;
+    // One whole turn either way: `turns` is a rounded whole number.
+    if !(0.5..1.5).contains(&turns.abs())
+        || !outer
+            .iter()
+            .all(|&(u, v)| u.is_finite() && (v - pole_v) * side > 0.0)
+    {
+        return None;
+    }
+    let end_u = turns.mul_add(period, u0);
+    let mut cap = Vec::with_capacity(outer.len() + 3);
+    cap.extend_from_slice(outer);
+    cap.extend([(end_u, v0), (end_u, pole_v), (u0, pole_v)]);
+    Some(cap)
+}
+
+/// Whether `(hit_u, hit_v)` lies in a cone cap closed by [`pole_cap_loop`].
+///
+/// The cap is the strip between its rim and the apex line, which repeats
+/// every period of `u`; the closed loop is one period of it. Its translates
+/// by whole periods tile the strip, the apex segments and the closing
+/// segments of neighbouring translates running opposite ways, so the sum of
+/// the translates' winding numbers about a point is the strip's own: non-zero
+/// exactly inside. Only translates whose `u` range can hold the point count.
+fn point_in_pole_cap(hit_u: f64, hit_v: f64, cap: &[(f64, f64)]) -> bool {
+    let period = std::f64::consts::TAU;
+    if !hit_u.is_finite() || !hit_v.is_finite() {
+        return false;
+    }
+    let (u_min, u_max) = cap
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &(u, _)| {
+            (lo.min(u), hi.max(u))
+        });
+    let first = ((u_min - hit_u) / period).floor();
+    let span = ((u_max - hit_u) / period).ceil() - first;
+    // The cap spans one turn and its closing chords, so a few translates;
+    // anything wider is not a cap this reads.
+    if !(0.0..=8.0).contains(&span) {
+        return false;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let steps = span as u32;
+    let winding: i32 = (0..=steps)
+        .map(|step| {
+            let k = first + f64::from(step);
+            remus_math::predicates::winding_number_xy(
+                Point2::new(k.mul_add(period, hit_u), hit_v),
+                cap,
+            )
+        })
+        .sum();
+    winding != 0
 }
 
 impl FaceCache {
@@ -887,7 +1327,7 @@ fn count_analytic_crossings_with_trim<F>(
     cache: Option<&FaceCache>,
     hits: &[Point3],
     project: F,
-    v_periodic: bool,
+    torus: Option<&remus_math::surfaces::ToroidalSurface>,
     u_pole: Option<f64>,
 ) -> Result<u32, CheckError>
 where
@@ -897,6 +1337,13 @@ where
         return Ok(0);
     }
 
+    if let Some(t) = torus
+        && t.major_radius() > t.minor_radius()
+        && let Some(count) = torus_discs::count(topo, face_id, t, cache, hits)?
+    {
+        return Ok(count);
+    }
+
     let owned_trim;
     let trim_data = if let Some(cached) = trim {
         cached
@@ -904,17 +1351,24 @@ where
         owned_trim = FaceTrimData::build(topo, face_id)?;
         &owned_trim
     };
+    let build = || match torus {
+        Some(t) if inner_spindle_trim(t, trim_data, None) => {
+            let mut uv = AnalyticUvTrim::build(trim_data, &|p| torus_inner_uv(t, p), true, u_pole);
+            uv.inner_spindle = true;
+            uv
+        }
+        Some(t) => AnalyticUvTrim::build(trim_data, &|p| torus_uv(t, p), true, u_pole),
+        None => AnalyticUvTrim::build(trim_data, &project, false, u_pole),
+    };
     let owned_uv;
     let uv = if let Some(cache) = cache {
-        cache
-            .analytic_uv_trim
-            .get_or_init(|| AnalyticUvTrim::build(trim_data, &project, v_periodic, u_pole))
+        cache.analytic_uv_trim.get_or_init(build)
     } else {
-        owned_uv = AnalyticUvTrim::build(trim_data, &project, v_periodic, u_pole);
+        owned_uv = build();
         &owned_uv
     };
     let u_period = Some(std::f64::consts::TAU);
-    let v_period = v_periodic.then_some(std::f64::consts::TAU);
+    let v_period = torus.map(|_| std::f64::consts::TAU);
     let uv_boundary = &uv.uv_boundary;
     let holes = &uv.holes;
 
@@ -936,7 +1390,11 @@ where
     for &hit in hits {
         let (hit_u, hit_v) = project(hit);
 
-        if let (Some(boundary), Some(center)) = (uv_boundary, uv.boundary_center)
+        if let Some(cap) = &uv.pole_cap {
+            if !point_in_pole_cap(hit_u, hit_v, cap) {
+                continue;
+            }
+        } else if let (Some(boundary), Some(center)) = (uv_boundary, uv.boundary_center)
             && !point_in_uv_loop(hit_u, hit_v, boundary, center, u_period, v_period)
         {
             continue;
@@ -1178,6 +1636,14 @@ fn count_sphere_cap_crossings_with_trim(
     Ok(Some(crossings))
 }
 
+pub mod bezier_trim;
+mod cylinder_cap_band;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) mod ray_distances;
+mod torus_discs;
+pub(super) use cylinder_cap_band::{EllipticTrim, elliptic_trim_modes};
+pub(super) use torus_discs::check_sampling as check_torus_sampling;
+pub use torus_discs::contact as torus_trim_contact;
 /// Outward arithmetic for the qualified great-circle trim predicate.
 /// Unknown/overflowed arithmetic never decides a containment sign.
 mod sphere_arcs;
@@ -1380,6 +1846,7 @@ struct GreatCircleTrim {
     // Sphere-radius units; it is reserved inside the existing physical band.
     deformation_band: f64,
     support_normals: Vec<spherical_trim_math::V>,
+    convex_corner: bool,
 }
 
 #[derive(Clone)]
@@ -1663,24 +2130,59 @@ impl GreatCircleTrim {
         // other exact subarc stays in this hemisphere because its positive
         // endpoint coefficients sum to at most√2. The factor2 conservatively
         // bounds both endpoint uncertainty and the native/anchor connectors.
+        let mut selected = None;
+        let mut convex_corner = has_support_error && !full_circle && major_arcs == 0;
         for &hemisphere in &normals {
-            let floor = vertices
-                .iter()
-                .map(|vertex| dot(*vertex, hemisphere).lo)
-                .fold(0.0_f64, f64::min);
+            let mut floor = 0.0_f64;
+            let mut peak = 0.0_f64;
+            for &vertex in &vertices {
+                let height = dot(vertex, hemisphere).lo;
+                floor = floor.min(height);
+                peak = peak.max(height);
+            }
             let floor = (2.0 * floor).next_down();
             if floor >= -angular_band {
-                return Ok(Some(Self {
-                    vertices,
-                    hemisphere,
-                    hemisphere_floor: floor,
-                    angular_band,
-                    deformation_band,
-                    support_normals: normals,
-                }));
+                selected.get_or_insert((hemisphere, floor));
+            }
+            // A convex exclusion needs *all three* oriented hemispheres,
+            // each with a vertex strictly on its left beyond the error band.
+            convex_corner &= floor >= -angular_band && peak > angular_band;
+            if selected.is_some() && !convex_corner {
+                break;
             }
         }
-        Ok(None)
+        Ok(selected.map(|(hemisphere, hemisphere_floor)| Self {
+            vertices,
+            hemisphere,
+            hemisphere_floor,
+            angular_band,
+            deformation_band,
+            support_normals: normals,
+            convex_corner,
+        }))
+    }
+
+    // A projection can lie on a support plane far beyond its trimmed arc.
+    // Reject it only if another qualified hemisphere excludes it, without
+    // assigning a winding in the uncertain plane.
+    fn outside_convex_corner(&self, q: spherical_trim_math::V, angular_band: f64) -> bool {
+        use spherical_trim_math::{I, dot, norm1};
+
+        if !self.convex_corner {
+            return false;
+        }
+        // Every floor is at least -self.angular_band. Charge the whole
+        // deformation tube, including connectors, and the query band.
+        // A boundary query need not be unit length.
+        let scale = I::point(norm1(q).hi.max(1.0));
+        let band = I::point(self.deformation_band).add(I::point(angular_band));
+        self.support_normals.iter().any(|&normal| {
+            let limit = I::point(-self.angular_band)
+                .sub(band.mul(norm1(normal)))
+                .mul(scale);
+            let height = dot(q, normal);
+            height.finite() && limit.finite() && height.hi < limit.lo
+        })
     }
 
     fn contains(
@@ -1742,9 +2244,11 @@ impl GreatCircleTrim {
             for normal in &self.support_normals {
                 let separation = dot(q, *normal).abs();
                 let uncertainty = I::point(self.deformation_band).mul(norm1(*normal));
-                if !separation.finite() || !uncertainty.finite() || separation.lo <= uncertainty.hi
-                {
+                if !separation.finite() || !uncertainty.finite() {
                     return None;
+                }
+                if separation.lo <= uncertainty.hi {
+                    return self.outside_convex_corner(q, angular_band).then_some(false);
                 }
             }
         }
@@ -2010,6 +2514,14 @@ fn sphere_circle_patch_constraints(
             }
         }
         if !duplicate {
+            // Two circles can bound a union as well as a lens. The
+            // second arc of a union lies outside the first half-space.
+            // In that case let the oriented arc walk decide the trim.
+            if let Some(&(point, normal)) = constraints.first()
+                && (midpoint - point).dot(normal) < -HALF_SPACE_EPS
+            {
+                return Ok(None);
+            }
             constraints.push((circle.center(), half_normal));
         }
     }
@@ -2113,7 +2625,7 @@ fn count_sphere_chart_crossings(
         cache,
         hits,
         |p| sphere.project_point(p),
-        false,
+        None,
         None,
     )
     .map(Some)
@@ -2323,35 +2835,25 @@ fn count_3d_polygon_crossings_with_trim(
 /// # Errors
 ///
 /// Returns an error if topology lookups or intersection computations fail.
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 pub fn count_face_ray_crossings(
     topo: &Topology,
     face_id: FaceId,
     origin: Point3,
     direction: Vec3,
 ) -> Result<u32, CheckError> {
-    count_face_ray_crossings_with_trim(topo, face_id, None, origin, direction)
+    count_face_ray_crossings_cached(
+        topo,
+        face_id,
+        None,
+        None,
+        origin,
+        direction,
+        EllipticTrim::Independent,
+    )
 }
 
-/// [`count_face_ray_crossings`] with caller-supplied trim data.
-///
-/// `trim` carries the prepared polygons; `None` builds them on demand exactly
-/// as the one-shot path always has (preserving its early-outs and errors).
-pub fn count_face_ray_crossings_with_trim(
-    topo: &Topology,
-    face_id: FaceId,
-    trim: Option<&FaceTrimData>,
-    origin: Point3,
-    direction: Vec3,
-) -> Result<u32, CheckError> {
-    count_face_ray_crossings_cached(topo, face_id, trim, None, origin, direction)
-}
-
-/// [`count_face_ray_crossings_with_trim`] with an optional per-face cache
-/// from a prepared context.
-///
-/// Every cached value equals what `None` recomputes, so the count is
-/// identical.
+/// Count a face's crossings with optional prepared trim data and cache.
 ///
 /// # Errors
 ///
@@ -2363,24 +2865,32 @@ pub fn count_face_ray_crossings_cached(
     cache: Option<&FaceCache>,
     origin: Point3,
     direction: Vec3,
+    elliptic_trim: EllipticTrim,
 ) -> Result<u32, CheckError> {
     let face = topo.face(face_id)?;
     match face.surface() {
         FaceSurface::Plane { normal, d } => ray_plane_crossings_with_trim(
-            topo, face_id, trim, cache, origin, direction, *normal, *d,
+            topo,
+            face_id,
+            trim,
+            cache,
+            origin,
+            direction,
+            *normal,
+            *d,
+            elliptic_trim,
         ),
         FaceSurface::Cylinder(cyl) => {
             let hits = ray_surface::ray_cylinder(origin, direction, cyl);
             count_quadric_crossings(origin, direction, &hits, |points| {
-                count_analytic_crossings_with_trim(
+                count_cylinder_hits(
                     topo,
                     face_id,
                     trim,
                     cache,
                     points,
-                    |p| cyl.project_point(p),
-                    false,
-                    None,
+                    cyl,
+                    elliptic_trim != EllipticTrim::Sampled,
                 )
             })
         }
@@ -2394,46 +2904,15 @@ pub fn count_face_ray_crossings_cached(
                     cache,
                     points,
                     |p| cone.project_point(p),
-                    false,
+                    None,
                     Some(CONE_APEX_V),
                 )
             })
         }
         FaceSurface::Sphere(sph) => {
-            // A spherical cap's boundary is planar, and the plane cuts the
-            // sphere in a circle — so the exact trim is a half-space test
-            // against that plane, with no polygon involved. Take it when the
-            // boundary really is planar; fall back to the chorded polygon for a
-            // lune or a boolean-made spherical triangle, whose boundary is not.
             let hits = ray_surface::ray_sphere(origin, direction, sph);
             count_quadric_crossings(origin, direction, &hits, |points| {
-                if let Some(count) =
-                    count_sphere_cap_crossings_with_trim(topo, face_id, trim, points, sph)?
-                {
-                    Ok(count)
-                } else if let Some(count) =
-                    count_great_circle_trim_crossings(topo, face_id, cache, points)?
-                {
-                    Ok(count)
-                } else if let Some(count) =
-                    count_sphere_circle_patch_crossings(topo, face_id, cache, points, sph)?
-                {
-                    Ok(count)
-                } else if let Some(count) =
-                    count_sphere_arc_trim_crossings(topo, face_id, cache, points, sph)?
-                {
-                    Ok(count)
-                } else if let Some(count) =
-                    count_sphere_chart_crossings(topo, face_id, trim, cache, points, sph)?
-                {
-                    Ok(count)
-                } else if let Some(count) =
-                    count_sphere_stereo_crossings(topo, face_id, cache, points, sph)?
-                {
-                    Ok(count)
-                } else {
-                    count_3d_polygon_crossings_with_trim(topo, face_id, trim, points)
-                }
+                count_sphere_hits(topo, face_id, trim, cache, points, sph, false)
             })
         }
         FaceSurface::Torus(tor) => {
@@ -2445,9 +2924,9 @@ pub fn count_face_ray_crossings_cached(
                     trim,
                     cache,
                     points,
-                    |p| tor.project_point(p),
-                    true,
-                    None,
+                    |p| torus_contact_uv(tor, p),
+                    Some(tor),
+                    torus_pole(tor),
                 )
             })
         }
@@ -2455,6 +2934,174 @@ pub fn count_face_ray_crossings_cached(
             ray_crossings_nurbs_with_trim(topo, face_id, trim, cache, origin, direction, surface)
         }
     }
+}
+
+/// How many points of a sphere lie on a face of it.
+///
+/// A spherical cap's boundary is planar, and the plane cuts the sphere in a
+/// circle, so its exact trim is a half-space test against that plane. Other
+/// circular boundaries are read arc by arc, the rest in a chart of the
+/// sphere, and only what no chart reads by the chorded 3D polygon.
+///
+/// Beside a chord of its chart a ray abstains from the vote. A `lone` point
+/// has no other ray to ask, and keeps the polygon there and wherever no chart
+/// is known to read the face on its right side ([`SphereChart`]).
+fn count_sphere_hits(
+    topo: &Topology,
+    face_id: FaceId,
+    trim: Option<&FaceTrimData>,
+    cache: Option<&FaceCache>,
+    points: &[Point3],
+    sph: &remus_math::surfaces::SphericalSurface,
+    lone: bool,
+) -> Result<u32, CheckError> {
+    if let Some(count) = count_sphere_cap_crossings_with_trim(topo, face_id, trim, points, sph)? {
+        Ok(count)
+    } else if let Some(count) = count_great_circle_trim_crossings(topo, face_id, cache, points)? {
+        Ok(count)
+    } else if let Some(count) =
+        count_sphere_circle_patch_crossings(topo, face_id, cache, points, sph)?
+    {
+        Ok(count)
+    } else if let Some(count) = count_sphere_arc_trim_crossings(topo, face_id, cache, points, sph)?
+    {
+        Ok(count)
+    } else {
+        let charted = if lone {
+            match lone_sphere_chart(topo, face_id, trim, cache, sph)? {
+                SphereChart::Longitudes => {
+                    count_sphere_chart_crossings(topo, face_id, trim, cache, points, sph)?
+                }
+                SphereChart::Stereographic => {
+                    match count_sphere_stereo_crossings(topo, face_id, cache, points, sph) {
+                        Err(CheckError::ClassificationFailed(_)) => None,
+                        other => other?,
+                    }
+                }
+                SphereChart::Unknown => None,
+            }
+        } else if let Some(count) =
+            count_sphere_chart_crossings(topo, face_id, trim, cache, points, sph)?
+        {
+            Some(count)
+        } else {
+            count_sphere_stereo_crossings(topo, face_id, cache, points, sph)?
+        };
+        match charted {
+            Some(count) => Ok(count),
+            None => count_3d_polygon_crossings_with_trim(topo, face_id, trim, points),
+        }
+    }
+}
+
+/// The chart that reads a sphere face's trim on the side the face lies.
+#[derive(Debug, Clone, Copy)]
+enum SphereChart {
+    /// Longitude and latitude, where the face is what its outer loop holds
+    /// there.
+    Longitudes,
+    /// A stereographic chart, which reads any face that lies left of its
+    /// loops.
+    Stereographic,
+    /// Neither is known to.
+    Unknown,
+}
+
+/// Which chart reads `face_id` for a lone point.
+///
+/// A loop clear of both poles is a simple polygon in longitude and latitude,
+/// but the face may be what lies outside it, poles and all: a ball with a cap
+/// cut off its side. The way round of the loop there and the side the shell
+/// winds tell which.
+fn lone_sphere_chart(
+    topo: &Topology,
+    face_id: FaceId,
+    trim: Option<&FaceTrimData>,
+    cache: Option<&FaceCache>,
+    sphere: &remus_math::surfaces::SphericalSurface,
+) -> Result<SphereChart, CheckError> {
+    if let Some(chart) = cache.and_then(|cache| cache.sphere_lone_chart.get()) {
+        return Ok(*chart);
+    }
+    let owned;
+    let trim = if let Some(trim) = trim {
+        trim
+    } else {
+        owned = FaceTrimData::build(topo, face_id)?;
+        &owned
+    };
+    let chart = match sphere_arcs::shell_winds_left(topo, face_id)? {
+        Some(left)
+            if sphere_trim_reads_in_chart(trim, sphere)
+                && loop_turns_left_in_chart(&trim.outer, sphere) == Some(left) =>
+        {
+            SphereChart::Longitudes
+        }
+        Some(true) => SphereChart::Stereographic,
+        Some(false) | None => SphereChart::Unknown,
+    };
+    Ok(cache.map_or(chart, |cache| {
+        *cache.sphere_lone_chart.get_or_init(|| chart)
+    }))
+}
+
+/// Whether a loop the longitude and latitude chart reads as a simple polygon
+/// runs round it to the left; `None` where it holds next to no area there.
+fn loop_turns_left_in_chart(
+    polygon: &[Point3],
+    sphere: &remus_math::surfaces::SphericalSurface,
+) -> Option<bool> {
+    use std::f64::consts::{PI, TAU};
+    let (from_u, from_v) = sphere.project_point(*polygon.first()?);
+    let (mut u, mut v) = (0.0, 0.0);
+    let (mut twice, mut size) = (0.0_f64, 0.0_f64);
+    for point in &polygon[1..] {
+        let (to_u, to_v) = sphere.project_point(*point);
+        let next_u = u + (to_u - from_u - u + PI).rem_euclid(TAU) - PI;
+        let next_v = to_v - from_v;
+        let part = u * next_v - next_u * v;
+        twice += part;
+        size += part.abs();
+        (u, v) = (next_u, next_v);
+    }
+    (twice.abs() > 1e-9 * size).then_some(twice > 0.0)
+}
+
+fn count_cylinder_hits(
+    topo: &Topology,
+    face_id: FaceId,
+    trim: Option<&FaceTrimData>,
+    cache: Option<&FaceCache>,
+    hits: &[Point3],
+    cylinder: &remus_math::surfaces::CylindricalSurface,
+    exact_elliptic_trims: bool,
+) -> Result<u32, CheckError> {
+    if hits.is_empty() {
+        return Ok(0);
+    }
+    if exact_elliptic_trims {
+        let read = || cylinder_cap_band::CylinderCapBand::read(topo, face_id, cylinder);
+        let owned;
+        let band = if let Some(cache) = cache {
+            cache.cylinder_cap_band.get_or_init(read).as_ref()
+        } else {
+            owned = read();
+            owned.as_ref()
+        };
+        if let Some(band) = band {
+            return Ok(hits.iter().filter(|&&point| band.contains(point)).count() as u32);
+        }
+    }
+    count_analytic_crossings_with_trim(
+        topo,
+        face_id,
+        trim,
+        cache,
+        hits,
+        |p| cylinder.project_point(p),
+        None,
+        None,
+    )
 }
 
 /// UV trim membership of a point on a cylinder, cone or torus face, by the
@@ -2472,16 +3119,9 @@ pub fn analytic_uv_trim_contains(
 ) -> Result<Option<bool>, CheckError> {
     let hits = [point];
     let count = match topo.face(face_id)?.surface() {
-        FaceSurface::Cylinder(cyl) => count_analytic_crossings_with_trim(
-            topo,
-            face_id,
-            Some(trim),
-            cache,
-            &hits,
-            |p| cyl.project_point(p),
-            false,
-            None,
-        )?,
+        FaceSurface::Cylinder(cyl) => {
+            count_cylinder_hits(topo, face_id, Some(trim), cache, &hits, cyl, true)?
+        }
         FaceSurface::Cone(cone) => count_analytic_crossings_with_trim(
             topo,
             face_id,
@@ -2489,7 +3129,7 @@ pub fn analytic_uv_trim_contains(
             cache,
             &hits,
             |p| cone.project_point(p),
-            false,
+            None,
             Some(CONE_APEX_V),
         )?,
         FaceSurface::Torus(tor) => count_analytic_crossings_with_trim(
@@ -2498,9 +3138,15 @@ pub fn analytic_uv_trim_contains(
             Some(trim),
             cache,
             &hits,
-            |p| tor.project_point(p),
-            true,
-            None,
+            |p| {
+                if inner_spindle_trim(tor, trim, cache) {
+                    torus_inner_uv(tor, p)
+                } else {
+                    torus_uv(tor, p)
+                }
+            },
+            Some(tor),
+            torus_pole(tor),
         )?,
         FaceSurface::Plane { .. } | FaceSurface::Sphere(_) | FaceSurface::Nurbs(_) => {
             return Ok(None);
@@ -2559,44 +3205,61 @@ fn exact_plane_trim_for(
     }
 }
 
-/// Exact trim membership of a plane hit on a face bounded by lines and
-/// circles (RFC 0008 F1). The chorded polygon's inradius falls short of a
-/// circular rim by its sagitta, a band no graze margin covers, so a ray
-/// through that band would miss the cap while crossing the exact wall.
+/// Exact trim membership of plane hits for lines, circular arcs and
+/// complete ellipses. Chorded polygons stop short of a conic rim by
+/// their sagitta, so a ray in that band can miss the cap while
+/// crossing the exact wall.
 ///
-/// `None` when the face is straight-edged or the exact test declines (another
-/// curve kind, or an event it cannot resolve); the caller then keeps the
-/// polygon.
+/// Use the polygon for straight edges or an unsupported trim. When a cap
+/// is using its exact elliptical trim, an unresolved event abstains for
+/// the whole ray so the cylindrical wall cannot vote on a different rim.
 fn exact_plane_trim(
     topo: &Topology,
     face_id: FaceId,
     cache: Option<&FaceCache>,
     hit: Point3,
     normal: Vec3,
+    elliptic_trim: EllipticTrim,
 ) -> Result<Option<bool>, CheckError> {
-    let contains = |trim: &PlanarTrim| trim.contains(hit).ok();
-    Ok(match cache {
-        Some(cache) => {
-            let trim = if let Some(trim) = cache.plane_trim.get() {
-                trim
-            } else {
-                let trim = exact_plane_trim_for(topo, face_id, normal)?;
-                cache.plane_trim.get_or_init(|| trim)
-            };
-            trim.as_ref().and_then(contains)
-        }
-        None => exact_plane_trim_for(topo, face_id, normal)?
-            .as_ref()
-            .and_then(contains),
-    })
+    let owned;
+    let trim = if let Some(cache) = cache {
+        let cached = if let Some(trim) = cache.plane_trim.get() {
+            trim
+        } else {
+            let trim = exact_plane_trim_for(topo, face_id, normal)?;
+            cache.plane_trim.get_or_init(|| trim)
+        };
+        cached.as_ref()
+    } else {
+        owned = exact_plane_trim_for(topo, face_id, normal)?;
+        owned.as_ref()
+    };
+    let Some(trim) = trim else {
+        return Ok(None);
+    };
+    if elliptic_trim == EllipticTrim::Sampled && trim.has_complete_ellipse() {
+        return Ok(None);
+    }
+    if elliptic_trim == EllipticTrim::PairedCap {
+        return trim
+            .contains_cylinder_cap(hit)
+            .map(Some)
+            .map_err(|error| match error {
+                CheckError::DistanceFailed(_) => {
+                    CheckError::ClassificationFailed(super::ELLIPTIC_CAP_RAY_GRAZE.into())
+                }
+                other => other,
+            });
+    }
+    Ok(trim.contains(hit).ok())
 }
 
 /// Ray-plane intersection with point-in-polygon boundary test.
 ///
 /// Takes caller-supplied trim data. `None` rebuilds it on demand in the
 /// pre-refactor lazy order: the outer polygon first, hole polygons only when
-/// the hit survives outer containment. A face with circular edges is decided
-/// exactly first ([`exact_plane_trim`]).
+/// the hit survives outer containment. Supported curved boundaries are
+/// decided exactly first ([`exact_plane_trim`]).
 #[allow(clippy::too_many_arguments)]
 fn ray_plane_crossings_with_trim(
     topo: &Topology,
@@ -2607,6 +3270,7 @@ fn ray_plane_crossings_with_trim(
     direction: Vec3,
     normal: Vec3,
     d: f64,
+    elliptic_trim: EllipticTrim,
 ) -> Result<u32, CheckError> {
     let t = match ray_surface::ray_plane(origin, direction, normal, d) {
         Some(t) => t,
@@ -2614,7 +3278,7 @@ fn ray_plane_crossings_with_trim(
     };
 
     let hit = origin + direction * t;
-    if let Some(inside) = exact_plane_trim(topo, face_id, cache, hit, normal)? {
+    if let Some(inside) = exact_plane_trim(topo, face_id, cache, hit, normal, elliptic_trim)? {
         return Ok(u32::from(inside));
     }
     if let Some(cached) = trim {
@@ -2678,6 +3342,30 @@ fn ray_crossings_nurbs_with_trim(
     };
     if hits.is_empty() {
         return Ok(0);
+    }
+
+    // The line solver also reports seeds within its final-check
+    // reach, even if they did not converge. Near a collapsed side
+    // several sectors can each report such a point off the ray. A
+    // single one makes the parity unresolved: abstain, never discard
+    // individual roots. Allow for rounding the ray back to world space.
+    if surface.degree_u() == 2
+        && surface.control_points().len() == 3
+        && hits.iter().any(|&(t, u, v)| {
+            let p = origin + direction * t;
+            let scale = origin
+                .0
+                .into_iter()
+                .chain(p.0)
+                .map(f64::abs)
+                .fold(1., f64::max);
+            (surface.evaluate(u, v) - p).length() > 1e-10 + 256. * f64::EPSILON * scale
+        })
+        && crate::nurbs_cap::polar_sector(topo, face_id, surface)
+    {
+        return Err(CheckError::ClassificationFailed(
+            super::NURBS_RAY_GRAZE.into(),
+        ));
     }
 
     let owned_trim;
@@ -2838,6 +3526,13 @@ fn count_nurbs_hits_with_trim(
     surface: &NurbsSurface,
     hits: &[(Point3, f64, f64)],
 ) -> Result<u32, CheckError> {
+    // Every hit on a complete polar patch is on the face. Decide this
+    // before projecting the rim: under shear the projection noise alone
+    // can give the constant-v loop enough area to reject the entire cap.
+    let complete = || crate::nurbs_cap::is_complete(topo, face_id, surface);
+    if cache.map_or_else(complete, |c| *c.complete_nurbs_cap.get_or_init(complete)) {
+        return Ok(u32::try_from(hits.len()).unwrap_or(u32::MAX));
+    }
     let owned_trim;
     let trim_data = if let Some(cached) = trim {
         cached
@@ -2965,11 +3660,13 @@ fn count_quadric_crossings(
 /// Test whether a point on a face's support surface lies within its trims.
 ///
 /// The caller must first project onto the support surface. Uses the same
-/// sampled UV boundaries and spherical cap tests as ray classification.
+/// trim tests as ray classification, including spline winding on ring
+/// torus discs, sampled UV boundaries and spherical cap tests.
 ///
 /// # Errors
 ///
-/// Returns an error if a boundary entity or curve domain is invalid.
+/// Returns an error if a boundary entity or curve domain is invalid, or
+/// the containment test abstains.
 pub fn surface_point_in_face(
     topo: &Topology,
     face_id: FaceId,
@@ -3048,16 +3745,9 @@ fn surface_point_in_face_with(
             return Ok(point_in_polygon_3d(&point, &trim.outer, normal)
                 && !hit_in_hole_3d(&trim.holes, point, *normal));
         }
-        FaceSurface::Cylinder(surface) => count_analytic_crossings_with_trim(
-            topo,
-            face_id,
-            trim,
-            cache,
-            &hits,
-            |p| surface.project_point(p),
-            false,
-            None,
-        )?,
+        FaceSurface::Cylinder(surface) => {
+            count_cylinder_hits(topo, face_id, trim, cache, &hits, surface, true)?
+        }
         FaceSurface::Cone(surface) => count_analytic_crossings_with_trim(
             topo,
             face_id,
@@ -3065,7 +3755,7 @@ fn surface_point_in_face_with(
             cache,
             &hits,
             |p| surface.project_point(p),
-            false,
+            None,
             Some(CONE_APEX_V),
         )?,
         FaceSurface::Torus(surface) => count_analytic_crossings_with_trim(
@@ -3074,30 +3764,12 @@ fn surface_point_in_face_with(
             trim,
             cache,
             &hits,
-            |p| surface.project_point(p),
-            true,
-            None,
+            |p| torus_contact_uv(surface, p),
+            Some(surface),
+            torus_pole(surface),
         )?,
         FaceSurface::Sphere(surface) => {
-            if let Some(count) =
-                count_sphere_cap_crossings_with_trim(topo, face_id, trim, &hits, surface)?
-            {
-                count
-            } else if let Some(count) =
-                count_great_circle_trim_crossings(topo, face_id, cache, &hits)?
-            {
-                count
-            } else if let Some(count) =
-                count_sphere_circle_patch_crossings(topo, face_id, cache, &hits, surface)?
-            {
-                count
-            } else if let Some(count) =
-                count_sphere_arc_trim_crossings(topo, face_id, cache, &hits, surface)?
-            {
-                count
-            } else {
-                count_3d_polygon_crossings_with_trim(topo, face_id, trim, &hits)?
-            }
+            count_sphere_hits(topo, face_id, trim, cache, &hits, surface, true)?
         }
         FaceSurface::Nurbs(surface) => {
             let (u, v) = surface.project_point(point);
@@ -3112,6 +3784,8 @@ mod nurbs_bump_ray_tests;
 
 #[cfg(test)]
 mod torus_contact_tests;
+#[cfg(test)]
+mod torus_disc_tests;
 
 #[cfg(test)]
 mod sphere_review_tests;
@@ -3121,6 +3795,177 @@ mod sphere_recheck_tests;
 
 #[cfg(test)]
 mod pinched_seam_tests;
+
+#[cfg(test)]
+mod cone_cap_tests;
+
+#[cfg(test)]
+mod torus_pole_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::torus_pole;
+    use remus_math::surfaces::ToroidalSurface;
+    use remus_math::vec::Point3;
+
+    /// Both signs of the parallel radius have their own meridian. In
+    /// particular a negative radius reverses the azimuth by half a turn.
+    #[test]
+    fn spindle_contacts_invert_on_their_own_sheet() {
+        let torus = ToroidalSurface::with_axis(
+            Point3::new(4.0, -6.0, 7.0),
+            1.0,
+            3.0,
+            remus_math::vec::Vec3::new(2.0, -1.0, 3.0),
+        )
+        .unwrap();
+        for u in [0.4, 4.2] {
+            for v in [0.7, 2.5, 3.8, 5.6] {
+                let (a, b) = super::torus_contact_uv(&torus, torus.evaluate(u, v));
+                assert!((a - u).abs() < 1e-13 && (b - v).abs() < 1e-13);
+            }
+        }
+    }
+
+    #[test]
+    fn inner_spindle_patch_uses_the_same_sheet_for_trim_and_hits() {
+        use super::{EdgeCurve, FaceSurface, Topology};
+        use remus_math::curves::Circle3D;
+        use remus_topology::{
+            edge::Edge,
+            face::Face,
+            vertex::Vertex,
+            wire::{OrientedEdge, Wire},
+        };
+        use std::f64::consts::PI;
+        let mut topo = Topology::new();
+        let center = Point3::new(0., 0., 0.);
+        let t = ToroidalSurface::new(center, 2., 3.).unwrap();
+        // Four circular arcs bound a rectangle on the negative-radius sheet.
+        // Its azimuth interval straddles the seam at u = 0.
+        let corners = [
+            (-0.3, PI - 0.2),
+            (0.3, PI - 0.2),
+            (0.3, PI + 0.2),
+            (-0.3, PI + 0.2),
+        ];
+        let vertices = corners.map(|(u, v)| topo.add_vertex(Vertex::new(t.evaluate(u, v), 1e-7)));
+        let mut edges = Vec::new();
+        for (i, (u, v)) in corners.into_iter().enumerate() {
+            let j = (i + 1) % 4;
+            let radial = t.x_axis() * u.cos() + t.y_axis() * u.sin();
+            let (circle, domain) = if i % 2 == 0 {
+                let parallel = Circle3D::new_with_ref(
+                    center + t.z_axis() * (3. * v.sin()),
+                    t.z_axis(),
+                    -(2. + 3. * v.cos()),
+                    -t.x_axis(),
+                )
+                .unwrap();
+                (parallel, (u, corners[j].0))
+            } else {
+                let meridian = Circle3D::new_with_ref(
+                    center + radial * 2.,
+                    radial.cross(t.z_axis()),
+                    3.,
+                    radial,
+                )
+                .unwrap();
+                (meridian, (v, corners[j].1))
+            };
+            let mut edge = Edge::new(vertices[i], vertices[j], EdgeCurve::Circle(circle));
+            edge.set_trim(Some(domain));
+            edges.push(OrientedEdge::new(topo.add_edge(edge), true));
+        }
+        let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+        let p = t.evaluate(0., PI);
+        let opposite = t.evaluate(PI, PI);
+        let dir = t.x_axis();
+        let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Torus(t)));
+        assert!(super::surface_point_in_face(&topo, face, p).unwrap());
+        assert!(!super::surface_point_in_face(&topo, face, opposite).unwrap());
+        assert_eq!(
+            super::count_face_ray_crossings(&topo, face, center - dir * 6., dir).unwrap(),
+            1
+        );
+        let trim = super::FaceTrimData::build(&topo, face).unwrap();
+        let cache = super::FaceCache::default();
+        assert_eq!(
+            super::analytic_uv_trim_contains(&topo, face, &trim, Some(&cache), p).unwrap(),
+            Some(true)
+        );
+        assert!(
+            super::surface_point_in_face_with(&topo, face, Some(&trim), Some(&cache), p).unwrap()
+        );
+        assert!(crate::classify::face_surface_distance(&topo, face, p, 1e-7).unwrap() < 1e-7);
+        // This point projects to the middle of the inner trim, but only
+        // the opposite sheet is actually within the boundary tolerance.
+        let outside = center - dir * (5.0 + 2e-8);
+        for prepared in [None, Some(&cache)] {
+            assert_eq!(
+                super::analytic_uv_trim_contains(&topo, face, &trim, prepared, outside).unwrap(),
+                Some(true)
+            );
+            assert!(
+                crate::classify::face_surface_distance_cached(&topo, face, outside, 1e-7, prepared)
+                    .unwrap()
+                    > 3.9
+            );
+            let near = p - dir * 2e-8;
+            assert!(
+                crate::classify::face_surface_distance_cached(&topo, face, near, 1e-7, prepared)
+                    .unwrap()
+                    < 1e-7
+            );
+        }
+    }
+
+    #[test]
+    fn large_finite_spindle_keeps_the_inner_equator() {
+        let t = ToroidalSurface::new(Point3::new(0., 0., 0.), 4e153, 1e154).unwrap();
+        let p = t.evaluate(0.4, std::f64::consts::PI);
+        let (u, v) = super::torus_contact_uv(&t, p);
+        assert!((u - 0.4).abs() < 1e-13);
+        assert!((v - std::f64::consts::PI).abs() < 1e-13);
+    }
+
+    #[test]
+    fn axial_translation_cannot_reverse_an_unresolved_outer_rim() {
+        let t = ToroidalSurface::new(Point3::new(0., 0., 10_000.), 2., 3.).unwrap();
+        let mut outer = Vec::new();
+        for (u, radius) in [(0., 1e-13_f64), (0.5, 1e-13), (0.5, 2e-13), (0., 2e-13)] {
+            let v = ((radius - 2.) / 3.).acos();
+            let p = t.evaluate(u, v);
+            assert!((p - t.center()).length_squared() < 5.);
+            let (contact_u, _) = super::torus_contact_uv(&t, p);
+            assert!((contact_u - u).cos() > 0.99);
+            outer.push(p);
+        }
+        let trim = super::FaceTrimData {
+            outer,
+            holes: vec![],
+        };
+        assert!(!super::inner_spindle_trim(&t, &trim, None));
+    }
+
+    /// Only a torus whose radii are exactly equal has a pole. A ring torus a
+    /// hair from horn keeps its inner equator: at major radius `1e6` and a
+    /// relative gap of `1e-12` that circle is `1e-6` across, ten linear
+    /// tolerances, and must not be read as one point.
+    #[test]
+    fn only_an_exact_horn_torus_has_a_pole() {
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        for major in [1e-3, 1.0, 2.0, 1e6] {
+            let horn = ToroidalSurface::new(origin, major, major).unwrap();
+            assert_eq!(torus_pole(&horn), Some(std::f64::consts::PI), "R = {major}");
+            for gap in [5e-13, 1e-12, 1e-9] {
+                let ring = ToroidalSurface::new(origin, major, major * (1.0 - gap)).unwrap();
+                assert_eq!(torus_pole(&ring), None, "R = {major}, gap {gap}");
+            }
+        }
+        let ordinary = ToroidalSurface::new(origin, 5.0, 1.0).unwrap();
+        assert_eq!(torus_pole(&ordinary), None);
+    }
+}
 
 #[cfg(test)]
 mod uv_loop_center_tests {
@@ -3331,7 +4176,8 @@ mod spherical_triangle_tests {
                             Some(&trim),
                             Some(&cache),
                             origin,
-                            -q
+                            -q,
+                            EllipticTrim::Independent,
                         )
                         .unwrap(),
                         expected
@@ -3394,6 +4240,71 @@ mod spherical_triangle_tests {
     }
 
     #[test]
+    fn fillet_side_projection_on_extended_equator_misses_corner_patch() {
+        // Octant of a rolling ball. One stored equator has a small support
+        // offset. A side contact projects onto its plane beyond the arc.
+        let center = Point3::new(0.0, 0.0, 0.0);
+        let mut topo = Topology::new();
+        let axes = [
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ];
+        let vertices = axes.map(|axis| topo.add_vertex(Vertex::new(center + axis, 1e-7)));
+        let mut uses = Vec::new();
+        for i in 0..3 {
+            let origin = if i == 0 {
+                Point3::new(0.0, 0.0, 1e-12)
+            } else {
+                center
+            };
+            let circle = Circle3D::new_with_ref(origin, axes[(i + 2) % 3], 1.0, axes[i]).unwrap();
+            let mut edge = Edge::new(
+                vertices[i],
+                vertices[(i + 1) % 3],
+                EdgeCurve::Circle(circle),
+            );
+            edge.set_trim(Some((0.0, FRAC_PI_2)));
+            uses.push(OrientedEdge::new(topo.add_edge(edge), true));
+        }
+        let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+        let face = topo.add_face(Face::new(
+            wire,
+            vec![],
+            FaceSurface::Sphere(SphericalSurface::new(center, 1.0).unwrap()),
+        ));
+        let cache = FaceCache::default();
+        let contains = |q, tol| qualified_sphere_trim_contains(&topo, face, Some(&cache), q, tol);
+        for q in [
+            Point3::new(0.6, -0.8, 0.0),
+            Point3::new(-0.6, 0.8, 1e-15),
+            Point3::new(-1.0, 0.0, 0.0),
+        ] {
+            assert_eq!(contains(q, HALF_SPACE_EPS).unwrap(), Some(false));
+        }
+        let (distance, foot) =
+            crate::distance::point_to_face(&topo, Point3::new(1.0, -2.0, 0.0), face)
+                .unwrap()
+                .unwrap();
+        assert!((distance - 2.0).abs() < 1e-10);
+        assert!((foot - Point3::new(1.0, 0.0, 0.0)).length() < 1e-10);
+
+        assert!(matches!(
+            contains(Point3::new(1.0, -1e-12, 0.0), 1e-13),
+            Err(CheckError::ClassificationFailed(_))
+        ));
+        // Neither the actual arc nor its shared endpoint can be rejected by
+        // the extension test. With too little budget both remain unresolved.
+        for q in [Point3::new(0.6, 0.8, 0.0), Point3::new(1.0, 0.0, 0.0)] {
+            assert_eq!(contains(q, HALF_SPACE_EPS).unwrap(), Some(true));
+            assert!(matches!(
+                contains(q, 1e-13),
+                Err(CheckError::ClassificationFailed(_))
+            ));
+        }
+    }
+
+    #[test]
     fn support_error_never_expands_finer_query_tolerance() {
         let center = Point3::new(0.0, 0.0, 0.0);
         let (mut topo, face) = concave_upper_patch(1.0, center, false);
@@ -3434,6 +4345,19 @@ mod spherical_triangle_tests {
                 );
                 assert!(matches!(
                     qualified_sphere_trim_contains(&topo, face, None, point, 1e-13),
+                    Err(CheckError::ClassificationFailed(_))
+                ));
+                // On a concave patch, the continuation of the x=0 support
+                // into negative y is inside, despite lying right of y=0.
+                // Do not infer a convex exclusion from that second plane.
+                assert!(matches!(
+                    qualified_sphere_trim_contains(
+                        &topo,
+                        face,
+                        None,
+                        Point3::new(0.0, -0.6, 0.8),
+                        1e-13
+                    ),
                     Err(CheckError::ClassificationFailed(_))
                 ));
                 // A much finer caller tolerance still permits an independently
@@ -3710,4 +4634,100 @@ mod spherical_triangle_tests {
         assert!(!I::point(f64::NAN).add(I::point(1.0)).finite());
         assert!(!I { lo: 2.0, hi: 1.0 }.mul(I::point(1.0)).finite());
     }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn projected_seam_has_one_turn_and_no_trim_substitutions() {
+    use remus_math::curves::Circle3D;
+    use remus_topology::edge::Edge;
+    use remus_topology::vertex::Vertex;
+    use remus_topology::wire::OrientedEdge;
+    use std::f64::consts::TAU;
+
+    let mut topo = Topology::new();
+    let c = Circle3D::new_with_ref(
+        Point3::new(0., 0., 0.),
+        Vec3::new(0., 0., 1.),
+        3.,
+        Vec3::new(1., 0., 0.),
+    )
+    .unwrap();
+    let points = [1e-17, 1.2, 3.1, 5.].map(|a| c.evaluate(a));
+    let ids = points.map(|p| topo.add_vertex(Vertex::new(p, 1e-7)));
+    let cycle = [0, 1, 2, 3].map(|i| {
+        let j = (i + 1) % 4;
+        let mut edge = Edge::new(ids[i], ids[j], EdgeCurve::Circle(c.clone()));
+        let a = c.project(points[i]);
+        edge.set_trim(Some((a, a + (c.project(points[j]) - a).rem_euclid(TAU))));
+        OrientedEdge::new(topo.add_edge(edge), true)
+    });
+    assert!(projected_seam_circle(&topo, &cycle).unwrap().is_some());
+    let reversed = [3, 2, 1, 0].map(|i| OrientedEdge::new(cycle[i].edge(), false));
+    assert!(projected_seam_circle(&topo, &reversed).unwrap().is_some());
+    assert!(
+        projected_seam_circle(&topo, &cycle.repeat(2))
+            .unwrap()
+            .is_none()
+    );
+    assert!(projected_seam_circle(&topo, &cycle[..3]).unwrap().is_none());
+    let edge = topo.edge_mut(cycle[3].edge()).unwrap();
+    let (a, b) = edge.trim().unwrap();
+    edge.set_trim(Some((a, b.next_down())));
+    assert!(projected_seam_circle(&topo, &cycle).unwrap().is_none());
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn paired_horn_seams_require_the_torus_generators() {
+    use remus_math::curves::Circle3D;
+    use remus_math::surfaces::ToroidalSurface;
+    use remus_topology::edge::Edge;
+    use remus_topology::vertex::Vertex;
+    use remus_topology::wire::{OrientedEdge, Wire};
+    use std::f64::consts::TAU;
+
+    let origin = Point3::new(0., 0., 0.);
+    let x = Vec3::new(1., 0., 0.);
+    let y = Vec3::new(0., 1., 0.);
+    let z = Vec3::new(0., 0., 1.);
+    let t = ToroidalSurface::new(origin, 4., 4.).unwrap();
+    // A wrong center, radius or meridian plane can preserve the
+    // junction and still leave the surface in between.
+    let qualifies = |joint_point, meridian_radius, parallel_radius, axis, ref_dir: Vec3| {
+        let mut topo = Topology::new();
+        let joint = topo.add_vertex(Vertex::new(joint_point, 1e-7));
+        let mut edges = Vec::new();
+        for (radius, normal, direction) in
+            [(parallel_radius, z, x), (meridian_radius, axis, ref_dir)]
+        {
+            let c =
+                Circle3D::new_with_ref(joint_point - direction * radius, normal, radius, direction)
+                    .unwrap();
+            let mut a = joint;
+            for b in [1.2, 3.1, 5.]
+                .map(|u| topo.add_vertex(Vertex::new(c.evaluate(u), 1e-7)))
+                .into_iter()
+                .chain([joint])
+            {
+                let u = c.project(topo.vertex(a).unwrap().point());
+                let v = c.project(topo.vertex(b).unwrap().point());
+                let mut edge = Edge::new(a, b, EdgeCurve::Circle(c.clone()));
+                edge.set_trim(Some((u, u + (v - u).rem_euclid(TAU))));
+                edges.push(OrientedEdge::new(topo.add_edge(edge), true));
+                a = b;
+            }
+        }
+        for i in [3, 2, 1, 0, 7, 6, 5, 4] {
+            edges.push(OrientedEdge::new(edges[i].edge(), false));
+        }
+        paired_horn_seams(&topo, &t, &Wire::new(edges, true).unwrap()).unwrap()
+    };
+    let outer = origin + x * 8.;
+    assert!(qualifies(outer, 4., 8., y, x));
+    assert!(!qualifies(outer, 3., 8., y, x));
+    assert!(!qualifies(outer, 4., 7., y, x));
+    let crown = origin + x * 4. + z * 4.;
+    assert!(qualifies(crown, 4., 4., y, z));
+    assert!(!qualifies(crown, 4., 4., x + y, z));
 }

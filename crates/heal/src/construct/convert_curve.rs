@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Curve type conversion utilities.
 //!
 //! Provides geometrically exact conversions from all 5 analytic curve

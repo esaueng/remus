@@ -77,6 +77,11 @@ macro_rules! decline {
 /// line it does not cross. Such contacts are refused early; contacts between
 /// samples are the noding certificate's to refuse.
 const SEAM_GRAZE: f64 = 2e-3;
+
+/// Chords measuring the stretch a seam-touching end would drop: the length
+/// of the curve from that end to the resolved crossing.
+const DROPPED_STRETCH_SAMPLES: usize = 32;
+
 /// Samples per section along its whole trim before refinement.
 const SECTION_SAMPLES: usize = 512;
 /// Samples per emitted piece's chart polyline.
@@ -241,6 +246,22 @@ pub(super) fn ruling_fits(
     })
 }
 
+/// Whether the ruling emitted between nodes `a` and `b` lies within `tol` of
+/// the carrier along its whole chart segment, in model units.
+///
+/// The nodes carry the angles of whichever pieces reached them first: a
+/// rim arc's vertex and the matching vertex on another rim, projected apart,
+/// can differ in the last bits of `u` on one and the same ruling (#2786), so
+/// the angles are not compared but measured. The ruling at each node's angle
+/// must fit both emitted ends ([`ruling_fits`]). The rulings between the two
+/// angles then fit as well, up to the sagitta of an arc whose chord is at
+/// most `2 tol`: second order in `tol`.
+fn nodes_share_a_ruling(carrier: &ChartCarrier, a: &Node, b: &Node, tol: f64) -> bool {
+    [a, b]
+        .into_iter()
+        .all(|n| ruling_fits(carrier, n.uv.x(), (a.uv.y(), b.uv.y()), (a.p3, b.p3), tol))
+}
+
 /// The node an end at chart point `uv` and 3D point `p3` was given: the
 /// one `node_for` matched (3D within `merge`, the same chart copy), nearest
 /// in the chart.
@@ -389,6 +410,10 @@ pub(super) fn curve_pieces(
 
     // Seam crossings, refined on the exact curve. `axis` 0 = u, 1 = v.
     let mut cuts: Vec<f64> = Vec::new();
+    // Chart distance within which each section end (start, end) snaps onto
+    // a seam line, per axis. An end exempted below as its own seam endpoint
+    // snaps from as far as it actually sits.
+    let mut end_snap = [[1e-6_f64; 2]; 2];
     for axis in 0..2 {
         let (periodic, lo) = if axis == 0 {
             (chart.periodic_u, chart.u_lo)
@@ -418,9 +443,10 @@ pub(super) fn curve_pieces(
             }
             #[allow(clippy::cast_precision_loss)]
             let line = lo + TAU * ka.max(kb) as f64;
-            // Ends touching the line are the section's own endpoints.
-            if (i == 0 && (a - line).abs() <= 1e-9) || (i + 1 == n - 1 && (b - line).abs() <= 1e-9)
-            {
+            // An end within 1e-9 of the line in angle is the section's own
+            // endpoint on the seam.
+            let end_on_line = |end: usize| (coord(lifted[end]) - line).abs() <= 1e-9;
+            if (i == 0 && end_on_line(0)) || (i + 1 == n - 1 && end_on_line(n - 1)) {
                 continue;
             }
             let (mut lo_t, mut hi_t) = (ts[i], ts[i + 1]);
@@ -430,7 +456,14 @@ pub(super) fn curve_pieces(
                 let raw = if axis == 0 { u } else { v };
                 unwrap_near(raw, anchor) - line
             };
-            let below = side(lo_t).is_sign_negative();
+            // The samples set the bracket's sides: the curve rises through
+            // the line when the earlier sample lies in the lower cell. A
+            // sample exactly on the line (a section whose parameter steps
+            // land on the seam) may project a rounding to either side of
+            // it; read from that projection, both ends could look alike and
+            // the crossing would close on the bracket's far end, a whole
+            // sample past the seam.
+            let below = ka < kb;
             for _ in 0..100 {
                 let mid = 0.5 * (lo_t + hi_t);
                 if side(mid).is_sign_negative() == below {
@@ -439,7 +472,51 @@ pub(super) fn curve_pieces(
                     hi_t = mid;
                 }
             }
-            cuts.push(0.5 * (lo_t + hi_t));
+            let crossing = 0.5 * (lo_t + hi_t);
+            // A vertex only sits on the seam to within the linear tolerance
+            // (the tunnel-cutter section of the oblique B7 cut ends 4e-8
+            // beside the cutter's seam, 5e-8 in angle), so an end that close
+            // in model units may also be the section's own seam endpoint. It
+            // is exempt from the cut only when the stretch it would drop, from
+            // the end to the resolved crossing, is itself within the
+            // tolerance; a curve that leaves the seam line slowly may still
+            // run far along it before crossing (a real piece).
+            let end = if i == 0 {
+                Some(0)
+            } else {
+                (i + 1 == n - 1).then_some(n - 1)
+            };
+            if let Some(end) = end {
+                let on_line = if axis == 0 {
+                    carrier.evaluate(line, lifted[end].y())
+                } else {
+                    carrier.evaluate(lifted[end].x(), line)
+                };
+                if (on_line - pts[end]).length() <= tol {
+                    let (from, to) = (ts[end], crossing);
+                    #[allow(clippy::cast_precision_loss)]
+                    let stretch: f64 = (1..=DROPPED_STRETCH_SAMPLES)
+                        .map(|j| {
+                            let f = |k: usize| {
+                                at((to - from)
+                                    .mul_add(k as f64 / DROPPED_STRETCH_SAMPLES as f64, from))
+                            };
+                            (f(j) - f(j - 1)).length()
+                        })
+                        .sum();
+                    if stretch <= tol {
+                        // The section's own seam end: the samples beside it
+                        // meet the seam there, they do not graze it, and its
+                        // chart point snaps onto the line it sits beside.
+                        let slot = &mut end_snap[usize::from(end != 0)][axis];
+                        *slot = slot.max((coord(lifted[end]) - line).abs() + 1e-12);
+                        crossing_at[i] = true;
+                        crossing_at[i + 1] = true;
+                        continue;
+                    }
+                }
+            }
+            cuts.push(crossing);
             crossing_at[i] = true;
             crossing_at[i + 1] = true;
         }
@@ -491,24 +568,63 @@ pub(super) fn curve_pieces(
         let mut poly = back;
         poly.extend_from_slice(&fwd[1..]);
         // Cut ends lie on a seam line exactly; snap them onto it.
-        let snap = |p: Point2| {
+        let snap = |p: Point2, within: [f64; 2]| {
             let mut x = p.x();
             let mut y = p.y();
             for s in [chart.u_lo, chart.u_hi] {
-                if (x - s).abs() <= 1e-6 {
+                if (x - s).abs() <= within[0] {
                     x = s;
                 }
             }
             for s in [chart.v_lo, chart.v_hi] {
-                if (y - s).abs() <= 1e-6 {
+                if (y - s).abs() <= within[1] {
                     y = s;
                 }
             }
             Point2::new(x, y)
         };
         let last = poly.len() - 1;
-        poly[0] = snap(poly[0]);
-        poly[last] = snap(poly[last]);
+        // A section's own ends are its vertices, not its curve evaluated at
+        // the trim: a fitted section can end a few tenths of a micron beside
+        // the vertex it shares with a ruling, and the node keeps the
+        // vertex. Chart those ends from the vertex, so the node's chart
+        // point and its 3D point are one point of the carrier, wherever that
+        // point, snapped, lies in the chart: a vertex a hair past a seam
+        // line it shares with the curve (2e-6 in angle on a radius-0.01
+        // wall, 2e-8 in length) keeps the curve's own end on the line.
+        let charted = |p3: Point3, near: Point2, within: [f64; 2]| -> Point2 {
+            let (u, v) = carrier.project(p3);
+            let unwrap = |x: f64, n: f64| x + TAU * ((n - x) / TAU).round();
+            let v = if matches!(carrier, ChartCarrier::Torus(_)) {
+                unwrap(v, near.y())
+            } else {
+                v
+            };
+            // Near the curve's own end before either is snapped, and in the
+            // chart once snapped.
+            let q = Point2::new(unwrap(u, near.x()), v);
+            let close = (q - near).length() <= 1e-4;
+            let (q, near) = (snap(q, within), snap(near, within));
+            if close && chart.contains(q, 1e-9) {
+                q
+            } else {
+                near
+            }
+        };
+        let (within_a, within_b) = (
+            if k == 0 { end_snap[0] } else { [1e-6; 2] },
+            if last_piece { end_snap[1] } else { [1e-6; 2] },
+        );
+        poly[0] = if k == 0 {
+            charted(p3_a, poly[0], within_a)
+        } else {
+            snap(poly[0], within_a)
+        };
+        poly[last] = if last_piece {
+            charted(p3_b, poly[last], within_b)
+        } else {
+            snap(poly[last], within_b)
+        };
         if !poly.iter().all(|&p| chart.contains(p, 1e-9)) {
             decline!();
         }
@@ -691,10 +807,9 @@ fn partition_admitted(
     // A ruling is emitted as the segment between its end nodes' 3D points
     // and the chart segment between their (snapped) chart points, so it is
     // measured again on those: each node within the tolerance of the
-    // section's own end, both nodes at one angle, and the emitted ends
-    // within the tolerance of the emitted ruling ([`ruling_fits`]). A snap
-    // onto a rim or a weld onto another node that moved an end further is
-    // declined.
+    // section's own end, and the emitted ends within the tolerance of the
+    // ruling at either node's angle ([`nodes_share_a_ruling`]). A snap onto a
+    // rim or a weld onto another node that moved an end further is declined.
     for piece in section_list
         .iter()
         .filter(|p| matches!(p.curve, EdgeCurve::Line))
@@ -707,14 +822,7 @@ fn partition_admitted(
             decline!();
         };
         let (na, nb) = (&nodes[a], &nodes[b]);
-        if na.uv.x().to_bits() != nb.uv.x().to_bits()
-            || !ruling_fits(
-                carrier,
-                na.uv.x(),
-                (na.uv.y(), nb.uv.y()),
-                (na.p3, nb.p3),
-                tol,
-            )
+        if !nodes_share_a_ruling(carrier, na, nb, tol)
             || !within_tol(carrier, na.p3, piece.p3_a, tol)
             || !within_tol(carrier, nb.p3, piece.p3_b, tol)
         {
@@ -1048,7 +1156,7 @@ fn circles_coincide(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
-    use std::f64::consts::{FRAC_PI_3, PI};
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, PI};
 
     use remus_math::curves::Circle3D;
     use remus_math::curves2d::{Curve2D, Line2D};
@@ -1157,6 +1265,220 @@ mod tests {
             super::super::chart_arrangement::tests::dummy_face(),
             1e-7,
         )
+    }
+
+    /// On a cylinder of radius 1e-4, the exact ellipse `z = k·y` (local
+    /// frame) from angle `−0.0005` to `0.4`: its start lies 5e-8 from the
+    /// seam ruling, inside the 1e-7 tolerance, and it crosses the seam at
+    /// angle 0. With `k = 1e5` the curve climbs 0.005 before the crossing, a
+    /// real piece; with `k = 1` the stretch is 7e-8, under the tolerance.
+    fn seam_start_pieces(k: f64) -> Vec<Piece> {
+        let r = 1e-4_f64;
+        let carrier = ChartCarrier::Cylinder(
+            CylindricalSurface::with_ref_dir(
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+                r,
+                Vec3::new(1.0, 0.0, 0.0),
+            )
+            .unwrap(),
+        );
+        let chart = PeriodicChart {
+            u_lo: 0.0,
+            u_hi: TAU,
+            v_lo: -20.0,
+            v_hi: 20.0,
+            periodic_u: true,
+            periodic_v: false,
+            v_angular: false,
+        };
+        // `P(u) = r cos u x + r sin u y + k r sin u z` is the ellipse with
+        // major axis along `(0, r, k r)` at `t = u − π/2`.
+        let major = Vec3::new(0.0, r, k * r);
+        let a = major.length();
+        let along = major * (1.0 / a);
+        let normal = along.cross(Vec3::new(-1.0, 0.0, 0.0));
+        let ellipse = remus_math::curves::Ellipse3D::new_with_ref(
+            Point3::new(0.0, 0.0, 0.0),
+            normal,
+            a,
+            r,
+            along,
+        )
+        .unwrap();
+        let curve = EdgeCurve::Ellipse(ellipse);
+        let (t0, t1) = (-0.0005 - FRAC_PI_2, 0.4 - FRAC_PI_2);
+        let o = Point3::new(0.0, 0.0, 0.0);
+        let (start, end) = (
+            curve.evaluate_with_endpoints(t0, o, o),
+            curve.evaluate_with_endpoints(t1, o, o),
+        );
+        let on = |u: f64| Point3::new(r * u.cos(), r * u.sin(), k * r * u.sin());
+        assert!(
+            (start - on(-0.0005)).length() < 1e-12 && (end - on(0.4)).length() < 1e-12,
+            "{:?} {:?} / {:?} {:?}",
+            start,
+            on(-0.0005),
+            end,
+            on(0.4)
+        );
+        curve_pieces(
+            &carrier,
+            &chart,
+            &CurveSpan {
+                curve: &curve,
+                t0,
+                t1,
+                start,
+                end,
+                pave_block_id: None,
+            },
+            1e-7,
+        )
+        .unwrap()
+    }
+
+    /// A section on a radius-0.01 wall from the `u = 0` seam ruling into
+    /// positive `u`, whose start vertex lies 2e-6 back across the seam in
+    /// angle (2e-8 in length): charted from the vertex its end would leave
+    /// the chart, so it keeps the curve's own end on the seam line.
+    #[test]
+    fn a_vertex_a_hair_past_the_seam_keeps_the_end_on_it() {
+        let r = 0.01_f64;
+        let carrier = ChartCarrier::Cylinder(
+            CylindricalSurface::with_ref_dir(
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+                r,
+                Vec3::new(1.0, 0.0, 0.0),
+            )
+            .unwrap(),
+        );
+        let chart = PeriodicChart {
+            u_lo: 0.0,
+            u_hi: TAU,
+            v_lo: -20.0,
+            v_hi: 20.0,
+            periodic_u: true,
+            periodic_v: false,
+            v_angular: false,
+        };
+        // The ellipse `P(u) = r cos u x + r sin u y + r sin u z` at
+        // `t = u − π/2`, from `u = 0` to `u = 0.4`.
+        let major = Vec3::new(0.0, r, r);
+        let a = major.length();
+        let along = major * (1.0 / a);
+        let normal = along.cross(Vec3::new(-1.0, 0.0, 0.0));
+        let ellipse = remus_math::curves::Ellipse3D::new_with_ref(
+            Point3::new(0.0, 0.0, 0.0),
+            normal,
+            a,
+            r,
+            along,
+        )
+        .unwrap();
+        let curve = EdgeCurve::Ellipse(ellipse);
+        let (t0, t1) = (-FRAC_PI_2, 0.4 - FRAC_PI_2);
+        let on = |u: f64| Point3::new(r * u.cos(), r * u.sin(), r * u.sin());
+        let o = Point3::new(0.0, 0.0, 0.0);
+        let end = curve.evaluate_with_endpoints(t1, o, o);
+        let pieces = curve_pieces(
+            &carrier,
+            &chart,
+            &CurveSpan {
+                curve: &curve,
+                t0,
+                t1,
+                start: on(-2e-6),
+                end,
+                pave_block_id: None,
+            },
+            1e-7,
+        );
+        assert!(pieces.is_some(), "the section is charted");
+        let first = pieces.unwrap()[0].poly[0];
+        assert!(
+            chart.contains(first, 1e-9) && first.x().min(TAU - first.x()) < 1e-6,
+            "the start stays on the seam line: {first:?}"
+        );
+    }
+
+    /// A vertex farther than `1e-4` in the chart from the curve's own end is
+    /// not taken, even where snapping it onto the seam would bring it within
+    /// `1e-4`: a section from `u = 9.95e-5` keeps that start, its vertex at
+    /// `u = −9e-7` left aside.
+    #[test]
+    fn a_vertex_far_from_the_curve_end_is_not_snapped_into_reach() {
+        let r = 1.0_f64;
+        let carrier = ChartCarrier::Cylinder(
+            CylindricalSurface::with_ref_dir(
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+                r,
+                Vec3::new(1.0, 0.0, 0.0),
+            )
+            .unwrap(),
+        );
+        let chart = PeriodicChart {
+            u_lo: 0.0,
+            u_hi: TAU,
+            v_lo: -20.0,
+            v_hi: 20.0,
+            periodic_u: true,
+            periodic_v: false,
+            v_angular: false,
+        };
+        let circle = remus_math::curves::Circle3D::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            r,
+        )
+        .unwrap();
+        let on = |u: f64| Point3::new(r * u.cos(), r * u.sin(), 0.0);
+        let (t0, t1) = (circle.project(on(9.95e-5)), circle.project(on(0.4)));
+        let curve = EdgeCurve::Circle(circle);
+        let pieces = curve_pieces(
+            &carrier,
+            &chart,
+            &CurveSpan {
+                curve: &curve,
+                t0,
+                t1,
+                start: on(-9e-7),
+                end: on(0.4),
+                pave_block_id: None,
+            },
+            1e-7,
+        );
+        assert!(pieces.is_some(), "the section is charted");
+        let first = pieces.unwrap()[0].poly[0];
+        assert!(
+            (first.x() - 9.95e-5).abs() < 1e-12,
+            "the start stays at the curve's own end: {first:?}"
+        );
+    }
+
+    /// An end within tolerance of the seam is exempt from a cut only when
+    /// the stretch it would drop is itself under the tolerance: a curve that
+    /// leaves the seam line slowly but climbs 0.005 along it before crossing
+    /// keeps that crossing (two pieces), while a 7e-8 stretch is dropped.
+    #[test]
+    fn a_seam_touch_drops_only_a_sub_tolerance_stretch() {
+        let steep = seam_start_pieces(1e5);
+        assert_eq!(steep.len(), 2, "the crossing 0.005 along the curve is cut");
+        let (a, b) = (steep[0].p3_a, steep[0].p3_b);
+        assert!(
+            (a - b).length() > 4e-3,
+            "the first piece is the climb to the seam"
+        );
+        let gentle = seam_start_pieces(1.0);
+        assert_eq!(gentle.len(), 1, "a sub-tolerance stretch is no piece");
+        let first = gentle[0].poly[0];
+        // The snap writes the seam coordinate itself.
+        assert!(
+            [0.0, TAU].contains(&first.x()),
+            "the exempt end sits on the seam line in the chart: {first:?}"
+        );
     }
 
     #[test]
@@ -1685,6 +2007,42 @@ mod tests {
             matches!(skew, ChartSplit::Unsupported),
             "a segment 1.5e-7 off any one ruling is never placed on one",
         );
+    }
+
+    /// The two nodes of one ruling can be charted a bit apart (#2786: 8.55
+    /// and a neighbour a step or two down, on a radius-14 wall), which moves no
+    /// end by more than its rounding. Whether they share the ruling is read
+    /// from how far the emitted ends stand off it in model units, at either
+    /// node's angle: half the tolerance is one ruling, three times it is not,
+    /// and an angle that is nothing on a unit cylinder is not one a million
+    /// across.
+    #[test]
+    fn nodes_a_rounding_apart_share_their_ruling() {
+        let share = |radius: f64, u: (f64, f64)| {
+            let cyl = CylindricalSurface::new(
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+                radius,
+            )
+            .unwrap();
+            let node = |u: f64, v: f64| Node {
+                uv: Point2::new(u, v),
+                p3: cyl.evaluate(u, v),
+                authority: Authority::SectionEnd,
+            };
+            let (a, b) = (node(u.0, 0.0), node(u.1, 24.0));
+            let carrier = ChartCarrier::Cylinder(cyl.clone());
+            let there = nodes_share_a_ruling(&carrier, &a, &b, 1e-7);
+            assert_eq!(there, nodes_share_a_ruling(&carrier, &b, &a, 1e-7));
+            there
+        };
+        let u = 8.552_204_107_337_044_f64;
+        assert!(share(14.0, (u, u)));
+        assert!(share(14.0, (u, u.next_down().next_down())));
+        assert!(share(14.0, (u, u + 0.5e-7 / 14.0)));
+        assert!(!share(14.0, (u, u + 3e-7 / 14.0)));
+        assert!(share(1.0, (u, u + 1e-9)));
+        assert!(!share(1e6, (u, u + 1e-9)));
     }
 
     /// Two rim-to-rim rulings (a block's sides cutting a boss wall) split the

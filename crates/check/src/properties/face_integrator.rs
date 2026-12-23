@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Per-face Gauss quadrature integration for area, volume, CoM, and inertia.
 //!
 //! Provides numerical integration of geometric properties over individual
@@ -20,15 +21,34 @@ use super::PropertiesOptions;
 use super::loop_nesting::{InnerLoopNesting, inner_loop_nesting};
 use crate::CheckError;
 
+// Keep both numerical kernels specialized, with one shared copy of the
+// surrounding setup. Bind the const parameter only at the call or loop
+// that actually needs it.
+macro_rules! by_area_mode {
+    ($area_only:expr, $mode:ident, $call:expr $(,)?) => {
+        if $area_only {
+            const $mode: bool = true;
+            $call
+        } else {
+            const $mode: bool = false;
+            $call
+        }
+    };
+}
+
 mod adaptive;
 #[cfg(test)]
 mod anisotropic_tests;
 mod boundary_area;
+#[cfg(test)]
+mod closed_carrier_tests;
 mod cone_green;
 #[cfg(test)]
 mod cone_green_tests;
 #[cfg(test)]
 mod cone_nappe_tests;
+#[cfg(test)]
+mod cone_sector_tests;
 #[cfg(test)]
 mod cylinder_band_tests;
 mod cylinder_green;
@@ -52,20 +72,31 @@ mod loop_index;
 mod natural_rectangle;
 #[cfg(test)]
 mod nested_hole_tests;
+mod nurbs_green;
+#[cfg(test)]
+mod nurbs_green_tests;
 #[cfg(test)]
 mod nurbs_rows_oracle_tests;
 #[cfg(test)]
 mod parametric_split_oracle_tests;
+mod periodic_nurbs_trim;
 #[cfg(test)]
 pub(super) mod point_edge_tests;
+mod prepared_trims;
 #[cfg(test)]
 mod seamless_wrap_tests;
 mod smooth_trim;
+mod sphere_circular_band;
+mod sphere_green;
 mod sphere_iso_trim;
 mod sphere_latitude;
+mod torus_band_rims;
+mod torus_folded_band;
+mod torus_green;
 
 pub use fan_bound::PlanarFanBound;
 use loop_index::{IntervalIndex, winding_number_over};
+use periodic_nurbs_trim::{LiftedNurbsTrim, closed_carrier};
 use remus_math::fma::FusedMulAdd;
 
 /// Components a fixed-rule volume reader consumes from each quadrature point.
@@ -75,6 +106,9 @@ enum MomentRequest {
     Full,
     VolumeAreaAndFlux,
     SignedVolume,
+    /// A trimmed NURBS face's area on its own boundary (`nurbs_green`), and
+    /// nothing where that is declined: see [`nurbs_face_area_on_boundary`].
+    BoundaryArea,
 }
 
 impl MomentRequest {
@@ -113,7 +147,7 @@ struct IntegrationRule<'a> {
     cone_apex: Option<Point3>,
     /// Where a fixed-rule path that collects the vector area records the
     /// certificate of a reading it took on a fitted boundary
-    /// (`cylinder_green`, `cone_green`), or on a planar face's chord polygon.
+    /// (`cylinder_green`, `cone_green`, `torus_green`), or on a planar face's chord polygon.
     boundary: Option<&'a Cell<Option<ReadingCertificate>>>,
 }
 
@@ -121,8 +155,12 @@ struct IntegrationRule<'a> {
 /// with, where the order comparison cannot.
 #[derive(Debug, Clone, Copy)]
 enum ReadingCertificate {
-    /// A cylinder or cone face read on its fitted boundary.
+    /// A cylinder, cone or torus face read on its fitted boundary.
     Fitted(FittedBoundaryReading),
+    /// A NURBS face read on its boundary (`nurbs_green`), with how far the
+    /// two readings of its vector area differ: a reading about one reference
+    /// serves another, and its volume's disagreement moves with it.
+    Followed(FittedBoundaryReading, f64),
     /// A planar face read by its chord polygon: how far that reading may be
     /// from the face's (see `fan_bound`).
     PlanarFan(PlanarFanBound),
@@ -182,8 +220,8 @@ impl<'a> IntegrationRule<'a> {
     }
 }
 
-/// What certifies a cylinder or cone face's reading on its own fitted
-/// (NURBS) boundary (`cylinder_green`, `cone_green`).
+/// What certifies a cylinder, cone or torus face's reading on its own fitted
+/// (NURBS) boundary (`cylinder_green`, `cone_green`, `torus_green`).
 ///
 /// It is for a caller that qualifies the reading it is handed, such as the
 /// shell-closure and convergence certificates of `solid_volume`.
@@ -336,7 +374,8 @@ pub fn integrate_face_fixed_about(
             "integration reference point must be finite".into(),
         ));
     }
-    integrate_face_impl::<false>(
+    integrate_face_impl(
+        false,
         topo,
         face_id,
         IntegrationRule {
@@ -389,7 +428,8 @@ pub(crate) fn integrate_face_fixed_flux_with_boundary_about(
     }
     let flux = Cell::new(None);
     let boundary = Cell::new(None);
-    let contribution = integrate_face_impl::<false>(
+    let contribution = integrate_face_impl(
+        false,
         topo,
         face_id,
         IntegrationRule {
@@ -404,15 +444,17 @@ pub(crate) fn integrate_face_fixed_flux_with_boundary_about(
             boundary: Some(&boundary),
         },
     )?;
-    let (fitted_boundary, planar_fan) = match boundary.get() {
-        Some(ReadingCertificate::Fitted(reading)) => (Some(reading), None),
-        Some(ReadingCertificate::PlanarFan(bound)) => (None, Some(bound)),
-        None => (None, None),
+    let (fitted_boundary, turned, planar_fan) = match boundary.get() {
+        Some(ReadingCertificate::Fitted(reading)) => (Some(reading), None, None),
+        Some(ReadingCertificate::Followed(reading, turned)) => (Some(reading), Some(turned), None),
+        Some(ReadingCertificate::PlanarFan(bound)) => (None, None, Some(bound)),
+        None => (None, None, None),
     };
     Ok(FluxReading {
         contribution,
         vector_area: flux.get(),
         fitted_boundary,
+        turned,
         planar_fan,
     })
 }
@@ -427,6 +469,9 @@ pub(crate) struct FluxReading {
     /// The certificate of a reading taken on a fitted boundary, which
     /// replaces the order comparison and widens the closure check for it.
     pub(crate) fitted_boundary: Option<FittedBoundaryReading>,
+    /// How far that reading's two vector areas differ, where it may be moved
+    /// to another reference (a NURBS face's).
+    pub(crate) turned: Option<f64>,
     /// For a planar face read by its chord polygon (the exact reader
     /// declined it), a bound on `|A_polygon − A_face|`; `+∞` where none is
     /// certified. `None` for every other reading.
@@ -459,6 +504,260 @@ pub(crate) fn integrate_face_fixed_volume_flux_about(
         .map(|reading| (reading.contribution, reading.vector_area))
 }
 
+/// Whether the legacy trim chart would misread a NURBS face closed in `u`
+/// on a parameter range other than `2π` across its carrier's parameter seam.
+///
+/// The volume qualifier keeps this conservative check for the closed-mesh
+/// fallback even where the integrator can lift a hole-free ruled face.
+///
+/// The rule lifts a periodic trim's `u` with a `2π` unwrap and reads
+/// wrapping outlines over `2π` windows, which an angular carrier satisfies
+/// and a unit-range spline does not: a boundary running from `u = 0.97`
+/// through the seam to `0.03` is read as running back across the whole
+/// chart. This takes the rule's own reading of the face (its sampler,
+/// `TRIM_SAMPLES` per edge, its projection `NurbsTrimProjector`, its
+/// outline and unwrapping, and the branch `trimmed_branch` it integrates
+/// by) and returns `false`, accepting the face, only where that reading is
+/// the face:
+///
+/// * every foot the rule reads lies within the seam reach of its sample,
+///   the tolerance contract (`seam_reach`): a foot further off is a
+///   stationary point other than the nearest, whose `u` is not the
+///   boundary's;
+/// * read as a trimmed window, the outline and every hole the rule keeps
+///   (it must keep every inner wire) are the samples' own projections: the
+///   rule's `2π` unwrap lifted none of them by a turn, which on this carrier
+///   moves a sample off every image of its point while keeping it inside the
+///   domain (a boundary crossing the seam of a carrier of period 7 reads its
+///   far side `2π` back, re-check of 0f2c700a); and they step at most half
+///   the period, or `π` if less, between every two neighbouring samples round
+///   each loop, the closing step included, and span at most `π` in `u`, so
+///   that neither the rule's `2π` unwrap nor its abscissa wrapping moves any
+///   of them: the loops it trims by are the face's, in the carrier's own
+///   chart. A
+///   boundary that crosses the seam, inside an edge, at a vertex or along a
+///   seam edge read on the far image, steps across the chart there;
+/// * read as a collapsed outline (no enclosed area, so the rule integrates
+///   its window), the face is the whole band between two rims: no inner
+///   wire, the window exactly the carrier's period in `u` and inside its
+///   domain in `v`, and every edge of the outer wire either a seam edge
+///   (every sample within the seam reach of the carrier's seam ruling, used
+///   exactly once each way) or a rim edge lying within the reach of the
+///   window's bottom or top iso line, the edges on each line going once
+///   round the period, the two lines opposite ways (the periodic shaft of
+///   `periodic_shaft_measurement`, whose seam samples read either image).
+///
+/// Every other reading of such a face, which reads `2π` windows, declines
+/// it.
+///
+/// Before reading, the face must fit the rule's own trim-point budget
+/// (beyond which the rule refuses it, so this declines it without reading)
+/// and every edge must have an authoritative domain
+/// ([`remus_topology::edge::Edge::strict_domain`]); a face the rule
+/// integrates as its whole parameter rectangle (complete, iso-bounded, or a
+/// full-turn band), which reads no trim, then returns `false`, as does any
+/// face that is not a NURBS face closed in `u` on a range other than `2π`.
+/// A carrier also closed in `v` declines. The work before the reading is
+/// linear in the face's edge uses, and the reading itself is the rule's,
+/// bounded by its budget.
+///
+/// # Errors
+///
+/// Topology lookups and edge sampling.
+#[allow(clippy::too_many_lines)]
+pub fn nurbs_trim_steps_across_period(topo: &Topology, face: FaceId) -> Result<bool, CheckError> {
+    let face_data = topo.face(face)?;
+    let FaceSurface::Nurbs(s) = face_data.surface() else {
+        return Ok(false);
+    };
+    if !s.is_periodic_u() {
+        return Ok(false);
+    }
+    let (u0, u1) = s.domain_u();
+    let period = u1 - u0;
+    if (period - std::f64::consts::TAU).abs() <= 1e-12 {
+        return Ok(false);
+    }
+    // The rule refuses a face past its trim budget before any reading; so
+    // does this, before any work beyond counting the edge uses.
+    if check_trim_point_budget(topo, face_data).is_err() {
+        return Ok(true);
+    }
+    let wires: Vec<_> = std::iter::once(face_data.outer_wire())
+        .chain(face_data.inner_wires().iter().copied())
+        .collect();
+    // Parameter authority next, so neither the rectangle readings below nor
+    // the samples rest on a span the topology has not established. The
+    // tolerance the boundary states, and how often each edge is used each
+    // way, in the same pass.
+    let mut stated = remus_math::tolerance::Tolerance::new().linear;
+    let mut uses: remus_math::det_hash::DetHashMap<remus_topology::edge::EdgeId, [usize; 2]> =
+        remus_math::det_hash::DetHashMap::default();
+    for &wire in &wires {
+        for oriented in topo.wire(wire)?.edges() {
+            let edge = topo.edge(oriented.edge())?;
+            if edge.strict_domain().is_err() {
+                return Ok(true);
+            }
+            stated = stated
+                .max(edge.tolerance().unwrap_or(0.0))
+                .max(topo.vertex(edge.start())?.tolerance())
+                .max(topo.vertex(edge.end())?.tolerance());
+            uses.entry(oriented.edge()).or_default()[usize::from(!oriented.is_forward())] += 1;
+        }
+    }
+    if natural_rectangle::is_complete(topo, face, s)?
+        || crate::nurbs_cap::is_complete(topo, face, s)
+        || natural_rectangle::iso_bounded_is_complete(topo, face, s)?
+        || natural_rectangle::periodic_band_is_complete(topo, face, s)?
+    {
+        return Ok(false);
+    }
+    if s.is_periodic_v() {
+        return Ok(true);
+    }
+    let projector = NurbsTrimProjector::audited(s, stated);
+    let ((u_range, v_range), uv) = nurbs_trimmed_reading(topo, face, s, &projector)?;
+    if projector.audit_failed() {
+        return Ok(true);
+    }
+    let step_limit = (0.5 * period).min(std::f64::consts::PI);
+    match trimmed_branch(&uv, false) {
+        TrimmedBranch::Boundary => {
+            if uv.pockets.len() != face_data.inner_wires().len()
+                || !uv.bands.is_empty()
+                || uv.boundary.lifted
+                || uv.pockets.iter().any(|pocket| pocket.lifted)
+            {
+                return Ok(true);
+            }
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for loop_ in std::iter::once(&uv.boundary).chain(&uv.pockets) {
+                let points = &loop_.points;
+                let n = points.len();
+                for (i, p) in points.iter().enumerate() {
+                    if (points[(i + 1) % n].x() - p.x()).abs() > step_limit {
+                        return Ok(true);
+                    }
+                    lo = lo.min(p.x());
+                    hi = hi.max(p.x());
+                }
+            }
+            Ok(!(u0 <= lo && hi <= u1 && hi - lo <= std::f64::consts::PI))
+        }
+        TrimmedBranch::Collapsed => Ok(!collapsed_band_reads_the_face(
+            topo, face, s, &projector, stated, &uses, u_range, v_range,
+        )?),
+        _ => Ok(true),
+    }
+}
+
+/// Whether a face the trimmed rule reads as a collapsed outline over the
+/// window `u_range × v_range` is that window: the whole band between two
+/// rims on its bottom and top iso lines, closed by seam edges (see
+/// [`nurbs_trim_steps_across_period`]).
+#[allow(clippy::too_many_arguments)]
+fn collapsed_band_reads_the_face(
+    topo: &Topology,
+    face: FaceId,
+    s: &NurbsSurface,
+    projector: &NurbsTrimProjector<'_>,
+    stated: f64,
+    uses: &remus_math::det_hash::DetHashMap<remus_topology::edge::EdgeId, [usize; 2]>,
+    u_range: (f64, f64),
+    v_range: (f64, f64),
+) -> Result<bool, CheckError> {
+    let face_data = topo.face(face)?;
+    let (u0, u1) = s.domain_u();
+    let (d0, d1) = s.domain_v();
+    let period = u1 - u0;
+    // Written so a NaN bound declines.
+    let v_inside = d0 <= v_range.0 && v_range.0 < v_range.1 && v_range.1 <= d1;
+    if !face_data.inner_wires().is_empty()
+        || u_range.0.total_cmp(&u0).is_ne()
+        || u_range.1.total_cmp(&u1).is_ne()
+        || !v_inside
+    {
+        return Ok(false);
+    }
+    let (points, junctions) = crate::util::wire_polygon_curve_sampled_with_junctions(
+        topo,
+        face_data.outer_wire(),
+        TRIM_SAMPLES,
+        TRIM_SAMPLES,
+        &[],
+    )?;
+    let edges = topo.wire(face_data.outer_wire())?.edges();
+    let n = points.len();
+    if n == 0 || junctions.len() != edges.len() || junctions.first() != Some(&0) {
+        return Ok(false);
+    }
+    // `(u, on the seam, on the bottom line, on the top line)` per sample.
+    let mut read = Vec::with_capacity(n);
+    for &p in &points {
+        let Some(foot) = projector.project(p) else {
+            return Ok(false);
+        };
+        let reach = seam_reach(p, stated);
+        let near = |q: Point3| (p - q).length() <= reach;
+        read.push((
+            foot.u,
+            near(s.evaluate(u0, foot.v)),
+            near(s.evaluate(foot.u, v_range.0)),
+            near(s.evaluate(foot.u, v_range.1)),
+        ));
+    }
+    if projector.audit_failed() {
+        return Ok(false);
+    }
+    // The `u` each line's rims travel, by their shortest steps.
+    let mut travel = [0.0_f64; 2];
+    for (j, oriented) in edges.iter().enumerate() {
+        let first = junctions[j];
+        let next = junctions.get(j + 1).copied().unwrap_or(n);
+        if next <= first || next > n {
+            return Ok(false);
+        }
+        let span = || (first..=next).map(|i| read[i % n]);
+        if span().all(|r| r.1) && uses.get(&oriented.edge()) == Some(&[1, 1]) {
+            continue;
+        }
+        let Some(line) = [2, 3]
+            .into_iter()
+            .position(|k| span().all(|r| if k == 2 { r.2 } else { r.3 }))
+        else {
+            return Ok(false);
+        };
+        travel[line] += (first..next)
+            .map(|i| {
+                let d = read[(i + 1) % n].0 - read[i].0;
+                d - period * (d / period).round()
+            })
+            .sum::<f64>();
+    }
+    Ok(travel
+        .iter()
+        .all(|t| (t.abs() - period).abs() <= 0.25 * period)
+        && travel[0] * travel[1] < 0.0)
+}
+
+/// Whether a face is a complete affine image of a rational hemisphere.
+///
+/// The surface must collapse to a pole at one end and the single trim
+/// must traverse the entire opposite rim once. Returns `false` for other
+/// surfaces and when the control net or rim cannot be certified.
+///
+/// # Errors
+///
+/// Returns a topology error if the face cannot be read.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn nurbs_face_is_complete_cap(topo: &Topology, face: FaceId) -> Result<bool, CheckError> {
+    let FaceSurface::Nurbs(surface) = topo.face(face)?.surface() else {
+        return Ok(false);
+    };
+    Ok(crate::nurbs_cap::is_complete(topo, face, surface))
+}
+
 /// Whether a NURBS face is a whole full-turn band: closed in one parameter
 /// direction, bounded by two whole rims and one seam used each way.
 ///
@@ -477,6 +776,28 @@ pub fn nurbs_face_is_full_turn_band(topo: &Topology, face: FaceId) -> Result<boo
         natural_rectangle::ruled_full_turn_is_complete(topo, face, s)?
             || natural_rectangle::periodic_band_is_complete(topo, face, s)?,
     )
+}
+
+/// Whether a NURBS face is its carrier's whole parameter rectangle.
+///
+/// This is the side-coverage witness the integrator itself takes: every edge
+/// of a single outer wire follows the carrier boundary and together they
+/// cover every noncollapsed side. A
+/// degree-(1, p) carrier takes the full-turn band witness instead.
+///
+/// Such a face (a walked blend band, rational quadratic sections joined
+/// linearly between stations) can be integrated over the whole
+/// rectangle with no trim. `false` for any other face, NURBS or not.
+///
+/// # Errors
+///
+/// Topology lookups, and an iso curve the carrier's own data cannot form.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn nurbs_face_is_natural_rectangle(topo: &Topology, face: FaceId) -> Result<bool, CheckError> {
+    let FaceSurface::Nurbs(s) = topo.face(face)?.surface() else {
+        return Ok(false);
+    };
+    natural_rectangle::is_complete(topo, face, s)
 }
 
 /// A ruled face's acceptance terms, separate from surface-area properties.
@@ -529,7 +850,8 @@ pub fn integrate_ruled_guard_volume_about(
         ));
     }
     let flux = Cell::new(None);
-    let term = integrate_face_impl::<false>(
+    let term = integrate_face_impl(
+        false,
         topo,
         face,
         IntegrationRule {
@@ -555,8 +877,8 @@ pub fn integrate_ruled_guard_volume_about(
 /// [`integrate_face`]. Parametric faces skip positional moments; planar faces
 /// retain the shared exact boundary integrator.
 ///
-/// A cylinder or cone face with a fitted (NURBS) trim answers exactly
-/// [`integrate_face`]'s area: its boundary reading (`cylinder_green`,
+/// A cylinder or cone face with a fitted (NURBS) trim, or a cone face with an
+/// elliptic one, answers exactly [`integrate_face`]'s area: its boundary reading (`cylinder_green`,
 /// `cone_green`) replaces the sampled trim only where the sampled area and
 /// volume both agree with it, and that guard needs the volume, so such a face
 /// is read with its moments.
@@ -582,29 +904,74 @@ pub fn integrate_face_area(
         boundary: None,
     };
     if has_fitted_curved_trim(topo.face(face_id)?, topo) {
-        return Ok(integrate_face_impl::<false>(topo, face_id, rule)?.area);
+        return Ok(integrate_face_impl(false, topo, face_id, rule)?.area);
     }
-    Ok(integrate_face_impl::<true>(topo, face_id, rule)?.area)
+    Ok(integrate_face_impl(true, topo, face_id, rule)?.area)
 }
 
-/// Whether `face` is a cylinder or cone face with a fitted (NURBS) trim: the
-/// faces whose moment readings take their boundary (`cylinder_green`,
-/// `cone_green`) where a sampled or flux-collecting reading chords the trim.
+/// The area of a trimmed NURBS face, read on its own boundary.
+///
+/// It is good to about `1e-9` of itself, holes left out (see `nurbs_green`).
+/// `None` where that reading is declined, and on a face that is its carrier's
+/// whole patch, which has no trim to follow.
+///
+/// # Errors
+///
+/// Returns an error if an entity is missing or a boundary cannot be sampled.
+pub fn nurbs_face_area_on_boundary(
+    topo: &Topology,
+    face_id: FaceId,
+) -> Result<Option<f64>, CheckError> {
+    if !matches!(topo.face(face_id)?.surface(), FaceSurface::Nurbs(_)) {
+        return Ok(None);
+    }
+    let boundary = Cell::new(None);
+    let reading = integrate_face_impl(
+        true,
+        topo,
+        face_id,
+        IntegrationRule {
+            order: 1,
+            adaptive: None,
+            knots: None,
+            reference: Point3::new(0.0, 0.0, 0.0),
+            moments: MomentRequest::BoundaryArea,
+            ruled_guard: false,
+            flux: None,
+            cone_apex: None,
+            boundary: Some(&boundary),
+        },
+    )?;
+    Ok(boundary.get().is_some().then_some(reading.area))
+}
+
+/// Whether `face` is a cylinder or cone face with a fitted (NURBS) trim, or a
+/// cone face with an elliptic one, or a sphere face with a trim read at its
+/// projection: the faces whose moment readings take their boundary
+/// (`cylinder_green`, `cone_green`, `sphere_green`) with a certificate, where a
+/// sampled reading chords the trim.
 /// Unreadable wires and edges answer `false`; the integrator reports them.
 pub(crate) fn has_fitted_curved_trim(face: &Face, topo: &Topology) -> bool {
-    if !matches!(
-        face.surface(),
-        FaceSurface::Cylinder(_) | FaceSurface::Cone(_)
-    ) {
+    if matches!(face.surface(), FaceSurface::Torus(_)) {
+        return torus_green::has_oval_trim(topo, face);
+    }
+    if let FaceSurface::Sphere(sphere) = face.surface() {
+        return sphere_green::has_fitted_trim(topo, face, sphere);
+    }
+    let on_cone = matches!(face.surface(), FaceSurface::Cone(_));
+    if !on_cone && !matches!(face.surface(), FaceSurface::Cylinder(_)) {
         return false;
     }
+    let curved = |curve: &EdgeCurve| {
+        matches!(curve, EdgeCurve::NurbsCurve(_)) || (on_cone && cone_green::is_curved(curve))
+    };
     std::iter::once(face.outer_wire())
         .chain(face.inner_wires().iter().copied())
         .any(|wire| {
             topo.wire(wire).is_ok_and(|wire| {
                 wire.edges().iter().any(|oriented| {
                     topo.edge(oriented.edge())
-                        .is_ok_and(|edge| matches!(edge.curve(), EdgeCurve::NurbsCurve(_)))
+                        .is_ok_and(|edge| curved(edge.curve()))
                 })
             })
         })
@@ -797,14 +1164,15 @@ fn integrate_face_for_request(
     {
         rule.moments = request;
     }
-    integrate_face_impl::<false>(topo, face_id, rule)
+    integrate_face_impl(false, topo, face_id, rule)
 }
 
 /// The cone face's reading on its own boundary when it qualifies (see
 /// `cone_green`), else `sampled`, under the cylinder's guard: the boundary
 /// reading replaces the sampled one only where both agree to the sampling
-/// error. Faces with only exact trims, area-only readings and explicit
-/// refinement requests keep the sampled reading unchanged.
+/// error. Faces with only straight trims (rulings and circles about the axis),
+/// area-only readings and explicit refinement requests keep the sampled
+/// reading unchanged.
 fn cone_boundary_or_sampled<const AREA_ONLY: bool>(
     topo: &Topology,
     face: &Face,
@@ -815,27 +1183,57 @@ fn cone_boundary_or_sampled<const AREA_ONLY: bool>(
 ) -> Result<FaceContribution, CheckError> {
     if rule.requested_refinement().is_none()
         && let Some(reading) = cone_green::integrate::<AREA_ONLY>(topo, face, cone, &rule, sign)?
+        && reads_sampled_region(&reading.contribution, &sampled)
     {
-        let exact = reading.contribution;
-        let scale = sampled.area.max(f64::MIN_POSITIVE);
-        let agrees = (exact.area - sampled.area).abs() <= 1e-3 * scale
-            && (exact.volume - sampled.volume).abs()
-                <= 1e-3 * sampled.volume.abs().max(scale * scale.sqrt());
-        if agrees {
-            rule.record_boundary_reading(reading.flux, reading.fitted);
-            return Ok(exact);
-        }
+        rule.record_boundary_reading(reading.flux, reading.fitted);
+        return Ok(reading.contribution);
     }
     Ok(sampled)
 }
 
-fn integrate_face_impl<const AREA_ONLY: bool>(
+/// Whether a boundary integral measures the region the trim reader sampled:
+/// a disagreement past the sampling error keeps the established region.
+/// Both readings are about one reference.
+fn reads_sampled_region(exact: &FaceContribution, sampled: &FaceContribution) -> bool {
+    let scale = sampled.area.max(f64::MIN_POSITIVE);
+    (exact.area - sampled.area).abs() <= 1e-3 * scale
+        && (exact.volume - sampled.volume).abs()
+            <= 1e-3 * sampled.volume.abs().max(scale * scale.sqrt())
+}
+
+/// Whether the face integrator measures a spherical band between native
+/// circles or between a two-arc boundary and a strictly interior circle.
+///
+/// # Errors
+///
+/// Returns an error for missing topology or an invalid edge trim.
+#[doc(hidden)]
+pub fn is_circular_sphere_band(topo: &Topology, face_id: FaceId) -> Result<bool, CheckError> {
+    let face = topo.face(face_id)?;
+    let FaceSurface::Sphere(sphere) = face.surface() else {
+        return Ok(false);
+    };
+    Ok(
+        sphere_circular_band::Band::read(topo, face, sphere)?.is_some()
+            || sphere_circular_band::has_holed_lens(topo, face, sphere),
+    )
+}
+
+// Share the face and trim setup between area and moment requests. Only
+// specialize the numerical routines below, so the sample loops still know
+// at compile time which accumulators they need.
+#[inline(never)]
+fn integrate_face_impl(
+    area_only: bool,
     topo: &Topology,
     face_id: FaceId,
     rule: IntegrationRule<'_>,
 ) -> Result<FaceContribution, CheckError> {
     let face = topo.face(face_id)?;
     let mut partition_samples = None;
+    let mut cylinder_guard = false;
+    let mut project_sections = false;
+    let mut over_budget = None;
     if !matches!(face.surface(), FaceSurface::Plane { .. }) {
         // Extent and UV bounds sample curves before trim construction.
         if let Err(error) = check_trim_point_budget(topo, face) {
@@ -844,17 +1242,42 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
             // representation fragmentation that the old budget rejects.
             if let FaceSurface::Sphere(sphere) = face.surface() {
                 if let Some(v_range) = sphere_latitude::domain(topo, face, sphere)? {
-                    return integrate_parametric::<_, AREA_ONLY>(
-                        sphere,
-                        (0.0, std::f64::consts::TAU),
-                        v_range,
-                        rule,
-                        if face.is_reversed() { -1.0 } else { 1.0 },
-                        &UvTrim::new(None, &[], &[], true),
-                        PatchScale::ANGULAR,
+                    return by_area_mode!(
+                        area_only,
+                        AREA_ONLY,
+                        integrate_parametric::<_, AREA_ONLY>(
+                            sphere,
+                            (0.0, std::f64::consts::TAU),
+                            v_range,
+                            rule,
+                            if face.is_reversed() { -1.0 } else { 1.0 },
+                            &UvTrim::new(None, &[], &[], true),
+                            PatchScale::ANGULAR,
+                        )
                     );
                 }
                 partition_samples = sphere_latitude::partition_samples(topo, face, sphere)?;
+                // The equator coalescer leaves tilted small circles split.
+                // Integrate the outer arcs and any qualified inner circle
+                // directly, regardless of the number of edge partitions.
+                if partition_samples.is_none()
+                    && let Some(exact) = sphere_circular_band::circular_patch(
+                        topo,
+                        face,
+                        sphere,
+                        rule,
+                        if face.is_reversed() { -1.0 } else { 1.0 },
+                        area_only,
+                    )
+                {
+                    return Ok(exact);
+                }
+                if partition_samples.is_none()
+                    && let Some(exact) =
+                        sphere_boundary_reading(topo, face_id, sphere, rule, false)?
+                {
+                    return Ok(exact);
+                }
             }
             // A full-turn cylinder band whose rims arrive in many arcs (a
             // collar beside flush gear teeth, its rim split at every tip)
@@ -863,17 +1286,44 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
             if let FaceSurface::Cylinder(cylinder) = face.surface()
                 && let Some(v_range) = cylinder_band_domain(topo, face, cylinder)?
             {
-                return integrate_parametric::<_, AREA_ONLY>(
-                    cylinder,
-                    (0.0, std::f64::consts::TAU),
-                    v_range,
-                    rule,
-                    if face.is_reversed() { -1.0 } else { 1.0 },
-                    &UvTrim::new(None, &[], &[], true),
-                    PatchScale::ANGULAR,
+                return by_area_mode!(
+                    area_only,
+                    AREA_ONLY,
+                    integrate_parametric::<_, AREA_ONLY>(
+                        cylinder,
+                        (0.0, std::f64::consts::TAU),
+                        v_range,
+                        rule,
+                        if face.is_reversed() { -1.0 } else { 1.0 },
+                        &UvTrim::new(None, &[], &[], true),
+                        PatchScale::ANGULAR,
+                    )
                 );
             }
-            if partition_samples.is_none() {
+            // A cylinder section can arrive in many short elliptic arcs.
+            // Budget those by half-turns for the independent UV guard only:
+            // every conic step is at most TAU / TRIM_SAMPLES for a section
+            // of at most one turn. The returned Green integral still reads
+            // every edge over its own domain at the original orders.
+            // Explicit refinement must still integrate the requested domain.
+            if let FaceSurface::Cylinder(cylinder) = face.surface()
+                && rule.requested_refinement().is_none()
+                && is_trim_budget_error(&error)
+            {
+                trim_point_budget(topo, face, true)?;
+                project_sections = cylinder_green::check_sections(topo, face, cylinder)?;
+                cylinder_guard = true;
+            } else if matches!(face.surface(), FaceSurface::Nurbs(_))
+                && rule.requested_refinement().is_none()
+                && !rule.ruled_guard
+                && is_trim_budget_error(&error)
+                && trim_points(topo, face)? <= MAX_FOLLOWED_POINTS
+            {
+                // The budget is the trimmed rule's, whose work grows with the
+                // points times the cells. Read on its own boundary the face
+                // costs a few evaluations for each.
+                over_budget = Some(error);
+            } else if partition_samples.is_none() {
                 return Err(error);
             }
         }
@@ -908,41 +1358,97 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
                 (0.0, std::f64::consts::TAU),
                 face_boundary_v_extent(topo, face_id, s)?,
             );
-            let ((u_range, v_range), outline) =
-                face_uv_bounds(topo, face_id, &|p| s.project_point(p), true, false, full)?;
-            let uv = build_face_uv(
+            let project = |p| s.project_point(p);
+            let (outer, holes) = if cylinder_guard {
+                let polygon = |wire| crate::util::cylinder_guard_polygon(topo, wire, TRIM_SAMPLES);
+                let outer = polygon(face.outer_wire())?;
+                let holes = face
+                    .inner_wires()
+                    .iter()
+                    .copied()
+                    .map(polygon)
+                    .collect::<Result<Vec<_>, _>>()?;
+                (Some(outer), Some(holes))
+            } else {
+                (None, None)
+            };
+            let ((u_range, v_range), outline) = face_uv_bounds_with_outline(
                 topo,
                 face_id,
-                |p| s.project_point(p),
+                &project,
+                true,
+                false,
+                full,
+                outer
+                    .as_ref()
+                    .map(|(pts, corners)| (pts.as_slice(), corners.as_slice())),
+                None,
+            )?;
+            let (uv, _) = build_face_uv_with_holes(
+                topo,
+                face_id,
+                &project,
                 outline,
                 true,
                 false,
-                true,
+                if cylinder_guard {
+                    WrappingHoles::GuardedBands
+                } else {
+                    WrappingHoles::Bands
+                },
+                holes.as_deref(),
+                None,
             )?;
             // Fixed cylinder rows can share their normal and any proven
             // constant density. Each quadrature weight still contributes in
             // its original order (see `cylinder_row_tests`).
             #[cfg(target_arch = "wasm32")]
-            let sampled = integrate_cylinder_with_trimming::<_, AREA_ONLY>(
-                s,
-                u_range,
-                v_range,
-                rule,
-                sign,
-                &uv,
-                PatchScale::ANGULAR,
-                None,
+            let sampled = by_area_mode!(
+                area_only,
+                AREA_ONLY,
+                integrate_cylinder_with_trimming::<_, AREA_ONLY>(
+                    s,
+                    u_range,
+                    v_range,
+                    rule,
+                    sign,
+                    &uv,
+                    PatchScale::ANGULAR,
+                    None,
+                )
             );
             #[cfg(not(target_arch = "wasm32"))]
-            let sampled = integrate_with_trimming::<_, AREA_ONLY>(
-                s,
-                u_range,
-                v_range,
-                rule,
-                sign,
-                &uv,
-                PatchScale::ANGULAR,
-            );
+            let sample = |moments| {
+                let rule = IntegrationRule { moments, ..rule };
+                // Fixed volume probes need all three of area, volume and
+                // vector area, even when the boundary reading disagrees.
+                // The row sampler supplies all three in the original order.
+                if rule.moments == MomentRequest::VolumeAreaAndFlux {
+                    return integrate_cylinder_with_trimming::<_, false>(
+                        s,
+                        u_range,
+                        v_range,
+                        rule,
+                        sign,
+                        &uv,
+                        PatchScale::ANGULAR,
+                        None,
+                    );
+                }
+                by_area_mode!(
+                    area_only,
+                    AREA_ONLY,
+                    integrate_with_trimming::<_, AREA_ONLY>(
+                        s,
+                        u_range,
+                        v_range,
+                        rule,
+                        sign,
+                        &uv,
+                        PatchScale::ANGULAR,
+                    )
+                )
+            };
             // A face trimmed only by exact curves integrates exactly on its
             // own boundary (see `cylinder_green`). The sampled reading stays
             // the guard: the exact one replaces it only where both agree to
@@ -951,24 +1457,105 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
             //
             // Explicit refinement controls keep the quadrature they asked for
             // (their accuracy is part of the options contract).
+            #[cfg(target_arch = "wasm32")]
             let sampled = sampled?;
             if rule.requested_refinement().is_none()
-                && let Some(reading) =
-                    cylinder_green::integrate::<AREA_ONLY>(topo, face, s, &rule, sign)?
+                && let Some(reading) = by_area_mode!(
+                    area_only,
+                    AREA_ONLY,
+                    if project_sections {
+                        // The exact-trim cache has no projection mode.
+                        cylinder_green::integrate_boundary(
+                            topo, face, s, &rule, sign, AREA_ONLY, true,
+                        )
+                    } else {
+                        cylinder_green::integrate::<AREA_ONLY>(topo, face, s, &rule, sign)
+                    }
+                )?
             {
+                #[cfg(not(target_arch = "wasm32"))]
+                if !area_only
+                    && rule.adaptive.is_some()
+                    && rule.order == 8
+                    && cylinder_rectangle_agrees(
+                        topo,
+                        face,
+                        s,
+                        &uv,
+                        (u_range, v_range),
+                        rule.reference,
+                        sign,
+                        &reading.contribution,
+                    )
+                {
+                    rule.record_boundary_reading(reading.flux, reading.fitted);
+                    return Ok(reading.contribution);
+                }
+                // Only the sampled area and volume guard a full boundary
+                // reading. For native properties calls defer the remaining
+                // moments until disagreement. Fixed probes already request
+                // only what they need. Explicit refinement keeps its rule.
+                #[cfg(not(target_arch = "wasm32"))]
+                let guard_only = !area_only
+                    && rule.adaptive.is_some()
+                    // Only these branches always split the domain. A rectangular
+                    // adaptive solve already computes every moment, even when
+                    // the caller requested only the two guard values.
+                    && matches!(
+                        trimmed_branch(&uv, false),
+                        TrimmedBranch::Boundary | TrimmedBranch::Strands | TrimmedBranch::WiderThanOneTurn(_)
+                    );
+                #[cfg(not(target_arch = "wasm32"))]
+                let sampled = if guard_only && s.axis().0.iter().filter(|&&v| v != 0.).count() > 1 {
+                    // The sampled guard never supplies the returned flux. A
+                    // disagreement below re-reads the full rule as before.
+                    with_trimmed_domain((u_range, v_range), &uv, None, &|(u, v), trim| {
+                        integrate_cylinder_guard::<false>(
+                            s,
+                            u,
+                            v,
+                            IntegrationRule {
+                                moments: MomentRequest::VolumeAreaAndFlux,
+                                flux: None,
+                                ..rule
+                            },
+                            sign,
+                            trim,
+                            PatchScale::ANGULAR,
+                        )
+                    })?
+                } else {
+                    // Aligned cylinders already replay a constant row efficiently.
+                    sample(if guard_only {
+                        MomentRequest::VolumeAreaAndFlux
+                    } else {
+                        rule.moments
+                    })?
+                };
                 let exact = reading.contribution;
                 let scale = sampled.area.max(f64::MIN_POSITIVE);
                 let agrees = (exact.area - sampled.area).abs() <= 1e-3 * scale
-                    && (AREA_ONLY
+                    && (area_only
                         || (exact.volume - sampled.volume).abs()
                             <= 1e-3 * sampled.volume.abs().max(scale * s.radius()));
                 if agrees {
-                    if !AREA_ONLY {
+                    if !area_only {
                         rule.record_boundary_reading(reading.flux, reading.fitted);
                     }
                     return Ok(exact);
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                if !guard_only && !cylinder_guard {
+                    return Ok(sampled);
+                }
             }
+            // No fallback to the guard grid. Keep the original refusal on
+            // disagreement or when any boundary certificate is unavailable.
+            if cylinder_guard {
+                return Err(trim_budget_error());
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            let sampled = sample(rule.moments)?;
             Ok(sampled)
         }
         FaceSurface::Cone(carrier) => {
@@ -1004,9 +1591,21 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
                 false,
                 true,
             )?;
+            // A trim that is no parallel (a spline, or an oblique section's
+            // conic) reaching a wire through the apex: the second unwrap
+            // below also collapses the pole segment of a cap a winding
+            // section cuts off a pointed cone, its seam run out to the apex
+            // and back, and integrates the band on the other side of it.
             let polar_notch = topo.wire(face.outer_wire())?.edges().iter().any(|oe| {
-                topo.edge(oe.edge())
-                    .is_ok_and(|e| matches!(e.curve(), EdgeCurve::NurbsCurve(_)))
+                topo.edge(oe.edge()).is_ok_and(|e| {
+                    matches!(
+                        e.curve(),
+                        EdgeCurve::NurbsCurve(_)
+                            | EdgeCurve::Ellipse(_)
+                            | EdgeCurve::Hyperbola(_)
+                            | EdgeCurve::Parabola(_)
+                    )
+                })
             }) && topo.wire(face.outer_wire())?.edges().iter().any(|oe| {
                 topo.edge(oe.edge()).is_ok_and(|e| {
                     [e.start(), e.end()].iter().any(|&v| {
@@ -1015,11 +1614,31 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
                     })
                 })
             });
+            let sector = crate::util::cone_sector_walk(topo, face)?;
+            // How far off the apex the ends of a sector's rulings stand there.
+            let mut apex_reach = 0.0_f64;
+            if let Some([first, .., last]) = sector.as_deref() {
+                for vertex in [
+                    first.oriented_start(topo.edge(first.edge())?),
+                    last.oriented_end(topo.edge(last.edge())?),
+                ] {
+                    let distance = (topo.vertex(vertex)?.point() - s.apex()).length();
+                    apex_reach = apex_reach.max(distance);
+                }
+            }
             // Keep the apex as a pole segment in this single chart. A second
             // shortest-step unwrap collapses that segment and integrates the
             // whole rectangular cone band, including the side-wall notch.
-            if polar_notch {
-                if let Some(polar) = outline.and_then(|outline| {
+            if polar_notch || sector.is_some() {
+                if let Some(polar) = outline.and_then(|mut outline| {
+                    // Far from the origin the apex vertex projects to it only
+                    // to rounding, which can pass the share of the face's
+                    // size the pole is read within.
+                    for point in &mut outline.points {
+                        if point.1.abs() <= apex_reach {
+                            point.1 = 0.0;
+                        }
+                    }
                     crate::classify::boundary::insert_pole_segments(
                         &outline.points,
                         0.0,
@@ -1044,17 +1663,25 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
                         .iter()
                         .map(|p| p.x())
                         .fold(f64::NEG_INFINITY, f64::max);
-                    let sampled = integrate_parametric::<_, AREA_ONLY>(
-                        s,
-                        (lo, hi),
-                        v_range,
-                        rule,
-                        sign,
-                        &UvTrim::boundary_of(&uv),
-                        PatchScale::ANGULAR,
+                    // The window no longer wraps: bring each hole into it.
+                    uv.align_pockets_u((lo, hi));
+                    let sampled = by_area_mode!(
+                        area_only,
+                        AREA_ONLY,
+                        integrate_parametric::<_, AREA_ONLY>(
+                            s,
+                            (lo, hi),
+                            v_range,
+                            rule,
+                            sign,
+                            &UvTrim::boundary_of(&uv),
+                            PatchScale::ANGULAR,
+                        )
                     )?;
-                    return cone_boundary_or_sampled::<AREA_ONLY>(
-                        topo, face, s, rule, sign, sampled,
+                    return by_area_mode!(
+                        area_only,
+                        AREA_ONLY,
+                        cone_boundary_or_sampled::<AREA_ONLY>(topo, face, s, rule, sign, sampled,)
                     );
                 }
                 return Err(CheckError::IntegrationFailed(
@@ -1077,279 +1704,124 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
                     }
                 }
             }
-            let sampled = integrate_with_trimming_to_pole::<_, AREA_ONLY>(
-                s,
-                u_range,
-                v_range,
-                rule,
-                sign,
-                &uv,
-                PatchScale::ANGULAR,
-                Some(0.0),
+            let sampled = by_area_mode!(
+                area_only,
+                AREA_ONLY,
+                integrate_with_trimming_to_pole::<_, AREA_ONLY>(
+                    s,
+                    u_range,
+                    v_range,
+                    rule,
+                    sign,
+                    &uv,
+                    PatchScale::ANGULAR,
+                    Some(0.0),
+                )
             )?;
-            cone_boundary_or_sampled::<AREA_ONLY>(topo, face, s, rule, sign, sampled)
+            by_area_mode!(
+                area_only,
+                AREA_ONLY,
+                cone_boundary_or_sampled::<AREA_ONLY>(topo, face, s, rule, sign, sampled)
+            )
         }
         FaceSurface::Sphere(s) => {
+            if let Some(band) = sphere_circular_band::Band::read(topo, face, s)? {
+                return Ok(by_area_mode!(
+                    area_only,
+                    AREA_ONLY,
+                    band.integrate::<AREA_ONLY>(s, rule, sign)
+                ));
+            }
             // A face bounded by latitudes and meridians of one frame is read
             // on its exact polygon there, poles included (#2303).
             if partition_samples.is_none()
-                && let Some(exact) =
-                    sphere_iso_trim::integrate::<AREA_ONLY>(topo, face, s, rule, sign)?
+                && let Some(exact) = by_area_mode!(
+                    area_only,
+                    AREA_ONLY,
+                    sphere_iso_trim::integrate::<AREA_ONLY>(topo, face, s, rule, sign)
+                )?
             {
                 return Ok(exact);
             }
-            let mut framed = None;
-            for oriented in topo.wire(face.outer_wire())?.edges() {
-                let (center, axis, radius) = match topo.edge(oriented.edge())?.curve() {
-                    EdgeCurve::Circle(c) => (c.center(), c.normal(), c.radius()),
-                    EdgeCurve::Ellipse(c)
-                        if (c.semi_major() - c.semi_minor()).abs() <= s.radius() * 1e-10 =>
-                    {
-                        (c.center(), c.normal(), c.semi_major())
-                    }
-                    _ => continue,
-                };
-                if (center - s.center()).length() <= s.radius() * 1e-10
-                    && (radius - s.radius()).abs() <= s.radius() * 1e-10
-                {
-                    framed = Some(remus_math::surfaces::SphericalSurface::with_axis(
-                        s.center(),
-                        s.radius(),
-                        axis,
-                    )?);
-                    break;
-                }
-            }
-            if framed.is_none()
-                && topo.wire(face.outer_wire())?.edges().iter().all(|oe| {
-                    topo.edge(oe.edge())
-                        .is_ok_and(|edge| matches!(edge.curve(), EdgeCurve::Line))
-                })
+            // A partition already within budget after coalescing may
+            // still be a circular patch. Read its native arcs directly.
+            if let Some(exact) =
+                sphere_circular_band::circular_patch(topo, face, s, rule, sign, area_only)
             {
-                let mut points = Vec::new();
-                for oe in topo.wire(face.outer_wire())?.edges() {
-                    let edge = topo.edge(oe.edge())?;
-                    points.push(topo.vertex(oe.oriented_start(edge))?.point() - s.center());
-                }
-                let mut axis = Vec3::new(0.0, 0.0, 0.0);
-                for i in 0..points.len() {
-                    axis += points[i].cross(points[(i + 1) % points.len()]);
-                }
-                if let Ok(axis) = axis.normalize()
-                    && points.iter().all(|p| p.dot(axis).abs() < s.radius() * 1e-9)
-                {
-                    framed = Some(remus_math::surfaces::SphericalSurface::with_axis(
-                        s.center(),
-                        s.radius(),
-                        axis,
-                    )?);
-                }
+                return Ok(exact);
             }
-            let s = framed.as_ref().unwrap_or(s);
-            let full = (
-                (0.0, std::f64::consts::TAU),
-                (-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2),
-            );
-            let ((u_range, v_range), outline) = face_uv_bounds_with_outline(
+            if let Some(exact) =
+                sphere_boundary_reading(topo, face_id, s, rule, partition_samples.is_none())?
+            {
+                return Ok(exact);
+            }
+            let framed = sphere_polar_frame(topo, face, s)?;
+            integrate_sphere_trim(
+                area_only,
                 topo,
                 face_id,
-                &|p| s.project_point(p),
-                true,
-                false,
-                full,
-                partition_samples
-                    .as_ref()
-                    .map(|samples| (samples.outer.as_slice(), &[][..])),
-            )?;
-            let mut uv = build_face_uv_with_holes(
-                topo,
-                face_id,
-                |p| s.project_point(p),
-                outline,
-                true,
-                false,
-                false,
-                partition_samples
-                    .as_ref()
-                    .map(|samples| samples.holes.as_slice()),
-            )?;
-            uv.hole_vs = full_revolution_hole_vs(topo, face_id, s);
-            let hole_polygons = match partition_samples.as_ref() {
-                Some(samples) => samples.holes.clone(),
-                None => crate::util::face_hole_polygons_curve_sampled(
-                    topo,
-                    face_id,
-                    TRIM_SAMPLES,
-                    TRIM_SAMPLES,
-                )?,
-            };
-            for hole in hole_polygons {
-                let mut band = UvLoop::new(
-                    hole.iter()
-                        .map(|&p| {
-                            let (u, v) = s.project_point(p);
-                            Point2::new(u, v)
-                        })
-                        .collect(),
-                    true,
-                    false,
-                );
-                let winding = band.u_winding();
-                let lo = band
-                    .points
-                    .iter()
-                    .map(|p| p.y())
-                    .fold(f64::INFINITY, f64::min);
-                let hi = band
-                    .points
-                    .iter()
-                    .map(|p| p.y())
-                    .fold(f64::NEG_INFINITY, f64::max);
-                if winding.abs() >= std::f64::consts::TAU - WRAP_EPS
-                    && hi - lo > 1e-9
-                    && let Some(first) = band.points.first().copied()
-                {
-                    let end = first.x() + winding;
-                    let pole = if winding < 0.0 { full.1.1 } else { full.1.0 };
-                    band.points.push(Point2::new(end, first.y()));
-                    band.points.push(Point2::new(end, pole));
-                    band.points.push(Point2::new(first.x(), pole));
-                    let low = band
-                        .points
-                        .iter()
-                        .map(|p| p.x())
-                        .fold(f64::INFINITY, f64::min);
-                    let high = band
-                        .points
-                        .iter()
-                        .map(|p| p.x())
-                        .fold(f64::NEG_INFINITY, f64::max);
-                    band.u_center = f64::midpoint(low, high);
-                    uv.pockets.push(band);
-                }
-            }
-            let winding = uv.boundary.u_winding();
-            let latitude_span = uv
-                .boundary
-                .points
-                .iter()
-                .map(|p| p.y())
-                .fold(f64::NEG_INFINITY, f64::max)
-                - uv.boundary
-                    .points
-                    .iter()
-                    .map(|p| p.y())
-                    .fold(f64::INFINITY, f64::min);
-            if winding.abs() >= std::f64::consts::TAU - WRAP_EPS && latitude_span > 1e-9 {
-                // Choose a cut away from a longitude reversal. Closing the
-                // first arbitrary sample to the pole can create a crossing
-                // polygon when a seam curls across that same meridian.
-                let original = &uv.boundary.points;
-                let mut suffix = vec![(f64::INFINITY, f64::NEG_INFINITY); original.len() + 1];
-                for i in (0..original.len()).rev() {
-                    suffix[i] = (
-                        suffix[i + 1].0.min(original[i].x()),
-                        suffix[i + 1].1.max(original[i].x()),
-                    );
-                }
-                let (mut prefix_min, mut prefix_max) = (f64::INFINITY, f64::NEG_INFINITY);
-                let mut cut = None;
-                for (i, point) in original.iter().enumerate() {
-                    let lo = suffix[i].0.min(prefix_min + winding);
-                    let hi = suffix[i].1.max(prefix_max + winding);
-                    if hi - lo <= std::f64::consts::TAU {
-                        cut = Some(i);
-                        break;
-                    }
-                    prefix_min = prefix_min.min(point.x());
-                    prefix_max = prefix_max.max(point.x());
-                }
-                let cut = cut.ok_or_else(|| {
-                    CheckError::IntegrationFailed(
-                        "polar boundary cannot be represented in one longitude chart".into(),
-                    )
-                })?;
-                uv.boundary = UvLoop::new(
-                    original[cut..]
-                        .iter()
-                        .chain(&original[..cut])
-                        .copied()
-                        .collect(),
-                    true,
-                    false,
-                );
-                if let Some(first) = uv.boundary.points.first().copied() {
-                    let end_u = first.x() + winding;
-                    let pole = if winding > 0.0 { full.1.1 } else { full.1.0 };
-                    uv.boundary.points.push(Point2::new(end_u, first.y()));
-                    uv.boundary.points.push(Point2::new(end_u, pole));
-                    uv.boundary.points.push(Point2::new(first.x(), pole));
-                    let u_min = uv
-                        .boundary
-                        .points
-                        .iter()
-                        .map(|p| p.x())
-                        .fold(f64::INFINITY, f64::min);
-                    let u_max = uv
-                        .boundary
-                        .points
-                        .iter()
-                        .map(|p| p.x())
-                        .fold(f64::NEG_INFINITY, f64::max);
-                    uv.boundary.u_center = f64::midpoint(u_min, u_max);
-                    uv.u_periodic = false;
-                    return integrate_parametric::<_, AREA_ONLY>(
-                        s,
-                        (u_min, u_max),
-                        full.1,
-                        rule,
-                        sign,
-                        &UvTrim::boundary_of(&uv),
-                        PatchScale::ANGULAR,
-                    );
-                }
-            }
-            integrate_with_trimming::<_, AREA_ONLY>(
-                s,
-                u_range,
-                v_range,
+                framed.as_ref().unwrap_or(s),
                 rule,
                 sign,
-                &uv,
-                PatchScale::ANGULAR,
+                partition_samples.as_ref(),
             )
         }
         FaceSurface::Torus(s) => {
-            if let Some(band) =
-                integrate_torus_tube_band::<AREA_ONLY>(topo, face_id, s, rule, sign)?
+            if let Some(band) = integrate_torus_tube_band(area_only, topo, face_id, s, rule, sign)?
             {
                 return Ok(band);
             }
-            let full = ((0.0, std::f64::consts::TAU), (0.0, std::f64::consts::TAU));
-            let ((u_range, v_range), outline) =
-                face_uv_bounds(topo, face_id, &|p| s.project_point(p), true, true, full)?;
-            // A torus is periodic in `v` as well, so the trimming boundary has
-            // to be unwrapped on that axis too or a seam-crossing band lands in
-            // a different branch than the range above.
-            let mut uv = build_face_uv(
-                topo,
-                face_id,
-                |p| s.project_point(p),
-                outline,
-                true,
-                true,
-                false,
-            )?;
-            align_torus_pockets(&mut uv, (u_range, v_range), face.inner_wires().len())?;
-            integrate_with_trimming::<_, AREA_ONLY>(
-                s,
-                u_range,
-                v_range,
-                rule,
-                sign,
-                &uv,
-                PatchScale::ANGULAR,
-            )
+            // Check the disk selected by the ordinary trim reader. Its
+            // default grid suffices as a region check when the boundary
+            // integral agrees. Otherwise keep the original fine-grid path.
+            // Compare about the torus's centre: a far reference multiplies
+            // the grid's vector-area error into its volume.
+            if !area_only
+                && rule.requested_refinement().is_none()
+                && torus_green::has_oval_trim(topo, face)
+                && let Some(torus_green::TorusReading { reading, central }) =
+                    torus_green::integrate(topo, face, s, rule, sign)?
+                && let Ok(sampled) = integrate_torus_trim(
+                    false,
+                    topo,
+                    face_id,
+                    s,
+                    IntegrationRule {
+                        reference: s.center(),
+                        ..rule
+                    },
+                    sign,
+                    None,
+                )
+                && reads_sampled_region(&central, &sampled)
+            {
+                rule.record_boundary_reading(reading.flux, reading.fitted);
+                return Ok(reading.contribution);
+            }
+            // The finest level of trim samples the point budget allows, down
+            // to the default reading (see [`torus_trim_samples`]).
+            let mut level = torus_finest_level(topo, face)?;
+            loop {
+                let loops = torus_trim_samples(topo, face, level)?;
+                if level > TRIM_SAMPLES && loops.is_none() {
+                    level /= 2;
+                    continue;
+                }
+                match integrate_torus_trim(
+                    area_only,
+                    topo,
+                    face_id,
+                    s,
+                    rule,
+                    sign,
+                    loops.as_deref(),
+                ) {
+                    Err(error) if level > TRIM_SAMPLES && is_trim_budget_error(&error) => {
+                        level /= 2;
+                    }
+                    result => return result,
+                }
+            }
         }
         FaceSurface::Nurbs(s) => {
             let rule = IntegrationRule {
@@ -1357,18 +1829,31 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
                 ..rule.compatibility()
             };
             let full = (s.domain_u(), s.domain_v());
-            if natural_rectangle::is_complete(topo, face_id, s)? {
-                return integrate_parametric::<_, AREA_ONLY>(
-                    s,
-                    full.0,
-                    full.1,
-                    rule,
-                    sign,
-                    &UvTrim::new(None, &[], &[], true),
-                    PatchScale {
-                        u: knot_axis_patch_scale(s.knots_u(), full.0),
-                        v: knot_axis_patch_scale(s.knots_v(), full.1),
-                    },
+            let declined = || Ok(Accumulator::default().finish(1.0));
+            let boundary_alone = rule.moments == MomentRequest::BoundaryArea;
+            // A complete polar cap has a single rim. Projected alone, it
+            // encloses zero UV area and omits every point towards the pole.
+            if natural_rectangle::is_complete(topo, face_id, s)?
+                || crate::nurbs_cap::is_complete(topo, face_id, s)
+            {
+                if boundary_alone {
+                    return declined();
+                }
+                return by_area_mode!(
+                    area_only,
+                    AREA_ONLY,
+                    integrate_parametric::<_, AREA_ONLY>(
+                        s,
+                        full.0,
+                        full.1,
+                        rule,
+                        sign,
+                        &UvTrim::new(None, &[], &[], true),
+                        PatchScale {
+                            u: knot_axis_patch_scale(s.knots_u(), full.0),
+                            v: knot_axis_patch_scale(s.knots_v(), full.1),
+                        },
+                    )
                 );
             }
             // A face whose outer wire runs exactly along its carrier's four
@@ -1385,138 +1870,865 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
             if natural_rectangle::iso_bounded_is_complete(topo, face_id, s)?
                 || natural_rectangle::periodic_band_is_complete(topo, face_id, s)?
             {
+                if boundary_alone {
+                    return declined();
+                }
                 let spans_u = interior_knots(s.knots_u(), full.0).len() + 1;
-                return integrate_parametric::<_, AREA_ONLY>(
-                    s,
-                    full.0,
-                    full.1,
-                    rule,
-                    sign,
-                    &UvTrim::new(None, &[], &[], true).with_min_u_cells(
-                        spans_u
-                            .saturating_mul(ISO_BOUNDED_U_CELLS_PER_SPAN)
-                            .min(TRIM_SAMPLES),
-                    ),
-                    PatchScale {
-                        u: knot_axis_patch_scale(s.knots_u(), full.0),
-                        v: knot_axis_patch_scale(s.knots_v(), full.1),
-                    },
+                return by_area_mode!(
+                    area_only,
+                    AREA_ONLY,
+                    integrate_parametric::<_, AREA_ONLY>(
+                        s,
+                        full.0,
+                        full.1,
+                        rule,
+                        sign,
+                        &UvTrim::new(None, &[], &[], true).with_min_u_cells(
+                            spans_u
+                                .saturating_mul(ISO_BOUNDED_U_CELLS_PER_SPAN)
+                                .min(TRIM_SAMPLES),
+                        ),
+                        PatchScale {
+                            u: knot_axis_patch_scale(s.knots_u(), full.0),
+                            v: knot_axis_patch_scale(s.knots_v(), full.1),
+                        },
+                    )
                 );
             }
-            let periodic_u = s.is_periodic_u();
-            let periodic_v = s.is_periodic_v();
-            // One seed grid serves every trim projection on this face. The
-            // grid depends only on the surface, so a shared grid returns
-            // exactly what per-point grid searches would — same nearest
-            // node, same Newton seed — bit for bit (see
-            // `project_point_to_surface_with_grid`). The surface outlives
-            // this call by construction (it is borrowed from the topology).
-            let grid = remus_math::nurbs::projection::SurfaceSeedGrid::for_surface(s);
-            // The coarse grid's nine nodes per axis can seed a trim point in
-            // the wrong basin of a many-span carrier, and a misplaced trim
-            // vertex bends the polygon the quadrature is exact for. A point
-            // the coarse seed leaves farther off than any edge plausibly
-            // stands is reseeded from every knot span; the closer foot wins.
-            let span_grid = std::cell::OnceCell::new();
-            let retry = TRIM_PROJECTION_RETRY * control_box_diagonal(s);
+            let closed = closed_carrier(topo, face, s)?;
+            let projector = match &closed {
+                Some(closed) => NurbsTrimProjector::audited(s, closed.stated),
+                None => NurbsTrimProjector::new(s),
+            };
+            let project = nurbs_trim_projection(&projector);
+            // A trim through a pole reaches it at no one `u`: read it at the
+            // pole's `v`, and run the outline along the pole's whole side.
+            let poles = NurbsPoles::new(topo, face, s)?;
             let project = |p: Point3| {
-                use remus_math::nurbs::projection::{
-                    SurfaceSeedGrid, project_point_to_surface_with_grid,
+                let (u, v) = project(p);
+                (u, poles.pole_v(p).unwrap_or(v))
+            };
+            let (((u_range, v_range), mut outline), walked) =
+                nurbs_trimmed_bounds(topo, face_id, s, &project)?;
+            if let Some(outline) = &mut outline {
+                poles.open(outline);
+            }
+            if rule.requested_refinement().is_none() && !rule.ruled_guard && boundary_enabled() {
+                let halfway = std::cell::OnceCell::new();
+                let between = |a: (f64, f64), b: (f64, f64)| {
+                    let projector =
+                        halfway.get_or_init(|| NurbsTrimProjector::audited(s, f64::INFINITY));
+                    let (p, q) = (s.evaluate(a.0, a.1), s.evaluate(b.0, b.1));
+                    nurbs_trim_projection(projector)(p + (q - p) * 0.5)
                 };
-                let mut found = project_point_to_surface_with_grid(s, p, 1e-7, &grid).ok();
-                if found.is_none_or(|proj| proj.distance.is_nan() || proj.distance > retry) {
-                    let fine = span_grid.get_or_init(|| SurfaceSeedGrid::for_surface_spans(s));
-                    if let Ok(reseeded) = project_point_to_surface_with_grid(s, p, 1e-7, fine)
-                        && found.is_none_or(|proj| reseeded.distance < proj.distance)
-                    {
-                        found = Some(reseeded);
+                let sides = outline.as_ref().map_or(&[][..], |outline| &outline.sides);
+                let traces = nurbs_traces(
+                    topo,
+                    (face_id, s),
+                    closed.as_ref(),
+                    &poles,
+                    (&project, &between),
+                    (walked, sides),
+                )?;
+                if let Some(traces) = traces.filter(|_| !projector.audit_failed()) {
+                    let period = closed.as_ref().map_or([None; 2], |closed| closed.period);
+                    let reading = by_area_mode!(
+                        area_only,
+                        AREA_ONLY,
+                        nurbs_green::integrate::<AREA_ONLY>(topo, s, period, &traces, rule, sign)
+                    )?;
+                    if let Some(reading) = reading {
+                        return Ok(reading);
                     }
                 }
-                let (u, v) = found.map_or(
-                    ((full.0.0 + full.0.1) * 0.5, (full.1.0 + full.1.1) * 0.5),
-                    |proj| (proj.u, proj.v),
-                );
-                // A point on the seam of a surface closed in `u` projects to
-                // either image of it. The boundary unwraps from its first
-                // sample, so a loop that starts on the seam's far image
-                // (`u = hi`, a contact edge starting at its seam vertex)
-                // would put the whole face a period past the knot domain,
-                // where the surface clamps. Read the seam as its near image
-                // only in the angular chart that the trim unwrapping uses.
-                // A unit-knot spline's two end images bound its rectangle:
-                // collapsing the far one to zero would cut a wedge from it,
-                // since `unwrap_angle` cannot lift that unit-sized jump.
-                let angular_u = ((full.0.1 - full.0.0) - std::f64::consts::TAU).abs() <= 1e-12;
-                let seam_eps = 1e-9 * (full.0.1 - full.0.0);
-                if periodic_u && angular_u && u >= full.0.1 - seam_eps {
-                    (full.0.0, v)
-                } else {
-                    (u, v)
-                }
-            };
-            // Edges along the carrier's own boundary iso curves (a throated
-            // worm wheel's flank keeps three of its four sides and is cut
-            // along the fourth) are straight in the carrier's rectangle. Laid
-            // down as chords, they add no vertices to the projected outline,
-            // so no `u` break the trimmed rule must integrate a Gauss row on,
-            // and no projection noise either.
-            //
-            // A chord is laid down only when both of its vertices project to
-            // the parameters its side gives them. A vertex on a pole or a
-            // collapsed iso line (`(u v, v)` at `v = 0`) projects anywhere
-            // along it; dense samples keep that to a sliver, a chord to it
-            // would cut the face across.
-            let agree = |p: Point3, (u, v): (f64, f64)| {
-                let (pu, pv) = project(p);
-                (pu - u).abs() <= ISO_EDGE_PARAMETER_TOLERANCE * (full.0.1 - full.0.0).abs()
-                    && (pv - v).abs() <= ISO_EDGE_PARAMETER_TOLERANCE * (full.1.1 - full.1.0).abs()
-            };
-            let mut iso_edges = Vec::new();
-            for iso in natural_rectangle::outer_iso_edges(topo, face_id, s)? {
-                let edge = topo.edge(iso.edge)?;
-                if agree(topo.vertex(edge.start())?.point(), iso.start)
-                    && agree(topo.vertex(edge.end())?.point(), iso.end)
-                {
-                    iso_edges.push(iso.edge);
-                }
             }
-            let prepared = if iso_edges.is_empty() {
-                None
-            } else {
-                Some(crate::util::wire_polygon_curve_sampled_with_junctions(
-                    topo,
-                    face.outer_wire(),
-                    TRIM_SAMPLES,
-                    TRIM_SAMPLES,
-                    &iso_edges,
-                )?)
+            if boundary_alone {
+                return declined();
+            }
+            if let Some(error) = over_budget {
+                return Err(error);
+            }
+            let scale = PatchScale {
+                u: knot_axis_patch_scale(s.knots_u(), full.0),
+                v: knot_axis_patch_scale(s.knots_v(), full.1),
             };
-            let ((u_range, v_range), outline) = face_uv_bounds_with_outline(
+            let lifted = match (&closed, &outline) {
+                (Some(closed), Some(outline)) => {
+                    // Points of a chord are off the carrier by its sagitta, so
+                    // they are no part of the audit; any foot will do that they
+                    // stand square to.
+                    let halfway = std::cell::OnceCell::new();
+                    let between = |a: (f64, f64), b: (f64, f64)| {
+                        let projector =
+                            halfway.get_or_init(|| NurbsTrimProjector::audited(s, f64::INFINITY));
+                        let (p, q) = (s.evaluate(a.0, a.1), s.evaluate(b.0, b.1));
+                        nurbs_trim_projection(projector)(p + (q - p) * 0.5)
+                    };
+                    let face = (face_id, s);
+                    LiftedNurbsTrim::new(topo, face, outline, &project, &between, closed, full)?
+                }
+                _ => None,
+            };
+            if let Some(trim) = lifted.filter(|_| !projector.audit_failed()) {
+                return by_area_mode!(
+                    area_only,
+                    AREA_ONLY,
+                    trim.integrate::<AREA_ONLY>(s, rule, sign, scale)
+                );
+            }
+            let uv = build_face_uv(
                 topo,
                 face_id,
-                &project,
-                periodic_u,
-                periodic_v,
-                full,
-                prepared
-                    .as_ref()
-                    .map(|(points, junctions)| (points.as_slice(), junctions.as_slice())),
+                project,
+                outline,
+                s.is_periodic_u(),
+                false,
+                false,
             )?;
-            let uv = build_face_uv(topo, face_id, project, outline, periodic_u, false, false)?;
-            integrate_with_trimming::<_, AREA_ONLY>(
-                s,
-                u_range,
-                v_range,
-                rule,
-                sign,
-                &uv,
-                PatchScale {
-                    u: knot_axis_patch_scale(s.knots_u(), s.domain_u()),
-                    v: knot_axis_patch_scale(s.knots_v(), s.domain_v()),
-                },
+            by_area_mode!(
+                area_only,
+                AREA_ONLY,
+                integrate_with_trimming::<_, AREA_ONLY>(
+                    s, u_range, v_range, rule, sign, &uv, scale
+                )
             )
         }
     }
+}
+
+/// The poles of a NURBS carrier, and which trim points are read on one.
+///
+/// Scope: a pole here is an end of `v` whose whole row of the net is one
+/// point (a surface of revolution's ends on its axis), on a carrier whose
+/// `u` is not periodic. A periodic `u` keeps its own seam handling, and a
+/// collapsed end of `u` is not read as a pole.
+struct NurbsPoles {
+    /// Each pole, with its `v`.
+    poles: Vec<(Point3, f64)>,
+    /// Distance within which any trim point is read on a pole, and on one
+    /// of `ends`.
+    tight: f64,
+    /// The points the trim sampler lays down for the boundary's ends at a
+    /// pole that state a looser tolerance, each with its pole's index.
+    ends: Vec<(Point3, usize)>,
+    /// The carrier's `u` domain: a chord from pole to pole runs along one
+    /// of its ends.
+    u_domain: (f64, f64),
+}
+
+impl NurbsPoles {
+    /// A row counts as one point when its poles agree within the linear
+    /// tolerance plus the rounding of the net's coordinates (`tight`), so a
+    /// placed or transformed copy keeps its poles wherever it lies. Any trim
+    /// point within `tight` of a pole is read on it.
+    ///
+    /// A boundary edge ending at a vertex that lies (within its own
+    /// tolerance) on a pole may reach the pole only within the larger of
+    /// the vertex's and the edge's stated tolerances. That reach is the
+    /// end's own: the points the sampler lays down there (the vertex, and
+    /// the edge's curve at that end of its trim) are read on the pole when
+    /// they lie within it, and nothing else is, so a loose end moves no
+    /// other corner or sample near either pole.
+    fn new(topo: &Topology, face: &Face, s: &NurbsSurface) -> Result<Self, CheckError> {
+        let net = s.control_points();
+        let size = net
+            .iter()
+            .flatten()
+            .flat_map(|p| p.0)
+            .fold(0.0_f64, |m, c| m.max(c.abs()));
+        let tight = remus_math::tolerance::Tolerance::new().linear + 64.0 * f64::EPSILON * size;
+        let (v0, v1) = s.domain_v();
+        let poles: Vec<(Point3, f64)> = match (net.first(), s.is_periodic_u()) {
+            (Some(row), false) => [(0, v0), (row.len().saturating_sub(1), v1)]
+                .into_iter()
+                .filter_map(|(j, v)| {
+                    let pole = *row.get(j)?;
+                    net.iter()
+                        .all(|r| r.get(j).is_some_and(|&q| (q - pole).length() <= tight))
+                        .then_some((pole, v))
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut ends = Vec::new();
+        if !poles.is_empty() {
+            for &wire in std::iter::once(&face.outer_wire()).chain(face.inner_wires()) {
+                for oriented in topo.wire(wire)?.edges() {
+                    let edge = topo.edge(oriented.edge())?;
+                    let (start, end) = (edge.start(), edge.end());
+                    let (p, q) = (topo.vertex(start)?.point(), topo.vertex(end)?.point());
+                    let trim = edge.strict_domain().ok();
+                    for id in [start, end] {
+                        let vertex = topo.vertex(id)?;
+                        let stated = vertex.tolerance().max(edge.tolerance().unwrap_or(0.0));
+                        for (k, pole) in poles.iter().enumerate() {
+                            if (vertex.point() - pole.0).length() > tight + vertex.tolerance() {
+                                continue;
+                            }
+                            // Match the wire sampler's positional choice. A conic
+                            // can run opposite to the stored vertex order. Only the
+                            // nearer end may claim this vertex's pole allowance.
+                            let curve = trim.map(|(lo, hi)| {
+                                let eval = |t| edge.curve().evaluate_with_endpoints(t, p, q);
+                                let (a, b) = (eval(lo), eval(hi));
+                                let v = vertex.point();
+                                if (a - v).length_squared() > (b - v).length_squared() {
+                                    b
+                                } else {
+                                    a
+                                }
+                            });
+                            for laid in std::iter::once(vertex.point()).chain(curve) {
+                                let off = (laid - pole.0).length();
+                                if off > tight && off <= tight + stated {
+                                    ends.push((laid, k));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            poles,
+            tight,
+            ends,
+            u_domain: s.domain_u(),
+        })
+    }
+
+    /// The `v` of the pole `p` is read on, if any.
+    fn pole_v(&self, p: Point3) -> Option<f64> {
+        let near = |q: Point3| (p - q).length() <= self.tight;
+        self.poles
+            .iter()
+            .find(|q| near(q.0))
+            .or_else(|| {
+                let &(_, k) = self.ends.iter().find(|e| near(e.0))?;
+                self.poles.get(k)
+            })
+            .map(|q| q.1)
+    }
+
+    /// The pole an outline sample was read on (its `v` is the pole's own).
+    fn at(&self, (_, v): (f64, f64)) -> Option<usize> {
+        self.poles.iter().position(|q| q.1.to_bits() == v.to_bits())
+    }
+
+    /// The `u` of a step straight from one pole to the other. Only an edge
+    /// sampled by its ends alone steps so (a curve sampled along its length
+    /// leaves a pole by samples off it): a straight edge, or a chord along
+    /// one of the carrier's `u` sides (`natural_rectangle::outer_iso_edges`
+    /// lays none on a carrier with a collapsed side today). Where both ends
+    /// agree with a side's `u` within the chord tolerance, the step runs
+    /// along that side; otherwise it is read between them.
+    fn chord_u(&self, a: f64, b: f64) -> f64 {
+        let (u0, u1) = self.u_domain;
+        let tolerance = ISO_EDGE_PARAMETER_TOLERANCE * (u1 - u0).abs();
+        [u0, u1]
+            .into_iter()
+            .find(|&side| (a - side).abs() <= tolerance && (b - side).abs() <= tolerance)
+            .unwrap_or(0.5 * (a + b))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.poles.is_empty()
+    }
+
+    /// A loop's projected samples with each pole's side opened, and the poles
+    /// it comes to: `u` runs round each.
+    fn stations(&self, chart: &[(f64, f64)]) -> (Vec<nurbs_green::Station>, Vec<(usize, f64)>) {
+        let mut outline = Outline {
+            points: chart.to_vec(),
+            ..Outline::default()
+        };
+        self.open(&mut outline);
+        if outline.samples.is_empty() {
+            outline.samples = (0..chart.len()).map(Some).collect();
+        }
+        let stations = outline.points.iter().zip(outline.samples);
+        let stations =
+            stations.map(|(&(u, v), sample)| nurbs_green::Station { at: [u, v], sample });
+        let mut met = Vec::new();
+        for pole in chart.iter().filter_map(|&at| self.at(at)) {
+            let pole = (0, self.poles[pole].1);
+            if !met.contains(&pole) {
+                met.push(pole);
+            }
+        }
+        (stations.collect(), met)
+    }
+
+    /// Replace each run of outline samples at one pole with the pole's side,
+    /// from the `u` the outline arrives at to the `u` it leaves by. Projected
+    /// to one `u`, the pole would cut the face's corners off along chords.
+    /// Samples at the two poles are separate runs even when consecutive: a
+    /// step from one pole straight to the other opens both runs to the
+    /// step's own `u` ([`Self::chord_u`]), so the outline keeps the wedge
+    /// between that step and the rest of the trim.
+    fn open(&self, outline: &mut Outline) {
+        let pts = &outline.points;
+        let n = pts.len();
+        let at: Vec<Option<usize>> = pts.iter().map(|&p| self.at(p)).collect();
+        let Some(first) = at.iter().position(Option::is_none) else {
+            return;
+        };
+        if at.iter().all(Option::is_none) {
+            return;
+        }
+        let junction: Vec<bool> = {
+            let mut junction = vec![false; n];
+            for &j in &outline.junctions {
+                if let Some(slot) = junction.get_mut(j) {
+                    *slot = true;
+                }
+            }
+            junction
+        };
+        let mut points = Vec::with_capacity(n + 4);
+        let mut samples = Vec::with_capacity(n + 4);
+        let mut junctions = Vec::with_capacity(outline.junctions.len() + 4);
+        // Walk once round from a sample off every pole, so no run wraps.
+        let mut i = 0;
+        while i < n {
+            let k = (first + i) % n;
+            let Some(pole) = at[k] else {
+                if junction[k] {
+                    junctions.push(points.len());
+                }
+                points.push(pts[k]);
+                samples.push(Some(k));
+                i += 1;
+                continue;
+            };
+            let mut last = i;
+            while last + 1 < n && at[(first + last + 1) % n] == Some(pole) {
+                last += 1;
+            }
+            let (lo, hi) = (k, (first + last) % n);
+            let (before, after) = ((lo + n - 1) % n, (hi + 1) % n);
+            let arrive = match at[before] {
+                None => pts[before].0,
+                Some(_) => self.chord_u(pts[before].0, pts[lo].0),
+            };
+            let leave = match at[after] {
+                None => pts[after].0,
+                Some(_) => self.chord_u(pts[hi].0, pts[after].0),
+            };
+            let v = self.poles[pole].1;
+            // Both ends of the pole's side are corners of the outline.
+            junctions.push(points.len());
+            points.push((arrive, v));
+            if leave.to_bits() != arrive.to_bits() {
+                junctions.push(points.len());
+                points.push((leave, v));
+            }
+            samples.resize(points.len(), None);
+            i = last + 1;
+        }
+        outline.points = points;
+        outline.samples = samples;
+        if !outline.junctions.is_empty() {
+            outline.junctions = junctions;
+        }
+    }
+}
+
+#[cfg(test)]
+mod pole_outline_tests {
+    //! The outline a trim through a carrier's poles is read along.
+    #![allow(clippy::unwrap_used, clippy::float_cmp)]
+
+    use super::{NurbsPoles, Outline};
+    use remus_math::vec::Point3;
+
+    /// Poles at `v = ∓1` of a carrier over `u ∈ [0, 1]`.
+    fn poles() -> NurbsPoles {
+        NurbsPoles {
+            poles: vec![
+                (Point3::new(0., 0., -4.), -1.),
+                (Point3::new(0., 0., 4.), 1.),
+            ],
+            tight: 1e-7,
+            ends: Vec::new(),
+            u_domain: (0., 1.),
+        }
+    }
+
+    fn area(points: &[(f64, f64)]) -> f64 {
+        let n = points.len();
+        0.5 * (0..n)
+            .map(|k| {
+                let (a, b) = (points[k], points[(k + 1) % n]);
+                a.0 * b.1 - b.0 * a.1
+            })
+            .sum::<f64>()
+    }
+
+    /// The lune `[0, 1] × [−1, 1]` less the notch `[0, w] × [a, b]` cut from
+    /// its `u = 0` side, sampled along that side and round the notch, its
+    /// `u = 1` side one chord from the upper pole to the lower: each pole is
+    /// one sample, read near that side's `u`. Together the two pole samples
+    /// are no one run: each opens to its own `u` on the chord's side, and
+    /// the wedge between the notch and that side is kept.
+    #[test]
+    fn a_chord_from_pole_to_pole_keeps_its_wedge() {
+        let (w, a, b) = (0.4, -0.3, 0.5);
+        // The lower pole starts the `u = 0` side, read off the chord.
+        let mut points = vec![(1. - 2e-7, -1.)];
+        let mut junctions = vec![0];
+        // Up that side, round the notch, and on up to the upper pole: the
+        // samples of each edge from its start, short of its end.
+        for (from, to) in [
+            ((0., -1. + 1. / 16.), (0., a)),
+            ((0., a), (w, a)),
+            ((w, a), (w, b)),
+            ((w, b), (0., b)),
+            ((0., b), (0., 1.)),
+        ] {
+            if from.1 != -1. + 1. / 16. {
+                junctions.push(points.len());
+            }
+            for k in 0..16 {
+                let s = f64::from(k) / 16.;
+                points.push((from.0 + (to.0 - from.0) * s, from.1 + (to.1 - from.1) * s));
+            }
+        }
+        // The upper pole starts the chord, read near its side.
+        junctions.push(points.len());
+        points.push((1. - 3e-7, 1.));
+        let mut outline = Outline {
+            points,
+            junctions,
+            sides: Vec::new(),
+            samples: Vec::new(),
+        };
+        poles().open(&mut outline);
+        let expected = 2. - w * (b - a);
+        let got = area(&outline.points).abs();
+        assert!((got - expected).abs() < 1e-12, "{got} vs {expected}");
+        // Both ends of each pole's side are corners of the outline.
+        for corner in [(0., -1.), (1., -1.), (1., 1.), (0., 1.)] {
+            let at = outline.points.iter().position(|&p| p == corner).unwrap();
+            assert!(outline.junctions.contains(&at), "{corner:?}");
+        }
+        assert!(outline.junctions.iter().all(|&j| j < outline.points.len()));
+    }
+
+    /// A run of samples at one pole, read at whatever `u` (a trim passing
+    /// within reach of it), opens from the `u` it arrives at to the `u` it
+    /// leaves by; an outline off every pole, or all on them, is kept.
+    #[test]
+    fn a_pole_run_opens_between_its_neighbours() {
+        let mut outline = Outline {
+            points: vec![
+                (0.2, 0.),
+                (0.9, 1.),
+                (0.4, 1.),
+                (0.7, 1.),
+                (0.8, 0.),
+                (0.5, -0.5),
+            ],
+            junctions: Vec::new(),
+            sides: Vec::new(),
+            samples: Vec::new(),
+        };
+        poles().open(&mut outline);
+        assert_eq!(
+            outline.points,
+            [(0.2, 0.), (0.2, 1.), (0.8, 1.), (0.8, 0.), (0.5, -0.5)]
+        );
+        assert!(outline.junctions.is_empty());
+        for points in [
+            vec![(0.2, 0.), (0.8, 0.5), (0.5, 0.9)],
+            vec![(0.2, 1.), (0.8, -1.)],
+        ] {
+            let mut outline = Outline {
+                points: points.clone(),
+                junctions: vec![0],
+                sides: Vec::new(),
+                samples: Vec::new(),
+            };
+            poles().open(&mut outline);
+            assert_eq!(outline.points, points);
+            assert_eq!(outline.junctions, [0]);
+        }
+    }
+
+    /// A step between the poles away from both sides of `u` (no chord the
+    /// sampler lays down) is read at the middle of its ends.
+    #[test]
+    fn a_step_off_the_sides_is_read_between_its_ends() {
+        let mut outline = Outline {
+            points: vec![(0., 0.), (0.4, 1.), (0.6, -1.), (1., 0.)],
+            junctions: Vec::new(),
+            sides: Vec::new(),
+            samples: Vec::new(),
+        };
+        poles().open(&mut outline);
+        assert_eq!(
+            outline.points,
+            [
+                (0., 0.),
+                (0., 1.),
+                (0.5, 1.),
+                (0.5, -1.),
+                (1., -1.),
+                (1., 0.)
+            ]
+        );
+    }
+}
+
+/// The legacy trim chart and window used by the seam certificate. The
+/// lifted ruled-face integration shares this chart's outline sampling and
+/// projection, then lifts the samples by the native knot period.
+fn nurbs_trimmed_reading(
+    topo: &Topology,
+    face_id: FaceId,
+    s: &NurbsSurface,
+    projector: &NurbsTrimProjector<'_>,
+) -> Result<(UvBounds, FaceUv), CheckError> {
+    let project = nurbs_trim_projection(projector);
+    let ((bounds, outline), _) = nurbs_trimmed_bounds(topo, face_id, s, &project)?;
+    let uv = build_face_uv(
+        topo,
+        face_id,
+        project,
+        outline,
+        s.is_periodic_u(),
+        false,
+        false,
+    )?;
+    Ok((bounds, uv))
+}
+
+fn nurbs_trim_projection<'a>(
+    projector: &'a NurbsTrimProjector<'_>,
+) -> impl Fn(Point3) -> (f64, f64) + 'a {
+    let s = projector.surface;
+    let ((u0, u1), (v0, v1)) = (s.domain_u(), s.domain_v());
+    let period = u1 - u0;
+    let angular_u = s.is_periodic_u() && (period - std::f64::consts::TAU).abs() <= 1e-12;
+    let seam_threshold = u1 - 1e-9 * period;
+    move |p| {
+        let (u, v) = projector
+            .project(p)
+            .map_or(((u0 + u1) * 0.5, (v0 + v1) * 0.5), |proj| (proj.u, proj.v));
+        // Preserve the legacy angular chart's canonical seam image. The
+        // lifted rule treats either endpoint as an image of the same parameter.
+        if angular_u && u >= seam_threshold {
+            (u0, v)
+        } else {
+            (u, v)
+        }
+    }
+}
+
+/// A NURBS face's loops as they lie on its carrier, for the boundary integral
+/// (`nurbs_green`): the outer one as `walked` sampled it, with the samples that
+/// start an edge along a side of the domain, then the holes. `None` where one
+/// cannot be told.
+#[allow(clippy::type_complexity)]
+fn nurbs_traces(
+    topo: &Topology,
+    (face, s): (FaceId, &NurbsSurface),
+    closed: Option<&periodic_nurbs_trim::ClosedCarrier>,
+    poles: &NurbsPoles,
+    (project, between): (
+        &dyn Fn(Point3) -> (f64, f64),
+        &dyn Fn((f64, f64), (f64, f64)) -> (f64, f64),
+    ),
+    (outer, sides): ((Vec<Point3>, crate::util::WalkRecord), &[usize]),
+) -> Result<Option<Vec<nurbs_green::Trace>>, CheckError> {
+    let mut walks = vec![outer];
+    for &wire in topo.face(face)?.inner_wires() {
+        walks.push(crate::util::wire_polygon_curve_walked(
+            topo,
+            wire,
+            TRIM_SAMPLES,
+            TRIM_SAMPLES,
+            &[],
+        )?);
+    }
+    if walks.iter().any(|(points, _)| points.len() < 3) || closed.is_some() && !poles.is_empty() {
+        return Ok(None);
+    }
+    let charts: Vec<Vec<(f64, f64)>> = walks
+        .iter()
+        .map(|(points, _)| points.iter().map(|&p| project(p)).collect())
+        .collect();
+    let of_wire = |wire: usize| if wire == 0 { sides } else { &[] };
+    let laid = if let Some(closed) = closed {
+        let samples: Vec<_> = charts
+            .iter()
+            .zip(&walks)
+            .enumerate()
+            .map(|(i, (chart, (_, record)))| {
+                (chart.as_slice(), record.junctions.as_slice(), of_wire(i))
+            })
+            .collect();
+        periodic_nurbs_trim::lifted_stations(s, closed, project, between, &samples)
+    } else {
+        Some(charts.iter().map(|chart| poles.stations(chart)).collect())
+    };
+    let Some(laid) = laid else {
+        return Ok(None);
+    };
+    let traces = laid.into_iter().zip(walks).enumerate();
+    Ok(Some(
+        traces
+            .map(
+                |(i, ((stations, poles), (points, record)))| nurbs_green::Trace {
+                    stations,
+                    junctions: record.junctions,
+                    edges: record.edges,
+                    sides: of_wire(i).to_vec(),
+                    samples: points.len(),
+                    poles,
+                },
+            )
+            .collect(),
+    ))
+}
+
+fn nurbs_trimmed_bounds(
+    topo: &Topology,
+    face_id: FaceId,
+    s: &NurbsSurface,
+    project: &dyn Fn(Point3) -> (f64, f64),
+) -> Result<(BoundsAndOutline, (Vec<Point3>, crate::util::WalkRecord)), CheckError> {
+    let face = topo.face(face_id)?;
+    let full = (s.domain_u(), s.domain_v());
+    // Edges along the carrier's own boundary iso curves (a throated
+    // worm wheel's flank keeps three of its four sides and is cut
+    // along the fourth) are straight in the carrier's rectangle. Laid
+    // down as chords, they add no vertices to the projected outline,
+    // so no `u` break the trimmed rule must integrate a Gauss row on,
+    // and no projection noise either.
+    //
+    // A chord is laid down only when both of its vertices project to
+    // the parameters its side gives them. A vertex on a pole or a
+    // collapsed iso line (`(u v, v)` at `v = 0`) projects anywhere
+    // along it; dense samples keep that to a sliver, a chord to it
+    // would cut the face across.
+    let agree = |p: Point3, (u, v): (f64, f64)| {
+        let (pu, pv) = project(p);
+        (pu - u).abs() <= ISO_EDGE_PARAMETER_TOLERANCE * (full.0.1 - full.0.0).abs()
+            && (pv - v).abs() <= ISO_EDGE_PARAMETER_TOLERANCE * (full.1.1 - full.1.0).abs()
+    };
+    let mut iso_edges = Vec::new();
+    for iso in natural_rectangle::outer_iso_edges(topo, face_id, s)? {
+        let edge = topo.edge(iso.edge)?;
+        if agree(topo.vertex(edge.start())?.point(), iso.start)
+            && agree(topo.vertex(edge.end())?.point(), iso.end)
+        {
+            iso_edges.push(iso.edge);
+        }
+    }
+    let (points, record) = crate::util::wire_polygon_curve_walked(
+        topo,
+        face.outer_wire(),
+        TRIM_SAMPLES,
+        TRIM_SAMPLES,
+        &iso_edges,
+    )?;
+    let (bounds, mut outline) = face_uv_bounds_with_outline(
+        topo,
+        face_id,
+        project,
+        s.is_periodic_u(),
+        s.is_periodic_v(),
+        full,
+        Some((points.as_slice(), record.junctions.as_slice())),
+        None,
+    )?;
+    if let Some(outline) = &mut outline {
+        let edges = topo.wire(face.outer_wire())?.edges();
+        outline.sides = edges
+            .iter()
+            .zip(&outline.junctions)
+            .filter(|(used, _)| iso_edges.contains(&used.edge()))
+            .map(|(_, &start)| start)
+            .collect();
+    }
+    Ok(((bounds, outline), (points, record)))
+}
+
+/// Projection of a NURBS trim sample into the native knot domain, shared
+/// by the seam certificate and both integration paths.
+struct NurbsTrimProjector<'a> {
+    surface: &'a NurbsSurface,
+    /// One seed grid serves every trim projection on this face. The grid
+    /// depends only on the surface, so a shared grid returns exactly what
+    /// per-point grid searches would — same nearest node, same Newton seed —
+    /// bit for bit (see `project_point_to_surface_with_grid`).
+    grid: remus_math::nurbs::projection::SurfaceSeedGrid,
+    /// The coarse grid's nine nodes per axis can seed a trim point in the
+    /// wrong basin of a many-span carrier, and a misplaced trim vertex bends
+    /// the polygon the quadrature is exact for. A point the coarse seed
+    /// leaves farther off than any edge plausibly stands is reseeded from
+    /// every knot span; the closer foot wins.
+    span_grid: std::cell::OnceCell<remus_math::nurbs::projection::SurfaceSeedGrid>,
+    retry: f64,
+    /// The face's stated tolerance and whether a sample lacked a foot
+    /// inside its reach. The seam certificate and lifted rule use this audit.
+    audit: Option<(f64, std::cell::Cell<bool>)>,
+    /// Points inside the knot spans, where an audited projection that misses
+    /// its sample starts again.
+    inside: std::cell::OnceCell<periodic_nurbs_trim::InsideSpans>,
+}
+
+impl<'a> NurbsTrimProjector<'a> {
+    fn new(surface: &'a NurbsSurface) -> Self {
+        Self {
+            surface,
+            grid: remus_math::nurbs::projection::SurfaceSeedGrid::for_surface(surface),
+            span_grid: std::cell::OnceCell::new(),
+            retry: TRIM_PROJECTION_RETRY * control_box_diagonal(surface),
+            audit: None,
+            inside: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The rule's projector, auditing every foot against the seam reach
+    /// [`seam_reach`] of a boundary stating `stated`.
+    fn audited(surface: &'a NurbsSurface, stated: f64) -> Self {
+        Self {
+            audit: Some((stated, std::cell::Cell::new(false))),
+            ..Self::new(surface)
+        }
+    }
+
+    /// Whether the audit saw a foot outside its sample's reach.
+    fn audit_failed(&self) -> bool {
+        self.audit.as_ref().is_some_and(|(_, far)| far.get())
+    }
+
+    /// The foot the trimmed rule reads for `p`, or `None` when no
+    /// projection converged (the rule then reads the domain's centre).
+    fn project(&self, p: Point3) -> Option<remus_math::nurbs::projection::SurfaceProjection> {
+        use remus_math::nurbs::projection::{
+            SurfaceProjection, SurfaceSeedGrid, project_point_to_surface_seeded,
+            project_point_to_surface_with_grid,
+        };
+        let s = self.surface;
+        let mut found = project_point_to_surface_with_grid(s, p, 1e-7, &self.grid).ok();
+        if found.is_none_or(|proj| proj.distance.is_nan() || proj.distance > self.retry) {
+            let fine = self
+                .span_grid
+                .get_or_init(|| SurfaceSeedGrid::for_surface_spans(s));
+            if let Ok(reseeded) = project_point_to_surface_with_grid(s, p, 1e-7, fine)
+                && found.is_none_or(|proj| reseeded.distance < proj.distance)
+            {
+                found = Some(reseeded);
+            }
+        }
+        crate::perf::bump_nurbs_trim_projection();
+        if let Some((stated, far)) = &self.audit {
+            let reach = seam_reach(p, *stated);
+            // A NaN distance is no foot either.
+            let missed = |foot: Option<SurfaceProjection>| {
+                foot.is_none_or(|foot| foot.distance.is_nan() || foot.distance > reach)
+            };
+            // Within the stated reach, a point the sample does not stand
+            // square to is where the search came to rest, not a foot: beside
+            // a pole, the pole itself.
+            let astray = |foot: Option<SurfaceProjection>| {
+                foot.is_some_and(|foot| {
+                    let gap = p - foot.point;
+                    foot.distance > seam_reach(p, 0.0)
+                        && s.normal(foot.u, foot.v)
+                            .is_ok_and(|n| gap.cross(n).length() > 0.1 * gap.length())
+                })
+            };
+            // Off the carrier by more than rounding, a foot may also stand on
+            // another sheet of it, nearer to it than the stated reach.
+            if found.is_none_or(|foot| foot.distance.is_nan() || foot.distance > seam_reach(p, 0.0))
+            {
+                let inside = self
+                    .inside
+                    .get_or_init(|| periodic_nurbs_trim::InsideSpans::new(s));
+                let nearest = inside
+                    .seeds(s, p)
+                    .into_iter()
+                    .filter_map(|seed| project_point_to_surface_seeded(s, p, 1e-7, seed).ok())
+                    .filter(|&foot| !missed(Some(foot)) && !astray(Some(foot)))
+                    .min_by(|a, b| a.distance.total_cmp(&b.distance));
+                let poor = missed(found) || astray(found);
+                let nearer = |foot: SurfaceProjection| {
+                    poor || found
+                        .is_none_or(|old| foot.distance + seam_reach(p, 0.0) < old.distance)
+                };
+                if let Some(foot) = nearest.filter(|&foot| nearer(foot)) {
+                    found = Some(foot);
+                } else if missed(found) {
+                    far.set(true);
+                }
+            }
+            found = found.map(|foot| self.sharpened(p, foot));
+        }
+        found
+    }
+
+    /// `foot` taken down to rounding. The projection stops within its linear
+    /// tolerance of the sample, and which side of that it stops on follows the
+    /// order the samples come in, so one boundary stored two ways would read
+    /// differently. A foot that moves over the seam stays as it was. One that
+    /// ends a rounding short of a side of the domain is put on it, where the
+    /// carrier passes as near the sample: a side read with a rounding's dents
+    /// would break the integral at each of them.
+    fn sharpened(
+        &self,
+        p: Point3,
+        foot: remus_math::nurbs::projection::SurfaceProjection,
+    ) -> remus_math::nurbs::projection::SurfaceProjection {
+        use remus_math::nurbs::projection::project_point_to_surface_seeded;
+        let s = self.surface;
+        let magnitude = p.x().abs().max(p.y().abs()).max(p.z().abs());
+        let rounding = 8.0 * f64::EPSILON * magnitude.max(self.retry / TRIM_PROJECTION_RETRY);
+        let beside = |from: f64, to: f64, (lo, hi): (f64, f64)| (to - from).abs() < 0.5 * (hi - lo);
+        let finer = project_point_to_surface_seeded(s, p, rounding, (foot.u, foot.v))
+            .ok()
+            .filter(|finer| {
+                finer.distance <= foot.distance
+                    && beside(foot.u, finer.u, s.domain_u())
+                    && beside(foot.v, finer.v, s.domain_v())
+            })
+            .unwrap_or(foot);
+        let side = |at: f64, (lo, hi): (f64, f64)| {
+            let near = 16.0 * f64::EPSILON * lo.abs().max(hi.abs()).max(hi - lo);
+            let ends = [lo, hi].into_iter().find(|end| (at - end).abs() <= near);
+            ends.unwrap_or(at)
+        };
+        let (u, v) = (side(finer.u, s.domain_u()), side(finer.v, s.domain_v()));
+        if (u, v) == (finer.u, finer.v) {
+            return finer;
+        }
+        let point = s.evaluate(u, v);
+        let distance = (point - p).length();
+        if distance <= finer.distance + rounding {
+            remus_math::nurbs::projection::SurfaceProjection {
+                u,
+                v,
+                point,
+                distance,
+            }
+        } else {
+            finer
+        }
+    }
+}
+
+/// How far a boundary sample `p` may lie from its foot on the carrier, or
+/// from the carrier's seam ruling to count as on it, under the tolerance
+/// contract: the projection's own linear tolerance, plus `stated`, the
+/// largest tolerance the face's edges and vertices state (an edge lies on its
+/// face within it), plus 64 roundings of the sample's largest coordinate (so
+/// a part far from the origin widens it as its coordinates lose digits).
+fn seam_reach(p: Point3, stated: f64) -> f64 {
+    let magnitude = p.x().abs().max(p.y().abs()).max(p.z().abs());
+    remus_math::tolerance::Tolerance::new().linear + stated + 64.0 * f64::EPSILON * magnitude
 }
 
 /// Fraction of a NURBS carrier's control-box diagonal past which a trim
@@ -1554,6 +2766,12 @@ struct Outline {
     /// edge junctions); empty when the samples came without them, which
     /// makes every point a junction (RFC 0011 §3.1).
     junctions: Vec<usize>,
+    /// Those of them whose edge runs along a side of a spline carrier and was
+    /// laid down as one chord.
+    sides: Vec<usize>,
+    /// The sample each point is, where some were laid down at a pole in place
+    /// of samples ([`NurbsPoles::open`]); empty while every point is its own.
+    samples: Vec<Option<usize>>,
 }
 
 /// Samples taken along each boundary edge when measuring a face's own extent.
@@ -1593,26 +2811,651 @@ const TRIM_SAMPLES: usize = 128;
 /// placing a hard upper bound on the superlinear portion of the work.
 const MAX_TRIM_POINTS: usize = 4096;
 
-fn check_trim_point_budget(topo: &Topology, face: &Face) -> Result<(), CheckError> {
+/// Most of them on a NURBS face read on its own boundary (`nurbs_green`), where
+/// each costs a projection and nothing is searched for each pair.
+const MAX_FOLLOWED_POINTS: usize = 1 << 16;
+
+/// Most samples a closed spline loop of a torus face is outlined with.
+const TORUS_LOOP_LIMIT: usize = 8 * TRIM_SAMPLES;
+
+/// The finest closed samples a trim loop of a torus face is read with.
+///
+/// A plane section of a ring torus is one closed spline. Where the plane
+/// passes just outside the inner equator it pinches to a waist a fraction
+/// of the tube wide, and in the `(u, v)` chart the loop runs out to two
+/// sharp tips facing each other across the `v` seam, which 128 even chords
+/// cut short. The fit places its spans by the section's turning, so a loop
+/// that is one closed spline takes two samples for each of its spans, in
+/// powers of two (keeping the default samples), between [`TRIM_SAMPLES`]
+/// and [`TORUS_LOOP_LIMIT`]; every other loop takes [`TRIM_SAMPLES`].
+///
+/// This reads the loop's own edge and nothing else, so every face the loop
+/// bounds asks for the same samples: the disc a section cuts from the tube
+/// and the face that has the section as a hole.
+fn torus_loop_samples(
+    topo: &Topology,
+    wire: remus_topology::wire::WireId,
+) -> Result<usize, CheckError> {
+    if let [oriented] = topo.wire(wire)?.edges() {
+        let edge = topo.edge(oriented.edge())?;
+        if let EdgeCurve::NurbsCurve(curve) = edge.curve()
+            && edge.is_closed()
+        {
+            let spans = curve.control_points().len().saturating_sub(curve.degree());
+            return Ok(TRIM_SAMPLES.max(
+                spans
+                    .next_power_of_two()
+                    .saturating_mul(2)
+                    .min(TORUS_LOOP_LIMIT),
+            ));
+        }
+    }
+    Ok(TRIM_SAMPLES)
+}
+
+/// The finest level [`torus_trim_samples`] can give `face`: the most
+/// samples [`torus_loop_samples`] asks for on any of its loops, and
+/// [`TRIM_SAMPLES`] on a face that is not a torus.
+fn torus_finest_level(topo: &Topology, face: &Face) -> Result<usize, CheckError> {
+    let mut level = TRIM_SAMPLES;
+    if matches!(face.surface(), FaceSurface::Torus(_)) {
+        for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+            level = level.max(torus_loop_samples(topo, wire)?);
+        }
+    }
+    Ok(level)
+}
+
+/// The closed samples of each trim loop of a torus face read at `level`:
+/// each loop's [`torus_loop_samples`], at most `level`. `None` keeps
+/// [`TRIM_SAMPLES`] everywhere: on a face that is not a torus, when no loop
+/// takes more at this level, or when the extra points do not fit the
+/// allowance [`check_trim_point_budget`] leaves after the default outlines.
+///
+/// A face reads every loop at one level. The torus arm of the integrator
+/// starts at [`torus_finest_level`] and halves the level while the extra
+/// points do not fit, or the trim passes [`MAX_TRIM_POINTS`] once its
+/// pockets are clipped into the chart's window ([`align_torus_pockets`]
+/// adds a point where a pocket crosses the window's edge). At
+/// [`TRIM_SAMPLES`] the default sampling fits whenever it did before.
+/// Only a point-budget error triggers another attempt at a coarser level.
+///
+/// What is and is not shown. A loop's finest samples depend on its own edge
+/// alone, so two faces that both read a loop at its finest read it alike,
+/// in one solid or in two. A face that reads below a loop's finest level
+/// (one with several refined loops: two waist sections of a `6 / 2` torus
+/// whose outer wire is sixteen seam circles fit the allowance exactly, and
+/// their clipped images pass the budget) reads that loop more coarsely than
+/// the disc the loop bounds does, and the two readings differ by the
+/// coarser level's sampling error: about `1e-3` of volume per waist at 512
+/// samples against 1024 there, `1.6e-2` at 128. Nothing here reads the other
+/// face, since the reading must depend on the face alone (the face cache
+/// keys on its content), so that two faces sharing a loop read it at the
+/// same level is not checked, whether they lie in one solid or in separate
+/// solids.
+fn torus_trim_samples(
+    topo: &Topology,
+    face: &Face,
+    level: usize,
+) -> Result<Option<Vec<(remus_topology::wire::WireId, usize)>>, CheckError> {
+    if !matches!(face.surface(), FaceSurface::Torus(_)) {
+        return Ok(None);
+    }
+    let mut samples = Vec::with_capacity(1 + face.inner_wires().len());
+    let mut extra = 0_usize;
+    for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+        let n = torus_loop_samples(topo, wire)?.min(level.max(TRIM_SAMPLES));
+        extra = extra.saturating_add(n - TRIM_SAMPLES);
+        samples.push((wire, n));
+    }
+    Ok((extra > 0 && extra <= check_trim_point_budget(topo, face)?).then_some(samples))
+}
+
+/// The closed samples `loops` gives `wire`, [`TRIM_SAMPLES`] when it names
+/// none.
+fn trim_loop_samples(
+    loops: Option<&[(remus_topology::wire::WireId, usize)]>,
+    wire: remus_topology::wire::WireId,
+) -> usize {
+    loops
+        .and_then(|loops| loops.iter().find(|(w, _)| *w == wire))
+        .map_or(TRIM_SAMPLES, |&(_, n)| n)
+}
+
+/// The refusal of a face whose trim passes [`MAX_TRIM_POINTS`].
+fn trim_budget_error() -> CheckError {
+    CheckError::IntegrationFailed(format!(
+        "face trim exceeds the {MAX_TRIM_POINTS}-point integration budget"
+    ))
+}
+
+/// Whether `error` is [`trim_budget_error`].
+fn is_trim_budget_error(error: &CheckError) -> bool {
+    matches!(
+        (error, trim_budget_error()),
+        (CheckError::IntegrationFailed(found), CheckError::IntegrationFailed(budget))
+            if *found == budget
+    )
+}
+
+/// How many points the default outlines of a face's wires take.
+fn trim_points(topo: &Topology, face: &Face) -> Result<usize, CheckError> {
+    let mut points = 0_usize;
+    for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+        for oriented in topo.wire(wire)?.edges() {
+            let line = matches!(topo.edge(oriented.edge())?.curve(), EdgeCurve::Line);
+            points = points.saturating_add(if line { 1 } else { TRIM_SAMPLES });
+        }
+    }
+    Ok(points)
+}
+
+/// Return the remaining allowance after charging the default outlines.
+fn check_trim_point_budget(topo: &Topology, face: &Face) -> Result<usize, CheckError> {
+    trim_point_budget(topo, face, false)
+}
+
+fn trim_point_budget(
+    topo: &Topology,
+    face: &Face,
+    cylinder_guard: bool,
+) -> Result<usize, CheckError> {
     let mut trim_points = 0_usize;
     for wire_id in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
         let wire = topo.wire(wire_id)?;
         for oriented_edge in wire.edges() {
             let edge = topo.edge(oriented_edge.edge())?;
-            let samples = if matches!(edge.curve(), EdgeCurve::Line) {
+            let samples = if cylinder_guard {
+                crate::util::cylinder_guard_samples(edge, TRIM_SAMPLES)
+            } else if matches!(edge.curve(), EdgeCurve::Line) {
                 1
             } else {
                 TRIM_SAMPLES
             };
             trim_points = trim_points.saturating_add(samples);
             if trim_points > MAX_TRIM_POINTS {
-                return Err(CheckError::IntegrationFailed(format!(
-                    "face trim exceeds the {MAX_TRIM_POINTS}-point integration budget"
-                )));
+                return Err(trim_budget_error());
             }
         }
     }
-    Ok(())
+    Ok(MAX_TRIM_POINTS - trim_points)
+}
+
+/// The sphere in the polar frame its sampled trim is read in: about the axis
+/// of a great circle of the outer wire, `None` for the stored frame.
+fn sphere_polar_frame(
+    topo: &Topology,
+    face: &Face,
+    s: &remus_math::surfaces::SphericalSurface,
+) -> Result<Option<remus_math::surfaces::SphericalSurface>, CheckError> {
+    let mut framed = None;
+    for oriented in topo.wire(face.outer_wire())?.edges() {
+        let (center, axis, radius) = match topo.edge(oriented.edge())?.curve() {
+            EdgeCurve::Circle(c) => (c.center(), c.normal(), c.radius()),
+            EdgeCurve::Ellipse(c)
+                if (c.semi_major() - c.semi_minor()).abs() <= s.radius() * 1e-10 =>
+            {
+                (c.center(), c.normal(), c.semi_major())
+            }
+            _ => continue,
+        };
+        if (center - s.center()).length() <= s.radius() * 1e-10
+            && (radius - s.radius()).abs() <= s.radius() * 1e-10
+        {
+            framed = Some(remus_math::surfaces::SphericalSurface::with_axis(
+                s.center(),
+                s.radius(),
+                axis,
+            )?);
+            break;
+        }
+    }
+    if framed.is_none()
+        && topo.wire(face.outer_wire())?.edges().iter().all(|oe| {
+            topo.edge(oe.edge())
+                .is_ok_and(|edge| matches!(edge.curve(), EdgeCurve::Line))
+        })
+    {
+        let mut points = Vec::new();
+        for oe in topo.wire(face.outer_wire())?.edges() {
+            let edge = topo.edge(oe.edge())?;
+            points.push(topo.vertex(oe.oriented_start(edge))?.point() - s.center());
+        }
+        let mut axis = Vec3::new(0.0, 0.0, 0.0);
+        for i in 0..points.len() {
+            axis += points[i].cross(points[(i + 1) % points.len()]);
+        }
+        if let Ok(axis) = axis.normalize()
+            && points.iter().all(|p| p.dot(axis).abs() < s.radius() * 1e-9)
+        {
+            framed = Some(remus_math::surfaces::SphericalSurface::with_axis(
+                s.center(),
+                s.radius(),
+                axis,
+            )?);
+        }
+    }
+    Ok(framed)
+}
+
+/// Integrate a sphere face over its sampled trim in `s`'s polar frame.
+/// `samples` replaces the outline read from the face's own edges.
+fn integrate_sphere_trim(
+    area_only: bool,
+    topo: &Topology,
+    face_id: FaceId,
+    s: &remus_math::surfaces::SphericalSurface,
+    rule: IntegrationRule<'_>,
+    sign: f64,
+    samples: Option<&sphere_latitude::PartitionSamples>,
+) -> Result<FaceContribution, CheckError> {
+    let full = (
+        (0.0, std::f64::consts::TAU),
+        (-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2),
+    );
+    let ((u_range, v_range), outline) = face_uv_bounds_with_outline(
+        topo,
+        face_id,
+        &|p| s.project_point(p),
+        true,
+        false,
+        full,
+        samples.map(|samples| (samples.outer.as_slice(), samples.outer_junctions.as_slice())),
+        None,
+    )?;
+    let (mut uv, align_polar_pockets) = build_face_uv_with_holes(
+        topo,
+        face_id,
+        &|p| s.project_point(p),
+        outline,
+        true,
+        false,
+        WrappingHoles::Polar,
+        samples.map(|samples| samples.holes.as_slice()),
+        None,
+    )?;
+    let winding = uv.boundary.u_winding();
+    let (lo, hi) = uv.boundary.v_extent();
+    if winding.abs() >= std::f64::consts::TAU - WRAP_EPS && hi - lo > 1e-9 {
+        let u_bounds = uv.boundary.close_to_pole(winding, false)?;
+        // The window starts at the outline's own cut. A pocket lies in it
+        // only once moved there, wherever its samples were unwrapped.
+        uv.u_periodic = !uv.pockets.is_empty();
+        uv.align_pockets_u(u_bounds);
+        return by_area_mode!(
+            area_only,
+            AREA_ONLY,
+            integrate_parametric::<_, AREA_ONLY>(
+                s,
+                u_bounds,
+                full.1,
+                rule,
+                sign,
+                &UvTrim::boundary_of(&uv),
+                PatchScale::ANGULAR,
+            )
+        );
+    }
+    if winding.abs() >= std::f64::consts::TAU - WRAP_EPS && align_polar_pockets {
+        let u_min = uv
+            .boundary
+            .points
+            .iter()
+            .map(|p| p.x())
+            .fold(f64::INFINITY, f64::min);
+        uv.align_pockets_u((u_min, u_min + std::f64::consts::TAU));
+    }
+    by_area_mode!(
+        area_only,
+        AREA_ONLY,
+        integrate_with_trimming::<_, AREA_ONLY>(
+            s,
+            u_range,
+            v_range,
+            rule,
+            sign,
+            &uv,
+            PatchScale::ANGULAR,
+        )
+    )
+}
+
+/// The sphere face's reading on its own boundary when it qualifies (see
+/// `sphere_green`). Explicit refinement requests keep the quadrature they
+/// ask for.
+fn sphere_boundary_reading(
+    topo: &Topology,
+    face_id: FaceId,
+    s: &remus_math::surfaces::SphericalSurface,
+    rule: IntegrationRule<'_>,
+    sampled: bool,
+) -> Result<Option<FaceContribution>, CheckError> {
+    if rule.requested_refinement().is_some() {
+        return Ok(None);
+    }
+    let face = topo.face(face_id)?;
+    let sign = if face.is_reversed() { -1.0 } else { 1.0 };
+    let framed = sphere_polar_frame(topo, face, s)?;
+    let frame = framed.as_ref().unwrap_or(s);
+    Ok(
+        sphere_green::integrate(topo, face_id, s, frame, rule, sign, sampled).map(|reading| {
+            rule.record_boundary_reading(reading.flux, reading.fitted);
+            reading.contribution
+        }),
+    )
+}
+
+/// Whether `wire`, projected onto `torus`, winds a whole period of either
+/// angle.
+fn torus_wire_winds_a_period(
+    topo: &Topology,
+    torus: &remus_math::surfaces::ToroidalSurface,
+    wire: remus_topology::wire::WireId,
+) -> Result<bool, CheckError> {
+    use std::f64::consts::{PI, TAU};
+    let points = crate::util::wire_polygon_curve_sampled(topo, wire, TRIM_SAMPLES, TRIM_SAMPLES)?;
+    let Some(&first) = points.first() else {
+        return Ok(false);
+    };
+    let uv: Vec<_> = points
+        .iter()
+        .chain(std::iter::once(&first))
+        .map(|&p| torus.project_point(p))
+        .collect();
+    let turn = |a: f64, b: f64| (b - a + PI).rem_euclid(TAU) - PI;
+    let (mut du, mut dv) = (0.0, 0.0);
+    for pair in uv.windows(2) {
+        du += turn(pair[0].0, pair[1].0);
+        dv += turn(pair[0].1, pair[1].1);
+    }
+    Ok(du.abs() > PI || dv.abs() > PI)
+}
+
+/// Integrate a torus face that is not a whole tube band, reading each trim
+/// loop with the closed samples `loops` gives it, [`TRIM_SAMPLES`] for every
+/// loop when it is `None`.
+#[allow(clippy::too_many_lines)]
+fn integrate_torus_trim(
+    area_only: bool,
+    topo: &Topology,
+    face_id: FaceId,
+    s: &remus_math::surfaces::ToroidalSurface,
+    rule: IntegrationRule<'_>,
+    sign: f64,
+    loops: Option<&[(remus_topology::wire::WireId, usize)]>,
+) -> Result<FaceContribution, CheckError> {
+    let face = topo.face(face_id)?;
+    let full = ((0.0, std::f64::consts::TAU), (0.0, std::f64::consts::TAU));
+    let project = |p| crate::classify::boundary::torus_uv(s, p);
+    // A perforated torus's paired parallel and meridian form the
+    // chart's seams. Near a horn pole the meridian's projected
+    // u is ill-conditioned. Its samples can
+    // widen the chart beyond one turn and prevent the pockets from
+    // being aligned. Use the two complete seam cycles to establish
+    // the exact chart, and project only the actual trimming loops.
+    if !face.inner_wires().is_empty()
+        && crate::classify::boundary::paired_horn_seams(topo, s, topo.wire(face.outer_wire())?)?
+    {
+        use std::f64::consts::PI;
+        // Cut the tube at the pole. A regular pocket cannot cross
+        // this cut. Keep each loop whole, including its junctions,
+        // so its curved limits match the complementary patch.
+        let (mut uv, _) = build_face_uv_with_holes(
+            topo,
+            face_id,
+            &|p| {
+                let (u, v) = project(p);
+                (u, unwrap_angle(0., v))
+            },
+            Some(Outline::default()),
+            true,
+            true,
+            WrappingHoles::Ignore,
+            None,
+            loops,
+        )?;
+        uv.align_pockets_u(full.0);
+        // A winding or collapsed wire may have been omitted. Every
+        // retained loop must close in this chart, including the
+        // last step which sequential unwrapping does not visit.
+        let regular = |pocket: &UvLoop| {
+            let (Some(first), Some(last)) = (pocket.points.first(), pocket.points.last()) else {
+                return false;
+            };
+            (first.y() - last.y()).abs() < PI
+                && (first.x() - last.x()).abs() < PI
+                && pocket
+                    .points
+                    .iter()
+                    .all(|p| p.y().abs() < PI && (p.x() - pocket.u_center).abs() < PI)
+        };
+        if uv.pockets.len() != face.inner_wires().len()
+            || !uv.pockets.iter().all(regular)
+            || !separate_horn_pockets(topo, face, s)?
+        {
+            return Err(CheckError::IntegrationFailed(
+                "unresolved pocket on a perforated horn torus".into(),
+            ));
+        }
+        return by_area_mode!(
+            area_only,
+            AREA_ONLY,
+            integrate_with_trimming::<_, AREA_ONLY>(
+                s,
+                full.0,
+                (-PI, PI),
+                rule,
+                sign,
+                &uv,
+                PatchScale::ANGULAR,
+            )
+        );
+    }
+    // The reading below drops a hole that winds a whole period (it takes
+    // such a loop for a seam of the chart). A face it reaches with one is a
+    // band no band reader resolved: dropping its rim would integrate the
+    // wrong region, so it is refused.
+    for &wire in face.inner_wires() {
+        if torus_wire_winds_a_period(topo, s, wire)? {
+            return Err(CheckError::IntegrationFailed(
+                "unresolved torus band: a hole winds a period".into(),
+            ));
+        }
+    }
+    let ((mut u_range, mut v_range), outline) =
+        face_uv_bounds_with_outline(topo, face_id, &project, true, true, full, None, loops)?;
+    // A torus is periodic in `v` as well, so the trimming boundary has
+    // to be unwrapped on that axis too or a seam-crossing band lands in
+    // a different branch than the range above.
+    let (mut uv, _) = build_face_uv_with_holes(
+        topo,
+        face_id,
+        &project,
+        outline.clone(),
+        true,
+        true,
+        WrappingHoles::Ignore,
+        None,
+        loops,
+    )?;
+    // A horn torus's patch that closes on its pole (a foot-corner
+    // fillet's apex, where `u` is undefined) runs along the inner
+    // equator there, as a pointed cone's trim runs along its apex.
+    if let Some(pole_v) = crate::classify::boundary::torus_pole(s)
+        && let Some(polar) = outline.and_then(|outline| {
+            crate::classify::boundary::insert_pole_segments(
+                &outline.points,
+                pole_v,
+                Some(std::f64::consts::TAU),
+            )
+        })
+    {
+        uv.boundary = UvLoop::new(
+            polar.into_iter().map(|(u, v)| Point2::new(u, v)).collect(),
+            false,
+            true,
+        );
+        uv.u_periodic = false;
+        let bounds = |axis: fn(Point2) -> f64| {
+            uv.boundary
+                .points
+                .iter()
+                .map(|&point| axis(point))
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
+                    (lo.min(x), hi.max(x))
+                })
+        };
+        u_range = bounds(Point2::x);
+        v_range = bounds(Point2::y);
+    }
+    // The window is the outline's extent, read from sampled vertices that lie
+    // on the torus only within their stated tolerance: a face moved 3e4 out
+    // and back read its `v` window 8e-13 wider than a period, which the
+    // pocket alignment below refuses to read. A window wider than a period by
+    // no more than that tolerance's angle is one period.
+    let mut stated = 0.0_f64;
+    for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+        for oe in topo.wire(wire)?.edges() {
+            let edge = topo.edge(oe.edge())?;
+            for vertex in [edge.start(), edge.end()] {
+                stated = stated.max(topo.vertex(vertex)?.tolerance());
+            }
+        }
+    }
+    let narrowest = s
+        .minor_radius()
+        .min((s.major_radius() - s.minor_radius()).abs())
+        .max(s.minor_radius() * 1e-3);
+    let slack = stated / narrowest;
+    for range in [&mut u_range, &mut v_range] {
+        let width = range.1 - range.0;
+        if width > std::f64::consts::TAU && width <= std::f64::consts::TAU + slack {
+            range.1 = range.0 + std::f64::consts::TAU;
+        }
+    }
+    let aligned = align_torus_pockets(&mut uv, (u_range, v_range), face.inner_wires().len())?;
+    // A pocket left wholly outside the window in `v` holds no quadrature
+    // point: integrating would drop it.
+    if !aligned
+        && uv.pockets.iter().any(|pocket| {
+            let (lo, hi) = pocket.v_extent();
+            hi < v_range.0 || lo > v_range.1
+        })
+    {
+        return Err(CheckError::IntegrationFailed(
+            "unresolved torus pocket outside its chart window".into(),
+        ));
+    }
+    by_area_mode!(
+        area_only,
+        AREA_ONLY,
+        integrate_with_trimming::<_, AREA_ONLY>(
+            s,
+            u_range,
+            v_range,
+            rule,
+            sign,
+            &uv,
+            PatchScale::ANGULAR,
+        )
+    )
+}
+
+/// A second reading of the guard quantities for short cylindrical patches.
+/// The boundary integrator reads the 3D curves. This check instead integrates
+/// the projected rectangle used by the sampler. The two must agree well inside
+/// the usual 1e-3 sampling budget. Any doubt restores the original quadrature.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn cylinder_rectangle_agrees(
+    topo: &Topology,
+    face: &Face,
+    s: &remus_math::surfaces::CylindricalSurface,
+    uv: &FaceUv,
+    bounds: UvBounds,
+    reference: Point3,
+    sign: f64,
+    exact: &FaceContribution,
+) -> bool {
+    if !face.inner_wires().is_empty()
+        || !uv.seamless_outer
+        || !matches!(trimmed_branch(uv, false), TrimmedBranch::Boundary)
+    {
+        return false;
+    }
+    let Ok(rim) = topo.wire(face.outer_wire()) else {
+        return false;
+    };
+    if !rim.is_closed() || rim.edges().len() != 4 {
+        return false;
+    }
+    let mut arcs = 0_u8;
+    for (i, oe) in rim.edges().iter().enumerate() {
+        let Ok(edge) = topo.edge(oe.edge()) else {
+            return false;
+        };
+        match edge.curve() {
+            EdgeCurve::Circle(_) => arcs |= 1 << i,
+            EdgeCurve::Line => {}
+            EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => return false,
+        }
+    }
+    if !matches!(arcs, 0b0101 | 0b1010) || !rectangle_outline(&uv.boundary.points, bounds) {
+        return false;
+    }
+
+    // Mean unit normal over the azimuth span is sinc(du/2) times
+    // the unit normal at its midpoint. The axial displacement is tangent.
+    let ((a, b), (lo, hi)) = bounds;
+    let half = (b - a) / 2.;
+    let r = s.radius();
+    let offset = s.origin() - reference;
+    let area = (b - a) * r * (hi - lo);
+    let normal = s.normal(a.midpoint(b), 0.);
+    let density = r + offset.dot(normal) * (half.sin() / half);
+    let volume = sign * area * density / 3.;
+    // A distant reference can magnify even the small admitted outline
+    // departures. Keep this shortcut local relative to the radius.
+    let scale = offset.length().max(lo.abs()).max(hi.abs());
+    area.is_finite()
+        && area > 0.
+        && volume.is_finite()
+        && scale <= 1e3 * r
+        && (exact.area - area).abs() <= 1e-8 * area
+        && (exact.volume - volume).abs() <= 1e-8 * volume.abs().max(area * r)
+}
+
+/// Check the *whole* closed walk in unit-square coordinates. Every
+/// segment lies on one side, the oriented area requires a complete turn,
+/// and total variation rules out extra turns and retracing.
+#[cfg(not(target_arch = "wasm32"))]
+fn rectangle_outline(points: &[Point2], ((a, b), (lo, hi)): UvBounds) -> bool {
+    const BAND: f64 = 1e-11;
+    let width = b - a;
+    let height = hi - lo;
+    if !(width > 0. && width <= std::f64::consts::PI && height > 0.) || points.len() < 4 {
+        return false;
+    }
+    let project = |p: Point2| ((p.x() - a) / width, (p.y() - lo) / height);
+    let (mut x, mut y) = project(points[points.len() - 1]);
+    let mut area = 0.;
+    let mut perimeter = 0.;
+    for &p in points {
+        let (u, v) = project(p);
+        let side = |x: f64, u: f64| {
+            x.abs().max(u.abs()) <= BAND || (1. - x).abs().max((1. - u).abs()) <= BAND
+        };
+        if !(side(x, u) || side(y, v)) || !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+            return false;
+        }
+        area += (u + x) * (v - y) * 0.5;
+        perimeter += (u - x).abs() + (v - y).abs();
+        (x, y) = (u, v);
+    }
+    (area.abs() - 1.).abs() <= 1e-10 && (perimeter - 4.).abs() <= 1e-9
 }
 
 /// The axial range `(v_lo, v_hi)` of a full-turn cylinder band: a face with
@@ -1872,7 +3715,8 @@ pub fn integrate_torus_band_face_about(
     let FaceSurface::Torus(torus) = face.surface() else {
         return Ok(None);
     };
-    integrate_torus_tube_band::<false>(
+    integrate_torus_tube_band(
+        false,
         topo,
         face_id,
         torus,
@@ -1906,7 +3750,8 @@ pub fn integrate_torus_band_face_about(
 /// wrapped angle at every rim sample, sweep spans between the rims); the
 /// default controls and the order-only API keep the fixed rule.
 #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
-fn integrate_torus_tube_band<const AREA_ONLY: bool>(
+fn integrate_torus_tube_band(
+    area_only: bool,
     topo: &Topology,
     face_id: FaceId,
     torus: &remus_math::surfaces::ToroidalSurface,
@@ -1926,19 +3771,20 @@ fn integrate_torus_tube_band<const AREA_ONLY: bool>(
         .len()
         .saturating_add(topo.wire(face.inner_wires()[0])?.edges().len());
     if edge_count.saturating_mul(TRIM_SAMPLES) > MAX_TRIM_POINTS {
-        return Err(CheckError::IntegrationFailed(format!(
-            "face trim exceeds the {MAX_TRIM_POINTS}-point integration budget"
-        )));
+        return Err(trim_budget_error());
     }
-    let mut wires = Vec::with_capacity(2);
-    for wire in [face.outer_wire(), face.inner_wires()[0]] {
-        let points =
-            crate::util::wire_polygon_curve_sampled(topo, wire, TRIM_SAMPLES, TRIM_SAMPLES)?;
-        if points.len() < 3 {
-            return Ok(None);
+    let sample = |samples| -> Result<_, CheckError> {
+        let mut wires = Vec::with_capacity(2);
+        for wire in [face.outer_wire(), face.inner_wires()[0]] {
+            let points = crate::util::wire_polygon_curve_sampled(topo, wire, samples, samples)?;
+            let uv: Vec<_> = points.into_iter().map(|p| torus.project_point(p)).collect();
+            wires.push(uv);
         }
-        let uv: Vec<_> = points.into_iter().map(|p| torus.project_point(p)).collect();
-        wires.push(uv);
+        Ok(wires)
+    };
+    let wires = sample(TRIM_SAMPLES)?;
+    if wires.iter().any(|rim| rim.len() < 3) {
+        return Ok(None);
     }
     // Each rim as `(wrapped angle, other angle)` samples sorted on the wrapped
     // angle, with the signed turn it makes; `None` unless both rims wrap
@@ -1990,10 +3836,38 @@ fn integrate_torus_tube_band<const AREA_ONLY: bool>(
     // both keeps the reading it had before the major family existed.
     let (wraps_tube, rings, windings) = match rings_wrapping(true) {
         Some((rings, windings)) => (true, rings, windings),
-        None => match rings_wrapping(false) {
-            Some((rings, windings)) => (false, rings, windings),
-            None => return Ok(None),
-        },
+        None => {
+            if let Some((rings, windings)) = rings_wrapping(false) {
+                (false, rings, windings)
+            } else {
+                // Rims that bound a band but fold back over the angle they
+                // wrap are read slice by slice; the general trimmed reading
+                // would drop the rim that winds a period.
+                for wraps_tube in [true, false] {
+                    if let Some(band) = torus_folded_band::FoldedBand::new(&wires, wraps_tube) {
+                        // On smooth rim segments chord error scales with the
+                        // square of the spacing. Refine folded bands by up to
+                        // two halvings, retaining the original nodes and cap.
+                        let samples = folded_rim_samples(edge_count);
+                        let band = if samples > TRIM_SAMPLES {
+                            torus_folded_band::FoldedBand::new(&sample(samples)?, wraps_tube)
+                                .ok_or_else(|| {
+                                    CheckError::IntegrationFailed(
+                                        "unresolved refined folded torus band".into(),
+                                    )
+                                })?
+                        } else {
+                            band
+                        };
+                        return integrate_folded_torus_band(
+                            area_only, torus, &band, wraps_tube, rule, sign,
+                        )
+                        .map(Some);
+                    }
+                }
+                return Ok(None);
+            }
+        }
     };
     // The material lies left of the outer rim in the right-handed `(u, v)`
     // chart. Walking `-v` puts it toward `+u`; walking `+u` puts it toward
@@ -2016,7 +3890,13 @@ fn integrate_torus_tube_band<const AREA_ONLY: bool>(
             (ring[index - 1], ring[index])
         };
         let delta = (b.1 - a.1 + PI).rem_euclid(TAU) - PI;
-        a.1 + delta * (key - a.0) / (b.0 - a.0)
+        // Limit the correction to one chord length in the angular
+        // chart. At an extremum the other angle's net change can vanish.
+        let width = b.0 - a.0;
+        (
+            a.1 + delta * (key - a.0) / width,
+            (delta * delta + width * width).sqrt(),
+        )
     };
     let mut breaks = vec![0.0, TAU];
     for ring in &rings {
@@ -2024,31 +3904,191 @@ fn integrate_torus_tube_band<const AREA_ONLY: bool>(
     }
     breaks.compact_sort_by(f64::total_cmp);
     breaks.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
-    let sweep = |outer: f64| {
-        let a = at(&rings[0], outer);
-        let b = at(&rings[1], outer);
-        let span = if sweeps_forward {
-            (b - a).rem_euclid(TAU)
-        } else {
-            -(a - b).rem_euclid(TAU)
+    // Discard the entire fitted pass on a missed bracket, including
+    // any partial flux. Retry on the original chords at most once.
+    let mut exact = torus_band_rims::ExactRims::new(
+        topo,
+        torus,
+        [face.outer_wire(), face.inner_wires()[0]],
+        wraps_tube,
+    )?;
+    if exact.is_some() {
+        let limits = |key| (at(&rings[0], key).0, at(&rings[1], key).0);
+        if breaks
+            .windows(2)
+            .any(|pair| !torus_band_rims::chords_clear(limits(pair[0]), limits(pair[1])))
+        {
+            return Err(CheckError::IntegrationFailed(
+                "crossed sampled torus band rims".into(),
+            ));
+        }
+    }
+    loop {
+        let missed = std::cell::Cell::new(false);
+        let ambiguous = std::cell::Cell::new(false);
+        let sweep = |outer: f64| {
+            let (a, da) = at(&rings[0], outer);
+            let (b, db) = at(&rings[1], outer);
+            let span = if sweeps_forward {
+                (b - a).rem_euclid(TAU)
+            } else {
+                -(a - b).rem_euclid(TAU)
+            };
+            let Some(rims) = &exact else {
+                return (a, span);
+            };
+            if !missed.get() && !ambiguous.get() {
+                if let Some((x, y)) = rims.other_at(0, outer, a).zip(rims.other_at(1, outer, b)) {
+                    let shift = (x - a, y - b);
+                    let Some(limits) = torus_band_rims::corrected((a, span), shift) else {
+                        ambiguous.set(true);
+                        return (a, span);
+                    };
+                    if shift.0.abs() <= da && shift.1.abs() <= db {
+                        return limits;
+                    }
+                }
+                missed.set(true);
+            }
+            (a, span)
         };
-        (a, span)
-    };
-    // `outer` runs along the wrapped angle, `inner` sweeps between the rims.
+        // `outer` runs along the wrapped angle, `inner` sweeps between the rims.
+        let inner_scale = if wraps_tube {
+            PatchScale::ANGULAR.u
+        } else {
+            PatchScale::ANGULAR.v
+        };
+        let check_turn = || {
+            if ambiguous.get() {
+                return Err(CheckError::IntegrationFailed(
+                    "ambiguous fitted torus band sweep".into(),
+                ));
+            }
+            Ok(())
+        };
+        if let Some(options) = rule.requested_refinement() {
+            let spans = |outer: f64| {
+                let (a, span) = sweep(outer);
+                vec![(a, a + span)]
+            };
+            let result = adaptive::integrate_sliced(
+                torus,
+                &adaptive::Sliced {
+                    breaks: &breaks,
+                    inner_knots: &[],
+                    outer_scale: f64::INFINITY,
+                    inner_scale,
+                    spans: &spans,
+                    outer_is_v: wraps_tube,
+                },
+                sign,
+                options,
+                reference,
+                None,
+            )
+            .map(Some);
+            check_turn()?;
+            if missed.get() {
+                exact = None;
+                continue;
+            }
+            return result;
+        }
+        let gauss = gauss_legendre_points(order);
+        let mut acc = Accumulator {
+            moments: rule.moments,
+            ..Accumulator::default()
+        };
+        let mut scratch = DerivativeScratch::new();
+        by_area_mode!(
+            area_only,
+            AREA_ONLY,
+            for interval in breaks.windows(2) {
+                let outer_scale = (interval[1] - interval[0]) / 2.0;
+                let outer_mid = f64::midpoint(interval[0], interval[1]);
+                for g_outer in gauss {
+                    let outer = outer_scale.fma(g_outer.x, outer_mid);
+                    let (a, span) = sweep(outer);
+                    let patches = patch_count(span.abs(), inner_scale);
+                    let step = span / patches as f64;
+                    for patch in 0..patches {
+                        let mid = a + (patch as f64 + 0.5) * step;
+                        for g_inner in gauss {
+                            let inner = (step / 2.0).fma(g_inner.x, mid);
+                            let (u, v) = if wraps_tube {
+                                (inner, outer)
+                            } else {
+                                (outer, inner)
+                            };
+                            acc.add::<_, AREA_ONLY>(
+                                torus,
+                                u,
+                                v,
+                                g_inner.w * g_outer.w * step.abs() / 2.0 * outer_scale,
+                                reference,
+                                &mut scratch,
+                            );
+                        }
+                    }
+                }
+            }
+        );
+        check_turn()?;
+        if missed.get() {
+            exact = None;
+            continue;
+        }
+        if !area_only {
+            rule.record_flux(acc.flux(sign));
+        }
+        return Ok(Some(acc.finish(sign)));
+    }
+}
+
+/// Nested chord levels for the two folded rims together. Each curved
+/// edge contributes exactly `samples` points, each straight edge one.
+fn folded_rim_samples(edge_count: usize) -> usize {
+    let mut samples = TRIM_SAMPLES;
+    while samples < 4 * TRIM_SAMPLES && edge_count.saturating_mul(2 * samples) <= MAX_TRIM_POINTS {
+        samples *= 2;
+    }
+    samples
+}
+
+/// Integrate a torus band whose rims fold back over the angle they wrap
+/// ([`torus_folded_band`]): at each abscissa of the wrapped angle, over every
+/// arc of the other angle the slice holds. A slice the rims do not bound as a
+/// band refuses the face.
+#[allow(clippy::cast_precision_loss)]
+fn integrate_folded_torus_band(
+    area_only: bool,
+    torus: &remus_math::surfaces::ToroidalSurface,
+    band: &torus_folded_band::FoldedBand,
+    wraps_tube: bool,
+    rule: IntegrationRule<'_>,
+    sign: f64,
+) -> Result<FaceContribution, CheckError> {
+    let unresolved = || CheckError::IntegrationFailed("unresolved folded torus band".into());
     let inner_scale = if wraps_tube {
         PatchScale::ANGULAR.u
     } else {
         PatchScale::ANGULAR.v
     };
     if let Some(options) = rule.requested_refinement() {
+        let failed = std::cell::Cell::new(false);
         let spans = |outer: f64| {
-            let (a, span) = sweep(outer);
-            vec![(a, a + span)]
+            band.slice(outer).map_or_else(
+                |_| {
+                    failed.set(true);
+                    Vec::new()
+                },
+                |arcs| arcs.into_iter().map(|(a, span)| (a, a + span)).collect(),
+            )
         };
-        return adaptive::integrate_sliced(
+        let result = adaptive::integrate_sliced(
             torus,
             &adaptive::Sliced {
-                breaks: &breaks,
+                breaks: &band.breaks,
                 inner_knots: &[],
                 outer_scale: f64::INFINITY,
                 inner_scale,
@@ -2057,50 +4097,59 @@ fn integrate_torus_tube_band<const AREA_ONLY: bool>(
             },
             sign,
             options,
-            reference,
+            rule.reference,
             None,
-        )
-        .map(Some);
+        );
+        if failed.get() {
+            return Err(unresolved());
+        }
+        return result;
     }
-    let gauss = gauss_legendre_points(order);
+    let gauss = gauss_legendre_points(rule.order);
     let mut acc = Accumulator {
         moments: rule.moments,
         ..Accumulator::default()
     };
     let mut scratch = DerivativeScratch::new();
-    for interval in breaks.windows(2) {
-        let outer_scale = (interval[1] - interval[0]) / 2.0;
-        let outer_mid = f64::midpoint(interval[0], interval[1]);
-        for g_outer in gauss {
-            let outer = outer_scale.fma(g_outer.x, outer_mid);
-            let (a, span) = sweep(outer);
-            let patches = patch_count(span.abs(), inner_scale);
-            let step = span / patches as f64;
-            for patch in 0..patches {
-                let mid = a + (patch as f64 + 0.5) * step;
-                for g_inner in gauss {
-                    let inner = (step / 2.0).fma(g_inner.x, mid);
-                    let (u, v) = if wraps_tube {
-                        (inner, outer)
-                    } else {
-                        (outer, inner)
-                    };
-                    acc.add::<_, AREA_ONLY>(
-                        torus,
-                        u,
-                        v,
-                        g_inner.w * g_outer.w * step.abs() / 2.0 * outer_scale,
-                        reference,
-                        &mut scratch,
-                    );
+    let reference = rule.reference;
+    by_area_mode!(
+        area_only,
+        AREA_ONLY,
+        for interval in band.breaks.windows(2) {
+            let outer_scale = (interval[1] - interval[0]) / 2.0;
+            let outer_mid = f64::midpoint(interval[0], interval[1]);
+            for g_outer in gauss {
+                let outer = outer_scale.fma(g_outer.x, outer_mid);
+                for (a, span) in band.slice(outer).map_err(|_| unresolved())? {
+                    let patches = patch_count(span, inner_scale);
+                    let step = span / patches as f64;
+                    for patch in 0..patches {
+                        let mid = a + (patch as f64 + 0.5) * step;
+                        for g_inner in gauss {
+                            let inner = (step / 2.0).fma(g_inner.x, mid);
+                            let (u, v) = if wraps_tube {
+                                (inner, outer)
+                            } else {
+                                (outer, inner)
+                            };
+                            acc.add::<_, AREA_ONLY>(
+                                torus,
+                                u,
+                                v,
+                                g_inner.w * g_outer.w * step / 2.0 * outer_scale,
+                                reference,
+                                &mut scratch,
+                            );
+                        }
+                    }
                 }
             }
         }
-    }
-    if !AREA_ONLY {
+    );
+    if !area_only {
         rule.record_flux(acc.flux(sign));
     }
-    Ok(Some(acc.finish(sign)))
+    Ok(acc.finish(sign))
 }
 
 /// A face boundary loop projected into its surface's UV domain.
@@ -2120,6 +4169,12 @@ struct UvLoop {
     /// every point is a corner and the loop reads as the fixed rule reads it.
     /// A point past its end is a corner too.
     corners: Vec<bool>,
+    /// Whether unwrapping moved any sample by a whole turn of `2π` off the
+    /// coordinates it was built from. On a carrier whose period is not `2π`
+    /// such a sample is no image of the point it was projected from (see
+    /// [`nurbs_trim_steps_across_period`]); `false` for a loop no unwrap
+    /// lifted, whose samples are its inputs to within one rounding.
+    lifted: bool,
 }
 
 impl UvLoop {
@@ -2135,16 +4190,20 @@ impl UvLoop {
     /// `face_uv_bounds` derived (which does unwrap `v`) is rejected and the
     /// face integrates to zero.
     fn new(mut points: Vec<Point2>, u_periodic: bool, v_periodic: bool) -> Self {
+        let mut lifted = false;
         for i in 1..points.len() {
+            let (prev, next) = (points[i - 1], points[i]);
             let u = if u_periodic {
-                unwrap_angle(points[i - 1].x(), points[i].x())
+                lifted |= unwrap_turns(next.x() - prev.x()) != 0.0;
+                unwrap_angle(prev.x(), next.x())
             } else {
-                points[i].x()
+                next.x()
             };
             let v = if v_periodic {
-                unwrap_angle(points[i - 1].y(), points[i].y())
+                lifted |= unwrap_turns(next.y() - prev.y()) != 0.0;
+                unwrap_angle(prev.y(), next.y())
             } else {
-                points[i].y()
+                next.y()
             };
             points[i] = Point2::new(u, v);
         }
@@ -2162,6 +4221,7 @@ impl UvLoop {
             points,
             u_center,
             corners: Vec::new(),
+            lifted,
         }
     }
 
@@ -2195,6 +4255,83 @@ impl UvLoop {
                 d - tau * ((d + std::f64::consts::PI) / tau).floor()
             })
             .sum()
+    }
+
+    fn v_extent(&self) -> (f64, f64) {
+        self.points
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), point| {
+                (lo.min(point.y()), hi.max(point.y()))
+            })
+    }
+
+    /// Close a winding sphere rim at its pole. Keep the rim's cut away
+    /// from a longitude reversal so the closure cannot cross the outline.
+    fn close_to_pole(&mut self, winding: f64, hole: bool) -> Result<(f64, f64), CheckError> {
+        use std::f64::consts::{FRAC_PI_2, TAU};
+
+        let original = &self.points;
+        let mut suffix = vec![(f64::INFINITY, f64::NEG_INFINITY); original.len() + 1];
+        for (i, point) in original.iter().enumerate().rev() {
+            suffix[i] = (
+                suffix[i + 1].0.min(point.x()),
+                suffix[i + 1].1.max(point.x()),
+            );
+        }
+        let (mut prefix_min, mut prefix_max) = (f64::INFINITY, f64::NEG_INFINITY);
+        let cut = original
+            .iter()
+            .enumerate()
+            .find_map(|(i, point)| {
+                // The rim closes one turn on from its cut, so all of it must
+                // lie between the two: a fold past either would be left out.
+                let end = point.x() + winding;
+                let lo = suffix[i].0.min(prefix_min + winding).min(end);
+                let hi = suffix[i].1.max(prefix_max + winding).max(end);
+                if hi - lo <= TAU + 1e-9 {
+                    return Some(i);
+                }
+                prefix_min = prefix_min.min(point.x());
+                prefix_max = prefix_max.max(point.x());
+                None
+            })
+            .ok_or_else(|| {
+                CheckError::IntegrationFailed(
+                    "polar boundary cannot be represented in one longitude chart".into(),
+                )
+            })?;
+        if cut > 0 || !hole {
+            let mut points = std::mem::take(&mut self.points);
+            points.rotate_left(cut);
+            let mut rim = Self::new(points, true, false);
+            if self.corners.len() == rim.points.len() {
+                self.corners.rotate_left(cut);
+                rim.corners = std::mem::take(&mut self.corners);
+            }
+            *self = rim;
+        }
+        let first = self.points[0];
+        let end = first.x() + winding;
+        let pole = FRAC_PI_2.copysign(if hole { -winding } else { winding });
+        self.points.extend([
+            Point2::new(end, first.y()),
+            Point2::new(end, pole),
+            Point2::new(first.x(), pole),
+        ]);
+        // Keep the sampler's junctions on the real rim. Only the cut
+        // and the artificial path to the pole must stay on their chords.
+        if !self.corners.is_empty() {
+            self.corners[0] = true;
+            self.corners.extend([true; 3]);
+        }
+        let bounds = self
+            .points
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                (lo.min(p.x()), hi.max(p.x()))
+            });
+        self.u_center = f64::midpoint(bounds.0, bounds.1);
+        Ok(bounds)
     }
 
     /// `u` brought into the branch this loop's own coordinates live in.
@@ -2395,6 +4532,102 @@ struct FaceUv {
     seamless_outer: bool,
 }
 
+impl FaceUv {
+    /// Place each pocket within one turn of the integration window,
+    /// so the trim's neighbouring periodic images cover both sides of its cut.
+    fn align_pockets_u(&mut self, u_bounds: (f64, f64)) {
+        let center = f64::midpoint(u_bounds.0, u_bounds.1);
+        for pocket in &mut self.pockets {
+            let lifted = unwrap_angle(center, pocket.u_center);
+            let shift = lifted - pocket.u_center;
+            for point in &mut pocket.points {
+                *point = Point2::new(point.x() + shift, point.y());
+            }
+            pocket.u_center = lifted;
+        }
+    }
+}
+
+/// Projecting to a horn torus preserves azimuth and the sign of axial
+/// height. Separate each pair of holes by the equator or by disjoint
+/// azimuth sectors. A sector narrower than half a turn is a convex cone:
+/// bounding the poles bounds a complete positive-weight rational spline.
+/// Touching, nested or unresolved holes must not be subtracted as a union.
+fn separate_horn_pockets(
+    topo: &Topology,
+    face: &Face,
+    t: &remus_math::surfaces::ToroidalSurface,
+) -> Result<bool, CheckError> {
+    use std::f64::consts::PI;
+    struct Sector {
+        upper: bool,
+        lower: bool,
+        azimuth: Option<(f64, f64)>,
+    }
+    if face.inner_wires().len() < 2 {
+        return Ok(true);
+    }
+    let mut sectors: Vec<Sector> = Vec::new();
+    for &id in face.inner_wires() {
+        let mut start = None;
+        let mut angular = true;
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut upper, mut lower) = (true, true);
+        for oe in topo.wire(id)?.edges() {
+            let e = topo.edge(oe.edge())?;
+            let EdgeCurve::NurbsCurve(curve) = e.curve() else {
+                return Ok(false);
+            };
+            curve.validate()?;
+            let tol = e
+                .effective_tolerance(topo.vertex(e.start())?.tolerance())
+                .max(topo.vertex(e.end())?.tolerance());
+            for &p in curve.control_points() {
+                let delta = p - t.center();
+                let height = delta.dot(t.z_axis());
+                let band = tol + 64. * f64::EPSILON * (delta.length() + t.major_radius());
+                upper &= height > band;
+                lower &= height < -band;
+                let (x, y) = (delta.dot(t.x_axis()), delta.dot(t.y_axis()));
+                let rho = x.hypot(y);
+                if !rho.is_finite() || !band.is_finite() || !height.is_finite() {
+                    return Ok(false);
+                }
+                // A pole on the axis invalidates only the angular proof.
+                // Keep checking heights over the entire control hull.
+                if rho <= band {
+                    angular = false;
+                    continue;
+                }
+                let angle = y.atan2(x);
+                let u = unwrap_angle(*start.get_or_insert(angle), angle);
+                let du = (band / rho).asin();
+                lo = lo.min(u - du);
+                hi = hi.max(u + du);
+            }
+        }
+        let azimuth =
+            (angular && hi >= lo && hi - lo < PI).then(|| (f64::midpoint(lo, hi), (hi - lo) * 0.5));
+        for other in &sectors {
+            if (upper && other.lower) || (lower && other.upper) {
+                continue;
+            }
+            let (Some((u, du)), Some((v, dv))) = (azimuth, other.azimuth) else {
+                return Ok(false);
+            };
+            if (unwrap_angle(u, v) - u).abs() <= du + dv {
+                return Ok(false);
+            }
+        }
+        sectors.push(Sector {
+            upper,
+            lower,
+            azimuth,
+        });
+    }
+    Ok(true)
+}
+
 /// Bring nonwrapping torus pockets into an already resolved one-period chart.
 ///
 /// Each wire was unwrapped independently. Its tube-angle branch can therefore
@@ -2493,9 +4726,7 @@ fn align_torus_pockets(
             let image = torus_pocket_image(pocket, (u_shift, offset), bounds.1)?;
             point_count = point_count.saturating_add(image.points.len());
             if point_count > MAX_TRIM_POINTS {
-                return Err(CheckError::IntegrationFailed(format!(
-                    "face trim exceeds the {MAX_TRIM_POINTS}-point integration budget"
-                )));
+                return Err(trim_budget_error());
             }
             images.push(image);
         }
@@ -2503,6 +4734,64 @@ fn align_torus_pockets(
     // Assign only after every pocket qualified and every image fit the budget.
     uv.pockets = images;
     Ok(true)
+}
+
+/// `uv`'s pockets each moved by whole periods of `u` to the image centred
+/// nearest `window`, one period wide; `None` when none moves.
+///
+/// A pocket reads `u` through its own period window ([`UvLoop::wrap_u`]),
+/// so the move keeps what it removes; what it changes is where its vertices
+/// break the quadrature. [`UvTrim::u_breaks`] takes a vertex and its images
+/// a period either side, which reach the whole window only from a pocket
+/// centred within half a period of it. Each loop is unwrapped from its own
+/// first sample: a polar cap's window starts at its rim's least `u`, and a
+/// hole closed at the pole can sit two periods from it, leaving a cell
+/// across the hole's boundary unbroken (7.6e-4 of a cap off, by where the
+/// hole's wire starts).
+fn pockets_near_window(uv: &FaceUv, (lo, hi): (f64, f64)) -> Option<Vec<UvLoop>> {
+    use std::f64::consts::TAU;
+    if !uv.u_periodic {
+        return None;
+    }
+    let centre = f64::midpoint(lo, hi);
+    let shifts: Vec<f64> = uv
+        .pockets
+        .iter()
+        .map(|pocket| {
+            let (u_lo, u_hi) = pocket
+                .points
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| {
+                    (a.min(p.x()), b.max(p.x()))
+                });
+            let turns = ((centre - f64::midpoint(u_lo, u_hi)) / TAU).round();
+            if turns.is_finite() { turns * TAU } else { 0.0 }
+        })
+        .collect();
+    if shifts.iter().all(|&shift| shift == 0.0) {
+        return None;
+    }
+    Some(
+        uv.pockets
+            .iter()
+            .zip(shifts)
+            .map(|(pocket, shift)| {
+                if shift == 0.0 {
+                    return pocket.clone();
+                }
+                UvLoop {
+                    points: pocket
+                        .points
+                        .iter()
+                        .map(|p| Point2::new(p.x() + shift, p.y()))
+                        .collect(),
+                    u_center: pocket.u_center + shift,
+                    corners: pocket.corners.clone(),
+                    lifted: true,
+                }
+            })
+            .collect(),
+    )
 }
 
 /// Clip a translated pocket to the tube window with exact polygon/half-plane
@@ -2516,21 +4805,29 @@ fn torus_pocket_image(
     offset: (f64, f64),
     v_range: (f64, f64),
 ) -> Result<UvLoop, CheckError> {
+    // Each point keeps the sampler's corner mark, so the image reads its
+    // curve between corners as the same loop reads it as an outline; a cut
+    // where the window clips it is a corner. A loop without provenance stays
+    // without it.
     let mut points: Vec<_> = pocket
         .points
         .iter()
-        .map(|p| {
-            Point2::new(
-                if offset.0 == 0.0 {
-                    p.x()
-                } else {
-                    p.x() + offset.0
-                },
-                if offset.1 == 0.0 {
-                    p.y()
-                } else {
-                    p.y() + offset.1
-                },
+        .enumerate()
+        .map(|(i, p)| {
+            (
+                Point2::new(
+                    if offset.0 == 0.0 {
+                        p.x()
+                    } else {
+                        p.x() + offset.0
+                    },
+                    if offset.1 == 0.0 {
+                        p.y()
+                    } else {
+                        p.y() + offset.1
+                    },
+                ),
+                pocket.corners.get(i).is_none_or(|corner| *corner),
             )
         })
         .collect();
@@ -2539,9 +4836,7 @@ fn torus_pocket_image(
         let mut clipped = Vec::new();
         let mut push = |point| {
             if clipped.len() == MAX_TRIM_POINTS {
-                return Err(CheckError::IntegrationFailed(format!(
-                    "face trim exceeds the {MAX_TRIM_POINTS}-point integration budget"
-                )));
+                return Err(trim_budget_error());
             }
             clipped.push(point);
             Ok(())
@@ -2553,23 +4848,29 @@ fn torus_pocket_image(
                 p.y() <= limit
             }
         };
-        let mut a = last;
-        for &b in &points {
+        let (mut a, _) = last;
+        for &(b, corner) in &points {
             if inside(a) != inside(b) {
                 let t = (limit - a.y()) / (b.y() - a.y());
-                push(Point2::new((b.x() - a.x()).fma(t, a.x()), limit))?;
+                push((Point2::new((b.x() - a.x()).fma(t, a.x()), limit), true))?;
             }
             if inside(b) {
-                push(b)?;
+                push((b, corner))?;
             }
             a = b;
         }
         points = clipped;
     }
+    let (points, corners): (Vec<_>, Vec<_>) = points.into_iter().unzip();
     Ok(UvLoop {
         points,
         u_center: pocket.u_center + offset.0,
-        corners: Vec::new(),
+        corners: if pocket.corners.is_empty() {
+            Vec::new()
+        } else {
+            corners
+        },
+        lifted: pocket.lifted || offset.0 != 0.0 || offset.1 != 0.0,
     })
 }
 
@@ -2590,8 +4891,8 @@ fn torus_pocket_image(
 /// cylinder or a cone). That is what makes the band test well posed: with no
 /// far end to the wall, a sample that no band lies above is material, so
 /// counting bands above it decides the sample. A sphere's `v` ends at a pole
-/// and a torus's wraps, so a period-wrapping hole on those is left to
-/// [`full_revolution_hole_vs`] or to the caller.
+/// and a torus's wraps. A winding sphere hole is closed at the pole and
+/// treated as a pocket; a winding torus hole is left to the caller.
 ///
 /// `outline` is the outer wire's projected samples when [`face_uv_bounds`]
 /// already took them with this same `project`; the boundary is built from
@@ -2611,29 +4912,40 @@ where
     build_face_uv_with_holes(
         topo,
         face_id,
-        project,
+        &project,
         outline,
         u_periodic,
         v_periodic,
-        v_unbounded,
+        if v_unbounded {
+            WrappingHoles::Bands
+        } else {
+            WrappingHoles::Ignore
+        },
+        None,
         None,
     )
+    .map(|(uv, _)| uv)
+}
+
+enum WrappingHoles {
+    Bands,
+    GuardedBands,
+    Polar,
+    Ignore,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_face_uv_with_holes<F>(
+fn build_face_uv_with_holes(
     topo: &Topology,
     face_id: FaceId,
-    project: F,
+    project: &dyn Fn(Point3) -> (f64, f64),
     outline: Option<Outline>,
     u_periodic: bool,
     v_periodic: bool,
-    v_unbounded: bool,
-    prepared_holes: Option<&[Vec<Point3>]>,
-) -> Result<FaceUv, CheckError>
-where
-    F: Fn(Point3) -> (f64, f64),
-{
+    wrapping_holes: WrappingHoles,
+    prepared_holes: Option<&[crate::util::JunctionPolygon]>,
+    loops: Option<&[(remus_topology::wire::WireId, usize)]>,
+) -> Result<(FaceUv, bool), CheckError> {
     let to_loop = |pts: &[Point3]| {
         UvLoop::new(
             pts.iter()
@@ -2683,29 +4995,77 @@ where
 
     let mut pockets = Vec::new();
     let mut bands = Vec::new();
-    // Prepared holes carry no sampler provenance: they stay unmarked.
-    let hole_polygons = match prepared_holes {
-        Some(holes) => holes
+    let mut hole_vs = Vec::new();
+    let mut band_windings = Vec::new();
+    let mut pocket_wires = Vec::new();
+    let mut align_polar_pockets = false;
+    let flat_outer = if matches!(wrapping_holes, WrappingHoles::Polar) {
+        let winding = boundary.u_winding();
+        let (lo, hi) = boundary.v_extent();
+        (winding.abs() >= std::f64::consts::TAU - WRAP_EPS && hi - lo <= 1e-9)
+            .then_some((lo, winding))
+    } else {
+        None
+    };
+    // Prepared holes carry their sampler's junctions, as sampled ones do.
+    let hole_polygons = if let Some(holes) = prepared_holes {
+        face.inner_wires()
             .iter()
-            .map(|hole| (hole.clone(), Vec::new()))
-            .collect(),
-        None => crate::util::face_hole_polygons_curve_sampled_with_junctions(
+            .copied()
+            .zip(holes.iter().cloned())
+            .collect()
+    } else {
+        crate::util::face_hole_polygons_curve_sampled_with_junctions(
             topo,
             face_id,
+            &|wire| trim_loop_samples(loops, wire),
             TRIM_SAMPLES,
-            TRIM_SAMPLES,
-        )?,
+        )?
     };
-    for (hole, junctions) in hole_polygons {
+    for (wire, (hole, junctions)) in hole_polygons {
         let mut loop_ = to_loop(&hole);
         loop_.mark_junctions(&junctions);
-        let wraps = u_periodic && loop_.u_winding().abs() >= std::f64::consts::TAU - WRAP_EPS;
-        if wraps {
-            if v_unbounded {
-                bands.push(loop_.oriented_along_u());
+        let winding = if u_periodic { loop_.u_winding() } else { 0.0 };
+        if winding.abs() >= std::f64::consts::TAU - WRAP_EPS {
+            match wrapping_holes {
+                WrappingHoles::Bands | WrappingHoles::GuardedBands => {
+                    if matches!(wrapping_holes, WrappingHoles::GuardedBands) {
+                        band_windings.push((wire, winding));
+                    }
+                    bands.push(loop_.oriented_along_u());
+                }
+                WrappingHoles::Polar => {
+                    let (lo, hi) = loop_.v_extent();
+                    // Preserve the latitude rectangle when both boundaries
+                    // are flat. Every other winding hole is a pole pocket.
+                    if let Some((outer_v, outer_winding)) = flat_outer
+                        && hi - lo <= 1e-9
+                        && let Some(v) = full_revolution_vertex_v(topo, wire, &project)
+                        && (v - outer_v) * outer_winding > 0.0
+                        && (v - outer_v).abs() > 1e-9
+                    {
+                        hole_vs.push(v);
+                    } else {
+                        loop_.close_to_pole(winding, true)?;
+                        pockets.push(loop_);
+                        // Its seam is its own, and it must cover the
+                        // whole turn of the integration window.
+                        align_polar_pockets = true;
+                    }
+                }
+                WrappingHoles::Ignore => {}
             }
         } else if loop_.area() > DEGENERATE_UV_AREA {
+            if matches!(wrapping_holes, WrappingHoles::GuardedBands) {
+                pocket_wires.push(wire);
+            }
             pockets.push(loop_);
+        } else if matches!(wrapping_holes, WrappingHoles::GuardedBands)
+            && !cylinder_green::retraced_ruling(topo, face, wire)?
+        {
+            return Err(CheckError::IntegrationFailed(
+                "cannot qualify collapsed cylinder pocket".into(),
+            ));
         }
     }
     // A face is its outer wire minus its holes; keeping the face's own wires
@@ -2723,11 +5083,17 @@ where
         pockets,
         bands,
         u_periodic,
-        hole_vs: Vec::new(),
+        hole_vs,
         seamless_outer,
     };
+    if matches!(wrapping_holes, WrappingHoles::GuardedBands)
+        && !cylinder_green::valid_pockets(topo, face, &uv, &band_windings, &pocket_wires)
+    {
+        // No qualified replacement for the original grid.
+        return Err(trim_budget_error());
+    }
     smooth_trim::mark_turns(&mut uv);
-    Ok(uv)
+    Ok((uv, align_polar_pockets))
 }
 
 /// Where a quadrature abscissa must lie to belong to the face.
@@ -2746,14 +5112,15 @@ struct UvTrim<'a> {
     band_rule: BandRule,
     /// Whether `u` is periodic on this surface.
     u_periodic: bool,
-    /// Segment indexes for the loops above, built once per trim (O06).
-    index: TrimIndex,
+    /// Segment indexes for the loops above, built once per trim (O06), or
+    /// shared with an earlier trim of the same loops (`prepared_trims`).
+    index: prepared_trims::Shared<TrimIndex>,
     /// For an untrimmed knot-aligned domain: the fewest `u` cells it is cut
     /// into, 0 for no floor (see [`Self::with_min_u_cells`]).
     min_u_cells: usize,
     /// The limits the error-controlled rule reads, certified on first use
-    /// (see `smooth_trim`).
-    curves: std::cell::OnceCell<smooth_trim::TrimCurves>,
+    /// (see `smooth_trim`), shared as `index` is.
+    curves: prepared_trims::Shared<std::cell::OnceCell<smooth_trim::TrimCurves>>,
 }
 
 /// [`IntervalIndex`]es for one loop: crossing segments by `u` and winding
@@ -2798,11 +5165,12 @@ impl<'a> UvTrim<'a> {
         bands: &'a [UvLoop],
         u_periodic: bool,
     ) -> Self {
-        let index = TrimIndex {
-            outer: outer.map(LoopIndex::patch).unwrap_or_default(),
-            pockets: pockets.iter().map(LoopIndex::patch).collect(),
-            bands: bands.iter().map(LoopIndex::band).collect(),
-        };
+        let (index, curves) =
+            prepared_trims::prepare(outer, pockets, bands, u_periodic, || TrimIndex {
+                outer: outer.map(LoopIndex::patch).unwrap_or_default(),
+                pockets: pockets.iter().map(LoopIndex::patch).collect(),
+                bands: bands.iter().map(LoopIndex::band).collect(),
+            });
         Self {
             outer,
             pockets,
@@ -2811,7 +5179,7 @@ impl<'a> UvTrim<'a> {
             u_periodic,
             index,
             min_u_cells: 0,
-            curves: std::cell::OnceCell::new(),
+            curves,
         }
     }
 
@@ -3074,102 +5442,76 @@ impl<'a> UvTrim<'a> {
     }
 }
 
-/// The v-positions of a face's full-revolution inner wires (holes) on a
-/// surface periodic in u.
-///
-/// A boolean that drills a cylinder through a sphere leaves each spherical
-/// band bounded by a latitude circle hole (the tunnel rim). Such a hole wraps
-/// the full u-period and sits at a single v, so the band runs from its outer
-/// latitude to the hole — not on to the pole. Collecting these lets the
-/// integrator clip the band instead of over-integrating the polar cap the hole
-/// removed. Each entry is the mean projected v of one full-revolution hole.
+/// The v-positions of a cone face's full-revolution inner wires. A ring of
+/// constant v bounds the face short of the apex. Each entry is the mean
+/// projected v of one such ring.
 fn full_revolution_hole_vs<S: ParametricSurface>(
     topo: &Topology,
     face_id: FaceId,
     surface: &S,
 ) -> Vec<f64> {
-    use std::f64::consts::TAU;
     let Ok(face) = topo.face(face_id) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    for &wid in face.inner_wires() {
-        let Ok(wire) = topo.wire(wid) else { continue };
-        let mut us = Vec::new();
-        let mut vs = Vec::new();
-        for oe in wire.edges() {
-            let Ok(edge) = topo.edge(oe.edge()) else {
-                continue;
-            };
-            // Oriented traversal: the wire-ordered start vertex is the edge's
-            // end when the oriented edge is reversed.
-            let vid = if oe.is_forward() {
-                edge.start()
-            } else {
-                edge.end()
-            };
-            let Ok(v) = topo.vertex(vid) else {
-                continue;
-            };
-            let (u, vv) = surface.project_point(v.point());
-            us.push(u);
-            vs.push(vv);
-        }
-        if vs.is_empty() {
-            continue;
-        }
-        let v_min = vs.iter().copied().fold(f64::INFINITY, f64::min);
-        let v_max = vs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        // Constant-v latitude circle.
-        if v_max - v_min > 1e-6 {
-            continue;
-        }
-        // The vertices alone do not establish it: a ring closed by one edge
-        // has one vertex, and a tilted ring's vertices can share a latitude.
-        // Such a ring is no latitude (B371: a sphere band's tilted rim read
-        // as the latitude of its seam vertex clipped the band there, and the
-        // rim was subtracted again as a pocket, 5e-3 relative short). Its
-        // curve must keep one `v`, to the same spread; the entry stays the
-        // vertices' mean, so a latitude ring reads as before. The curve is
-        // judged on its own samples: a vertex may sit off its curve by its
-        // tolerance, which on a small sphere is more than this spread in `v`
-        // (2e-8 on an r 0.006 sphere is 3.8e-6 rad), and counting it would
-        // decline a true latitude ring.
-        let Ok(curve) = crate::util::wire_polygon_curve_sampled(topo, wid, 16, 4) else {
+    let project = |point| surface.project_point(point);
+    face.inner_wires()
+        .iter()
+        .filter_map(|&wire| {
+            let v = full_revolution_vertex_v(topo, wire, &project)?;
+            // A ring on one closed edge has one vertex, and several vertices
+            // can lie at the same height even when their arcs do not.
+            let curve = crate::util::wire_polygon_curve_sampled(topo, wire, 16, 4).ok()?;
+            let (lo, hi) =
+                curve
+                    .iter()
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &point| {
+                        let (_, v) = project(point);
+                        (lo.min(v), hi.max(v))
+                    });
+            (hi - lo <= 1e-6).then_some(v)
+        })
+        .collect()
+}
+
+/// The historical latitude reading, used only after the curve's own
+/// projection has qualified it as flat.
+fn full_revolution_vertex_v(
+    topo: &Topology,
+    wire: remus_topology::wire::WireId,
+    project: &impl Fn(Point3) -> (f64, f64),
+) -> Option<f64> {
+    use std::f64::consts::{PI, TAU};
+
+    let wire = topo.wire(wire).ok()?;
+    let mut us = Vec::new();
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for oriented in wire.edges() {
+        let Ok(edge) = topo.edge(oriented.edge()) else {
             continue;
         };
-        let (lo, hi) = curve
-            .iter()
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &p| {
-                let (_, v) = surface.project_point(p);
-                (lo.min(v), hi.max(v))
-            });
-        if hi - lo > 1e-6 {
+        let Ok(vertex) = topo.vertex(oriented.oriented_start(edge)) else {
             continue;
-        }
-        // Full revolution in u: the unwrapped per-vertex deltas around the
-        // CLOSED loop (including the closing step back to the first vertex) sum
-        // to ≈ TAU. A single-edge closed circle has one vertex, so also accept
-        // holes whose sole edge is a closed circle curve.
-        let unwrapped_span = {
-            let n = us.len();
-            let mut acc = 0.0;
-            for i in 0..n {
-                let d = us[(i + 1) % n] - us[i];
-                acc += d - TAU * ((d + std::f64::consts::PI) / TAU).floor();
-            }
-            acc.abs()
         };
-        let single_closed_circle = wire.edges().len() == 1
-            && wire.edges().first().is_some_and(|oe| {
-                topo.edge(oe.edge())
-                    .is_ok_and(|e| matches!(e.curve(), EdgeCurve::Circle(_)))
-            });
-        if unwrapped_span >= TAU - 1e-3 || single_closed_circle {
-            out.push(0.5 * (v_min + v_max));
-        }
+        let (u, v) = project(vertex.point());
+        us.push(u);
+        lo = lo.min(v);
+        hi = hi.max(v);
     }
-    out
+    if us.is_empty() || hi - lo > 1e-6 {
+        return None;
+    }
+    let mut winding = 0.0;
+    for i in 0..us.len() {
+        let d = us[(i + 1) % us.len()] - us[i];
+        winding += d - TAU * ((d + PI) / TAU).floor();
+    }
+    let single_circle = wire.edges().len() == 1
+        && wire.edges().first().is_some_and(|oriented| {
+            topo.edge(oriented.edge())
+                .is_ok_and(|edge| matches!(edge.curve(), EdgeCurve::Circle(_)))
+        });
+    (winding.abs() >= TAU - 1e-3 || single_circle).then_some(0.5 * (lo + hi))
 }
 
 /// Compute UV bounds for a parametric face by projecting boundary vertices
@@ -3212,6 +5554,7 @@ fn face_uv_bounds(
         periodic_v,
         full_domain,
         None,
+        None,
     )
 }
 
@@ -3224,6 +5567,7 @@ fn face_uv_bounds_with_outline(
     periodic_v: bool,
     full_domain: UvBounds,
     prepared_outline: Option<(&[Point3], &[usize])>,
+    loops: Option<&[(remus_topology::wire::WireId, usize)]>,
 ) -> Result<BoundsAndOutline, CheckError> {
     let face = topo.face(face_id)?;
     let outer_has_edge = |curved: fn(&EdgeCurve) -> bool| -> Result<bool, CheckError> {
@@ -3252,15 +5596,37 @@ fn face_uv_bounds_with_outline(
             && outer_has_edge(|c| !matches!(c, EdgeCurve::Line))?)
     {
         // A quadric section can bulge far beyond its edge endpoints.
-        let (points, junctions) = match prepared_outline {
-            Some((points, junctions)) => (points.to_vec(), junctions.to_vec()),
-            None => crate::util::wire_polygon_curve_sampled_with_junctions(
+        // When a fitted cylinder section bounds the entire patch, 128
+        // chords can miss enough area to reject a converged Green reading.
+        // A pocket must not coarsen the rim unless the extra points
+        // would exceed the budget for the whole face. In that case
+        // preserve the original grid and its usual acceptance check.
+        const { assert!(crate::util::CYLINDER_LOOP_LIMIT <= MAX_TRIM_POINTS) }
+        // A torus face's loops take the samples its integration level gives
+        // them (see [`torus_trim_samples`]), which already fit the budget.
+        // A prepared outline has already been charged to its face.
+        let (points, junctions) = if let Some((points, junctions)) = prepared_outline {
+            (points.to_vec(), junctions.to_vec())
+        } else {
+            let mut closed_samples = match loops {
+                Some(loops) => trim_loop_samples(Some(loops), face.outer_wire()),
+                None => {
+                    crate::util::cylinder_loop_samples(topo, face, face.outer_wire(), TRIM_SAMPLES)?
+                }
+            };
+            if closed_samples > TRIM_SAMPLES
+                && !face.inner_wires().is_empty()
+                && closed_samples - TRIM_SAMPLES > check_trim_point_budget(topo, face)?
+            {
+                closed_samples = TRIM_SAMPLES;
+            }
+            crate::util::wire_polygon_curve_sampled_with_junctions(
                 topo,
                 face.outer_wire(),
-                TRIM_SAMPLES,
+                closed_samples,
                 TRIM_SAMPLES,
                 &[],
-            )?,
+            )?
         };
         let projected: Vec<(f64, f64)> = points.into_iter().map(project).collect();
         (
@@ -3268,6 +5634,8 @@ fn face_uv_bounds_with_outline(
             Some(Outline {
                 points: projected,
                 junctions,
+                sides: Vec::new(),
+                samples: Vec::new(),
             }),
         )
     } else {
@@ -3329,6 +5697,21 @@ fn face_uv_bounds_with_outline(
     if matches!(face.surface(), FaceSurface::Sphere(_)) && v_max - v_min < 1e-9 {
         return Ok((full_domain, outline));
     }
+    // A tilted cylinder's single rim can project to slightly different
+    // heights. For a complete turn, use the same single-height test as
+    // trimmed_branch and take the far rim from face_boundary_v_extent.
+    // Closing the unwrapped outline gives its net winding even across
+    // the seam. Other carriers can extend beyond both rims.
+    if periodic_u
+        && matches!(face.surface(), FaceSurface::Cylinder(_))
+        && v_max - v_min <= 1e-9
+        && unwrap_turns(uvs[0].0 - uvs[uvs.len() - 1].0)
+            .abs()
+            .to_bits()
+            == 1.0_f64.to_bits()
+    {
+        return Ok((full_domain, outline));
+    }
     if u_min >= u_max || v_min >= v_max {
         // A degenerate projection (e.g. all boundary vertices on a sphere's
         // pole seam) does not mean an empty face — it means the boundary failed
@@ -3344,9 +5727,14 @@ fn face_uv_bounds_with_outline(
 /// Adjusts `next` so that `next - prev` lies in `(-pi, pi]`, keeping the
 /// sequence monotonic through the 0/2pi seam.
 fn unwrap_angle(prev: f64, next: f64) -> f64 {
-    let tau = std::f64::consts::TAU;
     let diff = next - prev;
-    prev + diff - tau * ((diff + std::f64::consts::PI) / tau).floor()
+    prev + diff - std::f64::consts::TAU * unwrap_turns(diff)
+}
+
+/// The whole turns of `2π` [`unwrap_angle`] takes off a step `diff`: zero
+/// when the step is already in `[-π, π)`, NaN for a NaN step.
+fn unwrap_turns(diff: f64) -> f64 {
+    ((diff + std::f64::consts::PI) / std::f64::consts::TAU).floor()
 }
 
 /// Integrate a planar face using polygon fan triangulation.
@@ -4260,6 +6648,59 @@ fn accumulate_adaptive_nurbs_green_spans(
     breaks.extend(nc.knots().iter().copied().filter(|&k| k > lo && k < hi));
     breaks.push(hi);
     breaks.dedup();
+    // For a translated conic or quintic the rational derivative subtracts
+    // two placement-sized terms before the Green projection. Remove
+    // only offsets shared by the poles and the face moment origin.
+    // A remote, lightly weighted pole must never drag the active trim
+    // into its coordinate range or erase a small pole in the shift.
+    let local;
+    let controls = nc.control_points();
+    let (nc, origin) = if matches!(nc.degree(), 2 | 5)
+        && controls.len() == nc.degree() + 1
+        // On an axis a collapsed edge can have distinct 3D endpoints
+        // solely from rounding along the face normal. The Newell frame
+        // also rounds. Require a projected chord resolved against the
+        // local control polygon before changing the evaluation frame.
+        && controls.first().zip(controls.last()).is_some_and(|(&a, &b)| {
+            let chord = b - a;
+            let span = controls.iter().map(|&p| (p - a).length()).fold(0., f64::max);
+            chord.dot(e1).abs().max(chord.dot(e2).abs()) > POINT_HULL_ROUNDINGS * f64::EPSILON * span
+        }) {
+        let anchor = |axis: fn(Point3) -> f64| {
+            // A zero reference coordinate subtracts every finite shift
+            // exactly. It need not pull a distant rim back to zero.
+            let reference = axis(origin);
+            let mut values = controls
+                .iter()
+                .copied()
+                .map(axis)
+                .chain((reference != 0.).then_some(reference));
+            let lo = values.clone().fold(f64::INFINITY, f64::min);
+            let hi = values.clone().fold(f64::NEG_INFINITY, f64::max);
+            let shift = lo.max(0.0) + hi.min(0.0);
+            // |x| >= |shift|, so FastTwoSum's residual detects any
+            // rounding in x - shift. Leave that coordinate alone.
+            if values.all(|x| ((x - shift) - x) + shift == 0.0) {
+                shift
+            } else {
+                0.0
+            }
+        };
+        let base = Point3::new(anchor(Point3::x), anchor(Point3::y), anchor(Point3::z));
+        let zero = Point3::new(0.0, 0.0, 0.0);
+        let Ok(curve) = remus_math::nurbs::NurbsCurve::new(
+            nc.degree(),
+            nc.knots().to_vec(),
+            controls.iter().map(|&pole| zero + (pole - base)).collect(),
+            nc.weights().to_vec(),
+        ) else {
+            return Ok(false);
+        };
+        local = curve;
+        (&local, zero + (origin - base))
+    } else {
+        (nc, origin)
+    };
     let eval = |u: f64| {
         let d = nc.derivatives(u, 1);
         (Point3::new(d[0].x(), d[0].y(), d[0].z()), d[1])
@@ -4343,6 +6784,21 @@ fn accumulate_recognized_nurbs_green_segment(
     }
     match recognized {
         RecognizedCurve::Line { .. } => {
+            // Even a shallow bow can carry finite area. A remote pole
+            // makes a hull-relative line fit particularly permissive on
+            // a short trim. Only collapse a quadratic to its chord when
+            // the three controls are collinear in every projection.
+            if nc.degree() == 2
+                && let &[a, b, c] = nc.control_points()
+            {
+                let coords = |p: Point3| [p.x(), p.y(), p.z()];
+                for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+                    let project = |p| Point2::new(coords(p)[i], coords(p)[j]);
+                    if remus_math::predicates::orient2d(project(a), project(b), project(c)) != 0.0 {
+                        return Ok(false);
+                    }
+                }
+            }
             let d = end - start;
             accumulate_green_segment(
                 moments,
@@ -4933,7 +7389,9 @@ fn integrate_planar_face_exact(
     let outer_wire = face.outer_wire();
     let inner: Vec<_> = face.inner_wires().to_vec();
 
-    // In-plane frame anchored at the first boundary vertex. The frame's
+    // Usually anchor the frame at the first boundary vertex. A closed
+    // circle's seam can lie off its plane within its vertex tolerance, so
+    // use the circle's centre when the displacement exceeds roundoff. The frame's
     // normal is derived from the boundary geometry itself (Newell), NOT the
     // face's stored plane normal: a malformed face whose stored normal is
     // inconsistent with its boundary would otherwise project to a collapsed
@@ -4944,7 +7402,22 @@ fn integrate_planar_face_exact(
     let Some(first_edge) = wire.edges().first() else {
         return Ok(None);
     };
-    let origin = topo.vertex(topo.edge(first_edge.edge())?.start())?.point();
+    let first_edge = topo.edge(first_edge.edge())?;
+    let mut origin = topo.vertex(first_edge.start())?.point();
+    if let EdgeCurve::Circle(circle) = first_edge.curve()
+        && first_edge.is_closed()
+        && wire.edges().len() == 1
+    {
+        let scale = origin
+            .0
+            .iter()
+            .fold(circle.radius(), |scale, value| scale.max(value.abs()));
+        let offset = origin - circle.center();
+        let normal = circle.u_axis().cross(circle.v_axis());
+        if offset.dot(normal).abs() > 32.0 * f64::EPSILON * scale {
+            origin = circle.center();
+        }
+    }
     let Some(boundary_normal) = wire_newell_normal(topo, outer_wire)? else {
         return Ok(None);
     };
@@ -5035,13 +7508,11 @@ fn integrate_planar_face_exact(
 }
 
 /// Exact normal of the latest fixed-u run in one cylindrical integration.
-#[cfg(any(target_arch = "wasm32", test))]
 #[derive(Default)]
 struct CylinderRowNormal {
     cached: Option<(u64, Vec3, f64)>,
 }
 
-#[cfg(any(target_arch = "wasm32", test))]
 impl CylinderRowNormal {
     #[inline]
     fn normal(&mut self, u: f64, du: Vec3, dv: Vec3) -> (Vec3, f64) {
@@ -5057,7 +7528,6 @@ impl CylinderRowNormal {
     }
 }
 
-#[cfg(any(target_arch = "wasm32", test))]
 impl CylinderRowNormal {
     /// Accumulate a trimmed cylinder row if all its abscissae have the
     /// same rounded density. Area and normal depend only on u. Higher
@@ -5097,6 +7567,28 @@ impl CylinderRowNormal {
             };
             value
         };
+        // For constant density the whole list of rounded increments repeats in
+        // every axial cell. Replay it without regrouping a single addition.
+        #[cfg(not(target_arch = "wasm32"))]
+        if !AREA_ONLY && cells > 1 {
+            let mut terms =
+                [(0.0, 0.0, Vec3::new(0.0, 0.0, 0.0)); remus_math::quadrature::MAX_ORDER];
+            let terms = &mut terms[..gauss.len()];
+            for (term, gp) in terms.iter_mut().zip(gauss) {
+                let weight = u_weight * gp.w * u_scale * half;
+                *term = (weight * length, weight * density / 3.0, normal * weight);
+            }
+            for _ in 0..cells {
+                for &(area, volume, flux) in terms.iter() {
+                    acc.area += area;
+                    acc.vol += volume;
+                    acc.nx += flux.x();
+                    acc.ny += flux.y();
+                    acc.nz += flux.z();
+                }
+            }
+            return true;
+        }
         for _ in 0..cells {
             for gp in gauss {
                 let weight = u_weight * gp.w * u_scale * half;
@@ -5146,12 +7638,12 @@ impl CylinderRowNormal {
 
 #[cfg(test)]
 std::thread_local! {
+    static ADAPTIVE_RECTANGLES: Cell<usize> = const { Cell::new(0) };
     static NORMAL_EVALUATIONS: Cell<usize> = const { Cell::new(0) };
     static REUSED_AXIAL_SPANS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Original unnormalized cross product and Jacobian length, without regrouping.
-#[cfg(any(target_arch = "wasm32", test))]
 #[inline]
 fn sample_normal(du: Vec3, dv: Vec3) -> (Vec3, f64) {
     #[cfg(test)]
@@ -5423,7 +7915,6 @@ impl Accumulator {
     }
 
     /// Same accumulation expressions and order, with an already solved normal.
-    #[cfg(any(target_arch = "wasm32", test))]
     #[inline]
     fn add_normal_sample<const AREA_ONLY: bool>(
         &mut self,
@@ -5442,7 +7933,9 @@ impl Accumulator {
         Vec3::new(self.nx * sign, self.ny * sign, self.nz * sign)
     }
 
-    fn finish(self, sign: f64) -> FaceContribution {
+    // Share the final orientation step across browser quadrature rules.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn finish(&self, sign: f64) -> FaceContribution {
         FaceContribution {
             area: self.area,
             volume: self.vol * sign,
@@ -5563,6 +8056,7 @@ fn knot_axis_patch_scale(knots: &[f64], domain: (f64, f64)) -> f64 {
 
 /// Number of patches an axis of the given span is tiled into.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 fn patch_count(span: f64, scale: f64) -> usize {
     ((span.abs() / scale).ceil() as usize).clamp(1, MAX_PATCHES)
 }
@@ -5620,8 +8114,148 @@ impl RepeatedSpanNodes {
     }
 }
 
+/// The sampled guard of a cylinder boundary reading consumes only area and
+/// signed volume. At fixed longitude the normal, Jacobian and Gauss weights
+/// repeat across the axial cells. Keep the two sums in sample order, even
+/// when the rounded density also repeats.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
+fn cylinder_guard_window(
+    normals: &mut CylinderRowNormal,
+    acc: &mut Accumulator,
+    surface: &remus_math::surfaces::CylindricalSurface,
+    (u, weight, scale): (f64, f64, f64),
+    (start, width, cells): (f64, f64, usize),
+    gauss: &[GaussPoint],
+    reference: Point3,
+    scratch: &mut DerivativeScratch,
+) -> bool {
+    // Use the ordinary cached row for short spans, as in add_window.
+    if cells * gauss.len() < 6 {
+        return false;
+    }
+    let half = width / 2.0;
+    let mid = |i: usize| width.fma(i as f64, start) + half;
+    let first = half.fma(gauss[0].x, mid(0));
+    let last = half.fma(gauss[gauss.len() - 1].x, mid(cells - 1));
+    if !u.is_finite() || !first.is_finite() || !last.is_finite() || width < 0.0 {
+        return false;
+    }
+    let (point, du, dv) = surface.point_and_partials_with_scratch(u, first, scratch);
+    let (normal, length) = normals.normal(u, du, dv);
+    let (sin, cos) = scratch.sin_cos_u(u);
+    let offset = |v| surface.point_and_normal_trig(sin, cos, v).0 - reference;
+    let mut terms = [(0.0, 0.0); remus_math::quadrature::MAX_ORDER];
+    let terms = &mut terms[..gauss.len()];
+    let weights = || gauss.iter().map(|gp| weight * gp.w * scale * half);
+    if let Some(density) =
+        CylinderRowNormal::constant_density(point - reference, offset(last), normal)
+    {
+        for (term, w) in terms.iter_mut().zip(weights()) {
+            *term = (w * length, w * density / 3.0);
+        }
+        for _ in 0..cells {
+            for &(area, volume) in terms.iter() {
+                acc.area += area;
+                acc.vol += volume;
+            }
+        }
+    } else {
+        // An oblique axis can change the rounded dot product at every
+        // node. Form the point on the original carrier before subtracting
+        // the reference, without translating the carrier or regrouping.
+        for (term, w) in terms.iter_mut().zip(weights()) {
+            *term = (w * length, w);
+        }
+        for i in 0..cells {
+            let middle = mid(i);
+            for (&(area, w), gp) in terms.iter().zip(gauss) {
+                let p = offset(half.fma(gp.x, middle));
+                acc.area += area;
+                acc.vol += w * p.dot(normal) / 3.0;
+            }
+        }
+    }
+    true
+}
+
+/// Consecutive longitudes of a spherical polygon often span the same
+/// latitudes. Keep one window of Gauss weights and trigonometric values.
+/// Key the exact inputs to the node calculation, including signed zeros.
+/// The order is fixed for the lifetime of this table (one integration).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct LatitudeNodes {
+    window: Option<(u64, u64, usize)>,
+    nodes: Vec<(f64, f64, f64)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LatitudeNodes {
+    fn add_window<const AREA_ONLY: bool>(
+        &mut self,
+        acc: &mut Accumulator,
+        sphere: &remus_math::surfaces::SphericalSurface,
+        (u, weight, scale): (f64, f64, f64),
+        (start, width, cells): (f64, f64, usize),
+        gauss: &[GaussPoint],
+        reference: Point3,
+    ) -> bool {
+        let key = (start.to_bits(), width.to_bits(), cells);
+        if self.window.replace(key) != Some(key) {
+            self.nodes.clear();
+            return false;
+        }
+        let half = width / 2.0;
+        if self.nodes.is_empty() {
+            for i in 0..cells {
+                let mid = width.fma(i as f64, start) + half;
+                for gp in gauss {
+                    let (sin, cos) = half.fma(gp.x, mid).sin_cos();
+                    self.nodes.push((sin, cos, gp.w));
+                }
+            }
+        }
+        let (su, cu) = u.sin_cos();
+        let (x, y, z) = (sphere.x_axis(), sphere.y_axis(), sphere.z_axis());
+        let r = sphere.radius();
+        for &(sv, cv, w) in &self.nodes {
+            let (p, _) = sphere.point_and_normal_trig(su, cu, sv, cv);
+            // Match SphericalSurface's partials, including multiplication
+            // order. The analytic unit normal would round differently.
+            let du = x * (-r * cv * su) + y * (r * cv * cu);
+            let dv = x * (-r * sv * cu) + y * (-r * sv * su) + z * (r * cv);
+            acc.add_sample::<AREA_ONLY>(p, du, dv, weight * w * scale * half, reference);
+        }
+        true
+    }
+}
+
 /// Static sample expansion keeps the ordinary loop's original direct call.
 macro_rules! quadrature_sample {
+    // The browser shares the rectangular adaptive integrator for the other
+    // surfaces. Keep the cylinder concrete so its Gauss loop can reuse the
+    // row geometry without a virtual call at every node.
+    (fresh; adaptive $surface:ident) => {{
+        #[cfg(target_arch = "wasm32")]
+        let carrier = $surface as &dyn ParametricSurface;
+        #[cfg(not(target_arch = "wasm32"))]
+        let carrier = $surface;
+        carrier
+    }};
+    (cylinder; adaptive $surface:ident) => { $surface };
+    (guard; window $nodes:ident, $area:ident, $($args:expr),+) => {
+        cylinder_guard_window(&mut $nodes, $($args),+)
+    };
+    (guard; $($args:tt)*) => { quadrature_sample!(cylinder; $($args)*) };
+    (sphere; init $nodes:ident) => {
+        let mut $nodes = LatitudeNodes::default();
+    };
+    (sphere; window $nodes:ident, $area:ident, $acc:expr, $surface:expr,
+        $row:expr, $window:expr, $gauss:expr, $reference:expr, $scratch:expr) => {
+        $nodes.add_window::<$area>($acc, $surface, $row, $window, $gauss, $reference)
+    };
+    (sphere; $($args:tt)*) => { quadrature_sample!(fresh; $($args)*) };
     (fresh; window $($args:tt)*) => { false };
     (cylinder; window $row:ident, $area:ident, $($args:expr),+) => {
         $row.add_window::<_, $area>($($args),+)
@@ -5739,9 +8373,12 @@ fn integrate_sliced_request(
 /// bore wall 0.16 % short of their closed form.
 macro_rules! define_parametric_integrator {
     ($name:ident, $sampler:ident) => {
+        define_parametric_integrator!($name, $sampler, [S: ParametricSurface,], S);
+    };
+    ($name:ident, $sampler:ident, [$($generic:tt)*], $surface:ty) => {
 #[allow(clippy::cast_precision_loss)]
-fn $name<S: ParametricSurface, const AREA_ONLY: bool>(
-    surface: &S,
+fn $name<$($generic)* const AREA_ONLY: bool>(
+    surface: &$surface,
     u_range: (f64, f64),
     v_range: (f64, f64),
     rule: IntegrationRule<'_>,
@@ -5757,8 +8394,10 @@ fn $name<S: ParametricSurface, const AREA_ONLY: bool>(
     if !trim.splits_domain()
         && let Some(options) = rule.adaptive
     {
+        #[cfg(test)]
+        ADAPTIVE_RECTANGLES.with(|count| count.set(count.get() + 1));
         return adaptive::integrate(
-            surface,
+            quadrature_sample!($sampler; adaptive surface),
             (u_range, v_range),
             sign,
             scale,
@@ -5917,8 +8556,21 @@ fn $name<S: ParametricSurface, const AREA_ONLY: bool>(
 }
 
 define_parametric_integrator!(integrate_parametric, fresh);
-#[cfg(any(target_arch = "wasm32", test))]
 define_parametric_integrator!(integrate_cylinder_parametric, cylinder);
+#[cfg(not(target_arch = "wasm32"))]
+define_parametric_integrator!(
+    integrate_cylinder_guard,
+    guard,
+    [],
+    remus_math::surfaces::CylindricalSurface
+);
+#[cfg(not(target_arch = "wasm32"))]
+define_parametric_integrator!(
+    integrate_sphere_parametric,
+    sphere,
+    [],
+    remus_math::surfaces::SphericalSurface
+);
 
 /// How many distinct v windows [`NurbsRows`] keeps tables for.
 const NURBS_ROW_WINDOWS: usize = 4;
@@ -6235,7 +8887,7 @@ fn knot_aligned_cells(len: f64, cell: f64) -> usize {
 /// # Errors
 ///
 /// [`CheckError::IntegrationFailed`] past [`MAX_KNOT_ALIGNED_CELLS`].
-#[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
+#[allow(clippy::too_many_arguments)]
 fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
     surface: &S,
     u_range: (f64, f64),
@@ -6246,11 +8898,42 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
     scale: PatchScale,
     knots: (&[f64], &[f64]),
 ) -> Result<Option<FaceContribution>, CheckError> {
+    integrate_knot_windows(
+        surface, u_range, v_range, rule, sign, trim, scale, knots, AREA_ONLY,
+    )
+}
+
+// The knot partition, work limit and preflight are the same for either
+// request. Select the accumulation mode outside the per-window sample loop.
+#[inline(never)]
+#[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
+fn integrate_knot_windows<S: ParametricSurface>(
+    surface: &S,
+    u_range: (f64, f64),
+    v_range: (f64, f64),
+    rule: IntegrationRule<'_>,
+    sign: f64,
+    trim: &UvTrim<'_>,
+    scale: PatchScale,
+    knots: (&[f64], &[f64]),
+    area_only: bool,
+) -> Result<Option<FaceContribution>, CheckError> {
     let knots_u = interior_knots(knots.0, u_range);
     let knots_v = interior_knots(knots.1, v_range);
     if knots_u.is_empty() && knots_v.is_empty() {
         return Ok(None);
     }
+    let retry = || {
+        knot_axis::retry_transposed(
+            surface,
+            (u_range, v_range),
+            rule,
+            sign,
+            trim,
+            scale,
+            area_only,
+        )
+    };
     let splits = trim.splits_domain();
     let mut breaks = if splits {
         trim.u_breaks(u_range)
@@ -6263,26 +8946,12 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
     if splits {
         let room = MAX_KNOT_ALIGNED_CELLS.saturating_sub(breaks.len());
         let Some(crossings) = trim.knot_crossing_breaks(u_range, &knots_v, room) else {
-            return knot_axis::retry::<_, AREA_ONLY>(
-                surface,
-                (u_range, v_range),
-                rule,
-                sign,
-                trim,
-                scale,
-            );
+            return retry();
         };
         breaks.extend(crossings);
     }
     if breaks.len() > MAX_KNOT_ALIGNED_CELLS {
-        return knot_axis::retry::<_, AREA_ONLY>(
-            surface,
-            (u_range, v_range),
-            rule,
-            sign,
-            trim,
-            scale,
-        );
+        return retry();
     }
     breaks.compact_sort_by(f64::total_cmp);
     breaks.dedup();
@@ -6366,7 +9035,8 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
                     .saturating_mul(gauss_pts.len())
                     .saturating_mul(row_bound.unwrap_or(usize::MAX))
             });
-            let outcome = integrate_error_controlled::<_, AREA_ONLY>(
+            let outcome = integrate_error_controlled(
+                area_only,
                 surface,
                 (u_range, v_range),
                 &rule,
@@ -6386,7 +9056,7 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
                 crate::perf::add_error_controlled_face(outcome.reading.is_none(), outcome.splits);
                 if let Some(reading) = outcome.reading {
                     if !outcome.caller_sums_unread {
-                        if !AREA_ONLY {
+                        if !area_only {
                             rule.record_flux(reading.flux(sign));
                         }
                         return Ok(Some(reading.finish(sign)));
@@ -6433,14 +9103,7 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
                             ));
                         }
                         if chord_lines > budget {
-                            return knot_axis::retry::<_, AREA_ONLY>(
-                                surface,
-                                (u_range, v_range),
-                                rule,
-                                sign,
-                                trim,
-                                scale,
-                            );
+                            return retry();
                         }
                     }
                     for &(a, b) in &spans {
@@ -6453,14 +9116,7 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
                             let nv = knot_aligned_cells(p1 - p0, cell_v);
                             lines = lines.saturating_add(nv);
                             if lines > budget {
-                                return knot_axis::retry::<_, AREA_ONLY>(
-                                    surface,
-                                    (u_range, v_range),
-                                    rule,
-                                    sign,
-                                    trim,
-                                    scale,
-                                );
+                                return retry();
                             }
                             if preflight {
                                 continue;
@@ -6490,36 +9146,45 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
                                 continue;
                             }
                             if let Some(rows) = rows.as_mut() {
-                                rows.add_window::<AREA_ONLY>(
-                                    &mut acc,
-                                    (u, gpu.w, u_scale),
-                                    (
-                                        p0,
-                                        p1,
-                                        nv,
-                                        (piece > 0 && piece < inner.len()).then_some(first + piece),
-                                    ),
-                                    rule.reference,
-                                    &mut scratch,
+                                by_area_mode!(
+                                    area_only,
+                                    AREA_ONLY,
+                                    rows.add_window::<AREA_ONLY>(
+                                        &mut acc,
+                                        (u, gpu.w, u_scale),
+                                        (
+                                            p0,
+                                            p1,
+                                            nv,
+                                            (piece > 0 && piece < inner.len())
+                                                .then_some(first + piece),
+                                        ),
+                                        rule.reference,
+                                        &mut scratch,
+                                    )
                                 );
                                 continue;
                             }
                             let dv_patch = (p1 - p0) / nv as f64;
                             let v_scale = dv_patch / 2.0;
-                            for iv in 0..nv {
-                                let v_mid = dv_patch.fma(iv as f64, p0) + v_scale;
-                                for gpv in gauss_pts {
-                                    let v = v_scale.fma(gpv.x, v_mid);
-                                    acc.add::<_, AREA_ONLY>(
-                                        surface,
-                                        u,
-                                        v,
-                                        gpu.w * gpv.w * u_scale * v_scale,
-                                        rule.reference,
-                                        &mut scratch,
-                                    );
+                            by_area_mode!(
+                                area_only,
+                                AREA_ONLY,
+                                for iv in 0..nv {
+                                    let v_mid = dv_patch.fma(iv as f64, p0) + v_scale;
+                                    for gpv in gauss_pts {
+                                        let v = v_scale.fma(gpv.x, v_mid);
+                                        acc.add::<_, AREA_ONLY>(
+                                            surface,
+                                            u,
+                                            v,
+                                            gpu.w * gpv.w * u_scale * v_scale,
+                                            rule.reference,
+                                            &mut scratch,
+                                        );
+                                    }
                                 }
-                            }
+                            );
                         }
                     }
                 }
@@ -6560,7 +9225,7 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
         }
         None => acc,
     };
-    if !AREA_ONLY {
+    if !area_only {
         rule.record_flux(acc.flux(sign));
     }
     Ok(Some(acc.finish(sign)))
@@ -6591,6 +9256,16 @@ pub(crate) fn with_error_control_forced<T>(f: impl FnOnce() -> T) -> T {
     let result = f();
     FORCE_ERROR_CONTROL.set(forced);
     result
+}
+
+/// Whether a trimmed NURBS face is read on its own boundary (`nurbs_green`)
+/// before the knot-aligned rule. Tests of that rule turn it off.
+fn boundary_enabled() -> bool {
+    #[cfg(test)]
+    if FIXED_RULE_ONLY.get() || FORCE_ERROR_CONTROL.get() {
+        return false;
+    }
+    true
 }
 
 /// Whether [`integrate_knot_aligned`] tries the error-controlled rule
@@ -6672,7 +9347,8 @@ struct KnotAlignedReuse<'r, 's> {
     clippy::too_many_lines,
     clippy::cast_precision_loss
 )]
-fn integrate_error_controlled<S: ParametricSurface, const AREA_ONLY: bool>(
+fn integrate_error_controlled<S: ParametricSurface>(
+    area_only: bool,
     surface: &S,
     (u_range, v_range): ((f64, f64), (f64, f64)),
     rule: &IntegrationRule<'_>,
@@ -6703,7 +9379,7 @@ fn integrate_error_controlled<S: ParametricSurface, const AREA_ONLY: bool>(
     // back then depend on neither the reference nor the request. The face
     // cache re-references a volume term on that premise, and a volume-only
     // reading must refine as a full one does.
-    let reference = if AREA_ONLY {
+    let reference = if area_only {
         rule.reference
     } else {
         // A point of the face: the first vertex of its trim, which lies on
@@ -6846,35 +9522,43 @@ fn integrate_error_controlled<S: ParametricSurface, const AREA_ONLY: bool>(
                 return;
             }
             if let Some(rows) = rows.as_mut() {
-                rows.add_window::<AREA_ONLY>(
-                    acc,
-                    (u, 1.0, 1.0),
-                    (p0, p1, nv, span),
-                    reference,
-                    scratch,
+                by_area_mode!(
+                    area_only,
+                    AREA_ONLY,
+                    rows.add_window::<AREA_ONLY>(
+                        acc,
+                        (u, 1.0, 1.0),
+                        (p0, p1, nv, span),
+                        reference,
+                        scratch,
+                    )
                 );
                 return;
             }
             let dv_patch = (p1 - p0) / nv as f64;
             let v_scale = dv_patch / 2.0;
-            for iv in 0..nv {
-                let v_mid = dv_patch.fma(iv as f64, p0) + v_scale;
-                for gpv in gauss_pts {
-                    let v = v_scale.fma(gpv.x, v_mid);
-                    acc.add::<_, AREA_ONLY>(surface, u, v, gpv.w * v_scale, reference, scratch);
+            by_area_mode!(
+                area_only,
+                AREA_ONLY,
+                for iv in 0..nv {
+                    let v_mid = dv_patch.fma(iv as f64, p0) + v_scale;
+                    for gpv in gauss_pts {
+                        let v = v_scale.fma(gpv.x, v_mid);
+                        acc.add::<_, AREA_ONLY>(surface, u, v, gpv.w * v_scale, reference, scratch);
+                    }
                 }
-            }
+            );
         });
         result.map(|()| lines)
     };
-    let moments = if AREA_ONLY {
+    let moments = if area_only {
         rule.moments
     } else {
         MomentRequest::Full
     };
     let template = Accumulator {
         moments,
-        out_reference: (!AREA_ONLY).then_some(rule.reference),
+        out_reference: (!area_only).then_some(rule.reference),
         ..Accumulator::default()
     };
     let mut outcome = error_control::integrate(
@@ -6883,14 +9567,14 @@ fn integrate_error_controlled<S: ParametricSurface, const AREA_ONLY: bool>(
             cell_u,
             order: rule.order,
             template: &template,
-            area_only: AREA_ONLY,
+            area_only,
             budget,
             row_bound,
         },
         count,
         row,
     );
-    if !AREA_ONLY && let Some(reading) = outcome.reading.as_mut() {
+    if !area_only && let Some(reading) = outcome.reading.as_mut() {
         // The reading about `R₀` is finite (the rule returns none
         // otherwise), so whether the face falls back is settled there. The
         // caller's sums are summed at other abscissae than the fixed rule's.
@@ -7250,193 +9934,215 @@ macro_rules! define_trimmed_integrator {
             scale: PatchScale,
             apex_v: Option<f64>,
         ) -> Result<FaceContribution, CheckError> {
-            if uv.boundary.points.len() < 3 {
-                return $integrate::<_, AREA_ONLY>(
-                    surface,
-                    u_range,
-                    v_range,
-                    rule,
-                    sign,
-                    &UvTrim::holes_of(uv),
-                    scale,
-                );
-            }
-
-            let u_min = uv
-                .boundary
-                .points
-                .iter()
-                .map(|p| p.x())
-                .fold(f64::INFINITY, f64::min);
-            let v_min = uv
-                .boundary
-                .points
-                .iter()
-                .map(|p| p.y())
-                .fold(f64::INFINITY, f64::min);
-            let v_max = uv
-                .boundary
-                .points
-                .iter()
-                .map(|p| p.y())
-                .fold(f64::NEG_INFINITY, f64::max);
-
-            // Winding number of the boundary around the periodic u-axis: ±TAU for a
-            // face that wraps a full revolution, ~0 for a partially-trimmed face.
-            let tau = std::f64::consts::TAU;
-            let winding = uv.boundary.u_winding();
-            let full_revolution = uv.u_periodic && winding.abs() >= tau - WRAP_EPS;
-            let v_degenerate = (v_max - v_min) <= 1e-9;
-            // Whether the face's wrapping loops are the strands of its boundary
-            // (see the strand branch below): a seamless outer wire that wraps,
-            // climbing and falling itself, or a latitude with an inner wire
-            // that wraps and climbs and falls.
-            let wavy_band = uv.bands.iter().any(|band| {
-                let (lo, hi) = band
-                    .points
-                    .iter()
-                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
-                        (lo.min(p.y()), hi.max(p.y()))
-                    });
-                hi - lo > 1e-9
-            });
-            let strands = full_revolution
-                && uv.seamless_outer
-                && if v_degenerate {
-                    wavy_band
-                } else {
-                    apex_v.is_some() || !uv.bands.is_empty()
-                };
-
-            if full_revolution && v_degenerate && !strands {
-                // Polar cap (e.g. a sphere hemisphere bounded only by one latitude
-                // circle): the cap runs from that latitude to a pole. The winding sign
-                // (CCW vs CW boundary) selects which pole — the boundary's interior
-                // side — so the two hemispheres do not both integrate the whole sphere.
-                let v_pole = apex_v.unwrap_or(if winding >= 0.0 { v_range.1 } else { v_range.0 });
-                // A full-revolution hole at a latitude between the outer circle and the
-                // pole (the drilled-tunnel rim) clips the cap into a band: integrate
-                // only from the outer latitude to the hole, not on to the pole.
-                let v_far = uv
-                    .hole_vs
-                    .iter()
-                    .copied()
-                    // Same side of v_min as the pole (strict same sign → positive
-                    // product), and not coincident with v_min.
-                    .filter(|&hv| {
-                        (hv - v_min) * (v_pole - v_min) > 0.0 && (hv - v_min).abs() > 1e-9
-                    })
-                    .min_by(|a, b| (a - v_min).abs().total_cmp(&(b - v_min).abs()))
-                    .unwrap_or(v_pole);
-                let v_dom = (v_min.min(v_far), v_min.max(v_far));
-                $integrate::<_, AREA_ONLY>(
-                    surface,
-                    (u_min, u_min + tau),
-                    v_dom,
-                    rule,
-                    sign,
-                    &UvTrim::pockets_of(uv),
-                    scale,
-                )
-            } else if strands {
-                // An outer wire that wraps the axis with no seam and climbs and
-                // falls (an oblique section's rim), or a latitude outer wire
-                // over an inner one that does: the face runs from the rim to
-                // the cone's apex, or between the wrapping rims of a band, not
-                // over the band of the outer rim's own `v` extent (nor from the
-                // latitude to the inner rim's mean `v`), which read such faces
-                // several percent to several times off. Every wrapping loop is
-                // a strand of that boundary; the face is where an odd number of
-                // them lie above.
-                let mut bands = vec![uv.boundary.clone().oriented_along_u()];
-                bands.extend(uv.bands.iter().cloned());
-                let (lo, hi) = bands
-                    .iter()
-                    .flat_map(|band| band.points.iter().map(|p| p.y()))
-                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
-                        (lo.min(v), hi.max(v))
-                    });
-                let v_dom = match apex_v {
-                    None => (lo, hi),
-                    // A strand at the apex (a sampled degenerate apex edge)
-                    // projects to it only to rounding.
-                    Some(apex) if apex <= 1e-9f64.mul_add(hi - lo, lo) => (apex.min(lo), hi),
-                    // Below the apex (`v < 0`) the cone's chart is the
-                    // carrier's mirror image across its axis, which reads the
-                    // area but not the moments; across it, the boundary is not
-                    // on one nappe. The cone arm charts every face at `v > 0`
-                    // (`upper_nappe_cone`), so only a strand it cannot place
-                    // gets here: refuse rather than return either.
-                    Some(_) => {
-                        return Err(CheckError::IntegrationFailed(
-                            "a cone face's wrapping boundary reaches below its apex".into(),
-                        ));
-                    }
-                };
-                $integrate::<_, AREA_ONLY>(
-                    surface,
-                    (u_min, u_min + tau),
-                    v_dom,
-                    rule,
-                    sign,
-                    &UvTrim::wrapping_boundary(&uv.pockets, &bands),
-                    scale,
-                )
-            } else if full_revolution {
-                // A lone wrapping loop on a cylinder bounds no finite face on
-                // its own: integrate the whole revolution over its v-extent,
-                // as this path always has.
-                $integrate::<_, AREA_ONLY>(
-                    surface,
-                    (u_min, u_min + tau),
-                    (v_min, v_max),
-                    rule,
-                    sign,
-                    &UvTrim::holes_of(uv),
-                    scale,
-                )
-            } else if uv.boundary.area() <= DEGENERATE_UV_AREA {
-                // Collapsed polygon (e.g. a closed torus whose seam projects to a
-                // point): trust the analytic full-domain range from `face_uv_bounds`.
-                $integrate::<_, AREA_ONLY>(
-                    surface,
-                    u_range,
-                    v_range,
-                    rule,
-                    sign,
-                    &UvTrim::holes_of(uv),
-                    scale,
-                )
-            } else if let Some(u_max) = wider_than_one_turn(uv, u_min) {
-                // The outline closes without winding (it climbs a seam and
-                // comes back down it) yet spans more than one period: a full
-                // rim plus a tab beyond it, as on a thread's chamfer cone.
-                // Wrapping abscissae into one period around the outline's
-                // centre cannot read such a loop: part of it is counted twice
-                // and part never. It is simple in the unwrapped chart, so
-                // integrate it there, over its own extent, unwrapped.
-                $integrate::<_, AREA_ONLY>(
-                    surface,
-                    (u_min, u_max),
-                    v_range,
-                    rule,
-                    sign,
-                    &UvTrim::new(Some(&uv.boundary), &[], &[], false),
-                    scale,
-                )
-            } else {
-                $integrate::<_, AREA_ONLY>(
-                    surface,
-                    u_range,
-                    v_range,
-                    rule,
-                    sign,
-                    &UvTrim::boundary_of(uv),
-                    scale,
-                )
-            }
+            with_trimmed_domain((u_range, v_range), uv, apex_v, &|(u, v), trim| {
+                $integrate::<_, AREA_ONLY>(surface, u, v, rule, sign, trim, scale)
+            })
         }
     };
+}
+
+// Domain selection depends on the outline, not on the surface type or
+// the requested moments. Dispatch once per domain, never per sample.
+// The callback borrows the wrapping bands only for the duration of the read.
+type DomainReader<'a> = dyn Fn(UvBounds, &UvTrim<'_>) -> Result<FaceContribution, CheckError> + 'a;
+
+#[inline(never)]
+fn with_trimmed_domain(
+    (u_range, v_range): UvBounds,
+    uv: &FaceUv,
+    apex_v: Option<f64>,
+    integrate: &DomainReader<'_>,
+) -> Result<FaceContribution, CheckError> {
+    if uv.boundary.points.len() < 3 {
+        return integrate((u_range, v_range), &UvTrim::holes_of(uv));
+    }
+
+    let u_min = uv
+        .boundary
+        .points
+        .iter()
+        .map(|p| p.x())
+        .fold(f64::INFINITY, f64::min);
+    let v_min = uv
+        .boundary
+        .points
+        .iter()
+        .map(|p| p.y())
+        .fold(f64::INFINITY, f64::min);
+    let v_max = uv
+        .boundary
+        .points
+        .iter()
+        .map(|p| p.y())
+        .fold(f64::NEG_INFINITY, f64::max);
+    let tau = std::f64::consts::TAU;
+    let winding = uv.boundary.u_winding();
+    let branch = trimmed_branch(uv, apex_v.is_some());
+
+    if branch == TrimmedBranch::PolarCap {
+        // Polar cap (e.g. a sphere hemisphere bounded only by one latitude
+        // circle): the cap runs from that latitude to a pole. The winding sign
+        // (CCW vs CW boundary) selects which pole — the boundary's interior
+        // side — so the two hemispheres do not both integrate the whole sphere.
+        let v_pole = apex_v.unwrap_or(if winding >= 0.0 { v_range.1 } else { v_range.0 });
+        // A full-revolution hole at a latitude between the outer circle and the
+        // pole (the drilled-tunnel rim) clips the cap into a band: integrate
+        // only from the outer latitude to the hole, not on to the pole.
+        let v_far = uv
+            .hole_vs
+            .iter()
+            .copied()
+            // Same side of v_min as the pole (strict same sign → positive
+            // product), and not coincident with v_min.
+            .filter(|&hv| (hv - v_min) * (v_pole - v_min) > 0.0 && (hv - v_min).abs() > 1e-9)
+            .min_by(|a, b| (a - v_min).abs().total_cmp(&(b - v_min).abs()))
+            .unwrap_or(v_pole);
+        let v_dom = (v_min.min(v_far), v_min.max(v_far));
+        let window = (u_min, u_min + tau);
+        match pockets_near_window(uv, window) {
+            Some(pockets) => integrate((window, v_dom), &UvTrim::new(None, &pockets, &[], true)),
+            None => integrate((window, v_dom), &UvTrim::pockets_of(uv)),
+        }
+    } else if branch == TrimmedBranch::Strands {
+        // An outer wire that wraps the axis with no seam and climbs and
+        // falls (an oblique section's rim), or a latitude outer wire
+        // over an inner one that does: the face runs from the rim to
+        // the cone's apex, or between the wrapping rims of a band, not
+        // over the band of the outer rim's own `v` extent (nor from the
+        // latitude to the inner rim's mean `v`), which read such faces
+        // several percent to several times off. Every wrapping loop is
+        // a strand of that boundary; the face is where an odd number of
+        // them lie above.
+        let mut bands = vec![uv.boundary.clone().oriented_along_u()];
+        bands.extend(uv.bands.iter().cloned());
+        let (lo, hi) = bands
+            .iter()
+            .flat_map(|band| band.points.iter().map(|p| p.y()))
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+                (lo.min(v), hi.max(v))
+            });
+        let v_dom = match apex_v {
+            None => (lo, hi),
+            // A strand at the apex (a sampled degenerate apex edge)
+            // projects to it only to rounding.
+            Some(apex) if apex <= 1e-9f64.mul_add(hi - lo, lo) => (apex.min(lo), hi),
+            // Below the apex (`v < 0`) the cone's chart is the
+            // carrier's mirror image across its axis, which reads the
+            // area but not the moments; across it, the boundary is not
+            // on one nappe. The cone arm charts every face at `v > 0`
+            // (`upper_nappe_cone`), so only a strand it cannot place
+            // gets here: refuse rather than return either.
+            Some(_) => {
+                return Err(CheckError::IntegrationFailed(
+                    "a cone face's wrapping boundary reaches below its apex".into(),
+                ));
+            }
+        };
+        integrate(
+            ((u_min, u_min + tau), v_dom),
+            &UvTrim::wrapping_boundary(&uv.pockets, &bands),
+        )
+    } else if branch == TrimmedBranch::FullRevolution {
+        // A lone wrapping loop on a cylinder bounds no finite face on
+        // its own: integrate the whole revolution over its v-extent,
+        // as this path always has.
+        integrate(
+            ((u_min, u_min + tau), (v_min, v_max)),
+            &UvTrim::holes_of(uv),
+        )
+    } else if branch == TrimmedBranch::Collapsed {
+        // Collapsed polygon (e.g. a closed torus whose seam projects to a
+        // point): trust the analytic full-domain range from `face_uv_bounds`.
+        integrate((u_range, v_range), &UvTrim::holes_of(uv))
+    } else if let TrimmedBranch::WiderThanOneTurn(u_max) = branch {
+        // The outline closes without winding (it climbs a seam and
+        // comes back down it) yet spans more than one period: a full
+        // rim plus a tab beyond it, as on a thread's chamfer cone.
+        // Wrapping abscissae into one period around the outline's
+        // centre cannot read such a loop: part of it is counted twice
+        // and part never. It is simple in the unwrapped chart, so
+        // integrate it there, over its own extent, unwrapped.
+        integrate(
+            ((u_min, u_max), v_range),
+            &UvTrim::new(Some(&uv.boundary), &[], &[], false),
+        )
+    } else {
+        integrate((u_range, v_range), &UvTrim::boundary_of(uv))
+    }
+}
+
+/// The reading `define_trimmed_integrator` takes of a face's projected
+/// trim, decided once here for the integrator and for
+/// [`nurbs_trim_steps_across_period`] alike.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TrimmedBranch {
+    /// Fewer than three boundary points: the window less the holes.
+    NoBoundary,
+    /// A wrapping boundary at one `v`, closed at a pole.
+    PolarCap,
+    /// Wrapping loops read as the strands of the boundary.
+    Strands,
+    /// A lone wrapping loop: the whole revolution over its `v` extent.
+    FullRevolution,
+    /// A boundary enclosing no area: the window less the holes.
+    Collapsed,
+    /// An outline spanning more than one turn, read unwrapped to this `u`.
+    WiderThanOneTurn(f64),
+    /// The window, trimmed to the boundary and its holes.
+    Boundary,
+}
+
+/// Which [`TrimmedBranch`] the trimmed rule reads `uv` by; `apex` says the
+/// carrier has an apex (a cone).
+fn trimmed_branch(uv: &FaceUv, apex: bool) -> TrimmedBranch {
+    let points = &uv.boundary.points;
+    if points.len() < 3 {
+        return TrimmedBranch::NoBoundary;
+    }
+    let u_min = points.iter().map(|p| p.x()).fold(f64::INFINITY, f64::min);
+    let (v_min, v_max) = points
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+            (lo.min(p.y()), hi.max(p.y()))
+        });
+    // Winding number of the boundary around the periodic u-axis: ±TAU for a
+    // face that wraps a full revolution, ~0 for a partially-trimmed face.
+    let winding = uv.boundary.u_winding();
+    let full_revolution = uv.u_periodic && winding.abs() >= std::f64::consts::TAU - WRAP_EPS;
+    let v_degenerate = (v_max - v_min) <= 1e-9;
+    // Whether the face's wrapping loops are the strands of its boundary
+    // (see the strand branch of `define_trimmed_integrator`): a seamless
+    // outer wire that wraps, climbing and falling itself, or a latitude with
+    // an inner wire that wraps and climbs and falls.
+    let wavy_band = uv.bands.iter().any(|band| {
+        let (lo, hi) = band
+            .points
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                (lo.min(p.y()), hi.max(p.y()))
+            });
+        hi - lo > 1e-9
+    });
+    let strands = full_revolution
+        && uv.seamless_outer
+        && if v_degenerate {
+            wavy_band
+        } else {
+            apex || !uv.bands.is_empty()
+        };
+    if full_revolution && v_degenerate && !strands {
+        TrimmedBranch::PolarCap
+    } else if strands {
+        TrimmedBranch::Strands
+    } else if full_revolution {
+        TrimmedBranch::FullRevolution
+    } else if uv.boundary.area() <= DEGENERATE_UV_AREA {
+        TrimmedBranch::Collapsed
+    } else if let Some(u_max) = wider_than_one_turn(uv, u_min) {
+        TrimmedBranch::WiderThanOneTurn(u_max)
+    } else {
+        TrimmedBranch::Boundary
+    }
 }
 
 /// The far end of `uv`'s outer outline in `u` when the outline, unwrapped
@@ -7456,7 +10162,6 @@ fn wider_than_one_turn(uv: &FaceUv, u_min: f64) -> Option<f64> {
 }
 
 define_trimmed_integrator!(integrate_with_trimming_to_pole, integrate_parametric);
-#[cfg(target_arch = "wasm32")]
 define_trimmed_integrator!(
     integrate_cylinder_with_trimming,
     integrate_cylinder_parametric
@@ -7471,6 +10176,172 @@ mod tests {
 
     use super::*;
     use remus_math::vec::{Point3, Vec3};
+
+    #[test]
+    fn horn_pocket_axis_pole_only_disables_angular_separation() {
+        use remus_math::{nurbs::curve::NurbsCurve, surfaces::ToroidalSurface};
+        use remus_topology::{
+            edge::Edge,
+            vertex::Vertex,
+            wire::{OrientedEdge, Wire},
+        };
+        // Isolate the control-hull proof. The middle pole is on the axis,
+        // but the curve itself never reaches it.
+        let mut topo = Topology::new();
+        let mut pocket = |z, next| {
+            let p = Point3::new(4., 0., z);
+            let curve = NurbsCurve::new(
+                3,
+                vec![0., 0., 0., 0., 1., 1., 1., 1.],
+                vec![p, Point3::new(0., 0., z), Point3::new(4., 1., next), p],
+                vec![1.; 4],
+            )
+            .unwrap();
+            let v = topo.add_vertex(Vertex::new(p, 1e-7));
+            let e = topo.add_edge(Edge::new(v, v, EdgeCurve::NurbsCurve(curve)));
+            topo.add_wire(Wire::new(vec![OrientedEdge::new(e, true)], true).unwrap())
+        };
+        let (outer, up, down, nearby) = (
+            pocket(0., 0.),
+            pocket(1., 1.),
+            pocket(-1., -1.),
+            pocket(1., 1.),
+        );
+        let after_axis = pocket(-1., 1.);
+        let t = ToroidalSurface::new(Point3::new(0., 0., 0.), 4., 4.).unwrap();
+        let separated = |second| {
+            let face = Face::new(outer, vec![up, second], FaceSurface::Torus(t.clone()));
+            separate_horn_pockets(&topo, &face, &t).unwrap()
+        };
+        assert!(separated(down));
+        assert!(!separated(nearby));
+        assert!(!separated(after_axis));
+    }
+
+    // A many-span fitted loop away from the seam, shared by the face with
+    // the hole and the patch filling it. Only the trim readers are tested.
+    fn fitted_oval(
+        topo: &mut Topology,
+        width: f64,
+        seam: usize,
+        forward: bool,
+    ) -> remus_topology::wire::WireId {
+        use remus_math::nurbs::curve::NurbsCurve;
+        use remus_topology::edge::Edge;
+        use remus_topology::test_utils::unit_cylinder_point;
+        use remus_topology::vertex::Vertex;
+        use remus_topology::wire::{OrientedEdge, Wire};
+        let mut points: Vec<_> = (0..193)
+            .map(|i| {
+                let t = std::f64::consts::TAU * f64::from(i) / 193.0;
+                unit_cylinder_point(2.0 + width * t.cos(), 2.0 + width * t.sin())
+            })
+            .collect();
+        points.push(points[0]);
+        let knots = std::iter::once(0.0)
+            .chain((0..=193).map(|i| f64::from(i) / 193.0))
+            .chain([1.0])
+            .collect();
+        let v = topo.add_vertex(Vertex::new(points[seam], 1e-7));
+        let curve = NurbsCurve::new(1, knots, points, vec![1.0; 194]).unwrap();
+        let e = topo.add_edge(Edge::new(v, v, EdgeCurve::NurbsCurve(curve)));
+        topo.add_wire(Wire::new(vec![OrientedEdge::new(e, forward)], true).unwrap())
+    }
+
+    #[test]
+    fn fitted_oval_retains_the_shared_grid_after_seam_splicing() {
+        for seam in [0, 1] {
+            let mut previous = None;
+            for forward in [true, false] {
+                use remus_topology::test_utils::{RingedCylinderSpec, make_ringed_cylinder_face};
+                let mut topo = Topology::new();
+                let fixture = make_ringed_cylinder_face(
+                    &mut topo,
+                    &RingedCylinderSpec {
+                        outer_arcs: 1,
+                        outer_start: 0,
+                        ring_arcs: 4,
+                        ring_start: 0,
+                        tail: false,
+                        descending_rims: false,
+                        ring_winds_with_outer: false,
+                        ring_first: false,
+                        outer_nurbs: false,
+                        ring_lift: 0.0,
+                        outer_nurbs_descending: false,
+                        second_slit: None,
+                    },
+                );
+                let wall = topo.face(fixture.face).unwrap().clone();
+                let rim = fitted_oval(&mut topo, 0.2, seam, forward);
+                let patch = topo.add_face(Face::new(rim, vec![], wall.surface().clone()));
+                let mut holes = wall.inner_wires().to_vec();
+                holes.push(rim);
+                let wall =
+                    topo.add_face(Face::new(wall.outer_wire(), holes, wall.surface().clone()));
+                let grid = crate::util::face_polygon(&topo, patch).unwrap();
+                assert_eq!(grid.len(), 256);
+                let (_, holes) = crate::util::face_trim_polygons(&topo, wall).unwrap();
+                assert_eq!(
+                    holes.len(),
+                    1,
+                    "the slit and ring must splice into the outer walk"
+                );
+                assert_eq!(
+                    holes,
+                    crate::util::face_trim_hole_polygons(&topo, wall).unwrap()
+                );
+                // This reader also adds knot-span samples. Keep those too.
+                assert!(holes[0].len() > grid.len());
+                if let Some(len) = previous {
+                    assert_eq!(
+                        holes[0].len(),
+                        len,
+                        "reversing the hole must not duplicate the seam"
+                    );
+                }
+                previous = Some(holes[0].len());
+                for p in grid {
+                    assert!(
+                        holes[0].iter().any(|q| (*q - p).length() < 1e-12),
+                        "missing {p:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fitted_oval_with_pockets_respects_the_whole_face_budget() {
+        use remus_math::surfaces::CylindricalSurface;
+        let mut topo = Topology::new();
+        let rim = fitted_oval(&mut topo, 0.2, 0, true);
+        let hole = fitted_oval(&mut topo, 0.04, 0, true);
+        let s =
+            CylindricalSurface::new(Point3::new(0., 0., 0.), Vec3::new(0., 0., 1.), 1.).unwrap();
+        // Repeated wire IDs below exercise the sampler budget only.
+        for (n, expected) in [(0, 256), (1, 256), (30, 256), (31, 128), (32, 0)] {
+            let fid = topo.add_face(Face::new(
+                rim,
+                vec![hole; n],
+                FaceSurface::Cylinder(s.clone()),
+            ));
+            if expected == 0 {
+                assert!(check_trim_point_budget(&topo, topo.face(fid).unwrap()).is_err());
+                continue;
+            }
+            let (_, outline) = face_uv_bounds(
+                &topo,
+                fid,
+                &|p| s.project_point(p),
+                true,
+                false,
+                ((0.0, std::f64::consts::TAU), (0.0, 4.0)),
+            )
+            .unwrap();
+            assert_eq!(outline.unwrap().points.len(), expected, "{n} pockets");
+        }
+    }
 
     fn angular_rectangle(u: (f64, f64), v: (f64, f64)) -> UvLoop {
         // Already unwrapped, as produced by build_face_uv. A single straight
@@ -7530,6 +10401,175 @@ mod tests {
             assert!(!trim.accepts(1.5, inside), "start={start}");
             assert!(trim.accepts(3.0, inside), "start={start}");
         }
+    }
+
+    /// A closed degree-one spline of `spans` spans, alone in its wire. Only
+    /// the trim planner reads it, which counts spans and budget points.
+    fn spline_loop(topo: &mut Topology, spans: u32) -> remus_topology::wire::WireId {
+        use remus_math::nurbs::curve::NurbsCurve;
+        use remus_topology::edge::Edge;
+        use remus_topology::vertex::Vertex;
+        use remus_topology::wire::{OrientedEdge, Wire};
+        let mut points: Vec<_> = (0..spans)
+            .map(|i| {
+                let t = std::f64::consts::TAU * f64::from(i) / f64::from(spans);
+                Point3::new(6.0 + t.cos(), 0.0, t.sin())
+            })
+            .collect();
+        points.push(points[0]);
+        let knots = std::iter::once(0.0)
+            .chain((0..=spans).map(|i| f64::from(i) / f64::from(spans)))
+            .chain([1.0])
+            .collect();
+        let weights = vec![1.0; points.len()];
+        let v = topo.add_vertex(Vertex::new(points[0], 1e-7));
+        let curve = NurbsCurve::new(1, knots, points, weights).unwrap();
+        let e = topo.add_edge(Edge::new(v, v, EdgeCurve::NurbsCurve(curve)));
+        topo.add_wire(Wire::new(vec![OrientedEdge::new(e, true)], true).unwrap())
+    }
+
+    #[test]
+    fn torus_loop_samples_depend_on_the_loop_alone() {
+        let mut topo = Topology::new();
+        for (spans, samples) in [
+            (8, 128),
+            (64, 128),
+            (65, 256),
+            (86, 256),
+            (334, 1024),
+            (5000, 1024),
+        ] {
+            let wire = spline_loop(&mut topo, spans);
+            assert_eq!(
+                torus_loop_samples(&topo, wire).unwrap(),
+                samples,
+                "{spans} spans"
+            );
+        }
+    }
+
+    /// The level a torus face reads its loops at, against the allowance
+    /// [`check_trim_point_budget`] leaves: every refined loop at its own
+    /// finest samples while the extra points fit (an exact fit included),
+    /// fewer at a coarser level, and the default reading when no refined
+    /// level fits. Repeated hole wires exercise only the point budget.
+    #[test]
+    fn torus_trim_levels_fit_the_point_budget() {
+        use remus_math::surfaces::ToroidalSurface;
+        let mut topo = Topology::new();
+        let outer = spline_loop(&mut topo, 8);
+        let waist = spline_loop(&mut topo, 334);
+        let cap = spline_loop(&mut topo, 86);
+        let torus =
+            FaceSurface::Torus(ToroidalSurface::new(Point3::new(0., 0., 0.), 6., 2.).unwrap());
+        // The finest level that fits, as the integrator's torus arm finds it.
+        let chosen = |face: &Face| {
+            let mut level = torus_finest_level(&topo, face).unwrap();
+            loop {
+                if let Some(loops) = torus_trim_samples(&topo, face, level).unwrap() {
+                    return Some(loops);
+                }
+                if level <= TRIM_SAMPLES {
+                    return None;
+                }
+                level /= 2;
+            }
+        };
+        let counts = |loops: &[(remus_topology::wire::WireId, usize)]| {
+            loops.iter().map(|&(_, n)| n).collect::<Vec<_>>()
+        };
+
+        // A disc bounded by one waist reads it at its finest.
+        let disc = Face::new(waist, vec![], torus.clone());
+        assert_eq!(counts(&chosen(&disc).unwrap()), [1024]);
+
+        // 128 for the outer wire and each hole; 896 extra per waist at 1024.
+        for (waists, level) in [(1, 1024), (3, 1024), (4, 512), (7, 512), (8, 256)] {
+            let face = Face::new(outer, vec![waist; waists], torus.clone());
+            let loops = chosen(&face).unwrap();
+            assert_eq!(loops[0].1, TRIM_SAMPLES, "{waists} waists");
+            assert!(
+                loops[1..].iter().all(|&(_, n)| n == level),
+                "{waists} waists: {:?}",
+                counts(&loops)
+            );
+            let extra: usize = loops.iter().map(|&(_, n)| n - TRIM_SAMPLES).sum();
+            assert!(extra <= check_trim_point_budget(&topo, &face).unwrap());
+        }
+        // An outline read with 256 samples, three waists and three caps: the
+        // allowance 4096 - 7 * 128 = 3200 is exactly the extra 128 + 3 * 896
+        // + 3 * 128, and the face takes every loop at its finest. One cap
+        // more and the waists drop to 512; the caps keep their 256.
+        let face = Face::new(cap, vec![waist, waist, waist, cap, cap, cap], torus.clone());
+        assert_eq!(check_trim_point_budget(&topo, &face).unwrap(), 3200);
+        assert_eq!(
+            counts(&chosen(&face).unwrap()),
+            [256, 1024, 1024, 1024, 256, 256, 256]
+        );
+        let face = Face::new(
+            cap,
+            vec![waist, waist, waist, cap, cap, cap, cap],
+            torus.clone(),
+        );
+        assert_eq!(
+            counts(&chosen(&face).unwrap()),
+            [256, 512, 512, 512, 256, 256, 256, 256]
+        );
+        // Thirty holes leave 128 points: no refined level fits, and the
+        // face keeps the default reading.
+        let face = Face::new(outer, vec![waist; 30], torus);
+        assert!(chosen(&face).is_none());
+        // A face that is not a torus is never refined.
+        let plane = Face::new(
+            waist,
+            vec![],
+            FaceSurface::Plane {
+                normal: Vec3::new(0., 1., 0.),
+                d: 0.,
+            },
+        );
+        assert_eq!(torus_finest_level(&topo, &plane).unwrap(), TRIM_SAMPLES);
+        assert!(torus_trim_samples(&topo, &plane, 1024).unwrap().is_none());
+    }
+
+    #[test]
+    fn torus_pocket_images_keep_the_sampler_corner_marks() {
+        // A hole keeps its smooth span limits once moved into the window,
+        // as the same loop has them as an outline; the window's cuts are
+        // corners, and a loop without corner marks stays without them.
+        let marks = [true, false, false, true, false, false];
+        let mut pocket = UvLoop::new(
+            vec![
+                Point2::new(0.0, 0.0),
+                Point2::new(1.0, -0.5),
+                Point2::new(2.0, 0.0),
+                Point2::new(2.0, 1.0),
+                Point2::new(1.0, 1.5),
+                Point2::new(0.0, 1.0),
+            ],
+            false,
+            false,
+        );
+        pocket.corners = marks.to_vec();
+        let image = torus_pocket_image(&pocket, (0.5, 0.0), (-0.2, 1.2)).unwrap();
+        assert_eq!(image.corners.len(), image.points.len());
+        let mut cuts = 0;
+        for (point, &corner) in image.points.iter().zip(&image.corners) {
+            let source = pocket.points.iter().position(|p| {
+                (p.x() + 0.5 - point.x()).abs() < 1e-15 && (p.y() - point.y()).abs() < 1e-15
+            });
+            if let Some(i) = source {
+                assert_eq!(corner, marks[i], "point {i}");
+            } else {
+                assert!(corner, "a cut at {point:?} is a corner");
+                cuts += 1;
+            }
+        }
+        assert_eq!(cuts, 4);
+
+        pocket.corners.clear();
+        let image = torus_pocket_image(&pocket, (0.5, 0.0), (-0.2, 1.2)).unwrap();
+        assert!(image.corners.is_empty());
     }
 
     #[test]
@@ -7757,11 +10797,56 @@ mod tests {
             ..FaceUv::default()
         };
         let before = format!("{uv:?}");
-        assert!(matches!(
-            align_torus_pockets(&mut uv, bounds, 1),
-            Err(CheckError::IntegrationFailed(_))
-        ));
+        // The torus arm reads this refusal as the budget's, and retries at a
+        // coarser level when its loops were refined.
+        let error = align_torus_pockets(&mut uv, bounds, 1).unwrap_err();
+        assert!(is_trim_budget_error(&error), "{error:?}");
+        assert!(!is_trim_budget_error(&CheckError::IntegrationFailed(
+            "unresolved pocket on a perforated horn torus".into()
+        )));
         assert_eq!(format!("{uv:?}"), before);
+    }
+
+    /// A loop records whether its `2π` unwrap lifted a sample by a turn
+    /// (re-check of 0f2c700a): on a carrier of period 7, a trim crossing the
+    /// seam from `u = 0.29` to `6.71` is lifted to `0.43`, inside the domain
+    /// and no image of its point. Steps under `π` either way, the unlifted
+    /// loop's samples (its inputs to within a rounding), a periodic `v`
+    /// lifted alone, a non-periodic axis never lifted, and a NaN sample all
+    /// read as stated.
+    #[test]
+    fn a_loop_records_a_lift_by_its_unwrap() {
+        let loop_of = |us: &[f64], u_periodic: bool| {
+            UvLoop::new(
+                us.iter().map(|&u| Point2::new(u, 0.5)).collect(),
+                u_periodic,
+                false,
+            )
+        };
+        let across = loop_of(&[0.29, 0.1, 6.9, 6.71], true);
+        assert!(across.lifted);
+        assert!((across.points[2].x() - (6.9 - std::f64::consts::TAU)).abs() < 1e-12);
+        let near = [0.29, 0.1, 3.2, 0.2];
+        let kept = loop_of(&near, true);
+        assert!(!kept.lifted, "a step of 3.1 stays under π");
+        for (point, u) in kept.points.iter().zip(near) {
+            assert!((point.x() - u).abs() <= 4.0 * f64::EPSILON, "{u}");
+        }
+        assert!(!loop_of(&[0.29, 0.1, 6.9, 6.71], false).lifted);
+        assert!(loop_of(&[0.29, f64::NAN, 0.3], true).lifted);
+        let v_lift = UvLoop::new(
+            vec![Point2::new(0.0, 0.1), Point2::new(0.1, 6.2)],
+            false,
+            true,
+        );
+        assert!(v_lift.lifted);
+        for diff in [-std::f64::consts::PI, 0.0, 3.1] {
+            assert_eq!(unwrap_turns(diff).to_bits(), 0.0_f64.to_bits(), "{diff}");
+        }
+        assert_eq!(
+            unwrap_turns(std::f64::consts::PI).to_bits(),
+            1.0_f64.to_bits()
+        );
     }
 
     /// A torus band whose `v` extent crosses the period seam must trim in the
@@ -8323,8 +11408,17 @@ mod tests {
                         assert_eq!(flux_bits(probe_flux), flux_bits(full_flux));
                         if face == cylinder {
                             assert!(full_normals > 0);
+                            // The boundary integral does the same work in
+                            // both calls. On the sampled quarter wall each
+                            // longitude needs one normal for all axial nodes.
                             #[cfg(not(target_arch = "wasm32"))]
-                            assert_eq!(probe_normals, full_normals);
+                            {
+                                let axial = patch_count(3.0, PatchScale::ANGULAR.v) * order;
+                                assert_eq!(
+                                    full_normals - probe_normals,
+                                    TRIM_SAMPLES * order * (axial - 1)
+                                );
+                            }
                             #[cfg(target_arch = "wasm32")]
                             if order > 1 {
                                 assert!(probe_normals < full_normals);
@@ -8334,6 +11428,182 @@ mod tests {
                             assert_eq!(area.to_bits(), full.area.to_bits());
                             assert_eq!(NORMAL_EVALUATIONS.with(Cell::get), full_normals);
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Full-wrap rims on a different radius give a positive Green reading
+    /// outside the guard. The adaptive rectangle already has all moments.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn cylinder_boundary_guard_reuses_adaptive_rectangle() {
+        use remus_math::{curves::Circle3D, surfaces::CylindricalSurface};
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let top = Point3::new(0.0, 0.0, 3.0);
+        let mut topo = Topology::new();
+        let face = rim_face(
+            &mut topo,
+            Circle3D::new(origin, z, 2.25).unwrap(),
+            0.0,
+            &[(Circle3D::new(top, -z, 2.25).unwrap(), 0.0)],
+            FaceSurface::Cylinder(CylindricalSurface::new(origin, z, 2.0).unwrap()),
+        );
+        ADAPTIVE_RECTANGLES.set(0);
+        let measured =
+            integrate_face_about(&topo, face, &PropertiesOptions::default(), origin).unwrap();
+        assert_eq!(ADAPTIVE_RECTANGLES.get(), 1);
+        let area = 12.0 * std::f64::consts::PI;
+        assert!((measured.area - area).abs() < 1e-10);
+        assert!((measured.volume - area * 2.0 / 3.0).abs() < 1e-10);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn rectangle_outline_checks_every_side_in_both_directions() {
+        let bounds = ((-0.75, 0.25), (-3., 2.));
+        let point = |u: f64, v: f64| Point2::new(u - 0.75, 5. * v - 3.);
+        let mut walk = vec![
+            point(0.5, 0.),
+            point(1., 0.),
+            point(1., 1.),
+            point(0., 1.),
+            point(0., 0.),
+        ];
+        assert!(rectangle_outline(&walk, bounds));
+        walk.reverse();
+        assert!(rectangle_outline(&walk, bounds));
+        walk[4] = point(0.5, 1e-5);
+        assert!(!rectangle_outline(&walk, bounds));
+        walk.pop();
+        let mut twice = walk.repeat(2);
+        assert!(!rectangle_outline(&twice, bounds));
+        twice[4..].reverse();
+        assert!(!rectangle_outline(&twice, bounds));
+        walk.insert(1, point(0., 0.8));
+        walk.insert(2, point(0., 0.2));
+        assert!(!rectangle_outline(&walk, bounds));
+        walk.swap(1, 2);
+        assert!(rectangle_outline(&walk, bounds));
+        walk.remove(0);
+        assert!(!rectangle_outline(&walk, bounds));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn oblique_rectangle_keeps_the_boundary_moments_in_both_senses() {
+        use remus_math::{curves::Circle3D, surfaces::CylindricalSurface};
+        let mut topo = Topology::new();
+        let origin = Point3::new(3., 5., -1.);
+        let axis = Vec3::new(0.6, 0.8, 0.);
+        let cylinder = CylindricalSurface::new(origin, axis, 2.).unwrap();
+        let face = patch_face(
+            &mut topo,
+            &[(5.8, 0.), (6.9, 0.), (6.9, 3.), (5.8, 3.)].map(|(u, v)| cylinder.evaluate(u, v)),
+            &[
+                Some(Circle3D::new(origin, axis, 2.).unwrap()),
+                None,
+                Some(Circle3D::new(origin + axis * 3., -axis, 2.).unwrap()),
+                None,
+            ],
+            FaceSurface::Cylinder(cylinder),
+        );
+        let options = PropertiesOptions {
+            gauss_order: 8,
+            ..PropertiesOptions::default()
+        };
+        for reversed in [false, true] {
+            topo.face_mut(face).unwrap().set_reversed(reversed);
+            for reference in [origin, Point3::new(-4., 1., 7.)] {
+                let full = integrate_face_fixed_about(&topo, face, 8, reference).unwrap();
+                NORMAL_EVALUATIONS.set(0);
+                let fast = integrate_face_about(&topo, face, &options, reference).unwrap();
+                assert_eq!(
+                    fields(&fast).map(f64::to_bits),
+                    fields(&full).map(f64::to_bits)
+                );
+                assert!((fast.area - 6.6).abs() < 1e-11);
+                assert_eq!(
+                    NORMAL_EVALUATIONS.get(),
+                    4 * cylinder_green::EDGE_PIECES
+                        * cylinder_green::EDGE_ORDER
+                        * cylinder_green::AXIAL_ORDER
+                );
+            }
+        }
+    }
+
+    /// A quarter cylinder with either circular rims or deliberately chorded
+    /// ones. The latter give a positive boundary reading, but its area fails
+    /// the guard, so all of the sampled moments must be returned.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn cylinder_boundary_guard_defers_only_unused_moments() {
+        use remus_math::{curves::Circle3D, surfaces::CylindricalSurface};
+
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let top = Point3::new(0.0, 0.0, 3.0);
+        let reference = Point3::new(-1.25, 7.5, 2.0);
+        for chorded in [false, true] {
+            let mut topo = Topology::new();
+            let face = patch_face(
+                &mut topo,
+                &[
+                    Point3::new(2.0, 0.0, 0.0),
+                    Point3::new(0.0, 2.0, 0.0),
+                    Point3::new(0.0, 2.0, 3.0),
+                    Point3::new(2.0, 0.0, 3.0),
+                ],
+                &[
+                    (!chorded).then(|| Circle3D::new(origin, z, 2.0).unwrap()),
+                    None,
+                    (!chorded).then(|| Circle3D::new(top, -z, 2.0).unwrap()),
+                    None,
+                ],
+                FaceSurface::Cylinder(CylindricalSurface::new(origin, z, 2.0).unwrap()),
+            );
+            for order in [1, 5, 8] {
+                let options = PropertiesOptions {
+                    gauss_order: order,
+                    ..PropertiesOptions::default()
+                };
+                NORMAL_EVALUATIONS.set(0);
+                let full = integrate_face_fixed_about(&topo, face, order, reference).unwrap();
+                let full_work = NORMAL_EVALUATIONS.replace(0);
+                let guarded = integrate_face_about(&topo, face, &options, reference).unwrap();
+                let guarded_work = NORMAL_EVALUATIONS.replace(0);
+                // On disagreement the fixed volume probe must return the
+                // sampled flux as well as its area and volume in one pass.
+                let (probe, flux) =
+                    integrate_face_fixed_volume_flux_about(&topo, face, order, reference).unwrap();
+                let probe_work = NORMAL_EVALUATIONS.get();
+                let (expected, expected_flux) =
+                    integrate_face_fixed_flux_about(&topo, face, order, reference).unwrap();
+                assert_eq!(probe.area.to_bits(), expected.area.to_bits());
+                assert_eq!(probe.volume.to_bits(), expected.volume.to_bits());
+                assert_eq!(
+                    flux.unwrap().0.map(f64::to_bits),
+                    expected_flux.unwrap().0.map(f64::to_bits)
+                );
+                assert!(probe_work < full_work);
+                assert_eq!(
+                    fields(&full).map(f64::to_bits),
+                    fields(&guarded).map(f64::to_bits)
+                );
+                if chorded {
+                    assert!(guarded_work > full_work);
+                } else {
+                    assert!(guarded_work < full_work);
+                    if order == 8 {
+                        // Each of the four curves still contributes its
+                        // complete Green integral. No guard rows are sampled.
+                        let edge_work = cylinder_green::EDGE_PIECES
+                            * cylinder_green::EDGE_ORDER
+                            * cylinder_green::AXIAL_ORDER;
+                        assert_eq!(guarded_work, 4 * edge_work);
                     }
                 }
             }
@@ -8379,6 +11649,68 @@ mod tests {
             .collect();
         let wire = topo.add_wire(Wire::new(edges, true).unwrap());
         topo.add_face(Face::new(wire, vec![], surface))
+    }
+
+    #[test]
+    fn polar_cut_moves_the_junctions_with_the_samples() {
+        use std::f64::consts::TAU;
+
+        // The first step goes backwards. Cutting at sample two keeps
+        // every longitude in one turn, moving junctions 0 and 4 to 6 and 2.
+        let points = [0., -0.25, 1., 2., 3., 4., 5., 6.125]
+            .map(|u| Point2::new(u, 0.1 * u))
+            .to_vec();
+        let mut rim = UvLoop::new(points, true, false);
+        let mut unmarked = rim.clone();
+        rim.mark_junctions(&[0, 4]);
+        rim.close_to_pole(TAU, false).unwrap();
+        assert_eq!(
+            rim.corners,
+            [
+                true, false, true, false, false, false, true, false, true, true, true
+            ]
+        );
+        unmarked.close_to_pole(TAU, false).unwrap();
+        assert!(unmarked.corners.is_empty());
+    }
+
+    /// Cut two disjoint half-caps (x > d, y > d) off a unit northern
+    /// hemisphere. Each removes π(1 − d) of area. The z flux is the
+    /// projected disk less two circular segments. A reference at the
+    /// pole makes both terms contribute to the volume reading.
+    #[test]
+    fn polar_patch_preserves_its_curved_rim() {
+        use remus_math::{curves::Circle3D, surfaces::SphericalSurface};
+        use std::f64::consts::TAU;
+
+        let mut topo = Topology::new();
+        let origin = Point3::new(0., 0., 0.);
+        let x = Vec3::new(1., 0., 0.);
+        let z = Vec3::new(0., 0., 1.);
+        let (d, y) = (0.8_f64, 0.6);
+        let axis = Vec3::new(0., 1., 0.);
+        let equator = Circle3D::new(origin, z, 1.).unwrap();
+        let face = patch_face(
+            &mut topo,
+            &[
+                Point3::new(d, y, 0.),
+                Point3::new(y, d, 0.),
+                Point3::new(-y, d, 0.),
+                Point3::new(d, -y, 0.),
+            ],
+            &[
+                Some(equator.clone()),
+                Some(Circle3D::new(origin + axis * d, -axis, y).unwrap()),
+                Some(equator),
+                Some(Circle3D::new(origin + x * d, -x, y).unwrap()),
+            ],
+            FaceSurface::Sphere(SphericalSurface::new(origin, 1.).unwrap()),
+        );
+        let reading = integrate_face_fixed_about(&topo, face, 8, origin + z).unwrap();
+        let area = TAU * d;
+        let volume = (area - 2. * (d * y + d.asin())) / 3.;
+        assert!((reading.area - area).abs() < 1e-5, "{reading:?}");
+        assert!((reading.volume - volume).abs() < 1e-5, "{reading:?}");
     }
 
     /// Build the face's UV outline from the projected outer samples
@@ -9528,6 +12860,101 @@ mod cylinder_row_tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn guard_defers_short_spans_and_reuses_the_longitude_normal() {
+        let center = Point3::new(1., 2., 3.);
+        let cylinder = CylindricalSurface::new(center, Vec3::new(0.3, -0.4, 0.8), 3.).unwrap();
+        let mut normals = CylinderRowNormal::default();
+        let mut acc = Accumulator::default();
+        let mut scratch = DerivativeScratch::new();
+        let u = 0.7_f64;
+        NORMAL_EVALUATIONS.with(|count| count.set(0));
+        assert!(!cylinder_guard_window(
+            &mut normals,
+            &mut acc,
+            &cylinder,
+            (u, 1., 1.),
+            (0., 0.01, 1),
+            gauss_legendre_points(1),
+            center,
+            &mut scratch
+        ));
+        assert!(normals.cached.is_none());
+        assert_eq!(NORMAL_EVALUATIONS.with(Cell::get), 0);
+        assert_eq!((acc.area, acc.vol), (0., 0.));
+        for start in [0., 2.] {
+            assert!(cylinder_guard_window(
+                &mut normals,
+                &mut acc,
+                &cylinder,
+                (u, 1., 1.),
+                (start, 0.2, 5),
+                gauss_legendre_points(8),
+                center,
+                &mut scratch
+            ));
+            assert_eq!(NORMAL_EVALUATIONS.with(Cell::get), 1);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn cylinder_guard_matches_full_samples_with_constant_and_varying_density() {
+        let polygon = |points: &[(f64, f64)]| {
+            UvLoop::new(
+                points.iter().map(|&(u, v)| Point2::new(u, v)).collect(),
+                false,
+                false,
+            )
+        };
+        let outer = polygon(&[(0., -8.), (1., -8.), (1., 12.), (0., 12.)]);
+        let holes = [polygon(&[(0.2, 0.1), (0.8, 0.4), (0.4, 11.99)])];
+        for axis in [Vec3::new(0., 0., 1.), Vec3::new(0.3, -0.4, 0.8)] {
+            for scale in [1e-4, 1., 1e5] {
+                let center = Point3::new(13. * scale, -7. * scale, 5. * scale);
+                let cylinder = CylindricalSurface::new(center, axis, 3. * scale).unwrap();
+                for order in [1, 3, 5, 8, 12, 20] {
+                    let options = PropertiesOptions {
+                        gauss_order: order,
+                        ..PropertiesOptions::default()
+                    };
+                    let rule = IntegrationRule {
+                        order,
+                        adaptive: Some(&options),
+                        knots: None,
+                        reference: center + Vec3::new(1., -2., 3.),
+                        moments: MomentRequest::VolumeAreaAndFlux,
+                        ruled_guard: false,
+                        flux: None,
+                        cone_apex: None,
+                        boundary: None,
+                    };
+                    let trim = UvTrim::new(Some(&outer), &holes, &[], false);
+                    let read = |guard: bool| {
+                        let integrate = if guard {
+                            integrate_cylinder_guard::<false>
+                        } else {
+                            integrate_parametric::<CylindricalSurface, false>
+                        };
+                        let c = integrate(
+                            &cylinder,
+                            (0., 1.),
+                            (-8., 12.),
+                            rule,
+                            -1.,
+                            &trim,
+                            PatchScale::ANGULAR,
+                        )
+                        .unwrap();
+                        [c.area, c.volume].map(f64::to_bits)
+                    };
+                    assert_eq!(read(true), read(false));
+                }
+            }
+        }
+    }
+
     #[test]
     fn cylinder_rows_preserve_full_area_volume_and_flux_bits() {
         let hole = UvLoop::new(
@@ -9597,6 +13024,43 @@ mod cylinder_row_tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn concrete_and_erased_cylinder_rectangles_match_on_all_components() {
+        let reference = Point3::new(0.25, -0.5, 7.0);
+        let domain = ((0.0, std::f64::consts::TAU), (0.0, 40.0));
+        for axis in [Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.3, -0.4, 0.8)] {
+            let surface = CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), axis, 12.0).unwrap();
+            for gauss_order in [5, 8, 10] {
+                let options = PropertiesOptions {
+                    adaptive_eps: 1e-5,
+                    max_depth: 6,
+                    gauss_order,
+                };
+                let concrete = adaptive::integrate(
+                    &surface,
+                    domain,
+                    1.0,
+                    PatchScale::ANGULAR,
+                    &options,
+                    reference,
+                    None,
+                )
+                .unwrap();
+                let erased = adaptive::integrate(
+                    &surface as &dyn ParametricSurface,
+                    domain,
+                    1.0,
+                    PatchScale::ANGULAR,
+                    &options,
+                    reference,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(bits(&concrete), bits(&erased));
             }
         }
     }

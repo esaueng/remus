@@ -4,6 +4,7 @@
 //! convex/concave vertices the corner plane passes through the old vertex;
 //! its intersection with a support can contribute two contacts. Tier: core.
 
+use remus_math::compact_sort::CollectBTreeSet;
 use std::collections::{BTreeMap, BTreeSet};
 
 use remus_blend::{BlendEngine, BlendFaceOrigins, BlendResult, query::edge_material_frames_at};
@@ -77,7 +78,7 @@ pub(super) fn build(
         return Ok(None);
     }
     let edges = solid_edges(topo, solid)?;
-    if edges.iter().copied().collect::<BTreeSet<_>>() != seeds.iter().copied().collect() {
+    if edges.iter().copied().collect_btree_set() != seeds.iter().copied().collect_btree_set() {
         return Ok(None);
     }
     let faces = solid_faces(topo, solid)?;
@@ -129,7 +130,7 @@ pub(super) fn build(
         let support: BTreeSet<_> = at
             .iter()
             .flat_map(|e| adjacency.faces_for_edge(*e).iter().copied())
-            .collect();
+            .collect_btree_set();
         if at.len() != 3 || support.len() != 3 {
             return Ok(None);
         }

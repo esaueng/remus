@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression test for the gridfinity scoop-fuse-into-compartmented-bin
 //! non-manifold.
 //!

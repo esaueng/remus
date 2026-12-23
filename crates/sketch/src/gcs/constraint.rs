@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Constraint types with analytic residuals and Jacobians.
 
 use std::collections::HashMap;
@@ -240,6 +241,8 @@ impl EntitySnapshot {
     /// Returns `(NaN, NaN)` for stale/missing handles. NaN propagates
     /// through residual and Jacobian arithmetic, causing the solver to
     /// detect non-convergence rather than silently using wrong values.
+    // Out of line: the residual and Jacobian matches inline it at every use.
+    #[inline(never)]
     fn point(&self, id: PointId) -> (f64, f64) {
         self.points
             .get(&id)
@@ -252,6 +255,8 @@ impl EntitySnapshot {
     /// Returns dummy IDs for stale handles. When those IDs are subsequently
     /// looked up via [`Self::point`], NaN is returned, poisoning downstream
     /// arithmetic.
+    // Out of line: the residual and Jacobian matches inline it at every use.
+    #[inline(never)]
     fn line(&self, id: LineId) -> (PointId, PointId) {
         self.lines.get(&id).copied().unwrap_or_else(|| {
             let dummy = PointId::dummy();
@@ -262,6 +267,8 @@ impl EntitySnapshot {
     /// Look up a circle's `(center_id, radius)`.
     ///
     /// Returns a dummy center ID and NaN radius for stale handles.
+    // Out of line: the residual and Jacobian matches inline it at every use.
+    #[inline(never)]
     fn circle(&self, id: CircleId) -> (PointId, f64) {
         self.circles
             .get(&id)
@@ -272,6 +279,8 @@ impl EntitySnapshot {
     /// Look up an arc's `(center_id, start_id, end_id)`.
     ///
     /// Returns dummy IDs for stale handles.
+    // Out of line: the residual and Jacobian matches inline it at every use.
+    #[inline(never)]
     fn arc(&self, id: ArcId) -> (PointId, PointId, PointId) {
         self.arcs.get(&id).copied().unwrap_or_else(|| {
             let dummy = PointId::dummy();
@@ -283,6 +292,8 @@ impl EntitySnapshot {
     ///
     /// Returns a dummy center ID and NaN axes/angle for stale handles, so
     /// downstream arithmetic poisons to NaN exactly like the other lookups.
+    // Out of line: the residual and Jacobian matches inline it at every use.
+    #[inline(never)]
     fn ellipse(&self, id: EllipseId) -> (PointId, f64, f64, f64) {
         self.ellipses
             .get(&id)
@@ -795,11 +806,14 @@ impl JacobianSink for JacobianWriter<'_> {
 /// Write analytic Jacobian entries for a constraint.
 ///
 /// `row_offset` is the first residual row for this constraint.
+///
+/// The sink is a trait object, so one body serves both layouts: a copy per
+/// sink cost the wasm kernel about 35 KB.
 #[allow(clippy::too_many_lines)]
-pub fn eval_jacobian<S: JacobianSink>(
+pub fn eval_jacobian(
     c: &Constraint,
     snap: &EntitySnapshot,
-    jw: &mut S,
+    jw: &mut dyn JacobianSink,
     row_offset: usize,
 ) {
     match c {

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Offset self-intersection detection and removal.
 //!
 //! When offsetting concave NURBS surfaces, the offset surface can fold back

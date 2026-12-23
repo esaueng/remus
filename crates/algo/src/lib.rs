@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! # remus-algo
 //!
 //! General Fuse Algorithm (GFA) engine for boolean operations.
@@ -30,6 +31,7 @@ pub mod gfa;
 mod memo;
 pub mod pcurve_memo;
 pub mod perf;
+pub(crate) mod pointed_sector;
 pub mod ray_geom_memo;
 pub(crate) mod ruling_trim;
 pub mod wire_area_memo;
@@ -38,6 +40,7 @@ pub use memo::MemoStats;
 
 mod builder;
 pub mod classifier;
+mod cone_trim;
 mod conic_bounds;
 #[allow(clippy::redundant_pub_crate)]
 pub(crate) mod section_tolerance;
@@ -49,6 +52,7 @@ pub use builder::pcurve_compute::{
     compute_pcurve_on_surface, compute_pcurve_on_surface_in_domain, wall_chart, wall_chart_uv,
 };
 pub use builder::plane_frame::PlaneFrame;
+pub use builder::sphere_cap::{CapRelation, cap_geometry, cap_relation};
 pub use builder::split_types::sub_trim;
 pub use pave_filler::curved_section_clip::discovery::{
     RuledFaceSection, RuledSurfaceTrace, discover_ruled_face_section,

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -2188,6 +2189,61 @@ fn audit_plate_spindle_range_fillet_removes_closed_form_material() {
     );
 }
 
+/// `solid` has a cylinder face of radius `r` about the line through `on`
+/// along `axis` (either way round).
+fn assert_round_cylinder(topo: &Topology, solid: SolidId, axis: Vec3, on: Point3, r: f64) {
+    let found = solid_faces(topo, solid).unwrap().into_iter().any(|face| {
+        let FaceSurface::Cylinder(c) = topo.face(face).unwrap().surface() else {
+            return false;
+        };
+        let offset = c.origin() - on;
+        c.axis().cross(axis).length() <= 1e-12
+            && offset.cross(axis).length() <= 1e-9
+            && (c.radius() - r).abs() <= 1e-12
+    });
+    assert!(found, "no radius-{r} round about {on:?} along {axis:?}");
+}
+
+/// The straight run of a round of radius `r` along the box edge through `at`,
+/// whose faces lead in from it along `a` and `b`: on the corner's diagonal the
+/// arc lies `(1 − 1/√2) r` in along both faces, so a tenth less is air and a
+/// tenth more is material.
+fn assert_round_run(
+    topo: &Topology,
+    solid: SolidId,
+    at: Point3,
+    a: Vec3,
+    b: Vec3,
+    r: f64,
+    what: &str,
+) {
+    use crate::classify::PointClassification::{Inside, Outside};
+    let depth = r * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    for (scale, want) in [(0.9, Outside), (1.1, Inside)] {
+        let probe = at + (a + b) * (depth * scale);
+        assert_eq!(
+            crate::classify::classify_point(topo, solid, probe, 1e-3, 1e-7).unwrap(),
+            want,
+            "{what}: {probe:?}"
+        );
+    }
+}
+
+/// The exact volume of `solid` inside the box `lo`..`hi`.
+fn clipped_volume(topo: &mut Topology, solid: SolidId, lo: Point3, hi: Point3) -> f64 {
+    let d = hi - lo;
+    let slab = crate::primitives::make_box(topo, d.x(), d.y(), d.z()).unwrap();
+    crate::transform::transform_solid(
+        topo,
+        slab,
+        &remus_math::mat::Mat4::translation(lo.x(), lo.y(), lo.z()),
+    )
+    .unwrap();
+    let clipped =
+        crate::boolean::boolean(topo, crate::boolean::BooleanOp::Intersect, solid, slab).unwrap();
+    crate::measure::solid_volume(topo, clipped, 1e-3).unwrap()
+}
+
 /// The removed area and its centroid's inset from the corner, per unit length,
 /// of a radius-`r` fillet on a right-angle edge.
 fn quarter_fillet_section(r: f64) -> (f64, f64) {
@@ -2198,69 +2254,96 @@ fn quarter_fillet_section(r: f64) -> (f64, f64) {
     (section, (square - quarter_disc) / section)
 }
 
-/// The same sequence with a larger second radius. No rolling ball of the
-/// larger radius can follow the earlier band's arc, so the earlier band is
-/// rebuilt after the new fillet: the result is the one filleting the larger
-/// edge first gives, whose closed form is the smaller-radius corner below with
-/// the roles of the two edges swapped.
+/// The same sequence with a larger second radius. The top edge's tangent
+/// chain runs on over the earlier band's arc onto the front top edge, so the
+/// whole chain takes the new radius, as it would on the same body with no
+/// fillet history (an extruded rounded outline): the top edge and the front
+/// top edge at `big`, the upright at `small`. No rolling ball of the larger
+/// radius can follow the earlier band's arc, so the earlier band is removed,
+/// the chain rounded, and the band rebuilt after it.
 #[test]
 fn sequential_fillet_larger_radius_rebuilds_earlier_band() {
     let dims = (9.5, 12.5, 8.5);
     let (dx, dy, dz) = dims;
     let (small, big) = (1.0, 2.0);
     let mut topo = Topology::new();
-    let (_, healed) = sequential_top_fillet(&mut topo, dims, small, big);
+    let (first, healed) = sequential_top_fillet(&mut topo, dims, small, big);
     assert_fully_valid(&topo, healed, "larger fillet after a smaller one");
 
-    // Largest first: the top edge at `big`, then the vertical edge at `small`,
-    // which runs across the top band's arc onto the front top edge.
-    let mut direct_topo = Topology::new();
-    let solid = crate::primitives::make_box(&mut direct_topo, dx, dy, dz).unwrap();
-    let top = box_top_edge(&direct_topo, solid, dx, dz);
-    let first = crate::blend_ops::fillet_cascade(&mut direct_topo, solid, &[top], big)
-        .unwrap()
-        .solid;
-    let vertical = box_vertical_edge(&direct_topo, first, dx);
-    let direct = crate::blend_ops::fillet_cascade(&mut direct_topo, first, &[vertical], small)
-        .unwrap()
-        .solid;
-
-    let counts = remus_topology::explorer::solid_entity_counts(&topo, healed).unwrap();
-    assert_eq!(
-        counts,
-        remus_topology::explorer::solid_entity_counts(&direct_topo, direct).unwrap(),
-        "same topology as filleting the larger edge first"
+    // Each run an exact cylinder on its own edge.
+    let x = Vec3::new(1.0, 0.0, 0.0);
+    let y = Vec3::new(0.0, 1.0, 0.0);
+    let z = Vec3::new(0.0, 0.0, 1.0);
+    assert_round_cylinder(&topo, healed, x, Point3::new(0.0, big, dz - big), big);
+    assert_round_cylinder(&topo, healed, y, Point3::new(dx - big, 0.0, dz - big), big);
+    assert_round_cylinder(&topo, healed, z, Point3::new(dx - small, small, 0.0), small);
+    // Material either side of each run's arc, halfway along it.
+    assert_round_run(
+        &topo,
+        healed,
+        Point3::new(dx / 4.0, 0.0, dz),
+        y,
+        -z,
+        big,
+        "front top",
     );
-    let census = |topo: &Topology, solid: SolidId| {
-        let mut tags: Vec<_> = remus_topology::explorer::solid_faces(topo, solid)
-            .unwrap()
-            .into_iter()
-            .map(|f| topo.face(f).unwrap().surface().type_tag())
-            .collect();
-        tags.sort_unstable();
-        tags
-    };
-    assert_eq!(census(&topo, healed), census(&direct_topo, direct));
+    assert_round_run(
+        &topo,
+        healed,
+        Point3::new(dx, 0.75 * dy, dz),
+        -x,
+        -z,
+        big,
+        "side top",
+    );
+    assert_round_run(
+        &topo,
+        healed,
+        Point3::new(dx, 0.0, dz / 4.0),
+        -x,
+        y,
+        small,
+        "upright",
+    );
 
+    // Away from the corner each slab is the box's section less its run's
+    // quarter-round spandrel.
+    let corner = 2.5 * big;
     let (big_section, _) = quarter_fillet_section(big);
-    let (section, inset) = quarter_fillet_section(small);
-    let corner = section * std::f64::consts::FRAC_PI_2 * (big - inset);
-    let expected = dx * dy * dz - big_section * dy - section * ((dz - big) + (dx - big)) - corner;
-    let vol = crate::measure::solid_volume(&topo, healed, 0.01).unwrap();
-    assert!(
-        (vol - expected).abs() < 0.05,
-        "healed volume {vol} should match closed form {expected}"
-    );
-    let direct_vol = crate::measure::solid_volume(&direct_topo, direct, 0.01).unwrap();
-    assert!(
-        (vol - direct_vol).abs() < 0.01,
-        "healed volume {vol} should match the larger-first volume {direct_vol}"
-    );
+    let (small_section, _) = quarter_fillet_section(small);
+    for (lo, hi, want) in [
+        (
+            Point3::new(-1.0, -1.0, -1.0),
+            Point3::new(dx - corner, dy + 1.0, dz + 1.0),
+            (dx - corner) * (dy * dz - big_section),
+        ),
+        (
+            Point3::new(-1.0, corner, -1.0),
+            Point3::new(dx + 1.0, dy + 1.0, dz + 1.0),
+            (dy - corner) * (dx * dz - big_section),
+        ),
+        (
+            Point3::new(-1.0, -1.0, -1.0),
+            Point3::new(dx + 1.0, dy + 1.0, dz - corner),
+            (dz - corner) * (dx * dy - small_section),
+        ),
+    ] {
+        let got = clipped_volume(&mut topo, healed, lo, hi);
+        assert!(
+            (got - want).abs() <= 1e-9 * want,
+            "slab {lo:?}..{hi:?}: {got} against {want}"
+        );
+    }
+    let before = crate::measure::solid_volume(&topo, first, 0.01).unwrap();
+    let after = crate::measure::solid_volume(&topo, healed, 0.01).unwrap();
+    assert!(after < before, "a convex fillet removes material");
 }
 
 /// A shortened edge between two earlier, different, smaller fillets (top at
-/// 1, bottom at 1.7) takes a 3 mm fillet: both bands are rebuilt after it,
-/// largest first.
+/// 1, bottom at 1.7) takes a 3 mm fillet. Its tangent chain runs on over
+/// each band's end arc onto the side's top and bottom edges, which take the
+/// new radius too; both bands are rebuilt after it, largest first, and keep
+/// their own radii.
 #[test]
 fn fillet_between_two_smaller_bands_rebuilds_both() {
     let (dx, dy, dz) = (40.0, 20.0, 8.0);
@@ -2291,35 +2374,83 @@ fn fillet_between_two_smaller_bands_rebuilds_both() {
     let vertical = box_vertical_edge(&topo, input, dx);
     let input_vol = crate::measure::solid_volume(&topo, input, 0.01).unwrap();
 
-    let healed = crate::blend_ops::fillet_cascade(&mut topo, input, &[vertical], 3.0)
+    let r = 3.0;
+    let healed = crate::blend_ops::fillet_cascade(&mut topo, input, &[vertical], r)
         .expect("a larger fillet between smaller bands must build")
         .solid;
     assert_fully_valid(&topo, healed, "fillet between two smaller bands");
     let vol = crate::measure::solid_volume(&topo, healed, 0.01).unwrap();
     assert!(vol < input_vol, "a convex fillet removes material");
 
-    // Largest first reaches the same body.
-    let mut direct_topo = Topology::new();
-    let solid = crate::primitives::make_box(&mut direct_topo, dx, dy, dz).unwrap();
-    let vertical = box_vertical_edge(&direct_topo, solid, dx);
-    let mut solid = crate::blend_ops::fillet_cascade(&mut direct_topo, solid, &[vertical], 3.0)
-        .unwrap()
-        .solid;
-    for (z, radius) in [(0.0, 1.7), (dz, 1.0)] {
-        let edge = front_line(&direct_topo, solid, z);
-        solid = crate::blend_ops::fillet_cascade(&mut direct_topo, solid, &[edge], radius)
-            .unwrap()
-            .solid;
+    let x = Vec3::new(1.0, 0.0, 0.0);
+    let y = Vec3::new(0.0, 1.0, 0.0);
+    let z = Vec3::new(0.0, 0.0, 1.0);
+    assert_round_cylinder(&topo, healed, z, Point3::new(dx - r, r, 0.0), r);
+    assert_round_cylinder(&topo, healed, y, Point3::new(dx - r, 0.0, dz - r), r);
+    assert_round_cylinder(&topo, healed, y, Point3::new(dx - r, 0.0, r), r);
+    assert_round_cylinder(&topo, healed, x, Point3::new(0.0, 1.0, dz - 1.0), 1.0);
+    assert_round_cylinder(&topo, healed, x, Point3::new(0.0, 1.7, 1.7), 1.7);
+    assert_round_run(
+        &topo,
+        healed,
+        Point3::new(dx, 0.75 * dy, dz),
+        -x,
+        -z,
+        r,
+        "side top",
+    );
+    assert_round_run(
+        &topo,
+        healed,
+        Point3::new(dx, 0.75 * dy, 0.0),
+        -x,
+        z,
+        r,
+        "side bottom",
+    );
+    assert_round_run(
+        &topo,
+        healed,
+        Point3::new(dx / 4.0, 0.0, dz),
+        y,
+        -z,
+        1.0,
+        "front top",
+    );
+    assert_round_run(
+        &topo,
+        healed,
+        Point3::new(dx / 4.0, 0.0, 0.0),
+        y,
+        z,
+        1.7,
+        "front bottom",
+    );
+
+    // Away from the corners each slab is the box's section less its runs'
+    // quarter-round spandrels.
+    let corner = 2.5 * r;
+    let (section_r, _) = quarter_fillet_section(r);
+    let (section_top, _) = quarter_fillet_section(1.0);
+    let (section_bottom, _) = quarter_fillet_section(1.7);
+    for (lo, hi, want) in [
+        (
+            Point3::new(-1.0, -1.0, -1.0),
+            Point3::new(dx - corner, dy + 1.0, dz + 1.0),
+            (dx - corner) * (dy * dz - section_top - section_bottom),
+        ),
+        (
+            Point3::new(-1.0, corner, -1.0),
+            Point3::new(dx + 1.0, dy + 1.0, dz + 1.0),
+            (dy - corner) * (dx * dz - 2.0 * section_r),
+        ),
+    ] {
+        let got = clipped_volume(&mut topo, healed, lo, hi);
+        assert!(
+            (got - want).abs() <= 1e-9 * want,
+            "slab {lo:?}..{hi:?}: {got} against {want}"
+        );
     }
-    assert_eq!(
-        remus_topology::explorer::solid_entity_counts(&topo, healed).unwrap(),
-        remus_topology::explorer::solid_entity_counts(&direct_topo, solid).unwrap()
-    );
-    let direct_vol = crate::measure::solid_volume(&direct_topo, solid, 0.01).unwrap();
-    assert!(
-        (vol - direct_vol).abs() < 0.01,
-        "healed volume {vol} should match the larger-first volume {direct_vol}"
-    );
 }
 
 /// The concave L-bracket (XY `[(0,0),(40,0),(40,8),(8,8),(8,50),(0,50)]`,
@@ -3190,8 +3321,14 @@ fn rolling_ball_rounds_quarter_arc_rim_as_spindle_torus() {
             })
             .collect();
         assert_eq!(rim.len(), 4, "the fuse leaves four quarter arcs");
-        let (solid, _) =
-            fillet_rolling_ball_with_origins(&mut topo, fused, &rim, radius, true).unwrap();
+        let (solid, _) = fillet_rolling_ball_with_origins(
+            &mut topo,
+            fused,
+            &rim,
+            radius,
+            RollingBallMode::CloseRunouts,
+        )
+        .unwrap();
         for f in solid_faces(&topo, solid).unwrap() {
             assert!(
                 !matches!(topo.face(f).unwrap().surface(), FaceSurface::Nurbs(_)),
@@ -3243,4 +3380,56 @@ fn planar_contact_chord_sag_is_the_contact_sagitta() {
     let sag = super::rolling_ball::planar_contact_chord_sag(&arc, 2);
     let expected = rho * (1.0 - std::f64::consts::FRAC_PI_4.cos());
     assert!((sag - expected).abs() < 1e-12, "sag {sag} vs {expected}");
+}
+
+/// A small placed blank loses digits in the difference between two contact
+/// positions. Its tangent ball still has the radius of the shared arcs.
+#[test]
+fn rounded_box_corner_balls_match_the_arcs_after_placement() {
+    use remus_math::mat::Mat4;
+    use std::f64::consts::PI;
+
+    for scale in [0.1, 1.0] {
+        let (a, b, c, r) = (20.0 * scale, 10.0 * scale, 8.0 * scale, 2.0 * scale);
+        let (u, v, w) = (a - 2.0 * r, b - 2.0 * r, c - 2.0 * r);
+        let expected = u * v * w
+            + 2.0 * r * (u * v + v * w + w * u)
+            + PI * r * r * (u + v + w)
+            + (4.0 / 3.0) * PI * r * r * r;
+        let shift = Mat4::translation(12_500.0, -8_600.0, 3_072.0);
+        for move_first in [false, true] {
+            let mut topo = Topology::new();
+            let blank = crate::primitives::make_box(&mut topo, a, b, c).unwrap();
+            if move_first {
+                crate::transform::transform_solid(&mut topo, blank, &shift).unwrap();
+            }
+            let edges = solid_edges(&topo, blank).unwrap();
+            let body = crate::blend_ops::fillet_cascade(&mut topo, blank, &edges, r)
+                .unwrap()
+                .solid;
+            if !move_first {
+                crate::transform::transform_solid(&mut topo, body, &shift).unwrap();
+            }
+            let mut corners = 0;
+            for id in solid_faces(&topo, body).unwrap() {
+                let face = topo.face(id).unwrap();
+                if let FaceSurface::Sphere(sphere) = face.surface() {
+                    corners += 1;
+                    assert_eq!(sphere.radius().to_bits(), r.to_bits());
+                    for oe in topo.wire(face.outer_wire()).unwrap().edges() {
+                        let EdgeCurve::Circle(c) = topo.edge(oe.edge()).unwrap().curve() else {
+                            panic!("expected an analytic corner arc");
+                        };
+                        assert_eq!(c.radius().to_bits(), sphere.radius().to_bits());
+                    }
+                }
+            }
+            assert_eq!(corners, 8);
+            let volume = crate::measure::mass_properties(&topo, body).unwrap().mass;
+            assert!(
+                (volume - expected).abs() <= 1e-10 * expected,
+                "scale {scale}, move first {move_first}, {volume} vs {expected}"
+            );
+        }
+    }
 }

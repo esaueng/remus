@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Constrained Delaunay Triangulation (CDT).
 //!
 //! Implements an incremental CDT using a triangle-adjacency data structure.
@@ -105,6 +106,7 @@ fn fast_in_circle(a: Point2, b: Point2, c: Point2, d: Point2) -> f64 {
 // ---------------------------------------------------------------------------
 
 /// A triangle in the CDT.
+#[derive(Clone)]
 struct CdtTriangle {
     /// Vertex indices in counter-clockwise order.
     v: [usize; 3],
@@ -154,6 +156,7 @@ pub struct Cdt {
 /// threshold files every existing vertex in index order, which is the grid
 /// the CDT would have built incrementally. Both offset computations wrap,
 /// so the two agree even at saturated cell indices.
+#[derive(Clone)]
 enum DupIndex {
     /// No grid yet; queries scan the vertices.
     Scan,
@@ -415,35 +418,20 @@ impl Cdt {
             return Ok(());
         }
 
-        // Find existing vertices that lie on the constraint segment. If
-        // found, recursively split the constraint through them so that
-        // recover_edge never encounters a collinear interior vertex (which
-        // causes flip-recovery deadlocks on full-revolution face seams).
         let p0 = self.vertices[v0];
         let p1 = self.vertices[v1];
         let dx = p1.x() - p0.x();
         let dy = p1.y() - p0.y();
         let seg_len_sq = dx * dx + dy * dy;
-
-        if seg_len_sq > 0.0 {
-            let mut collinear = self.collinear_vertices(v0, v1, seg_len_sq);
-
-            if !collinear.is_empty() {
-                collinear.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-8);
-                let mut prev = v0;
-                for &(_, vi) in &collinear {
-                    self.insert_constraint(prev, vi)?;
-                    prev = vi;
-                }
-                self.insert_constraint(prev, v1)?;
-                return Ok(());
-            }
+        if !seg_len_sq.is_finite() || seg_len_sq == 0.0 {
+            return Err(MathError::ConvergenceFailure { iterations: 0 });
         }
 
-        // Recover the edge by flipping.
-        self.recover_edge(v0, v1)?;
-        self.constraints.insert(key);
-        Ok(())
+        // Query exactly once, even on seams. A point near AB can have A
+        // near its own segment to B. Re-projecting onto those shorter
+        // chords used to alternate between AB and CB forever.
+        let interior = self.collinear_vertices(v0, v1, seg_len_sq);
+        self.recover_constraint(v0, v1, interior)
     }
 
     /// Get the triangles as index triples (vertex indices).

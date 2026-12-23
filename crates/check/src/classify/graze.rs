@@ -36,6 +36,7 @@ use remus_topology::Topology;
 use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::face::FaceId;
 
+use super::boundary::EllipticTrim;
 use crate::CheckError;
 
 /// Chords per curved edge.
@@ -67,6 +68,7 @@ pub struct BoundarySkeleton {
     /// [`LINEAR_SCAN_MAX`] edges.
     bvh: Option<Bvh>,
     margin: f64,
+    elliptic_trim_modes: Box<[(FaceId, EllipticTrim)]>,
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +110,7 @@ impl BoundarySkeleton {
     pub fn build(topo: &Topology, faces: &[FaceId]) -> Result<Self, CheckError> {
         let mut ids: Vec<EdgeId> = Vec::new();
         for &fid in faces {
+            super::boundary::check_torus_sampling(topo, fid)?;
             let face = topo.face(fid)?;
             for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied())
             {
@@ -120,15 +123,16 @@ impl BoundarySkeleton {
             }
         }
         // hot: 11,264+ calls, ~1,239,000 n*log2(n) work, n up to 120 in one criterion --test + native perf pass.
-        #[allow(clippy::disallowed_methods)]
-        ids.sort_unstable();
+        remus_topology::edge::sort_edge_ids(&mut ids);
         ids.dedup();
 
         // Unpadded boxes first: the margin scales with their union.
         let mut boxed: Vec<(Aabb3, [Ball; 2], EdgeShape)> = Vec::with_capacity(ids.len());
+        let mut has_ellipse = false;
         for id in ids {
             let edge = topo.edge(id)?;
             let curve = edge.curve();
+            has_ellipse |= matches!(curve, EdgeCurve::Ellipse(_));
             let ends = [
                 end_ball(topo.vertex(edge.start())?),
                 end_ball(topo.vertex(edge.end())?),
@@ -228,7 +232,25 @@ impl BoundarySkeleton {
                 .collect();
             Bvh::build(&boxes)
         });
-        Ok(Self { edges, bvh, margin })
+        let elliptic_trim_modes = if has_ellipse {
+            super::boundary::elliptic_trim_modes(topo, faces)?
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            edges,
+            bvh,
+            margin,
+            elliptic_trim_modes: elliptic_trim_modes.into_boxed_slice(),
+        })
+    }
+
+    pub fn elliptic_trim(&self, face: FaceId) -> EllipticTrim {
+        self.elliptic_trim_modes
+            .binary_search_by_key(&face, |(id, _)| *id)
+            .map_or(EllipticTrim::Independent, |index| {
+                self.elliptic_trim_modes[index].1
+            })
     }
 
     /// Whether the ray from `origin` along `direction` passes within the
@@ -346,6 +368,11 @@ impl BoundarySkeleton {
         edge_bytes
             .saturating_add(chord_bytes)
             .saturating_add(bvh_bytes)
+            .saturating_add(
+                self.elliptic_trim_modes
+                    .len()
+                    .saturating_mul(size_of::<(FaceId, EllipticTrim)>()),
+            )
     }
 }
 

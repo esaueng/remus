@@ -49,8 +49,8 @@ use remus_topology::vertex::{Vertex, VertexId};
 use remus_topology::wire::{OrientedEdge, Wire, WireId};
 
 use super::{
-    Loop, Motion, RELATIVE_MARGIN, Rigid, Section, analytic_side, invalid, read_profile_loop,
-    to_vec,
+    Loop, Motion, RELATIVE_MARGIN, Rigid, Section, analytic_side, ends_meet, invalid,
+    read_profile_loop, to_vec,
 };
 use crate::OperationsError;
 use crate::helix::in_place::exact_piece;
@@ -171,12 +171,7 @@ fn read_steps(topo: &Topology, path: &[EdgeId], linear: f64) -> Result<Vec<Step>
         .enumerate()
         .map(|(i, &e)| read_step(topo, e, i))
         .collect::<Result<_, _>>()?;
-    let scale = raw
-        .iter()
-        .map(|s| to_vec(s.start).length().max(to_vec(s.end).length()))
-        .fold(1.0, f64::max);
-    let join = (10.0 * linear).max(RELATIVE_MARGIN * scale);
-    let meets = |a: Point3, b: Point3| (a - b).length() <= join;
+    let meets = |a: Point3, b: Point3| ends_meet(linear, a, b);
     let ends_at = |p: Point3| {
         raw.iter()
             .map(|s| usize::from(meets(s.start, p)) + usize::from(meets(s.end, p)))
@@ -282,7 +277,7 @@ fn monotone_sign(step: &Step, normal: Vec3, margin: f64) -> Option<f64> {
 /// quadrature on every knot span of every piece. That is exact for
 /// polynomial spans up to degree 20 (the integrand has degree `2p − 1`) and
 /// reads the loop's whole shape, so no sampling can miss a thin lobe.
-fn winds_counter_clockwise(lp: &Loop, normal: Vec3) -> bool {
+pub(super) fn winds_counter_clockwise(lp: &Loop, normal: Vec3) -> bool {
     let points = remus_math::quadrature::gauss_legendre_points(20);
     let origin = lp.points[0].0;
     let mut area = 0.0;

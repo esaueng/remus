@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! NURBS curve and surface representations.
 //!
 //! Non-Uniform Rational B-Spline (NURBS) geometry is the standard
@@ -13,6 +14,7 @@ pub mod curve;
 pub mod decompose;
 pub mod evaluator;
 pub mod fitting;
+pub mod generator;
 pub mod hermite_fit;
 pub mod intersection;
 pub mod knot_ops;
@@ -49,6 +51,15 @@ pub use projection::{
 };
 pub use surface::{DerivativeScratch, FirstOrderAxis, NurbsSurface};
 pub use surface_fitting::interpolate_surface;
+
+/// A lazily filled cache of a value with no drop glue (`f64`, `bool`), which
+/// is never dropped.
+///
+/// Dropping such a cell frees nothing. Suppressing the drop lets the WASM
+/// kernel share more of the code for dropping NURBS and topology values
+/// across crates. Only use this for values without a destructor or owned
+/// resources.
+pub(crate) type PlainCache<T> = std::mem::ManuallyDrop<std::sync::OnceLock<T>>;
 
 /// Reject control points carrying a non-finite coordinate.
 ///

@@ -106,13 +106,13 @@ fn entity_evolution_routes_refuse_open_letter_pocket_like_boolean() {
     let mut topo = original.clone();
     let error = boolean(&mut topo, BooleanOp::Cut, holder, pocket).unwrap_err();
     assert!(
-        matches!(error, OperationsError::ExactOnlyUnattainable),
+        matches!(error, OperationsError::ExactOnlyUnattainable { .. }),
         "{error:?}"
     );
     let mut topo = original.clone();
     let error = boolean_with_evolution(&mut topo, BooleanOp::Cut, holder, pocket).unwrap_err();
     assert!(
-        matches!(error, OperationsError::ExactOnlyUnattainable),
+        matches!(error, OperationsError::ExactOnlyUnattainable { .. }),
         "{error:?}"
     );
 
@@ -131,7 +131,7 @@ fn entity_evolution_routes_refuse_open_letter_pocket_like_boolean() {
         }
         .unwrap_err();
         assert!(
-            matches!(error, OperationsError::ExactOnlyUnattainable),
+            matches!(error, OperationsError::ExactOnlyUnattainable { .. }),
             "journaled={journaled}: {error:?}"
         );
         assert_eq!(live_counts(&topo), counts, "journaled={journaled}");

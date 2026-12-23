@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! `defeature` must close the gap it opens, or refuse.
 //!
 //! Before this regression existed, `defeature` collected each *kept* face's

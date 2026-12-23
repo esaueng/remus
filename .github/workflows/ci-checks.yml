@@ -173,12 +173,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {group: operations, shard: 1, total: 6}
-          - {group: operations, shard: 2, total: 6}
-          - {group: operations, shard: 3, total: 6}
-          - {group: operations, shard: 4, total: 6}
-          - {group: operations, shard: 5, total: 6}
-          - {group: operations, shard: 6, total: 6}
+          - {group: operations, shard: 1, total: 8}
+          - {group: operations, shard: 2, total: 8}
+          - {group: operations, shard: 3, total: 8}
+          - {group: operations, shard: 4, total: 8}
+          - {group: operations, shard: 5, total: 8}
+          - {group: operations, shard: 6, total: 8}
+          - {group: operations, shard: 7, total: 8}
+          - {group: operations, shard: 8, total: 8}
           - {group: kernel, shard: 1, total: 1}
           - {group: rest, shard: 1, total: 2}
           - {group: rest, shard: 2, total: 2}
@@ -346,27 +348,97 @@ jobs:
         run: |
           cargo clippy -p remus-wasm --target wasm32-unknown-unknown --no-default-features -- -D warnings
           cargo test -p remus-wasm --no-default-features --profile ci-test
-  wasm:
-    name: WASM Build & Validate
+  wasm-compile:
+    # Build the kernel and translator packages on separate runners so neither
+    # Cargo+LTO nor multithreaded `wasm-opt -Oz` competes for four cores.
+    name: WASM Compile (${{ matrix.package }})
     needs: changes
     if: needs.changes.outputs.wasm == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: kernel
+            crate_dir: crates/wasm
+            wasm_target: remus_wasm
+            cache_key: wasm-package
+          - package: io
+            crate_dir: crates/wasm-io
+            wasm_target: remus_wasm_io
+            cache_key: wasm-package-io
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
-          shared-key: wasm-package
+          shared-key: ${{ matrix.cache_key }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
         with:
           tool: wasm-pack@0.15.0
+      - name: Mark the package build start
+        run: touch "$RUNNER_TEMP/package-build-start"
+      - name: Build and validate ${{ matrix.package }} WASM
+        run: cargo xtask wasm-build --only ${{ matrix.package }} --defer-package-tests
+      - name: Archive built package
+        id: archive
+        # Also after a hard-limit validation failure so the size report still
+        # shows the freshly built module.
+        if: ${{ !cancelled() }}
+        env:
+          CRATE_DIR: ${{ matrix.crate_dir }}
+          WASM_TARGET: ${{ matrix.wasm_target }}
+          PACKAGE: ${{ matrix.package }}
+        run: |
+          built="${CRATE_DIR}/pkg/${WASM_TARGET}_bg.wasm"
+          if [ -f "$built" ] && [ "$built" -nt "$RUNNER_TEMP/package-build-start" ]; then
+            /usr/bin/tar -czf "$RUNNER_TEMP/wasm-built-${PACKAGE}.tar.gz" "${CRATE_DIR}/pkg"
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.archive.outputs.ready == 'true' }}
+        with:
+          name: wasm-built-${{ matrix.package }}
+          compression-level: 0
+          path: ${{ runner.temp }}/wasm-built-${{ matrix.package }}.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+  wasm:
+    name: WASM Build & Validate
+    needs: [changes, wasm-compile]
+    if: ${{ always() && !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.wasm == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
       - name: Mark the WASM build start
         run: touch "$RUNNER_TEMP/wasm-build-start"
-      - name: Build and validate WASM
-        run: cargo xtask wasm-build --defer-package-tests
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: wasm-built-kernel
+          path: ${{ runner.temp }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: wasm-built-io
+          path: ${{ runner.temp }}
+      - name: Install compiled WASM packages
+        run: |
+          if [ -f "$RUNNER_TEMP/wasm-built-kernel.tar.gz" ]; then
+            python3 scripts/install-wasm-package-archive.py "$RUNNER_TEMP/wasm-built-kernel.tar.gz" crates/wasm/pkg
+          fi
+          if [ -f "$RUNNER_TEMP/wasm-built-io.tar.gz" ]; then
+            python3 scripts/install-wasm-package-archive.py "$RUNNER_TEMP/wasm-built-io.tar.gz" crates/wasm-io/pkg
+          fi
       - name: Prepare WASM size artifacts
         id: size-artifacts
         # Also after a failed build: a kernel over a hard limit fails
@@ -403,6 +475,18 @@ jobs:
           path: ${{ runner.temp }}/wasm-size/pr-*.wasm
           if-no-files-found: error
           retention-days: 1
+      - name: Require successful WASM builds
+        env:
+          COMPILE_RESULT: ${{ needs.wasm-compile.result }}
+        run: |
+          if [ "$COMPILE_RESULT" != "success" ]; then
+            echo "::error::WASM package compilation failed: $COMPILE_RESULT"
+            exit 1
+          fi
+      - name: Version WASM packages
+        run: |
+          node --test scripts/test-version-wasm-packages.mjs
+          node scripts/version-wasm-packages.mjs
       - name: Validate npm package contents
         run: |
           for pkg in crates/wasm/pkg crates/wasm-io/pkg; do
@@ -424,8 +508,8 @@ jobs:
           retention-days: 1
   wasm-runtime:
     # Each suite runs as parts in parallel (scripts/packaged-suite-parts.mjs):
-    # these jobs follow the 11-minute package build on the longest CI path.
-    name: WASM runtime (${{ matrix.suite }} ${{ matrix.part }}/3)
+    # these jobs follow the package build on the longest CI path.
+    name: WASM runtime (${{ matrix.suite }} ${{ matrix.part }}/4)
     needs: [changes, wasm]
     if: needs.changes.outputs.wasm == 'true'
     runs-on: ubuntu-24.04
@@ -434,7 +518,7 @@ jobs:
       fail-fast: false
       matrix:
         suite: [smoke, tarball-consumer]
-        part: [1, 2, 3]
+        part: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -451,7 +535,7 @@ jobs:
       - name: Run the complete package suite
         env:
           SUITE: ${{ matrix.suite }}
-          REMUS_PACKAGE_SUITE_PART: ${{ matrix.part }}/3
+          REMUS_PACKAGE_SUITE_PART: ${{ matrix.part }}/4
         run: |
           case "$SUITE" in
             smoke|tarball-consumer) node "scripts/test-wasm-$SUITE.mjs" ;;
@@ -585,7 +669,7 @@ jobs:
   ci-pass:
     name: CI Pass
     if: always()
-    needs: [changes, repo-policy, test, test-shards, doc-tests, clippy, complexity-guards, approx-census, msrv, wasm, wasm-runtime, w9-preflight, wasm-size-gate, wasm-no-io, render, deny, docs]
+    needs: [changes, repo-policy, test, test-shards, doc-tests, clippy, complexity-guards, approx-census, msrv, wasm-compile, wasm, wasm-runtime, w9-preflight, wasm-size-gate, wasm-no-io, render, deny, docs]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

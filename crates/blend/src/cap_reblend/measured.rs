@@ -71,9 +71,9 @@ impl<'a> Measured<'a> {
         }
     }
 
-    const fn surface(&self) -> &'a NurbsSurface {
+    fn surface(&self) -> &NurbsSurface {
         match self {
-            Self::Stations(field) => field.surface,
+            Self::Stations(field) => &field.surface,
             Self::Loft(loft) => loft.surface,
         }
     }

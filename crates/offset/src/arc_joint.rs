@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Rolling-ball arc joint construction at convex edges.
 //!
 //! With [`JointType::Arc`](crate::JointType::Arc) an outward offset does not

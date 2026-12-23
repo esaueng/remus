@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Error types for the check crate.
 
 /// Errors from topology algorithm operations.

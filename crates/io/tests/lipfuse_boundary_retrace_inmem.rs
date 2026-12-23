@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Faithful regression guards: stacking-lip fuse onto compartmented bodies
 //! whose FF sections re-trace the lip ring's own boundary. Operands captured
 //! from the live gridfinity tool via the boolean-capture probe kernel

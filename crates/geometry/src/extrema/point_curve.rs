@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Point-to-curve projection algorithms.
 //!
 //! Provides analytic fast paths for common curve types ([`Line3D`], [`Circle3D`])

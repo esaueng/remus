@@ -38,7 +38,9 @@
 //! same-radius stage's edges at its corners (a boss seam run built together
 //! with the box edges it turns under, then the rest of the box edges): the
 //! order such a group is modelled in, which the planned split and the one
-//! call do not reproduce. Nothing else is tried: a radius set no candidate
+//! call do not reproduce. When a larger round intervenes, split the
+//! later stage at the seam instead, keeping continuations around that
+//! larger round together. A radius set no candidate
 //! builds is a typed [`BlendClusterError::ReblendFailed`] naming every
 //! attempt.
 //!
@@ -172,10 +174,12 @@ pub fn plan_reblend(
 ) -> Result<Vec<Vec<ReblendStage>>, OperationsError> {
     let tolerance = Tolerance::new();
     for (&member, &radius) in radii {
-        let band = cluster
-            .members
-            .get(member)
-            .is_some_and(|data| data.kind == BlendMemberKind::Band);
+        let band = cluster.members.get(member).is_some_and(|data| {
+            matches!(
+                data.kind,
+                BlendMemberKind::Band | BlendMemberKind::ChamferBand
+            )
+        });
         if !band || !removed.contains(&member) {
             return Err(invalid(format!(
                 "member {member} is not a removed band of the group"
@@ -221,25 +225,41 @@ pub fn plan_reblend(
     let mut chamfers: Vec<ReblendStage> = Vec::new();
     for step in &cluster.reblend_order {
         if let StageBlend::Chamfer { .. } = step.blend {
-            let mut sharp_edges: Vec<usize> = step
-                .sharp_edges
-                .iter()
-                .copied()
-                .filter(|&index| {
-                    cluster
-                        .sharp_edges
-                        .get(index)
-                        .is_some_and(|edge| removed.contains(&edge.member))
-                })
-                .collect();
-            sharp_edges.compact_sort_unstable();
-            if !sharp_edges.is_empty() {
-                chamfers.push(ReblendStage {
-                    radius: step.radius,
-                    blend: step.blend,
-                    sharp_edges,
-                    radii: Vec::new(),
-                });
+            // One stage per distance: a resized stripe splits off its step.
+            let mut by_distance: Vec<ReblendStage> = Vec::new();
+            for &index in &step.sharp_edges {
+                let Some(edge) = cluster.sharp_edges.get(index) else {
+                    continue;
+                };
+                if !removed.contains(&edge.member) {
+                    continue;
+                }
+                let radius = radii.get(&edge.member).copied().unwrap_or(step.radius);
+                match by_distance
+                    .iter_mut()
+                    .find(|stage| stage.radius.to_bits() == radius.to_bits())
+                {
+                    Some(stage) => stage.sharp_edges.push(index),
+                    None => by_distance.push(ReblendStage {
+                        radius,
+                        blend: step.blend,
+                        sharp_edges: vec![index],
+                        radii: Vec::new(),
+                    }),
+                }
+            }
+            let split = by_distance.len() > 1;
+            for mut stage in by_distance {
+                if split {
+                    // Each split distance cuts only its own exact sharp
+                    // edges instead of expanding back across the whole G1
+                    // tangent chain.
+                    stage.blend = StageBlend::Chamfer {
+                        tangent_chain: false,
+                    };
+                }
+                stage.sharp_edges.compact_sort_unstable();
+                chamfers.push(stage);
             }
             continue;
         }
@@ -603,7 +623,95 @@ fn corner_joined_plans(
             out.push(joined);
         }
     }
+    for plan in plans {
+        if let Some(split) = split_across_round(plan, &vertices_of)?
+            && !plans.contains(&split)
+            && !out.contains(&split)
+        {
+            out.push(split);
+        }
+    }
     Ok(out)
+}
+
+/// A larger round between two equal-radius stages can turn two sharp edges
+/// at one of its ends into one tangent chain. The later stage may also
+/// contain rounds added *after* that chain was made. Building them all at
+/// once can leave a two-stripe corner. First build just the edges leading
+/// from the earlier stage, including their continuations around the ends
+/// of intervening rounds. Leave the other edges for a separate call.
+///
+/// Only partition a uniform fillet stage. Preserve the order of the other
+/// stages and all edge assignments, and try at most one extra plan per
+/// candidate. Vertex identity is on the restored sharp solid, before any
+/// stage trims a carrier.
+fn split_across_round(
+    plan: &[ReblendStage],
+    vertices_of: &impl Fn(usize) -> Result<Vec<usize>, OperationsError>,
+) -> Result<Option<Vec<ReblendStage>>, OperationsError> {
+    let uniform =
+        |stage: &ReblendStage| stage.blend == StageBlend::Fillet && stage.radii.is_empty();
+    let vertices = |stages: &[ReblendStage]| -> Result<Vec<usize>, OperationsError> {
+        let mut found = Vec::new();
+        for stage in stages {
+            for &sharp in &stage.sharp_edges {
+                found.extend(vertices_of(sharp)?);
+            }
+        }
+        Ok(found)
+    };
+    for (index, stage) in plan.iter().enumerate().skip(2) {
+        if !uniform(stage) || stage.sharp_edges.len() < 2 {
+            continue;
+        }
+        let Some(first) = plan[..index]
+            .iter()
+            .rposition(|other| uniform(other) && other.radius.to_bits() == stage.radius.to_bits())
+        else {
+            continue;
+        };
+        let between = &plan[first + 1..index];
+        if between.is_empty()
+            || !between
+                .iter()
+                .all(|s| uniform(s) && s.radius > stage.radius)
+        {
+            continue;
+        }
+        let seam = vertices(&plan[first..=first])?;
+        let turns = vertices(between)?;
+        let mut leading = stage.clone();
+        leading.sharp_edges.clear();
+        let mut ends = Vec::new();
+        for &sharp in &stage.sharp_edges {
+            let points = vertices_of(sharp)?;
+            if points.iter().any(|v| seam.contains(v)) {
+                leading.sharp_edges.push(sharp);
+                ends.extend(points.into_iter().filter(|v| turns.contains(v)));
+            }
+        }
+        if ends.is_empty() {
+            continue;
+        }
+        let mut rest = stage.clone();
+        rest.sharp_edges.clear();
+        for &sharp in &stage.sharp_edges {
+            if !leading.sharp_edges.contains(&sharp) {
+                if vertices_of(sharp)?.iter().any(|v| ends.contains(v)) {
+                    leading.sharp_edges.push(sharp);
+                } else {
+                    rest.sharp_edges.push(sharp);
+                }
+            }
+        }
+        if !rest.sharp_edges.is_empty() {
+            leading.sharp_edges.compact_sort_unstable();
+            let mut split = plan.to_vec();
+            split.splice(index..=index, [leading, rest]);
+            return Ok(Some(split));
+        }
+    }
+    Ok(None)
 }
 
 fn invalid(reason: impl Into<String>) -> OperationsError {

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Edge fixing — vertex-curve alignment, degenerate removal, same-parameter.
 
 use remus_math::curves2d::{Curve2D, NurbsCurve2D};
@@ -500,7 +501,7 @@ fn fitted_pcurve(
 /// parameter shifted by the circle's phase in the chart, negated when the
 /// circle's normal opposes the plane's; the range follows the edge domain
 /// along the use.
-fn exact_plane_pcurve(
+pub(crate) fn exact_plane_pcurve(
     topo: &Topology,
     edge_id: EdgeId,
     forward: bool,

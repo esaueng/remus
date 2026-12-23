@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Boolean operation edge case tests.
 //!
 //! Verifies correct behavior on dangerous geometric configurations:

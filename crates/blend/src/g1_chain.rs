@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! G1 continuity chain expansion for fillet edge propagation.
 //!
 //! Given a set of seed edges, iteratively expands along manifold edges

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! DogLeg trust-region solver.
 //!
 //! Blends Gauss-Newton and steepest-descent steps inside a trust region
@@ -224,7 +225,7 @@ where
 /// stationary-point, budget-exhausted and empty-system paths evaluate there
 /// directly, and the small-step path copies its trial evaluation across so
 /// no caller reads a stale iterate.
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub fn solve_dogleg_fill<F, G>(
     params: &mut [f64],
     residual_fill: &mut F,
@@ -239,6 +240,33 @@ where
     F: FnMut(&[f64], &mut Vec<f64>),
     G: FnMut(&[f64], &mut [f64]),
 {
+    dogleg_fill(
+        params,
+        residual_fill,
+        jacobian_fill,
+        num_residuals,
+        max_iter,
+        tol,
+        workspace,
+        stats,
+    )
+}
+
+/// The loop of [`solve_dogleg_fill`], compiled once for every caller's
+/// closures: each solve calls them through a vtable a few times per
+/// iteration, where a generic loop was a copy of the solver per call site.
+#[inline(never)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn dogleg_fill(
+    params: &mut [f64],
+    residual_fill: &mut dyn FnMut(&[f64], &mut Vec<f64>),
+    jacobian_fill: &mut dyn FnMut(&[f64], &mut [f64]),
+    num_residuals: usize,
+    max_iter: usize,
+    tol: f64,
+    workspace: &mut DoglegWorkspace,
+    stats: &mut SolveStats,
+) -> SolveResult {
     let n = params.len();
     let m = num_residuals;
     if n == 0 || m == 0 {

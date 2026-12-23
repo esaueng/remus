@@ -13,7 +13,7 @@ name = "remus-math"
 version = "2026.2.0"
 EOF
 cat > "$fixture/Cargo.toml" <<'EOF'
-remus = {path = "crates/remus", version = "=2026.1.0"}
+remus = {path = "crates/remus", version = "=2026.1.0", package = "remus-kernel"}
 remus-io = {path = "crates/io", version = "=2026.1.0"}
 external = {path = "external", version = "=1.0.0"}
 EOF
@@ -27,7 +27,7 @@ remus-io = {path = "../io", version = "=2026.1.0", default-features = false}
 EOF
 
 bash "$fixture/scripts/pin-sibling-versions.sh" >/dev/null
-grep -Fqx 'remus = {path = "crates/remus", version = "=2026.2.0"}' "$fixture/Cargo.toml"
+grep -Fqx 'remus = {path = "crates/remus", version = "=2026.2.0", package = "remus-kernel"}' "$fixture/Cargo.toml"
 grep -Fqx 'remus-io = {path = "crates/io", version = "=2026.2.0"}' "$fixture/Cargo.toml"
 grep -Fqx 'external = {path = "external", version = "=1.0.0"}' "$fixture/Cargo.toml"
 grep -Fqx 'remus-io = {path = "../io", version = "=2026.2.0", default-features = false}' "$fixture/crates/wasm/Cargo.toml"

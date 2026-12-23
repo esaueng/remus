@@ -489,6 +489,172 @@ pub fn bodies_agree(
     Ok(())
 }
 
+/// How a candidate compares with a witness, for a caller that must tell a
+/// geometric difference (the bodies are not the same solid) from a reading
+/// that could not decide (a witness that does not build sound, or two
+/// bodies equal as point sets whose B-rep layouts differ).
+#[derive(Debug)]
+pub enum Comparison {
+    /// The bodies agree in every check of [`bodies_agree`].
+    Same,
+    /// The bodies differ as solids: their volumes, or a surface point of
+    /// one off the other's boundary. Both read sound and exact.
+    Different(String),
+    /// The comparison could not decide: the witness is not sound, a
+    /// reading is not exact, or the bodies agree as solids but their
+    /// census or layout differ.
+    Undecided(String),
+}
+
+/// Compare a candidate with a witness by the checks of [`bodies_agree`],
+/// sorted by what a failure proves: the volume and surface checks run
+/// before the census and layout, so a body that differs as a solid reads
+/// [`Comparison::Different`] whatever its census, and one that agrees as a
+/// solid but splits its faces or edges differently reads
+/// [`Comparison::Undecided`]. The candidate is expected sound; when it is
+/// not, the comparison is undecided too.
+pub fn compare_bodies(
+    candidate_topo: &Topology,
+    candidate: SolidId,
+    witness_topo: &Topology,
+    witness: SolidId,
+    seed: u64,
+) -> Comparison {
+    compare(candidate_topo, candidate, witness_topo, witness, seed, true)
+}
+
+/// [`compare_bodies`] as solids alone: soundness, volume and the two-way
+/// surface distance, never the census or layout. For bodies whose faces
+/// and vertices fall where two different constructions put them (each
+/// cut by the same boxes, the cuts placing the vertices of closed curves
+/// as they may), so only their point sets can be compared.
+pub fn compare_shapes(
+    candidate_topo: &Topology,
+    candidate: SolidId,
+    witness_topo: &Topology,
+    witness: SolidId,
+    seed: u64,
+) -> Comparison {
+    compare(
+        candidate_topo,
+        candidate,
+        witness_topo,
+        witness,
+        seed,
+        false,
+    )
+}
+
+fn compare(
+    candidate_topo: &Topology,
+    candidate: SolidId,
+    witness_topo: &Topology,
+    witness: SolidId,
+    seed: u64,
+    layouts: bool,
+) -> Comparison {
+    let undecided = |Disagreement(reason)| Comparison::Undecided(reason);
+    let read = || -> Result<Result<(), String>, Disagreement> {
+        let diagonal = diagonal(witness_topo, witness)?.max(diagonal(candidate_topo, candidate)?);
+        let deflection = diagonal * DEFLECTION_REL;
+        let candidate_mesh = sound(candidate_topo, candidate, deflection, "the result")?;
+        let witness_mesh = sound(witness_topo, witness, deflection, "the witness")?;
+        let candidate_volume = solid_volume(candidate_topo, candidate, deflection)?;
+        let witness_volume = solid_volume(witness_topo, witness, deflection)?;
+        let mean = 0.5 * (candidate_volume.abs() + witness_volume.abs());
+        if !(mean.is_finite() && mean > 0.0) {
+            return disagree("volume is not positive");
+        }
+        if (candidate_volume - witness_volume).abs() > VOLUME_EXACT_REL * mean {
+            let fine = 0.25 * deflection;
+            let candidate_fine = solid_volume(candidate_topo, candidate, fine)?;
+            let witness_fine = solid_volume(witness_topo, witness, fine)?;
+            let drift =
+                (candidate_fine - candidate_volume).abs() + (witness_fine - witness_volume).abs();
+            if drift > VOLUME_DRIFT_REL * mean {
+                return disagree(format!("volume reading is not exact (drift {drift:e})"));
+            }
+            if (candidate_fine - witness_fine).abs() > VOLUME_AGREE_REL.mul_add(mean, drift) {
+                return Ok(Err(format!(
+                    "volume differs: result {candidate_fine}, witness {witness_fine}"
+                )));
+            }
+        }
+        let agreement = Agreement::new(candidate_topo, candidate, witness_topo, witness)?;
+        for (from_topo, from, mesh, to_topo, to, salt, which) in [
+            (
+                candidate_topo,
+                candidate,
+                &candidate_mesh,
+                witness_topo,
+                witness,
+                0,
+                "result",
+            ),
+            (
+                witness_topo,
+                witness,
+                &witness_mesh,
+                candidate_topo,
+                candidate,
+                0x5EED,
+                "witness",
+            ),
+        ] {
+            if let Err(Disagreement(reason)) = surface_gap(
+                from_topo,
+                from,
+                mesh,
+                to_topo,
+                to,
+                &agreement,
+                seed ^ salt,
+                which,
+            ) {
+                // A surface reading that could not run decides nothing.
+                if reason.starts_with("surfaces differ") {
+                    return Ok(Err(reason));
+                }
+                return disagree(reason);
+            }
+        }
+        if !layouts {
+            return Ok(Ok(()));
+        }
+        let (candidate_census, witness_census) = (
+            census(candidate_topo, candidate)?,
+            census(witness_topo, witness)?,
+        );
+        if candidate_census != witness_census {
+            return disagree(format!(
+                "census differs: result {candidate_census:?}, witness {witness_census:?}"
+            ));
+        }
+        layout_gap(
+            candidate_topo,
+            candidate,
+            witness_topo,
+            witness,
+            &agreement,
+            "result",
+        )?;
+        layout_gap(
+            witness_topo,
+            witness,
+            candidate_topo,
+            candidate,
+            &agreement,
+            "witness",
+        )?;
+        Ok(Ok(()))
+    };
+    match read() {
+        Ok(Ok(())) => Comparison::Same,
+        Ok(Err(reason)) => Comparison::Different(reason),
+        Err(disagreement) => undecided(disagreement),
+    }
+}
+
 /// One shared fallback ladder for an edit whose certificate refused
 /// `unproven`. See the module docs.
 pub struct Ladder {
@@ -509,6 +675,29 @@ impl Ladder {
             refusal,
             declined: Vec::new(),
         })
+    }
+
+    /// A ladder after a refusal that says the move shrinks an edge of the
+    /// source to nothing. That is a limit of the source's own topology, not
+    /// of the edit: the body the move ends on may still be an ordinary one
+    /// without that edge, which only a rung that builds another topology
+    /// can find. Any other refusal is returned.
+    pub fn after_lost_edge(refusal: OperationsError) -> Result<Self, OperationsError> {
+        if matches!(
+            &refusal,
+            OperationsError::Offset(remus_offset::OffsetError::TopologyChange {
+                kind: crate::RefusalKind::Limit,
+                edge: Some(_),
+                ..
+            })
+        ) {
+            Ok(Self {
+                refusal,
+                declined: Vec::new(),
+            })
+        } else {
+            Err(refusal)
+        }
     }
 
     /// Whether rungs may run here: not on a display-only preview frame.
@@ -885,6 +1074,34 @@ mod tests {
         assert_eq!(topo.num_solids(), 0, "a declined rung is rolled back");
         assert_eq!(ladder.declined().len(), 1);
         assert_eq!(ladder.refuse().to_string(), "invalid input: certificate");
+    }
+
+    /// A limit that names a lost edge starts the ladder that may drop it;
+    /// every other limit, and every other kind of refusal, stands.
+    #[test]
+    fn only_a_lost_edge_starts_a_ladder_after_a_limit() {
+        let mut topo = Topology::new();
+        let solid = make_box(&mut topo, 1.0, 1.0, 1.0).unwrap();
+        let edge = remus_topology::explorer::solid_edges(&topo, solid).unwrap()[0];
+        let refusal = |kind, edge| {
+            OperationsError::Offset(remus_offset::OffsetError::TopologyChange {
+                kind,
+                face: None,
+                edge,
+                reason: "collapsed".into(),
+            })
+        };
+        assert!(Ladder::after_lost_edge(refusal(crate::RefusalKind::Limit, Some(edge))).is_ok());
+        for (kind, edge) in [
+            (crate::RefusalKind::Limit, None),
+            (crate::RefusalKind::Unsupported, Some(edge)),
+            (crate::RefusalKind::InvalidInput, Some(edge)),
+        ] {
+            let back = Ladder::after_lost_edge(refusal(kind, edge))
+                .err()
+                .expect("no ladder");
+            assert_eq!(back.refusal_kind(), kind);
+        }
     }
 
     #[test]

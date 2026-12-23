@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Shell analysis — manifold check, free edges, orientation consistency.
 
 use std::collections::HashMap;

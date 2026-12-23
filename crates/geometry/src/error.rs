@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Error types for remus-geometry.
 
 /// Errors produced by geometry algorithms.

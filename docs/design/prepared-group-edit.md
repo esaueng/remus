@@ -134,7 +134,7 @@ See the PR for the before/after table (native criterion
 `benches/prepared_group_edit.rs`, the profile example, and the WASM
 `scripts/perf/prepared-group-edit-bench.mjs`).
 
-## Adoption (OpenZCAD)
+## Adoption (ZCAD)
 
 At drag start, after the checkpoint: `prepareResizeCylindricalFace(source,
 wall)` (or `prepareResizeBlend(source, band, currentRadius)`). Per frame:

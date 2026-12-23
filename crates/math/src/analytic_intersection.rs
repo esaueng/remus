@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Closed-form and semi-analytic intersections of analytic surfaces with planes.
 //!
 //! Provides specialized intersection algorithms for cylinder, cone, sphere,
@@ -20,6 +21,9 @@ use crate::vec::{Point3, Vec3};
 
 mod line_torus;
 pub use line_torus::LineTorusContact;
+pub use perpendicular_cylinders::{
+    PerpendicularCylinderSection, exact_perpendicular_cylinder_sections,
+};
 
 /// Tight arithmetic envelope for identities assembled from normalized carrier
 /// axes. A wider band is left unresolved by qualified callers; it is never
@@ -1317,8 +1321,7 @@ pub fn intersect_plane_torus(
             let median_spacing = {
                 let mut spac: Vec<f64> = pts.windows(2).map(|w| (w[1] - w[0]).length()).collect();
                 // hot: n up to 149, ~18k n*log2(n) work in one criterion --test + native perf pass.
-                #[allow(clippy::disallowed_methods)]
-                spac.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                crate::sort_by_partial_order(&mut spac);
                 spac.get(spac.len() / 2).copied().unwrap_or(0.0)
             };
             // Wrap when the closing gap is within ~2 point-spacings (measured
@@ -2403,7 +2406,10 @@ pub fn intersect_analytic_analytic(
 ///
 /// # Errors
 ///
-/// Returns `MathError` if algebraic intersection fails or marching diverges.
+/// Returns `MathError` if algebraic intersection fails or marching diverges,
+/// and [`MathError::ConvergenceFailure`] when a bounded cylinder pair's
+/// marched section cannot be qualified (see
+/// [`intersect_analytic_analytic_hinted`]).
 pub fn intersect_analytic_analytic_bounded(
     a: AnalyticSurface<'_>,
     b: AnalyticSurface<'_>,
@@ -2447,11 +2453,12 @@ pub enum BandCoverage {
     /// coverage, whatever its width: a wrap-straddling certified band, or an
     /// uncertified face, marched over the whole period.
     Bounded,
-    /// The face is the whole band of its torus between the two parallels at
-    /// the ends of the hint's range: every major angle, bounded by those two
-    /// rim circles all the way round and by nothing else but a meridian
-    /// seam (a round on a boss's rim). A trace leaving the range leaves the
-    /// face through a rim, inside a boundary edge, never at a patch corner.
+    /// The face is the whole band of its torus, cylinder or cone between the
+    /// two parallels at the ends of the hint's range: every major angle,
+    /// bounded by those two rim circles all the way round and by nothing
+    /// else but a seam (a round on a boss's rim, a frustum, a cylinder
+    /// side). A trace leaving the range leaves the face through a rim,
+    /// inside a boundary edge, never at a patch corner.
     Rims,
 }
 
@@ -2482,6 +2489,257 @@ impl VRangeHint {
     }
 }
 
+/// Smallest initial march step of the general analytic marcher: ten times
+/// its adaptive minimum step, so the curvature halving keeps room to work.
+const MIN_SEED_MARCH_STEP: f64 = 1e-5;
+
+/// Distance off each carrier at which [`correct_to_intersection`] stops.
+const CORRECTOR_STOP: f64 = 1e-11;
+
+/// Carrier size under which the general marcher scales its step, seed-merge
+/// radius and fit residual down with the pair.
+const SUB_UNIT_SIZE: f64 = 0.25;
+
+/// Longest adaptive step of [`march_analytic_intersection`], in initial steps.
+const MAX_STEP_RATIO: f64 = 4.0;
+
+/// Whether the step from `current` to `next` returns a closed trace to its
+/// `seed`: the seed lies on the step, past `current` and up to `next`, off
+/// its chord by under a quarter of its length (two points of one curve a
+/// step apart bound its arc to well within that), and the step runs the
+/// way the trace left the seed (`departure`). Leaving the seed, the seed is
+/// behind every step; any other pass near it runs across or against the
+/// departure.
+fn passes_seed(
+    current: Point3,
+    next: Point3,
+    seed: Point3,
+    direction: Vec3,
+    departure: Vec3,
+) -> bool {
+    let chord = next - current;
+    let length_sq = chord.dot(chord);
+    if length_sq <= 0.0 || direction.dot(departure) <= 0.0 {
+        return false;
+    }
+    let t = (seed - current).dot(chord) / length_sq;
+    if t <= 0.0 || t > 1.0 {
+        return false;
+    }
+    let foot = Point3::new(
+        t.fma(chord.x(), current.x()),
+        t.fma(chord.y(), current.y()),
+        t.fma(chord.z(), current.z()),
+    );
+    (seed - foot).length() < 0.25 * length_sq.sqrt()
+}
+
+/// The carriers' unit normals and the section's unit tangent `na x nb` at a
+/// section point, or `None` where the carriers are tangent there.
+fn seed_frame(na: Vec3, nb: Vec3) -> Option<[Vec3; 3]> {
+    let (la, lb) = (na.length(), nb.length());
+    if la <= 0.0 || lb <= 0.0 {
+        return None;
+    }
+    let (na, nb) = (na * (1.0 / la), nb * (1.0 / lb));
+    let t = na.cross(nb);
+    let lt = t.length();
+    (lt > 1e-10).then(|| [na, nb, t * (1.0 / lt)])
+}
+
+/// Whether two nearby section points can be one branch: each carrier's
+/// normal, and the section's oriented tangent, within 20 degrees at both.
+/// Two distinct branches close together differ in one of them: the top and
+/// bottom of a thin torus tube face opposite ways, and the facing arcs of
+/// two loops that nearly touch run opposite ways (the difference of the
+/// carriers changes sign across the gap between them). Two points where the
+/// carriers are tangent (no frame) merge, as all seeds a step apart did
+/// before branches were told apart: coincident carriers are tangent at every
+/// seed, and keeping each one marched the whole grid. A tangent point and a
+/// transverse one never merge.
+fn compatible_frames(kept: Option<[Vec3; 3]>, seed: Option<[Vec3; 3]>) -> bool {
+    match (kept, seed) {
+        (Some(kept), Some(seed)) => {
+            let near = 20.0_f64.to_radians().cos();
+            kept.iter().zip(&seed).all(|(x, y)| x.dot(*y) >= near)
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Distance from `seed` to an accepted fitted section curve, searched near
+/// the fit sample closest to it: over the spans either side of that sample
+/// (and, on a closed curve, either side of the seam its first and last
+/// samples share), by golden-section search, a bounded 48 evaluations a span
+/// pair. The fit holds the spline on both carriers to its residual across
+/// every span, so a seed on this branch lies on it to that residual over the
+/// sine of the carriers' angle, however coarse the samples.
+fn distance_to_fit(
+    curve: &crate::nurbs::NurbsCurve,
+    params: &[f64],
+    points: &[Point3],
+    seed: Point3,
+) -> f64 {
+    let Some(nearest) = points
+        .iter()
+        .enumerate()
+        .map(|(k, p)| (k, (*p - seed).length()))
+        .min_by(|x, y| x.1.total_cmp(&y.1))
+    else {
+        return f64::INFINITY;
+    };
+    let last = points.len() - 1;
+    let mut centres = vec![nearest.0];
+    if points[0] == points[last] && (nearest.0 == 0 || nearest.0 == last) {
+        centres.push(if nearest.0 == 0 { last } else { 0 });
+    }
+    let gap = |t: f64| (curve.evaluate(t) - seed).length();
+    let mut best = nearest.1;
+    let ratio = 0.5 * (5.0_f64.sqrt() - 1.0);
+    for centre in centres {
+        let (mut lo, mut hi) = (
+            params[centre.saturating_sub(1)],
+            params[(centre + 1).min(last)],
+        );
+        let mut x1 = (hi - lo).mul_add(-ratio, hi);
+        let mut x2 = (hi - lo).mul_add(ratio, lo);
+        let (mut g1, mut g2) = (gap(x1), gap(x2));
+        for _ in 0..48 {
+            if g1 < g2 {
+                hi = x2;
+                x2 = x1;
+                g2 = g1;
+                x1 = (hi - lo).mul_add(-ratio, hi);
+                g1 = gap(x1);
+            } else {
+                lo = x1;
+                x1 = x2;
+                g1 = g2;
+                x2 = (hi - lo).mul_add(ratio, lo);
+                g2 = gap(x2);
+            }
+        }
+        best = best.min(g1).min(g2);
+    }
+    best
+}
+
+/// Whether `to` lies on the section branch through `from`, both section
+/// points: a bounded walk along the section from `from` towards `to`, in
+/// rounds. Each round steps a sixteenth of the remaining gap along the
+/// section's tangent (`na x nb`, turned towards `to`), corrects every step
+/// onto both carriers, and stops at the closest approach; a step that lands
+/// more than half a step across its prediction, falls back, or turns the
+/// tangent by over 45 degrees has left the branch. On the branch the
+/// closest approach halves the gap many times over each round; on another
+/// branch the walk cannot come nearer than the branches' separation, and a
+/// round that fails to halve the gap ends the walk. At most six rounds of 24
+/// corrected steps, whatever the step of the march.
+#[allow(clippy::too_many_arguments)]
+fn walk_section(
+    a: &AnalyticSurface<'_>,
+    b: &AnalyticSurface<'_>,
+    surf_a: &dyn Fn(f64, f64) -> Point3,
+    norm_a: &dyn Fn(f64, f64) -> Vec3,
+    surf_b: &dyn Fn(f64, f64) -> Point3,
+    norm_b: &dyn Fn(f64, f64) -> Vec3,
+    from: Point3,
+    to: Point3,
+    u_range_a: (f64, f64),
+    v_range_a: (f64, f64),
+    u_range_b: (f64, f64),
+    v_range_b: (f64, f64),
+    tolerance: f64,
+) -> bool {
+    let tangent_at = |p: Point3| -> Option<Vec3> {
+        let (ua, va) = project_analytic(a, p, u_range_a, v_range_a);
+        let (ub, vb) = project_analytic(b, p, u_range_b, v_range_b);
+        let t = norm_a(ua, va).cross(norm_b(ub, vb));
+        let length = t.length();
+        (length > 1e-10).then(|| t * (1.0 / length))
+    };
+    let mut p = from;
+    for _ in 0..6 {
+        let gap = (to - p).length();
+        if gap <= tolerance {
+            return true;
+        }
+        let Some(mut t) = tangent_at(p) else {
+            return false;
+        };
+        if t.dot(to - p) < 0.0 {
+            t = -t;
+        }
+        let h = gap / 16.0;
+        let (mut q, mut best, mut best_gap) = (p, p, gap);
+        for _ in 0..24 {
+            let next = Point3::new(
+                h.fma(t.x(), q.x()),
+                h.fma(t.y(), q.y()),
+                h.fma(t.z(), q.z()),
+            );
+            let r = correct_to_intersection(
+                a, b, surf_a, norm_a, surf_b, norm_b, next, u_range_a, v_range_a, u_range_b,
+                v_range_b, 20,
+            );
+            let miss = r - next;
+            let across = (miss - t * miss.dot(t)).length();
+            if across > 0.5 * h || (r - q).dot(t) <= 0.0 {
+                break;
+            }
+            let r_gap = (to - r).length();
+            if r_gap >= best_gap {
+                break;
+            }
+            best = r;
+            best_gap = r_gap;
+            let Some(mut onward) = tangent_at(r) else {
+                break;
+            };
+            if onward.dot(t) < 0.0 {
+                onward = -onward;
+            }
+            if onward.dot(t) < FRAC_1_SQRT_2 {
+                break;
+            }
+            t = onward;
+            q = r;
+        }
+        if best_gap > 0.5 * gap {
+            return false;
+        }
+        p = best;
+    }
+    (to - p).length() <= tolerance
+}
+
+/// Physical size of a marched carrier over its parameter ranges: the corner
+/// diagonal, widened by the carrier's breadth across its axis where a full
+/// period closes the corners onto one meridian (a narrow band of a unit
+/// cylinder has corners one band height apart). A torus closes both periods
+/// and uses its diameter.
+fn marched_carrier_size(
+    surface: &AnalyticSurface<'_>,
+    eval: &dyn Fn(f64, f64) -> Point3,
+    u_range: (f64, f64),
+    v_range: (f64, f64),
+) -> f64 {
+    if let AnalyticSurface::Torus(torus) = surface {
+        return 2.0 * (torus.major_radius() + torus.minor_radius());
+    }
+    let corner = (eval(u_range.0, v_range.0) - eval(u_range.1, v_range.1)).length();
+    if !is_u_periodic(surface) {
+        return corner;
+    }
+    let half_turn = u_range.0 + std::f64::consts::PI;
+    let breadth = [v_range.0, v_range.1]
+        .into_iter()
+        .map(|v| (eval(u_range.0, v) - eval(half_turn, v)).length())
+        .fold(0.0_f64, f64::max);
+    corner.hypot(breadth)
+}
+
 /// [`intersect_analytic_analytic_bounded`] with explicit band provenance.
 ///
 /// Identical except for one decision: a marched torus × cone/cylinder-wall
@@ -2493,8 +2751,12 @@ impl VRangeHint {
 ///
 /// # Errors
 ///
-/// Returns `MathError` if algebraic intersection fails or marching diverges.
-#[allow(clippy::too_many_lines)]
+/// Returns `MathError` if algebraic intersection fails or marching diverges,
+/// and [`MathError::ConvergenceFailure`] when a bounded cylinder pair that
+/// both algebraic readings refused marches a section it cannot qualify
+/// against the actual section: samples within the fit target of the
+/// section's transverse field, open traces ending at a band edge, and every
+/// section point within both bands traced.
 pub fn intersect_analytic_analytic_hinted(
     a: AnalyticSurface<'_>,
     b: AnalyticSurface<'_>,
@@ -2511,7 +2773,70 @@ pub fn intersect_analytic_analytic_hinted(
     if let Some(result) = try_algebraic_intersection(&a, &b, v_range_hint_a, v_range_hint_b)? {
         return Ok(result);
     }
+    let marched = march_analytic_section(&a, &b, grid_res, hint_a, hint_b)?;
+    // A cylinder pair reaches the marcher with bands only after both of its
+    // algebraic readings refused; its fits are qualified by wall residuals,
+    // which near tangency say nothing of the section. Only axes parallel to
+    // rounding are left to the marcher as they always were: their section
+    // is rulings (or the whole wall), which the crossing-axes field does not
+    // read. Axes at a sine of `1e-6` are no such pair, and an empty march
+    // there can hide a section.
+    if let (AnalyticSurface::Cylinder(c1), AnalyticSurface::Cylinder(c2)) = (&a, &b)
+        && (v_range_hint_a.is_some() || v_range_hint_b.is_some())
+        && c1.axis().cross(c2.axis()).length() > PARALLEL_AXES_SINE
+    {
+        // A band left out bounds nothing on that wall: the marcher's default
+        // range is no face's, and coverage proved over it proves nothing of
+        // the section beyond it. Read such a wall over the section's whole
+        // extent along its axis instead, so a section the march did not
+        // reach is refused, never certified away.
+        // Where that extent cannot be read (an origin so far out that the
+        // closest points do not round to finite values), no band bounds the
+        // wall and the reading is refused.
+        let extent = cylinder_section_extent(c1, c2);
+        let range = |hint: Option<(f64, f64)>, marched: (f64, f64), side: usize| match hint {
+            Some(_) => Some(marched),
+            None => extent.map(|e| e[side]),
+        };
+        let (Some(range_a), Some(range_b)) = (
+            range(v_range_hint_a, marched.v_range_a, 0),
+            range(v_range_hint_b, marched.v_range_b, 1),
+        ) else {
+            return Err(MathError::ConvergenceFailure { iterations: 0 });
+        };
+        qualify_bounded_cylinder_section(c1, c2, &marched.curves, range_a, range_b, marched.reach)?;
+    }
+    Ok(marched.curves)
+}
 
+/// Sine between two cylinder axes at or below which they are parallel to
+/// rounding: a few dozen ulps of unit vectors.
+const PARALLEL_AXES_SINE: f64 = 64.0 * f64::EPSILON;
+
+/// The general marcher's section and what it was marched over.
+struct MarchedSection {
+    curves: Vec<IntersectionCurve>,
+    /// The `v` ranges marched on `a` and `b`.
+    v_range_a: (f64, f64),
+    v_range_b: (f64, f64),
+    /// The longest step a trace takes ([`MAX_STEP_RATIO`] initial steps):
+    /// an open trace stops within it of the band edge it leaves.
+    reach: f64,
+}
+
+/// The general marching path of [`intersect_analytic_analytic_hinted`], for
+/// pairs no algebraic reading answers.
+#[allow(clippy::too_many_lines)]
+fn march_analytic_section(
+    a: &AnalyticSurface<'_>,
+    b: &AnalyticSurface<'_>,
+    grid_res: usize,
+    hint_a: VRangeHint,
+    hint_b: VRangeHint,
+) -> Result<MarchedSection, MathError> {
+    let (a, b) = (*a, *b);
+    let v_range_hint_a = hint_a.range;
+    let v_range_hint_b = hint_b.range;
     let (surf_a, norm_a, u_range_a, default_v_a) = surface_closures(&a);
     let (surf_b, norm_b, u_range_b, default_v_b) = surface_closures(&b);
     let v_range_a = v_range_hint_a.unwrap_or(default_v_a);
@@ -2520,6 +2845,8 @@ pub fn intersect_analytic_analytic_hinted(
         || exits_land_on_rims(&b, v_range_b, hint_b.coverage, &a);
 
     // Compute characteristic surface dimensions for adaptive parameters.
+    // (These corner diagonals keep driving the unit-scale step exactly as
+    // before; `sub_unit` below reads the carriers' physical size.)
     let diag_a = if let AnalyticSurface::Torus(torus) = a {
         // Both parameter periods close at the same point, so their corner
         // diagonal is zero even for a large torus. Use its physical diameter.
@@ -2537,6 +2864,26 @@ pub fn intersect_analytic_analytic_hinted(
         (p00 - p11).length()
     };
     let char_size = diag_a.min(diag_b).max(0.1);
+    // A pair whose smaller carrier is under `SUB_UNIT_SIZE` across marches
+    // as the same pair scaled up to that size, then scaled back: step,
+    // seed-merge radius and fit residual all shrink with it. The unit
+    // floors (a 0.1 size, a 0.005 step, a 1e-9 residual) marched a sub-unit
+    // pair as unit geometry: at 1e-3 the seed-merge radius outgrew the
+    // whole sphere, so seed 1146's two sphere-torus loops collapsed into one
+    // and the second was never marched, and the fitted loops sat up to
+    // 7e-10 off a sphere of radius 8e-3, outside the 1.8e-10 the
+    // holed-hemisphere mesher allows (B38). The size is physical
+    // (`marched_carrier_size`), so a narrow band of a large carrier is not
+    // small. A pair at least that size, or of degenerate size, keeps every
+    // unit value bit for bit, and no value is ever coarser than unit.
+    let physical = marched_carrier_size(&a, surf_a.as_ref(), u_range_a, v_range_a).min(
+        marched_carrier_size(&b, surf_b.as_ref(), u_range_b, v_range_b),
+    );
+    let sub_unit = if physical.is_finite() && physical > 0.0 {
+        (physical / SUB_UNIT_SIZE).min(1.0)
+    } else {
+        1.0
+    };
 
     // Sample surface A on a grid. For each grid point, project it
     // analytically onto surface B to find the closest point, then check
@@ -2576,16 +2923,57 @@ pub fn intersect_analytic_analytic_hinted(
         }
     }
 
+    // The unit step of the pair scaled up by `1 / sub_unit`, scaled back;
+    // the floor only guards the marcher's own minimum step (`h_min`).
+    let march_step = if sub_unit < 1.0 {
+        let scaled_size = (diag_a.min(diag_b) / sub_unit).max(0.1);
+        ((scaled_size * 0.02).clamp(0.005, 0.5) * sub_unit).max(MIN_SEED_MARCH_STEP)
+    } else {
+        (char_size * 0.02).clamp(0.005, 0.5)
+    };
     if seeds.is_empty() {
-        return Ok(vec![]);
+        return Ok(MarchedSection {
+            curves: Vec::new(),
+            v_range_a,
+            v_range_b,
+            reach: MAX_STEP_RATIO * march_step,
+        });
     }
-
-    // Aggressively deduplicate seeds — we only need 1-2 per intersection
-    // branch. Scale dedup radius to ~2% of characteristic surface size
-    // (at least 10× the march step size) to avoid redundant marches.
-    let march_step = (char_size * 0.02).clamp(0.005, 0.5);
-    let dedup_radius = march_step * 10.0;
+    // Which branch a section point is on is no matter of step-sized
+    // distance: a cylinder through a torus's spine cuts the tube in two loops
+    // one tube diameter apart, and a merge radius of ten steps (0.05 at unit
+    // size) swallowed one loop of a 0.014 tube, a radius of one step (4e-3)
+    // one of a 1.25e-3 tube's. Two section points are one branch when a
+    // bounded walk along the section joins them (`walk_section`, run only
+    // from an open end, after a fit) or, after a fit, when one lies on the
+    // other's fitted curve (`distance_to_fit`),
+    // each to `branch_tolerance`: a thousandth of a step, never under ten
+    // times the linear tolerance seeds are corrected to. Before marching,
+    // corrected seeds a step apart or closer are one seed only when both
+    // carriers' normals and the section's oriented tangent agree at both
+    // (`compatible_frames`): no walk, so merging costs no corrections. That
+    // only thins the march list; a seed it keeps that lies on a loop already
+    // fitted is retired after that fit, before it would be marched.
+    let branch_tolerance = (1e-3 * march_step).max(10.0 * Tolerance::new().linear);
+    let same_branch = |from: Point3, to: Point3| {
+        walk_section(
+            &a,
+            &b,
+            surf_a.as_ref(),
+            norm_a.as_ref(),
+            surf_b.as_ref(),
+            norm_b.as_ref(),
+            from,
+            to,
+            u_range_a,
+            v_range_a,
+            u_range_b,
+            v_range_b,
+            branch_tolerance,
+        )
+    };
     let mut unique_seeds = Vec::new();
+    let mut seed_frames: Vec<Option<[Vec3; 3]>> = Vec::new();
     for coarse in &seeds {
         let point = correct_to_intersection(
             &a,
@@ -2610,11 +2998,17 @@ pub fn intersect_analytic_analytic_hinted(
             continue;
         }
         let seed = &(point, pa, pb);
-        let dominated = unique_seeds
-            .iter()
-            .any(|s: &(Point3, (f64, f64), (f64, f64))| (s.0 - seed.0).length() < dedup_radius);
+        let frame = seed_frame(norm_a(pa.0, pa.1), norm_b(pb.0, pb.1));
+        let dominated =
+            unique_seeds
+                .iter()
+                .zip(&seed_frames)
+                .any(|(s, kept): (&(Point3, _, _), &_)| {
+                    (s.0 - seed.0).length() <= march_step && compatible_frames(*kept, frame)
+                });
         if !dominated {
             unique_seeds.push(*seed);
+            seed_frames.push(frame);
         }
     }
 
@@ -2647,15 +3041,28 @@ pub fn intersect_analytic_analytic_hinted(
         )?;
 
         if march_result.len() >= 2 {
-            for (sj, other) in unique_seeds.iter().enumerate() {
-                if !used_seeds[sj]
-                    && march_result
-                        .iter()
-                        .any(|p| (*p - other.0).length() < dedup_radius)
-                {
-                    used_seeds[sj] = true;
-                }
-            }
+            // The unit residual (1e-9) scaled with the pair, but never under
+            // what the corrector delivers (it stops `CORRECTOR_STOP` off each
+            // carrier; the 0.25 refinement margin keeps twice that) nor under
+            // a reserve for the trace's own coordinate rounding, and never
+            // over the unit residual: a small pair far from the origin fits
+            // as loosely as unit geometry did, no looser.
+            let magnitude = march_result
+                .iter()
+                .map(|p| p.x().abs().max(p.y().abs()).max(p.z().abs()))
+                .fold(0.0_f64, f64::max);
+            let fit_tolerance = (1e-9 * sub_unit)
+                .max(8.0 * CORRECTOR_STOP)
+                .max(256.0 * f64::EPSILON * magnitude)
+                .min(1e-9);
+            let ends = (march_result.first() != march_result.last())
+                .then(|| {
+                    march_result
+                        .first()
+                        .copied()
+                        .zip(march_result.last().copied())
+                })
+                .flatten();
 
             // Interpolating on-carrier samples does not keep the spline on
             // either carrier between them. Refine offending spans to a tighter
@@ -2664,6 +3071,7 @@ pub fn intersect_analytic_analytic_hinted(
             // bounded refinement cannot qualify every branch.
             let mut fit_points = march_result;
             let mut fitted = false;
+            let mut fitted_curve: Option<(crate::nurbs::NurbsCurve, Vec<f64>, Vec<Point3>)> = None;
             for _ in 0..12 {
                 let mut max_residual = 0.0_f64;
                 let curve = interpolate(&fit_points, 3.min(fit_points.len() - 1))?;
@@ -2682,14 +3090,15 @@ pub fn intersect_analytic_analytic_hinted(
                             .max((p - surf_b(ub, vb)).length());
                         max_residual = max_residual.max(residual);
                         // Leave margin for interpolation changes in adjacent spans.
-                        bad |= residual > 0.25e-9;
-                        hard_bad |= residual > 1e-9;
+                        bad |= residual > 0.25 * fit_tolerance;
+                        hard_bad |= residual > fit_tolerance;
                     }
                     splits.push(bad);
                     hard_splits.push(hard_bad);
                 }
-                let accepted = max_residual <= 1e-9;
+                let accepted = max_residual <= fit_tolerance;
                 if accepted {
+                    fitted_curve = Some((curve.clone(), params.clone(), fit_points.clone()));
                     let points = fit_points
                         .iter()
                         .map(|&point| IntersectionPoint {
@@ -2754,10 +3163,44 @@ pub fn intersect_analytic_analytic_hinted(
             if !fitted {
                 return Err(MathError::ConvergenceFailure { iterations: 12 });
             }
+            // A seed on the branch just fitted is this loop's, and marching it
+            // again would duplicate the loop, or close a partial one that the
+            // fit then refuses. The coarse trace is no measure of that: its
+            // chords cut corners (a seed sat 0.095 off a 0.07 closing chord
+            // of a 0.31 loop round a 0.05 tube, when loops closed within five
+            // steps of their seed). Nor is a radius about the trace: ten
+            // steps merged distinct loops 0.028 apart, a quarter step would
+            // merge those round a 1.25e-5 tube. A seed is this loop's when it
+            // lies on the fitted curve, or, past an open end (the trace stops
+            // up to one longest step short of the band edge it leaves, beyond
+            // the fit), when the walk from that end reaches it.
+            if let Some((curve, params, points)) = &fitted_curve {
+                let reach = MAX_STEP_RATIO * march_step;
+                for (sj, other) in unique_seeds.iter().enumerate() {
+                    if used_seeds[sj] {
+                        continue;
+                    }
+                    let seed = other.0;
+                    let on_curve = distance_to_fit(curve, params, points, seed) <= branch_tolerance;
+                    let past_end = ends.is_some_and(|(first, last)| {
+                        [first, last]
+                            .into_iter()
+                            .any(|end| (seed - end).length() <= reach && same_branch(end, seed))
+                    });
+                    if on_curve || past_end {
+                        used_seeds[sj] = true;
+                    }
+                }
+            }
         }
     }
 
-    Ok(curves)
+    Ok(MarchedSection {
+        curves,
+        v_range_a,
+        v_range_b,
+        reach: MAX_STEP_RATIO * march_step,
+    })
 }
 
 /// Try algebraic (closed-form or semi-algebraic) intersection for known
@@ -2805,8 +3248,59 @@ fn try_algebraic_intersection(
                     return Ok(Some(vec![])); // Coaxial, different radii
                 }
             }
-            // Non-coaxial: algebraic quadratic in v.
-            algebraic_cylinder_cylinder(c1, c2)
+            // Non-coaxial: algebraic quadratic in v. Each order samples a
+            // different cylinder's angle; where one refuses (its roots or fit
+            // miss the target: nearly parallel axes put the roots of the
+            // wider cylinder's sweep at `|v| ~ 1/sin`), the other is tried.
+            // The direct form goes first in both orders, so every section it
+            // qualifies reads exactly as before; the stable form only takes a
+            // pair it refuses.
+            if let Some(curves) = equal_radius_crossing_ellipses(c1, c2)? {
+                return Ok(Some(curves));
+            }
+            // Pairs near an equal-radius crossing (the band a tolerance-based
+            // crossing test once accepted) have walls nearly tangent where
+            // their loops pass closest; there a fit within the target of both
+            // walls can still round the section by 1e-3. Their sampled
+            // sections must lie on the section itself, or are refused.
+            let near_crossing = near_equal_radius_crossing(c1, c2);
+            let qualified = |curves: &[IntersectionCurve]| {
+                !near_crossing || on_cylinder_section(c1, c2, curves)
+            };
+            // A bounded call's bands, for a reading the sampler forms about
+            // the axes' closest points (see `cylinder_section_anchor`).
+            let bands =
+                (v_range_a.is_some() || v_range_b.is_some()).then_some([v_range_a, v_range_b]);
+            let swapped = bands.map(|[a, b]| [b, a]);
+            for fit in [CylCylFit::Direct, CylCylFit::Stable] {
+                if let Some(curves) = sample_cylinder_cylinder(c1, c2, fit, bands)?
+                    && qualified(&curves)
+                {
+                    return Ok(Some(curves));
+                }
+                if let Some(mut curves) = sample_cylinder_cylinder(c2, c1, fit, swapped)?
+                    && qualified(&curves)
+                {
+                    for curve in &mut curves {
+                        for point in &mut curve.points {
+                            std::mem::swap(&mut point.param1, &mut point.param2);
+                        }
+                    }
+                    return Ok(Some(curves));
+                }
+            }
+            // Both orders refused a section of non-parallel axes. Without a
+            // v range the marcher searches `|v| <= 1` only, so an empty
+            // result there is no reading of the section: refuse explicitly.
+            let parallel = c1.axis().cross(c2.axis()).length_squared() < 1e-12;
+            if !parallel && v_range_a.is_none() && v_range_b.is_none() {
+                return Err(MathError::ResourceLimitExceeded {
+                    resource: "cylinder-cylinder section fit samples",
+                    limit: CYL_CYL_MAX_SAMPLES,
+                    actual: 2 * CYL_CYL_MAX_SAMPLES,
+                });
+            }
+            Ok(None)
         }
         // Sphere-cylinder (both orderings).
         (AnalyticSurface::Sphere(s), AnalyticSurface::Cylinder(c))
@@ -2829,8 +3323,12 @@ fn try_algebraic_intersection(
         (AnalyticSurface::Torus(t1), AnalyticSurface::Torus(t2)) => algebraic_torus_torus(t1, t2),
         (AnalyticSurface::Torus(t), AnalyticSurface::Cone(c))
         | (AnalyticSurface::Cone(c), AnalyticSurface::Torus(t)) => algebraic_torus_cone(t, c),
-        (AnalyticSurface::Cone(c), AnalyticSurface::Sphere(s))
-        | (AnalyticSurface::Sphere(s), AnalyticSurface::Cone(c)) => algebraic_cone_sphere(c, s),
+        (AnalyticSurface::Cone(c), AnalyticSurface::Sphere(s)) => {
+            algebraic_cone_sphere(c, s, v_range_a)
+        }
+        (AnalyticSurface::Sphere(s), AnalyticSurface::Cone(c)) => {
+            algebraic_cone_sphere(c, s, v_range_b)
+        }
         // Plane pairs: exact closed forms, never the marcher.
         (
             AnalyticSurface::Plane { normal: n1, d: d1 },
@@ -3356,62 +3854,108 @@ pub fn exact_torus_sphere(
     sphere: &SphericalSurface,
 ) -> Result<Option<Vec<ExactIntersectionCurve>>, MathError> {
     let axis = torus.z_axis();
-    let delta = sphere.center() - torus.center();
-    let delta_vec = Vec3::new(delta.x(), delta.y(), delta.z());
-    let d = delta_vec.dot(axis);
-    if (delta_vec - axis * d).length() > 1e-7 {
+    let origin = torus.center();
+    let delta = sphere.center() - origin;
+    let d = delta.dot(axis);
+    // An almost axial sphere need not meet the torus in rings at all.
+    // Require each component of the cross product to vanish as stored,
+    // including the subtraction residual of the two centres.
+    if (delta - axis * d).length() > EXACT_SECTION_ANGULAR_EPS * d.abs()
+        || ![
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ]
+        .into_iter()
+        .all(|e| axes_coplanarity(origin, axis, sphere.center(), e) == Some(true))
+    {
         return Ok(None);
     }
 
     let big_r = torus.major_radius();
     let r = torus.minor_radius();
-    let r_s = sphere.radius();
-    let a = 2.0 * big_r * r;
-    let b = -2.0 * d * r;
-    let c = r_s.fma(r_s, -big_r.fma(big_r, r.fma(r, d * d)));
-    let amp = a.hypot(b);
-    if amp < 1e-12 {
-        // Degenerate torus (R = 0 and d = 0) — defer.
+    let s = sphere.radius();
+    let Some((near, far, chord)) = meridian_gaps(torus, sphere) else {
         return Ok(None);
-    }
-    let ratio = c / amp;
-    if ratio.abs() > 1.0 + 1e-12 {
-        // The sphere misses the tube entirely — exactly no intersection.
-        return Ok(Some(vec![]));
-    }
-    let phase = b.atan2(a);
-    let spread = ratio.clamp(-1.0, 1.0).acos();
-    let vs: &[f64] = if spread.abs() < 1e-10 || (std::f64::consts::PI - spread).abs() < 1e-10 {
-        &[phase]
-    } else {
-        // v = phase ± spread — two distinct tube angles.
-        &[0.0, 1.0]
     };
+    if near < 0.0 || far < 0.0 {
+        return Ok(Some(Vec::new()));
+    }
+    // The meridian circles are L apart. The chord midpoint measured
+    // from the tube centre has signed offset (s² − r² − L²)/(2L).
+    // At inner contact this is −r, the opposite of the outer contact.
+    // Factoring the chord height keeps distinct roots even when taking
+    // acos of the rounded cosine would collapse them.
+    let length = big_r.hypot(d);
+    let (ux, uz) = (big_r / length, -d / length);
+    let offset = 0.5 * (chord / length);
+    let height = 0.5 * (near.sqrt() / length) * far.sqrt();
+    let mid = (offset.fma(ux, big_r), offset * uz);
     let mut circles = Vec::new();
-    let mut emit = |v: f64| -> Result<(), MathError> {
-        let radius = r.fma(v.cos(), big_r);
-        if radius <= 1e-12 {
-            return Ok(());
+    let count = if near > 0.0 && far > 0.0 { 2 } else { 1 };
+    for h in [height, -height].into_iter().take(count) {
+        let radius = h.fma(-uz, mid.0);
+        let z = h.fma(ux, mid.1);
+        if radius <= 0.0 || !radius.is_finite() || !z.is_finite() {
+            return Ok(None);
         }
-        let z = r * v.sin();
-        let c0 = torus.center();
         let center = Point3::new(
-            axis.x().fma(z, c0.x()),
-            axis.y().fma(z, c0.y()),
-            axis.z().fma(z, c0.z()),
+            axis.x().fma(z, origin.x()),
+            axis.y().fma(z, origin.y()),
+            axis.z().fma(z, origin.z()),
         );
+        // Re-read the stored centre. A distant placement can round away
+        // the offset, even when the local meridian solve is well resolved.
+        let realized = center - origin;
+        let axial = realized.dot(axis);
+        let drift = (realized - axis * axial).length();
+        let error = (radius - big_r).hypot(axial) - r;
+        let sphere_error = radius.hypot(axial - d) - s;
+        let limit = (64.0 * f64::EPSILON * length.max(r).max(s)).min(Tolerance::new().linear);
+        if !drift.is_finite() || drift + error.abs().max(sphere_error.abs()) > limit {
+            return Ok(None);
+        }
+        if let Some(ExactIntersectionCurve::Circle(first)) = circles.first()
+            && first.center() == center
+            && first.radius().to_bits() == radius.to_bits()
+        {
+            return Ok(None);
+        }
         circles.push(ExactIntersectionCurve::Circle(Circle3D::new(
             center, axis, radius,
         )?));
-        Ok(())
-    };
-    if vs.len() == 1 {
-        emit(phase)?;
-    } else {
-        emit(phase + spread)?;
-        emit(phase - spread)?;
     }
     Ok(Some(circles))
+}
+
+/// Exact signs for the meridian intersection. With L² = R² + |delta|²,
+/// the first two numbers are (s+r)² − L² and L² − (s−r)². The third
+/// is the signed chord numerator s² − r² − L². Keep the low parts of
+/// the coordinates before squaring, even at a translated contact.
+fn meridian_gaps(torus: &ToroidalSurface, sphere: &SphericalSurface) -> Option<(f64, f64, f64)> {
+    let (major, r, s) = (torus.major_radius(), torus.minor_radius(), sphere.radius());
+    let mut chord = AxisExpansion::default();
+    chord.add_product(s, s)?;
+    chord.add_product(-r, r)?;
+    chord.add_product(-major, major)?;
+    for (x, y) in sphere.center().0.into_iter().zip(torus.center().0) {
+        let hi = x - y;
+        let b = x - hi;
+        let lo = (x - (hi + b)) + (b - y);
+        if !hi.is_finite() || !lo.is_finite() {
+            return None;
+        }
+        chord.add_product(-hi, hi)?;
+        chord.add_product(-2.0 * hi, lo)?;
+        chord.add_product(-lo, lo)?;
+    }
+    let numerator = chord.0.iter().sum();
+    chord.add_product(2.0 * r, r)?;
+    chord.add_product(2.0 * r, s)?;
+    let near = chord.0.iter().sum();
+    chord.add_product(-4.0 * r, s)?;
+    let far = -chord.0.iter().sum::<f64>();
+    Some((near, far, numerator))
 }
 
 /// Shared coaxiality test for the exact ring routes: the axes must be
@@ -3736,12 +4280,60 @@ fn algebraic_torus_cone(
     Ok(Some(exact_rings_to_marched(&exacts)?))
 }
 
-/// Algebraic cone-sphere intersection for an axis-centred sphere (NURBS form
-/// for the general bounded path). Delegates to [`exact_cone_sphere`].
+/// A bounded cone starting at its apex can touch the sphere at that
+/// single point. Marching through the singularity can fit a tiny closed
+/// curve there, spuriously splitting a hemisphere. Otherwise retain the
+/// axis-centred rings or defer to the marcher.
 fn algebraic_cone_sphere(
     cone: &ConicalSurface,
     sphere: &SphericalSurface,
+    band: Option<(f64, f64)>,
 ) -> Result<Option<Vec<IntersectionCurve>>, MathError> {
+    if let Some((0.0, hi)) = band
+        && hi.is_finite()
+        && hi > 0.0
+        && let Some(power) = sphere_power_at(
+            cone.apex(),
+            sphere.center(),
+            Vec3::new(0.0, 0.0, 0.0),
+            sphere.radius(),
+        )
+    {
+        // With d = apex - centre and unit ruling g, sphere power along
+        // a ruling is power(apex) + 2v d·g + v². Bound d·g over all
+        // longitudes, reserving rounding in the unit frame, projection
+        // and trig. The opposite nappe need not be clear.
+        let d = cone.apex() - sphere.center();
+        let (sin, cos) = cone.half_angle().sin_cos();
+        let axial = d.dot(cone.axis()) * sin;
+        let spread = d.cross(cone.axis()).length() * cos + EXACT_SECTION_ANGULAR_EPS * d.length();
+        let lower = axial - spread;
+        if lower > 0.0 {
+            if power >= 0.0 {
+                return Ok(Some(Vec::new()));
+            }
+            // A real crossing wholly inside the corrector's stopping
+            // distance from the apex cannot be certified as a point.
+            if -power <= 2.0 * lower * CORRECTOR_STOP {
+                // Every ruling starts inside and moves outwards. Even
+                // the fastest one can still be inside at the trim end.
+                // Round the power gain up and reserve for the rounded
+                // magnitude of the expansion at the apex.
+                let upper = (axial + spread).next_up();
+                let gain = (hi * (2.0 * upper + hi).next_up()).next_up();
+                if gain < (-power * (1.0 - EXACT_SECTION_ANGULAR_EPS)).next_down() {
+                    return Ok(Some(Vec::new()));
+                }
+                return Err(MathError::ConvergenceFailure { iterations: 0 });
+            }
+        } else if power == 0.0 && axial + spread >= 0.0 {
+            // The second root -2 d·g can meet the singular apex. A
+            // march there cannot distinguish a point from a crossing.
+            // If all rulings enter the ball, the other root stays away
+            // from the apex and the ordinary section path still applies.
+            return Err(MathError::ConvergenceFailure { iterations: 0 });
+        }
+    }
     let Some(exacts) = exact_cone_sphere(cone, sphere)? else {
         return Ok(None);
     };
@@ -3859,6 +4451,19 @@ pub fn exact_cylinder_cylinder(
     let sc = (b * delta_vec.dot(a2) - delta_vec.dot(a1)) / (1.0 - b * b);
     let p0 = c1.origin() + a1 * sc;
 
+    let [e1, e2] = perpendicular_ellipses(p0, a1, a2, r1)?;
+    Ok(Some(vec![
+        ExactIntersectionCurve::Ellipse(e1),
+        ExactIntersectionCurve::Ellipse(e2),
+    ]))
+}
+
+fn perpendicular_ellipses(
+    p0: Point3,
+    a1: Vec3,
+    a2: Vec3,
+    r1: f64,
+) -> Result<[Ellipse3D; 2], MathError> {
     // Both ellipses: centre p0, semi-minor r along the common perpendicular,
     // semi-major r√2 along the in-plane diagonal.
     let semi_major = r1 * SQRT_2;
@@ -3869,11 +4474,1475 @@ pub fn exact_cylinder_cylinder(
 
     let e1 = Ellipse3D::with_axes(p0, n1, semi_major, r1, u1, n1.cross(u1))?;
     let e2 = Ellipse3D::with_axes(p0, n2, semi_major, r1, u2, n2.cross(u2))?;
-    Ok(Some(vec![
-        ExactIntersectionCurve::Ellipse(e1),
-        ExactIntersectionCurve::Ellipse(e2),
-    ]))
+    Ok([e1, e2])
 }
+
+mod perpendicular_cylinders {
+    //! Closed-form sections of cylinders whose axes meet at a right angle.
+
+    use super::{
+        AxisExpansion, EXACT_SECTION_IDENTITY_EPS, coplanar_delta, perpendicular_ellipses,
+    };
+    use crate::MathError;
+    use crate::curves::Ellipse3D;
+    use crate::surfaces::CylindricalSurface;
+    use crate::traits::ParametricCurve;
+    use crate::vec::{Point3, Vec3};
+    use std::f64::consts::{FRAC_PI_2, TAU};
+
+    /// One closed carrier of a perpendicular cylinder intersection.
+    ///
+    /// The full period is independent of the optional upper trim. Parameters are
+    /// angles in radians, increasing in the direction of the tangent. Reversing
+    /// a use traverses the same interval backwards, without changing carriers.
+    #[derive(Debug, Clone)]
+    pub struct PerpendicularCylinderSection {
+        carrier: Carrier,
+        upper: Option<(f64, f64)>,
+    }
+
+    #[derive(Debug, Clone)]
+    enum Carrier {
+        Ellipse(Ellipse3D),
+        Quartic {
+            center: Point3,
+            // Right-handed radial frame of the smaller cylinder, scaled by r.
+            u: Vec3,
+            v: Vec3,
+            // Signed smaller-cylinder axis, independent of the radial frame.
+            side: Vec3,
+            radius: f64,
+            gap: f64,
+        },
+    }
+
+    impl PerpendicularCylinderSection {
+        /// Portion on or above the plane through the crossing normal to the
+        /// **second** cylinder's positive axis. This does not infer which end
+        /// of a finite cylinder is exposed. A seam-crossing interval is given
+        /// unwrapped (its start can be negative). No other clipping is applied.
+        #[must_use]
+        pub const fn upper_domain(&self) -> Option<(f64, f64)> {
+            self.upper
+        }
+
+        /// The exact conic for an equal-radius pair, in the section's parameterization.
+        #[must_use]
+        pub const fn ellipse(&self) -> Option<&Ellipse3D> {
+            match &self.carrier {
+                Carrier::Ellipse(e) => Some(e),
+                Carrier::Quartic { .. } => None,
+            }
+        }
+    }
+
+    impl ParametricCurve for PerpendicularCylinderSection {
+        fn domain(&self) -> (f64, f64) {
+            (0.0, TAU)
+        }
+
+        fn evaluate(&self, t: f64) -> Point3 {
+            match &self.carrier {
+                Carrier::Ellipse(e) => e.evaluate(t),
+                Carrier::Quartic {
+                    center,
+                    u,
+                    v,
+                    side,
+                    radius,
+                    gap,
+                } => {
+                    let (s, c) = t.sin_cos();
+                    *center + *u * c + *v * s + *side * gap.hypot(radius * c)
+                }
+            }
+        }
+
+        fn tangent(&self, t: f64) -> Vec3 {
+            match &self.carrier {
+                Carrier::Ellipse(e) => e.tangent(t),
+                Carrier::Quartic {
+                    u,
+                    v,
+                    side,
+                    radius,
+                    gap,
+                    ..
+                } => {
+                    let (s, c) = t.sin_cos();
+                    let x = radius * c;
+                    let dh = -radius * s * (x / gap.hypot(x));
+                    *v * c - *u * s + *side * dh
+                }
+            }
+        }
+
+        fn derivative_pair(&self, t: f64) -> Option<(Vec3, Vec3)> {
+            match &self.carrier {
+                Carrier::Ellipse(e) => e.derivative_pair(t),
+                Carrier::Quartic {
+                    u,
+                    v,
+                    side,
+                    radius,
+                    gap,
+                    ..
+                } => {
+                    let (s, c) = t.sin_cos();
+                    let x = radius * c;
+                    let h = gap.hypot(x);
+                    // h = hypot(gap, x), h'' = (x/h)x'' + (gap/h)^2 x'^2/h.
+                    let transverse = radius * s * (gap / h);
+                    let ddh = transverse * (transverse / h) - x * (x / h);
+                    let dh = -radius * s * (x / h);
+                    Some((*v * c - *u * s + *side * dh, *side * ddh - *u * c - *v * s))
+                }
+            }
+        }
+    }
+
+    // Give each unoriented line one direction before ordering the pair by
+    // its minor. Keep the caller's signed axes for the carriers and trims.
+    fn line_direction(axis: Vec3) -> Vec3 {
+        if axis.0.iter().find(|&&x| x != 0.0).is_some_and(|&x| x < 0.0) {
+            -axis
+        } else {
+            axis
+        }
+    }
+
+    // Round down to a normal power of two for an exact change of units.
+    fn binary_unit(magnitude: f64) -> f64 {
+        f64::from_bits(magnitude.max(f64::MIN_POSITIVE).to_bits() & 0x7ff0_0000_0000_0000)
+    }
+
+    // Solve in a coordinate plane where the axes have a well-conditioned
+    // minor. At least one has magnitude >= 1/sqrt(3) for orthonormal axes.
+    // Round both products alike (no fused cross product) so swapping the
+    // axes negates the minor exactly. Choose the same positive orientation
+    // for the entire computation, including all expansion range checks.
+    fn crossing(o: Point3, a: Vec3, p: Point3, b: Vec3, limit: f64) -> Option<Point3> {
+        if !o.0.iter().chain(&p.0).all(|x| x.is_finite()) {
+            return None;
+        }
+        let (a, b) = (line_direction(a), line_direction(b));
+        let mut dot = AxisExpansion::default();
+        for i in 0..3 {
+            dot.add_product(a.0[i], b.0[i])?;
+        }
+        if !dot.0.is_empty() {
+            return None;
+        }
+        if o == p {
+            return Some(o);
+        }
+
+        let (i, j, det) = [(0, 1), (1, 2), (2, 0)].into_iter().find_map(|(i, j)| {
+            let det = a.0[i] * b.0[j] - a.0[j] * b.0[i];
+            (det.abs() >= 0.5).then_some((i, j, det))
+        })?;
+        let (o, a, p, b) = if det > 0.0 {
+            (o, a, p, b)
+        } else {
+            (p, b, o, a)
+        };
+        let mut denominator = AxisExpansion::default();
+        denominator.add_product(a.0[i], b.0[j])?;
+        denominator.add_product(-a.0[j], b.0[i])?;
+
+        // Try the stored units first. A distant origin can cancel completely,
+        // and scaling it down can lose a product at the other end of the range.
+        let solve = |unit: f64| {
+            // Keep the two stored origins separate even when p - o rounds.
+            let delta = std::array::from_fn(|k| [p.0[k] / unit, -o.0[k] / unit]);
+            if !coplanar_delta(delta, a, b)? {
+                return None;
+            }
+
+            // C = o + a * (delta_i b_j - delta_j b_i) / D. Accumulate
+            // C_k D before dividing so distant origins cancel exactly.
+            let mut center = o;
+            for k in 0..3 {
+                if a.0[k] == 0.0 {
+                    continue;
+                }
+                if b.0[k] == 0.0 {
+                    center.0[k] = p.0[k];
+                    continue;
+                }
+                let mut numerator = AxisExpansion::default();
+                for &term in &denominator.0 {
+                    numerator.add_product(term, o.0[k] / unit)?;
+                }
+                for (row, factor) in [(i, b.0[j]), (j, -b.0[i])] {
+                    for d in delta[row] {
+                        if d != 0.0 {
+                            numerator.add_triple(a.0[k], factor, d)?;
+                        }
+                    }
+                }
+                center.0[k] = coordinate(numerator, &denominator, limit / unit)? * unit;
+            }
+            Some(center)
+        };
+        if let Some(center) = solve(1.0) {
+            return Some(center);
+        }
+        let coords = o.0.into_iter().chain(p.0).map(f64::abs);
+        let largest = coords.clone().fold(0.0, f64::max);
+        if largest < 1.0 {
+            return solve(binary_unit(largest));
+        }
+
+        // With |D| >= 1/2 the crossing is bounded by 9 times the largest
+        // component. Only extreme origins can need overflow headroom. Try
+        // one bit at a time there: even one extra bit can lose a low product.
+        // Stop before rounding any input (even a subnormal skew offset) or
+        // moving the inclusive limit into the subnormal range.
+        for shift in 1..=f64::MAX_EXP - 995 {
+            let unit = 2.0_f64.powi(shift);
+            if largest / unit < 2.0_f64.powi(995)
+                || limit / unit < f64::MIN_POSITIVE
+                || coords
+                    .clone()
+                    .any(|x| ((x / unit) * unit).to_bits() != x.to_bits())
+            {
+                break;
+            }
+            if let Some(center) = solve(unit) {
+                return Some(center);
+            }
+        }
+        None
+    }
+
+    // Correct the rounded quotient with its exact residual. If the result
+    // lands on the inclusive scale limit, compare N against ±limit D before
+    // rounding: a crossing just outside can round onto the boundary.
+    fn coordinate(
+        mut numerator: AxisExpansion,
+        denominator: &AxisExpansion,
+        limit: f64,
+    ) -> Option<f64> {
+        // After cancellation the numerator can be tiny even for enormous
+        // origins. Scale it up independently before multiplying the quotient
+        // by the low terms of D. Every expansion component scales exactly.
+        let Some(leading) = numerator.0.last() else {
+            return Some(0.0);
+        };
+        let unit = binary_unit(leading.abs().min(1.0));
+        for term in &mut numerator.0 {
+            *term /= unit;
+        }
+        let d = denominator.0.iter().sum::<f64>();
+        let q = numerator.0.iter().sum::<f64>() / d;
+        for &term in &denominator.0 {
+            numerator.add_product(-q, term)?;
+        }
+        let value = q + numerator.0.iter().sum::<f64>() / d;
+        if value.abs().to_bits() == (limit / unit).to_bits() {
+            for &term in &denominator.0 {
+                numerator.add_product(q - value, term)?;
+            }
+            if numerator
+                .0
+                .last()
+                .is_some_and(|e| e.is_sign_positive() == value.is_sign_positive())
+            {
+                return None;
+            }
+        }
+        Some(value * unit)
+    }
+
+    /// Returns both exact sections of two infinite cylinders with perpendicular,
+    /// intersecting axes.
+    ///
+    /// Returns `None` unless the stored directions are exactly orthogonal
+    /// and the axis lines exactly coplanar. Also declines unresolved scales,
+    /// including when the larger radius or crossing coordinates exceed the
+    /// smaller radius by a factor greater than 2²⁶.
+    ///
+    /// For unequal radii let `r < R`, `a` be the small axis and `b` the large
+    /// axis. In the frame `(b, a × b, a)` at the crossing, the equations are
+    /// `x² + y² = r²` and `y² + z² = R²`. Set `(x,y) = r (cos t, sin t)`.
+    /// The returned sections have `z = ±sqrt((R-r)(R+r) + x²)`, positive first.
+    /// If the branch is smaller, only the first loop is upper. If larger, both
+    /// loops contribute the half with `cos t >= 0`.
+    ///
+    /// Exactly equal radii give the two smooth ellipses in the planes
+    /// `branch_height = ±run_height`, positive slope first. Each upper arc
+    /// connects the two shared pinch points.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MathError`] if construction of the equal-radius ellipses fails.
+    pub fn exact_perpendicular_cylinder_sections(
+        run: &CylindricalSurface,
+        branch: &CylindricalSurface,
+    ) -> Result<Option<[PerpendicularCylinderSection; 2]>, MathError> {
+        let (a, b) = (run.axis(), branch.axis());
+        let (r, big) = (
+            run.radius().min(branch.radius()),
+            run.radius().max(branch.radius()),
+        );
+        if !run.radius().is_finite()
+            || !branch.radius().is_finite()
+            || r < f64::MIN_POSITIVE
+            || big > f64::MAX / 4.0
+            || ![a, b]
+                .iter()
+                .all(|axis| (axis.length() - 1.0).abs() <= EXACT_SECTION_IDENTITY_EPS)
+        {
+            return Ok(None);
+        }
+
+        // Leave headroom for the three frame offsets, even for a shared
+        // origin (which needs no expansion products to establish).
+        let limit = (r / f64::EPSILON.sqrt()).min(f64::MAX / 4.0);
+        let Some(center) = crossing(run.origin(), a, branch.origin(), b, limit) else {
+            return Ok(None);
+        };
+        // Both the world translation and the offset along the smaller
+        // axis can erase the loop. Reserve half the significand for its
+        // radial motion: one ulp at either scale must be <= sqrt(eps) r.
+        let scale = center.0.iter().fold(big, |s, x| s.max(x.abs()));
+        if scale > limit {
+            return Ok(None);
+        }
+
+        let front = (-FRAC_PI_2, FRAC_PI_2);
+        if r.to_bits() == big.to_bits() {
+            let [first, second] = perpendicular_ellipses(center, a, b, r)?;
+            return Ok(Some([
+                PerpendicularCylinderSection {
+                    carrier: Carrier::Ellipse(first),
+                    upper: Some(front),
+                },
+                PerpendicularCylinderSection {
+                    carrier: Carrier::Ellipse(second),
+                    upper: Some((FRAC_PI_2, 3.0 * FRAC_PI_2)),
+                },
+            ]));
+        }
+
+        let branch_smaller = branch.radius() < run.radius();
+        let (small, large) = if branch_smaller { (b, a) } else { (a, b) };
+        // Factor before scaling: preserve even a one-ulp radius difference at
+        // the two closest approaches, without forming either squared radius.
+        let gap = big * (((big - r) / big) * (1.0 + r / big)).sqrt();
+        // At the closest approach the second derivative contains r² / gap.
+        // Leave room for rounding the frame products and three vector
+        // additions on both sides: require 16 ulps of clearance at scale.
+        if !(r * (r / gap)).is_finite() || gap <= 16.0 * f64::EPSILON * scale {
+            return Ok(None);
+        }
+        let section = |side, upper| PerpendicularCylinderSection {
+            carrier: Carrier::Quartic {
+                center,
+                u: large * r,
+                v: small.cross(large) * r,
+                side,
+                radius: r,
+                gap,
+            },
+            upper,
+        };
+        let trims = if branch_smaller {
+            [Some((0.0, TAU)), None]
+        } else {
+            [Some(front); 2]
+        };
+        Ok(Some([section(small, trims[0]), section(-small, trims[1])]))
+    }
+
+    #[cfg(test)]
+    mod tests;
+}
+
+#[cfg(test)]
+/// Distance from `point` to a fitted curve: the nearest of 64 probes per
+/// knot span, refined by golden-section search over the probes either side.
+fn curve_distance(curve: &crate::nurbs::curve::NurbsCurve, point: Point3) -> f64 {
+    use crate::traits::ParametricCurve;
+    let (t0, t1) = ParametricCurve::domain(curve);
+    let spans = curve
+        .knots()
+        .len()
+        .saturating_sub(2 * curve.degree() + 1)
+        .max(1);
+    let probes = 64 * spans;
+    #[allow(clippy::cast_precision_loss)]
+    let at = |i: usize| (t1 - t0).mul_add(i as f64 / probes as f64, t0);
+    let dist = |t: f64| (ParametricCurve::evaluate(curve, t) - point).length();
+    let nearest = (0..=probes)
+        .min_by(|&i, &j| dist(at(i)).total_cmp(&dist(at(j))))
+        .unwrap_or(0);
+    let (mut lo, mut hi) = (at(nearest.saturating_sub(1)), at((nearest + 1).min(probes)));
+    let ratio = 0.5 * (5.0_f64.sqrt() - 1.0);
+    for _ in 0..80 {
+        let left = (hi - lo).mul_add(-ratio, hi);
+        let right = (hi - lo).mul_add(ratio, lo);
+        if dist(left) < dist(right) {
+            hi = right;
+        } else {
+            lo = left;
+        }
+    }
+    dist(f64::midpoint(lo, hi)).min(dist(at(nearest)))
+}
+
+/// Whether `c1` and `c2` lie near an equal-radius crossing: non-parallel
+/// axes, radii within `1e-9` relative and axes within `1e-9·r` of meeting,
+/// the band the crossing shortcut once took by tolerance. Only selects pairs
+/// whose sampled sections are checked against the section itself
+/// ([`on_cylinder_section`]); it never decides a crossing.
+fn near_equal_radius_crossing(c1: &CylindricalSurface, c2: &CylindricalSurface) -> bool {
+    let cross = c1.axis().cross(c2.axis());
+    let cross_sq = cross.length_squared();
+    let r = c1.radius().max(c2.radius());
+    if cross_sq < 1e-12 || (c1.radius() - c2.radius()).abs() > 1e-9 * r {
+        return false;
+    }
+    let delta = c2.origin() - c1.origin();
+    let delta = Vec3::new(delta.x(), delta.y(), delta.z());
+    delta.dot(cross).abs() / cross_sq.sqrt() <= 1e-9 * r
+}
+
+/// Distance from `p` to a point of the section of `c1` and `c2` reached by
+/// minimum-norm Gauss-Newton steps on both wall residuals, an upper bound
+/// on the distance to the section. `None` when the steps do not settle on
+/// both walls (walls tangent or nearly so along the way).
+fn distance_to_cylinder_section(
+    c1: &CylindricalSurface,
+    c2: &CylindricalSurface,
+    p: Point3,
+) -> Option<f64> {
+    let wall = |c: &CylindricalSurface, x: Point3| {
+        let q = x - c.origin();
+        let radial = q - c.axis() * q.dot(c.axis());
+        let len = radial.length();
+        (len - c.radius(), radial * (1.0 / len))
+    };
+    let settled = 1e-12 * c1.radius().max(c2.radius());
+    let mut x = p;
+    for _ in 0..64 {
+        let ((g1, n1), (g2, n2)) = (wall(c1, x), wall(c2, x));
+        if g1.abs().max(g2.abs()) <= settled {
+            return Some((x - p).length());
+        }
+        let c = n1.dot(n2);
+        let det = c.mul_add(-c, 1.0);
+        if det.is_nan() || det <= 1e-24 {
+            return None;
+        }
+        let alpha = c.mul_add(g2, -g1) / det;
+        let beta = c.mul_add(g1, -g2) / det;
+        x = x + n1 * alpha + n2 * beta;
+    }
+    None
+}
+
+/// An upper bound on the distance from `p` to the section of `c1` and `c2`,
+/// for a section read by its wall residuals: minimum-norm Gauss-Newton
+/// steps on both residuals, as in [`distance_to_cylinder_section`], settled
+/// once the residuals reach the rounding of the points they are measured
+/// at, plus how far the settled point may still lie from the section
+/// across both walls, `(|g₁| + |g₂|) / sin θ` to first order (`θ` the angle
+/// between the walls' normals there): near tangency a residual of `1e-15`
+/// is no point of the section. `None` when the steps do not settle or the
+/// walls are tangent to rounding.
+fn cylinder_section_distance_bound(
+    c1: &CylindricalSurface,
+    c2: &CylindricalSurface,
+    p: Point3,
+) -> Option<f64> {
+    let wall = |c: &CylindricalSurface, x: Point3| {
+        let q = x - c.origin();
+        let q = Vec3::new(q.x(), q.y(), q.z());
+        let radial = q - c.axis() * q.dot(c.axis());
+        let len = radial.length();
+        (len - c.radius(), radial * (1.0 / len), q.length())
+    };
+    let floor = 1e-12 * c1.radius().max(c2.radius());
+    let mut x = p;
+    for _ in 0..64 {
+        let ((g1, n1, l1), (g2, n2, l2)) = (wall(c1, x), wall(c2, x));
+        let c = n1.dot(n2);
+        let det = c.mul_add(-c, 1.0);
+        if det.is_nan() || det <= 1e-24 {
+            return None;
+        }
+        // A residual is rounded at the size of `x − oᵢ`, not of the radius:
+        // far along an axis it cannot settle below that.
+        let settled = floor.max(8.0 * f64::EPSILON * (l1 + l2));
+        if g1.abs().max(g2.abs()) <= settled {
+            let across = (g1.abs() + g2.abs()) / det.sqrt();
+            return Some((x - p).length() + across);
+        }
+        let alpha = c.mul_add(g2, -g1) / det;
+        let beta = c.mul_add(g1, -g2) / det;
+        x = x + n1 * alpha + n2 * beta;
+    }
+    None
+}
+
+/// Whether every point of `curves` (its samples and 8 evaluations per
+/// sample along the curve) lies within [`CYL_CYL_FIT_TARGET`] of the actual
+/// section of `c1` and `c2`, not merely of both walls: near tangency of the
+/// walls a fit can keep under the target from each while rounding the
+/// section by far more.
+fn on_cylinder_section(
+    c1: &CylindricalSurface,
+    c2: &CylindricalSurface,
+    curves: &[IntersectionCurve],
+) -> bool {
+    use crate::traits::ParametricCurve;
+    curves.iter().all(|c| {
+        let (t0, t1) = c.curve.domain();
+        let n = 8 * c.points.len().max(16);
+        #[allow(clippy::cast_precision_loss)]
+        let along = (0..=n).map(|i| {
+            ParametricCurve::evaluate(&c.curve, (t1 - t0).mul_add(i as f64 / n as f64, t0))
+        });
+        c.points.iter().map(|ip| ip.point).chain(along).all(|p| {
+            distance_to_cylinder_section(c1, c2, p).is_some_and(|d| d <= CYL_CYL_FIT_TARGET)
+        })
+    })
+}
+
+/// The section of two cylinders read as one curve on the first: the zero set
+/// on `c1` of `D = F₁ − F₂`, `Fᵢ` the squared distance from axis `i` less
+/// `rᵢ²`. Relative to `c1`'s origin, with `q = p − o₁`, `e = o₂ − o₁` and
+/// `e⊥ = e − (e·a₂)a₂`,
+///
+/// `D(q) = (q·(a₂ − a₁))(q·(a₂ + a₁)) + 2q·e⊥ − |e⊥|² + (r₂ − r₁)(r₂ + r₁)`,
+///
+/// the difference of the squared axial terms factored and the radii's
+/// difference taken first, so nothing cancels where the walls are nearly
+/// tangent. There both wall residuals of a point off the section are tiny (a
+/// point `8e-6` off the section of radius-5 cylinders at sine `1e-4` misses
+/// each wall by under `1e-9`), while the gradient of `D` along `c1` stays
+/// transverse to the section, so `|D|` over that gradient measures the
+/// distance itself.
+///
+/// `D` is a quadratic polynomial whose Hessian `2(a₂a₂ᵀ − a₁a₁ᵀ)` has norm
+/// `2 sin θ` (`θ` the angle between the axes), so `D` is known exactly about
+/// any point to within `|∇D| ρ + sin θ ρ²` over a ball of radius `ρ`; along
+/// `c1` the wall's curvature adds at most `|∇D| / r₁` to the Hessian.
+///
+/// Any point of an axis serves as its origin, and the rounding of `D` grows
+/// with the distance from it: `c1`'s is taken at the middle of its band and
+/// `c2`'s at the foot of that point on its axis, so where a stored origin
+/// lies along its axis (30 000 out, say) widens nothing. Placing them
+/// rounds; how far each lands off its axis is found exactly (error-free
+/// transformations) and charged to the rounding bound, nothing at all for
+/// axes along a coordinate direction.
+struct CylinderSectionField {
+    o1: Point3,
+    a1: Vec3,
+    r1: f64,
+    d: Vec3,
+    m: Vec3,
+    e_len: f64,
+    e_perp: Vec3,
+    e_perp_sq: f64,
+    delta: f64,
+    sine: f64,
+    /// How far the chosen origins lie off `c1`'s and `c2`'s axes.
+    offsets: [f64; 2],
+}
+
+/// `o + a t`, rounded, and the exact length of what the rounding left out
+/// (each coordinate's product and sum errors, by error-free transformation).
+fn along_axis(o: Point3, a: Vec3, t: f64) -> (Point3, f64) {
+    let shift = |o: f64, a: f64| {
+        let p = a * t;
+        let product_error = a.mul_add(t, -p);
+        let s = o + p;
+        let bb = s - o;
+        let sum_error = (o - (s - bb)) + (p - bb);
+        (s, product_error + sum_error)
+    };
+    let (x, ex) = shift(o.x(), a.x());
+    let (y, ey) = shift(o.y(), a.y());
+    let (z, ez) = shift(o.z(), a.z());
+    // The errors' own sum and norm round at a relative 2⁻⁵¹; charge it.
+    let err = ex.hypot(ey).hypot(ez) * (1.0 + 4.0 * f64::EPSILON);
+    (Point3::new(x, y, z), err)
+}
+
+/// A point of the section reached from a query point
+/// ([`CylinderSectionField::foot`]).
+#[derive(Clone, Copy)]
+struct SectionFoot {
+    /// The section point.
+    point: Point3,
+    /// Its distance from the query point: an upper bound on the query
+    /// point's distance to the section.
+    distance: f64,
+    /// Radius about `point` within which the section is this one arc. Over
+    /// `ρ = |∇D along c1| / (3(2 sin θ + |∇D| / r₁))` the gradient along the
+    /// (developable) wall turns by under 27 degrees, so `D` is monotone along
+    /// its direction there and its zero set is a single graph through
+    /// `point`, alone within `0.89 ρ` along the wall; `0.8 ρ` covers the gap
+    /// between chord and geodesic. `ρ` is capped at `r₁`, short of wrapping
+    /// the cylinder.
+    separation: f64,
+}
+
+impl CylinderSectionField {
+    /// The field of `c1` and `c2`, its origins placed at `c1`'s axial
+    /// coordinate `anchor` (the middle of its band) and that point's foot on
+    /// `c2`'s axis.
+    fn new(c1: &CylindricalSurface, c2: &CylindricalSurface, anchor: f64) -> Self {
+        let (a1, a2) = (c1.axis(), c2.axis());
+        let (o1, off1) = along_axis(c1.origin(), a1, anchor);
+        let back = o1 - c2.origin();
+        let t2 = Vec3::new(back.x(), back.y(), back.z()).dot(a2);
+        let (o2, off2) = along_axis(c2.origin(), a2, t2);
+        let e = o2 - o1;
+        let e = Vec3::new(e.x(), e.y(), e.z());
+        let e_perp = e - a2 * e.dot(a2);
+        Self {
+            offsets: [off1, off2],
+            o1,
+            a1,
+            r1: c1.radius(),
+            d: a2 - a1,
+            m: a2 + a1,
+            e_len: e.length(),
+            e_perp,
+            e_perp_sq: e_perp.dot(e_perp),
+            delta: (c2.radius() - c1.radius()) * (c2.radius() + c1.radius()),
+            sine: a1.cross(a2).length(),
+        }
+    }
+
+    /// `D` at `x`, its gradient, and a bound on the value's rounding: a
+    /// running error over the formula's terms, the rounding of its inputs'
+    /// differences included, taken eight times over. A conservative
+    /// estimate, not a certified interval.
+    fn evaluate(&self, x: Point3) -> (f64, Vec3, f64) {
+        let q = x - self.o1;
+        let q = Vec3::new(q.x(), q.y(), q.z());
+        let (qd, qm, qe) = (q.dot(self.d), q.dot(self.m), q.dot(self.e_perp));
+        let value = qd.mul_add(qm, 2.0f64.mul_add(qe, -self.e_perp_sq) + self.delta);
+        let gradient = self.d * qm + self.m * qd + self.e_perp * 2.0;
+        let q_len = q.length();
+        let eps = f64::EPSILON;
+        let product = 8.0 * eps * q_len * (qm.abs() + qd.abs());
+        let offset = 16.0 * eps * self.e_len * 2.0f64.mul_add(q_len, self.e_perp.length());
+        let sum = 4.0 * eps * (2.0f64.mul_add(qe.abs(), (qd * qm).abs()) + self.e_perp_sq);
+        // The origins' offsets from the axes move `F₁` by at most twice the
+        // distance from its axis times the offset (and its square), `F₂` the
+        // same with the distance from its own axis.
+        let [off1, off2] = self.offsets;
+        let shifted = 2.0f64.mul_add(
+            off1.mul_add(q_len, off2 * (q_len + self.e_len)),
+            off1.mul_add(off1, off2 * off2),
+        );
+        let bound = 8.0 * (product + offset + sum + shifted + 6.0 * eps * self.delta.abs());
+        (value, gradient, bound)
+    }
+
+    /// `x` moved radially onto `c1`, with the wall's normal there, or `None`
+    /// on its axis.
+    fn onto_wall(&self, x: Point3) -> Option<(Point3, Vec3)> {
+        let q = x - self.o1;
+        let q = Vec3::new(q.x(), q.y(), q.z());
+        let along = q.dot(self.a1);
+        let radial = q - self.a1 * along;
+        let len = radial.length();
+        (len > 0.0 && len.is_finite()).then(|| {
+            let n = radial * (1.0 / len);
+            (self.o1 + self.a1 * along + n * self.r1, n)
+        })
+    }
+
+    /// The section point Newton's method on `D` along `c1` reaches from `p`
+    /// (moved radially onto `c1` first), or `None` where the field cannot
+    /// resolve the section: the gradient along `c1` vanishes, `D`'s rounding
+    /// bound exceeds a sixteenth of `resolution` times that gradient, or 32
+    /// steps do not settle within a thousandth of `resolution`.
+    fn foot(&self, p: Point3, resolution: f64) -> Option<SectionFoot> {
+        let (mut x, mut n) = self.onto_wall(p)?;
+        for _ in 0..32 {
+            let (value, gradient, bound) = self.evaluate(x);
+            let along = gradient - n * n.dot(gradient);
+            let slope = along.length();
+            if !(slope > 0.0 && slope.is_finite()) || bound > resolution / 16.0 * slope {
+                return None;
+            }
+            let step = value / slope;
+            if step.abs() <= 1e-3 * resolution {
+                let curvature = 2.0f64.mul_add(self.sine, gradient.length() / self.r1);
+                let reach = if curvature > 0.0 {
+                    (slope / (3.0 * curvature)).min(self.r1)
+                } else {
+                    self.r1
+                };
+                return Some(SectionFoot {
+                    point: x,
+                    distance: (x - p).length(),
+                    separation: 0.8 * reach,
+                });
+            }
+            (x, n) = self.onto_wall(x - along * (step / slope))?;
+        }
+        None
+    }
+
+    /// The unit tangent of the section through `x` (moved onto `c1`): along
+    /// the wall, square to `D`'s gradient along it. `None` where that
+    /// gradient vanishes or `x` lies on the axis.
+    fn tangent(&self, x: Point3) -> Option<Vec3> {
+        let (x, n) = self.onto_wall(x)?;
+        let (_, gradient, _) = self.evaluate(x);
+        let along = gradient - n * n.dot(gradient);
+        let t = n.cross(along);
+        let len = t.length();
+        (len > 0.0 && len.is_finite()).then(|| t * (1.0 / len))
+    }
+
+    /// Whether no point of `c1` within the ball of radius `rho` about `c` can
+    /// resolve a section foot ([`CylinderSectionField::foot`]): even the
+    /// largest slope of `D` along the wall over the ball, times a sixteenth
+    /// of the fit target, stays under `D`'s rounding bound. Only near a
+    /// tangency of the walls, where that slope vanishes, is a ball of any
+    /// size this fogged; there the section's position is not known to the
+    /// fit target from `f64` evaluation. The rounding bound is read at the
+    /// centre (it moves with the coordinates' magnitude, not at this scale).
+    fn fogged(&self, c: Point3, rho: f64) -> bool {
+        let Some((c, n)) = self.onto_wall(c) else {
+            return false;
+        };
+        let (_, gradient, bound) = self.evaluate(c);
+        let slope = (gradient - n * n.dot(gradient)).length();
+        let curvature = 2.0f64.mul_add(self.sine, gradient.length() / self.r1);
+        curvature.mul_add(rho, slope) * (CYL_CYL_FIT_TARGET / 16.0) < bound
+    }
+
+    /// Whether `D` is proved nonzero on `c1` within the ball of radius `rho`
+    /// about `c` (a point of `c1`): its value there exceeds the exact
+    /// quadratic remainder and the rounding bound. A point of the wall a
+    /// chord `s` from `c` leaves the tangent plane there by exactly
+    /// `s² / (2 r₁)`, so along the wall `D` moves by at most
+    /// `|∇D along c1| ρ + (|∂D/∂n| / (2 r₁) + sin θ) ρ²`: near a tangency of
+    /// the walls the gradient is almost all normal to `c1`, and reading it
+    /// whole would shrink the cells it proves by its ratio to the slope.
+    fn clear(&self, c: Point3, rho: f64) -> bool {
+        let Some((c, n)) = self.onto_wall(c) else {
+            return false;
+        };
+        let (value, gradient, bound) = self.evaluate(c);
+        let normal = n.dot(gradient);
+        let slope = (gradient - n * normal).length();
+        let quadratic = normal.abs().mul_add(0.5 / self.r1, self.sine);
+        value.abs() > slope.mul_add(rho, quadratic * rho * rho) + bound
+    }
+}
+
+/// Cells of `c1`'s band examined before [`covers_bounded_section`] gives up.
+const SECTION_COVER_CELLS: usize = 1 << 15;
+
+/// Distance within which two section points stand for each other: half the
+/// fit target, so a section point this close to a traced one, through
+/// another this close, lies within the target of the traced section.
+const SECTION_NEAR: f64 = 0.5 * CYL_CYL_FIT_TARGET;
+
+/// Single-arc radii about the foot where a walked stub met a tangency's fog
+/// within which fogged cells count as that branch's unresolved stretch. At
+/// the fog's edge the single-arc radius is about a sixteenth of the
+/// distance to the tangency, and the fog about as wide as that distance.
+const FOG_REACH: f64 = 32.0;
+
+/// Steps of one walked stub ([`walk_stub`]).
+const STUB_STEPS: usize = 4096;
+
+/// The section walked from `start`, the foot of an open trace's end, along
+/// its own branch and away from the trace (`away`), until it leaves the
+/// bands (`in_bands`), runs `length`, or comes within [`SECTION_NEAR`] of a
+/// point where no single arc is resolved. Each step is half the single-arc
+/// radius at its start and ends, on its foot, within that radius about both
+/// feet and forward along the tangent, so every foot is on the trace's own
+/// arc: a branch the marcher missed is never reached. The marcher stops a
+/// trace short of a band edge by up to one step; these feet cover that
+/// stretch, and nothing else. Where no step resolves, the walk returns the
+/// foot it stopped at (the edge of a tangency's fog, or a failure).
+fn walk_stub(
+    field: &CylinderSectionField,
+    start: SectionFoot,
+    away: Vec3,
+    in_bands: &dyn Fn(Point3) -> bool,
+    length: f64,
+) -> (Vec<SectionFoot>, Option<SectionFoot>) {
+    let mut feet = Vec::new();
+    let Some(mut t) = field.tangent(start.point) else {
+        return (feet, None);
+    };
+    if t.dot(away) < 0.0 {
+        t = t * -1.0;
+    }
+    let (mut x, mut walked) = (start, 0.0);
+    for _ in 0..STUB_STEPS {
+        if !in_bands(x.point) || x.separation < SECTION_NEAR / 8.0 || walked > length {
+            break;
+        }
+        let mut h = 0.5 * x.separation;
+        let mut next = None;
+        for _ in 0..8 {
+            if let Some(f) = field.foot(x.point + t * h, CYL_CYL_FIT_TARGET) {
+                let d = f.point - x.point;
+                if d.length() < x.separation.min(f.separation) && d.dot(t) > 0.0 {
+                    next = Some(f);
+                    break;
+                }
+            }
+            h *= 0.5;
+        }
+        let Some(f) = next else {
+            // No step resolved: the walk has reached the fog of a tangency
+            // (or failed); the caller reads which.
+            return (feet, Some(x));
+        };
+        let Some(tn) = field.tangent(f.point) else {
+            break;
+        };
+        walked += (f.point - x.point).length();
+        t = if tn.dot(t) < 0.0 { tn * -1.0 } else { tn };
+        feet.push(f);
+        x = f;
+    }
+    (feet, None)
+}
+
+/// Whether every point of the section of `c1` and `c2` within both bands
+/// lies on an arc the qualified `feet` vouch for. `c1`'s band (every angle,
+/// `v_range_1` along the axis) is cut into cells, each bounded by the ball
+/// of its half diagonal in the developed wall about its centre, and halved
+/// along its longer side until each cell is proved
+///
+/// - off `c2`'s band (`v_range_2`), the axial coordinate being 1-Lipschitz;
+/// - free of the section, `D` nonzero over the ball
+///   ([`CylinderSectionField::clear`]); or
+/// - within a foot's separation radius, so any section point in it lies on
+///   that foot's arc, which a qualified curve (or its walked stub) traces;
+///   or
+/// - within [`SECTION_NEAR`] of a foot, so any section point in it lies
+///   within the fit target of a traced section point: where the field
+///   resolves no single arc (a tangency of the walls, where `D` and its
+///   gradient vanish together), the traced section must come that close.
+///
+/// - fogged ([`CylinderSectionField::fogged`]) and within [`FOG_REACH`]
+///   single-arc radii of a foot where a walked stub stopped at the fog: the
+///   stretch of that branch where no foot resolves, at a tangency of the
+///   walls. Any branch with a resolvable stretch must still be traced there.
+///
+/// An inverted band is empty; a band of zero width is a circle of cells.
+/// `false` once [`SECTION_COVER_CELLS`] cells are spent, a cell falls
+/// under an eighth of [`SECTION_NEAR`] (or a millionth of the radius), or a
+/// cell's midpoint rounds onto one of its ends. Each ball is sized from the
+/// rounded midpoint and widened by the rounding of the cell's centre.
+fn covers_bounded_section(
+    field: &CylinderSectionField,
+    c1: &CylindricalSurface,
+    c2: &CylindricalSurface,
+    [v_range_1, v_range_2]: [(f64, f64); 2],
+    feet: &[SectionFoot],
+    fog_ends: &[SectionFoot],
+    bucket: f64,
+) -> bool {
+    use std::collections::BTreeMap;
+    #[allow(clippy::cast_possible_truncation)]
+    let key =
+        |p: Point3| [p.x(), p.y(), p.z()].map(|c| (c / bucket).floor().clamp(-1e15, 1e15) as i64);
+    let mut buckets: BTreeMap<[i64; 3], Vec<usize>> = BTreeMap::new();
+    for (i, foot) in feet.iter().enumerate() {
+        buckets.entry(key(foot.point)).or_default().push(i);
+    }
+    let covered = |c: Point3, rho: f64| {
+        let [x, y, z] = key(c);
+        (-1..=1).any(|i| {
+            (-1..=1).any(|j| {
+                (-1..=1).any(|k| {
+                    buckets.get(&[x + i, y + j, z + k]).is_some_and(|ids| {
+                        ids.iter().any(|&f| {
+                            (c - feet[f].point).length() + rho
+                                <= feet[f].separation.max(SECTION_NEAR)
+                        })
+                    })
+                })
+            })
+        })
+    };
+    let r1 = c1.radius();
+    let (lo, hi) = v_range_1;
+    if hi < lo || v_range_2.1 < v_range_2.0 {
+        return true;
+    }
+    // Cells are read about the field's origin, `c1`'s axis point at the
+    // band's middle, by their offset `w = v − mid` from it: about the stored
+    // origin a far band's parameters, and every cell's midpoint, round to a
+    // grid coarser than the section (half a unit at `2⁵²`), and a ball sized
+    // for an exact midpoint misses what the rounding moved out of it. What
+    // is left is charged to each ball: the field origin's own offset from
+    // the axis (exact), the rounding of the band's offsets from its middle
+    // and of the cell's centre, and `v₂`'s rounding in the band test.
+    let eps = f64::EPSILON;
+    let mid = f64::midpoint(lo, hi);
+    let (w_lo, w_hi) = (lo - mid, hi - mid);
+    let (o1, a1, x1, y1) = (field.o1, c1.axis(), c1.x_axis(), c1.y_axis());
+    let o1_len = Vec3::new(o1.x(), o1.y(), o1.z()).length();
+    let o2 = c2.origin();
+    let o2_len = Vec3::new(o2.x(), o2.y(), o2.z()).length();
+    let slack = field.offsets[0] + 2.0 * eps * w_lo.abs().max(w_hi.abs());
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    let rows = ((w_hi - w_lo) / (TAU * r1 / 32.0)).ceil().clamp(1.0, 256.0) as usize;
+    let mut cells: Vec<[f64; 4]> = Vec::with_capacity(32 * rows);
+    for i in 0..32_u32 {
+        for j in 0..rows {
+            #[allow(clippy::cast_precision_loss)]
+            let (j0, j1) = (j as f64 / rows as f64, (j + 1) as f64 / rows as f64);
+            cells.push([
+                TAU * f64::from(i) / 32.0,
+                TAU * f64::from(i + 1) / 32.0,
+                (w_hi - w_lo).mul_add(j0, w_lo),
+                (w_hi - w_lo).mul_add(j1, w_lo),
+            ]);
+        }
+    }
+    let floor = (1e-6 * r1).min(SECTION_NEAR / 8.0);
+    let mut spent = 0;
+    while let Some([u0, u1, v0, v1]) = cells.pop() {
+        spent += 1;
+        if spent > SECTION_COVER_CELLS {
+            return false;
+        }
+        let (um, vm) = (f64::midpoint(u0, u1), f64::midpoint(v0, v1));
+        let (du, dv) = (r1 * (u1 - u0), v1 - v0);
+        // The half diagonal from the rounded midpoint, not half the cell's.
+        let half = (r1 * (u1 - um).max(um - u0)).hypot((v1 - vm).max(vm - v0));
+        let (sin_u, cos_u) = um.sin_cos();
+        let c = o1 + x1 * (r1 * cos_u) + y1 * (r1 * sin_u) + a1 * vm;
+        let rounding = 8.0 * eps * (o1_len + r1 + vm.abs()) + slack;
+        let rho = half.mul_add(1.0 + 4.0 * eps, rounding);
+        let c_len = Vec3::new(c.x(), c.y(), c.z()).length();
+        let v2 = (c - o2).dot(c2.axis());
+        let v2_reach = (8.0 * eps).mul_add(c_len + o2_len, rho);
+        if v2 + v2_reach < v_range_2.0 || v2 - v2_reach > v_range_2.1 {
+            continue;
+        }
+        // A fogged ball beside a walk that stopped at the fog: the stretch
+        // of its own branch no foot resolves.
+        let fog = || {
+            field.fogged(c, rho)
+                && fog_ends
+                    .iter()
+                    .any(|e| (c - e.point).length() + rho <= FOG_REACH * e.separation)
+        };
+        if field.clear(c, rho) || covered(c, rho) || fog() {
+            continue;
+        }
+        // A cell under the floor is refused, as is one whose halving would
+        // not shrink it (its midpoint rounded onto an end): no subdivision
+        // that makes no progress.
+        if half < floor {
+            return false;
+        }
+        if du >= dv {
+            if !(u0 < um && um < u1) {
+                return false;
+            }
+            cells.push([u0, um, v0, v1]);
+            cells.push([um, u1, v0, v1]);
+        } else {
+            if !(v0 < vm && vm < v1) {
+                return false;
+            }
+            cells.push([u0, u1, v0, vm]);
+            cells.push([u0, u1, vm, v1]);
+        }
+    }
+    true
+}
+
+/// Qualify the marched section of two cylinders whose algebraic readings
+/// both refused, over the bands it was marched in (`v_range_1` on `c1`,
+/// `v_range_2` on `c2`). The marcher qualifies its fits by wall residuals
+/// alone, and where the walls are nearly tangent a point well off the
+/// section misses both walls by less than the fit residual: radius-5
+/// cylinders whose axes cross at sine `1e-4`, radii one ulp apart, marched
+/// two half loops that stalled at the near-crossings (the walls' normals
+/// parallel to `1e-10`), up to `8e-6` off the section, and silently dropped
+/// the branches that run on from there to the band edges; slightly skew
+/// pairs marched nothing at all, as did axes at a sine of `1e-6` whose
+/// section crosses the bands. The curves are accepted only when
+///
+/// - each sample and eight evaluations per sample lie within
+///   [`CYL_CYL_FIT_TARGET`] of the section, read by its transverse field
+///   ([`CylinderSectionField`]), not by wall residuals;
+/// - each step between consecutive evaluations, halved where needed, ends
+///   within the radius about both its ends' section points over which the
+///   section is one arc, so the curve never crosses onto another branch
+///   (the curve's own steps, not the longest one the marcher allows);
+/// - no sample of one curve lies within that radius of another curve's
+///   sample, which would be one branch traced twice;
+/// - each end of an open curve lies within `reach` of a band edge of either
+///   cylinder, so no trace stopped inside the bands at a tangency;
+/// - every section point within both bands lies on an arc they trace
+///   ([`covers_bounded_section`]), so no branch or loop is missing, an empty
+///   result or a band of zero width included. The stretch an open trace
+///   leaves before a band edge (up to one march step) counts only where a
+///   walk along that trace's own branch from its end ([`walk_stub`], at
+///   most twice `reach`) covers it, so a trace's end never vouches for
+///   another branch.
+///
+/// Where the walls are tangent at a point (two branches meeting, as a hole
+/// whose rim touches a fillet's crest on a face's trim), the slope of `D`
+/// along the wall vanishes and, within a small disc, no foot resolves to
+/// the fit target in `f64`. Only there is anything let through unproved:
+/// an unresolved sample or evaluation within the fit target of a resolved
+/// neighbour, and fogged cells ([`CylinderSectionField::fogged`]) beside
+/// the foot where a walk along a traced branch reached the fog. A branch
+/// with any resolvable stretch must be traced, and with no trace there is
+/// no walk, so an empty result over a section is never accepted.
+///
+/// Otherwise the section is refused whole with
+/// [`MathError::ConvergenceFailure`], as the marcher refuses a fit it cannot
+/// qualify. Accepted curves are returned unchanged.
+fn qualify_bounded_cylinder_section(
+    c1: &CylindricalSurface,
+    c2: &CylindricalSurface,
+    curves: &[IntersectionCurve],
+    v_range_1: (f64, f64),
+    v_range_2: (f64, f64),
+    reach: f64,
+) -> Result<(), MathError> {
+    use crate::traits::ParametricCurve;
+    let refuse = Err(MathError::ConvergenceFailure { iterations: 0 });
+    let field = CylinderSectionField::new(c1, c2, f64::midpoint(v_range_1.0, v_range_1.1));
+    let bands = [(c1, v_range_1), (c2, v_range_2)];
+    let height = |c: &CylindricalSurface, p: Point3| (p - c.origin()).dot(c.axis());
+    // Each open trace must end within one march step of a band edge.
+    let on_band_edge = |p: Point3| {
+        bands.iter().any(|&(c, (lo, hi))| {
+            let v = height(c, p);
+            (v - lo).abs().min((hi - v).abs()) <= reach
+        })
+    };
+    for c in curves {
+        let (Some(first), Some(last)) = (c.points.first(), c.points.last()) else {
+            return refuse;
+        };
+        if first.point != last.point && !(on_band_edge(first.point) && on_band_edge(last.point)) {
+            return refuse;
+        }
+    }
+    // A point's section foot: `Ok(None)` where the field resolves none, and
+    // an error where the point lies off the section by more than the target.
+    let qualify = |p: Point3| -> Result<Option<SectionFoot>, ()> {
+        match field.foot(p, CYL_CYL_FIT_TARGET) {
+            Some(foot) if foot.distance <= CYL_CYL_FIT_TARGET => Ok(Some(foot)),
+            Some(_) => Err(()),
+            None => Ok(None),
+        }
+    };
+    // An unresolved point is let through only within the fit target of a
+    // resolved section point next to it (a trace's last samples at a
+    // tangency of the walls); otherwise nothing bounds its distance.
+    let near = |p: Point3, q: Option<SectionFoot>| {
+        q.is_some_and(|f| (p - f.point).length() <= CYL_CYL_FIT_TARGET)
+    };
+    let mut feet = Vec::new();
+    let mut sample_feet = Vec::with_capacity(curves.len());
+    for c in curves {
+        let mut own: Vec<Option<SectionFoot>> = Vec::with_capacity(c.points.len());
+        for ip in &c.points {
+            match qualify(ip.point) {
+                Ok(Some(foot)) => {
+                    feet.push(foot);
+                    own.push(Some(foot));
+                }
+                Ok(None) if near(ip.point, own.iter().rev().flatten().next().copied()) => {
+                    own.push(None);
+                }
+                _ => return refuse,
+            }
+        }
+        // The curve itself, in parameter order: each step between
+        // evaluations must end within the single-arc radius about both of
+        // its ends' section points, so it cannot cross onto another branch,
+        // or within [`SECTION_NEAR`] of the last, where a crossing could
+        // move nothing past the target. A longer step is halved at its
+        // midpoint, to a depth of ten.
+        let (t0, t1) = c.curve.domain();
+        let n = 8 * c.points.len().max(16);
+        let mut previous: Option<(f64, SectionFoot)> = None;
+        for i in 0..=n {
+            #[allow(clippy::cast_precision_loss)]
+            let t = (t1 - t0).mul_add(i as f64 / n as f64, t0);
+            let p = ParametricCurve::evaluate(&c.curve, t);
+            let foot = match qualify(p) {
+                Ok(Some(foot)) => foot,
+                Ok(None) if near(p, previous.map(|(_, f)| f)) => continue,
+                _ => return refuse,
+            };
+            feet.push(foot);
+            if let Some(start) = previous {
+                let mut stack = vec![(start, (t, foot), 0_u32)];
+                while let Some(((ta, fa), (tb, fb), depth)) = stack.pop() {
+                    let step = (fb.point - fa.point).length();
+                    if step < fa.separation.min(fb.separation) || step <= SECTION_NEAR {
+                        continue;
+                    }
+                    if depth == 10 {
+                        return refuse;
+                    }
+                    let tm = f64::midpoint(ta, tb);
+                    let pm = ParametricCurve::evaluate(&c.curve, tm);
+                    match qualify(pm) {
+                        Ok(Some(fm)) => {
+                            feet.push(fm);
+                            stack.push(((ta, fa), (tm, fm), depth + 1));
+                            stack.push(((tm, fm), (tb, fb), depth + 1));
+                        }
+                        Ok(None) if near(pm, Some(fa)) && near(pm, Some(fb)) => {}
+                        _ => return refuse,
+                    }
+                }
+            }
+            previous = Some((t, foot));
+        }
+        sample_feet.push(own);
+    }
+    // Two curves on one arc: a sample of one within the single-arc radius
+    // about another curve's sample, both resolved.
+    for (i, own) in sample_feet.iter().enumerate() {
+        for other in &sample_feet[i + 1..] {
+            let near = own.iter().flatten().any(|fa| {
+                other
+                    .iter()
+                    .flatten()
+                    .any(|fb| (fa.point - fb.point).length() < fa.separation.min(fb.separation))
+            });
+            if near {
+                return refuse;
+            }
+        }
+    }
+    // Each open trace's untraced stretch to the band edge, walked along its
+    // own branch from both ends, for at most twice the march step.
+    let in_bands = |p: Point3| {
+        bands
+            .iter()
+            .all(|&(c, (lo, hi))| (lo..=hi).contains(&height(c, p)))
+    };
+    let mut fog_ends = Vec::new();
+    for (c, own) in curves.iter().zip(&sample_feet) {
+        let k = c.points.len();
+        if k < 2 || c.points[0].point == c.points[k - 1].point {
+            continue;
+        }
+        for (end, inner) in [(0, 1), (k - 1, k - 2)] {
+            if let Some(start) = own[end] {
+                let away = c.points[end].point - c.points[inner].point;
+                let (walked, stop) = walk_stub(&field, start, away, &in_bands, 2.0 * reach);
+                feet.extend(walked);
+                fog_ends.extend(stop);
+            }
+        }
+    }
+    if !covers_bounded_section(
+        &field,
+        c1,
+        c2,
+        [v_range_1, v_range_2],
+        &feet,
+        &fog_ends,
+        reach,
+    ) {
+        return refuse;
+    }
+    Ok(())
+}
+
+/// `a·b` as the exact pair `(product, rounding error)`.
+fn two_product(a: f64, b: f64) -> [f64; 2] {
+    let p = a * b;
+    [p, a.mul_add(b, -p)]
+}
+
+/// Nonoverlapping terms for exact axis predicates and projections.
+#[derive(Default)]
+struct AxisExpansion(Vec<f64>);
+
+impl AxisExpansion {
+    // Retain both parts of each product. Outside this range the residual
+    // may underflow or a sum of up to 48 terms may overflow.
+    fn product(a: f64, b: f64) -> Option<[f64; 2]> {
+        let [p, e] = two_product(a, b);
+        let zero = a.abs() <= 0.0 || b.abs() <= 0.0;
+        (zero || (p.abs() >= 2.0_f64.powi(-960) && p.abs() <= 2.0_f64.powi(1000))).then_some([p, e])
+    }
+
+    fn add_product(&mut self, a: f64, b: f64) -> Option<()> {
+        for mut q in Self::product(a, b)? {
+            // Grow the expansion in place, discarding zero residuals.
+            let mut n = 0;
+            for i in 0..self.0.len() {
+                let e = self.0[i];
+                let sum = q + e;
+                let bv = sum - q;
+                let err = (q - (sum - bv)) + (e - bv);
+                q = sum;
+                if err != 0.0 {
+                    self.0[n] = err;
+                    n += 1;
+                }
+            }
+            self.0.truncate(n);
+            if q != 0.0 {
+                self.0.push(q);
+            }
+        }
+        Some(())
+    }
+
+    fn add_triple(&mut self, a: f64, b: f64, c: f64) -> Option<()> {
+        for part in Self::product(a, b)? {
+            self.add_product(part, c)?;
+        }
+        Some(())
+    }
+}
+
+/// Signed sphere power `|point - center - offset|² - radius²` with an
+/// exact sign for stored inputs. The offset remains a separate addend so a
+/// displaced centre need not be representable. Returns `None` outside the
+/// expansion's product range. The magnitude is rounded to a single float.
+#[doc(hidden)]
+#[must_use]
+pub fn sphere_power_at(point: Point3, center: Point3, offset: Vec3, radius: f64) -> Option<f64> {
+    if !radius.is_finite() || radius <= 0.0 {
+        return None;
+    }
+    let mut power = AxisExpansion::default();
+    power.add_product(-radius, radius)?;
+    for ((x, y), shift) in point.0.into_iter().zip(center.0).zip(offset.0) {
+        let hi = x - y;
+        let b = x - hi;
+        let lo = (x - (hi + b)) + (b - y);
+        let terms = [hi, lo, -shift];
+        if !terms.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        for term in terms {
+            for other in terms {
+                power.add_product(term, other)?;
+            }
+        }
+    }
+    Some(power.0.iter().sum())
+}
+
+/// True only when the stored point is proved to lie on the line, using
+/// the three exact components of the cross product with its direction.
+#[doc(hidden)]
+#[must_use]
+pub fn certified_on_axis(point: Point3, origin: Point3, direction: Vec3) -> bool {
+    direction.0.iter().all(|x| x.is_finite())
+        && direction.0.iter().any(|x| *x != 0.0)
+        && [
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ]
+        .into_iter()
+        .all(|unit| axes_coplanarity(origin, direction, point, unit) == Some(true))
+}
+
+/// Whether the stored axis lines `o₁ + t·a₁` and `o₂ + t·a₂` lie in one
+/// plane: the scalar triple product `(o₂ − o₁)·(a₁ × a₂)` is exactly zero.
+///
+/// Every step is exact: the origin difference is kept as the pair
+/// `(difference, subtraction error)`, each product as `(product, error)`,
+/// and the 48 resulting terms are summed into a nonoverlapping expansion
+/// (Shewchuk's grow-expansion with zero elimination), which is zero only if
+/// all its components are. No tolerance stands in for equality: coordinates
+/// far from the origin cannot hide a resolved offset, and a rounding-level
+/// skew counts as skew.
+///
+/// A product is exact only while its rounding error stays representable.
+/// Terms whose origin difference is zero are skipped as exactly zero;
+/// otherwise the result is `None` (undecided) when any product of nonzero
+/// factors falls below `2⁻⁹⁶⁰` or above `2¹⁰⁰⁰`, or an origin difference
+/// overflows, so an underflowed offset is never read as zero.
+fn axes_coplanarity(o1: Point3, a1: Vec3, o2: Point3, a2: Vec3) -> Option<bool> {
+    let two_diff = |x: f64, y: f64| {
+        let d = x - y;
+        let (xv, yv) = (d + y, d - x);
+        [d, (x - xv) - (y + yv)]
+    };
+    let delta = [
+        two_diff(o2.x(), o1.x()),
+        two_diff(o2.y(), o1.y()),
+        two_diff(o2.z(), o1.z()),
+    ];
+    if delta.iter().flatten().any(|d| !d.is_finite()) {
+        return None;
+    }
+    coplanar_delta(delta, a1, a2)
+}
+
+/// Test the scalar triple product with the offset supplied as two addends
+/// per coordinate, so the offset itself never needs rounding.
+fn coplanar_delta(delta: [[f64; 2]; 3], a1: Vec3, a2: Vec3) -> Option<bool> {
+    let (u, v) = (a1.0, a2.0);
+    let mut expansion = AxisExpansion::default();
+    for i in 0..3 {
+        // A zero origin difference (both parts) makes this term exactly
+        // zero, whatever its direction products; skipping it keeps their
+        // range check from refusing a provably zero product.
+        if delta[i].iter().all(|d| d.abs() <= 0.0) {
+            continue;
+        }
+        // `(a₁ × a₂)ᵢ = u_j·v_k − u_k·v_j` for the cyclic `(i, j, k)`.
+        let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+        for (sign, x, y) in [(1.0, u[j], v[k]), (-1.0, u[k], v[j])] {
+            for d in delta[i] {
+                expansion.add_triple(x, y, sign * d)?;
+            }
+        }
+    }
+    Some(expansion.0.is_empty())
+}
+
+/// Equal-radius cylinders whose axes cross, at any angle: the section is the
+/// two plane ellipses `p·(a₁ − a₂) = 0` and `p·(a₁ + a₂) = 0` through the
+/// crossing point (subtracting the cylinder equations leaves
+/// `(p·a₁)² = (p·a₂)²`). They meet at the two crossings `p0 ± r·ŵ`,
+/// `ŵ = a₁ × a₂ / |a₁ × a₂|`, which are their minor-axis ends. The ordered
+/// roots of the sampled quadratic swap branches there, so the sampled path
+/// cannot carry them; each ellipse is returned whole and exact as a rational
+/// quadratic NURBS.
+///
+/// Only true crossings take this arm: bit-equal radii, axis lines decided
+/// exactly coplanar as stored ([`axes_coplanarity`]), and every sample
+/// within [`CYL_CYL_FIT_TARGET`] of both walls. Nearly equal radii or skew axes
+/// split the crossings into separate loops, which the sampled path answers
+/// or refuses. The crossing point is anchored on the origin nearer to it,
+/// with cross-product line parameters, and each semi-major is `r / sin` of
+/// the angle between its major axis (a half-angle bisector of the axes) and
+/// the axes, read as a cross-product length, so neither cancels at small
+/// angles or far origins. `None` otherwise.
+/// The public [`exact_cylinder_cylinder`] arm stays perpendicular-only.
+fn equal_radius_crossing_ellipses(
+    c1: &CylindricalSurface,
+    c2: &CylindricalSurface,
+) -> Result<Option<Vec<IntersectionCurve>>, MathError> {
+    let (a1, a2) = (c1.axis(), c2.axis());
+    let cross = a1.cross(a2);
+    let cross_sq = cross.length_squared();
+    let r = c1.radius();
+    // Equal radii and meeting axes are decided exactly: any difference,
+    // however small, splits the crossings into separate loops.
+    if cross_sq < 1e-12 || r.total_cmp(&c2.radius()).is_ne() {
+        return Ok(None);
+    }
+    let (o1, o2) = (c1.origin(), c2.origin());
+    if axes_coplanarity(o1, a1, o2, a2) != Some(true) {
+        return Ok(None);
+    }
+    let cross_len = cross_sq.sqrt();
+    let w = cross * (1.0 / cross_len);
+    let delta = o2 - o1;
+    let delta = Vec3::new(delta.x(), delta.y(), delta.z());
+    // Crossing point, from whichever origin lies nearer to it: the line
+    // parameters `((o₂ − o₁) × a₂)·(a₁ × a₂) / |a₁ × a₂|²` and its mirror
+    // carry no `1 − (a₁·a₂)²` cancellation.
+    let t1 = delta.cross(a2).dot(cross) / cross_sq;
+    let t2 = delta.cross(a1).dot(cross) / cross_sq;
+    let p0 = if t1.abs() <= t2.abs() {
+        o1 + a1 * t1
+    } else {
+        o2 + a2 * t2
+    };
+    let off = |c: &CylindricalSurface, p: Point3| {
+        let q = p - c.origin();
+        ((q - c.axis() * q.dot(c.axis())).length() - c.radius()).abs()
+    };
+    let mut curves = Vec::with_capacity(2);
+    // Plane normal `a₁ − a₂` has major axis along `a₁ + a₂`, and vice versa;
+    // signs keep the orientation `n̂ × ŵ` of each plane.
+    for (sum, sign) in [(a1 + a2, -1.0), (a1 - a2, 1.0)] {
+        let major = sum * (sign / sum.length());
+        // `sin` of the half-angle between this bisector and the axes.
+        let sine = 0.5 * (major.cross(a1).length() + major.cross(a2).length());
+        let (ma, mb) = (major * (r / sine), w * r);
+        let control_points = vec![
+            p0 + ma,
+            p0 + ma + mb,
+            p0 + mb,
+            p0 - ma + mb,
+            p0 - ma,
+            p0 - ma - mb,
+            p0 - mb,
+            p0 + ma - mb,
+            p0 + ma,
+        ];
+        let weights = (0..9)
+            .map(|i| if i % 2 == 0 { 1.0 } else { FRAC_1_SQRT_2 })
+            .collect();
+        let knots = vec![
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ];
+        let curve = crate::nurbs::curve::NurbsCurve::new(2, knots, control_points, weights)?;
+        let mut points = Vec::with_capacity(129);
+        for k in 0..=128_u32 {
+            // Quarter turns are exact, so the crossings `p0 ± r·ŵ` are
+            // sample points even where the semi-major dwarfs `r`.
+            let theta = TAU * f64::from(k % 32) / 128.0;
+            let (cos, sin) = match k / 32 % 4 {
+                0 => (theta.cos(), theta.sin()),
+                1 => (-theta.sin(), theta.cos()),
+                2 => (-theta.cos(), -theta.sin()),
+                _ => (theta.sin(), -theta.cos()),
+            };
+            let p = p0 + ma * cos + mb * sin;
+            if off(c1, p).max(off(c2, p)) > CYL_CYL_FIT_TARGET {
+                return Ok(None);
+            }
+            points.push(IntersectionPoint {
+                point: p,
+                param1: c1.project_point(p),
+                param2: c2.project_point(p),
+            });
+        }
+        curves.push(IntersectionCurve { curve, points });
+    }
+    Ok(Some(curves))
+}
+
+/// Largest distance a sampled cylinder-cylinder section may keep from either
+/// cylinder. Sections must stay well inside the weld band (`100 · tol`) that
+/// pave attachment reads them by; ten times the linear tolerance leaves an
+/// order of magnitude.
+const CYL_CYL_FIT_TARGET: f64 = 1e-6;
+
+/// Sample-count ceiling of one cylinder-cylinder branch or oval.
+const CYL_CYL_MAX_SAMPLES: usize = 4096;
+
+/// Relative band, of `r₁ + r₂`, within which two cylinders are read as
+/// tangent: the boolean's tangent-contact gate's own (its `TANGENT_BAND`).
+/// A gap between the walls wider than this is geometry the engine resolves,
+/// so the sampler keeps the two windows either side of it apart, whatever
+/// the scale (see [`sample_cylinder_cylinder`]'s hidden dips).
+const CYL_CYL_TANGENT_BAND: f64 = 1e-9;
 
 /// Algebraic cylinder-cylinder intersection for non-coaxial cylinders.
 ///
@@ -3888,19 +5957,320 @@ pub fn exact_cylinder_cylinder(
 /// where `α = a₁·a₂`, `q(u)` is the radial point on cylinder 1 minus
 /// cylinder 2's origin, `a₁`/`a₂` are the cylinder axes, and `r₂` is
 /// cylinder 2's radius.
-#[allow(clippy::too_many_lines, clippy::unnecessary_wraps)]
+///
+/// Every branch or oval is interpolated through exact roots, densified until
+/// the interpolant stays within [`CYL_CYL_FIT_TARGET`] of both cylinders (up to
+/// [`CYL_CYL_MAX_SAMPLES`] points).
+///
+/// This is the [`CylCylFit::Direct`] formulation, the one every qualified
+/// section is read with first.
+#[cfg(test)]
 fn algebraic_cylinder_cylinder(
     c1: &CylindricalSurface,
     c2: &CylindricalSurface,
 ) -> Result<Option<Vec<IntersectionCurve>>, MathError> {
-    let alpha = c1.axis().dot(c2.axis());
-    let a_coeff = 1.0 - alpha * alpha;
+    sample_cylinder_cylinder(c1, c2, CylCylFit::Direct, None)
+}
 
-    // Should only be called for non-parallel axes.
-    if a_coeff.abs() < 1e-12 {
-        return Ok(None);
+/// How [`sample_cylinder_cylinder`] forms the quadratic and fits the
+/// all-angle branches.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CylCylFit {
+    /// `1 − α²`, `q·a₁ − α q·a₂` and `|q|² − (q·a₂)²` as written, and
+    /// chord-length parameters on the all-angle branches. Every section this
+    /// qualifies is kept exactly as it reads.
+    Direct,
+    /// The same coefficients read off cross products, and uniform angle
+    /// parameters on the all-angle branches. Only for a pair the direct form
+    /// refuses in both orders: nearly parallel axes, where `1 − α²` loses
+    /// every digit `α` shares with 1 (2e-8 relative at sine 1e-4) and `disc`
+    /// cancels to a few parts in a thousand of `b²`, which put roots at
+    /// `|v| ~ 2e5` 0.04 off; and where a branch climbs `r / sine` per radian
+    /// with stationary axial extrema, so chord lengths spanning four orders
+    /// of magnitude left the fit 1e-5 off at the sample ceiling.
+    Stable,
+}
+
+/// A conservative range along each axis (`c1`'s then `c2`'s, read from its
+/// stored origin as `v` is) holding every point of the section of two
+/// cylinders whose axes cross: within `(r₁ + r₂ + |d|) / sin θ` of the axes'
+/// closest points `t₁`, `t₂` (`q = (v − t₁)a₁ + r₁e + d` is `r₂` from `c2`'s
+/// axis, and `|q × a₂| ≥ |v − t₁| sin θ − r₁ − |d|`), widened by a thousandth
+/// and by a bound on the rounding of `t₁`, `t₂` and `d`, which grows with the
+/// stored origins' magnitudes and `1 / sin θ`: two origins `2⁵²` out read
+/// `t₂` `0.35` off, which an unwidened range turned into a proof that a
+/// band holding the section was empty. `None` for axes parallel to
+/// rounding or values that are not finite.
+fn cylinder_section_extent(
+    c1: &CylindricalSurface,
+    c2: &CylindricalSurface,
+) -> Option<[(f64, f64); 2]> {
+    let (o1, o2) = (c1.origin(), c2.origin());
+    let (a1, a2) = (c1.axis(), c2.axis());
+    let (r1, r2) = (c1.radius(), c2.radius());
+    let cross = a1.cross(a2);
+    let cross_sq = cross.length_squared();
+    let sine = cross_sq.sqrt();
+    if sine <= PARALLEL_AXES_SINE {
+        return None;
+    }
+    let delta = Vec3::new(o1.x() - o2.x(), o1.y() - o2.y(), o1.z() - o2.z());
+    let t1 = -delta.cross(a2).dot(cross) / cross_sq;
+    let d = cross * (delta.dot(cross) / cross_sq);
+    let t2 = (delta + a1 * t1).dot(a2);
+    let position = |p: Point3| Vec3::new(p.x(), p.y(), p.z()).length();
+    // Every quantity above is a short sum of products of magnitudes at most
+    // `m`, divided by at most `sin² θ`: a generous bound on its rounding.
+    let m = position(o1) + position(o2) + t1.abs() + t2.abs() + r1 + r2;
+    let rounding = 64.0 * f64::EPSILON * m / cross_sq;
+    let half = 1.001f64.mul_add((r1 + r2 + d.length()) / sine, rounding * (1.0 + 1.0 / sine));
+    let range = |t: f64| (t - half, t + half);
+    [t1, t2, half]
+        .iter()
+        .all(|x| x.is_finite())
+        .then(|| [range(t1), range(t2)])
+}
+
+/// Where [`sample_cylinder_cylinder`] forms its quadratic for `c1`'s
+/// angle: `None` to keep the stored origins, or `(d, t₁)` to form it about
+/// the axes' closest points, `o₁ + t₁a₁` on `c1`'s axis and `o₁ + t₁a₁ − d`
+/// on `c2`'s, `d = ŵ((o₁ − o₂)·ŵ)`, `ŵ = a₁ × a₂ / |a₁ × a₂|`.
+///
+/// About the stored origins, `q` (a point of `c1` less `c2`'s origin) is as
+/// long as the origins lie apart, and `disc = b² − 4ac` rounds by about
+/// `ε|q|²`. The hammer holder's round and hole with their origins `30 000`
+/// along their axes read `disc` 1e-6 off, ten times the `-tol` clamp it is
+/// held to: the tangency node where the hole's top touches the round's
+/// crest read as a gap, and the oval through it missed the section by
+/// 2.9e-6 while staying within 1e-8 of both walls. About the closest points
+/// `q` is as long as `c1`'s radius and the axes' separation, wherever the
+/// origins lie, so the pair reads as it does placed at its section.
+///
+/// The stored origins are kept, and the quadratic, its roots and every
+/// section read from them stay bit for bit as they were, while a
+/// first-order estimate of their rounding of `disc`, `512 ε (S·P + S² +
+/// r₂²)` (`S = |o₁ − o₂| + r₁` bounds `|q|`, `P = |o₁| + |o₂| + r₁` the
+/// magnitudes `q` is rounded at), stays within a sixteenth of the clamp.
+/// Past it the closest points are taken where they shorten `q` (their
+/// estimate, `P = S = |d| + r₁`, is smaller).
+fn cylinder_section_anchor(
+    c1: &CylindricalSurface,
+    c2: &CylindricalSurface,
+) -> Option<(Vec3, f64)> {
+    #[cfg(test)]
+    if STORED_ORIGINS_ONLY.with(std::cell::Cell::get) {
+        return None;
+    }
+    let (o1, o2) = (c1.origin(), c2.origin());
+    let (r1, r2) = (c1.radius(), c2.radius());
+    let position = |p: Point3| Vec3::new(p.x(), p.y(), p.z()).length();
+    let delta = Vec3::new(o1.x() - o2.x(), o1.y() - o2.y(), o1.z() - o2.z());
+    let estimate = |s: f64, p: f64| 512.0 * f64::EPSILON * s.mul_add(p, s.mul_add(s, r2 * r2));
+    let stored = delta.length() + r1;
+    let stored_error = estimate(stored, position(o1) + position(o2) + r1);
+    if stored_error <= Tolerance::new().linear / 16.0 {
+        return None;
+    }
+    let (d, t1) = cylinder_closest_points(c1, c2);
+    let anchored = d.length() + r1;
+    (t1.is_finite() && estimate(anchored, anchored) < stored_error).then_some((d, t1))
+}
+
+/// The axes' closest points: `d`, from `c2`'s axis to `c1`'s and square to
+/// both, and `t₁`, the closest point's parameter along `c1`'s axis from its
+/// stored origin. Both are formed from the stored origins' difference,
+/// rounded at its own size, not at the origins'.
+fn cylinder_closest_points(c1: &CylindricalSurface, c2: &CylindricalSurface) -> (Vec3, f64) {
+    let (o1, o2) = (c1.origin(), c2.origin());
+    let (a1, a2) = (c1.axis(), c2.axis());
+    let delta = Vec3::new(o1.x() - o2.x(), o1.y() - o2.y(), o1.z() - o2.z());
+    let cross = a1.cross(a2);
+    let cross_sq = cross.length_squared();
+    // `t₁ = ((o₂ − o₁) × a₂)·(a₁ × a₂) / |a₁ × a₂|²`, as for the crossing
+    // ellipses: no `1 − (a₁·a₂)²` cancellation.
+    let t1 = -delta.cross(a2).dot(cross) / cross_sq;
+    let d = cross * (delta.dot(cross) / cross_sq);
+    (d, t1)
+}
+
+/// How [`sample_cylinder_cylinder`] reads a hidden dip of `disc` between two
+/// windows, about the reading's own origin.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dip {
+    /// A gap the section keeps: the windows end either side of it.
+    Open,
+    /// No gap: one window runs through it.
+    Closed,
+    /// Read the dip again about the axes' closest points.
+    Reread,
+    /// Neither reading decides it: the section is refused.
+    Unresolved,
+}
+
+std::thread_local! {
+    /// Cylinder sections [`sample_cylinder_cylinder`] has refused on this
+    /// thread as unresolved: a running count, read by
+    /// [`UnresolvedSectionScope`].
+    static UNRESOLVED_SECTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The cylinder sections refused as unresolved on this thread since the
+/// scope was entered.
+///
+/// The cylinder-cylinder sampler refuses a section it cannot read
+/// (a hidden dip no reading decides, or two loops no fit keeps apart) with
+/// [`MathError::ConvergenceFailure`] at zero iterations, so that neither the
+/// other operand order nor the marcher reads it in its place. That is a
+/// quality refusal, not a solver that failed to converge: an operation that
+/// reports its errors as they arrive (a region boolean) can tell the two
+/// apart through this scope and report the refusal as its exact-only
+/// policy's own.
+///
+/// Not a supported API: the boolean entry points of `remus-operations` read
+/// the sampler's unresolved refusals through it.
+///
+/// The count is the entering thread's, so a scope is bound to that thread: it
+/// is neither `Send` nor `Sync`, and neither it nor a reference to it can
+/// reach another thread, where it would read another count (and a count
+/// smaller than its start would underflow). Each of these is refused at
+/// compile time:
+///
+/// ```compile_fail
+/// use remus_math::analytic_intersection::UnresolvedSectionScope;
+/// fn send<T: Send>(_: T) {}
+/// send(UnresolvedSectionScope::enter());
+/// ```
+///
+/// ```compile_fail
+/// use remus_math::analytic_intersection::UnresolvedSectionScope;
+/// fn sync<T: Sync>() {}
+/// sync::<UnresolvedSectionScope>();
+/// ```
+///
+/// ```compile_fail
+/// use remus_math::analytic_intersection::UnresolvedSectionScope;
+/// let scope = UnresolvedSectionScope::enter();
+/// std::thread::spawn(move || scope.refused()).join().ok();
+/// ```
+///
+/// ```compile_fail
+/// use remus_math::analytic_intersection::UnresolvedSectionScope;
+/// let scope = UnresolvedSectionScope::enter();
+/// let shared = &scope;
+/// std::thread::scope(|threads| {
+///     threads.spawn(|| shared.refused());
+/// });
+/// ```
+///
+/// On its own thread a scope reads as it always has, and its count, a plain
+/// number, goes anywhere:
+///
+/// ```
+/// use remus_math::analytic_intersection::UnresolvedSectionScope;
+/// use remus_math::MathError;
+/// fn send<T: Send>(_: T) {}
+/// let scope = UnresolvedSectionScope::enter();
+/// let shared = &scope;
+/// assert_eq!(shared.refused(), 0);
+/// assert!(!scope.refused_with(&MathError::ConvergenceFailure { iterations: 0 }));
+/// send(scope.refused());
+/// std::thread::scope(|threads| {
+///     threads.spawn(|| UnresolvedSectionScope::enter().refused());
+/// });
+/// ```
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct UnresolvedSectionScope {
+    start: u64,
+    /// Neither `Send` nor `Sync`: the count read is this thread's.
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl UnresolvedSectionScope {
+    /// Start counting on this thread.
+    #[must_use]
+    pub fn enter() -> Self {
+        Self {
+            start: UNRESOLVED_SECTIONS.with(std::cell::Cell::get),
+            _thread: std::marker::PhantomData,
+        }
     }
 
+    /// Sections refused as unresolved since [`Self::enter`].
+    #[must_use]
+    pub fn refused(&self) -> u64 {
+        UNRESOLVED_SECTIONS.with(std::cell::Cell::get) - self.start
+    }
+
+    /// Whether `error` is the sampler's refusal of an unresolved section,
+    /// one of which this scope has counted: a
+    /// [`MathError::ConvergenceFailure`] at zero iterations, with at least
+    /// one refusal since [`Self::enter`]. A solver that failed to converge
+    /// reports the iterations it ran.
+    #[must_use]
+    pub fn refused_with(&self, error: &MathError) -> bool {
+        self.refused() > 0 && matches!(error, MathError::ConvergenceFailure { iterations: 0 })
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Test-only: read every cylinder pair about its stored origins, as
+    /// before [`cylinder_section_anchor`], for differential oracles.
+    static STORED_ORIGINS_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Test-only: split hidden dips by the `-tol` clamp alone, and keep the
+    /// samples inside them, as [`sample_cylinder_cylinder`] did before the
+    /// tangency-band reading, for differential oracles.
+    static CLAMP_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with [`sample_cylinder_cylinder`] reading hidden dips by the
+/// `-tol` clamp alone, exactly as before the tangency-band reading (test
+/// only).
+#[cfg(test)]
+fn with_clamp_only<T>(f: impl FnOnce() -> T) -> T {
+    CLAMP_ONLY.with(|on| on.set(true));
+    let out = f();
+    CLAMP_ONLY.with(|on| on.set(false));
+    out
+}
+
+/// Runs `f` with [`cylinder_section_anchor`] off: the sampler then reads
+/// every pair about its stored origins, exactly as before it (test only).
+#[cfg(test)]
+fn with_stored_origins<T>(f: impl FnOnce() -> T) -> T {
+    STORED_ORIGINS_ONLY.with(|off| off.set(true));
+    let out = f();
+    STORED_ORIGINS_ONLY.with(|off| off.set(false));
+    out
+}
+
+/// The section of two cylinders with non-parallel axes, sampled around
+/// `c1`'s angle and fitted as the direct or stable form `fit` reads it.
+/// `bands` (a bounded call's, `c1`'s then `c2`'s, either possibly absent)
+/// lets a pair whose stored origins cost the clamp its digits be read about
+/// the axes' closest points (see [`cylinder_section_anchor`]), that reading
+/// kept only once both its directions are proved within the bands, each
+/// read within the section's extent along its axis
+/// ([`qualify_bounded_cylinder_section`]); `None` reads every pair about its
+/// stored origins.
+#[allow(
+    clippy::too_many_lines,
+    clippy::unnecessary_wraps,
+    clippy::cast_precision_loss
+)]
+fn sample_cylinder_cylinder(
+    c1: &CylindricalSurface,
+    c2: &CylindricalSurface,
+    fit: CylCylFit,
+    bands: Option<[Option<(f64, f64)>; 2]>,
+) -> Result<Option<Vec<IntersectionCurve>>, MathError> {
+    let stable = fit == CylCylFit::Stable;
+    let alpha = c1.axis().dot(c2.axis());
     let r1 = c1.radius();
     let r2 = c2.radius();
     let o1 = c1.origin();
@@ -3909,18 +6279,192 @@ fn algebraic_cylinder_cylinder(
     let a2 = c2.axis();
     let x1 = c1.x_axis();
     let y1 = c1.y_axis();
+    let cross = a1.cross(a2);
+    // Stable: `1 − α² = |a₁ × a₂|²`, `a₁ − α a₂ = a₂ × (a₁ × a₂)` and
+    // `|q|² − (q·a₂)² = |q × a₂|²`.
+    let a_coeff = if stable {
+        cross.length_squared()
+    } else {
+        1.0 - alpha * alpha
+    };
+    let a1_off_a2 = a2.cross(cross);
+
+    // Should only be called for non-parallel axes.
+    if a_coeff.abs() < 1e-12 {
+        return Ok(None);
+    }
 
     // Separation check: distance between axes vs sum of radii.
     // Closest approach of two skew lines:
     let delta = Vec3::new(o1.x() - o2.x(), o1.y() - o2.y(), o1.z() - o2.z());
-    let cross = a1.cross(a2);
     let cross_len = cross.length();
-    if cross_len > 1e-12 {
-        let axis_dist = delta.dot(cross).abs() / cross_len;
-        if axis_dist > r1 + r2 + Tolerance::new().linear {
-            return Ok(Some(vec![])); // No intersection
-        }
+    let signed_distance = delta.dot(cross) / cross_len;
+    if cross_len > 1e-12 && signed_distance.abs() > r1 + r2 + Tolerance::new().linear {
+        return Ok(Some(vec![])); // No intersection
     }
+
+    // Where the quadratic is formed: about the stored origins, or, for a
+    // bounded call, about the axes' closest points where the stored origins
+    // lie far enough apart to cost the decisions below their digits (see
+    // `cylinder_section_anchor`). `v` is still read from `c1`'s stored
+    // origin. An unbounded call reads every pair as it always has.
+    let anchor = bands.and_then(|_| cylinder_section_anchor(c1, c2));
+    // A first-order bound on the rounding of `disc` read about `(s, p)`, as
+    // [`cylinder_section_anchor`] estimates it: `512 ε (S·P + S² + r₂²)`,
+    // `S` bounding `|q|` and `P` the magnitudes `q` is rounded at.
+    let rounding = |s: f64, p: f64| 512.0 * f64::EPSILON * s.mul_add(p, s.mul_add(s, r2 * r2));
+    let disc_rounding = {
+        let position = |p: Point3| Vec3::new(p.x(), p.y(), p.z()).length();
+        let (s, p) = anchor.map_or_else(
+            || (delta.length() + r1, position(o1) + position(o2) + r1),
+            |(d, _)| (d.length() + r1, d.length() + r1),
+        );
+        rounding(s, p)
+    };
+    // Where this reading is about the stored origins, the axes' closest
+    // points and the bound about them (not in the test-only stored-origin
+    // oracle): there `disc` is rounded at the section's size, not the
+    // placement's, and a dip the stored origins cannot read is read again.
+    #[cfg(test)]
+    let stored_only = STORED_ORIGINS_ONLY.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let stored_only = false;
+    let (closest, closest_t1) = if anchor.is_none() && !stored_only {
+        let (d, t1) = cylinder_closest_points(c1, c2);
+        let s = d.length() + r1;
+        let round = rounding(s, s);
+        (
+            (t1.is_finite() && round < disc_rounding).then_some((d, round)),
+            t1,
+        )
+    } else {
+        (None, 0.0)
+    };
+    let tangent_band = CYL_CYL_TANGENT_BAND * (r1 + r2);
+    #[cfg(test)]
+    let clamp_only = CLAMP_ONLY.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let clamp_only = false;
+    // How a hidden dip of `disc` reads (`Dip`), given `disc` at the samples
+    // either side where both keep roots.
+    //
+    // Below the `-tol` the samples are read by it is open, as it always was.
+    // Otherwise it is read as a gap of `c1`'s ruling from `c2`:
+    // `disc = 4a(r₂² − δ²)`, `δ` the distance of `c1`'s ruling from `c2`'s
+    // axis, so the ruling misses `c2` by `δ − r₂ = e / (δ + r₂)`,
+    // `e = −disc / 4a`, and the dip is open where that gap is wider than the
+    // tangency band (the tangent-contact gate's) and clear of rounding. The
+    // `-tol` clamp alone is in `disc` units, squared lengths: on a
+    // radius-`0.07` drill it reads a ruling `1.8e-7` clear of the wall (past
+    // the linear tolerance) as touching, where on a radius-`7` one it reads
+    // `1.8e-9`. The K10 drill at a hundredth of the scale, `3e-10` short of
+    // the bar's wall, outside the band (`1.7e-10`) the gate holds as
+    // contact, was read as touching it: the two ovals either side of the
+    // bridge were joined into one loop and the cut built a slot through the
+    // wall (#2375).
+    //
+    // The gap reading splits only a dip between two windows the samples read
+    // firmly (`firm_at`): `disc` past its rounding at both neighbours, and
+    // the roots it gives there resolved to a sixteenth of the tolerance
+    // (`rounding / (4a √disc)`, a length, so the test reads alike at every
+    // scale; a bound on `disc` itself let the K10 bridge at `7e-4` of the
+    // scale through as one loop). Nearly parallel axes, whose roots the
+    // rounding amplifies by `1 / a`, fail it and keep the clamp's reading.
+    // A dip whose neighbours fail it only for the stored origins' rounding,
+    // or whose sign that rounding hides while the gap it could hide passes
+    // the band (the K10 bridge `2000` out: `−1.7e-10` under a rounding of
+    // `2.4e-10`), is read again about the closest points (`Dip::Reread`),
+    // and only the dip: the samples and fits stay this reading's. A dip no
+    // reading decides, or one opening a gap whose two window ends lie within
+    // the fit target of each other (no fit keeps those loops apart), refuses
+    // the section: neither the other operand order nor the marcher reads it
+    // better.
+    let tolerance = Tolerance::new().linear;
+    // Counted for [`UnresolvedSectionScope`], so an operation can report it
+    // as the quality refusal it is.
+    let unresolved = || {
+        UNRESOLVED_SECTIONS.with(|count| count.set(count.get() + 1));
+        Err(MathError::ConvergenceFailure { iterations: 0 })
+    };
+    let gap_passes_band = |minus_disc: f64| {
+        let e = minus_disc / (4.0 * a_coeff);
+        e / (r2.mul_add(r2, e).sqrt() + r2) > tangent_band
+    };
+    let firm_at = |round: f64, disc: f64| {
+        disc > round && round / (4.0 * a_coeff * disc.sqrt()) <= tolerance / 16.0
+    };
+    // A dip read about a centre whose rounding is `round`; `Reread` never.
+    let read_dip_about = |disc: f64, neighbours: [f64; 2], round: f64| {
+        if !neighbours.iter().all(|&n| firm_at(round, n)) || disc > round {
+            Dip::Closed
+        } else if disc < -round {
+            if gap_passes_band(-disc) {
+                Dip::Open
+            } else {
+                Dip::Closed
+            }
+        } else if gap_passes_band(round) {
+            Dip::Unresolved
+        } else {
+            Dip::Closed
+        }
+    };
+    let read_dip = |disc: f64, neighbours: Option<[f64; 2]>| {
+        if disc < -tolerance {
+            return Dip::Open;
+        }
+        let Some(neighbours) = neighbours.filter(|_| !clamp_only) else {
+            return Dip::Closed;
+        };
+        let here = read_dip_about(disc, neighbours, disc_rounding);
+        let firm_here = neighbours.iter().all(|&n| firm_at(disc_rounding, n));
+        let reread =
+            closest.is_some_and(|(_, round)| neighbours.iter().all(|&n| firm_at(round, n)));
+        match here {
+            Dip::Unresolved if reread => Dip::Reread,
+            Dip::Closed if reread && !firm_here && disc <= disc_rounding => Dip::Reread,
+            other => other,
+        }
+    };
+    // A reading about the closest points is new: kept only once both of its
+    // directions are proved within the bands by the marcher's own
+    // qualification (every sample and evaluation on the section, every
+    // section point in the bands traced, by a bounded cell subdivision), an
+    // empty reading included; refused to the marcher otherwise.
+    let qualified_reading = |curves: Vec<IntersectionCurve>| {
+        let (Some(_), Some([band_1, band_2])) = (anchor, bands) else {
+            return Some(curves);
+        };
+        // Each band read within the section's conservative extent along
+        // its axis (a missing band, that extent): no section point is lost,
+        // and the cells the coverage is proved over stay finite.
+        let [extent_1, extent_2] = cylinder_section_extent(c1, c2)?;
+        let within = |band: Option<(f64, f64)>, (lo, hi): (f64, f64)| {
+            band.map_or((lo, hi), |(a, b)| (a.min(b).max(lo), a.max(b).min(hi)))
+        };
+        // The cells' lookup bucket: no less than the longest step between
+        // samples, so a sample's nearest neighbours lie in the buckets
+        // beside it.
+        let bucket = curves
+            .iter()
+            .flat_map(|c| {
+                c.points
+                    .windows(2)
+                    .map(|w| (w[1].point - w[0].point).length())
+            })
+            .fold(0.05 * r1.min(r2), f64::max);
+        qualify_bounded_cylinder_section(
+            c1,
+            c2,
+            &curves,
+            within(band_1, extent_1),
+            within(band_2, extent_2),
+            2.0 * bucket,
+        )
+        .ok()
+        .map(|()| curves)
+    };
+    let along = |v_local: f64| anchor.map_or(v_local, |(_, t1)| t1 + v_local);
 
     // Sample u from 0 to 2π on cylinder 1. Offset by half a step to avoid
     // landing exactly on crossing points where disc=0 and both curves coincide.
@@ -3931,42 +6475,88 @@ fn algebraic_cylinder_cylinder(
 
     // The quadratic's coefficients at angle `u` on cylinder 1. `disc >= 0`
     // marks the angular window where cylinder 2 actually reaches cylinder 1.
-    let quadratic_at = |u: f64| -> (f64, f64) {
+    let quadratic_about = |u: f64, centre: Option<Vec3>| -> (f64, f64) {
         let (sin_u, cos_u) = u.sin_cos();
         // Radial point on c1 at angle u, height v=0:
         // q = c1.origin + r1*(cos(u)*x1 + sin(u)*y1) - c2.origin
-        let qx = o1.x() + r1 * (cos_u * x1.x() + sin_u * y1.x()) - o2.x();
-        let qy = o1.y() + r1 * (cos_u * x1.y() + sin_u * y1.y()) - o2.y();
-        let qz = o1.z() + r1 * (cos_u * x1.z() + sin_u * y1.z()) - o2.z();
-
-        let q_dot_a1 = qx * a1.x() + qy * a1.y() + qz * a1.z();
-        let q_dot_a2 = qx * a2.x() + qy * a2.y() + qz * a2.z();
-        let q_sq = qx * qx + qy * qy + qz * qz;
-
-        let b_coeff = 2.0 * (q_dot_a1 - alpha * q_dot_a2);
-        let c_coeff = q_sq - q_dot_a2 * q_dot_a2 - r2 * r2;
+        let (qx, qy, qz) = if let Some(d) = centre {
+            // About the anchor: `d` runs from `c2`'s axis to `c1`'s, square
+            // to both, so `q` stays the size of the section, not of the
+            // placement.
+            (
+                d.x() + r1 * (cos_u * x1.x() + sin_u * y1.x()),
+                d.y() + r1 * (cos_u * x1.y() + sin_u * y1.y()),
+                d.z() + r1 * (cos_u * x1.z() + sin_u * y1.z()),
+            )
+        } else {
+            (
+                o1.x() + r1 * (cos_u * x1.x() + sin_u * y1.x()) - o2.x(),
+                o1.y() + r1 * (cos_u * x1.y() + sin_u * y1.y()) - o2.y(),
+                o1.z() + r1 * (cos_u * x1.z() + sin_u * y1.z()) - o2.z(),
+            )
+        };
+        let (b_coeff, c_coeff) = if stable {
+            let q = Vec3::new(qx, qy, qz);
+            (
+                2.0 * q.dot(a1_off_a2),
+                q.cross(a2).length_squared() - r2 * r2,
+            )
+        } else {
+            let q_dot_a1 = qx * a1.x() + qy * a1.y() + qz * a1.z();
+            let q_dot_a2 = qx * a2.x() + qy * a2.y() + qz * a2.z();
+            let q_sq = qx * qx + qy * qy + qz * qz;
+            (
+                2.0 * (q_dot_a1 - alpha * q_dot_a2),
+                q_sq - q_dot_a2 * q_dot_a2 - r2 * r2,
+            )
+        };
         (b_coeff, b_coeff.fma(b_coeff, -(4.0 * a_coeff * c_coeff)))
     };
-    let roots_at = |u: f64| -> Option<(f64, f64)> {
-        let (b_coeff, disc) = quadratic_at(u);
+    let quadratic_at = |u: f64| quadratic_about(u, anchor.map(|(d, _)| d));
+    // Distance of `p` from a cylinder, in closed form.
+    let off_cylinder = |c: &CylindricalSurface, p: Point3| {
+        let q = p - c.origin();
+        let radial = q - c.axis() * q.dot(c.axis());
+        (radial.length() - c.radius()).abs()
+    };
+    let roots_for = |u: f64, (b_coeff, disc): (f64, f64)| -> Option<(f64, f64)> {
         // Clamp tiny negative discriminant (floating-point noise near tangent
         // crossing points where disc → 0) rather than dropping the sample.
-        (disc >= -Tolerance::new().linear).then(|| {
-            let sqrt_disc = disc.max(0.0).sqrt();
-            (
-                (-b_coeff + sqrt_disc) / (2.0 * a_coeff),
-                (-b_coeff - sqrt_disc) / (2.0 * a_coeff),
-            )
-        })
+        if disc < -Tolerance::new().linear {
+            return None;
+        }
+        let sqrt_disc = disc.max(0.0).sqrt();
+        let roots = (
+            along((-b_coeff + sqrt_disc) / (2.0 * a_coeff)),
+            along((-b_coeff - sqrt_disc) / (2.0 * a_coeff)),
+        );
+        // The clamp is in `disc` units, which scale with `1 − α²`: nearly
+        // parallel axes admit a non-real pair whose clamped double root lies
+        // far off cylinder 2. Keep a clamped root only where it lies on it.
+        if disc < 0.0 && off_cylinder(c2, c1.evaluate(u, roots.0)) > CYL_CYL_FIT_TARGET {
+            return None;
+        }
+        Some(roots)
+    };
+    // Whether both roots at `u` lie on cylinder 2 within the fit target. The
+    // quadratic loses them to cancellation when the axes are nearly parallel
+    // (the roots run to `|v| ~ 1/sin`); a sampled section is then refused.
+    let roots_on_partner = |u: f64, (v_plus, v_minus): (f64, f64)| {
+        off_cylinder(c2, c1.evaluate(u, v_plus)) <= CYL_CYL_FIT_TARGET
+            && off_cylinder(c2, c1.evaluate(u, v_minus)) <= CYL_CYL_FIT_TARGET
     };
     // Bisect for the tangency angle where `disc` changes sign. `u_in` has real
     // roots, `u_out` does not; the returned angle is the branch turning point,
     // where `v_plus == v_minus == -b/2a`.
-    let tangency_u = |u_in: f64, u_out: f64| -> f64 {
+    // About `centre` where given (a dip read about the axes' closest
+    // points), about this reading's origin otherwise.
+    let tangency_u = |u_in: f64, u_out: f64, centre: Option<Vec3>| -> f64 {
         let (mut lo, mut hi) = (u_in, u_out);
         for _ in 0..60 {
             let mid = f64::midpoint(lo, hi);
-            if quadratic_at(mid).1 >= 0.0 {
+            let disc =
+                centre.map_or_else(|| quadratic_at(mid).1, |d| quadratic_about(mid, Some(d)).1);
+            if disc >= 0.0 {
                 lo = mid;
             } else {
                 hi = mid;
@@ -3976,16 +6566,347 @@ fn algebraic_cylinder_cylinder(
     };
 
     #[allow(clippy::cast_precision_loss)]
-    let u_at = |i: usize| u_offset + TAU * i as f64 / n_samples as f64;
-    let samples: Vec<Option<(f64, f64)>> = (0..n_samples).map(|i| roots_at(u_at(i))).collect();
-
-    let mut curves = Vec::new();
-    let mut push_curve = |pts: &Vec<Point3>| {
-        if pts.len() < 4 {
-            return;
+    let angle = |offset: f64, i: usize| offset + TAU * i as f64 / n_samples as f64;
+    let mut samples = Vec::with_capacity(n_samples);
+    let mut discs = Vec::with_capacity(n_samples);
+    for i in 0..n_samples {
+        let u = angle(u_offset, i);
+        let quadratic = quadratic_at(u);
+        samples.push(roots_for(u, quadratic));
+        discs.push(quadratic.1);
+    }
+    // A shallow external crossing can fit wholly between two grid lines.
+    // At angle θ from the common normal pointing towards c2, the ruling
+    // misses c2's axis by |d − r1 cos θ|. For |r1 − r2| < d < r1 + r2
+    // there is exactly one window, centred on θ = 0. Seed it there when
+    // the ordinary grid missed it, retaining the same tip bisections,
+    // root checks and oval fit. Leave contact inside the tangency band alone.
+    // A clamped double root can lie within the wall target yet far from
+    // the section. Only the unclamped sign tells us a ruling reached it.
+    // A change of seam can put one true ruling in the same narrow
+    // window, surrounded by clamped false tips. Recenter that case too.
+    let recovered = signed_distance.abs() > (r1 - r2).abs()
+        && r1 + r2 - signed_distance.abs() > tangent_band
+        && discs.iter().filter(|&&disc| disc >= 0.0).nth(1).is_none();
+    let offset = if recovered {
+        let toward = cross * -signed_distance.signum();
+        let u = toward.dot(y1).atan2(toward.dot(x1));
+        let crest = quadratic_at(u);
+        if crest.1 <= disc_rounding {
+            return Ok(None);
         }
-        let ipts: Vec<IntersectionPoint> = pts
+        // With at most one true sample the half-width cannot exceed
+        // one step. Verify both brackets before dropping the old grid.
+        samples.fill(None);
+        samples[0] = roots_for(u, crest);
+        for (i, disc) in discs.iter_mut().enumerate() {
+            *disc = quadratic_at(angle(u, i)).1;
+        }
+        if ![discs[1], discs[n_samples - 1]]
             .iter()
+            .all(|&v| v < -disc_rounding)
+        {
+            return Ok(None);
+        }
+        u
+    } else {
+        u_offset
+    };
+    let u_at = |i: usize| angle(offset, i);
+    let step = TAU / n_samples as f64;
+    // Inaccurate roots are a refusal (`None`: the marcher decides), never a
+    // section: dropping the samples would read as a gap or as no crossing.
+    if samples
+        .iter()
+        .enumerate()
+        .any(|(i, roots)| roots.is_some_and(|r| !roots_on_partner(u_at(i), r)))
+    {
+        return Ok(None);
+    }
+
+    // A gap narrower than the grid step can hide between two samples that both
+    // have roots: a drill grown to within 1e-3 of internal tangency with a
+    // bar leaves the bar's wall over two windows split by 0.028 rad around its
+    // top line, against a 0.049 rad step. Read as one window, the two ovals
+    // were bridged into one loop 1e-3 off the drill. `disc` is a degree-2
+    // trigonometric polynomial in `u`, so a hidden dip shows as a discrete
+    // local minimum among the samples; each such minimum is refined over its
+    // neighbouring steps, and a dip below the same `-tol` the samples are read
+    // by, or one opening a gap wider than the tangency band (`read_dip`),
+    // splits the window there. `dip_after[i]` holds the dip's offset past
+    // sample `i`, inside `(0, step)`, and the centre it was read about where
+    // that is the axes' closest points.
+    let disc_at = |u: f64| quadratic_at(u).1;
+    let mut dip_after: Vec<Option<(f64, Option<Vec3>)>> = vec![None; n_samples];
+    // Samples lying inside a gap that splits their window: their roots are
+    // the clamp's, not the section's, and are dropped once every dip is
+    // read.
+    let mut in_gap: Vec<usize> = Vec::new();
+    // Every refined local minimum of `disc`: where the two root branches come
+    // closest, and meet when it reaches zero.
+    let mut disc_minima: Vec<f64> = Vec::new();
+    // The branches meet at `u` when their root points lie within the weld
+    // band (see the all-angle fit below).
+    let weld_band = 100.0 * Tolerance::new().linear;
+    // Whether the two branches at a dip that keeps its roots (`disc` past
+    // `round`, read about `centre` where given) cross `c2` deeper than the
+    // tangency band (no contact: the tangent-contact gate reads those) and
+    // still lie within the fit target of each other: a neck or a pair of
+    // loops no fit keeps apart, which the other operand order reads as a
+    // gap (`tip` below). Never at scales where `a r₂ (r₁ + r₂)` passes
+    // `1e-4`: the branches part by `√(8 r₂ p / a)` past a penetration `p`.
+    let pinched = |u: f64, centre: Option<Vec3>, round: f64| {
+        if clamp_only {
+            return false;
+        }
+        let (b_coeff, disc) =
+            centre.map_or_else(|| quadratic_at(u), |d| quadratic_about(u, Some(d)));
+        let e = disc / (4.0 * a_coeff);
+        if disc <= round || e >= r2 * r2 || e / (r2 + (r2 * r2 - e).sqrt()) <= tangent_band {
+            return false;
+        }
+        let root = disc.sqrt();
+        let on = |signed: f64| {
+            let v = (signed - b_coeff) / (2.0 * a_coeff);
+            c1.evaluate(u, centre.map_or_else(|| along(v), |_| closest_t1 + v))
+        };
+        (on(root) - on(-root)).length() <= CYL_CYL_FIT_TARGET
+    };
+    let branches_meet = |u: f64| {
+        let (b_coeff, disc) = quadratic_at(u);
+        let root = disc.max(0.0).sqrt();
+        let on = |signed: f64| c1.evaluate(u, along((signed - b_coeff) / (2.0 * a_coeff)));
+        (on(root) - on(-root)).length() <= weld_band
+    };
+    // Whether the section about the dip at sample `u_i` (both branches over
+    // the steps either side, a double root standing in where `disc` dips
+    // below zero) lies wholly to one side of one of a bounded call's bands,
+    // clear of it by a margin: twice the longest step between its points,
+    // the fit target, the weld band and the points' rounding. The section a
+    // face pair keeps lies in both bands, so such a dip is no part of it:
+    // a refusal there would refuse a pair whose faces never come near the
+    // contact (a bar and a drill trimmed short of where their carriers
+    // touch, #2375 review), and the dip is read by the `-tol` clamp, as it
+    // always was. Read on 65 angles per branch, about the axes' closest
+    // points where this reading has them: a sampled bound, not a proof,
+    // whose margin covers the section between its points. An unbounded
+    // call, or a band the dip's section enters or comes near, never clears
+    // it: the refusal stands.
+    let dip_off_bands = |u_i: f64, centre: Option<Vec3>| -> bool {
+        const PIECES: usize = 64;
+        let Some(bands) = bands else {
+            return false;
+        };
+        let centre = centre.or_else(|| closest.map(|(d, _)| d));
+        let mut branches = [
+            Vec::with_capacity(PIECES + 1),
+            Vec::with_capacity(PIECES + 1),
+        ];
+        for j in 0..=PIECES {
+            let u = (2.0 * step).mul_add(j as f64 / PIECES as f64, u_i - step);
+            let (b_coeff, disc) =
+                centre.map_or_else(|| quadratic_at(u), |d| quadratic_about(u, Some(d)));
+            let root = disc.max(0.0).sqrt();
+            for (branch, signed) in branches.iter_mut().zip([root, -root]) {
+                let v = (signed - b_coeff) / (2.0 * a_coeff);
+                branch.push(c1.evaluate(u, centre.map_or_else(|| along(v), |_| closest_t1 + v)));
+            }
+        }
+        let spread = branches
+            .iter()
+            .flat_map(|branch| branch.windows(2).map(|w| (w[1] - w[0]).length()))
+            .fold(0.0_f64, f64::max);
+        let margin = 2.0f64.mul_add(spread, CYL_CYL_FIT_TARGET + weld_band);
+        let position = |p: Point3| Vec3::new(p.x(), p.y(), p.z()).length();
+        [(c1, bands[0]), (c2, bands[1])]
+            .into_iter()
+            .any(|(c, band)| {
+                band.is_some_and(|(a, b)| {
+                    let (lo, hi) = (a.min(b), a.max(b));
+                    let side = |p: Point3| {
+                        let q = p - c.origin();
+                        let v = Vec3::new(q.x(), q.y(), q.z()).dot(c.axis());
+                        let slack = (64.0 * f64::EPSILON)
+                            .mul_add(position(p) + position(c.origin()), margin);
+                        if v < lo - slack {
+                            Some(false)
+                        } else if v > hi + slack {
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    };
+                    let mut points = branches.iter().flatten().map(|&p| side(p));
+                    let Some(Some(first)) = points.next() else {
+                        return false;
+                    };
+                    points.all(|s| s == Some(first))
+                })
+            })
+    };
+    for i in 0..n_samples {
+        let (prev, next) = ((i + n_samples - 1) % n_samples, (i + 1) % n_samples);
+        let has = |j: usize| samples[j].is_some();
+        if !has(i) || (has(prev) && discs[prev] < discs[i]) || (has(next) && discs[next] < discs[i])
+        {
+            continue;
+        }
+        // Golden-section search for the minimum over the steps either side
+        // that keep roots.
+        let u_i = u_at(i);
+        let bracket = (
+            if has(prev) { u_i - step } else { u_i },
+            if has(next) { u_i + step } else { u_i },
+        );
+        let minimum = |disc: &dyn Fn(f64) -> f64| {
+            let (mut lo, mut hi) = bracket;
+            let ratio = 0.5 * (5.0_f64.sqrt() - 1.0);
+            for _ in 0..80 {
+                let left = (hi - lo).mul_add(-ratio, hi);
+                let right = (hi - lo).mul_add(ratio, lo);
+                if disc(left) < disc(right) {
+                    hi = right;
+                } else {
+                    lo = left;
+                }
+            }
+            f64::midpoint(lo, hi)
+        };
+        let u_first = minimum(&disc_at);
+        let mut u_min = u_first;
+        disc_minima.push(u_min);
+        let neighbours = (has(prev) && has(next)).then(|| [discs[prev], discs[next]]);
+        let mut centre = None;
+        // Whether the readings below refuse the section at this dip.
+        let mut refused = false;
+        match read_dip(disc_at(u_min), neighbours) {
+            Dip::Open => {}
+            Dip::Closed if pinched(u_min, None, disc_rounding) => refused = true,
+            Dip::Closed => continue,
+            Dip::Unresolved => refused = true,
+            Dip::Reread => {
+                let Some((d, round)) = closest else {
+                    continue;
+                };
+                let about = |u: f64| quadratic_about(u, Some(d)).1;
+                u_min = minimum(&about);
+                let neighbours = [about(u_i - step), about(u_i + step)];
+                match read_dip_about(about(u_min), neighbours, round) {
+                    Dip::Open => centre = Some(d),
+                    Dip::Unresolved => refused = true,
+                    Dip::Closed | Dip::Reread if pinched(u_min, Some(d), round) => refused = true,
+                    Dip::Closed | Dip::Reread => continue,
+                }
+            }
+        }
+        // The two windows' ends across the gap: closer than the fit target,
+        // no fit keeps the loops apart, and the section is refused.
+        if !refused && !clamp_only {
+            let tip = |u_in: f64| {
+                let u = tangency_u(u_in, u_min, centre);
+                let b_coeff =
+                    centre.map_or_else(|| quadratic_at(u).0, |d| quadratic_about(u, Some(d)).0);
+                let v = -b_coeff / (2.0 * a_coeff);
+                c1.evaluate(u, centre.map_or_else(|| along(v), |_| closest_t1 + v))
+            };
+            refused = (tip(u_i - step) - tip(u_i + step)).length() <= CYL_CYL_FIT_TARGET;
+        }
+        // A refused dip whose section lies outside a bounded call's band is
+        // read by the `-tol` clamp alone, as it always was: open below it,
+        // closed otherwise, its samples kept.
+        if refused {
+            if !dip_off_bands(u_i, centre) {
+                return unresolved();
+            }
+            if disc_at(u_first) >= -tolerance {
+                continue;
+            }
+            // `read_dip` opened it on the clamp: about this reading's own
+            // origin, at its own minimum.
+            debug_assert!(centre.is_none() && u_min.to_bits() == u_first.to_bits());
+        }
+        // A sample inside the gap (`disc < 0`, kept by the clamp) bounds no
+        // window: the windows either side end at the tangencies bisected
+        // from their own samples towards it.
+        let inside = centre.map_or(discs[i], |d| quadratic_about(u_i, Some(d)).1);
+        if inside < 0.0 && !clamp_only && !refused {
+            in_gap.push(i);
+        }
+        if u_min < u_i {
+            dip_after[prev] = Some((u_min - (u_i - step), centre));
+        } else if u_min > u_i {
+            dip_after[i] = Some((u_min - u_i, centre));
+        }
+    }
+    for i in in_gap {
+        samples[i] = None;
+    }
+
+    // Largest distance of a fitted curve from either cylinder: at its fit
+    // points and between them (eight probes per point interval).
+    let fit_deviation = |curve: &crate::nurbs::curve::NurbsCurve, pts: &[Point3]| {
+        use crate::traits::ParametricCurve;
+        let at_points = pts
+            .iter()
+            .map(|&p| off_cylinder(c1, p).max(off_cylinder(c2, p)))
+            .fold(0.0_f64, f64::max);
+        let (t0, t1) = ParametricCurve::domain(curve);
+        let probes = 8 * pts.len();
+        (0..=probes)
+            .map(|i| {
+                let t = (t1 - t0).mul_add(i as f64 / probes as f64, t0);
+                let p = ParametricCurve::evaluate(curve, t);
+                off_cylinder(c1, p).max(off_cylinder(c2, p))
+            })
+            .fold(at_points, f64::max)
+    };
+    // A reading about the closest points is new: it is the reading the pair
+    // has placed at its section, which near tangency a fit can keep within
+    // the target of both walls while missing the section itself by far more
+    // (a hole lowered `1e-10` under a round's crest, 1.2e-3). Its fits are
+    // read denser while their probes inside both bands (widened by the weld
+    // band) miss the section itself ([`cylinder_section_distance_bound`]),
+    // and refused when a root does: `Ok(())`, or `Err(at_points)`, whether a
+    // fit point (a root, which no denser grid reads better) is off. Only a
+    // guide for anchored readings, which must pass `qualified_reading`.
+    // Apply the same section-distance test to a recovered shallow oval,
+    // where the wall normals are nearly opposite throughout.
+    let held = |curve: &crate::nurbs::curve::NurbsCurve, pts: &[Point3]| {
+        use crate::traits::ParametricCurve;
+        if anchor.is_none() && !recovered {
+            return Ok(());
+        }
+        let bands = bands.unwrap_or([None, None]);
+        let weld = 100.0 * Tolerance::new().linear;
+        let in_band = |c: &CylindricalSurface, band: Option<(f64, f64)>, p: Point3| {
+            band.is_none_or(|(lo, hi)| {
+                let q = p - c.origin();
+                let v = Vec3::new(q.x(), q.y(), q.z()).dot(c.axis());
+                v >= lo.min(hi) - weld && v <= lo.max(hi) + weld
+            })
+        };
+        let within = |p: Point3| {
+            !(in_band(c1, bands[0], p) && in_band(c2, bands[1], p))
+                || cylinder_section_distance_bound(c1, c2, p)
+                    .is_some_and(|d| d <= CYL_CYL_FIT_TARGET)
+        };
+        if !pts.iter().all(|&p| within(p)) {
+            return Err(true);
+        }
+        let (t0, t1) = ParametricCurve::domain(curve);
+        let probes = 8 * pts.len();
+        (0..=probes)
+            .all(|i| {
+                within(ParametricCurve::evaluate(
+                    curve,
+                    (t1 - t0).mul_add(i as f64 / probes as f64, t0),
+                ))
+            })
+            .then_some(())
+            .ok_or(false)
+    };
+    let fit_points = |pts: &[Point3]| -> Vec<IntersectionPoint> {
+        pts.iter()
             .map(|&p| {
                 let (u1, v1) = c1.project_point(p);
                 let (u2, v2) = c2.project_point(p);
@@ -3995,17 +6916,12 @@ fn algebraic_cylinder_cylinder(
                     param2: (u2, v2),
                 }
             })
-            .collect();
-        let degree = 3.min(pts.len() - 1);
-        if let Ok(curve) = interpolate(pts, degree) {
-            curves.push(IntersectionCurve {
-                curve,
-                points: ipts,
-            });
-        }
+            .collect()
     };
 
-    if samples.iter().all(Option::is_some) {
+    let mut curves = Vec::new();
+
+    if samples.iter().all(Option::is_some) && dip_after.iter().all(Option::is_none) {
         // Cylinder 2 reaches every angle of cylinder 1 (equal radii, or an
         // axis separation small enough that the sweep never leaves it): the two
         // algebraic branches are each a closed loop over the full period.
@@ -4013,22 +6929,106 @@ fn algebraic_cylinder_cylinder(
         // `exact_cylinder_cylinder` and splits its figure-eight seam at the
         // pinch points before weaving. This sampled branch remains the generic
         // path for every other all-angle cylinder pair.
-        let mut curve_plus: Vec<Point3> = Vec::with_capacity(n_samples + 1);
-        let mut curve_minus: Vec<Point3> = Vec::with_capacity(n_samples + 1);
-        for (i, roots) in samples.iter().enumerate() {
-            let Some((v_plus, v_minus)) = *roots else {
-                continue;
-            };
-            curve_plus.push(c1.evaluate(u_at(i), v_plus));
-            curve_minus.push(c1.evaluate(u_at(i), v_minus));
+        //
+        // Each branch is fitted through exact roots at evenly spaced angles,
+        // doubling the count until the fit lies within `CYL_CYL_FIT_TARGET` of
+        // both cylinders, on chord-length parameters (`Direct`) or on the
+        // angles themselves (`Stable`). Every grid keeps the half-step offset: the doubled
+        // grid would otherwise land on the frame's quarter angles, where a
+        // primitive keeps its seam and a partner's crossing (a bore's seam
+        // sample became a knot that a pave split 2e-16 away from).
+        // Where the two branches meet (a `disc` minimum whose root points lie
+        // within the weld band) the walls are tangent, so distance from them
+        // no longer bounds distance from the section, and the ordered roots
+        // swap branches through a corner that a single fit rounds: with equal
+        // radii and crossing axes it stayed 6.9e-7 from both walls but 2.8e-3
+        // from each crossing. The stable form never qualifies such a section.
+        // The direct form keeps the reading every operation has been built
+        // on: a section through a meeting point is a pinched face (a drill
+        // grown to internal tangency with a bar, a hole touching a fillet's
+        // cylinder), which the builder does not yet carry through, and the
+        // rounded fit is what those cuts were qualified with.
+        if stable && disc_minima.iter().any(|&u_m| branches_meet(u_m)) {
+            return Ok(None);
         }
-        // Explicitly close each curve by copying the first point (exact match
-        // avoids near-zero chord length in NURBS interpolation).
-        curve_plus.push(curve_plus[0]);
-        curve_minus.push(curve_minus[0]);
-        push_curve(&curve_plus);
-        push_curve(&curve_minus);
-        return Ok(Some(curves));
+        let mut density = n_samples;
+        loop {
+            // Every angle must keep its roots on the finer grid too: one
+            // without them is a gap the coarse grid missed, and the branches
+            // are not closed loops.
+            let Some(roots): Option<Vec<(f64, (f64, f64))>> = (0..density)
+                .map(|i| {
+                    let u = TAU * (i as f64 + 0.5) / density as f64;
+                    roots_for(u, quadratic_at(u))
+                        .filter(|&r| roots_on_partner(u, r))
+                        .map(|r| (u, r))
+                })
+                .collect()
+            else {
+                return Ok(None);
+            };
+            let branch = |plus: bool| -> Vec<Point3> {
+                let mut pts: Vec<Point3> = roots
+                    .iter()
+                    .map(|&(u, (v_plus, v_minus))| {
+                        c1.evaluate(u, if plus { v_plus } else { v_minus })
+                    })
+                    .collect();
+                // Explicitly close the curve by copying the first point (exact
+                // match avoids near-zero chord length in NURBS interpolation).
+                pts.push(pts[0]);
+                pts
+            };
+            let params: Vec<f64> = (0..=density).map(|k| k as f64 / density as f64).collect();
+            let mut fitted: Vec<(Vec<Point3>, crate::nurbs::curve::NurbsCurve)> =
+                Vec::with_capacity(2);
+            for pts in [branch(true), branch(false)] {
+                // Both branches or none: a section missing one is not a
+                // partial success.
+                let fitted_curve = if stable {
+                    crate::nurbs::fitting::interpolate_with_params(&pts, 3, &params)
+                } else {
+                    interpolate(&pts, 3)
+                };
+                let Ok(curve) = fitted_curve else {
+                    return Ok(None);
+                };
+                fitted.push((pts, curve));
+            }
+            let worst = fitted
+                .iter()
+                .map(|(pts, curve)| fit_deviation(curve, pts))
+                .fold(0.0_f64, f64::max);
+            if worst > CYL_CYL_FIT_TARGET && density >= CYL_CYL_MAX_SAMPLES {
+                // The ceiling never admits an over-target fit.
+                return Ok(None);
+            }
+            if worst <= CYL_CYL_FIT_TARGET {
+                // A root off the section is a refusal, a fit off it between
+                // roots reads denser.
+                match fitted
+                    .iter()
+                    .map(|(pts, curve)| held(curve, pts))
+                    .find(Result::is_err)
+                {
+                    Some(Err(true)) => return Ok(None),
+                    Some(_) if density >= CYL_CYL_MAX_SAMPLES => return Ok(None),
+                    Some(_) => {
+                        density *= 2;
+                        continue;
+                    }
+                    None => {}
+                }
+                for (pts, curve) in fitted {
+                    curves.push(IntersectionCurve {
+                        curve,
+                        points: fit_points(&pts),
+                    });
+                }
+                return Ok(qualified_reading(curves));
+            }
+            density *= 2;
+        }
     }
 
     // Otherwise the roots exist only over one or more angular WINDOWS — a
@@ -4042,12 +7042,16 @@ fn algebraic_cylinder_cylinder(
     // `v_plus == v_minus`), so the window's real breakout is the single closed
     // oval: plus-branch out, minus-branch back.
     if samples.iter().all(Option::is_none) {
-        return Ok(Some(curves));
+        return Ok(qualified_reading(curves));
     }
     // Rotate so index 0 starts a window, making each window contiguous despite
-    // the period wrap.
+    // the period wrap. A window starts after a sample without roots or after
+    // a hidden dip.
     let start = (0..n_samples)
-        .find(|&i| samples[i].is_some() && samples[(i + n_samples - 1) % n_samples].is_none())
+        .find(|&i| {
+            let prev = (i + n_samples - 1) % n_samples;
+            samples[i].is_some() && (samples[prev].is_none() || dip_after[prev].is_some())
+        })
         .unwrap_or(0);
     let mut i = 0;
     while i < n_samples {
@@ -4056,36 +7060,108 @@ fn algebraic_cylinder_cylinder(
             i += 1;
             continue;
         }
-        // Collect this contiguous window.
-        let mut window = Vec::new();
-        while i < n_samples {
-            let idx = (start + i) % n_samples;
-            let Some(roots) = samples[idx] else { break };
-            window.push((u_at(idx), roots));
+        // Measure this contiguous window on the 128-angle grid, up to the next
+        // sample without roots or hidden dip.
+        let first_u = u_at(idx);
+        let opening_dip = dip_after[(idx + n_samples - 1) % n_samples];
+        let mut count = 0;
+        let mut closing_dip = None;
+        while i < n_samples && samples[(start + i) % n_samples].is_some() {
+            closing_dip = dip_after[(start + i) % n_samples];
+            count += 1;
             i += 1;
+            if closing_dip.is_some() {
+                break;
+            }
         }
-        let (first_u, _) = window[0];
-        let (last_u, _) = window[window.len() - 1];
-        let step = TAU / n_samples as f64;
-        let u_open = tangency_u(first_u, first_u - step);
-        let u_close = tangency_u(last_u, last_u + step);
-        // At a tangency both roots coincide at -b/2a.
-        let tangency_point = |u: f64| c1.evaluate(u, -quadratic_at(u).0 / (2.0 * a_coeff));
-
-        let mut loop_pts: Vec<Point3> = Vec::with_capacity(window.len() * 2 + 3);
-        loop_pts.push(tangency_point(u_open));
-        for &(u, (v_plus, _)) in &window {
-            loop_pts.push(c1.evaluate(u, v_plus));
+        let last_u = first_u + step * (count - 1) as f64;
+        // The bisection's outer end is the dip itself when one bounds the
+        // window (`disc < 0` there), else the neighbouring sample.
+        let u_open = tangency_u(
+            first_u,
+            first_u - step + opening_dip.map_or(0.0, |(at, _)| at),
+            opening_dip.and_then(|(_, centre)| centre),
+        );
+        let u_close = tangency_u(
+            last_u,
+            last_u + closing_dip.map_or(step, |(at, _)| at),
+            closing_dip.and_then(|(_, centre)| centre),
+        );
+        // Sample the oval by `θ` with `u = mid − half·cos θ`: `θ = 0` and `π`
+        // are the two tangencies, where `v` has a square-root turn in `u`.
+        // There `disc ∝ sin²θ`, so `sign(sin θ)·√disc` is smooth in `θ`
+        // and an even `θ` grid resolves the turn the even `u` grid cut off
+        // (a narrow cutter's oval missed both walls by up to 2e-2). The oval
+        // still starts at the opening tangency and runs plus-branch out,
+        // minus-branch back.
+        let (mid, half) = (f64::midpoint(u_open, u_close), 0.5 * (u_close - u_open));
+        let oval_point = |theta: f64| {
+            let (sin_t, cos_t) = theta.sin_cos();
+            let u = half.mul_add(-cos_t, mid);
+            let (b_coeff, disc) = quadratic_at(u);
+            let root = disc.max(0.0).sqrt().copysign(sin_t);
+            c1.evaluate(u, along((root - b_coeff) / (2.0 * a_coeff)))
+        };
+        // Uniform `θ` parameters: the interpolant follows the smooth `θ`
+        // parameterization rather than chord length, and the density grows
+        // until the oval lies within `CYL_CYL_FIT_TARGET` of both cylinders.
+        // The count stays `2 mod 4`, so `θ = π/2` and `3π/2` are never fit
+        // parameters (knots). There the oval reaches the partner's generator
+        // through its extreme height, and when the axes meet that generator
+        // is where a primitive cylinder turned onto its side keeps its seam:
+        // the wall's chart certificate then exhausted its pair budget on the
+        // pieces meeting at a seam crossing exactly on a knot (the B7
+        // split-loop control and the oblique tunnel crossing failed on a
+        // 128-knot oval and passed on 130). `θ = 0` and `π`, the
+        // tangencies, stay samples.
+        // A meeting of the branches inside the window is a corner of the oval:
+        // as for the all-angle branches, the stable form refuses it.
+        if stable
+            && disc_minima.iter().any(|&u_m| {
+                let w = u_open + (u_m - u_open).rem_euclid(TAU);
+                w > u_open && w < u_close && branches_meet(u_m)
+            })
+        {
+            return Ok(None);
         }
-        loop_pts.push(tangency_point(u_close));
-        for &(u, (_, v_minus)) in window.iter().rev() {
-            loop_pts.push(c1.evaluate(u, v_minus));
+        let mut density = n_samples + 2;
+        loop {
+            let params: Vec<f64> = (0..=density).map(|k| k as f64 / density as f64).collect();
+            let mut pts: Vec<Point3> = params[..density]
+                .iter()
+                .map(|&f| oval_point(TAU * f))
+                .collect();
+            pts.push(pts[0]);
+            let Ok(curve) = crate::nurbs::fitting::interpolate_with_params(&pts, 3, &params) else {
+                return Ok(None);
+            };
+            let worst = fit_deviation(&curve, &pts);
+            // As for the all-angle branches: a root off the section refused.
+            let section = if worst <= CYL_CYL_FIT_TARGET {
+                held(&curve, &pts)
+            } else {
+                Err(false)
+            };
+            if section == Err(true) {
+                return Ok(None);
+            }
+            if section.is_ok() {
+                curves.push(IntersectionCurve {
+                    curve,
+                    points: fit_points(&pts),
+                });
+                break;
+            }
+            if density >= CYL_CYL_MAX_SAMPLES {
+                // The ceiling never admits an over-target oval, and the other
+                // windows' ovals are no section without it.
+                return Ok(None);
+            }
+            density = 2 * density - 2;
         }
-        loop_pts.push(loop_pts[0]);
-        push_curve(&loop_pts);
     }
 
-    Ok(Some(curves))
+    Ok(qualified_reading(curves))
 }
 
 /// Algebraic cone-cylinder intersection for PARALLEL (or antiparallel) axes.
@@ -4348,6 +7424,12 @@ fn algebraic_sphere_sphere(
     Ok(vec![IntersectionCurve { curve, points }])
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Corrections run on this thread, so tests can bound a march's work.
+    pub(crate) static CORRECTOR_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Newton correction: project a point back onto the intersection curve
 /// of two analytic surfaces. Solves the 3×3 system:
 ///   δ · na = -da  (eliminate distance to surface A)
@@ -4368,6 +7450,8 @@ fn correct_to_intersection(
     v_range_b: (f64, f64),
     max_iters: usize,
 ) -> Point3 {
+    #[cfg(test)]
+    CORRECTOR_CALLS.with(|c| c.set(c.get() + 1));
     let mut p = point;
     for _ in 0..max_iters {
         let (ua, va) = project_analytic(a, p, u_range_a, v_range_a);
@@ -4381,7 +7465,7 @@ fn correct_to_intersection(
         let da = (pv - Vec3::new(pa.x(), pa.y(), pa.z())).dot(na);
         let db = (pv - Vec3::new(pb.x(), pb.y(), pb.z())).dot(nb);
 
-        if da.abs() < 1e-11 && db.abs() < 1e-11 {
+        if da.abs() < CORRECTOR_STOP && db.abs() < CORRECTOR_STOP {
             break;
         }
 
@@ -4446,7 +7530,18 @@ fn correct_to_intersection(
 /// Whether a marched trace between `s` (with its `v` band and that band's
 /// provenance) and `t` lands its band exits exactly on the band edge.
 ///
-/// Band exits land exactly on the band edge only for a torus against a
+/// Band exits land exactly on the band edge for a cone against a cylinder
+/// (crossing axes; a coaxial pair is solved exactly before marching) when
+/// either one's band is a full-turn RIM BAND ([`BandCoverage::Rims`]: the
+/// face is the whole band between its two end parallels, bounded only by
+/// them and a seam, as a frustum or a cylinder side). A trace leaving that
+/// band leaves the face through a rim, where the cap plane's section
+/// through the same rim point ends too. A step-short end there was up to a
+/// whole step off the rim (0.38 on a frustum collar over a pipe, `R12→R8`
+/// against `R15`), which no weld closes: the section dangled, the face
+/// split kept no loop and the exact boolean was refused.
+///
+/// Otherwise they land exactly on the band edge only for a torus against a
 /// frustum or cylinder WALL whose exits are all rim crossings:
 /// - a FULL-TUBE torus — the family whose wall arcs must chain with
 ///   cap-plane sections at exact rim crossings (B39). With the torus band
@@ -4496,9 +7591,16 @@ fn exits_land_on_rims(
         BandCoverage::Rims => !whole_width,
         BandCoverage::Bounded => false,
     };
-    matches!(s, AnalyticSurface::Torus(_))
-        && proved
-        && matches!(t, AnalyticSurface::Cone(_) | AnalyticSurface::Cylinder(_))
+    match (s, t) {
+        (AnalyticSurface::Torus(_), AnalyticSurface::Cone(_) | AnalyticSurface::Cylinder(_)) => {
+            proved
+        }
+        (AnalyticSurface::Cone(_), AnalyticSurface::Cylinder(_))
+        | (AnalyticSurface::Cylinder(_), AnalyticSurface::Cone(_)) => {
+            coverage == BandCoverage::Rims
+        }
+        _ => false,
+    }
 }
 
 /// March along the intersection of two surfaces from a seed point.
@@ -4529,11 +7631,10 @@ fn march_analytic_intersection(
     );
     let max_steps = 500;
     let h_min = 1e-6;
-    let h_max = initial_step * 4.0;
-    // Fixed closure threshold: the adaptive step `h` varies with curvature
-    // and can shrink below the actual miss distance at the seed re-approach.
-    // Use `initial_step * 5` to robustly detect closure on the first pass.
-    let closure_dist = initial_step * 5.0;
+    let h_max = initial_step * MAX_STEP_RATIO;
+    // A step whose end turns the section's oriented tangent by more than
+    // this is rejected and retried at half the step.
+    let max_turn_cos = 45.0_f64.to_radians().cos();
     // Angular thresholds for curvature-adaptive stepping.
     let max_angle = 10.0_f64.to_radians();
     let min_angle = 2.0_f64.to_radians();
@@ -4549,6 +7650,7 @@ fn march_analytic_intersection(
         let mut current = seed;
         let mut h = initial_step;
         let mut prev_tangent: Option<Vec3> = None;
+        let mut departure: Option<Vec3> = None;
         let mut reached_end = false;
 
         for _ in 0..max_steps {
@@ -4565,6 +7667,7 @@ fn march_analytic_intersection(
                 break;
             }
             let t_dir = tangent * (direction / t_len);
+            let departure = *departure.get_or_insert(t_dir);
 
             // Curvature-adaptive step: check angular deviation from previous tangent.
             if let Some(prev_t) = prev_tangent {
@@ -4578,41 +7681,96 @@ fn march_analytic_intersection(
             }
             prev_tangent = Some(t_dir);
 
-            let next = Point3::new(
-                h.fma(t_dir.x(), current.x()),
-                h.fma(t_dir.y(), current.y()),
-                h.fma(t_dir.z(), current.z()),
-            );
+            // Predict a step along the tangent, correct it onto the section,
+            // and keep it only if the section runs on the same way there.
+            // Where two loops nearly touch, their facing arcs run opposite
+            // ways (the oriented tangent `na x nb` flips across the gap), so
+            // a step that lands on the other loop turns the tangent by up to
+            // half a turn: round a 0.3 torus tube under a sphere 1 degree off
+            // tangent, a step grown to 0.2 slid from one loop onto the other
+            // 0.04 away and circled it for 500 steps. Halve and predict
+            // again. A step far longer than a small loop can also correct
+            // back behind where it started, onto the same arc with the
+            // tangent unturned: round a 1.9e-4 torus tube under a 0.18
+            // sphere, the first steps (4e-3 and 8e-3) landed behind the seed
+            // and the trace doubled back over its first arm, so the fitted
+            // loop missed a seed on that arm and the loop was marched twice.
+            // A step whose chord runs over 45 degrees off the tangent is
+            // halved too. The angle control holds a step's turn near 10
+            // degrees, far inside the 45 allowed, so other traces are
+            // unchanged. A prediction leaving a band is left to the exit
+            // handling below.
+            let (mid, out_a, out_b) = loop {
+                let next = Point3::new(
+                    h.fma(t_dir.x(), current.x()),
+                    h.fma(t_dir.y(), current.y()),
+                    h.fma(t_dir.z(), current.z()),
+                );
 
-            let (ua2, va2) = project_analytic(a, next, u_range_a, v_range_a);
-            let (ub2, vb2) = project_analytic(b, next, u_range_b, v_range_b);
+                let (ua2, va2) = project_analytic(a, next, u_range_a, v_range_a);
+                let (ub2, vb2) = project_analytic(b, next, u_range_b, v_range_b);
 
-            let pa = surf_a(ua2, va2);
-            let pb = surf_b(ub2, vb2);
-            let mid = correct_to_intersection(
-                a,
-                b,
-                surf_a,
-                norm_a,
-                surf_b,
-                norm_b,
-                Point3::new(
-                    (pa.x() + pb.x()) * 0.5,
-                    (pa.y() + pb.y()) * 0.5,
-                    (pa.z() + pb.z()) * 0.5,
-                ),
-                u_range_a,
-                v_range_a,
-                u_range_b,
-                v_range_b,
-                10,
-            );
-            let out_a = (!u_periodic_a && (ua2 <= u_range_a.0 || ua2 >= u_range_a.1))
-                || va2 <= v_range_a.0
-                || va2 >= v_range_a.1;
-            let out_b = (!u_periodic_b && (ub2 <= u_range_b.0 || ub2 >= u_range_b.1))
-                || vb2 <= v_range_b.0
-                || vb2 >= v_range_b.1;
+                let pa = surf_a(ua2, va2);
+                let pb = surf_b(ub2, vb2);
+                let mid = correct_to_intersection(
+                    a,
+                    b,
+                    surf_a,
+                    norm_a,
+                    surf_b,
+                    norm_b,
+                    Point3::new(
+                        (pa.x() + pb.x()) * 0.5,
+                        (pa.y() + pb.y()) * 0.5,
+                        (pa.z() + pb.z()) * 0.5,
+                    ),
+                    u_range_a,
+                    v_range_a,
+                    u_range_b,
+                    v_range_b,
+                    10,
+                );
+                let leaves_a = |u: f64, v: f64| {
+                    (!u_periodic_a && (u <= u_range_a.0 || u >= u_range_a.1))
+                        || v <= v_range_a.0
+                        || v >= v_range_a.1
+                };
+                let leaves_b = |u: f64, v: f64| {
+                    (!u_periodic_b && (u <= u_range_b.0 || u >= u_range_b.1))
+                        || v <= v_range_b.0
+                        || v >= v_range_b.1
+                };
+                let mut out_a = leaves_a(ua2, va2);
+                let mut out_b = leaves_b(ub2, vb2);
+                if !(out_a || out_b) {
+                    let (ua3, va3) = project_analytic(a, mid, u_range_a, v_range_a);
+                    let (ub3, vb3) = project_analytic(b, mid, u_range_b, v_range_b);
+                    if h > h_min {
+                        let onward = norm_a(ua3, va3).cross(norm_b(ub3, vb3)) * direction;
+                        let onward_len = onward.length();
+                        let chord = mid - current;
+                        let turned =
+                            onward_len > 1e-10 && onward.dot(t_dir) < max_turn_cos * onward_len;
+                        let fell_back = chord.dot(t_dir) < max_turn_cos * chord.length();
+                        if turned || fell_back {
+                            h = (h * 0.5).max(h_min);
+                            continue;
+                        }
+                    }
+                    // Where exits land on the band edge, a step on the branch
+                    // whose prediction stays in the band but whose correction
+                    // leaves it is an exit too. Kept as a sample, it put the
+                    // trace past the edge, and the next step's bisection,
+                    // which starts in the band, could no longer land it: a
+                    // cone rim crossing a pipe bore at a hundredth of the
+                    // demo tee's size ended 7e-5 past the rim.
+                    if bisect_exits {
+                        out_a = leaves_a(ua3, va3);
+                        out_b = leaves_b(ub3, vb3);
+                    }
+                }
+                break (mid, out_a, out_b);
+            };
 
             if out_a || out_b {
                 // The trace is bounded to the carriers' parametric bands, so
@@ -4657,11 +7815,27 @@ fn march_analytic_intersection(
                 break;
             }
 
-            // Check for loop closure — if we've collected enough points and
-            // the current point is close to the seed, the curve is closed.
-            // Require ≥10 steps to avoid premature closure near the seed.
-            let dist_to_seed = (mid - seed).length();
-            if points.len() > 10 && dist_to_seed < closure_dist {
+            // The loop closes on the step that returns to the seed, going
+            // the way the trace left it (`passes_seed`), so the closed trace
+            // ends a part-step from its seed and the step's far end, past
+            // the seed, is dropped. Closing on distance to the seed (five
+            // steps) closed any loop narrower than that wherever the trace
+            // stood after eleven steps: half a loop round a 0.1 torus tube,
+            // a jump no fit could bridge.
+            if points.len() >= 3 && passes_seed(current, mid, seed, t_dir, departure) {
+                // That part-step can be any fraction of a step. A last sample
+                // within half its own step of the seed is a near-duplicate of
+                // it, and the closing span it leaves cannot be refined away:
+                // the fit only splits spans. Round a tilted r 7 cylinder
+                // through an r 73.5 sphere, the trace stopped 9.3e-5 short of
+                // its seed after steps of 0.499, and the interpolant rang about
+                // that span at 1e-8, ten times the fit residual, however
+                // often it was split (#2374). Drop that sample, so the loop
+                // closes on a span of one to one and a half steps.
+                let previous = points.len().checked_sub(2).map_or(seed, |i| points[i]);
+                if (seed - current).length() < 0.5 * (current - previous).length() {
+                    points.pop();
+                }
                 let mut closed = vec![seed];
                 closed.append(points);
                 closed.push(seed);
@@ -4999,6 +8173,21 @@ mod plane_torus_oracle_tests;
 
 #[cfg(test)]
 mod quartic_cycle_tests;
+
+#[cfg(test)]
+mod marcher_scale_tests;
+
+#[cfg(test)]
+mod marcher_closure_tests;
+
+#[cfg(test)]
+mod marcher_rim_exit_tests;
+
+#[cfg(test)]
+mod bounded_cylinder_tests;
+
+#[cfg(test)]
+mod tangency_gap_tests;
 
 #[cfg(test)]
 mod torus_norm_tests {
@@ -6531,6 +9720,854 @@ mod tests {
         }
     }
 
+    /// Every sampled cylinder-cylinder section lies within the B7 weld band
+    /// of both cylinders, so trimming vertices computed on either wall attach
+    /// to it. The 128-angle `u` grid this replaced cut the square-root turn
+    /// at each window's tangency off: the plate repro's bore × tunnel oval
+    /// strayed 2.3e-4 from the walls and a tilted r 0.4 cutter's oval 1.8e-2,
+    /// against a weld band of 1e-5. Both argument orders are read: each
+    /// cylinder is the sampled one once.
+    #[test]
+    fn sampled_cylinder_sections_stay_on_both_walls() {
+        use crate::traits::ParametricCurve;
+        let off = |c: &CylindricalSurface, p: Point3| {
+            let q = p - c.origin();
+            ((q - c.axis() * q.dot(c.axis())).length() - c.radius()).abs()
+        };
+        let cyl = |o: [f64; 3], a: [f64; 3], r: f64| {
+            CylindricalSurface::new(
+                Point3::new(o[0], o[1], o[2]),
+                Vec3::new(a[0], a[1], a[2]),
+                r,
+            )
+            .unwrap()
+        };
+        let bore = cyl([5.0, 5.0, -1.0], [0.0, 0.0, 1.0], 2.0);
+        let (s30, c30) = std::f64::consts::FRAC_PI_6.sin_cos();
+        let pairs = [
+            // Each wall meets the other over an angular window: one oval.
+            (
+                "bore × tunnel",
+                bore.clone(),
+                cyl([-1.0, 6.0, 2.0], [1.0, 0.0, 0.0], 1.2),
+            ),
+            // A tilted narrow cutter: windows on the bore, a full turn on it.
+            (
+                "bore × tilted r 0.4",
+                bore.clone(),
+                cyl([7.0, 3.0, -1.0], [0.0, 0.5f64.sin(), 0.5f64.cos()], 0.4),
+            ),
+            // The oblique r 0.8 cutter: two windows on the bore, two closed
+            // branches on the cutter.
+            (
+                "bore × oblique r 0.8",
+                bore,
+                cyl([5.0, 5.0, 2.3], [c30, s30, 0.0], 0.8),
+            ),
+            (
+                "shaft × r 2.9 bore",
+                cyl([0.0; 3], [0.0, 0.0, 1.0], 3.0),
+                cyl([0.0, 0.0, 15.0], [1.0, 0.0, 0.0], 2.9),
+            ),
+            // A drill 1e-3 short of internal tangency with a bar: two
+            // windows on the bar split by 0.028 rad, under the grid step.
+            (
+                "bar × near-tangent drill",
+                cyl([-30.0, 0.0, 0.0], [1.0, 0.0, 0.0], 10.0),
+                cyl([0.0, 3.0, -30.0], [0.0, 0.0, 1.0], 6.999),
+            ),
+        ];
+        for (name, a, b) in pairs {
+            for (first, second) in [(&a, &b), (&b, &a)] {
+                let curves = algebraic_cylinder_cylinder(first, second)
+                    .unwrap()
+                    .expect("non-parallel axes take the algebraic path");
+                assert!(!curves.is_empty(), "{name}: the cylinders meet");
+                if name == "bar × near-tangent drill" {
+                    // Two ovals on the bar, two closed branches on the drill;
+                    // one bridged loop is the defect.
+                    assert_eq!(curves.len(), 2, "{name}: the two loops stay apart");
+                }
+                for c in &curves {
+                    let (t0, t1) = c.curve.domain();
+                    let start = ParametricCurve::evaluate(&c.curve, t0);
+                    let end = ParametricCurve::evaluate(&c.curve, t1);
+                    assert!((start - end).length() < 1e-12, "{name}: a section closes");
+                    let worst = (0..=4000)
+                        .map(|i| {
+                            let t = (t1 - t0).mul_add(f64::from(i) / 4000.0, t0);
+                            let p = ParametricCurve::evaluate(&c.curve, t);
+                            off(first, p).max(off(second, p))
+                        })
+                        .fold(0.0_f64, f64::max);
+                    assert!(
+                        worst <= 2.0 * CYL_CYL_FIT_TARGET,
+                        "{name}: section strays {worst:e} from the walls"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Nearly parallel axes (sine 1e-4) meeting at the origin, radii 3 and 1:
+    /// sampled around the r 3 cylinder the quadratic's discriminant clamp
+    /// admitted non-real pairs, and that order returned two curves up to
+    /// 0.846 off the r 1 cylinder; sampled around the r 1 cylinder the fit
+    /// stopped at the sample ceiling over target and was accepted anyway.
+    /// Clamped roots off the partner are now no roots, an over-target fit is
+    /// refused whole, and the public intersection takes the order that
+    /// holds: in either argument order every curve lies on both walls.
+    #[test]
+    fn nearly_parallel_cylinders_never_return_an_off_wall_section() {
+        use crate::traits::ParametricCurve;
+        let sine = 1e-4_f64;
+        let wide =
+            CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 3.0)
+                .unwrap();
+        let narrow = CylindricalSurface::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(sine, 0.0, sine.mul_add(-sine, 1.0).sqrt()),
+            1.0,
+        )
+        .unwrap();
+        let off = |c: &CylindricalSurface, p: Point3| {
+            let q = p - c.origin();
+            ((q - c.axis() * q.dot(c.axis())).length() - c.radius()).abs()
+        };
+        let worst_of = |c: &IntersectionCurve, a: &CylindricalSurface, b: &CylindricalSurface| {
+            let (t0, t1) = c.curve.domain();
+            (0..=4000)
+                .map(|i| {
+                    let t = (t1 - t0).mul_add(f64::from(i) / 4000.0, t0);
+                    let p = ParametricCurve::evaluate(&c.curve, t);
+                    off(a, p).max(off(b, p))
+                })
+                .fold(0.0_f64, f64::max)
+        };
+        // Sampled in either order the section is on both walls or refused
+        // whole.
+        let mut held = 0;
+        for (first, second) in [(&wide, &narrow), (&narrow, &wide)] {
+            if let Some(curves) = algebraic_cylinder_cylinder(first, second).unwrap() {
+                held += 1;
+                assert_eq!(curves.len(), 2, "both branches or none");
+                for c in &curves {
+                    let worst = worst_of(c, first, second);
+                    assert!(
+                        worst <= 2.0 * CYL_CYL_FIT_TARGET,
+                        "sampled section strays {worst:e}"
+                    );
+                }
+            }
+        }
+        assert!(held > 0, "one sampling order holds");
+        let mut counts = Vec::new();
+        for (first, second) in [(&wide, &narrow), (&narrow, &wide)] {
+            let curves = intersect_analytic_analytic(
+                AnalyticSurface::Cylinder(first),
+                AnalyticSurface::Cylinder(second),
+                32,
+            )
+            .unwrap();
+            counts.push(curves.len());
+            for c in &curves {
+                let worst = worst_of(c, first, second);
+                assert!(
+                    worst <= 2.0 * CYL_CYL_FIT_TARGET,
+                    "section strays {worst:e}"
+                );
+                // The points' parameters belong to the surfaces in the
+                // caller's order, whichever order was sampled.
+                for ip in &c.points {
+                    let p1 = first.evaluate(ip.param1.0, ip.param1.1);
+                    let p2 = second.evaluate(ip.param2.0, ip.param2.1);
+                    assert!((p1 - ip.point).length() < 1e-6 && (p2 - ip.point).length() < 1e-6);
+                }
+            }
+        }
+        assert_eq!(counts, [2, 2], "both orders give the two branches");
+    }
+
+    /// Radii 1 and 20, axes through the origin along `z` and at sine 1e-4 to
+    /// it: the walls meet only in two closed loops near `z = ±2e5`,
+    /// `z = (cos u · cos φ ± √(400 − sin² u)) / sin φ` over the narrow wall's
+    /// angle `u`. Each loop climbs 1e4 along the axis per unit of radius.
+    /// Chord-length fit parameters left the narrow-first fit 1e-5 off at the
+    /// sample ceiling, and `1 − α²` cancellation put the wide-first roots
+    /// 0.04 off; both orders refused and the marcher, searching `|v| <= 1`,
+    /// returned no section at all. The stable form, tried once the direct one
+    /// refuses in both orders, gives two distinct complete loops on both
+    /// walls in either order.
+    /// Radius-5 cylinders whose axes cross at the origin, `z` and
+    /// `(sin 10°, 0, cos 10°)`: the section is the two plane ellipses
+    /// `z = cot(5°)·x` and `z = −tan(5°)·x`, which meet at the crossings
+    /// `(0, ±5, 0)`. The ordered roots of the sampled quadratic swap branches
+    /// at the crossings; a fit rounding those corners stayed 6.9e-7 from both
+    /// walls but at least 2.8e-3 from each crossing. Checked here by plane
+    /// membership, both crossings and one turn per branch, independently of
+    /// the wall residual.
+    #[test]
+    fn equal_radius_oblique_crossing_keeps_both_ellipses() {
+        use crate::traits::ParametricCurve;
+        let half = 5.0_f64.to_radians();
+        let tilt = 2.0 * half;
+        let z_axis =
+            CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 5.0)
+                .unwrap();
+        let tilted = CylindricalSurface::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(tilt.sin(), 0.0, tilt.cos()),
+            5.0,
+        )
+        .unwrap();
+        // The public exact arm stays perpendicular-only.
+        assert!(exact_cylinder_cylinder(&z_axis, &tilted).unwrap().is_none());
+        let crossings = [Point3::new(0.0, 5.0, 0.0), Point3::new(0.0, -5.0, 0.0)];
+        // Plane `z = slope·x` written as a unit normal.
+        let planes = [1.0 / half.tan(), -half.tan()].map(|slope: f64| {
+            let n = Vec3::new(-slope, 0.0, 1.0);
+            n * (1.0 / n.length())
+        });
+        let off = |c: &CylindricalSurface, p: Point3| {
+            let q = p - c.origin();
+            ((q - c.axis() * q.dot(c.axis())).length() - c.radius()).abs()
+        };
+        for (first, second) in [(&z_axis, &tilted), (&tilted, &z_axis)] {
+            // The sampled quadratic alone never reports a fit that misses the
+            // crossings: it qualifies one through them or refuses.
+            for fit in [CylCylFit::Direct, CylCylFit::Stable] {
+                if let Some(curves) = sample_cylinder_cylinder(first, second, fit, None).unwrap() {
+                    for c in &curves {
+                        for &x in &crossings {
+                            let miss = curve_distance(&c.curve, x);
+                            assert!(
+                                miss <= CYL_CYL_FIT_TARGET,
+                                "{fit:?} misses {x:?} by {miss:e}"
+                            );
+                        }
+                    }
+                }
+            }
+            let curves = intersect_analytic_analytic(
+                AnalyticSurface::Cylinder(first),
+                AnalyticSurface::Cylinder(second),
+                32,
+            )
+            .unwrap();
+            assert_eq!(curves.len(), 2, "two ellipses");
+            let mut planes_hit = Vec::new();
+            for c in &curves {
+                let (t0, t1) = c.curve.domain();
+                let pts: Vec<Point3> = (0..=4000)
+                    .map(|i| {
+                        ParametricCurve::evaluate(
+                            &c.curve,
+                            (t1 - t0).mul_add(f64::from(i) / 4000.0, t0),
+                        )
+                    })
+                    .collect();
+                // One plane holds the whole branch.
+                let plane = planes
+                    .iter()
+                    .position(|n| {
+                        pts.iter()
+                            .all(|p| Vec3::new(p.x(), p.y(), p.z()).dot(*n).abs() < 1e-9)
+                    })
+                    .expect("each branch lies in one of the two planes");
+                planes_hit.push(plane);
+                // Both crossings lie on it.
+                for &x in &crossings {
+                    let miss = curve_distance(&c.curve, x);
+                    assert!(miss < 1e-9, "branch misses the crossing {x:?} by {miss:e}");
+                }
+                // It turns once about the crossing point, closed.
+                let turn: f64 = pts
+                    .windows(2)
+                    .map(|w| {
+                        let d = w[1].y().atan2(w[1].x()) - w[0].y().atan2(w[0].x());
+                        (d + std::f64::consts::PI).rem_euclid(TAU) - std::f64::consts::PI
+                    })
+                    .sum();
+                assert!((turn.abs() - TAU).abs() < 1e-9, "turn {turn}");
+                assert!((pts[0] - pts[4000]).length() < 1e-12);
+                let worst = pts
+                    .iter()
+                    .map(|&p| off(first, p).max(off(second, p)))
+                    .fold(0.0_f64, f64::max);
+                assert!(worst < 1e-9, "on both walls: {worst:e}");
+                // The points' parameters belong to the caller's order.
+                for ip in &c.points {
+                    let p1 = first.evaluate(ip.param1.0, ip.param1.1);
+                    let p2 = second.evaluate(ip.param2.0, ip.param2.1);
+                    assert!((p1 - ip.point).length() < 1e-9 && (p2 - ip.point).length() < 1e-9);
+                }
+            }
+            planes_hit.sort_unstable();
+            assert_eq!(planes_hit, [0, 1], "one ellipse per plane");
+        }
+    }
+
+    /// Largest distance from either wall over the curve (4000 evaluations)
+    /// and its sample points, measured as `|q − a(q·a)| − r`.
+    fn crossing_wall_error(
+        first: &CylindricalSurface,
+        second: &CylindricalSurface,
+        c: &IntersectionCurve,
+    ) -> f64 {
+        use crate::traits::ParametricCurve;
+        let off = |cyl: &CylindricalSurface, p: Point3| {
+            let q = p - cyl.origin();
+            ((q - cyl.axis() * q.dot(cyl.axis())).length() - cyl.radius()).abs()
+        };
+        let (t0, t1) = c.curve.domain();
+        (0..=4000)
+            .map(|i| {
+                ParametricCurve::evaluate(&c.curve, (t1 - t0).mul_add(f64::from(i) / 4000.0, t0))
+            })
+            .chain(c.points.iter().map(|ip| ip.point))
+            .map(|p| off(first, p).max(off(second, p)))
+            .fold(0.0_f64, f64::max)
+    }
+
+    /// Public answer for a pair near an equal-radius crossing that the
+    /// shortcut must not take: an explicit refusal, or non-empty loops that
+    /// lie on the actual section (not only on both walls) and pass through
+    /// no crossing `xs`. Never an empty success.
+    fn assert_near_crossing_refused_or_on_section(
+        first: &CylindricalSurface,
+        second: &CylindricalSurface,
+        crossings: &[Point3],
+        label: &str,
+    ) {
+        assert!(
+            equal_radius_crossing_ellipses(first, second)
+                .unwrap()
+                .is_none(),
+            "{label}: crossing shortcut"
+        );
+        match intersect_analytic_analytic(
+            AnalyticSurface::Cylinder(first),
+            AnalyticSurface::Cylinder(second),
+            32,
+        ) {
+            Err(MathError::ResourceLimitExceeded { .. }) => {}
+            Err(e) => panic!("{label}: unexpected error {e:?}"),
+            Ok(curves) => {
+                assert!(!curves.is_empty(), "{label}: empty success");
+                assert!(
+                    on_cylinder_section(first, second, &curves),
+                    "{label}: off the section"
+                );
+                for c in &curves {
+                    let worst = crossing_wall_error(first, second, c);
+                    assert!(
+                        worst <= CYL_CYL_FIT_TARGET,
+                        "{label}: off the walls {worst:e}"
+                    );
+                    let through = crossings
+                        .iter()
+                        .all(|&x| curve_distance(&c.curve, x) < 1e-9);
+                    assert!(!through, "{label}: through both crossings");
+                }
+            }
+        }
+    }
+
+    /// Radii 10000 and 10000.000009 at 10° with axes through the origin pass
+    /// a relative `1e-9` equality test, but the section is two disjoint loops:
+    /// the crossing ellipses stayed 9e-6 from the wider wall. The sampled
+    /// loops stay 1.7e-7 from both walls, yet near their closest approach,
+    /// where the walls are nearly tangent, the fit passes 4.79e-4 from the
+    /// actual section (checked against the closed-form roots in
+    /// `section_distance_matches_the_closed_form_roots`). Neither is
+    /// qualified: both orders refuse explicitly or return loops on the
+    /// section.
+    #[test]
+    fn nearly_equal_radii_never_take_the_crossing_shortcut() {
+        let tilt = 10.0_f64.to_radians();
+        let z_axis = CylindricalSurface::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            10_000.0,
+        )
+        .unwrap();
+        let tilted = CylindricalSurface::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(tilt.sin(), 0.0, tilt.cos()),
+            10_000.000_009,
+        )
+        .unwrap();
+        let crossings = [
+            Point3::new(0.0, 10_000.0, 0.0),
+            Point3::new(0.0, -10_000.0, 0.0),
+        ];
+        for (first, second) in [(&z_axis, &tilted), (&tilted, &z_axis)] {
+            assert_near_crossing_refused_or_on_section(first, second, &crossings, "1e4 at 10°");
+        }
+    }
+
+    /// The section distance used to qualify near-crossing fits agrees with
+    /// the closed form: on the 10° pair of radii 10000 and 10000.000009, the
+    /// point `wp` of the sampled loop (1.7e-7 from both walls) lies 4.787e-4
+    /// from the section, found independently by scanning the exact roots
+    /// `v(θ)` of `sin²α·v² − 2r·cosθ·sinα·cosα·v + (r − R)(r + R) −
+    /// r²cos²θ·sin²α = 0` over `θ` in steps of `1e-10`.
+    #[test]
+    fn section_distance_matches_the_closed_form_roots() {
+        let tilt = 10.0_f64.to_radians();
+        let z_axis = CylindricalSurface::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            10_000.0,
+        )
+        .unwrap();
+        let tilted = CylindricalSurface::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(tilt.sin(), 0.0, tilt.cos()),
+            10_000.000_009,
+        )
+        .unwrap();
+        let wp = Point3::new(
+            -0.410_381_654_486_029_8,
+            9_999.999_991_655_737,
+            1.070_881_813_987_737_2,
+        );
+        for (first, second) in [(&z_axis, &tilted), (&tilted, &z_axis)] {
+            let d = distance_to_cylinder_section(first, second, wp).unwrap();
+            assert!((d - 4.787e-4).abs() < 2e-6, "section distance {d:e}");
+        }
+    }
+
+    /// Radius-5 axes `z` and `(s, 0, √(1 − s²))`, `s = 1e-4`, through the
+    /// origin. Radii 5 and `5.next_up()` (one ulp apart): the sampled loops
+    /// kept 7.9e-8 from both walls but passed 1.3e-3 and more from the
+    /// section. Equal radii 5 with the tilted origin at
+    /// `(0, f64::from_bits(1), 0)`: the offset times `s` underflowed to zero
+    /// in the exact triple product, which read the skew axes as crossing.
+    /// Both orders now refuse explicitly or return loops on the section.
+    #[test]
+    fn near_crossing_one_ulp_radius_and_underflowed_skew_are_not_crossings() {
+        let s = 1e-4_f64;
+        let tilt = Vec3::new(s, 0.0, s.mul_add(-s, 1.0).sqrt());
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let crossings = [Point3::new(0.0, 5.0, 0.0), Point3::new(0.0, -5.0, 0.0)];
+        let z_axis = CylindricalSurface::new(origin, up, 5.0).unwrap();
+        let wider = CylindricalSurface::new(origin, tilt, 5.0_f64.next_up()).unwrap();
+        let denormal =
+            CylindricalSurface::new(Point3::new(0.0, f64::from_bits(1), 0.0), tilt, 5.0).unwrap();
+        assert_eq!(
+            axes_coplanarity(origin, up, denormal.origin(), tilt),
+            None,
+            "an underflowed offset stays undecided"
+        );
+        for (label, other) in [("one ulp of radius", &wider), ("denormal skew", &denormal)] {
+            for (first, second) in [(&z_axis, other), (other, &z_axis)] {
+                assert_near_crossing_refused_or_on_section(first, second, &crossings, label);
+            }
+        }
+    }
+
+    /// Radius-5 axes `z` and `(s, 0, √(1 − s²))`, `s = 1e-4`, the tilted
+    /// one offset along the common normal `y` by `g`, placed at the origin,
+    /// far along `z` (`(0, 0, 1e8)`), translated to `(0, 1e8, 0)` and to
+    /// `(3e7, 1e8, −2e7)`. A skew bound scaled by the whole origin
+    /// separation, then by the coordinates the normal sees, allowed 1.42e-6
+    /// and 7.1e-7 and returned two crossing ellipses for `g = 1e-7` (stored
+    /// as 1.04e-7 at `y = 1e8`). Decided exactly, every `g = 1e-7` pair
+    /// refuses the shortcut and the public answer is an explicit refusal or
+    /// loops on both walls, never a section through the crossings nor an
+    /// empty success; every `g = 0` control keeps both ellipses through the
+    /// crossings `p₀ ± 5·ŷ`. Both orders.
+    #[test]
+    fn crossing_skew_is_decided_exactly_at_the_origin_and_translated() {
+        let s = 1e-4_f64;
+        let tilt = Vec3::new(s, 0.0, s.mul_add(-s, 1.0).sqrt());
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        // (z-axis origin, tilted origin before the offset, crossing point)
+        let placements = [
+            (Point3::new(0.0, 0.0, 0.0), Point3::new(0.0, 0.0, 0.0)),
+            (Point3::new(0.0, 0.0, 1e8), Point3::new(0.0, 0.0, 0.0)),
+            (Point3::new(0.0, 1e8, 0.0), Point3::new(0.0, 1e8, 0.0)),
+            (Point3::new(3e7, 1e8, -2e7), Point3::new(3e7, 1e8, -2e7)),
+        ];
+        for (z_origin, tilted_origin) in placements {
+            let crossings = [5.0, -5.0].map(|y| tilted_origin + Vec3::new(0.0, y, 0.0));
+            for gap in [0.0, 1e-7] {
+                let z_axis = CylindricalSurface::new(z_origin, up, 5.0).unwrap();
+                let tilted =
+                    CylindricalSurface::new(tilted_origin + Vec3::new(0.0, gap, 0.0), tilt, 5.0)
+                        .unwrap();
+                for (first, second) in [(&z_axis, &tilted), (&tilted, &z_axis)] {
+                    let label = format!("{z_origin:?} gap {gap:e}");
+                    let shortcut = equal_radius_crossing_ellipses(first, second).unwrap();
+                    let public = intersect_analytic_analytic(
+                        AnalyticSurface::Cylinder(first),
+                        AnalyticSurface::Cylinder(second),
+                        32,
+                    );
+                    if gap > 0.0 {
+                        assert!(shortcut.is_none(), "{label}: shortcut on skew axes");
+                        match public {
+                            Err(MathError::ResourceLimitExceeded { .. }) => {}
+                            Err(e) => panic!("{label}: unexpected error {e:?}"),
+                            Ok(curves) => {
+                                assert!(!curves.is_empty(), "{label}: empty success");
+                                for c in &curves {
+                                    let worst = crossing_wall_error(first, second, c);
+                                    assert!(
+                                        worst <= CYL_CYL_FIT_TARGET,
+                                        "{label}: off the walls by {worst:e}"
+                                    );
+                                    let through = crossings
+                                        .iter()
+                                        .all(|&x| curve_distance(&c.curve, x) < 1e-9);
+                                    assert!(!through, "{label}: through both crossings");
+                                }
+                            }
+                        }
+                    } else {
+                        assert!(shortcut.is_some(), "{label}: control refused");
+                        let curves = public.unwrap();
+                        assert_eq!(curves.len(), 2, "{label}: two ellipses");
+                        for c in &curves {
+                            let worst = crossing_wall_error(first, second, c);
+                            assert!(
+                                worst <= CYL_CYL_FIT_TARGET,
+                                "{label}: off the walls by {worst:e}"
+                            );
+                            for &x in &crossings {
+                                let miss = c
+                                    .points
+                                    .iter()
+                                    .map(|ip| (ip.point - x).length())
+                                    .fold(f64::INFINITY, f64::min);
+                                assert!(miss < 1e-9, "{label}: misses {x:?} by {miss:e}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Radius-5 cylinders through one origin with axes
+    /// `(f64::from_bits(1), 0, 1)` and `(1e-4, 0, √(1 − 1e-8))`: the axes
+    /// meet at the origin, so the triple product is exactly zero, but the
+    /// subnormal direction product (checked before its zero origin
+    /// multiplier) left the predicate undecided and both orders refused. The
+    /// zero origin difference now skips its terms: both orders return the two
+    /// exact crossing ellipses through `(0, ±5, 0)`, while a nonzero
+    /// subnormal skew stays undecided.
+    #[test]
+    fn shared_origin_with_a_subnormal_direction_keeps_both_ellipses() {
+        let s = 1e-4_f64;
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let near_z = Vec3::new(f64::from_bits(1), 0.0, 1.0);
+        let tilt = Vec3::new(s, 0.0, s.mul_add(-s, 1.0).sqrt());
+        let first_axis = CylindricalSurface::new(origin, near_z, 5.0).unwrap();
+        let tilted = CylindricalSurface::new(origin, tilt, 5.0).unwrap();
+        assert_eq!(
+            axes_coplanarity(origin, first_axis.axis(), origin, tilted.axis()),
+            Some(true)
+        );
+        let skew = Point3::new(0.0, f64::from_bits(1), 0.0);
+        assert_eq!(
+            axes_coplanarity(origin, first_axis.axis(), skew, tilted.axis()),
+            None
+        );
+        let crossings = [Point3::new(0.0, 5.0, 0.0), Point3::new(0.0, -5.0, 0.0)];
+        for (first, second) in [(&first_axis, &tilted), (&tilted, &first_axis)] {
+            assert!(
+                equal_radius_crossing_ellipses(first, second)
+                    .unwrap()
+                    .is_some()
+            );
+            let curves = intersect_analytic_analytic(
+                AnalyticSurface::Cylinder(first),
+                AnalyticSurface::Cylinder(second),
+                32,
+            )
+            .unwrap();
+            assert_eq!(curves.len(), 2, "two ellipses");
+            for c in &curves {
+                let worst = crossing_wall_error(first, second, c);
+                assert!(worst <= CYL_CYL_FIT_TARGET, "off the walls by {worst:e}");
+                for &x in &crossings {
+                    let miss = c
+                        .points
+                        .iter()
+                        .map(|ip| (ip.point - x).length())
+                        .fold(f64::INFINITY, f64::min);
+                    assert!(miss < 1e-9, "misses {x:?} by {miss:e}");
+                    let miss = curve_distance(&c.curve, x);
+                    assert!(miss < 1e-9, "curve misses {x:?} by {miss:e}");
+                }
+                for ip in &c.points {
+                    let p1 = first.evaluate(ip.param1.0, ip.param1.1);
+                    let p2 = second.evaluate(ip.param2.0, ip.param2.1);
+                    assert!((p1 - ip.point).length() < 1e-9 && (p2 - ip.point).length() < 1e-9);
+                }
+            }
+        }
+    }
+
+    /// [`axes_coplanarity`], which must decide.
+    fn decided_coplanar(o1: Point3, a1: Vec3, o2: Point3, a2: Vec3) -> bool {
+        axes_coplanarity(o1, a1, o2, a2).expect("decided")
+    }
+
+    /// The coplanarity predicate is exact: one ulp of offset at `1e8` is
+    /// skew, a triple product whose naive evaluation cancels to zero still
+    /// reports skew, and lines in one stored plane report coplanar.
+    #[test]
+    fn axes_coplanarity_is_exact() {
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let o = Point3::new(0.0, 1e8, 0.0);
+        assert!(decided_coplanar(o, z, o, x));
+        // One ulp of `1e8` along the common normal.
+        let ulp = 1e8_f64.next_up() - 1e8;
+        let skew = Point3::new(0.0, 1e8 + ulp, 0.0);
+        assert!(!decided_coplanar(o, z, skew, x));
+        assert!(!decided_coplanar(skew, x, o, z));
+        // Lines along `x` through `(0, 1e8, 0)` and along `(0, 1, −1)`
+        // through `(0, 1e-9, 1e8)` miss by `1e-9 / √2`. The triple product
+        // is `δ_y + δ_z`; `δ_y = 1e-9 − 1e8` rounds to `−1e8`, so the naive
+        // evaluation cancels to zero. The subtraction error keeps it skew.
+        let (o1, o2) = (Point3::new(0.0, 1e8, 0.0), Point3::new(0.0, 1e-9, 1e8));
+        let (u, v) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, -1.0));
+        let naive = o2 - o1;
+        let naive = Vec3::new(naive.x(), naive.y(), naive.z()).dot(u.cross(v));
+        assert!(naive.abs() <= 0.0, "naive triple product {naive:e}");
+        assert!(!decided_coplanar(o1, u, o2, v));
+        assert!(!decided_coplanar(o2, v, o1, u));
+        // Oblique lines in the plane `y = 1e8` are coplanar; one ulp off it
+        // they are not.
+        let (u, v) = (Vec3::new(0.1, 0.0, 0.3), Vec3::new(0.7, 0.0, 0.2));
+        assert!(decided_coplanar(o, u, o + Vec3::new(5.0, 0.0, -3.0), v));
+        assert!(!decided_coplanar(o, u, skew, v));
+    }
+
+    /// Equal-radius axes `1e-9` apart in the skew direction at radius 5,
+    /// inside the old `1e-9·r` gate, do not meet: the crossing shortcut is
+    /// limited to axes meeting to rounding of the pair's scale.
+    #[test]
+    fn skew_equal_radius_axes_never_take_the_crossing_shortcut() {
+        let tilt = 10.0_f64.to_radians();
+        let z_axis =
+            CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 5.0)
+                .unwrap();
+        let skew = CylindricalSurface::new(
+            Point3::new(0.0, 1e-9, 0.0),
+            Vec3::new(tilt.sin(), 0.0, tilt.cos()),
+            5.0,
+        )
+        .unwrap();
+        for (first, second) in [(&z_axis, &skew), (&skew, &z_axis)] {
+            assert!(
+                equal_radius_crossing_ellipses(first, second)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    /// Radius-5 axes `z` and `(s, 0, √(1 − s²))`, `s = 1.01e-6`, with origins
+    /// one unit along each axis from their crossing at the origin. The
+    /// semi-major `r / √(1 − (m̂·a₁)²)` cancelled to 1.29e-3 off the walls;
+    /// read as `r / |m̂ × a|` the ellipses stay on both walls and through the
+    /// crossings `(0, ±5, 0)`, in both orders.
+    #[test]
+    fn equal_radius_crossing_at_a_tiny_angle_stays_on_both_walls() {
+        let s = 1.01e-6_f64;
+        let tilt = Vec3::new(s, 0.0, s.mul_add(-s, 1.0).sqrt());
+        let z_axis =
+            CylindricalSurface::new(Point3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 0.0, 1.0), 5.0)
+                .unwrap();
+        let tilted = CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0) + tilt, tilt, 5.0).unwrap();
+        let crossings = [Point3::new(0.0, 5.0, 0.0), Point3::new(0.0, -5.0, 0.0)];
+        for (first, second) in [(&z_axis, &tilted), (&tilted, &z_axis)] {
+            let curves = equal_radius_crossing_ellipses(first, second)
+                .unwrap()
+                .expect("true crossing");
+            assert_eq!(curves.len(), 2);
+            for c in &curves {
+                let worst = crossing_wall_error(first, second, c);
+                assert!(worst <= CYL_CYL_FIT_TARGET, "off the walls by {worst:e}");
+                for &x in &crossings {
+                    let miss = c
+                        .points
+                        .iter()
+                        .map(|ip| (ip.point - x).length())
+                        .fold(f64::INFINITY, f64::min);
+                    assert!(miss < 1e-9, "misses the crossing {x:?} by {miss:e}");
+                }
+            }
+            let public = intersect_analytic_analytic(
+                AnalyticSurface::Cylinder(first),
+                AnalyticSurface::Cylinder(second),
+                32,
+            )
+            .unwrap();
+            assert_eq!(public.len(), 2);
+        }
+    }
+
+    /// Radius-5 axes `z` through `(0, 0, 1e8)` and `(s, 0, √(1 − s²))`,
+    /// `s = 1e-4`, through the origin cross at the origin, so the crossings
+    /// are `(0, ±5, 0)`. The `1 − (a₁·a₂)²` line parameter put them at
+    /// `z ≈ 2.98` with `z` first; anchored on the nearer origin with
+    /// cross-product parameters, both orders hit them.
+    #[test]
+    fn equal_radius_crossing_far_from_one_origin_keeps_the_crossings() {
+        let s = 1e-4_f64;
+        let z_axis =
+            CylindricalSurface::new(Point3::new(0.0, 0.0, 1e8), Vec3::new(0.0, 0.0, 1.0), 5.0)
+                .unwrap();
+        let tilted = CylindricalSurface::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(s, 0.0, s.mul_add(-s, 1.0).sqrt()),
+            5.0,
+        )
+        .unwrap();
+        let crossings = [Point3::new(0.0, 5.0, 0.0), Point3::new(0.0, -5.0, 0.0)];
+        for (first, second) in [(&z_axis, &tilted), (&tilted, &z_axis)] {
+            let curves = intersect_analytic_analytic(
+                AnalyticSurface::Cylinder(first),
+                AnalyticSurface::Cylinder(second),
+                32,
+            )
+            .unwrap();
+            assert_eq!(curves.len(), 2);
+            for c in &curves {
+                let worst = crossing_wall_error(first, second, c);
+                assert!(worst <= CYL_CYL_FIT_TARGET, "off the walls by {worst:e}");
+                for &x in &crossings {
+                    let miss = c
+                        .points
+                        .iter()
+                        .map(|ip| (ip.point - x).length())
+                        .fold(f64::INFINITY, f64::min);
+                    assert!(miss < 1e-9, "misses the crossing {x:?} by {miss:e}");
+                    let miss = curve_distance(&c.curve, x);
+                    assert!(miss < 1e-9, "curve misses the crossing {x:?} by {miss:e}");
+                }
+            }
+        }
+    }
+
+    /// A radius-3 drill along `z` at `(35, 10)` touches the cylinder of an R4
+    /// fillet (axis along `y` through `x = 36, z = 6`) at `(32, 10, 6)`,
+    /// where the walls are tangent and the two root branches meet. A single
+    /// fit rounds that corner: the direct form's section passes 2.2e-3 from
+    /// the touch point while staying on both walls, the reading the tangent
+    /// hole cuts are qualified with (a section through the touch is a
+    /// pinched face the builder does not yet carry). The stable form, which
+    /// only answers pairs the direct form refuses, never qualifies such a
+    /// section in either order.
+    #[test]
+    fn the_stable_form_refuses_a_meeting_of_the_branches() {
+        let drill = CylindricalSurface::new(
+            Point3::new(35.0, 10.0, -10.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            3.0,
+        )
+        .unwrap();
+        let fillet =
+            CylindricalSurface::new(Point3::new(36.0, 0.0, 6.0), Vec3::new(0.0, 1.0, 0.0), 4.0)
+                .unwrap();
+        for (first, second) in [(&drill, &fillet), (&fillet, &drill)] {
+            assert!(
+                sample_cylinder_cylinder(first, second, CylCylFit::Stable, None)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn far_loops_of_nearly_parallel_cylinders_are_both_found() {
+        use crate::traits::ParametricCurve;
+        let sine = 1e-4_f64;
+        let narrow =
+            CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 1.0)
+                .unwrap();
+        let wide = CylindricalSurface::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(sine, 0.0, sine.mul_add(-sine, 1.0).sqrt()),
+            20.0,
+        )
+        .unwrap();
+        let off = |c: &CylindricalSurface, p: Point3| {
+            let q = p - c.origin();
+            ((q - c.axis() * q.dot(c.axis())).length() - c.radius()).abs()
+        };
+        let check =
+            |curves: &[IntersectionCurve], a: &CylindricalSurface, b: &CylindricalSurface| {
+                assert_eq!(curves.len(), 2, "two loops");
+                let mut heights = Vec::new();
+                for c in curves {
+                    let (t0, t1) = c.curve.domain();
+                    let pts: Vec<Point3> = (0..=8000)
+                        .map(|i| {
+                            ParametricCurve::evaluate(
+                                &c.curve,
+                                (t1 - t0).mul_add(f64::from(i) / 8000.0, t0),
+                            )
+                        })
+                        .collect();
+                    let worst = pts
+                        .iter()
+                        .map(|&p| off(a, p).max(off(b, p)))
+                        .fold(0.0_f64, f64::max);
+                    assert!(worst <= CYL_CYL_FIT_TARGET, "loop strays {worst:e}");
+                    assert!(
+                        (pts[0] - pts[8000]).length() < 1e-9,
+                        "the loop closes: {:?} {:?}",
+                        pts[0],
+                        pts[8000]
+                    );
+                    // Complete: the loop winds once around the narrow axis.
+                    let winding: f64 = pts
+                        .windows(2)
+                        .map(|w| {
+                            let d = w[1].y().atan2(w[1].x()) - w[0].y().atan2(w[0].x());
+                            (d + std::f64::consts::PI).rem_euclid(TAU) - std::f64::consts::PI
+                        })
+                        .sum();
+                    assert!((winding.abs() - TAU).abs() < 1e-6, "winding {winding}");
+                    let z_mid = pts.iter().map(|p| p.z()).sum::<f64>() / pts.len() as f64;
+                    heights.push(z_mid);
+                }
+                heights.sort_by(f64::total_cmp);
+                assert!(
+                    heights[0] < -1.9e5 && heights[1] > 1.9e5,
+                    "one loop near each end: {heights:?}"
+                );
+            };
+        for (first, second) in [(&narrow, &wide), (&wide, &narrow)] {
+            // The direct form refuses the pair; the stable form qualifies it
+            // in either sampling order.
+            assert!(
+                algebraic_cylinder_cylinder(first, second)
+                    .unwrap()
+                    .is_none()
+            );
+            let sampled = sample_cylinder_cylinder(first, second, CylCylFit::Stable, None)
+                .unwrap()
+                .expect("each sampling order qualifies the section");
+            check(&sampled, first, second);
+            let curves = intersect_analytic_analytic(
+                AnalyticSurface::Cylinder(first),
+                AnalyticSurface::Cylinder(second),
+                32,
+            )
+            .unwrap();
+            check(&curves, first, second);
+        }
+    }
+
     // ── Coaxial exact ring routes (issue #260) ───────────────────────────
 
     /// Collect (radius, z) of every exact ring in a result.
@@ -6625,6 +10662,69 @@ mod tests {
         )
         .unwrap();
         assert!(exact_torus_cone(&torus, &cone_off).unwrap().is_none());
+    }
+
+    #[test]
+    fn cone_sphere_apex_requires_a_one_sided_band_and_outgoing_rulings() {
+        let apex = Point3::new(1.0, 2.0, 3.0);
+        let cone = ConicalSurface::new(apex, Vec3::new(1.0, 2.0, 3.0), 1.0).unwrap();
+        // An oblique contact normal, with squared distance 3² + 4² = 5².
+        let sphere = SphericalSurface::new(Point3::new(1.0, -1.0, -1.0), 5.0).unwrap();
+        let wall = AnalyticSurface::Cone(&cone);
+        let ball = AnalyticSurface::Sphere(&sphere);
+        let band = Some((0.0, 12.0));
+        for (a, b, va, vb) in [(wall, ball, band, None), (ball, wall, None, band)] {
+            assert!(
+                intersect_analytic_analytic_bounded(a, b, 32, va, vb)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        // Negative v includes the other nappe, which cuts the sphere.
+        for range in [None, Some((-12.0, 0.0)), Some((-12.0, 12.0))] {
+            assert!(
+                algebraic_cone_sphere(&cone, &sphere, range)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        // Turn the sphere towards the cone. The apex is still on the
+        // sphere and the second root now gives an ordinary section ring.
+        let axis = Vec3::new(0.0, 0.0, 1.0);
+        let cone = ConicalSurface::new(apex, axis, std::f64::consts::FRAC_PI_4).unwrap();
+        let sphere = SphericalSurface::new(apex + axis * 2.0, 2.0).unwrap();
+        let rings = algebraic_cone_sphere(&cone, &sphere, band)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rings.len(), 1);
+        for p in &rings[0].points {
+            assert!((p.point.z() - 5.0).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn cone_sphere_apex_exit_beyond_trim_is_not_a_crossing() {
+        let cone = ConicalSurface::new(
+            Point3::new(0., 0., 0.),
+            Vec3::new(0., 0., 1.),
+            std::f64::consts::FRAC_PI_4,
+        )
+        .unwrap();
+        let sphere = SphericalSurface::new(Point3::new(0., 0., f64::EPSILON - 1.), 1.).unwrap();
+        let wall = AnalyticSurface::Cone(&cone);
+        let ball = AnalyticSurface::Sphere(&sphere);
+        // Along every ruling the exit is just under sqrt(2) eps.
+        for (hi, clear) in [(f64::EPSILON / 8., true), (f64::EPSILON * 2., false)] {
+            let band = Some((0., hi));
+            for (a, b, va, vb) in [(wall, ball, band, None), (ball, wall, None, band)] {
+                let result = intersect_analytic_analytic_bounded(a, b, 32, va, vb);
+                if clear {
+                    assert!(result.unwrap().is_empty());
+                } else {
+                    assert!(matches!(result, Err(MathError::ConvergenceFailure { .. })));
+                }
+            }
+        }
     }
 
     #[test]

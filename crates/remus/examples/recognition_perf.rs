@@ -8,7 +8,7 @@
 //! byte-identical output against a baseline build.
 //!
 //! Run with
-//! `cargo run --profile profiling -p remus --example recognition_perf -- [step] [deflection]`.
+//! `cargo run --profile profiling -p remus-kernel --example recognition_perf -- [step] [deflection]`.
 //!
 //! Environment:
 //! - `RECOG_PERF_RUNS` — timed repetitions per call (default 5).

@@ -1510,11 +1510,21 @@ export class RemusKernel {
     /**
      * Classify a point using robust dual-method (winding + ray casting).
      *
+     * Uses analytic ray casting within 0.2 of the mesh (twice its deflection)
+     * and whenever the mesh winding number is ambiguous. Within 2e-12 of
+     * the solid a ray can skip its first crossing. Use nearby trimmed
+     * analytic faces when their sides agree. Otherwise keep the winding
+     * decision. The boundary test uses the caller's tolerance.
+     *
      * Returns "inside", "outside", or "boundary".
      */
     classifyPointRobust(solid: number, x: number, y: number, z: number, tolerance: number): string;
     /**
      * Classify a point relative to a solid using generalized winding numbers.
+     *
+     * Uses a mesh with deflection 0.1. Near curved walls the mesh can
+     * disagree with the solid. Use `classifyPoint` or `classifyPointRobust`
+     * for points close to the boundary.
      *
      * Returns "inside", "outside", or "boundary".
      */
@@ -1810,6 +1820,24 @@ export class RemusKernel {
      */
     defeatureJournaled(solid: number, faces: Uint32Array): string;
     /**
+     * Delete `faces` of `solid` and close the gap from the faces around
+     * them, with face, edge and vertex history.
+     *
+     * `options_json` may be omitted, `null` or `{}` (no option is defined
+     * yet; unknown keys are refused). Returns JSON `{ solid, op, route,
+     * witness: { kind, reason? } }`, `route` one of `closure`,
+     * `blend_cluster`, `remove_blends`, `defeature`, and the witness kind
+     * `agreed`, `declined` or `not_run`. Refusals carry `kernelCode`
+     * `delete_faces:*` and roll back topology and journal. Batch
+     * arguments: `solid`, `faces`, optional `options` object.
+     *
+     * # Errors
+     *
+     * Throws `"<code>: <message>"` for malformed options, stale handles or
+     * a refused delete; the session is left as it was.
+     */
+    deleteFaces(solid: number, faces: Uint32Array, options_json?: string | null): string;
+    /**
      * Retire a solid handle and its unshared topology subtree.
      *
      * The handle becomes permanently invalid. This does not compact the
@@ -1998,6 +2026,25 @@ export class RemusKernel {
      */
     edgeToFaceMap(solid: number): string;
     /**
+     * Edit the feature a face of `solid` belongs to, journaled.
+     *
+     * `spec_json` is `{ face, expect: { kind, parameters? }, edit }` with
+     * `edit` one of `{ kind: "delete" }`, `{ kind: "set_parameter",
+     * parameter, stage?, value }`, `{ kind: "move" | "copy", translation:
+     * [x, y, z] }` or `{ kind: "pattern", translations: [[x, y, z], ...] }`.
+     * `expect` is what `featureAt` returned as `expect`; a reading that no
+     * longer matches refuses (`feature:stale`). Returns JSON `{ solid, op,
+     * route, deleteRoute?, quality }`. Refusals carry `kernelCode`
+     * `feature:*` (or the route's own) and roll back topology and journal.
+     * Batch arguments: `solid`, `face`, `expect`, `edit`.
+     *
+     * # Errors
+     *
+     * Throws `"<code>: <message>"` for a malformed spec, stale handles or
+     * a refused edit; the session is left as it was.
+     */
+    editFeature(solid: number, spec_json: string): string;
+    /**
      * Evaluate a point on an edge curve at parameter `t`.
      *
      * Returns `[x, y, z]`.
@@ -2167,6 +2214,25 @@ export class RemusKernel {
      * Returns an array of wire handles.
      */
     faceWires(face: number): Uint32Array;
+    /**
+     * Read the feature `face` of `solid` belongs to (read-only).
+     *
+     * Returns JSON `{ kind, seed, faces, parameters, editableParameters,
+     * deletable, notDeletableReason?, quality, volume, detail, expect }`.
+     * `kind` is one of `fillet`, `chamfer`, `through_hole`, `blind_hole`,
+     * `counterbore`, `countersink`, `boss`, `pocket`, `through_slot`, `pad`
+     * or `faces`. Each parameter is `{ name, stage?, value, editable,
+     * reason? }`; `quality` is `{ kind: "exact" }` or `{ kind:
+     * "approximate", maxDeviation, tier, sources }`; `expect` is the
+     * expectation `editFeature` takes for this reading. Batch arguments:
+     * `solid`, `face`.
+     *
+     * # Errors
+     *
+     * Throws `"<code>: <message>"` for a stale handle, a face of another
+     * solid (`feature:foreign_face`) or a reading that fails.
+     */
+    featureAt(solid: number, face: number): string;
     /**
      * Fill a 4-sided boundary with a Coons patch surface.
      *
@@ -3851,8 +3917,10 @@ export class RemusKernel {
      * Move a supported face selection through exact neighbor re-limitation.
      *
      * The qualified domain includes coherent planar groups, holed planar
-     * supports with incident analytic fillet bands, and inward coaxial bore
-     * walls. Returns a new solid handle (`u32`).
+     * supports with incident analytic fillet bands, bore walls and full-turn
+     * boss walls (moved radially along their outward normal), and one planar
+     * face moved until it is flush with the face it reaches, which then
+     * become one. Returns a new solid handle (`u32`).
      *
      * # Errors
      *
@@ -3893,7 +3961,7 @@ export class RemusKernel {
     /**
      * Move faces with construction history.
      *
-     * Planar re-limitation and coaxial bore moves include edge and vertex
+     * Planar re-limitation and coaxial bore and boss moves include edge and vertex
      * history. Blend moves retain copy-derived history or a complete, unique
      * boundary correspondence anchored on construction face identities.
      * Ambiguous reconstructed boundaries retain faces-only history.
@@ -4343,7 +4411,8 @@ export class RemusKernel {
      * Viewed along `dir` (orthographic) through `origin`, with in-plane x-axis
      * `x_axis`. Returns a JSON string `{"visible": [[x,y,…]], "hidden": [[…]]}`
      * — flat 2D polylines in view coordinates. `hidden_lines = false` drops the
-     * hidden set. Occlusion is an exact point-in-solid test.
+     * hidden set. Visibility is sampled along the edges using solid and
+     * cylindrical-wall occlusion tests.
      *
      * # Errors
      *
@@ -4650,6 +4719,49 @@ export class RemusKernel {
      * qualified history; other profiles and partial turns refuse atomically.
      */
     revolveJournaled(face: number, origin_x: number, origin_y: number, origin_z: number, axis_x: number, axis_y: number, axis_z: number, angle_degrees: number): string;
+    /**
+     * `revolve` with options, as a JSON object; every key is optional and
+     * an unknown key or value is refused (an older kernel never ignores an
+     * option it cannot build):
+     *
+     * - `axisCorners`: what a turn of less than 360 degrees makes of a
+     *   profile corner on the axis. `"perRing"` (default) is what `revolve`
+     *   builds: one vertex per ring, joined by arcs of no length, with
+     *   bands of no area along a profile edge on the axis. `"shared"` keeps
+     *   each such corner one vertex, and each edge along the axis one edge
+     *   that the two end caps share. The solid is the same; its faces,
+     *   edges and vertices are not, so a caller that finds them again by
+     *   what they measure keeps one choice for the life of a feature. With
+     *   `"shared"` a conical wall whose profile edge starts on the axis also
+     *   faces out; `"perRing"` can leave it turned inside out, as `revolve`
+     *   does, and the solid then measures wrong.
+     *
+     * Returns a solid handle (`u32`).
+     *
+     * # Errors
+     *
+     * As `revolve`; an options text that is not a JSON object, or that gives
+     * a key twice. The message starts with the code `executeBatchV2` gives
+     * (its `kernelCode` where it has one), as `invalid_argument: `. The
+     * session is left unchanged.
+     */
+    revolveWithOptions(face: number, ox: number, oy: number, oz: number, dx: number, dy: number, dz: number, angle_degrees: number, options: string): number;
+    /**
+     * Rotate a solid (in place) by `degrees` about the line through
+     * `(pivotX, pivotY, pivotZ)` along `(axisX, axisY, axisZ)`, by the
+     * right-hand rule.
+     *
+     * The kernel builds the rotation, so it is exact: every analytic face
+     * keeps its exact carrier, and quarter turns about a coordinate axis are
+     * exact bit for bit. Prefer this to `transformSolid` with a hand-written
+     * matrix, whose rounded `cos`/`sin` reads as a slight stretch.
+     *
+     * # Errors
+     *
+     * Returns an error if the solid handle is invalid, the axis has zero
+     * length, or any value is not finite.
+     */
+    rotateSolid(solid: number, axis_x: number, axis_y: number, axis_z: number, degrees: number, pivot_x: number, pivot_y: number, pivot_z: number): void;
     /**
      * Run a custom sequence of healing operators on a solid.
      *
@@ -5408,6 +5520,15 @@ export class RemusKernel {
      * have 16 elements, or the matrix is singular.
      */
     transformWire(wire: number, matrix: Float64Array): void;
+    /**
+     * Move a solid (in place) by `(dx, dy, dz)`.
+     *
+     * # Errors
+     *
+     * Returns an error if the solid handle is invalid or an offset is not
+     * finite.
+     */
+    translateSolid(solid: number, dx: number, dy: number, dz: number): void;
     /**
      * Trim one planar sheet by one oriented side of another planar sheet.
      */

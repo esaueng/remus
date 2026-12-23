@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Recognize NURBS surfaces as elementary analytic forms.
 //!
 //! Ported from `remus-heal/analysis/canonical.rs` but expressed entirely
@@ -82,7 +83,21 @@ pub fn recognize_surface(surface: &NurbsSurface, tolerance: f64) -> RecognizedSu
     if let Some((normal, d)) = try_recognize_plane(surface, tolerance) {
         return RecognizedSurface::Plane { normal, d };
     }
-    if let Some((origin, axis, radius)) = try_recognize_cylinder(surface, tolerance) {
+    // The cylinder and cone fits read the axis along `v`, the direction a
+    // revolved or extruded surface's generator usually runs. A surface whose
+    // generator runs along `u` (an exact rational half cylinder of degree
+    // `(1, 2)`, its arc along `v`) is the same point set with its parameters
+    // exchanged, so each fit runs once more on the exchanged surface. The
+    // recognized carriers are point sets, independent of the parameters.
+    let exchanged = std::cell::OnceCell::new();
+    let exchanged = || {
+        exchanged
+            .get_or_init(|| exchange_parameters(surface))
+            .as_ref()
+    };
+    if let Some((origin, axis, radius)) = try_recognize_cylinder(surface, tolerance)
+        .or_else(|| exchanged().and_then(|swapped| try_recognize_cylinder(swapped, tolerance)))
+    {
         return RecognizedSurface::Cylinder {
             origin,
             axis,
@@ -92,7 +107,9 @@ pub fn recognize_surface(surface: &NurbsSurface, tolerance: f64) -> RecognizedSu
     if let Some((center, radius)) = try_recognize_sphere(surface, tolerance) {
         return RecognizedSurface::Sphere { center, radius };
     }
-    if let Some((apex, axis, half_angle)) = try_recognize_cone(surface, tolerance) {
+    if let Some((apex, axis, half_angle)) = try_recognize_cone(surface, tolerance)
+        .or_else(|| exchanged().and_then(|swapped| try_recognize_cone(swapped, tolerance)))
+    {
         return RecognizedSurface::Cone {
             apex,
             axis,
@@ -110,6 +127,31 @@ pub fn recognize_surface(surface: &NurbsSurface, tolerance: f64) -> RecognizedSu
         };
     }
     RecognizedSurface::NotRecognized
+}
+
+/// The same surface with its `u` and `v` parameters exchanged: the control
+/// net and weights transposed, the degrees and knot vectors swapped. `None`
+/// only when the transposed data does not build (it always should).
+fn exchange_parameters(surface: &NurbsSurface) -> Option<NurbsSurface> {
+    let points = surface.control_points();
+    let weights = surface.weights();
+    let rows = points.len();
+    let columns = points.first()?.len();
+    let transposed_points: Vec<Vec<Point3>> = (0..columns)
+        .map(|j| (0..rows).map(|i| points[i][j]).collect())
+        .collect();
+    let transposed_weights: Vec<Vec<f64>> = (0..columns)
+        .map(|j| (0..rows).map(|i| weights[i][j]).collect())
+        .collect();
+    NurbsSurface::new(
+        surface.degree_v(),
+        surface.degree_u(),
+        surface.knots_v().to_vec(),
+        surface.knots_u().to_vec(),
+        transposed_points,
+        transposed_weights,
+    )
+    .ok()
 }
 
 // ── Plane recognition ─────────────────────────────────────────────────────────
@@ -979,6 +1021,56 @@ mod tests {
                 assert!((radius - 3.0).abs() < 0.01, "radius {radius} != 3.0");
             }
             other => panic!("expected Cylinder, got {other:?}"),
+        }
+    }
+
+    /// A cylinder and a cone whose generators run along `u` (the rational
+    /// half cylinder in `complex_rational_half_cylinder.step` is one) read
+    /// as the carriers they are with their parameters exchanged, at `1e-9`,
+    /// tilted and away from the origin.
+    #[test]
+    fn carriers_with_their_generator_along_u_are_recognized() {
+        let axis = Vec3::new(0.3, -0.4, 0.866).normalize().unwrap();
+        let base = Point3::new(12.0, -7.0, 3.5);
+        let cyl = CylindricalSurface::new(base, axis, 2.5).unwrap();
+        let along_v = cylinder_to_nurbs(&cyl, (-1.0, 4.0)).unwrap();
+        let along_u = exchange_parameters(&along_v).unwrap();
+        assert!(
+            try_recognize_cylinder(&along_u, 1e-9).is_none(),
+            "the plain fit reads the axis along v"
+        );
+        match recognize_surface(&along_u, 1e-9) {
+            RecognizedSurface::Cylinder {
+                origin,
+                axis: found,
+                radius,
+            } => {
+                assert!((radius - 2.5).abs() < 1e-9, "radius {radius}");
+                assert!(found.dot(axis).abs() > 1.0 - 1e-12, "axis {found:?}");
+                let offset = origin - base;
+                let off_axis = offset - found * found.dot(offset);
+                assert!(off_axis.length() < 1e-9, "origin {origin:?} off the axis");
+            }
+            other => panic!("expected Cylinder, got {other:?}"),
+        }
+
+        let half_angle = 0.4;
+        let cone = ConicalSurface::new(base, axis, half_angle).unwrap();
+        let along_u = exchange_parameters(&cone_to_nurbs(&cone, (1.0, 4.0)).unwrap()).unwrap();
+        match recognize_surface(&along_u, 1e-9) {
+            RecognizedSurface::Cone {
+                apex,
+                axis: found,
+                half_angle: found_angle,
+            } => {
+                assert!((apex - base).length() < 1e-8, "apex {apex:?}");
+                assert!(found.dot(axis).abs() > 1.0 - 1e-12, "axis {found:?}");
+                assert!(
+                    (found_angle - half_angle).abs() < 1e-9,
+                    "angle {found_angle}"
+                );
+            }
+            other => panic!("expected Cone, got {other:?}"),
         }
     }
 

@@ -68,7 +68,7 @@ fn legacy_exclusion_loop(
         while let Some((a, b)) = pending.pop() {
             work += 1;
             *nodes += 1; // test-only: count the chords examined
-            if work > 32768 {
+            if work > EXCLUSION_WORK_LIMIT {
                 return None;
             }
             let (pa, pb) = (at(a), at(b));

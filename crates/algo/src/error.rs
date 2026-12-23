@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Error types for the algo crate.
 
 /// Errors from GFA algorithm operations.
@@ -121,6 +122,20 @@ pub enum AlgoError {
         /// Actionable explanation naming the operand or region involved.
         reason: String,
     },
+}
+
+/// The message of the [`AlgoError::AssemblyFailed`] a boolean returns when
+/// its face classification kept no face of either operand.
+pub const NO_FACES_SELECTED: &str = "no faces selected";
+
+impl AlgoError {
+    /// Whether this is the assembly failure of a boolean whose face
+    /// classification kept no face of either operand: the engine's reading
+    /// is an empty result, which it leaves to its caller to confirm.
+    #[must_use]
+    pub fn is_empty_selection(&self) -> bool {
+        matches!(self, Self::AssemblyFailed(message) if message == NO_FACES_SELECTED)
+    }
 }
 
 /// Why an N-ary region fuse was refused. Each cause has a stable

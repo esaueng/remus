@@ -1,5 +1,6 @@
 //! Analytic shared-boundary topology at the instant a shoulder reaches its rim.
 
+use remus_math::compact_sort::CollectBTreeSet;
 use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
 
@@ -243,8 +244,8 @@ fn rebuild(
         .into_iter()
         .flat_map(|e| adjacency.faces_for_edge(e).iter().copied())
         .filter(|&f| f != cap)
-        .collect();
-    if rims.iter().copied().collect::<BTreeSet<_>>() != cap_neighbors
+        .collect_btree_set();
+    if rims.iter().copied().collect_btree_set() != cap_neighbors
         || rims.len() != cap_neighbors.len()
         || !topo.solid(solid)?.inner_shells().is_empty()
         || [cap, boss, shoulder]

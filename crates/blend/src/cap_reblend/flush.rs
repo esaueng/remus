@@ -13,6 +13,7 @@
 //! edge round where that edge round's axis is nearest the seam axis. Every
 //! carrier and every new contact is exact.
 
+use remus_math::compact_sort::CollectBTreeSet;
 use std::collections::BTreeSet;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
@@ -118,12 +119,12 @@ fn rebuild(
             .into_iter()
             .flat_map(|e| adjacency.faces_for_edge(e).iter().copied())
             .filter(|&f| f != face)
-            .collect())
+            .collect_btree_set())
     };
     // The rim band proper: a convex round of the cap's radius on a coaxial
     // boss wall. A joined cap's group also holds the bands that carried its
     // rim over the shoulder; they go with the shoulder.
-    let group: BTreeSet<FaceId> = rims.iter().copied().collect();
+    let group: BTreeSet<FaceId> = rims.iter().copied().collect_btree_set();
     let mut bands: Vec<(FaceId, FaceId, Point3, f64)> = Vec::new();
     for &candidate in rims {
         let data = topo.face(candidate)?;
@@ -459,7 +460,7 @@ fn rebuild(
             (outline, corner.edge_high),
             (section, corner_upper),
         ];
-        let wire = oriented_loop(topo, &loop_edges, |p| {
+        let wire = oriented_loop(topo, &loop_edges, &|p| {
             let radial = plan(p - corner.seam_axis);
             let centre = corner.seam_axis
                 + radial.normalize().unwrap_or(corner.toward_edge) * outline_radius;
@@ -498,7 +499,7 @@ fn rebuild(
             (rim_high, end_upper),
             (*start_section, start_upper),
         ],
-        |p| {
+        &|p| {
             let radial = plan(p - low_center);
             let centre =
                 low_center + radial.normalize().unwrap_or(reference) * (boss_radius - radius);
@@ -519,7 +520,7 @@ fn rebuild(
     let doomed: BTreeSet<_> = [cap, shoulder, first_corner.mitre, second_corner.mitre]
         .into_iter()
         .chain(rims.iter().copied())
-        .collect();
+        .collect_btree_set();
     let old_wall = topo.wire(topo.face(wall)?.outer_wire())?.edges().to_vec();
     let kept: Vec<_> = old_wall
         .iter()
@@ -770,7 +771,7 @@ fn edge_point(topo: &Topology, edge: EdgeId, at: f64) -> Result<Point3, BlendErr
 fn oriented_loop(
     topo: &mut Topology,
     edges: &[(EdgeId, VertexId); 4],
-    outward: impl Fn(Point3) -> Vec3,
+    outward: &dyn Fn(Point3) -> Vec3,
 ) -> Result<remus_topology::wire::WireId, BlendError> {
     let mut oriented = Vec::with_capacity(edges.len());
     for &(edge, leaving) in edges {
@@ -865,7 +866,7 @@ mod tests {
                 (rim_high, b_lip),
                 (a_section, a_lip),
             ],
-            |p| {
+            &|p| {
                 let radial = p - low;
                 let radial = radial - axis * radial.dot(axis);
                 let centre = low + radial.normalize().unwrap() * 4.0;

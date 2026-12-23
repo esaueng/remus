@@ -18,11 +18,17 @@ fn bundle(seed: u64, case: usize) -> (CaseRow, PathBuf) {
     bundle_in(seed, case, "replay")
 }
 
-/// Each test writes its own directory: tests in one binary run in parallel.
+/// Each test writes its own directory: tests in one binary run in parallel,
+/// and CI builds this file both on its own and into a `ci_harness_<n>` binary,
+/// which can run at the same time.
+fn scratch(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("edit-qualify-{}-{name}", env!("CARGO_CRATE_NAME")))
+}
+
 fn bundle_in(seed: u64, case: usize, tag: &str) -> (CaseRow, PathBuf) {
     let row = evaluate(&generate(seed, case), Some(seed), Some(case));
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("edit-qualify-{tag}-{seed}-{case}"));
+    let dir = scratch(&format!("{tag}-{seed}-{case}"));
     let _ = std::fs::remove_dir_all(&dir);
     emit(&row, &dir).unwrap();
     (row, dir)
@@ -112,7 +118,7 @@ fn skeletons_assert_the_failure() {
     let comparison = row.comparison.as_mut().unwrap();
     comparison.surface_witnesses_twin = vec![[1.5, 2.5, 3.5, 0.0045]];
     comparison.surface_witnesses_edit = vec![[4.5, 5.5, 6.5, 0.002]];
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("edit-qualify-skeleton-wrong");
+    let dir = scratch("skeleton-wrong");
     let _ = std::fs::remove_dir_all(&dir);
     emit(&row, &dir).unwrap();
     let test = std::fs::read_to_string(dir.join("repro_test.rs")).unwrap();
@@ -167,8 +173,7 @@ fn a_wrong_skeleton_accepts_a_limit_only_when_the_topology_changes() {
         (None, "unknown"),
     ] {
         row.topology_change = changed;
-        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("edit-qualify-skeleton-limit-{tag}"));
+        let dir = scratch(&format!("skeleton-limit-{tag}"));
         let _ = std::fs::remove_dir_all(&dir);
         emit(&row, &dir).unwrap();
         let test = std::fs::read_to_string(dir.join("repro_test.rs")).unwrap();

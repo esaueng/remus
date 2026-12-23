@@ -64,7 +64,7 @@
 //! a leaning axis; `ρ` is one value only when both flanks make the same angle
 //! with the floor, and other rounds are declined.
 
-use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
 use remus_math::curves::{Circle3D, Ellipse3D};
 use remus_math::det_hash::DetHashMap;
@@ -102,6 +102,9 @@ struct Element {
     /// For a band over a leaning round: its exact contact ellipses, each
     /// running in run order with its parameter.
     oblique: Option<[Ellipse3D; 2]>,
+    /// At exactly the radius of a convex round the floor arc collapses
+    /// to one point. Never infer this from the length of a short arc.
+    tip: bool,
     /// Floor contact at the band's start and end cross-sections.
     floor: [Point3; 2],
     /// Wall contact at the band's start and end cross-sections.
@@ -280,13 +283,26 @@ pub fn chamfer(
     for ((run, kinds), plans) in runs.iter().zip(&joint_kinds).zip(&end_plans) {
         let count = run.elements.len();
         let mut crosses = Vec::with_capacity(kinds.len());
+        // Both joints beside a triangular cone use its one apex, including
+        // when the run starts with that cone.
+        let tips: Vec<_> = run
+            .elements
+            .iter()
+            .map(|element| {
+                element
+                    .tip
+                    .then(|| topo.add_vertex(Vertex::new(element.floor[0], VERTEX_TOL)))
+            })
+            .collect();
         for (k, kind) in kinds.iter().enumerate() {
             let a = &run.elements[k];
             let (floor_point, wall_point) = match *kind {
                 JointKind::Tangent => (a.floor[1], a.wall_points[1]),
                 JointKind::Mitre { floor, wall } => (floor, wall),
             };
-            let floor_vertex = topo.add_vertex(Vertex::new(floor_point, VERTEX_TOL));
+            let floor_vertex = tips[k]
+                .or(tips[(k + 1) % count])
+                .unwrap_or_else(|| topo.add_vertex(Vertex::new(floor_point, VERTEX_TOL)));
             // The point is on the seam or corner edge this wall shares with
             // the next band's, so the split gives both walls the vertex.
             let wall_vertex = {
@@ -367,12 +383,16 @@ pub fn chamfer(
         (start, end)
     };
     // (floor contact, wall contact), each running in run order.
-    let mut contacts: Vec<Vec<(EdgeId, EdgeId)>> = Vec::with_capacity(runs.len());
+    let mut contacts: Vec<Vec<(Option<EdgeId>, EdgeId)>> = Vec::with_capacity(runs.len());
     for (r, run) in runs.iter().enumerate() {
         let mut run_contacts = Vec::with_capacity(run.elements.len());
         for (k, element) in run.elements.iter().enumerate() {
             let (start, end) = side_crosses(r, k);
-            let floor_edge = contact_edge(topo, element, 0, start.floor, end.floor)?;
+            let floor_edge = if element.tip {
+                None
+            } else {
+                Some(contact_edge(topo, element, 0, start.floor, end.floor)?)
+            };
             let wall_edge = contact_edge(topo, element, 1, start.wall, end.wall)?;
             run_contacts.push((floor_edge, wall_edge));
         }
@@ -399,7 +419,7 @@ pub fn chamfer(
         {
             let loop_edges: Vec<OrientedEdge> = contacts[0]
                 .iter()
-                .map(|&(floor_edge, _)| OrientedEdge::new(floor_edge, true))
+                .filter_map(|&(edge, _)| edge.map(|e| OrientedEdge::new(e, true)))
                 .collect();
             let wire_id = topo.add_wire(Wire::new(loop_edges, true)?);
             let mut trimmed = Face::new(wire_id, inner, surface);
@@ -434,7 +454,7 @@ pub fn chamfer(
                     to,
                     edges: contacts[r]
                         .iter()
-                        .map(|&(floor_edge, _)| OrientedEdge::new(floor_edge, true))
+                        .filter_map(|&(edge, _)| edge.map(|e| OrientedEdge::new(e, true)))
                         .collect(),
                 });
             }
@@ -541,15 +561,22 @@ pub fn chamfer(
             let (floor_edge, wall_edge) = contacts[r][k];
             // Along the floor contact in run order, across the end, back
             // along the wall contact and across the start.
-            let mut loop_edges = vec![OrientedEdge::new(floor_edge, true)];
+            let mut loop_edges = Vec::new();
+            if let Some(edge) = floor_edge {
+                loop_edges.push(OrientedEdge::new(edge, true));
+            }
             loop_edges.extend(end.uses(topo, true)?);
             loop_edges.push(OrientedEdge::new(wall_edge, false));
             loop_edges.extend(start.uses(topo, false)?);
             // Each contact runs against the trimmed face's use of it.
-            match effective_use(topo, floor_face, floor_edge)? {
-                Some(true) => loop_edges = reversed_loop(&loop_edges),
-                Some(false) => {}
-                None => return Err(BlendError::TrimmingFailure { face: floor }),
+            // A tip has no edge on the floor. Its neighbours use the
+            // closed run's direction, reversed with the floor face.
+            let forward = match floor_edge {
+                Some(edge) => effective_use(topo, floor_face, edge)?.ok_or_else(floor_failure)?,
+                None => !topo.face(floor_face)?.is_reversed(),
+            };
+            if forward {
+                loop_edges = reversed_loop(&loop_edges);
             }
             let reversed = band_reversed(
                 topo,
@@ -735,12 +762,131 @@ fn detect(
         {
             return Ok(None);
         }
+        // A tip needs a straight band on either side and a surviving
+        // polygon on the floor. Open ends still require a floor edge.
+        if elements.iter().any(|e| e.tip) {
+            let count = elements.len();
+            if !closed
+                || elements.iter().filter(|e| e.is_straight()).count() < 3
+                || elements.iter().enumerate().any(|(i, e)| {
+                    e.tip
+                        && (!elements[(i + count - 1) % count].is_straight()
+                            || !elements[(i + 1) % count].is_straight())
+                })
+                || !tip_bores_clear(topo, adjacency, floor, &elements, distance)?
+            {
+                return Ok(None);
+            }
+        }
         if !hand_over(&mut elements, closed, distance) {
             return Ok(None);
         }
         runs.push(Run { elements, closed });
     }
     Ok(Some((floor, runs)))
+}
+
+/// Admit only perpendicular cylindrical bores that stay unbroken through
+/// the depth of the bevel. A circle at the floor alone says nothing about
+/// a counterbore, an undercut or a second trim just below it.
+fn tip_bores_clear(
+    topo: &Topology,
+    adjacency: &AdjacencyIndex,
+    floor: FaceId,
+    elements: &[Element],
+    distance: f64,
+) -> Result<bool, BlendError> {
+    let cap = topo.face(floor)?;
+    let FaceSurface::Plane { normal, .. } = *cap.surface() else {
+        return Ok(false);
+    };
+    let depth = if cap.is_reversed() { normal } else { -normal };
+    let angular = remus_math::tolerance::Tolerance::new().angular;
+    for &wire in cap.inner_wires() {
+        let [opening] = topo.wire(wire)?.edges() else {
+            return Ok(false);
+        };
+        let rim = topo.edge(opening.edge())?;
+        let EdgeCurve::Circle(circle) = rim.curve() else {
+            return Ok(false);
+        };
+        let wall = match *adjacency.faces_for_edge(opening.edge()) {
+            [a, b] if a == floor => topo.face(b)?,
+            [a, b] if b == floor => topo.face(a)?,
+            _ => return Ok(false),
+        };
+        let FaceSurface::Cylinder(bore) = wall.surface() else {
+            return Ok(false);
+        };
+        let center = circle.center();
+        if !rim.is_closed()
+            || rim.strict_domain().is_err()
+            || !wall.is_reversed()
+            || !wall.inner_wires().is_empty()
+            || circle.normal().cross(depth).length() > angular
+            || bore.axis().cross(depth).length() > angular
+            || (bore.radius() - circle.radius()).abs() > VERTEX_TOL
+            || (center - bore.origin()).cross(bore.axis()).length() > VERTEX_TOL
+        {
+            return Ok(false);
+        }
+        let boundary = topo.wire(wall.outer_wire())?.edges();
+        let Some(i) = boundary.iter().position(|oe| oe.edge() == opening.edge()) else {
+            return Ok(false);
+        };
+        if boundary.len() != 4 {
+            return Ok(false);
+        }
+        let (a, b) = (boundary[(i + 1) % 4], boundary[(i + 3) % 4]);
+        let far = topo.edge(boundary[(i + 2) % 4].edge())?;
+        let EdgeCurve::Circle(other) = far.curve() else {
+            return Ok(false);
+        };
+        let margin = 1e-6 * distance.max(1.0)
+            + rim.effective_tolerance(topo.vertex(rim.start())?.tolerance());
+        if a.edge() != b.edge()
+            || a.is_forward() == b.is_forward()
+            || !matches!(topo.edge(a.edge())?.curve(), EdgeCurve::Line)
+            || !far.is_closed()
+            || far.strict_domain().is_err()
+            || other.normal().cross(depth).length() > angular
+            // The common seam alone does not constrain the opposite rim.
+            // Bound its full radial departure, including any tilt.
+            || (other.center() - bore.origin()).cross(bore.axis()).length()
+                + (other.radius() - bore.radius()).abs()
+                + other.radius() * other.normal().cross(bore.axis()).length()
+                > VERTEX_TOL
+            || (other.center() - center).dot(depth) <= distance + margin
+        {
+            return Ok(false);
+        }
+        // The whole disk must be strictly on the retained side of every
+        // inset line. For a tip, each arc sweeps less than π, so its entire
+        // sector lies on the discarded side of the perpendicular through
+        // the apex to the arc's middle radius. No sampling of the bore.
+        for element in elements {
+            if !element.tip && !element.is_straight() {
+                return Ok(false);
+            }
+            for &edge in &element.edges {
+                let Some(frame) =
+                    crate::analytic::edge_material_frames_at(topo, edge, floor, element.wall)?
+                else {
+                    return Ok(false);
+                };
+                if frame.outward2.dot(depth).abs() > angular
+                    || frame.concave() != Some(false)
+                    || !element
+                        .floor
+                        .iter()
+                        .all(|&p| (center - p).dot(frame.into1) > circle.radius() + margin)
+                {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// The band along one floor edge, oriented in run order.
@@ -754,6 +900,12 @@ fn element_for(
     let edge = oriented.edge();
     if matches!(topo.edge(edge)?.curve(), EdgeCurve::Ellipse(_)) {
         return oblique_element(topo, adjacency, floor, oriented, distance);
+    }
+    if let EdgeCurve::Circle(circle) = topo.edge(edge)?.curve()
+        && circle.radius().to_bits() == distance.to_bits()
+        && let Some(tip) = cone_tip(topo, adjacency, floor, oriented, circle)?
+    {
+        return Ok(Some(tip));
     }
     let Ok(result) =
         crate::chamfer_builder::compute_chamfer_stripe(topo, adjacency, edge, distance, distance)
@@ -837,8 +989,79 @@ fn element_for(
         surface: stripe.surface,
         arc,
         oblique: None,
+        tip: false,
         floor: [f0, f1],
         wall_points: [w0, w1],
+    }))
+}
+
+/// On a convex upright round, setting back exactly the radius puts the
+/// entire floor contact at the circle centre. The ordinary stripe needs
+/// two contact curves, so build the limiting cone directly instead.
+fn cone_tip(
+    topo: &Topology,
+    adjacency: &AdjacencyIndex,
+    floor: FaceId,
+    oriented: OrientedEdge,
+    circle: &Circle3D,
+) -> Result<Option<Element>, BlendError> {
+    let edge = oriented.edge();
+    let wall = match *adjacency.faces_for_edge(edge) {
+        [a, b] if a == floor && b != floor => b,
+        [a, b] if b == floor && a != floor => a,
+        _ => return Ok(None),
+    };
+    let FaceSurface::Cylinder(cylinder) = topo.face(wall)?.surface() else {
+        return Ok(None);
+    };
+    let Some(frames) = crate::analytic::edge_material_frames_at(topo, edge, floor, wall)? else {
+        return Ok(None);
+    };
+    let data = topo.edge(edge)?;
+    let Ok((t0, t1)) = data.strict_domain() else {
+        return Ok(None);
+    };
+    let sweep = (t1 - t0).abs();
+    let axis = -frames.outward1;
+    let center = circle.center();
+    let radius = circle.radius();
+    let radial = circle.evaluate(f64::midpoint(t0, t1)) - center;
+    let angular = remus_math::tolerance::Tolerance::new().angular;
+    if !(sweep > 0.0 && sweep < PI)
+        || frames.concave() != Some(false)
+        || frames.into1.dot(radial) >= 0.0
+        || cylinder.radius().to_bits() != radius.to_bits()
+        || cylinder.axis().cross(axis).length() > angular
+        || circle.normal().cross(axis).length() > angular
+        || (center - cylinder.origin()).cross(axis).length() > VERTEX_TOL
+    {
+        return Ok(None);
+    }
+    let normal = if oriented.is_forward() == (t1 > t0) {
+        circle.normal()
+    } else {
+        -circle.normal()
+    };
+    let (a, b) = if oriented.is_forward() {
+        (t0, t1)
+    } else {
+        (t1, t0)
+    };
+    // Keep the apex's conventional longitude inside the patch even
+    // for readers that bound the angle from all wire vertices.
+    let cone = remus_math::surfaces::ConicalSurface::with_ref_dir(center, axis, FRAC_PI_4, radial)?;
+    Ok(Some(Element {
+        edges: vec![edge],
+        wall,
+        surface: FaceSurface::Cone(cone),
+        arc: Some((center, normal, sweep)),
+        oblique: None,
+        tip: true,
+        floor: [center; 2],
+        wall_points: [
+            circle.evaluate(a) + axis * radius,
+            circle.evaluate(b) + axis * radius,
+        ],
     }))
 }
 
@@ -1027,6 +1250,7 @@ fn oblique_element(
         surface: FaceSurface::Nurbs(surface),
         arc: None,
         oblique: Some(contacts),
+        tip: false,
         floor: ends(floor_radius, level),
         wall_points: ends(radius, wall_level),
     }))
@@ -1096,7 +1320,11 @@ fn hand_over(elements: &mut [Element], closed: bool, distance: f64) -> bool {
 /// and a shared cross-section.
 fn mergeable(last: &Element, next: &Element, distance: f64) -> bool {
     let touch = 1e-6 * distance.max(1.0);
-    if last.wall != next.wall || last.oblique.is_some() || next.oblique.is_some() {
+    if last.tip != next.tip
+        || last.wall != next.wall
+        || last.oblique.is_some()
+        || next.oblique.is_some()
+    {
         return false;
     }
     if (last.floor[1] - next.floor[0]).length() > touch

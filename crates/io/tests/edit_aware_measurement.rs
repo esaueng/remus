@@ -11,6 +11,7 @@
 use remus_check::properties::face_cache::{
     enable_thread_face_cache, set_thread_face_cache_limits, thread_face_cache_stats,
 };
+use remus_check::properties::face_integrator::nurbs_face_area_on_boundary;
 use remus_io::step::reader::read_step;
 use remus_operations::measure::{
     enable_thread_volume_memo, face_area, set_thread_volume_memo_capacity, solid_volume,
@@ -20,6 +21,7 @@ use remus_operations::primitives::make_box;
 use remus_operations::push_pull::move_faces;
 use remus_operations::validate::{ValidationOptions, validate_solid_with_budget_probes};
 use remus_topology::Topology;
+use remus_topology::edge::EdgeCurve;
 use remus_topology::explorer::solid_faces;
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
@@ -62,8 +64,9 @@ fn plus_x_face(topo: &Topology, solid: SolidId) -> FaceId {
         .unwrap()
 }
 
-/// The cylinder and cone faces with a fitted (NURBS) trim. `solid_volume`
-/// reads them on their own boundary, and the face cache serves such a
+/// The faces `solid_volume` reads at the projection of their trims onto the
+/// carrier: cylinder and cone faces with a fitted (NURBS) trim, and sphere
+/// faces with a circle that lies off the sphere. The face cache serves such a
 /// reading only about the reference it was taken about (whether the
 /// boundary reading is taken turns on it), so an edit integrates them
 /// afresh, and the volume's convergence check takes no order-3 term for
@@ -72,22 +75,39 @@ fn fitted_faces(topo: &Topology, solid: SolidId) -> u64 {
     let mut count = 0;
     for face in solid_faces(topo, solid).unwrap() {
         let data = topo.face(face).unwrap();
-        let fitted = matches!(
-            data.surface(),
-            FaceSurface::Cylinder(_) | FaceSurface::Cone(_)
-        ) && std::iter::once(data.outer_wire())
+        let projected = |curve: &EdgeCurve| match (data.surface(), curve) {
+            (FaceSurface::Cylinder(_) | FaceSurface::Cone(_), EdgeCurve::NurbsCurve(_)) => true,
+            (FaceSurface::Sphere(s), EdgeCurve::Circle(c)) => {
+                (c.center() - s.center()).cross(c.normal()).length() > 1e-10
+            }
+            _ => false,
+        };
+        let fitted = std::iter::once(data.outer_wire())
             .chain(data.inner_wires().iter().copied())
             .any(|wire| {
-                topo.wire(wire).unwrap().edges().iter().any(|oriented| {
-                    matches!(
-                        topo.edge(oriented.edge()).unwrap().curve(),
-                        remus_topology::edge::EdgeCurve::NurbsCurve(_)
-                    )
-                })
+                topo.wire(wire)
+                    .unwrap()
+                    .edges()
+                    .iter()
+                    .any(|oriented| projected(topo.edge(oriented.edge()).unwrap().curve()))
             });
         count += u64::from(fitted);
     }
     count
+}
+
+/// The trimmed NURBS faces read on their own boundary, which takes no order-3
+/// term either. The cache moves such a reading with the reference.
+fn followed_faces(topo: &Topology, solid: SolidId) -> u64 {
+    let followed = |&face: &FaceId| {
+        matches!(topo.face(face).unwrap().surface(), FaceSurface::Nurbs(_))
+            && nurbs_face_area_on_boundary(topo, face).unwrap().is_some()
+    };
+    solid_faces(topo, solid)
+        .unwrap()
+        .iter()
+        .filter(|f| followed(f))
+        .count() as u64
 }
 
 /// The strict probe's signed volume and verdict.
@@ -123,8 +143,11 @@ fn hammer_move_reads_its_unchanged_faces_and_measures_its_volume_once() {
     // `fitted_faces`) are integrated; every other unchanged face is
     // re-expressed about the result's reference and every moved one read
     // as a translation. 14 re-limited faces on this body when recorded, and
-    // 24 integrations once its 8 fitted faces were read on their boundary.
-    assert_eq!(fitted, 8);
+    // 24 integrations once its 8 fitted cylinder and cone faces were read on
+    // their boundary. Its 4 sphere octants with a circle 1e-9 off the
+    // sphere are read so too since #2938, which takes their 4 order-3 terms
+    // away from the count of hits below.
+    assert_eq!(fitted, 12);
     assert!(
         integrated <= 20 + 2 * fitted,
         "the move integrated {integrated} faces afresh"
@@ -160,6 +183,7 @@ fn hammer_move_reads_its_unchanged_faces_and_measures_its_volume_once() {
         .iter()
         .filter(|&&f| !matches!(after.face(f).unwrap().surface(), FaceSurface::Plane { .. }))
         .count() as u64;
+    let followed = followed_faces(&after, moved);
     let fresh_terms = end.0.misses - start.0.misses;
     assert!(
         (1..=integrated).contains(&fresh_terms),
@@ -167,9 +191,11 @@ fn hammer_move_reads_its_unchanged_faces_and_measures_its_volume_once() {
     );
     assert_eq!(
         end.0.hits - start.0.hits,
-        2 * faces + curved - fitted - fresh_terms,
+        2 * faces + curved - fitted - followed - fresh_terms,
         "the probe and the volume each read every face, and the convergence \
-         guard each curved face but the fitted ones once more"
+         guard once more each curved face but those with a certificate: the \
+         fitted ones (8 cylinder and cone faces and, since #2938, 4 sphere \
+         octants) and, since #2966, the NURBS faces read on their boundary"
     );
     assert_eq!(read.to_bits(), signed.abs().to_bits());
     assert_eq!(

@@ -1,11 +1,13 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Non-planar CDT and fallback paths for face tessellation.
 
 use remus_math::compact_sort::CompactSort;
 use remus_math::det_hash::{DetHashMap, DetHashSet};
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
-use remus_topology::edge::EdgeCurve;
+use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::face::{FaceId, FaceSurface};
+use remus_topology::wire::OrientedEdge;
 
 use std::f64::consts::TAU;
 
@@ -64,8 +66,8 @@ fn is_cone_rim_chord(surface: &FaceSurface, start: Point3, end: Point3, deflecti
 /// LOCALLY at the requested deflection instead of pulled from the solid
 /// tessellation's shared edge pool, so the `tessellate(topo, face, defl)`
 /// route (which feeds `classify_point`'s meshes) gets the same watertight
-/// wavy-band handling as the solid path. Returns `Ok(None)` when the face is
-/// not a two-full-winding-rim band; the caller falls back.
+/// wavy-band handling as the solid path. Also accepts a cone with a
+/// single rim fanning to the apex. Otherwise the caller falls back.
 pub(super) fn tessellate_band_face_local(
     topo: &Topology,
     face_data: &remus_topology::face::Face,
@@ -109,6 +111,7 @@ pub(super) fn tessellate_band_face_local(
         remus_topology::vertex::VertexId,
     )> = Vec::new();
     let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut conic_rim = false;
     for oe in wire.edges() {
         let e = topo.edge(oe.edge())?;
         match e.curve() {
@@ -129,6 +132,18 @@ pub(super) fn tessellate_band_face_local(
                     curved.push((oe.edge(), e.start(), e.end()));
                 }
             }
+            // An oblique section's conic arcs rim a pointed cone's tip like
+            // spline arcs do; the apex fan checks their winding. A closed
+            // conic is a whole tip cap's rim with no seam. Only the fan takes
+            // them: the two-rim band sweep below declines a conic rim.
+            EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_)
+                if matches!(face_data.surface(), FaceSurface::Cone(_)) =>
+            {
+                conic_rim = true;
+                if seen.insert(oe.edge().index()) {
+                    curved.push((oe.edge(), e.start(), e.end()));
+                }
+            }
             EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
                 return Ok(None);
             }
@@ -140,6 +155,9 @@ pub(super) fn tessellate_band_face_local(
         by_vertex.entry(sv).or_default().push(j);
         by_vertex.entry(ev).or_default().push(j);
     }
+    // A sector's rim runs from one ruling to another. The fan checks both
+    // and their common apex before emitting any triangles.
+    let sector = remus_check::util::cone_sector_walk(topo, face_data)?.is_some();
     let mut used = vec![false; curved.len()];
     let mut cycles: Vec<Vec<usize>> = Vec::new();
     for start in 0..curved.len() {
@@ -166,12 +184,12 @@ pub(super) fn tessellate_band_face_local(
             cycle.push(next);
             closed = at == origin;
         }
-        if !closed {
+        if !closed && !sector {
             return Ok(None);
         }
         cycles.push(cycle);
     }
-    if cycles.len() == 1 && matches!(face_data.surface(), FaceSurface::Cone(_)) {
+    if sector || (cycles.len() == 1 && matches!(face_data.surface(), FaceSurface::Cone(_))) {
         let mut mesh = TriangleMesh::default();
         let mut pool = DetHashMap::default();
         let mut points = PointMergeMap::default();
@@ -187,14 +205,21 @@ pub(super) fn tessellate_band_face_local(
                         reason: "cone face mesh exceeds index capacity".into(),
                     }
                 })?;
-                let id = *points
-                    .entry(point_merge_key(point, MERGE_GRID))
-                    .or_insert_with(|| {
-                        mesh.positions.push(point);
-                        let (u, v) = project(point);
-                        mesh.normals.push(surf_normal(u, v));
-                        next
-                    });
+                // Sampled endpoints are the exact topological vertices.
+                // A grid weld could collapse adjacent samples on a small
+                // sector, causing the fan to decline and the UV box to leak.
+                let key = if sector {
+                    let [x, y, z] = point.0.map(|v| v.to_bits().cast_signed());
+                    (x, y, z)
+                } else {
+                    point_merge_key(point, MERGE_GRID)
+                };
+                let id = *points.entry(key).or_insert_with(|| {
+                    mesh.positions.push(point);
+                    let (u, v) = project(point);
+                    mesh.normals.push(surf_normal(u, v));
+                    next
+                });
                 ids.push(id);
             }
             pool.insert(oriented.edge().index(), ids);
@@ -212,7 +237,7 @@ pub(super) fn tessellate_band_face_local(
         }
         return Ok(None);
     }
-    if cycles.len() != 2 {
+    if cycles.len() != 2 || conic_rim {
         return Ok(None);
     }
     let wrap_pi = |d: f64| -> f64 { (d + TAU / 2.0).rem_euclid(TAU) - TAU / 2.0 };
@@ -878,13 +903,17 @@ pub(super) fn tessellate_cone_apex_fan_shared(
 
     // A connected, monotone full-turn rim can include exact rational
     // side-wall sections. Its generators still fan to the same apex.
-    // Distinct sector generators and reversing rims must decline.
+    // A sector has an open rim and two distinct rulings to the same
+    // apex. Keep the shared rim order, from the one ruling round to the
+    // other, and leave that fan open.
     let wire = topo.wire(face_data.outer_wire())?;
+    let sector_walk = remus_check::util::cone_sector_walk(topo, face_data)?;
+    let sector = sector_walk.is_some();
     let mut seam_edge_indices = Vec::new();
     let mut rim = Vec::new();
-    let mut needs_winding_check = false;
+    let mut needs_winding_check = sector;
     let mut seam_uses = Vec::new();
-    for oe in wire.edges() {
+    for oe in sector_walk.as_deref().unwrap_or_else(|| wire.edges()) {
         let edge = topo.edge(oe.edge())?;
         let rim_chord = matches!(edge.curve(), EdgeCurve::Line)
             && is_cone_rim_chord(
@@ -898,12 +927,18 @@ pub(super) fn tessellate_cone_apex_fan_shared(
             seam_uses.push(*oe);
             continue;
         }
+        // An oblique section's conic lies on the cone like a spline rim
+        // (a winding loop cutting off a pointed cone's tip): every ruling
+        // from the apex to its samples is on the cone, so the fan holds the
+        // rim chords' deflection once the winding check finds the rim
+        // monotone through one turn.
         match edge.curve() {
             EdgeCurve::Circle(_) => {}
-            EdgeCurve::NurbsCurve(_) | EdgeCurve::Line => needs_winding_check = true,
-            EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
-                return Ok(false);
-            }
+            EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Line
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => needs_winding_check = true,
         }
         let Some(ids) = edge_global_indices.get(&oe.edge().index()) else {
             return Ok(false);
@@ -920,23 +955,52 @@ pub(super) fn tessellate_cone_apex_fan_shared(
         }
         rim.extend(ordered.into_iter().skip(usize::from(!rim.is_empty())));
     }
-    if seam_uses.len() != 2
-        || seam_uses[0].edge() != seam_uses[1].edge()
-        || seam_uses[0].is_forward() == seam_uses[1].is_forward()
-    {
-        return Ok(false);
+    // A loop winding once round the axis with no ruling to the apex (an
+    // oblique plane cutting off a pointed cone's tip, its section one closed
+    // conic) bounds the tip cap: the rulings from the apex to its samples
+    // cover it once, so it fans like a seamed cap, to an apex vertex of its
+    // own that no other face meets.
+    let seamless = seam_uses.is_empty();
+    if seamless {
+        if rim.len() < 4 || rim.first() != rim.last() {
+            return Ok(false);
+        }
+        rim.pop();
+        // Its loop must stay off the apex: a vertex there is a ruling's end
+        // the loop would have to reach along a seam.
+        for oe in wire.edges() {
+            let edge = topo.edge(oe.edge())?;
+            for vid in [edge.start(), edge.end()] {
+                let vertex = topo.vertex(vid)?;
+                if (vertex.point() - cone.apex()).length() <= vertex.tolerance() {
+                    return Ok(false);
+                }
+            }
+        }
+        needs_winding_check = true;
     }
-    if rim.len() < 4 || rim.first() != rim.last() {
-        return Ok(false);
+    let (first, second) = match seam_uses.as_slice() {
+        [] => (None, None),
+        [first, second] => (Some(first), Some(second)),
+        _ => return Ok(false),
+    };
+    if sector {
+        if rim.len() < 2 || rim.first() == rim.last() {
+            return Ok(false);
+        }
+    } else if let (Some(first), Some(second)) = (first, second) {
+        if first.is_forward() == second.is_forward() || rim.len() < 4 || rim.first() != rim.last() {
+            return Ok(false);
+        }
+        rim.pop();
     }
-    rim.pop();
     if rim.iter().any(|&g| (g as usize) >= merged.positions.len()) {
         return Ok(false);
     }
     if needs_winding_check {
         let mut winding = 0.0;
         let mut travel = 0.0;
-        for i in 0..rim.len() {
+        for i in 0..rim.len() - usize::from(sector) {
             let a = cone.project_point(merged.positions[rim[i] as usize]).0;
             let b = cone
                 .project_point(merged.positions[rim[(i + 1) % rim.len()] as usize])
@@ -945,7 +1009,12 @@ pub(super) fn tessellate_cone_apex_fan_shared(
             winding += step;
             travel += step.abs();
         }
-        if (winding.abs() - TAU).abs() > 1e-6 || travel - winding.abs() > 1e-6 {
+        let turns = if sector {
+            winding.abs() < TAU
+        } else {
+            (winding.abs() - TAU).abs() <= 1e-6
+        };
+        if !turns || travel - winding.abs() > 1e-6 {
             return Ok(false);
         }
     }
@@ -964,6 +1033,13 @@ pub(super) fn tessellate_cone_apex_fan_shared(
         return Ok(false);
     }
     let apex_slack = rim_extent * 1e-9;
+    if seamless
+        && rim
+            .iter()
+            .any(|&g| (merged.positions[g as usize] - apex_pos).length() <= apex_slack)
+    {
+        return Ok(false);
+    }
     let mut apex_gid: Option<u32> = None;
     for &se in &seam_edge_indices {
         let Some(ids) = edge_global_indices.get(&se) else {
@@ -984,24 +1060,48 @@ pub(super) fn tessellate_cone_apex_fan_shared(
             }
         }
     }
-    let Some(apex_gid) = apex_gid else {
-        return Ok(false);
+    // The seamless cap's apex is appended after the fan is proven sound.
+    let apex_gid = match apex_gid {
+        Some(gid) => gid,
+        None if seamless => u32::try_from(merged.positions.len()).map_err(|_| {
+            crate::OperationsError::InvalidInput {
+                reason: "cone face mesh exceeds index capacity".into(),
+            }
+        })?,
+        None => return Ok(false),
     };
     if rim.contains(&apex_gid) {
         return Ok(false);
     }
 
-    // Order the rim by its angle around the cone axis so consecutive pairs are
-    // adjacent on the circle. The ids are distinct, so an unstable sort is both
-    // equivalent and cheaper (no merge buffer, less codegen).
-    // ties: rim vertices at one angle tie, and their order picks the consecutive pairs.
-    #[allow(clippy::disallowed_methods)]
-    rim.sort_unstable_by(|&a, &b| {
-        let ua = cone.project_point(merged.positions[a as usize]).0;
-        let ub = cone.project_point(merged.positions[b as usize]).0;
-        ua.partial_cmp(&ub).unwrap_or(std::cmp::Ordering::Equal)
-    });
-
+    if let (true, Some(first), Some(second)) = (sector, first, second) {
+        // Each end must be joined directly to the tip. An intermediate
+        // sample on a ruling would leave a T-junction on the neighbour.
+        let other = |edge: &OrientedEdge| match *edge_global_indices
+            .get(&edge.edge().index())?
+            .as_slice()
+        {
+            [a, b] if a == apex_gid => Some(b),
+            [a, b] if b == apex_gid => Some(a),
+            _ => None,
+        };
+        let ends = (other(first), other(second));
+        let (start, end) = (rim.first().copied(), rim.last().copied());
+        if ends != (start, end) && ends != (end, start) {
+            return Ok(false);
+        }
+    } else {
+        // Order the rim by its angle around the cone axis so consecutive pairs are
+        // adjacent on the circle. The ids are distinct, so an unstable sort is both
+        // equivalent and cheaper (no merge buffer, less codegen).
+        // ties: rim vertices at one angle tie, and their order picks the consecutive pairs.
+        #[allow(clippy::disallowed_methods)]
+        rim.sort_unstable_by(|&a, &b| {
+            let ua = cone.project_point(merged.positions[a as usize]).0;
+            let ub = cone.project_point(merged.positions[b as usize]).0;
+            ua.partial_cmp(&ub).unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
     // Emit default-oriented (non-reversed) triangles, matching the convention
     // of `tessellate_analytic`; `tessellate_face_with_shared_edges` applies the
     // face's `is_reversed` flip afterwards.
@@ -1010,13 +1110,16 @@ pub(super) fn tessellate_cone_apex_fan_shared(
     // failure this path exists to prevent.
     let n = rim.len();
     let mut tris: Vec<u32> = Vec::with_capacity(n * 3);
-    for i in 0..n {
+    let position = |g: u32| {
+        if seamless && g == apex_gid {
+            apex_pos
+        } else {
+            merged.positions[g as usize]
+        }
+    };
+    for i in 0..(n - usize::from(sector)) {
         let (a, b, c) = (rim[i], rim[(i + 1) % n], apex_gid);
-        let (pa, pb, pc) = (
-            merged.positions[a as usize],
-            merged.positions[b as usize],
-            merged.positions[c as usize],
-        );
+        let (pa, pb, pc) = (position(a), position(b), position(c));
         let (e1, e2) = (pb - pa, pc - pa);
         let geo = e1.cross(e2);
         // Relative degeneracy test: a sliver is one whose normal is negligible
@@ -1030,6 +1133,16 @@ pub(super) fn tessellate_cone_apex_fan_shared(
             tri.swap(1, 2);
         }
         tris.extend_from_slice(&tri);
+    }
+    if seamless {
+        // The apex has no normal of its own; give it the rim's mean.
+        let mean = rim.iter().fold(Vec3::new(0.0, 0.0, 0.0), |sum, &g| {
+            let (u, v) = cone.project_point(merged.positions[g as usize]);
+            sum + cone.normal(u, v)
+        });
+        let normal = mean.normalize().unwrap_or_else(|_| cone.axis());
+        merged.positions.push(apex_pos);
+        merged.normals.push(normal);
     }
     merged.indices.extend_from_slice(&tris);
 
@@ -1514,6 +1627,21 @@ pub(super) fn tessellate_torus_notch_band(
     if face_data.inner_wires().len() != 1 {
         return Ok(false);
     }
+    // A rim that folds back over the tube angle is no function of it: the
+    // rows below, swept across `v`-sorted rings, would join samples the wire
+    // does not join.
+    if torus_folded_band::tessellate_folded_torus_band(
+        topo,
+        face_data,
+        torus,
+        deflection,
+        angular_tol,
+        edge_global_indices,
+        merged,
+        point_to_global,
+    )? {
+        return Ok(true);
+    }
     let t1 = torus.clone();
     let t2 = torus.clone();
     let project = move |p: Point3| t1.project_point(p);
@@ -1927,7 +2055,7 @@ pub(super) fn tessellate_latitude_band_shared(
         | FaceSurface::Cylinder(_)
         | FaceSurface::Cone(_) => return Ok(false),
     };
-    let Some(floor) = collect_var_v_ring(
+    let Some((floor, max_gap)) = collect_var_v_ring(
         topo,
         variable_wid,
         project.as_ref(),
@@ -1939,6 +2067,31 @@ pub(super) fn tessellate_latitude_band_shared(
     else {
         return Ok(false);
     };
+    // Near a pole, adjacent rim samples can span a large longitude
+    // interval. Sweeping those columns out to the equator would carry
+    // the same angular gap into every row, violating the chord budget.
+    // Prefer the checked hemisphere chart for a tilted circular hole.
+    // If that chart declines, keep the collar's boundary-preserving path.
+    #[allow(clippy::cast_precision_loss)]
+    let coarse_at_equator = max_gap * full_circle_cols as f64 > std::f64::consts::TAU;
+    if variable_wid == inner_wid
+        && coarse_at_equator
+        && let FaceSurface::Sphere(sphere) = face_data.surface()
+        && let [rim] = topo.wire(inner_wid)?.edges()
+        && matches!(topo.edge(rim.edge())?.curve(), EdgeCurve::Circle(_))
+        && tessellate_sphere_holed_hemisphere_shared(
+            topo,
+            face_data,
+            sphere,
+            deflection,
+            angular_tol,
+            edge_global_indices,
+            merged,
+            point_to_global,
+        )?
+    {
+        return Ok(true);
+    }
     // The collar must straddle the cap (the floor sits on the far side of the
     // cap latitude). Reject a near-flat outer wire (would be Case 1).
     let floor_v_min = floor.iter().map(|r| r.1).fold(f64::INFINITY, f64::min);
@@ -2196,7 +2349,7 @@ fn collect_constant_v_ring(
 /// longitude fully but at a non-constant `v`.
 type VarRing = Vec<(f64, f64, u32)>;
 
-/// Collect a wire's shared boundary vertices as a longitude-sorted [`VarRing`],
+/// Collect a wire's longitude-sorted [`VarRing`] and largest longitude gap,
 /// or `None` if the wire is not a closed loop winding the carrier's axis once,
 /// monotonically in longitude (built only from lines, circles, or NURBS
 /// sections). Unlike [`collect_constant_v_ring`], the latitude may vary with
@@ -2224,7 +2377,7 @@ fn collect_var_v_ring(
     clearance: f64,
     edge_global_indices: &DetHashMap<usize, Vec<u32>>,
     merged: &TriangleMesh,
-) -> Result<Option<VarRing>, crate::OperationsError> {
+) -> Result<Option<(VarRing, f64)>, crate::OperationsError> {
     let wire = topo.wire(wire_id)?;
     let mut gids: Vec<u32> = Vec::new();
     for oe in wire.edges() {
@@ -2286,7 +2439,7 @@ fn collect_var_v_ring(
     if max_gap > std::f64::consts::PI {
         return Ok(None);
     }
-    Ok(Some(ring))
+    Ok(Some((ring, max_gap)))
 }
 
 /// Whether a [`VarRing`]'s samples, given in wire order by their offsets from
@@ -2507,19 +2660,10 @@ fn stitch_rings(
     }
 }
 
-/// Tessellate a recognized exact-rational cylinder wall carried as NURBS
-/// (`convert_to_bspline` output: degree (2,1), 9×2 net, quarter-arc knots)
-/// whose outer wire is a wall band: one closed NURBS rim + seam-up + one
-/// closed section circle + seam-down (the doubled-seam canonical band the GFA
-/// wall splitter emits).
-///
-/// The generic CDT path cannot mesh this face: its boundary walks a full
-/// chart period across the knot-domain seam, and the interior grid evaluates
-/// through the clamped NURBS chart. Instead sweep the band directly from the
-/// two shared rim polylines in the pool (watertight by construction):
-/// order each rim's global ids by the exact wall-chart angle, stitch the two
-/// rings with [`stitch_rings`], and orient via the recovered cylinder normal.
-/// Anything but the exact band shape returns `Ok(false)` and defers.
+/// Tessellate a converted cylinder bounded by two full shared rims and a
+/// straight ruling traversed once each way. The ruling can be a chain of
+/// line edges. Stitch the ordered rim samples and keep those ruling vertices
+/// on the two strips' shared edge.
 pub(super) fn tessellate_converted_wall_band_shared(
     topo: &Topology,
     face_data: &remus_topology::face::Face,
@@ -2529,144 +2673,553 @@ pub(super) fn tessellate_converted_wall_band_shared(
     let FaceSurface::Nurbs(nurbs) = face_data.surface() else {
         return Ok(false);
     };
-    let Some(wall) = remus_algo::wall_chart(face_data.surface()) else {
-        return Ok(false);
-    };
     if !face_data.inner_wires().is_empty() {
         return Ok(false);
     }
-    let wall_nurbs = nurbs.clone();
-    let wall_geom = wall;
-    // Exact wire shape: [closed NURBS rim, Line, closed Circle, Line].
+    let Some(wall) = remus_algo::wall_chart(face_data.surface()) else {
+        return Ok(false);
+    };
     let wire = topo.wire(face_data.outer_wire())?;
-    let oes = wire.edges();
-    if oes.len() != 4 {
-        return Ok(false);
-    }
-    let is_closed_rim = |eid: remus_topology::edge::EdgeId| -> bool {
-        topo.edge(eid).is_ok_and(|e| e.start() == e.end())
-    };
-    let kinds: Vec<bool> = oes
-        .iter()
-        .map(|oe| {
-            let Ok(e) = topo.edge(oe.edge()) else {
-                return false;
-            };
-            match e.curve() {
-                EdgeCurve::NurbsCurve(_) | EdgeCurve::Circle(_) => is_closed_rim(oe.edge()),
-                EdgeCurve::Line => !is_closed_rim(oe.edge()),
-                // B24: exhaustive over `EdgeCurve` — only NURBS,
-                // circle, and line edges match the band wire shape;
-                // ellipses and open conics are not rims.
-                EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => false,
-            }
-        })
-        .collect();
-    if kinds != [true, true, true, true] {
-        return Ok(false);
-    }
-    // Positions 0 and 2 must be the closed rims (NURBS bottom, Circle
-    // section), 1 and 3 the seam lines — in either rim order.
-    let rim_kind = |i: usize| -> Option<u8> {
-        let e = topo.edge(oes[i].edge()).ok()?;
-        match e.curve() {
-            EdgeCurve::NurbsCurve(_) => Some(0),
-            EdgeCurve::Circle(_) => Some(1),
-            EdgeCurve::Line => Some(2),
-            // B24: exhaustive over `EdgeCurve` — only NURBS,
-            // circle, and line edges classify; ellipses and open
-            // conics are unclassified.
-            EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => None,
-        }
-    };
-    let order_ok = matches!(
-        (rim_kind(0), rim_kind(1), rim_kind(2), rim_kind(3)),
-        (Some(0), Some(2), Some(1), Some(2)) | (Some(1), Some(2), Some(0), Some(2))
-    );
-    if !order_ok {
-        return Ok(false);
-    }
-    // Both rims at constant chart-v (bottom rim at the wall base, section
-    // circle at its plane height), on the carrier within the fit band.
-    let chart_v = |p: Point3| -> f64 {
-        remus_algo::wall_chart_uv(&wall_geom, &wall_nurbs, p)
-            .unwrap_or((0.0, f64::NAN))
-            .1
-    };
-    let rim_level = |eid: remus_topology::edge::EdgeId| -> Option<f64> {
-        let gids = edge_global_indices.get(&eid.index())?;
-        let mut lo = f64::INFINITY;
-        let mut hi = f64::NEG_INFINITY;
-        for &gid in gids {
-            let v = chart_v(merged.positions[gid as usize]);
-            if !v.is_finite() {
-                return None;
-            }
-            lo = lo.min(v);
-            hi = hi.max(v);
-        }
-        if hi - lo > 1e-4 {
-            None
-        } else {
-            Some(f64::midpoint(lo, hi))
-        }
-    };
-    let lo_eid = oes[0].edge();
-    let hi_eid = oes[2].edge();
-    let (Some(_v_lo), Some(_v_hi)) = (rim_level(lo_eid), rim_level(hi_eid)) else {
+    let Some(boundary) = converted_wall_boundary(topo, wire.edges())? else {
         return Ok(false);
     };
-    // Order each rim's shared global ids by exact chart angle (the pool
-    // polyline starts at the seam vertex and walks one direction; sorting by
-    // angle restores the ring order the stitcher needs).
-    let mut rings: Vec<LatRing> = Vec::with_capacity(2);
-    for eid in [lo_eid, hi_eid] {
-        let Some(pool) = edge_global_indices.get(&eid.index()) else {
+    let mut ruling = Vec::new();
+    for oe in boundary.ruling {
+        let Some(ids) = edge_global_indices.get(&oe.edge().index()) else {
             return Ok(false);
         };
-        let mut gids = pool.clone();
-        if gids.len() > 2
-            && (gids.first() == gids.last()
-                || (merged.positions[*gids.first().unwrap_or(&0) as usize]
-                    - merged.positions[*gids.last().unwrap_or(&0) as usize])
-                    .length()
-                    < 1e-10)
-        {
-            gids.pop();
-        }
-        let mut unique = DetHashSet::default();
-        gids.retain(|gid| unique.insert(*gid));
-        if gids.len() < 3 {
+        let join = if oe.is_forward() {
+            ids.first()
+        } else {
+            ids.last()
+        };
+        if join.is_none() || (!ruling.is_empty() && ruling.last() != join) {
             return Ok(false);
         }
-        let mut ring: LatRing = gids
-            .into_iter()
-            .map(|gid| {
-                let p = merged.positions[gid as usize];
-                let (u, _) =
-                    remus_algo::wall_chart_uv(&wall_geom, &wall_nurbs, p).unwrap_or((0.0, 0.0));
-                (u * TAU, gid)
-            })
-            .collect();
-        ring.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
+        let skip = usize::from(!ruling.is_empty());
+        if oe.is_forward() {
+            ruling.extend(ids.iter().skip(skip).copied());
+        } else {
+            ruling.extend(ids.iter().rev().skip(skip).copied());
+        }
+    }
+    let (Some(&start), Some(&end)) = (ruling.first(), ruling.last()) else {
+        return Ok(false);
+    };
+    let (reference_angle, start_v) = wall.project_point(merged.positions[start as usize]);
+    let end_v = wall.project_point(merged.positions[end as usize]).1;
+    let height = end_v - start_v;
+    if !height.is_finite() || height.abs() <= 0.0 {
+        return Ok(false);
+    }
+    let sign_v = height.signum();
+    let reach = |p: Point3| {
+        boundary.tolerance + 64.0 * f64::EPSILON * p.x().abs().max(p.y().abs()).max(p.z().abs())
+    };
+    let mut previous = None;
+    for &gid in &ruling {
+        let p = merged.positions[gid as usize];
+        let (_, v) = wall.project_point(p);
+        if (p - wall.evaluate(reference_angle, v)).length() > reach(p)
+            || previous.is_some_and(|prev| sign_v * (v - prev) <= 0.0)
+        {
+            return Ok(false);
+        }
+        previous = Some(v);
+    }
+    let poles = nurbs.control_points();
+    let axis0 = wall.project_point(poles[0][0]).1;
+    let axis1 = wall.project_point(poles[0][1]).1;
+    let mut rings = Vec::with_capacity(2);
+    for (rim, seam, level) in [
+        (boundary.rims[0], start, start_v),
+        (boundary.rims[1], end, end_v),
+    ] {
+        let Some(pool) = edge_global_indices.get(&rim.index()) else {
+            return Ok(false);
+        };
+        let seam_reach = reach(merged.positions[seam as usize]);
+        if level < axis0.min(axis1) - seam_reach || level > axis0.max(axis1) + seam_reach {
+            return Ok(false);
+        }
+        let Some(ring) = converted_wall_rim(
+            pool,
+            seam,
+            (reference_angle, level),
+            &wall,
+            reach,
+            &merged.positions,
+        ) else {
+            return Ok(false);
+        };
         rings.push(ring);
     }
-    let project = {
-        let (w, n) = (wall_geom.clone(), wall_nurbs.clone());
-        move |point: Point3| remus_algo::wall_chart_uv(&w, &n, point).unwrap_or((0.5, 0.5))
-    };
-    let normal = {
-        let (w, n) = (wall_geom.clone(), wall_nurbs.clone());
-        move |u: f64, _v: f64| {
-            // Chart-u is the normalized angle; recover the cylinder angle.
-            let ang = u * TAU;
-            let _ = &n;
-            w.normal(ang, 0.0)
+    // The chart's u direction may wind against the axis recovered from v.
+    // Use the carrier's orientation here; the caller applies the face flag.
+    let orientation = (poles[0][0] - poles[4][0])
+        .cross(poles[2][0] - poles[6][0])
+        .dot(wall.axis())
+        .signum();
+    let project = |point| wall.project_point(point);
+    let normal = |u, v| wall.normal(u, v) * orientation;
+    let emit = make_band_emit(&project, &normal);
+    let subdivide = |mesh: &mut TriangleMesh, a, b, c| {
+        let vertices = [a, b, c];
+        if vertices.contains(&start) && vertices.contains(&end) {
+            if let Some(&other) = vertices.iter().find(|&&id| id != start && id != end) {
+                for pair in ruling.windows(2) {
+                    emit(mesh, pair[0], pair[1], other);
+                }
+            }
+        } else {
+            emit(mesh, a, b, c);
         }
     };
-    let emit = make_band_emit(&project, &normal);
-    stitch_rings(merged, &rings[0], &rings[1], &emit);
+    stitch_rings(merged, &rings[0], &rings[1], &subdivide);
     Ok(true)
+}
+
+struct ConvertedWallBoundary<'a> {
+    rims: [EdgeId; 2],
+    ruling: &'a [OrientedEdge],
+    tolerance: f64,
+}
+
+fn converted_wall_boundary<'a>(
+    topo: &Topology,
+    uses: &'a [OrientedEdge],
+) -> Result<Option<ConvertedWallBoundary<'a>>, crate::OperationsError> {
+    let mut rims = Vec::with_capacity(2);
+    let mut has_circle = false;
+    let mut tolerance = remus_math::tolerance::Tolerance::new().linear;
+    for (i, oe) in uses.iter().enumerate() {
+        let edge = topo.edge(oe.edge())?;
+        if edge.strict_domain().is_err() {
+            return Ok(None);
+        }
+        match edge.curve() {
+            EdgeCurve::Circle(_) | EdgeCurve::NurbsCurve(_) if edge.start() == edge.end() => {
+                if rims.len() == 2 {
+                    return Ok(None);
+                }
+                rims.push(i);
+                has_circle |= matches!(edge.curve(), EdgeCurve::Circle(_));
+            }
+            EdgeCurve::Line if edge.start() != edge.end() => {}
+            EdgeCurve::Line
+            | EdgeCurve::Circle(_)
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => return Ok(None),
+        }
+        tolerance = tolerance
+            .max(edge.tolerance().unwrap_or(0.0))
+            .max(topo.vertex(edge.start())?.tolerance())
+            .max(topo.vertex(edge.end())?.tolerance());
+    }
+    // The primitive with two NURBS rims and a single seam keeps its normal
+    // CDT path. Subdividing the ruling does not change the two-rim band.
+    let [i, j] = rims.as_slice() else {
+        return Ok(None);
+    };
+    if !has_circle && uses.len() == 4 {
+        return Ok(None);
+    }
+    let forward = &uses[i + 1..*j];
+    let backward = uses[j + 1..].iter().chain(&uses[..*i]);
+    if forward.is_empty()
+        || forward.len() != uses.len() - 2 - forward.len()
+        || !backward
+            .zip(forward.iter().rev())
+            .all(|(a, b)| a.edge() == b.edge() && a.is_forward() != b.is_forward())
+    {
+        return Ok(None);
+    }
+    Ok(Some(ConvertedWallBoundary {
+        rims: [uses[*i].edge(), uses[*j].edge()],
+        ruling: forward,
+        tolerance,
+    }))
+}
+
+/// Verify one monotone turn using the stored sample order before sorting.
+fn converted_wall_rim(
+    pool: &[u32],
+    seam: u32,
+    (reference_angle, level): (f64, f64),
+    wall: &remus_math::surfaces::CylindricalSurface,
+    reach: impl Fn(Point3) -> f64,
+    positions: &[Point3],
+) -> Option<LatRing> {
+    if pool.first() != Some(&seam) || pool.last() != Some(&seam) || pool.len() < 4 {
+        return None;
+    }
+    let mut ring = Vec::with_capacity(pool.len() - 1);
+    for &gid in &pool[..pool.len() - 1] {
+        let p = positions[gid as usize];
+        let (angle, _) = wall.project_point(p);
+        if !angle.is_finite() || (p - wall.evaluate(angle, level)).length() > reach(p) {
+            return None;
+        }
+        ring.push(((angle - reference_angle).rem_euclid(TAU), gid));
+    }
+    let (winding, travel) = (0..ring.len()).fold((0.0, 0.0), |(winding, travel), k| {
+        let step = ring[(k + 1) % ring.len()].0 - ring[k].0;
+        let step = (step + TAU / 2.0).rem_euclid(TAU) - TAU / 2.0;
+        (winding + step, travel + step.abs())
+    });
+    if (winding.abs() - TAU).abs() > 1e-6 || travel - winding.abs() > 1e-6 {
+        return None;
+    }
+    ring.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
+    Some(ring)
+}
+
+/// Row order of a translated band whose stored rims begin on the seam.
+/// A different loft section, a shifted seam or a walked blend keeps the
+/// general projection and refinement path.
+fn translated_rim_rows(
+    surface: &remus_math::nurbs::NurbsSurface,
+    starts: [Point3; 2],
+) -> Option<[usize; 2]> {
+    let rows = surface.control_points();
+    if surface.degree_u() != 1
+        || rows.len() != 2
+        || rows[0].len() < 3
+        || surface.weights()[0] != surface.weights()[1]
+    {
+        return None;
+    }
+    let magnitude = rows
+        .iter()
+        .flatten()
+        .flat_map(|p| p.0)
+        .map(f64::abs)
+        .fold(1., f64::max);
+    let tolerance = (128. * f64::EPSILON * magnitude).min(1e-7);
+    let delta = rows[1][0] - rows[0][0];
+    if delta.length() <= 2. * tolerance
+        || rows[0]
+            .iter()
+            .zip(&rows[1])
+            .any(|(&a, &b)| ((b - a) - delta).length() > tolerance)
+    {
+        return None;
+    }
+    [[0, 1], [1, 0]].into_iter().find(|&[a, b]| {
+        (starts[0] - rows[a][0]).length() <= tolerance
+            && (starts[1] - rows[b][0]).length() <= tolerance
+    })
+}
+
+/// A far knot origin can round a projected v by more than the edge
+/// tolerance in model space. Work in the translated chart throughout,
+/// including evaluation of interior points and normals. By Sterbenz's
+/// lemma the subtraction is exact when each knot is within a factor of
+/// two of the origin and has the same sign.
+fn local_band_chart(
+    surface: &remus_math::nurbs::NurbsSurface,
+) -> Option<remus_math::nurbs::NurbsSurface> {
+    let origin = surface.domain_v().0;
+    let bounds = if origin > 0. {
+        origin * 0.5..=origin * 2.0
+    } else if origin < 0. {
+        origin * 2.0..=origin * 0.5
+    } else {
+        return None;
+    };
+    if !surface.knots_v().iter().all(|k| bounds.contains(k)) {
+        return None;
+    }
+    remus_math::nurbs::NurbsSurface::new(
+        surface.degree_u(),
+        surface.degree_v(),
+        surface.knots_u().to_vec(),
+        surface.knots_v().iter().map(|k| k - origin).collect(),
+        surface.control_points().to_vec(),
+        surface.weights().to_vec(),
+    )
+    .ok()
+}
+
+/// Recognize the actual four-quarter row emitted by the circular loft,
+/// including a common weight scale and a translation of the knot origin.
+/// Checking every pole and weight keeps a nearby trim or a perturbed row
+/// from acquiring an allowance meant only for floating-point evaluation.
+pub(super) fn is_loft_circle_row(
+    surface: &remus_math::nurbs::NurbsSurface,
+    row: usize,
+    circle: &remus_math::curves::Circle3D,
+) -> bool {
+    if surface.degree_v() != 2 || surface.control_points()[row].len() != 9 {
+        return false;
+    }
+    let Ok(expected) = remus_geometry::convert::circle_to_nurbs(circle, 0., TAU) else {
+        return false;
+    };
+    let origin = surface.domain_v().0;
+    let weights = &surface.weights()[row];
+    surface.control_points()[row] == expected.control_points()
+        && surface
+            .knots_v()
+            .iter()
+            .zip(expected.knots())
+            .all(|(&v, &k)| (v - origin).to_bits() == k.to_bits())
+        && weights
+            .iter()
+            .zip(expected.weights())
+            .all(|(&w, &k)| w.to_bits() == (weights[0] * k).to_bits())
+}
+
+/// Model-space roundoff for the projected parameter, quadratic basis
+/// products and rational divide on a circular loft row.
+pub(super) fn loft_circle_roundoff(circle: &remus_math::curves::Circle3D) -> f64 {
+    let scale = circle.radius()
+        + circle
+            .center()
+            .0
+            .into_iter()
+            .map(f64::abs)
+            .fold(0., f64::max);
+    32. * f64::EPSILON * scale
+}
+
+struct BandRim<'a> {
+    circle: Option<&'a remus_math::curves::Circle3D>,
+    u: f64,
+    ring: LatRing,
+    edge_tolerance: f64,
+    vertex_tolerance: f64,
+}
+
+/// Test exactly the same cross sections when planning a rim and when
+/// meshing the wall. A single strip has no interior stations to project.
+fn band_rows_fit(
+    surface: &remus_math::nurbs::NurbsSurface,
+    n_rows: usize,
+    n_cols: usize,
+    deflection: f64,
+    angular_tol: f64,
+) -> bool {
+    let (u0, u1) = surface.domain_u();
+    let (v0, v1) = surface.domain_v();
+    for row in 0..n_rows {
+        #[allow(clippy::cast_precision_loss)]
+        let ua = u0 + (u1 - u0) * row as f64 / n_rows as f64;
+        #[allow(clippy::cast_precision_loss)]
+        let ub = u0 + (u1 - u0) * (row + 1) as f64 / n_rows as f64;
+        let um = f64::midpoint(ua, ub);
+        for column in 0..n_cols.min(64) {
+            #[allow(clippy::cast_precision_loss)]
+            let v = v0 + (v1 - v0) * column as f64 / n_cols.min(64) as f64;
+            let pa = surface.evaluate(ua, v);
+            let pb = surface.evaluate(ub, v);
+            let pm = surface.evaluate(um, v);
+            let chord_mid = pa + (pb - pa) * 0.5;
+            if (pm - chord_mid).length() > deflection {
+                return false;
+            }
+            if angular_tol > 0.0 {
+                let na = surface.normal(ua, v).unwrap_or(Vec3::new(0.0, 0.0, 1.0));
+                let nb = surface.normal(ub, v).unwrap_or(Vec3::new(0.0, 0.0, 1.0));
+                if na.dot(nb).clamp(-1.0, 1.0).acos() > angular_tol {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// The denser rim supplies interior stations. Ties use the low-u rim.
+fn station_row(counts: [usize; 2]) -> usize {
+    usize::from(counts[1] > counts[0])
+}
+
+/// Check only stations the wall would actually use. A replacement can
+/// change both the column count and which rim supplies the interior grid.
+/// The shared pools include a duplicate seam, unlike the wall's rings.
+pub(super) fn loft_stations_fit(
+    topo: &Topology,
+    surface: &remus_math::nurbs::NurbsSurface,
+    row: usize,
+    candidate: (&remus_topology::edge::Edge, &[Point3]),
+    opposite: Option<(&remus_topology::edge::Edge, &[Point3])>,
+    deflection: f64,
+    angular_tol: f64,
+) -> bool {
+    if candidate.1.len() < 4 || opposite.is_some_and(|(_, chain)| chain.len() < 4) {
+        return false;
+    }
+    let local = local_band_chart(surface);
+    let surface = local.as_ref().unwrap_or(surface);
+    let mut source = row;
+    let mut rim = candidate;
+    if let Some(other) = opposite {
+        if translated_rim_rows(surface, [candidate.1[0], other.1[0]]).is_some() {
+            return true;
+        }
+        let mut counts = [other.1.len() - 1; 2];
+        counts[row] = candidate.1.len() - 1;
+        source = station_row(counts);
+        if band_rows_fit(surface, 1, counts[source].max(8), deflection, angular_tol) {
+            return true;
+        }
+        if source != row {
+            rim = other;
+        }
+    }
+    let (edge, chain) = rim;
+    let last = chain.len() - 1;
+    let Ok(vertex) = topo.vertex(edge.start()) else {
+        return false;
+    };
+    let Ok(probe) =
+        remus_math::nurbs::projection::project_point_to_surface(surface, chain[0], 1e-7)
+    else {
+        return false;
+    };
+    let tangent = surface.derivatives(probe.u, probe.v, 1)[0][1];
+    let reverse = (chain[1] - chain[last - 1]).dot(tangent) < 0.;
+    let mut ordered = (0..last).map(|i| chain[if reverse && i != 0 { last - i } else { i }]);
+    project_rim_stations(
+        surface,
+        source,
+        if let EdgeCurve::Circle(circle) = edge.curve() {
+            Some(circle)
+        } else {
+            None
+        },
+        edge.effective_tolerance(vertex.tolerance()),
+        vertex.tolerance(),
+        &mut ordered,
+        deflection,
+    )
+    .is_some()
+}
+
+/// Carry the denser rim's stations through every interior row of a ruled
+/// band. A shifted seam need not be v0, and equal angles around a rational
+/// circle are not equal steps in its knot parameter.
+fn ruled_band_stations(
+    surface: &remus_math::nurbs::NurbsSurface,
+    rims: &[BandRim<'_>],
+    positions: &[Point3],
+    columns: usize,
+    deflection: f64,
+) -> Option<Vec<f64>> {
+    // The rims are in increasing u order and each runs in increasing v.
+    let row = station_row([rims[0].ring.len(), rims[1].ring.len()]);
+    let boundary = &rims[row];
+    let stations = project_rim_stations(
+        surface,
+        row,
+        boundary.circle,
+        boundary.edge_tolerance,
+        boundary.vertex_tolerance,
+        &mut boundary
+            .ring
+            .iter()
+            .map(|&(_, gid)| positions[gid as usize]),
+        deflection,
+    )?;
+    let (v0, v1) = surface.domain_v();
+    if stations.len() == columns {
+        return Some(stations);
+    }
+    // Only a coarse pair with fewer than eight samples needs the grid
+    // minimum. Interpolate across the periodic cut in the forward sense.
+    let period = v1 - v0;
+    Some(
+        (0..columns)
+            .map(|column| {
+                let k = column * stations.len();
+                let a = stations[k / columns];
+                let b = stations[(k / columns + 1) % stations.len()];
+                #[allow(clippy::cast_precision_loss)]
+                let t = (k % columns) as f64 / columns as f64;
+                v0 + (a - v0 + t * (b - a).rem_euclid(period)).rem_euclid(period)
+            })
+            .collect(),
+    )
+}
+
+/// Shared by boundary planning and the wall. Points start at the seam
+/// and make one increasing turn, without duplicating the seam at the end.
+fn project_rim_stations(
+    surface: &remus_math::nurbs::NurbsSurface,
+    row: usize,
+    circle: Option<&remus_math::curves::Circle3D>,
+    edge_tolerance: f64,
+    vertex_tolerance: f64,
+    points: &mut dyn ExactSizeIterator<Item = Point3>,
+    deflection: f64,
+) -> Option<Vec<f64>> {
+    let rim = remus_math::nurbs::NurbsCurve::new(
+        surface.degree_v(),
+        surface.knots_v().to_vec(),
+        surface.control_points()[row].clone(),
+        surface.weights()[row].clone(),
+    )
+    .ok()?;
+    // A tight edge must not stop Newton at the usual 1e-10 point
+    // coincidence threshold. Even at convergence, rounding v and evaluating
+    // the rational basis leave a few ulps of residual on an identical row.
+    let precision = edge_tolerance.min(1e-10);
+    let mut identical = None;
+    let (v0, v1) = surface.domain_v();
+    let (u0, u1) = surface.domain_u();
+    let u = [u0, u1][row];
+    let mut stations = Vec::with_capacity(points.len());
+    for (index, point) in points.enumerate() {
+        let foot =
+            remus_math::nurbs::projection::project_point_to_curve(&rim, point, precision).ok()?;
+        // Check the station on the actual surface row. Only the shared seam
+        // sample may use the vertex's tolerance in addition to the edge's.
+        if !(v0..=v1).contains(&foot.parameter) {
+            return None;
+        }
+        let v = if foot.parameter >= v1 {
+            v0
+        } else {
+            foot.parameter
+        };
+        let tolerance = if index == 0 {
+            edge_tolerance.max(vertex_tolerance)
+        } else {
+            edge_tolerance
+        };
+        let gap = (surface.evaluate(u, v) - point).length();
+        if !gap.is_finite() || gap > deflection {
+            return None;
+        }
+        if gap > tolerance {
+            let circle = circle?;
+            if gap > loft_circle_roundoff(circle)
+                || !*identical.get_or_insert_with(|| is_loft_circle_row(surface, row, circle))
+            {
+                return None;
+            }
+        }
+        stations.push(v);
+    }
+    // One strictly increasing turn, starting anywhere on the period.
+    // Distinct samples must not collapse onto one station or backtrack.
+    let mut cuts = 0;
+    let mut previous = *stations.last()?;
+    for &v in &stations {
+        match v.partial_cmp(&previous)? {
+            std::cmp::Ordering::Less => cuts += 1,
+            std::cmp::Ordering::Equal => return None,
+            std::cmp::Ordering::Greater => {}
+        }
+        previous = v;
+    }
+    if cuts != 1 {
+        return None;
+    }
+    Some(stations)
 }
 
 /// Tessellate a periodic-v NURBS band from its two shared closed rims.
@@ -2714,7 +3267,24 @@ pub(super) fn tessellate_nurbs_blend_band_shared(
     }
 
     let mut rims = Vec::with_capacity(2);
-    for contact in contacts {
+    let (u0, u1) = surface.domain_u();
+    let translated = translated_rim_rows(
+        surface,
+        [
+            topo.vertex(topo.edge(contacts[0])?.start())?.point(),
+            topo.vertex(topo.edge(contacts[1])?.start())?.point(),
+        ],
+    );
+    let ruled = surface.degree_u() == 1 && surface.control_points().len() == 2;
+    let local = if ruled && translated.is_none() {
+        local_band_chart(surface)
+    } else {
+        None
+    };
+    let surface = local.as_ref().unwrap_or(surface);
+    let (v0, v1) = surface.domain_v();
+    let rows = surface.control_points();
+    for (index, contact) in contacts.into_iter().enumerate() {
         let Some(pool) = edge_global_indices.get(&contact.index()) else {
             return Ok(false);
         };
@@ -2735,11 +3305,29 @@ pub(super) fn tessellate_nurbs_blend_band_shared(
         }
 
         let probe = merged.positions[gids[0] as usize];
-        let Ok(projected) =
-            remus_math::nurbs::projection::project_point_to_surface(surface, probe, 1e-7)
-        else {
-            return Ok(false);
+        let (u, tangent) = if let Some(order) = translated {
+            // Both pools start at the seam. Read the row and increasing v
+            // there, without projecting through a nearly tangent sweep.
+            let row = order[index];
+            ([u0, u1][row], Some(rows[row][1] - rows[row][0]))
+        } else {
+            let Ok(projected) =
+                remus_math::nurbs::projection::project_point_to_surface(surface, probe, 1e-7)
+            else {
+                return Ok(false);
+            };
+            let tangent = ruled.then(|| surface.derivatives(projected.u, projected.v, 1)[0][1]);
+            (projected.u, tangent)
         };
+        // Each ruled rim must run in increasing v, like the interior rows.
+        // Aligning the pools only with each other can leave both backwards.
+        if let Some(tangent) = tangent {
+            let chord = merged.positions[gids[1] as usize]
+                - merged.positions[gids[gids.len() - 1] as usize];
+            if chord.dot(tangent) < 0. {
+                gids[1..].reverse();
+            }
+        }
         let count = gids.len();
         let ring = gids
             .into_iter()
@@ -2750,62 +3338,56 @@ pub(super) fn tessellate_nurbs_blend_band_shared(
                 (angle, gid)
             })
             .collect::<LatRing>();
-        rims.push((projected.u, ring));
+        let edge = topo.edge(contact)?;
+        let vertex_tolerance = topo.vertex(edge.start())?.tolerance();
+        rims.push(BandRim {
+            circle: if let EdgeCurve::Circle(c) = edge.curve() {
+                Some(c)
+            } else {
+                None
+            },
+            u,
+            ring,
+            edge_tolerance: edge.effective_tolerance(vertex_tolerance),
+            vertex_tolerance,
+        });
     }
-    rims.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
+    rims.compact_sort_by(|a, b| a.u.total_cmp(&b.u));
 
-    let (u0, u1) = surface.domain_u();
-    let (v0, v1) = surface.domain_v();
-    if (rims[0].0 - u0).abs() > 1e-4 || (rims[1].0 - u1).abs() > 1e-4 {
+    if (rims[0].u - u0).abs() > 1e-4 || (rims[1].u - u1).abs() > 1e-4 {
         return Ok(false);
     }
-    let n_cols = rims[0].1.len().max(rims[1].1.len()).max(8);
+    if translated.is_some() {
+        // stitch_rings emits dv × du. Flip the whole strip once to the
+        // native du × dv. The caller applies the face reversal afterwards.
+        stitch_rings(merged, &rims[0].ring, &rims[1].ring, &|mesh, a, b, c| {
+            mesh.indices.extend_from_slice(&[a, c, b]);
+        });
+        return Ok(true);
+    }
+    let n_cols = rims[0].ring.len().max(rims[1].ring.len()).max(8);
 
     // Refine the rational cross-section until both chord sag and tangent turn
     // satisfy the caller's tessellation policy. Sampling all ring stations
     // avoids assuming a constant section radius on variable-radius blends.
     let mut n_rows = 1_usize;
-    loop {
-        let mut acceptable = true;
-        for row in 0..n_rows {
-            #[allow(clippy::cast_precision_loss)]
-            let ua = u0 + (u1 - u0) * row as f64 / n_rows as f64;
-            #[allow(clippy::cast_precision_loss)]
-            let ub = u0 + (u1 - u0) * (row + 1) as f64 / n_rows as f64;
-            let um = f64::midpoint(ua, ub);
-            for column in 0..n_cols.min(64) {
-                #[allow(clippy::cast_precision_loss)]
-                let v = v0 + (v1 - v0) * column as f64 / n_cols.min(64) as f64;
-                let pa = surface.evaluate(ua, v);
-                let pb = surface.evaluate(ub, v);
-                let pm = surface.evaluate(um, v);
-                let chord_mid = pa + (pb - pa) * 0.5;
-                if (pm - chord_mid).length() > deflection {
-                    acceptable = false;
-                    break;
-                }
-                if angular_tol > 0.0 {
-                    let na = surface.normal(ua, v).unwrap_or(Vec3::new(0.0, 0.0, 1.0));
-                    let nb = surface.normal(ub, v).unwrap_or(Vec3::new(0.0, 0.0, 1.0));
-                    if na.dot(nb).clamp(-1.0, 1.0).acos() > angular_tol {
-                        acceptable = false;
-                        break;
-                    }
-                }
-            }
-            if !acceptable {
-                break;
-            }
-        }
-        if acceptable {
-            break;
-        }
+    while !band_rows_fit(surface, n_rows, n_cols, deflection, angular_tol) {
         n_rows = n_rows.saturating_mul(2);
         if n_rows > 1024 || validate_interior_grid_size(n_rows, n_cols).is_err() {
             return Ok(false);
         }
     }
 
+    let stations = if ruled && n_rows > 1 {
+        let Some(stations) =
+            ruled_band_stations(surface, &rims, &merged.positions, n_cols, deflection)
+        else {
+            return Ok(false);
+        };
+        Some(stations)
+    } else {
+        None
+    };
     let (s1, s2) = (surface.clone(), surface.clone());
     let project = move |point: Point3| {
         remus_math::nurbs::projection::project_point_to_surface(&s1, point, 1e-7).map_or_else(
@@ -2815,7 +3397,7 @@ pub(super) fn tessellate_nurbs_blend_band_shared(
     };
     let normal = move |u: f64, v: f64| s2.normal(u, v).unwrap_or(Vec3::new(0.0, 0.0, 1.0));
     let emit = make_band_emit(&project, &normal);
-    let mut previous = rims[0].1.clone();
+    let mut previous = rims[0].ring.clone();
     for row in 1..n_rows {
         #[allow(clippy::cast_precision_loss)]
         let u = u0 + (u1 - u0) * row as f64 / n_rows as f64;
@@ -2823,7 +3405,9 @@ pub(super) fn tessellate_nurbs_blend_band_shared(
         for column in 0..n_cols {
             #[allow(clippy::cast_precision_loss)]
             let fraction = column as f64 / n_cols as f64;
-            let v = v0 + (v1 - v0) * fraction;
+            let v = stations
+                .as_ref()
+                .map_or_else(|| v0 + (v1 - v0) * fraction, |values| values[column]);
             let point = surface.evaluate(u, v);
             let key = point_merge_key(point, MERGE_GRID);
             let gid = *point_to_global.entry(key).or_insert_with(|| {
@@ -2837,7 +3421,7 @@ pub(super) fn tessellate_nurbs_blend_band_shared(
         stitch_rings(merged, &previous, &ring, &emit);
         previous = ring;
     }
-    stitch_rings(merged, &previous, &rims[1].1, &emit);
+    stitch_rings(merged, &previous, &rims[1].ring, &emit);
     Ok(true)
 }
 
@@ -3438,6 +4022,10 @@ pub(super) fn tessellate_nonplanar_cdt(
         boundary_uv,
         deflection,
     )?;
+    // The apex of a cone sector (see `cone_sector_walk`) is a segment of its
+    // chart, from the one ruling to the other. Lift the rest of the boundary
+    // on its own, from ruling to ruling; the segment closes it below.
+    let sector_apex = take_sector_apex(topo, face_data, &mut boundary_3d, &mut boundary_uv)?;
 
     // A boundary sample lies on the face, so a chart point that misses it by
     // more than the deflection came from a Newton start in the wrong basin.
@@ -3508,6 +4096,32 @@ pub(super) fn tessellate_nonplanar_cdt(
             );
         }
     }
+    // A horn torus (a foot-corner fillet's patch) closes on its own axis at
+    // its centre, where `u` is undefined: a boundary sample there charts at
+    // whatever `u` the rounding of its position gives, which can fold the
+    // chart polygon over the whole face. In `(u, v)` that pole is a segment
+    // along the inner equator; give each pole sample the `u` of the sample
+    // before it, so the polygon runs straight on from that side's meridian
+    // and the next step crosses the equator to the other side.
+    if let FaceSurface::Torus(torus) = face_data.surface()
+        && let Some(pole) = super::horn_torus_pole(torus)
+    {
+        let tol = remus_math::tolerance::Tolerance::default().linear;
+        let at_pole: Vec<bool> = boundary_3d
+            .iter()
+            .map(|sample| (sample.0 - pole).length() <= tol)
+            .collect();
+        if let Some(start) = at_pole.iter().position(|&pole| !pole) {
+            let n = boundary_uv.len();
+            for k in 1..n {
+                let i = (start + k) % n;
+                if at_pole[i] {
+                    boundary_uv[i].0 = boundary_uv[(i + n - 1) % n].0;
+                }
+            }
+        }
+    }
+
     // Step 2a: Unwrap periodic u across the seam for polyline boundaries.
     //
     // Analytic revolution surfaces have period TAU; a NURBS surface that is
@@ -3554,7 +4168,7 @@ pub(super) fn tessellate_nonplanar_cdt(
             let first_u = boundary_uv[0].0;
             let last_u = boundary_uv.last().map_or(first_u, |p| p.0);
             let close_diff = first_u - last_u;
-            if close_diff.abs() > period * 0.5 {
+            if close_diff.abs() > period * 0.5 && sector_apex.is_none() {
                 let u_mid = boundary_uv.iter().map(|p| p.0).sum::<f64>() / boundary_uv.len() as f64;
                 let shift = target_mid - u_mid;
                 for pt in &mut boundary_uv {
@@ -3581,6 +4195,14 @@ pub(super) fn tessellate_nonplanar_cdt(
             }
         }
     }
+
+    if let Some(apex) = sector_apex {
+        for end in [boundary_uv.len() - 1, 0] {
+            boundary_uv.push((boundary_uv[end].0, 0.0));
+            boundary_3d.push(apex);
+        }
+    }
+    let n_boundary = boundary_3d.len();
 
     // A spliced walk is a chart polygon only if its lift closes: the step
     // back from the last sample to the first, read in the unwrapped chart,
@@ -4515,16 +5137,18 @@ pub(super) fn tessellate_nonplanar_cdt(
         };
         // Whether emission keeps a triangle (super-triangle vertices are
         // skipped by `check` itself): not inside a hole.
-        let emitted = |cdt: &Cdt, (i0, i1, i2): (usize, usize, usize)| {
+        let emitted = |cdt: &Cdt, ids: &[Option<u32>], (i0, i1, i2): (usize, usize, usize)| {
             let verts = cdt.vertices();
             let centroid = Point2::new(
                 (verts[i0].x() + verts[i1].x() + verts[i2].x()) / 3.0,
                 (verts[i0].y() + verts[i1].y() + verts[i2].y()) / 3.0,
             );
             let (u, v) = from_cdt(centroid);
-            !hole_uvs
-                .iter()
-                .any(|hole| point_in_polygon_2d(hole, Point2::new(u, v)))
+            // Interior points carry no shared id, and none repeats.
+            let [a, b, c] = [i0, i1, i2].map(|id| ids.get(id).copied().flatten().ok_or(id));
+            let collapsed = sector_apex.is_some() && repeats_vertex([a, b, c]);
+            let in_hole = |hole: &Vec<_>| point_in_polygon_2d(hole, Point2::new(u, v));
+            !collapsed && !hole_uvs.iter().any(in_hole)
         };
         let check =
             |cdt: &Cdt, ids: &[Option<u32>], reuse: &Reuse, tris: &[(usize, usize, usize)]| {
@@ -4534,7 +5158,7 @@ pub(super) fn tessellate_nonplanar_cdt(
                     cdt.vertices(),
                     |id| position(cdt, ids, reuse, id),
                     |id| removable(cdt, ids, reuse, id),
-                    |tri| emitted(cdt, tri),
+                    |tri| emitted(cdt, ids, tri),
                 )
             };
         let (first, first_drop) = check(&cdt, &cdt_to_global, &interior_samples, &triangles);
@@ -4604,7 +5228,7 @@ pub(super) fn tessellate_nonplanar_cdt(
                     && next_triangles
                         .iter()
                         .filter(|&&(i0, i1, i2)| i0 >= 3 && i1 >= 3 && i2 >= 3)
-                        .filter(|&&tri| emitted(&next, tri))
+                        .filter(|&&tri| emitted(&next, &next_ids, tri))
                         .map(|&(i0, i1, i2)| {
                             [i0, i1, i2].map(|id| position(&next, &next_ids, &next_reuse, id))
                         })
@@ -4694,6 +5318,10 @@ pub(super) fn tessellate_nonplanar_cdt(
         {
             continue;
         }
+        // The triangle over a sector's apex segment is that point's own.
+        if sector_apex.is_some() && repeats_vertex([g0, g1, g2]) {
+            continue;
+        }
         emitted_triangles.push([g0, g1, g2]);
     }
 
@@ -4729,6 +5357,53 @@ pub(super) fn tessellate_nonplanar_cdt(
     }
 
     Ok(())
+}
+
+/// Whether two corners of a triangle are one mesh vertex.
+fn repeats_vertex<T: PartialEq>([a, b, c]: [T; 3]) -> bool {
+    a == b || b == c || c == a
+}
+
+/// One boundary sample of a chart mesh: its point, its shared mesh vertex,
+/// its edge, and whether the wire runs that edge forward.
+type BoundarySample = (Point3, u32, remus_topology::edge::EdgeId, bool);
+
+/// Take the apex out of a cone sector's sampled boundary, which is left
+/// running from the ruling that leaves the apex round to the one that arrives
+/// there. `None`, and the boundary untouched, for every other face and for a
+/// boundary whose samples do not visit the apex exactly once.
+fn take_sector_apex(
+    topo: &Topology,
+    face_data: &remus_topology::face::Face,
+    samples: &mut Vec<BoundarySample>,
+    uvs: &mut Vec<(f64, f64)>,
+) -> Result<Option<BoundarySample>, crate::OperationsError> {
+    let FaceSurface::Cone(cone) = face_data.surface() else {
+        return Ok(None);
+    };
+    let Some(walk) = remus_check::util::cone_sector_walk(topo, face_data)? else {
+        return Ok(None);
+    };
+    let from_apex = |point: Point3| (point - cone.apex()).length();
+    let leaving = topo.edge(walk[0].edge())?;
+    let apex = topo.vertex(walk[0].oriented_start(leaving))?.point();
+    let near = from_apex(apex) + remus_math::tolerance::Tolerance::new().linear;
+    let at_apex: Vec<bool> = samples
+        .iter()
+        .map(|sample| from_apex(sample.0) <= near)
+        .collect();
+    let n = samples.len();
+    let mut starts = (0..n).filter(|&i| !at_apex[i] && at_apex[(i + n - 1) % n]);
+    let (Some(start), None) = (starts.next(), starts.next()) else {
+        return Ok(None);
+    };
+    samples.rotate_left(start);
+    uvs.rotate_left(start);
+    let kept = at_apex.iter().filter(|&&apex| !apex).count();
+    let apex = samples[kept];
+    samples.truncate(kept);
+    uvs.truncate(kept);
+    Ok(Some(apex))
 }
 
 /// A cone face's interior CDT points and their surface samples (B289).
@@ -4797,7 +5472,11 @@ pub(super) fn validate_interior_grid_size(
     n_v: usize,
 ) -> Result<(), crate::OperationsError> {
     let candidates = n_u.saturating_sub(1).checked_mul(n_v.saturating_sub(1));
-    if candidates.is_none_or(|count| count > MAX_INTERIOR_GRID_POINTS) {
+    validate_interior_point_count(candidates.unwrap_or(usize::MAX))
+}
+
+fn validate_interior_point_count(count: usize) -> Result<(), crate::OperationsError> {
+    if count > MAX_INTERIOR_GRID_POINTS {
         return Err(crate::OperationsError::InvalidInput {
             reason: format!(
                 "non-planar face tessellation grid exceeds the {MAX_INTERIOR_GRID_POINTS}-point work limit"
@@ -6478,7 +7157,13 @@ fn sphere_native_arcs_in_hemisphere(
 mod collapsed_boundary;
 pub(super) mod cone_fold_repair;
 mod cylinder_strip;
+mod narrow_band;
 mod sheared_chart;
+mod torus_folded_band;
+
+pub(super) use narrow_band::tessellate_narrow_ruled_band_shared;
+#[cfg(test)]
+pub use narrow_band::{BENDS, LADDERS, REFINED_SPANS};
 
 /// Prefer the carrier's own chart, then test great-circle frames against the
 /// entire sampled boundary. A meridian's normal alone does not identify the
@@ -7287,10 +7972,9 @@ fn sphere_conic_loop_on_sphere(
         let Some(c) = sphere_boundary_conic(edge.curve()) else {
             return Ok(false);
         };
-        let Ok((a, b)) = edge.strict_domain() else {
-            return Ok(false);
-        };
-        if end != next_start || (b - a).abs() > std::f64::consts::TAU {
+        // strict_domain limits open arcs to one turn and checks numerical
+        // closure for anchored full turns, whose span can round above TAU.
+        if end != next_start || edge.strict_domain().is_err() {
             return Ok(false);
         }
         let d = c.center - sphere.center();
@@ -7540,8 +8224,52 @@ fn sphere_holes_separated(
     true
 }
 
-/// A complete native equator and qualified inner loops bound a holed
-/// hemisphere. Each inner loop must be a native conic or certified NURBS
+/// A plane clipping a hemisphere leaves an equatorial arc and a small
+/// circle arc (either may be partitioned). Along the equator the bounded
+/// region lies to the left of the directed arc, so its sense selects the
+/// pole even when the clipping arc cuts off that pole. Check the *whole*
+/// outer loop against that hemisphere before using its stereographic chart.
+fn clipped_equator_side(
+    topo: &Topology,
+    sphere: &remus_math::surfaces::SphericalSurface,
+    outer: &[OrientedEdge],
+) -> Result<Option<f64>, crate::OperationsError> {
+    if !sphere_conic_loop_on_sphere(topo, sphere, outer)? {
+        return Ok(None);
+    }
+    let mut side = None;
+    let mut clipped = false;
+    for oriented in outer {
+        let edge = topo.edge(oriented.edge())?;
+        let EdgeCurve::Circle(circle) = edge.curve() else {
+            return Ok(None);
+        };
+        if (circle.center() - sphere.center()).length() > sphere.radius() * 1e-10
+            || circle.normal().cross(sphere.z_axis()).length() > 1e-10
+        {
+            clipped = true;
+            continue;
+        }
+        let (a, b) = crate::authoritative_edge_domain(edge, "clipped equator")?;
+        let turn = (b - a)
+            * circle.u_axis().cross(circle.v_axis()).dot(sphere.z_axis())
+            * if oriented.is_forward() { 1.0 } else { -1.0 };
+        if !turn.is_finite() || turn == 0.0 || side.is_some_and(|s| s * turn < 0.0) {
+            return Ok(None);
+        }
+        side = Some(turn.signum());
+    }
+    if clipped
+        && let Some(sign) = side
+        && sphere_native_arcs_in_hemisphere(topo, sphere, outer, sign)?
+    {
+        return Ok(side);
+    }
+    Ok(None)
+}
+
+/// A complete or clipped native equator and qualified holes bound a
+/// hemisphere patch. Each inner loop must be a native conic or certified NURBS
 /// loop on the same hemisphere, sampled strictly inside the equator and
 /// outside every other inner loop. Project from the excluded pole, constrain
 /// all shared loops, and accept only a triangulation with every boundary
@@ -7566,7 +8294,15 @@ fn tessellate_sphere_holed_hemisphere_shared(
         Vec::new(),
         FaceSurface::Sphere(sphere.clone()),
     );
-    let Some(side) = analytic_sphere_equator_direction(topo, &equator)? else {
+    let outer = topo.wire(face.outer_wire())?;
+    let equator_side = analytic_sphere_equator_direction(topo, &equator)?;
+    let side = if let Some(side) = equator_side {
+        side
+    } else if outer.is_closed()
+        && let Some(side) = clipped_equator_side(topo, sphere, outer.edges())?
+    {
+        side
+    } else {
         return Ok(false);
     };
     let mut hole_wires = Vec::with_capacity(face.inner_wires().len());
@@ -7585,13 +8321,18 @@ fn tessellate_sphere_holed_hemisphere_shared(
     let result = (|| {
         let boundary = collect_boundary_loop(
             topo,
-            topo.wire(face.outer_wire())?.edges(),
+            outer.edges(),
             deflection,
             angular_tol,
             edge_global_indices,
             merged,
             point_to_global,
         )?;
+        if equator_side.is_none()
+            && sphere_boundary_hemisphere(sphere, &boundary, &merged.positions) != Some(side)
+        {
+            return Ok(false);
+        }
         let mut holes = Vec::with_capacity(hole_wires.len());
         for hole_edges in &hole_wires {
             let hole = collect_boundary_loop(
@@ -7651,8 +8392,8 @@ fn tessellate_sphere_holed_hemisphere_shared(
 /// sphere. Primitive spheres with polygonal equators retain their existing
 /// dispatch and triangle semantics.
 ///
-/// A complete native equator with qualified disjoint inner loops uses the bounded
-/// holed-hemisphere chart above. All other inner-wire faces defer unchanged.
+/// A complete or clipped equator with qualified disjoint inner loops uses the
+/// bounded hemisphere chart above. Other inner-wire faces defer unchanged.
 ///
 /// Returns `Ok(true)` when the face was tessellated here;
 /// `Ok(false)` defers to the CDT/snap path.
@@ -8225,6 +8966,23 @@ fn unreachable_default_mesh() -> TriangleMesh {
     TriangleMesh::default()
 }
 
+/// Projection of the snap grid onto one axis, modulo 4096 cells. A clear
+/// bit proves the whole plane is empty. Aliases only cost an extra probe
+/// of the original grid, including for negative cell coordinates.
+#[cfg(not(target_arch = "wasm32"))]
+struct SnapAxis([u64; 64]);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SnapAxis {
+    fn mark(&mut self, cell: i64) {
+        self.0[((cell >> 6) & 63) as usize] |= 1 << (cell & 63);
+    }
+
+    fn may_contain(&self, cell: i64) -> bool {
+        self.0[((cell >> 6) & 63) as usize] & (1 << (cell & 63)) != 0
+    }
+}
+
 /// Snap-based fallback tessellation for non-planar faces.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn tessellate_nonplanar_snap(
@@ -8351,12 +9109,27 @@ pub(super) fn tessellate_nonplanar_snap(
     let inv_cell = 1.0 / snap_tol;
     let mut snap_grid: DetHashMap<(i64, i64, i64), Vec<u32>> =
         DetHashMap::with_capacity_and_hasher(snap_targets.len(), remus_math::det_hash::DetState);
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut axes = [const { SnapAxis([0; 64]) }; 3];
     for &(target_pos, gid) in &snap_targets {
         let cx = (target_pos.x() * inv_cell).round() as i64;
         let cy = (target_pos.y() * inv_cell).round() as i64;
         let cz = (target_pos.z() * inv_cell).round() as i64;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            axes[0].mark(cx);
+            axes[1].mark(cy);
+            axes[2].mark(cz);
+        }
         snap_grid.entry((cx, cy, cz)).or_default().push(gid);
     }
+
+    #[cfg(target_arch = "wasm32")]
+    let full_scan = true;
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    let full_scan = super::tests::mesh_passes::FULL_SNAP.get();
+    #[cfg(all(not(test), not(target_arch = "wasm32")))]
+    let full_scan = false;
 
     for (i, &pos) in face_mesh.positions.iter().enumerate() {
         let cx = (pos.x() * inv_cell).round() as i64;
@@ -8364,24 +9137,53 @@ pub(super) fn tessellate_nonplanar_snap(
         let cz = (pos.z() * inv_cell).round() as i64;
         let mut best_gid = None;
         let mut best_dist = snap_tol;
-        // Check 3x3x3 neighborhood for snap matches.
-        for dx in -1_i64..=1 {
-            for dy in -1_i64..=1 {
-                for dz in -1_i64..=1 {
-                    if let Some(gids) = snap_grid.get(&(cx + dx, cy + dy, cz + dz)) {
-                        for &gid in gids {
-                            let target_pos = merged.positions[gid as usize];
-                            let dist = (pos - target_pos).length();
-                            if dist < best_dist {
-                                best_dist = dist;
-                                best_gid = Some(gid);
-                            }
-                        }
+        let mut visit = |x, y, z| {
+            if let Some(gids) = snap_grid.get(&(x, y, z)) {
+                for &gid in gids {
+                    let target_pos = merged.positions[gid as usize];
+                    let dist = (pos - target_pos).length();
+                    if dist < best_dist {
+                        best_dist = dist;
+                        best_gid = Some(gid);
+                    }
+                }
+            }
+        };
+        // The original traversal remains the browser path and the
+        // independent native test reference for equal-distance ties.
+        if full_scan {
+            for dx in -1_i64..=1 {
+                for dy in -1_i64..=1 {
+                    for dz in -1_i64..=1 {
+                        visit(cx + dx, cy + dy, cz + dz);
                     }
                 }
             }
         }
-
+        #[cfg(not(target_arch = "wasm32"))]
+        if !full_scan {
+            // Most grid vertices are far from every boundary sample. Prune
+            // empty planes but retain the exact cell and gid order for ties.
+            let xs = [cx - 1, cx, cx + 1];
+            let ys = [cy - 1, cy, cy + 1];
+            let zs = [cz - 1, cz, cz + 1];
+            for x in xs {
+                if !axes[0].may_contain(x) {
+                    continue;
+                }
+                for y in ys {
+                    if !axes[1].may_contain(y) {
+                        continue;
+                    }
+                    for z in zs {
+                        if !axes[2].may_contain(z) {
+                            continue;
+                        }
+                        visit(x, y, z);
+                    }
+                }
+            }
+        }
         if let Some(gid) = best_gid {
             local_to_global.push(gid);
         } else {
@@ -8417,6 +9219,70 @@ mod interior_sample_tests;
 
 #[cfg(test)]
 mod polygon_scan_oracle_tests;
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn ruled_stations_require_one_forward_turn_on_the_carrier() {
+    let z = Vec3::new(0., 0., 1.);
+    let circle = remus_math::curves::Circle3D::new(Point3::new(0., 0., 0.), z, 1.).unwrap();
+    let rim = remus_geometry::convert::circle_to_nurbs(&circle, 0., TAU).unwrap();
+    let surface = remus_math::nurbs::NurbsSurface::new(
+        1,
+        rim.degree(),
+        vec![0., 0., 1., 1.],
+        rim.knots().to_vec(),
+        vec![
+            rim.control_points().to_vec(),
+            rim.control_points().iter().map(|&p| p + z).collect(),
+        ],
+        vec![rim.weights().to_vec(), rim.weights().to_vec()],
+    )
+    .unwrap();
+    let samples = (0..8)
+        .map(|i| circle.evaluate(TAU * f64::from(i) / 8.))
+        .collect::<Vec<_>>();
+    let mut rims = [0., 1.].map(|u| BandRim {
+        circle: Some(&circle),
+        u,
+        ring: (0..8).map(|i| (TAU * f64::from(i) / 8., i)).collect(),
+        edge_tolerance: 1e-7,
+        vertex_tolerance: 1e-6,
+    });
+    let accepts = |points: &[Point3], deflection| {
+        ruled_band_stations(&surface, &rims, points, 8, deflection).is_some()
+    };
+    let mut points = samples.clone();
+    points.rotate_left(3);
+    assert!(accepts(&points, 0.002));
+    points.swap(2, 3);
+    assert!(!accepts(&points, 0.002));
+    points[2] = points[3];
+    assert!(!accepts(&points, 0.002));
+
+    // The vertex budget applies only at the seam, and never overrides
+    // deflection. Even a perfect nearest foot can be too far from the sample.
+    let mut points = samples.clone();
+    points[0] = samples[0] + z * 5e-7;
+    assert!(accepts(&points, 0.002));
+    assert!(!accepts(&points, 1e-7));
+    points[1] = samples[1] + z * 5e-7;
+    assert!(!accepts(&points, 0.002));
+    points[1] = samples[1];
+    points[0] = samples[0] + z * 2e-6;
+    assert!(!accepts(&points, 0.002));
+
+    // A genuinely different radius can lie inside the evaluation error
+    // bound. It still needs to meet the model tolerance on its own.
+    let nearby = remus_math::curves::Circle3D::new(circle.center(), z, 1. + 3e-15).unwrap();
+    let displaced = (0..8)
+        .map(|i| nearby.evaluate(TAU * f64::from(i) / 8.))
+        .collect::<Vec<_>>();
+    rims[0].edge_tolerance = 5e-16;
+    rims[0].circle = Some(&nearby);
+    assert!(ruled_band_stations(&surface, &rims, &displaced, 8, 0.002).is_none());
+    rims[0].edge_tolerance = 1e-14;
+    assert!(ruled_band_stations(&surface, &rims, &displaced, 8, 0.002).is_some());
+}
 
 #[cfg(test)]
 mod rim_angle_tests {

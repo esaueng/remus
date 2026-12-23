@@ -198,7 +198,7 @@ fn assert_exact(
 /// an error rather than an approximation when the fallback is allowed.
 fn assert_refused(topo: &mut Topology, blank: SolidId, x: f64, label: &str) {
     match cut(topo, blank, x, &exact_only()) {
-        Err(OperationsError::ExactOnlyUnattainable) => {}
+        Err(OperationsError::ExactOnlyUnattainable { .. }) => {}
         Ok(outcome) => panic!(
             "{label}: a zero-thickness cut came back {:?} with {:?}",
             outcome.quality,

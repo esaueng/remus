@@ -13,7 +13,9 @@ pub use measured::{
     sampled_section_centre_measured,
 };
 mod restore;
+mod smooth;
 pub use restore::{SupportExtension, restore_joined_support_limits_in_place};
+pub use smooth::{placed_carrier, verified_corner_record};
 mod unjoin;
 pub use unjoin::restore_unjoined_cap_in_place;
 mod touch;
@@ -22,6 +24,7 @@ pub use touch::{rebuild_touching_cap_in_place, restore_touching_support_limits_i
 mod flush;
 pub use flush::rebuild_flush_cap_in_place;
 
+use remus_math::compact_sort::CollectBTreeSet;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, TAU};
 
@@ -338,7 +341,13 @@ fn detach_cap_detours(
 /// section's centre. Reading this continuous field avoids differentiating
 /// across the sampled band's C0 station knots.
 struct CanalNormal<'a> {
-    surface: &'a remus_math::nurbs::surface::NurbsSurface,
+    /// The stored carrier, or the ruled station read of a smooth one,
+    /// regenerated from its record ([`smooth::recorded_read`]).
+    surface: std::borrow::Cow<'a, remus_math::nurbs::surface::NurbsSurface>,
+    /// The face's own smooth corner carrier when `surface` is its ruled
+    /// read: contours are solved on it, so their contacts lie on the face
+    /// they trim (the ruled read is off it by up to its chord error).
+    stored: Option<&'a remus_math::nurbs::surface::NurbsSurface>,
     sign: f64,
     /// The common radius, or the largest of a variable-radius carrier.
     radius: f64,
@@ -496,7 +505,7 @@ impl<'a> CanalNormal<'a> {
     }
 
     fn centre(&self, v: f64) -> Result<Point3, BlendError> {
-        let surface = self.surface;
+        let surface: &remus_math::nurbs::surface::NurbsSurface = &self.surface;
         let (index, fraction) = self.span(v)?;
         if !self.centres.is_empty() {
             let (a, b) = (self.centres[index], self.centres[index + 1]);
@@ -535,9 +544,20 @@ impl<'a> CanalNormal<'a> {
     }
 
     fn read(face: &'a remus_topology::face::Face, check: StationCheck) -> Result<Self, BlendError> {
-        let FaceSurface::Nurbs(surface) = face.surface() else {
+        let FaceSurface::Nurbs(stored) = face.surface() else {
             return Err(refusal("expected circular-section corner"));
         };
+        // A strict read sees an equal-radius boss corner's smooth carrier
+        // through the ruled stations its record regenerates; a measured
+        // read (recognition) reads the carrier as it is stored.
+        let (carrier, smooth_source) = match check {
+            StationCheck::Strict => match smooth::recorded_read(stored)? {
+                Some(ruled) => (std::borrow::Cow::Owned(ruled), Some(stored)),
+                None => (std::borrow::Cow::Borrowed(stored), None),
+            },
+            StationCheck::Measured => (std::borrow::Cow::Borrowed(stored), None),
+        };
+        let surface: &remus_math::nurbs::surface::NurbsSurface = &carrier;
         if surface.degree_u() != 2
             || surface.degree_v() != 1
             || surface.control_points().len() != 3
@@ -642,7 +662,8 @@ impl<'a> CanalNormal<'a> {
             }
         }
         let mut field = Self {
-            surface,
+            surface: carrier.clone(),
+            stored: smooth_source,
             sign: 1.0,
             radius: largest,
             radii,
@@ -723,6 +744,31 @@ impl<'a> CanalNormal<'a> {
         } else {
             normal
         })
+    }
+
+    /// The surface the face itself carries: the stored smooth corner behind
+    /// a ruled read, else the read carrier.
+    fn face_surface(&self) -> &remus_math::nurbs::surface::NurbsSurface {
+        self.stored.unwrap_or(&self.surface)
+    }
+
+    /// The support point at `(u, v)` on the face's own surface and its
+    /// outward contact normal: on a smooth corner the stored carrier's own
+    /// (G1) normal, turned to the sections' side; else [`Self::normal`].
+    fn contact(&self, u: f64, v: f64) -> Result<(Point3, Vec3), BlendError> {
+        let radial = self.normal(u, v)?;
+        let Some(stored) = self.stored else {
+            return Ok((self.surface.evaluate(u, v), radial));
+        };
+        let normal = stored.normal(u, v)?.normalize()?;
+        Ok((
+            stored.evaluate(u, v),
+            if normal.dot(radial) < 0.0 {
+                -normal
+            } else {
+                normal
+            },
+        ))
     }
 
     /// The interior resolved station whose parameter `v` lies on, if any.
@@ -852,7 +898,7 @@ pub fn sampled_canal(face: &Face) -> Result<SampledCanal, BlendError> {
 }
 
 fn canal_of(field: &CanalNormal<'_>) -> Result<SampledCanal, BlendError> {
-    let surface = field.surface;
+    let surface: &remus_math::nurbs::surface::NurbsSurface = &field.surface;
     let knots = surface.knots_v();
     let rows = surface.control_points();
     let count = rows[0].len();
@@ -910,7 +956,8 @@ struct CapContour {
 
 /// The contour's contact on a sampled carrier at section parameter `u`:
 /// the support point, its ball centre in the cap's inward parallel plane,
-/// and the point's parameters.
+/// and the point's parameters. On a smooth corner the contact is solved on
+/// the stored carrier itself (see [`CanalNormal::contact`]).
 fn contour_root(
     field: &CanalNormal<'_>,
     u: f64,
@@ -922,10 +969,8 @@ fn contour_root(
         radius,
         ..
     } = contour;
-    let surface = field.surface;
     let value = |v| -> Result<(f64, Point3, Vec3), BlendError> {
-        let point = surface.evaluate(u, v);
-        let normal = field.normal(u, v)?;
+        let (point, normal) = field.contact(u, v)?;
         Ok((height(point - normal * radius, axis) - level, point, normal))
     };
     let (mut lo, mut hi) = field.resolved_v();
@@ -946,14 +991,16 @@ fn contour_root(
     let (residual, point, normal) = value(v)?;
     if residual.abs() <= 1e-7 {
         Ok((point, point - normal * radius, (u, v)))
-    } else if let Some(station) = field.station_at(lo).or_else(|| field.station_at(hi))
+    } else if field.stored.is_none()
+        && let Some(station) = field.station_at(lo).or_else(|| field.station_at(hi))
         && let Some((point, normal)) = crease_contact(field, u, station, contour)?
     {
-        // The root is a station's crease: the ball touches it there.
+        // The root is a station's crease: the ball touches it there (a
+        // smooth corner has none).
         Ok((
             point,
             point - normal * radius,
-            (u, surface.knots_v()[station + 1]),
+            (u, field.surface.knots_v()[station + 1]),
         ))
     } else {
         Err(refusal("cap corner contour root was unresolved"))
@@ -1310,12 +1357,12 @@ fn reblend_impl(
         return Err(refusal("cap and rim must belong to the source"));
     }
     let adjacency = topo.build_adjacency(solid)?;
-    let declared: BTreeSet<_> = rims.iter().copied().collect();
+    let declared: BTreeSet<_> = rims.iter().copied().collect_btree_set();
     let adjacent: BTreeSet<_> = remus_topology::explorer::face_edges(topo, cap)?
         .into_iter()
         .flat_map(|edge| adjacency.faces_for_edge(edge).iter().copied())
         .filter(|&face| face != cap)
-        .collect();
+        .collect_btree_set();
     if declared.len() != rims.len() || declared != adjacent {
         return Err(refusal(
             "cap reconstruction requires its complete distinct band group",
@@ -1917,7 +1964,9 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use crate::equal_radius_boss_corner::{CornerRadii, ball_at, sections_with_radii};
+    use crate::equal_radius_boss_corner::{
+        CornerRadii, ball_at, recorded_carrier, sections_with_radii,
+    };
     use remus_math::frame::Frame3;
 
     /// A variable-radius envelope carrier (an unequal boss corner) gives
@@ -1952,6 +2001,70 @@ mod tests {
             }
             assert!(worst < 5e-5, "{radii:?}: {worst}");
         }
+    }
+
+    /// A cap contour across a smooth boss corner (the Gentle-Gecko's R6
+    /// boss under R4 rounds, an R1 cap whose ball centres run at local
+    /// height 1.888458) lands on the stored carrier, the surface the trim
+    /// cuts. Solved on the ruled read instead, the first contact checked
+    /// (u = 0.25) stood 1.7e-6 off the stored face, against a tolerance of
+    /// 1e-7 (the ruled family's chord error). Each
+    /// contact here lies on the stored carrier, its ball one cap radius
+    /// along the carrier's own normal, at the contour's level.
+    #[test]
+    fn smooth_corner_contour_lies_on_the_stored_carrier() {
+        let frame =
+            Frame3::from_normal(Point3::new(0.0, 0.0, 20.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
+        let carrier = recorded_carrier(frame.into(), 6.0, 4.0).unwrap();
+        let mut solved = 0;
+        for reversed in [false, true] {
+            let mut topo = Topology::new();
+            let a = topo.add_vertex(Vertex::new(Point3::new(0.0, 0.0, 0.0), 1e-7));
+            let b = topo.add_vertex(Vertex::new(Point3::new(1.0, 0.0, 0.0), 1e-7));
+            let edge = topo.add_edge(remus_topology::edge::Edge::new(a, b, EdgeCurve::Line));
+            let wire =
+                topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, true)], false).unwrap());
+            let mut face = Face::new(wire, vec![], FaceSurface::Nurbs(carrier.clone()));
+            face.set_reversed(reversed);
+            let field = CanalNormal::contour_field(&face).unwrap();
+            assert!(field.stored.is_some(), "a strict read of the smooth corner");
+            let radius = 1.0;
+            let contour = CapContour {
+                axis: frame.z,
+                level: height(frame.origin + frame.z * 1.888_458, frame.z),
+                radius,
+                count: 64,
+            };
+            for u in [0.25, 0.5, 0.75] {
+                let Ok((point, centre, (pu, pv))) = contour_root(&field, u, contour) else {
+                    continue;
+                };
+                solved += 1;
+                // The contact is the stored carrier's point at its
+                // parameters, and projects back onto it within the
+                // projection's own precision.
+                assert!((carrier.evaluate(pu, pv) - point).length() < 1e-12);
+                let on = FaceSurface::Nurbs(carrier.clone());
+                let (qu, qv) = on.project_point(point).unwrap();
+                let gap = (on.evaluate(qu, qv).unwrap() - point).length();
+                assert!(
+                    gap < 1e-7,
+                    "reversed {reversed}, u {u}: {gap} off the stored face"
+                );
+                assert!(((point - centre).length() - radius).abs() < 1e-9);
+                let normal = carrier.normal(pu, pv).unwrap().normalize().unwrap();
+                let lean = normal.cross((point - centre).normalize().unwrap()).length();
+                assert!(
+                    lean < 1e-9,
+                    "reversed {reversed}, u {u}: ball off the normal by {lean}"
+                );
+                assert!((height(centre, frame.z) - contour.level).abs() < 1e-7);
+            }
+        }
+        assert!(
+            solved >= 3,
+            "the contour crosses the corner ({solved} roots)"
+        );
     }
 
     /// A measured carrier whose stations do not follow one sweep: sixteen

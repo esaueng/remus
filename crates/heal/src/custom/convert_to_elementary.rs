@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Convert NURBS geometry to analytic (elementary) surfaces and curves
 //! where possible.
 
@@ -13,9 +14,10 @@ use remus_geometry::convert::{
     RecognizedCurve, RecognizedSurface, recognize_curve, recognize_surface,
 };
 
+use super::curve_bounds::{refined_peak, trim_parameters, trimmed_piece_poles};
 use crate::HealError;
 
-type EdgeConversion = (EdgeId, EdgeCurve, Option<(f64, f64)>);
+pub(crate) type EdgeConversion = (EdgeId, EdgeCurve, Option<(f64, f64)>);
 
 /// Try to recognize and replace NURBS surfaces with analytic equivalents.
 ///
@@ -145,184 +147,12 @@ pub fn convert_edges_to_elementary(
             )));
         }
     }
-    let face_ids: Vec<FaceId> = solid_faces(topo, solid_id)?;
-
-    // Collect unique edge IDs across all faces (edges may be shared
-    // between faces).
-    let mut edge_ids: Vec<EdgeId> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for &fid in &face_ids {
-        let face = topo.face(fid)?;
-        for &wid in std::iter::once(&face.outer_wire()).chain(face.inner_wires()) {
-            let wire = topo.wire(wid)?;
-            for oe in wire.edges() {
-                let eid = oe.edge();
-                if seen.insert(eid.index()) {
-                    edge_ids.push(eid);
-                }
-            }
-        }
-    }
+    let edge_ids = solid_edge_ids(topo, solid_id)?;
 
     let mut conversions: Vec<EdgeConversion> = Vec::new();
     for eid in edge_ids {
-        let edge = topo.edge(eid)?;
-        let nurbs = match edge.curve() {
-            EdgeCurve::NurbsCurve(n) => n.clone(),
-            // Already analytic — nothing to convert.
-            EdgeCurve::Line
-            | EdgeCurve::Circle(_)
-            | EdgeCurve::Ellipse(_)
-            | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => continue,
-        };
-        let start_vertex = topo.vertex(edge.start())?;
-        let end_vertex = topo.vertex(edge.end())?;
-        for (label, value) in [
-            ("start vertex", start_vertex.tolerance()),
-            ("end vertex", end_vertex.tolerance()),
-        ] {
-            if !value.is_finite() || value.is_sign_negative() {
-                return Err(HealError::UpgradeFailed(format!(
-                    "edge {eid:?} has invalid {label} tolerance {value}"
-                )));
-            }
-        }
-        if let Some(value) = edge.tolerance()
-            && (!value.is_finite() || value.is_sign_negative())
-        {
-            return Err(HealError::UpgradeFailed(format!(
-                "edge {eid:?} has invalid explicit tolerance {value}"
-            )));
-        }
-        let source_domain = edge.strict_domain().map_err(|error| {
-            HealError::UpgradeFailed(format!("edge {eid:?} cannot be converted: {error}"))
-        })?;
-        let endpoint_tolerance =
-            edge.effective_tolerance(start_vertex.tolerance().max(end_vertex.tolerance()));
-        validate_source_endpoints(
-            eid,
-            &nurbs,
-            source_domain,
-            start_vertex.point(),
-            end_vertex.point(),
-            endpoint_tolerance,
-        )?;
-
-        let planned = match recognize_curve(&nurbs, tolerance.linear) {
-            RecognizedCurve::Circle {
-                center,
-                normal,
-                radius,
-            } => {
-                if let Ok(c) = Circle3D::new(center, normal, radius) {
-                    let curve = EdgeCurve::Circle(c);
-                    let trim = mapped_trim(eid, &nurbs, source_domain, &curve, endpoint_tolerance)?;
-                    Some((curve, Some(trim)))
-                } else {
-                    None
-                }
-            }
-            RecognizedCurve::Ellipse {
-                center,
-                normal,
-                u_axis,
-                semi_major,
-                semi_minor,
-            } => {
-                // `with_axes`, not `new`: `Ellipse3D::new` derives its own
-                // in-plane frame from the normal alone (`Frame3::from_normal`)
-                // and puts `semi_major` along it, so the recognized major-axis
-                // direction is replaced by an arbitrary one. That rotates the
-                // ellipse inside its plane by the angle between the two
-                // frames — a different point set, published as an exact
-                // analytic conversion. Only a circle is exempt, because
-                // rotation about its own normal is the identity on it.
-                //
-                // The recognizer's `u_axis` is an eigenvector, so its sign is
-                // arbitrary, but unlike the hyperbola that costs nothing
-                // here: taking `v = normal × u` flips `v` with `u`, and a
-                // 180° rotation maps an ellipse onto itself. Only the
-                // parameter origin moves, and `domain_with_endpoints`
-                // re-projects the edge's vertices onto whatever frame it is
-                // given, so the trimmed arc is unaffected.
-                let v_axis = normal.cross(u_axis);
-                if let Ok(e) =
-                    Ellipse3D::with_axes(center, normal, semi_major, semi_minor, u_axis, v_axis)
-                {
-                    let curve = EdgeCurve::Ellipse(e);
-                    let trim = mapped_trim(eid, &nurbs, source_domain, &curve, endpoint_tolerance)?;
-                    Some((curve, Some(trim)))
-                } else {
-                    None
-                }
-            }
-            RecognizedCurve::Line { .. } => {
-                // EdgeCurve::Line stores no geometry — vertex
-                // positions imply the line. Replace the NURBS with
-                // the implicit Line variant.
-                validate_line_conversion(
-                    eid,
-                    &nurbs,
-                    source_domain,
-                    start_vertex.point(),
-                    end_vertex.point(),
-                    endpoint_tolerance,
-                )?;
-                Some((EdgeCurve::Line, None))
-            }
-            RecognizedCurve::Hyperbola {
-                center,
-                normal,
-                u_axis,
-                semi_major,
-                semi_minor,
-            } => {
-                // `with_axes`, not `new`: `Hyperbola3D::new` picks an
-                // arbitrary in-plane u-axis, which would rotate the branch
-                // inside its plane and yield a different point set.
-                //
-                // The recognizer's u_axis is an eigenvector, so its SIGN is
-                // arbitrary (`0.5·atan2(B, A−C)` always lands in the
-                // half-plane `cos θ ≥ 0`). `Hyperbola3D` represents only
-                // the `+u` branch, so an unflipped axis would mirror the
-                // edge onto the opposite branch — the classic silent
-                // wrong-geometry conversion. Pick the sign from the curve
-                // itself.
-                let u_axis = orient_hyperbola_axis(&nurbs, center, u_axis);
-                if let Ok(h) =
-                    Hyperbola3D::with_axes(center, normal, u_axis, semi_major, semi_minor)
-                {
-                    let curve = EdgeCurve::Hyperbola(h);
-                    let trim = mapped_trim(eid, &nurbs, source_domain, &curve, endpoint_tolerance)?;
-                    Some((curve, Some(trim)))
-                } else {
-                    None
-                }
-            }
-            RecognizedCurve::Parabola {
-                vertex,
-                normal,
-                axis_dir,
-                focal_length,
-            } => {
-                // The recognized `normal` fixes the parabola's plane, which
-                // `Parabola3D::new` cannot represent (it takes only the
-                // symmetry axis). `u_axis = normal × axis_dir` recovers the
-                // in-plane direction, so the plane survives the conversion.
-                let u_axis = normal.cross(axis_dir);
-                if let Ok(p) = Parabola3D::with_axes(vertex, axis_dir, u_axis, focal_length) {
-                    let curve = EdgeCurve::Parabola(p);
-                    let trim = mapped_trim(eid, &nurbs, source_domain, &curve, endpoint_tolerance)?;
-                    Some((curve, Some(trim)))
-                } else {
-                    None
-                }
-            }
-            RecognizedCurve::NotRecognized => None,
-        };
-        if let Some((curve, trim)) = planned {
-            conversions.push((eid, curve, trim));
+        if let Some(conversion) = plan_edge_conversion(topo, eid, tolerance.linear)? {
+            conversions.push(conversion);
         }
     }
 
@@ -333,6 +163,195 @@ pub fn convert_edges_to_elementary(
     }
 
     Ok(conversions.len())
+}
+
+/// Every edge bounding a face of `solid_id` (outer and inner shells), once
+/// each, in the order the faces' wires first reach it.
+pub(crate) fn solid_edge_ids(topo: &Topology, solid_id: SolidId) -> Result<Vec<EdgeId>, HealError> {
+    let mut edge_ids: Vec<EdgeId> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for fid in solid_faces(topo, solid_id)? {
+        let face = topo.face(fid)?;
+        for &wid in std::iter::once(&face.outer_wire()).chain(face.inner_wires()) {
+            for oe in topo.wire(wid)?.edges() {
+                let eid = oe.edge();
+                if seen.insert(eid.index()) {
+                    edge_ids.push(eid);
+                }
+            }
+        }
+    }
+    Ok(edge_ids)
+}
+
+/// The analytic curve and trim that replace one NURBS edge, read at
+/// `tolerance`: `None` for an edge that is already analytic or is not
+/// recognized.
+///
+/// # Errors
+///
+/// Returns [`HealError`] for invalid vertex or edge tolerances, an edge
+/// whose curve misses its vertices, or a recognized curve whose parameter
+/// map fails.
+pub(crate) fn plan_edge_conversion(
+    topo: &Topology,
+    eid: EdgeId,
+    tolerance: f64,
+) -> Result<Option<EdgeConversion>, HealError> {
+    let edge = topo.edge(eid)?;
+    let nurbs = match edge.curve() {
+        EdgeCurve::NurbsCurve(n) => n.clone(),
+        // Already analytic — nothing to convert.
+        EdgeCurve::Line
+        | EdgeCurve::Circle(_)
+        | EdgeCurve::Ellipse(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_) => return Ok(None),
+    };
+    let start_vertex = topo.vertex(edge.start())?;
+    let end_vertex = topo.vertex(edge.end())?;
+    for (label, value) in [
+        ("start vertex", start_vertex.tolerance()),
+        ("end vertex", end_vertex.tolerance()),
+    ] {
+        if !value.is_finite() || value.is_sign_negative() {
+            return Err(HealError::UpgradeFailed(format!(
+                "edge {eid:?} has invalid {label} tolerance {value}"
+            )));
+        }
+    }
+    if let Some(value) = edge.tolerance()
+        && (!value.is_finite() || value.is_sign_negative())
+    {
+        return Err(HealError::UpgradeFailed(format!(
+            "edge {eid:?} has invalid explicit tolerance {value}"
+        )));
+    }
+    let source_domain = edge.strict_domain().map_err(|error| {
+        HealError::UpgradeFailed(format!("edge {eid:?} cannot be converted: {error}"))
+    })?;
+    let endpoint_tolerance =
+        edge.effective_tolerance(start_vertex.tolerance().max(end_vertex.tolerance()));
+    validate_source_endpoints(
+        eid,
+        &nurbs,
+        source_domain,
+        start_vertex.point(),
+        end_vertex.point(),
+        endpoint_tolerance,
+    )?;
+
+    let planned = match recognize_curve(&nurbs, tolerance) {
+        RecognizedCurve::Circle {
+            center,
+            normal,
+            radius,
+        } => {
+            if let Ok(c) = Circle3D::new(center, normal, radius) {
+                let curve = EdgeCurve::Circle(c);
+                let trim = mapped_trim(eid, &nurbs, source_domain, &curve, endpoint_tolerance)?;
+                Some((curve, Some(trim)))
+            } else {
+                None
+            }
+        }
+        RecognizedCurve::Ellipse {
+            center,
+            normal,
+            u_axis,
+            semi_major,
+            semi_minor,
+        } => {
+            // `with_axes`, not `new`: `Ellipse3D::new` derives its own
+            // in-plane frame from the normal alone (`Frame3::from_normal`)
+            // and puts `semi_major` along it, so the recognized major-axis
+            // direction is replaced by an arbitrary one. That rotates the
+            // ellipse inside its plane by the angle between the two
+            // frames — a different point set, published as an exact
+            // analytic conversion. Only a circle is exempt, because
+            // rotation about its own normal is the identity on it.
+            //
+            // The recognizer's `u_axis` is an eigenvector, so its sign is
+            // arbitrary, but unlike the hyperbola that costs nothing
+            // here: taking `v = normal × u` flips `v` with `u`, and a
+            // 180° rotation maps an ellipse onto itself. Only the
+            // parameter origin moves, and `domain_with_endpoints`
+            // re-projects the edge's vertices onto whatever frame it is
+            // given, so the trimmed arc is unaffected.
+            let v_axis = normal.cross(u_axis);
+            if let Ok(e) =
+                Ellipse3D::with_axes(center, normal, semi_major, semi_minor, u_axis, v_axis)
+            {
+                let curve = EdgeCurve::Ellipse(e);
+                let trim = mapped_trim(eid, &nurbs, source_domain, &curve, endpoint_tolerance)?;
+                Some((curve, Some(trim)))
+            } else {
+                None
+            }
+        }
+        RecognizedCurve::Line { .. } => {
+            // EdgeCurve::Line stores no geometry — vertex
+            // positions imply the line. Replace the NURBS with
+            // the implicit Line variant.
+            validate_line_conversion(
+                eid,
+                &nurbs,
+                source_domain,
+                start_vertex.point(),
+                end_vertex.point(),
+                endpoint_tolerance,
+            )?;
+            Some((EdgeCurve::Line, None))
+        }
+        RecognizedCurve::Hyperbola {
+            center,
+            normal,
+            u_axis,
+            semi_major,
+            semi_minor,
+        } => {
+            // `with_axes`, not `new`: `Hyperbola3D::new` picks an
+            // arbitrary in-plane u-axis, which would rotate the branch
+            // inside its plane and yield a different point set.
+            //
+            // The recognizer's u_axis is an eigenvector, so its SIGN is
+            // arbitrary (`0.5·atan2(B, A−C)` always lands in the
+            // half-plane `cos θ ≥ 0`). `Hyperbola3D` represents only
+            // the `+u` branch, so an unflipped axis would mirror the
+            // edge onto the opposite branch — the classic silent
+            // wrong-geometry conversion. Pick the sign from the curve
+            // itself.
+            let u_axis = orient_hyperbola_axis(&nurbs, center, u_axis);
+            if let Ok(h) = Hyperbola3D::with_axes(center, normal, u_axis, semi_major, semi_minor) {
+                let curve = EdgeCurve::Hyperbola(h);
+                let trim = mapped_trim(eid, &nurbs, source_domain, &curve, endpoint_tolerance)?;
+                Some((curve, Some(trim)))
+            } else {
+                None
+            }
+        }
+        RecognizedCurve::Parabola {
+            vertex,
+            normal,
+            axis_dir,
+            focal_length,
+        } => {
+            // The recognized `normal` fixes the parabola's plane, which
+            // `Parabola3D::new` cannot represent (it takes only the
+            // symmetry axis). `u_axis = normal × axis_dir` recovers the
+            // in-plane direction, so the plane survives the conversion.
+            let u_axis = normal.cross(axis_dir);
+            if let Ok(p) = Parabola3D::with_axes(vertex, axis_dir, u_axis, focal_length) {
+                let curve = EdgeCurve::Parabola(p);
+                let trim = mapped_trim(eid, &nurbs, source_domain, &curve, endpoint_tolerance)?;
+                Some((curve, Some(trim)))
+            } else {
+                None
+            }
+        }
+        RecognizedCurve::NotRecognized => None,
+    };
+    Ok(planned.map(|(curve, trim)| (eid, curve, trim)))
 }
 
 fn validate_source_endpoints(
@@ -361,7 +380,6 @@ fn mapped_trim(
     target: &EdgeCurve,
     tolerance: f64,
 ) -> Result<(f64, f64), HealError> {
-    const SAMPLE_COUNT: usize = 32;
     let project = |point| -> Result<f64, HealError> {
         match target {
             EdgeCurve::Circle(curve) => Ok(curve.project(point)),
@@ -373,12 +391,24 @@ fn mapped_trim(
             ))),
         }
     };
+    // How far the source point at `t` lies from its foot on the target.
+    let residual_at = |t: f64| -> f64 {
+        let source_point = source.evaluate(t);
+        project(source_point).map_or(f64::INFINITY, |parameter| {
+            (target.evaluate_with_endpoints(parameter, source_point, source_point) - source_point)
+                .length()
+        })
+    };
 
+    // The source read at every knot inside its trim and between them, so a
+    // span the target misses cannot hide between samples.
+    let parameters = trim_parameters(
+        &EdgeCurve::NurbsCurve(source.clone()),
+        (source_t0, source_t1),
+    );
     let periodic = matches!(target, EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_));
-    let mut mapped: Vec<f64> = Vec::with_capacity(SAMPLE_COUNT + 1);
-    for index in 0..=SAMPLE_COUNT {
-        let fraction = index as f64 / SAMPLE_COUNT as f64;
-        let source_parameter = source_t0 + (source_t1 - source_t0) * fraction;
+    let mut mapped: Vec<f64> = Vec::with_capacity(parameters.len());
+    for &source_parameter in &parameters {
         let source_point = source.evaluate(source_parameter);
         let raw_parameter = project(source_point)?;
         let parameter = if periodic {
@@ -398,13 +428,21 @@ fn mapped_trim(
             .length();
         if !parameter.is_finite() || !residual.is_finite() || residual > tolerance {
             return Err(HealError::UpgradeFailed(format!(
-                "edge {edge_id:?} analytic conversion residual {residual} at fraction {fraction} exceeds tolerance {tolerance}"
+                "edge {edge_id:?} analytic conversion residual {residual} at parameter {source_parameter} exceeds tolerance {tolerance}"
             )));
         }
         mapped.push(parameter);
     }
+    // Between samples: each sampled peak of the residual refined.
+    let peak = refined_peak(&parameters, residual_at);
+    if !peak.is_finite() || peak > tolerance {
+        return Err(HealError::UpgradeFailed(format!(
+            "edge {edge_id:?} analytic conversion residual {peak} between samples exceeds tolerance {tolerance}"
+        )));
+    }
 
-    let direction = (mapped[SAMPLE_COUNT] - mapped[0]).signum();
+    let last = mapped.len() - 1;
+    let direction = (mapped[last] - mapped[0]).signum();
     if direction == 0.0
         || mapped
             .windows(2)
@@ -414,7 +452,7 @@ fn mapped_trim(
             "edge {edge_id:?} analytic parameter map is ambiguous or non-monotone"
         )));
     }
-    let trim = (mapped[0], mapped[SAMPLE_COUNT]);
+    let trim = (mapped[0], mapped[last]);
     let span = (trim.1 - trim.0).abs();
     if !trim.0.is_finite()
         || !trim.1.is_finite()
@@ -429,6 +467,12 @@ fn mapped_trim(
     Ok(trim)
 }
 
+/// Whether the trimmed source is the segment from `start` to `end`: every
+/// pole of the trimmed piece itself (cut out by exact knot insertion)
+/// within `tolerance` of the line (so the whole trimmed curve is, by the
+/// convex hull) and between its ends (so the curve never overshoots one),
+/// and the curve running along it from one end to the other without
+/// turning back, read at every knot and between.
 fn validate_line_conversion(
     edge_id: EdgeId,
     source: &remus_math::nurbs::curve::NurbsCurve,
@@ -439,28 +483,154 @@ fn validate_line_conversion(
 ) -> Result<(), HealError> {
     let chord = end - start;
     let length_squared = chord.dot(chord);
-    if !length_squared.is_finite() || length_squared <= 0.0 {
+    if !length_squared.is_normal() {
         return Err(HealError::UpgradeFailed(format!(
             "edge {edge_id:?} cannot convert a degenerate NURBS to Line"
         )));
     }
-    for index in 1..4 {
-        let fraction = f64::from(index) / 4.0;
-        let source_point = source.evaluate(t0 + (t1 - t0) * fraction);
-        let line_fraction = (source_point - start).dot(chord) / length_squared;
-        let expected = start + chord * line_fraction;
-        let residual = (source_point - expected).length();
-        if !line_fraction.is_finite()
-            || !(0.0..=1.0).contains(&line_fraction)
-            || !residual.is_finite()
-            || residual > tolerance
-        {
+    let off_line = |point: remus_math::vec::Point3| {
+        let fraction = (point - start).dot(chord) / length_squared;
+        ((point - (start + chord * fraction)).length(), fraction)
+    };
+    // Only the plain case is read: every number in the normal range and
+    // each trim end on a knot or clear of every one. Anything else (a cut
+    // a hair from a knot, a subnormal trim) stays a NURBS.
+    if let Err(reason) = plain_line_trim(source, (t0, t1), tolerance) {
+        return Err(HealError::UpgradeFailed(format!(
+            "edge {edge_id:?} is not read as a line: {reason}"
+        )));
+    }
+    // Only the piece the trim keeps: the poles of whole spans also stand
+    // for curve past the trim, which says nothing about its ends and, far
+    // from it, rounds by more than the tolerance.
+    let Some((piece, rounding)) = trimmed_piece_poles(source, (t0, t1)) else {
+        return Err(HealError::UpgradeFailed(format!(
+            "edge {edge_id:?} trimmed piece cannot be cut from its NURBS (or has a weight that is not positive)"
+        )));
+    };
+    // The insertion's convex combinations, and the residual and fraction
+    // themselves, round each coordinate by a few units in the last place
+    // of the largest one.
+    let magnitude = piece
+        .iter()
+        .chain([&start, &end])
+        .map(|point| point.x().abs().max(point.y().abs()).max(point.z().abs()))
+        .fold(0.0_f64, f64::max);
+    // Where the cut itself may round past a sixteenth of the tolerance,
+    // the reading is not the plain case: refuse, and the edge stays a NURBS.
+    if rounding > tolerance / 16.0 {
+        return Err(HealError::UpgradeFailed(format!(
+            "edge {edge_id:?} cannot be read as a line within tolerance {tolerance}: its cut rounds by {rounding}"
+        )));
+    }
+    // A pole is read on the line only when it stays there however far its
+    // cut and this reading rounded it: the rounding narrows the band, it
+    // never widens it, so a curve off the line by more than the tolerance
+    // is never taken for one.
+    let reach = tolerance - rounding - 64.0 * f64::EPSILON * magnitude - NORM_UNDERFLOW;
+    if reach.is_nan() || reach <= 0.0 {
+        return Err(HealError::UpgradeFailed(format!(
+            "edge {edge_id:?} cannot be read as a line within tolerance {tolerance}: its poles round by {rounding} at magnitude {magnitude}"
+        )));
+    }
+    let length = length_squared.sqrt();
+    // Each pole within `reach` of the segment itself (its nearest end past
+    // either end, never the line alone): the piece's weights are positive,
+    // so the curve lies in its poles' hull, and the band round a segment is
+    // convex, so the whole piece lies within the tolerance of the segment.
+    for pole in piece {
+        let (residual, fraction) = off_line(pole);
+        let distance = if fraction < 0.0 {
+            (pole - start).length()
+        } else if fraction > 1.0 {
+            (pole - end).length()
+        } else {
+            residual
+        };
+        if !distance.is_finite() || !fraction.is_finite() || distance > reach {
+            let what = if (0.0..=1.0).contains(&fraction) {
+                "pole residual"
+            } else {
+                "pole lies past an end of the segment:"
+            };
             return Err(HealError::UpgradeFailed(format!(
-                "edge {edge_id:?} line conversion residual {residual} at fraction {fraction} exceeds tolerance {tolerance}"
+                "edge {edge_id:?} line conversion {what} {distance} exceeds tolerance {tolerance}"
             )));
         }
     }
+    let slack = tolerance / length;
+    // Along the line: never back by more than the tolerance.
+    let mut previous = f64::NEG_INFINITY;
+    for t in trim_parameters(&EdgeCurve::NurbsCurve(source.clone()), (t0, t1)) {
+        let (_, fraction) = off_line(source.evaluate(t));
+        if !fraction.is_finite()
+            || fraction < -slack
+            || fraction > 1.0 + slack
+            || fraction < previous - slack
+        {
+            return Err(HealError::UpgradeFailed(format!(
+                "edge {edge_id:?} turns back along its line at parameter {t}"
+            )));
+        }
+        previous = previous.max(fraction);
+    }
     Ok(())
+}
+
+/// The least tolerance the line check reads: squares of distances below
+/// about `1e-154` underflow, so a tolerance this far above them leaves a
+/// fixed margin (`NORM_UNDERFLOW`) room to cover what a norm loses there.
+const PLAIN_LEAST_TOLERANCE: f64 = 1e-100;
+
+/// A bound on what a norm of three components loses when their squares
+/// underflow: each square below the normal range is off by at most the
+/// least normal, so the norm by at most `√(3 · MIN_POSITIVE)` < `1e-150`.
+const NORM_UNDERFLOW: f64 = 1e-150;
+
+/// Whether a trimmed NURBS is the plain case the line check reads: the
+/// tolerance far above the underflow range, every
+/// knot, weight, coordinate and trim end zero or in the normal range, and
+/// each trim end on a knot or at least a millionth of the domain from
+/// every one.
+fn plain_line_trim(
+    source: &remus_math::nurbs::curve::NurbsCurve,
+    (t0, t1): (f64, f64),
+    tolerance: f64,
+) -> Result<(), &'static str> {
+    // Distances are read through their squares; a tolerance far above the
+    // range where those underflow keeps every loss there negligible.
+    if tolerance.is_nan() || tolerance < PLAIN_LEAST_TOLERANCE {
+        return Err("its tolerance lies too near the underflow range");
+    }
+    let plain = |value: f64| value == 0.0 || value.is_normal();
+    let numbers_plain = source.knots().iter().all(|&k| plain(k))
+        && source.weights().iter().all(|&w| plain(w))
+        && source
+            .control_points()
+            .iter()
+            .all(|p| plain(p.x()) && plain(p.y()) && plain(p.z()))
+        && plain(t0)
+        && plain(t1);
+    if !numbers_plain {
+        return Err("a number of it lies outside the normal range");
+    }
+    let (low, high) = source.domain();
+    let clearance = 1e-6 * (high - low);
+    if !clearance.is_normal() {
+        return Err("its domain is too narrow");
+    }
+    #[allow(clippy::float_cmp)]
+    let clear = |t: f64| {
+        source
+            .knots()
+            .iter()
+            .all(|&knot| knot == t || (knot - t).abs() >= clearance)
+    };
+    if clear(t0) && clear(t1) {
+        Ok(())
+    } else {
+        Err("a trim end lies off a knot but within a millionth of its domain of one")
+    }
 }
 
 /// Choose the sign of a recognized hyperbola's real axis so it points at
@@ -927,5 +1097,391 @@ mod tests {
             topo.edge(eid).unwrap().curve(),
             EdgeCurve::Parabola(_)
         ));
+    }
+
+    /// A degree-one edge from (0, 0, 0) to (1, 0, 0) with a tent 0.1 high
+    /// over [0.10, 0.12], narrower than the recognizer's samples.
+    fn tent_edge(topo: &mut Topology) -> EdgeId {
+        use remus_math::nurbs::curve::NurbsCurve;
+        let points = vec![
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(0.10, 0.0, 0.0),
+            Point3::new(0.11, 0.1, 0.0),
+            Point3::new(0.12, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+        ];
+        let knots = vec![0.0, 0.0, 0.10, 0.11, 0.12, 1.0, 1.0];
+        let nurbs = NurbsCurve::new(1, knots, points, vec![1.0; 5]).unwrap();
+        let v0 = topo.add_vertex(Vertex::new(Point3::new(0.0, 0.0, 0.0), 1e-7));
+        let v1 = topo.add_vertex(Vertex::new(Point3::new(1.0, 0.0, 0.0), 1e-7));
+        topo.add_edge(Edge::new(v0, v1, EdgeCurve::NurbsCurve(nurbs)))
+    }
+
+    #[test]
+    fn a_narrow_tent_is_not_converted_to_its_chord() {
+        let mut topo = Topology::new();
+        let edge = tent_edge(&mut topo);
+        for tolerance in [1e-5, 1e-3] {
+            let plan = plan_edge_conversion(&topo, edge, tolerance);
+            assert!(
+                !matches!(plan, Ok(Some((_, EdgeCurve::Line, _)))),
+                "{tolerance}: {plan:?}"
+            );
+        }
+        let EdgeCurve::NurbsCurve(nurbs) = topo.edge(edge).unwrap().curve().clone() else {
+            unreachable!()
+        };
+        let error = validate_line_conversion(
+            edge,
+            &nurbs,
+            (0.0, 1.0),
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            1e-3,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("pole residual"), "{error}");
+    }
+
+    #[test]
+    fn a_line_that_overshoots_its_end_between_samples_is_not_converted() {
+        use remus_math::nurbs::curve::NurbsCurve;
+        // A quadratic Bézier along x with poles at 0, 1.001 and 1: it runs
+        // past x = 1 by about 1e-6 near its end and comes back, between the
+        // samples.
+        let nurbs = NurbsCurve::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.001, 0.0, 0.0),
+                Point3::new(1.0, 0.0, 0.0),
+            ],
+            vec![1.0; 3],
+        )
+        .unwrap();
+        let mut topo = Topology::new();
+        let v0 = topo.add_vertex(Vertex::new(Point3::new(0.0, 0.0, 0.0), 1e-7));
+        let v1 = topo.add_vertex(Vertex::new(Point3::new(1.0, 0.0, 0.0), 1e-7));
+        let edge = topo.add_edge(Edge::new(v0, v1, EdgeCurve::Line));
+        let error = validate_line_conversion(
+            edge,
+            &nurbs,
+            (0.0, 1.0),
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            1e-7,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("past an end"), "{error}");
+    }
+
+    fn line_check(
+        nurbs: &remus_math::nurbs::curve::NurbsCurve,
+        trim: (f64, f64),
+        from: f64,
+        to: f64,
+    ) -> Result<(), HealError> {
+        line_check_at(nurbs, trim, from, to, 1e-7)
+    }
+
+    fn line_check_at(
+        nurbs: &remus_math::nurbs::curve::NurbsCurve,
+        trim: (f64, f64),
+        from: f64,
+        to: f64,
+        tolerance: f64,
+    ) -> Result<(), HealError> {
+        let mut topo = Topology::new();
+        let v0 = topo.add_vertex(Vertex::new(Point3::new(from, 0.0, 0.0), 1e-7));
+        let v1 = topo.add_vertex(Vertex::new(Point3::new(to, 0.0, 0.0), 1e-7));
+        let edge = topo.add_edge(Edge::new(v0, v1, EdgeCurve::Line));
+        validate_line_conversion(
+            edge,
+            nurbs,
+            trim,
+            Point3::new(from, 0.0, 0.0),
+            Point3::new(to, 0.0, 0.0),
+            tolerance,
+        )
+    }
+
+    #[test]
+    fn a_trimmed_piece_of_an_exact_line_is_converted() {
+        use remus_math::nurbs::curve::NurbsCurve;
+        // The re-check's witness: a degree-one segment from x = 0 to 1
+        // trimmed to [0.25, 0.75]. Its span's poles lie past both ends of
+        // the trimmed segment; the trimmed piece's own do not.
+        let segment = NurbsCurve::new(
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0)],
+            vec![1.0; 2],
+        )
+        .unwrap();
+        line_check(&segment, (0.25, 0.75), 0.25, 0.75).unwrap();
+        line_check(&segment, (0.75, 0.25), 0.75, 0.25).unwrap();
+        // The second re-check's witness: a segment 1e10 long whose trim
+        // starts 5e-16 from its first knot, 5e-6 along it.
+        let fast = NurbsCurve::new(
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![Point3::new(0.0, 0.0, 0.0), Point3::new(1e10, 0.0, 0.0)],
+            vec![1.0; 2],
+        )
+        .unwrap();
+        // A trim end a hair from a knot is not the plain case: it stays a
+        // NURBS at any tolerance.
+        let from = fast.evaluate(5e-16).x();
+        let to = fast.evaluate(0.001).x();
+        for tolerance in [1e-7, 1e-6, 1e-3] {
+            let error = line_check_at(&fast, (5e-16, 0.001), from, to, tolerance).unwrap_err();
+            assert!(
+                error.to_string().contains("is not read as a line"),
+                "{error}"
+            );
+        }
+        // Clear of the knots it is read: at 1e-5 a line; at 1e-7, a
+        // hundred-trillionth of its 1e7 length, the cut's rounding and the
+        // reading's leave no band a pole is sure to lie in, so it is
+        // refused for that, never read past the tolerance.
+        let from = fast.evaluate(0.001).x();
+        let to = fast.evaluate(0.002).x();
+        line_check_at(&fast, (0.001, 0.002), from, to, 1e-5).unwrap();
+        let error = line_check(&fast, (0.001, 0.002), from, to).unwrap_err();
+        assert!(
+            error.to_string().contains("cannot be read as a line"),
+            "{error}"
+        );
+        // The third re-check's witness: knots unclamped at the right, its
+        // domain [0, 1] running from x = 0 to x = 1.5.
+        let unclamped = NurbsCurve::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 2.0, 3.0],
+            vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 0.0, 0.0),
+                Point3::new(2.0, 0.0, 0.0),
+            ],
+            vec![1.0; 3],
+        )
+        .unwrap();
+        line_check(&unclamped, (0.0, 1.0), 0.0, 1.5).unwrap();
+        // A quadratic running along x unevenly, trimmed inside one span,
+        // and placed far out.
+        let quadratic = |offset: f64| {
+            NurbsCurve::new(
+                2,
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                vec![
+                    Point3::new(offset, 0.0, 0.0),
+                    Point3::new(offset + 0.3, 0.0, 0.0),
+                    Point3::new(offset + 1.0, 0.0, 0.0),
+                ],
+                vec![1.0; 3],
+            )
+            .unwrap()
+        };
+        for offset in [0.0, 1e6] {
+            let curve = quadratic(offset);
+            let from = curve.evaluate(0.2).x();
+            let to = curve.evaluate(0.9).x();
+            line_check(&curve, (0.2, 0.9), from, to).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_pole_past_the_tolerance_is_refused_whatever_its_rounding() {
+        use remus_math::nurbs::curve::NurbsCurve;
+        // The sixth re-check's witness: a degree-one tent whose middle pole
+        // stands just past the tolerance off the chord. The rounding of the
+        // cut and the reading narrows the band a pole must lie in; it never
+        // lets a pole past the tolerance through.
+        let tolerance = 2.0_f64.powi(-20);
+        let tent = |height: f64| {
+            NurbsCurve::new(
+                1,
+                vec![0.0, 0.0, 0.5, 1.0, 1.0],
+                vec![
+                    Point3::new(0.0, 0.0, 0.0),
+                    Point3::new(0.5, height, 0.0),
+                    Point3::new(1.0, 0.0, 0.0),
+                ],
+                vec![1.0; 3],
+            )
+            .unwrap()
+        };
+        let check = |height: f64| {
+            let mut topo = Topology::new();
+            let v0 = topo.add_vertex(Vertex::new(Point3::new(0.0, 0.0, 0.0), 1e-7));
+            let v1 = topo.add_vertex(Vertex::new(Point3::new(1.0, 0.0, 0.0), 1e-7));
+            let edge = topo.add_edge(Edge::new(v0, v1, EdgeCurve::Line));
+            validate_line_conversion(
+                edge,
+                &tent(height),
+                (0.0, 1.0),
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 0.0, 0.0),
+                tolerance,
+            )
+        };
+        for over in [
+            2.0_f64.powi(-52),
+            2.0_f64.powi(-46) + 2.0_f64.powi(-52),
+            2.0_f64.powi(-40),
+        ] {
+            let error = check(tolerance + over).unwrap_err();
+            assert!(
+                error.to_string().contains("pole residual"),
+                "{over}: {error}"
+            );
+        }
+        // Well inside the tolerance, the tent is still a line.
+        check(tolerance / 4.0).unwrap();
+    }
+
+    #[test]
+    fn a_cut_near_a_knot_of_a_far_pole_stays_a_nurbs() {
+        use remus_math::nurbs::curve::NurbsCurve;
+        // The fourth re-check's witness: a segment 1e20 long trimmed to
+        // [0, 1e-17], the piece from x = 0 to x = 1000. A trim end that
+        // close to a knot is not the plain case, so it is not read.
+        let far = NurbsCurve::new(
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![Point3::new(0.0, 0.0, 0.0), Point3::new(1e20, 0.0, 0.0)],
+            vec![1.0; 2],
+        )
+        .unwrap();
+        let to = far.evaluate(1e-17).x();
+        let error = line_check(&far, (0.0, 1e-17), 0.0, to).unwrap_err();
+        assert!(
+            error.to_string().contains("is not read as a line"),
+            "{error}"
+        );
+        // Nor is a curve whose piece leaves the line there.
+        let bumped = NurbsCurve::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(5e19, 2e16, 0.0),
+                Point3::new(1e20, 0.0, 0.0),
+            ],
+            vec![1.0; 3],
+        )
+        .unwrap();
+        let mid = bumped.evaluate(5e-18);
+        assert!(mid.y() > 1e-6, "{mid:?}");
+        let to = bumped.evaluate(1e-17);
+        line_check(&bumped, (0.0, 1e-17), 0.0, to.x()).unwrap_err();
+        // A subnormal trim end is not the plain case either (the sixth
+        // re-check's 1e308 witness).
+        let huge = NurbsCurve::new(
+            1,
+            vec![0.0, 0.0, 2.0, 2.0],
+            vec![Point3::new(0.0, 0.0, 0.0), Point3::new(1e308, 0.0, 0.0)],
+            vec![1.0; 2],
+        )
+        .unwrap();
+        let error = line_check(&huge, (0.0, f64::from_bits(1)), 0.0, 2.5e-16).unwrap_err();
+        assert!(
+            error.to_string().contains("is not read as a line"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_distance_whose_square_underflows_is_not_read() {
+        use remus_math::nurbs::curve::NurbsCurve;
+        // The eighth re-check's witness: the curve passes 1.06e-162 from
+        // the segment's start, past a 1e-162 tolerance, but the squares of
+        // that distance's components round to zero. A tolerance that near
+        // the underflow range is not the plain case.
+        let curve = |end: f64| {
+            NurbsCurve::new(
+                1,
+                vec![0.0, 0.0, 0.5, 1.0, 1.0],
+                vec![
+                    Point3::new(0.0, 0.0, 0.0),
+                    Point3::new(-7.5e-163, 7.5e-163, 0.0),
+                    Point3::new(end, 0.0, 0.0),
+                ],
+                vec![1.0; 3],
+            )
+            .unwrap()
+        };
+        // As found (its chord's square subnormal too), and with a chord
+        // whose square is normal, so the tolerance alone refuses it.
+        line_check_at(&curve(1e-155), (0.0, 1.0), 0.0, 1e-155, 1e-162).unwrap_err();
+        let error = line_check_at(&curve(1e-150), (0.0, 1.0), 0.0, 1e-150, 1e-162).unwrap_err();
+        assert!(error.to_string().contains("underflow range"), "{error}");
+        // A segment whose squared length is subnormal is refused at any
+        // tolerance.
+        let short = NurbsCurve::new(
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![Point3::new(0.0, 0.0, 0.0), Point3::new(1e-155, 0.0, 0.0)],
+            vec![1.0; 2],
+        )
+        .unwrap();
+        let error = line_check_at(&short, (0.0, 1.0), 0.0, 1e-155, 1e-100).unwrap_err();
+        assert!(error.to_string().contains("degenerate"), "{error}");
+    }
+
+    #[test]
+    fn a_pole_beside_an_end_is_measured_from_that_end() {
+        use remus_math::nurbs::curve::NurbsCurve;
+        // The seventh re-check's witness: a degree-one curve through
+        // (-a, a), a = 0.75 tolerance, before the start of the segment from
+        // (0, 0) to (1, 0). Its distance off the line and its overshoot past
+        // the start are each under the tolerance, but it lies √2 a, past
+        // the tolerance, from the segment.
+        let tolerance = 2.0_f64.powi(-20);
+        let a = 0.75 * tolerance;
+        let beside = |at: Point3| {
+            NurbsCurve::new(
+                1,
+                vec![0.0, 0.0, 0.5, 1.0, 1.0],
+                vec![Point3::new(0.0, 0.0, 0.0), at, Point3::new(1.0, 0.0, 0.0)],
+                vec![1.0; 3],
+            )
+            .unwrap()
+        };
+        for at in [Point3::new(-a, a, 0.0), Point3::new(1.0 + a, -a, 0.0)] {
+            let error = line_check_at(&beside(at), (0.0, 1.0), 0.0, 1.0, tolerance).unwrap_err();
+            assert!(error.to_string().contains("past an end"), "{at:?}: {error}");
+        }
+        // Within the tolerance of the end, it is a line.
+        let near = 0.25 * tolerance;
+        line_check_at(
+            &beside(Point3::new(-near, near, 0.0)),
+            (0.0, 1.0),
+            0.0,
+            1.0,
+            tolerance,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn an_overshoot_inside_a_trim_is_not_converted() {
+        use remus_math::nurbs::curve::NurbsCurve;
+        // The overshooting quadratic's own span, trimmed short of the
+        // start: the overshoot near its end lies inside the trim.
+        let nurbs = NurbsCurve::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.001, 0.0, 0.0),
+                Point3::new(1.0, 0.0, 0.0),
+            ],
+            vec![1.0; 3],
+        )
+        .unwrap();
+        let from = nurbs.evaluate(0.1).x();
+        let error = line_check(&nurbs, (0.1, 1.0), from, 1.0).unwrap_err();
+        assert!(error.to_string().contains("past an end"), "{error}");
     }
 }

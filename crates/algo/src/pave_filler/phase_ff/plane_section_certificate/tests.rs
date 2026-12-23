@@ -1006,7 +1006,8 @@ fn a_thin_lens_crossing_enters_the_disc_and_a_tangency_does_not() {
     for d in [30.0, 39.0, 39.5, 39.9, 39.99, 39.999] {
         let mut topo = Topology::new();
         let face = disc(&mut topo, None);
-        let points = points_entered_through_outline(&topo, face, &section(along(d), R), DEPTH, tol);
+        let points =
+            points_entered_through_outline(&topo, face, &section(along(d), R), DEPTH, tol, &[]);
         assert_eq!(points.len(), 1, "d = {d}: {points:?}");
         let p = points[0].point;
         let (cx, cy) = along(d);
@@ -1032,7 +1033,8 @@ fn a_thin_lens_crossing_enters_the_disc_and_a_tangency_does_not() {
     let mut topo = Topology::new();
     let near = Circle3D::new(Point3::new(19.4, 0.0, 0.0), Z, 0.1).unwrap();
     let face = disc(&mut topo, Some(near));
-    let points = points_entered_through_outline(&topo, face, &section((39.0, 0.0), R), DEPTH, tol);
+    let points =
+        points_entered_through_outline(&topo, face, &section((39.0, 0.0), R), DEPTH, tol, &[]);
     assert_eq!(points.len(), 1, "beside a hole: {points:?}");
     let proven = points[0].clearance;
     assert!(
@@ -1051,7 +1053,8 @@ fn a_thin_lens_crossing_enters_the_disc_and_a_tangency_does_not() {
     ] {
         let mut topo = Topology::new();
         let face = disc(&mut topo, None);
-        let points = points_entered_through_outline(&topo, face, &section(center, r), DEPTH, tol);
+        let points =
+            points_entered_through_outline(&topo, face, &section(center, r), DEPTH, tol, &[]);
         assert!(points.is_empty(), "{what}: {points:?}");
     }
 
@@ -1060,6 +1063,77 @@ fn a_thin_lens_crossing_enters_the_disc_and_a_tangency_does_not() {
     let mut topo = Topology::new();
     let hole = Circle3D::new(Point3::new(19.0, 0.0, 0.0), Z, 0.5).unwrap();
     let face = disc(&mut topo, Some(hole));
-    let points = points_entered_through_outline(&topo, face, &section((39.0, 0.0), R), DEPTH, tol);
+    let points =
+        points_entered_through_outline(&topo, face, &section((39.0, 0.0), R), DEPTH, tol, &[]);
     assert!(points.is_empty(), "in a hole: {points:?}");
+}
+
+/// A caller's candidate point is held to the same proof as a gap's middle:
+/// a point of the lens kept with its clearance, beside the middle; a point
+/// of the section outside the disc, inside it by less than the depth, or in
+/// a hole yields nothing more. (Phase FF offers the middle of its sampled
+/// window, where the partner face ends before the gap's middle.)
+#[test]
+fn a_candidate_point_is_held_to_the_lens_proof() {
+    const R: f64 = 20.0;
+    const DEPTH: f64 = 1e-5;
+    let tol = Tolerance::new();
+    let disc = |topo: &mut Topology, hole: Option<Circle3D>| {
+        let rim = Circle3D::new(Point3::new(0.0, 0.0, 0.0), Z, R).unwrap();
+        let outer = circle_wire(topo, &rim, true);
+        let inner = hole
+            .map(|hole| vec![circle_wire(topo, &hole, false)])
+            .unwrap_or_default();
+        topo.add_face(Face::new(outer, inner, plane_at(0.0)))
+    };
+    // The circle 39 away along +x enters the disc by 1 about (19, 0); its
+    // lens runs between the crossings at x = 19.5.
+    let centre = Point3::new(39.0, 0.0, 0.0);
+    let section = EdgeCurve::Circle(Circle3D::new(centre, Z, R).unwrap());
+    let on_section = |degrees: f64| {
+        let a = (180.0 + degrees).to_radians();
+        Point3::new(centre.x() + R * a.cos(), R * a.sin(), 0.0)
+    };
+    let half_lens = (19.5_f64 / R).acos().to_degrees();
+
+    let mut topo = Topology::new();
+    let face = disc(&mut topo, None);
+    let entered = |topo: &Topology, candidates: &[Point3]| {
+        points_entered_through_outline(topo, face, &section, DEPTH, tol, candidates)
+    };
+    assert_eq!(entered(&topo, &[]).len(), 1);
+    // A point of the lens a third of the way to its end: kept, after the
+    // middle, with a clearance proven within its true one.
+    let inside = on_section(half_lens / 3.0);
+    let points = entered(&topo, &[inside]);
+    assert_eq!(points.len(), 2, "{points:?}");
+    assert_eq!(points[1].point, inside);
+    let true_clearance = R - inside.x().hypot(inside.y());
+    assert!(
+        points[1].clearance >= DEPTH && points[1].clearance <= true_clearance,
+        "proven {} against {true_clearance}",
+        points[1].clearance
+    );
+    // Outside the disc, and inside it by less than the depth (just past
+    // the crossing): nothing more.
+    for (what, point) in [
+        ("outside", on_section(2.0 * half_lens)),
+        ("shallower than the depth", on_section(half_lens - 1e-7)),
+    ] {
+        assert_eq!(entered(&topo, &[point]).len(), 1, "{what}");
+    }
+    // A hole over the lens's middle takes the middle, and over the
+    // candidate takes the candidate.
+    let mut topo = Topology::new();
+    let face = disc(
+        &mut topo,
+        Some(Circle3D::new(Point3::new(19.0, 0.0, 0.0), Z, 0.5).unwrap()),
+    );
+    let entered = |candidates: &[Point3]| {
+        points_entered_through_outline(&topo, face, &section, DEPTH, tol, candidates)
+    };
+    assert!(entered(&[]).is_empty());
+    let clear_of_the_hole = on_section(0.8 * half_lens);
+    assert_eq!(entered(&[clear_of_the_hole]).len(), 1);
+    assert!(entered(&[on_section(0.5)]).is_empty());
 }

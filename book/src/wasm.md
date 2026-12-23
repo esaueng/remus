@@ -1,7 +1,7 @@
 # WebAssembly
 
-Build the package from a checkout with `cargo xtask wasm-build` (this
-repository publishes nothing to npm — see
+Install the prebuilt package from Git or build it from a checkout with
+`cargo xtask wasm-build` (nothing is on npm yet — see
 [Getting Started](./getting-started.md)), then construct one kernel per
 independent model:
 
@@ -27,8 +27,10 @@ JavaScript receives opaque numeric handles. A handle is valid only for the
 kernel instance that created it. Methods throw JavaScript errors for invalid
 input or failed kernel operations; do not continue with a missing handle.
 
-The default build includes STEP, IGES, STL, 3MF, OBJ, PLY, and GLB I/O. Build
-with `--no-default-features` for a smaller package without file exchange:
+`cargo xtask wasm-build` keeps file exchange out of this package and builds
+it as the separate `remus-wasm-io` translator. A direct Cargo build of
+`remus-wasm` includes STEP, IGES, STL, 3MF, OBJ, PLY, and GLB I/O by default;
+build with `--no-default-features` to leave it out:
 
 ```bash
 cargo build -p remus-wasm --target wasm32-unknown-unknown \

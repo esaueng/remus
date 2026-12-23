@@ -3,7 +3,9 @@
 //! The error enum sits below every operation, so the types its variants embed
 //! must too (RFC 0007 stage 0). Each is re-exported at its original path:
 //! `heal::HealingReport`, `resize_blend::ResizeBlendError`,
-//! `blend_cluster::BlendClusterError`, `push_pull::AmbiguousRimBand`.
+//! `blend_cluster::BlendClusterError`, `push_pull::AmbiguousRimBand`,
+//! `delete_faces::DeleteFacesError`, `feature_model::{FeatureEditError,
+//! Parameter, NotEditableReason}`.
 
 use crate::RefusalKind;
 use remus_topology::edge::EdgeId;
@@ -289,7 +291,10 @@ pub enum BlendClusterError {
         /// Measured refusal detail.
         reason: String,
     },
-    /// A recognized member's sharp edge or vertex has no closed form here.
+    /// A recognized member's sharp edge or vertex has no closed form here,
+    /// or (on removal) a member was read only within a bound
+    /// ([`BlendMemberForm::BoundedRollingBall`](crate::blend_cluster::BlendMemberForm::BoundedRollingBall)),
+    /// so there is no exact sharp body to restore.
     #[error("blend member face {face} has no closed-form sharp feature: {reason}")]
     NoSharpForm {
         /// Whether a sharp carrier is outside scope or could not be established.
@@ -407,6 +412,328 @@ impl BlendClusterError {
             Self::InvalidReblend { .. } => "blend-cluster-invalid-reblend",
             Self::ReblendFailed { .. } => "blend-cluster-reblend-failed",
             Self::NotPrepared { .. } => "blend-cluster-not-prepared",
+        }
+    }
+}
+
+/// Stable, machine-readable refusal from
+/// [`delete_faces`](crate::delete_faces::delete_faces).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DeleteFacesError {
+    /// The selection does not name a deletable set of faces: it is empty,
+    /// names a face that is not on the solid's outer shell (another solid's
+    /// face or a cavity face), would leave nothing, or the solid around it is
+    /// not edge-manifold.
+    #[error("invalid face selection: {reason}")]
+    InvalidSelection {
+        /// Refusal detail.
+        reason: String,
+    },
+    /// The kept faces around the gap close it in no way, or in more than
+    /// one way: a vertex whose extension meets no kept carrier, or several
+    /// at different points, or new edges the faces on either side do not
+    /// agree on. The closure is never chosen among several.
+    #[error("the gap closes in {closures} ways, not one: {reason}")]
+    AmbiguousClosure {
+        /// How many closures were found: zero, or two and more.
+        closures: usize,
+        /// What was ambiguous, naming the vertex or edge.
+        reason: String,
+    },
+    /// A kept face that borders the gap lies on a carrier the closure cannot
+    /// extend yet (a NURBS face, or one whose meeting with another kept
+    /// carrier has no closed form here), and no other route removed the
+    /// selection.
+    #[error("kept face {face} is a {surface}, which the closure does not extend: {detail}")]
+    UnsupportedNeighbour {
+        /// Arena index of the kept face.
+        face: usize,
+        /// Its surface type tag.
+        surface: &'static str,
+        /// Why the closure stopped, with the other routes' refusals.
+        detail: String,
+    },
+    /// The deleted faces include a blend that consumed a face whole: the
+    /// gap needs a face no kept carrier provides.
+    #[error("the deleted blend faces {faces:?} consumed a face the closure needs: {reason}")]
+    BlendConsumedFace {
+        /// Arena indices of the deleted faces at the open end.
+        faces: Vec<usize>,
+        /// Refusal detail.
+        reason: String,
+    },
+    /// A route built a closure that failed the result checks (validation,
+    /// a closed mesh, intrusion, or the sign of the volume change).
+    #[error("the {route} closure failed its checks: {reason}")]
+    CheckFailed {
+        /// The route whose result failed.
+        route: &'static str,
+        /// The first failed check.
+        reason: String,
+    },
+    /// The closure built a result that passed its checks, but the
+    /// independent witness (the source with the deleted faces' region
+    /// filled from the kept faces' carrier sides alone) is another solid:
+    /// their volumes differ, a surface point of one lies off the other, or
+    /// a point beside a new edge reads otherwise in the result than the
+    /// kept carriers' sides say. Code `delete_faces:witness_disagrees`.
+    #[error("the closure's result disagrees with its independent witness: {reason}")]
+    WitnessDisagrees {
+        /// How the two differ.
+        reason: String,
+    },
+}
+
+impl DeleteFacesError {
+    /// Evidence behind this refusal.
+    #[must_use]
+    pub const fn refusal_kind(&self) -> RefusalKind {
+        match self {
+            Self::InvalidSelection { .. } => RefusalKind::InvalidInput,
+            Self::AmbiguousClosure { .. }
+            | Self::CheckFailed { .. }
+            | Self::WitnessDisagrees { .. } => RefusalKind::Unproven,
+            Self::UnsupportedNeighbour { .. } => RefusalKind::Unsupported,
+            Self::BlendConsumedFace { .. } => RefusalKind::Limit,
+        }
+    }
+
+    /// Stable code used across the WASM boundary.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidSelection { .. } => "delete_faces:invalid_selection",
+            Self::AmbiguousClosure { .. } => "delete_faces:ambiguous_closure",
+            Self::UnsupportedNeighbour { .. } => "delete_faces:unsupported_neighbour",
+            Self::BlendConsumedFace { .. } => "delete_faces:blend_consumed_face",
+            Self::CheckFailed { .. } => "delete_faces:check_failed",
+            Self::WitnessDisagrees { .. } => "delete_faces:witness_disagrees",
+        }
+    }
+}
+
+/// A named parameter of a feature read by
+/// [`feature_at`](crate::feature_model::feature_at).
+///
+/// Single-stage axial features (a plain hole, a boss) and prismatic features
+/// use the plain names; stepped holes name each stage, counted from the
+/// entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Parameter {
+    /// A fillet's rolling-ball radius, or a plain hole's or boss's radius.
+    Radius,
+    /// An equal-distance chamfer's setback.
+    Distance,
+    /// A blind hole's, pocket's or slot's depth below its entry.
+    Depth,
+    /// A boss's or pad's height above its base.
+    Height,
+    /// A rectangular profile's shorter side, or a slot's width.
+    Width,
+    /// A rectangular profile's longer side.
+    Length,
+    /// The radius of stage `n` of a stepped hole, counted from the entry (a
+    /// cone stage's radius at its entry end).
+    StageRadius(usize),
+    /// How deep stage `n` of a stepped hole reaches below the entry.
+    StageDepth(usize),
+}
+
+impl Parameter {
+    /// Stable lowercase name (`stage_radius`, `stage_depth` without the
+    /// stage number).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Radius => "radius",
+            Self::Distance => "distance",
+            Self::Depth => "depth",
+            Self::Height => "height",
+            Self::Width => "width",
+            Self::Length => "length",
+            Self::StageRadius(_) => "stage_radius",
+            Self::StageDepth(_) => "stage_depth",
+        }
+    }
+}
+
+impl std::fmt::Display for Parameter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StageRadius(n) | Self::StageDepth(n) => write!(f, "{}({n})", self.as_str()),
+            _ => f.write_str(self.as_str()),
+        }
+    }
+}
+
+/// Why a feature parameter, or the feature's deletion, has no edit route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NotEditableReason {
+    /// A cone stage (a countersink): rebuilding a stage's cone is not
+    /// implemented (research design §5.3).
+    ConeStage {
+        /// The stage, counted from the entry.
+        stage: usize,
+    },
+    /// The stage's wall is carried by several faces; a radial resize moves
+    /// one cylindrical face.
+    SplitStage {
+        /// The stage, counted from the entry.
+        stage: usize,
+        /// How many faces carry it.
+        faces: usize,
+    },
+    /// The face bounds a cavity (an inner shell), which a face-set delete
+    /// does not take.
+    CavityFace,
+    /// The profile is not a rectangle, so it has no length or width to move.
+    NotRectangular,
+}
+
+impl std::fmt::Display for NotEditableReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ConeStage { stage } => {
+                write!(f, "stage {stage} is a cone, which no edit rebuilds yet")
+            }
+            Self::SplitStage { stage, faces } => write!(
+                f,
+                "stage {stage} is carried by {faces} faces; a radial resize moves one"
+            ),
+            Self::CavityFace => f.write_str("the face bounds a cavity, which no delete takes"),
+            Self::NotRectangular => f.write_str("the profile is not a rectangle"),
+        }
+    }
+}
+
+/// Stable, machine-readable refusal from
+/// [`feature_at`](crate::feature_model::feature_at) and
+/// [`edit_feature`](crate::feature_model::edit_feature).
+///
+/// Refusals of the edit routes the dispatcher calls (`delete_faces`,
+/// `resize_blend`, `resize_cylindrical_face`, `move_faces`, the exact
+/// boolean) keep their own typed errors.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum FeatureEditError {
+    /// The face is not a face of the solid.
+    #[error("face {face} is not a face of solid {solid}")]
+    ForeignFace {
+        /// Arena index of the face.
+        face: usize,
+        /// Arena index of the solid.
+        solid: usize,
+    },
+    /// The feature read now is not the one the edit was written against: a
+    /// stale certificate (research design §5).
+    #[error("stale feature: expected {expected}, found {found}")]
+    Stale {
+        /// What the edit expected.
+        expected: String,
+        /// What the face reads as now.
+        found: String,
+    },
+    /// The feature has no such parameter.
+    #[error("a {kind} has no parameter {parameter}")]
+    UnknownParameter {
+        /// The feature's kind.
+        kind: &'static str,
+        /// The parameter asked for.
+        parameter: Parameter,
+    },
+    /// The parameter exists but has no edit route.
+    #[error("{parameter} of the {kind} is not editable: {reason}")]
+    NotEditable {
+        /// The feature's kind.
+        kind: &'static str,
+        /// The parameter asked for.
+        parameter: Parameter,
+        /// Why.
+        reason: NotEditableReason,
+    },
+    /// The feature cannot be deleted.
+    #[error("the {kind} cannot be deleted: {reason}")]
+    NotDeletable {
+        /// The feature's kind.
+        kind: &'static str,
+        /// Why.
+        reason: NotEditableReason,
+    },
+    /// The edit does not apply to this kind of feature (a move of a blend or
+    /// of an unnamed face set).
+    #[error("{edit} is not supported on a {kind}: {reason}")]
+    UnsupportedEdit {
+        /// The feature's kind.
+        kind: &'static str,
+        /// The edit.
+        edit: &'static str,
+        /// Why.
+        reason: String,
+    },
+    /// A requested value is malformed (not finite, out of range, or a zero
+    /// translation).
+    #[error("invalid {what}: {reason}")]
+    InvalidValue {
+        /// What was invalid.
+        what: &'static str,
+        /// Why.
+        reason: String,
+    },
+    /// A moved, copied or patterned instance does not land as a whole
+    /// feature: it collides with other material or features, runs off the
+    /// part, or overlaps another instance (the volume or the material probes
+    /// disagree with the feature's closed form).
+    #[error("instance {instance} of the {kind} does not land whole: {reason}")]
+    Collision {
+        /// The feature's kind.
+        kind: &'static str,
+        /// The instance (0 for a move, the translation's index otherwise).
+        instance: usize,
+        /// What disagreed.
+        reason: String,
+    },
+    /// The result failed strict validation or does not have a closed
+    /// manifold mesh.
+    #[error("the {edit} result failed its checks: {reason}")]
+    CheckFailed {
+        /// The edit.
+        edit: &'static str,
+        /// The first failed check.
+        reason: String,
+    },
+}
+
+impl FeatureEditError {
+    /// Evidence behind this refusal.
+    #[must_use]
+    pub const fn refusal_kind(&self) -> RefusalKind {
+        match self {
+            Self::ForeignFace { .. }
+            | Self::Stale { .. }
+            | Self::UnknownParameter { .. }
+            | Self::InvalidValue { .. } => RefusalKind::InvalidInput,
+            Self::NotEditable { .. } | Self::NotDeletable { .. } | Self::UnsupportedEdit { .. } => {
+                RefusalKind::Unsupported
+            }
+            Self::Collision { .. } => RefusalKind::Limit,
+            Self::CheckFailed { .. } => RefusalKind::Unproven,
+        }
+    }
+
+    /// Stable code used across the WASM boundary.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::ForeignFace { .. } => "feature:foreign_face",
+            Self::Stale { .. } => "feature:stale",
+            Self::UnknownParameter { .. } => "feature:unknown_parameter",
+            Self::NotEditable { .. } => "feature:not_editable",
+            Self::NotDeletable { .. } => "feature:not_deletable",
+            Self::UnsupportedEdit { .. } => "feature:unsupported_edit",
+            Self::InvalidValue { .. } => "feature:invalid_value",
+            Self::Collision { .. } => "feature:collision",
+            Self::CheckFailed { .. } => "feature:check_failed",
         }
     }
 }

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! B-spline restriction — limit degree and segment count.
 //!
 //! Checks all NURBS curves and surfaces in a solid against configurable

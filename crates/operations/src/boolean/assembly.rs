@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Solid assembly functions for boolean operations.
 //!
 //! These functions build a solid from a set of face specifications (planar,
@@ -416,6 +417,45 @@ pub(super) fn quantize_point(p: Point3, resolution: f64) -> (i64, i64, i64) {
     )
 }
 
+#[derive(Clone, Copy)]
+enum AssemblyGrid {
+    Relative(f64),
+    Shared(f64),
+}
+
+impl AssemblyGrid {
+    /// A power-of-two cell whose diagonal stays below the linear tolerance,
+    /// so only points the construction gives as the same are merged.
+    fn shared(tol: Tolerance) -> Self {
+        Self::Shared((tol.linear * 0.5).log2().floor().exp2())
+    }
+
+    fn key(self, p: Point3) -> (i64, i64, i64) {
+        match self {
+            Self::Relative(scale) => quantize_point(p, scale),
+            Self::Shared(step) => {
+                // The cell width is a power of two. When the spacing of
+                // representable coordinates reaches that width every point
+                // is already on the grid. Store the rounded coordinate's
+                // bits, so a distant cell never saturates an integer index.
+                let cell = |v: f64| {
+                    let x = if v.abs() >= step / f64::EPSILON {
+                        v
+                    } else {
+                        (v / step).round() * step
+                    };
+                    if x == 0. {
+                        0
+                    } else {
+                        i64::from_ne_bytes(x.to_ne_bytes())
+                    }
+                };
+                (cell(p.x()), cell(p.y()), cell(p.z()))
+            }
+        }
+    }
+}
+
 /// Compute a scale-relative spatial-hash resolution from a set of vertex positions.
 ///
 /// Uses the bounding-box diagonal of the input points scaled by 1e-7 to keep
@@ -440,6 +480,41 @@ pub(super) fn vertex_merge_resolution(
     }
 }
 
+/// One step of a restated outer wire (see [`RewiredOuters`]).
+#[derive(Clone, Debug)]
+pub(crate) enum WireSpan {
+    /// An edge of the source solid, copied whole with its curve: one of the
+    /// source face's own, or a neighbour's the face has grown up to.
+    Source {
+        /// The source edge.
+        edge: EdgeId,
+        /// Whether the loop runs it start to end.
+        forward: bool,
+    },
+    /// A new edge between two positions: the published boundary curve that
+    /// joins them, or a straight line when none does. Two spans naming the
+    /// same positions in opposite order share one edge (a seam).
+    Joined {
+        /// Where the loop enters the edge.
+        start: Point3,
+        /// Where it leaves.
+        end: Point3,
+    },
+}
+
+/// Outer wires restated span by span, keyed by the index of the source face
+/// of a verbatim [`FaceSpec::Existing`] (`outer: None`); the face's inner
+/// wires are still copied verbatim.
+///
+/// A replacement polygon cannot keep a closed rim (one position) or a seam
+/// (one edge run both ways), and it re-derives every curve from positions.
+/// Here each kept source edge is named and copied with its exact curve, and
+/// only the spans a local rebuild changed are stated as positions: a boss
+/// wall whose corner a blend stripe ran into keeps its rims and rulings and
+/// trades the corner for the stripe's end boundary. Each span ends where the
+/// next starts.
+pub(crate) type RewiredOuters = HashMap<usize, Vec<WireSpan>>;
+
 /// Scratch state threaded through the verbatim-copy helpers below.
 struct CopyMaps<'a> {
     vertex_map: &'a mut HashMap<(i64, i64, i64), VertexId>,
@@ -452,7 +527,7 @@ struct CopyMaps<'a> {
     /// along (a blend stripe's end sections), so it takes the arc rather
     /// than a chord across it.
     boundary_curves: &'a [BoundaryCurveOverride],
-    resolution: f64,
+    resolution: AssemblyGrid,
     tol: Tolerance,
 }
 
@@ -463,7 +538,7 @@ fn copy_vertex(
     maps: &mut CopyMaps<'_>,
 ) -> Result<VertexId, crate::OperationsError> {
     let p = topo.vertex(source)?.point();
-    let key = quantize_point(p, maps.resolution);
+    let key = maps.resolution.key(p);
     if let Some(&existing) = maps.vertex_map.get(&key) {
         return Ok(existing);
     }
@@ -577,7 +652,7 @@ fn build_polygon_wire(
     let vert_ids: Vec<VertexId> = positions
         .iter()
         .map(|p| {
-            let key = quantize_point(*p, maps.resolution);
+            let key = maps.resolution.key(*p);
             *maps
                 .vertex_map
                 .entry(key)
@@ -679,6 +754,111 @@ fn clone_existing_face(
     })
 }
 
+/// Materialise a face of [`RewiredOuters`]: copy the source face's
+/// surface, orientation and inner wires, and build its outer wire span by
+/// span — a kept source edge is copied with its curve (from the same memo as
+/// every other copied face), a joined span takes the edge already minted
+/// between its two vertices, else the published boundary curve joining them,
+/// else a straight line.
+///
+/// # Errors
+///
+/// `Unsupported` when a span joins a vertex to itself or the spans do not
+/// close into one loop.
+fn rewire_existing_face(
+    topo: &mut Topology,
+    source: FaceId,
+    outer: &[WireSpan],
+    maps: &mut CopyMaps<'_>,
+) -> Result<FaceId, crate::OperationsError> {
+    let refuse = |reason: &str| crate::OperationsError::Unsupported {
+        operation: "assemble_solid_mixed",
+        reason: reason.into(),
+    };
+    let (surface, reversed, source_inner) = {
+        let f = topo.face(source)?;
+        (
+            f.surface().clone(),
+            f.is_reversed(),
+            f.inner_wires().to_vec(),
+        )
+    };
+    let mut oriented: Vec<OrientedEdge> = Vec::with_capacity(outer.len());
+    // Where the loop stands after each span, to hold the spans to one loop.
+    let mut ends: Vec<(VertexId, VertexId)> = Vec::with_capacity(outer.len());
+    for span in outer {
+        match span {
+            WireSpan::Source { edge, forward } => {
+                let source_start = topo.edge(*edge)?.start();
+                let new_edge = copy_edge(topo, *edge, maps)?;
+                let (new_start, new_end) = {
+                    let e = topo.edge(new_edge)?;
+                    (e.start(), e.end())
+                };
+                // As in `copy_wire`: a memoised copy may run the other way.
+                let same_direction = new_start == copy_vertex(topo, source_start, maps)?;
+                let is_forward = *forward == same_direction;
+                oriented.push(OrientedEdge::new(new_edge, is_forward));
+                ends.push(if is_forward {
+                    (new_start, new_end)
+                } else {
+                    (new_end, new_start)
+                });
+            }
+            WireSpan::Joined { start, end } => {
+                let mut vertex_at = |topo: &mut Topology, p: Point3| {
+                    let key = maps.resolution.key(p);
+                    *maps
+                        .vertex_map
+                        .entry(key)
+                        .or_insert_with(|| topo.add_vertex(Vertex::new(p, maps.tol.linear)))
+                };
+                let from = vertex_at(topo, *start);
+                let to = vertex_at(topo, *end);
+                if from == to {
+                    return Err(refuse("rewired face joins a vertex to itself"));
+                }
+                let (a, b) = (from.index(), to.index());
+                let key = if a <= b { (a, b) } else { (b, a) };
+                let edge_id = if let Some(&existing) = maps.edge_map.get(&key) {
+                    existing
+                } else {
+                    let edge = override_edge(
+                        topo,
+                        maps.boundary_curves,
+                        (*start, from),
+                        (*end, to),
+                        maps.tol,
+                    )?
+                    .unwrap_or_else(|| Edge::new(from, to, EdgeCurve::Line));
+                    let minted = topo.add_edge(edge);
+                    maps.edge_map.insert(key, minted);
+                    minted
+                };
+                let is_forward = topo.edge(edge_id)?.start() == from;
+                oriented.push(OrientedEdge::new(edge_id, is_forward));
+                ends.push((from, to));
+            }
+        }
+    }
+    let closes =
+        !ends.is_empty() && (0..ends.len()).all(|i| ends[i].1 == ends[(i + 1) % ends.len()].0);
+    if !closes {
+        return Err(refuse("rewired face spans do not close into one loop"));
+    }
+    let outer_wire =
+        topo.add_wire(Wire::new(oriented, true).map_err(crate::OperationsError::Topology)?);
+    let mut inner_wires = Vec::with_capacity(source_inner.len());
+    for wid in source_inner {
+        inner_wires.push(copy_wire(topo, wid, maps)?);
+    }
+    Ok(if reversed {
+        topo.add_face(Face::new_reversed(outer_wire, inner_wires, surface))
+    } else {
+        topo.add_face(Face::new(outer_wire, inner_wires, surface))
+    })
+}
+
 /// Build inner wire topology from vertex position lists.
 ///
 /// For each inner wire (a closed loop of vertex positions), creates vertices
@@ -689,7 +869,7 @@ fn build_inner_wires(
     inner_wire_specs: &[Vec<Point3>],
     vertex_map: &mut HashMap<(i64, i64, i64), VertexId>,
     edge_map: &mut HashMap<(usize, usize), EdgeId>,
-    resolution: f64,
+    resolution: AssemblyGrid,
     tol: Tolerance,
 ) -> Result<Vec<WireId>, crate::OperationsError> {
     let mut inner_wire_ids = Vec::with_capacity(inner_wire_specs.len());
@@ -702,7 +882,7 @@ fn build_inner_wires(
         let iw_vert_ids: Vec<VertexId> = iw_verts
             .iter()
             .map(|p| {
-                let key = quantize_point(*p, resolution);
+                let key = resolution.key(*p);
                 *vertex_map
                     .entry(key)
                     .or_insert_with(|| topo.add_vertex(Vertex::new(*p, tol.linear)))
@@ -856,6 +1036,114 @@ pub(crate) fn assemble_solid_mixed_with_history_and_curves(
     boundary_curves: &[BoundaryCurveOverride],
     tol: Tolerance,
 ) -> Result<MixedAssemblyResult, crate::OperationsError> {
+    assemble_solid_mixed_rewired(
+        topo,
+        face_specs,
+        boundary_curves,
+        &RewiredOuters::default(),
+        &[],
+        tol,
+    )
+}
+
+/// [`assemble_solid_mixed_with_history_and_curves`] with the outer wires of
+/// some verbatim faces restated span by span ([`RewiredOuters`]), for a
+/// construction that may state some of its vertices apart: each pair in
+/// `apart` farther apart than the linear tolerance is a pair of distinct
+/// vertices it must not weld.
+///
+/// The scale-relative grid welds points about a ten-millionth of the
+/// model's size apart, far looser than the linear tolerance on a part of
+/// any size. When it would weld one of these pairs, the shared-vertex grid
+/// below the linear tolerance is used instead, so every face spec must then
+/// give the same point on both sides of each seam; assembly otherwise is
+/// unchanged.
+///
+/// # Errors
+///
+/// `Unsupported` when `rewired` names a face no verbatim
+/// [`FaceSpec::Existing`] copies, besides the assembler's own errors.
+pub(crate) fn assemble_solid_mixed_rewired(
+    topo: &mut Topology,
+    face_specs: &[FaceSpec],
+    boundary_curves: &[BoundaryCurveOverride],
+    rewired: &RewiredOuters,
+    apart: &[(Point3, Point3)],
+    tol: Tolerance,
+) -> Result<MixedAssemblyResult, crate::OperationsError> {
+    let copied_verbatim = |index: usize| {
+        face_specs.iter().any(|spec| {
+            matches!(spec, FaceSpec::Existing { face, outer: None } if face.index() == index)
+        })
+    };
+    if !rewired.keys().all(|&index| copied_verbatim(index)) {
+        return Err(crate::OperationsError::Unsupported {
+            operation: "assemble_solid_mixed",
+            reason: "a restated outer wire needs a verbatim copy of its face".into(),
+        });
+    }
+    assemble_solid_mixed_traced(
+        topo,
+        face_specs,
+        boundary_curves,
+        rewired,
+        tol,
+        false,
+        None,
+        apart,
+    )
+}
+
+/// For constructions that supply the same point on both sides of each seam.
+/// Keep the cell diagonal below the linear tolerance even on long solids.
+/// The caller must verify the resulting vertex count against its construction.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn assemble_solid_mixed_with_shared_vertices(
+    topo: &mut Topology,
+    face_specs: &[FaceSpec],
+    boundary_curves: &[BoundaryCurveOverride],
+    tol: Tolerance,
+) -> Result<MixedAssemblyResult, crate::OperationsError> {
+    assemble_solid_mixed_traced(
+        topo,
+        face_specs,
+        boundary_curves,
+        &RewiredOuters::default(),
+        tol,
+        false,
+        Some(AssemblyGrid::shared(tol)),
+        &[],
+    )
+}
+
+pub(crate) fn assemble_solid_mixed_with_boundary_history(
+    topo: &mut Topology,
+    face_specs: &[FaceSpec],
+    tol: Tolerance,
+) -> Result<MixedAssemblyResult, crate::OperationsError> {
+    assemble_solid_mixed_traced(
+        topo,
+        face_specs,
+        &[],
+        &RewiredOuters::default(),
+        tol,
+        true,
+        None,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_solid_mixed_traced(
+    topo: &mut Topology,
+    face_specs: &[FaceSpec],
+    boundary_curves: &[BoundaryCurveOverride],
+    rewired: &RewiredOuters,
+    tol: Tolerance,
+    capture_boundaries: bool,
+    resolution: Option<AssemblyGrid>,
+    apart: &[(Point3, Point3)],
+) -> Result<MixedAssemblyResult, crate::OperationsError> {
     if boundary_curves.iter().any(|curve| {
         curve
             .start
@@ -871,24 +1159,6 @@ pub(crate) fn assemble_solid_mixed_with_history_and_curves(
             reason: "boundary override endpoints must be finite".into(),
         });
     }
-    assemble_solid_mixed_traced(topo, face_specs, boundary_curves, tol, false)
-}
-
-pub(crate) fn assemble_solid_mixed_with_boundary_history(
-    topo: &mut Topology,
-    face_specs: &[FaceSpec],
-    tol: Tolerance,
-) -> Result<MixedAssemblyResult, crate::OperationsError> {
-    assemble_solid_mixed_traced(topo, face_specs, &[], tol, true)
-}
-
-fn assemble_solid_mixed_traced(
-    topo: &mut Topology,
-    face_specs: &[FaceSpec],
-    boundary_curves: &[BoundaryCurveOverride],
-    tol: Tolerance,
-    capture_boundaries: bool,
-) -> Result<MixedAssemblyResult, crate::OperationsError> {
     // Pre-allocate topology arenas based on expected output size.
     // Typical face → ~2 unique vertices, ~3 edges, 1 wire, 1 face.
     let n = face_specs.len();
@@ -910,6 +1180,11 @@ fn assemble_solid_mixed_traced(
             FaceSpec::Existing { face, .. } | FaceSpec::ExistingTrimmedInners { face, .. } => *face,
             _ => continue,
         };
+        for span in rewired.get(&face.index()).into_iter().flatten() {
+            if let WireSpan::Joined { start, end } = span {
+                existing_points.extend([*start, *end]);
+            }
+        }
         let f = topo.face(face)?;
         for wid in std::iter::once(f.outer_wire()).chain(f.inner_wires().iter().copied()) {
             for oe in topo.wire(wid)?.edges() {
@@ -920,14 +1195,26 @@ fn assemble_solid_mixed_traced(
         }
     }
 
-    let resolution = vertex_merge_resolution(
-        face_specs
-            .iter()
-            .flat_map(FaceSpec::vertices)
-            .copied()
-            .chain(existing_points.iter().copied()),
-        tol,
-    );
+    let resolution = resolution.unwrap_or_else(|| {
+        AssemblyGrid::Relative(vertex_merge_resolution(
+            face_specs
+                .iter()
+                .flat_map(FaceSpec::vertices)
+                .copied()
+                .chain(existing_points.iter().copied()),
+            tol,
+        ))
+    });
+    // A pair stated apart that would share a cell keeps its two vertices
+    // only on the shared-vertex grid.
+    let resolution = if apart
+        .iter()
+        .any(|&(a, b)| (a - b).length() > tol.linear && resolution.key(a) == resolution.key(b))
+    {
+        AssemblyGrid::shared(tol)
+    } else {
+        resolution
+    };
 
     let mut vertex_map: HashMap<(i64, i64, i64), VertexId> =
         HashMap::with_capacity_and_hasher(face_specs.len() * 4, DetState);
@@ -967,7 +1254,9 @@ fn assemble_solid_mixed_traced(
     // first, or that edge is fixed as a chord for everyone.
     //
     // 1. Faces copied whole, carrying the exact curves — hole rims, bore
-    //    seams — that no positional spec can express at all.
+    //    seams — that no positional spec can express at all. A rewired face
+    //    goes with them: its kept edges are copies too, and a copy never
+    //    looks for an edge a positional spec minted before it.
     // 2. Arc-minting specs, so a face bounded by circles (a cylindrical wall, a
     //    blend stripe's end sections, a corner ball patch) publishes them.
     // 3. Copied faces whose outer wire is REBUILT: the trimmed boundary they
@@ -1037,7 +1326,10 @@ fn assemble_solid_mixed_traced(
                     resolution,
                     tol,
                 };
-                let new_face = clone_existing_face(topo, *face, outer.as_deref(), &[], &mut maps)?;
+                let new_face = match (outer, rewired.get(&face.index())) {
+                    (None, Some(spans)) => rewire_existing_face(topo, *face, spans, &mut maps)?,
+                    _ => clone_existing_face(topo, *face, outer.as_deref(), &[], &mut maps)?,
+                };
                 face_ids.push(new_face);
                 face_spec_indices.push(spec_index);
             }
@@ -1070,7 +1362,7 @@ fn assemble_solid_mixed_traced(
                 let vert_ids: Vec<VertexId> = verts
                     .iter()
                     .map(|p| {
-                        let key = quantize_point(*p, resolution);
+                        let key = resolution.key(*p);
                         *vertex_map
                             .entry(key)
                             .or_insert_with(|| topo.add_vertex(Vertex::new(*p, tol.linear)))
@@ -1176,7 +1468,7 @@ fn assemble_solid_mixed_traced(
                 let vert_ids: Vec<VertexId> = verts
                     .iter()
                     .map(|p| {
-                        let key = quantize_point(*p, resolution);
+                        let key = resolution.key(*p);
                         *vertex_map
                             .entry(key)
                             .or_insert_with(|| topo.add_vertex(Vertex::new(*p, tol.linear)))
@@ -1314,7 +1606,7 @@ fn assemble_solid_mixed_traced(
                 let vert_ids: Vec<VertexId> = verts
                     .iter()
                     .map(|p| {
-                        let key = quantize_point(*p, resolution);
+                        let key = resolution.key(*p);
                         *vertex_map
                             .entry(key)
                             .or_insert_with(|| topo.add_vertex(Vertex::new(*p, tol.linear)))
@@ -1443,7 +1735,7 @@ fn assemble_solid_mixed_traced(
                 let vert_ids: Vec<VertexId> = verts
                     .iter()
                     .map(|p| {
-                        let key = quantize_point(*p, resolution);
+                        let key = resolution.key(*p);
                         *vertex_map
                             .entry(key)
                             .or_insert_with(|| topo.add_vertex(Vertex::new(*p, tol.linear)))
@@ -1540,9 +1832,23 @@ fn assemble_solid_mixed_traced(
                         let (outer_points, inner_points) =
                             existing_spec_wire_points(topo, *face).unwrap_or_default();
                         let mut wires = Vec::with_capacity(1 + inner_points.len());
-                        match outer {
-                            Some(positions) => wires.push(positions.clone()),
-                            None => wires.push(outer_points),
+                        match (outer, rewired.get(&face.index())) {
+                            (Some(positions), _) => wires.push(positions.clone()),
+                            (None, Some(spans)) => wires.push(
+                                spans
+                                    .iter()
+                                    .filter_map(|span| match span {
+                                        WireSpan::Source { edge, forward } => {
+                                            let edge = topo.edge(*edge).ok()?;
+                                            let vertex =
+                                                if *forward { edge.start() } else { edge.end() };
+                                            Some(topo.vertex(vertex).ok()?.point())
+                                        }
+                                        WireSpan::Joined { start, .. } => Some(*start),
+                                    })
+                                    .collect(),
+                            ),
+                            (None, None) => wires.push(outer_points),
                         }
                         wires.extend(inner_points);
                         wires
@@ -1556,9 +1862,7 @@ fn assemble_solid_mixed_traced(
                     .map(|points| {
                         points
                             .iter()
-                            .map(|&point| {
-                                vertex_map.get(&quantize_point(point, resolution)).copied()
-                            })
+                            .map(|&point| vertex_map.get(&resolution.key(point)).copied())
                             .collect()
                     })
                     .collect()
@@ -1817,6 +2121,77 @@ pub(super) fn validate_boolean_result_with_tolerance(
     solid: SolidId,
     tolerance: remus_math::tolerance::Tolerance,
 ) -> Result<(), crate::OperationsError> {
+    validate_boolean_result_checked(topo, solid, tolerance, Lumps::One)
+}
+
+/// [`validate_boolean_result_with_tolerance`] for the multi-region
+/// acceptance, whose result may hold several lumps in its outer shell.
+///
+/// The pointed-cone topology check then excuses the outer shell's
+/// connectivity issue alone, and only once the outer shell's face components
+/// are proven disjoint pieces again here (at least two, none inside or
+/// crossing another). Any other issue, a disconnected cavity shell's among
+/// them, still refuses.
+pub(super) fn validate_disjoint_lumps_result(
+    topo: &Topology,
+    solid: SolidId,
+    tolerance: remus_math::tolerance::Tolerance,
+) -> Result<(), crate::OperationsError> {
+    validate_boolean_result_checked(topo, solid, tolerance, Lumps::ProvenDisjoint)
+}
+
+/// How many lumps the outer shell of a strictly validated result may hold.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lumps {
+    /// One connected outer shell, as the check crate requires.
+    One,
+    /// Several, once [`super::components_are_disjoint_pieces`] proves them
+    /// apart.
+    ProvenDisjoint,
+}
+
+/// The issues of a pointed-cone result's native validation that refuse it.
+///
+/// Under [`Lumps::ProvenDisjoint`] the outer shell's connectivity issue is
+/// dropped when, and only when, its face components are at least two and
+/// proven disjoint pieces; every other issue is kept.
+fn refusing_issues(
+    topo: &Topology,
+    solid: SolidId,
+    issues: Vec<remus_check::validate::ValidationIssue>,
+    lumps: Lumps,
+) -> Result<Vec<remus_check::validate::ValidationIssue>, crate::OperationsError> {
+    use remus_check::validate::{CheckId, EntityRef, Severity};
+    let outer = topo.solid(solid)?.outer_shell();
+    let excusable = |issue: &remus_check::validate::ValidationIssue| {
+        issue.check == CheckId::ShellConnected
+            && matches!(issue.entity, EntityRef::Shell(shell) if shell == outer)
+    };
+    let mut refusing: Vec<_> = issues
+        .into_iter()
+        .filter(|issue| issue.severity == Severity::Error)
+        .collect();
+    if lumps == Lumps::ProvenDisjoint && refusing.iter().any(excusable) {
+        let components = face_components(topo, solid);
+        if components.len() >= 2
+            && super::components_are_disjoint_pieces_around(
+                topo,
+                &components,
+                &super::void_face_sets(topo, solid),
+            )
+        {
+            refusing.retain(|issue| !excusable(issue));
+        }
+    }
+    Ok(refusing)
+}
+
+fn validate_boolean_result_checked(
+    topo: &Topology,
+    solid: SolidId,
+    tolerance: remus_math::tolerance::Tolerance,
+    lumps: Lumps,
+) -> Result<(), crate::OperationsError> {
     validate_boolean_result_lenient_with_tolerance(topo, solid, tolerance)?;
 
     // Unclosed wires and non-manifold edges are hard failures here: both
@@ -1826,7 +2201,8 @@ pub(super) fn validate_boolean_result_with_tolerance(
     let mut edge_uses: HashMap<usize, usize> = HashMap::default();
     let nm_dump = std::env::var("BK_DUMP_NM").is_ok();
     let mut edge_by_idx: HashMap<usize, remus_topology::edge::EdgeId> = HashMap::default();
-    for fid in remus_topology::explorer::solid_faces(topo, solid)? {
+    let faces = remus_topology::explorer::solid_faces(topo, solid)?;
+    for &fid in &faces {
         let face = topo.face(fid)?;
         for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
             let wire = topo.wire(wid)?;
@@ -1904,33 +2280,42 @@ pub(super) fn validate_boolean_result_with_tolerance(
             ),
         });
     }
+    if let Some(face) = sliver_face_on_misoriented_edge(topo, solid, tolerance.linear)? {
+        return Err(crate::OperationsError::InvalidInput {
+            reason: format!(
+                "boolean result closes through a planar sliver face {face:?} thinner than \
+                 the linear tolerance, whose edges its neighbours run the same way"
+            ),
+        });
+    }
 
     // Pointed-cone cuts can be closed by edge counts while a cap wire
     // pinches against a side wall. In particular an inscribed circular
     // opening on the box floor was accepted as Exact with a self-crossing
     // wire. Check the native topology contract whenever the retained cone
     // reaches its apex; the regular fallback policy handles any refusal.
-    let has_apex = remus_topology::explorer::solid_faces(topo, solid)?
-        .iter()
-        .any(|&fid| {
-            let Ok(face) = topo.face(fid) else {
-                return false;
-            };
-            let remus_topology::face::FaceSurface::Cone(cone) = face.surface() else {
-                return false;
-            };
-            topo.wire(face.outer_wire()).is_ok_and(|wire| {
-                wire.edges().iter().any(|oe| {
-                    topo.edge(oe.edge()).is_ok_and(|edge| {
-                        [edge.start(), edge.end()].iter().any(|&vid| {
-                            topo.vertex(vid).is_ok_and(|vertex| {
-                                (vertex.point() - cone.apex()).length() <= vertex.tolerance()
-                            })
+    // A cut through the point leaves several lumps in the outer shell; only
+    // the multi-region acceptance may let them through, and only once they
+    // are proven disjoint (see [`refusing_issues`]).
+    let has_apex = faces.iter().any(|&fid| {
+        let Ok(face) = topo.face(fid) else {
+            return false;
+        };
+        let remus_topology::face::FaceSurface::Cone(cone) = face.surface() else {
+            return false;
+        };
+        topo.wire(face.outer_wire()).is_ok_and(|wire| {
+            wire.edges().iter().any(|oe| {
+                topo.edge(oe.edge()).is_ok_and(|edge| {
+                    [edge.start(), edge.end()].iter().any(|&vid| {
+                        topo.vertex(vid).is_ok_and(|vertex| {
+                            (vertex.point() - cone.apex()).length() <= vertex.tolerance()
                         })
                     })
                 })
             })
-        });
+        })
+    });
     if has_apex {
         let report = remus_check::validate::validate_solid(
             topo,
@@ -1940,72 +2325,109 @@ pub(super) fn validate_boolean_result_with_tolerance(
                 ..Default::default()
             },
         )?;
-        if !report.is_valid() {
-            log::debug!("pointed-cone result rejected: {:?}", report.issues);
+        let refusing = refusing_issues(topo, solid, report.issues, lumps)?;
+        if !refusing.is_empty() {
+            log::debug!("pointed-cone result rejected: {refusing:?}");
             return Err(crate::OperationsError::InvalidInput {
                 reason: "pointed-cone boolean result violates native topology validation".into(),
             });
         }
     }
 
+    // A section can close through the wrong chart of a periodic wall. For
+    // instance, a straight chord of a cap can also occur on the side of a
+    // circular loft, or a fitted plane section can miss the side between
+    // its endpoints. Two uses per edge do not detect either error. Check
+    // trimmed periodic spline walls at the boundary sampler's resolution.
+    // A complete band has already established its rims and seam.
+    for &fid in &faces {
+        if let FaceSurface::Nurbs(s) = topo.face(fid)?.surface()
+            && (s.is_periodic_u() || s.is_periodic_v())
+            && !remus_check::properties::face_integrator::nurbs_face_is_full_turn_band(topo, fid)?
+            && !crate::measure::boundary_lies_on_faces(topo, &[fid], tolerance.linear)?
+        {
+            return Err(crate::OperationsError::InvalidInput {
+                reason: "boolean result could not place a trim on its periodic spline face".into(),
+            });
+        }
+    }
+
     // Orientation sense (H-9b): every edge shared by exactly two faces must
-    // be used once forward and once reversed (RAW wire sense, ignoring the
-    // face's `reversed` flag). Edge-use COUNTS cannot see this — a face
-    // wound the wrong way still uses each edge exactly twice — so a
-    // misoriented result passes every structural gate above with the correct
-    // volume and face count.
+    // be used once each way in EFFECTIVE sense (`is_forward != is_reversed`;
+    // the stored winding follows the stored surface normal, and the face's
+    // `reversed` flag mirrors both). Edge-use COUNTS cannot see this: a face
+    // wound the wrong way still uses each edge exactly twice, so a
+    // misoriented result could pass every structural gate above with the
+    // correct volume and face count.
     //
-    // CALIBRATION — READ BEFORE TOUCHING. Three gate shapes were tried
+    // CALIBRATION: READ BEFORE TOUCHING. Three gate shapes were tried
     // against the boolean suite, and all three misfire:
     //
     // 1. Raw same-sense edge pairs (zero threshold): fires on HEALTHY
-    //    results. The correct tray-cut GFA result carries 4 on ordinary
-    //    planar faces (the assembler's `reversed`-face pairing convention);
-    //    57 failures.
-    // 2. Winding-vs-normal disagreement per face: ALSO fires on healthy
-    //    results. The tray-cut target build itself (outer-minus-inner box
-    //    cut, no tool) trips it, and so does the CORRECT torus-notch cut
-    //    below (its kept toroidal band reads dot=-26.6: the chord-sampled
-    //    Newell polygon of a 128-point partial-torus loop disagrees with
-    //    the analytic normal at the centroid — a measurement artifact of
-    //    sampling a curved loop with straight chords, not a misoriented
-    //    face). 45 failures.
+    //    results. RAW wire sense ignores the `reversed` flag, so a correctly
+    //    emitted reversed face pairs same-sense with its neighbours; the
+    //    correct tray-cut GFA result carries 4 on ordinary planar faces.
+    //    57 failures. Only the effective sense is meaningful.
+    // 2. Winding-vs-normal disagreement per face (polygon Newell normal of
+    //    the outer wire against the surface normal at its centroid): ALSO
+    //    fires on healthy results. One polygon normal against one surface
+    //    normal does not read the sense of a curved patch: the CORRECT
+    //    torus-notch cut keeps a toroidal band whose polygon disagrees with
+    //    the normal at its centroid. 45 failures.
     // 3. The conjunction (pair AND miswound face, torus-scoped): still
-    //    fires on the correct torus-notch cut (8/8 pairs touch the
-    //    dot=-26.6 band). The Newell-vs-normal signal cannot separate the
-    //    H-9b fuse defect (dot=-0.430) from a healthy partial-torus band
-    //    (dot=-26.6) — same sign, larger magnitude on the HEALTHY face.
+    //    fires on the correct torus-notch cut, whose pairs touch that band.
     //
-    // The defect class is real (H-9b: torus×box fuse, 7 faces, correct
-    // volume, closed 2-manifold, 4 same-sense shared edges, one face with
-    // dot=-0.430) but this site cannot separate it from the assembler's own
-    // conventions and the Newell-sampling artifact without a per-face
-    // ground truth the validator does not currently provide. So there is
-    // NO orientation gate here by design — not an omission. The H-9b shape
-    // is pinned as a characterization test below (`torus_box_fuse_...`),
-    // and a future ground truth (e.g. UV-space winding, or the signed-volume
-    // orientation probes in `validate.rs`, which integrate rather than
-    // sample chords) should gate here once it separates the two cases.
+    // The H-9b torus×box fuse (7 faces, correct volume, closed 2-manifold)
+    // was read as misoriented through signals 1 and 2, and neither shows a
+    // defect. Its planar notch wall read dot = -157.4 only because the
+    // Newell sum there ran over consecutive pairs without the closing
+    // segment, which makes the reading depend on placement; summed over
+    // the closed polygon every planar face agrees with its plane. Its
+    // torus band reads negative for the curved-patch reason in item 2,
+    // while local analytic probes (effective normal against the torus's
+    // outward normal, points just inside and outside classified) agree on
+    // the band away from the box. The test
+    // `torus_box_fuse_orientation_characterization` pins those readings and
+    // the effective edge senses. It does not certify the trim near the
+    // box, its seams or the whole boundary, so it is no proof of
+    // correctness either, and no defect has been shown on this shape.
     //
-    // What DOES catch orientation problems today: `validate_solid` (winding
-    // Warning + Euler Warning fire on the H-9b shape post-hoc; on this path
-    // only while a Warn listener is live) and the signed-volume orientation
-    // probes. Neither refuses — that refusal is
-    // the missing piece, tracked by H-9b rather than implemented here.
+    // There is NO orientation gate here by design, not by omission: no
+    // signal tried separates a misoriented result from these healthy
+    // readings at this site. A future gate needs effective edge senses plus
+    // a per-face ground truth that holds on curved faces (UV-space winding,
+    // or local material probes), not a chord-sampled polygon normal.
+    //
+    // What reports orientation today, post-hoc and without refusing:
+    // `validate_solid`'s shell orientation check (effective edge senses, an
+    // Error) and its face winding check (the polygon heuristic of item 2, a
+    // Warning, which flags the H-9b torus band). On this path they are read
+    // only while a Warn listener is live.
 
     Ok(())
 }
 
-/// Whether two faces are one analytic curved face (cylinder, cone, sphere or
-/// torus) closed by one planar face: every edge either joins the two faces,
-/// used once by each in opposite effective senses, or is a seam of the curved
-/// face, used twice by it in opposite senses.
+/// Whether two faces close on each other into a solid: each is planar or an
+/// analytic curved face (cylinder, cone, sphere or torus), at least one is
+/// curved, and every edge either joins the two faces, used once by each in
+/// opposite effective senses, or is a seam of one face, used twice by it in
+/// opposite senses.
 ///
-/// The curved face must be analytic, not merely non-`Plane`: a NURBS patch
-/// can be geometrically flat, and a flat patch coincident with the planar
-/// face would close on it as a zero-volume double sheet. None of the
-/// analytic curved surfaces can lie in a plane.
-fn is_planar_capped_curved_face(
+/// That admits a spherical cap and the disc a plane cuts it with (#1790), a
+/// whole sphere as its two hemispheres (a ball, or the cavity a concentric
+/// ball cut leaves), and a lens of two caps of different spheres.
+///
+/// A curved face must be analytic, not merely non-`Plane`: a NURBS patch can
+/// be geometrically flat, and a flat patch coincident with the planar face
+/// would close on it as a zero-volume double sheet. None of the analytic
+/// curved surfaces can lie in a plane, so a planar face and a curved one
+/// cannot fold back onto each other. Two curved faces can (a curved piece
+/// and its own reversed copy, another double sheet), so for them the outward
+/// normals at a joining edge must not be opposite.
+///
+/// This reads the shell's topology and folds only: whether it faces outward
+/// is the caller's question (`two_face_shell_faces_outward`).
+fn is_closed_two_face_shell(
     topo: &Topology,
     faces: &[remus_topology::face::FaceId],
 ) -> Result<bool, crate::OperationsError> {
@@ -2013,43 +2435,131 @@ fn is_planar_capped_curved_face(
         return Ok(false);
     };
     let (a, b) = (topo.face(*first)?, topo.face(*second)?);
-    let curved_analytic =
-        |surface: &remus_topology::face::FaceSurface| surface.as_analytic().is_some();
-    let (plane, curved) = if a.surface().is_planar() && curved_analytic(b.surface()) {
-        (*first, *second)
-    } else if b.surface().is_planar() && curved_analytic(a.surface()) {
-        (*second, *first)
-    } else {
-        return Ok(false);
+    let admissible = |surface: &remus_topology::face::FaceSurface| {
+        surface.is_planar() || surface.as_analytic().is_some()
     };
-    // Per edge: the (is planar face, effective sense) of each use. A face
+    if !(admissible(a.surface()) && admissible(b.surface()))
+        || (a.surface().is_planar() && b.surface().is_planar())
+        // A plane cannot close both ends of a finite cylinder. A ruling
+        // meets it at most once (or lies in it). Opposite uses of one
+        // shared rim can balance the edge counts with no wall span.
+        || matches!((a.surface(),b.surface()),
+            (FaceSurface::Plane {..},FaceSurface::Cylinder(_)) |
+            (FaceSurface::Cylinder(_),FaceSurface::Plane {..}))
+    {
+        return Ok(false);
+    }
+    // Per edge: the (is the first face, effective sense) of each use. A face
     // kept reversed (a cut's tool face) flips its stored edge senses.
-    let mut uses: HashMap<usize, Vec<(bool, bool)>> = HashMap::default();
-    for fid in [plane, curved] {
+    let mut uses: HashMap<usize, (remus_topology::edge::EdgeId, Vec<(bool, bool)>)> =
+        HashMap::default();
+    for fid in [*first, *second] {
         let face = topo.face(fid)?;
         for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
             for oe in topo.wire(wid)?.edges() {
                 uses.entry(oe.edge().index())
-                    .or_default()
-                    .push((fid == plane, oe.is_forward() != face.is_reversed()));
+                    .or_insert_with(|| (oe.edge(), Vec::new()))
+                    .1
+                    .push((fid == *first, oe.is_forward() != face.is_reversed()));
             }
         }
     }
-    let mut joins = 0usize;
-    for edge_uses in uses.values() {
-        let [(on_plane_a, fwd_a), (on_plane_b, fwd_b)] = edge_uses.as_slice() else {
+    let mut join: Option<remus_topology::edge::EdgeId> = None;
+    for (edge, edge_uses) in uses.values() {
+        let [(on_first_a, fwd_a), (on_first_b, fwd_b)] = edge_uses.as_slice() else {
             return Ok(false);
         };
         if fwd_a == fwd_b {
             return Ok(false);
         }
-        match (on_plane_a, on_plane_b) {
-            (true, false) | (false, true) => joins += 1,
-            (false, false) => {}
-            (true, true) => return Ok(false),
+        if on_first_a != on_first_b {
+            join = Some(join.map_or(*edge, |known| {
+                if edge.index() < known.index() {
+                    *edge
+                } else {
+                    known
+                }
+            }));
         }
     }
-    Ok(joins > 0)
+    let Some(join) = join else {
+        return Ok(false);
+    };
+    if a.surface().is_planar() || b.surface().is_planar() {
+        return Ok(true);
+    }
+    // The faces' outward normals at the middle of one joining edge.
+    let edge = topo.edge(join)?;
+    let (start, end) = (
+        topo.vertex(edge.start())?.point(),
+        topo.vertex(edge.end())?.point(),
+    );
+    // The edge's stored parameter range; one with no trim (never a boolean's
+    // own edge) is not admitted.
+    let Ok((t0, t1)) = edge.strict_domain() else {
+        return Ok(false);
+    };
+    let middle = edge
+        .curve()
+        .evaluate_with_endpoints(0.5 * (t0 + t1), start, end);
+    let outward = |face: &remus_topology::face::Face| {
+        let (u, v) = face.surface().project_point(middle)?;
+        let normal = face.surface().normal(u, v).normalize().ok()?;
+        Some(if face.is_reversed() { -normal } else { normal })
+    };
+    let (Some(na), Some(nb)) = (outward(a), outward(b)) else {
+        return Ok(false);
+    };
+    Ok(na.dot(nb) > -1.0 + 1e-9)
+}
+
+/// Whether the closed two-face shell `shell` is not turned inside out: the
+/// face-pair test reads edge senses only, which agree as well for the shell
+/// with both faces reversed. Its signed volume is measured at the strict
+/// orientation order (two analytic faces, so a few hundred microseconds) and
+/// must be positive. No floor scaled by the shell's extent applies: a thin
+/// shell (a fine torus split into two halves) encloses far less than its
+/// extent cubed, and a floor of that size would admit it inside out. Like
+/// the orientation check, it says nothing when the volume does not integrate.
+fn two_face_shell_faces_outward(topo: &Topology, shell: remus_topology::shell::ShellId) -> bool {
+    let order = remus_check::properties::PropertiesOptions::default().gauss_order;
+    crate::measure::shell_signed_volume(topo, shell, order).is_none_or(|signed| signed > 0.0)
+}
+
+/// Whether `face` is a whole ring torus as `make_torus` builds it: a face on
+/// a torus whose major radius exceeds its minor one (a spindle or horn
+/// carrier passes through its own axis), with no inner wires and an outer
+/// wire that is the fundamental polygon `a b a⁻¹ b⁻¹` of two distinct seam
+/// `Line` edges, both starting and ending at the one seam vertex. A wire
+/// that runs one seam out and back lacks the other seam and bounds nothing.
+fn is_whole_torus_face(
+    topo: &Topology,
+    face: remus_topology::face::FaceId,
+) -> Result<bool, crate::OperationsError> {
+    let face = topo.face(face)?;
+    let FaceSurface::Torus(torus) = face.surface() else {
+        return Ok(false);
+    };
+    if torus.major_radius() <= torus.minor_radius() || !face.inner_wires().is_empty() {
+        return Ok(false);
+    }
+    let wire = topo.wire(face.outer_wire())?;
+    let [a, b, a_back, b_back] = wire.edges() else {
+        return Ok(false);
+    };
+    if a.edge() == b.edge()
+        || a_back.edge() != a.edge()
+        || b_back.edge() != b.edge()
+        || a_back.is_forward() == a.is_forward()
+        || b_back.is_forward() == b.is_forward()
+    {
+        return Ok(false);
+    }
+    let (seam_a, seam_b) = (topo.edge(a.edge())?, topo.edge(b.edge())?);
+    let vertex = seam_a.start();
+    Ok([seam_a, seam_b].iter().all(|seam| {
+        seam.start() == vertex && seam.end() == vertex && matches!(seam.curve(), EdgeCurve::Line)
+    }))
 }
 
 fn validate_boolean_result_lenient_with_tolerance(
@@ -2062,14 +2572,20 @@ fn validate_boolean_result_lenient_with_tolerance(
     let face_count = shell.faces().len();
 
     // A closed shell bounded by planes alone needs at least four faces, and
-    // MIN_SOLID_FACES (a cylinder) is the floor once one face is curved. One
-    // two-face solid is legitimate, though: an analytic curved face closed by
-    // a single planar face, such as the spherical cap and disc a plane cuts from a
-    // sphere (#1790). Only that shape is let through, and only when the two
-    // faces close on each other with consistent orientation; any other
-    // two-face result is still refused.
-    let curved_pair = face_count == 2 && is_planar_capped_curved_face(topo, shell.faces())?;
-    if face_count < MIN_SOLID_FACES && !curved_pair {
+    // MIN_SOLID_FACES (a cylinder) is the floor once one face is curved. A
+    // two-face solid is legitimate, though, when its faces close on each
+    // other with consistent orientation and one of them is an analytic curved
+    // face: the spherical cap and disc a plane cuts from a sphere (#1790), or
+    // a whole sphere's two hemispheres (a concentric ball cut from a ball),
+    // and when they face out of the body. Any other two-face result is still
+    // refused.
+    let curved_pair = face_count == 2
+        && is_closed_two_face_shell(topo, shell.faces())?
+        && two_face_shell_faces_outward(topo, s.outer_shell());
+    // A whole torus is one face and a closed surface on its own (a ring
+    // intersected with a box about it is the ring).
+    let whole_torus = matches!(shell.faces(), [face] if is_whole_torus_face(topo, *face)?);
+    if face_count < MIN_SOLID_FACES && !curved_pair && !whole_torus {
         return Err(crate::OperationsError::InvalidInput {
             reason: format!(
                 "boolean result has only {face_count} faces (minimum {MIN_SOLID_FACES} required for a closed solid)"
@@ -2134,6 +2650,74 @@ fn validate_boolean_result_lenient_with_tolerance(
     }
 
     Ok(())
+}
+
+/// A planar face of `solid` thinner than `linear` (twice its area over its
+/// perimeter) that shares an edge with a face running that edge the same
+/// way as it does.
+///
+/// A shared edge both faces run the same way joins two faces whose outward
+/// sides disagree, which the check crate reports as an error. In general
+/// that also arises from wires wound against an operand's convention, which
+/// leaves the material right; but a face no wider than the tolerance that
+/// does it is the result closing through a fold: a key fused back into its
+/// pocket one tolerance off left a zero-area face whose two tolerance-long
+/// edges were each run the same way by both their faces. Such a result is
+/// refused rather than returned as a solid no validator accepts.
+fn sliver_face_on_misoriented_edge(
+    topo: &Topology,
+    solid: SolidId,
+    linear: f64,
+) -> Result<Option<FaceId>, crate::OperationsError> {
+    let faces = remus_topology::explorer::solid_faces(topo, solid)?;
+    // Each edge's uses: the face and the way it runs the edge about its
+    // outward side (the coedge's sense, turned over on a reversed face).
+    let mut uses: HashMap<usize, Vec<(usize, bool)>> = HashMap::default();
+    for (index, &fid) in faces.iter().enumerate() {
+        let face = topo.face(fid)?;
+        for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+            for oe in topo.wire(wid)?.edges() {
+                uses.entry(oe.edge().index())
+                    .or_default()
+                    .push((index, oe.is_forward() != face.is_reversed()));
+            }
+        }
+    }
+    let mut suspects: Vec<usize> = uses
+        .values()
+        .filter_map(|pair| match pair.as_slice() {
+            [(i, si), (j, sj)] if i != j && si == sj => Some([*i, *j]),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    suspects.compact_sort_unstable();
+    suspects.dedup();
+    for index in suspects {
+        let fid = faces[index];
+        let face = topo.face(fid)?;
+        if !matches!(face.surface(), FaceSurface::Plane { .. }) {
+            continue;
+        }
+        let polygon = crate::polygon::wire_polygon(topo, face.outer_wire())?;
+        if polygon.len() < 3 {
+            continue;
+        }
+        let mut area = Vec3::new(0.0, 0.0, 0.0);
+        let mut perimeter = 0.0;
+        for k in 0..polygon.len() {
+            let next = polygon[(k + 1) % polygon.len()];
+            perimeter += (next - polygon[k]).length();
+            if k > 0 && k + 1 < polygon.len() {
+                area += (polygon[k] - polygon[0]).cross(next - polygon[0]);
+            }
+        }
+        // `area` holds twice the outer loop's area.
+        if perimeter > 0.0 && area.length() <= linear * perimeter {
+            return Ok(Some(fid));
+        }
+    }
+    Ok(None)
 }
 
 /// Split a solid's outer shell into connected face groups.
@@ -3713,4 +4297,85 @@ fn pcurve_binormal(
 }
 
 #[cfg(test)]
+mod lump_validation_tests;
+#[cfg(test)]
 mod span_tests;
+
+#[cfg(test)]
+mod whole_torus_floor_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use remus_math::surfaces::ToroidalSurface;
+
+    /// A one-face solid on a torus of radii `major` and `minor` whose outer
+    /// wire runs `seams` (indices into two seam lines at one vertex) with
+    /// the given senses.
+    fn one_face_torus(major: f64, minor: f64, seams: &[(usize, bool)]) -> (Topology, SolidId) {
+        let mut topo = Topology::new();
+        let torus = ToroidalSurface::new(Point3::new(0.0, 0.0, 0.0), major, minor).unwrap();
+        let vertex = topo.add_vertex(Vertex::new(torus.evaluate(0.0, 0.0), 1e-7));
+        let lines = [
+            topo.add_edge(Edge::new(vertex, vertex, EdgeCurve::Line)),
+            topo.add_edge(Edge::new(vertex, vertex, EdgeCurve::Line)),
+        ];
+        let oriented = seams
+            .iter()
+            .map(|&(seam, forward)| OrientedEdge::new(lines[seam], forward))
+            .collect();
+        let wire = topo.add_wire(Wire::new(oriented, true).unwrap());
+        let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Torus(torus)));
+        let shell = topo.add_shell(Shell::new(vec![face]).unwrap());
+        let solid = topo.add_solid(Solid::new(shell, vec![]));
+        (topo, solid)
+    }
+
+    fn passes_floor(topo: &Topology, solid: SolidId) -> bool {
+        let face = topo
+            .shell(topo.solid(solid).unwrap().outer_shell())
+            .unwrap()
+            .faces()[0];
+        is_whole_torus_face(topo, face).unwrap()
+    }
+
+    const POLYGON: [(usize, bool); 4] = [(0, true), (1, true), (0, false), (1, false)];
+
+    /// The ring `make_torus` builds passes the face-count floor; a wire with
+    /// one seam out and back, and a spindle or horn carrier, do not.
+    #[test]
+    fn only_a_whole_ring_torus_passes_the_face_floor() {
+        let (topo, ring) = one_face_torus(5.0, 2.0, &POLYGON);
+        assert!(passes_floor(&topo, ring));
+        assert!(
+            validate_boolean_result_lenient_with_tolerance(&topo, ring, Tolerance::default())
+                .is_ok()
+        );
+
+        for (what, (topo, solid)) in [
+            (
+                "one seam out and back",
+                one_face_torus(5.0, 2.0, &[(0, true), (0, false)]),
+            ),
+            (
+                "the same seam twice",
+                one_face_torus(5.0, 2.0, &[(0, true), (0, true), (0, false), (0, false)]),
+            ),
+            (
+                "a seam not run back",
+                one_face_torus(5.0, 2.0, &[(0, true), (1, true), (0, true), (1, false)]),
+            ),
+            ("a spindle carrier", one_face_torus(2.0, 3.0, &POLYGON)),
+            ("a horn carrier", one_face_torus(3.0, 3.0, &POLYGON)),
+        ] {
+            assert!(!passes_floor(&topo, solid), "{what}");
+            let refused =
+                validate_boolean_result_lenient_with_tolerance(&topo, solid, Tolerance::default());
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.to_string().contains("only 1 faces")),
+                "{what}: {refused:?}"
+            );
+        }
+    }
+}

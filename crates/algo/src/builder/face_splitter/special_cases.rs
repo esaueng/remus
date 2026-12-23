@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Special topology handlers for face splitting edge cases.
 
 use remus_math::compact_sort::CompactSort;
@@ -532,12 +533,21 @@ fn split_noseam_by_arrangement(
         | FaceSurface::Cone(_)
         | FaceSurface::Torus(_) => tol * tol,
     };
+    // A single section arc and an equator arc can bound a real lens.
+    // Their endpoints alone look just like an out-and-back. On the native
+    // hemisphere the circular integral below distinguishes them exactly
+    // up to the same projected-area threshold as every other cell.
+    let circular_partition = closed_sections.is_empty()
+        && is_sphere_equator_partition(surface, boundary_edges, tol)
+        && open_sections
+            .iter()
+            .all(|e| matches!(e.curve_3d, EdgeCurve::Circle(_)));
     let bounded: Vec<(usize, Vec<OrientedPCurveEdge>)> = loops
         .into_iter()
         .enumerate()
         .filter(|(_, region)| {
-            region.len() >= 3
-                && !loop_is_sliver(region)
+            ((region.len() >= 3 && !loop_is_sliver(region))
+                || (circular_partition && region.len() == 2))
                 && sphere_loop_projected_area(region, parent_normal)
                     .is_some_and(|area| area < -area_tol)
         })
@@ -561,12 +571,18 @@ fn split_noseam_by_arrangement(
     let region_holes: Vec<Vec<OrientedPCurveEdge>> =
         hole_loops.iter().map(|hole| reverse_loop(hole)).collect();
     let collar_interior = patch_interior_point(surface, &hole_loops, open_sections);
+    let has_lens = bounded.iter().any(|(_, region)| region.len() == 2);
     let mut result = Vec::with_capacity(bounded.len() + hole_loops.len());
     for (index, region) in bounded {
         let is_collar = Some(index) == collar_idx;
         result.push(SplitSubFace {
             surface: surface.clone(),
-            precomputed_interior: if is_collar
+            precomputed_interior: if has_lens {
+                let Some(point) = circular_cell_point(surface, &region, &soup, tol) else {
+                    return Ok(unsplit());
+                };
+                Some(point)
+            } else if is_collar
                 && (!region_holes.is_empty()
                     || !region
                         .iter()
@@ -607,6 +623,42 @@ fn split_noseam_by_arrangement(
     }
 
     Ok(result)
+}
+
+/// The tracer walks bounded cells clockwise in the hemisphere chart. The
+/// right side of an increasing arc is toward the negative circle normal.
+/// Step at most half the clearance to any other cutting plane. Projection
+/// back to the sphere can move the sample by at most another step. A chord
+/// approximation instead can jump a band thinner than the chord sagitta.
+fn circular_cell_point(
+    surface: &FaceSurface,
+    cell: &[OrientedPCurveEdge],
+    arcs: &[OrientedPCurveEdge],
+    tol: f64,
+) -> Option<Point3> {
+    let FaceSurface::Sphere(sphere) = surface else {
+        return None;
+    };
+    cell.iter().find_map(|edge| {
+        let EdgeCurve::Circle(c) = &edge.curve_3d else {
+            return None;
+        };
+        let (a, b) = edge.traversal_domain();
+        let middle = c.evaluate(f64::midpoint(a, b));
+        let mut room = sphere.radius();
+        for other in arcs {
+            let EdgeCurve::Circle(d) = &other.curve_3d else {
+                return None;
+            };
+            if (c.center(), c.normal()) != (d.center(), d.normal()) {
+                room = room.min((middle - d.center()).dot(d.normal()).abs());
+            }
+        }
+        let inward = c.u_axis().cross(c.v_axis()) * (a - b).signum();
+        let offset = middle - sphere.center() + inward * (0.5 * room);
+        let point = sphere.center() + offset.normalize().ok()? * sphere.radius();
+        (room > 2.0 * tol && (point - c.center()).dot(inward) > tol).then_some(point)
+    })
 }
 
 /// Reconstruct a sphere face's seam (boundary) as its exact circle and split it
@@ -759,6 +811,40 @@ fn sphere_boundary_normal(edges: &[OrientedPCurveEdge]) -> Option<remus_math::ve
         );
     }
     normal.normalize().ok()
+}
+
+/// A reversed cavity wall can retain only an arc of its equator.
+/// Its traversal gives the oriented hemisphere normal even when the
+/// opening leaves too few vertices for a polygon normal. Use this chart
+/// only for a section lying strictly inside that hemisphere.
+fn cavity_chart_normal(
+    surface: &FaceSurface,
+    edges: &[OrientedPCurveEdge],
+    section: &EdgeCurve,
+    tol: f64,
+) -> Option<remus_math::vec::Vec3> {
+    let (FaceSurface::Sphere(sphere), EdgeCurve::Circle(circle)) = (surface, section) else {
+        return None;
+    };
+    let mut axis = None;
+    for edge in edges {
+        let EdgeCurve::Circle(c) = &edge.curve_3d else {
+            return None;
+        };
+        if (c.center() - sphere.center()).length() <= tol
+            && (c.radius() - sphere.radius()).abs() <= tol
+        {
+            if axis.is_some() {
+                return None;
+            }
+            let (a, b) = edge.traversal_domain();
+            axis = Some(c.u_axis().cross(c.v_axis()) * (b - a).signum());
+        }
+    }
+    let n = axis?;
+    ((circle.center() - sphere.center()).dot(n)
+        > circle.radius() * circle.normal().cross(n).length() + tol)
+        .then_some(n)
 }
 
 /// Twice the signed area of a loop after orthographic projection onto `normal`.
@@ -1957,6 +2043,100 @@ pub(super) fn sphere_closed_loop_interior(
     Some(sphere.center() + radial * sphere.radius())
 }
 
+/// Interior point on the torus sub-face that one closed section loop bounds
+/// (a box top crossing a handle's tube: the dipped part of the tube).
+///
+/// The loop's 3D centroid is no probe here: a plane section's centroid lies
+/// on the cutting plane, on the other solid's boundary and off the torus, so
+/// the disc would be classified by a point that is on neither (the handle
+/// dipping into a lid kept its sunken piece). Instead the loop is lifted into
+/// the torus's `(u, v)` chart continuously, each sample within half a period
+/// of the one before, and the probe is the chart point inside it farthest in
+/// space from the loop. A loop whose lift does not close winds round a period
+/// and bounds no disc: `None`.
+fn torus_closed_loop_interior(
+    surface: &FaceSurface,
+    edges: &[OrientedPCurveEdge],
+) -> Option<Point3> {
+    use std::f64::consts::{PI, TAU};
+    const SAMPLES_PER_EDGE: u32 = 48;
+
+    let FaceSurface::Torus(torus) = surface else {
+        return None;
+    };
+    if edges.is_empty() {
+        return None;
+    }
+    let wrap = |delta: f64| (delta + PI).rem_euclid(TAU) - PI;
+    let mut points = Vec::new();
+    let mut polygon: Vec<remus_math::vec::Point2> = Vec::new();
+    for edge in edges {
+        for sample in 0..SAMPLES_PER_EDGE {
+            let fraction = f64::from(sample) / f64::from(SAMPLES_PER_EDGE);
+            let point = super::super::pcurve_compute::evaluate_edge_at_t(
+                &edge.curve_3d,
+                edge.start_3d,
+                edge.end_3d,
+                edge.traversal_domain(),
+                fraction,
+            );
+            let (u, v) = torus.project_point(point);
+            let (u, v) = match polygon.last() {
+                Some(prev) => (prev.x() + wrap(u - prev.x()), prev.y() + wrap(v - prev.y())),
+                None => (u, v),
+            };
+            points.push(point);
+            polygon.push(remus_math::vec::Point2::new(u, v));
+        }
+    }
+    // The lift must come back to where it started: a loop round the tube or
+    // round the axis ends a whole period away.
+    let (first, last) = (*polygon.first()?, *polygon.last()?);
+    let closing_u = last.x() + wrap(first.x() - last.x());
+    let closing_v = last.y() + wrap(first.y() - last.y());
+    if (closing_u - first.x()).abs() > PI || (closing_v - first.y()).abs() > PI {
+        return None;
+    }
+    let (mut u_lo, mut u_hi, mut v_lo, mut v_hi) = (
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for p in &polygon {
+        u_lo = u_lo.min(p.x());
+        u_hi = u_hi.max(p.x());
+        v_lo = v_lo.min(p.y());
+        v_hi = v_hi.max(p.y());
+    }
+    if !(u_hi - u_lo > 0.0 && v_hi - v_lo > 0.0) || u_hi - u_lo >= TAU || v_hi - v_lo >= TAU {
+        return None;
+    }
+    let search = |n: u32| -> Option<Point3> {
+        let mut best: Option<(f64, Point3)> = None;
+        for iu in 1..n {
+            let u = (u_hi - u_lo).mul_add(f64::from(iu) / f64::from(n), u_lo);
+            for iv in 1..n {
+                let v = (v_hi - v_lo).mul_add(f64::from(iv) / f64::from(n), v_lo);
+                let uv = remus_math::vec::Point2::new(u, v);
+                if !super::super::classify_2d::point_in_polygon_2d(uv, &polygon) {
+                    continue;
+                }
+                let p = torus.evaluate(u, v);
+                let clearance = points
+                    .iter()
+                    .map(|q| (*q - p).length())
+                    .fold(f64::INFINITY, f64::min);
+                if best.is_none_or(|(b, _)| clearance > b) {
+                    best = Some((clearance, p));
+                }
+            }
+        }
+        best.map(|(_, p)| p)
+    };
+    search(16).or_else(|| search(128))
+}
+
 // ---------------------------------------------------------------------------
 // Periodic faces take `split_periodic_face_into_bands` below; the disc-loop
 // interpretation in `split_face_with_internal_loops` applies to plane faces
@@ -2186,7 +2366,6 @@ pub(super) fn split_converted_wall_into_bands(
         }
         Some(rings)
     })();
-    let ring_scan = ring_scan;
     let Some(rings) = ring_scan else {
         if std::env::var("BK_WALLBAND").is_ok() {
             match &ring_decline {
@@ -2963,6 +3142,344 @@ pub(super) fn split_closed_torus_into_bands(
     Some(bands)
 }
 
+/// Split a torus face that is a band along the ring — bounded by loops that
+/// each wind once round the tube and not round the axis (a half-ring handle
+/// cut through the torus's axis, its outer and inner wires the two end
+/// meridians) — at closed sections that also wind once round the tube.
+///
+/// Such a section bounds no disc on the face (`split_face_with_internal_loops`
+/// reads every loop as a disc's rim): it cuts the band across, like a level
+/// on a cylinder wall. A plane parallel to the torus's axis, a little off it,
+/// meets a handle in two such loops near its ends; a lid's top through a
+/// handle dipping into it does exactly this.
+///
+/// Every loop is lifted continuously in the torus's `(u, v)` chart from 48
+/// samples an edge, and each must come back with winding `(0, ±1)`. A loop
+/// bounds the face's material on the `+u` side when it runs the way of
+/// `−sense` round the tube (`sense` the sign of `n · (∂u × ∂v)` against the
+/// stored normal, which every loop keeps on its left); the two boundary loops
+/// must be one of each. Sections are ordered by their lifted `u` within the
+/// window from the lower boundary loop, each loop's `u` extent strictly clear
+/// of the next, and the face is cut into the consecutive bands, each its lower
+/// loop as outer wire and its upper loop as inner wire, as the face itself is
+/// stored. Anything else returns `None` so the caller keeps its paths.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+pub(super) fn split_torus_meridian_bands(
+    surface: &FaceSurface,
+    boundary_edges: &[OrientedPCurveEdge],
+    original_inner_wires: &[Vec<OrientedPCurveEdge>],
+    sections: &[SectionEdge],
+    rank: Rank,
+    reversed: bool,
+    face_id: FaceId,
+    tol: f64,
+) -> Option<Vec<SplitSubFace>> {
+    use std::f64::consts::{PI, TAU};
+    const SAMPLES_PER_EDGE: u32 = 48;
+    /// A loop lifted continuously into the `(u, v)` chart.
+    struct Lifted {
+        uv: Vec<Point2>,
+        winding_v: f64,
+        u_lo: f64,
+        u_hi: f64,
+    }
+    /// A section placed in the window, with both orientations.
+    struct Placed {
+        lo: f64,
+        hi: f64,
+        uv: Vec<Point2>,
+        as_lower: Vec<OrientedPCurveEdge>,
+        as_upper: Vec<OrientedPCurveEdge>,
+    }
+
+    let FaceSurface::Torus(torus) = surface else {
+        return None;
+    };
+    let close_tol = tol * 100.0;
+    // Two boundary loops, or a whole torus: its fundamental polygon's seam
+    // lines all collapse onto one point.
+    let seams_collapse = boundary_edges.iter().all(|e| {
+        matches!(e.curve_3d, EdgeCurve::Line) && (e.start_3d - e.end_3d).length() <= close_tol
+    });
+    let inner = match original_inner_wires {
+        [inner] if !inner.is_empty() => Some(inner),
+        [] if seams_collapse => None,
+        _ => return None,
+    };
+    if sections.is_empty() || boundary_edges.is_empty() || (inner.is_none() && sections.len() < 2) {
+        return None;
+    }
+    let wrap = |delta: f64| (delta + PI).rem_euclid(TAU) - PI;
+
+    let lift = |edges: &[OrientedPCurveEdge]| -> Option<Lifted> {
+        let mut uv: Vec<Point2> = Vec::new();
+        for edge in edges {
+            for sample in 0..SAMPLES_PER_EDGE {
+                let fraction = f64::from(sample) / f64::from(SAMPLES_PER_EDGE);
+                let point = super::super::pcurve_compute::evaluate_edge_at_t(
+                    &edge.curve_3d,
+                    edge.start_3d,
+                    edge.end_3d,
+                    edge.traversal_domain(),
+                    fraction,
+                );
+                let (u, v) = torus.project_point(point);
+                if !(u.is_finite() && v.is_finite()) {
+                    return None;
+                }
+                let next = match uv.last() {
+                    Some(prev) => {
+                        Point2::new(prev.x() + wrap(u - prev.x()), prev.y() + wrap(v - prev.y()))
+                    }
+                    None => Point2::new(u, v),
+                };
+                uv.push(next);
+            }
+        }
+        let (first, last) = (*uv.first()?, *uv.last()?);
+        let closing_u = last.x() + wrap(first.x() - last.x()) - first.x();
+        let closing_v = last.y() + wrap(first.y() - last.y()) - first.y();
+        let turns_u = closing_u / TAU;
+        let turns_v = closing_v / TAU;
+        // Winding (0, ±1), read with room for the sampling's rounding.
+        if turns_u.abs() > 0.25 || (turns_v.abs() - 1.0).abs() > 0.25 {
+            return None;
+        }
+        let (u_lo, u_hi) = uv
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                (lo.min(p.x()), hi.max(p.x()))
+            });
+        (u_hi - u_lo < PI).then_some(Lifted {
+            uv,
+            winding_v: turns_v.signum(),
+            u_lo,
+            u_hi,
+        })
+    };
+
+    // Sections: single closed curves, carried forward first.
+    let mut section_loops: Vec<OrientedPCurveEdge> = Vec::with_capacity(sections.len());
+    for section in sections {
+        if (section.start - section.end).length() > close_tol {
+            return None;
+        }
+        let pcurve = match rank {
+            Rank::A => &section.pcurve_a,
+            Rank::B => &section.pcurve_b,
+        };
+        let precomputed = match rank {
+            Rank::A => section.start_uv_a.zip(section.end_uv_a),
+            Rank::B => section.start_uv_b.zip(section.end_uv_b),
+        };
+        let (start_uv, end_uv) = match precomputed {
+            Some(uv) => uv,
+            None => {
+                uv_endpoints_from_pcurve(pcurve, section.start, section.end, surface, &[]).ok()?
+            }
+        };
+        section_loops.push(OrientedPCurveEdge {
+            curve_3d: section.curve_3d.clone(),
+            trim: section.trim,
+            pcurve: pcurve.clone(),
+            start_uv,
+            end_uv,
+            start_3d: section.start,
+            end_3d: section.end,
+            forward: true,
+            source_edge_idx: None,
+            pave_block_id: section.pave_block_id,
+            source_topo_edge: None,
+        });
+    }
+    let reverse = |edge: &OrientedPCurveEdge| {
+        let mut e = edge.clone();
+        std::mem::swap(&mut e.start_uv, &mut e.end_uv);
+        std::mem::swap(&mut e.start_3d, &mut e.end_3d);
+        e.forward = !e.forward;
+        e
+    };
+
+    let shifted = |uv: &[Point2], shift: f64| -> Vec<Point2> {
+        uv.iter()
+            .map(|p| Point2::new(p.x() + shift, p.y()))
+            .collect()
+    };
+    let section_lifts: Vec<Lifted> = section_loops
+        .iter()
+        .map(|edge| lift(std::slice::from_ref(edge)))
+        .collect::<Option<_>>()?;
+    let boundary_lifts = match inner {
+        Some(inner) => Some((lift(boundary_edges)?, lift(inner)?)),
+        None => None,
+    };
+
+    // Orientation of the chart against the stored normal.
+    let first = boundary_lifts
+        .as_ref()
+        .map_or(section_lifts[0].uv[0], |(outer, _)| outer.uv[0]);
+    let (u0, v0) = (first.x(), first.y());
+    let h = 1e-6;
+    let du = torus.evaluate(u0 + h, v0) - torus.evaluate(u0 - h, v0);
+    let dv = torus.evaluate(u0, v0 + h) - torus.evaluate(u0, v0 - h);
+    let sense = torus.normal(u0, v0).dot(du.cross(dv));
+    if sense.is_nan() || sense.abs() <= 0.0 {
+        return None;
+    }
+    let sense = sense.signum();
+    let bounds_from_below = |l: &Lifted| -l.winding_v * sense > 0.0;
+
+    // Each section as the loop below one band and above the next, placed in
+    // the window of whole turns that starts at `base`.
+    let place_sections = |base: f64| -> Vec<Placed> {
+        let mut placed: Vec<Placed> = section_loops
+            .iter()
+            .zip(&section_lifts)
+            .map(|(edge, l)| {
+                let shift = ((base - l.u_lo) / TAU).ceil() * TAU;
+                let (as_lower, as_upper) = if bounds_from_below(l) {
+                    (vec![edge.clone()], vec![reverse(edge)])
+                } else {
+                    (vec![reverse(edge)], vec![edge.clone()])
+                };
+                Placed {
+                    lo: l.u_lo + shift,
+                    hi: l.u_hi + shift,
+                    uv: shifted(&l.uv, shift),
+                    as_lower,
+                    as_upper,
+                }
+            })
+            .collect();
+        placed.compact_sort_by(|a, b| a.lo.total_cmp(&b.lo));
+        placed
+    };
+
+    let chain: Vec<Placed> = if let Some((outer_lift, inner_lift)) = boundary_lifts {
+        let inner = inner?;
+        let (lower_edges, lower, upper_edges, upper) = match (
+            bounds_from_below(&outer_lift),
+            bounds_from_below(&inner_lift),
+        ) {
+            (true, false) => (
+                boundary_edges.to_vec(),
+                outer_lift,
+                inner.clone(),
+                inner_lift,
+            ),
+            (false, true) => (
+                inner.clone(),
+                inner_lift,
+                boundary_edges.to_vec(),
+                outer_lift,
+            ),
+            _ => return None,
+        };
+        // Every loop in the window that starts at the lower boundary loop.
+        let base = lower.u_lo;
+        let upper_shift = ((base - upper.u_lo) / TAU).ceil() * TAU;
+        let (upper_lo, upper_hi) = (upper.u_lo + upper_shift, upper.u_hi + upper_shift);
+        if upper_lo <= lower.u_hi || upper_hi > base + TAU {
+            return None;
+        }
+        let placed = place_sections(base);
+        if placed.first()?.lo <= lower.u_hi || placed.last()?.hi >= upper_lo {
+            return None;
+        }
+        let mut chain = Vec::with_capacity(placed.len() + 2);
+        chain.push(Placed {
+            lo: lower.u_lo,
+            hi: lower.u_hi,
+            uv: lower.uv,
+            as_lower: lower_edges,
+            as_upper: Vec::new(),
+        });
+        chain.extend(placed);
+        chain.push(Placed {
+            lo: upper_lo,
+            hi: upper_hi,
+            uv: shifted(&upper.uv, upper_shift),
+            as_lower: Vec::new(),
+            as_upper: upper_edges,
+        });
+        chain
+    } else {
+        // A whole torus: the sections close the chain round the ring, the
+        // first one a turn on as the last band's upper loop.
+        let mut chain = place_sections(section_lifts[0].u_lo);
+        let first = chain.first()?;
+        let wrapped = Placed {
+            lo: first.lo + TAU,
+            hi: first.hi + TAU,
+            uv: shifted(&first.uv, TAU),
+            as_lower: Vec::new(),
+            as_upper: first.as_upper.clone(),
+        };
+        chain.push(wrapped);
+        chain
+    };
+    if chain.windows(2).any(|w| w[0].hi >= w[1].lo) {
+        return None;
+    }
+
+    // `u` of a lifted loop where it crosses tube angle `v` (mod a period).
+    let crossings = |uv: &[Point2], v: f64| -> Vec<f64> {
+        let mut out = Vec::new();
+        let n = uv.len();
+        for i in 0..n {
+            let (a, b) = (uv[i], uv[(i + 1) % n]);
+            let b_v = a.y() + wrap(b.y() - a.y());
+            let target = a.y() + wrap(v - a.y());
+            let (lo, hi) = if a.y() <= b_v {
+                (a.y(), b_v)
+            } else {
+                (b_v, a.y())
+            };
+            if target < lo || target > hi || hi - lo <= 0.0 {
+                continue;
+            }
+            let t = (target - a.y()) / (b_v - a.y());
+            out.push(t.mul_add(b.x() - a.x(), a.x()));
+        }
+        out
+    };
+
+    let mut bands = Vec::with_capacity(chain.len() - 1);
+    for pair in chain.windows(2) {
+        let (below, above) = (&pair[0], &pair[1]);
+        // An interior point: the tube angle with the widest gap between the
+        // two loops, midway across it.
+        let mut best: Option<(f64, f64, f64)> = None;
+        for k in 0..32 {
+            let v = TAU * (f64::from(k) + 0.5) / 32.0;
+            let lo = crossings(&below.uv, v)
+                .into_iter()
+                .fold(f64::NEG_INFINITY, f64::max);
+            let hi = crossings(&above.uv, v)
+                .into_iter()
+                .fold(f64::INFINITY, f64::min);
+            if lo.is_finite()
+                && hi.is_finite()
+                && hi > lo
+                && best.is_none_or(|(g, _, _)| hi - lo > g)
+            {
+                best = Some((hi - lo, f64::midpoint(lo, hi), v));
+            }
+        }
+        let (_, u, v) = best?;
+        bands.push(SplitSubFace {
+            surface: surface.clone(),
+            outer_wire: below.as_lower.clone(),
+            inner_wires: vec![above.as_upper.clone()],
+            reversed,
+            parent: face_id,
+            rank,
+            precomputed_interior: Some(torus.evaluate(u, v)),
+        });
+    }
+    Some(bands)
+}
+
 /// Split a u-periodic face (cylinder lateral) into angular SECTORS at its
 /// full-height ruling sections (u = const lines from rim to rim).
 ///
@@ -3644,6 +4161,23 @@ pub(super) fn split_face_with_internal_loops(
         loops.iter().map(Vec::len).collect::<Vec<_>>()
     );
 
+    // This emitter gives each loop a disc. A loop winding either
+    // period of a ring torus cannot bound one, even if another section
+    // on the same face really is a disc. In particular two winding rims
+    // and a separate pocket bypass the two-rim band splitter. Decline
+    // that partition so a disjoint input can be cut by component.
+    if let FaceSurface::Torus(torus) = surface
+        && torus.major_radius() > torus.minor_radius()
+        && loops.iter().any(|edges| {
+            let trims = edges.iter().map(|e| (&e.curve_3d, e.traversal_domain()));
+            crate::pave_filler::phase_ff::torus_section_winding(torus, trims) != Some((0, 0))
+        })
+    {
+        return Err(AlgoError::ClassificationFailed(
+            "unresolved torus disc winding".into(),
+        ));
+    }
+
     // Deepened-opening union: a later cut's internal loop can OVERLAP an
     // existing inner wire (the cutter re-opens an area an earlier cut already
     // opened, offset slightly — the snapClip slot stack's 0.01 ledge margins).
@@ -3782,7 +4316,28 @@ pub(super) fn split_face_with_internal_loops(
         // Compute signed area in UV. For single-edge closed curves
         // (circles), sample points along the pcurve since start_uv ~= end_uv
         // gives zero area with just the endpoints.
-        let signed_area = if loop_edges.len() == 1 {
+        let signed_area = if let [edge] = loop_edges.as_slice()
+            && matches!(edge.curve_3d, EdgeCurve::Circle(_))
+            && original_inner_wires.is_empty()
+            && let Some(normal) = (if is_sphere_equator_partition(surface, boundary_edges, tol_3d) {
+                sphere_boundary_normal(boundary_edges)
+            } else if reversed {
+                cavity_chart_normal(surface, boundary_edges, &edge.curve_3d, tol_3d)
+            } else {
+                None
+            })
+            && let Some(area) = sphere_loop_projected_area(loop_edges, normal)
+            && area.abs() > tol_3d * tol_3d
+        {
+            // Longitude folds at a pole, so the UV area cannot orient a
+            // complete circle through one. Read the loop in the hemisphere's
+            // orthographic chart instead, as the collar arrangement does: a
+            // negative area is reversed below, so the disc winds like the
+            // face's own stored boundary. That boundary carries the parent's
+            // sense whether or not the face is flagged reversed, and the hole
+            // built from the disc's reverse opposes it across the shared rim.
+            area
+        } else if loop_edges.len() == 1 {
             // For single-edge closed curves (circles), sample UV points
             // along the 3D curve and project to UV. The pcurve evaluation
             // gives proper UV coordinates for the full circle.
@@ -3871,7 +4426,20 @@ pub(super) fn split_face_with_internal_loops(
             let centroid = nested_interior_by_loop[li]
                 .or_else(|| cylinder_cone_loop_interior(surface, loop_edges))
                 .or_else(|| sphere_closed_loop_interior(surface, loop_edges))
+                .or_else(|| torus_closed_loop_interior(surface, loop_edges))
                 .unwrap_or(centroid);
+            // On a plane the centroid of a loop that is not convex (a section
+            // rectangle notched by a dimple's circular arc) can lie outside
+            // it, in the notch, and the disc would be classified from the
+            // material beside it. Keep the centroid when it lies inside the
+            // loop; otherwise take an interior point of the loop's polygon.
+            let centroid = if let (FaceSurface::Plane { normal, .. }, None) =
+                (surface, &nested_interior_by_loop[li])
+            {
+                super::sampling::plane_loop_interior(*normal, wire_pts, loop_edges, centroid)
+            } else {
+                centroid
+            };
             // Offset along the face normal by a small amount to ensure
             // the point is clearly inside the opposing solid (not on the
             // coplanar boundary). Use the surface normal direction.
@@ -6122,6 +6690,112 @@ mod tests {
         }
     }
 
+    /// A slab tilted so each face meets the north hemisphere in one minor
+    /// arc cuts it into a cap lens, a band and the rest. The band is thinner
+    /// than the sagitta of chords sampling its arcs, so a sample read inside
+    /// those chords can land in the cap. Each cell's sample must lie on the
+    /// sides of the exact section planes that bound it.
+    #[test]
+    fn circular_cells_beside_a_thin_band_are_sampled_inside_their_own_cell() {
+        use remus_math::surfaces::SphericalSurface;
+
+        let arc = |circle: &Circle3D, from: Point3, to: Point3, keep: &dyn Fn(Point3) -> bool| {
+            let start = circle.project(from);
+            let end = start + (circle.project(to) - start).rem_euclid(TAU);
+            let forward = keep(circle.evaluate(f64::midpoint(start, end)));
+            let trim = if forward {
+                (start, end)
+            } else {
+                (end - TAU, start)
+            };
+            OrientedPCurveEdge {
+                trim: Some(trim),
+                start_3d: from,
+                end_3d: to,
+                forward,
+                ..arc_edge(circle, start, end, true)
+            }
+        };
+        for (scale, center) in [
+            (1.0, Point3::new(0.0, 0.0, 0.0)),
+            (40.0, Point3::new(3e3, -2e3, 5e2)),
+        ] {
+            let radius = 5.0 * scale;
+            let up = Vec3::new(0.0, 0.0, 1.0);
+            let surface = FaceSurface::Sphere(SphericalSurface::new(center, radius).unwrap());
+            let seam = Circle3D::new(center, up, radius).unwrap();
+            for (tilt, near, width) in [
+                (0.3, 1.5, 1e-3),
+                (0.3, 1.5, 1e-4),
+                (0.6, 3.0, 5e-4),
+                (0.3, 1.5, 0.5),
+            ] {
+                let (near, far) = (near * scale, (near + width) * scale);
+                let normal = Vec3::new(f64::cos(tilt), 0.0, -f64::sin(tilt));
+                let height = |p: Point3| (p - center).dot(normal);
+                let section = |d: f64| {
+                    let x = d / tilt.cos();
+                    let y = (radius * radius - x * x).sqrt();
+                    let circle = Circle3D::new(
+                        center + normal * d,
+                        normal,
+                        (radius * radius - d * d).sqrt(),
+                    )
+                    .unwrap();
+                    (
+                        circle,
+                        center + Vec3::new(x, y, 0.0),
+                        center + Vec3::new(x, -y, 0.0),
+                    )
+                };
+                let ((inner, a2, b2), (outer, a1, b1)) = (section(near), section(far));
+                let north = |p: Point3| (p - center).dot(up) > 0.0;
+                let short = |from: Point3, to: Point3| {
+                    move |p: Point3| (p - from).length() < (to - from).length()
+                };
+                let cap = vec![
+                    arc(&outer, a1, b1, &north),
+                    arc(&seam, b1, a1, &|p| height(p) > far),
+                ];
+                let band = vec![
+                    arc(&inner, a2, b2, &north),
+                    arc(&seam, b2, b1, &short(b2, b1)),
+                    arc(&outer, b1, a1, &north),
+                    arc(&seam, a1, a2, &short(a1, a2)),
+                ];
+                let rest = vec![
+                    arc(&inner, b2, a2, &north),
+                    arc(&seam, a2, b2, &|p| height(p) < near),
+                ];
+                let arcs: Vec<_> = [&cap, &band, &rest]
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .collect();
+                let cells: [(&[OrientedPCurveEdge], f64, f64); 3] = [
+                    (&cap, far, f64::INFINITY),
+                    (&band, near, far),
+                    (&rest, -f64::INFINITY, near),
+                ];
+                for (cell, lo, hi) in cells {
+                    let clockwise = if super::sphere_loop_projected_area(cell, up).unwrap() > 0.0 {
+                        super::reverse_loop(cell)
+                    } else {
+                        cell.to_vec()
+                    };
+                    let p = super::circular_cell_point(&surface, &clockwise, &arcs, 1e-7).unwrap();
+                    assert!(((p - center).length() - radius).abs() < 1e-9 * radius);
+                    assert!(north(p), "{scale} {tilt} {width} {p:?}");
+                    assert!(
+                        lo < height(p) && height(p) < hi,
+                        "{scale} {tilt} {width}: {} not in ({lo}, {hi})",
+                        height(p)
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn projected_area_retains_trimmed_nurbs_cells_in_both_directions() {
         for shift in [Vec3::new(0.0, 0.0, 0.0), Vec3::new(17.0, -23.0, 31.0)] {
@@ -7578,7 +8252,6 @@ mod cylinder_seam {
         }
         Ok(Some(result))
     }
-
     #[cfg(test)]
     mod tests {
         #![allow(clippy::unwrap_used, clippy::expect_used)]

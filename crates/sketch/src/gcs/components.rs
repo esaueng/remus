@@ -76,7 +76,7 @@
 //! Components are sorted by smallest global parameter index; parameters inside
 //! a component ascend in `param_map` order and constraints stay in arena order,
 //! so results reconstruct in the original public order. Union-find unions run
-//! in arena order over a fixed node layout, and grouping uses a `BTreeMap`, so
+//! in arena order over a fixed node layout, and groups follow first use, so
 //! repeated decompositions of the same system are identical.
 //!
 //! Two degenerate groups complete the partition: constraints with no free
@@ -87,10 +87,11 @@
 //! decomposes instead of special-casing at every call site, while `system.rs`
 //! keeps its existing degenerate fast paths for the fully trivial shapes.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
+use std::marker::PhantomData;
 
 use super::constraint::{Constraint, ConstraintId, EntitySnapshot, residual_count};
-use super::entity::{ArcId, CircleId, EllipseId, LineId, ParamRef, PointId};
+use super::entity::{ArcId, CircleId, EllipseId, Handle, LineId, ParamRef, PointId};
 use super::system::GcsSystem;
 
 /// One independent block of the decomposed system.
@@ -427,6 +428,29 @@ pub fn constraint_param_indices(
     indices
 }
 
+/// A handle's `(index, generation)`. [`component_entities`] gathers its entity
+/// lists in this untyped form, so one sort serves every handle type: a standard
+/// sort instantiated per type adds several KiB to the WebAssembly kernel.
+const fn raw<T>(id: Handle<T>) -> (u32, u32) {
+    (id.index, id.generation)
+}
+
+/// The handle [`raw`] took apart.
+const fn typed<T>((index, generation): (u32, u32)) -> Handle<T> {
+    Handle {
+        index,
+        generation,
+        _marker: PhantomData,
+    }
+}
+
+/// `sort_by_key(index)` followed by `dedup` on raw handles: ascending arena
+/// index, ties in their input order, consecutive equal handles dropped.
+fn sort_by_index_dedup(ids: &mut Vec<(u32, u32)>) {
+    ids.sort_by_key(|&(index, _)| index);
+    ids.dedup();
+}
+
 /// Entity subset backing one component's solve-local snapshots.
 ///
 /// Contains exactly the entities the component's constraints can read,
@@ -459,75 +483,75 @@ pub struct ComponentEntities {
 /// at base value either way.
 pub fn component_entities(constraints: &[Constraint], sys: &GcsSystem) -> ComponentEntities {
     let refs_list: Vec<StructuralRefs> = constraints.iter().map(direct_refs).collect();
-    let mut points: Vec<PointId> = Vec::new();
-    let mut lines: Vec<LineId> = Vec::new();
-    let mut circles: Vec<CircleId> = Vec::new();
-    let mut arcs: Vec<ArcId> = Vec::new();
-    let mut ellipses: Vec<EllipseId> = Vec::new();
+    let mut points: Vec<(u32, u32)> = Vec::new();
+    let mut lines: Vec<(u32, u32)> = Vec::new();
+    let mut circles: Vec<(u32, u32)> = Vec::new();
+    let mut arcs: Vec<(u32, u32)> = Vec::new();
+    let mut ellipses: Vec<(u32, u32)> = Vec::new();
     for refs in &refs_list {
-        points.extend(refs.points.iter().map(|(id, _, _)| *id));
-        lines.extend(refs.lines.iter().map(|(id, _, _)| *id));
-        circles.extend(refs.circle_centers.iter().map(|(id, _, _)| *id));
-        circles.extend(refs.circle_radii.iter().copied());
-        arcs.extend(refs.arcs.iter().copied());
-        ellipses.extend(refs.ellipses.iter().map(|(id, _, _, _, _)| *id));
+        points.extend(refs.points.iter().map(|(id, _, _)| raw(*id)));
+        lines.extend(refs.lines.iter().map(|(id, _, _)| raw(*id)));
+        circles.extend(refs.circle_centers.iter().map(|(id, _, _)| raw(*id)));
+        circles.extend(refs.circle_radii.iter().map(|id| raw(*id)));
+        arcs.extend(refs.arcs.iter().map(|id| raw(*id)));
+        ellipses.extend(refs.ellipses.iter().map(|(id, _, _, _, _)| raw(*id)));
     }
     // Snapshots are keyed by entity: expand structural references to the
     // points they read through (line endpoints, circle centers, arc triples).
     // Without this a line-only constraint would evaluate against absent
     // points and poison to NaN.
-    for id in &lines {
-        if let Some(line) = sys.line(*id) {
-            points.push(line.p1);
-            points.push(line.p2);
+    for &id in &lines {
+        if let Some(line) = sys.line(typed(id)) {
+            points.push(raw(line.p1));
+            points.push(raw(line.p2));
         }
     }
-    for id in &circles {
-        if let Some(circle) = sys.circle(*id) {
-            points.push(circle.center);
+    for &id in &circles {
+        if let Some(circle) = sys.circle(typed(id)) {
+            points.push(raw(circle.center));
         }
     }
-    for id in &arcs {
-        if let Some(arc) = sys.arc(*id) {
-            points.push(arc.center);
-            points.push(arc.start);
-            points.push(arc.end);
+    for &id in &arcs {
+        if let Some(arc) = sys.arc(typed(id)) {
+            points.push(raw(arc.center));
+            points.push(raw(arc.start));
+            points.push(raw(arc.end));
         }
     }
-    for id in &ellipses {
-        if let Some(ellipse) = sys.ellipse(*id) {
-            points.push(ellipse.center);
+    for &id in &ellipses {
+        if let Some(ellipse) = sys.ellipse(typed(id)) {
+            points.push(raw(ellipse.center));
         }
     }
-    points.sort_by_key(|id: &PointId| id.index());
-    points.dedup();
-    lines.sort_by_key(|id: &LineId| id.index());
-    lines.dedup();
-    circles.sort_by_key(|id: &CircleId| id.index());
-    circles.dedup();
-    arcs.sort_by_key(|id: &ArcId| id.index());
-    arcs.dedup();
-    ellipses.sort_by_key(|id: &EllipseId| id.index());
-    ellipses.dedup();
+    sort_by_index_dedup(&mut points);
+    sort_by_index_dedup(&mut lines);
+    sort_by_index_dedup(&mut circles);
+    sort_by_index_dedup(&mut arcs);
+    sort_by_index_dedup(&mut ellipses);
 
     let point_bases: Vec<(PointId, f64, f64)> = points
         .into_iter()
+        .map(typed)
         .filter_map(|id| sys.point(id).map(|p| (id, p.x, p.y)))
         .collect();
     let line_defs: Vec<(LineId, (PointId, PointId))> = lines
         .into_iter()
+        .map(typed)
         .filter_map(|id| sys.line(id).map(|l| (id, (l.p1, l.p2))))
         .collect();
     let circle_defs: Vec<(CircleId, (PointId, f64))> = circles
         .into_iter()
+        .map(typed)
         .filter_map(|id| sys.circle(id).map(|c| (id, (c.center, c.radius))))
         .collect();
     let arc_defs: Vec<(ArcId, (PointId, PointId, PointId))> = arcs
         .into_iter()
+        .map(typed)
         .filter_map(|id| sys.arc(id).map(|a| (id, (a.center, a.start, a.end))))
         .collect();
     let ellipse_defs: Vec<(EllipseId, (PointId, f64, f64, f64))> = ellipses
         .into_iter()
+        .map(typed)
         .filter_map(|id| sys.ellipse(id).map(|e| (id, (e.center, e.a, e.b, e.angle))))
         .collect();
     ComponentEntities {
@@ -684,7 +708,7 @@ impl UnionFind {
 /// Rebuilds a stale parameter map first, so the partition always describes the
 /// current arena state; callers must not retain a decomposition across edits.
 /// Unions run in arena order over the layout `[params 0..n, constraints n..n+k]`
-/// and groups assemble through a `BTreeMap`, keeping the whole partition
+/// and groups assemble in order of first use, keeping the whole partition
 /// deterministic for a given add/remove history.
 pub fn decompose(sys: &mut GcsSystem) -> Decomposition {
     sys.rebuild_if_dirty();
@@ -701,22 +725,30 @@ pub fn decompose(sys: &mut GcsSystem) -> Decomposition {
         }
     }
 
-    // Group nodes by root. Params ascend, constraints in arena order, roots via
-    // BTreeMap: every ordering choice here is deterministic.
-    let mut groups: BTreeMap<usize, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
-    for (i, _) in param_map.iter().enumerate() {
-        let root = uf.find(i);
-        groups.entry(root).or_default().0.push(i);
+    // The first visit to each root is its smallest parameter. Append a
+    // group on that visit so normal components already have output order.
+    // Constraints follow in arena order, including roots with no parameters.
+    let mut slots = vec![usize::MAX; uf.parent.len()];
+    let mut groups: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
+    for node in 0..slots.len() {
+        let slot = &mut slots[uf.find(node)];
+        if *slot == usize::MAX {
+            *slot = groups.len();
+            groups.push((Vec::new(), Vec::new()));
+        }
+        let (params, constraints) = &mut groups[*slot];
+        if node < n {
+            params.push(node);
+        } else {
+            constraints.push(node - n);
+        }
     }
-    for (j, _) in entries.iter().enumerate() {
-        let root = uf.find(n.saturating_add(j));
-        groups.entry(root).or_default().1.push(j);
-    }
+    drop(slots);
 
     let mut normals: Vec<Component> = Vec::new();
     let mut free_params: Vec<usize> = Vec::new();
     let mut pinned: Vec<usize> = Vec::new();
-    for (_, (params, cidx)) in groups {
+    for (params, cidx) in groups {
         if cidx.is_empty() {
             free_params.extend(params);
         } else if params.is_empty() {
@@ -726,7 +758,6 @@ pub fn decompose(sys: &mut GcsSystem) -> Decomposition {
         }
     }
 
-    normals.sort_by_key(|c| c.params[0]);
     free_params.sort_unstable();
     pinned.sort_unstable();
 

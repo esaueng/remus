@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Deep copy of topological entities.
 //!
 //! Creates independent copies of solids and all their sub-entities
@@ -139,7 +140,7 @@ fn face_coedges(topo: &Topology, face_id: FaceId) -> Result<Vec<CoedgeId>, crate
 
 /// [`face_coedges`] into a caller-owned buffer, replacing its contents, so
 /// a per-face walk reuses one allocation.
-fn face_coedges_into(
+pub(crate) fn face_coedges_into(
     topo: &Topology,
     face_id: FaceId,
     uses: &mut Vec<CoedgeId>,

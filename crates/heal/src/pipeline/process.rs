@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Configurable healing pipeline.
 //!
 //! [`HealProcess`] executes a sequence of named operators in order.

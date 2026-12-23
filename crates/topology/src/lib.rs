@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! # remus-topology
 //!
 //! Boundary representation (B-Rep) topological data structures.
@@ -31,6 +32,8 @@ pub mod naming;
 pub mod pcurve;
 pub mod shell;
 pub mod solid;
+#[doc(hidden)]
+pub mod sphere_trim;
 #[cfg(feature = "test-utils")]
 pub mod test_utils;
 pub mod topology;

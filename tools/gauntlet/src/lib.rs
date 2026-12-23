@@ -1243,7 +1243,7 @@ fn check_diagnostic(error: &CheckError) -> DiagnosticRecord {
 
 fn operations_diagnostic(error: &OperationsError) -> DiagnosticRecord {
     match error {
-        OperationsError::ExactOnlyUnattainable => DiagnosticRecord::error(
+        OperationsError::ExactOnlyUnattainable { .. } => DiagnosticRecord::error(
             FailureCategory::QualityRefused,
             "exact_only_unattainable",
             error.to_string(),
@@ -1330,6 +1330,8 @@ fn operations_diagnostic(error: &OperationsError) -> DiagnosticRecord {
         OperationsError::Blend(_)
         | OperationsError::ResizeBlend(_)
         | OperationsError::BlendCluster(_)
+        | OperationsError::DeleteFaces(_)
+        | OperationsError::FeatureEdit(_)
         | OperationsError::Geometry(_)
         | OperationsError::Heal(_)
         | OperationsError::Offset(_)

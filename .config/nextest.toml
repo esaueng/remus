@@ -10,6 +10,20 @@ filter = 'binary(=op_seq_81) & (test(=finding_sphere_minus_box_open_mesh) | test
 priority = 100
 threads-required = "num-test-threads"
 
+# Instrumented, these tests run several times longer than at CI's optimization
+# level (nightly run 50073002699: 300 s to over 20 minutes each). Started late,
+# one sets the length of its coverage partition, so the coverage profile
+# starts them first. Profile overrides are read before the default ones, so
+# these change only the coverage run's order, never Linux or macOS CI.
+# Every name must be a test in the workspace (scripts/test_coverage_scheduling.py).
+[[profile.coverage.overrides]]
+filter = 'test(=offset_bore_pole_caps_classify_exactly) | test(=openzcad_boss_block_closes_where_the_cap_ball_wedges) | test(=openzcad_boss_block_moves_on_from_a_wedged_cap_ball) | test(=analytic_intersection::bounded_cylinder_tests::far_bounded_readings_add_no_reading_off_the_section) | test(=analytic_intersection::bounded_cylinder_tests::far_readings_in_face_bands_add_no_reading_off_the_section) | test(=seed5201_equator_crescent_keeps_its_winding) | test(=unified_boss_corner_matches_the_reference_wherever_the_seam_lies) | test(=an_arc_stored_the_other_way_round_is_joined_as_before) | test(=a_rim_cut_beside_the_seam_bands_end_is_joined_away) | test(=seams_beside_the_r1_seam_bands_contact_build_the_reference_corner) | test(=a1_to_a3_verify_at_every_step) | test(=a4_to_a6_verify_at_every_step) | test(=a7_boss_diameter_14_6) | test(=a7_boss_diameter_17_after_14_6) | test(=a7_boss_diameter_21_1_previewed_then_cancelled) | test(=a7_boss_diameter_14_7_then_an_oversize_refusal)'
+priority = 100
+
+[[profile.coverage.overrides]]
+filter = 'test(=sphere_blind_bore_wall_resizes_both_ways_across_scales) | test(=bspline_sphere_classifies_correctly) | test(=hammer_holder_adaptive_ladder_converges_monotonically_to_the_finest_reference) | test(=exact_sweep::round_corner_tests::a_tilted_profile_keeps_short_runs_between_rounds) | test(=raised_parallel_booleans_account_for_their_lens_in_every_direction) | test(=finding_sphere_torus_identity_legs_keep_opposing_coedges) | test(=small_scale_operations_read_as_full_scale) | test(=seed1146_closed_disc_rims_oppose_the_band) | test(=closed_bottom_outline_after_the_free_end_chamfer) | test(=b52_box_cylinder_notch_scale_and_placement_every_seam_every_op) | test(=gear::cylinder::tests::the_glued_ring_is_the_fused_ring) | test(=a_unified_partial_arc_selection_runs_on_along_its_tangent_chain) | test(=fuse_all_unions_crossing_cylinders) | test(=gear::cylinder::tests::internal_teeth_over_part_of_a_bore_open_only_the_span) | test(=raw_and_whole_boss_controls_build_the_same_corner) | test(=the_rounded_part_resizes_through_its_blend_group) | test(=ray_vote_pole_piece_witness) | test(=boss_diameter_14_7_drag_after_17_on_the_cumulative_body) | test(=a_steeply_tilted_cylinder_through_a_plate_is_exact) | test(=unified_intersection_meshes_exactly) | test(=cumulative_a2_a3_a6_then_boss_diameters) | test(=rims_split_at_the_seam_read_their_half) | test(=openzcad_boss_block_reaches_flush_from_a_joined_top) | test(=boss_diameter_14_6_drag_on_the_cumulative_body) | test(=analytic_intersection::bounded_cylinder_tests::transverse_readings_in_face_bands_do_not_depend_on_where_the_origins_lie)'
+priority = 95
+
 # Start the known long tail first so it overlaps the rest of the suite instead
 # of extending the end of every Linux, macOS, and coverage run.
 [[profile.default.overrides]]

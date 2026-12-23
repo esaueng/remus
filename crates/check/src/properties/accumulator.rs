@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Compositional geometric properties accumulator.
 //!
 //! `GProps` stores mass (volume or area), center of mass, and inertia tensor.

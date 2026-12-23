@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 // Walking engine infrastructure — used progressively as more blend paths are wired up.
 #![allow(dead_code)]
 //! Newton-Raphson walking engine.
@@ -218,7 +219,7 @@ fn wrap_period(x: f64, (lo, hi): (f64, f64)) -> f64 {
 /// surface is the same point set a period away, so the step continues on the
 /// other side of the seam instead. Analytic supports are periodic in their
 /// own trigonometry and open NURBS are left alone.
-fn wrap_closed(surface: &dyn ParametricSurface, u: f64, v: f64) -> (f64, f64) {
+pub fn wrap_closed(surface: &dyn ParametricSurface, u: f64, v: f64) -> (f64, f64) {
     let Some(nurbs) = surface.as_nurbs() else {
         return (u, v);
     };
@@ -287,10 +288,18 @@ impl<'a, F: BlendFunction> Walker<'a, F> {
         } else {
             0.0
         };
+        // The law reads the station where `locate` puts it on the unmoved
+        // spine (the same wrap, so the two never straddle the seam).
+        let law_t = if self.spine.origin() > 0.0 && self.spine.length() > f64::EPSILON {
+            self.spine.unrotated(s) / self.spine.length()
+        } else {
+            t
+        };
         Ok(BlendContext {
             guide_point,
             nplan,
             t,
+            law_t,
         })
     }
 
@@ -573,6 +582,50 @@ impl<'a, F: BlendFunction> Walker<'a, F> {
             sections,
             end_params: params,
         })
+    }
+}
+
+/// A walker with its blend function erased: its spine, topology and
+/// configuration, and the polished section solve.
+///
+/// Resampling a walk ([`crate::closed_walk`]) and building its band solve a
+/// few dozen stations at most, each a Newton solve, so they reach the solve
+/// through this trait and are compiled once for every blend function instead
+/// of once per function. The walk itself stays monomorphic.
+pub trait Stations {
+    /// The spine the walker follows.
+    fn spine(&self) -> &Spine;
+    /// The topology the spine is evaluated in.
+    fn topo(&self) -> &Topology;
+    /// The configuration the walker solves with.
+    fn config(&self) -> &WalkerConfig;
+    /// [`Walker::solve_section_polished`].
+    fn solve_section_polished(
+        &self,
+        s: f64,
+        guess: Option<BlendParams>,
+    ) -> Option<(BlendParams, CircSection)>;
+}
+
+impl<F: BlendFunction> Stations for Walker<'_, F> {
+    fn spine(&self) -> &Spine {
+        self.spine
+    }
+
+    fn topo(&self) -> &Topology {
+        self.topo
+    }
+
+    fn config(&self) -> &WalkerConfig {
+        &self.config
+    }
+
+    fn solve_section_polished(
+        &self,
+        s: f64,
+        guess: Option<BlendParams>,
+    ) -> Option<(BlendParams, CircSection)> {
+        Walker::solve_section_polished(self, s, guess)
     }
 }
 
@@ -1095,6 +1148,34 @@ mod tests {
             walker.walk(start, 0.0, edge_length),
             Err(BlendError::InvalidInput { .. })
         ));
+    }
+
+    #[test]
+    fn the_law_reads_the_station_locate_puts_on_a_moved_spine() {
+        // A closed unit square, its origin moved to the start of its last
+        // side: walk station 1 + 4 ulp counted from there lies just past the
+        // unmoved spine's start, where `locate` puts it, so a law along the
+        // spine is read near its start, never at its end.
+        let (p1, p2) = make_perpendicular_planes();
+        let mut topo = Topology::new();
+        let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+            .map(|(x, y)| topo.add_vertex(Vertex::new(Point3::new(x, y, 0.0), 1e-7)));
+        let edges = [0, 1, 2, 3]
+            .map(|i| topo.add_edge(Edge::new(corners[i], corners[(i + 1) % 4], EdgeCurve::Line)));
+        let unmoved = Spine::from_chain(&topo, edges.to_vec()).unwrap();
+        let moved = unmoved.clone().with_origin(3.0);
+        let blend = ConstRadBlend { radius: 0.1 };
+        let s = 1.0 + 4.0 * f64::EPSILON;
+
+        let walker = Walker::new(&blend, &p1, &p2, &moved, &topo, WalkerConfig::default());
+        let ctx = walker.make_context(s).unwrap();
+        assert_eq!(ctx.t.to_bits(), (s / 4.0).to_bits());
+        assert!(ctx.law_t > 0.0 && ctx.law_t < 1e-12, "{}", ctx.law_t);
+        assert_eq!(moved.locate(s).0, 0);
+
+        let walker = Walker::new(&blend, &p1, &p2, &unmoved, &topo, WalkerConfig::default());
+        let ctx = walker.make_context(s).unwrap();
+        assert_eq!(ctx.law_t.to_bits(), ctx.t.to_bits());
     }
 
     #[test]

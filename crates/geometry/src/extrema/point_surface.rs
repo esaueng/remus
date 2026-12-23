@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Point-to-surface projection algorithms.
 //!
 //! Provides analytic fast paths for all standard analytic surface types

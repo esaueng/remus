@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Edge sampling and surface normal utilities for fillet operations.
 
 use remus_math::vec::{Point3, Vec3};

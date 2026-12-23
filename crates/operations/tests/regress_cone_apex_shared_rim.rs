@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Regression: a point-tipped cone tessellated to an open mesh.
 //!
 //! `make_cone(r = 3, top = 0, h = 1)` at `deflection = diag * 4e-5` produced

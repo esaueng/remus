@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Resource limits for untrusted model imports.
 
 use crate::IoError;

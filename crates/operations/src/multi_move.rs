@@ -26,6 +26,10 @@
 //! Distances: either one signed distance for every face, or one per face in
 //! selection order. Positive moves a face outward (adds material).
 
+mod rigid;
+
+pub use rigid::move_faces_rigid;
+
 use remus_math::aabb::Aabb3;
 use remus_math::det_hash::DetHashSet;
 use remus_math::tolerance::Tolerance;

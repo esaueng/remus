@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Convert analytic surfaces to NURBS representation.
 //!
 //! These are thin wrappers around the `to_nurbs()` methods on each

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Scan captured arena `.bin` solids for orientation-inconsistent shells.
 //!
 //! Runs `validate_solid_with_options` with `check_orientation` forced on over

@@ -59,7 +59,7 @@ class PackageRefreshTests(unittest.TestCase):
             identity[key] = value or fallback
         self.env = dict(os.environ, GIT_AUTHOR_NAME=identity['name'], GIT_COMMITTER_NAME=identity['name'],
                         GIT_AUTHOR_EMAIL=identity['email'], GIT_COMMITTER_EMAIL=identity['email'],
-                        GITHUB_REPOSITORY=REPO)
+                        GITHUB_REPOSITORY=REPO, GITHUB_RUN_ID='123456')
         subprocess.run(['git', 'init', '--bare', str(self.root / 'remote.git')],
                        check=True, capture_output=True)
         self.git('init', '-b', 'main')
@@ -145,6 +145,13 @@ class PackageRefreshTests(unittest.TestCase):
         create = [call for call in calls if call[:2] == ['pr', 'create']]
         self.assertEqual(len(create), 1)
         return create[0][-1]
+
+    def test_refresh_identifies_the_build_for_sign_off_review(self):
+        body = self.description()
+        self.assertIn(f'https://github.com/{REPO}/actions/runs/123456', body)
+        self.assertIn(self.source, body)
+        self.assertIn('both package trees match this build', body)
+        self.assertIn('WASM-Refresh-Head: ' + self.git('rev-parse', 'HEAD'), body.splitlines())
 
     def gate(self, body, growth, hard_limit=False):
         # wasm-version.yml runs this on ubuntu-24.04, which ships Node; a
@@ -345,8 +352,9 @@ class PackageRefreshTests(unittest.TestCase):
         published = self.git('rev-parse', 'HEAD')
         self.git('reset', '--hard', self.source)
         self.stage()
-        result = self.publish()
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.log.unlink()
+        body = self.description()
+        self.assertIn('WASM-Refresh-Head: ' + published, body.splitlines())
         self.assertEqual(self.git('ls-remote', 'origin', 'refs/heads/codex/wasm-refresh-' + self.source).split()[0], published)
         self.stage(b'different output')
         result = self.publish()

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! # remus-io
 //!
 //! Data exchange for remus: STEP, IGES, 3MF, STL, OBJ, PLY, and glTF import/export.

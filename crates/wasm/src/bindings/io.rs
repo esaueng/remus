@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! File I/O (import/export) bindings.
 
 #![cfg(feature = "io")]
@@ -193,10 +194,7 @@ impl RemusKernel {
     #[wasm_bindgen(js_name = "export3mfMulti")]
     pub fn export_3mf_multi(&self, solids: &[u32], deflection: f64) -> Result<Vec<u8>, JsError> {
         validate_positive(deflection, "deflection")?;
-        let solid_ids = solids
-            .iter()
-            .map(|&handle| self.resolve_solid(handle))
-            .collect::<Result<Vec<_>, _>>()?;
+        let solid_ids = self.resolve_solids(solids)?;
         let bytes = remus_io::threemf::write_threemf(&self.topo, &solid_ids, deflection)?;
         Ok(bytes)
     }
@@ -214,10 +212,7 @@ impl RemusKernel {
     #[wasm_bindgen(js_name = "exportStlMulti")]
     pub fn export_stl_multi(&self, solids: &[u32], deflection: f64) -> Result<Vec<u8>, JsError> {
         validate_positive(deflection, "deflection")?;
-        let solid_ids = solids
-            .iter()
-            .map(|&handle| self.resolve_solid(handle))
-            .collect::<Result<Vec<_>, _>>()?;
+        let solid_ids = self.resolve_solids(solids)?;
         let bytes = remus_io::stl::writer::write_stl(
             &self.topo,
             &solid_ids,
@@ -273,10 +268,7 @@ impl RemusKernel {
             }
             .into());
         }
-        let solid_ids = solids
-            .iter()
-            .map(|&handle| self.resolve_solid(handle))
-            .collect::<Result<Vec<_>, _>>()?;
+        let solid_ids = self.resolve_solids(solids)?;
         let obj_str = remus_io::obj::write_obj(&self.topo, &solid_ids, deflection)?;
         Ok(obj_str.into_bytes())
     }
@@ -299,10 +291,7 @@ impl RemusKernel {
             }
             .into());
         }
-        let solid_ids = solids
-            .iter()
-            .map(|&handle| self.resolve_solid(handle))
-            .collect::<Result<Vec<_>, _>>()?;
+        let solid_ids = self.resolve_solids(solids)?;
         let glb = remus_io::gltf::write_glb(&self.topo, &solid_ids, deflection)?;
         Ok(glb)
     }
@@ -524,10 +513,7 @@ impl RemusKernel {
     /// export fails.
     #[wasm_bindgen(js_name = "exportStepMulti")]
     pub fn export_step_multi(&self, solids: &[u32]) -> Result<Vec<u8>, JsError> {
-        let solid_ids = solids
-            .iter()
-            .map(|&handle| self.resolve_solid(handle))
-            .collect::<Result<Vec<_>, _>>()?;
+        let solid_ids = self.resolve_solids(solids)?;
         let step_str = remus_io::step::writer::write_step(&self.topo, &solid_ids)?;
         Ok(step_str.into_bytes())
     }
@@ -547,10 +533,7 @@ impl RemusKernel {
         solids: &[u32],
         options: Option<String>,
     ) -> Result<Vec<u8>, JsError> {
-        let solid_ids = solids
-            .iter()
-            .map(|&handle| self.resolve_solid(handle))
-            .collect::<Result<Vec<_>, _>>()?;
+        let solid_ids = self.resolve_solids(solids)?;
         let options = step_write_options_from_json(options.as_deref())?;
         let step =
             remus_io::step::writer::write_step_with_options(&self.topo, &solid_ids, &options)?;

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Edge chamfering (cutting edges at an angle).
 //!
 //! Chamfer replaces each target edge with a flat bevel face. The algorithm
@@ -18,7 +19,7 @@
 //! have an exact plane-clipping construction after earlier fillets. That path preserves curved
 //! carriers and untouched hole boundaries; it never facets a blend.
 
-use remus_math::compact_sort::CompactSort;
+use remus_math::compact_sort::{CollectBTreeSet, CompactSort};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use remus_blend::BlendFaceOrigins;
@@ -37,6 +38,7 @@ use crate::dot_normal_point;
 
 pub(crate) mod analytic_tools;
 mod curved_corner;
+pub(crate) use curved_corner::same_curve;
 mod orthogonal;
 
 /// Operation name carried by [`OperationsError::Unsupported`] refusals.
@@ -139,10 +141,98 @@ pub(crate) fn chamfer_with_origins(
             reason: "no edges specified for chamfer".into(),
         });
     }
-    let planar = remus_topology::transaction::run_transacted(topo, |t| {
-        chamfer_core(t, solid, edges, ChamferDistances::Symmetric(distance))
-    });
-    finish_with_curved_corner(topo, solid, edges, distance, planar)
+    keeping_ridge_continuations(topo, solid, edges, |topo| {
+        let planar = remus_topology::transaction::run_transacted(topo, |t| {
+            chamfer_core(t, solid, edges, ChamferDistances::Symmetric(distance))
+        });
+        finish_with_curved_corner(topo, solid, edges, distance, planar)
+    })
+}
+
+/// Bevel picked chains together, with one equal-sided setback per pick.
+///
+/// On a convex, straight-edged polyhedron, each pick follows the closest
+/// continuing ridge within five degrees in either direction. The setback is
+/// measured perpendicular to the ridge on each support. All cuts are made
+/// against the original solid and meet in planar miters. The original solid
+/// remains available and an error rolls back the entire operation.
+///
+/// # Errors
+///
+/// Returns [`OperationsError::InvalidInput`] for empty or mismatched lists,
+/// nonpositive or nonfinite distances, foreign edges, conflicting assignments
+/// or setbacks that overrun the available material. Unsupported geometry
+/// (including holes, concavities and curved faces), lost contacts and
+/// unqualified intersections are refused without approximating the result.
+pub fn chamfer_distances(
+    topo: &mut Topology,
+    solid: SolidId,
+    edges: &[EdgeId],
+    distances: &[f64],
+) -> Result<SolidId, OperationsError> {
+    if edges.is_empty()
+        || edges.len() != distances.len()
+        || distances.iter().any(|d| !d.is_finite() || *d <= 0.0)
+    {
+        return Err(OperationsError::InvalidInput {
+            reason: "chamfer requires at least one edge and one finite positive distance per pick"
+                .into(),
+        });
+    }
+    remus_topology::transaction::run_transacted(topo, |topo| {
+        let tol = Tolerance::new();
+        let ChamferInput {
+            before,
+            shell_face_ids,
+            face_polygons,
+            edge_to_faces,
+            curved_faces,
+            inner_wire_edges,
+            ..
+        } = chamfer_input(topo, solid)?;
+        if !curved_faces.is_empty() || !inner_wire_edges.is_empty() {
+            return Err(unsupported(
+                "independent chamfers require hole-free planar faces",
+            ));
+        }
+        let (specs, origins) = chain_bevels(
+            topo,
+            &shell_face_ids,
+            &face_polygons,
+            &edge_to_faces,
+            edges,
+            distances,
+            tol,
+        )?;
+        let assembly = assemble_solid_mixed_with_history(topo, &specs, tol)?;
+        // The assembler welds by model scale. A tiny bevel or a short
+        // miter can disappear while the remaining shell is still closed.
+        for (spec, face) in specs.iter().zip(&assembly.faces_by_spec) {
+            let face = face.ok_or_else(|| unsupported("assembly lost a chamfer face"))?;
+            let actual = wire_points(topo, topo.face(face)?.outer_wire())?;
+            if actual.len() != spec.vertices().len()
+                || spec
+                    .vertices()
+                    .iter()
+                    .any(|&p| !actual.iter().any(|&q| (p - q).length() <= tol.linear))
+            {
+                return Err(unsupported("assembly changed a chamfer boundary"));
+            }
+        }
+        finish_chamfer(
+            topo,
+            solid,
+            assembly,
+            origins,
+            before,
+            ChamferChecks {
+                all_convex: true,
+                all_concave: false,
+                twisted_bevel: false,
+            },
+        )
+        .map(|(result, _)| result)
+    })
 }
 
 /// Asymmetric chamfer: `d1` on the first adjacent face, `d2` on the second.
@@ -188,14 +278,39 @@ pub(crate) fn chamfer_asymmetric_with_origins(
             reason: "no edges specified for chamfer".into(),
         });
     }
-    let planar = remus_topology::transaction::run_transacted(topo, |t| {
-        chamfer_core(t, solid, edges, ChamferDistances::Asymmetric { d1, d2 })
-    });
-    if d1.to_bits() == d2.to_bits() {
-        finish_with_curved_corner(topo, solid, edges, d1, planar)
-    } else {
-        planar
+    keeping_ridge_continuations(topo, solid, edges, |topo| {
+        let planar = remus_topology::transaction::run_transacted(topo, |t| {
+            chamfer_core(t, solid, edges, ChamferDistances::Asymmetric { d1, d2 })
+        });
+        if d1.to_bits() == d2.to_bits() {
+            finish_with_curved_corner(topo, solid, edges, d1, planar)
+        } else {
+            planar
+        }
+    })
+}
+
+/// Run `chamfer`, then refuse its result, with the arena restored, when it
+/// bevelled an unselected edge continuing a selected edge's ridge between
+/// the same two faces (#2443).
+fn keeping_ridge_continuations(
+    topo: &mut Topology,
+    solid: SolidId,
+    edges: &[EdgeId],
+    chamfer: impl FnOnce(&mut Topology) -> Result<(SolidId, BlendFaceOrigins), OperationsError>,
+) -> Result<(SolidId, BlendFaceOrigins), OperationsError> {
+    let continuations =
+        crate::blend_ops::ridge_continuation::RidgeContinuations::capture(topo, solid, edges)?;
+    if continuations.is_empty() {
+        return chamfer(topo);
     }
+    let snapshot = remus_topology::transaction::RollbackSnapshot::capture(topo);
+    let (result, origins) = chamfer(topo)?;
+    if let Err(refusal) = continuations.require_kept(topo, result, edges) {
+        snapshot.restore(topo);
+        return Err(refusal);
+    }
+    Ok((result, origins))
 }
 
 fn finish_with_curved_corner(
@@ -257,18 +372,21 @@ impl ChamferDistances {
     }
 }
 
-/// Transaction body of the flat-bevel chamfer. The public entry points run it
-/// inside [`remus_topology::transaction::run_transacted`], so a refusal at any
-/// stage — including the closing validation gate — leaves the arena and the
-/// input solid exactly as they were instead of leaking the half-built result.
-#[allow(clippy::too_many_lines)]
-fn chamfer_core(
-    topo: &mut Topology,
-    solid: SolidId,
-    edges: &[EdgeId],
-    distances: ChamferDistances,
-) -> Result<(SolidId, BlendFaceOrigins), crate::OperationsError> {
-    let tol = Tolerance::new();
+// Both bevel modes inspect the same source before building any faces.
+// Keeping their dispatch outside this pass leaves the independent chain
+// builder unreachable from clients of the uniform API alone.
+struct ChamferInput {
+    before: f64,
+    shell_face_ids: Vec<FaceId>,
+    edge_to_faces: HashMap<usize, Vec<FaceId>>,
+    face_polygons: HashMap<usize, FacePolygon>,
+    curved_faces: BTreeSet<usize>,
+    faces_at_vertex: BTreeMap<usize, BTreeSet<usize>>,
+    inner_wire_edges: BTreeSet<usize>,
+    inner_wire_vertices: BTreeSet<usize>,
+}
+
+fn chamfer_input(topo: &Topology, solid: SolidId) -> Result<ChamferInput, OperationsError> {
     crate::refuse_cavity_shells(topo, solid, OP)?;
 
     // Measured before anything is built so the closing gate can insist the
@@ -355,14 +473,47 @@ fn chamfer_core(
                 positions,
                 wire_edge_ids,
                 normal,
-                // A face's outer wire winds CCW about its *stored* surface
-                // normal whether or not the face is reversed, so `normal`
-                // stays the reference for in-plane constructions while
-                // `outward` is what the bevel must face away from.
+                // Reversing a face flips its outward direction without
+                // changing the support plane or the stored wire.
                 outward: if face.is_reversed() { -normal } else { normal },
             },
         );
     }
+
+    Ok(ChamferInput {
+        before,
+        shell_face_ids,
+        edge_to_faces,
+        face_polygons,
+        curved_faces,
+        faces_at_vertex,
+        inner_wire_edges,
+        inner_wire_vertices,
+    })
+}
+
+/// Transaction body of the flat-bevel chamfer. The public entry points run it
+/// inside [`remus_topology::transaction::run_transacted`], so a refusal at any
+/// stage — including the closing validation gate — leaves the arena and the
+/// input solid exactly as they were instead of leaking the half-built result.
+#[allow(clippy::too_many_lines)]
+fn chamfer_core(
+    topo: &mut Topology,
+    solid: SolidId,
+    edges: &[EdgeId],
+    distances: ChamferDistances,
+) -> Result<(SolidId, BlendFaceOrigins), crate::OperationsError> {
+    let tol = Tolerance::new();
+    let ChamferInput {
+        before,
+        shell_face_ids,
+        edge_to_faces,
+        face_polygons,
+        curved_faces,
+        faces_at_vertex,
+        inner_wire_edges,
+        inner_wire_vertices,
+    } = chamfer_input(topo, solid)?;
 
     // Like fillet, silently skip non-manifold edges (shared by != 2 faces)
     // which commonly occur in boolean operation output.
@@ -496,6 +647,19 @@ fn chamfer_core(
     }
     .run(&shell_face_ids, &face_polygons, tol)?;
 
+    // For a lone bevel the support, not the end face, determines which
+    // way to slide along their common edge. Record that choice once for
+    // both uses. Keep the conservative length check above on both ends.
+    let mut extensions = BTreeSet::new();
+    if let [edge] = filtered_edges.as_slice() {
+        for &face in &edge_to_faces[&edge.index()] {
+            let poly = &face_polygons[&face.index()];
+            if topo.face(face)?.inner_wires().is_empty() {
+                poly.rim_extensions(*edge, &mut extensions, tol)?;
+            }
+        }
+    }
+
     let mut chamfer_data: HashMap<usize, ChamferEdgeData> = HashMap::new();
     let mut result_specs: Vec<FaceSpec> = Vec::new();
     let mut result_spec_origins: Vec<FaceSpecOrigin> = Vec::new();
@@ -614,6 +778,7 @@ fn chamfer_core(
         require_line_outer_wire(topo, face_id)?;
         let n = poly.positions.len();
         let mut new_verts: Vec<Point3> = Vec::with_capacity(n + target_set.len());
+        let mut contacts = Vec::new();
 
         for i in 0..n {
             let prev_i = if i == 0 { n - 1 } else { i - 1 };
@@ -631,6 +796,12 @@ fn chamfer_core(
             let at_chamfer_endpoint =
                 vertex_chamfer_endpoints.contains(&poly.vertex_ids[i].index());
 
+            let first = new_verts.len();
+            let slide = |j: usize, toward: Point3, dist: f64| -> Result<Point3, OperationsError> {
+                let dir = (toward - pos).normalize()?;
+                let extend = extensions.contains(&(poly.vertex_ids[i], poly.wire_edge_ids[j]));
+                Ok(pos + dir * if extend { -dist } else { dist })
+            };
             match (before_chamfered, after_chamfered, at_chamfer_endpoint) {
                 (false, false, false) => {
                     // No chamfer at this vertex — keep as-is.
@@ -664,21 +835,21 @@ fn chamfer_core(
                         .unwrap_or(fallback)
                     };
 
-                    let dir_prev = (prev_pos - pos).normalize()?;
-                    new_verts.push(pos + dir_prev * side_dist(poly.wire_edge_ids[prev_i]));
-
-                    let dir_next = (next_pos - pos).normalize()?;
-                    new_verts.push(pos + dir_next * side_dist(poly.wire_edge_ids[i]));
+                    new_verts.push(slide(
+                        prev_i,
+                        prev_pos,
+                        side_dist(poly.wire_edge_ids[prev_i]),
+                    )?);
+                    new_verts.push(slide(i, next_pos, side_dist(poly.wire_edge_ids[i]))?);
                 }
                 (true, false, _) => {
-                    // Only the edge before is chamfered. Offset toward V[next].
+                    // Only the edge before is chamfered. Slide on the line to V[next].
                     let dist = distances.distance_for(
                         poly.wire_edge_ids[prev_i].index(),
                         face_id,
                         &edge_to_faces,
                     );
-                    let dir = (next_pos - pos).normalize()?;
-                    let c = pos + dir * dist;
+                    let c = slide(i, next_pos, dist)?;
                     new_verts.push(c);
 
                     record_chamfer_point(
@@ -690,14 +861,13 @@ fn chamfer_core(
                     );
                 }
                 (false, true, _) => {
-                    // Only the edge after is chamfered. Offset toward V[prev].
+                    // Only the edge after is chamfered. Slide on the line to V[prev].
                     let dist = distances.distance_for(
                         poly.wire_edge_ids[i].index(),
                         face_id,
                         &edge_to_faces,
                     );
-                    let dir = (prev_pos - pos).normalize()?;
-                    let c = pos + dir * dist;
+                    let c = slide(prev_i, prev_pos, dist)?;
                     new_verts.push(c);
 
                     record_chamfer_point(
@@ -851,6 +1021,9 @@ fn chamfer_core(
                         .push((face_id, intersection));
                 }
             }
+            if at_chamfer_endpoint && !extensions.is_empty() {
+                contacts.extend(first..new_verts.len());
+            }
         }
 
         if new_verts.len() < 3 {
@@ -873,6 +1046,7 @@ fn chamfer_core(
                 )));
             }
         }
+        require_clear_contacts(&new_verts, &contacts, eps)?;
         require_holes_clear_of_trim(topo, face_id, poly, &new_verts, eps)?;
         // Replacement outer wire; inner wires copied verbatim, holes and all.
         push_face_spec(
@@ -886,6 +1060,7 @@ fn chamfer_core(
         );
     }
 
+    let mut twisted_bevel = false;
     for &edge_id in &filtered_edges {
         let data = chamfer_data.get(&edge_id.index()).ok_or_else(|| {
             crate::OperationsError::InvalidInput {
@@ -961,6 +1136,29 @@ fn chamfer_core(
             (-raw_normal).normalize()?
         };
 
+        // Three corners determine this plane. A closed shell alone cannot
+        // certify the fourth, especially on multiply trimmed supports where
+        // extending a rim through other boundaries is not qualified here.
+        if filtered_edges.len() == 1 && normal.dot(c2_end - c1_start).abs() > eps {
+            twisted_bevel = true;
+        }
+        if !extensions.is_empty() {
+            require_clear_extension(
+                topo,
+                &result_specs,
+                &face_polygons,
+                [
+                    topo.vertex(v_start)?.point(),
+                    topo.vertex(v_end)?.point(),
+                    c1_start,
+                    c1_end,
+                    c2_start,
+                    c2_end,
+                ],
+                normal,
+                eps,
+            )?;
+        }
         let d = dot_normal_point(normal, quad[0]);
         push_face_spec(
             &mut result_specs,
@@ -982,7 +1180,7 @@ fn chamfer_core(
         // Only create a corner face if ALL faces at this vertex contributed
         // (i.e. all edges at this vertex are chamfered).
         let expected = vertex_face_count.get(&vid).copied().unwrap_or(0);
-        let contributors: BTreeSet<_> = entries.iter().map(|(face, _)| *face).collect();
+        let contributors: BTreeSet<_> = entries.iter().map(|(face, _)| *face).collect_btree_set();
         if contributors.len() != expected || entries.len() < 3 {
             continue;
         }
@@ -1073,7 +1271,40 @@ fn chamfer_core(
     }
 
     let assembly = assemble_solid_mixed_with_history(topo, &result_specs, tol)?;
+    finish_chamfer(
+        topo,
+        solid,
+        assembly,
+        result_spec_origins,
+        before,
+        ChamferChecks {
+            all_convex,
+            all_concave,
+            twisted_bevel,
+        },
+    )
+}
+
+struct ChamferChecks {
+    all_convex: bool,
+    all_concave: bool,
+    twisted_bevel: bool,
+}
+
+fn finish_chamfer(
+    topo: &mut Topology,
+    solid: SolidId,
+    assembly: crate::boolean::assembly::MixedAssemblyResult,
+    result_spec_origins: Vec<FaceSpecOrigin>,
+    before: f64,
+    checks: ChamferChecks,
+) -> Result<(SolidId, BlendFaceOrigins), OperationsError> {
     let result = assembly.solid;
+    let ChamferChecks {
+        all_convex,
+        all_concave,
+        twisted_bevel,
+    } = checks;
 
     analytic_tools::normalize_new_planar_wires(topo, solid, result)?;
 
@@ -1089,6 +1320,10 @@ fn chamfer_core(
             "chamfered shell failed validation ({})",
             detail.join("; ")
         )));
+    }
+    // Keep the existing structural diagnostics ahead of the geometry check.
+    if twisted_bevel {
+        return Err(unsupported("the bevel contacts are not coplanar"));
     }
     // A shell can pass the structural checks and still be turned inside out,
     // and a chamfer that comes back no smaller than its input did not cut a
@@ -1155,6 +1390,278 @@ fn chamfer_core(
     Ok((result, face_origins))
 }
 
+/// All ridges of the qualified body are convex. Follow each pick in both
+/// directions, taking only the nearest continuation at each vertex. Track
+/// directions separately since the nearest choice need not be reciprocal.
+fn chain_assignments(
+    topo: &Topology,
+    incident: &BTreeMap<VertexId, Vec<(EdgeId, Vec3)>>,
+    picks: &[EdgeId],
+    distances: &[f64],
+) -> Result<BTreeMap<EdgeId, f64>, OperationsError> {
+    let mut assigned = BTreeMap::<EdgeId, f64>::new();
+    let mut walked = BTreeSet::new();
+    let limit = (std::f64::consts::PI / 36.0).cos();
+    for (&pick, &distance) in picks.iter().zip(distances) {
+        let mut pending = vec![(pick, None)];
+        while let Some((id, from)) = pending.pop() {
+            if let Some(previous) = assigned.insert(id, distance)
+                && previous.to_bits() != distance.to_bits()
+            {
+                return Err(OperationsError::InvalidInput {
+                    reason: "conflicting distances on one chamfer chain".into(),
+                });
+            }
+            let edge = topo.edge(id)?;
+            let direction = (topo.vertex(edge.end())?.point() - topo.vertex(edge.start())?.point())
+                .normalize()?;
+            for (vertex, incoming) in [(edge.start(), -direction), (edge.end(), direction)] {
+                if from == Some(vertex) || !walked.insert((id, vertex)) {
+                    continue;
+                }
+                if let Some((next, _)) = incident[&vertex]
+                    .iter()
+                    .map(|&(edge, dir)| (edge, incoming.dot(dir)))
+                    .filter(|&(_, cosine)| cosine >= limit)
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                {
+                    pending.push((next, Some(vertex)));
+                }
+            }
+        }
+    }
+    Ok(assigned)
+}
+
+/// One original ridge (possibly split between the same pair of planes).
+/// Measure from a point on it so a distant placement cancels locally.
+struct RidgeCut {
+    origin: Point3,
+    normal: Vec3,
+    depth: f64,
+    distance: f64,
+    vertices: BTreeSet<VertexId>,
+}
+
+impl RidgeCut {
+    fn signed(&self, point: Point3) -> f64 {
+        self.normal.dot(point - self.origin) + self.depth
+    }
+
+    /// Clip a convex polygon and collect its intersections with the cutting
+    /// plane. Endpoints on the plane belong to both the polygon and the cap.
+    fn clip(
+        &self,
+        polygon: &mut Vec<Point3>,
+        cap: &mut Vec<Point3>,
+        eps: f64,
+    ) -> Result<(), OperationsError> {
+        let mut kept = Vec::new();
+        for (i, &a) in polygon.iter().enumerate() {
+            let b = polygon[(i + 1) % polygon.len()];
+            let da = self.signed(a);
+            let db = self.signed(b);
+            if da <= eps {
+                kept.push(a);
+                if da.abs() <= eps {
+                    cap.push(a);
+                }
+            }
+            if (da > eps && db < -eps) || (db > eps && da < -eps) {
+                // Interpolate from the same endpoint on both wire uses.
+                let p = if da > eps {
+                    a + (b - a) * (da / (da - db))
+                } else {
+                    b + (a - b) * (db / (db - da))
+                };
+                kept.push(p);
+                cap.push(p);
+            }
+        }
+        if kept.len() < 3 {
+            return Err(unsupported("a chamfer would consume a face"));
+        }
+        *polygon = kept;
+        Ok(())
+    }
+
+    fn order_cap(&self, points: Vec<Point3>, eps: f64) -> Result<Vec<Point3>, OperationsError> {
+        let mut cap = Vec::new();
+        for p in points {
+            if !cap.iter().any(|&q: &Point3| (p - q).length() <= eps) {
+                cap.push(p);
+            }
+        }
+        if cap.len() < 3 {
+            return Err(unsupported("a chamfer has no resolved bevel face"));
+        }
+        let (u, v) = plane_basis(self.normal)?;
+        let center = cap
+            .iter()
+            .fold(Vec3::new(0.0, 0.0, 0.0), |sum, &p| sum + (p - self.origin))
+            * (cap.len() as f64).recip();
+        let angle = |p: Point3| {
+            let r = (p - self.origin) - center;
+            v.dot(r).atan2(u.dot(r))
+        };
+        cap.compact_sort_by(|a, b| angle(*a).total_cmp(&angle(*b)));
+        Ok(cap)
+    }
+}
+
+/// Intersect the original body with the bevel half-spaces. A single polygon
+/// per carrier suffices only for a convex shell with no inner wires.
+#[allow(clippy::too_many_lines)]
+fn chain_bevels(
+    topo: &Topology,
+    faces: &[FaceId],
+    polygons: &HashMap<usize, FacePolygon>,
+    adjacency: &HashMap<usize, Vec<FaceId>>,
+    picks: &[EdgeId],
+    distances: &[f64],
+    tol: Tolerance,
+) -> Result<(Vec<FaceSpec>, Vec<FaceSpecOrigin>), OperationsError> {
+    let eps = tol.linear;
+    if picks.iter().any(|e| !adjacency.contains_key(&e.index())) {
+        return Err(OperationsError::InvalidInput {
+            reason: "picked edge is not on the chamfered solid".into(),
+        });
+    }
+    let mut incident = BTreeMap::<VertexId, Vec<(EdgeId, Vec3)>>::new();
+    let mut supports = BTreeMap::new();
+    let mut boundaries = Vec::new();
+    for &face in faces {
+        require_line_outer_wire(topo, face)?;
+        let poly = &polygons[&face.index()];
+        if poly.positions.len() < 3
+            || polygons
+                .values()
+                .flat_map(|p| &p.positions)
+                .any(|&p| poly.outward.dot(p - poly.positions[0]) > eps)
+        {
+            return Err(unsupported(
+                "independent chamfers require convex planar supports",
+            ));
+        }
+        boundaries.push(poly.positions.clone());
+        for &id in &poly.wire_edge_ids {
+            if supports.contains_key(&id) {
+                continue;
+            }
+            let [a, b] = adjacency[&id.index()][..] else {
+                return Err(unsupported("independent chamfers require manifold ridges"));
+            };
+            let n1 = polygons[&a.index()].outward;
+            let n2 = polygons[&b.index()].outward;
+            if n1.cross(n2).length() <= tol.angular {
+                return Err(unsupported("parallel supports do not define a sharp ridge"));
+            }
+            supports.insert(id, [a, b]);
+            let edge = topo.edge(id)?;
+            let dir = (topo.vertex(edge.end())?.point() - topo.vertex(edge.start())?.point())
+                .normalize()?;
+            incident.entry(edge.start()).or_default().push((id, dir));
+            incident.entry(edge.end()).or_default().push((id, -dir));
+        }
+    }
+    let mut cuts = BTreeMap::new();
+    for (id, distance) in chain_assignments(topo, &incident, picks, distances)? {
+        let edge = topo.edge(id)?;
+        let [a, b] = supports[&id];
+        let n1 = polygons[&a.index()].outward.normalize()?;
+        let n2 = polygons[&b.index()].outward.normalize()?;
+        // The unit bisector projects onto either support with length
+        // sin(angle(n1,n2)/2). This gives the true perpendicular setback.
+        let depth = distance * ((n1 - n2).length() * 0.5);
+        let cut = cuts.entry([a, b]).or_insert(RidgeCut {
+            origin: topo.vertex(edge.start())?.point(),
+            normal: (n1 + n2).normalize()?,
+            depth,
+            distance,
+            vertices: BTreeSet::new(),
+        });
+        if depth <= eps || depth.to_bits() != cut.depth.to_bits() {
+            return Err(unsupported("unresolved or inconsistent ridge setback"));
+        }
+        cut.vertices.extend([edge.start(), edge.end()]);
+    }
+
+    for (i, cut) in cuts.values().enumerate() {
+        // Require the plane to separate just the selected ridge from all
+        // other original vertices. This also excludes an overrun of either
+        // support at an oblique end.
+        for &id in incident.keys() {
+            if !cut.vertices.contains(&id) && cut.signed(topo.vertex(id)?.point()) >= -eps {
+                return Err(OperationsError::InvalidInput {
+                    reason: "chamfer setback reaches a non-ridge vertex".into(),
+                });
+            }
+        }
+        for (other, boundary) in cuts.values().take(i).zip(&boundaries[faces.len()..]) {
+            if cut.vertices.is_disjoint(&other.vertices)
+                && boundary.iter().any(|&p| cut.signed(p) >= -eps)
+            {
+                return Err(OperationsError::InvalidInput {
+                    reason: "nonincident chamfers collide".into(),
+                });
+            }
+        }
+        let mut cap = Vec::new();
+        for boundary in &mut boundaries {
+            cut.clip(boundary, &mut cap, eps)?;
+        }
+        boundaries.push(cut.order_cap(cap, eps)?);
+    }
+    let mut specs = Vec::new();
+    let mut origins = Vec::new();
+    for (&face, boundary) in faces.iter().zip(boundaries.drain(..faces.len())) {
+        push_face_spec(
+            &mut specs,
+            &mut origins,
+            FaceSpec::Existing {
+                face,
+                outer: Some(boundary),
+            },
+            FaceSpecOrigin::Modified(face),
+        );
+    }
+    for ((pair, cut), boundary) in cuts.iter().zip(boundaries) {
+        // A small residual at a shallow dihedral can still place the
+        // contact far from its requested offset. Check both actual rails.
+        let tangent = polygons[&pair[0].index()]
+            .outward
+            .cross(polygons[&pair[1].index()].outward)
+            .normalize()?;
+        if boundary.iter().any(|&p| cut.signed(p).abs() > eps) {
+            return Err(unsupported("chamfer vertices left their cutting plane"));
+        }
+        for id in pair {
+            let poly = &polygons[&id.index()];
+            let mut contacts = boundary
+                .iter()
+                .filter(|&&p| poly.outward.dot(p - poly.positions[0]).abs() <= eps);
+            if contacts.clone().count() < 2
+                || contacts
+                    .any(|&p| ((p - cut.origin).cross(tangent).length() - cut.distance).abs() > eps)
+            {
+                return Err(unsupported("chamfer lost a support contact"));
+            }
+        }
+        push_face_spec(
+            &mut specs,
+            &mut origins,
+            FaceSpec::Planar {
+                normal: cut.normal,
+                d: dot_normal_point(cut.normal, cut.origin) - cut.depth,
+                vertices: boundary,
+                inner_wires: Vec::new(),
+            },
+            FaceSpecOrigin::Generated(pair.to_vec()),
+        );
+    }
+    Ok((specs, origins))
+}
+
 /// Per-face polygon data collected from the solid.
 struct FacePolygon {
     vertex_ids: Vec<VertexId>,
@@ -1162,13 +1669,44 @@ struct FacePolygon {
     /// The `EdgeId` for each wire edge: `wire_edge_ids[i]` connects
     /// `vertex_ids[i]` to `vertex_ids[(i+1) % n]`.
     wire_edge_ids: Vec<EdgeId>,
-    /// The face's *stored* surface normal. The outer wire winds CCW about this
-    /// vector whether or not the face is reversed, so every in-plane
-    /// construction below (`inward = normal x direction`) refers to it.
+    /// The face's stored surface normal, independent of face reversal.
     normal: Vec3,
     /// The face's outward normal — [`Self::normal`] flipped when the face is
     /// reversed. What the bevel has to face away from.
     outward: Vec3,
+}
+
+impl FacePolygon {
+    /// At a reflex corner, following the neighbouring edge heads *out* of
+    /// the support across the selected rim. Its extension intersects the
+    /// inward trim instead. Use the wire's own winding: a Boolean can
+    /// reverse the face and an extrusion can start with a clockwise wire.
+    fn rim_extensions(
+        &self,
+        rim: EdgeId,
+        extensions: &mut BTreeSet<(VertexId, EdgeId)>,
+        tol: Tolerance,
+    ) -> Result<(), OperationsError> {
+        let Some(i) = self.wire_edge_ids.iter().position(|&edge| edge == rim) else {
+            return Err(unsupported("the rim is missing from its support"));
+        };
+        let n = self.positions.len();
+        let j = (i + 1) % n;
+        let prev = (i + n - 1) % n;
+        let wire_normal = if crate::winding::is_cw_winding(&self.positions, &self.normal) {
+            -self.normal
+        } else {
+            self.normal
+        };
+        let inward = wire_normal.cross((self.positions[j] - self.positions[i]).normalize()?);
+        for (end, other, side) in [(i, prev, prev), (j, (j + 1) % n, j)] {
+            let along = (self.positions[other] - self.positions[end]).normalize()?;
+            if inward.dot(along) < -tol.angular {
+                extensions.insert((self.vertex_ids[end], self.wire_edge_ids[side]));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Bounding-box diagonal over every planar face corner, used to scale the
@@ -1287,6 +1825,177 @@ fn polylines_cross(a: &[(f64, f64)], b: &[(f64, f64)]) -> bool {
         }
     }
     false
+}
+
+/// The endpoint length test cannot see a bay cutting across the new rim.
+/// Check only the segments incident to the new contacts (constant in
+/// number for a lone bevel) against non-neighbours in this outer wire.
+fn require_clear_contacts(
+    points: &[Point3],
+    contacts: &[usize],
+    eps: f64,
+) -> Result<(), OperationsError> {
+    let n = points.len();
+    for &contact in contacts {
+        for i in [(contact + n - 1) % n, contact] {
+            let next = (i + 1) % n;
+            for j in 0..n {
+                let end = (j + 1) % n;
+                if i == j || next == j || end == i {
+                    continue;
+                }
+                let (gap, _, _) = remus_geometry::extrema::segment_segment_distance(
+                    points[i],
+                    points[next],
+                    points[j],
+                    points[end],
+                );
+                if !gap.is_finite() || gap <= eps {
+                    return Err(unsupported("the extended bevel crosses the face boundary"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A blind pocket can enter the bevel between the contact wires. The convex
+/// hull of the old edge and the four contacts encloses the entire wedge.
+/// A face carried over verbatim must be provably separate from that hull,
+/// otherwise leave the intersection and re-trimming to the analytic cut.
+fn require_clear_extension(
+    topo: &Topology,
+    specs: &[FaceSpec],
+    polygons: &HashMap<usize, FacePolygon>,
+    wedge: [Point3; 6],
+    normal: Vec3,
+    eps: f64,
+) -> Result<(), OperationsError> {
+    let reach = remus_math::aabb::Aabb3::from_points(wedge).expanded(eps);
+    for spec in specs {
+        let FaceSpec::Existing { face, outer: None } = spec else {
+            continue;
+        };
+        if let Ok(Some(bounds)) = crate::blend_ops::face_containment_box(topo, *face)
+            && !reach.intersects(bounds)
+        {
+            continue;
+        }
+        // Overlapping boxes need not mean contact. Only a straight-edged
+        // planar face is enclosed by the hull of its outer vertices.
+        if let Some(poly) = polygons.get(&face.index())
+            && require_line_outer_wire(topo, *face).is_ok()
+            && wedge_separated_from_polygon(
+                &wedge,
+                normal,
+                poly.normal,
+                poly.positions.iter().copied(),
+                eps,
+            )
+        {
+            continue;
+        }
+        return Err(unsupported(format!(
+            "cannot establish clearance between the extended bevel and face {}",
+            face.index()
+        )));
+    }
+    Ok(())
+}
+
+/// Test separating axes in the part's frame. Every candidate has to
+/// separate *all* vertices of the two hulls by more than the linear tolerance.
+/// An inconclusive search only declines the bevel.
+fn wedge_separated_from_polygon(
+    wedge: &[Point3; 6],
+    bevel: Vec3,
+    face_normal: Vec3,
+    vertices: impl Iterator<Item = Point3> + Clone,
+    eps: f64,
+) -> bool {
+    let differences = vertices.flat_map(|v| wedge.iter().map(move |&p| v - p));
+    let separates = |direction: Vec3| {
+        let Ok(axis) = direction.normalize() else {
+            return false;
+        };
+        [axis, -axis]
+            .into_iter()
+            .any(|axis| differences.clone().all(|d| axis.dot(d) > eps))
+    };
+    let [start, end, a, b, c, d] = *wedge;
+    let rim = end - start;
+    // The gap may run along the rim, even when the world boxes overlap.
+    // Also test the face, bevel, both supports and both (possibly skew) ends.
+    if [
+        rim,
+        face_normal,
+        bevel,
+        rim.cross(a - start),
+        rim.cross(c - start),
+        (a - start).cross(c - start),
+        (b - end).cross(d - end),
+    ]
+    .into_iter()
+    .any(separates)
+    {
+        return true;
+    }
+    // A separating axis from a skew edge pair is perpendicular to one
+    // of these nine edges. Find one candidate per edge, regardless of
+    // how many distinct directions occur in the polygon.
+    let edges = [
+        rim,
+        b - a,
+        d - c,
+        a - start,
+        c - start,
+        c - a,
+        b - end,
+        d - end,
+        d - b,
+    ];
+    edges
+        .into_iter()
+        .filter_map(|edge| perpendicular_candidate(edge, differences.clone(), eps))
+        .any(separates)
+}
+
+/// In the plane normal to `edge`, each vertex difference `d` allows
+/// directions within acos(eps / |projected d|) of its projection. Measure
+/// angles from the first projection. Its open half-circle excludes the
+/// angle wrap, so each constraint clips a single interval. Only the caller's
+/// original 3D dot-product check can certify the resulting direction.
+fn perpendicular_candidate(
+    edge: Vec3,
+    differences: impl Iterator<Item = Vec3> + Clone,
+    eps: f64,
+) -> Option<Vec3> {
+    use std::f64::consts::FRAC_PI_2;
+
+    let edge = edge.normalize().ok()?;
+    // With a nearly parallel seed, normalizing the first cross product
+    // amplifies its axial roundoff. Project the seed onto the normal plane
+    // first, then build both unit axes from well-separated directions.
+    let transverse = edge.cross(differences.clone().next()?);
+    let x = transverse.cross(edge).normalize().ok()?;
+    let y = edge.cross(x);
+    let (mut low, mut high) = (-FRAC_PI_2, FRAC_PI_2);
+    for d in differences {
+        let (u, v) = (x.dot(d), y.dot(d));
+        let radius = u.hypot(v);
+        if !radius.is_finite() || radius <= eps {
+            return None;
+        }
+        let centre = v.atan2(u);
+        let half = (eps / radius).acos();
+        low = low.max(centre - half);
+        high = high.min(centre + half);
+        if low >= high {
+            return None;
+        }
+    }
+    let (sin, cos) = ((low + high) * 0.5).sin_cos();
+    Some(x * cos + y * sin)
 }
 
 /// Refuse a bevel that would cut into a hole in the face it trims.
@@ -1642,6 +2351,120 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn chamfer_clearance_is_independent_of_a_nearly_parallel_first_difference() {
+        use remus_math::{aabb::Aabb3, mat::Mat4};
+
+        let p = Point3::new;
+        let s = 200.0;
+        let tol = Tolerance::new();
+        let n = Vec3::new(0.0, 1.0, 1.0).normalize().unwrap();
+        let w = Vec3::new(0.0, -1.0, 1.0).normalize().unwrap();
+        let wedge = [
+            p(0.0, 0.0, 0.0),
+            p(0.0, 4.0 * s, 0.0),
+            p(-s, 0.0, 0.0),
+            p(-s, 4.0 * s, 0.0),
+            p(0.0, 0.0, s),
+            p(0.0, 4.0 * s, s),
+        ];
+        // For a positive gap, -n separates the two hulls. The midpoint
+        // of the triangle's base is exactly that far from (-s/2, 0, 0)
+        // on the wedge. At a negative gap the midpoint is inside it.
+        for (gap, clear) in [
+            (2.0 * tol.linear, true),
+            (0.5 * tol.linear, false),
+            (0.0, false),
+            (-2.0 * tol.linear, false),
+        ] {
+            let triangle = [
+                p(s, 0.0, 0.0) - n * (5.0 * gap) + w * (2.0 * gap),
+                p(-0.5 * s, 0.0, 0.0) - n * gap + w * (0.4 * s),
+                p(-0.5 * s, 0.0, 0.0) - n * gap - w * (0.4 * s),
+            ];
+            for pose in [
+                Mat4::identity(),
+                Mat4::rotation_z(0.28) * Mat4::rotation_y(0.84) * Mat4::rotation_x(0.23),
+                Mat4::rotation_x(-0.91) * Mat4::rotation_y(0.38),
+            ] {
+                let wedge = wedge.map(|v| pose.mul_point(v));
+                let mut poly = triangle.map(|v| pose.mul_point(v));
+                let bounds = Aabb3::from_points(wedge.into_iter().chain(poly));
+                let eps = tol
+                    .linear
+                    .max(tol.relative * (bounds.max - bounds.min).length());
+                let axis = (pose.mul_point(p(0.0, -1.0, -1.0)) - p(0.0, 0.0, 0.0))
+                    .normalize()
+                    .unwrap();
+                assert_eq!(
+                    poly.iter()
+                        .all(|&v| wedge.iter().all(|&q| axis.dot(v - q) > eps)),
+                    clear
+                );
+                let bevel = pose.mul_point(p(1.0, 0.0, -1.0)) - p(0.0, 0.0, 0.0);
+                for start in 0..3 {
+                    let normal = (poly[1] - poly[0])
+                        .cross(poly[2] - poly[0])
+                        .normalize()
+                        .unwrap();
+                    assert_eq!(
+                        wedge_separated_from_polygon(&wedge, bevel, normal, poly.into_iter(), eps),
+                        clear,
+                        "gap {gap}, eps {eps}, start {start}, pose {pose:?}"
+                    );
+                    poly.rotate_left(1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scaling_chamfer_clearance_scans_a_bounded_number_of_times() {
+        // The crossing pocket floor in #2021, starting on its far edge.
+        // Every extra segment used to cause another scan of this long prefix.
+        let p = Point3::new;
+        let wedge = [
+            p(15.0, 3.0, 0.0),
+            p(15.0, 7.0, 0.0),
+            p(14.0, 3.0, 0.0),
+            p(14.0, 7.0, 0.0),
+            p(15.0, 3.0, 1.0),
+            p(15.0, 7.0, 1.0),
+        ];
+        let eps = Tolerance::new().linear;
+        for segments in [2_000, 8_000] {
+            // Both a straight subdivision and a bowed polyline with distinct sides.
+            for bow in [0.0, 0.25] {
+                let mut floor = Vec::new();
+                for i in 0..=segments {
+                    let t = f64::from(i) / f64::from(segments);
+                    floor.push(p(bow * t * (1.0 - t), 4.0 + 2.0 * t, 0.1));
+                }
+                floor.extend([p(14.8, 6.0, 0.1), p(14.8, 4.0, 0.1)]);
+                let visits = std::cell::Cell::new(0);
+                let vertices = floor
+                    .iter()
+                    .copied()
+                    .inspect(|_| visits.set(visits.get() + 1));
+                assert!(!wedge_separated_from_polygon(
+                    &wedge,
+                    Vec3::new(1.0, 0.0, -1.0),
+                    Vec3::new(0.0, 0.0, 1.0),
+                    vertices,
+                    eps,
+                ));
+                // Seven fixed axes in both senses. For each of nine wedge edges,
+                // one seed, one interval scan and at most two verification scans.
+                let bound = (2 * 7 + 3 * 9) * floor.len() + 9;
+                assert!(
+                    (floor.len()..=bound).contains(&visits.get()),
+                    "{} vertex visits for {segments} segments",
+                    visits.get()
+                );
+            }
+        }
+    }
+
     /// Helper: get all unique edge IDs from a solid's outer shell.
     fn solid_edge_ids(topo: &Topology, solid_id: SolidId) -> Vec<EdgeId> {
         let solid = topo.solid(solid_id).expect("test solid");
@@ -1658,6 +2481,253 @@ mod tests {
             }
         }
         edges
+    }
+
+    fn ridge_at(topo: &Topology, solid: SolidId, midpoint: Point3) -> EdgeId {
+        solid_edge_ids(topo, solid)
+            .into_iter()
+            .find(|&id| {
+                let edge = topo.edge(id).unwrap();
+                let a = topo.vertex(edge.start()).unwrap().point();
+                let b = topo.vertex(edge.end()).unwrap().point();
+                (a + (b - a) * 0.5 - midpoint).length() < 1e-9
+            })
+            .expect("unique ridge at the given midpoint")
+    }
+
+    fn assert_measures(topo: &Topology, solid: SolidId, volume: f64, area: f64) {
+        let v = crate::measure::solid_volume(topo, solid, VOLUME_DEFLECTION).unwrap();
+        let a = crate::measure::solid_surface_area(topo, solid, VOLUME_DEFLECTION).unwrap();
+        assert!((v - volume).abs() < 1e-9, "volume {v} != {volume}");
+        assert!((a - area).abs() < 1e-9, "area {a} != {area}");
+        assert!(
+            crate::validate::validate_solid(topo, solid)
+                .unwrap()
+                .is_valid()
+        );
+    }
+
+    fn assert_material(topo: &Topology, solid: SolidId, point: Point3, inside: bool) {
+        use crate::classify::{
+            PointClassification::{Inside, Outside},
+            classify_point,
+        };
+        let at = classify_point(
+            topo,
+            solid,
+            point,
+            VOLUME_DEFLECTION,
+            Tolerance::new().linear,
+        )
+        .unwrap();
+        assert_eq!(at, if inside { Inside } else { Outside }, "{point:?}");
+    }
+
+    #[test]
+    fn independent_parallel_bevels_preserve_the_source() {
+        let mut t = Topology::new();
+        let s = crate::primitives::make_box(&mut t, 10., 20., 30.).unwrap();
+        let p = Point3::new;
+        let a = ridge_at(&t, s, p(0., 0., 15.));
+        let b = ridge_at(&t, s, p(10., 0., 15.));
+        let r = chamfer_distances(&mut t, s, &[a, b, a], &[1., 2., 1.]).unwrap();
+        // Two triangular prisms. Each loses two legs and adds a hypotenuse.
+        assert_measures(
+            &t,
+            r,
+            6000. - 30. * 2.5,
+            2200. - 5. - 90. * (2. - 2_f64.sqrt()),
+        );
+        assert_material(&t, r, p(0.75, 0.75, 15.), true);
+        assert_material(&t, r, p(9.25, 0.75, 15.), false);
+        assert_material(&t, r, p(9., 1.1, 15.), true);
+        assert_measures(&t, s, 6000., 2200.);
+        assert_material(&t, s, p(9.25, 0.75, 15.), true);
+    }
+
+    #[test]
+    fn independent_bevels_measure_the_setback_on_oblique_supports() {
+        let mut t = Topology::new();
+        let p = Point3::new;
+        let face = remus_topology::builder::make_planar_face(
+            &mut t,
+            &[p(0., 0., 0.), p(8., 0., 0.), p(0., 8., 0.)],
+            Tolerance::new().linear,
+        )
+        .unwrap();
+        let s = crate::extrude::extrude(&mut t, face, Vec3::new(0., 0., 1.), 7.).unwrap();
+        let a = ridge_at(&t, s, p(0., 0., 3.5));
+        let b = ridge_at(&t, s, p(8., 0., 3.5));
+        let r = chamfer_distances(&mut t, s, &[a, b], &[1., 2.]).unwrap();
+        // Right and 45-degree wedges. Each removes d² sin(theta)/2
+        // of section and replaces two legs by their opposite chord.
+        let root = 2_f64.sqrt();
+        let section = 32. - 0.5 - root;
+        let perimeter = 16. + 8. * root - 6. + root + 2. * (2. - root).sqrt();
+        assert_measures(&t, r, 7. * section, 2. * section + 7. * perimeter);
+    }
+
+    #[test]
+    fn independent_corner_meets_along_the_intersection_of_both_planes() {
+        let mut t = Topology::new();
+        let s = crate::primitives::make_box(&mut t, 10., 20., 30.).unwrap();
+        let p = Point3::new;
+        let z = ridge_at(&t, s, p(0., 0., 15.));
+        let x = ridge_at(&t, s, p(5., 0., 0.));
+        for (edges, distances) in [([z, x], [1., 2.]), ([x, z], [2., 1.])] {
+            let r = chamfer_distances(&mut t, s, &edges, &distances).unwrap();
+            // Removed wedges x+y < 1, y+z < 2 overlap by the integral
+            // of (1-y)(2-y) over [0,1]. Their bevels project onto 48
+            // square units on y=0, losing the 1x2 overlap only once.
+            let overlap = 5. / 6.;
+            let projected = 30. + 20. - 2.;
+            let old_loss = projected + (30. + 0.5) + 20. + 0.5 + 2.;
+            assert_measures(
+                &t,
+                r,
+                6000. - 15. - 20. + overlap,
+                2200. - old_loss + projected * 2_f64.sqrt(),
+            );
+            for (point, inside) in [
+                (p(0.4, 0.5, 1.7), false),
+                (p(0.6, 0.5, 1.4), false),
+                (p(0.6, 0.5, 1.7), true),
+                (p(0.1, 1.2, 0.9), true),
+            ] {
+                assert_material(&t, r, point, inside);
+            }
+        }
+    }
+
+    #[test]
+    fn independent_three_way_miter_runs_to_the_common_point() {
+        let mut t = Topology::new();
+        let s = crate::primitives::make_box(&mut t, 10., 20., 30.).unwrap();
+        let p = Point3::new;
+        let edges = [p(0., 0., 15.), p(5., 0., 0.), p(0., 10., 0.)].map(|q| ridge_at(&t, s, q));
+        let r = chamfer_distances(&mut t, s, &edges, &[2., 3., 4.]).unwrap();
+        // x+y=2, y+z=3, x+z=4.
+        assert_material(&t, r, p(1.51, 0.51, 2.51), true);
+        for q in [p(1.49, 0.49, 2.6), p(1.6, 0.49, 2.49), p(1.49, 0.6, 2.49)] {
+            assert_material(&t, r, q, false);
+        }
+    }
+
+    fn live(t: &Topology) -> [usize; 9] {
+        [
+            t.num_vertices(),
+            t.num_edges(),
+            t.num_wires(),
+            t.num_faces(),
+            t.num_shells(),
+            t.num_solids(),
+            t.num_loops(),
+            t.num_coedges(),
+            t.num_pcurves(),
+        ]
+    }
+
+    #[test]
+    fn independent_setback_refuses_concave_body_even_on_a_convex_ridge() {
+        let mut t = Topology::new();
+        let p = Point3::new;
+        let face = remus_topology::builder::make_planar_face(
+            &mut t,
+            &[
+                p(0., 0., 0.),
+                p(6., 0., 0.),
+                p(6., 2., 0.),
+                p(2., 2., 0.),
+                p(2., 6., 0.),
+                p(0., 6., 0.),
+            ],
+            Tolerance::new().linear,
+        )
+        .unwrap();
+        let s = crate::extrude::extrude(&mut t, face, Vec3::new(0., 0., 1.), 5.).unwrap();
+        let ridge = ridge_at(&t, s, p(0., 0., 2.5));
+        let before = live(&t);
+        assert!(matches!(
+            chamfer_distances(&mut t, s, &[ridge], &[0.25]),
+            Err(OperationsError::Unsupported { .. })
+        ));
+        assert_eq!(live(&t), before);
+        assert_measures(&t, s, 100., 160.);
+        assert_material(&t, s, p(0.01, 0.01, 2.5), true);
+        assert_material(&t, s, p(3., 3., 2.5), false);
+    }
+
+    #[test]
+    fn independent_setbacks_reject_malformed_or_colliding_picks_atomically() {
+        let mut t = Topology::new();
+        let s = crate::primitives::make_box(&mut t, 10., 20., 30.).unwrap();
+        let a = ridge_at(&t, s, Point3::new(0., 0., 15.));
+        let b = ridge_at(&t, s, Point3::new(10., 0., 15.));
+        let other = make_unit_cube_manifold(&mut t);
+        let foreign = solid_edge_ids(&t, other)[0];
+        let before = live(&t);
+        let invalid: &[(&[EdgeId], &[f64])] = &[
+            (&[], &[]),
+            (&[a], &[]),
+            (&[a, b], &[1.]),
+            (&[a], &[1., 2.]),
+            (&[a, a], &[1., 2.]),
+            (&[a, foreign], &[1., 2.]),
+            (&[a, b], &[1., 0.]),
+            (&[a, b], &[1., -1.]),
+            (&[a, b], &[1., f64::NAN]),
+            (&[a, b], &[f64::INFINITY, 1.]),
+            (&[a, b], &[1., 11.]),
+            (&[a, b], &[4., 6.]),
+            (&[a, b], &[4., 7.]),
+        ];
+        for &(edges, distances) in invalid {
+            let result = chamfer_distances(&mut t, s, edges, distances);
+            assert!(
+                matches!(result, Err(OperationsError::InvalidInput { .. })),
+                "{distances:?} -> {result:?}"
+            );
+            assert_eq!(live(&t), before);
+        }
+        // This small second cut fits the face but its two contacts fall
+        // in one assembly cell. Even a late refusal retires every new entity.
+        let slots = t.allocated_slot_count();
+        assert!(chamfer_distances(&mut t, s, &[b, a], &[1., 5e-7]).is_err());
+        assert!(t.allocated_slot_count() > slots);
+        assert_eq!(live(&t), before);
+        assert_measures(&t, s, 6000., 2200.);
+    }
+
+    #[test]
+    fn independent_chains_follow_small_kinks_and_stop_at_sharp_turns() {
+        for (rise, follows) in [(0.6, true), (1.2, false)] {
+            let mut t = Topology::new();
+            let p = Point3::new;
+            let face = remus_topology::builder::make_planar_face(
+                &mut t,
+                &[
+                    p(0., 0., 0.),
+                    p(10., 0., 0.),
+                    p(20., rise, 0.),
+                    p(20., 10., 0.),
+                    p(0., 10., 0.),
+                ],
+                Tolerance::new().linear,
+            )
+            .unwrap();
+            let s = crate::extrude::extrude(&mut t, face, Vec3::new(0., 0., 1.), 5.).unwrap();
+            let a = ridge_at(&t, s, p(5., 0., 5.));
+            let b = ridge_at(&t, s, p(15., 0.5 * rise, 5.));
+            let r = chamfer_distances(&mut t, s, &[a], &[0.2]).unwrap();
+            assert_material(&t, r, p(5., 0.05, 4.95), false);
+            assert_material(&t, r, p(15., 0.5 * rise + 0.05, 4.95), !follows);
+            if follows {
+                assert!(matches!(
+                    chamfer_distances(&mut t, s, &[b, a], &[0.1, 0.2]),
+                    Err(OperationsError::InvalidInput { .. })
+                ));
+            }
+        }
     }
 
     #[test]

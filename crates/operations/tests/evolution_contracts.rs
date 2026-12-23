@@ -485,11 +485,8 @@ fn step_round_trip_severs_persistent_naming_but_keeps_geometry() {
         .position(|key| key.index == top.index())
         .unwrap();
     let moved = move_faces_journaled(&mut topo, solid, &[top], 2.0).unwrap();
-    // Sanity: the reference binds in the session that recorded it.
-    assert!(matches!(
-        resolve(&topo, &face_ref(anchor.op, top_index)),
-        Resolution::Bound { .. }
-    ));
+    let top_ref = face_ref(anchor.op, top_index);
+    assert!(matches!(resolve(&topo, &top_ref), Resolution::Bound { .. }));
 
     // STEP carries geometry, not history: the writer takes only
     // `(topo, solids)` — there is no journal channel in the export API.
@@ -506,9 +503,11 @@ fn step_round_trip_severs_persistent_naming_but_keeps_geometry() {
     // Operation-local evolution does not survive the round trip: the same
     // reference value resolves UnknownOperation in the fresh session
     // instead of rebinding to a lookalike face.
-    match resolve(&fresh, &face_ref(moved.op, 0)) {
-        Resolution::UnknownOperation { op } => assert_eq!(op, moved.op),
-        other => panic!("STEP import must not resurrect history, got {other:?}"),
+    for (reference, expected_op) in [(&top_ref, anchor.op), (&face_ref(moved.op, 0), moved.op)] {
+        match resolve(&fresh, reference) {
+            Resolution::UnknownOperation { op } => assert_eq!(op, expected_op),
+            other => panic!("STEP import must not resurrect history, got {other:?}"),
+        }
     }
     assert_eq!(
         fresh.journal().entries().len(),

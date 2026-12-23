@@ -1,7 +1,9 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! 2D sketch constraint solver bindings.
 
 #![allow(clippy::missing_errors_doc)]
 
+use crate::helpers::TryCollectVec;
 use wasm_bindgen::prelude::*;
 
 use crate::error::{WasmError, validate_finite, validate_work_count};
@@ -49,7 +51,7 @@ fn build_gcs_from_state(sk: &SketchState) -> Result<GcsBuildResult, JsError> {
                 reason: format!("sketch point is not finite: {e}"),
             })
         })
-        .collect::<Result<_, _>>()?;
+        .try_collect_vec()?;
 
     let point = |index: usize| {
         point_ids
@@ -554,7 +556,7 @@ impl RemusKernel {
                 .iter()
                 .map(|p| serde_json::json!([p.x, p.y]))
                 .collect();
-            return Ok(serde_json::json!({
+            return Ok(crate::json_out::json_object!({
                 "converged": converged,
                 "iterations": iterations,
                 "maxResidual": max_residual,
@@ -592,7 +594,7 @@ impl RemusKernel {
         let arcs: Vec<serde_json::Value> = sk
             .arcs
             .iter()
-            .map(|(c, s, e)| serde_json::json!({"center": c, "start": s, "end": e}))
+            .map(|(c, s, e)| crate::json_out::json_object!({"center": c, "start": s, "end": e}))
             .collect();
         let circles: Vec<serde_json::Value> = sk
             .circles
@@ -605,10 +607,10 @@ impl RemusKernel {
                     .get(i)
                     .and_then(|cid| sys.circle(*cid))
                     .map_or(0.0, |c| c.radius);
-                serde_json::json!({"center": center, "radius": radius})
+                crate::json_out::json_object!({"center": center, "radius": radius})
             })
             .collect();
-        Ok(serde_json::json!({
+        Ok(crate::json_out::json_object!({
             "converged": converged,
             "iterations": iterations,
             "maxResidual": max_residual,
@@ -633,7 +635,7 @@ impl RemusKernel {
             })?;
         let GcsBuildResult { mut sys, .. } = build_gcs_from_state(sk)?;
         let dof = sys.dof().map_err(WasmError::from)?;
-        Ok(serde_json::json!({
+        Ok(crate::json_out::json_object!({
             "dof": dof.dof,
             "rank": dof.rank,
             "numParams": dof.num_params,

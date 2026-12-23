@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Adaptive deflection-based curve sampling via recursive midpoint subdivision.
 
 use remus_math::traits::ParametricCurve;

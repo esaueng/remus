@@ -45,7 +45,11 @@
 //!   reversed wall from `E` to that cap, and the cap, reversed, as the
 //!   hole's floor.
 
+mod axial_section;
+pub(super) use axial_section::try_section;
+
 use remus_math::aabb::Aabb3;
+use remus_math::compact_sort::CompactSort;
 use remus_math::curves::Circle3D;
 use remus_math::surfaces::CylindricalSurface;
 use remus_math::tolerance::Tolerance;
@@ -85,6 +89,9 @@ thread_local! {
 
 /// A right circular cylinder recognized as a tool.
 struct ToolCylinder {
+    /// Source faces for a shortened copy, in axial order for the caps.
+    caps: [FaceId; 2],
+    wall_id: FaceId,
     surface: CylindricalSurface,
     origin: Point3,
     axis: Vec3,
@@ -175,13 +182,13 @@ pub(super) fn try_local_hole(
     let Some(tool) = recognize_tool(topo, b, tol)? else {
         return Ok(None);
     };
-    let Some(cell) = qualify_blank(topo, a, b, &tool, tol)? else {
+    let Some((cell, _)) = qualify_blank(topo, a, b, &tool, tol)? else {
         return Ok(None);
     };
     let attempt = remus_topology::transaction::run_transacted(topo, |topo| {
         let splice = match &cell {
             Cell::Through { lower, upper } => {
-                through_hole_splice(topo, a, &tool, lower, upper, tol)?
+                through_hole_splice(topo, a, &[(&tool, lower, upper)], tol)?
             }
             Cell::Blind { entry, floor } => blind_hole_splice(topo, a, &tool, entry, *floor, tol)?,
         };
@@ -234,7 +241,7 @@ fn recognize_tool(
         }
         match face.surface() {
             FaceSurface::Cylinder(cylinder) if wall.is_none() => {
-                wall = Some((cylinder.clone(), face.outer_wire()));
+                wall = Some((cylinder.clone(), face.outer_wire(), face_id));
             }
             FaceSurface::Plane { normal, d } => caps.push((face_id, *normal, *d)),
             FaceSurface::Cylinder(_)
@@ -244,7 +251,7 @@ fn recognize_tool(
             | FaceSurface::Torus(_) => return Ok(None),
         }
     }
-    let (Some((surface, wall_wire)), [cap_a, cap_b]) = (wall, caps.as_slice()) else {
+    let (Some((surface, wall_wire, wall_id)), [cap_a, cap_b]) = (wall, caps.as_slice()) else {
         return Ok(None);
     };
     // The wall's seam is its one straight edge.
@@ -284,8 +291,11 @@ fn recognize_tool(
     if !greater(reference.length(), 0.5 * radius) {
         return Ok(None);
     }
-    let rims = natural_rims(topo, wall_wire, [placed[0].0, placed[1].0])?;
+    let caps = [placed[0].0, placed[1].0];
+    let rims = natural_rims(topo, wall_wire, caps)?;
     Ok(Some(ToolCylinder {
+        caps,
+        wall_id,
         wall: FaceSurface::Cylinder(surface.clone()),
         surface,
         origin,
@@ -376,7 +386,7 @@ fn qualify_blank(
     b: SolidId,
     tool: &ToolCylinder,
     tol: Tolerance,
-) -> Result<Option<Cell>, crate::OperationsError> {
+) -> Result<Option<(Cell, Aabb3)>, crate::OperationsError> {
     let solid = topo.solid(a)?;
     if !solid.inner_shells().is_empty() {
         return Ok(None);
@@ -423,7 +433,7 @@ fn qualify_blank(
             } else {
                 return Ok(None);
             };
-            Ok(Some(Cell::Blind { entry, floor }))
+            Ok(Some((Cell::Blind { entry, floor }, reach)))
         }
         [first, second] => {
             let (Some(first), Some(second)) = (
@@ -444,7 +454,7 @@ fn qualify_blank(
             {
                 return Ok(None);
             }
-            Ok(Some(Cell::Through { lower, upper }))
+            Ok(Some((Cell::Through { lower, upper }, reach)))
         }
         _ => Ok(None),
     }
@@ -594,20 +604,9 @@ fn pierced_face(
             }
             nearest = nearest.min(clear);
         }
-        let mut polygon = Vec::new();
-        for oriented in wire.edges() {
-            if !sample_edge(
-                topo,
-                oriented.edge(),
-                oriented.is_forward(),
-                nearest * 0.5,
-                &frame,
-                &mut polygon,
-            )? {
-                return Ok(None);
-            }
-        }
-        let encloses = winding_number(&polygon) != 0;
+        let Some(encloses) = encloses_origin(topo, wire, &frame, nearest * 0.5)? else {
+            return Ok(None);
+        };
         if index == 0 {
             inside_outer = encloses;
         } else if encloses {
@@ -619,6 +618,30 @@ fn pierced_face(
         s,
         normal,
     }))
+}
+
+/// The caller bounds the sagitta strictly below the loop's distance
+/// from the frame origin, so no chord can change the winding there.
+fn encloses_origin(
+    topo: &Topology,
+    wire: &remus_topology::wire::Wire,
+    frame: &PlaneFrame,
+    sagitta: f64,
+) -> Result<Option<bool>, crate::OperationsError> {
+    let mut polygon = Vec::new();
+    for oriented in wire.edges() {
+        if !sample_edge(
+            topo,
+            oriented.edge(),
+            oriented.is_forward(),
+            sagitta,
+            frame,
+            &mut polygon,
+        )? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(winding_number(&polygon) != 0))
 }
 
 /// Distance from `center` (on the face plane) to an edge of the face, or
@@ -793,10 +816,10 @@ fn winding_number(polygon: &[(f64, f64)]) -> i32 {
     winding
 }
 
-/// The rim the cut leaves on a pierced face: a full circle about the axis
-/// point whose normal is the face's outward normal, starting at a new
-/// vertex on the tool's seam. New edges carry the operation tolerance, as
-/// the GFA's section edges do.
+/// A full circle at station `s` starting on the tool's seam. Orient it
+/// along the pierced face's outward normal for a hole, or along the axis
+/// for the rim of a shortened cylinder. New edges carry the operation
+/// tolerance, as the GFA's section edges do.
 ///
 /// The start is found as the GFA's seam anchoring finds it — the wall
 /// surface evaluated at the seam vertex's `u` and the section's `v` — and
@@ -806,15 +829,16 @@ fn winding_number(polygon: &[(f64, f64)]) -> i32 {
 /// coordinates.
 fn section_rim(
     tool: &ToolCylinder,
-    face: &PiercedFace,
+    s: f64,
+    normal: Vec3,
     vertex: usize,
     tol: Tolerance,
 ) -> Result<((Point3, f64), SpliceEdge), crate::OperationsError> {
-    let center = tool.origin + tool.axis * face.s;
+    let center = tool.origin + tool.axis * s;
     let refused = || crate::OperationsError::InvalidInput {
         reason: "local cut: section rim cannot be anchored on the tool seam".into(),
     };
-    let reference = Circle3D::new_with_ref(center, face.normal, tool.radius, tool.reference)
+    let reference = Circle3D::new_with_ref(center, normal, tool.radius, tool.reference)
         .map_err(crate::OperationsError::Math)?;
     let (seam_u, _) = tool
         .wall
@@ -827,11 +851,11 @@ fn section_rim(
     let anchor = tool.wall.evaluate(seam_u, section_v).ok_or_else(refused)?;
     let radial = anchor - center;
     if !((radial.length() - tool.radius).abs() <= tol.linear
-        && radial.dot(face.normal).abs() <= tol.linear)
+        && radial.dot(normal).abs() <= tol.linear)
     {
         return Err(refused());
     }
-    let circle = Circle3D::new_with_ref(center, face.normal, tool.radius, radial)
+    let circle = Circle3D::new_with_ref(center, normal, tool.radius, radial)
         .map_err(crate::OperationsError::Math)?;
     Ok((
         (anchor, tol.linear),
@@ -873,45 +897,113 @@ fn wall(tool: &ToolCylinder, outer: usize) -> SpliceFace {
     }
 }
 
-/// Splice for a through hole: two pierced faces gain circular inner wires,
-/// joined by a reversed cylindrical wall.
+/// For pairwise separated cylinders, the blank inside each tool is
+/// unaffected by every other cut. Prove each cell against the original
+/// blank, then copy its shell only once. No tool shell needs copying.
+pub(super) fn try_disjoint_drills(
+    topo: &mut Topology,
+    blank: SolidId,
+    tools: &[SolidId],
+    tol: Tolerance,
+) -> Option<SolidId> {
+    #[cfg(test)]
+    if DISABLED.with(std::cell::Cell::get) {
+        return None;
+    }
+
+    let mut cells = Vec::with_capacity(tools.len());
+    let mut bounds = Vec::with_capacity(tools.len());
+    for &id in tools {
+        let tool = recognize_tool(topo, id, tol).ok()??;
+        let (Cell::Through { lower, upper }, reach) =
+            qualify_blank(topo, blank, id, &tool, tol).ok()??
+        else {
+            return None;
+        };
+        if ![reach.min, reach.max]
+            .iter()
+            .all(|p| p.x().is_finite() && p.y().is_finite() && p.z().is_finite())
+        {
+            return None;
+        }
+        bounds.push(reach);
+        cells.push((tool, lower, upper));
+    }
+
+    // Sweep only the bounds, retaining input order for the shell and rims.
+    bounds.compact_sort_by(|a, b| a.min.x().total_cmp(&b.min.x()));
+    for (i, &a) in bounds.iter().enumerate() {
+        for &b in &bounds[i + 1..] {
+            if b.min.x() > a.max.x() {
+                break;
+            }
+            if a.intersects(b) {
+                return None;
+            }
+        }
+    }
+
+    let holes: Vec<_> = cells.iter().map(|(t, l, u)| (t, l, u)).collect();
+    let splice = through_hole_splice(topo, blank, &holes, tol).ok()?;
+    let result = remus_topology::transaction::run_transacted(topo, |topo| {
+        let result = crate::copy::copy_solid_spliced(topo, blank, &splice)?;
+        super::normalize_hole_windings(topo, result, &[blank])?;
+        super::assembly::validate_boolean_result_with_tolerance(topo, result, tol)?;
+        Ok::<_, crate::OperationsError>(result)
+    })
+    .ok()?;
+    #[cfg(test)]
+    BUILT.with(|built| built.set(built.get() + tools.len()));
+    Some(result)
+}
+
+/// Each pair of pierced faces gains circular inner wires, joined by a
+/// reversed cylindrical wall. A wire and its corresponding edge have
+/// the same ordinal (two rims then the wall loop / seam).
 fn through_hole_splice(
     topo: &Topology,
     a: SolidId,
-    tool: &ToolCylinder,
-    lower: &PiercedFace,
-    upper: &PiercedFace,
+    holes: &[(&ToolCylinder, &PiercedFace, &PiercedFace)],
     tol: Tolerance,
 ) -> Result<Splice, crate::OperationsError> {
-    // Spliced entity indices: vertices 0 (lower) and 1 (upper); edges
-    // 0 (lower rim), 1 (upper rim), 2 (seam); wires 0 and 1 (the holes) and
-    // 2 (the wall); face 0 (the wall).
-    let (lower_vertex, lower_rim) = section_rim(tool, lower, 0, tol)?;
-    let (upper_vertex, upper_rim) = section_rim(tool, upper, 1, tol)?;
-    // The wall's loop is the cylinder's natural (u, v) rectangle: lower rim
-    // with increasing u, seam up, upper rim back, seam down. The plane faces
-    // and the reversed wall both traverse each rim reversed.
-    let wall_loop = vec![(0, false), (2, true), (1, false), (2, false)];
-    let outer_shell = gfa_shell_order(
-        topo,
-        a,
-        &[(lower.face, Use::Spliced(0)), (upper.face, Use::Spliced(1))],
-        &[vec![
-            Use::Spliced(0),
-            Use::Spliced(2),
-            Use::Spliced(1),
-            Use::Spliced(2),
-        ]],
-    )?;
-    Ok(Splice {
-        vertices: vec![lower_vertex, upper_vertex],
-        edges: vec![lower_rim, upper_rim, seam(0, 1, tol)],
-        wires: vec![hole(0), hole(1), SpliceWire::of_new(&wall_loop)],
-        faces: vec![wall(tool, 2)],
-        leading_inner: vec![(lower.face, 0), (upper.face, 1)],
-        outer_shell,
+    let n = holes.len();
+    let mut splice = Splice {
+        vertices: Vec::with_capacity(2 * n),
+        edges: Vec::with_capacity(3 * n),
+        wires: Vec::with_capacity(3 * n),
+        faces: Vec::with_capacity(n),
+        leading_inner: Vec::with_capacity(2 * n),
+        outer_shell: Vec::new(),
         replaced: Vec::new(),
-    })
+    };
+    let mut pierced = Vec::with_capacity(2 * n);
+    let mut walls = Vec::with_capacity(n);
+    for &(tool, lower, upper) in holes {
+        let vertex = splice.vertices.len();
+        let rim = splice.edges.len();
+        for face in [lower, upper] {
+            let index = splice.edges.len();
+            let (point, edge) = section_rim(tool, face.s, face.normal, splice.vertices.len(), tol)?;
+            splice.vertices.push(point);
+            splice.edges.push(edge);
+            splice.wires.push(hole(index));
+            splice.leading_inner.push((face.face, index));
+            pierced.push((face.face, Use::Spliced(index)));
+        }
+        splice.edges.push(seam(vertex, vertex + 1, tol));
+        // Natural rectangle: lower rim, seam up, upper rim, seam down.
+        let wall_loop = [
+            (rim, false),
+            (rim + 2, true),
+            (rim + 1, false),
+            (rim + 2, false),
+        ];
+        splice.wires.push(SpliceWire::of_new(&wall_loop));
+        splice.faces.push(wall(tool, rim + 2));
+        walls.push(wall_loop.map(|(e, _)| Use::Spliced(e)).to_vec());
+    }
+    splice.outer_shell = gfa_shell_order(topo, a, &pierced, &walls)?;
+    Ok(splice)
 }
 
 /// Splice for a blind hole: the entry face gains a circular inner wire, a
@@ -939,7 +1031,7 @@ fn blind_hole_splice(
     // Spliced entity indices: vertices 0 (entry) and 1 (floor); edges
     // 0 (entry rim), 1 (floor rim), 2 (seam); wires 0 (the hole), 1 (the
     // wall) and 2 (the floor); faces 0 (the wall) and 1 (the floor).
-    let (entry_vertex, entry_rim) = section_rim(tool, entry, 0, tol)?;
+    let (entry_vertex, entry_rim) = section_rim(tool, entry.s, entry.normal, 0, tol)?;
     let floor_vertex = topo.vertex(rim.vertex)?;
     let floor_vertex = (floor_vertex.point(), floor_vertex.tolerance());
     let floor_edge = topo.edge(rim.edge)?;
@@ -1047,50 +1139,73 @@ fn gfa_shell_order(
         nodes.push((ShellSlot::Spliced(index), uses.clone()));
     }
 
-    let mut faces_of: remus_math::det_hash::DetHashMap<Use, Vec<usize>> =
-        remus_math::det_hash::DetHashMap::default();
+    shell_order(&nodes)
+}
+
+/// Each edge has at most two incident faces. A seam contributes both uses
+/// to the visit count even when it has only one incident face.
+struct EdgeFaces {
+    first: usize,
+    last: usize,
+    visited_uses: u32,
+}
+
+fn shell_order(nodes: &[(ShellSlot, Vec<Use>)]) -> Result<Vec<ShellSlot>, crate::OperationsError> {
+    // Grouped by face, so the only possible repeat is the last face seen.
+    // The map is only queried by key. Wire order still decides every visit.
+    let mut faces_of = remus_math::det_hash::DetLookupHashMap::default();
+    faces_of.reserve(nodes.iter().map(|(_, uses)| uses.len()).sum::<usize>() / 2);
     for (node, (_, uses)) in nodes.iter().enumerate() {
         for &usage in uses {
-            let users = faces_of.entry(usage).or_default();
-            if users.last() != Some(&node) {
-                users.push(node);
-            }
-            if users.len() > 2 {
-                return Err(crate::OperationsError::InvalidInput {
-                    reason: "local cut: blank boundary use shared by more than two faces".into(),
-                });
+            let users = faces_of.entry(usage).or_insert(EdgeFaces {
+                first: node,
+                last: node,
+                visited_uses: 0,
+            });
+            if users.last != node {
+                if users.first != users.last {
+                    return Err(crate::OperationsError::InvalidInput {
+                        reason: "local cut: blank boundary use shared by more than two faces"
+                            .into(),
+                    });
+                }
+                users.last = node;
             }
         }
     }
 
+    // The discovery order is the BFS queue. Count uses at discovery, before
+    // considering the next edge of the current face.
     let mut visited = vec![false; nodes.len()];
-    let mut use_count: remus_math::det_hash::DetHashMap<Use, u32> =
-        remus_math::det_hash::DetHashMap::default();
     let mut order = Vec::with_capacity(nodes.len());
-    let mut queue = std::collections::VecDeque::new();
     let visit = |node: usize,
-                 visited: &mut Vec<bool>,
-                 order: &mut Vec<usize>,
-                 queue: &mut std::collections::VecDeque<usize>,
-                 use_count: &mut remus_math::det_hash::DetHashMap<Use, u32>| {
-        visited[node] = true;
+                 faces_of: &mut remus_math::det_hash::DetLookupHashMap<Use, EdgeFaces>,
+                 order: &mut Vec<usize>| {
         order.push(node);
-        queue.push_back(node);
-        for &usage in &nodes[node].1 {
-            *use_count.entry(usage).or_default() += 1;
+        for usage in &nodes[node].1 {
+            if let Some(users) = faces_of.get_mut(usage) {
+                users.visited_uses += 1;
+            }
         }
     };
-    visit(0, &mut visited, &mut order, &mut queue, &mut use_count);
-    while let Some(current) = queue.pop_front() {
-        for &usage in &nodes[current].1 {
-            if use_count.get(&usage).copied().unwrap_or(0) >= 2 {
+    visited[0] = true;
+    visit(0, &mut faces_of, &mut order);
+    let mut cursor = 0;
+    while let Some(&current) = order.get(cursor) {
+        cursor += 1;
+        for usage in &nodes[current].1 {
+            let users = &faces_of[usage];
+            if users.visited_uses >= 2 {
                 continue;
             }
-            let next = faces_of
-                .get(&usage)
-                .and_then(|users| users.iter().copied().find(|&n| n != current && !visited[n]));
-            if let Some(next) = next {
-                visit(next, &mut visited, &mut order, &mut queue, &mut use_count);
+            let next = if users.first == current {
+                users.last
+            } else {
+                users.first
+            };
+            if !visited[next] {
+                visited[next] = true;
+                visit(next, &mut faces_of, &mut order);
             }
         }
     }
@@ -1101,3 +1216,6 @@ fn gfa_shell_order(
     }
     Ok(order.into_iter().map(|node| nodes[node].0).collect())
 }
+
+#[cfg(test)]
+mod order_tests;

@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Captured-operand regression for the gridfinity "2×2 lite + half sockets"
 //! export fuse (body + deferred 16-cup lite base).
 //!

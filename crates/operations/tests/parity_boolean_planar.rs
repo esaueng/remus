@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Parity robustness corpus — all-planar boolean cases (box/box, box/prism).
 //!
 //! Every case carries an exact analytic oracle (surface area or volume), so

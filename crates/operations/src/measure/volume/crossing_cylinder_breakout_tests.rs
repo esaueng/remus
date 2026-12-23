@@ -71,7 +71,10 @@ fn bar_and_drill(topo: &mut Topology, r: f64, seam_turn: f64) -> (SolidId, Solid
 fn breakout_cross_drill_measures_its_closed_form_at_any_seam() {
     let bar_volume = PI * BAR_R * BAR_R * BAR_LEN;
     // r 6 and 6.9 stay inside the bar (two loops, the control), r 7 is
-    // internally tangent to the bar's top line, and the rest break out.
+    // internally tangent to the bar's wall at (0, 10, 0), and the rest break
+    // out. The tangent cut's boundary pinches at that point and is refused
+    // (#2375, `tests/regress_issue_2375_tangent_cross_drill.rs`); its union
+    // is one disc of material there and still measures.
     for r in [6.0, 6.9, 6.999, 7.0, 7.001, 7.05, 7.3, 8.0, 9.0] {
         let common = overlap(r);
         let drill_volume = PI * r * r * BAR_LEN;
@@ -82,6 +85,16 @@ fn breakout_cross_drill_measures_its_closed_form_at_any_seam() {
             ] {
                 let mut topo = Topology::new();
                 let (bar, drill) = bar_and_drill(&mut topo, r, seam_turn);
+                if op == BooleanOp::Cut && (r - 7.0).abs() < 1e-12 {
+                    assert!(
+                        matches!(
+                            boolean(&mut topo, op, bar, drill),
+                            Err(crate::OperationsError::ExactOnlyUnattainable { .. })
+                        ),
+                        "seam {seam_turn}°: the tangent cut must refuse"
+                    );
+                    continue;
+                }
                 let result = boolean(&mut topo, op, bar, drill).unwrap();
                 let volume = solid_volume(&topo, result, 1e-4).unwrap();
                 assert!(

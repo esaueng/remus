@@ -38,7 +38,7 @@ TIERS: dict[str, list[str]] = {
     "remus-tessellate": ["tessellate"],
     "remus-measure": [
         "measure", "distance", "classify", "validate", "query",
-        "feature_recognition", "projection", "triangle_intersection",
+        "feature_recognition", "blend_face", "projection", "triangle_intersection",
     ],
     "remus-construct": [
         "primitives", "extrude", "revolve", "sweep", "loft", "pipe", "helix",
@@ -54,6 +54,7 @@ TIERS: dict[str, list[str]] = {
         "resize_blend", "affine_blend_caps", "local_wound", "remove_blends", "blend_cluster",
         "defeature", "push_pull", "face_move_quality", "replace_surface", "offset_face",
         "offset_trim", "offset_v2", "shell_op", "draft", "thread", "verify_after",
+        "delete_faces", "feature_model",
     ],
     "remus-operations": [
         "journal_ops", "prepared_move", "multi_move", "imprint", "pattern", "assembly",

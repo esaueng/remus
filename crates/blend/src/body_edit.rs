@@ -26,13 +26,13 @@
 use remus_math::det_hash::{DetHashMap, DetHashSet};
 use remus_math::vec::Point3;
 use remus_topology::Topology;
-use remus_topology::coedge::PeriodicWinding;
+use remus_topology::coedge::{CoedgeId, PeriodicWinding};
 use remus_topology::edge::EdgeId;
 use remus_topology::explorer::face_vertices;
 use remus_topology::face::{Face, FaceId};
 use remus_topology::pcurve::PCurve;
 use remus_topology::vertex::{Vertex, VertexId};
-use remus_topology::wire::{Wire, WireId};
+use remus_topology::wire::{OrientedEdge, Wire, WireId};
 
 use crate::BlendError;
 use remus_math::compact_sort::CompactSort;
@@ -65,9 +65,14 @@ impl EditScope {
         topo: &Topology,
         input_faces: impl IntoIterator<Item = FaceId>,
     ) -> Result<Self, BlendError> {
+        Self::with_faces(topo, input_faces.into_iter().collect())
+    }
+
+    /// [`Self::new`] on the collected input faces, built once for every
+    /// caller's iterator.
+    fn with_faces(topo: &Topology, mut input_faces: Vec<FaceId>) -> Result<Self, BlendError> {
         // Arena order is part of rewrite ordering, regardless of the caller's
         // face order. All later allocations have indices above this prefix.
-        let mut input_faces: Vec<FaceId> = input_faces.into_iter().collect();
         input_faces.compact_sort_unstable_by_key(|face| face.index());
         input_faces.dedup();
         let mut input_vertices = DetHashSet::default();
@@ -299,7 +304,19 @@ impl BodyEdit<'_> {
                 plans.push((face_id, changed));
             }
         }
+        self.apply_wire_plans(topo, plans)
+    }
 
+    /// Apply the wires [`Self::rewrite_wires`] planned, face by face: a wire
+    /// only the build's own faces can use is rewritten in place, any other
+    /// changed wire replaced by a new one, every unchanged wire kept as it
+    /// is. One body for every rewrite.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn apply_wire_plans(
+        &mut self,
+        topo: &mut Topology,
+        plans: Vec<(FaceId, Vec<(WireId, Wire)>)>,
+    ) -> Result<Vec<FaceId>, BlendError> {
         let mut rewritten = Vec::with_capacity(plans.len());
         let mut rewritten_in_place: DetHashSet<WireId> = DetHashSet::default();
         for (face_id, changed) in plans {
@@ -339,6 +356,86 @@ impl BodyEdit<'_> {
             }
         }
         Ok(rewritten)
+    }
+
+    /// The faces of the body under construction, in the order rewrites visit
+    /// them.
+    pub(crate) fn body_faces(&self, topo: &Topology) -> Vec<FaceId> {
+        let mut faces = Vec::new();
+        for face in self.candidate_faces(topo) {
+            if topo.face(face).is_ok() {
+                faces.push(face);
+            }
+        }
+        faces
+    }
+
+    /// Bound `face` of the body under construction (an input face, or the
+    /// face that replaced it, or a face the build allocated) by `outer` and
+    /// `inners`. An input face still in the body is copied first, as a wire
+    /// rewrite copies it; a face the build allocated is rebound in place.
+    /// Either way every edge use the new boundary keeps keeps its pcurve and
+    /// periodic winding. Returns the face that now carries the boundary.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlendError`] if a wire is not closed, or `face` is neither
+    /// in the body nor replaced in it.
+    pub(crate) fn rebound_face(
+        &mut self,
+        topo: &mut Topology,
+        face: FaceId,
+        outer: Vec<OrientedEdge>,
+        inners: Vec<Vec<OrientedEdge>>,
+    ) -> Result<FaceId, BlendError> {
+        let current = self.replacements.get(&face).copied().unwrap_or(face);
+        let in_body = self.scope.allocated_face(current)
+            || (current == face && self.scope.input_faces.contains(&face));
+        if !in_body {
+            return Err(BlendError::InvalidInput {
+                reason: "only a face of the body can be given a new boundary".into(),
+            });
+        }
+        let outer = topo.add_wire(Wire::new(outer, true)?);
+        let mut inner_wires = Vec::new();
+        for inner in inners {
+            inner_wires.push(topo.add_wire(Wire::new(inner, true)?));
+        }
+        if self.scope.allocated_face(current) {
+            topo.set_face_boundary_wires(current, outer, inner_wires)?;
+            return Ok(current);
+        }
+        let copy = copy_face(topo, face, outer, inner_wires)?;
+        self.replacements.insert(face, copy);
+        Ok(copy)
+    }
+
+    /// Replace input `face` in the body under construction by a copy bounded
+    /// by `outer` alone: the same oriented edges as its stored wires read as
+    /// one walk (a boss wall whose touching cycles splice into its outer
+    /// walk; see [`remus_topology::touching_cycles`]), so the same region.
+    /// The copy keeps the pcurve and periodic winding of every edge use, and
+    /// later rewrites of the body edit it in place. Returns the copy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlendError`] if `face` is not an input face still in the
+    /// body, or `outer` is not a closed wire.
+    pub(crate) fn rewalk_input_face(
+        &mut self,
+        topo: &mut Topology,
+        face: FaceId,
+        outer: Vec<OrientedEdge>,
+    ) -> Result<FaceId, BlendError> {
+        if self.scope.allocated_face(face)
+            || self.replacements.contains_key(&face)
+            || !self.scope.input_faces.contains(&face)
+        {
+            return Err(BlendError::InvalidInput {
+                reason: "only an input face still in the body can be read as one walk".into(),
+            });
+        }
+        self.rebound_face(topo, face, outer, Vec::new())
     }
 }
 
@@ -386,6 +483,70 @@ fn copy_face(
         }
     }
     Ok(copy_id)
+}
+
+/// Carry each boundary use of `from` that `to` keeps unchanged onto `to`: its
+/// p-curve and its periodic winding.
+///
+/// Unchanged is the same edge, the same way round, used once on each face.
+/// Faces built afresh along a cut get none, so a cut keeps the
+/// parameter-space data of the uses it does not touch. A use
+/// on a new or split edge has no source use and gets nothing; the two uses
+/// of a seam are keyed by their direction and never trade data; a use that
+/// occurs twice on either face is left alone.
+///
+/// # Errors
+///
+/// Returns an error if a face, loop or coedge cannot be read or written.
+pub fn carry_unchanged_uses(
+    topo: &mut Topology,
+    from: FaceId,
+    to: FaceId,
+) -> Result<(), BlendError> {
+    let source = sorted_uses(topo, from)?;
+    let target = sorted_uses(topo, to)?;
+    // A merge of the two sorted lists: each key is read once on each side.
+    let (mut i, mut j) = (0, 0);
+    while i < source.len() && j < target.len() {
+        let (key, other) = (source[i].0, target[j].0);
+        if key == other
+            && source.get(i + 1).is_none_or(|next| next.0 != key)
+            && target.get(j + 1).is_none_or(|next| next.0 != key)
+        {
+            let coedge = topo.coedge(source[i].1)?;
+            let (pcurve, winding) = (coedge.pcurve().cloned(), coedge.periodic_winding());
+            topo.set_coedge_periodic_winding(target[j].1, winding)?;
+            if let Some(pcurve) = pcurve {
+                topo.set_coedge_pcurve(target[j].1, pcurve)?;
+            }
+        }
+        if key <= other {
+            while source.get(i).is_some_and(|use_| use_.0 == key) {
+                i += 1;
+            }
+        }
+        if other <= key {
+            while target.get(j).is_some_and(|use_| use_.0 == other) {
+                j += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The boundary uses of `face`, each keyed by its edge and direction, in key
+/// order (uses of one key in no particular order).
+fn sorted_uses(topo: &Topology, face: FaceId) -> Result<Vec<(usize, CoedgeId)>, BlendError> {
+    let mut uses = Vec::new();
+    for &loop_id in topo.loops_of_face(face).unwrap_or_default() {
+        for &coedge_id in topo.face_loop(loop_id)?.coedges() {
+            let coedge = topo.coedge(coedge_id)?;
+            let key = 2 * coedge.edge().index() + usize::from(coedge.is_forward());
+            uses.push((key, coedge_id));
+        }
+    }
+    uses.compact_sort_unstable_by_key(|use_| use_.0);
+    Ok(uses)
 }
 
 // Count candidates actually visited by the production lookup loops. These

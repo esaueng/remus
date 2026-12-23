@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Faithful guard for the snapClip deepened-notch cut (the stranded-rim case).
 //!
 //! The cutter is a plain box whose side walls are exactly coincident with an

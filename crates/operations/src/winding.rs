@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Winding direction utilities for consistent CCW vertex ordering.
 //!
 //! Operations that create solid faces from profile wires (extrude, sweep,

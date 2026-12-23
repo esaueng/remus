@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Shape creation bindings (vertices, edges, wires, faces, compounds).
 
 #![allow(clippy::missing_errors_doc, clippy::too_many_arguments)]
@@ -759,10 +760,7 @@ impl RemusKernel {
     #[wasm_bindgen(js_name = "makeSheetBody")]
     #[allow(clippy::needless_pass_by_value)]
     pub fn make_sheet_body(&mut self, face_handles: Vec<u32>) -> Result<u32, JsError> {
-        let faces = face_handles
-            .iter()
-            .map(|&handle| self.resolve_face(handle))
-            .collect::<Result<Vec<_>, _>>()?;
+        let faces = self.resolve_faces(&face_handles)?;
         let sheet = remus_operations::sew::make_sheet_body(self.topo_mut(), &faces)?;
         Ok(shell_id_to_u32(sheet))
     }
@@ -773,10 +771,7 @@ impl RemusKernel {
     #[wasm_bindgen(js_name = "makeCompound")]
     #[allow(clippy::needless_pass_by_value)]
     pub fn make_compound(&mut self, solid_handles: Vec<u32>) -> Result<u32, JsError> {
-        let solid_ids: Vec<remus_topology::solid::SolidId> = solid_handles
-            .iter()
-            .map(|&h| self.resolve_solid(h))
-            .collect::<Result<_, _>>()?;
+        let solid_ids: Vec<remus_topology::solid::SolidId> = self.resolve_solids(&solid_handles)?;
         let compound = remus_topology::compound::Compound::new(solid_ids);
         #[allow(clippy::cast_possible_truncation)]
         let cid = self.topo_mut().add_compound(compound);
@@ -993,10 +988,7 @@ impl RemusKernel {
     pub fn make_wire_impl(&mut self, edge_handles: &[u32], closed: bool) -> Result<u32, WasmError> {
         let tol = remus_math::tolerance::Tolerance::new();
 
-        let edge_ids: Vec<remus_topology::edge::EdgeId> = edge_handles
-            .iter()
-            .map(|&h| self.resolve_edge(h))
-            .collect::<Result<_, WasmError>>()?;
+        let edge_ids: Vec<remus_topology::edge::EdgeId> = self.resolve_edges(edge_handles)?;
 
         // Plan coincident-vertex merges before changing any source edge.
         let mut start_replacements = Vec::new();
@@ -1079,10 +1071,7 @@ impl RemusKernel {
         inner_wire_handles: &[u32],
     ) -> Result<u32, WasmError> {
         let outer = self.resolve_wire(outer_wire)?;
-        let holes: Vec<remus_topology::wire::WireId> = inner_wire_handles
-            .iter()
-            .map(|&h| self.resolve_wire(h))
-            .collect::<Result<_, _>>()?;
+        let holes: Vec<remus_topology::wire::WireId> = self.resolve_wires(inner_wire_handles)?;
 
         // Derive the plane before allocating anything, so a non-planar outer
         // wire fails without leaving a half-built face in the arena.

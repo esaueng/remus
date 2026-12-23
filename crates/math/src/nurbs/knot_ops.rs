@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Knot insertion, refinement, and curve splitting.
 //!
 //! Algorithm numbers refer to Piegl & Tiller, *The NURBS Book*.
@@ -21,6 +22,23 @@ const KNOT_EPS: f64 = 1e-15;
 ///
 /// Returns an error if the resulting curve cannot be constructed.
 pub fn curve_knot_insert(curve: &NurbsCurve, u: f64, r: usize) -> Result<NurbsCurve, MathError> {
+    // Count existing multiplicity of u.
+    let s = curve
+        .knots()
+        .iter()
+        .filter(|&&kv| (kv - u).abs() < KNOT_EPS)
+        .count();
+    insert_with_multiplicity(curve, u, r, s)
+}
+
+/// [`curve_knot_insert`] with the existing multiplicity `s` of `u` supplied
+/// by the caller.
+fn insert_with_multiplicity(
+    curve: &NurbsCurve,
+    u: f64,
+    r: usize,
+    s: usize,
+) -> Result<NurbsCurve, MathError> {
     if r == 0 {
         return Ok(curve.clone());
     }
@@ -30,22 +48,18 @@ pub fn curve_knot_insert(curve: &NurbsCurve, u: f64, r: usize) -> Result<NurbsCu
     let cps = curve.control_points();
     let ws = curve.weights();
 
-    // Count existing multiplicity of u.
-    let s = knots
-        .iter()
-        .filter(|&&kv| (kv - u).abs() < KNOT_EPS)
-        .count();
-
     let r = r.min(p.saturating_sub(s)); // Can't insert beyond full multiplicity
     if r == 0 {
         return Ok(curve.clone());
     }
 
     // Homogeneous control points.
+    let lift = blending_lift(cps, ws);
     let qw: Vec<[f64; 4]> = cps
         .iter()
         .zip(ws.iter())
-        .map(|(pt, &w)| [pt.x() * w, pt.y() * w, pt.z() * w, w])
+        .map(|(pt, &w)| (pt, w * lift))
+        .map(|(pt, w)| [pt.x() * w, pt.y() * w, pt.z() * w, w])
         .collect();
 
     // Iterative single-knot insertion.
@@ -63,11 +77,13 @@ pub fn curve_knot_insert(curve: &NurbsCurve, u: f64, r: usize) -> Result<NurbsCu
 
         // Compute new points in the affected region.
         for i in (ck - p + 1)..=ck {
+            // However short the interval, its knots are distinct and the blend
+            // is exact to rounding: only an empty one has no blend.
             let denom = current_knots[i + p] - current_knots[i];
-            let alpha = if denom.abs() < KNOT_EPS {
-                0.0
-            } else {
+            let alpha = if denom > 0.0 {
                 (u - current_knots[i]) / denom
+            } else {
+                0.0
             };
             let prev = current_qw[i - 1];
             let curr = current_qw[i];
@@ -103,9 +119,29 @@ pub fn curve_knot_insert(curve: &NurbsCurve, u: f64, r: usize) -> Result<NurbsCu
             }
         })
         .collect();
-    let new_ws: Vec<f64> = current_qw.iter().map(|h| h[3]).collect();
+    let new_ws: Vec<f64> = current_qw.iter().map(|h| h[3] / lift).collect();
 
     NurbsCurve::new(p, current_knots, new_cps, new_ws)
+}
+
+/// The power of two that lifts a net's weights to where they blend.
+///
+/// Weights near the smallest number round off when they are blended, down to
+/// none at all. Lifted they blend as any others do, and as a blend lies between
+/// its weights, it is no lighter than the lighter one once set down again. One
+/// for every other net, and for one whose heaviest poles could not be lifted.
+fn blending_lift(poles: &[Point3], weights: &[f64]) -> f64 {
+    let lift = 2_f64.powi(600);
+    let reach = poles.iter().zip(weights).fold(0.0_f64, |reach, (p, &w)| {
+        let far = p.x().abs().max(p.y().abs()).max(p.z().abs()).max(1.0);
+        reach.max(far * w.abs())
+    });
+    let light = weights.iter().any(|&w| w.abs() < lift.recip());
+    if light && (reach * lift).is_finite() {
+        lift
+    } else {
+        1.0
+    }
 }
 
 /// Insert knot `u` in the u-direction of a surface `r` times.
@@ -685,20 +721,38 @@ pub fn curve_split(curve: &NurbsCurve, u: f64) -> Result<(NurbsCurve, NurbsCurve
         });
     }
 
+    // A `u` within `KNOT_EPS` of an existing knot is the nearest such knot:
+    // splitting at the raw `u` appended a copy of it after a distinct knot
+    // just above, leaving the left half's knot vector decreasing at its end.
+    // From here on knots are compared exactly. Two distinct knots both within
+    // `KNOT_EPS` of `u` are two knots: counted as one multiplicity, the split
+    // inserted too few copies and partitioned a left half ending `[k0, k1]`.
+    let u = curve
+        .knots()
+        .iter()
+        .copied()
+        .filter(|&k| (k - u).abs() < KNOT_EPS)
+        .min_by(|a, b| (a - u).abs().total_cmp(&(b - u).abs()))
+        .unwrap_or(u);
+    #[allow(clippy::float_cmp)]
+    let existing = curve.knots().iter().filter(|&&k| k == u).count();
+
     // Insert knot to multiplicity p (C^0 continuity = interpolatory).
-    let refined = curve_knot_insert(curve, u, p)?;
+    let refined = insert_with_multiplicity(curve, u, p, existing)?;
     let knots = refined.knots();
     let cps = refined.control_points();
     let ws = refined.weights();
 
     // Find the first and last indices of u in the knot vector.
+    #[allow(clippy::float_cmp)]
     let first_u = knots
         .iter()
-        .position(|&k| (k - u).abs() < KNOT_EPS)
+        .position(|&k| k == u)
         .ok_or(MathError::EmptyInput)?;
 
     let mut last_u = first_u;
-    while last_u + 1 < knots.len() && (knots[last_u + 1] - u).abs() < KNOT_EPS {
+    #[allow(clippy::float_cmp)]
+    while last_u + 1 < knots.len() && knots[last_u + 1] == u {
         last_u += 1;
     }
 
@@ -955,6 +1009,164 @@ mod tests {
             (r_end.x() - c_end.x()).abs() < 1e-10,
             "right end should match original end"
         );
+    }
+
+    /// A split two ulps below an interior knot: insertion counts the knot
+    /// toward the multiplicity, and the halves once ended `[k−, k−, k, k−]`,
+    /// a decreasing knot vector the chart certificate refused to decompose.
+    #[test]
+    fn curve_split_beside_a_knot_keeps_both_halves_monotone() {
+        let knot = 0.746_227_541_261_496_8;
+        let u = knot - 2.0 * f64::EPSILON * knot;
+        assert!(u < knot && knot - u < KNOT_EPS);
+        let c = NurbsCurve::new(
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 0.4, knot, 1.0, 1.0, 1.0, 1.0],
+            vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 2.0, 0.0),
+                Point3::new(2.0, 2.0, 1.0),
+                Point3::new(3.0, 0.0, 1.0),
+                Point3::new(4.0, -1.0, 0.0),
+                Point3::new(5.0, 0.0, 0.0),
+            ],
+            vec![1.0; 6],
+        )
+        .expect("valid curve");
+        let (left, right) = curve_split(&c, u).expect("interior split");
+        for half in [&left, &right] {
+            assert!(
+                half.knots().windows(2).all(|w| w[0] <= w[1]),
+                "knots stay non-decreasing: {:?}",
+                half.knots()
+            );
+        }
+        // The halves meet at the knot, on the original curve.
+        assert_eq!(left.domain().1.to_bits(), knot.to_bits());
+        assert_eq!(right.domain().0.to_bits(), knot.to_bits());
+        let joint = c.evaluate(knot);
+        for p in [left.evaluate(knot), right.evaluate(knot)] {
+            assert!((p - joint).length() < 1e-12);
+        }
+    }
+
+    /// A split at a knot whose neighbours stand closer than `KNOT_EPS` blends
+    /// between them all the same. The blend used to be left out, and the
+    /// halves ended at the pole before the split point.
+    #[test]
+    fn curve_split_at_a_knot_among_close_ones_ends_on_the_curve() {
+        for h in [1e-3, 1e-14, 2_f64.powi(-52), 1e-20, 1e-200] {
+            let ends = [1.0; 4];
+            let mut knots = ends.map(|k: f64| -k).to_vec();
+            knots.extend([-2.0 * h, -h, 0.0, h, 2.0 * h]);
+            knots.extend(ends);
+            let poles = [
+                (0.0, 0.0),
+                (1.0, 2.0),
+                (3.0, 3.0),
+                (5.0, -1.0),
+                (7.0, 4.0),
+                (8.0, 0.0),
+                (9.0, 1.0),
+                (9.0, 5.0),
+                (6.0, 6.0),
+            ];
+            let poles = poles.map(|(x, y)| Point3::new(x, y, 0.0)).to_vec();
+            let weights = vec![1.0, 2.0, 1.0, 3.0, 1.0, 2.0, 1.0, 2.0, 1.0];
+            let c = NurbsCurve::new(3, knots, poles, weights).expect("valid curve");
+            let (left, right) = curve_split(&c, 0.0).expect("interior split");
+            let on = c.evaluate(0.0);
+            let last = left.control_points().last().expect("poles");
+            for end in [last, &right.control_points()[0]] {
+                assert!((*end - on).length() < 1e-12, "{h:e}: {end:?}, not {on:?}");
+            }
+            for (half, far) in [(&left, -1.0), (&right, 1.0)] {
+                for t in [0.25 * h, h, 1.5 * h, 2.0 * h, 0.01, 0.5, 1.0] {
+                    let t = far * t;
+                    let off = (half.evaluate(t) - c.evaluate(t)).length();
+                    assert!(off < 1e-12, "{h:e}: {off:e} off at {t:e}");
+                }
+            }
+        }
+    }
+
+    /// Weights as small as numbers get blend like any others, whether the
+    /// knots stand close or apart. A blend of theirs used to round to no
+    /// weight, which refused the split.
+    #[test]
+    fn curve_split_blends_the_smallest_weights() {
+        let poles = [(0.0, 0.0), (1.4, 2.0), (3.0, 3.1), (5.0, -1.0), (7.0, 4.0)];
+        let poles = poles.map(|(x, y)| Point3::new(x, y, 0.3)).to_vec();
+        for h in [0.25, 2_f64.powi(-52)] {
+            for weights in [[1.0; 5], [1.0, 2.0, 1.0, 3.0, 1.0]] {
+                let split = |unit: f64| {
+                    let knots = vec![-1.0, -1.0, -1.0, 0.0, h, 1.0, 1.0, 1.0];
+                    let weights = weights.map(|w| w * unit).to_vec();
+                    let c = NurbsCurve::new(2, knots, poles.clone(), weights).expect("curve");
+                    curve_split(&c, h).expect("interior split")
+                };
+                let (plain, _) = split(1.0);
+                for unit in [1e-200, 1e-310, 5e-324] {
+                    let (left, right) = split(unit);
+                    assert!(
+                        left.weights()
+                            .iter()
+                            .chain(right.weights())
+                            .all(|&w| w > 0.0)
+                    );
+                    let ends = [left.control_points().last(), right.control_points().first()];
+                    let on = plain.control_points().last().expect("poles");
+                    for end in ends.map(|end| end.expect("poles")) {
+                        assert!((*end - *on).length() < 1e-12, "{h:e}, {unit:e}: {end:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Two distinct knots 8 ULPs apart, both within `KNOT_EPS` of a split
+    /// 10 ULPs above the first: snapping onto the nearer knot and counting
+    /// multiplicity by `KNOT_EPS` read both knots as one, inserted nothing
+    /// and partitioned a left half ending `[k0, k1]` (`InvalidKnotVector`).
+    /// Both halves must be monotone, clamped, evaluable, and on the curve.
+    #[test]
+    fn curve_split_between_two_close_distinct_knots() {
+        let k0 = 0.5_f64;
+        let k1 = f64::from_bits(k0.to_bits() + 8);
+        let u = f64::from_bits(k0.to_bits() + 10);
+        let c = NurbsCurve::new(
+            1,
+            vec![0.0, 0.0, k0, k1, 1.0, 1.0],
+            vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 2.0, 0.0),
+                Point3::new(2.0, 2.0, 1.0),
+                Point3::new(3.0, 0.0, 1.0),
+            ],
+            vec![1.0; 4],
+        )
+        .expect("valid curve");
+        let (left, right) = curve_split(&c, u).expect("interior split");
+        for half in [&left, &right] {
+            let k = half.knots();
+            assert!(k.windows(2).all(|w| w[0] <= w[1]), "monotone: {k:?}");
+            assert_eq!(k[0].to_bits(), k[1].to_bits(), "clamped start: {k:?}");
+            assert_eq!(
+                k[k.len() - 1].to_bits(),
+                k[k.len() - 2].to_bits(),
+                "clamped end: {k:?}"
+            );
+        }
+        assert_eq!(left.domain().1.to_bits(), right.domain().0.to_bits());
+        for (half, (a, b)) in [(&left, left.domain()), (&right, right.domain())] {
+            for i in 0..=64 {
+                let t = (b - a).mul_add(f64::from(i) / 64.0, a);
+                assert!(
+                    (half.evaluate(t) - c.evaluate(t)).length() < 1e-12,
+                    "on the curve at {t}"
+                );
+            }
+        }
     }
 
     #[test]

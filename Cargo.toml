@@ -3,8 +3,11 @@ members = ["crates/*", "tools/*"]
 resolver = "3"
 
 [workspace.package]
+categories = ["graphics", "mathematics", "science"]
 edition = "2024"
+keywords = ["brep", "cad", "geometry", "nurbs", "solid-modeling"]
 license = "Apache-2.0"
+readme = "README.md"
 repository = "https://github.com/esaueng/remus"
 rust-version = "1.88"
 
@@ -45,7 +48,7 @@ criterion = {version = "0.8", features = ["html_reports"]}
 # IO formats
 quick-xml = "0.42"
 sevenz-rust2 = {version = "=0.25.0", default-features = false, features = ["util"]}
-ureq = {version = "=3.5.2", default-features = false, features = ["rustls"]}
+ureq = {version = "=3.6.0", default-features = false, features = ["rustls"]}
 zip = {version = "9.0.3", default-features = false, features = ["deflate"]}
 
 # Workspace crates. The `version` is what consumers resolve from crates.io;
@@ -56,18 +59,18 @@ zip = {version = "9.0.3", default-features = false, features = ["deflate"]}
 # A caret requirement lets that resolve to a newer crates.io release of the same
 # crate name, which drops this workspace's own API and fails the verify build.
 # Keep the `=`; scripts/pin-sibling-versions.sh restores it after version bumps.
-remus = {path = "crates/remus", version = "=2026.1.0"}
-remus-algo = {path = "crates/algo", version = "=2026.1.0"}
-remus-blend = {path = "crates/blend", version = "=2026.1.0"}
-remus-check = {path = "crates/check", version = "=2026.1.0"}
-remus-geometry = {path = "crates/geometry", version = "=2026.1.0"}
-remus-heal = {path = "crates/heal", version = "=2026.1.0"}
-remus-io = {path = "crates/io", version = "=2026.1.0"}
-remus-math = {path = "crates/math", version = "=2026.1.0"}
-remus-offset = {path = "crates/offset", version = "=2026.1.0"}
-remus-operations = {path = "crates/operations", version = "=2026.1.0"}
-remus-sketch = {path = "crates/sketch", version = "=2026.1.0"}
-remus-topology = {path = "crates/topology", version = "=2026.1.0"}
+remus = {path = "crates/remus", version = "=2026.3.3", package = "remus-kernel"}
+remus-algo = {path = "crates/algo", version = "=2026.3.3"}
+remus-blend = {path = "crates/blend", version = "=2026.3.3"}
+remus-check = {path = "crates/check", version = "=2026.3.3"}
+remus-geometry = {path = "crates/geometry", version = "=2026.3.3"}
+remus-heal = {path = "crates/heal", version = "=2026.3.3"}
+remus-io = {path = "crates/io", version = "=2026.3.3"}
+remus-math = {path = "crates/math", version = "=2026.3.3"}
+remus-offset = {path = "crates/offset", version = "=2026.3.3"}
+remus-operations = {path = "crates/operations", version = "=2026.3.3"}
+remus-sketch = {path = "crates/sketch", version = "=2026.3.3"}
+remus-topology = {path = "crates/topology", version = "=2026.3.3"}
 
 [workspace.lints.rust]
 missing_docs = "warn"

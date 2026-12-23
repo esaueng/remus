@@ -1,3 +1,4 @@
+// Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Split common vertex — split vertices shared by non-adjacent edges.
 //!
 //! In a manifold solid, each vertex is typically connected to a modest

@@ -1451,6 +1451,12 @@ class RemusKernel {
     /**
      * Classify a point using robust dual-method (winding + ray casting).
      *
+     * Uses analytic ray casting within 0.2 of the mesh (twice its deflection)
+     * and whenever the mesh winding number is ambiguous. Within 2e-12 of
+     * the solid a ray can skip its first crossing. Use nearby trimmed
+     * analytic faces when their sides agree. Otherwise keep the winding
+     * decision. The boundary test uses the caller's tolerance.
+     *
      * Returns "inside", "outside", or "boundary".
      * @param {number} solid
      * @param {number} x
@@ -1479,6 +1485,10 @@ class RemusKernel {
     }
     /**
      * Classify a point relative to a solid using generalized winding numbers.
+     *
+     * Uses a mesh with deflection 0.1. Near curved walls the mesh can
+     * disagree with the solid. Use `classifyPoint` or `classifyPointRobust`
+     * for points close to the boundary.
      *
      * Returns "inside", "outside", or "boundary".
      * @param {number} solid
@@ -2131,6 +2141,49 @@ class RemusKernel {
         }
     }
     /**
+     * Delete `faces` of `solid` and close the gap from the faces around
+     * them, with face, edge and vertex history.
+     *
+     * `options_json` may be omitted, `null` or `{}` (no option is defined
+     * yet; unknown keys are refused). Returns JSON `{ solid, op, route,
+     * witness: { kind, reason? } }`, `route` one of `closure`,
+     * `blend_cluster`, `remove_blends`, `defeature`, and the witness kind
+     * `agreed`, `declined` or `not_run`. Refusals carry `kernelCode`
+     * `delete_faces:*` and roll back topology and journal. Batch
+     * arguments: `solid`, `faces`, optional `options` object.
+     *
+     * # Errors
+     *
+     * Throws `"<code>: <message>"` for malformed options, stale handles or
+     * a refused delete; the session is left as it was.
+     * @param {number} solid
+     * @param {Uint32Array} faces
+     * @param {string | null} [options_json]
+     * @returns {string}
+     */
+    deleteFaces(solid, faces, options_json) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const ptr0 = passArray32ToWasm0(faces, wasm.__wbindgen_malloc);
+            const len0 = WASM_VECTOR_LEN;
+            var ptr1 = isLikeNone(options_json) ? 0 : passStringToWasm0(options_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            var len1 = WASM_VECTOR_LEN;
+            const ret = wasm.remuskernel_deleteFaces(this.__wbg_ptr, solid, ptr0, len0, ptr1, len1);
+            var ptr3 = ret[0];
+            var len3 = ret[1];
+            if (ret[3]) {
+                ptr3 = 0; len3 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
      * Retire a solid handle and its unshared topology subtree.
      *
      * The handle becomes permanently invalid. This does not compact the
@@ -2535,6 +2588,47 @@ class RemusKernel {
         }
     }
     /**
+     * Edit the feature a face of `solid` belongs to, journaled.
+     *
+     * `spec_json` is `{ face, expect: { kind, parameters? }, edit }` with
+     * `edit` one of `{ kind: "delete" }`, `{ kind: "set_parameter",
+     * parameter, stage?, value }`, `{ kind: "move" | "copy", translation:
+     * [x, y, z] }` or `{ kind: "pattern", translations: [[x, y, z], ...] }`.
+     * `expect` is what `featureAt` returned as `expect`; a reading that no
+     * longer matches refuses (`feature:stale`). Returns JSON `{ solid, op,
+     * route, deleteRoute?, quality }`. Refusals carry `kernelCode`
+     * `feature:*` (or the route's own) and roll back topology and journal.
+     * Batch arguments: `solid`, `face`, `expect`, `edit`.
+     *
+     * # Errors
+     *
+     * Throws `"<code>: <message>"` for a malformed spec, stale handles or
+     * a refused edit; the session is left as it was.
+     * @param {number} solid
+     * @param {string} spec_json
+     * @returns {string}
+     */
+    editFeature(solid, spec_json) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(spec_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.remuskernel_editFeature(this.__wbg_ptr, solid, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
      * Evaluate a point on an edge curve at parameter `t`.
      *
      * Returns `[x, y, z]`.
@@ -2912,6 +3006,45 @@ class RemusKernel {
         var v1 = getArrayU32FromWasm0(ret[0], ret[1]).slice();
         wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
         return v1;
+    }
+    /**
+     * Read the feature `face` of `solid` belongs to (read-only).
+     *
+     * Returns JSON `{ kind, seed, faces, parameters, editableParameters,
+     * deletable, notDeletableReason?, quality, volume, detail, expect }`.
+     * `kind` is one of `fillet`, `chamfer`, `through_hole`, `blind_hole`,
+     * `counterbore`, `countersink`, `boss`, `pocket`, `through_slot`, `pad`
+     * or `faces`. Each parameter is `{ name, stage?, value, editable,
+     * reason? }`; `quality` is `{ kind: "exact" }` or `{ kind:
+     * "approximate", maxDeviation, tier, sources }`; `expect` is the
+     * expectation `editFeature` takes for this reading. Batch arguments:
+     * `solid`, `face`.
+     *
+     * # Errors
+     *
+     * Throws `"<code>: <message>"` for a stale handle, a face of another
+     * solid (`feature:foreign_face`) or a reading that fails.
+     * @param {number} solid
+     * @param {number} face
+     * @returns {string}
+     */
+    featureAt(solid, face) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.remuskernel_featureAt(this.__wbg_ptr, solid, face);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
     }
     /**
      * Fill a 4-sided boundary with a Coons patch surface.
@@ -6642,8 +6775,10 @@ class RemusKernel {
      * Move a supported face selection through exact neighbor re-limitation.
      *
      * The qualified domain includes coherent planar groups, holed planar
-     * supports with incident analytic fillet bands, and inward coaxial bore
-     * walls. Returns a new solid handle (`u32`).
+     * supports with incident analytic fillet bands, bore walls and full-turn
+     * boss walls (moved radially along their outward normal), and one planar
+     * face moved until it is flush with the face it reaches, which then
+     * become one. Returns a new solid handle (`u32`).
      *
      * # Errors
      *
@@ -6723,7 +6858,7 @@ class RemusKernel {
     /**
      * Move faces with construction history.
      *
-     * Planar re-limitation and coaxial bore moves include edge and vertex
+     * Planar re-limitation and coaxial bore and boss moves include edge and vertex
      * history. Blend moves retain copy-derived history or a complete, unique
      * boundary correspondence anchored on construction face identities.
      * Ambiguous reconstructed boundaries retain faces-only history.
@@ -7734,7 +7869,8 @@ class RemusKernel {
      * Viewed along `dir` (orthographic) through `origin`, with in-plane x-axis
      * `x_axis`. Returns a JSON string `{"visible": [[x,y,…]], "hidden": [[…]]}`
      * — flat 2D polylines in view coordinates. `hidden_lines = false` drops the
-     * hidden set. Occlusion is an exact point-in-solid test.
+     * hidden set. Visibility is sampled along the edges using solid and
+     * cylindrical-wall occlusion tests.
      *
      * # Errors
      *
@@ -8449,6 +8585,80 @@ class RemusKernel {
             return getStringFromWasm0(ptr1, len1);
         } finally {
             wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * `revolve` with options, as a JSON object; every key is optional and
+     * an unknown key or value is refused (an older kernel never ignores an
+     * option it cannot build):
+     *
+     * - `axisCorners`: what a turn of less than 360 degrees makes of a
+     *   profile corner on the axis. `"perRing"` (default) is what `revolve`
+     *   builds: one vertex per ring, joined by arcs of no length, with
+     *   bands of no area along a profile edge on the axis. `"shared"` keeps
+     *   each such corner one vertex, and each edge along the axis one edge
+     *   that the two end caps share. The solid is the same; its faces,
+     *   edges and vertices are not, so a caller that finds them again by
+     *   what they measure keeps one choice for the life of a feature. With
+     *   `"shared"` a conical wall whose profile edge starts on the axis also
+     *   faces out; `"perRing"` can leave it turned inside out, as `revolve`
+     *   does, and the solid then measures wrong.
+     *
+     * Returns a solid handle (`u32`).
+     *
+     * # Errors
+     *
+     * As `revolve`; an options text that is not a JSON object, or that gives
+     * a key twice. The message starts with the code `executeBatchV2` gives
+     * (its `kernelCode` where it has one), as `invalid_argument: `. The
+     * session is left unchanged.
+     * @param {number} face
+     * @param {number} ox
+     * @param {number} oy
+     * @param {number} oz
+     * @param {number} dx
+     * @param {number} dy
+     * @param {number} dz
+     * @param {number} angle_degrees
+     * @param {string} options
+     * @returns {number}
+     */
+    revolveWithOptions(face, ox, oy, oz, dx, dy, dz, angle_degrees, options) {
+        const ptr0 = passStringToWasm0(options, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.remuskernel_revolveWithOptions(this.__wbg_ptr, face, ox, oy, oz, dx, dy, dz, angle_degrees, ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0] >>> 0;
+    }
+    /**
+     * Rotate a solid (in place) by `degrees` about the line through
+     * `(pivotX, pivotY, pivotZ)` along `(axisX, axisY, axisZ)`, by the
+     * right-hand rule.
+     *
+     * The kernel builds the rotation, so it is exact: every analytic face
+     * keeps its exact carrier, and quarter turns about a coordinate axis are
+     * exact bit for bit. Prefer this to `transformSolid` with a hand-written
+     * matrix, whose rounded `cos`/`sin` reads as a slight stretch.
+     *
+     * # Errors
+     *
+     * Returns an error if the solid handle is invalid, the axis has zero
+     * length, or any value is not finite.
+     * @param {number} solid
+     * @param {number} axis_x
+     * @param {number} axis_y
+     * @param {number} axis_z
+     * @param {number} degrees
+     * @param {number} pivot_x
+     * @param {number} pivot_y
+     * @param {number} pivot_z
+     */
+    rotateSolid(solid, axis_x, axis_y, axis_z, degrees, pivot_x, pivot_y, pivot_z) {
+        const ret = wasm.remuskernel_rotateSolid(this.__wbg_ptr, solid, axis_x, axis_y, axis_z, degrees, pivot_x, pivot_y, pivot_z);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
         }
     }
     /**
@@ -9999,6 +10209,24 @@ class RemusKernel {
         }
     }
     /**
+     * Move a solid (in place) by `(dx, dy, dz)`.
+     *
+     * # Errors
+     *
+     * Returns an error if the solid handle is invalid or an offset is not
+     * finite.
+     * @param {number} solid
+     * @param {number} dx
+     * @param {number} dy
+     * @param {number} dz
+     */
+    translateSolid(solid, dx, dy, dz) {
+        const ret = wasm.remuskernel_translateSolid(this.__wbg_ptr, solid, dx, dy, dz);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
      * Trim one planar sheet by one oriented side of another planar sheet.
      * @param {number} target
      * @param {number} tool
@@ -10565,7 +10793,7 @@ function __wbg_get_imports() {
             const ret = arg0.done;
             return ret;
         },
-        __wbg_error_ac6390e62825f31f: function(arg0, arg1) {
+        __wbg_error_e58a1114fe5f7249: function(arg0, arg1) {
             console.error(getStringFromWasm0(arg0, arg1));
         },
         __wbg_exports_085d8a69333b42bc: function(arg0) {
@@ -10642,7 +10870,7 @@ function __wbg_get_imports() {
             const ret = arg0.length;
             return ret;
         },
-        __wbg_log_6463524615db3825: function(arg0, arg1) {
+        __wbg_log_482a53cea37e44a2: function(arg0, arg1) {
             console.log(getStringFromWasm0(arg0, arg1));
         },
         __wbg_new_32b398fb48b6d94a: function() {
@@ -10681,7 +10909,7 @@ function __wbg_get_imports() {
             const ret = arg0.next();
             return ret;
         }, arguments); },
-        __wbg_now_aca6ff702e646588: function() {
+        __wbg_now_35e0d8beb10b756a: function() {
             const ret = performance.now();
             return ret;
         },
@@ -10709,7 +10937,7 @@ function __wbg_get_imports() {
             const ret = arg0.value;
             return ret;
         },
-        __wbg_warn_a9bcbd08dd94fe5c: function(arg0, arg1) {
+        __wbg_warn_8c0963e34af9f6ad: function(arg0, arg1) {
             console.warn(getStringFromWasm0(arg0, arg1));
         },
         __wbindgen_cast_0000000000000001: function(arg0) {

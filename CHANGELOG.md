@@ -1,10 +1,394 @@
 # Changelog
 
-Remus numbering starts at `2026.1.0`. Earlier `2.130.x` entries below are
-historical predecessor-line records, retained for provenance. The
+Remus numbering starts at `2026.1.0`. Entries numbered below it (the
+`2.130.x`, `3.0.x` and earlier `2.x` series) are historical records from the
+predecessor line, kept for provenance. They do not describe code in this
+repository. The
 [versioning policy](docs/VERSIONING.md) defines future Remus numbers.
 
 ## Unreleased
+
+* **One corner on the axis for partial revolves, on request.** A revolve of
+  less than a full turn whose profile meets the axis gives every ring of the
+  sweep its own copy of a corner on the axis, joined by arcs of no length.
+  `revolve_with_options` with `AxisCorners::Shared` (WASM and batch:
+  `revolveWithOptions` with `{"axisCorners": "shared"}`) keeps each such
+  corner one vertex and each edge along the axis one edge. The solid is the
+  same and cuts and fuses more reliably, but its faces, edges and vertices
+  differ, so every existing entry point keeps the old layout. An
+  application that finds faces again by their vertices asks for the new one
+  on new features only.
+
+  In the new layout a conical wall whose profile edge starts on the axis
+  faces out. The old layout can still leave it turned inside out, as every
+  release has. Such a body measures wrong: its mass by up to a third, and its
+  volume by many times if it lies far from the origin for its size. Turning
+  the wall reorders its vertices, which saved references depend on.
+
+  In both layouts the boolean engine reads the wedge a pointed cone sector
+  leaves out from the turns of its rim's edges, no longer from samples along
+  them. The wedge between the two sides of any other cone wall, a frustum's
+  too, comes from those sides. A tool in a wedge narrower than a quarter of
+  the longest rim arc could come back whole from an intersection, and some
+  tools in the wall were refused or cut wrongly.
+
+* **Spherical pockets.** A tilted cut can leave a complete circular hole
+  inside a spherical face bounded by two arcs. Area, volume and mass
+  properties now include the inner rim when its entire cap is strictly
+  inside both sides. A narrow opening could previously disappear from
+  the numerical integration, or the volume query could refuse the solid.
+  Before accepting that new volume, the kernel also checks that every
+  edge of each shell is matched, and checks the shell's boundary and
+  integral. A failed check leaves the volume unsupported.
+  When a cut meets three sides at a corner, the kernel measures the
+  spherical triangle directly. If a sphere seam divides it, the same
+  rule handles a four-arc patch after checking the opposite sides
+  stay apart.
+
+* **Behavior change for boundary normals (`solid_boundary_normals`,
+  `nearest_boundary_curvatures`).** A point within the linear tolerance
+  (1e-7) of a sharp edge, or within the edge's tolerance where that is
+  larger, now reads as a crease (`None`). Earlier versions read a
+  crease only where the two faces' nearest points coincided to arithmetic
+  rounding, so a point a few units in the last place off a corner (as a
+  caller sampling its own copy of the profile lands) read as whichever face
+  was nearer, and a point equally near both faces of the edge refused the
+  whole batch. The band is a length and reads alike wherever the part lies;
+  along an edge it is the edge's effective tolerance (RFC 0004: its own
+  stored tolerance, or for an edge that stores none, its larger vertex
+  tolerance, as sewing records closed gaps).
+  Points farther than it from every sharp edge keep their face's normal,
+  and an edge between tangent faces is never a crease. A point in the band
+  of a sharp edge whose distance cannot be bounded either way refuses with
+  a `crease band` error rather than guess.
+
+* **Behavior change for sequential fillets (#2831).** When a new fillet's
+  tangent chain runs over the end of an earlier, smaller round onto another
+  edge, that edge now takes the new fillet's radius. A box rounded along
+  its top front edge and then along the top right edge at a larger radius
+  rounds the front-right upright at the larger radius, as it already did
+  when the earlier round was built in (an extruded rounded outline).
+  Earlier versions rebuilt such an edge at the earlier round's radius, so
+  the same body rounded differently depending on how its first round was
+  made. The earlier round itself keeps its radius.
+
+* **Placing solids without matrices.** New `rotate` and `translate` batch
+  ops (direct: `rotateSolid`, `translateSolid`; Rust: `Model::rotate`,
+  `Model::translate`) build the placement matrix in the kernel, so a
+  rotation is exact and every analytic face keeps its exact carrier. A
+  hand-written rotation matrix with `cos`/`sin` rounded to a few digits is
+  a slight stretch, and moving a filleted box with one was refused; such a
+  `transform` refusal now ends with a hint naming `rotate`, also in
+  `details.hint`. [Using Remus from an AI agent](docs/ai-agents.md) lists
+  the operations and rules to give a model.
+
+* **Boolean results on smooth lofts and split planes.** A box cutting a
+  circular loft could leave a straight chord across its side. A cut could
+  also split the box face and silently leave the whole box intact. The
+  exact path now checks trims on periodic spline walls and looks for
+  retained tool material when a cut adds faces that appear to reuse the
+  blank's surfaces. The check follows the size of the overlap, even
+  for a small tool on a large blank. It checks separate tool components
+  against the whole result, so a remote bore cannot hide a missed cut.
+  A ring tool is checked along its whole tube. The cut refuses a result
+  whose own faces pass through the tube with material beside them, even
+  when other arcs of the ring were removed or other features disappear.
+  Shallow cuts
+  also check the part of the tube just inside a stock plane, even if
+  some faces from the ring survive. An approximate
+  ring cut must also pass solid validation after the final winding
+  correction. Sampling can miss defects between probes. The operation refuses
+  an exact result when a plane loses a spline section and assembly
+  discards an open shell fragment. The selected fallback policy still
+  applies.
+
+* **Box and sphere cuts (#2305).** When a sphere cuts through the sides
+  of a box just below its top, the exact cut now keeps the four small
+  corner pieces as separate solids alongside the lower piece. Earlier
+  versions could omit those corners or refuse the cut. Point classification
+  on reversed spherical patches now agrees with the shell orientation.
+
+* **Editing rounded bosses.** Resizing a cylindrical boss after moving a
+  neighbouring face now keeps both seam curves axial. Moving a shoulder
+  after a boss resize updates the trims of stretched lines on stationary
+  faces, including when the move reaches a rounded cap. Both edits could
+  previously fail validation during history replay.
+
+* Native intersections now recognize an empty result when a planar solid
+  supports a complete pointed cone along a generator. A rotated pair could
+  previously fail shell assembly. The check uses the apex, the entire base
+  disk and all vertices of the planar solid, subject to the existing
+  rounding limits. Region and history calls report `EmptyResult` for this
+  contact without recording an operation. Several faces can be parallel
+  to generators of the same cone. The check continues past faces that
+  do not support it. When a whole generator could lie within the contact
+  margin of a world-aligned box face, the box test alone now requires
+  a strict gap. Another coordinate plane can independently establish
+  support at the rim or apex. Comparing the rim with the plane accounts
+  for rounding when storing the centre along the plane normal. A composed
+  placement can also round the apex and face to adjacent coordinates.
+  The check requires the disk to confirm that reading. An intentional
+  one-step offset that produces the same stored geometry also reads as
+  contact. At a corner on the supporting plane, errors within that plane
+  do not count as motion along its normal. A sideways translation can
+  no longer hide a locally resolved penetration in that band after an
+  empty face selection. A triangulated planar side can also establish
+  contact when its triangles are exactly coplanar and all independent
+  corner intersections are bounded. A closed polygonal shell with a
+  level cap at each vertex can establish support even with sloping
+  side facets or a step away from the contact. A shallow ridge or
+  step that prevents convex classification no longer restores the box
+  contact margin. A slightly tilted step can also establish support
+  when its complete boundary clears the cone within local rounding
+  and the general carrier check agrees. At a level face, an inward
+  offset within the existing arithmetic allowance (eight times machine
+  epsilon times the slant length at the tip) can read as contact.
+  If the centre has coarser spacing than the plane and the disk
+  falls below an already lowered apex,
+  nominal contact can still be refused.
+  The exact engine may still refuse to build a thin wedge or to certify
+  contact when placement prevents the cone from being classified.
+
+* **Exact sweeps (#2033).** `volume()` now reads a disc or tube swept
+  round a whole circle, and a hollow section swept round an arc, at its
+  exact volume. It used to read 0 or close to it. A closed sweep of a
+  holed profile now keeps each hole as a cavity, an inner shell of the
+  solid, so STEP writes it as `BREP_WITH_VOIDS`. Code that reads only a
+  solid's outer shell no longer sees the bore walls. Path edges now join
+  within 10 linear tolerances plus an allowance for placement rounding
+  that grows with each coordinate's magnitude (16 × `f64::EPSILON` ×
+  |coordinate|, per coordinate), so the join distance is the same along
+  every axis only near the origin. Gaps that used to be bridged far from
+  the origin now stay open or are refused, so close them when you mean
+  to. A closed path whose edges run past each other at a joint, even
+  within the join distance, is refused, and so is an open path that
+  turns past a whole turn about one axis, however its arcs are cut. Arcs
+  are read on their curves between their trims, so a vertex a little off
+  its arc no longer changes the sweep. A straight run must cross the
+  profile's plane both as a motion and where its two sections are
+  placed; a run along a tilted profile's plane far from the origin is
+  refused. Round corners can now use up the straight between two rounds
+  exactly, and a short straight they leave is kept wherever the path
+  lies, for a profile square to it or tilted. Its display mesh is now
+  closed and manifold: the two rims of a short straight no longer take
+  each other's samples (a circle's sample is left out of a parallel
+  circle's chain only when it lies off that circle past every tolerance
+  stated there, so a vertex pinned onto it within any of its circles'
+  tolerances still joins it), and a ruled band narrower than 1e-5 (an
+  ellipse or spline edge along a short straight) is meshed as one strip
+  between its rims, with every boundary sample, however the rims are
+  sampled and wherever the trim lies on the band. The strip is used only
+  when both rims run one way along the band, every triangle faces within
+  60° of the band's normal at the triangle, and its measured distance from
+  the band, rim chords included, is within the deflection; any other face
+  keeps its usual mesh. Far
+  from the origin,
+  `solid_volume` can read a tilted profile's fitted faces about 3.5e-4
+  low; `mass_properties` reads the tested bodies to within 3e-9 of their
+  closed form (1e-8 for an ellipse along a run of 1e-6 or less).
+* **STEP keeps boss-corner records.** STEP export now writes the
+  generating record of an equal-radius boss corner's smooth carrier as a
+  Remus property of its `B_SPLINE_SURFACE` (a shape aspect and a property
+  definition, all within the declared AP203 schema; see the STEP
+  conformance page), and
+  STEP import attaches it again when it still regenerates the imported
+  net. Cap edits through the corner of a part read back from a Remus STEP
+  file no longer refuse with `UnrecordedCorner`. A record that does not
+  verify is not written, and an edited, mismatched or malformed one is
+  ignored on read. Files without the property import as before, and other
+  readers ignore it. The structure and assembly readers skip a record's
+  surface link whose assignment metadata cleanup removed, instead of
+  failing; any other link whose definition is missing still refuses.
+
+## 2026.3.3 (release candidate)
+
+* **Rim fillets (#2129).** A fillet that reaches a cross-hole or
+  another boundary on the boss wall now fails before changing the
+  model. Earlier builds could return an open mesh and lose the hole.
+  Reduce the radius below the available clearance or move the hole.
+* **Oblique circular extrusions (#2400).** Sweeping a circle at an
+  angle now produces an exact ruled B-spline wall. Axial sweeps still
+  produce cylinders. If an edit selects the side by its cylinder type,
+  update the selector to accept the ruled wall and verify saved face
+  references after replay.
+* **Boss edits (#2410).** A fillet beside a smooth boss corner can be
+  resized again when its generating record matches both the stored
+  corner surface and the rolling-ball radius. Keep the record when
+  saving the model.
+* **Session snapshots.** Upgrading from an earlier rehearsal or Git
+  build, including 2026.3.2, changes the WASM build identity. On
+  `build_mismatch`, rebuild from modeling history and save a fresh
+  snapshot. Review the STEP and saved-face migration notes below too.
+
+## 2026.3.1 (rehearsal)
+
+* **STEP and arena documents (#2025).** The writer now refuses an edge
+  or vertex tolerance outside the reader's existing range. A STEP import
+  that needs more than the arena limit now reports the offending entity
+  and limit at import time. Previously it could return bytes that failed
+  on load or export. Correct the source geometry or work with the native
+  STEP reader if you need its wider file-specific uncertainty. The writer
+  never clamps a tolerance.
+* **Upgrading from 2026.2.x.** The migration notes below still apply.
+  Smooth boss corners can change the measured perimeter of a cylinder
+  by enough to change a saved face fingerprint. Check rebuilt edits
+  against the original model before exporting it.
+
+## 2026.3.0 (rehearsal)
+
+This rehearsal superseded the 2026.2.15 rehearsal. It covered all 15 Rust
+crates and both npm packages at the same version. Registry publication is
+pending. The cross-drill and STEP migration notes under 2026.2.15 still apply.
+
+### Migration from 2026.2.x
+
+* **Boss fillets (#2361).** Equal-radius boss corners now use a smooth,
+  tangent-continuous surface. The fit remains approximate. Add a case for
+  `BlendError::UnrecordedCorner` to exhaustive Rust matches. Rebuilding a
+  cap can return this error if the fitted corner's generating record is
+  missing or no longer matches. Preserve the optional `generator` array
+  on NURBS face surfaces in arena JSON if you need to edit the cap later.
+  STEP preserves the fitted surface but drops this record.
+* **Session snapshots (#2361).** Writers now emit format 2. Upgrade readers
+  before sharing new snapshots. The Rust decoder accepts formats 1 and 2
+  with a matching build identity. The WASM kernel rejects snapshots from
+  earlier builds with `build_mismatch`. Rebuild those sessions from
+  modeling history.
+* **Rust distance queries (#2389).** A point directly above the center of
+  a planar face bounded by a complete ellipse can now return its distance
+  to the face. Callers that used `DistanceFailed` to select a fallback
+  should use the returned distance on success.
+
+### Other fixes
+
+* **Exact cuts.** Subtracting a concentric sphere from a torus can leave
+  a band that crosses the angular seam. The kernel now follows the band
+  across that seam and keeps the outer material. It measures shell
+  orientation near the boundary so a small cavity far from the torus axis
+  stays a cavity (#2399).
+* **Display meshes.** A thin sliver between two nearly tangent cylindrical
+  walls no longer joins the walls along a shared interior chord (#2391).
+* **Mesh fallback.** A shallow drill breakthrough in a flat floor or
+  ceiling now opens a slot across seam placements. This result remains
+  approximate (#2392).
+* **Projections.** Hidden-line views now account for cylindrical walls
+  obscuring a bore rim or part of an edge behind a boss (#2389).
+
+## 2026.2.15 (rehearsal)
+
+This rehearsal covered all 15 Rust crates and both npm packages at
+2026.2.15. It superseded the 2026.2.2 rehearsal and the Git package
+refreshes through 2026.2.14.
+
+### Changes since the 2026.2.2 rehearsal
+
+* **Solids and measurement.** Cuts retain cylinder sections on both walls
+  through a third cut (#2341). Hollow solids and blind pockets have more
+  reliable volume and orientation results (#2349). Periodic trims and split
+  wall rulings are counted once (#2378).
+* **Modeling.** Inward offsets that collapse the solid are refused (#2348).
+  Fillets can end at a boss wall (#2354, #2355). Refused stepped fillets
+  roll back their edits (#2388).
+* **Behavior change for cross-drilled holes (#2375).** A cut that pinches
+  the solid at an internal cylinder tangency is now refused. For example,
+  a radius-7 drill through a perpendicular radius-10 bar with the axes
+  3 units apart returns `ExactOnlyUnattainable` in exact mode and
+  `NonManifoldResult` with fallback enabled. When replaying such a model,
+  adjust the offset to leave clearance or cut through the wall. A rim
+  vertex that meets the face outline without pinching the solid remains
+  supported.
+* **STEP.** The reader rejects closed shells that share an edge across too
+  many faces (#2379). Check non-manifold input if a previously accepted
+  file now fails this check.
+
+* **math:** Sphere–torus booleans at small scale find every section loop
+  (B38). The general analytic marcher sized its step, seed-merge radius and
+  fit residual for unit geometry. At 1e-3 the merge radius outgrew a radius
+  8e-3 sphere, so of the two loops where a torus tube pierces it only one
+  was marched: the fuse and sphere − torus cut came back Exact with a
+  same-sense edge and the torus kept whole, and a sibling pair's intersect
+  and cut came back invalid. The fit residual also sat outside the
+  holed-hemisphere mesher's radius-relative tolerance below scale 2e-3, and
+  the mesh opened. All three now follow the smaller carrier's physical size
+  below 0.25 across (a narrow band of a large carrier is not small); larger
+  carriers keep their old values, and the fit residual never drops under
+  what the intersection corrector delivers or the coordinates' rounding
+  allows, nor rises over its old 1e-9. Seeds now merge only within one
+  march step where both carriers' normals and the section's direction
+  agree (or where both are tangent points), at no extra corrections, and a marched loop claims only the seeds
+  on its fitted curve, so two loops closer than
+  the old ten-step radius, or than one step (a cylinder through a torus
+  tube cuts it in two loops one tube diameter apart), both march; such
+  pairs had lost a loop at every scale. A trace now closes on the step that
+  returns to its seed the way it left it, not within five steps of it, which
+  closed loops round a 0.1 torus tube halfway round, and loops round a
+  1e-4 tube without going round it. A
+  step that turns the section's oriented tangent by over 45 degrees is
+  retried at half length, so a trace no longer slides onto a neighbouring
+  loop whose facing arc runs the other way; so is a step that corrects back
+  behind where it started, which doubled a trace back over its first arm
+  round a tube far thinner than the step and marched that loop twice. At 1e-3, 22 of the
+  24 seed matrix cells build and mesh as at unit scale; the rest refuse,
+  typed. Stale ignores on four sphere–box, sphere–cone and sphere–torus
+  regressions that already pass are lifted.
+* **math:** Tilted sphere × cylinder booleans are exact again (#2374).
+  Since the B38 change above, a marched loop closes on the step that passes
+  its seed, and that step can stop any fraction of a step short of it. Round
+  a tilted radius 7 cylinder through a radius 73.5 sphere it stopped 9.3e-5
+  short after steps of 0.5, and the fit, which only splits spans, could not
+  qualify the sliver span left at the seed: fuse, cut and intersect were
+  refused with `exact_only_unattainable`. A last sample within half its
+  step of the seed is now dropped, so the loop closes on a span of one to
+  one and a half steps.
+
+### Included from the 2026.2.2 candidate
+
+* Cross-drilled rims round on the material side (#2332). Volume calculations
+  retain small features on long planar prisms (#2331).
+* Git packages omit the workspace README so consumers can verify the
+  installed files against each manifest (#2334). Rust crates retain it.
+* The kernel build identity changes. Rebuild cached sessions from their
+  modeling history when an older snapshot reports `build_mismatch`. See
+  [kernel snapshots](docs/kernel-snapshots.md).
+
+* **Breaking Cargo manifest change.** The facade package is `remus-kernel`.
+  Keep the dependency key `remus` and add `package = "remus-kernel"` to
+  existing Git dependencies. Use `cargo test -p remus-kernel`. Rust imports
+  stay `use remus::...`.
+* The registry release pairs `@esaueng/remus` with `@esaueng/remus-io` at the
+  same version. Existing Git consumers keep their package names. The local
+  `wasm-publish` command now requires `--dry-run`. Only the manually approved
+  registry workflow publishes.
+
+* **algo:** A sealed torus cavity survives a boolean that leaves it whole
+  (#2304). A clip, boss or pocket beside a ring-shaped void used to return a
+  valid one-shell body with the void filled in (395 mm³ of material for an
+  R5 × r2 ring), and a through hole beside it refused. The whole torus is one
+  face bounded by two zero-length seam lines at one vertex, which shell
+  assembly read as a sliver and dropped. It is now kept out of the edge
+  cleaning passes, filed as its own shell, read as a cavity or a lump from
+  its face's sense, and bounded by its carrier. The ray-cast classifier read
+  the same face as a flat polygon no ray crosses, so a point in the tube
+  read as material: a clip at the ring's mid-plane kept the section face
+  across the tube and dropped the opened half torus. It now reads it as the
+  whole torus. A whole torus that section arcs cross but the face splitter
+  cannot cut now refuses instead of being kept whole and classified out.
+  A cavity now goes to the innermost region whose outer shell contains it,
+  read by the point classifier (nesting too, never by box size), not to the
+  smallest region whose bounding box holds it:
+  a region boolean fusing a bar that holds a cavity with a washer around it
+  gave the washer the cavity and returned the bar solid (this predates the
+  torus fix). A whole torus is bounded by its exact extent rather than its
+  carrier's looser box, read from its ring plane's axes so a tilt below the
+  axis's rounding is kept, and a lone whole ring torus (two distinct seams,
+  major radius over minor) passes the boolean result's face-count floor (a
+  ring intersected with a box about it is the ring).
+
+* **operations:** Moving a block face or resizing its corner boss can now
+  rebuild two chains of small fillets wrapping opposite ends of a larger
+  round. If the combined stage fails at a two-stripe corner, the kernel
+  tries the chain connected to the seam first, followed by the other
+  edges, preserving each radius and the usual solid and mesh checks.
 
 ### Blend removal: bands ending on a NURBS face
 * **operations:** `resize_blend` (and the band removals of the blend-aware
@@ -186,10 +570,28 @@ historical predecessor-line records, retained for provenance. The
   it). The band now stores the fillet cylinder of two planes along their
   common edge and the torus round a cylinder square to a plane along their
   circle as exact faces anywhere along the march, and only the climb onto
-  the seam band is walked; both edits take their exact routes. A band
-  whose only exact run starts the march builds as before, and so does the
-  report's equal-radius control (R2 made later), which another engine
-  builds. A band wrapping a round barely larger than itself, whose runs
+  the seam band is walked; both edits take their exact routes. Each walked
+  piece now leaves the exact run it meets along that run's tangent, so the
+  smooth-edge (G1) query takes the join for smooth instead of offering it
+  as an edge to fillet; linear between stations, it had left along the
+  chord to its next station, creased 0.0015-0.0036 degrees on the report's
+  part against the query's 0.0008 (and up to 0.6 degrees on the old
+  start-only builder). That tangent column is kept only where the band
+  built with it is certified: each contact trim still runs on along the
+  run and crosses no other segment of itself (decided in exact arithmetic
+  where rounding cannot decide it, so two nearly parallel segments that
+  cross are not read as apart), the carried contacts and the new trim
+  segments lie on the faces they actually trim (the next face at a
+  handover; on a torus against a bound below the chord's own deviation,
+  not above it), and the G1 query's own test passes at the shared circle,
+  with a direct normal check between its samples, and again on the circle
+  edge as assembled, whose ends may be boundary vertices a short way off
+  the contacts. Where any of those fails, that join keeps its chord, the
+  crease it had before, so the join is G1 only where certified. A band
+  whose only exact run starts the march keeps the same pieces as before,
+  and the report's equal-radius control (R2 made later), which another
+  engine builds, is unchanged. A band wrapping a round barely larger than
+  itself, whose runs
   would leave a piece shorter than a twentieth of the band's size along
   either contact, is also built as before from the march as walked: such a
   sliver's contact edges and section arcs left the mesh open.
@@ -320,9 +722,9 @@ historical predecessor-line records, retained for provenance. The
   a bore drilled exactly tangent to a blank's outer side (the tangent-boss
   Cut cell of `regress_boss_crossing_a_wall.rs`, d/r = 0), which used to
   return that body as exact; a bore any distance inside the side, down to
-  1e-7, and the tangent fuse are unchanged. A hole that touches a wall or a
-  fillet's spring line at one point is a solid and now builds exact in both
-  orientations: a rim whose own vertex is the touch point joins its face's
+  1e-7, and the tangent fuse are unchanged. A hole whose rim vertex meets
+  a wall or a fillet's spring line without pinching the solid builds
+  exactly in both orientations. The rim joins its face's
   outline instead of becoming a hole wire that shares a vertex with it.
   Holes crossing an R4 fillet band build exact at every position but the
   wall tangency (x = 33, 34, 35 and 39 were refused): a section piece
