@@ -6,6 +6,7 @@ use remus_math::compact_sort::CompactSort;
 use remus_math::det_hash::{DetHashMap as HashMap, DetHashSet as HashSet};
 
 use remus_blend::BlendFaceOrigins;
+use remus_blend::end_walls::{EndLeg, wall_cuts_flat_end};
 use remus_math::nurbs::fitting::interpolate_with_params;
 use remus_math::nurbs::surface::NurbsSurface;
 use remus_math::surfaces::CylindricalSurface;
@@ -20,7 +21,7 @@ use remus_topology::vertex::VertexId;
 use crate::boolean::FaceSpec;
 use crate::dot_normal_point;
 
-use super::geometry::{edge_v_samples, normal_at, sample_edge_point, sample_edge_tangent};
+use super::geometry::{edge_v_samples, sample_edge_point, sample_edge_tangent};
 use super::helpers::{FacePolygon, extract_inner_wire_positions};
 use crate::tessellate::surface_normal::face_surface_normal_at;
 
@@ -4353,20 +4354,33 @@ pub fn fillet_rolling_ball_with_origins(
                         if edge.start() == vid { 0.0 } else { 1.0 },
                     )
                     .normalize()?;
+                    // Beside the arc each support leaves the corner along one
+                    // more edge, which the facet's leg to its contact follows.
+                    let leg = |support: FaceId, contact: Point3| {
+                        let face = topo.face(support)?;
+                        let mut at_corner = Vec::new();
+                        for &wire in std::iter::once(&face.outer_wire()).chain(face.inner_wires()) {
+                            for oe in topo.wire(wire)?.edges() {
+                                let e = topo.edge(oe.edge())?;
+                                if oe.edge() != edge_id && (e.start() == vid || e.end() == vid) {
+                                    at_corner.push(oe.edge());
+                                }
+                            }
+                        }
+                        let along_edge = match at_corner[..] {
+                            [only] => Some(only),
+                            _ => None,
+                        };
+                        Ok::<_, crate::OperationsError>(EndLeg::straight(
+                            topo, along_edge, vid, contact,
+                        )?)
+                    };
+                    let legs = [leg(fa, ca)?, leg(fb, cb)?];
                     for &across in vertex_faces.get(&vi).into_iter().flatten() {
                         if across == fa || across == fb {
                             continue;
                         }
-                        let surface = topo.face(across)?.surface();
-                        let reads = [c, ca, cb].map(|p| Some((p, normal_at(surface, p)?)));
-                        let [Some((_, (normal, _))), Some(a), Some(b)] = reads else {
-                            continue;
-                        };
-                        let cut = normal.dot(along).abs() > 1e-6;
-                        let held = [a, b]
-                            .iter()
-                            .all(|&(p, (_, foot))| (p - foot).length() <= tol.linear);
-                        if cut && !held {
+                        if wall_cuts_flat_end(topo, across, vid, along, &legs)? {
                             return Err(crate::OperationsError::Unsupported {
                                 operation: "fillet",
                                 reason: format!(

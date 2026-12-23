@@ -31,6 +31,7 @@ use crate::builder_utils::{
 };
 use crate::closed_walk::cross_drill::EndPolicy;
 use crate::corner;
+use crate::end_walls::{self, EndLeg};
 use crate::g1_chain;
 use crate::radius_law::RadiusLaw;
 use crate::spine::Spine;
@@ -1097,7 +1098,7 @@ pub(crate) fn stitch_end(
     // neighbours run on along the spine or a wall stands in that plane. A
     // wall across the spine at any other angle cuts the blend itself; the
     // patch would stop it square, short of that wall or past it.
-    if let Some(face) = wall_across_end(topo, edit, v_id, [c1, c2], cap_normal)? {
+    if let Some(face) = wall_across_end(topo, edit, v_id, [sub1, sub2], cap_normal)? {
         return Err(BlendError::TrimmingFailure { face });
     }
 
@@ -1151,21 +1152,22 @@ pub(crate) fn stitch_end(
     Ok(Some(topo.add_face(face)))
 }
 
-/// A face of the body at vertex `v_id` that crosses the direction `along`
-/// there and does not hold both ends of the blend's end arc. A flat wall
-/// square to `along` holds them: a walk may stop a few tolerances short of
-/// it, which the patch closes.
+/// A face of the body at vertex `v_id` that cuts the blend whose flat end
+/// patch has the legs `legs` there ([`end_walls`]). A flat wall square to
+/// `along` never does: a walk may stop a few tolerances short of it, which
+/// the patch closes.
 fn wall_across_end(
     topo: &Topology,
     edit: &BodyEdit<'_>,
     v_id: VertexId,
-    ends: [VertexId; 2],
+    legs: [EdgeId; 2],
     along: Vec3,
 ) -> Result<Option<FaceId>, BlendError> {
     let along = along.normalize()?;
-    let corner = topo.vertex(v_id)?.point();
-    let ends = [topo.vertex(ends[0])?.point(), topo.vertex(ends[1])?.point()];
-    let linear = remus_math::tolerance::Tolerance::new().linear;
+    let legs = [
+        EndLeg::on_edge(topo, legs[0], v_id)?,
+        EndLeg::on_edge(topo, legs[1], v_id)?,
+    ];
     for id in edit.body_faces(topo) {
         let face = topo.face(id)?;
         let mut at_corner = false;
@@ -1178,27 +1180,12 @@ fn wall_across_end(
         if !at_corner {
             continue;
         }
-        let surface = face.surface();
-        let (normal, off): (Vec3, [f64; 2]) = if let FaceSurface::Plane { normal, .. } = surface {
-            let normal = normal.normalize()?;
-            if normal.cross(along).length() <= 1e-6 {
-                // The patch stands in this plane, as near as the walk came.
-                continue;
-            }
-            (normal, ends.map(|p| normal.dot(p - corner).abs()))
-        } else {
-            let foot = |p| {
-                let (u, v) = surface.project_point(p)?;
-                Some((surface.normal(u, v), (surface.evaluate(u, v)? - p).length()))
-            };
-            let (Some((normal, _)), Some((_, a)), Some((_, b))) =
-                (foot(corner), foot(ends[0]), foot(ends[1]))
-            else {
-                continue;
-            };
-            (normal.normalize()?, [a, b])
-        };
-        if normal.dot(along).abs() > 1e-6 && off.iter().any(|&off| off > linear) {
+        if let FaceSurface::Plane { normal, .. } = face.surface()
+            && normal.normalize()?.cross(along).length() <= 1e-6
+        {
+            continue;
+        }
+        if end_walls::wall_cuts_flat_end(topo, id, v_id, along, &legs)? {
             return Ok(Some(id));
         }
     }
