@@ -585,7 +585,7 @@ pub fn face_content_words(topo: &Topology, face_id: FaceId, asked: &[FaceId]) ->
 /// It is read off the shells that hold the face, so it is no part of the face's
 /// own content, and both its mesh and its ray crossings depend on it. `None`
 /// when an entity is missing.
-pub fn sphere_side(topo: &Topology, face_id: FaceId, asked: &[FaceId]) -> Option<u64> {
+fn sphere_side(topo: &Topology, face_id: FaceId, asked: &[FaceId]) -> Option<u64> {
     if !matches!(topo.face(face_id).ok()?.surface(), FaceSurface::Sphere(_)) {
         return Some(0);
     }

@@ -1648,7 +1648,7 @@ pub use torus_discs::contact as torus_trim_contact;
 /// Unknown/overflowed arithmetic never decides a containment sign.
 mod sphere_arcs;
 mod sphere_stereo;
-pub use sphere_arcs::{shell_winds_left, shell_winds_left_in, sphere_sides_are_told_within};
+pub use sphere_arcs::{shell_winds_left, shell_winds_left_in};
 
 mod spherical_trim_math {
     use super::{Point3, Vec3};
@@ -2857,9 +2857,9 @@ pub fn count_face_ray_crossings(
 }
 
 /// Count a face's crossings with optional prepared trim data and cache, for
-/// the body with the faces `asked`: they decide which side of its loops a face
-/// lies on that other bodies hold too ([`shell_winds_left_in`]). A cache serves
-/// queries for one body only.
+/// the body with the faces `asked`: they alone tell which side of its loops a
+/// sphere face lies on ([`shell_winds_left_in`]). A cache serves queries for one
+/// body only.
 ///
 /// # Errors
 ///
@@ -3689,8 +3689,8 @@ pub fn surface_point_in_face(
 
 /// [`surface_point_in_face`] on a face of the body with the faces `asked`.
 ///
-/// They decide which side of its loops the face lies on where another body
-/// holds it too and tells the other side ([`shell_winds_left_in`]).
+/// They alone tell which side of its loops a sphere face lies on, whatever
+/// other bodies hold it ([`shell_winds_left_in`]).
 ///
 /// # Errors
 ///

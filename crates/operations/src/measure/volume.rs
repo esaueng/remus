@@ -4351,8 +4351,8 @@ fn volume_from_per_face_tessellation(
     let faces = remus_topology::explorer::solid_faces(topo, solid)?;
 
     let mut meshes = Vec::with_capacity(faces.len());
-    for fid in faces {
-        let mesh = tessellate::tessellate(topo, fid, deflection)?;
+    for &fid in &faces {
+        let mesh = tessellate::tessellate_face_of(topo, &faces, fid, deflection)?;
         let idx = &mesh.indices;
         vol_trace(|| format!("per-face face {} tris={}", fid.index(), idx.len() / 3));
         meshes.push(mesh);
@@ -6436,7 +6436,7 @@ pub fn volume_from_direct_face_tessellation(
         .unwrap_or(Point3::new(0.0, 0.0, 0.0));
 
     let mut total: f64 = 0.0;
-    for fid in faces {
+    for &fid in &faces {
         let face = topo.face(fid)?;
 
         // Exact analytic volume for UNHOLED analytic faces only. A holed
@@ -6482,7 +6482,7 @@ pub fn volume_from_direct_face_tessellation(
             | FaceSurface::Sphere(_) => {}
         }
 
-        let mesh = tessellate::tessellate(topo, fid, deflection)?;
+        let mesh = tessellate::tessellate_face_of(topo, &faces, fid, deflection)?;
         for t in mesh.indices.chunks_exact(3) {
             let [p0, p1, p2] = [t[0], t[1], t[2]].map(|i| mesh.positions[i as usize]);
             total += six_tetra_volume(global, p0, p1, p2);

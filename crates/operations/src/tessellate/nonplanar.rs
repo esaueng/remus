@@ -8724,7 +8724,7 @@ pub(super) fn tessellate_trimmed_sphere_uvs(
     angular_tol: f64,
     try_cdt: bool,
     allow_analytic_hemisphere: bool,
-    allow_region: bool,
+    region_of: Option<&[FaceId]>,
 ) -> Option<super::TriangleMeshUV> {
     let empty_pool: DetHashMap<usize, Vec<u32>> = DetHashMap::default();
     let mut merged = TriangleMesh::default();
@@ -8732,7 +8732,7 @@ pub(super) fn tessellate_trimmed_sphere_uvs(
 
     let web_ok = tessellate_sphere_cap_shared(
         topo,
-        allow_region.then_some((face_id, &[][..])),
+        region_of.map(|asked| (face_id, asked)),
         face_data,
         deflection,
         angular_tol,
@@ -9205,7 +9205,7 @@ pub(super) fn tessellate_nonplanar_snap(
             deflection,
             angular_tol,
             circle_floor,
-            false,
+            None,
         )?
         .mesh
     };

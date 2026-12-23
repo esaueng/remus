@@ -12,22 +12,23 @@
 //! since no rule fixes a winding. A consistently oriented shell has one side
 //! throughout, so the side is measured exactly on a planar face of the same
 //! shell sharing an edge, where the loop's Newell normal against the plane
-//! normal gives it. A face of another shell tells nothing, even one on the
-//! same edges: the two parts of a split body may wind opposite ways.
-//! With no planar neighbour any planar face of the same shell tells it, and in
-//! a shell with none (a cluster of balls) its corners do: read on the wrong
-//! side, two faces run on through each other past the end of an edge they
-//! share. Splines are read where no closed form tells: one that is exactly a
-//! plane as a plane, any other at its corners.
+//! normal gives it. With no planar neighbour any planar face of the same shell
+//! tells it, and in a shell with none (a cluster of balls) its corners do: read
+//! on the wrong side, two faces run on through each other past the end of an
+//! edge they share. Splines are read where no closed form tells: one that is
+//! exactly a plane as a plane, any other at its corners.
 //!
-//! A shell may say nothing (a lens of two balls, a sheet of the one face), and
-//! that is no vote for either side. A face in several shells lies on the side
-//! told by those that say something; where they differ, the ones of the body
-//! asked about decide. Only a face whose own shells all say nothing, or that is
-//! in none, is read off a planar face on one of its edges anywhere in the
-//! arena, and then, in a shell, on the left, the side every producer winds:
-//! with its loops turned round a lens is, number for number, the union of its
-//! two balls. A face of no shell with no such neighbour declines.
+//! One rule says whose shells count. A face of a given body is read by that
+//! body's own shells and nothing else in the arena, and on the left, the side
+//! every producer winds, where they say nothing: a lens of two balls with its
+//! loops turned round is, number for number, the union of its two balls. Two
+//! parts of a split body may share edges, or the very face, and wind opposite
+//! ways, so another body's faces are no evidence for this one.
+//!
+//! Only a face asked about with no body named may be read by whatever shells
+//! hold it, where those that say something agree; else by the first flat face
+//! on one of its edges anywhere in the arena; and then, in a shell, on the
+//! left. A face of no shell with no such neighbour declines.
 //!
 //! Sides are read the way the shell validator reads orientation: a reversed
 //! face traverses each loop edge the other way and turns its normal over, and
@@ -48,20 +49,24 @@
 //! direction is tried; when every direction fails the test declines and the
 //! caller keeps its previous path.
 
+use std::cell::{OnceCell, RefCell};
+use std::rc::Rc;
+
 use remus_geometry::convert::certified_plane::certify_affine_nurbs_plane;
-use remus_math::det_hash::{DetHashMap, DetHashSet};
+use remus_math::compact_sort::CompactSort;
+use remus_math::det_hash::DetHashMap;
 use remus_math::nurbs::projection::project_point_to_surface;
 use remus_math::nurbs::surface::NurbsSurface;
 use remus_math::surfaces::SphericalSurface;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
-use remus_topology::Topology;
 use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::face::{Face, FaceId, FaceSurface};
 use remus_topology::shell::ShellId;
 use remus_topology::sphere_trim::SphereTrim;
 use remus_topology::vertex::Vertex;
 use remus_topology::wire::{OrientedEdge, WireId};
+use remus_topology::{CacheIdentity, Topology};
 
 use crate::CheckError;
 
@@ -105,14 +110,19 @@ pub fn shell_winds_left(topo: &Topology, face_id: FaceId) -> Result<Option<bool>
 }
 
 /// Whether faces around `face_id` lie left of their stored loops looking down
-/// their stored surface normals, asked for the body with the faces `asked`
-/// (empty where no body is meant).
+/// their stored surface normals, in the body with the faces `asked` (empty where
+/// no body is meant).
 ///
-/// Told by the shells that hold the face (`told_by`), those that say nothing
-/// left out. Where they differ, the shells made up of `asked` faces decide, and
-/// `None` is returned if there is none or they differ too. Where none says
-/// anything, a flat face anywhere in the topology that shares an edge with this
-/// one does, then the left for a face of some shell; `None` for a face of none.
+/// In a body its own shell tells, the one that holds the face and whose faces
+/// stand in `asked` as one run, or the `asked` faces themselves where no shell
+/// does (part of a shell, or a list in another order); where that says nothing
+/// the answer is the left. No other shell or face of the topology has a say.
+///
+/// With no body named, every shell that holds the face does. Where they differ,
+/// or none says anything, the first flat face in the topology that shares an
+/// edge with this one tells, then the answer is the left for a face of some
+/// shell and `None` for a face of none. A face of two bodies that lie on its two
+/// sides has no answer of its own: ask with the body.
 ///
 /// # Errors
 /// Returns an error when a topology lookup fails.
@@ -121,68 +131,53 @@ pub fn shell_winds_left_in(
     face_id: FaceId,
     asked: &[FaceId],
 ) -> Result<Option<bool>, CheckError> {
+    let evidence = Evidence::of(topo);
     let edges = boundary_edges(topo, face_id)?;
-    let mut held = false;
-    let mut told: Vec<(bool, &[FaceId])> = Vec::new();
-    for (_, shell) in topo.shells().iter() {
-        if shell.faces().contains(&face_id) {
-            held = true;
-            if let Some(left) = told_by(topo, &edges, shell.faces())? {
-                told.push((left, shell.faces()));
+    let holders = evidence.holders(face_id);
+    if !asked.is_empty() {
+        let mut own: Option<(ShellId, usize)> = None;
+        for &shell in holders {
+            let faces = topo.shell(shell)?.faces();
+            if own.is_none_or(|(_, most)| faces.len() > most) && is_run_of(faces, asked) {
+                own = Some((shell, faces.len()));
             }
         }
+        let told = match own {
+            Some((shell, _)) => evidence.shell(topo, shell)?.tell(topo, &edges)?,
+            None => evidence.part(topo, asked).tell(topo, &edges)?,
+        };
+        return Ok(Some(told.unwrap_or(true)));
     }
-    let agreed = |told: &[(bool, &[FaceId])]| {
-        let left = told.first()?.0;
-        told.iter().all(|other| other.0 == left).then_some(left)
-    };
-    if told.is_empty() {
-        for splines in [false, true] {
-            for (_, face) in topo.faces().iter() {
-                if let Some(left) = flat_face_side(topo, face, Some(&edges), splines)? {
-                    return Ok(Some(left));
-                }
-            }
+    let mut told = None;
+    for &shell in holders {
+        let Some(left) = evidence.shell(topo, shell)?.tell(topo, &edges)? else {
+            continue;
+        };
+        if told.is_some_and(|other| other != left) {
+            told = None;
+            break;
         }
-        return Ok(held.then_some(true));
+        told = Some(left);
     }
-    if agreed(&told).is_none() {
-        let asked: DetHashSet<FaceId> = asked.iter().copied().collect();
-        told.retain(|(_, faces)| faces.iter().all(|face| asked.contains(face)));
+    for splines in [false, true] {
+        if told.is_none() {
+            told = evidence.arena(topo).tell_beside(topo, &edges, splines)?;
+        }
     }
-    Ok(agreed(&told))
+    Ok(told.or_else(|| (!holders.is_empty()).then_some(true)))
 }
 
-/// Whether the faces of a body, given by its shells, fix the side its sphere
-/// faces lie on: every shell with a sphere face says something, and no other
-/// shell of the topology holds one of those faces.
-///
-/// What was read off a body's content alone may be kept under that content;
-/// where this fails, the sides [`shell_winds_left`] gives belong with it.
-///
-/// # Errors
-/// Returns an error when a topology lookup fails.
-pub fn sphere_sides_are_told_within(
-    topo: &Topology,
-    shells: &[ShellId],
-) -> Result<bool, CheckError> {
-    let mut spheres: DetHashSet<FaceId> = DetHashSet::default();
-    for &shell in shells {
-        let faces = topo.shell(shell)?.faces();
-        let before = spheres.len();
-        for &face in faces {
-            if matches!(topo.face(face)?.surface(), FaceSurface::Sphere(_)) {
-                spheres.insert(face);
-            }
-        }
-        if spheres.len() > before && told_by(topo, &[], faces)?.is_none() {
-            return Ok(false);
-        }
-    }
-    Ok(spheres.is_empty()
-        || topo.shells().iter().all(|(id, shell)| {
-            shells.contains(&id) || !shell.faces().iter().any(|face| spheres.contains(face))
-        }))
+/// Whether `faces` stand in `asked` as one run, as the faces of each shell do
+/// in a body's list; a shell of another body made of the same faces is the same
+/// run, so nothing outside `asked` can change what is read.
+fn is_run_of(faces: &[FaceId], asked: &[FaceId]) -> bool {
+    faces.first().is_some_and(|first| {
+        faces.len() <= asked.len()
+            && asked
+                .iter()
+                .position(|face| face == first)
+                .is_some_and(|at| asked[at..].starts_with(faces))
+    })
 }
 
 /// Every edge of a face's wires.
@@ -195,49 +190,220 @@ fn boundary_edges(topo: &Topology, face_id: FaceId) -> Result<Vec<EdgeId>, Check
     Ok(edges)
 }
 
-/// The side one shell's faces tell they lie on of their stored loops; `None`
-/// where they say nothing.
-///
-/// Read off the first planar face on one of `edges`: its stored loop's Newell
-/// normal points along its stored plane normal exactly when an outer loop winds
-/// the face on its left (an inner loop the other way). The stored normal, not
-/// the effective one: a reversed plane traverses its loop the other way too
-/// (see the module documentation). With no such face, read off any planar face,
-/// else off the corners, and only then the same way round off spline faces.
-/// Whether anything is said does not depend on `edges`.
-fn told_by(
-    topo: &Topology,
-    edges: &[EdgeId],
-    faces: &[FaceId],
-) -> Result<Option<bool>, CheckError> {
-    for splines in [false, true] {
-        for on in [Some(edges), None] {
-            for &face in faces {
-                if let Some(left) = flat_face_side(topo, topo.face(face)?, on, splines)? {
-                    return Ok(Some(left));
+/// Topologies whose [`Evidence`] a thread keeps.
+const KEPT: usize = 4;
+
+thread_local! {
+    static EVIDENCE: RefCell<Vec<(CacheIdentity, Rc<Evidence>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// What may tell the side of a face in one state of a topology. Only which
+/// shells hold which face is read for all of it; the flat faces are looked up
+/// for one shell at a time, once a face of it is asked about.
+struct Evidence {
+    /// The shells that hold each face, face by face: those of face `k` are
+    /// `held[starts[k]..starts[k + 1]]`.
+    starts: Vec<usize>,
+    held: Vec<ShellId>,
+    shells: RefCell<DetHashMap<ShellId, Rc<Flats>>>,
+    /// The part of a shell asked about last.
+    part: RefCell<Option<Rc<Flats>>>,
+    arena: OnceCell<Flats>,
+}
+
+impl Evidence {
+    /// The evidence in `topo` as it stands: kept while its cache identity, which
+    /// every change moves on, stays the same.
+    fn of(topo: &Topology) -> Rc<Self> {
+        if topo.is_cache_poisoned() {
+            return Rc::new(Self::read(topo));
+        }
+        let identity = topo.cache_identity();
+        EVIDENCE.with_borrow_mut(|kept| {
+            if let Some((_, evidence)) = kept.iter().find(|(of, _)| *of == identity) {
+                return Rc::clone(evidence);
+            }
+            kept.retain(|(of, _)| of.lineage != identity.lineage);
+            if kept.len() == KEPT {
+                kept.remove(0);
+            }
+            let evidence = Rc::new(Self::read(topo));
+            kept.push((identity, Rc::clone(&evidence)));
+            evidence
+        })
+    }
+
+    fn read(topo: &Topology) -> Self {
+        let mut starts = vec![0; 2];
+        for (_, shell) in topo.shells().iter() {
+            for face in shell.faces() {
+                if starts.len() < face.index() + 2 {
+                    starts.resize(face.index() + 2, 0);
+                }
+                starts[face.index() + 1] += 1;
+            }
+        }
+        for k in 1..starts.len() {
+            starts[k] += starts[k - 1];
+        }
+        let total = starts[starts.len() - 1];
+        crate::perf::add_shell_side_steps(starts.len() + total);
+        let mut held = Vec::new();
+        if let Some((first, _)) = topo.shells().iter().next() {
+            held.resize(total, first);
+        }
+        let mut next = starts.clone();
+        for (id, shell) in topo.shells().iter() {
+            for face in shell.faces() {
+                held[next[face.index()]] = id;
+                next[face.index()] += 1;
+            }
+        }
+        Self {
+            starts,
+            held,
+            shells: RefCell::default(),
+            part: RefCell::default(),
+            arena: OnceCell::new(),
+        }
+    }
+
+    fn holders(&self, face: FaceId) -> &[ShellId] {
+        match self.starts.get(face.index()..=face.index() + 1) {
+            Some(&[start, end]) => &self.held[start..end],
+            _ => &[],
+        }
+    }
+
+    fn shell(&self, topo: &Topology, id: ShellId) -> Result<Rc<Flats>, CheckError> {
+        if let Some(flats) = self.shells.borrow().get(&id) {
+            return Ok(Rc::clone(flats));
+        }
+        let flats = Rc::new(Flats::of(topo, topo.shell(id)?.faces().to_vec()));
+        self.shells.borrow_mut().insert(id, Rc::clone(&flats));
+        Ok(flats)
+    }
+
+    fn part(&self, topo: &Topology, faces: &[FaceId]) -> Rc<Flats> {
+        let mut last = self.part.borrow_mut();
+        if let Some(flats) = last.as_ref().filter(|flats| flats.faces == faces) {
+            return Rc::clone(flats);
+        }
+        Rc::clone(last.insert(Rc::new(Flats::of(topo, faces.to_vec()))))
+    }
+
+    fn arena(&self, topo: &Topology) -> &Flats {
+        self.arena
+            .get_or_init(|| Flats::of(topo, topo.faces().iter().map(|(id, _)| id).collect()))
+    }
+}
+
+/// Faces wound alike, and the planes and splines among them by the edges they
+/// are on, in the faces' order.
+struct Flats {
+    faces: Vec<FaceId>,
+    on: DetHashMap<EdgeId, Vec<usize>>,
+    /// What they tell apart from the edges asked about, without splines and
+    /// with them.
+    told: [OnceCell<Option<bool>>; 2],
+}
+
+impl Flats {
+    fn of(topo: &Topology, faces: Vec<FaceId>) -> Self {
+        let mut on: DetHashMap<EdgeId, Vec<usize>> = DetHashMap::default();
+        let mut steps = faces.len();
+        for (k, &face) in faces.iter().enumerate() {
+            let Ok(face) = topo.face(face) else {
+                continue;
+            };
+            match face.surface() {
+                FaceSurface::Plane { .. } | FaceSurface::Nurbs(_) => {}
+                FaceSurface::Cylinder(_)
+                | FaceSurface::Cone(_)
+                | FaceSurface::Sphere(_)
+                | FaceSurface::Torus(_) => continue,
+            }
+            for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied())
+            {
+                let uses = topo.wire(wire).map_or(&[][..], |wire| wire.edges());
+                steps += uses.len();
+                for used in uses {
+                    let beside = on.entry(used.edge()).or_default();
+                    if beside.last() != Some(&k) {
+                        beside.push(k);
+                    }
                 }
             }
         }
-        let found = if splines {
-            // A spline's normal takes a projection: the corners nearby first.
-            let mut near = Vec::new();
-            let mut far = Vec::new();
-            for &face in faces {
-                let beside = boundary_edges(topo, face)?
-                    .iter()
-                    .any(|edge| edges.contains(edge));
-                if beside { &mut near } else { &mut far }.push(face);
-            }
-            near.append(&mut far);
-            corners_wind_left(topo, &near, true)?
-        } else {
-            corners_wind_left(topo, faces, false)?
-        };
-        if found.is_some() {
-            return Ok(found);
+        crate::perf::add_shell_side_steps(steps);
+        Self {
+            faces,
+            on,
+            told: [OnceCell::new(), OnceCell::new()],
         }
     }
-    Ok(None)
+
+    /// The side the faces tell they lie on of their stored loops; `None` where
+    /// they say nothing.
+    ///
+    /// Read off the first planar face on one of `edges`: its stored loop's
+    /// Newell normal points along its stored plane normal exactly when an outer
+    /// loop winds the face on its left (an inner loop the other way). The stored
+    /// normal, not the effective one: a reversed plane traverses its loop the
+    /// other way too (see the module documentation). With no such face, read off
+    /// any planar face, else off the corners, and only then the same way round
+    /// off spline faces. Whether anything is said does not depend on `edges`.
+    fn tell(&self, topo: &Topology, edges: &[EdgeId]) -> Result<Option<bool>, CheckError> {
+        for (splines, told) in [false, true].into_iter().zip(&self.told) {
+            if let Some(left) = self.tell_beside(topo, edges, splines)? {
+                return Ok(Some(left));
+            }
+            let anywhere = match told.get() {
+                Some(&known) => known,
+                None => *told.get_or_init({
+                    let found = self.tell_anywhere(topo, splines)?;
+                    move || found
+                }),
+            };
+            if anywhere.is_some() {
+                return Ok(anywhere);
+            }
+        }
+        Ok(None)
+    }
+
+    /// The side the first flat face on one of `edges` tells.
+    fn tell_beside(
+        &self,
+        topo: &Topology,
+        edges: &[EdgeId],
+        splines: bool,
+    ) -> Result<Option<bool>, CheckError> {
+        let on_edges = edges.iter().filter_map(|edge| self.on.get(edge));
+        let mut found: Vec<usize> = on_edges.flatten().copied().collect();
+        found.compact_sort_unstable();
+        found.dedup();
+        crate::perf::add_shell_side_steps(found.len());
+        for k in found {
+            let face = topo.face(self.faces[k])?;
+            if let Some(left) = flat_face_side(topo, face, Some(edges), splines)? {
+                return Ok(Some(left));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The side the first flat face tells, else the corners.
+    fn tell_anywhere(&self, topo: &Topology, splines: bool) -> Result<Option<bool>, CheckError> {
+        crate::perf::add_shell_side_steps(self.faces.len());
+        for &face in &self.faces {
+            if let Some(left) = flat_face_side(topo, topo.face(face)?, None, splines)? {
+                return Ok(Some(left));
+            }
+        }
+        corners_wind_left(topo, &self.faces, splines)
+    }
 }
 
 /// The side a flat face lies on of its loops, read off the first that tells:

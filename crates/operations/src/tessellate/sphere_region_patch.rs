@@ -124,8 +124,8 @@ pub(super) fn holds_a_pole(
 /// Whether a face's loops are stored with the face on their right: nothing
 /// fixes how a shell winds its wires, only that all its faces' run alike. Loops
 /// that claim to hold more than one region, or a lone one that claims more than
-/// a hemisphere, are read against the face's neighbours: those of the body
-/// with the faces `asked` where the shells that hold the face differ.
+/// a hemisphere, are read against the face's neighbours in the body with the
+/// faces `asked`.
 pub(super) fn is_stored_turned(
     topo: &Topology,
     face: FaceId,

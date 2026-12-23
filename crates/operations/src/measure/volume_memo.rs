@@ -23,10 +23,8 @@
 //!   closed flag, body class, oriented edges), each edge once (handle, every
 //!   curve field, trim, tolerance, end vertices), each vertex once (handle,
 //!   position, tolerance), and the pcurve of every oriented edge use the
-//!   tessellator may consult. A mesh also lays a sphere face on the side of
-//!   its loops that the shells holding the face tell; where a shell of another
-//!   solid has a say in that, the sides read are recorded too. The volume
-//!   routes read nothing else of the topology — no other solid, no attributes, journal or naming registries,
+//!   tessellator may consult. The volume routes read nothing else of the
+//!   topology — no other solid, no attributes, journal or naming registries,
 //!   and no whole-arena index (the face adjacency they build is local to the
 //!   solid) — so equal content means an equal reading even after the
 //!   identity moved on: another solid allocated, an unrelated edit, a
@@ -860,24 +858,13 @@ fn solid_content_writer(
     w.count(shells.len());
     let mut edges_seen = DetHashSet::default();
     let mut vertices_seen = DetHashSet::default();
-    for &shell_id in &shells {
+    for shell_id in shells {
         let shell = topo.shell(shell_id).ok()?;
         w.handle(2, shell_id.index());
         w.body_class(shell.body_class());
         w.count(shell.faces().len());
         for &face_id in shell.faces() {
             append_face(&mut w, topo, face_id, &mut edges_seen, &mut vertices_seen)?;
-        }
-    }
-    // The meshes behind a volume lay a sphere face on one side of its loops,
-    // told by the shells: these, unless another body's have a say.
-    let told_within = remus_check::classify::sphere_sides_are_told_within(topo, &shells).ok()?;
-    w.flag(told_within);
-    if !told_within {
-        let faces = remus_topology::explorer::solid_faces(topo, solid).ok()?;
-        for &face in &faces {
-            w.word(super::sphere_side(topo, face, &faces)?);
-            w.word(super::sphere_side(topo, face, &[])?);
         }
     }
     (!w.overflowed).then_some(w)
@@ -902,7 +889,6 @@ pub(super) fn face_content_key(
         &mut DetHashSet::default(),
         &mut DetHashSet::default(),
     )?;
-    w.word(super::sphere_side(topo, face, &[])?);
     (!w.overflowed).then(|| w.finish())
 }
 

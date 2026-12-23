@@ -31,7 +31,7 @@ pub fn write_obj(
         let face_ids = solid_faces(topo, solid_id)?;
 
         for &face_id in &face_ids {
-            let mesh = tessellate::tessellate(topo, face_id, deflection)?;
+            let mesh = tessellate::tessellate_face_of(topo, &face_ids, face_id, deflection)?;
             let offset = merged.positions.len();
 
             merged.positions.extend_from_slice(&mesh.positions);

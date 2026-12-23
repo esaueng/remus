@@ -11,13 +11,17 @@
 //! tolerance and vertex positions, and each edge use's pcurve), plus the
 //! authoritative loops and coedges with their periodic windings, each wire's
 //! body class and each vertex's tolerance: every field of the face and the
-//! entities under it. A sphere face adds the side of its loops it lies on where
-//! its shells say that is not the left: the mesh depends on it. Handles enter only as first-occurrence ordinals, plus
+//! entities under it. A sphere face adds the side of its loops it lies on
+//! where that is not the left, since a mesh of the face alone depends on it:
+//! told by whichever shells hold the face, it can change with another body on
+//! the face or its edges, and two bodies on the one face read one digest of it,
+//! though they may lie on its two sides. Handles enter only as first-occurrence ordinals, plus
 //! the relative arena order of the face's edges, which the face mesher reads.
 //! Reals enter by their bits, so there is no tolerance: any change to the
-//! face's content changes the digest. Repeating an edit from the same source repeats the digests of
-//! the faces it leaves untouched. A copy can still change a face's digest
-//! when it allocates the face's edges in a different relative order.
+//! face's content changes the digest. Repeating an edit from the same source
+//! repeats the digests of the faces it leaves untouched. A copy can still
+//! change a face's digest when it allocates the face's edges in a different
+//! relative order.
 //!
 //! Two independent 64-bit hashes of the content form a 128-bit digest. It is
 //! a probabilistic identity for trusted kernel geometry, not a cryptographic

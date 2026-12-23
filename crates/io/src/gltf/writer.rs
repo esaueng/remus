@@ -38,7 +38,7 @@ pub fn write_glb(
         let face_ids = solid_faces(topo, solid_id)?;
 
         for &face_id in &face_ids {
-            let mesh = tessellate::tessellate(topo, face_id, deflection)?;
+            let mesh = tessellate::tessellate_face_of(topo, &face_ids, face_id, deflection)?;
             let offset = vertex_offset;
 
             for pos in &mesh.positions {

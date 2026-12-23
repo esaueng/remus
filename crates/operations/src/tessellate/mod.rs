@@ -88,7 +88,7 @@ pub fn sample_edge_fixed(
     }
     Ok(points)
 }
-pub use face::{tessellate_with_uvs, tessellate_with_uvs_a};
+pub use face::{tessellate_face_of, tessellate_with_uvs, tessellate_with_uvs_a};
 pub(crate) use face::{tessellate_within_trim, tessellate_within_trim_held};
 pub use face_cache::{
     DEFAULT_FACE_MESH_CACHE_BYTES, DEFAULT_FACE_MESH_CACHE_ENTRIES, FaceMeshCacheStats,
