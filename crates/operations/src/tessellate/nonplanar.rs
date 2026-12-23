@@ -334,6 +334,24 @@ pub(super) fn tessellate_band_face_local(
     let a0: Vec<f64> = ring0.iter().map(|&i| unwrap(ang(i))).collect();
     let a1: Vec<f64> = ring1.iter().map(|&i| unwrap(ang(i))).collect();
 
+    #[allow(clippy::cast_possible_truncation)]
+    let ring = |ids: &[usize]| -> LatRing { ids.iter().map(|&i| (ang(i), i as u32)).collect() };
+    let join = join_rims(&ring(&ring0), &ring(&ring1), |[a, b, c]| {
+        let [pa, pb, pc] = [a, b, c].map(|id| positions[id as usize]);
+        let [u, v] = uvs[a as usize];
+        (pb - pa).cross(pc - pa).dot(surf_normal(u, v))
+    });
+    if let RimJoin::Reordered { triangles, .. } = join {
+        return Ok(Some(super::TriangleMeshUV {
+            mesh: TriangleMesh {
+                positions,
+                normals,
+                indices: triangles.into_iter().flatten().collect(),
+            },
+            uvs,
+        }));
+    }
+
     let mut indices: Vec<u32> = Vec::with_capacity((n + m) * 3);
     let mut emit = |a: usize, b: usize, c: usize| {
         let (pa, pb, pc) = (positions[a], positions[b], positions[c]);
@@ -839,52 +857,24 @@ pub(super) fn revolution_band_shared(
     let lo = with_angles(&rims[0], merged);
     let hi = with_angles(&rims[1], merged);
 
-    // How far a triangle of the join, in the join's own corner order, faces
-    // out of the wall: `emit`'s reading.
-    let facing = |[a, b, c]: [u32; 3]| {
+    let join = join_rims(&lo, &hi, |[a, b, c]| {
         let [pa, pb, pc] = [a, b, c].map(|id| merged.positions[id as usize]);
         let (u, v) = project(pa);
         (pb - pa).cross(pc - pa).dot(surf_normal(u, v))
-    };
-    // The join orders the corners of all its triangles alike, so all of them
-    // face out or, with the rims the other way up, all of them in.
-    let mut joined: Vec<([u32; 3], f64)> = Vec::with_capacity(lo.len() + hi.len());
-    stitch_ring_triangles(&lo, &hi, |_, _| true, |tri| joined.push((tri, facing(tri))));
-    let side = joined.iter().map(|&(_, out)| out).sum::<f64>().signum();
-    if joined.iter().all(|&(_, out)| out * side >= 0.0) {
-        for ([a, b, c], _) in joined {
-            emit(merged, a, b, c);
+    });
+    match join {
+        RimJoin::ByAngle(triangles) => {
+            for [a, b, c] in triangles {
+                emit(merged, a, b, c);
+            }
         }
-        return Ok(BandOutcome::Meshed);
+        RimJoin::Reordered { folded: true, .. } if stalled == StalledRims::Decline => {
+            return Ok(BandOutcome::Stalled);
+        }
+        RimJoin::Reordered { triangles, .. } => {
+            merged.indices.extend(triangles.into_iter().flatten());
+        }
     }
-
-    // Some triangle lies folded over its neighbours. A rim that climbs the
-    // wall nearly along a ruling (a hole's rim beside its widest point) has
-    // the wall on one side of its step only, and the other rim's sample next
-    // in angle may stand on the other. `emit` would turn that one triangle
-    // to face out, against the winding of the three beside it. Go on along
-    // the other rim first wherever that does not fold.
-    joined.clear();
-    stitch_ring_triangles(
-        &lo,
-        &hi,
-        |next, other| {
-            facing(next) * side >= 0.0 || other.is_none_or(|other| facing(other) * side < 0.0)
-        },
-        |tri| joined.push((tri, facing(tri))),
-    );
-    if stalled == StalledRims::Decline && joined.iter().any(|&(_, out)| out * side < 0.0) {
-        return Ok(BandOutcome::Stalled);
-    }
-    // Wound alike, not one by one: the band closes on its rims even where the
-    // caller asked for a sweep that still folds.
-    merged
-        .indices
-        .extend(joined.into_iter().flat_map(
-            |([a, b, c], _)| {
-                if side < 0.0 { [a, c, b] } else { [a, b, c] }
-            },
-        ));
 
     Ok(BandOutcome::Meshed)
 }
@@ -2658,6 +2648,59 @@ fn stitch_rings(
     emit: &impl Fn(&mut TriangleMesh, u32, u32, u32),
 ) {
     stitch_ring_triangles(lo, hi, |_, _| true, |[a, b, c]| emit(merged, a, b, c));
+}
+
+/// The triangles that join a band's two rims (see [`join_rims`]).
+enum RimJoin {
+    /// Joined in the order of the samples' angles: every triangle, its corners
+    /// in the join's order, faces out alike, or in alike.
+    ByAngle(Vec<[u32; 3]>),
+    /// Joined with one rim going ahead where the order of angles folds; every
+    /// triangle wound for the band to face out.
+    Reordered {
+        triangles: Vec<[u32; 3]>,
+        /// Whether some triangle lies folded all the same.
+        folded: bool,
+    },
+}
+
+/// Join the two rims of a cylinder or cone band by [`stitch_rings`]'s order,
+/// or, where that folds, without the fold.
+///
+/// A rim that climbs the wall nearly along a ruling (a hole's rim beside its
+/// widest point) has the wall on one side of its step only, and the other
+/// rim's sample next in angle may stand on the other: the triangle between
+/// them lies folded over its neighbours. Turned over by itself to face out, it
+/// would run its sides the same way as the three beside it. Instead the other
+/// rim goes on first wherever that does not fold.
+///
+/// `facing` says how far a triangle, its corners in the order given, faces out
+/// of the wall.
+fn join_rims(lo: &LatRing, hi: &LatRing, facing: impl Fn([u32; 3]) -> f64) -> RimJoin {
+    // The join orders the corners of all its triangles alike, so all of them
+    // face out or, with the rims the other way up, all of them in.
+    let mut triangles = Vec::with_capacity(lo.len() + hi.len());
+    stitch_ring_triangles(lo, hi, |_, _| true, |tri| triangles.push(tri));
+    let out: Vec<f64> = triangles.iter().map(|&tri| facing(tri)).collect();
+    let side = out.iter().sum::<f64>().signum();
+    if out.iter().all(|out| out * side >= 0.0) {
+        return RimJoin::ByAngle(triangles);
+    }
+    let folds = |tri| facing(tri) * side < 0.0;
+    triangles.clear();
+    stitch_ring_triangles(
+        lo,
+        hi,
+        |next, other| !folds(next) || other.is_none_or(folds),
+        |tri| triangles.push(tri),
+    );
+    let folded = triangles.iter().any(|&tri| folds(tri));
+    if side < 0.0 {
+        for tri in &mut triangles {
+            tri.swap(1, 2);
+        }
+    }
+    RimJoin::Reordered { triangles, folded }
 }
 
 /// The triangles of [`stitch_rings`], in order, with a say in each step:

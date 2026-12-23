@@ -15,7 +15,9 @@ use remus_topology::face::{Face, FaceSurface};
 use remus_topology::vertex::Vertex;
 use remus_topology::wire::{OrientedEdge, Wire};
 
-use super::{BandOutcome, StalledRims, TriangleMesh, revolution_band_shared};
+use super::{
+    BandOutcome, StalledRims, TriangleMesh, revolution_band_shared, tessellate_band_face_local,
+};
 use crate::tessellate::edge_census;
 
 const R: f64 = 10.0;
@@ -44,8 +46,23 @@ fn half_hole(dip: f64) -> Rim {
     rim
 }
 
+/// A wall between two rims, and the pool of their samples.
+struct Wall {
+    topo: Topology,
+    face: Face,
+    mesh: TriangleMesh,
+    pool: DetHashMap<usize, Vec<u32>>,
+}
+
 /// The band between two rims, and its outcome.
 fn band(rims: [&Rim; 2], stalled: StalledRims) -> (BandOutcome, TriangleMesh) {
+    let mut wall = wall(rims);
+    let outcome =
+        revolution_band_shared(&wall.topo, &wall.face, &wall.pool, &mut wall.mesh, stalled);
+    (outcome.unwrap(), wall.mesh)
+}
+
+fn wall(rims: [&Rim; 2]) -> Wall {
     let mut topo = Topology::new();
     let mut mesh = TriangleMesh::default();
     let mut pool = DetHashMap::default();
@@ -98,8 +115,12 @@ fn band(rims: [&Rim; 2], stalled: StalledRims) -> (BandOutcome, TriangleMesh) {
     let wire = topo.add_wire(Wire::new(uses, true).unwrap());
     let wall = CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), R);
     let face = Face::new(wire, vec![], FaceSurface::Cylinder(wall.unwrap()));
-    let outcome = revolution_band_shared(&topo, &face, &pool, &mut mesh, stalled).unwrap();
-    (outcome, mesh)
+    Wall {
+        topo,
+        face,
+        mesh,
+        pool,
+    }
 }
 
 /// Closed but for its two rims, every sample of both used; and whether every
@@ -139,6 +160,23 @@ fn a_rim_that_climbs_beside_a_ruling_joins_without_a_fold() {
                 let (outcome, mesh) = band(rims, StalledRims::Decline);
                 assert_eq!(outcome, BandOutcome::Meshed, "{what}");
                 assert!(assert_joined(&what, &mesh), "{what}: folded");
+            }
+        }
+    }
+}
+
+/// The mesh of the wall alone, which samples the rims itself.
+#[test]
+fn a_wall_meshed_alone_is_wound_alike() {
+    for step in 0..60 {
+        let phase = TAU / 12.0 * f64::from(step) / 60.0;
+        for (height, dip) in [(0.0, 3.0), (0.0, -3.0), (40.0, 3.0), (40.0, -3.0)] {
+            let (far, rim) = (flat(12, phase, height), half_hole(dip));
+            for rims in [[&far, &rim], [&rim, &far]] {
+                let what = format!("alone, phase {phase} height {height} dip {dip}");
+                let wall = wall(rims);
+                let alone = tessellate_band_face_local(&wall.topo, &wall.face, 1e-3, 0.3);
+                assert_joined(&what, &alone.unwrap().unwrap().mesh);
             }
         }
     }
