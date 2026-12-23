@@ -726,3 +726,104 @@ fn rims_too_far_out_for_the_tolerance_are_refused() {
         }
     }
 }
+
+/// Places whose sheets are exactly affine, whatever is rounded: only such a
+/// carrier is known to be a plane.
+fn square_places() -> [Place; 3] {
+    [
+        places()[0],
+        Place::new([3.0, -7.0, 2.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        Place::new([1e4, 2e4, -1.5e4], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]),
+    ]
+}
+
+/// A lobe far narrower in its parameter than an estimate's samples, on a
+/// spline carrier: the foot lies off the carrier's own patch, or on it.
+#[test]
+fn a_narrow_lobe_is_found_from_off_the_patch() {
+    let knots = [
+        0.0, 0.0, 0.0, 0.2, 0.4, 0.48, 0.482, 0.484, 0.486, 0.6, 0.8, 1.0, 1.0, 1.0,
+    ];
+    let poles = [
+        (-1.0, 0.0),
+        (-1.0, -1.0),
+        (0.0, -1.2),
+        (2.2, -2.0),
+        (0.9, -0.1),
+        (5.7, 0.0),
+        (0.9, 0.1),
+        (2.2, 2.0),
+        (0.0, 1.2),
+        (-1.0, 1.0),
+        (-1.0, 0.0),
+    ];
+    for place in square_places() {
+        let mut topo = Topology::new();
+        let poles: Vec<Point3> = poles.iter().map(|&(u, v)| place.at(u, v)).collect();
+        let lobe = NurbsCurve::new(2, knots.to_vec(), poles, vec![1.0; 11]).unwrap();
+        let ring = || vec![whole(lobe.clone())];
+        let shape = face(&mut topo, place, "lobe", ring(), |_, _| None);
+        // The search of this test itself needs samples inside the lobe.
+        let tip = (0..=6000_u32).map(|i| lobe.evaluate(0.48 + 1e-6 * f64::from(i)));
+        let tip: Vec<Point3> = tip.collect();
+        for half in [0.0, 4.5, 5.0, 5.875, 7.0] {
+            if half > 0.0 {
+                let carrier = sheet(place, half);
+                topo.face_mut(shape.face).unwrap().set_surface(carrier);
+            }
+            for (u, v, lift) in [(6.0, -2.0, 0.1), (6.0, 0.0, 0.0), (4.7, 3.0, -2.0)] {
+                let p = place.at(u, v) + place.normal() * lift;
+                let near = tip.iter().map(|&q| (p - q).length());
+                let want = near.fold(f64::INFINITY, f64::min);
+                let got = answer(&topo, p, shape.face);
+                assert!((got - want).abs() <= 1e-6, "{half}: {got} for {want}");
+            }
+            // Too far out to prove, and answered all the same off a carrier.
+            let far = point_to_face(&topo, place.at(6e7, 1.0), shape.face);
+            assert_eq!(far.is_ok(), half > 0.0, "{half}: {far:?}");
+        }
+    }
+}
+
+/// A rim sewn a little off its plane, within its edges' own tolerance: the
+/// plane is the carrier's, wherever the rim's vertices are.
+#[test]
+fn a_rim_sewn_off_the_plane_still_competes() {
+    let above = 1e-5;
+    for place in square_places() {
+        let ellipse = Ellipse3D::with_axes(
+            place.o + place.normal() * above,
+            place.normal(),
+            3.0,
+            1.2,
+            place.x,
+            place.y,
+        )
+        .unwrap();
+        let ends = [ellipse.evaluate(0.0), ellipse.evaluate(PI)];
+        for wide in [false, true] {
+            let mut topo = Topology::new();
+            let half = Ring {
+                corners: ends.to_vec(),
+                outline: vec![arc(EdgeCurve::Ellipse(ellipse.clone()), 0.0, PI), line()],
+            };
+            let id = face(&mut topo, place, "half", vec![half], |_, _| None).face;
+            let outer = topo.face(id).unwrap().outer_wire();
+            let edges: Vec<_> = topo.wire(outer).unwrap().edges().to_vec();
+            for oriented in edges {
+                let edge = topo.edge_mut(oriented.edge()).unwrap();
+                edge.set_tolerance(Some(2e-5)).unwrap();
+            }
+            if wide {
+                topo.face_mut(id).unwrap().set_surface(sheet(place, 8.0));
+            }
+            for (v, lift) in [(1.1999, 0.01), (1.19999, 0.001), (1.1999, -0.01)] {
+                let p = place.at(0.0, v) + place.normal() * lift;
+                let plane: f64 = lift.abs();
+                let want = plane.min((1.2 - v).hypot(lift - above));
+                let got = answer(&topo, p, id);
+                assert!((got - want).abs() <= 1.5e-7, "{wide}: {got} for {want}");
+            }
+        }
+    }
+}

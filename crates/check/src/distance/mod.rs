@@ -381,13 +381,13 @@ fn point_to_face_validated(
             }
         }
     };
-    // Whether a flat face's rim is measured by certified minima.
+    // How a flat face's rim is measured.
     let mut rim = Rim::Stored;
     let mut best = if let Some((distance, closest)) = projection {
         let mut contact = None;
         let inside = match face.surface() {
             FaceSurface::Plane { normal, .. } => {
-                foot_in_plane(topo, face_id, [point, closest], *normal, &mut rim)?
+                foot_in_plane(topo, face_id, [point, closest], *normal, true, &mut rim)?
             }
             FaceSurface::Nurbs(surface) => {
                 if let Some(plane) =
@@ -396,10 +396,11 @@ fn point_to_face_validated(
                         options.projection_tolerance,
                     )
                 {
-                    plane
+                    let on_patch = plane
                         .parameters(closest, options.projection_tolerance)
-                        .is_some()
-                        && foot_in_plane(topo, face_id, [point, closest], plane.normal(), &mut rim)?
+                        .is_some();
+                    let feet = [point, closest];
+                    foot_in_plane(topo, face_id, feet, plane.normal(), on_patch, &mut rim)?
                 } else {
                     crate::classify::surface_point_in_face(topo, face_id, closest)?
                 }
@@ -456,13 +457,21 @@ fn point_to_face_validated(
                 topo.edge(oriented.edge())?.curve(),
                 remus_topology::edge::EdgeCurve::NurbsCurve(_)
             );
-            let candidate = if rim != Rim::Stored
+            let proven = if rim != Rim::Stored
                 && !edge::has_closed_minimum(topo.edge(oriented.edge())?.curve())
             {
                 if rim == Rim::Beyond {
                     continue;
                 }
-                proven_edge(topo, point, oriented.edge())?
+                match proven_edge(topo, point, oriented.edge()) {
+                    Err(CheckError::DistanceFailed(_)) if rim == Rim::Sought => None,
+                    proven => Some(proven?),
+                }
+            } else {
+                None
+            };
+            let candidate = if let Some(proven) = proven {
+                proven
             } else if local_estimate || nurbs_trim {
                 edge::point_to_edge_estimate(topo, point, oriented.edge())?
             } else {
@@ -482,43 +491,81 @@ fn point_to_face_validated(
 /// How the curves of a face's rim compete with the foot on its carrier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Rim {
-    /// By closed forms, or an estimate where the edge is a spline.
+    /// By closed forms, or an estimate where the edge has none.
     Stored,
     /// By proven minima.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Proven,
+    /// By proven minima, or as `Stored` where an edge has none.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    Sought,
     /// Not at all: the foot is on the flat face, and they are on its plane.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Beyond,
 }
 
 /// Whether the foot of a point on a face's plane is on the face, and how its
-/// rim is to be measured. `rim` stays as it is where lines, circles and whole
-/// ellipses settle it.
+/// rim is to be measured. A foot off a spline carrier's own patch is not.
+/// `rim` stays as it is where every edge has a closed form.
 #[cfg(not(target_arch = "wasm32"))]
 fn foot_in_plane(
     topo: &Topology,
     face_id: FaceId,
     [point, foot]: [Point3; 2],
     normal: Vec3,
+    on_patch: bool,
     rim: &mut Rim,
 ) -> Result<bool, CheckError> {
-    let trim = PlanarTrim::build(topo, face_id, normal)?;
-    let (inside, spans) = trim.contains_by(foot)?;
-    // A conic on a stored plane has neither closed form nor estimate.
-    let stored = matches!(topo.face(face_id)?.surface(), FaceSurface::Plane { .. });
-    if !(spans || stored && trim.has_conic()) {
+    let trim = if on_patch {
+        Some(PlanarTrim::build(topo, face_id, normal)?)
+    } else {
+        None
+    };
+    let (inside, spans) = match &trim {
+        Some(trim) => trim.contains_by(foot)?,
+        None => (false, false),
+    };
+    if closed_rim(topo, face_id)? {
         return Ok(inside);
     }
-    planar_spans::placed(point)?;
-    planar_spans::placed(foot)?;
-    let flat = trim.keeps_to_plane(topo, face_id)?;
-    *rim = if inside && flat {
-        Rim::Beyond
-    } else {
-        Rim::Proven
-    };
+    // Only a native build reads such a loop, and a conic on a stored plane has
+    // neither closed form nor estimate: these are proven or refused.
+    let stored = matches!(topo.face(face_id)?.surface(), FaceSurface::Plane { .. });
+    let conic = stored && trim.as_ref().is_some_and(PlanarTrim::has_conic);
+    if spans || conic {
+        planar_spans::placed(point)?;
+        planar_spans::placed(foot)?;
+        let flat = match &trim {
+            Some(trim) => trim.keeps_to_plane(topo, face_id)?,
+            None => false,
+        };
+        *rim = if inside && flat {
+            Rim::Beyond
+        } else {
+            Rim::Proven
+        };
+    } else if planar_spans::placed(point).is_ok() && planar_spans::placed(foot).is_ok() {
+        // A rim that leaves the plane by more than its tolerance is no reason
+        // to skip it.
+        let flat =
+            inside && trim.is_some_and(|trim| trim.keeps_to_plane(topo, face_id).unwrap_or(false));
+        *rim = if flat { Rim::Beyond } else { Rim::Sought };
+    }
     Ok(inside)
+}
+
+/// Whether every edge of the face has a closed minimum.
+#[cfg(not(target_arch = "wasm32"))]
+fn closed_rim(topo: &Topology, face_id: FaceId) -> Result<bool, CheckError> {
+    let face = topo.face(face_id)?;
+    for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+        for oriented in topo.wire(wire)?.edges() {
+            if !edge::has_closed_minimum(topo.edge(oriented.edge())?.curve()) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -527,9 +574,10 @@ fn foot_in_plane(
     face_id: FaceId,
     [_, foot]: [Point3; 2],
     normal: Vec3,
+    on_patch: bool,
     _: &mut Rim,
 ) -> Result<bool, CheckError> {
-    plane_point_in_face(topo, face_id, foot, normal)
+    Ok(on_patch && plane_point_in_face(topo, face_id, foot, normal)?)
 }
 
 #[cfg(not(target_arch = "wasm32"))]

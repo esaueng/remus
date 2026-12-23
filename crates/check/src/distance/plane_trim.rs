@@ -14,7 +14,11 @@
 
 use std::borrow::Cow;
 
+#[cfg(not(target_arch = "wasm32"))]
+use remus_geometry::convert::certified_plane::certify_affine_nurbs_plane;
 use remus_math::curves::{Circle3D, Ellipse3D};
+#[cfg(not(target_arch = "wasm32"))]
+use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::EdgeCurve;
@@ -386,23 +390,42 @@ pub fn plane_point_in_face(
     PlanarTrim::build(topo, face_id, normal)?.contains(point)
 }
 
-/// The plane of a face as a unit normal and an offset. A face stored as an
-/// affine spline has no offset of its own: its outline's first vertex gives it.
+/// The plane of a face as a unit normal and an offset, both the carrier's own:
+/// a rim may be sewn off its plane, so no vertex tells where that is.
 #[cfg(not(target_arch = "wasm32"))]
 fn plane_of(topo: &Topology, face_id: FaceId, normal: Vec3) -> Result<(Vec3, f64), CheckError> {
     let unit = normal.normalize()?;
     let face = topo.face(face_id)?;
-    if let FaceSurface::Plane { normal: own, d } = face.surface()
-        && own.0.map(f64::to_bits) == normal.0.map(f64::to_bits)
-    {
-        return Ok((unit, d / normal.length()));
-    }
+    let (own, offset) = match face.surface() {
+        FaceSurface::Plane { normal: own, d } => {
+            if own.0.map(f64::to_bits) == normal.0.map(f64::to_bits) {
+                return Ok((unit, d / normal.length()));
+            }
+            (own.normalize()?, d / own.length())
+        }
+        FaceSurface::Nurbs(surface) => {
+            let plane = certify_affine_nurbs_plane(surface, Tolerance::new().linear)
+                .ok_or_else(no_plane)?;
+            (plane.normal(), plane.offset())
+        }
+        FaceSurface::Cylinder(_)
+        | FaceSurface::Cone(_)
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_) => return Err(no_plane()),
+    };
+    // The caller's normal may be the carrier's turned over or rescaled: its
+    // offset is that of a point of the carrier, the one nearest the rim.
     let first = topo.wire(face.outer_wire())?.edges().first().copied();
     let Some(first) = first else {
         return Err(CheckError::DistanceFailed("empty planar trim".into()));
     };
-    let p = topo.vertex(topo.edge(first.edge())?.start())?.point();
-    Ok((unit, unit.dot(p - Point3::new(0.0, 0.0, 0.0))))
+    let p = topo.vertex(topo.edge(first.edge())?.start())?.point() - Point3::new(0.0, 0.0, 0.0);
+    Ok((unit, unit.dot(p - own * (own.dot(p) - offset))))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn no_plane() -> CheckError {
+    CheckError::DistanceFailed("planar trim of a carrier that is no plane".into())
 }
 
 /// The span reader's refusals, as this module's.
