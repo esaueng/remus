@@ -21,7 +21,7 @@ pub struct Control {
 }
 
 impl Control {
-    fn blend(self, other: Self, left: f64, t: f64) -> Self {
+    pub fn blend(self, other: Self, left: f64, t: f64) -> Self {
         let a = left * self.weight;
         let b = t * other.weight;
         Self {

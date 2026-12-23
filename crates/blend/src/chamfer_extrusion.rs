@@ -86,6 +86,18 @@ pub fn profile_axis(surface: &FaceSurface, axis: Vec3) -> Option<ExtrusionSuppor
     }
 }
 
+/// Whether `surface` is a spline wall proven to run straight along `axis`.
+///
+/// That is a profile and its translate, joined by rulings, no farther off the
+/// unit `axis` than the linear tolerance over their whole length.
+#[must_use]
+pub fn is_extrusion_along(surface: &FaceSurface, axis: Vec3) -> bool {
+    matches!(
+        profile_axis(surface, axis),
+        Some(ExtrusionSupport::Spline(_))
+    )
+}
+
 /// Prove that the consumed profile interval stays inside the setback ball.
 /// Positive rational weights make this a complete control-hull bound, so a
 /// distant Newton branch across an intervening outside interval is refused.
@@ -401,8 +413,15 @@ pub fn orient_band(
 }
 
 /// Store and validate parameter authority on every boundary of newly built
-/// planar/spline faces. Spline profile uses are exact isoparametric pcurves;
+/// planar/spline faces.
+///
+/// Spline profile uses are exact isoparametric pcurves;
 /// planar spline uses are affine images of their original rational carriers.
+///
+/// # Errors
+/// Refuses a boundary without a trim of its own, one whose parameter image is
+/// not a line along the carrier's parameters or an affine copy, and one whose
+/// image cannot be certified within the linear tolerance.
 pub fn register_pcurves(topo: &mut Topology, faces: &[FaceId]) -> Result<(), BlendError> {
     use remus_math::{
         curves2d::{Circle2D, Line2D},
