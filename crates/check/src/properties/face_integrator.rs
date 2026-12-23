@@ -72,6 +72,9 @@ mod loop_index;
 mod natural_rectangle;
 #[cfg(test)]
 mod nested_hole_tests;
+mod nurbs_green;
+#[cfg(test)]
+mod nurbs_green_tests;
 #[cfg(test)]
 mod nurbs_rows_oracle_tests;
 #[cfg(test)]
@@ -103,6 +106,9 @@ enum MomentRequest {
     Full,
     VolumeAreaAndFlux,
     SignedVolume,
+    /// A trimmed NURBS face's area on its own boundary (`nurbs_green`), and
+    /// nothing where that is declined: see [`nurbs_face_area_on_boundary`].
+    BoundaryArea,
 }
 
 impl MomentRequest {
@@ -151,6 +157,10 @@ struct IntegrationRule<'a> {
 enum ReadingCertificate {
     /// A cylinder, cone or torus face read on its fitted boundary.
     Fitted(FittedBoundaryReading),
+    /// A NURBS face read on its boundary (`nurbs_green`), with how far the
+    /// two readings of its vector area differ: a reading about one reference
+    /// serves another, and its volume's disagreement moves with it.
+    Followed(FittedBoundaryReading, f64),
     /// A planar face read by its chord polygon: how far that reading may be
     /// from the face's (see `fan_bound`).
     PlanarFan(PlanarFanBound),
@@ -434,15 +444,17 @@ pub(crate) fn integrate_face_fixed_flux_with_boundary_about(
             boundary: Some(&boundary),
         },
     )?;
-    let (fitted_boundary, planar_fan) = match boundary.get() {
-        Some(ReadingCertificate::Fitted(reading)) => (Some(reading), None),
-        Some(ReadingCertificate::PlanarFan(bound)) => (None, Some(bound)),
-        None => (None, None),
+    let (fitted_boundary, turned, planar_fan) = match boundary.get() {
+        Some(ReadingCertificate::Fitted(reading)) => (Some(reading), None, None),
+        Some(ReadingCertificate::Followed(reading, turned)) => (Some(reading), Some(turned), None),
+        Some(ReadingCertificate::PlanarFan(bound)) => (None, None, Some(bound)),
+        None => (None, None, None),
     };
     Ok(FluxReading {
         contribution,
         vector_area: flux.get(),
         fitted_boundary,
+        turned,
         planar_fan,
     })
 }
@@ -457,6 +469,9 @@ pub(crate) struct FluxReading {
     /// The certificate of a reading taken on a fitted boundary, which
     /// replaces the order comparison and widens the closure check for it.
     pub(crate) fitted_boundary: Option<FittedBoundaryReading>,
+    /// How far that reading's two vector areas differ, where it may be moved
+    /// to another reference (a NURBS face's).
+    pub(crate) turned: Option<f64>,
     /// For a planar face read by its chord polygon (the exact reader
     /// declined it), a bound on `|A_polygon − A_face|`; `+∞` where none is
     /// certified. `None` for every other reading.
@@ -894,6 +909,42 @@ pub fn integrate_face_area(
     Ok(integrate_face_impl(true, topo, face_id, rule)?.area)
 }
 
+/// The area of a trimmed NURBS face, read on its own boundary.
+///
+/// It is good to about `1e-9` of itself, holes left out (see `nurbs_green`).
+/// `None` where that reading is declined, and on a face that is its carrier's
+/// whole patch, which has no trim to follow.
+///
+/// # Errors
+///
+/// Returns an error if an entity is missing or a boundary cannot be sampled.
+pub fn nurbs_face_area_on_boundary(
+    topo: &Topology,
+    face_id: FaceId,
+) -> Result<Option<f64>, CheckError> {
+    if !matches!(topo.face(face_id)?.surface(), FaceSurface::Nurbs(_)) {
+        return Ok(None);
+    }
+    let boundary = Cell::new(None);
+    let reading = integrate_face_impl(
+        true,
+        topo,
+        face_id,
+        IntegrationRule {
+            order: 1,
+            adaptive: None,
+            knots: None,
+            reference: Point3::new(0.0, 0.0, 0.0),
+            moments: MomentRequest::BoundaryArea,
+            ruled_guard: false,
+            flux: None,
+            cone_apex: None,
+            boundary: Some(&boundary),
+        },
+    )?;
+    Ok(boundary.get().is_some().then_some(reading.area))
+}
+
 /// Whether `face` is a cylinder or cone face with a fitted (NURBS) trim, or a
 /// sphere face with a trim read at its projection: the faces whose moment
 /// readings take their boundary (`cylinder_green`, `cone_green`,
@@ -1179,6 +1230,7 @@ fn integrate_face_impl(
     let mut partition_samples = None;
     let mut cylinder_guard = false;
     let mut project_sections = false;
+    let mut over_budget = None;
     if !matches!(face.surface(), FaceSurface::Plane { .. }) {
         // Extent and UV bounds sample curves before trim construction.
         if let Err(error) = check_trim_point_budget(topo, face) {
@@ -1258,6 +1310,16 @@ fn integrate_face_impl(
                 trim_point_budget(topo, face, true)?;
                 project_sections = cylinder_green::check_sections(topo, face, cylinder)?;
                 cylinder_guard = true;
+            } else if matches!(face.surface(), FaceSurface::Nurbs(_))
+                && rule.requested_refinement().is_none()
+                && !rule.ruled_guard
+                && is_trim_budget_error(&error)
+                && trim_points(topo, face)? <= MAX_FOLLOWED_POINTS
+            {
+                // The budget is the trimmed rule's, whose work grows with the
+                // points times the cells. Read on its own boundary the face
+                // costs a few evaluations for each.
+                over_budget = Some(error);
             } else if partition_samples.is_none() {
                 return Err(error);
             }
@@ -1764,11 +1826,16 @@ fn integrate_face_impl(
                 ..rule.compatibility()
             };
             let full = (s.domain_u(), s.domain_v());
+            let declined = || Ok(Accumulator::default().finish(1.0));
+            let boundary_alone = rule.moments == MomentRequest::BoundaryArea;
             // A complete polar cap has a single rim. Projected alone, it
             // encloses zero UV area and omits every point towards the pole.
             if natural_rectangle::is_complete(topo, face_id, s)?
                 || crate::nurbs_cap::is_complete(topo, face_id, s)
             {
+                if boundary_alone {
+                    return declined();
+                }
                 return by_area_mode!(
                     area_only,
                     AREA_ONLY,
@@ -1800,6 +1867,9 @@ fn integrate_face_impl(
             if natural_rectangle::iso_bounded_is_complete(topo, face_id, s)?
                 || natural_rectangle::periodic_band_is_complete(topo, face_id, s)?
             {
+                if boundary_alone {
+                    return declined();
+                }
                 let spans_u = interior_knots(s.knots_u(), full.0).len() + 1;
                 return by_area_mode!(
                     area_only,
@@ -1835,10 +1905,45 @@ fn integrate_face_impl(
                 let (u, v) = project(p);
                 (u, poles.pole_v(p).unwrap_or(v))
             };
-            let ((u_range, v_range), mut outline) =
+            let (((u_range, v_range), mut outline), walked) =
                 nurbs_trimmed_bounds(topo, face_id, s, &project)?;
             if let Some(outline) = &mut outline {
                 poles.open(outline);
+            }
+            if rule.requested_refinement().is_none() && !rule.ruled_guard && boundary_enabled() {
+                let halfway = std::cell::OnceCell::new();
+                let between = |a: (f64, f64), b: (f64, f64)| {
+                    let projector =
+                        halfway.get_or_init(|| NurbsTrimProjector::audited(s, f64::INFINITY));
+                    let (p, q) = (s.evaluate(a.0, a.1), s.evaluate(b.0, b.1));
+                    nurbs_trim_projection(projector)(p + (q - p) * 0.5)
+                };
+                let sides = outline.as_ref().map_or(&[][..], |outline| &outline.sides);
+                let traces = nurbs_traces(
+                    topo,
+                    (face_id, s),
+                    closed.as_ref(),
+                    &poles,
+                    (&project, &between),
+                    (walked, sides),
+                )?;
+                if let Some(traces) = traces.filter(|_| !projector.audit_failed()) {
+                    let period = closed.as_ref().map_or([None; 2], |closed| closed.period);
+                    let reading = by_area_mode!(
+                        area_only,
+                        AREA_ONLY,
+                        nurbs_green::integrate::<AREA_ONLY>(topo, s, period, &traces, rule, sign)
+                    )?;
+                    if let Some(reading) = reading {
+                        return Ok(reading);
+                    }
+                }
+            }
+            if boundary_alone {
+                return declined();
+            }
+            if let Some(error) = over_budget {
+                return Err(error);
             }
             let scale = PatchScale {
                 u: knot_axis_patch_scale(s.knots_u(), full.0),
@@ -2023,6 +2128,34 @@ impl NurbsPoles {
             .unwrap_or(0.5 * (a + b))
     }
 
+    fn is_empty(&self) -> bool {
+        self.poles.is_empty()
+    }
+
+    /// A loop's projected samples with each pole's side opened, and the poles
+    /// it comes to: `u` runs round each.
+    fn stations(&self, chart: &[(f64, f64)]) -> (Vec<nurbs_green::Station>, Vec<(usize, f64)>) {
+        let mut outline = Outline {
+            points: chart.to_vec(),
+            ..Outline::default()
+        };
+        self.open(&mut outline);
+        if outline.samples.is_empty() {
+            outline.samples = (0..chart.len()).map(Some).collect();
+        }
+        let stations = outline.points.iter().zip(outline.samples);
+        let stations =
+            stations.map(|(&(u, v), sample)| nurbs_green::Station { at: [u, v], sample });
+        let mut met = Vec::new();
+        for pole in chart.iter().filter_map(|&at| self.at(at)) {
+            let pole = (0, self.poles[pole].1);
+            if !met.contains(&pole) {
+                met.push(pole);
+            }
+        }
+        (stations.collect(), met)
+    }
+
     /// Replace each run of outline samples at one pole with the pole's side,
     /// from the `u` the outline arrives at to the `u` it leaves by. Projected
     /// to one `u`, the pole would cut the face's corners off along chords.
@@ -2050,6 +2183,7 @@ impl NurbsPoles {
             junction
         };
         let mut points = Vec::with_capacity(n + 4);
+        let mut samples = Vec::with_capacity(n + 4);
         let mut junctions = Vec::with_capacity(outline.junctions.len() + 4);
         // Walk once round from a sample off every pole, so no run wraps.
         let mut i = 0;
@@ -2060,6 +2194,7 @@ impl NurbsPoles {
                     junctions.push(points.len());
                 }
                 points.push(pts[k]);
+                samples.push(Some(k));
                 i += 1;
                 continue;
             };
@@ -2085,9 +2220,11 @@ impl NurbsPoles {
                 junctions.push(points.len());
                 points.push((leave, v));
             }
+            samples.resize(points.len(), None);
             i = last + 1;
         }
         outline.points = points;
+        outline.samples = samples;
         if !outline.junctions.is_empty() {
             outline.junctions = junctions;
         }
@@ -2161,6 +2298,7 @@ mod pole_outline_tests {
             points,
             junctions,
             sides: Vec::new(),
+            samples: Vec::new(),
         };
         poles().open(&mut outline);
         let expected = 2. - w * (b - a);
@@ -2190,6 +2328,7 @@ mod pole_outline_tests {
             ],
             junctions: Vec::new(),
             sides: Vec::new(),
+            samples: Vec::new(),
         };
         poles().open(&mut outline);
         assert_eq!(
@@ -2205,6 +2344,7 @@ mod pole_outline_tests {
                 points: points.clone(),
                 junctions: vec![0],
                 sides: Vec::new(),
+                samples: Vec::new(),
             };
             poles().open(&mut outline);
             assert_eq!(outline.points, points);
@@ -2220,6 +2360,7 @@ mod pole_outline_tests {
             points: vec![(0., 0.), (0.4, 1.), (0.6, -1.), (1., 0.)],
             junctions: Vec::new(),
             sides: Vec::new(),
+            samples: Vec::new(),
         };
         poles().open(&mut outline);
         assert_eq!(
@@ -2246,7 +2387,7 @@ fn nurbs_trimmed_reading(
     projector: &NurbsTrimProjector<'_>,
 ) -> Result<(UvBounds, FaceUv), CheckError> {
     let project = nurbs_trim_projection(projector);
-    let (bounds, outline) = nurbs_trimmed_bounds(topo, face_id, s, &project)?;
+    let ((bounds, outline), _) = nurbs_trimmed_bounds(topo, face_id, s, &project)?;
     let uv = build_face_uv(
         topo,
         face_id,
@@ -2281,12 +2422,79 @@ fn nurbs_trim_projection<'a>(
     }
 }
 
+/// A NURBS face's loops as they lie on its carrier, for the boundary integral
+/// (`nurbs_green`): the outer one as `walked` sampled it, with the samples that
+/// start an edge along a side of the domain, then the holes. `None` where one
+/// cannot be told.
+#[allow(clippy::type_complexity)]
+fn nurbs_traces(
+    topo: &Topology,
+    (face, s): (FaceId, &NurbsSurface),
+    closed: Option<&periodic_nurbs_trim::ClosedCarrier>,
+    poles: &NurbsPoles,
+    (project, between): (
+        &dyn Fn(Point3) -> (f64, f64),
+        &dyn Fn((f64, f64), (f64, f64)) -> (f64, f64),
+    ),
+    (outer, sides): ((Vec<Point3>, crate::util::WalkRecord), &[usize]),
+) -> Result<Option<Vec<nurbs_green::Trace>>, CheckError> {
+    let mut walks = vec![outer];
+    for &wire in topo.face(face)?.inner_wires() {
+        walks.push(crate::util::wire_polygon_curve_walked(
+            topo,
+            wire,
+            TRIM_SAMPLES,
+            TRIM_SAMPLES,
+            &[],
+        )?);
+    }
+    if walks.iter().any(|(points, _)| points.len() < 3) || closed.is_some() && !poles.is_empty() {
+        return Ok(None);
+    }
+    let charts: Vec<Vec<(f64, f64)>> = walks
+        .iter()
+        .map(|(points, _)| points.iter().map(|&p| project(p)).collect())
+        .collect();
+    let of_wire = |wire: usize| if wire == 0 { sides } else { &[] };
+    let laid = if let Some(closed) = closed {
+        let samples: Vec<_> = charts
+            .iter()
+            .zip(&walks)
+            .enumerate()
+            .map(|(i, (chart, (_, record)))| {
+                (chart.as_slice(), record.junctions.as_slice(), of_wire(i))
+            })
+            .collect();
+        periodic_nurbs_trim::lifted_stations(s, closed, project, between, &samples)
+    } else {
+        Some(charts.iter().map(|chart| poles.stations(chart)).collect())
+    };
+    let Some(laid) = laid else {
+        return Ok(None);
+    };
+    let traces = laid.into_iter().zip(walks).enumerate();
+    Ok(Some(
+        traces
+            .map(
+                |(i, ((stations, poles), (points, record)))| nurbs_green::Trace {
+                    stations,
+                    junctions: record.junctions,
+                    edges: record.edges,
+                    sides: of_wire(i).to_vec(),
+                    samples: points.len(),
+                    poles,
+                },
+            )
+            .collect(),
+    ))
+}
+
 fn nurbs_trimmed_bounds(
     topo: &Topology,
     face_id: FaceId,
     s: &NurbsSurface,
     project: &dyn Fn(Point3) -> (f64, f64),
-) -> Result<BoundsAndOutline, CheckError> {
+) -> Result<(BoundsAndOutline, (Vec<Point3>, crate::util::WalkRecord)), CheckError> {
     let face = topo.face(face_id)?;
     let full = (s.domain_u(), s.domain_v());
     // Edges along the carrier's own boundary iso curves (a throated
@@ -2315,17 +2523,13 @@ fn nurbs_trimmed_bounds(
             iso_edges.push(iso.edge);
         }
     }
-    let prepared = if iso_edges.is_empty() {
-        None
-    } else {
-        Some(crate::util::wire_polygon_curve_sampled_with_junctions(
-            topo,
-            face.outer_wire(),
-            TRIM_SAMPLES,
-            TRIM_SAMPLES,
-            &iso_edges,
-        )?)
-    };
+    let (points, record) = crate::util::wire_polygon_curve_walked(
+        topo,
+        face.outer_wire(),
+        TRIM_SAMPLES,
+        TRIM_SAMPLES,
+        &iso_edges,
+    )?;
     let (bounds, mut outline) = face_uv_bounds_with_outline(
         topo,
         face_id,
@@ -2333,9 +2537,7 @@ fn nurbs_trimmed_bounds(
         s.is_periodic_u(),
         s.is_periodic_v(),
         full,
-        prepared
-            .as_ref()
-            .map(|(points, junctions)| (points.as_slice(), junctions.as_slice())),
+        Some((points.as_slice(), record.junctions.as_slice())),
         None,
     )?;
     if let Some(outline) = &mut outline {
@@ -2347,7 +2549,7 @@ fn nurbs_trimmed_bounds(
             .map(|(_, &start)| start)
             .collect();
     }
-    Ok((bounds, outline))
+    Ok(((bounds, outline), (points, record)))
 }
 
 /// Projection of a NURBS trim sample into the native knot domain, shared
@@ -2564,6 +2766,9 @@ struct Outline {
     /// Those of them whose edge runs along a side of a spline carrier and was
     /// laid down as one chord.
     sides: Vec<usize>,
+    /// The sample each point is, where some were laid down at a pole in place
+    /// of samples ([`NurbsPoles::open`]); empty while every point is its own.
+    samples: Vec<Option<usize>>,
 }
 
 /// Samples taken along each boundary edge when measuring a face's own extent.
@@ -2602,6 +2807,10 @@ const TRIM_SAMPLES: usize = 128;
 /// service. This ceiling still accommodates detailed production trims while
 /// placing a hard upper bound on the superlinear portion of the work.
 const MAX_TRIM_POINTS: usize = 4096;
+
+/// Most of them on a NURBS face read on its own boundary (`nurbs_green`), where
+/// each costs a projection and nothing is searched for each pair.
+const MAX_FOLLOWED_POINTS: usize = 1 << 16;
 
 /// Most samples a closed spline loop of a torus face is outlined with.
 const TORUS_LOOP_LIMIT: usize = 8 * TRIM_SAMPLES;
@@ -2724,6 +2933,18 @@ fn is_trim_budget_error(error: &CheckError) -> bool {
         (CheckError::IntegrationFailed(found), CheckError::IntegrationFailed(budget))
             if *found == budget
     )
+}
+
+/// How many points the default outlines of a face's wires take.
+fn trim_points(topo: &Topology, face: &Face) -> Result<usize, CheckError> {
+    let mut points = 0_usize;
+    for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+        for oriented in topo.wire(wire)?.edges() {
+            let line = matches!(topo.edge(oriented.edge())?.curve(), EdgeCurve::Line);
+            points = points.saturating_add(if line { 1 } else { TRIM_SAMPLES });
+        }
+    }
+    Ok(points)
 }
 
 /// Return the remaining allowance after charging the default outlines.
@@ -5411,6 +5632,7 @@ fn face_uv_bounds_with_outline(
                 points: projected,
                 junctions,
                 sides: Vec::new(),
+                samples: Vec::new(),
             }),
         )
     } else {
@@ -9031,6 +9253,16 @@ pub(crate) fn with_error_control_forced<T>(f: impl FnOnce() -> T) -> T {
     let result = f();
     FORCE_ERROR_CONTROL.set(forced);
     result
+}
+
+/// Whether a trimmed NURBS face is read on its own boundary (`nurbs_green`)
+/// before the knot-aligned rule. Tests of that rule turn it off.
+fn boundary_enabled() -> bool {
+    #[cfg(test)]
+    if FIXED_RULE_ONLY.get() || FORCE_ERROR_CONTROL.get() {
+        return false;
+    }
+    true
 }
 
 /// Whether [`integrate_knot_aligned`] tries the error-controlled rule

@@ -1,0 +1,1063 @@
+//! Moments of a trimmed NURBS face by Green's theorem on its own boundary.
+//!
+//! The trimmed rule chords every boundary edge in the carrier's parameters,
+//! bends the chords into cubics, and integrates the cells between them. What
+//! is left of a chord's error reached a few millionths of a body's volume, and
+//! the rule's work grows with the samples times the knot spans, up to a budget
+//! past which it refuses the face: a coil cut by a plane, a threaded rod.
+//!
+//! Here each edge is followed at the parameters it runs through. With `y` the
+//! carrier's parameter a column runs along, and `x` the other,
+//! `∬ f dx dy = ∓∮ (∫ f(x, s) ds) dx`, the inner integral from a base line to
+//! the boundary: any line will do, as long as the loop closes.
+//!
+//! What a loop is, and how it lies on a carrier that closes on itself or comes
+//! to a pole, is taken from the sampled outline ([`Trace`]), so this rule and
+//! the trimmed one read one region. Each edge is then read from the outline's
+//! samples on: a point of it at its foot on the carrier, found from between the
+//! two samples beside it.
+//!
+//! An edge is cut into panels at its own knots and where it crosses a knot line
+//! of the carrier, so every panel is smooth. A panel is read twice, once whole
+//! and once in halves both along the edge and along the columns, and halved
+//! again until the two agree. That is decided on sums taken about a point of the
+//! face, so neither the caller's reference nor its request changes the reading.
+
+use remus_math::compact_sort::CompactSort;
+use remus_math::nurbs::surface::{DerivativeScratch, NurbsSurface};
+use remus_math::quadrature::gauss_legendre_points;
+use remus_math::vec::{Point3, Vec3};
+use remus_topology::Topology;
+use remus_topology::edge::EdgeCurve;
+
+use super::{
+    Accumulator, FaceContribution, FittedBoundaryReading, IntegrationRule, ReadingCertificate,
+};
+use crate::CheckError;
+use crate::util::Walked;
+
+/// Gauss points along a panel of the boundary.
+const ALONG: usize = 10;
+/// Gauss points along a column, on each knot span it crosses.
+const ACROSS: usize = 8;
+/// The share of the face two readings of a panel may differ by.
+const AGREE: f64 = 1e-11;
+/// The share they may still differ by where halving gets no nearer.
+const ENOUGH: f64 = 1e-9;
+/// The most a panel is halved.
+const MOST_HALVINGS: u32 = 10;
+/// The most parts a column is cut into on each knot span it crosses.
+const MOST_SPLIT: usize = 8;
+/// The most points of the carrier one face is read at.
+const MOST_POINTS: usize = 1 << 21;
+/// The farthest a face may lie from the reference, and the inverse of the
+/// smallest it may be.
+const FARTHEST: f64 = 1e60;
+/// How far off the carrier an edge may run, as a share of the carrier's size.
+const ON_CARRIER: f64 = 1e-4;
+
+/// A point of a loop, in the carrier's parameters, counted on past the domain
+/// of a closed one.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Station {
+    pub(super) at: [f64; 2],
+    /// The boundary sample it is, or `None` for a point laid down at a pole or
+    /// at the near side of a gap.
+    pub(super) sample: Option<usize>,
+}
+
+/// One closed loop of a face's boundary as its outline lies on the carrier.
+pub(super) struct Trace {
+    pub(super) stations: Vec<Station>,
+    /// The samples each edge starts at, and how it was walked.
+    pub(super) junctions: Vec<usize>,
+    pub(super) edges: Vec<Walked>,
+    /// Those of them whose edge runs along a side of the carrier's domain.
+    pub(super) sides: Vec<usize>,
+    /// How many samples there are in all.
+    pub(super) samples: usize,
+    /// The poles the loop comes to: the parameter that runs round one, and the
+    /// other's value there.
+    pub(super) poles: Vec<(usize, f64)>,
+}
+
+/// A part of a loop.
+enum Piece {
+    /// Along an edge, between parameters of its curve.
+    Edge(Run),
+    /// Straight in the carrier's parameters: along a side of the domain, along
+    /// a pole, or over a gap.
+    Straight([f64; 2], [f64; 2]),
+}
+
+/// A stretch of one edge with the samples on it: each with its place on the
+/// curve, and on the carrier unless it is a pole.
+struct Run {
+    edge: usize,
+    samples: Vec<(f64, Option<[f64; 2]>)>,
+    /// Whether it runs along a side of the domain, so straight.
+    side: bool,
+}
+
+impl Run {
+    /// Whether it runs down its curve's parameter.
+    fn down(&self) -> bool {
+        self.samples[0].0 > self.samples[self.samples.len() - 1].0
+    }
+}
+
+/// The number of sums a panel's two readings are compared in.
+const SUMS: usize = 17;
+
+/// The sums of an accumulator, and the power of a length each is.
+fn sums(acc: &Accumulator) -> [(f64, i32); SUMS] {
+    [
+        (acc.area, 0),
+        (acc.nx, 0),
+        (acc.ny, 0),
+        (acc.nz, 0),
+        (acc.vol, 1),
+        (acc.cx, 1),
+        (acc.cy, 1),
+        (acc.cz, 1),
+        (acc.mx, 2),
+        (acc.my, 2),
+        (acc.mz, 2),
+        (acc.qxx, 3),
+        (acc.qyy, 3),
+        (acc.qzz, 3),
+        (acc.qxy, 3),
+        (acc.qxz, 3),
+        (acc.qyz, 3),
+    ]
+}
+
+/// The sum of two readings.
+fn absorb(sum: &mut Accumulator, more: &Accumulator) {
+    for (to, from) in [
+        (&mut sum.area, more.area),
+        (&mut sum.vol, more.vol),
+        (&mut sum.mx, more.mx),
+        (&mut sum.my, more.my),
+        (&mut sum.mz, more.mz),
+        (&mut sum.qxx, more.qxx),
+        (&mut sum.qyy, more.qyy),
+        (&mut sum.qzz, more.qzz),
+        (&mut sum.qxy, more.qxy),
+        (&mut sum.qxz, more.qxz),
+        (&mut sum.qyz, more.qyz),
+        (&mut sum.cx, more.cx),
+        (&mut sum.cy, more.cy),
+        (&mut sum.cz, more.cz),
+        (&mut sum.nx, more.nx),
+        (&mut sum.ny, more.ny),
+        (&mut sum.nz, more.nz),
+    ] {
+        *to += from;
+    }
+}
+
+/// What one reading of a panel measured.
+#[derive(Clone, Default)]
+struct Reading {
+    /// About a point of the face, by which the panel is judged.
+    local: Accumulator,
+    /// About the caller's reference, as the caller asked.
+    asked: Accumulator,
+    /// The area swept, each column's counted for itself.
+    swept: f64,
+    /// The farthest point read from the point of the face.
+    reach: f64,
+    /// The way along the edge, times how far it stands off the carrier there.
+    off: f64,
+}
+
+/// How far the two readings of a face's panels differ, summed over them.
+#[derive(Clone, Copy, Default)]
+struct Apart {
+    /// In volume about the caller's reference.
+    volume: f64,
+    vector_area: f64,
+}
+
+impl Reading {
+    fn absorb(&mut self, more: &Self) {
+        absorb(&mut self.local, &more.local);
+        absorb(&mut self.asked, &more.asked);
+        self.swept += more.swept;
+        self.reach = self.reach.max(more.reach);
+        self.off += more.off;
+    }
+}
+
+/// The derivative of the polynomial through the values at the Gauss points of a
+/// panel, at each of them.
+struct Slopes([[f64; ALONG]; ALONG]);
+
+impl Slopes {
+    fn new() -> Self {
+        let nodes = gauss_legendre_points(ALONG);
+        let bary: Vec<f64> = (0..ALONG)
+            .map(|i| {
+                let others = (0..ALONG).filter(|&j| j != i);
+                1.0 / others.map(|j| nodes[i].x - nodes[j].x).product::<f64>()
+            })
+            .collect();
+        let mut rows = [[0.0; ALONG]; ALONG];
+        for (i, row) in rows.iter_mut().enumerate() {
+            for (j, share) in row.iter_mut().enumerate() {
+                if i != j {
+                    *share = bary[j] / (bary[i] * (nodes[i].x - nodes[j].x));
+                }
+            }
+        }
+        Self(rows)
+    }
+
+    /// `values` over a panel whose half is one long.
+    fn at(&self, i: usize, value: impl Fn(usize) -> f64) -> f64 {
+        let own = value(i);
+        (0..ALONG)
+            .map(|j| self.0[i][j] * (value(j) - own))
+            .sum::<f64>()
+    }
+}
+
+/// The carrier, read past the domain of a parameter that closes.
+struct Carrier<'a> {
+    surface: &'a NurbsSurface,
+    domain: [(f64, f64); 2],
+    period: [Option<f64>; 2],
+    /// The knots inside each domain, with its ends.
+    knots: [Vec<f64>; 2],
+    size: f64,
+    scratch: DerivativeScratch,
+    points: usize,
+}
+
+impl<'a> Carrier<'a> {
+    fn new(surface: &'a NurbsSurface, period: [Option<f64>; 2]) -> Self {
+        let domain = [surface.domain_u(), surface.domain_v()];
+        let inside = |knots: &[f64], (lo, hi): (f64, f64)| {
+            let mut kept = vec![lo];
+            for &knot in knots {
+                if knot > kept[kept.len() - 1] && knot < hi {
+                    kept.push(knot);
+                }
+            }
+            kept.push(hi);
+            kept
+        };
+        Self {
+            surface,
+            domain,
+            period,
+            knots: [
+                inside(surface.knots_u(), domain[0]),
+                inside(surface.knots_v(), domain[1]),
+            ],
+            size: super::control_box_diagonal(surface),
+            scratch: DerivativeScratch::new(),
+            points: 0,
+        }
+    }
+
+    /// How many whole periods `x` lies past the domain.
+    fn turns(&self, axis: usize, x: f64) -> f64 {
+        self.period[axis].map_or(0.0, |period| ((x - self.domain[axis].0) / period).floor())
+    }
+
+    /// The point at `at`, and its derivatives along both parameters.
+    fn read(&mut self, at: [f64; 2]) -> (Vec3, [Vec3; 2]) {
+        self.points += 1;
+        let [u, v] = [0, 1].map(|axis| {
+            let turns = self.turns(axis, at[axis]);
+            self.period[axis].map_or(at[axis], |period| at[axis] - turns * period)
+        });
+        let (point, du, dv, _, _) =
+            self.scratch
+                .span_hinted_point_and_partials_from(self.surface, u, v);
+        (point, [du, dv])
+    }
+
+    /// The knot lines of `axis` strictly between `from` and `to`, in their
+    /// order.
+    fn between(&self, axis: usize, from: f64, to: f64) -> Vec<f64> {
+        let (lo, hi) = (from.min(to), from.max(to));
+        let mut found = Vec::new();
+        if hi <= lo || !(hi - lo).is_finite() {
+            return found;
+        }
+        let knots = &self.knots[axis];
+        let mut turns = self.turns(axis, lo);
+        loop {
+            let shift = self.period[axis].map_or(0.0, |period| turns * period);
+            for &knot in knots {
+                let knot = knot + shift;
+                if knot > lo && knot < hi && found.last().is_none_or(|&last| knot > last) {
+                    found.push(knot);
+                }
+            }
+            let Some(period) = self.period[axis] else {
+                break;
+            };
+            turns += 1.0;
+            if self.domain[axis].0 + turns * period >= hi {
+                break;
+            }
+        }
+        if from > to {
+            found.reverse();
+        }
+        found
+    }
+
+    /// Whether `x` lies on a knot line of `axis`, down to rounding.
+    fn on_knot(&self, axis: usize, x: f64) -> bool {
+        let (lo, hi) = self.domain[axis];
+        let turns = self.turns(axis, x);
+        let x = self.period[axis].map_or(x, |period| x - turns * period);
+        let knots = &self.knots[axis];
+        let next = knots.partition_point(|&knot| knot < x);
+        [next.checked_sub(1), Some(next)]
+            .into_iter()
+            .flatten()
+            .filter_map(|i| knots.get(i))
+            .any(|knot| (knot - x).abs() <= 1e-12 * (hi - lo))
+    }
+
+    /// The parameters of the point of the carrier nearest to `point`, from
+    /// `at`, and how far away it is. `None` where the way there does not
+    /// settle.
+    fn foot(&mut self, point: Point3, mut at: [f64; 2]) -> Option<([f64; 2], f64)> {
+        let point = Vec3::new(point.x(), point.y(), point.z());
+        let mut last = f64::INFINITY;
+        for _ in 0..24 {
+            let (here, along) = self.read(at);
+            let away = point - here;
+            let [a, b] = along;
+            let (aa, ab, bb) = (a.dot(a), a.dot(b), b.dot(b));
+            let (ga, gb) = (away.dot(a), away.dot(b));
+            let square = aa * bb - ab * ab;
+            let mut step = if square > 1e-24 * aa * bb && square > 0.0 {
+                [(ga * bb - gb * ab) / square, (gb * aa - ga * ab) / square]
+            } else if aa > bb {
+                [ga / aa, 0.0]
+            } else if bb > 0.0 {
+                [0.0, gb / bb]
+            } else {
+                return None;
+            };
+            // Held at a side of the domain, the other parameter moves alone.
+            for axis in 0..2 {
+                if self.period[axis].is_some() {
+                    continue;
+                }
+                let (lo, hi) = self.domain[axis];
+                let next = at[axis] + step[axis];
+                if next < lo || next > hi {
+                    step[axis] = next.clamp(lo, hi) - at[axis];
+                    let other = 1 - axis;
+                    let (own, cross) = (along[other], along[axis] * step[axis]);
+                    step[other] = (away - cross).dot(own) / own.dot(own);
+                    if self.period[other].is_none() {
+                        let (lo, hi) = self.domain[other];
+                        step[other] = (at[other] + step[other]).clamp(lo, hi) - at[other];
+                    }
+                }
+            }
+            if !step.iter().all(|x| x.is_finite()) {
+                return None;
+            }
+            let moved = (a * step[0] + b * step[1]).length();
+            at = [at[0] + step[0], at[1] + step[1]];
+            // Down to rounding, or no longer nearing it from close by.
+            if moved <= 4.0 * f64::EPSILON * self.size
+                || (moved >= 0.5 * last && moved <= 1e-11 * self.size)
+            {
+                return Some((at, away.length()));
+            }
+            last = moved;
+        }
+        None
+    }
+}
+
+/// An edge's curve, its parameter counted on past the domain of a closed one.
+struct Path<'a> {
+    curve: &'a EdgeCurve,
+    ends: (Point3, Point3),
+}
+
+impl Path<'_> {
+    fn at(&self, t: f64) -> Point3 {
+        let t = match self.curve {
+            EdgeCurve::NurbsCurve(curve) => {
+                let (lo, hi) = curve.domain();
+                if (lo..=hi).contains(&t) {
+                    t
+                } else {
+                    lo + (t - lo).rem_euclid(hi - lo)
+                }
+            }
+            EdgeCurve::Line
+            | EdgeCurve::Circle(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => t,
+        };
+        self.curve
+            .evaluate_with_endpoints(t, self.ends.0, self.ends.1)
+    }
+
+    /// The knots of the curve strictly between `from` and `to`.
+    fn knots(&self, from: f64, to: f64) -> Vec<f64> {
+        let EdgeCurve::NurbsCurve(curve) = self.curve else {
+            return Vec::new();
+        };
+        let (lo, hi) = curve.domain();
+        let (least, most) = (from.min(to), from.max(to));
+        let mut found: Vec<f64> = Vec::new();
+        for turn in [-1.0, 0.0, 1.0] {
+            for &knot in curve.knots().iter().filter(|&&k| (lo..=hi).contains(&k)) {
+                let knot = turn * (hi - lo) + knot;
+                if knot > least && knot < most && found.last().is_none_or(|&last| knot > last) {
+                    found.push(knot);
+                }
+            }
+        }
+        if from > to {
+            found.reverse();
+        }
+        found
+    }
+}
+
+/// How a loop is read: columns along one parameter, from a base line.
+#[derive(Clone, Copy)]
+struct Columns {
+    /// The parameter that runs along the loop, `x`.
+    along: usize,
+    /// Where on the other every column starts.
+    base: f64,
+    /// `-1` for a loop that turns `x` into `y`, `1` for one the other way.
+    sense: f64,
+}
+
+struct Reader<'a> {
+    carrier: Carrier<'a>,
+    slopes: Slopes,
+    /// A point of the face, about which its panels are judged.
+    centre: Point3,
+    rule: IntegrationRule<'a>,
+}
+
+/// A panel's way over the carrier.
+enum Way<'a> {
+    Edge(&'a Path<'a>, &'a Run),
+    Straight([f64; 2], [f64; 2]),
+}
+
+struct Panel<'a, 'b> {
+    way: &'b Way<'a>,
+    columns: Columns,
+    from: f64,
+    to: f64,
+    halvings: u32,
+    coarse: Reading,
+    /// How far the readings of the panel this is half of differed.
+    before: f64,
+}
+
+impl Reader<'_> {
+    /// The place of `t` on a run, and how far off the carrier the edge is.
+    fn place(&mut self, path: &Path<'_>, run: &Run, t: f64) -> Option<([f64; 2], f64)> {
+        let down = run.down();
+        let next = run
+            .samples
+            .partition_point(|&(s, _)| if down { s >= t } else { s <= t })
+            .clamp(1, run.samples.len() - 1);
+        let ((s, before), (e, after)) = (run.samples[next - 1], run.samples[next]);
+        let share = (t - s) / (e - s);
+        let from = match (before, after) {
+            (Some(a), Some(b)) => [0, 1].map(|i| share.mul_add(b[i] - a[i], a[i])),
+            // Beside a pole the place round it is that of the sample.
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => return None,
+        };
+        let limit = ON_CARRIER * self.carrier.size;
+        let (at, off) = self.carrier.foot(path.at(t), from)?;
+        (off <= limit).then_some((at, off))
+    }
+
+    /// One reading of a panel: `split` equal parts along each knot span of a
+    /// column.
+    fn read(
+        &mut self,
+        way: &Way<'_>,
+        columns: Columns,
+        (from, to): (f64, f64),
+        split: usize,
+        asked: bool,
+    ) -> Option<Reading> {
+        let mut reading = Reading {
+            asked: Accumulator {
+                moments: self.rule.moments,
+                ..Accumulator::default()
+            },
+            ..Reading::default()
+        };
+        let half = 0.5 * (to - from);
+        let middle = from + half;
+        let nodes = gauss_legendre_points(ALONG);
+        let mut places = [([0.0; 2], 0.0); ALONG];
+        for (place, node) in places.iter_mut().zip(nodes) {
+            let t = half.mul_add(node.x, middle);
+            *place = match way {
+                Way::Edge(path, run) => self.place(path, run, t)?,
+                Way::Straight(a, b) => ([0, 1].map(|i| t.mul_add(b[i] - a[i], a[i])), 0.0),
+            };
+        }
+        let x = columns.along;
+        for (i, node) in nodes.iter().enumerate() {
+            let (at, off) = places[i];
+            let rate = self.slopes.at(i, |j| places[j].0[x]);
+            if off > 0.0 {
+                let other = self.slopes.at(i, |j| places[j].0[1 - x]);
+                let (_, along) = self.carrier.read(at);
+                let speed = (along[x] * rate + along[1 - x] * other).length();
+                reading.off += node.w * speed * off;
+            }
+            if rate == 0.0 {
+                continue;
+            }
+            let weight = columns.sense * node.w * rate;
+            self.column(columns, at, weight, split, asked, &mut reading)?;
+        }
+        Some(reading)
+    }
+
+    /// The column from the base line to `at`.
+    fn column(
+        &mut self,
+        columns: Columns,
+        at: [f64; 2],
+        weight: f64,
+        split: usize,
+        asked: bool,
+        reading: &mut Reading,
+    ) -> Option<()> {
+        let y = 1 - columns.along;
+        let mut from = columns.base;
+        let mut stops = self.carrier.between(y, from, at[y]);
+        stops.push(at[y]);
+        #[allow(clippy::cast_precision_loss)]
+        for to in stops {
+            for part in 0..split {
+                let step = (to - from) / split as f64;
+                let start = (part as f64).mul_add(step, from);
+                for node in gauss_legendre_points(ACROSS) {
+                    let mut place = at;
+                    place[y] = step.mul_add(0.5 * (node.x + 1.0), start);
+                    let (point, [du, dv]) = self.carrier.read(place);
+                    let point = Point3::new(point.x(), point.y(), point.z());
+                    let (normal, length) = super::sample_normal(du, dv);
+                    let weight = weight * 0.5 * node.w * step;
+                    let local = &mut reading.local;
+                    local.add_normal_sample::<false>(point, normal, length, weight, self.centre);
+                    reading.swept += weight.abs() * length;
+                    reading.reach = reading.reach.max((point - self.centre).length());
+                    if asked {
+                        let sums = &mut reading.asked;
+                        let about = self.rule.reference;
+                        sums.add_normal_sample::<false>(point, normal, length, weight, about);
+                    }
+                }
+            }
+            from = to;
+        }
+        (self.carrier.points <= MOST_POINTS).then_some(())
+    }
+
+    /// Both halves of a panel, each read finer.
+    fn halves(&mut self, panel: &Panel<'_, '_>) -> Option<[Reading; 2]> {
+        let middle = 0.5 * (panel.from + panel.to);
+        let split = (2 << panel.halvings).min(MOST_SPLIT);
+        let [first, second] = [(panel.from, middle), (middle, panel.to)]
+            .map(|part| self.read(panel.way, panel.columns, part, split, true));
+        Some([first?, second?])
+    }
+}
+
+impl Trace {
+    /// The edge a sample lies on, its place on the edge's curve, and whether
+    /// the edge starts there.
+    fn walked(&self, sample: usize) -> Option<(usize, f64, bool)> {
+        let edge = self.junctions.partition_point(|&start| start <= sample);
+        let edge = edge.checked_sub(1)?;
+        let start = self.junctions[edge];
+        let end = self.junctions.get(edge + 1).copied();
+        let count = end.unwrap_or(self.samples) - start;
+        let (from, to) = self.edges.get(edge)?.along?;
+        #[allow(clippy::cast_precision_loss)]
+        let share = (sample - start) as f64 / count as f64;
+        Some((edge, (to - from).mul_add(share, from), sample == start))
+    }
+
+    /// Where the edge `sample` lies on goes next: to its following sample, or
+    /// to its end.
+    fn onward(&self, sample: usize) -> Option<f64> {
+        let (edge, _, _) = self.walked(sample)?;
+        match self
+            .walked(sample + 1)
+            .filter(|_| sample + 1 < self.samples)
+        {
+            Some((next, t, _)) if next == edge => Some(t),
+            _ => Some(self.edges[edge].along?.1),
+        }
+    }
+
+    /// The loop as runs along its edges and straight ways between them, in
+    /// order. `None` where its points do not follow its samples.
+    fn pieces(&self) -> Option<Vec<Piece>> {
+        let count = self.stations.len();
+        // From the start of an edge, so that no run is cut where the loop is.
+        let first = (0..count).find(|&i| {
+            let on = self.stations[i].sample.and_then(|k| self.walked(k));
+            on.is_none_or(|(_, _, starts)| starts)
+        })?;
+        let mut pieces = Vec::new();
+        for i in 0..count {
+            let [a, b] = [i, i + 1].map(|i| self.stations[(first + i) % count]);
+            match (a.sample, b.sample) {
+                (Some(p), Some(q)) => {
+                    if q != (p + 1) % self.samples {
+                        return None;
+                    }
+                    let (edge, t, _) = self.walked(p)?;
+                    let to = (self.onward(p)?, Some(b.at));
+                    follow(
+                        &mut pieces,
+                        edge,
+                        (t, Some(a.at)),
+                        to,
+                        self.sides.contains(&p),
+                    );
+                }
+                (Some(p), None) => {
+                    // To where the edge ends short of the next, or to a pole.
+                    let pole =
+                        |&(round, at): &(usize, f64)| b.at[1 - round].to_bits() == at.to_bits();
+                    let end = (!self.poles.iter().any(pole)).then_some(b.at);
+                    let (edge, t, _) = self.walked(p)?;
+                    follow(
+                        &mut pieces,
+                        edge,
+                        (t, Some(a.at)),
+                        (self.onward(p)?, end),
+                        false,
+                    );
+                }
+                (None, Some(q)) => {
+                    let (edge, t, starts) = self.walked(q)?;
+                    if starts {
+                        pieces.push(Piece::Straight(a.at, b.at));
+                    } else {
+                        // Off a pole, where the edge's sample before this lies.
+                        let (_, before, _) = self.walked(q - 1)?;
+                        follow(&mut pieces, edge, (before, None), (t, Some(b.at)), false);
+                    }
+                }
+                (None, None) => pieces.push(Piece::Straight(a.at, b.at)),
+            }
+        }
+        Some(pieces)
+    }
+
+    /// The columns that take the least work: as few points of the boundary with
+    /// columns as short as may be. `None` for a loop that comes to two poles,
+    /// or encloses nothing.
+    fn columns(&self, carrier: &Carrier<'_>, outer: bool) -> Option<Columns> {
+        let count = self.stations.len();
+        let ways = || (0..count).map(|i| (self.stations[i].at, self.stations[(i + 1) % count].at));
+        let mut choices = Vec::new();
+        if let Some(&(along, base)) = self.poles.first() {
+            if !self
+                .poles
+                .iter()
+                .all(|&(a, b)| a == along && b.to_bits() == base.to_bits())
+            {
+                return None;
+            }
+            choices.push((along, base));
+        } else {
+            for along in 0..2 {
+                let heights = self.stations.iter().map(|station| station.at[1 - along]);
+                let (lo, hi) = heights.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), y| {
+                    (lo.min(y), hi.max(y))
+                });
+                choices.extend([lo, hi, 0.5 * (lo + hi)].map(|base| (along, base)));
+            }
+        }
+        let work = |&(along, base): &(usize, f64)| {
+            let wide = carrier.domain[along].1 - carrier.domain[along].0;
+            let high = carrier.domain[1 - along].1 - carrier.domain[1 - along].0;
+            ways()
+                .filter(|(a, b)| (b[along] - a[along]).abs() > 1e-9 * wide)
+                .map(|(a, b)| 0.5 * (a[1 - along] + b[1 - along]))
+                .filter(|y| (y - base).abs() > 1e-9 * high)
+                .map(|y| 1 + carrier.between(1 - along, base, y).len())
+                .sum::<usize>()
+        };
+        let &(along, base) = choices.iter().min_by_key(|choice| work(choice))?;
+        let enclosed: f64 = ways()
+            .map(|(a, b)| (b[along] - a[along]) * (0.5 * (a[1 - along] + b[1 - along]) - base))
+            .sum();
+        let sense = if (enclosed > 0.0) == outer { 1.0 } else { -1.0 };
+        (enclosed != 0.0 && enclosed.is_finite()).then_some(Columns { along, base, sense })
+    }
+}
+
+/// Add the way along `edge` between two samples, to the run that comes there.
+fn follow(
+    pieces: &mut Vec<Piece>,
+    edge: usize,
+    from: (f64, Option<[f64; 2]>),
+    to: (f64, Option<[f64; 2]>),
+    side: bool,
+) {
+    if let Some(Piece::Edge(run)) = pieces.last_mut()
+        && run.edge == edge
+        && run
+            .samples
+            .last()
+            .is_some_and(|last| last.0.to_bits() == from.0.to_bits())
+    {
+        run.samples.push(to);
+        return;
+    }
+    pieces.push(Piece::Edge(Run {
+        edge,
+        samples: vec![from, to],
+        side,
+    }));
+}
+
+impl Reader<'_> {
+    /// The panels of a loop, each read once.
+    fn panels<'a, 'b>(
+        &mut self,
+        ways: &'b [Way<'a>],
+        columns: Columns,
+    ) -> Option<Vec<Panel<'a, 'b>>> {
+        let mut panels = Vec::new();
+        for way in ways {
+            let mut stops = match way {
+                Way::Edge(path, run) => self.stops(path, run)?,
+                Way::Straight(a, b) => {
+                    if a[columns.along].to_bits() == b[columns.along].to_bits() {
+                        continue;
+                    }
+                    let mut stops = vec![0.0, 1.0];
+                    for axis in 0..2 {
+                        let (from, to) = (a[axis], b[axis]);
+                        let between = self.carrier.between(axis, from, to);
+                        stops.extend(between.iter().map(|knot| (knot - from) / (to - from)));
+                    }
+                    stops
+                }
+            };
+            stops.compact_sort_by(f64::total_cmp);
+            let long = (stops[stops.len() - 1] - stops[0]).abs();
+            stops.dedup_by(|b, a| *b - *a <= 1e-12 * long);
+            if matches!(way, Way::Edge(_, run) if run.down()) {
+                stops.reverse();
+            }
+            for part in stops.windows(2) {
+                let (from, to) = (part[0], part[1]);
+                let coarse = self.read(way, columns, (from, to), 1, false)?;
+                panels.push(Panel {
+                    way,
+                    columns,
+                    from,
+                    to,
+                    halvings: 0,
+                    coarse,
+                    before: f64::INFINITY,
+                });
+            }
+        }
+        Some(panels)
+    }
+
+    /// Where a run is cut: its ends, its curve's knots, and where it crosses a
+    /// knot line of the carrier.
+    fn stops(&mut self, path: &Path<'_>, run: &Run) -> Option<Vec<f64>> {
+        let last = run.samples.len() - 1;
+        let mut stops = vec![run.samples[0].0, run.samples[last].0];
+        stops.extend(path.knots(stops[0], stops[1]));
+        for pair in run.samples.windows(2) {
+            let [(s, Some(a)), (e, Some(b))] = [pair[0], pair[1]] else {
+                continue;
+            };
+            for axis in 0..2 {
+                let (lo, hi) = self.carrier.domain[axis];
+                // A run along a knot line crosses it by rounding alone.
+                if (b[axis] - a[axis]).abs() <= 1e-9 * (hi - lo) {
+                    continue;
+                }
+                // A sample on a knot line lies strictly between no two.
+                if self.carrier.on_knot(axis, a[axis]) {
+                    stops.push(s);
+                }
+                for knot in self.carrier.between(axis, a[axis], b[axis]) {
+                    stops.push(self.crossing(path, run, axis, knot, (s, a[axis]), (e, b[axis]))?);
+                }
+            }
+        }
+        Some(stops)
+    }
+
+    /// Where between two samples a run crosses the knot line at `knot`.
+    fn crossing(
+        &mut self,
+        path: &Path<'_>,
+        run: &Run,
+        axis: usize,
+        knot: f64,
+        (mut s, a): (f64, f64),
+        (mut e, b): (f64, f64),
+    ) -> Option<f64> {
+        let wide = self.carrier.domain[axis].1 - self.carrier.domain[axis].0;
+        let (mut from, mut to) = (a - knot, b - knot);
+        // Which end the step before kept.
+        let mut kept = None;
+        for _ in 0..60 {
+            let t = (s * to - e * from) / (to - from);
+            let off = self.place(path, run, t)?.0[axis] - knot;
+            if off == 0.0 || (e - s).abs() <= 1e-14 * (s.abs() + e.abs()) {
+                return Some(t);
+            }
+            // The Illinois rule: an end that stays twice counts for half.
+            let first = (off > 0.0) == (from > 0.0);
+            let share = if kept == Some(!first) { 0.5 } else { 1.0 };
+            if first {
+                (s, from, to) = (t, off, share * to);
+            } else {
+                (e, to, from) = (t, off, share * from);
+            }
+            kept = Some(!first);
+            if off.abs() <= 1e-15 * wide {
+                return Some(t);
+            }
+        }
+        Some(0.5 * (s + e))
+    }
+
+    /// Halve panels until both readings of every one agree, and sum the finer.
+    /// The second value is how far they differ in all.
+    fn settle(&mut self, mut panels: Vec<Panel<'_, '_>>) -> Option<(Reading, Apart)> {
+        let (mut swept, mut area) = (0.0, 0.0);
+        let mut reach = 0.0_f64;
+        for panel in &panels {
+            swept += panel.coarse.swept;
+            area += panel.coarse.local.area;
+            reach = reach.max(panel.coarse.reach);
+        }
+        // A sliver is what is left of columns far larger than it, which their
+        // rounding may outweigh, the more so the farther out the face lies.
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let place = (self.centre - origin).length() / reach.max(f64::MIN_POSITIVE);
+        let blur = 4.0 * f64::EPSILON * (1.0 + place) * swept;
+        let (agree, enough) = ((AGREE * area).max(blur), ENOUGH * area);
+        if !(area > 0.0 && agree <= enough) {
+            return None;
+        }
+        let away = (self.centre - self.rule.reference).length();
+        let mut total = Reading {
+            asked: Accumulator {
+                moments: self.rule.moments,
+                ..Accumulator::default()
+            },
+            ..Reading::default()
+        };
+        let mut apart = Apart::default();
+        panels.reverse();
+        while let Some(panel) = panels.pop() {
+            let halves = self.halves(&panel)?;
+            let mut fine = halves[0].clone();
+            fine.absorb(&halves[1]);
+            let mut worst = 0.0_f64;
+            for ((a, power), (b, _)) in sums(&panel.coarse.local).into_iter().zip(sums(&fine.local))
+            {
+                let off = (a - b).abs() / reach.powi(power).max(f64::MIN_POSITIVE);
+                worst = if off.is_nan() {
+                    f64::INFINITY
+                } else {
+                    worst.max(off)
+                };
+            }
+            // Near enough, and no nearer for the last halving: what is left is
+            // the rounding of the places read.
+            let settled = worst <= enough && worst > 0.25 * panel.before;
+            if worst > agree && !settled && panel.halvings < MOST_HALVINGS {
+                let middle = 0.5 * (panel.from + panel.to);
+                let [first, second] = halves;
+                for (from, to, coarse) in [(middle, panel.to, second), (panel.from, middle, first)]
+                {
+                    panels.push(Panel {
+                        from,
+                        to,
+                        coarse,
+                        halvings: panel.halvings + 1,
+                        before: worst,
+                        ..panel
+                    });
+                }
+                continue;
+            }
+            if worst > enough {
+                return None;
+            }
+            let (a, b) = (&panel.coarse.local, &fine.local);
+            let turned = Vec3::new(a.nx - b.nx, a.ny - b.ny, a.nz - b.nz);
+            apart.vector_area += turned.length();
+            apart.volume += (a.vol - b.vol).abs() + away * turned.length() / 3.0;
+            total.absorb(&fine);
+        }
+        Some((total, apart))
+    }
+}
+
+/// A face's reading on its own boundary, when it can be taken: the outer loop
+/// first in `traces`, then its holes. `None` leaves the face to the trimmed
+/// rule.
+pub(super) fn integrate<const AREA_ONLY: bool>(
+    topo: &Topology,
+    surface: &NurbsSurface,
+    period: [Option<f64>; 2],
+    traces: &[Trace],
+    rule: IntegrationRule<'_>,
+    sign: f64,
+) -> Result<Option<FaceContribution>, CheckError> {
+    let Some(start) = traces.first().and_then(|trace| trace.stations.first()) else {
+        return Ok(None);
+    };
+    let mut carrier = Carrier::new(surface, period);
+    let (centre, _) = carrier.read(start.at);
+    // The moments take products of three lengths and an area. Whether they stay
+    // in range is asked alike of every request.
+    let away = Point3::new(centre.x(), centre.y(), centre.z()) - rule.reference;
+    if !(carrier.size > 1.0 / FARTHEST && carrier.size.max(away.length()) < FARTHEST) {
+        return Ok(None);
+    }
+    let mut reader = Reader {
+        carrier,
+        slopes: Slopes::new(),
+        centre: Point3::new(centre.x(), centre.y(), centre.z()),
+        rule,
+    };
+    let mut total = Vec::new();
+    for (i, trace) in traces.iter().enumerate() {
+        let Some(columns) = trace.columns(&reader.carrier, i == 0) else {
+            return Ok(None);
+        };
+        let Some(pieces) = trace.pieces() else {
+            return Ok(None);
+        };
+        let mut paths = Vec::with_capacity(trace.edges.len());
+        for walked in &trace.edges {
+            let edge = topo.edge(walked.edge)?;
+            paths.push(Path {
+                curve: edge.curve(),
+                ends: (
+                    topo.vertex(edge.start())?.point(),
+                    topo.vertex(edge.end())?.point(),
+                ),
+            });
+        }
+        total.push((columns, pieces, paths));
+    }
+    let mut ways = Vec::with_capacity(total.len());
+    for (columns, pieces, paths) in &total {
+        let Some(loop_ways) = reader.ways(pieces, paths) else {
+            return Ok(None);
+        };
+        ways.push((*columns, loop_ways));
+    }
+    let mut panels = Vec::new();
+    for (columns, loop_ways) in &ways {
+        let Some(more) = reader.panels(loop_ways, *columns) else {
+            return Ok(None);
+        };
+        panels.extend(more);
+    }
+    let Some((reading, apart)) = reader.settle(panels) else {
+        return Ok(None);
+    };
+    let sums = &reading.asked;
+    if !(sums.area > 0.0 && sums.vol.is_finite()) {
+        return Ok(None);
+    }
+    if let Some(sink) = rule.boundary {
+        let certificate = FittedBoundaryReading {
+            span_disagreement: apart.volume,
+            // Twice, for what the edge stands off between the points read.
+            closure_allowance: 2.0 * reading.off,
+        };
+        sink.set(Some(ReadingCertificate::Followed(
+            certificate,
+            apart.vector_area,
+        )));
+    }
+    if AREA_ONLY {
+        let area = Accumulator {
+            area: sums.area,
+            ..Accumulator::default()
+        };
+        return Ok(Some(area.finish(sign)));
+    }
+    rule.record_flux(sums.flux(sign));
+    Ok(Some(sums.finish(sign)))
+}
+
+impl Reader<'_> {
+    /// A loop's pieces with their ends on the carrier, and a straight way
+    /// wherever one does not end where the next starts.
+    fn ways<'a>(&mut self, pieces: &'a [Piece], paths: &'a [Path<'a>]) -> Option<Vec<Way<'a>>> {
+        let mut ways = Vec::with_capacity(2 * pieces.len());
+        // Where each starts and ends, `None` at a pole.
+        let mut ends = Vec::with_capacity(pieces.len());
+        for piece in pieces {
+            match piece {
+                Piece::Edge(run) => {
+                    let path = &paths[run.edge];
+                    let last = run.samples.len() - 1;
+                    let mut end = |i: usize| match run.samples[i] {
+                        (t, Some(_)) => self.place(path, run, t).map(|(at, _)| Some(at)),
+                        (_, None) => Some(None),
+                    };
+                    let (from, to) = (end(0)?, end(last)?);
+                    ends.push((from, to));
+                    ways.push(match (from, to) {
+                        (Some(a), Some(b)) if run.side => Way::Straight(a, b),
+                        _ => Way::Edge(path, run),
+                    });
+                }
+                Piece::Straight(a, b) => {
+                    ends.push((Some(*a), Some(*b)));
+                    ways.push(Way::Straight(*a, *b));
+                }
+            }
+        }
+        for i in 0..pieces.len() {
+            let (Some(a), Some(b)) = (ends[i].1, ends[(i + 1) % pieces.len()].0) else {
+                continue;
+            };
+            if a.map(f64::to_bits) != b.map(f64::to_bits) {
+                ways.push(Way::Straight(a, b));
+            }
+        }
+        Some(ways)
+    }
+}
