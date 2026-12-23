@@ -185,6 +185,8 @@ struct Octant {
     short: f64,
     /// A longitude that pcurve turns to there and runs on past the pole at.
     detour: Option<f64>,
+    /// The pcurve from `y` stops short and turns so, not the one from `x`.
+    from_y: bool,
     /// Radius of the circles the arcs lie on.
     carrier: f64,
     /// The file's declared uncertainty.
@@ -198,6 +200,7 @@ impl Octant {
         reference: 0.0,
         short: 0.0,
         detour: None,
+        from_y: false,
         carrier: RADIUS,
         uncertainty: 1e-7,
     };
@@ -236,19 +239,15 @@ fn octant_file(octant: Octant) -> String {
         vy,
         &[off(uv(0.0, 0.0)), off(uv(quarter, 0.0))],
     );
+    let mut meridians = [0.0, quarter].map(|u| vec![uv(u, 0.0), uv(u, quarter)]);
+    let turning = usize::from(octant.from_y);
     let below = quarter - octant.short;
-    let mut meridian = vec![uv(0.0, 0.0), uv(0.0, below)];
+    meridians[turning][1][1] = below;
     if let Some(u) = octant.detour {
-        meridian.extend([[u, below], [u, 1.7]]);
+        meridians[turning].extend([[u, below], [u, 1.7]]);
     }
-    let from_x = step.arc(sphere, [0.0, -1.0, 0.0], (vx, x), vz, &meridian);
-    let from_y = step.arc(
-        sphere,
-        [1.0, 0.0, 0.0],
-        (vy, y),
-        vz,
-        &[uv(quarter, 0.0), uv(quarter, quarter)],
-    );
+    let from_x = step.arc(sphere, [0.0, -1.0, 0.0], (vx, x), vz, &meridians[0]);
+    let from_y = step.arc(sphere, [1.0, 0.0, 0.0], (vy, y), vz, &meridians[1]);
     let [ox, oy, oz] = [(vx, x), (vy, y), (vz, z)].map(|to| step.spoke(o, to));
     let mut plane = |normal: [f64; 3], reference: [f64; 3]| {
         let frame = step.placement(normal, reference);
@@ -534,5 +533,44 @@ fn a_pole_reopens_after_any_move() {
         assert_uses(&topo, solid, 0);
         let (again, reread) = import(&write_step(&topo, &[solid]).unwrap());
         assert_uses(&again, reread, 0);
+    }
+}
+
+/// Nor does it matter how near half a turn a pcurve turns at the pole, or
+/// how far beside it within the file's tolerance: the side it turned to is
+/// read off the pcurve, clear of the pole, and not off points a move rounds.
+#[test]
+fn half_a_turn_at_the_pole_reopens_after_any_move() {
+    for from_y in [false, true] {
+        let start = if from_y { FRAC_PI_2 } else { 0.0 };
+        for (short, uncertainty) in [(0.0, 1e-7), (4e-8, 1e-7), (1e-4, 1e-3)] {
+            for less in [1e-9, 1e-12] {
+                // The arc's own longitude is -π + 1e-8.
+                let (mut topo, solid) = import(&octant_file(Octant {
+                    reference: start + PI - 1e-8,
+                    short,
+                    detour: Some(1e-8 - less),
+                    from_y,
+                    uncertainty,
+                    ..Octant::EXACT
+                }));
+                for k in 1..=12 {
+                    let k = f64::from(k);
+                    let moved = Mat4::translation(36.0, -27.0, 45.0)
+                        * Mat4::rotation_x(0.7 * k)
+                        * Mat4::rotation_z(0.61 * k);
+                    transform_solid(&mut topo, solid, &moved).unwrap();
+                    let report = read_step_with_report(
+                        &write_step(&topo, &[solid]).unwrap(),
+                        &mut Topology::new(),
+                    );
+                    assert!(
+                        report.is_ok(),
+                        "{from_y} {short} {less} {k}: {}",
+                        report.unwrap_err()
+                    );
+                }
+            }
+        }
     }
 }

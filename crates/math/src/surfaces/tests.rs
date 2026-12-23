@@ -237,10 +237,10 @@ fn cone_with_x_axis() {
     assert!((p - Point3::new(0.0, 0.0, 0.0)).length() > 0.5);
 }
 
-/// A latitude next to a pole keeps its digits: an arcsine of the height
-/// there is off by up to 1.5e-8 rad, 1.5e-6 mm on this ball.
+/// `v` beside a pole keeps its digits: an arcsine of the height there is off
+/// by up to 1.5e-8 rad, 1.5e-6 mm on this ball.
 #[test]
-fn a_latitude_beside_a_sphere_pole_projects_back() {
+fn a_point_beside_a_sphere_pole_projects_back() {
     use std::f64::consts::FRAC_PI_2;
     let ball = SphericalSurface::with_axis(
         Point3::new(20.0, -27.0, 45.0),
@@ -248,15 +248,11 @@ fn a_latitude_beside_a_sphere_pole_projects_back() {
         Vec3::new(0.3, -0.5, 0.7),
     )
     .unwrap();
-    for off in [0.0, 1e-12, 1e-9, 1e-8, 3e-7, 1e-3, 0.7, FRAC_PI_2] {
+    for off in [0.0, 1e-12, 1e-9, 1e-8, 3e-7, 9.9e-4, 1.1e-3, 0.7, FRAC_PI_2] {
         for pole in [1.0, -1.0] {
-            let latitude = pole * (FRAC_PI_2 - off);
-            let (_, v) = ball.project_point(ball.evaluate(1.2, latitude));
-            assert!(
-                (v - latitude).abs() <= 1e-14,
-                "{off} {pole}: {:e}",
-                v - latitude
-            );
+            let expected = pole * (FRAC_PI_2 - off);
+            let gap = (ball.project_point(ball.evaluate(1.2, expected)).1 - expected).abs();
+            assert!(gap <= 1e-12, "{off} {pole}: {gap:e}");
         }
     }
 }

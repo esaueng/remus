@@ -433,13 +433,13 @@ mod tests {
             let ends = (Point2::new(-0.5, 0.0), Point2::new(-0.5, end));
             let at = (Point2::new(TAU - 0.5, 0.0), Point2::new(0.0, vertex));
             for tolerance in [1e-7, 1e-5, 1e-3] {
-                // Whatever longitude the vertex at the pole projects to.
-                for longitude in [0.0, 1.0, 2.5, -3.0] {
-                    let at = (at.0, Point2::new(longitude, at.1.y()));
+                // Whatever `u` the vertex at the pole projects to.
+                for u in [0.0, 1.0, 2.5, -3.0] {
+                    let at = (at.0, Point2::new(u, at.1.y()));
                     assert_eq!(
                         PeriodicWinding::of_use(&small, ends, at, tolerance),
                         Ok(PeriodicWinding::new(-1, 0)),
-                        "{end} {vertex} {tolerance} {longitude}"
+                        "{end} {vertex} {tolerance} {u}"
                     );
                 }
             }

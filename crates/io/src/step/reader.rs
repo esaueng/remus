@@ -8727,13 +8727,13 @@ impl<'a> StepBuilder<'a> {
         // The oriented vertices' UVs on the branch `curve` runs on, given
         // the trim the file declares for it.
         let expected_on = |curve: &Curve2D, declared| {
-            lift_pcurve_endpoint_branches(
-                surface,
-                curve,
-                sphere_pole_branches(surface, edge, curve, declared, principal),
-                principal_trace.as_deref(),
-                leaving,
-            )
+            let (principal, clear) =
+                sphere_pole_branches(surface, edge, curve, declared, principal);
+            let mut trace = principal_trace.clone();
+            if let (Some(trace), Some(clear)) = (&mut trace, clear) {
+                trace.retain(|at| surface.parallel_radius(at.y()).is_some_and(|r| r >= clear));
+            }
+            lift_pcurve_endpoint_branches(surface, curve, principal, trace.as_deref(), leaving)
         };
         let (expected_start, expected_end) = expected_on(&curve, declared_range);
         let reach = edge.effective_tolerance(
@@ -8891,7 +8891,9 @@ impl<'a> StepBuilder<'a> {
                 // that trim takes: at a pole, where every longitude is the
                 // vertex's, a trace can turn past the lift it would.
                 let ends = (curve.evaluate(range.0), curve.evaluate(range.1));
-                if PeriodicWinding::of_use(surface, ends, principal, 0.0).is_ok() {
+                let ends_at_pole = matches!(surface, FaceSurface::Sphere(_))
+                    && (is_at_pole(surface, principal.0) || is_at_pole(surface, principal.1));
+                if !ends_at_pole && PeriodicWinding::of_use(surface, ends, principal, 0.0).is_ok() {
                     return Ok(range);
                 }
                 select_pcurve_range(
@@ -13264,7 +13266,8 @@ fn is_at_pole(surface: &FaceSurface, at: Point2) -> bool {
 }
 
 /// `principal` with the longitude of a vertex at a pole of a sphere read off
-/// the use's pcurve.
+/// the use's pcurve, and the parallel radius it was read at when that is not
+/// the pole's own.
 ///
 /// Every longitude evaluates to the pole, so projecting the vertex says
 /// nothing about the one the pcurve arrives on. Only an end the pcurve
@@ -13272,23 +13275,43 @@ fn is_at_pole(surface: &FaceSurface, at: Point2) -> bool {
 /// is there: the ends of its declared range, or else of its own domain, or
 /// where a line crosses the pole's latitude. Otherwise, on a closed edge and
 /// on any other surface, `principal` is unchanged.
+///
+/// Beside the pole a trace may turn by any angle and stay within tolerance of
+/// its edge. So of a declared range the longitude is read not at the pole but
+/// where the trace first gets half as far from the axis as it ever does, and
+/// that radius is returned: from there on the edge's own points are its
+/// neighbours. How far the trace turned from it at the pole is then settled by
+/// the pcurve alone, which a write or a move of the solid does not change.
 fn sphere_pole_branches(
     surface: &FaceSurface,
     edge: &Edge,
     curve: &Curve2D,
     declared: Option<(f64, f64)>,
     principal: (Point2, Point2),
-) -> (Point2, Point2) {
+) -> ((Point2, Point2), Option<f64>) {
+    /// Steps a declared range is looked over in.
+    const STEPS: u32 = 64;
     let FaceSurface::Sphere(sphere) = surface else {
-        return principal;
+        return (principal, None);
     };
-    if edge.start() == edge.end() {
-        return principal;
+    let off_pole = |at: Point2| !is_at_pole(surface, at);
+    if edge.start() == edge.end() || (off_pole(principal.0) && off_pole(principal.1)) {
+        return (principal, None);
     }
     let linear = Tolerance::new().linear;
-    let branch = |vertex: Point2| {
-        if !is_at_pole(surface, vertex) {
-            return vertex;
+    let radius = |at: &Point2| surface.parallel_radius(at.y()).unwrap_or(0.0);
+    let trace: Vec<Point2> = declared.map_or_else(Vec::new, |(start, end)| {
+        (0..=STEPS)
+            .map(|step| (end - start).mul_add(f64::from(step) / f64::from(STEPS), start))
+            .map(|parameter| curve.evaluate(parameter))
+            .filter(|at| at.0.iter().all(|value| value.is_finite()))
+            .collect()
+    });
+    let clear = 0.5 * trace.iter().map(radius).fold(0.0, f64::max);
+    let is_clear = |at: &&Point2| radius(at) >= clear;
+    let read = |vertex: Point2| -> Option<f64> {
+        if off_pole(vertex) {
+            return None;
         }
         let ends = match (declared, curve) {
             (Some((start, end)), _) => [curve.evaluate(start), curve.evaluate(end)],
@@ -13298,25 +13321,27 @@ fn sphere_pole_branches(
             }
             (None, Curve2D::Line(line)) if line.direction().y() != 0.0 => {
                 let height = (vertex.y() - line.origin().y()) / line.direction().y();
-                let crossing = line.evaluate(height);
-                return if crossing.x().is_finite() {
-                    Point2::new(crossing.x(), vertex.y())
-                } else {
-                    vertex
-                };
+                return Some(line.evaluate(height).x()).filter(|u| u.is_finite());
             }
-            (None, Curve2D::Line(_) | Curve2D::Circle(_) | Curve2D::Ellipse(_)) => return vertex,
+            (None, Curve2D::Line(_) | Curve2D::Circle(_) | Curve2D::Ellipse(_)) => return None,
         };
         let there = ends.map(|end| {
             end.x().is_finite() && sphere.radius() * (end.y() - vertex.y()).abs() <= linear
         });
-        match there {
-            [true, false] => Point2::new(ends[0].x(), vertex.y()),
-            [false, true] => Point2::new(ends[1].x(), vertex.y()),
-            _ => vertex,
-        }
+        let (end, clear) = match there {
+            [true, false] => (ends[0], trace.iter().find(is_clear)),
+            [false, true] => (ends[1], trace.iter().rev().find(is_clear)),
+            _ => return None,
+        };
+        Some(clear.unwrap_or(&end).x())
     };
-    (branch(principal.0), branch(principal.1))
+    let (first, second) = (read(principal.0), read(principal.1));
+    let was_read = first.is_some() || second.is_some();
+    let at = |vertex: Point2, u: Option<f64>| u.map_or(vertex, |u| Point2::new(u, vertex.y()));
+    (
+        (at(principal.0, first), at(principal.1, second)),
+        declared.filter(|_| was_read).map(|_| clear),
+    )
 }
 
 /// Knot spans of each direction a step may cross before
@@ -18094,7 +18119,7 @@ mod tests {
     /// end there; anything less certain leaves the projection's.
     #[test]
     fn a_pole_takes_its_longitude_from_the_pcurve() {
-        use std::f64::consts::FRAC_PI_2;
+        use std::f64::consts::{FRAC_PI_2, PI};
         let ball = FaceSurface::Sphere(
             remus_math::surfaces::SphericalSurface::new(Point3::new(0.0, 0.0, 0.0), 3.0).unwrap(),
         );
@@ -18110,16 +18135,31 @@ mod tests {
         let there = Point2::new(1.2, FRAC_PI_2);
         let spline = |from, to| Curve2D::Nurbs(NurbsCurve2D::from_line(from, to).unwrap());
         let line = Curve2D::Line(Line2D::new(side, there - side).unwrap());
-        let read = |edge: &Edge, curve: &Curve2D, declared| {
+        let read_at = |edge: &Edge, curve: &Curve2D, declared| {
             sphere_pole_branches(&ball, edge, curve, declared, (side, pole))
         };
+        let read = |edge: &Edge, curve: &Curve2D, declared| read_at(edge, curve, declared).0;
         assert_eq!(read(&open, &spline(side, there), None), (side, there));
         assert_eq!(read(&open, &spline(there, side), None), (side, there));
         let (_, crossing) = read(&open, &line, None);
         assert!((crossing - there).length() < 1e-12, "{crossing:?}");
         let length = (there - side).length();
-        let (_, declared) = read(&open, &line, Some((0.0, length)));
-        assert!((declared - there).length() < 1e-12, "{declared:?}");
+        // A declared range is read at half its greatest radius, latitude 60°
+        // here, to a step of it: before the turn at the pole of one that
+        // arrives at another longitude and ends on this one.
+        let ((_, declared), clear) = read_at(&open, &line, Some((0.0, length)));
+        let v = (declared.x() - side.x()) / 0.2 * FRAC_PI_2;
+        assert!((1.02..=PI / 3.0).contains(&v), "{declared:?}");
+        assert!((clear.unwrap() - 1.5).abs() < 1e-12);
+        assert_eq!(read_at(&open, &line, None).1, None);
+        let poles = [side, Point2::new(1.0, FRAC_PI_2), there].to_vec();
+        let knots = vec![0.0, 0.0, 0.5, 1.0, 1.0];
+        let turning = Curve2D::Nurbs(NurbsCurve2D::new(1, knots, poles, vec![1.0; 3]).unwrap());
+        assert_eq!(read(&open, &turning, None), (side, there));
+        for declared in [(0.0, 1.0), (1.0, 0.0)] {
+            let (_, clear) = read(&open, &turning, Some(declared));
+            assert!((clear - Point2::new(1.0, FRAC_PI_2)).length() < 1e-12);
+        }
         // No end there, both ends there, and a closed edge say nothing.
         let short = Point2::new(1.1, 1.0);
         let along = Point2::new(2.0, FRAC_PI_2);
