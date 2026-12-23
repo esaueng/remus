@@ -124,12 +124,13 @@ class ClassifyCiChangesTests(unittest.TestCase):
                 self.assertTrue(self.classify([test, other], event)["wasm"], other)
         self.assertTrue(self.classify([test], force_full=True)["wasm"])
 
-    def test_performance_contracts_track_the_comparator_fixture(self):
-        fixture = "docs/performance/evidence/parameter-rebuild-2026-10-20/runs.json"
+    def test_performance_contracts_track_their_fixtures(self):
         workflow = (CHECKS.parent / "kernel-performance-contracts.yml").read_text()
         pr = workflow.split("  pull_request:\n    paths:\n", 1)[1].split("\n\n", 1)[0]
-        self.assertIn("      - " + fixture, pr.splitlines())
-        self.assertTrue((ROOT / fixture).is_file())
+        for fixture in ("docs/performance/evidence/parameter-rebuild-2026-10-20/runs.json",
+                        "crates/io/tests/data/shapr3d_hammer_holder.step"):
+            self.assertIn("      - " + fixture, pr.splitlines())
+            self.assertTrue((ROOT / fixture).is_file())
 
     def test_wasm_affecting_paths_select_the_package_build(self) -> None:
         for path in ("xtask/src/wasm.rs", "tools/vs-bench/workflows/w9-preflight.mjs",
