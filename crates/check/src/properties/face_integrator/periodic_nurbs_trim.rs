@@ -64,6 +64,14 @@ impl Gap {
         let within = |p: Point3, reach: f64| (p - self.vertex).length() <= reach;
         within(point, self.stated) && self.ends.iter().all(|e| within(e.0, self.stated + SLACK))
     }
+
+    /// Whether the vertex is put at `point` itself, by far nearer to it than
+    /// either edge ends.
+    fn stands_on(&self, point: Point3) -> bool {
+        let off = |p: Point3| (p - point).length();
+        let nearest = off(self.ends[0].0).min(off(self.ends[1].0));
+        off(self.vertex) <= ON_VERTEX * nearest
+    }
 }
 
 /// Whether a face can be read across its carrier's seam: a clamped carrier
@@ -437,6 +445,10 @@ const ACROSS: [f64; 8] = [0.0, 0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875];
 /// left, as a share of what lies between it and the other edge.
 const MOST_TURN: f64 = 1.0 / 64.0;
 
+/// How near a pole a vertex is put on it, as a share of how far from it the
+/// nearer of the vertex's two edges ends.
+const ON_VERTEX: f64 = 1.0 / 64.0;
+
 /// How far a sample's foot may stand off the boundary it was taken from.
 const SLACK: f64 = 2e-7;
 
@@ -758,7 +770,10 @@ impl<'a> Rounds<'a> {
             for pole in poles(self.surface, axis, 0.5 * SLACK) {
                 for (i, corner) in corners.iter().enumerate() {
                     if let Some(gap) = corner.gap.filter(|gap| gap.holds(pole.point)) {
-                        tips.push(((axis, pole.at, i), self.comes_to(gap, axis, pole.at)));
+                        // Where the edges meet is told by the vertex if it is
+                        // put on the pole, and by how they run if it is not.
+                        let comes = gap.stands_on(pole.point) || self.comes_to(gap, axis, pole.at);
+                        tips.push(((axis, pole.at, i), comes));
                     }
                 }
             }
@@ -786,7 +801,8 @@ impl<'a> Rounds<'a> {
     /// a loop counts as moved: read as projected, it cuts the pole off.
     ///
     /// Edges may also stop short of a pole and meet there at a vertex that
-    /// bridges their gap by its tolerance ([`Self::tip`]). Where they end at
+    /// bridges their gap by its tolerance ([`Self::tip`]), however they turn
+    /// where the vertex is put on the pole itself. Where they end at
     /// one point they do not, however loose the vertex: that is a corner
     /// beside the pole.
     fn lift(

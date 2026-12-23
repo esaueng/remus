@@ -9,6 +9,7 @@
 use super::*;
 use remus_math::curves::{Circle3D, Ellipse3D};
 use remus_math::nurbs::curve::NurbsCurve;
+use remus_math::nurbs::fitting::interpolate;
 use remus_math::surfaces::{CylindricalSurface, ToroidalSurface};
 use remus_topology::edge::{Edge, EdgeId};
 use remus_topology::vertex::{Vertex, VertexId};
@@ -1322,6 +1323,89 @@ fn a_loose_corner_beside_a_pole_stays_beside_it() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// Edges that wind on their way to a cone's apex and stop up to half way short
+/// of it, at a vertex put on it: the boundary goes there however they turn.
+#[test]
+fn winding_edges_come_to_the_apex_their_vertex_is_put_on() {
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let on_cone = |a: f64, r: f64| Point3::new(0.0, 0.0, 0.0) + out(a) * r + up * r;
+    let cone = NurbsSurface::new(
+        1,
+        2,
+        vec![0.0, 0.0, 1.0, 1.0],
+        quarters(),
+        [0.04, 0.0]
+            .map(|r| ROUND.map(|(x, y, _)| Point3::new(r * x, r * y, r)).to_vec())
+            .to_vec(),
+        [0.04, 0.0].map(|_| ROUND.map(|q| q.2).to_vec()).to_vec(),
+    )
+    .unwrap();
+    let base = 0.03;
+    for transpose in [false, true] {
+        let surface = restated(&cone, 1.0, transpose);
+        // Where each edge meets the apex, how it winds on the way there, by
+        // the square of how far it still is, and how far short it stops.
+        for (wide, winds, short) in [
+            (0.16, [0.0, 3.9], 0.02),
+            (0.16, [0.0, -39.0], 0.01),
+            (0.5, [-200.0, 150.0], 0.015),
+            (0.06, [40.0, 40.0], 0.02),
+            (1.4, [300.0, -100.0], 0.002),
+        ] {
+            let at = |side: usize, r: f64| [-0.3 * wide, 0.7 * wide][side] + winds[side] * r * r;
+            let edge = |(a, r): (f64, f64), (c, s): (f64, f64)| {
+                if r == s {
+                    let rim = circle(on_cone(0.0, r) - out(0.0) * r, up, r, out(0.0));
+                    return (rim, Some((a, c)));
+                }
+                let side = usize::from(if r > s { a } else { c } > at(0, base) + 1e-9);
+                let mut points: Vec<Point3> = (0..=64)
+                    .map(|i| (base - short).mul_add(f64::from(i) / 64.0, short))
+                    .map(|r| on_cone(at(side, r), r))
+                    .collect();
+                if r > s {
+                    points.reverse();
+                }
+                let curve = interpolate(&points, 3).unwrap();
+                let trim = curve.domain();
+                (EdgeCurve::NurbsCurve(curve), Some(trim))
+            };
+            let mut drawing = Drawing {
+                topo: Topology::new(),
+                at: &on_cone,
+                edge: &edge,
+                vertices: vec![],
+                edges: vec![],
+            };
+            let (from, to) = (at(0, base), at(1, base));
+            let wire = drawing.wire(&[(from, base), (to, base), (to, 0.0)]);
+            let Drawing {
+                mut topo, vertices, ..
+            } = drawing;
+            for (p, vertex) in vertices {
+                let tip = (p - on_cone(0.0, 0.0)).length() < 1e-9;
+                let stated = if tip { 1.5 * short } else { 1e-7 };
+                *topo.vertex_mut(vertex).unwrap() = Vertex::new(p, stated);
+            }
+            let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Nurbs(surface.clone())));
+            // Beyond their ends the edges are run on at the places they have
+            // there: a flat triangle of the cone's own development.
+            let (high, low) = (base * base, short * short);
+            let bend = winds[1] - winds[0];
+            let area = 2.0_f64.sqrt()
+                * (0.5 * wide).mul_add(high, 0.25 * bend * high.mul_add(high, low * low));
+            let read = integrate_face(&topo, face, 8).unwrap().area;
+            let what = format!("{wide} wide, {winds:?}, {short} short, transposed {transpose}");
+            assert!(
+                (read - area).abs() < 1e-6 * area,
+                "{what}: {read}, not {area}"
+            );
+            let alone = integrate_face_area(&topo, face, 8).unwrap();
+            assert!((alone - area).abs() < 1e-6 * area, "{what}: area {alone}");
         }
     }
 }
