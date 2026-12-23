@@ -48,7 +48,7 @@ use remus_math::quadrature::gauss_legendre_points;
 use remus_math::surfaces::SphericalSurface;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
-use remus_topology::edge::EdgeCurve;
+use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::face::{Face, FaceId};
 use remus_topology::wire::{OrientedEdge, Wire, WireId};
 
@@ -57,7 +57,8 @@ use super::cylinder_green::{
     pieces, velocity,
 };
 use super::sphere_circular_band::{
-    Arc, boundary_moments, conormal_sums, near_middle, near_terms, patch_terms, placement_roundoff,
+    Arc, boundary_moments, bridge, conormal_sums, fan_angle, near_middle, near_terms, patch_terms,
+    placement_roundoff,
 };
 use super::sphere_latitude::PartitionSamples;
 use super::{Accumulator, IntegrationRule, MAX_TRIM_POINTS, MomentRequest};
@@ -169,21 +170,11 @@ fn turn_term(q: Vec3, (n, w): Sample) -> (f64, f64) {
     (-off.dot(w) / gap, gap)
 }
 
-/// The great-circle arc between two nearby points, `None` where they
-/// coincide.
-fn bridge(from: Vec3, to: Vec3) -> Option<Arc> {
-    let across = from.cross(to);
-    Some(Arc {
-        axis: across.normalize().ok()?,
-        height: 0.0,
-        radial: 1.0,
-        start: from,
-        sweep: across.length().atan2(from.dot(to)),
-    })
-}
-
 /// An edge read at its projection onto the sphere, in the loop's direction.
 struct Fitted {
+    edge: EdgeId,
+    /// The edge's own range of its curve, ascending.
+    trim: (f64, f64),
     coarse: Vec<Sample>,
     fine: Vec<Sample>,
     ends: [Vec3; 2],
@@ -194,7 +185,7 @@ struct Fitted {
 
 impl Fitted {
     fn read(
-        curve: &EdgeCurve,
+        (edge, curve): (EdgeId, &EdgeCurve),
         ends: [Point3; 2],
         (a, b): (f64, f64),
         sphere: &SphericalSurface,
@@ -251,6 +242,8 @@ impl Fitted {
         let ((coarse, rough), (fine, smooth)) = (level(1)?, level(2)?);
         let unit = |t| local(t).normalize().ok();
         Some(Self {
+            edge,
+            trim: (lo, hi),
             coarse,
             fine,
             ends: [unit(a)?, unit(b)?],
@@ -411,7 +404,8 @@ fn read_run(
     {
         return Some(Run::Exact(arc));
     }
-    Fitted::read(edge.curve(), ends, (a, b), sphere, reference).map(Run::Fitted)
+    let curve = (oriented.edge(), edge.curve());
+    Fitted::read(curve, ends, (a, b), sphere, reference).map(Run::Fitted)
 }
 
 /// Whether an edge of `face` can only be read at its projection, so that a
@@ -440,13 +434,8 @@ fn read_loop(
 ) -> Option<Vec<Run>> {
     let mut runs: Vec<Run> = Vec::new();
     let close = |runs: &mut Vec<Run>, from: Vec3, to: Vec3| {
-        let gap = (to - from).length();
-        if gap > 4.0 * f64::EPSILON
-            && let Some(arc) = bridge(from, to)
-        {
-            runs.push(Run::Exact(arc));
-        }
-        (gap <= MAX_GAP).then_some(())
+        runs.extend(bridge(from, to).map(Run::Exact));
+        ((to - from).length() <= MAX_GAP).then_some(())
     };
     for oriented in topo.wire(wire).ok()?.edges() {
         let run = read_run(topo, oriented, sphere, reference)?;
@@ -531,10 +520,7 @@ fn near_angle(loops: &[Loop]) -> Option<(Vec3, f64)> {
     let mut samples: Vec<Sample> = loops.iter().flat_map(Loop::samples).collect();
     let part = |samples: &[Sample]| {
         let middle = near_middle(samples)?;
-        let angle = samples.iter().fold(0.0, |sum, (n, w)| {
-            sum + middle.dot(*w) / (1.0 + middle.dot(*n))
-        });
-        Some((middle, angle))
+        Some((middle, fan_angle(middle, samples)))
     };
     part(&samples).or_else(|| {
         for (_, w) in &mut samples {
@@ -675,7 +661,7 @@ impl Boundary {
         }
         let outline = Outline::new(&loops, q, omega, sphere.radius())?;
         let left: Vec<f64> = turns.into_iter().map(Turn::left).collect();
-        if !mutually_left(&loops, &left) || crossing::any(&loops) {
+        if !mutually_left(&loops, &left) || crossing::any(topo, sphere, &loops) {
             return None;
         }
         let within = FITTED_AGREEMENT.min(MAX_ERROR * omega);

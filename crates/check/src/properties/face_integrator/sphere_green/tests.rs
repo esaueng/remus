@@ -1177,7 +1177,8 @@ fn perforated(scene: &Scene, centres: &[Vec3], rho: f64, storage: Storage) -> (T
     let holes = centres
         .iter()
         .map(|&k| {
-            let hole = Scene::unit(vec![(-k, -rho.cos())]);
+            let mut hole = Scene::unit(vec![(-k, -rho.cos())]);
+            (hole.centre, hole.radius) = (scene.centre, scene.radius);
             hole.wire(&mut topo, hole.pieces(), storage)
         })
         .collect();
@@ -1202,16 +1203,15 @@ fn overlapping_holes_are_not_taken_away_twice() {
         (0.14, false),
         (0.149, false),
         (0.149_999, false),
+        (0.149_999_999, false),
+        (0.150_000_001, true),
         (0.150_000_01, true),
         (0.16, true),
     ] {
         let centres = [hole(0.6 - half), hole(0.6 + half)];
         for storage in [PLAIN, Storage { cuts: 4, ..PLAIN }, fitted] {
             let (topo, face) = perforated(&scene, &centres, 0.15, storage);
-            // A fitted hole is told apart by the reach of its chords only.
-            if !(storage.rational && (half - 0.15).abs() < 1e-3) {
-                assert_eq!(green(&topo, face, ORIGIN).is_some(), apart, "{half}");
-            }
+            assert_eq!(green(&topo, face, ORIGIN).is_some(), apart, "{half}");
             if storage.rational {
                 continue;
             }
@@ -1221,6 +1221,74 @@ fn overlapping_holes_are_not_taken_away_twice() {
             let got = integrate_face_area(&topo, face, 8).unwrap();
             assert!((got - expected).abs() < 2e-5, "{half}: {got} {expected}");
         }
+    }
+}
+
+#[test]
+fn close_fitted_holes_are_not_taken_for_touching() {
+    // Judged by the reach of their chords, holes this close touched, and the
+    // sampled path read their face 5.8e-6 too large.
+    let axis = Vec3::new(0.0, 0.0, 1.0);
+    let fitted = Storage {
+        cuts: 4,
+        rational: true,
+        ..PLAIN
+    };
+    let ellipses = Storage {
+        cuts: 4,
+        ellipse: true,
+        ..PLAIN
+    };
+    let lifted = Storage {
+        lift: 1e-6,
+        ..fitted
+    };
+    let (outer, rho) = (0.082_f64, 0.04_f64);
+    let expected = TAU * 2.0 * ((0.5 * outer).sin().powi(2) - 2.0 * (0.5 * rho).sin().powi(2));
+    for centre in [ORIGIN, Point3::new(2000.0, -1000.0, 3000.0)] {
+        let mut scene = Scene::unit(vec![(axis, outer.cos())]);
+        scene.centre = centre;
+        for gap in [1e-3, 1e-5, 1e-7, 1e-9] {
+            let half = rho + 0.5 * gap;
+            let centres = [half, -half].map(|a: f64| Vec3::new(a.sin(), 0.0, a.cos()));
+            for storage in [fitted, ellipses, lifted] {
+                let (topo, face) = perforated(&scene, &centres, rho, storage);
+                let area = integrate_face_area(&topo, face, 8).unwrap();
+                let got = integrate_face_fixed_about(&topo, face, 8, centre).unwrap();
+                for area in [area, got.area, 3.0 * got.volume] {
+                    let error = (area - expected).abs();
+                    assert!(error < 1e-12, "{gap:e} {centre:?}: {area} is {error:e} off");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rims_running_side_by_side_are_told_apart_within_the_budget() {
+    // Chords alone took 85,000 pairs at 1e-6 and ran out of them at 1e-8.
+    let axis = unit(0.3, -0.5, 0.7);
+    let fitted = Storage {
+        cuts: 4,
+        rational: true,
+        ..PLAIN
+    };
+    for width in [1e-2, 1e-4, 1e-6, 1e-8, 0.0] {
+        let mut scene = Scene::unit(vec![(axis, 0.3)]);
+        scene.frame = Vec3::new(1.0, 0.0, 0.0);
+        let other = Scene::unit(vec![(-axis, -0.3 - width)]);
+        let mut topo = Topology::new();
+        let [outer, inner] =
+            [&scene, &other].map(|scene| scene.wire(&mut topo, scene.pieces(), fitted));
+        let sphere = SphericalSurface::with_axis(ORIGIN, 1.0, scene.frame).unwrap();
+        let loops = [outer, inner].map(|wire| Loop {
+            runs: read_loop(&topo, wire, &sphere, ORIGIN).unwrap(),
+            sense: 1.0,
+        });
+        let touch = crossing::any(&topo, &sphere, &loops);
+        let compared = crossing::compared();
+        assert!(compared < 200, "{width:e}: {compared} pairs");
+        assert_eq!(touch, width == 0.0, "{width:e}");
     }
 }
 

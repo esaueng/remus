@@ -13,7 +13,7 @@ use remus_topology::vertex::Vertex;
 use remus_topology::wire::{OrientedEdge, Wire};
 
 use super::*;
-use crate::properties::face_integrator::integrate_face_fixed_about;
+use crate::properties::face_integrator::{integrate_face_area, integrate_face_fixed_about};
 
 fn direction(m: Mat4, v: Vec3) -> Vec3 {
     Vec3::new(
@@ -762,6 +762,99 @@ fn a_gap_on_a_small_rim_costs_no_more_than_its_length() {
                 );
             }
         }
+    }
+}
+
+/// A gap between two sides belongs to the boundary of every integral or of
+/// none: about the sphere's centre the volume is a third of the area. With
+/// the gap closed in the area alone, one of 8e-11 parted them by 3.6e-9 of
+/// this strip.
+#[test]
+fn a_gap_moves_the_volume_with_the_area() {
+    let (low, top, width) = (0.11_f64, 0.1156_f64, 0.38_f64);
+    let radial = |h: f64| ((1. - h) * (1. + h)).sqrt();
+    let m = Mat4::rotation_y(0.39) * Mat4::rotation_x(0.27);
+    let [x, y, z] = [(1., 0., 0.), (0., 1., 0.), (0., 0., 1.)]
+        .map(|(a, b, c)| direction(m, Vec3::new(a, b, c)));
+    let along = x * width.cos() + y * width.sin();
+    let (from, to) = (low.asin(), top.asin());
+    for (centre, slack) in [(0., 1e-13), (8192., 1e-10)] {
+        let centre = Point3::new(centre, 0., 0.);
+        for side in 0..4 {
+            for gap in [0., 1e-12, 1e-11, 8e-11, 1e-10, 1e-9, 1e-8, 1e-7] {
+                for (reversed, sign) in [(false, 1.), (true, -1.)] {
+                    let circle =
+                        |c, axis, r, start| Circle3D::new_with_ref(c, axis, r, start).unwrap();
+                    let mut spans = [
+                        (circle(centre + z * low, z, radial(low), x), 0., width),
+                        (circle(centre, along.cross(z), 1., along), from, to),
+                        (circle(centre + z * top, -z, radial(top), along), 0., width),
+                        (
+                            circle(centre, -x.cross(z), 1., x * radial(top) + z * top),
+                            0.,
+                            to - from,
+                        ),
+                    ];
+                    spans[side].2 -= gap;
+                    let (mut t, id) = patch(centre, 1., z, spans);
+                    t.face_mut(id).unwrap().set_reversed(reversed);
+                    let label = format!("side {side}, gap {gap:e} at {centre:?}");
+                    let got = integrate_face_fixed_about(&t, id, 8, centre).unwrap();
+                    let area = integrate_face_area(&t, id, 8).unwrap();
+                    let expected = width * (top - low);
+                    assert!(
+                        (got.area - expected).abs() < slack + gap,
+                        "{label}: {}",
+                        got.area
+                    );
+                    let parted = (3. * sign * got.volume / got.area - 1.).abs();
+                    assert!(
+                        parted < 1e-14,
+                        "{label}: volume and area part by {parted:e}"
+                    );
+                    let parted = (area / got.area - 1.).abs();
+                    assert!(parted < 1e-14, "{label}: areas part by {parted:e}");
+                }
+            }
+        }
+    }
+}
+
+/// The boundary every integral reads is one closed curve: along it the steps
+/// `(n × dn) × n` add up to nothing.
+#[test]
+fn a_boundary_with_gaps_is_closed_once_for_every_integral() {
+    let [x, y, z] = [(1., 0., 0.), (0., 1., 0.), (0., 0., 1.)].map(|(a, b, c)| Vec3::new(a, b, c));
+    let side = |axis: Vec3, start: Vec3, short: f64| Arc {
+        axis,
+        height: 0.,
+        radial: 1.,
+        start,
+        sweep: FRAC_PI_2 - short,
+    };
+    let rim = || Arc {
+        axis: -(x + y + z).normalize().unwrap(),
+        height: -0.96,
+        radial: 0.28,
+        start: (x - y).normalize().unwrap(),
+        sweep: TAU,
+    };
+    let steps = |boundary: &[Arc]| {
+        let samples = boundary.iter().flat_map(Arc::fine_samples);
+        let zero = Vec3::new(0., 0., 0.);
+        samples.fold(zero, |sum, (n, w)| sum + w.cross(n)).length()
+    };
+    for gap in [0., 1e-12, 8e-11, 1e-10] {
+        let open = vec![
+            side(z, x, gap),
+            side(x, y, 0.),
+            side(y, z, 0.5 * gap),
+            rim(),
+        ];
+        assert!((steps(&open) - gap * 1.25_f64.sqrt()).abs() < 2e-15);
+        let shut = closed(open);
+        assert_eq!(shut.len(), if gap > 0. { 6 } else { 4 });
+        assert!(steps(&shut) < 2e-15, "{gap:e}: {:e}", steps(&shut));
     }
 }
 

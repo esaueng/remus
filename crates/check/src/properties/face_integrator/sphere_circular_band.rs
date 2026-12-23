@@ -576,7 +576,8 @@ fn arcs(
 /// is off by such an angle too, `d` being the rounding of that vertex. So each
 /// sweep runs between the two directions its turns were read with. A gap at
 /// either end then enters only through the arc's height, and costs the area
-/// no more than about `d` times the sweep.
+/// no more than about `d` times the sweep. The other integrals run over the
+/// same gaps, closed (see [`closed`]).
 fn corner_area(sides: &[Arc], roundoff: f64) -> Option<f64> {
     let margin = 64.0 * roundoff;
     let mut area = TAU;
@@ -811,6 +812,11 @@ pub(super) fn circular_patch(
     area_only: bool,
 ) -> Option<FaceContribution> {
     let (boundary, area) = circular_domain(topo, face, sphere)?;
+    let boundary = closed(boundary);
+    let samples: Vec<_> = boundary.iter().flat_map(Arc::fine_samples).collect();
+    // A small face's angle comes from the samples its other terms do. The
+    // closed form's whole turns leave it their rounding.
+    let area = near_middle(&samples).map_or(area, |middle| fan_angle(middle, &samples));
     if area_only {
         let acc = Accumulator {
             area: area * sphere.radius() * sphere.radius(),
@@ -828,11 +834,55 @@ pub(super) fn circular_patch(
         moments[0][0] * (sphere.radius() * sphere.radius())
     };
     rule.record_flux(flux * sign);
-    let samples: Vec<_> = boundary.iter().flat_map(Arc::fine_samples).collect();
     let mut acc = near_terms(sphere, rule, &samples)
         .unwrap_or_else(|| patch_terms(sphere, rule, area, flux, &moments));
     acc.area = area * sphere.radius() * sphere.radius();
     Some(acc.finish(sign))
+}
+
+/// The great-circle arc between two nearby points, `None` where they
+/// coincide to rounding.
+pub(super) fn bridge(from: Vec3, to: Vec3) -> Option<Arc> {
+    let step = to - from;
+    if step.length() <= 4.0 * f64::EPSILON {
+        return None;
+    }
+    let across = from.cross(step);
+    Some(Arc {
+        axis: across.normalize().ok()?,
+        height: 0.0,
+        radial: 1.0,
+        start: from,
+        sweep: across.length().atan2(from.dot(to)),
+    })
+}
+
+/// `boundary` with the gaps between its sides bridged, so that every integral
+/// over it reads one closed curve. Its complete rims close themselves; the
+/// other arcs are the sides of one loop.
+fn closed(boundary: Vec<Arc>) -> Vec<Arc> {
+    let (rims, sides): (Vec<_>, Vec<_>) = boundary.into_iter().partition(Arc::full);
+    let gaps: Vec<_> = (0..sides.len())
+        .map(|i| {
+            let next = &sides[(i + 1) % sides.len()];
+            bridge(sides[i].point(sides[i].sweep), next.point(0.0))
+        })
+        .collect();
+    let sides = sides.into_iter().zip(gaps);
+    let mut out: Vec<Arc> = sides
+        .flat_map(|(side, gap)| [Some(side), gap])
+        .flatten()
+        .collect();
+    out.extend(rims);
+    out
+}
+
+/// The solid angle of a face a small part of the sphere about its `middle`,
+/// from the `samples` along its boundary: every term is as small as the face.
+pub(super) fn fan_angle(middle: Vec3, samples: &[(Vec3, Vec3)]) -> f64 {
+    samples.iter().fold(0.0, |sum, (n, w)| {
+        sum + middle.dot(*w) / (1.0 + middle.dot(*n))
+    })
 }
 
 /// The least cosine between a face's points and its middle at which
