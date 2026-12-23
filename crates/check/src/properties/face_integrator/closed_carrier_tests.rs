@@ -809,7 +809,7 @@ fn a_loose_vertex_at_a_pole_stands_for_it() {
 /// the way past it, or, half a turn apart, neither.
 #[test]
 fn meridians_come_to_a_pole_however_far_each_stops_short() {
-    let widths = [0.3, 1.5, 3.1, 0.5 * TAU, 3.2, 5.5, 6.2];
+    let widths = [0.01, 0.03, 0.06, 0.3, 1.5, 3.1, 0.5 * TAU, 3.2, 5.5, 6.2];
     let gaps = [
         (4e-3, 1e-3),
         (1e-3, 4e-3),
@@ -834,7 +834,19 @@ fn meridians_come_to_a_pole_however_far_each_stops_short() {
                 let (topo, face) = sector.face(&surface);
                 let what = format!("{wide} wide, {short:?} short, {off} off, {at:?}, {period}");
                 let area = sector.area();
-                holds(&topo, face, area, area * RADIUS / 3.0, &what);
+                if wide > 0.1 {
+                    holds(&topo, face, area, area * RADIUS / 3.0, &what);
+                    continue;
+                }
+                // A sample's foot is off by a few 1e-9, which is more to a
+                // narrow sector. Its tip is up to a hundred times that.
+                let read = integrate_face(&topo, face, 5).unwrap();
+                for (got, want) in [(read.area, area), (read.volume.abs() * 3.0 / RADIUS, area)] {
+                    assert!(
+                        (got - want).abs() < 1e-8 * want + 1e-8,
+                        "{what}: {got}, not {want}"
+                    );
+                }
             }
         }
     }
@@ -911,13 +923,17 @@ fn a_triangle_beside_a_pole_keeps_its_own_tip() {
     }
 }
 
-/// Edges may stand still where they stop short of a pole: rulings of a cone as
-/// quadratics whose last two poles are one.
+/// A cone's sector comes to its apex however narrow it is, along rulings that
+/// stop short of it, plain or as quadratics whose last two poles are one and
+/// which stand still there.
 #[test]
-fn edges_that_stand_still_at_their_ends_still_come_to_the_pole() {
+fn rulings_that_stop_short_of_an_apex_come_to_it() {
     let tip = Point3::new(0.0, 0.0, 0.0);
     let on_cone = |a: f64, r: f64| tip + out(a) * r + Vec3::new(0.0, 0.0, 1.0) * r;
-    let (wide, base, short) = (0.4, 1.4, 0.004);
+    let base = 1.4;
+    let cases = [0.4, 0.03, 1e-3].into_iter().flat_map(|wide| {
+        [(0.004, true), (0.2, false), (0.2, true)].map(|(short, still)| (wide, short, still))
+    });
     let cone = NurbsSurface::new(
         1,
         2,
@@ -929,8 +945,8 @@ fn edges_that_stand_still_at_their_ends_still_come_to_the_pole() {
         [2.0, 0.0].map(|_| ROUND.map(|q| q.2).to_vec()).to_vec(),
     )
     .unwrap();
-    for transpose in [false, true] {
-        let surface = restated(&cone, 1.0, transpose);
+    for (i, (wide, short, still)) in cases.enumerate() {
+        let surface = restated(&cone, 1.0, i % 2 == 1);
         let edge = |(a, r): (f64, f64), (c, s): (f64, f64)| {
             if r == s {
                 let level = tip + Vec3::new(0.0, 0.0, r);
@@ -942,13 +958,16 @@ fn edges_that_stand_still_at_their_ends_still_come_to_the_pole() {
                 if r > s { a } else { c },
             );
             let near = on_cone(near, short);
-            let poles = if r > s {
-                vec![far, near, near]
-            } else {
-                vec![near, near, far]
-            };
-            let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
-            let ruling = NurbsCurve::new(2, knots, poles, vec![1.0; 3]).unwrap();
+            let (mut poles, mut knots) = (vec![far, near], vec![0.0, 0.0, 1.0, 1.0]);
+            if still {
+                poles.push(near);
+                knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+            }
+            if r < s {
+                poles.reverse();
+            }
+            let weights = vec![1.0; poles.len()];
+            let ruling = NurbsCurve::new(poles.len() - 1, knots, poles, weights).unwrap();
             (EdgeCurve::NurbsCurve(ruling), Some((0.0, 1.0)))
         };
         let mut drawing = Drawing {
@@ -964,7 +983,7 @@ fn edges_that_stand_still_at_their_ends_still_come_to_the_pole() {
         } = drawing;
         for (p, vertex) in vertices {
             let stated = if (p - tip).length() < 1e-9 {
-                0.006
+                1.5 * short
             } else {
                 1e-7
             };
@@ -973,7 +992,11 @@ fn edges_that_stand_still_at_their_ends_still_come_to_the_pole() {
         let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Nurbs(surface)));
         let area = wide * base * base * 2.0_f64.sqrt();
         let read = integrate_face(&topo, face, 5).unwrap().area;
-        assert!((read - area).abs() < 1e-9 * area, "{read}, not {area}");
+        let what = format!("{wide} wide, {short} short, still {still}");
+        assert!(
+            (read - area).abs() < 1e-8 * area,
+            "{what}: {read}, not {area}"
+        );
     }
 }
 

@@ -68,28 +68,35 @@ impl Gap {
 
     /// Whether both edges, run on straight, meet at `point`: much nearer to
     /// it than they had to run. Those of a corner beside it meet at that
-    /// corner, also where they head past the point by little.
-    fn heads_for(&self, point: Point3) -> bool {
+    /// corner, also where they head past the point by little. Seen down `up`,
+    /// the carrier's normal there, along which its bend would part them.
+    fn heads_for(&self, point: Point3, up: Vec3) -> bool {
         let [(p, Some(on_p)), (q, Some(on_q))] = self.ends else {
             return false;
         };
-        let (apart, along) = (p - q, on_p.dot(on_q));
-        let square = on_p.cross(on_q).length_squared();
-        let meet = if square > 2.5e-3 {
-            let (a, b) = (apart.dot(on_p), apart.dot(on_q));
-            let first = p + on_p * (along.fma(b, -a) / square);
-            first + (q + on_q * ((b - along * a) / square) - first) * 0.5
-        } else if along < 0.0 {
-            // They run at each other and meet anywhere between.
-            let share = (p - point).dot(apart) / apart.length_squared();
-            p - apart * share.clamp(0.0, 1.0)
-        } else {
+        let flat = |v: Vec3| v - up * v.dot(up);
+        let across = |a: Vec3, b: Vec3| a.cross(b).dot(up);
+        let [p, q] = [p, q].map(|end| flat(end - point));
+        let (Ok(on_p), Ok(on_q)) = (flat(on_p).normalize(), flat(on_q).normalize()) else {
             return false;
         };
-        let miss = (meet - point).length();
-        let ahead = |from: Point3, on: Vec3| (meet - from).dot(on) >= -miss - SLACK;
-        let run = (meet - p).length().max((meet - q).length());
-        ahead(p, on_p) && ahead(q, on_q) && miss <= 0.25 * run
+        let (apart, lean) = (q - p, across(on_p, on_q));
+        // Side by side, however narrow the sector between them, lines meet
+        // where they meet. Head-on, a rounding moves that place along both.
+        let abreast = on_p.dot(on_q) > 0.0;
+        let (meet, runs) = if lean.abs() > if abreast { 1e-10 } else { 0.05 } {
+            let runs = [across(apart, on_q), across(apart, on_p)].map(|run| run / lean);
+            (p + on_p * runs[0], runs)
+        } else if abreast {
+            return false;
+        } else {
+            // They run at each other and meet anywhere between.
+            let share = -p.dot(apart) / apart.length_squared();
+            let meet = p + apart * share.clamp(0.0, 1.0);
+            (meet, [p, q].map(|end| (meet - end).length()))
+        };
+        let miss = meet.length();
+        runs.iter().all(|&run| run >= -miss - SLACK) && miss <= 0.25 * runs[0].max(runs[1])
     }
 }
 
@@ -731,6 +738,16 @@ impl<'a> Rounds<'a> {
         corners
     }
 
+    /// The carrier's normal between two points beside it.
+    fn normal_at(&self, points: [Point3; 2]) -> Option<Vec3> {
+        let mut sum = Vec3::new(0.0, 0.0, 0.0);
+        for point in points {
+            let (u, v) = (self.project)(point);
+            sum += self.surface.normal(u, v).ok()?;
+        }
+        sum.normalize().ok()
+    }
+
     /// The gap at which a loop that is on no pole comes to one. `open` says
     /// that the loop does not close as it stands, and so goes round a pole it
     /// has to come to.
@@ -743,7 +760,9 @@ impl<'a> Rounds<'a> {
             for pole in poles(self.surface, axis, 0.5 * SLACK) {
                 for (i, corner) in corners.iter().enumerate() {
                     if let Some(gap) = corner.gap.filter(|gap| gap.holds(pole.point)) {
-                        tips.push(((axis, pole.at, i), gap.heads_for(pole.point)));
+                        let up = self.normal_at(gap.ends.map(|end| end.0));
+                        let heads = up.is_some_and(|up| gap.heads_for(pole.point, up));
+                        tips.push(((axis, pole.at, i), heads));
                     }
                 }
             }
