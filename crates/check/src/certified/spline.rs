@@ -94,6 +94,8 @@ pub struct Chart {
     corners: Vec<(Vec3, Vec2)>,
     size: f64,
     flat: Option<Flat>,
+    /// How far each pair of opposite sides is apart: nothing at a seam.
+    gaps: [f64; 2],
 }
 
 /// A patch that fills a plane convex polygon.
@@ -259,6 +261,35 @@ fn part(net: &Net, s: Vec2, t: Vec2) -> Vec<(Vec3, f64)> {
     points
 }
 
+/// How far the control points of the two sides across the way `k` are apart,
+/// with the cells row by row, `across` in a row.
+fn gap(cells: &[Cell], across: usize, k: usize) -> f64 {
+    let rows = cells.len() / across;
+    let side = |far: bool| {
+        let count = if k == 0 { across } else { rows };
+        (0..count).flat_map(move |n| {
+            let cell = match (k, far) {
+                (0, false) => n,
+                (0, true) => (rows - 1) * across + n,
+                (_, false) => n * across,
+                (_, true) => n * across + across - 1,
+            };
+            let net = &cells[cell].net;
+            let (r, c) = net.shape();
+            (0..if k == 0 { c } else { r }).map(move |m| {
+                let (p, w) = net.weighted()[match (k, far) {
+                    (0, false) => m,
+                    (0, true) => (r - 1) * c + m,
+                    (_, false) => m * c,
+                    (_, true) => m * c + c - 1,
+                }];
+                p * (1.0 / w)
+            })
+        })
+    };
+    most(side(false).zip(side(true)).map(|(p, q)| (p - q).length()))
+}
+
 impl Chart {
     /// `None` for a patch that closes on itself or runs together on a side:
     /// its chart cuts a loop apart.
@@ -317,6 +348,7 @@ impl Chart {
         if !ordered {
             return None;
         }
+        let gaps = [0, 1].map(|k| gap(&cells, starts[1].len(), k));
         Some(Self {
             cells,
             starts,
@@ -325,6 +357,7 @@ impl Chart {
             feet: Vec::new(),
             corners: Vec::new(),
             flat: Flat::new(s),
+            gaps,
             size: most(
                 s.control_points()
                     .iter()
@@ -379,6 +412,31 @@ impl Chart {
         (q, best)
     }
 
+    /// The same, also past a seam. There the descent stops at the side it came
+    /// from, and it starts anew from that place on the opposite side.
+    fn foot_over_seams(&self, p: Vec3, seed: Vec2, most: f64) -> (Vec2, f64) {
+        let (mut q, mut off) = self.foot(p, seed);
+        let little = 1e-3 * most;
+        for k in 0..2 {
+            #[allow(clippy::float_cmp)] // Clamped to it.
+            let other = match q[k] {
+                x if x == self.lo[k] => self.hi[k],
+                x if x == self.hi[k] => self.lo[k],
+                _ => continue,
+            };
+            if self.gaps[k] <= most && off > little {
+                let mut across = q;
+                across[k] = other;
+                let found = self.foot(p, across);
+                // A place along the seam stays on the side it is on.
+                if found.1 < off - little {
+                    (q, off) = found;
+                }
+            }
+        }
+        (q, off)
+    }
+
     /// Follow a boundary edge along the patch from one end to the other. The
     /// farthest its points stand off the patch, or `None` when it cannot be
     /// followed.
@@ -430,9 +488,8 @@ impl Chart {
             for (f, foot) in [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0].into_iter().zip(&mut feet) {
                 let p = arc.at(f);
                 let found = last
-                    .map(|seed| self.foot(p, seed))
-                    .filter(|&(q, off)| off <= 1e-3 * most || off <= most && !self.on_side(q))
-                    // Past a seam the descent stops at the side it came from.
+                    .map(|seed| self.foot_over_seams(p, seed, most))
+                    .filter(|&(_, off)| off <= most)
                     .or_else(|| self.search(p, most));
                 let Some((q, off)) = found else {
                     return f64::INFINITY;
@@ -456,12 +513,6 @@ impl Chart {
             last = Some(feet[0]);
         }
         worst + round
-    }
-
-    /// Whether a place is on a side of the chart.
-    #[allow(clippy::float_cmp)] // Clamped to it.
-    fn on_side(&self, q: Vec2) -> bool {
-        (0..2).any(|k| q[k] == self.lo[k] || q[k] == self.hi[k])
     }
 
     /// The most an arc and the image of the cubic chart curve through `feet`
@@ -543,6 +594,8 @@ impl Chart {
 
     fn search(&self, p: Vec3, most: f64) -> Option<(Vec2, f64)> {
         const GRID: u32 = 6;
+        #[cfg(test)]
+        tests::SEARCHES.with(|n| n.set(n.get() + 1));
         let mut best: Option<(Vec2, f64)> = None;
         for cell in &self.cells {
             let mut near = (f64::INFINITY, cell.lo);
@@ -726,3 +779,6 @@ impl Chart {
         (q, self.around(q, span.reach() + off + loose))
     }
 }
+
+#[cfg(test)]
+mod tests;
