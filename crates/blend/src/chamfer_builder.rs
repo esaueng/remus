@@ -930,8 +930,9 @@ fn closed_rim_info(
 
     // At a bore mouth the chamfer must widen the hole. If the contact came out
     // the other way the configuration is not the one this rebuild models, so
-    // leave it alone rather than build something plausible-looking.
-    if matches!(cap_rim_wire, CapRimWire::Inner(_)) && plate_radius <= wall_radius {
+    // leave it alone rather than build something plausible-looking. The hole is
+    // the rim itself: a wall that flares may be wider still at its contact.
+    if matches!(cap_rim_wire, CapRimWire::Inner(_)) && plate_radius <= run.circle.radius() {
         return Ok(None);
     }
 
@@ -975,10 +976,11 @@ fn closed_rim_info(
             }
             if widening {
                 // The cause is the setback: the same rim chamfers fine below
-                // the clearance, so report the achievable distance.
+                // the clearance, so report the achievable distance, which is
+                // measured from the rim: a flaring wall is wider at its contact.
                 return Err(BlendError::RadiusTooLarge {
                     edge: rim_edge,
-                    max_radius: (clearance - wall_radius).max(0.0),
+                    max_radius: (clearance - run.circle.radius()).max(0.0),
                 });
             }
             // The shrinking direction keeps its established behaviour: defer to
@@ -1547,18 +1549,9 @@ fn orient_conical_band(
 /// Decide whether a rim-chamfer cone band must carry `reversed` so its outward
 /// normal points away from the solid.
 ///
-/// Mirrors `torus_band_needs_reversal` in `fillet_builder`: the band's outward
-/// axial direction is the one pointing from the wall contact back toward the
-/// plate, and the band is reversed when the surface's geometric normal at the
-/// mid-generator point opposes it. That rule is tied to how the plate–cylinder
-/// and frustum-cap arms orient their cones, so it stays theirs.
-///
-/// A cone wall whose rim is a hole in the plate (a countersink's entry, a
-/// frustum boss's foot) comes from the plate-past-the-rim construction, and a
-/// concave one fills its corner, which that axial rule gets backwards. There
-/// the band's outward normal is read directly: a bevel faces between the two
-/// faces it replaces, so its normal agrees with the sum of theirs at the
-/// contacts, convex or concave.
+/// A bevel faces between the two faces it replaces, so its normal agrees with
+/// the sum of theirs at the contacts, whether it cuts a corner off or fills one
+/// in, and whichever way the band's own cone happens to open.
 ///
 /// # Errors
 ///
@@ -1585,13 +1578,6 @@ fn cone_band_needs_reversal(
     let n = ParametricSurface::normal(cone, u, v);
 
     let wall = topo.face(rim.wall_face)?;
-    let past_rim = matches!(rim.cap_rim_wire, CapRimWire::Inner(_))
-        && matches!(wall.surface(), FaceSurface::Cone(_));
-    if !past_rim {
-        let axis = cone.axis();
-        let to_plate = rim.plate_circle.center() - rim.wall_circle.center();
-        return Ok(n.dot(axis * axis.dot(to_plate)) < 0.0);
-    }
     let plate = topo.face(rim.plane_face)?;
     // A plane's normal ignores `(u, v)`.
     let mut outward_sum = plate.surface().normal(0.0, 0.0);
