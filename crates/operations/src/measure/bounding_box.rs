@@ -359,9 +359,18 @@ const TRIM_TURN_TOL: f64 = 1e-9;
 /// the step, to see which way it leaves its end.
 const TRIM_END_PEEK: f64 = 1.0 / 64.0;
 
-/// The least angle that counts as a gap in a face's boundary, or as an arc of
-/// it: closing a smaller gap widens a box by a billionth of the radius at most.
+/// How near to the sample next to an edge's end, in steps, the parabola through
+/// the first three must turn for the end to be looked at.
+const TRIM_END_REACH: f64 = 4.0;
+
+/// The least angle that counts as a gap in a face's boundary: closing a smaller
+/// one widens a box by a billionth of the radius at most.
 const ARC_GAP_MIN: f64 = 1e-6;
+
+/// The angle within which a boundary stays at one: a seam's own, to rounding.
+/// A wider arc is one, however thin: on a radius of a kilometre in millimetres
+/// it is a tenth of one across.
+const ONE_ANGLE: f64 = 1e-7;
 
 /// Samples per boundary edge when recovering a NURBS face's region. Lower than
 /// [`TRIM_SAMPLES_PER_EDGE`] because a NURBS surface has no closed-form
@@ -493,82 +502,104 @@ fn edge_samples(topo: &Topology, edge: EdgeId, count: usize) -> Option<Vec<Point
 type Stretch = (f64, f64);
 
 /// The stretches of `u` and of `v` an analytic face's boundary runs through on
-/// its carrier: one between each two of [`TRIM_SAMPLES_PER_EDGE`] steps along
-/// an edge, and where the edge turns back within a step, one as far as it goes.
+/// its carrier: one for each edge, as far as [`TRIM_SAMPLES_PER_EDGE`] steps
+/// along it reach, and where it turns back within a step, as far as it goes.
 /// An opening longer than wide turns at its ends within one step, and samples
 /// alone stop short of it.
 ///
 /// `u` closes after a turn on every carrier; `v_closes` says the same of `v`.
 /// A step along a parameter that closes goes the short way round. A sample
-/// without a value (`NaN`: a longitude at a pole) has no stretch.
+/// without a value (`NaN`: a longitude at a pole) parts its edge's stretch.
 fn trim_stretches(
     topo: &Topology,
     face_id: FaceId,
     v_closes: bool,
-    project: impl Fn(Point3) -> (f64, f64),
+    project: &dyn Fn(Point3) -> (f64, f64),
 ) -> [Vec<Stretch>; 2] {
+    const STEPS: usize = TRIM_SAMPLES_PER_EDGE;
     let mut stretches = [Vec::new(), Vec::new()];
     let Ok(face) = topo.face(face_id) else {
         return stretches;
     };
+    #[allow(clippy::cast_precision_loss)]
+    let along = |i: usize| i as f64 / STEPS as f64;
+    let step = along(1);
     for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
         for oe in topo.wire(wire).map_or(&[][..], Wire::edges) {
             let Some(point_at) = edge_reader(topo, oe.edge()) else {
                 continue;
             };
             let at = |frac: f64| <[f64; 2]>::from(project(point_at(frac)));
-            #[allow(clippy::cast_precision_loss)]
-            let step = 1.0 / TRIM_SAMPLES_PER_EDGE as f64;
-            #[allow(clippy::cast_precision_loss)]
-            let seen: Vec<_> = (0..=TRIM_SAMPLES_PER_EDGE)
-                .map(|i| at(i as f64 * step))
-                .collect();
+            let seen: [_; STEPS + 1] = std::array::from_fn(|i| at(along(i)));
             for (axis, closes) in [true, v_closes].into_iter().enumerate() {
                 let ahead = |from: [f64; 2], to: [f64; 2]| {
                     let d = to[axis] - from[axis];
-                    if closes {
-                        (d + PI).rem_euclid(TAU) - PI
+                    if closes && d.abs() > PI {
+                        d - TAU.copysign(d)
                     } else {
                         d
                     }
                 };
-                let mut run = |from: [f64; 2], by: f64| {
-                    if !by.is_nan() {
-                        stretches[axis].push((from[axis], from[axis] + by));
+                let steps: [f64; STEPS] = std::array::from_fn(|i| ahead(seen[i], seen[i + 1]));
+                // Where the edge is at a sample, and how far it has been.
+                let mut here = seen[0][axis];
+                let mut run = (here, here);
+                for i in 0..=STEPS {
+                    if i > 0 {
+                        here = if closes {
+                            here + steps[i - 1]
+                        } else {
+                            seen[i][axis]
+                        };
+                        if here.is_nan() {
+                            if !run.0.is_nan() {
+                                stretches[axis].push(run);
+                            }
+                            here = seen[i][axis];
+                            run = (here, here);
+                        }
+                        run = (run.0.min(here), run.1.max(here));
                     }
-                };
-                for pair in seen.windows(2) {
-                    run(pair[0], ahead(pair[0], pair[1]));
+                    // The parabola through three samples, and where it turns,
+                    // in steps from the middle one, which is the next to an
+                    // edge's own end.
+                    let middle = i.clamp(1, STEPS - 1);
+                    let bend = steps[middle] - steps[middle - 1];
+                    if bend.is_nan() || bend.abs() <= TRIM_TURN_TOL {
+                        continue;
+                    }
+                    let turn = -0.5 * (steps[middle] + steps[middle - 1]) / bend;
+                    let (from, to, way) = if i == middle {
+                        if turn.abs() > 0.75 {
+                            continue;
+                        }
+                        (along(i - 1), along(i + 1), -bend.signum())
+                    } else {
+                        // Beyond an end is no sample to show a turn beside it,
+                        // as where a closed rim begins short of its furthest
+                        // point. The edge then leaves its end the other way
+                        // than its first step goes.
+                        if turn.abs() > TRIM_END_REACH {
+                            continue;
+                        }
+                        let (inward, goes) = if i == 0 {
+                            (step, steps[0])
+                        } else {
+                            (-step, -steps[STEPS - 1])
+                        };
+                        let leaves = ahead(seen[i], at(inward.mul_add(TRIM_END_PEEK, along(i))));
+                        if leaves.abs() <= TRIM_TURN_TOL * TRIM_END_PEEK || leaves * goes >= 0.0 {
+                            continue;
+                        }
+                        let next = along(i) + inward;
+                        (next.min(along(i)), next.max(along(i)), leaves.signum())
+                    };
+                    let far = furthest(from, to, &|frac| way * ahead(seen[i], at(frac)));
+                    let far = here + ahead(seen[i], at(far));
+                    run = (run.0.min(far), run.1.max(far));
                 }
-                for (i, near) in seen.windows(3).enumerate() {
-                    // The parabola through a sample and its neighbours, and
-                    // where it turns, in steps from the sample.
-                    let (before, after) = (ahead(near[1], near[0]), ahead(near[1], near[2]));
-                    let bend = before + after;
-                    let turn = (before - after) / (2.0 * bend);
-                    if bend.abs() > TRIM_TURN_TOL && turn.abs() <= 0.75 {
-                        #[allow(clippy::cast_precision_loss)]
-                        let from = i as f64 * step;
-                        let far = furthest(from, 2.0_f64.mul_add(step, from), |frac| {
-                            -bend.signum() * ahead(near[1], at(frac))
-                        });
-                        run(near[1], ahead(near[1], at(far)));
-                    }
-                }
-                // Beyond an end is no neighbour to show a turn beside it, as
-                // where a closed rim begins short of its furthest point. The
-                // edge then leaves its end the other way than the step goes.
-                let last = TRIM_SAMPLES_PER_EDGE;
-                for (end, next, frac, inward) in [(0, 1, 0.0, step), (last, last - 1, 1.0, -step)] {
-                    let leaves = ahead(seen[end], at(inward.mul_add(TRIM_END_PEEK, frac)));
-                    if leaves.abs() > TRIM_TURN_TOL * TRIM_END_PEEK
-                        && leaves * ahead(seen[end], seen[next]) < 0.0
-                    {
-                        let far = furthest(frac.min(frac + inward), frac.max(frac + inward), |f| {
-                            leaves.signum() * ahead(seen[end], at(f))
-                        });
-                        run(seen[end], ahead(seen[end], at(far)));
-                    }
+                if !run.0.is_nan() {
+                    stretches[axis].push(run);
                 }
             }
         }
@@ -597,8 +628,8 @@ fn arc_covered(stretches: &[Stretch]) -> Stretch {
     let mut arcs: Vec<_> = stretches
         .iter()
         .map(|&(a, b)| {
-            let from = a.min(b).rem_euclid(TAU);
-            (from, from + (b - a).abs())
+            let from = a.rem_euclid(TAU);
+            (from, from + (b - a))
         })
         .collect();
     arcs.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -611,17 +642,51 @@ fn arc_covered(stretches: &[Stretch]) -> Stretch {
         }
         reached = reached.max(to);
     }
-    if gap > ARC_GAP_MIN && TAU - gap > ARC_GAP_MIN {
+    if gap > ARC_GAP_MIN && TAU - gap > ONE_ANGLE {
         (start, start + TAU - gap)
     } else {
         (0.0, TAU)
     }
 }
 
+/// [`arc_covered`] on a carrier closed on itself, a ball or a ring.
+///
+/// Beside a gap in the boundary of a cylinder or a cone there is no face, or
+/// it would run on for ever. Here the gap may be all face, where the boundary
+/// goes round what is cut out of it, and which way a loop runs does not tell
+/// for certain: a shell may wind all its loops the other way. A gap no wider
+/// than a few steps of the boundary counts for none, then. `angle` reads the
+/// parameter off a point.
+fn arc_covered_closed(
+    topo: &Topology,
+    face_id: FaceId,
+    stretches: &[Stretch],
+    angle: &dyn Fn(Point3) -> f64,
+) -> Stretch {
+    let arc = arc_covered(stretches);
+    let gap = TAU - (arc.1 - arc.0);
+    if gap <= ARC_GAP_MIN || gap >= TAU / 3.0 {
+        return arc;
+    }
+    let mut angles: Vec<_> = face_boundary_samples(topo, face_id, TRIM_SAMPLES_PER_EDGE)
+        .into_iter()
+        .map(angle)
+        .filter(|angle| !angle.is_nan())
+        .collect();
+    angles.compact_sort_by(f64::total_cmp);
+    angles.dedup_by(|a, b| (*a - *b).abs() < ONE_ANGLE);
+    #[allow(clippy::cast_precision_loss)]
+    if gap * (angles.len() as f64) < 2.5 * TAU {
+        (0.0, TAU)
+    } else {
+        arc
+    }
+}
+
 /// Where `f` is largest between `lo` and `hi`, by golden section. Twenty
 /// steps leave a ten-thousandth of the way, and a value at a smooth maximum
 /// closer by the square of that.
-fn furthest(mut lo: f64, mut hi: f64, f: impl Fn(f64) -> f64) -> f64 {
+fn furthest(mut lo: f64, mut hi: f64, f: &dyn Fn(f64) -> f64) -> f64 {
     const KEEP: f64 = 0.618_033_988_749_894_9;
     let (mut a, mut b) = (hi - KEEP * (hi - lo), lo + KEEP * (hi - lo));
     let (mut fa, mut fb) = (f(a), f(b));
@@ -685,10 +750,10 @@ fn torus_patch_domain(topo: &Topology, face_id: FaceId, t: &ToroidalSurface) -> 
             v: (0.0, TAU),
         };
     }
-    let [us, vs] = trim_stretches(topo, face_id, true, |p| t.project_point(p));
+    let [us, vs] = trim_stretches(topo, face_id, true, &|p| t.project_point(p));
     PatchDomain {
-        u: arc_covered(&us),
-        v: arc_covered(&vs),
+        u: arc_covered_closed(topo, face_id, &us, &|p| t.project_point(p).0),
+        v: arc_covered_closed(topo, face_id, &vs, &|p| t.project_point(p).1),
     }
 }
 
@@ -713,13 +778,14 @@ fn sphere_patch_domain(topo: &Topology, face_id: FaceId, s: &SphericalSurface) -
     if !face.inner_wires().is_empty() {
         return whole;
     }
-    let [us, vs] = trim_stretches(topo, face_id, false, |p| {
+    let project = |p| {
         let (u, v) = s.project_point(p);
         // At a pole the longitude is whatever rounding makes it.
         let at_pole = FRAC_PI_2 - v.abs() < 1e-7;
         (if at_pole { f64::NAN } else { u }, v)
-    });
-    let u = arc_covered(&us);
+    };
+    let [us, vs] = trim_stretches(topo, face_id, false, &project);
+    let u = arc_covered_closed(topo, face_id, &us, &|p| project(p).0);
     if u.1 - u.0 >= TAU - 1e-12 {
         return whole;
     }
@@ -1256,7 +1322,7 @@ fn sample_face_wire_midpoints(
 fn ruled_patch_domain(
     topo: &Topology,
     face_id: FaceId,
-    project: impl Fn(Point3) -> (f64, f64),
+    project: &dyn Fn(Point3) -> (f64, f64),
 ) -> Option<PatchDomain> {
     let holed = topo
         .face(face_id)
@@ -1278,7 +1344,7 @@ fn expand_cylinder_patch(
     face_id: FaceId,
     cyl: &remus_math::surfaces::CylindricalSurface,
 ) {
-    let Some(domain) = ruled_patch_domain(topo, face_id, |p| cyl.project_point(p)) else {
+    let Some(domain) = ruled_patch_domain(topo, face_id, &|p| cyl.project_point(p)) else {
         return;
     };
     let frame = [cyl.x_axis(), cyl.y_axis(), cyl.axis()];
@@ -1319,7 +1385,7 @@ fn expand_cone_patch(
     if remus_check::util::cone_face_may_hold_apex(topo, face_id).unwrap_or(true) {
         aabb_include(aabb, cone.apex());
     }
-    let Some(mut domain) = ruled_patch_domain(topo, face_id, |p| {
+    let Some(mut domain) = ruled_patch_domain(topo, face_id, &|p| {
         let (u, v) = cone.project_point(p);
         // At the apex the angle is whatever rounding makes it.
         let at_apex = v.abs() < 1e-7;
@@ -1334,7 +1400,7 @@ fn expand_cone_patch(
     let mut cone = cone;
     if domain.v.1 <= 0.0 {
         flipped = cone.with_reversed_axis();
-        let Some(upper) = ruled_patch_domain(topo, face_id, |p| flipped.project_point(p)) else {
+        let Some(upper) = ruled_patch_domain(topo, face_id, &|p| flipped.project_point(p)) else {
             return;
         };
         domain = upper;

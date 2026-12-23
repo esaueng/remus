@@ -589,6 +589,83 @@ fn four_arcs_on_a_ball_bound_the_patch_or_the_rest_of_it() {
     }
 }
 
+/// A groove round nearly all of a ball leaves both its caps and the bridge
+/// between them as one face, bounded by the one loop round the groove. Its box
+/// is the ball's whichever way the loop is stored: a shell may wind all its
+/// loops the other way.
+#[test]
+fn a_grooved_ball_keeps_the_box_of_its_caps_whichever_way_its_loop_runs() {
+    let (r, h, sweep) = (10.0_f64, 2.0_f64, 0.95 * TAU);
+    let rim = h.mul_add(-h, r * r).sqrt();
+    let (origin, up) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+    for (turn, forward) in (0..8).flat_map(|turn| [(turn, true), (turn, false)]) {
+        let from = f64::from(turn) * TAU / 8.0;
+        let mut topo = Topology::new();
+        let at = |u: f64, z: f64| Point3::new(rim * u.cos(), rim * u.sin(), z);
+        let corners = [(from, -h), (from + sweep, -h), (from + sweep, h), (from, h)]
+            .map(|(u, z)| topo.add_vertex(Vertex::new(at(u, z), 1e-7)));
+        let lift = (h / r).asin();
+        // Below, up the far side, above and down the near side of the groove.
+        let across = |u: f64| Vec3::new(u.sin(), -u.cos(), 0.0);
+        let arcs = [
+            (origin - up * h, up, rim, 0, 1, true),
+            (origin, across(from + sweep), r, 1, 2, true),
+            (origin + up * h, up, rim, 3, 2, false),
+            (origin, across(from), r, 0, 3, false),
+        ];
+        let mut uses: Vec<_> = arcs
+            .into_iter()
+            .map(|(center, normal, radius, start, end, along)| {
+                let circle = Circle3D::new(center, normal, radius).unwrap();
+                let [a, b] = [start, end]
+                    .map(|k: usize| circle.project(topo.vertex(corners[k]).unwrap().point()));
+                let by = (b - a).rem_euclid(TAU);
+                let long = if radius < r { sweep } else { 2.0 * lift };
+                assert!((by - long).abs() < 1e-9, "{by} for {long}");
+                let curve = EdgeCurve::Circle(circle);
+                let mut edge = Edge::new(corners[start], corners[end], curve);
+                edge.set_trim(Some((a, a + by)));
+                OrientedEdge::new(topo.add_edge(edge), along == forward)
+            })
+            .collect();
+        if !forward {
+            uses.reverse();
+        }
+        let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+        let ball = SphericalSurface::new(origin, r).unwrap();
+        let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Sphere(ball)));
+        let shell = topo.add_shell(Shell::new(vec![face]).unwrap());
+        let solid = topo.add_solid(Solid::new(shell, vec![]));
+        assert_box(&topo, solid, [-r; 3], [r; 3]);
+    }
+}
+
+/// A thin slice a kilometre from its axis stays a slice: its walls span less
+/// than a millionth of a turn, which is an arc and no seam. With the box of
+/// the whole ring, nothing inside the ring could be told apart from it.
+#[test]
+fn a_thin_slice_far_from_its_axis_keeps_its_own_box() {
+    let (near, size, angle) = (1e6_f64, 10.0_f64, 8e-7_f64);
+    for op in [BooleanOp::Cut, BooleanOp::Fuse] {
+        let mut topo = Topology::new();
+        let corners = [
+            (near, 0.0),
+            (near + size, 0.0),
+            (near + size, size),
+            (near, size),
+        ]
+        .map(|(x, z)| Point3::new(x, 0.0, z));
+        let wire = make_polygon_wire(&mut topo, &corners, TOL).unwrap();
+        let profile = make_face_from_wire(&mut topo, wire).unwrap();
+        let (origin, up) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let slice = revolve(&mut topo, profile, origin, up, angle).unwrap();
+        let across = (near + size) * angle.sin();
+        assert_box(&topo, slice, [near, 0.0, 0.0], [near + size, across, size]);
+        let cube = primitives::make_box(&mut topo, 1.0, 1.0, 1.0).unwrap();
+        boolean(&mut topo, op, slice, cube).unwrap();
+    }
+}
+
 #[track_caller]
 fn assert_reaches(topo: &Topology, solid: SolidId, all: Aabb3, what: &str) {
     let got = measure::solid_bounding_box(topo, solid).unwrap();
