@@ -219,7 +219,7 @@ fn wrap_period(x: f64, (lo, hi): (f64, f64)) -> f64 {
 /// surface is the same point set a period away, so the step continues on the
 /// other side of the seam instead. Analytic supports are periodic in their
 /// own trigonometry and open NURBS are left alone.
-fn wrap_closed(surface: &dyn ParametricSurface, u: f64, v: f64) -> (f64, f64) {
+pub fn wrap_closed(surface: &dyn ParametricSurface, u: f64, v: f64) -> (f64, f64) {
     let Some(nurbs) = surface.as_nurbs() else {
         return (u, v);
     };
@@ -582,6 +582,50 @@ impl<'a, F: BlendFunction> Walker<'a, F> {
             sections,
             end_params: params,
         })
+    }
+}
+
+/// A walker with its blend function erased: its spine, topology and
+/// configuration, and the polished section solve.
+///
+/// Resampling a walk ([`crate::closed_walk`]) and building its band solve a
+/// few dozen stations at most, each a Newton solve, so they reach the solve
+/// through this trait and are compiled once for every blend function instead
+/// of once per function. The walk itself stays monomorphic.
+pub trait Stations {
+    /// The spine the walker follows.
+    fn spine(&self) -> &Spine;
+    /// The topology the spine is evaluated in.
+    fn topo(&self) -> &Topology;
+    /// The configuration the walker solves with.
+    fn config(&self) -> &WalkerConfig;
+    /// [`Walker::solve_section_polished`].
+    fn solve_section_polished(
+        &self,
+        s: f64,
+        guess: Option<BlendParams>,
+    ) -> Option<(BlendParams, CircSection)>;
+}
+
+impl<F: BlendFunction> Stations for Walker<'_, F> {
+    fn spine(&self) -> &Spine {
+        self.spine
+    }
+
+    fn topo(&self) -> &Topology {
+        self.topo
+    }
+
+    fn config(&self) -> &WalkerConfig {
+        &self.config
+    }
+
+    fn solve_section_polished(
+        &self,
+        s: f64,
+        guess: Option<BlendParams>,
+    ) -> Option<(BlendParams, CircSection)> {
+        Walker::solve_section_polished(self, s, guess)
     }
 }
 

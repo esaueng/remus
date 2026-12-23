@@ -121,10 +121,7 @@ impl RemusKernel {
     /// Returns an error if any solid handle is invalid or serialization fails.
     #[wasm_bindgen(js_name = "serializeSolids")]
     pub fn serialize_solids(&self, solids: &[u32]) -> Result<Vec<u8>, JsError> {
-        let solid_ids = solids
-            .iter()
-            .map(|&handle| self.resolve_solid(handle))
-            .collect::<Result<Vec<_>, _>>()?;
+        let solid_ids = self.resolve_solids(solids)?;
         Ok(remus_io::arena_io::serialize_solids(
             &self.topo, &solid_ids,
         )?)
@@ -191,10 +188,7 @@ impl RemusKernel {
     /// sheet, or serialization fails.
     #[wasm_bindgen(js_name = "serializeSheets")]
     pub fn serialize_sheets(&self, sheets: &[u32]) -> Result<Vec<u8>, JsError> {
-        let sheet_ids = sheets
-            .iter()
-            .map(|&handle| self.resolve_shell(handle))
-            .collect::<Result<Vec<_>, _>>()?;
+        let sheet_ids = self.resolve_shells(sheets)?;
         Ok(remus_io::arena_io::serialize_sheets(
             &self.topo, &sheet_ids,
         )?)
@@ -247,10 +241,7 @@ impl RemusKernel {
     /// body, or serialization fails.
     #[wasm_bindgen(js_name = "serializeWires")]
     pub fn serialize_wires(&self, wires: &[u32]) -> Result<Vec<u8>, JsError> {
-        let wire_ids = wires
-            .iter()
-            .map(|&handle| self.resolve_wire(handle))
-            .collect::<Result<Vec<_>, _>>()?;
+        let wire_ids = self.resolve_wires(wires)?;
         Ok(remus_io::arena_io::serialize_wires(&self.topo, &wire_ids)?)
     }
 
@@ -331,18 +322,9 @@ impl RemusKernel {
             }
             .into());
         }
-        let solid_ids = solids
-            .iter()
-            .map(|&id| self.resolve_solid(id))
-            .collect::<Result<Vec<_>, _>>()?;
-        let sheet_ids = sheets
-            .iter()
-            .map(|&id| self.resolve_shell(id))
-            .collect::<Result<Vec<_>, _>>()?;
-        let wire_ids = wires
-            .iter()
-            .map(|&id| self.resolve_wire(id))
-            .collect::<Result<Vec<_>, _>>()?;
+        let solid_ids = self.resolve_solids(solids)?;
+        let sheet_ids = self.resolve_shells(sheets)?;
+        let wire_ids = self.resolve_wires(wires)?;
         let copied = compact_document_with_limit(
             self.topo(),
             CompactionRoots {

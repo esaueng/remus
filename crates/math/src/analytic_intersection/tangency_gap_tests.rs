@@ -558,3 +558,100 @@ fn a_scope_counts_only_its_own_threads_refusals() {
     let error = refuse().expect_err("the neck is refused");
     assert!(here.refused() > 0 && here.refused_with(&error));
 }
+
+/// The common normal falls halfway between samples on each cylinder.
+/// At the first wall's crest the partner cuts its ruling at
+/// ±sqrt(p (2r − p)) / sin(angle), where p is the penetration.
+#[test]
+fn shallow_external_oval_between_samples() {
+    let y = Vec3::new(0.0, 1.0, 0.0);
+    for axis in [Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.6, 0.0, 0.8)] {
+        let a = CylindricalSurface::with_ref_dir(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            3.0,
+            y,
+        )
+        .unwrap();
+        for depth in [2e-4, 2e-6, 0.0, -2e-6] {
+            let b =
+                CylindricalSurface::with_ref_dir(Point3::new(0.0, 8.0 - depth, 0.0), axis, 5.0, y)
+                    .unwrap();
+            for (first, second) in [(&a, &b), (&b, &a)] {
+                let curves = sampled(first, second).expect("resolved section");
+                if depth <= 0.0 {
+                    assert!(curves.is_empty());
+                    continue;
+                }
+                assert_eq!(curves.len(), 1);
+                assert_on_both_walls(first, second, &curves, "shallow crossing");
+                let points = &curves[0].points;
+                assert_eq!(points[0].point, points.last().unwrap().point);
+                let toward = (second.origin() - first.origin()).dot(y).signum();
+                let crest = first.origin() + y * (toward * first.radius());
+                let reach = (depth * (2.0 * second.radius() - depth)).sqrt() / axis.z();
+                // The plus and minus branches pass the central ruling
+                // a quarter and three quarters of the way around the oval.
+                let curve = &curves[0].curve;
+                let (lo, hi) = curve.domain();
+                for (sign, t) in [(1.0, 0.25), (-1.0, 0.75)] {
+                    let witness = crest + first.axis() * (sign * reach);
+                    let actual = curve.evaluate(lo + t * (hi - lo));
+                    assert!((actual - witness).length() < CYL_CYL_FIT_TARGET);
+                }
+            }
+        }
+    }
+}
+
+/// The nearest rulings at ±π/128 miss the partner by less than the wall
+/// fit target. Their clamped double roots are well outside the true oval.
+#[test]
+fn clamped_samples_do_not_hide_a_shallow_external_oval() {
+    let y = Vec3::new(0.0, 1.0, 0.0);
+    // At half scale even the rulings one full step from the crest
+    // survive the clamp on a grid centred there.
+    for (r, d) in [(0.001, 0.001_999_99), (0.0005, 0.000_999_995)] {
+        // Rotate the seam through half a grid step so the crest lands
+        // exactly on a sampled ruling, or a little to either side.
+        for spin in [0., TAU / 256., TAU / 256. - 0.001, TAU / 256. + 0.001] {
+            let reference = Vec3::new(0., spin.cos(), spin.sin());
+            let a = CylindricalSurface::with_ref_dir(
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                r,
+                reference,
+            )
+            .unwrap();
+            let b = CylindricalSurface::with_ref_dir(
+                Point3::new(0.0, d, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+                r,
+                y,
+            )
+            .unwrap();
+            // At either turning point the partner is at its crest, leaving a
+            // half-chord of the first cylinder along the partner's axis.
+            let reach = (d * (2.0 * r - d)).sqrt();
+            for (first, second) in [(&a, &b), (&b, &a)] {
+                let curves = sampled(first, second).expect("resolved section");
+                assert_eq!(curves.len(), 1);
+                assert_on_both_walls(first, second, &curves, "shallow crossing");
+                let points = &curves[0].points;
+                assert_eq!(points[0].point, points.last().unwrap().point);
+                let center = second.origin() + (first.origin() - second.origin()) * (r / d);
+                for sign in [-1.0, 1.0] {
+                    let tip = center + second.axis() * (sign * reach);
+                    let error = [points[0].point, points[points.len() / 2].point]
+                        .map(|p| (p - tip).length())
+                        .into_iter()
+                        .fold(f64::INFINITY, f64::min);
+                    assert!(
+                        error <= CYL_CYL_FIT_TARGET,
+                        "tip {tip:?} missed by {error:e}"
+                    );
+                }
+            }
+        }
+    }
+}

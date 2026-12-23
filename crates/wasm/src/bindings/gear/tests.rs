@@ -1029,3 +1029,109 @@ fn enveloping_wheel_refusals_carry_the_worm_and_keep_the_session() {
     assert_eq!(enveloping_wheel_batch(&mut kernel, &typo)["ok"], result);
     assert_eq!(live_counts(&kernel), before);
 }
+
+#[test]
+fn shared_spec_reader_matches_derived_values_and_diagnostics() {
+    use serde::Deserialize as _;
+
+    // Supply every field by position, then truncate at each position.
+    // An omitted Option in an array differs from a missing key in an object.
+    macro_rules! compare {
+        ($ty:ident, $array:expr, $minimal:expr) => {{
+            let check = |value: &Value| {
+                assert_eq!(
+                    super::$ty::read(value).map_err(|error| error.to_string()),
+                    super::$ty::deserialize(value).map_err(|error| error.to_string()),
+                    "{}: {value}",
+                    stringify!($ty)
+                );
+            };
+            let mut tuple = $array;
+            assert!(super::$ty::deserialize(&tuple).is_ok());
+            let mut object = $minimal;
+            assert!(super::$ty::deserialize(&object).is_ok());
+            check(&object);
+            for bad in [
+                json!(null),
+                json!(true),
+                json!(-1),
+                json!("x"),
+                json!({}),
+                json!([]),
+            ] {
+                check(&bad);
+                for i in 0..tuple.as_array().unwrap().len() {
+                    let mut edited = tuple.clone();
+                    edited[i] = bad.clone();
+                    check(&edited);
+                }
+                for key in [
+                    "teeth",
+                    "module",
+                    "pressureAngle",
+                    "axis",
+                    "hand",
+                    "unknown",
+                ] {
+                    let mut edited = object.clone();
+                    edited[key] = bad.clone();
+                    check(&edited);
+                }
+            }
+            object["aaa"] = json!(null);
+            object["axis"] = json!(false);
+            check(&object);
+            tuple.as_array_mut().unwrap().push(json!(true));
+            loop {
+                check(&tuple);
+                if tuple.as_array_mut().unwrap().pop().is_none() {
+                    break;
+                }
+            }
+        }};
+    }
+    let p = [1, 2, 3];
+    compare!(
+        GearSpec,
+        json!([
+            "rack", 2, 20, 6, 21, 0, 0, 1, 1, 0, null, 4, 40, 3, p, p, p, 1, 2, "left", true
+        ]),
+        json!({"kind":"rack","module":2,"teeth":20,"faceWidth":6})
+    );
+    compare!(
+        BevelGearSpec,
+        json!([2, 20, 30, 5, 90, 20, 1, 1, 0, 0, 4, p, p, p, 0]),
+        json!({"module":2,"teeth":20,"mateTeeth":30,"faceWidth":5})
+    );
+    compare!(
+        WormSpec,
+        json!([2, 1, 10, 12, 20, 1, 1, 0, 0, "right", 0, 4, p, p, p, 0]),
+        json!({"module":2,"starts":1,"diameterFactor":10,"length":12})
+    );
+    compare!(
+        EnvelopingWormSpec,
+        json!([2, 1, 30, 10, 12, 20, 1, 1, 0, "right", 0, 4, p, p, p, 0]),
+        json!({"module":2,"starts":1,"wheelTeeth":30,"diameterFactor":10,"length":12})
+    );
+    compare!(
+        EnvelopingWheelSpec,
+        json!([
+            2, 1, 30, 10, 12, 20, 1, 1, "right", 5, 0, 40, 0, 4, p, p, p, 0
+        ]),
+        json!({"module":2,"starts":1,"wheelTeeth":30,"diameterFactor":10,"length":12,"faceWidth":5})
+    );
+    compare!(
+        WormWheelSpec,
+        json!([
+            2, 1, 10, 30, 5, 20, 1, 1, 0, "left", 0, 0, 4, true, 40, p, p, p, 0
+        ]),
+        json!({"module":2,"starts":1,"diameterFactor":10,"teeth":30,"faceWidth":5})
+    );
+    compare!(
+        CylinderGearSpec,
+        json!([
+            "external", 20, 5, "module", 2, 20, 0, 0, 1, 1, 0, 0, 0, p, 0, 0, "right", false
+        ]),
+        json!({"kind":"external","teeth":20,"faceWidth":5})
+    );
+}

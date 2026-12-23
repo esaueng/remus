@@ -156,5 +156,64 @@ pub(super) fn full_turn_rims(
         && sweep.iter().all(|&s| s >= TAU - SWEEP_SLACK))
 }
 
+/// Whether every boundary edge of `face_id` (a cylinder or cone face with no
+/// inner wire) is an arc of a parallel (a circle square to the axis, centred
+/// on it) or a straight ruling, a pointed cone's seam to its apex included.
+///
+/// `v` is constant along a parallel and linear along a ruling, so the `v`
+/// range sampled from such a boundary is the face's exact `v` range: a point
+/// of the carrier past either end of it is off the face. Unlike
+/// [`full_turn_rims`] this proves nothing about where a marched section
+/// leaves the face (a partial turn, or a pointed cone, still qualifies), so
+/// it never feeds the marcher.
+pub(super) fn bounded_by_parallels_and_rulings(
+    topo: &Topology,
+    face_id: FaceId,
+    surface: &FaceSurface,
+    tol: Tolerance,
+) -> Result<bool, AlgoError> {
+    let Some(parallels) = Parallels::of(surface) else {
+        return Ok(false);
+    };
+    let face = topo.face(face_id)?;
+    if !face.inner_wires().is_empty() {
+        return Ok(false);
+    }
+    let axis = parallels.axis;
+    let reach = tol.linear;
+    let off = |p: Point3| {
+        let d = p - parallels.base;
+        d - axis * d.dot(axis)
+    };
+    for oe in topo.wire(face.outer_wire())?.edges() {
+        let edge = topo.edge(oe.edge())?;
+        let parallel_or_ruling = match edge.curve() {
+            EdgeCurve::Circle(circle) => {
+                off(circle.center()).length() <= reach
+                    && circle.normal().cross(axis).length() * circle.radius() <= reach
+            }
+            EdgeCurve::Line => {
+                let (r0, r1) = (
+                    off(topo.vertex(edge.start())?.point()),
+                    off(topo.vertex(edge.end())?.point()),
+                );
+                // A pointed cone's seam ends on the axis, at its apex.
+                r0.length() <= reach
+                    || r1.length() <= reach
+                    || (r0.cross(r1).length() <= reach * r0.length().max(r1.length())
+                        && r0.dot(r1) > 0.0)
+            }
+            EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => false,
+        };
+        if !parallel_or_ruling {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests;

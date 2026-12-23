@@ -60,7 +60,7 @@ fn qualify(operation: BooleanOp, epsilon: f64) {
             let result = match boolean_with_context(&mut topo, operation, cylinder, tool, &context)
             {
                 Ok(result) => result,
-                Err(remus_operations::OperationsError::ExactOnlyUnattainable)
+                Err(remus_operations::OperationsError::ExactOnlyUnattainable { .. })
                     if epsilon != 0.0 && epsilon.abs() <= 1e-7 =>
                 {
                     // The tangency exit contract permits typed refusal, but

@@ -110,58 +110,7 @@ pub fn qualify_notch(
     convex: [bool; 3],
     tol: Tolerance,
 ) -> Option<(NotchFrame, usize)> {
-    if edge_faces.len() != 3 {
-        return None;
-    }
-    if convex.iter().filter(|c| !**c).count() != 1 {
-        return None;
-    }
-    let concave_idx = convex.iter().position(|c| !*c)?;
-    let convex_idx: Vec<usize> = convex
-        .iter()
-        .enumerate()
-        .filter_map(|(i, c)| c.then_some(i))
-        .collect();
-    let (ca, cb) = (convex_idx[0], convex_idx[1]);
-    let pa = support_planes(&edge_faces[ca], outward, offsets)?;
-    let pb = support_planes(&edge_faces[cb], outward, offsets)?;
-    let pc = support_planes(&edge_faces[concave_idx], outward, offsets)?;
-    // The concave edge's supports must be two distinct planes.
-    if same_plane(pc[0], pc[1], tol) {
-        return None;
-    }
-    // Cap: a plane of a convex edge shared with the other convex edge,
-    // absent from the concave edge.
-    let cap = pa
-        .iter()
-        .find(|p| edge_has_plane(&pb, **p, tol) && !edge_has_plane(&pc, **p, tol))
-        .copied()?;
-    // Walls: the concave edge's planes, each paired with its convex edge.
-    let (wall_a, wall_b) = if edge_has_plane(&pa, pc[0], tol) && edge_has_plane(&pb, pc[1], tol) {
-        (pc[0], pc[1])
-    } else if edge_has_plane(&pa, pc[1], tol) && edge_has_plane(&pb, pc[0], tol) {
-        (pc[1], pc[0])
-    } else {
-        return None;
-    };
-    // Exactly three distinct support planes overall.
-    if same_plane(cap, wall_a, tol) || same_plane(cap, wall_b, tol) {
-        return None;
-    }
-    let (cap_n, na, nb) = (cap.normal, wall_a.normal, wall_b.normal);
-    for (x, y) in [(cap_n, na), (cap_n, nb), (na, nb)] {
-        if x.dot(y).abs() > tol.angular {
-            return None;
-        }
-    }
-    Some((
-        NotchFrame {
-            cap_outward: cap_n,
-            wall_a: na,
-            wall_b: nb,
-        },
-        concave_idx,
-    ))
+    qualify_singleton(edge_faces, outward, offsets, convex, false, tol)
 }
 
 /// Qualify a mixed-side vertex as a 90-degree rectangular rib-base with a
@@ -181,19 +130,36 @@ pub fn qualify_convex_singleton(
     convex: [bool; 3],
     tol: Tolerance,
 ) -> Option<(NotchFrame, usize)> {
+    qualify_singleton(edge_faces, outward, offsets, convex, true, tol)
+}
+
+/// [`qualify_notch`] (`singleton_convex` false) and
+/// [`qualify_convex_singleton`] (true): exactly one edge, the singleton, has
+/// convexity `singleton_convex`; the cap is the plane both other edges share
+/// and the singleton's pair lacks; the walls are the singleton's planes,
+/// each paired with one of the other edges. Returns the frame plus the
+/// singleton's index.
+fn qualify_singleton(
+    edge_faces: &[[usize; 2]],
+    outward: &DetHashMap<usize, Vec3>,
+    offsets: &DetHashMap<usize, f64>,
+    convex: [bool; 3],
+    singleton_convex: bool,
+    tol: Tolerance,
+) -> Option<(NotchFrame, usize)> {
     if edge_faces.len() != 3 {
         return None;
     }
-    if convex.iter().filter(|c| **c).count() != 1 {
+    if convex.iter().filter(|c| **c == singleton_convex).count() != 1 {
         return None;
     }
-    let singleton_idx = convex.iter().position(|c| *c)?;
-    let concave_idx: Vec<usize> = convex
+    let singleton_idx = convex.iter().position(|c| *c == singleton_convex)?;
+    let others: Vec<usize> = convex
         .iter()
         .enumerate()
-        .filter_map(|(i, c)| (!c).then_some(i))
+        .filter_map(|(i, c)| (*c != singleton_convex).then_some(i))
         .collect();
-    let (ca, cb) = (concave_idx[0], concave_idx[1]);
+    let (ca, cb) = (others[0], others[1]);
     let pa = support_planes(&edge_faces[ca], outward, offsets)?;
     let pb = support_planes(&edge_faces[cb], outward, offsets)?;
     let ps = support_planes(&edge_faces[singleton_idx], outward, offsets)?;
@@ -201,12 +167,12 @@ pub fn qualify_convex_singleton(
     if same_plane(ps[0], ps[1], tol) {
         return None;
     }
-    // Cap: a plane shared by both concave edges, absent from the singleton.
+    // Cap: a plane shared by both other edges, absent from the singleton.
     let cap = pa
         .iter()
         .find(|p| edge_has_plane(&pb, **p, tol) && !edge_has_plane(&ps, **p, tol))
         .copied()?;
-    // Walls: the singleton's planes, each paired with its concave edge.
+    // Walls: the singleton's planes, each paired with its other edge.
     let (wall_a, wall_b) = if edge_has_plane(&pa, ps[0], tol) && edge_has_plane(&pb, ps[1], tol) {
         (ps[0], ps[1])
     } else if edge_has_plane(&pa, ps[1], tol) && edge_has_plane(&pb, ps[0], tol) {

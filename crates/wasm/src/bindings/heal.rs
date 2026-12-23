@@ -53,10 +53,7 @@ impl RemusKernel {
     #[allow(clippy::needless_pass_by_value)]
     pub fn sew_faces(&mut self, face_handles: Vec<u32>, tolerance: f64) -> Result<u32, JsError> {
         validate_finite(tolerance, "tolerance")?;
-        let face_ids: Vec<remus_topology::face::FaceId> = face_handles
-            .iter()
-            .map(|&h| self.resolve_face(h))
-            .collect::<Result<_, _>>()?;
+        let face_ids: Vec<remus_topology::face::FaceId> = self.resolve_faces(&face_handles)?;
         let solid = remus_operations::sew::sew_faces(self.topo_mut(), &face_ids, tolerance)?;
         Ok(solid_id_to_u32(solid))
     }
@@ -68,10 +65,7 @@ impl RemusKernel {
     #[wasm_bindgen(js_name = "makeSolid")]
     #[allow(clippy::needless_pass_by_value)]
     pub fn make_solid_from_faces(&mut self, face_handles: Vec<u32>) -> Result<u32, JsError> {
-        let face_ids: Vec<remus_topology::face::FaceId> = face_handles
-            .iter()
-            .map(|&h| self.resolve_face(h))
-            .collect::<Result<_, _>>()?;
+        let face_ids: Vec<remus_topology::face::FaceId> = self.resolve_faces(&face_handles)?;
         let tolerance = remus_math::tolerance::Tolerance::new().linear;
         let solid = remus_operations::sew::sew_faces(self.topo_mut(), &face_ids, tolerance)?;
         Ok(solid_id_to_u32(solid))
@@ -101,10 +95,7 @@ impl RemusKernel {
         tolerance: f64,
     ) -> Result<u32, JsError> {
         validate_finite(tolerance, "tolerance")?;
-        let face_ids: Vec<remus_topology::face::FaceId> = face_handles
-            .iter()
-            .map(|&h| self.resolve_face(h))
-            .collect::<Result<_, _>>()?;
+        let face_ids: Vec<remus_topology::face::FaceId> = self.resolve_faces(&face_handles)?;
         let tol = if tolerance > 0.0 {
             tolerance
         } else {
@@ -289,10 +280,7 @@ impl RemusKernel {
     pub fn defeature(&mut self, solid: u32, face_handles: Vec<u32>) -> Result<u32, JsError> {
         super::operations::validate_defeature_face_count(face_handles.len())?;
         let solid_id = self.resolve_solid(solid)?;
-        let face_ids: Vec<_> = face_handles
-            .iter()
-            .map(|&h| self.resolve_face(h))
-            .collect::<Result<Vec<_>, _>>()?;
+        let face_ids: Vec<_> = self.resolve_faces(&face_handles)?;
         let result = remus_operations::defeature::defeature(self.topo_mut(), solid_id, &face_ids)?;
         Ok(solid_id_to_u32(result))
     }

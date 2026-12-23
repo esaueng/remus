@@ -16,8 +16,6 @@
 //! multi-face move in the same table: the same `moveFacesPrepared*` calls
 //! move it, and `releasePreparedMove` releases it.
 
-use std::collections::BTreeMap;
-
 use remus_operations::prepared_move::PreparedFaceMove;
 use wasm_bindgen::prelude::*;
 
@@ -32,7 +30,7 @@ pub const MAX_PREPARED_MOVES: usize = 16;
 /// reused, so a released one cannot alias a later preparation.
 #[derive(Debug, Default)]
 pub struct PreparedMoves {
-    live: BTreeMap<u32, PreparedFaceMove>,
+    live: Vec<(u32, PreparedFaceMove)>,
     next: u32,
 }
 
@@ -135,7 +133,7 @@ impl RemusKernel {
     /// Release a prepared move. Returns whether `prepared` was live.
     #[wasm_bindgen(js_name = "releasePreparedMove")]
     pub fn release_prepared_move(&mut self, prepared: u32) -> bool {
-        self.prepared_moves.live.remove(&prepared).is_some()
+        super::take_prepared(&mut self.prepared_moves.live, prepared).is_some()
     }
 }
 
@@ -161,10 +159,7 @@ impl RemusKernel {
     ) -> Result<u32, WasmError> {
         validate_work_count(u32::try_from(faces.len()).unwrap_or(u32::MAX), "faces")?;
         let solid_id = self.resolve_solid(solid)?;
-        let face_ids = faces
-            .iter()
-            .map(|&face| self.resolve_face(face))
-            .collect::<Result<Vec<_>, _>>()?;
+        let face_ids = self.resolve_faces(faces)?;
         super::operations::validate_move_faces_topology_work(self.topo(), solid_id, &face_ids)?;
         self.insert_prepared_move(|topo| {
             PreparedFaceMove::prepare_with_options(topo, solid_id, &face_ids, options)
@@ -191,7 +186,7 @@ impl RemusKernel {
                 reason: "prepared move handles are exhausted".into(),
             })?;
         let prepared = prepare(self.topo())?;
-        self.prepared_moves.live.insert(handle, prepared);
+        self.prepared_moves.live.push((handle, prepared));
         self.prepared_moves.next = next;
         Ok(handle)
     }
@@ -218,7 +213,7 @@ impl RemusKernel {
             })
             .map_err(StructuredWasmError::from)?
             .map_err(StructuredWasmError::from_edit)?;
-        Ok(serde_json::json!({
+        Ok(crate::json_out::json_object!({
             "solid": solid_id_to_u32(result.solid),
             "op": u32::try_from(result.op.value()).unwrap_or(u32::MAX),
         }))
@@ -240,8 +235,8 @@ impl RemusKernel {
             .map_err(StructuredWasmError::from_edit)?;
         let mut value = super::modifier_detailed::face_move_quality_json(quality);
         value["faceEvolution"] = super::modifier_detailed::face_move_evolution_json(&result.map);
-        value["solid"] = serde_json::json!(solid_id_to_u32(result.solid));
-        value["op"] = serde_json::json!(u32::try_from(result.op.value()).unwrap_or(u32::MAX));
+        value["solid"] = serde_json::Value::from(solid_id_to_u32(result.solid));
+        value["op"] = serde_json::Value::from(u32::try_from(result.op.value()).unwrap_or(u32::MAX));
         Ok(value)
     }
 
@@ -252,16 +247,14 @@ impl RemusKernel {
         edit: impl FnOnce(&mut remus_topology::Topology, &mut PreparedFaceMove) -> T,
     ) -> Result<T, WasmError> {
         // Taken out for the call so the topology can be borrowed mutably.
-        let mut move_ =
-            self.prepared_moves
-                .live
-                .remove(&prepared)
-                .ok_or(WasmError::InvalidHandle {
-                    entity: "prepared move",
-                    index: prepared as usize,
-                })?;
+        let mut move_ = super::take_prepared(&mut self.prepared_moves.live, prepared).ok_or(
+            WasmError::InvalidHandle {
+                entity: "prepared move",
+                index: prepared as usize,
+            },
+        )?;
         let result = edit(self.topo_mut(), &mut move_);
-        self.prepared_moves.live.insert(prepared, move_);
+        self.prepared_moves.live.push((prepared, move_));
         Ok(result)
     }
 }

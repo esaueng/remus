@@ -25,6 +25,7 @@ pub mod pcurve_compute;
 pub mod plane_frame;
 mod rotation_system;
 pub mod same_domain;
+pub mod sphere_cap;
 pub mod split_types;
 pub mod wire_builder;
 
@@ -317,6 +318,9 @@ fn log_subfaces_in_box(
 /// Owns both the `Topology` and `GfaArena`, mutating them as needed.
 /// After `perform()`, call `build_result()` to extract the results.
 pub struct Builder {
+    // Only for a GFA candidate that carries a mandatory selection check
+    // past export. Raw builder calls always check here.
+    pub(crate) defer_cap_selection: bool,
     /// The topology containing both solids (owned, mutable).
     topo: Topology,
     /// GFA transient state from the PaveFiller (owned).
@@ -381,6 +385,7 @@ impl Builder {
         context: &OperationContext,
     ) -> Self {
         Self {
+            defer_cap_selection: false,
             topo,
             arena,
             solid_a,
@@ -796,7 +801,15 @@ impl Builder {
     ///
     /// Returns [`AlgoError`] if face selection produces no faces or
     /// assembly fails.
-    pub fn build_result(mut self, op: BooleanOp) -> Result<(Topology, SolidId), AlgoError> {
+    pub fn build_result(self, op: BooleanOp) -> Result<(Topology, SolidId), AlgoError> {
+        self.build_candidate(op, false)
+    }
+
+    pub(crate) fn build_candidate(
+        mut self,
+        op: BooleanOp,
+        heal: bool,
+    ) -> Result<(Topology, SolidId), AlgoError> {
         let _phase = crate::perf::phase(crate::perf::PhaseKind::Assemble);
         let selected = bop::select_faces(
             &self.sub_faces,
@@ -817,6 +830,20 @@ impl Builder {
             &cap_planes,
             &mut self.edge_lineage,
         )?;
+        if !self.defer_cap_selection {
+            sphere_cap::verify_assembly(
+                &self.topo,
+                self.solid_a,
+                self.solid_b,
+                &[solid_id],
+                op,
+                self.tol,
+            )?;
+        }
+        if !heal {
+            let chord = sphere_cap::chord(&self.topo, self.solid_a, self.solid_b, self.tol);
+            sphere_cap::verify(&self.topo, &[solid_id], chord, self.tol)?;
+        }
         Ok((self.topo, solid_id))
     }
 
@@ -913,12 +940,24 @@ impl Builder {
         log_subfaces_in_box(&self.topo, &self.sub_faces, &selected)?;
         log_source_face_partition(&self.topo, &self.sub_faces, &selected);
         let cap_planes = self.partial_overlap_cap_planes(&selected);
+        let chord = sphere_cap::chord(&self.topo, self.solid_a, self.solid_b, self.tol);
         let (solid_id, origins) = assemble::assemble_solid_with_origins(
             &mut self.topo,
             &selected,
             &cap_planes,
             &mut self.edge_lineage,
         )?;
+        if !self.defer_cap_selection {
+            sphere_cap::verify_assembly(
+                &self.topo,
+                self.solid_a,
+                self.solid_b,
+                &[solid_id],
+                op,
+                self.tol,
+            )?;
+        }
+        sphere_cap::verify(&self.topo, &[solid_id], chord, self.tol)?;
         Ok((self.topo, solid_id, origins, self.edge_lineage))
     }
 
@@ -954,12 +993,24 @@ impl Builder {
         log_subfaces_in_box(&self.topo, &self.sub_faces, &selected)?;
         log_source_face_partition(&self.topo, &self.sub_faces, &selected);
         let cap_planes = self.partial_overlap_cap_planes(&selected);
+        let chord = sphere_cap::chord(&self.topo, self.solid_a, self.solid_b, self.tol);
         let (solids, origins) = assemble::assemble_solids_with_origins(
             &mut self.topo,
             &selected,
             &cap_planes,
             &mut self.edge_lineage,
         )?;
+        if !self.defer_cap_selection {
+            sphere_cap::verify_assembly(
+                &self.topo,
+                self.solid_a,
+                self.solid_b,
+                &solids,
+                op,
+                self.tol,
+            )?;
+        }
+        sphere_cap::verify(&self.topo, &solids, chord, self.tol)?;
         Ok((self.topo, solids, origins, self.edge_lineage))
     }
 
@@ -1215,6 +1266,16 @@ impl Builder {
                         self.tol,
                     )?
                     .unwrap_or(point);
+                    let complete_torus = CompleteTorusAgainstPlanes::new(
+                        &self.topo,
+                        opposing_topo,
+                        sf.face_id,
+                        opposing_solid,
+                    )?;
+                    let point = complete_torus
+                        .as_ref()
+                        .and_then(|torus| torus.away_from_contacts(point, self.tol))
+                        .unwrap_or(point);
                     // Coincident-coplanar fast path: a planar sub-face lying in
                     // a plane coincident with an opposing-solid face cannot be
                     // classified by ray-cast — its interior point sits on the
@@ -1255,6 +1316,32 @@ impl Builder {
                             self.tol,
                         )?,
                     };
+                    // The whole torus takes one class only if it lies on one
+                    // side of the opposing boundary. A probe on the other
+                    // side means the boundary crosses it along a section no
+                    // phase found: refuse rather than keep or drop it whole.
+                    if let Some(torus) = &complete_torus
+                        && matches!(sf.classification, FaceClass::Inside | FaceClass::Outside)
+                    {
+                        for probe in torus.support_probes(self.tol) {
+                            let class = classifier::classify_point_cached_with_tolerance(
+                                opposing_topo,
+                                opposing_solid,
+                                opposing_geoms,
+                                probe,
+                                self.tol,
+                            )?;
+                            if matches!(class, FaceClass::Inside | FaceClass::Outside)
+                                && class != sf.classification
+                            {
+                                return Err(AlgoError::ClassificationFailed(format!(
+                                    "complete torus face {:?} has points on both sides of the \
+                                     opposing boundary but no section split it",
+                                    sf.face_id
+                                )));
+                            }
+                        }
+                    }
                     log::trace!(
                         "classify_sub_faces: idx={idx} face={:?} rank={:?} pt={point:?} class={:?}",
                         sf.face_id,
@@ -1675,7 +1762,11 @@ fn select_fuse_n(
         }
     }
 
+    // As a pairwise fuse does: reversing every hole alike is right only where
+    // the splitter wound them alike, and it can wind each of a frustum's
+    // holes its own way.
     orient_selected_fuse_analytic_holes(topo, &sub_faces, &selected);
+    builder_solid::orient_revolved_face_wires(topo, &selected)?;
     Ok(NwaySelection {
         selected,
         lineage: nway_lineage,
@@ -1947,6 +2038,188 @@ fn sample_full_cylinder_away_from_plane_contacts(
         }
     }
     Ok((distance > tol.linear).then_some(best))
+}
+
+/// A complete torus face classified against a solid bounded only by planes.
+///
+/// A complete torus is one face whose outer wire is its fundamental polygon:
+/// closed seam edges at one vertex, each run once each way (`a b a⁻¹ b⁻¹`),
+/// and no holes. Every point of the torus is interior to the face, so its
+/// classification sample may sit anywhere on it, and the face reaches
+/// classification whole only when no section split it: it lies on one side
+/// of the opposing boundary, which can at most touch it.
+struct CompleteTorusAgainstPlanes {
+    torus: remus_math::surfaces::ToroidalSurface,
+    /// Each opposing face's plane: normal, offset and the normal's length.
+    planes: Vec<(Vec3, f64, f64)>,
+}
+
+impl CompleteTorusAgainstPlanes {
+    /// Grid steps per period when moving the sample; odd, so no grid line
+    /// repeats a frame axis.
+    const STEPS: u32 = 17;
+
+    /// `None` unless `face_id` is a complete torus and every face of
+    /// `opposing` is planar.
+    fn new(
+        topo: &Topology,
+        opposing_topo: &Topology,
+        face_id: FaceId,
+        opposing: SolidId,
+    ) -> Result<Option<Self>, AlgoError> {
+        use remus_topology::face::FaceSurface;
+        let face = topo.face(face_id)?;
+        let FaceSurface::Torus(torus) = face.surface() else {
+            return Ok(None);
+        };
+        if !face.inner_wires().is_empty() || !is_torus_fundamental_polygon(topo, face.outer_wire())?
+        {
+            return Ok(None);
+        }
+        let mut planes = Vec::new();
+        // A triangulated solid can contribute many copies of a plane.
+        // Only exact duplicates can share a clearance reading.
+        let mut distinct = DetHashSet::default();
+        for fid in remus_topology::explorer::solid_faces(opposing_topo, opposing)? {
+            let FaceSurface::Plane { normal, d } = opposing_topo.face(fid)?.surface() else {
+                return Ok(None);
+            };
+            let length = normal.length();
+            if !length.is_finite() || length <= 0.0 {
+                return Ok(None);
+            }
+            let sign = if normal
+                .0
+                .iter()
+                .copied()
+                .find(|x| *x != 0.)
+                .is_some_and(f64::is_sign_negative)
+            {
+                -1.
+            } else {
+                1.
+            };
+            let key = |x: f64| if x == 0. { 0 } else { (sign * x).to_bits() };
+            if distinct.insert((normal.0.map(key), key(*d))) {
+                planes.push((*normal, *d, length));
+            }
+        }
+        Ok(Some(Self {
+            torus: torus.clone(),
+            planes,
+        }))
+    }
+
+    /// Distance from `p` to the nearest opposing plane.
+    fn clearance(&self, p: Point3) -> f64 {
+        self.planes
+            .iter()
+            .map(|(n, d, length)| ((n.dot(p - Point3::new(0.0, 0.0, 0.0)) - d) / length).abs())
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// The torus's generic sample is its seam vertex, the outermost point of
+    /// the tube along the frame's `x` axis. A plane of the opposing solid
+    /// touching the torus there (a slab face tangent to the outer equator)
+    /// cuts no section, so the sample lies on the opposing boundary and the
+    /// vote is a coin flip: the intersection kept the whole torus in one
+    /// frame and selected no face in another. Move such a sample to the grid
+    /// point farthest from every opposing plane; `None` keeps the caller's
+    /// sample (already clear, or no grid point clear).
+    fn away_from_contacts(&self, sample: Point3, tol: Tolerance) -> Option<Point3> {
+        if self.clearance(sample) > tol.linear {
+            return None;
+        }
+        let (u, v) = self.torus.project_point(sample);
+        let mut best = sample;
+        let mut distance = self.clearance(sample);
+        for i in 0..Self::STEPS {
+            for j in 0..Self::STEPS {
+                if i == 0 && j == 0 {
+                    continue;
+                }
+                let candidate = self.torus.evaluate(
+                    u + std::f64::consts::TAU * f64::from(i) / f64::from(Self::STEPS),
+                    v + std::f64::consts::TAU * f64::from(j) / f64::from(Self::STEPS),
+                );
+                let candidate_distance = self.clearance(candidate);
+                if candidate_distance > distance {
+                    best = candidate;
+                    distance = candidate_distance;
+                }
+            }
+        }
+        (distance > tol.linear).then_some(best)
+    }
+
+    /// The torus's extreme points along both senses of every opposing
+    /// plane's normal, those clear of every plane by more than the linear
+    /// tolerance. The extreme point along `w` is `c + R·ê + r·w`, `ê` the
+    /// unit part of `w` across the axis (any radial direction when `w` is the
+    /// axis). A plane cutting a cap off the torus leaves the extreme point
+    /// along its normal on the cap's side. This catches a section
+    /// missed by the plane × torus scan when the whole face survived
+    /// and the probe clears every plane. Already split faces stay on
+    /// the ordinary classification path.
+    ///
+    /// Each probe must lie on the torus, so `ê` must be square to the axis:
+    /// when `w` runs (nearly) along the axis its part across it is rounding
+    /// noise of any direction, and the frame's `x` axis is used instead (a
+    /// point of the extreme circle, or within `R·|ê|` of the extreme).
+    fn support_probes(&self, tol: Tolerance) -> Vec<Point3> {
+        /// Below this length the part of `w` across the axis is not trusted
+        /// for a direction: its rounding (about `ε`) is a large part of it.
+        const LEAST_ACROSS: f64 = 1e-6;
+        let centre = self.torus.center();
+        let axis = self.torus.z_axis();
+        let (major, minor) = (self.torus.major_radius(), self.torus.minor_radius());
+        let mut probes = Vec::new();
+        for &(normal, _, length) in &self.planes {
+            let unit = normal * (1.0 / length);
+            for w in [unit, unit * -1.0] {
+                let across = w - axis * w.dot(axis);
+                let radial = if across.length() > LEAST_ACROSS {
+                    // A second pass takes out what rounding left along the
+                    // axis, so the probe stays on the torus at any size.
+                    across
+                        .normalize()
+                        .and_then(|e| (e - axis * e.dot(axis)).normalize())
+                        .unwrap_or_else(|_| self.torus.x_axis())
+                } else {
+                    self.torus.x_axis()
+                };
+                let probe = centre + radial * major + w * minor;
+                if self.clearance(probe) > tol.linear {
+                    probes.push(probe);
+                }
+            }
+        }
+        probes
+    }
+}
+
+/// Whether a wire is a complete torus's fundamental polygon: every edge closed
+/// on one shared vertex, and each edge run as often forward as reversed.
+fn is_torus_fundamental_polygon(
+    topo: &Topology,
+    wire: remus_topology::wire::WireId,
+) -> Result<bool, AlgoError> {
+    let edges = topo.wire(wire)?.edges();
+    let mut vertex = None;
+    let mut balance: Vec<(remus_topology::edge::EdgeId, i32)> = Vec::new();
+    for oe in edges {
+        let edge = topo.edge(oe.edge())?;
+        if edge.start() != edge.end() || vertex.is_some_and(|v| v != edge.start()) {
+            return Ok(false);
+        }
+        vertex = Some(edge.start());
+        let step = if oe.is_forward() { 1 } else { -1 };
+        match balance.iter_mut().find(|(id, _)| *id == oe.edge()) {
+            Some((_, count)) => *count += step,
+            None => balance.push((oe.edge(), step)),
+        }
+    }
+    Ok(vertex.is_some() && balance.iter().all(|(_, count)| *count == 0))
 }
 
 /// Sample a planar face whose outer boundary is built from closed curves.

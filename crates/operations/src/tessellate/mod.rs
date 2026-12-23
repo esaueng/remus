@@ -21,7 +21,10 @@
 )]
 
 pub(crate) mod boundary_plan;
+pub(crate) mod certified_grid;
 mod cone_chart;
+#[cfg(not(target_arch = "wasm32"))]
+mod display;
 #[cfg(test)]
 pub(crate) use cone_chart::chart_decisions;
 pub(crate) use cone_chart::chart_face;
@@ -54,6 +57,8 @@ use remus_topology::Topology;
 use remus_topology::face::FaceId;
 
 // Re-export all public items.
+#[cfg(not(target_arch = "wasm32"))]
+pub use display::{DisplayEdge, SolidDisplay, solid_display};
 pub use edge_sampling::edge_param_span;
 #[cfg(test)]
 pub(crate) use nonplanar::LADDERS as NARROW_BAND_LADDERS;
@@ -83,6 +88,7 @@ pub fn sample_edge_fixed(
     Ok(points)
 }
 pub use face::{tessellate_with_uvs, tessellate_with_uvs_a};
+pub(crate) use face::{tessellate_within_trim, tessellate_within_trim_held};
 pub use face_cache::{
     DEFAULT_FACE_MESH_CACHE_BYTES, DEFAULT_FACE_MESH_CACHE_ENTRIES, FaceMeshCacheStats,
     clear_face_mesh_cache, disable_face_mesh_cache, enable_face_mesh_cache,

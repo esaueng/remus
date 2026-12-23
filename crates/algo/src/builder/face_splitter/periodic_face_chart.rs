@@ -246,6 +246,22 @@ pub(super) fn ruling_fits(
     })
 }
 
+/// Whether the ruling emitted between nodes `a` and `b` lies within `tol` of
+/// the carrier along its whole chart segment, in model units.
+///
+/// The nodes carry the angles of whichever pieces reached them first: a
+/// rim arc's vertex and the matching vertex on another rim, projected apart,
+/// can differ in the last bits of `u` on one and the same ruling (#2786), so
+/// the angles are not compared but measured. The ruling at each node's angle
+/// must fit both emitted ends ([`ruling_fits`]). The rulings between the two
+/// angles then fit as well, up to the sagitta of an arc whose chord is at
+/// most `2 tol`: second order in `tol`.
+fn nodes_share_a_ruling(carrier: &ChartCarrier, a: &Node, b: &Node, tol: f64) -> bool {
+    [a, b]
+        .into_iter()
+        .all(|n| ruling_fits(carrier, n.uv.x(), (a.uv.y(), b.uv.y()), (a.p3, b.p3), tol))
+}
+
 /// The node an end at chart point `uv` and 3D point `p3` was given: the
 /// one `node_for` matched (3D within `merge`, the same chart copy), nearest
 /// in the chart.
@@ -440,7 +456,14 @@ pub(super) fn curve_pieces(
                 let raw = if axis == 0 { u } else { v };
                 unwrap_near(raw, anchor) - line
             };
-            let below = side(lo_t).is_sign_negative();
+            // The samples set the bracket's sides: the curve rises through
+            // the line when the earlier sample lies in the lower cell. A
+            // sample exactly on the line (a section whose parameter steps
+            // land on the seam) may project a rounding to either side of
+            // it; read from that projection, both ends could look alike and
+            // the crossing would close on the bracket's far end, a whole
+            // sample past the seam.
+            let below = ka < kb;
             for _ in 0..100 {
                 let mid = 0.5 * (lo_t + hi_t);
                 if side(mid).is_sign_negative() == below {
@@ -784,10 +807,9 @@ fn partition_admitted(
     // A ruling is emitted as the segment between its end nodes' 3D points
     // and the chart segment between their (snapped) chart points, so it is
     // measured again on those: each node within the tolerance of the
-    // section's own end, both nodes at one angle, and the emitted ends
-    // within the tolerance of the emitted ruling ([`ruling_fits`]). A snap
-    // onto a rim or a weld onto another node that moved an end further is
-    // declined.
+    // section's own end, and the emitted ends within the tolerance of the
+    // ruling at either node's angle ([`nodes_share_a_ruling`]). A snap onto a
+    // rim or a weld onto another node that moved an end further is declined.
     for piece in section_list
         .iter()
         .filter(|p| matches!(p.curve, EdgeCurve::Line))
@@ -800,14 +822,7 @@ fn partition_admitted(
             decline!();
         };
         let (na, nb) = (&nodes[a], &nodes[b]);
-        if na.uv.x().to_bits() != nb.uv.x().to_bits()
-            || !ruling_fits(
-                carrier,
-                na.uv.x(),
-                (na.uv.y(), nb.uv.y()),
-                (na.p3, nb.p3),
-                tol,
-            )
+        if !nodes_share_a_ruling(carrier, na, nb, tol)
             || !within_tol(carrier, na.p3, piece.p3_a, tol)
             || !within_tol(carrier, nb.p3, piece.p3_b, tol)
         {
@@ -1992,6 +2007,42 @@ mod tests {
             matches!(skew, ChartSplit::Unsupported),
             "a segment 1.5e-7 off any one ruling is never placed on one",
         );
+    }
+
+    /// The two nodes of one ruling can be charted a bit apart (#2786: 8.55
+    /// and a neighbour a step or two down, on a radius-14 wall), which moves no
+    /// end by more than its rounding. Whether they share the ruling is read
+    /// from how far the emitted ends stand off it in model units, at either
+    /// node's angle: half the tolerance is one ruling, three times it is not,
+    /// and an angle that is nothing on a unit cylinder is not one a million
+    /// across.
+    #[test]
+    fn nodes_a_rounding_apart_share_their_ruling() {
+        let share = |radius: f64, u: (f64, f64)| {
+            let cyl = CylindricalSurface::new(
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+                radius,
+            )
+            .unwrap();
+            let node = |u: f64, v: f64| Node {
+                uv: Point2::new(u, v),
+                p3: cyl.evaluate(u, v),
+                authority: Authority::SectionEnd,
+            };
+            let (a, b) = (node(u.0, 0.0), node(u.1, 24.0));
+            let carrier = ChartCarrier::Cylinder(cyl.clone());
+            let there = nodes_share_a_ruling(&carrier, &a, &b, 1e-7);
+            assert_eq!(there, nodes_share_a_ruling(&carrier, &b, &a, 1e-7));
+            there
+        };
+        let u = 8.552_204_107_337_044_f64;
+        assert!(share(14.0, (u, u)));
+        assert!(share(14.0, (u, u.next_down().next_down())));
+        assert!(share(14.0, (u, u + 0.5e-7 / 14.0)));
+        assert!(!share(14.0, (u, u + 3e-7 / 14.0)));
+        assert!(share(1.0, (u, u + 1e-9)));
+        assert!(!share(1e6, (u, u + 1e-9)));
     }
 
     /// Two rim-to-rim rulings (a block's sides cutting a boss wall) split the

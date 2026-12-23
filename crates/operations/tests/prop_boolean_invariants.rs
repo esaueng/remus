@@ -271,7 +271,7 @@ fn classify_refusal(e: &OperationsError) -> bool {
         e,
         OperationsError::EmptyResult { .. }
             | OperationsError::NonManifoldResult
-            | OperationsError::ExactOnlyUnattainable
+            | OperationsError::ExactOnlyUnattainable { .. }
             | OperationsError::Unsupported { .. }
             | OperationsError::BodyClassOperationUnsupported { .. }
             | OperationsError::BodyClassMeasureMismatch { .. }
@@ -472,28 +472,14 @@ fn check_valid_closed_oriented_impl(
     // boolean pipeline itself enforces (`boolean_transacted`, assembly).
     // It accepts multi-component results when every component is
     // independently closed and Euler-consistent (disjoint/tangent fuse).
-    //
-    // Exception: closed hollow bodies from `shell()` store the cavity wall
-    // as a second edge-connected component of the outer shell (two closed
-    // surfaces by construction). The strict gate rejects that; the relaxed
-    // gate — which is what `shell()` itself enforces — accepts it. So when
-    // strict fails, fall back to relaxed, and only fail if both refuse.
-    // Both gates are kernel validators, not oracles; the independent checks
-    // (closed-form volumes, position-quantized edges, mesh) still judge.
+    // Closed hollows have separate inner shells. Require their orientation
+    // and that of every returned Boolean component to pass the same gate.
     let strict = remus_operations::validate::validate_solid(topo, solid)
         .map_err(|e| format!("{what}: validator error: {e:?}"))?;
-    if strict.is_valid() {
-        if skip_finding2_supplement {
-            return Ok(());
-        }
-        return check_supplements(topo, solid, what);
-    }
-    let relaxed = remus_operations::validate::validate_solid_relaxed(topo, solid)
-        .map_err(|e| format!("{what}: validator error: {e:?}"))?;
-    if !relaxed.is_valid() {
+    if !strict.is_valid() {
         return Err(format!(
-            "{what}: invalid result (strict + relaxed both refuse; relaxed: {:?})",
-            relaxed
+            "{what}: invalid result (strict validation: {:?})",
+            strict
                 .issues
                 .iter()
                 .map(|i| &i.description)
@@ -2776,7 +2762,7 @@ fn wrong_success_is_not_hidden_by_sibling_refusals() {
                 quality: BooleanQuality::Exact,
             })
         } else {
-            Err(OperationsError::ExactOnlyUnattainable)
+            Err(OperationsError::ExactOnlyUnattainable { cause: None })
         }
     });
     assert!(matches!(outcome, Outcome::Incorrect));
@@ -3453,7 +3439,7 @@ fn b26_finding13_spheretorus_smallscale_refuses_cleanly() {
                 topo.num_solids(),
             ];
             match exact_boolean(&mut topo, op, a, b) {
-                Err(OperationsError::ExactOnlyUnattainable) => {}
+                Err(OperationsError::ExactOnlyUnattainable { .. }) => {}
                 other => panic!("{label}: expected a typed refusal, got {other:?}"),
             }
             let after = [

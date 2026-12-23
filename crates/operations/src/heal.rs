@@ -5,7 +5,7 @@
 //! in imported CAD files and boolean results.
 
 use crate::boundary_evolution::CollectEntityMap;
-use remus_math::compact_sort::CompactSort;
+use remus_math::compact_sort::{CollectBTreeSet, CompactSort};
 use std::collections::{HashMap, HashSet};
 
 use remus_math::tolerance::Tolerance;
@@ -628,7 +628,7 @@ fn apply_edge_repairs(
     drop: &std::collections::BTreeSet<EdgeId>,
 ) -> Result<usize, crate::OperationsError> {
     use std::collections::{BTreeMap, BTreeSet};
-    let changed: BTreeSet<_> = moved.keys().chain(drop.iter()).copied().collect();
+    let changed: BTreeSet<_> = moved.keys().chain(drop.iter()).copied().collect_btree_set();
     if changed.is_empty() {
         return Ok(0);
     }
@@ -647,7 +647,7 @@ fn apply_edge_repairs(
     // this solid; the rest are re-pointed in place, as in
     // `merge_coincident_vertices` (a fusion within tolerance changes neither
     // the curve nor its trim). Scanned only when there is something to move.
-    let own: BTreeSet<FaceId> = face_ids.iter().copied().collect();
+    let own: BTreeSet<FaceId> = face_ids.iter().copied().collect_btree_set();
     let mut shared: BTreeSet<EdgeId> = BTreeSet::new();
     if !moved.is_empty() {
         for (fid, face) in topo.faces().iter() {
@@ -668,13 +668,12 @@ fn apply_edge_repairs(
         }
     }
     if !moved.is_empty() {
-        let owned_wires: BTreeSet<_> = topo
-            .faces()
-            .iter()
-            .flat_map(|(_, face)| {
-                std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied())
-            })
-            .collect();
+        // Filled by insertion: `BTreeSet::from_iter` sorts first, compiling
+        // a copy of the standard sort for wire handles used nowhere else.
+        let mut owned_wires = BTreeSet::new();
+        owned_wires.extend(topo.faces().iter().flat_map(|(_, face)| {
+            std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied())
+        }));
         for (wid, wire) in topo.wires().iter() {
             if !owned_wires.contains(&wid) {
                 shared.extend(
@@ -750,7 +749,8 @@ fn isolate_repair_faces(
 ) -> Result<(), crate::OperationsError> {
     use std::collections::{BTreeMap, BTreeSet};
     let shells = solid_shell_ids(topo, solid)?;
-    let own: BTreeSet<_> = shells.iter().copied().collect();
+    let mut own = BTreeSet::new();
+    own.extend(shells.iter().copied());
     let mut foreign_shells = BTreeSet::new();
     for (id, other) in topo.solids().iter() {
         if id != solid {
@@ -1556,64 +1556,10 @@ pub fn surfaces_equivalent_pub(a: &FaceSurface, b: &FaceSurface) -> bool {
 }
 
 fn surfaces_equivalent(a: &FaceSurface, b: &FaceSurface) -> bool {
-    let tol = Tolerance::new();
-    let lin = tol.linear;
-    let ang = tol.angular;
-
-    match (a, b) {
-        (FaceSurface::Plane { normal: na, d: da }, FaceSurface::Plane { normal: nb, d: db }) => {
-            // Relaxed tolerance for plane comparison. Mesh boolean and face
-            // splitting create coplanar triangles whose normals differ by
-            // varying amounts from floating-point cross-product computation.
-            // 1e-4 radians (~0.006°) and 1e-3 mm are tight enough to avoid
-            // false merges while allowing mesh-derived coplanar faces to unify.
-            let plane_ang = 1e-4_f64;
-            let plane_lin = 1e-3_f64;
-            let dot = na.dot(*nb);
-            (dot.abs() - 1.0).abs() < plane_ang && (da - db * dot.signum()).abs() < plane_lin
-        }
-        (FaceSurface::Cylinder(ca), FaceSurface::Cylinder(cb)) => {
-            (ca.radius() - cb.radius()).abs() < lin
-                && ca.axis().dot(cb.axis()).abs() > 1.0 - ang
-                && {
-                    let d = cb.origin() - ca.origin();
-                    d.cross(ca.axis()).length_squared() < lin * lin
-                }
-        }
-        (FaceSurface::Cone(ca), FaceSurface::Cone(cb)) => {
-            (ca.half_angle() - cb.half_angle()).abs() < ang
-                && ca.axis().dot(cb.axis()).abs() > 1.0 - ang
-                && {
-                    let d = cb.apex() - ca.apex();
-                    d.dot(d) < lin * lin
-                }
-        }
-        (FaceSurface::Sphere(sa), FaceSurface::Sphere(sb)) => {
-            (sa.radius() - sb.radius()).abs() < lin && {
-                let d = sb.center() - sa.center();
-                d.dot(d) < lin * lin
-            }
-        }
-        (FaceSurface::Torus(ta), FaceSurface::Torus(tb)) => {
-            (ta.major_radius() - tb.major_radius()).abs() < lin
-                && (ta.minor_radius() - tb.minor_radius()).abs() < lin
-                && ta.z_axis().dot(tb.z_axis()).abs() > 1.0 - ang
-                && {
-                    let d = tb.center() - ta.center();
-                    d.dot(d) < lin * lin
-                }
-        }
-        // Different surface types are never equivalent.
-        (
-            FaceSurface::Plane { .. }
-            | FaceSurface::Cylinder(_)
-            | FaceSurface::Cone(_)
-            | FaceSurface::Sphere(_)
-            | FaceSurface::Torus(_)
-            | FaceSurface::Nurbs(_),
-            _,
-        ) => false,
-    }
+    // The heal crate's test, at the default tolerance: planes compare with
+    // the relaxed bounds mesh-derived coplanar faces need (1e-4 radians and
+    // 1e-3 mm, tight enough to avoid false merges).
+    remus_heal::analysis::surface::surfaces_equivalent(a, b, &Tolerance::new())
 }
 
 /// Check that two faces' normals point in the same direction at their shared edge.
@@ -2007,6 +1953,18 @@ pub(crate) fn unify_faces_with_history_selecting(
     topo: &mut Topology,
     solid: SolidId,
     select: impl Fn(&Topology, &[FaceId]) -> Option<Vec<FaceId>>,
+) -> Result<FaceUnifyHistory, crate::OperationsError> {
+    unify_selected_groups(topo, solid, &select)
+}
+
+// The selection varies by caller. Share the planning, validation and merge
+// across callers, dispatching only once per proposed group.
+type GroupSelector<'a> = dyn Fn(&Topology, &[FaceId]) -> Option<Vec<FaceId>> + 'a;
+
+fn unify_selected_groups(
+    topo: &mut Topology,
+    solid: SolidId,
+    select: &GroupSelector<'_>,
 ) -> Result<FaceUnifyHistory, crate::OperationsError> {
     // Only the revert rule reads the input verdict here, and only after a
     // merge, so the orientation probe (nearly all of a strict validation on
@@ -2423,6 +2381,7 @@ fn apply_unify<V: std::ops::Deref<Target = [FaceId]>>(
     #[allow(clippy::items_after_statements)]
     struct MergeGroupData {
         face_ids: Vec<FaceId>,
+        kept_seam: Option<usize>,
         boundary_edges: Vec<OrientedEdge>,
         inner_wires: Vec<remus_topology::wire::WireId>,
         surface: FaceSurface,
@@ -2641,8 +2600,17 @@ fn apply_unify<V: std::ops::Deref<Target = [FaceId]>>(
             continue;
         };
 
+        // An existing seam can also be a slit in a partial boss outline.
+        // Only treat it as a band when it joins two full rims and the
+        // opening is separate from both rims and the entire seam.
+        let kept_seam = if seam_u.is_some() {
+            opened_band_seam(topo, &boundary_edges)?
+        } else {
+            kept_seam
+        };
         group_data.push(MergeGroupData {
             face_ids: group_face_ids,
+            kept_seam,
             boundary_edges,
             inner_wires: all_inner_wires,
             surface,
@@ -2803,7 +2771,7 @@ fn apply_unify<V: std::ops::Deref<Target = [FaceId]>>(
             })
             .collect();
 
-        let mut loops = order_edges_into_loops(topo, &replaced_edges)?;
+        let mut loops = order_edges_into_loops(topo, &replaced_edges, gd.kept_seam.is_some())?;
         // A seam-bearing band's boundary is one loop that the position-walk
         // cannot trace, because each closed rim looks like a finished loop on
         // its own. Rebuild it explicitly rather than accept the split.
@@ -2820,10 +2788,23 @@ fn apply_unify<V: std::ops::Deref<Target = [FaceId]>>(
 
         let mut all_inner_wires = gd.inner_wires;
 
-        // Select the outer wire by enclosed 3D area (Newell normal magnitude).
-        // Edge count is unreliable — a hole tessellated into many short edges
-        // would be misclassified as the outer boundary.
-        let outer_idx = if loops.len() > 1 {
+        // An existing or retained seam joins the two winding rims.
+        // Its two uses belong to the outer loop. The opposite rims
+        // of a full cylinder cancel in Newell's vector area, so even a
+        // small branch opening could otherwise become the outer wire (#2826).
+        let outer_idx = if let Some(seam) = gd.kept_seam {
+            let seam = edge_replace.get(&seam).map_or(seam, |id| id.index());
+            let Some(index) = loops.iter().position(|edges| {
+                let mut uses = edges.iter().filter(|oe| oe.edge().index() == seam);
+                matches!((uses.next(), uses.next()), (Some(a), Some(b)) if a.is_forward() != b.is_forward())
+            }) else {
+                // The walk failed to join the rims. Keep the original faces.
+                continue;
+            };
+            index
+        } else if loops.len() > 1 {
+            // Else use enclosed 3D area. A hole may have more edges than
+            // the outer wire.
             let loop_areas = loops
                 .iter()
                 .map(|edges| loop_area_3d(topo, edges))
@@ -3209,9 +3190,46 @@ fn assemble_seam_band_loop(
     Ok(Some(loop_edges))
 }
 
+/// Recognize the usual stacked band plus one or more disjoint openings.
+/// Use only edges in the boundary pool, never a seam carried in a hole.
+fn opened_band_seam(
+    topo: &Topology,
+    edges: &[OrientedEdge],
+) -> Result<Option<usize>, crate::OperationsError> {
+    let mut counts = HashMap::new();
+    for oe in edges {
+        *counts.entry(oe.edge()).or_insert(0_usize) += 1;
+    }
+    let mut band = Vec::new();
+    let mut seam = None;
+    let mut vertices = HashSet::new();
+    let mut openings = Vec::new();
+    for &oe in edges {
+        let edge = topo.edge(oe.edge())?;
+        let a = quantize_vertex(topo.vertex(edge.start())?.point());
+        let b = quantize_vertex(topo.vertex(edge.end())?.point());
+        if counts[&oe.edge()] == 2 && matches!(edge.curve(), EdgeCurve::Line) {
+            seam.get_or_insert_with(|| oe.edge().index());
+        } else if !(a == b && matches!(edge.curve(), EdgeCurve::Circle(_))) {
+            openings.extend([a, b]);
+            continue;
+        }
+        band.push(oe);
+        vertices.extend([a, b]);
+    }
+    if openings.is_empty()
+        || openings.iter().any(|v| vertices.contains(v))
+        || assemble_seam_band_loop(topo, &band)?.is_none()
+    {
+        return Ok(None);
+    }
+    Ok(seam)
+}
+
 fn order_edges_into_loops(
     topo: &Topology,
     edges: &[OrientedEdge],
+    seam_band: bool,
 ) -> Result<Vec<Vec<OrientedEdge>>, crate::OperationsError> {
     if edges.is_empty() {
         return Ok(Vec::new());
@@ -3271,8 +3289,17 @@ fn order_edges_into_loops(
 
         let max_steps = edges.len();
         for _ in 1..=max_steps {
-            if current_end == chain_start {
-                break; // loop closed
+            // At a seam endpoint there are two departures, one along
+            // the rim and one along the seam. A walk starting here must
+            // take both, even if the first rim is a single closed circle.
+            // The same holds between pieces of a split seam. Away from
+            // the seam, keep closing on first return as before.
+            if current_end == chain_start
+                && !(seam_band
+                    && start_map[&chain_start].len() == 2
+                    && start_map[&chain_start].iter().any(|&idx| doubled(idx)))
+            {
+                break;
             }
             let candidates = match start_map.get(&current_end) {
                 Some(c) => c,

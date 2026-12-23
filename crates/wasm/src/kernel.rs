@@ -14,6 +14,7 @@
     clippy::expect_used
 )]
 
+use crate::helpers::TryCollectVec;
 use std::rc::Rc;
 
 use remus_math::curves::{Circle3D, Ellipse3D, Hyperbola3D, Parabola3D};
@@ -1142,7 +1143,7 @@ impl RemusKernel {
                                 reason: format!("edge {id}: knot[{i}] is not a number"),
                             })
                         })
-                        .collect::<Result<_, _>>()?;
+                        .try_collect_vec()?;
                     let weights_arr =
                         p.get("weights").and_then(|v| v.as_array()).ok_or_else(|| {
                             WasmError::InvalidInput {
@@ -1157,7 +1158,7 @@ impl RemusKernel {
                                 reason: format!("edge {id}: weight[{i}] is not a number"),
                             })
                         })
-                        .collect::<Result<_, _>>()?;
+                        .try_collect_vec()?;
                     let cps_arr = p
                         .get("controlPoints")
                         .and_then(|v| v.as_array())
@@ -1173,7 +1174,7 @@ impl RemusKernel {
                             })?;
                             Self::parse_point3(arr, &format!("controlPoints[{i}]"))
                         })
-                        .collect::<Result<_, _>>()?;
+                        .try_collect_vec()?;
                     let nc = NurbsCurve::new(degree, knots, control_points, weights)?;
                     EdgeCurve::NurbsCurve(nc)
                 }
@@ -1461,7 +1462,7 @@ impl RemusKernel {
                                 reason: format!("nurbs surface knotsU[{i}] is not a number"),
                             })
                         })
-                        .collect::<Result<_, _>>()?;
+                        .try_collect_vec()?;
                     let knots_v_arr =
                         p.get("knotsV").and_then(|v| v.as_array()).ok_or_else(|| {
                             WasmError::InvalidInput {
@@ -1476,7 +1477,7 @@ impl RemusKernel {
                                 reason: format!("nurbs surface knotsV[{i}] is not a number"),
                             })
                         })
-                        .collect::<Result<_, _>>()?;
+                        .try_collect_vec()?;
                     let cps_grid = p
                         .get("controlPoints")
                         .and_then(|v| v.as_array())
@@ -1505,7 +1506,7 @@ impl RemusKernel {
                                 })
                                 .collect()
                         })
-                        .collect::<Result<_, _>>()?;
+                        .try_collect_vec()?;
                     let weights_grid =
                         p.get("weights").and_then(|v| v.as_array()).ok_or_else(|| {
                             WasmError::InvalidInput {
@@ -1530,9 +1531,9 @@ impl RemusKernel {
                                         ),
                                     })
                                 })
-                                .collect::<Result<_, _>>()
+                                .try_collect_vec()
                         })
-                        .collect::<Result<_, _>>()?;
+                        .try_collect_vec()?;
                     let ns = NurbsSurface::new(
                         degree_u,
                         degree_v,

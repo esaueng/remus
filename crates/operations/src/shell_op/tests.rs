@@ -59,8 +59,101 @@ fn shell_closed_box() {
     let s = topo.solid(result).unwrap();
     let sh = topo.shell(s.outer_shell()).unwrap();
 
-    // 6 outer + 6 inner = 12 faces (no rim faces since no openings).
-    assert_eq!(sh.faces().len(), 12, "closed shell should have 12 faces");
+    assert_eq!(sh.faces().len(), 6);
+    assert_eq!(s.inner_shells().len(), 1);
+    assert_eq!(topo.shell(s.inner_shells()[0]).unwrap().faces().len(), 6);
+    assert_eq!(
+        remus_topology::explorer::solid_faces(&topo, result)
+            .unwrap()
+            .len(),
+        12
+    );
+}
+
+#[test]
+fn closed_hollows_have_inward_cavities_and_subtract_their_moments() {
+    use crate::measure::{mass_properties, shell_signed_volume};
+    use crate::primitives::{make_box, make_cylinder, make_sphere};
+    use remus_io::arena_io::serialize_solid;
+    use std::f64::consts::PI;
+
+    // Similar concentric solids with half-extent r = 4 outside, 3 inside.
+    // Volume is k r³ and each principal moment is c times volume times r².
+    let mut topo = Topology::new();
+    for (source, center, k, factors) in [
+        (
+            make_box(&mut topo, 8.0, 8.0, 8.0).unwrap(),
+            Point3::new(4.0, 4.0, 4.0),
+            8.0,
+            [2.0 / 3.0; 3],
+        ),
+        (
+            make_cylinder(&mut topo, 4.0, 8.0).unwrap(),
+            Point3::new(0.0, 0.0, 4.0),
+            2.0 * PI,
+            [7.0 / 12.0, 7.0 / 12.0, 0.5],
+        ),
+        (
+            make_sphere(&mut topo, 4.0, 32).unwrap(),
+            Point3::new(0.0, 0.0, 0.0),
+            4.0 * PI / 3.0,
+            [0.4; 3],
+        ),
+    ] {
+        let before = serialize_solid(&topo, source).unwrap();
+        let hollow = shell(&mut topo, source, 1.0, &[]).unwrap();
+        assert_eq!(serialize_solid(&topo, source).unwrap(), before);
+        let report = crate::validate::validate_solid(&topo, hollow).unwrap();
+        assert!(report.is_valid(), "{report:?}");
+        let body = topo.solid(hollow).unwrap();
+        assert_eq!(body.inner_shells().len(), 1);
+        let outer = shell_signed_volume(&topo, body.outer_shell(), 8).unwrap();
+        let inner = shell_signed_volume(&topo, body.inner_shells()[0], 8).unwrap();
+        assert!((outer - k * 64.0).abs() < 1e-9 * outer);
+        assert!((inner + k * 27.0).abs() < 1e-9 * -inner);
+        let props = mass_properties(&topo, hollow).unwrap();
+        assert!((props.mass - k * (64.0 - 27.0)).abs() < 1e-9 * props.mass);
+        assert!((props.center - center).length() < 1e-9);
+        for (actual, factor) in props.inertia[..3].iter().zip(factors) {
+            let expected = factor * k * (4.0_f64.powi(5) - 3.0_f64.powi(5));
+            assert!((actual - expected).abs() < 1e-9 * expected, "{props:?}");
+        }
+        assert!(props.inertia[3..].iter().all(|p| p.abs() < 1e-9));
+    }
+}
+
+#[test]
+fn only_sealed_lumps_get_inner_shells() {
+    use crate::primitives::make_box;
+    use remus_math::mat::Mat4;
+    use remus_topology::explorer::solid_faces;
+    use remus_topology::shell::Shell;
+    use remus_topology::solid::Solid;
+
+    let mut topo = Topology::new();
+    let left = make_box(&mut topo, 4.0, 4.0, 4.0).unwrap();
+    let right = make_box(&mut topo, 4.0, 4.0, 4.0).unwrap();
+    crate::transform::transform_solid(&mut topo, right, &Mat4::translation(10.0, 0.0, 0.0))
+        .unwrap();
+    let top = find_faces_by_normal(&topo, left, Vec3::new(0.0, 0.0, 1.0));
+    let mut faces = solid_faces(&topo, left).unwrap();
+    faces.extend(solid_faces(&topo, right).unwrap());
+    let outer = topo.add_shell(Shell::new(faces).unwrap());
+    let pair = topo.add_solid(Solid::new(outer, vec![]));
+    for (open, cavities, outer_count) in [(&[][..], 2, 12), (top.as_slice(), 1, 17)] {
+        let hollow = shell(&mut topo, pair, 0.5, open).unwrap();
+        let report = crate::validate::validate_solid(&topo, hollow).unwrap();
+        assert!(report.is_valid(), "{report:?}");
+        let body = topo.solid(hollow).unwrap();
+        assert_eq!(
+            topo.shell(body.outer_shell()).unwrap().faces().len(),
+            outer_count
+        );
+        assert_eq!(body.inner_shells().len(), cavities);
+        for &cavity in body.inner_shells() {
+            assert_eq!(topo.shell(cavity).unwrap().faces().len(), 6);
+        }
+    }
 }
 
 #[test]
@@ -77,12 +170,98 @@ fn shell_open_top() {
     let sh = topo.shell(s.outer_shell()).unwrap();
 
     // 5 outer + 5 inner + 1 annular rim = 11 faces
+    assert!(s.inner_shells().is_empty());
     assert_eq!(sh.faces().len(), 11, "open-top shell should have 11 faces");
 
     // Check volume accuracy: 1 - 0.8*0.8*0.9 = 0.424
     let vol = crate::measure::solid_volume(&topo, result, 0.01).unwrap();
     let expected = 1.0 - 0.8 * 0.8 * 0.9;
     eprintln!("[shell_open_top] volume: {vol:.6}, expected: {expected:.6}");
+}
+
+#[test]
+fn open_shell_requires_room_between_all_opposing_walls() {
+    use crate::primitives::make_box;
+    use remus_math::mat::Mat4;
+    let mut topo = Topology::new();
+    let up = Vec3::new(0., 0., 1.);
+    for (w, d, h, t) in [
+        // Both pairs of side walls cross and the floor rises past the opening.
+        (
+            6.553_092_719_288_192,
+            4.526_565_423_850_819,
+            3.201_104_312_269_773_5,
+            3.473_912_045_568_288,
+        ),
+        (6.5, 4.5, 3.2, 3.5),
+        (6.5, 4.5, 9., 3.5),
+        (6.5, 4.5, 9., 2.25),
+        (6.5, 4.5, 1., 1.25),
+    ] {
+        let solid = make_box(&mut topo, w, d, h).unwrap();
+        let top = find_faces_by_normal(&topo, solid, up);
+        let counts = |topo: &Topology| {
+            (
+                topo.num_vertices(),
+                topo.num_edges(),
+                topo.num_wires(),
+                topo.num_faces(),
+                topo.num_shells(),
+                topo.num_solids(),
+            )
+        };
+        let before = counts(&topo);
+        let result = shell(&mut topo, solid, t, &top);
+        assert!(
+            matches!(result, Err(crate::OperationsError::InvalidInput { .. })),
+            "{w} × {d} × {h}, wall {t}: {result:?}"
+        );
+        assert_eq!(counts(&topo), before);
+    }
+
+    let body = make_box(&mut topo, 6.5, 4.5, 3.2).unwrap();
+    let top = find_faces_by_normal(&topo, body, up);
+    let placement =
+        Mat4::translation(-23., 17., 5.) * Mat4::rotation_x(0.8) * Mat4::rotation_y(-0.4);
+    crate::transform::transform_solid(&mut topo, body, &placement).unwrap();
+    assert!(matches!(
+        shell(&mut topo, body, 3.5, &top),
+        Err(crate::OperationsError::InvalidInput { .. })
+    ));
+    let thin = shell(&mut topo, body, 2.24, &top).unwrap();
+    let volume = crate::measure::solid_volume(&topo, thin, 0.01).unwrap();
+    assert!((volume - (6.5 * 4.5 * 3.2 - 2.02 * 0.02 * 0.96)).abs() < 1e-5);
+
+    // Removing both end faces leaves no floor. Thickness can exceed the height.
+    let solid = make_box(&mut topo, 6.5, 4.5, 1.).unwrap();
+    let mut ends = find_faces_by_normal(&topo, solid, up);
+    ends.extend(find_faces_by_normal(&topo, solid, -up));
+    let sleeve = shell(&mut topo, solid, 1.25, &ends).unwrap();
+    let volume = crate::measure::solid_volume(&topo, sleeve, 0.01).unwrap();
+    assert!((volume - (6.5 * 4.5 - 4. * 2.)).abs() < 1e-9);
+}
+
+#[test]
+fn nearly_opposite_shell_walls_use_the_available_span() {
+    let mut topo = Topology::new();
+    let body = crate::primitives::make_box(&mut topo, 4.5, 10., 6.).unwrap();
+    let top = find_faces_by_normal(&topo, body, Vec3::new(0., 0., 1.));
+    let left = find_faces_by_normal(&topo, body, Vec3::new(-1., 0., 0.))[0];
+    // A small tilt of a stored normal keeps every vertex on the support
+    // within its tolerance. Only the X walls run out of room.
+    topo.face_mut(left)
+        .unwrap()
+        .set_surface(FaceSurface::Plane {
+            normal: Vec3::new(-1., 2e-17, 0.),
+            d: 0.,
+        });
+    assert!(matches!(
+        shell(&mut topo, body, 2.5, &top),
+        Err(crate::OperationsError::InvalidInput { .. })
+    ));
+    let valid = shell(&mut topo, body, 2., &top).unwrap();
+    let volume = crate::measure::solid_volume(&topo, valid, 0.01).unwrap();
+    assert!((volume - (4.5 * 10. * 6. - 0.5 * 6. * 4.)).abs() < 1e-8);
 }
 
 #[test]
@@ -1057,25 +1236,33 @@ fn shell_thickness_past_corner_radius_gives_a_sharp_corner() {
          (the collapsed-fillet overshoot lands at {tangent:.4})"
     );
 
-    // The collapsed corner cylinders must be REPLACED by chamfer strips, not
-    // dropped: without them the assembler can only close the cavity by
-    // threading another face's wire through it (edge-paired but degenerate,
-    // which aborts the next boolean's hole-shell grouping).
-    let mut diagonal_planes = 0;
-    for fid in remus_topology::explorer::solid_faces(&topo, shelled).unwrap() {
-        let face = topo.face(fid).unwrap();
-        if let remus_topology::face::FaceSurface::Plane { normal, .. } = face.surface()
-            && normal.z().abs() < 0.01
-            && (normal.x().abs() - normal.y().abs()).abs() < 0.01
-            && normal.x().abs() > 0.5
-        {
-            diagonal_planes += 1;
+    // The rim must stay in its own plane. Simply dropping corner strips
+    // without merging the tangencies used to thread this wire down to the floor.
+    let rim = find_faces_by_normal(&topo, shelled, Vec3::new(0.0, 0.0, 1.0));
+    let mut openings = 0;
+    for id in rim {
+        for &wid in topo.face(id).unwrap().inner_wires() {
+            openings += 1;
+            let edges = topo.wire(wid).unwrap().edges();
+            assert_eq!(edges.len(), 4);
+            for oe in edges {
+                let edge = topo.edge(oe.edge()).unwrap();
+                let p = topo.vertex(oe.oriented_start(edge)).unwrap().point();
+                assert!((p.z() - 21.0).abs() < 1e-9);
+                assert!((p.x().abs() - sharp).abs() < 1e-9);
+                assert!((p.y().abs() - sharp).abs() < 1e-9);
+            }
         }
     }
-    assert_eq!(
-        diagonal_planes, 4,
-        "each swallowed corner cylinder must leave a 45-degree chamfer strip"
+    assert_eq!(openings, 1);
+    assert_eq!(same_sense_pair_count(&topo, shelled), 0);
+    assert!(
+        crate::validate::validate_solid(&topo, shelled)
+            .unwrap()
+            .is_valid()
     );
+    let mesh = crate::tessellate::tessellate_solid(&topo, shelled, 0.01).unwrap();
+    assert!(crate::tessellate::welded_mesh_quality(&mesh).is_watertight());
 }
 
 /// Reversal-corrected traversal: shared edges whose two face uses carry the
@@ -1207,18 +1394,9 @@ fn shell_scale_matrix_matches_closed_forms() {
     }
 }
 
-/// B25 filleted-box shell: vertical corner cylinders offset exactly.
-///
-/// A box with its four vertical edges filleted (r=2) carries exact cylinder
-/// inner skins at r−t after shelling, so the open-top shelled volume must
-/// match the closed form (outer filleted volume minus the open-top cavity
-/// with shrunk corner radius), and every ray-cast probe must agree with the
-/// intended material: cavity points Outside, wall points Inside.
-#[test]
-fn shell_filleted_box_matches_closed_form_and_classification() {
-    let mut topo = Topology::new();
-    let body = crate::primitives::make_box(&mut topo, 40.0, 20.0, 10.0).unwrap();
-    let edges = remus_topology::explorer::solid_edges(&topo, body).unwrap();
+fn filleted_rect_prism(topo: &mut Topology, w: f64, d: f64, h: f64, r: f64) -> SolidId {
+    let body = crate::primitives::make_box(topo, w, d, h).unwrap();
+    let edges = remus_topology::explorer::solid_edges(topo, body).unwrap();
     let vertical: Vec<_> = edges
         .into_iter()
         .filter(|edge| {
@@ -1229,9 +1407,504 @@ fn shell_filleted_box_matches_closed_form_and_classification() {
         })
         .collect();
     assert_eq!(vertical.len(), 4);
-    let filleted = crate::blend_ops::fillet_v2(&mut topo, body, &vertical, 2.0)
+    crate::blend_ops::fillet_v2(topo, body, &vertical, r)
         .unwrap()
-        .solid;
+        .solid
+}
+
+/// Across the disappearance of a convex round, the cavity has the inset
+/// profile with radius max(r - t, 0). Probe just inside each sharp corner:
+/// a diagonal joining the displaced tangencies fills those points with metal.
+#[test]
+fn shell_rounded_cavity_conserves_area_volume_and_material() {
+    use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
+
+    let (w, d, h, r) = (12.0, 10.0, 7.0, 1.0);
+    for fillet in [false, true] {
+        let mut topo = Topology::new();
+        let (solid, x0, y0) = if fillet {
+            (filleted_rect_prism(&mut topo, w, d, h, r), 0.0, 0.0)
+        } else {
+            (
+                rounded_rect_prism(&mut topo, w, d, h, r),
+                -w / 2.0,
+                -d / 2.0,
+            )
+        };
+        let top = find_faces_by_normal(&topo, solid, Vec3::new(0.0, 0.0, 1.0));
+        assert_eq!(top.len(), 1);
+        assert!(matches!(
+            shell(&mut topo, solid, -r, &top),
+            Err(crate::OperationsError::InvalidInput { .. })
+        ));
+        for t in [0.5, r, 1.25] {
+            let shelled = shell(&mut topo, solid, t, &top).unwrap();
+            let k = 4.0 - std::f64::consts::PI;
+            let ri = (r - t).max(0.0);
+            let outer = w * d - k * r * r;
+            let inner = (w - 2.0 * t) * (d - 2.0 * t) - k * ri * ri;
+            let volume = outer * h - inner * (h - t);
+            let area = 2.0 * outer
+                + 2.0 * (w + d - k * r) * h
+                + 2.0 * (w + d - 4.0 * t - k * ri) * (h - t);
+            let v = crate::measure::solid_volume(&topo, shelled, 0.001).unwrap();
+            let a = crate::measure::solid_surface_area(&topo, shelled, 0.001).unwrap();
+            assert!(
+                (v - volume).abs() < 1e-8,
+                "fillet={fillet}, t={t}: {v} vs {volume}"
+            );
+            assert!(
+                (a - area).abs() < 1e-8,
+                "fillet={fillet}, t={t}: {a} vs {area}"
+            );
+            for (x, sx) in [(x0, 1.0), (x0 + w, -1.0)] {
+                for (y, sy) in [(y0, 1.0), (y0 + d, -1.0)] {
+                    for (inset, want) in [
+                        (t + 0.25, PointClassification::Outside),
+                        (t - 0.1, PointClassification::Inside),
+                    ] {
+                        let p = Point3::new(x + sx * inset, y + sy * inset, h / 2.0);
+                        let got =
+                            classify_point(&topo, shelled, p, &ClassifyOptions::default()).unwrap();
+                        assert_eq!(got, want, "fillet={fillet}, t={t}, p={p:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn shell_collapsed_round_turned_and_open_at_bottom() {
+    use remus_math::mat::Mat4;
+
+    let mut topo = Topology::new();
+    let body = rounded_rect_prism(&mut topo, 12.0, 10.0, 7.0, 1.0);
+    let bottom = find_faces_by_normal(&topo, body, Vec3::new(0.0, 0.0, -1.0));
+    assert_eq!(bottom.len(), 1);
+    let placement =
+        Mat4::translation(2e4, -3e4, 1e4) * Mat4::rotation_x(0.7) * Mat4::rotation_z(-1.1);
+    crate::transform::transform_solid(&mut topo, body, &placement).unwrap();
+    let shelled = shell(&mut topo, body, 1.25, &bottom).unwrap();
+    let vertices = remus_topology::explorer::solid_vertices(&topo, shelled).unwrap();
+    for x in [-4.75, 4.75] {
+        for y in [-3.75, 3.75] {
+            for z in [0.0, 5.75] {
+                let corner = placement.mul_point(Point3::new(x, y, z));
+                assert!(
+                    vertices
+                        .iter()
+                        .any(|&id| (topo.vertex(id).unwrap().point() - corner).length() < 1e-9),
+                    "missing {corner:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn shell_collapsed_round_refuses_inverted_cavity() {
+    // The first cavity reverses both transverse dimensions, the second
+    // puts the floor past the opening. Either can still pair all its edges.
+    for (h, t) in [(7.0, 6.1), (3.0, 3.1)] {
+        let mut topo = Topology::new();
+        let body = rounded_rect_prism(&mut topo, 12.0, 10.0, h, 1.0);
+        for z in [-1.0, 1.0] {
+            let open = find_faces_by_normal(&topo, body, Vec3::new(0.0, 0.0, z));
+            assert_eq!(open.len(), 1);
+            assert!(matches!(
+                shell(&mut topo, body, t, &open),
+                Err(crate::OperationsError::Unsupported { .. })
+            ));
+        }
+    }
+}
+
+/// A unit-radius nose on a long wedge. At t = 1.25 the inner walls
+/// x = -0.25 and -cos(δ)x + sin(δ)y = -0.25 meet far down the wedge.
+#[test]
+fn shell_collapsed_round_nearly_antiparallel_walls() {
+    use remus_math::curves::Circle3D;
+    use remus_topology::{
+        edge::{Edge, EdgeCurve},
+        face::Face,
+        vertex::Vertex,
+        wire::Wire,
+    };
+    for delta in [2e-6_f64, 0.0] {
+        let mut topo = Topology::new();
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let (s, c) = delta.sin_cos();
+        let circle = Circle3D::new(Point3::new(0.0, 0.0, 0.0), z, 1.0).unwrap();
+        let points = [
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(-c, s, 0.0),
+            Point3::new(-c - 1e6 * s, s - 1e6 * c, 0.0),
+            Point3::new(1.0, -1e6, 0.0),
+        ];
+        let vids = points.map(|p| topo.add_vertex(Vertex::new(p, Tolerance::new().linear)));
+        let mut edges = Vec::new();
+        for i in 0..4 {
+            let curve = if i == 0 {
+                EdgeCurve::Circle(circle.clone())
+            } else {
+                EdgeCurve::Line
+            };
+            let edge = topo.add_edge(Edge::new(vids[i], vids[(i + 1) % 4], curve));
+            edges.push(OrientedEdge::new(edge, true));
+        }
+        let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+        let face = topo.add_face(Face::new(
+            wire,
+            vec![],
+            FaceSurface::Plane { normal: -z, d: 0.0 },
+        ));
+        let solid = crate::extrude::extrude(&mut topo, face, z, 7.0).unwrap();
+        let top = find_faces_by_normal(&topo, solid, z);
+        let result = shell(&mut topo, solid, 1.25, &top);
+        if delta <= Tolerance::new().angular {
+            // At a semicircle the two offset planes have no intersection.
+            assert!(matches!(
+                result,
+                Err(crate::OperationsError::Unsupported { .. })
+            ));
+            continue;
+        }
+        let body = result.unwrap();
+        let vertices = remus_topology::explorer::solid_vertices(&topo, body).unwrap();
+        for height in [1.25, 7.0] {
+            let corner = Point3::new(-0.25, -0.25 * (1.0 + c) / s, height);
+            let best = vertices
+                .iter()
+                .map(|&id| (topo.vertex(id).unwrap().point() - corner).length())
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                best <= Tolerance::new().linear,
+                "missed {corner:?} by {best}"
+            );
+        }
+    }
+}
+
+fn split_round_arc(
+    topo: &mut Topology,
+    body: SolidId,
+    height: f64,
+) -> remus_topology::edge::EdgeId {
+    use remus_topology::{
+        edge::{Edge, EdgeCurve},
+        vertex::Vertex,
+        wire::Wire,
+    };
+    let centre = Point3::new(5.0, -4.0, height);
+    let old = remus_topology::explorer::solid_edges(topo, body)
+        .unwrap()
+        .into_iter()
+        .find(|&id| {
+            matches!(topo.edge(id).unwrap().curve(), EdgeCurve::Circle(c) if c.center() == centre)
+        })
+        .unwrap();
+    let edge = topo.edge(old).unwrap();
+    let EdgeCurve::Circle(circle) = edge.curve().clone() else {
+        unreachable!()
+    };
+    let (a, b) = (edge.start(), edge.end());
+    let (u, v) = edge.strict_domain().unwrap();
+    let mid = f64::midpoint(u, v);
+    let m = topo.add_vertex(Vertex::new(circle.evaluate(mid), Tolerance::new().linear));
+    let [first, second] = [(a, m, u, mid), (m, b, mid, v)].map(|(i, j, start, end)| {
+        let mut arc = Edge::new(i, j, EdgeCurve::Circle(circle.clone()));
+        arc.set_trim(Some((start, end)));
+        topo.add_edge(arc)
+    });
+    let mut uses = 0;
+    for face in remus_topology::explorer::solid_faces(topo, body).unwrap() {
+        let wire = topo.face(face).unwrap().outer_wire();
+        let mut edges = topo.wire(wire).unwrap().edges().to_vec();
+        if let Some(i) = edges.iter().position(|oe| oe.edge() == old) {
+            let forward = edges[i].is_forward();
+            let parts = if forward {
+                [first, second]
+            } else {
+                [second, first]
+            };
+            edges.splice(i..=i, parts.map(|e| OrientedEdge::new(e, forward)));
+            // Start the wire between the halves to exercise wraparound.
+            edges.rotate_left(i + 1);
+            topo.replace_boundary_wire(wire, Wire::new(edges, true).unwrap())
+                .unwrap();
+            uses += 1;
+        }
+    }
+    assert_eq!(uses, 2);
+    first
+}
+
+#[test]
+fn shell_collapsed_round_split_rims() {
+    for heights in [&[7.0][..], &[0.0], &[0.0, 7.0]] {
+        let mut topo = Topology::new();
+        let solid = rounded_rect_prism(&mut topo, 12.0, 10.0, 7.0, 1.0);
+        for &z in heights {
+            split_round_arc(&mut topo, solid, z);
+        }
+        let top = find_faces_by_normal(&topo, solid, Vec3::new(0.0, 0.0, 1.0));
+        for t in [1.0, 1.25] {
+            let body = shell(&mut topo, solid, t, &top).unwrap();
+            assert_sharp_round_shell(&topo, body, t);
+        }
+    }
+}
+
+fn assert_sharp_round_shell(topo: &Topology, body: SolidId, t: f64) {
+    let k = 4.0 - std::f64::consts::PI;
+    let outer = 120.0 - k;
+    let inner = (12.0 - 2.0 * t) * (10.0 - 2.0 * t);
+    let volume = outer * 7.0 - inner * (7.0 - t);
+    let area = 2.0 * outer + 2.0 * (22.0 - k) * 7.0 + 2.0 * (22.0 - 4.0 * t) * (7.0 - t);
+    let v = crate::measure::solid_volume(topo, body, 0.001).unwrap();
+    let a = crate::measure::solid_surface_area(topo, body, 0.001).unwrap();
+    assert!((v - volume).abs() < 1e-8, "t={t}: {v} vs {volume}");
+    assert!((a - area).abs() < 1e-8, "t={t}: {a} vs {area}");
+    assert_eq!(same_sense_pair_count(topo, body), 0);
+    assert!(
+        crate::validate::validate_solid(topo, body)
+            .unwrap()
+            .is_valid()
+    );
+}
+
+#[test]
+fn shell_collapsed_round_rejects_inconsistent_rim_and_wall() {
+    for damage_trim in [true, false] {
+        let mut topo = Topology::new();
+        let solid = rounded_rect_prism(&mut topo, 12.0, 10.0, 7.0, 1.0);
+        let arc = split_round_arc(&mut topo, solid, 7.0);
+        let top = find_faces_by_normal(&topo, solid, Vec3::new(0.0, 0.0, 1.0));
+        if damage_trim {
+            let edge = topo.edge_mut(arc).unwrap();
+            let (u, v) = edge.strict_domain().unwrap();
+            edge.set_trim(Some((u, f64::midpoint(u, v))));
+        } else {
+            let normal = Vec3::new(1.0, 0.0, 0.0);
+            let wall = find_faces_by_normal(&topo, solid, normal)[0];
+            topo.face_mut(wall)
+                .unwrap()
+                .set_surface(FaceSurface::Plane { normal, d: 6.001 });
+        }
+        let counts = (topo.num_faces(), topo.num_edges(), topo.num_vertices());
+        assert!(matches!(
+            shell(&mut topo, solid, 1.25, &top),
+            Err(crate::OperationsError::Unsupported { .. })
+        ));
+        assert_eq!(
+            counts,
+            (topo.num_faces(), topo.num_edges(), topo.num_vertices())
+        );
+    }
+}
+
+/// Split a cap from the middle of the south-east arc to the north-west
+/// tangency. The new line is shared by the two cap faces in opposite senses.
+fn partition_round_cap(topo: &mut Topology, solid: SolidId, height: f64) -> [FaceId; 2] {
+    split_cap_by_chord(topo, solid, height, false)
+}
+
+fn split_cap_by_chord(
+    topo: &mut Topology,
+    solid: SolidId,
+    height: f64,
+    local: bool,
+) -> [FaceId; 2] {
+    use remus_topology::{
+        edge::{Edge, EdgeCurve},
+        face::Face,
+        shell::Shell,
+        wire::Wire,
+    };
+    split_round_arc(topo, solid, height);
+    if local {
+        split_round_arc(topo, solid, height);
+        split_round_arc(topo, solid, height);
+    }
+    let normal = Vec3::new(0.0, 0.0, if height == 0.0 { -1.0 } else { 1.0 });
+    let id = find_faces_by_normal(topo, solid, normal)[0];
+    let cap = topo.face(id).unwrap();
+    let surface = cap.surface().clone();
+    let wire = cap.outer_wire();
+    let mut edges = topo.wire(wire).unwrap().edges().to_vec();
+    let start = |oe: &OrientedEdge| oe.oriented_start(topo.edge(oe.edge()).unwrap());
+    let at = if local {
+        // Cut off the middle two of the four arcs. Both endpoints
+        // of the shared chord are strictly inside one original rim.
+        let n = edges.len();
+        let first = (0..n)
+            .find(|&i| {
+                (0..4).all(|k| {
+                    matches!(topo.edge(edges[(i+k)%n].edge()).unwrap().curve(),
+                EdgeCurve::Circle(c) if c.center() == Point3::new(5.0, -4.0, height))
+                })
+            })
+            .unwrap();
+        edges.rotate_left((first + 1) % n);
+        2
+    } else {
+        edges
+            .iter()
+            .position(|oe| {
+                topo.vertex(start(oe)).unwrap().point() == Point3::new(-5.0, 5.0, height)
+            })
+            .unwrap()
+    };
+    let mut rest = edges.split_off(at);
+    let seam = topo.add_edge(Edge::new(
+        start(&edges[0]),
+        start(&rest[0]),
+        EdgeCurve::Line,
+    ));
+    edges.push(OrientedEdge::new(seam, false));
+    rest.push(OrientedEdge::new(seam, true));
+    topo.replace_boundary_wire(wire, Wire::new(edges, true).unwrap())
+        .unwrap();
+    let other = topo.add_wire(Wire::new(rest, true).unwrap());
+    let second = topo.add_face(Face::new(other, vec![], surface));
+    let shell = topo.solid(solid).unwrap().outer_shell();
+    let mut faces = topo.shell(shell).unwrap().faces().to_vec();
+    faces.push(second);
+    *topo.shell_mut(shell).unwrap() = Shell::new(faces).unwrap();
+    assert_eq!(same_sense_pair_count(topo, solid), 0);
+    let report = crate::validate::validate_solid(topo, solid).unwrap();
+    assert!(report.is_valid(), "{report:?}");
+    [id, second]
+}
+
+#[test]
+fn shell_collapsed_round_partitioned_cap() {
+    use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
+    for z in [7.0, 0.0] {
+        let mut topo = Topology::new();
+        let solid = rounded_rect_prism(&mut topo, 12.0, 10.0, 7.0, 1.0);
+        partition_round_cap(&mut topo, solid, z);
+        let top = find_faces_by_normal(&topo, solid, Vec3::new(0.0, 0.0, 1.0));
+        for t in [1.0, 1.25] {
+            let body = shell(&mut topo, solid, t, &top).unwrap();
+            assert_sharp_round_shell(&topo, body, t);
+            for s in [-1.0, 1.0] {
+                for (d, want) in [
+                    (t + 0.1, PointClassification::Outside),
+                    (t - 0.1, PointClassification::Inside),
+                ] {
+                    let p = Point3::new(s * (6.0 - d), s * (d - 5.0), 3.5);
+                    assert_eq!(
+                        classify_point(&topo, body, p, &ClassifyOptions::default()).unwrap(),
+                        want,
+                        "{p:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn shell_collapsed_round_absorbs_a_cap_segment_on_one_rim() {
+    let mut topo = Topology::new();
+    let solid = rounded_rect_prism(&mut topo, 12.0, 10.0, 7.0, 1.0);
+    split_cap_by_chord(&mut topo, solid, 0.0, true);
+    let top = find_faces_by_normal(&topo, solid, Vec3::new(0.0, 0.0, 1.0));
+    for t in [1.0, 1.25] {
+        let body = shell(&mut topo, solid, t, &top).unwrap();
+        assert_sharp_round_shell(&topo, body, t);
+    }
+}
+
+#[test]
+fn shell_collapsed_round_refuses_inconsistent_partitions() {
+    use remus_topology::{
+        edge::{Edge, EdgeCurve},
+        wire::Wire,
+    };
+    for damage in [
+        "mixed opening",
+        "different plane",
+        "tilted plane",
+        "curved seam",
+        "unshared seam",
+    ] {
+        let mut topo = Topology::new();
+        let solid = rounded_rect_prism(&mut topo, 12.0, 10.0, 7.0, 1.0);
+        let caps = partition_round_cap(&mut topo, solid, 7.0);
+        let mut open = &caps[..];
+        match damage {
+            "mixed opening" => open = &caps[..1],
+            "different plane" => topo
+                .face_mut(caps[1])
+                .unwrap()
+                .set_surface(FaceSurface::Plane {
+                    normal: Vec3::new(0.0, 0.0, 1.0),
+                    d: 7.001,
+                }),
+            "tilted plane" => topo
+                .face_mut(caps[1])
+                .unwrap()
+                .set_surface(FaceSurface::Plane {
+                    normal: Vec3::new(1e-6, 0.0, 1.0).normalize().unwrap(),
+                    d: 7.0,
+                }),
+            "curved seam" => {
+                let wire = topo.face(caps[1]).unwrap().outer_wire();
+                let seam = topo.wire(wire).unwrap().edges().last().unwrap().edge();
+                let edge = topo.edge(seam).unwrap();
+                let a = topo.vertex(edge.start()).unwrap().point();
+                let b = topo.vertex(edge.end()).unwrap().point();
+                let centre = a + (b - a) * 0.5;
+                let arc = remus_math::curves::Circle3D::new(
+                    centre,
+                    Vec3::new(0.0, 0.0, 1.0),
+                    (a - centre).length(),
+                )
+                .unwrap();
+                topo.edge_mut(seam)
+                    .unwrap()
+                    .set_curve(EdgeCurve::Circle(arc));
+            }
+            "unshared seam" => {
+                // Identical coordinates and contributors, but two free edges.
+                let wire = topo.face(caps[1]).unwrap().outer_wire();
+                let mut edges = topo.wire(wire).unwrap().edges().to_vec();
+                let seam = edges.last_mut().unwrap();
+                let edge = topo.edge(seam.edge()).unwrap();
+                let duplicate = topo.add_edge(Edge::new(edge.start(), edge.end(), EdgeCurve::Line));
+                *seam = OrientedEdge::new(duplicate, seam.is_forward());
+                topo.replace_boundary_wire(wire, Wire::new(edges, true).unwrap())
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let counts = (topo.num_faces(), topo.num_edges(), topo.num_vertices());
+        let result = shell(&mut topo, solid, 1.25, open);
+        assert!(
+            matches!(result, Err(crate::OperationsError::Unsupported { .. })),
+            "{damage}: {result:?}"
+        );
+        assert_eq!(
+            counts,
+            (topo.num_faces(), topo.num_edges(), topo.num_vertices())
+        );
+    }
+}
+
+/// B25 filleted-box shell: vertical corner cylinders offset exactly.
+///
+/// A box with its four vertical edges filleted (r=2) carries exact cylinder
+/// inner skins at r−t after shelling, so the open-top shelled volume must
+/// match the closed form (outer filleted volume minus the open-top cavity
+/// with shrunk corner radius), and every ray-cast probe must agree with the
+/// intended material: cavity points Outside, wall points Inside.
+#[test]
+fn shell_filleted_box_matches_closed_form_and_classification() {
+    let mut topo = Topology::new();
+    let filleted = filleted_rect_prism(&mut topo, 40.0, 20.0, 10.0, 2.0);
     let top = find_faces_by_normal(&topo, filleted, Vec3::new(0.0, 0.0, 1.0));
     assert_eq!(top.len(), 1);
     let shelled = shell(&mut topo, filleted, 0.5, &top).unwrap();
@@ -1450,6 +2123,7 @@ fn shell_excises_fully_collapsed_l_bracket_inner_prism() {
     let mut topo = Topology::new();
     let bracket = l_bracket(&mut topo, 1.0, Point3::new(0.0, 0.0, 0.0));
     let (result, evolution) = shell_with_evolution(&mut topo, bracket, 0.6, &[]).unwrap();
+    assert!(topo.solid(result).unwrap().inner_shells().is_empty());
 
     let faces = remus_topology::explorer::solid_faces(&topo, result).unwrap();
     assert_eq!(
@@ -1706,5 +2380,255 @@ fn shell_accepts_reversed_planar_walls() {
             "open={}: volume {volume} vs {expected}",
             open.len()
         );
+    }
+}
+
+#[test]
+fn frustum_shells_have_exact_parallel_walls_and_subtract_cavity_mass() {
+    use remus_math::mat::Mat4;
+    for (bottom, top) in [(7.0, 4.0), (4.0, 7.0)] {
+        for placement in [
+            Mat4::identity(),
+            Mat4::translation(-23.0, 17.0, 5.0) * Mat4::rotation_x(0.8) * Mat4::rotation_y(-0.4),
+        ] {
+            for (open_bottom, open_top) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                check_frustum_shell(bottom, top, 6.0, 0.7, open_bottom, open_top, &placement);
+            }
+        }
+    }
+}
+
+fn check_frustum_shell(
+    bottom: f64,
+    top: f64,
+    height: f64,
+    thickness: f64,
+    open_bottom: bool,
+    open_top: bool,
+    placement: &remus_math::mat::Mat4,
+) {
+    use crate::measure::{mass_properties, shell_signed_volume, solid_volume};
+    use remus_check::properties::analytic::cone_props;
+    use remus_io::arena_io::serialize_solid;
+    use remus_topology::edge::EdgeCurve;
+    use remus_topology::explorer::solid_edges;
+
+    let mut topo = Topology::new();
+    let body = crate::primitives::make_cone(&mut topo, bottom, top, height).unwrap();
+    let mut opened = Vec::new();
+    for (open, sign) in [(open_bottom, -1.0), (open_top, 1.0)] {
+        if open {
+            opened.extend(find_faces_by_normal(&topo, body, Vec3::new(0.0, 0.0, sign)));
+        }
+    }
+    crate::transform::transform_solid(&mut topo, body, placement).unwrap();
+    let before = serialize_solid(&topo, body).unwrap();
+    let run = shell_outcome_with_evolution(&mut topo, body, thickness, &opened, None).unwrap();
+    assert_eq!(serialize_solid(&topo, body).unwrap(), before);
+    assert_eq!(run.outcome.quality, ShellQuality::Exact);
+    let result = run.outcome.solid;
+    let history = run.evolution;
+    assert_eq!(history.modified.len(), 3 - opened.len());
+    assert_eq!(history.generated.len(), 3 - opened.len());
+    assert_eq!(history.unresolved.len(), opened.len());
+    for cap in opened {
+        assert!(history.deleted.contains(&cap.index()));
+    }
+    let report = crate::validate::validate_solid(&topo, result).unwrap();
+    assert!(report.is_valid(), "{report:?}");
+    assert_eq!(same_sense_pair_count(&topo, result), 0);
+    let mesh = crate::tessellate::tessellate_solid(&topo, result, 0.01).unwrap();
+    assert_eq!(crate::tessellate::boundary_edge_count(&mesh), 0);
+    assert_eq!(crate::tessellate::non_manifold_edge_count(&mesh), 0);
+    let edges = solid_edges(&topo, result).unwrap();
+    assert_eq!(edges.len(), 6);
+    let mut cones = Vec::new();
+    for id in remus_topology::explorer::solid_faces(&topo, result).unwrap() {
+        let face = topo.face(id).unwrap();
+        if let FaceSurface::Cone(cone) = face.surface() {
+            cones.push((cone, face.is_reversed()));
+        }
+    }
+    let [(outside, false), (inside, true)] = cones.as_slice() else {
+        panic!("expected an outward and an inward conical wall");
+    };
+    let p = outside.evaluate(0.7, 1.0);
+    let normal = outside.normal(0.7, 1.0);
+    let offset = (inside.apex() - p).dot(normal);
+    assert!((offset + thickness).abs() < 1e-10);
+    assert!((outside.half_angle() - inside.half_angle()).abs() < 1e-12);
+    let slope = (top - bottom) / height;
+    let inset = thickness * slope.hypot(1.0);
+    let z0 = if open_bottom { 0.0 } else { thickness };
+    let z1 = if open_top { height } else { height - thickness };
+    let r0 = bottom + slope * z0 - inset;
+    let r1 = bottom + slope * z1 - inset;
+    for (z, r) in [(0.0, bottom), (height, top), (z0, r0), (z1, r1)] {
+        let center = placement.mul_point(Point3::new(0.0, 0.0, z));
+        assert!(edges.iter().any(|&id| matches!(topo.edge(id).unwrap().curve(),
+            EdgeCurve::Circle(c) if (c.center() - center).length() < 1e-10 && (c.radius() - r).abs() < 1e-10)));
+    }
+    let outer = cone_props(bottom, top, height);
+    let void = cone_props(r0, r1, z1 - z0);
+    let expected = outer.mass - void.mass;
+    let center_z = (outer.mass * outer.center.z() - void.mass * (z0 + void.center.z())) / expected;
+    let center = placement.mul_point(Point3::new(0.0, 0.0, center_z));
+    let cavities = topo.solid(result).unwrap().inner_shells();
+    assert_eq!(cavities.len(), usize::from(!open_bottom && !open_top));
+    for &shell in cavities {
+        assert!(
+            (shell_signed_volume(&topo, shell, 8).unwrap() + void.mass).abs() < 1e-9 * void.mass
+        );
+    }
+    let measured = solid_volume(&topo, result, 0.01).unwrap();
+    assert!(
+        (measured - expected).abs() < 1e-9 * expected,
+        "{measured} vs {expected}"
+    );
+    let props = mass_properties(&topo, result).unwrap();
+    assert!(
+        (props.mass - expected).abs() < 1e-9 * expected,
+        "{props:?} vs {expected}"
+    );
+    assert!(
+        (props.center - center).length() < 1e-9,
+        "{props:?} vs {center:?}"
+    );
+}
+
+#[test]
+fn frustum_shell_refuses_collapse_and_uncertified_trims_atomically() {
+    use remus_io::arena_io::serialize_solid;
+    for (radius, height, thickness, open_top, damage) in [
+        (4.0, 2.0, 1.0, false, false), // meeting caps
+        (4.0, 2.0, 2.1, true, false),  // retained cap beyond the opening
+        (1.0, 8.0, 1.0, true, false),  // opening reaches the axis
+        (1.0, 8.0, 0.1, false, true),  // shortened rim trim
+    ] {
+        let mut topo = Topology::new();
+        let body = crate::primitives::make_cone(&mut topo, 5.0, radius, height).unwrap();
+        let top = find_faces_by_normal(&topo, body, Vec3::new(0.0, 0.0, 1.0))[0];
+        if damage {
+            let rim = topo
+                .wire(topo.face(top).unwrap().outer_wire())
+                .unwrap()
+                .edges()[0]
+                .edge();
+            topo.edge_mut(rim)
+                .unwrap()
+                .set_trim(Some((0.0, std::f64::consts::PI)));
+        }
+        let before = serialize_solid(&topo, body).unwrap();
+        let counts = (topo.num_faces(), topo.num_edges(), topo.num_vertices());
+        let opened = if open_top { vec![top] } else { vec![] };
+        let err = shell(&mut topo, body, thickness, &opened).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::OperationsError::Unsupported { .. }
+                    | crate::OperationsError::InvalidInput { .. }
+            ),
+            "{err}"
+        );
+        assert_eq!(serialize_solid(&topo, body).unwrap(), before);
+        assert_eq!(
+            counts,
+            (topo.num_faces(), topo.num_edges(), topo.num_vertices())
+        );
+    }
+}
+
+#[test]
+fn closed_ball_keeps_a_circular_cavity_equator() {
+    use crate::classify::{
+        PointClassification::{Inside, OnBoundary, Outside},
+        classify_points,
+    };
+    use crate::primitives::make_sphere;
+    use crate::transform::transform_solid;
+    use remus_math::mat::Mat4;
+    use remus_topology::sphere_trim::circular_sphere_equator_partition;
+    let r = 3.788_845_655_967_647_6;
+    let wall = 0.849_708_978_419_801_8;
+    for (n, pose) in [
+        (32, Mat4::rotation_x(0.)),
+        (4, Mat4::rotation_x(0.45)),
+        (19, Mat4::translation(7., -9., 11.) * Mat4::rotation_y(0.73)),
+    ] {
+        let mut t = Topology::new();
+        let ball = make_sphere(&mut t, r, n).unwrap();
+        transform_solid(&mut t, ball, &pose).unwrap();
+        let s = shell(&mut t, ball, wall, &[]).unwrap();
+        let sample = [
+            Point3::new(
+                1.244_359_684_896_546,
+                -0.767_487_715_536_183_2,
+                1.031_081_130_932_766_3,
+            ),
+            Point3::new(0., 0., 0.),
+            Point3::new(0., r - wall, 0.),
+            Point3::new(r - wall * 0.5, 0., 0.),
+            Point3::new(0., 0., -r),
+            Point3::new(0., 0., 2. * r),
+        ]
+        .map(|p| pose.mul_point(p));
+        assert_eq!(
+            classify_points(&t, s, &sample, 0.01, 1e-7).unwrap(),
+            [Outside, Outside, OnBoundary, Inside, OnBoundary, Outside]
+        );
+        let [inner] = t.solid(s).unwrap().inner_shells() else {
+            panic!("one cavity")
+        };
+        let cavity = t.shell(*inner).unwrap();
+        assert_eq!(cavity.faces().len(), 2);
+        for &id in cavity.faces() {
+            let f = t.face(id).unwrap();
+            assert!(f.is_reversed());
+            let FaceSurface::Sphere(sphere) = f.surface() else {
+                panic!("expected sphere")
+            };
+            assert!((sphere.radius() - (r - wall)).abs() < 1e-12);
+            let edges = t.wire(f.outer_wire()).unwrap().edges();
+            assert_eq!(edges.len(), n);
+            assert!(circular_sphere_equator_partition(&t, sphere, edges, 1e-12));
+        }
+    }
+}
+
+#[test]
+fn sealed_ball_in_a_disjoint_shell_keeps_its_equator() {
+    use crate::primitives::{make_box, make_sphere};
+    use remus_math::mat::Mat4;
+    use remus_topology::{
+        explorer::solid_faces, shell::Shell, solid::Solid,
+        sphere_trim::circular_sphere_equator_partition,
+    };
+
+    let mut t = Topology::new();
+    let block = make_box(&mut t, 6., 6., 6.).unwrap();
+    let ball = make_sphere(&mut t, 4., 16).unwrap();
+    crate::transform::transform_solid(&mut t, ball, &Mat4::translation(15., 0., 0.)).unwrap();
+    let top = find_faces_by_normal(&t, block, Vec3::new(0., 0., 1.));
+    let mut faces = solid_faces(&t, block).unwrap();
+    faces.extend(solid_faces(&t, ball).unwrap());
+    let outer = t.add_shell(Shell::new(faces).unwrap());
+    let pair = t.add_solid(Solid::new(outer, vec![]));
+    for open in [&[][..], top.as_slice()] {
+        let s = shell(&mut t, pair, 0.5, open).unwrap();
+        let mut halves = 0;
+        for &cavity in t.solid(s).unwrap().inner_shells() {
+            for &id in t.shell(cavity).unwrap().faces() {
+                let f = t.face(id).unwrap();
+                if let FaceSurface::Sphere(sphere) = f.surface() {
+                    let edges = t.wire(f.outer_wire()).unwrap().edges();
+                    assert_eq!(edges.len(), 16);
+                    assert!(circular_sphere_equator_partition(&t, sphere, edges, 1e-12));
+                    halves += 1;
+                }
+            }
+        }
+        assert_eq!(halves, 2);
     }
 }

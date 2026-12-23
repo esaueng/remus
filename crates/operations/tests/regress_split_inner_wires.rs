@@ -23,16 +23,26 @@
 //!   * both halves are valid solids of positive volume, and their volumes sum
 //!     to the input's;
 //!   * anything that cannot be built exactly is refused by name.
+//!
+//! A plane down a bore, or through a pocket's mouth, turns a hole into a
+//! notch of the face's outline, which the trimmer cannot build. These were
+//! refused while the half-space boolean fallback could not build them
+//! either: phase FF ran the box side's sections straight across the hole.
+//! The fallback now builds both exactly, so they are held to their closed
+//! forms; an oblique plane through a bore's rims is still refused.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::f64::consts::PI;
 
+use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
+use remus_math::chord::DEFAULT_ANGULAR_TOL;
 use remus_math::mat::Mat4;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::primitives::{make_box, make_cylinder};
 use remus_operations::split::{SplitResult, split};
+use remus_operations::tessellate::{edge_census, tessellate_solid_grouped_with_tolerance};
 use remus_operations::transform::transform_solid;
 use remus_operations::{OperationsError, measure, validate};
 use remus_topology::Topology;
@@ -288,44 +298,131 @@ fn assert_refused(err: OperationsError, needle: &str) {
     }
 }
 
-/// A plane that runs down a bore has to cut that bore's rim circles into
-/// semicircular arcs and graft them onto the plate's own outer boundary.
-/// There is no exact construction for that here, so it must be refused by
-/// name — never handed back as a chord across the arc.
+/// Asserts that `solid`'s display mesh is closed and edge-manifold.
+fn assert_closed_mesh(topo: &Topology, solid: SolidId, what: &str) {
+    let (mesh, _) =
+        tessellate_solid_grouped_with_tolerance(topo, solid, 0.05, DEFAULT_ANGULAR_TOL).unwrap();
+    let census = edge_census(&mesh);
+    assert_eq!(
+        (census.boundary_edges, census.non_manifold_edges),
+        (0, 0),
+        "{what}: open or non-manifold display mesh"
+    );
+}
+
+/// Asserts that each `(point, inside)` probe classifies as given in `solid`.
+fn assert_probes(topo: &Topology, solid: SolidId, probes: &[([f64; 3], bool)], what: &str) {
+    for &(p, inside) in probes {
+        let got = classify_point(
+            topo,
+            solid,
+            Point3::new(p[0], p[1], p[2]),
+            &ClassifyOptions::default(),
+        )
+        .unwrap();
+        let want = if inside {
+            PointClassification::Inside
+        } else {
+            PointClassification::Outside
+        };
+        assert_eq!(got, want, "{what}: probe {p:?}");
+    }
+}
+
+/// A plane that runs down a bore cuts the bore's rim circles into
+/// semicircular arcs and grafts them onto the plate's own outer boundary.
+/// The trimmer has no exact construction for that; the half-space boolean
+/// fallback builds each half with half the bore as a notch, never a chord
+/// across the arc.
 #[test]
-fn split_lengthwise_through_a_bore_is_refused() {
+fn split_lengthwise_through_a_bore_halves_it() {
     let mut topo = Topology::new();
     let body = plate(&mut topo, &[(20.0, 30.0)]);
+    let input = volume(&topo, body);
 
-    let err = split(
+    let result = split(
         &mut topo,
         body,
         Point3::new(20.0, 0.0, 0.0),
         Vec3::new(1.0, 0.0, 0.0),
     )
-    .expect_err("splitting down the axis of a bore must be refused");
-    assert_refused(err, "curved edge");
+    .expect("splitting down the axis of a bore");
+    assert_halves_add_up(&topo, &result, input, "lengthwise through a bore");
+    // Each half keeps half the bore: a semicircular notch through the plate.
+    let half_bore = 0.5 * PI * BORE_R * BORE_R * T;
+    for (solid, side, want) in [
+        (result.positive, 1.0, (W - 20.0) * D * T - half_bore),
+        (result.negative, -1.0, 20.0 * D * T - half_bore),
+    ] {
+        let got = volume(&topo, solid);
+        assert!(
+            (got - want).abs() <= 1e-9 * want,
+            "half {got} against {want}"
+        );
+        // Half the bore's wall, in one or more faces of the bore's carrier.
+        assert!(cylinder_count(&topo, solid) >= 1, "half the bore's wall");
+        for f in faces(&topo, solid) {
+            if let FaceSurface::Cylinder(c) = topo.face(f).unwrap().surface() {
+                assert!((c.radius() - BORE_R).abs() < 1e-12, "a wall off the bore");
+            }
+        }
+        let x = 2.0f64.mul_add(side, 20.0);
+        let away = 2.0f64.mul_add(-side, 20.0);
+        assert_probes(
+            &topo,
+            solid,
+            &[
+                ([x, 30.0, T / 2.0], false),
+                ([x, 36.0, T / 2.0], true),
+                ([x, 24.0, T / 2.0], true),
+                ([away, 36.0, T / 2.0], false),
+            ],
+            "lengthwise through a bore",
+        );
+        assert_closed_mesh(&topo, solid, "lengthwise through a bore");
+    }
 }
 
 /// A rectangular pocket's mouth is bounded by straight edges, so the plane can
-/// cut them — but the hole would stop being a hole and become a notch in the
-/// face's own boundary. That is the inner-wire case, and it too is refused.
+/// cut them, but the hole stops being a hole and becomes a notch in the
+/// face's own boundary. The trimmer refuses that inner-wire case; the
+/// half-space fallback builds each half with half the pocket.
 #[test]
-fn split_through_a_rectangular_pocket_mouth_is_refused() {
+fn split_through_a_rectangular_pocket_mouth_halves_it() {
     let mut topo = Topology::new();
     let blank = make_box(&mut topo, 40.0, 40.0, 10.0).unwrap();
     let cutter = make_box(&mut topo, 12.0, 12.0, 4.0).unwrap();
     transform_solid(&mut topo, cutter, &Mat4::translation(14.0, 14.0, 7.0)).unwrap();
     let body = boolean(&mut topo, BooleanOp::Cut, blank, cutter).expect("mill pocket");
+    let input = volume(&topo, body);
 
-    let err = split(
+    let result = split(
         &mut topo,
         body,
         Point3::new(20.0, 0.0, 0.0),
         Vec3::new(1.0, 0.0, 0.0),
     )
-    .expect_err("splitting through a pocket mouth must be refused");
-    assert_refused(err, "inner wire");
+    .expect("splitting through a pocket mouth");
+    assert_halves_add_up(&topo, &result, input, "through a pocket mouth");
+    // Each half: 20 x 40 x 10 less half the 12 x 12 x 3 pocket.
+    for (solid, side) in [(result.positive, 1.0), (result.negative, -1.0)] {
+        let got = volume(&topo, solid);
+        assert!((got - 7784.0).abs() <= 1e-9 * 7784.0, "half {got}");
+        let x = 3.0f64.mul_add(side, 20.0);
+        let away = 3.0f64.mul_add(-side, 20.0);
+        assert_probes(
+            &topo,
+            solid,
+            &[
+                ([x, 20.0, 8.5], false),
+                ([x, 20.0, 5.0], true),
+                ([x, 30.0, 8.5], true),
+                ([away, 10.0, 5.0], false),
+            ],
+            "through a pocket mouth",
+        );
+        assert_closed_mesh(&topo, solid, "through a pocket mouth");
+    }
 }
 
 /// Splitting a solid cylinder square to its axis is the case where the cut
@@ -407,15 +504,16 @@ fn a_refused_split_leaves_the_body_intact() {
     let before_holes = hole_count(&topo, body);
     let before_volume = volume(&topo, body);
 
-    assert!(
-        split(
-            &mut topo,
-            body,
-            Point3::new(20.0, 0.0, 0.0),
-            Vec3::new(1.0, 0.0, 0.0),
-        )
-        .is_err()
-    );
+    // A plane oblique to the bore crosses its rim circles: neither the
+    // trimmer nor the half-space fallback builds that.
+    let err = split(
+        &mut topo,
+        body,
+        Point3::new(20.0, 30.0, T / 2.0),
+        Vec3::new(1.0, 0.0, 1.0),
+    )
+    .expect_err("an oblique plane through a bore's rims must be refused");
+    assert_refused(err, "curved edge");
 
     assert_valid(&topo, body, "the body after a refused split");
     assert_eq!(faces(&topo, body).len(), before_faces);

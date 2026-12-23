@@ -5,7 +5,9 @@ use remus_math::aabb::Aabb3;
 use remus_math::vec::{Point2, Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::EdgeCurve;
-use remus_topology::face::{FaceId, FaceSurface};
+use remus_topology::face::{Face, FaceId, FaceSurface};
+use remus_topology::vertex::VertexId;
+use remus_topology::wire::OrientedEdge;
 
 use crate::CheckError;
 use remus_math::compact_sort::CompactSort;
@@ -41,6 +43,49 @@ pub const CLOSED_CURVE_SAMPLES: usize = 32;
 /// Number of samples for an OPEN curved edge (arc or marched conic piece) in
 /// wire polygons; sized for sub-degree angular steps on typical arcs.
 pub const OPEN_CURVE_SAMPLES: usize = 32;
+
+/// Cap the refinement at eight times the default closed-edge grid.
+pub(crate) const CYLINDER_LOOP_LIMIT: usize = 8 * CLOSED_CURVE_SAMPLES;
+
+/// A cylinder section may be one closed spline shared by two walls. Near a
+/// tangency the fit needs many spans to turn back on itself. Chording that
+/// whole loop just 32 times leaves gaps or overlaps between the two UV
+/// outlines, so a ray can lose a crossing or count it twice. Refine in
+/// powers of two (keeping the old samples) with the size of the fit, bounded
+/// independently of its knot count. Use the same grid for a hole and a rim.
+pub(crate) fn cylinder_loop_samples(
+    topo: &Topology,
+    face: &remus_topology::face::Face,
+    wire: remus_topology::wire::WireId,
+    base: usize,
+) -> Result<usize, CheckError> {
+    if !matches!(face.surface(), FaceSurface::Cylinder(_)) {
+        return Ok(base);
+    }
+    fitted_loop_samples(topo, topo.wire(wire)?.edges(), base)
+}
+
+fn fitted_loop_samples(
+    topo: &Topology,
+    edges: &[remus_topology::wire::OrientedEdge],
+    base: usize,
+) -> Result<usize, CheckError> {
+    let [oriented] = edges else {
+        return Ok(base);
+    };
+    let edge = topo.edge(oriented.edge())?;
+    if edge.is_closed()
+        && let EdgeCurve::NurbsCurve(curve) = edge.curve()
+    {
+        return Ok(fitted_rim_samples(curve, base));
+    }
+    Ok(base)
+}
+
+fn fitted_rim_samples(curve: &remus_math::nurbs::curve::NurbsCurve, base: usize) -> usize {
+    let spans = curve.control_points().len().saturating_sub(curve.degree());
+    base.max(spans.next_power_of_two().min(CYLINDER_LOOP_LIMIT))
+}
 
 /// Sample a closed-edge curve at `n` evenly spaced parameter values.
 ///
@@ -91,7 +136,24 @@ pub fn sample_edge_curve(curve: &EdgeCurve, n: usize) -> Vec<Point3> {
 /// Returns an error if any topology entity referenced by the face is missing.
 pub fn face_polygon(topo: &Topology, face_id: FaceId) -> Result<Vec<Point3>, CheckError> {
     let face = topo.face(face_id)?;
-    wire_polygon(topo, face.outer_wire())
+    // A full cylinder wall can carry a fitted rim alongside the opposite
+    // rim and two uses of a seam. The spline needs the same resolution
+    // as a stand-alone loop: its chords can otherwise overlap the blend
+    // or leave a gap, counting a single crossing twice or missing it.
+    let sampling = if matches!(face.surface(), FaceSurface::Cylinder(_)) {
+        CurveSampling::CylinderRims
+    } else {
+        CurveSampling::Uniform
+    };
+    walk_polygon_curve_sampled_except(
+        topo,
+        topo.wire(face.outer_wire())?.edges(),
+        CLOSED_CURVE_SAMPLES,
+        OPEN_CURVE_SAMPLES,
+        &[],
+        sampling,
+        None,
+    )
 }
 
 /// Whether the trim readers ([`face_trim_polygons`]) read `surface`'s face
@@ -141,7 +203,7 @@ pub fn face_trim_polygons(
         CLOSED_CURVE_SAMPLES,
         OPEN_CURVE_SAMPLES,
         &[],
-        true,
+        CurveSampling::KnotSpans,
         None,
     )?;
     Ok((outer, walk_hole_polygons(topo, &walks.holes)?))
@@ -163,7 +225,7 @@ pub fn face_trim_outer_polygon(
             CLOSED_CURVE_SAMPLES,
             OPEN_CURVE_SAMPLES,
             &[],
-            true,
+            CurveSampling::KnotSpans,
             None,
         ),
         None => face_polygon(topo, face_id),
@@ -211,10 +273,12 @@ fn walk_hole_polygons(
         let poly = walk_polygon_curve_sampled_except(
             topo,
             hole,
-            CLOSED_CURVE_SAMPLES,
+            // Splicing a cylinder seam leaves any independent sections
+            // on the shared uniform grid, in addition to knot samples.
+            fitted_loop_samples(topo, hole, CLOSED_CURVE_SAMPLES)?,
             OPEN_CURVE_SAMPLES,
             &[],
-            true,
+            CurveSampling::KnotSpans,
             None,
         )?;
         if poly.len() >= 3 {
@@ -313,7 +377,7 @@ pub(crate) fn wire_polygon_curve_sampled_except(
         closed_samples,
         open_samples,
         chords,
-        false,
+        CurveSampling::Uniform,
         None,
     )
 }
@@ -342,21 +406,67 @@ pub(crate) fn wire_polygon_curve_sampled_with_junctions(
         closed_samples,
         open_samples,
         chords,
-        false,
+        CurveSampling::Uniform,
         Some(&mut junctions),
     )?;
     Ok((points, junctions))
+}
+
+/// Count used both to budget and to walk the independent cylinder guard.
+/// A half-turn or shorter open conic retains at least the angular resolution
+/// of a full circle. Splines have no such parameter bound.
+pub(crate) fn cylinder_guard_samples(edge: &remus_topology::edge::Edge, samples: usize) -> usize {
+    if matches!(edge.curve(), EdgeCurve::Line) {
+        1
+    } else if matches!(edge.curve(), EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_))
+        && edge.start() != edge.end()
+        && edge
+            .strict_domain()
+            .is_ok_and(|(a, b)| (b - a).abs() <= std::f64::consts::PI)
+    {
+        samples / 2
+    } else {
+        samples
+    }
+}
+
+/// The guard uses the usual wire traversal, junctions and seam convention.
+pub(crate) fn cylinder_guard_polygon(
+    topo: &Topology,
+    wire: remus_topology::wire::WireId,
+    samples: usize,
+) -> Result<JunctionPolygon, CheckError> {
+    let mut junctions = Vec::new();
+    let points = walk_polygon_curve_sampled_except(
+        topo,
+        topo.wire(wire)?.edges(),
+        samples,
+        samples,
+        &[],
+        CurveSampling::CylinderGuard,
+        Some(&mut junctions),
+    )?;
+    Ok((points, junctions))
+}
+
+#[derive(Clone, Copy)]
+enum CurveSampling {
+    CylinderGuard,
+    Uniform,
+    CylinderRims,
+    KnotSpans,
 }
 
 /// [`wire_polygon_curve_sampled_except`] over a closed walk of oriented
 /// edges rather than a stored wire (a face boundary with its touching
 /// cycles spliced in, see [`face_trim_polygons`]).
 ///
-/// With `knot_spans`, NURBS edges also take [`KNOT_SPAN_SAMPLES`] samples
+/// With `CurveSampling::KnotSpans`, NURBS edges also take [`KNOT_SPAN_SAMPLES`] samples
 /// in every knot span they cover, so a span short in parameter but long on
 /// the curve (a rational circle whose quarter spans share a sliver of its
 /// domain) is never stepped over by one chord. The spliced walks use it;
-/// stored wires keep their even samples.
+/// stored wires keep their even samples, refined per closed spline
+/// for cylinder rims.
 ///
 /// With `junctions`, the index in the polygon where each edge's samples
 /// begin is appended for every edge of the walk: the sampler's own record of
@@ -367,12 +477,13 @@ fn walk_polygon_curve_sampled_except(
     closed_samples: usize,
     open_samples: usize,
     chords: &[remus_topology::edge::EdgeId],
-    knot_spans: bool,
+    sampling: CurveSampling,
     mut junctions: Option<&mut Vec<usize>>,
 ) -> Result<Vec<Point3>, CheckError> {
     let mut pts: Vec<Point3> = Vec::new();
     let mut prev_end: Option<remus_topology::vertex::VertexId> = None;
 
+    let knot_spans = matches!(sampling, CurveSampling::KnotSpans);
     for oe in walk {
         if let Some(junctions) = junctions.as_deref_mut() {
             junctions.push(pts.len());
@@ -442,6 +553,10 @@ fn walk_polygon_curve_sampled_except(
                     pts.extend(params(closed_samples, t1 - t0).map(|dt| e.evaluate(seam + dt)));
                 }
                 EdgeCurve::NurbsCurve(nc) => {
+                    let closed_samples = match sampling {
+                        CurveSampling::CylinderRims => fitted_rim_samples(nc, closed_samples),
+                        _ => closed_samples,
+                    };
                     let (u0, u1) = nc.domain();
                     let span = u1 - u0;
                     if span.is_finite() && span > 0.0 && knot_spans {
@@ -454,6 +569,16 @@ fn walk_polygon_curve_sampled_except(
                                 .filter(|d| *d < span)
                                 .chain([0.0])
                                 .collect();
+                        // An independent section also needs the mating rim's
+                        // seam-relative grid. Knot-span samples are anchored
+                        // at the domain start, which need not be the seam.
+                        if walk.len() == 1 && t0 > u0 {
+                            // The seam is already present at zero. The
+                            // reverse traversal starts at the full span.
+                            offsets.extend(
+                                params(closed_samples, span).filter(|&d| d > 0.0 && d < span),
+                            );
+                        }
                         offsets.compact_sort_unstable_by(f64::total_cmp);
                         offsets.dedup();
                         // The edge runs against its curve's parameter when
@@ -495,6 +620,10 @@ fn walk_polygon_curve_sampled_except(
                 (start_vid, end_vid)
             } else {
                 (end_vid, start_vid)
+            };
+            let open_samples = match sampling {
+                CurveSampling::CylinderGuard => cylinder_guard_samples(edge, open_samples),
+                _ => open_samples,
             };
             let is_open_curve = open_samples > 1
                 && !matches!(curve, EdgeCurve::Line)
@@ -565,7 +694,7 @@ pub fn face_hole_polygons(
     topo: &Topology,
     face_id: FaceId,
 ) -> Result<Vec<Vec<Point3>>, CheckError> {
-    face_hole_polygons_curve_sampled(topo, face_id, CLOSED_CURVE_SAMPLES, OPEN_CURVE_SAMPLES)
+    hole_polygons(topo, face_id, None, OPEN_CURVE_SAMPLES)
 }
 
 /// [`face_hole_polygons`] with the closed-curve sample count chosen by the
@@ -586,7 +715,8 @@ pub fn face_hole_polygons_sampled(
 pub(crate) type JunctionPolygon = (Vec<Point3>, Vec<usize>);
 
 /// Sample each hole with its wire ID and the edge junctions reported by
-/// [`wire_polygon_curve_sampled_with_junctions`].
+/// [`wire_polygon_curve_sampled_with_junctions`], each closed edge of a hole
+/// taking `closed_samples` of its wire.
 ///
 /// # Errors
 ///
@@ -594,7 +724,7 @@ pub(crate) type JunctionPolygon = (Vec<Point3>, Vec<usize>);
 pub(crate) fn face_hole_polygons_curve_sampled_with_junctions(
     topo: &Topology,
     face_id: FaceId,
-    closed_samples: usize,
+    closed_samples: &dyn Fn(remus_topology::wire::WireId) -> usize,
     open_samples: usize,
 ) -> Result<Vec<(remus_topology::wire::WireId, JunctionPolygon)>, CheckError> {
     let face = topo.face(face_id)?;
@@ -603,7 +733,7 @@ pub(crate) fn face_hole_polygons_curve_sampled_with_junctions(
         let (poly, junctions) = wire_polygon_curve_sampled_with_junctions(
             topo,
             wire_id,
-            closed_samples,
+            closed_samples(wire_id),
             open_samples,
             &[],
         )?;
@@ -626,9 +756,22 @@ pub fn face_hole_polygons_curve_sampled(
     closed_samples: usize,
     open_samples: usize,
 ) -> Result<Vec<Vec<Point3>>, CheckError> {
+    hole_polygons(topo, face_id, Some(closed_samples), open_samples)
+}
+
+fn hole_polygons(
+    topo: &Topology,
+    face_id: FaceId,
+    closed_samples: Option<usize>,
+    open_samples: usize,
+) -> Result<Vec<Vec<Point3>>, CheckError> {
     let face = topo.face(face_id)?;
     let mut holes = Vec::with_capacity(face.inner_wires().len());
     for &wire_id in face.inner_wires() {
+        let closed_samples = match closed_samples {
+            Some(samples) => samples,
+            None => cylinder_loop_samples(topo, face, wire_id, CLOSED_CURVE_SAMPLES)?,
+        };
         let poly = wire_polygon_curve_sampled(topo, wire_id, closed_samples, open_samples)?;
         if poly.len() >= 3 {
             holes.push(poly);
@@ -641,7 +784,8 @@ pub fn face_hole_polygons_curve_sampled(
 /// the wire vertices.
 ///
 /// Plane and Cone surfaces are bounded by their vertices, so this is a no-op
-/// for those types. Sphere, Cylinder, Torus, and NURBS surfaces can bulge
+/// for those types (a cone cap holding its apex, which no edge reaches, is
+/// boxed with its apex by [`face_aabb`]). Sphere, Cylinder, Torus, and NURBS surfaces can bulge
 /// beyond the vertex-derived bounding box.
 pub fn expand_aabb_for_surface(aabb: &mut Aabb3, surface: &FaceSurface) {
     match surface {
@@ -757,7 +901,7 @@ const KNOT_SPAN_SAMPLES: usize = 8;
 /// Parameters of `nc` over `[lo, hi]` (`lo < hi`), increasing, both ends
 /// included: `samples` evenly spaced, and [`KNOT_SPAN_SAMPLES`] evenly
 /// spaced in every knot span meeting the interval.
-fn nurbs_span_parameters(
+pub(crate) fn nurbs_span_parameters(
     nc: &remus_math::nurbs::curve::NurbsCurve,
     lo: f64,
     hi: f64,
@@ -1030,7 +1174,468 @@ pub fn face_aabb(topo: &Topology, face_id: FaceId) -> Result<Aabb3, CheckError> 
         }
     }
     expand_aabb_for_surface(&mut aabb, face.surface());
+    if let FaceSurface::Cone(cone) = face.surface()
+        && cone_wire_may_hold_apex(topo, face.outer_wire(), cone)?
+    {
+        include_vertex(&mut aabb, cone.apex());
+    }
     Ok(aabb)
+}
+
+/// The boundary of a cone face that comes to its carrier's apex once, along
+/// one ruling, and leaves it along another: a sector, such as half of a
+/// pointed cone. `None` for every other face.
+///
+/// A whole turn between the two uses of one ruling is a sector too where its
+/// rim steps along another ruling, as the wall of a pointed cone with a notch
+/// in its base.
+///
+/// The outer wire's edges in order, from the ruling that leaves the apex round
+/// to the one that arrives there. An edge that never leaves the apex (a
+/// partial revolve sweeps one from a profile vertex on its axis) is left out.
+///
+/// The apex has no longitude: [`ConicalSurface::project_point`] answers any
+/// angle there. In a sector's chart it is the segment from one ruling to the
+/// other, so a reader that takes the projected angle bends the sector towards
+/// it. A pointed face closed by one doubled ruling whose rim keeps to arcs
+/// (or conics or splines) is a whole turn instead, which its readers know:
+/// its seam says where the chart is cut.
+///
+/// [`ConicalSurface::project_point`]: remus_math::surfaces::ConicalSurface::project_point
+///
+/// # Errors
+///
+/// Returns [`CheckError`] if the face or its boundary cannot be read.
+pub fn cone_sector_walk(
+    topo: &Topology,
+    face: &Face,
+) -> Result<Option<Vec<OrientedEdge>>, CheckError> {
+    let FaceSurface::Cone(cone) = face.surface() else {
+        return Ok(None);
+    };
+    let apex = cone.apex();
+    let edges = topo.wire(face.outer_wire())?.edges();
+    // A vertex elsewhere may be loose enough to reach the apex. Only the
+    // nearest can stand there, and any other that is as near.
+    let mut nearest = f64::INFINITY;
+    for oriented in edges {
+        let start = oriented.oriented_start(topo.edge(oriented.edge())?);
+        nearest = nearest.min((topo.vertex(start)?.point() - apex).length());
+    }
+    let near = nearest + remus_math::tolerance::Tolerance::new().linear;
+    let at_apex = |vertex: VertexId| -> Result<bool, CheckError> {
+        let vertex = topo.vertex(vertex)?;
+        Ok((vertex.point() - apex).length() <= near.min(vertex.tolerance()))
+    };
+    let mut walk = Vec::new();
+    // Where the walk leaves the apex, and where it arrives.
+    let (mut leaving, mut arriving) = (None, None);
+    for &oriented in edges {
+        let edge = topo.edge(oriented.edge())?;
+        let ends = (
+            at_apex(oriented.oriented_start(edge))?,
+            at_apex(oriented.oriented_end(edge))?,
+        );
+        if ends == (true, true) {
+            // A seam cut close to the apex starts with a line that is all
+            // there.
+            let stays = match edge.curve() {
+                EdgeCurve::Line => true,
+                EdgeCurve::NurbsCurve(curve) => {
+                    let mut poles = curve.control_points().iter();
+                    poles.all(|&pole| (pole - apex).length() <= near)
+                }
+                EdgeCurve::Circle(_)
+                | EdgeCurve::Ellipse(_)
+                | EdgeCurve::Hyperbola(_)
+                | EdgeCurve::Parabola(_) => false,
+            };
+            if !stays {
+                return Ok(None);
+            }
+            continue;
+        }
+        if ends != (false, false) {
+            let end = if ends.0 { &mut leaving } else { &mut arriving };
+            if end.replace(walk.len()).is_some() || !matches!(edge.curve(), EdgeCurve::Line) {
+                return Ok(None);
+            }
+        }
+        walk.push(oriented);
+    }
+    let (Some(leaving), Some(arriving)) = (leaving, arriving) else {
+        return Ok(None);
+    };
+    if walk.len() < 3 || (arriving + 1) % walk.len() != leaving {
+        return Ok(None);
+    }
+    walk.rotate_left(leaving);
+    // Rulings from one vertex of the rim are a seam, whether one edge or two;
+    // a rim that steps still needs the chart cut there.
+    // From two vertices they bound a sector, whose rim says how far it turns:
+    // how near its ends stand says nothing, as the sector or the gap it
+    // leaves may be thinner than any tolerance.
+    let (first, last) = (walk[0], walk[walk.len() - 1]);
+    let out = first.oriented_end(topo.edge(first.edge())?);
+    let back = last.oriented_start(topo.edge(last.edge())?);
+    if out != back {
+        return Ok(Some(walk));
+    }
+    // What is left once the seam is taken off both ends, in however many
+    // pieces, is the rim.
+    let mut rim = &walk[1..walk.len() - 1];
+    while let [out, inner @ .., back] = rim
+        && out.edge() == back.edge()
+        && out.is_forward() != back.is_forward()
+    {
+        rim = inner;
+    }
+    for oriented in rim {
+        if matches!(topo.edge(oriented.edge())?.curve(), EdgeCurve::Line) {
+            return Ok(Some(walk));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether a cone face may hold its carrier's apex without its boundary
+/// reaching it; `false` for every other face.
+///
+/// Read on its outer wire, which may wind round the cone's axis, as in the
+/// box [`face_aabb`] gives it.
+/// Consumers that bound or chart a cone face by its boundary alone (its
+/// boundary's axial range, its edges' box) do not hold for such a face.
+///
+/// # Errors
+///
+/// Returns [`CheckError`] if the face or its boundary cannot be read.
+pub fn cone_face_may_hold_apex(topo: &Topology, face_id: FaceId) -> Result<bool, CheckError> {
+    let face = topo.face(face_id)?;
+    match face.surface() {
+        FaceSurface::Cone(cone) => cone_wire_may_hold_apex(topo, face.outer_wire(), cone),
+        FaceSurface::Plane { .. }
+        | FaceSurface::Nurbs(_)
+        | FaceSurface::Cylinder(_)
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_) => Ok(false),
+    }
+}
+
+/// Whether a cone face's outer wire may wind round the cone's axis, so that
+/// the face holds the apex without its boundary reaching it.
+///
+/// A cone patch lies in the hull of its boundary when every ruling through
+/// it meets the boundary at both ends, which is why [`face_aabb`] bounds a
+/// cone face by its edges alone. A cap round the apex (the point of a cone
+/// an oblique plane, or a tool's faces, cut off after the seam was cut
+/// away) breaks that: its rulings run from the rim to the apex, which no
+/// edge reaches, so the face lies in the hull of its rim and its apex, and
+/// a box of the rim alone can miss most of it.
+///
+/// Read from the wire's samples projected along the axis about the apex:
+/// `false` when a vertex of the wire lies at the apex (a seam run to it,
+/// which puts the apex in the box already); otherwise `true` when their
+/// winding round the apex is not zero, when a sample projects onto the
+/// apex, when the curve between two samples could pass on the other side of
+/// the apex, or when the wire cannot be sampled (a closed circle with no
+/// trim). Straight edges are their own chords. A circle, ellipse, hyperbola
+/// or parabola is followed between its samples by [`ConicSeenAlongAxis`],
+/// which proves where it passes the apex; any other curve between two
+/// samples counts as able to pass the apex when their chord passes it closer
+/// than the chord's own length.
+fn cone_wire_may_hold_apex(
+    topo: &Topology,
+    outer: remus_topology::wire::WireId,
+    cone: &remus_math::surfaces::ConicalSurface,
+) -> Result<bool, CheckError> {
+    let walk = topo.wire(outer)?.edges();
+    let apex = cone.apex();
+    let mut straight = Vec::new();
+    for oe in walk {
+        let edge = topo.edge(oe.edge())?;
+        // A boundary that reaches the apex already has it in its box, to
+        // the tolerance of the vertex there.
+        for vid in [edge.start(), edge.end()] {
+            let vertex = topo.vertex(vid)?;
+            if (vertex.point() - apex).length() <= vertex.tolerance() {
+                return Ok(false);
+            }
+        }
+        if matches!(edge.curve(), EdgeCurve::Line) {
+            straight.push(oe.edge());
+        }
+    }
+    // Every edge and vertex resolved above, so a failure here is the
+    // samples' own: nothing proves the apex outside the face.
+    let Ok((points, junctions)) = wire_polygon_curve_sampled_with_junctions(
+        topo,
+        outer,
+        CLOSED_CURVE_SAMPLES,
+        OPEN_CURVE_SAMPLES,
+        &straight,
+    ) else {
+        return Ok(true);
+    };
+    let n = points.len();
+    if n < 2 {
+        return Ok(false);
+    }
+    let (x_axis, y_axis) = (cone.x_axis(), cone.y_axis());
+    let flat = |p: Point3| {
+        let d = p - apex;
+        (d.dot(x_axis), d.dot(y_axis))
+    };
+    // The edge whose samples segment `i` (from point `i` to the next) runs
+    // along: the last edge whose samples begin at or before `i`.
+    let mut edge = 0_usize;
+    let mut turned = 0.0_f64;
+    let mut budget = CONIC_APEX_STEPS;
+    for i in 0..n {
+        while edge + 1 < junctions.len() && junctions[edge + 1] <= i {
+            edge += 1;
+        }
+        let (ax, ay) = flat(points[i]);
+        let (bx, by) = flat(points[(i + 1) % n]);
+        if (ax == 0.0 && ay == 0.0) || (bx == 0.0 && by == 0.0) {
+            return Ok(true);
+        }
+        let chord_edge = walk
+            .get(edge)
+            .filter(|oe| !straight.contains(&oe.edge()))
+            .map(|oe| topo.edge(oe.edge()))
+            .transpose()?;
+        if let Some(conic) =
+            chord_edge.and_then(|e| ConicSeenAlongAxis::new(e.curve(), apex, x_axis, y_axis))
+        {
+            match conic.turn(points[i], points[(i + 1) % n], &mut budget) {
+                Some(turn) => turned += turn,
+                None => return Ok(true),
+            }
+            continue;
+        }
+        if chord_edge.is_some() {
+            let (dx, dy) = (bx - ax, by - ay);
+            let length = dx.hypot(dy);
+            // Distance from the apex to the chord.
+            let t = if length > 0.0 {
+                (-(ax * dx + ay * dy) / (length * length)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let gap = t.mul_add(dx, ax).hypot(t.mul_add(dy, ay));
+            if gap <= length {
+                return Ok(true);
+            }
+        }
+        turned += (ax * by - ay * bx).atan2(ax * bx + ay * by);
+    }
+    Ok((turned / std::f64::consts::TAU).round() != 0.0)
+}
+
+/// Most halvings [`ConicSeenAlongAxis::turn`] makes in one wire before it
+/// stops proving and reports that the wire may hold the apex.
+const CONIC_APEX_STEPS: usize = 1 << 12;
+
+/// Deepest halving of one chord [`ConicSeenAlongAxis::turn`] makes.
+const CONIC_APEX_DEPTH: u32 = 24;
+
+/// A circle, ellipse, hyperbola or parabola edge seen along a cone's axis:
+/// its points projected onto the plane square to the axis, about the apex.
+///
+/// Its parameter `t` is that of the curve's own closed form, and the
+/// projection is linear, so the projected curve is `f(t)` with second
+/// derivative the projection of the curve's own. On a parameter interval
+/// `[a, b]`, `f` stays within `(b − a)² / 8 · max |f''|` of the chord
+/// joining `f(a)` to `f(b)` (linear interpolation's error, read through its
+/// Green's function, which holds for vectors): when the chord passes the
+/// apex farther than that, the arc lies in a convex region round the chord
+/// clear of the apex, so it turns round the apex as its chord does.
+struct ConicSeenAlongAxis<'a> {
+    curve: &'a EdgeCurve,
+    apex: Point3,
+    x: Vec3,
+    y: Vec3,
+}
+
+impl<'a> ConicSeenAlongAxis<'a> {
+    fn new(curve: &'a EdgeCurve, apex: Point3, x: Vec3, y: Vec3) -> Option<Self> {
+        matches!(
+            curve,
+            EdgeCurve::Circle(_)
+                | EdgeCurve::Ellipse(_)
+                | EdgeCurve::Hyperbola(_)
+                | EdgeCurve::Parabola(_)
+        )
+        .then_some(Self { curve, apex, x, y })
+    }
+
+    fn flat(&self, p: Point3) -> (f64, f64) {
+        let d = p - self.apex;
+        (d.dot(self.x), d.dot(self.y))
+    }
+
+    /// The length of a vector's projection.
+    fn flat_length(&self, v: Vec3) -> f64 {
+        v.dot(self.x).hypot(v.dot(self.y))
+    }
+
+    fn point(&self, t: f64) -> Option<Point3> {
+        match self.curve {
+            EdgeCurve::Circle(c) => Some(c.evaluate(t)),
+            EdgeCurve::Ellipse(e) => Some(e.evaluate(t)),
+            EdgeCurve::Hyperbola(h) => Some(h.evaluate(t)),
+            EdgeCurve::Parabola(p) => Some(p.evaluate(t)),
+            EdgeCurve::Line | EdgeCurve::NurbsCurve(_) => None,
+        }
+    }
+
+    /// The parameter of the curve's point nearest `p` in its closed form
+    /// (exact for a point on the curve).
+    fn parameter(&self, p: Point3) -> Option<f64> {
+        match self.curve {
+            EdgeCurve::Circle(c) => Some(c.project(p)),
+            EdgeCurve::Ellipse(e) => Some(e.project(p)),
+            EdgeCurve::Hyperbola(h) => Some(h.project(p)),
+            EdgeCurve::Parabola(q) => Some(q.project(p)),
+            EdgeCurve::Line | EdgeCurve::NurbsCurve(_) => None,
+        }
+    }
+
+    /// Whether the parameter is an angle, read modulo a turn.
+    const fn periodic(&self) -> bool {
+        matches!(self.curve, EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_))
+    }
+
+    /// A bound on `|f''|` over `[a, b]`, and a bound on how far the curve
+    /// lies from its centre (or vertex) there, for the rounding margin.
+    fn bounds(&self, a: f64, b: f64) -> Option<(f64, f64, Point3)> {
+        let m = a.abs().max(b.abs());
+        match self.curve {
+            // f'' = −r (cos t U + sin t V).
+            EdgeCurve::Circle(c) => Some((
+                c.radius() * (self.flat_length(c.u_axis()) + self.flat_length(c.v_axis())),
+                c.radius(),
+                c.center(),
+            )),
+            // f'' = −(a cos t U + b sin t V).
+            EdgeCurve::Ellipse(e) => Some((
+                e.semi_major().mul_add(
+                    self.flat_length(e.u_axis()),
+                    e.semi_minor() * self.flat_length(e.v_axis()),
+                ),
+                e.semi_major() + e.semi_minor(),
+                e.center(),
+            )),
+            // f'' = a cosh t U + b sinh t V, each term largest at the end
+            // of the interval farthest from zero.
+            EdgeCurve::Hyperbola(h) => {
+                let (cosh, sinh) = (m.cosh(), m.sinh());
+                Some((
+                    (h.semi_major() * cosh).mul_add(
+                        self.flat_length(h.u_axis()),
+                        h.semi_minor() * sinh * self.flat_length(h.v_axis()),
+                    ),
+                    h.semi_major().mul_add(cosh, h.semi_minor() * sinh),
+                    h.center(),
+                ))
+            }
+            // f'' = A / (2 f), A the axis direction.
+            EdgeCurve::Parabola(p) => {
+                let f = p.focal_length().abs();
+                Some((
+                    self.flat_length(p.axis_dir()) / (2.0 * f),
+                    m.mul_add(m / (4.0 * f), m),
+                    p.vertex(),
+                ))
+            }
+            EdgeCurve::Line | EdgeCurve::NurbsCurve(_) => None,
+        }
+    }
+
+    /// The angle the curve turns round the apex between its samples `from`
+    /// and `to` (a sample of the next edge, for the edge's last chord), or
+    /// `None` when that is not proven: the curve may pass the apex, or the
+    /// work allowed in `budget` ran out.
+    ///
+    /// Read as the straight step from `from` onto the curve at its
+    /// parameter, the curve to the parameter of `to`, and the straight step
+    /// off it to `to`: the steps are within rounding (or, at an edge's end,
+    /// its vertex's tolerance) of the samples. Between two samples an
+    /// angle's parameter moves the short way, as every sampled turn is cut
+    /// into more than two steps.
+    fn turn(&self, from: Point3, to: Point3, budget: &mut usize) -> Option<f64> {
+        let a = self.parameter(from)?;
+        let mut b = self.parameter(to)?;
+        if !a.is_finite() || !b.is_finite() {
+            return None;
+        }
+        if self.periodic() {
+            let tau = std::f64::consts::TAU;
+            b = a + (b - a + std::f64::consts::PI).rem_euclid(tau) - std::f64::consts::PI;
+        }
+        let (on_a, on_b) = (self.point(a)?, self.point(b)?);
+        let (_, reach, centre) = self.bounds(a, b)?;
+        let scale = reach
+            + (centre - Point3::new(0.0, 0.0, 0.0)).length()
+            + (self.apex - Point3::new(0.0, 0.0, 0.0)).length();
+        let margin = 64.0 * f64::EPSILON * scale;
+        let (fa, fb) = (self.flat(on_a), self.flat(on_b));
+        let enter = straight_turn(self.flat(from), fa, margin)?;
+        let arc = self.arc_turn((a, fa), (b, fb), margin, 0, budget)?;
+        let leave = straight_turn(fb, self.flat(to), margin)?;
+        Some(enter + arc + leave)
+    }
+
+    fn arc_turn(
+        &self,
+        (a, fa): (f64, (f64, f64)),
+        (b, fb): (f64, (f64, f64)),
+        margin: f64,
+        depth: u32,
+        budget: &mut usize,
+    ) -> Option<f64> {
+        let (curvature, _, _) = self.bounds(a, b)?;
+        let span = b - a;
+        let deviation = span * span / 8.0 * curvature;
+        if !deviation.is_finite() {
+            return None;
+        }
+        if segment_apex_gap(fa, fb) > deviation.mul_add(1.0 + 1e-12, margin) {
+            return straight_turn(fa, fb, margin);
+        }
+        if depth >= CONIC_APEX_DEPTH || *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        let mid = 0.5f64.mul_add(span, a);
+        let fm = self.flat(self.point(mid)?);
+        Some(
+            self.arc_turn((a, fa), (mid, fm), margin, depth + 1, budget)?
+                + self.arc_turn((mid, fm), (b, fb), margin, depth + 1, budget)?,
+        )
+    }
+}
+
+/// The distance from the origin to the segment from `a` to `b`.
+fn segment_apex_gap((ax, ay): (f64, f64), (bx, by): (f64, f64)) -> f64 {
+    let (dx, dy) = (bx - ax, by - ay);
+    let length2 = dx.mul_add(dx, dy * dy);
+    let t = if length2 > 0.0 {
+        (-ax.mul_add(dx, ay * dy) / length2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    t.mul_add(dx, ax).hypot(t.mul_add(dy, ay))
+}
+
+/// The angle the straight segment from `a` to `b` turns round the origin,
+/// or `None` when it passes within `margin` of it.
+fn straight_turn(a: (f64, f64), b: (f64, f64), margin: f64) -> Option<f64> {
+    if segment_apex_gap(a, b) <= margin {
+        return None;
+    }
+    let ((ax, ay), (bx, by)) = (a, b);
+    Some((ax * by - ay * bx).atan2(ax.mul_add(bx, ay * by)))
 }
 
 /// [`face_aabb`] widened to a guaranteed bound, for the classifier's ray BVH.
@@ -1485,7 +2090,24 @@ mod tests {
     }
 
     fn assert_face_aabb_matches_legacy(topo: &Topology, face: FaceId, what: &str) {
-        match (face_aabb(topo, face), legacy_face_aabb(topo, face)) {
+        assert_face_aabb_matches_legacy_with(topo, face, what, None);
+    }
+
+    /// As [`assert_face_aabb_matches_legacy`], the legacy box widened to
+    /// `apex` for a cone face holding its apex, which no edge reaches.
+    fn assert_face_aabb_matches_legacy_with(
+        topo: &Topology,
+        face: FaceId,
+        what: &str,
+        apex: Option<Point3>,
+    ) {
+        let legacy = legacy_face_aabb(topo, face).map(|mut aabb| {
+            if let Some(apex) = apex {
+                include_vertex(&mut aabb, apex);
+            }
+            aabb
+        });
+        match (face_aabb(topo, face), legacy) {
             (Ok(now), Ok(before)) => assert_eq!(
                 bits(&[now.min, now.max]),
                 bits(&[before.min, before.max]),
@@ -1675,8 +2297,261 @@ mod tests {
         }
 
         for (face, what) in &faces {
-            assert_face_aabb_matches_legacy(&topo, *face, what);
+            // The cone face bounded by one closed rim, no seam, holds the
+            // apex (at the origin) two units below its rim; every other
+            // face keeps its legacy box.
+            let apex = (what == "cone rim").then_some(origin);
+            assert_eq!(
+                cone_face_may_hold_apex(&topo, *face).ok(),
+                Some(apex.is_some()),
+                "{what}"
+            );
+            assert_face_aabb_matches_legacy_with(&topo, *face, what, apex);
         }
+    }
+
+    /// A cone face whose straight-edged outer wire winds once round the axis
+    /// holds the apex, which no edge reaches: its box reaches the apex. The
+    /// same wire as one side of the cone does not wind, and a wire with a
+    /// vertex on the apex has it in its box already: both keep the box of
+    /// their vertices.
+    #[test]
+    fn cone_face_box_holds_an_unreached_apex() {
+        use remus_math::surfaces::ConicalSurface;
+        let mut topo = Topology::new();
+        let apex = Point3::new(1.0, -2.0, 3.0);
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let cone = ConicalSurface::new(apex, z, 0.4).unwrap();
+        let rim = |t: f64| {
+            let r = 2.0 * 0.4_f64.tan();
+            Point3::new(
+                apex.x() + r * t.cos(),
+                apex.y() + r * t.sin(),
+                apex.z() + 2.0,
+            )
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let around: Vec<Point3> = (0..12)
+            .map(|k| rim(std::f64::consts::TAU * k as f64 / 12.0))
+            .collect();
+        let side = vec![rim(0.0), rim(0.5), rim(1.0)];
+        let pointed = vec![apex, rim(0.0), rim(0.5)];
+        for (points, holds) in [(around, true), (side, false), (pointed, false)] {
+            let face = polygon_face(&mut topo, &points, FaceSurface::Cone(cone.clone()));
+            assert_eq!(cone_face_may_hold_apex(&topo, face).unwrap(), holds);
+            let aabb = face_aabb(&topo, face).unwrap();
+            let base = legacy_face_aabb(&topo, face).unwrap();
+            assert_eq!(
+                aabb.min.z().to_bits(),
+                if holds { apex.z() } else { base.min.z() }.to_bits()
+            );
+            assert_eq!(bits(&[aabb.max]), bits(&[base.max]));
+            assert!(aabb.contains_point(apex) == (holds || points.contains(&apex)));
+        }
+    }
+
+    /// A cone face bounded by `curve` (trimmed to `trim`) and straight
+    /// edges from the curve's end through `corners` back to its start.
+    fn conic_and_lines_face(
+        topo: &mut Topology,
+        cone: &remus_math::surfaces::ConicalSurface,
+        curve: EdgeCurve,
+        trim: (f64, f64),
+        corners: &[Point3],
+    ) -> FaceId {
+        let ends = [
+            curve.evaluate_with_endpoints(
+                trim.0,
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(0.0, 0.0, 0.0),
+            ),
+            curve.evaluate_with_endpoints(
+                trim.1,
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(0.0, 0.0, 0.0),
+            ),
+        ];
+        let mut vertices = vec![
+            topo.add_vertex(Vertex::new(ends[0], 1e-7)),
+            topo.add_vertex(Vertex::new(ends[1], 1e-7)),
+        ];
+        vertices.extend(
+            corners
+                .iter()
+                .map(|&p| topo.add_vertex(Vertex::new(p, 1e-7))),
+        );
+        let mut first = Edge::new(vertices[0], vertices[1], curve);
+        first.set_trim(Some(trim));
+        let mut edges = vec![OrientedEdge::new(topo.add_edge(first), true)];
+        for i in 1..vertices.len() {
+            let next = vertices[(i + 1) % vertices.len()];
+            let e = topo.add_edge(Edge::new(vertices[i], next, EdgeCurve::Line));
+            edges.push(OrientedEdge::new(e, true));
+        }
+        let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+        topo.add_face(remus_topology::face::Face::new(
+            wire,
+            vec![],
+            FaceSurface::Cone(cone.clone()),
+        ))
+    }
+
+    /// Whether the sampled chords of the face's first (curved) edge pass the
+    /// apex closer than their own length: what the conic certificate
+    /// replaced, which read such a face as one that may hold the apex.
+    fn chord_passes_apex_within_its_length(
+        topo: &Topology,
+        face: FaceId,
+        cone: &remus_math::surfaces::ConicalSurface,
+    ) -> bool {
+        let wire = topo.face(face).unwrap().outer_wire();
+        let (points, junctions) = wire_polygon_curve_sampled_with_junctions(
+            topo,
+            wire,
+            CLOSED_CURVE_SAMPLES,
+            OPEN_CURVE_SAMPLES,
+            &[],
+        )
+        .unwrap();
+        let flat = |p: Point3| {
+            let d = p - cone.apex();
+            (d.dot(cone.x_axis()), d.dot(cone.y_axis()))
+        };
+        (0..junctions[1]).any(|i| {
+            let (a, b) = (flat(points[i]), flat(points[i + 1]));
+            segment_apex_gap(a, b) <= (b.0 - a.0).hypot(b.1 - a.1)
+        })
+    }
+
+    /// Conic edges passing close by the apex are followed between their
+    /// samples, not read by their chords. A frustum's side cut by a plane
+    /// parallel to the axis a small distance `d` from it (a hyperbola seen
+    /// along the axis as the line `x = d`) and a cut parallel to a ruling
+    /// near the apex (a parabola) hold no apex, though their chords pass it
+    /// closer than their lengths; closed on the apex's side they do.
+    #[test]
+    fn cone_face_conic_passing_the_apex_is_followed_between_samples() {
+        use remus_math::curves::{Ellipse3D, Hyperbola3D, Parabola3D};
+        use remus_math::surfaces::ConicalSurface;
+        let (x, y, z) = (
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let alpha = 0.4_f64;
+        let k = alpha.tan();
+        let cone = ConicalSurface::new(origin, z, alpha).unwrap();
+        let mut topo = Topology::new();
+        // The cone's radius at the top of the cut, `R`.
+        let top = 5.0;
+        let radius = k * top;
+        // The middle chords are `d sinh Δt` long, `Δt` the sampling step:
+        // they pass the apex within their length once the cut is so close
+        // that the step reaches about one.
+        for (d, chord_flags) in [(radius / 20.0, false), (radius * 1e-7, true)] {
+            // The section of `x = d`: `(d, −d sinh t, (d / k) cosh t)`.
+            let hyperbola =
+                Hyperbola3D::with_axes(Point3::new(d, 0.0, 0.0), x, z, d / k, d).unwrap();
+            let reach = (radius / d).acosh();
+            let end = |t: f64| hyperbola.evaluate(t);
+            // Closed through the top, on the side away from the apex
+            // (`x > d`), and through the bottom, on the apex's side.
+            for (corners, holds) in [
+                (
+                    vec![end(reach) + x * radius, end(-reach) + x * radius],
+                    false,
+                ),
+                (
+                    vec![
+                        end(reach) - x * (2.0 * radius),
+                        end(-reach) - x * (2.0 * radius),
+                    ],
+                    true,
+                ),
+            ] {
+                let face = conic_and_lines_face(
+                    &mut topo,
+                    &cone,
+                    EdgeCurve::Hyperbola(hyperbola.clone()),
+                    (-reach, reach),
+                    &corners,
+                );
+                assert_eq!(
+                    chord_passes_apex_within_its_length(&topo, face, &cone),
+                    chord_flags,
+                    "d {d}"
+                );
+                assert_eq!(
+                    cone_face_may_hold_apex(&topo, face).unwrap(),
+                    holds,
+                    "hyperbola at d {d}, closed on the {} side",
+                    if holds { "apex's" } else { "far" }
+                );
+                if holds {
+                    assert!(face_aabb(&topo, face).unwrap().contains_point(origin));
+                }
+            }
+        }
+        // A plane parallel to the ruling `(sin a, 0, cos a)` through the
+        // cone's point `vz (−tan a, 0, 1)`: the parabola with vertex there,
+        // opening along the ruling, focal length `sin² a · vz / cos a`.
+        let (sin_a, cos_a) = alpha.sin_cos();
+        for vz in [0.05, 0.01] {
+            let vertex = Point3::new(-k * vz, 0.0, vz);
+            let focal = sin_a * sin_a * vz / cos_a;
+            let parabola =
+                Parabola3D::with_axes(vertex, Vec3::new(sin_a, 0.0, cos_a), y, focal).unwrap();
+            let reach = 2.0;
+            let (lo, hi) = (parabola.evaluate(-reach), parabola.evaluate(reach));
+            // Round the vertex's far side: the apex lies inside the
+            // parabola's bend, off the face.
+            let behind = vertex - x * 1.0;
+            let face = conic_and_lines_face(
+                &mut topo,
+                &cone,
+                EdgeCurve::Parabola(parabola.clone()),
+                (-reach, reach),
+                &[
+                    Point3::new(behind.x(), hi.y(), hi.z()),
+                    Point3::new(behind.x(), lo.y(), lo.z()),
+                ],
+            );
+            assert!(
+                chord_passes_apex_within_its_length(&topo, face, &cone),
+                "vz {vz}"
+            );
+            assert!(!cone_face_may_hold_apex(&topo, face).unwrap(), "vz {vz}");
+            // Closed straight across the bend, the face holds it.
+            let face = conic_and_lines_face(
+                &mut topo,
+                &cone,
+                EdgeCurve::Parabola(parabola),
+                (-reach, reach),
+                &[],
+            );
+            assert!(cone_face_may_hold_apex(&topo, face).unwrap(), "vz {vz}");
+        }
+        // An oblique section round the apex, one closed ellipse: a cap.
+        let ellipse = Ellipse3D::new(
+            Point3::new(0.3, 0.0, 2.0),
+            Vec3::new(0.2, 0.0, 1.0),
+            1.2,
+            0.9,
+        )
+        .unwrap();
+        let seam = topo.add_vertex(Vertex::new(ellipse.evaluate(0.0), 1e-7));
+        let mut rim = Edge::new(seam, seam, EdgeCurve::Ellipse(ellipse));
+        rim.set_trim(Some((0.0, std::f64::consts::TAU)));
+        let rim = topo.add_edge(rim);
+        let wire = topo.add_wire(Wire::new(vec![OrientedEdge::new(rim, true)], true).unwrap());
+        let cap = topo.add_face(remus_topology::face::Face::new(
+            wire,
+            vec![],
+            FaceSurface::Cone(cone),
+        ));
+        assert!(cone_face_may_hold_apex(&topo, cap).unwrap());
+        assert!(face_aabb(&topo, cap).unwrap().contains_point(origin));
     }
 
     /// Lines mixed with every curved kind, at every wire position: the curve

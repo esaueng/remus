@@ -1341,7 +1341,7 @@ pub fn exact_boolean_outcome(
         Err(e) => {
             let reason = e.to_string();
             let variant = match e {
-                remus_operations::OperationsError::ExactOnlyUnattainable => "ExactOnlyUnattainable",
+                remus_operations::OperationsError::ExactOnlyUnattainable { .. } => "ExactOnlyUnattainable",
                 remus_operations::OperationsError::InvalidInput { .. } => "InvalidInput",
                 remus_operations::OperationsError::NonManifoldResult => "NonManifoldResult",
                 remus_operations::OperationsError::EmptyResult { .. } => "EmptyResult",
@@ -1384,6 +1384,7 @@ pub fn exact_boolean_outcome(
                 remus_operations::OperationsError::ResizeBlend(_) => "ResizeBlend",
                 remus_operations::OperationsError::BlendCluster(_) => "BlendCluster",
                 remus_operations::OperationsError::DeleteFaces(_) => "DeleteFaces",
+                remus_operations::OperationsError::FeatureEdit(_) => "FeatureEdit",
                 remus_operations::OperationsError::ChamferTangentChainRequired { .. } => {
                     "ChamferTangentChainRequired"
                 }

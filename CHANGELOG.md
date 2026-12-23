@@ -8,6 +8,70 @@ repository. The
 
 ## Unreleased
 
+* **One corner on the axis for partial revolves, on request.** A revolve of
+  less than a full turn whose profile meets the axis gives every ring of the
+  sweep its own copy of a corner on the axis, joined by arcs of no length.
+  `revolve_with_options` with `AxisCorners::Shared` (WASM and batch:
+  `revolveWithOptions` with `{"axisCorners": "shared"}`) keeps each such
+  corner one vertex and each edge along the axis one edge. The solid is the
+  same and cuts and fuses more reliably, but its faces, edges and vertices
+  differ, so every existing entry point keeps the old layout. An
+  application that finds faces again by their vertices asks for the new one
+  on new features only.
+
+  In the new layout a conical wall whose profile edge starts on the axis
+  faces out. The old layout can still leave it turned inside out, as every
+  release has. Such a body measures wrong: its mass by up to a third, and its
+  volume by many times if it lies far from the origin for its size. Turning
+  the wall reorders its vertices, which saved references depend on.
+
+  In both layouts the boolean engine reads the wedge a pointed cone sector
+  leaves out from the turns of its rim's edges, no longer from samples along
+  them. The wedge between the two sides of any other cone wall, a frustum's
+  too, comes from those sides. A tool in a wedge narrower than a quarter of
+  the longest rim arc could come back whole from an intersection, and some
+  tools in the wall were refused or cut wrongly.
+
+* **Spherical pockets.** A tilted cut can leave a complete circular hole
+  inside a spherical face bounded by two arcs. Area, volume and mass
+  properties now include the inner rim when its entire cap is strictly
+  inside both sides. A narrow opening could previously disappear from
+  the numerical integration, or the volume query could refuse the solid.
+  Before accepting that new volume, the kernel also checks that every
+  edge of each shell is matched, and checks the shell's boundary and
+  integral. A failed check leaves the volume unsupported.
+  When a cut meets three sides at a corner, the kernel measures the
+  spherical triangle directly. If a sphere seam divides it, the same
+  rule handles a four-arc patch after checking the opposite sides
+  stay apart.
+
+* **Behavior change for boundary normals (`solid_boundary_normals`,
+  `nearest_boundary_curvatures`).** A point within the linear tolerance
+  (1e-7) of a sharp edge, or within the edge's tolerance where that is
+  larger, now reads as a crease (`None`). Earlier versions read a
+  crease only where the two faces' nearest points coincided to arithmetic
+  rounding, so a point a few units in the last place off a corner (as a
+  caller sampling its own copy of the profile lands) read as whichever face
+  was nearer, and a point equally near both faces of the edge refused the
+  whole batch. The band is a length and reads alike wherever the part lies;
+  along an edge it is the edge's effective tolerance (RFC 0004: its own
+  stored tolerance, or for an edge that stores none, its larger vertex
+  tolerance, as sewing records closed gaps).
+  Points farther than it from every sharp edge keep their face's normal,
+  and an edge between tangent faces is never a crease. A point in the band
+  of a sharp edge whose distance cannot be bounded either way refuses with
+  a `crease band` error rather than guess.
+
+* **Behavior change for sequential fillets (#2831).** When a new fillet's
+  tangent chain runs over the end of an earlier, smaller round onto another
+  edge, that edge now takes the new fillet's radius. A box rounded along
+  its top front edge and then along the top right edge at a larger radius
+  rounds the front-right upright at the larger radius, as it already did
+  when the earlier round was built in (an extruded rounded outline).
+  Earlier versions rebuilt such an edge at the earlier round's radius, so
+  the same body rounded differently depending on how its first round was
+  made. The earlier round itself keeps its radius.
+
 * **Placing solids without matrices.** New `rotate` and `translate` batch
   ops (direct: `rotateSolid`, `translateSolid`; Rust: `Model::rotate`,
   `Model::translate`) build the placement matrix in the kernel, so a
@@ -17,6 +81,26 @@ repository. The
   `transform` refusal now ends with a hint naming `rotate`, also in
   `details.hint`. [Using Remus from an AI agent](docs/ai-agents.md) lists
   the operations and rules to give a model.
+
+* **Boolean results on smooth lofts and split planes.** A box cutting a
+  circular loft could leave a straight chord across its side. A cut could
+  also split the box face and silently leave the whole box intact. The
+  exact path now checks trims on periodic spline walls and looks for
+  retained tool material when a cut adds faces that appear to reuse the
+  blank's surfaces. The check follows the size of the overlap, even
+  for a small tool on a large blank. It checks separate tool components
+  against the whole result, so a remote bore cannot hide a missed cut.
+  A ring tool is checked along its whole tube. The cut refuses a result
+  whose own faces pass through the tube with material beside them, even
+  when other arcs of the ring were removed or other features disappear.
+  Shallow cuts
+  also check the part of the tube just inside a stock plane, even if
+  some faces from the ring survive. An approximate
+  ring cut must also pass solid validation after the final winding
+  correction. Sampling can miss defects between probes. The operation refuses
+  an exact result when a plane loses a spline section and assembly
+  discards an open shell fragment. The selected fallback policy still
+  applies.
 
 * **Box and sphere cuts (#2305).** When a sphere cuts through the sides
   of a box just below its top, the exact cut now keeps the four small
@@ -29,6 +113,41 @@ repository. The
   after a boss resize updates the trims of stretched lines on stationary
   faces, including when the move reaches a rounded cap. Both edits could
   previously fail validation during history replay.
+
+* Native intersections now recognize an empty result when a planar solid
+  supports a complete pointed cone along a generator. A rotated pair could
+  previously fail shell assembly. The check uses the apex, the entire base
+  disk and all vertices of the planar solid, subject to the existing
+  rounding limits. Region and history calls report `EmptyResult` for this
+  contact without recording an operation. Several faces can be parallel
+  to generators of the same cone. The check continues past faces that
+  do not support it. When a whole generator could lie within the contact
+  margin of a world-aligned box face, the box test alone now requires
+  a strict gap. Another coordinate plane can independently establish
+  support at the rim or apex. Comparing the rim with the plane accounts
+  for rounding when storing the centre along the plane normal. A composed
+  placement can also round the apex and face to adjacent coordinates.
+  The check requires the disk to confirm that reading. An intentional
+  one-step offset that produces the same stored geometry also reads as
+  contact. At a corner on the supporting plane, errors within that plane
+  do not count as motion along its normal. A sideways translation can
+  no longer hide a locally resolved penetration in that band after an
+  empty face selection. A triangulated planar side can also establish
+  contact when its triangles are exactly coplanar and all independent
+  corner intersections are bounded. A closed polygonal shell with a
+  level cap at each vertex can establish support even with sloping
+  side facets or a step away from the contact. A shallow ridge or
+  step that prevents convex classification no longer restores the box
+  contact margin. A slightly tilted step can also establish support
+  when its complete boundary clears the cone within local rounding
+  and the general carrier check agrees. At a level face, an inward
+  offset within the existing arithmetic allowance (eight times machine
+  epsilon times the slant length at the tip) can read as contact.
+  If the centre has coarser spacing than the plane and the disk
+  falls below an already lowered apex,
+  nominal contact can still be refused.
+  The exact engine may still refuse to build a thin wedge or to certify
+  contact when placement prevents the cone from being classified.
 
 * **Exact sweeps (#2033).** `volume()` now reads a disc or tube swept
   round a whole circle, and a hollow section swept round an arc, at its

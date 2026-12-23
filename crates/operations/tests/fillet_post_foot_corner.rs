@@ -604,6 +604,28 @@ fn square_post_two_adjacent_foot_edges() {
         );
         assert_band_probes(&part, result, (25.0, 15.0), (35.0, 15.0), (0.0, -1.0), r);
         assert_band_probes(&part, result, (35.0, 15.0), (35.0, 25.0), (1.0, 0.0), r);
+        // Over the two straight runs the bands replace two strips each.
+        // At the corner a quarter horn torus replaces a quarter disk on
+        // the plate. Each flush end adds one planar spandrel.
+        let area = |s| {
+            remus_operations::measure::solid_area_with_ruled_walls(&part.topo, s, 1e-4).unwrap()
+        };
+        let runs = 20.0 * r * (PI / 2.0 - 2.0);
+        let corner = (PI / 2.0 * (PI / 2.0 - 1.0) - PI / 4.0) * r * r;
+        let ends = 2.0 * (1.0 - PI / 4.0) * r * r;
+        let change = area(result) - area(part.body);
+        assert!((change - runs - corner - ends).abs() < 1e-8, "{what}");
+
+        // Halfway up, the fill reaches (1 - √3/2)r radially. At 0.11r
+        // along both axes a mitre would still be solid, the sweep is air.
+        let probe = |d| Point3::new(35.0 + d * r, 15.0 - d * r, PLATE[2] + 0.5 * r);
+        for (d, expected) in [
+            (0.07, PointClassification::Inside),
+            (0.11, PointClassification::Outside),
+        ] {
+            assert_eq!(classify(&part, result, probe(d)), expected, "{what}");
+            assert_eq!(classify_robust(&part, result, probe(d)), expected, "{what}");
+        }
         // Beyond each run-out end the plate stays sharp: no material is added
         // in front of the unselected walls.
         for p in [Point3::new(24.7, 20.0, 5.3), Point3::new(30.0, 25.3, 5.3)] {

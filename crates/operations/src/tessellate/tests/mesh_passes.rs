@@ -28,6 +28,9 @@ use super::super::{
 
 thread_local! {
     static REFERENCE: Cell<bool> = const { Cell::new(false) };
+    // Compare snap searches in isolation, keeping today's weld and dedupe
+    // passes on both sides even for meshes at the snap tolerance.
+    pub(in crate::tessellate) static FULL_SNAP: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether this thread's pipeline runs the reference passes.
@@ -558,6 +561,44 @@ fn pipeline_matches_reference_passes_bit_for_bit() {
                 &(plain, Vec::new()),
                 &(plain_reference, Vec::new()),
                 &format!("{context} ungrouped"),
+            );
+        }
+    }
+}
+
+#[test]
+fn sphere_snap_matches_full_neighborhood_bit_for_bit() {
+    use crate::primitives::make_sphere;
+    use crate::transform::transform_solid;
+    use remus_math::chord::DEFAULT_ANGULAR_TOL;
+
+    for (radius, segments, placement) in [
+        (10.0, 32, Mat4::identity()),
+        // Grid spacing near the snap tolerance exercises neighboring cells.
+        (
+            2.0e-5,
+            11,
+            Mat4::rotation_x(1.29) * Mat4::rotation_y(-0.787),
+        ),
+        (0.03125, 13, Mat4::translation(-5.2, 17.03, -83.0)),
+        (
+            385.75,
+            47,
+            Mat4::translation(11_300.0, -827_100.0, 14.01) * Mat4::rotation_y(0.314),
+        ),
+    ] {
+        let mut topo = Topology::new();
+        let solid = make_sphere(&mut topo, radius, segments).unwrap();
+        transform_solid(&mut topo, solid, &placement).unwrap();
+        for deflection in [radius * 0.01, radius * 0.001] {
+            let mesh = || grouped(&topo, solid, deflection, DEFAULT_ANGULAR_TOL);
+            FULL_SNAP.set(true);
+            let reference = mesh();
+            FULL_SNAP.set(false);
+            assert_bit_identical(
+                &mesh(),
+                &reference,
+                &format!("sphere r={radius} d={deflection}"),
             );
         }
     }

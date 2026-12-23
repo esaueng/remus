@@ -14,6 +14,7 @@
 //! on a result edge. A continuation onto other faces (a previous round,
 //! #1517) is left to its engine.
 
+use remus_math::compact_sort::CollectBTreeSet;
 use std::collections::BTreeSet;
 
 use remus_math::tolerance::Tolerance;
@@ -103,14 +104,17 @@ impl RidgeContinuations {
                 _ => None,
             }
         };
-        let selected: BTreeSet<EdgeId> = edges.iter().copied().collect();
+        let selected: BTreeSet<EdgeId> = edges.iter().copied().collect_btree_set();
         let mut seen = BTreeSet::new();
         for chain in chains {
-            let ridges: BTreeSet<[FaceId; 2]> = chain
-                .iter()
-                .filter(|edge| selected.contains(edge))
-                .filter_map(|&edge| pair(edge))
-                .collect();
+            // Extend in place to avoid a separate bulk sort for pairs of handles.
+            let mut ridges = BTreeSet::new();
+            ridges.extend(
+                chain
+                    .iter()
+                    .filter(|edge| selected.contains(edge))
+                    .filter_map(|&edge| pair(edge)),
+            );
             for &edge in &chain {
                 if selected.contains(&edge) || !seen.insert(edge) {
                     continue;

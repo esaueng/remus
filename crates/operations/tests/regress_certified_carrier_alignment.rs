@@ -96,7 +96,7 @@ fn assert_refusals_preserve_inputs(mut topo: Topology, a: SolidId, b: SolidId) {
                 _ => unreachable!(),
             };
             assert!(
-                matches!(result, Err(OperationsError::ExactOnlyUnattainable)),
+                matches!(result, Err(OperationsError::ExactOnlyUnattainable { .. })),
                 "{entry_point} {op:?}: {result:?}"
             );
             assert_eq!(format!("{topo:?}"), before, "{entry_point} {op:?}");

@@ -56,7 +56,7 @@ fn op_to_u32(op: OpId) -> Result<u32, StructuredWasmError> {
 }
 
 fn entity_json(key: remus_topology::journal::EntityKey) -> serde_json::Value {
-    serde_json::json!({
+    crate::json_out::json_object!({
         "kind": key.kind.as_str(),
         "handle": u32::try_from(key.index).unwrap_or(u32::MAX),
     })
@@ -73,7 +73,7 @@ fn provenance_str(provenance: Provenance) -> &'static str {
 #[allow(clippy::redundant_pub_crate)]
 pub(crate) fn resolution_json(resolution: &Resolution) -> serde_json::Value {
     match resolution {
-        Resolution::Bound { entity, provenance } => serde_json::json!({
+        Resolution::Bound { entity, provenance } => crate::json_out::json_object!({
             "status": "bound",
             "entities": [entity_json(*entity)],
             "provenance": provenance_str(*provenance),
@@ -81,34 +81,34 @@ pub(crate) fn resolution_json(resolution: &Resolution) -> serde_json::Value {
         Resolution::BoundMany {
             entities,
             provenance,
-        } => serde_json::json!({
+        } => crate::json_out::json_object!({
             "status": "boundMany",
             "entities": entities.iter().map(|&e| entity_json(e)).collect::<Vec<_>>(),
             "provenance": provenance_str(*provenance),
         }),
-        Resolution::Ambiguous { candidates, reason } => serde_json::json!({
+        Resolution::Ambiguous { candidates, reason } => crate::json_out::json_object!({
             "status": "ambiguous",
             "candidates": candidates.iter().map(|&e| entity_json(e)).collect::<Vec<_>>(),
             "reason": reason,
         }),
-        Resolution::Dangling { deleted_at } => serde_json::json!({
+        Resolution::Dangling { deleted_at } => crate::json_out::json_object!({
             "status": "dangling",
             "deletedAt": deleted_at.value(),
         }),
-        Resolution::UnresolvedAcrossOperation { op, kind } => serde_json::json!({
+        Resolution::UnresolvedAcrossOperation { op, kind } => crate::json_out::json_object!({
             "status": "unresolvedAcrossOperation",
             "op": op.value(),
             "operationKind": kind,
         }),
-        Resolution::UnknownOperation { op } => serde_json::json!({
+        Resolution::UnknownOperation { op } => crate::json_out::json_object!({
             "status": "unknownOperation",
             "op": op.value(),
         }),
-        Resolution::NoMatch { reason } => serde_json::json!({
+        Resolution::NoMatch { reason } => crate::json_out::json_object!({
             "status": "noMatch",
             "reason": reason,
         }),
-        Resolution::Stale { reason } => serde_json::json!({
+        Resolution::Stale { reason } => crate::json_out::json_object!({
             "status": "stale",
             "reason": reason,
         }),
@@ -116,7 +116,7 @@ pub(crate) fn resolution_json(resolution: &Resolution) -> serde_json::Value {
 }
 
 fn propagation_json(report: JournalAttributePropagation) -> serde_json::Value {
-    serde_json::json!({
+    crate::json_out::json_object!({
         "carried": report.carried,
         "unresolvedOutputs": report.unresolved_outputs,
         "mergeConflicts": report.merge_conflicts,
@@ -131,11 +131,11 @@ impl RemusKernel {
         a: u32,
         b: u32,
     ) -> Result<serde_json::Value, StructuredWasmError> {
-        let a_id = self.resolve_solid(a).map_err(StructuredWasmError::from)?;
-        let b_id = self.resolve_solid(b).map_err(StructuredWasmError::from)?;
+        let a_id = self.resolve_solid_structured(a)?;
+        let b_id = self.resolve_solid_structured(b)?;
         let result = journal_ops::boolean_journaled(self.topo_mut(), op, a_id, b_id)
             .map_err(StructuredWasmError::from)?;
-        Ok(serde_json::json!({
+        Ok(crate::json_out::json_object!({
             "solid": crate::handles::solid_id_to_u32(result.solid),
             "op": op_to_u32(result.op)?,
         }))
@@ -146,9 +146,7 @@ impl RemusKernel {
         kind: &str,
         solid: u32,
     ) -> Result<serde_json::Value, StructuredWasmError> {
-        let solid_id = self
-            .resolve_solid(solid)
-            .map_err(StructuredWasmError::from)?;
+        let solid_id = self.resolve_solid_structured(solid)?;
         let topo = self.topo_mut();
         // Recorded after the operation ran: any preceding unjournaled
         // mutations surface as a global barrier first — both sever, so
@@ -157,7 +155,7 @@ impl RemusKernel {
         let pending = topo.journal_begin(kind);
         let op = journal_ops::record_barrier_over_solid(topo, pending, solid_id)
             .map_err(StructuredWasmError::from)?;
-        Ok(serde_json::json!({ "op": op_to_u32(op)? }))
+        Ok(crate::json_out::json_object!({ "op": op_to_u32(op)? }))
     }
 
     fn propagate_attributes_json(
@@ -191,7 +189,7 @@ impl RemusKernel {
         face: u32,
         name: Option<&str>,
     ) -> Result<serde_json::Value, StructuredWasmError> {
-        let face_id = self.resolve_face(face).map_err(StructuredWasmError::from)?;
+        let face_id = self.resolve_face_structured(face)?;
         let mut attributes = self
             .topo()
             .attributes()
@@ -202,11 +200,11 @@ impl RemusKernel {
         self.topo_mut()
             .set_face_attributes(face_id, attributes)
             .map_err(StructuredWasmError::from)?;
-        Ok(serde_json::json!(true))
+        Ok(serde_json::Value::from(true))
     }
 
     fn get_face_name_json(&self, face: u32) -> Result<serde_json::Value, StructuredWasmError> {
-        let face_id = self.resolve_face(face).map_err(StructuredWasmError::from)?;
+        let face_id = self.resolve_face_structured(face)?;
         let name = self
             .topo()
             .attributes()
@@ -226,7 +224,7 @@ impl RemusKernel {
         let text = String::from_utf8(bytes).map_err(|_| {
             StructuredWasmError::invalid_argument("reference encoding was not UTF-8", None)
         })?;
-        Ok(serde_json::json!({ "ref": text }))
+        Ok(crate::json_out::json_object!({ "ref": text }))
     }
 
     fn capture_signature_ref_json(
@@ -238,21 +236,15 @@ impl RemusKernel {
         use remus_topology::naming::EntitySignature;
         let signature = match parse_entity_kind(kind)? {
             EntityKind::Face => {
-                let id = self
-                    .resolve_face(handle)
-                    .map_err(StructuredWasmError::from)?;
+                let id = self.resolve_face_structured(handle)?;
                 EntitySignature::capture_face(self.topo(), id, quantum)
             }
             EntityKind::Edge => {
-                let id = self
-                    .resolve_edge(handle)
-                    .map_err(StructuredWasmError::from)?;
+                let id = self.resolve_edge_structured(handle)?;
                 EntitySignature::capture_edge(self.topo(), id, quantum)
             }
             EntityKind::Vertex => {
-                let id = self
-                    .resolve_vertex(handle)
-                    .map_err(StructuredWasmError::from)?;
+                let id = self.resolve_vertex_structured(handle)?;
                 EntitySignature::capture_vertex(self.topo(), id, quantum)
             }
         }
@@ -295,7 +287,7 @@ impl RemusKernel {
         let entries: Vec<serde_json::Value> = bound
             .into_iter()
             .map(|(key, attributes)| {
-                serde_json::json!({
+                crate::json_out::json_object!({
                     "kind": key.kind.as_str(),
                     "handle": u32::try_from(key.index).unwrap_or(u32::MAX),
                     "name": attributes.and_then(|a| a.name.clone()),

@@ -1198,7 +1198,7 @@ fn a_cut_that_reaches_a_torus_cavity_opens_it_or_refuses() {
         let ringed = frame.ringed(&mut topo);
         let pocket = frame.boxed(&mut topo, [40.0, 62.0, 20.0], [30.0, -10.0, 8.0]);
         match boolean(&mut topo, BooleanOp::Cut, ringed, pocket) {
-            Err(OperationsError::ExactOnlyUnattainable) => {}
+            Err(OperationsError::ExactOnlyUnattainable { .. }) => {}
             Err(other) => panic!(
                 "{}: expected an exact-only refusal, got {other}",
                 frame.label("ringed − quarter pocket")
@@ -1227,7 +1227,7 @@ fn opened_or_refused(
 ) -> Option<SolidId> {
     match result {
         Ok(solid) => Some(solid),
-        Err(OperationsError::ExactOnlyUnattainable) if frame.name == "rotated" => None,
+        Err(OperationsError::ExactOnlyUnattainable { .. }) if frame.name == "rotated" => None,
         Err(e) => panic!("{}: {e}", frame.label(what)),
     }
 }

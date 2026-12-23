@@ -533,12 +533,21 @@ fn split_noseam_by_arrangement(
         | FaceSurface::Cone(_)
         | FaceSurface::Torus(_) => tol * tol,
     };
+    // A single section arc and an equator arc can bound a real lens.
+    // Their endpoints alone look just like an out-and-back. On the native
+    // hemisphere the circular integral below distinguishes them exactly
+    // up to the same projected-area threshold as every other cell.
+    let circular_partition = closed_sections.is_empty()
+        && is_sphere_equator_partition(surface, boundary_edges, tol)
+        && open_sections
+            .iter()
+            .all(|e| matches!(e.curve_3d, EdgeCurve::Circle(_)));
     let bounded: Vec<(usize, Vec<OrientedPCurveEdge>)> = loops
         .into_iter()
         .enumerate()
         .filter(|(_, region)| {
-            region.len() >= 3
-                && !loop_is_sliver(region)
+            ((region.len() >= 3 && !loop_is_sliver(region))
+                || (circular_partition && region.len() == 2))
                 && sphere_loop_projected_area(region, parent_normal)
                     .is_some_and(|area| area < -area_tol)
         })
@@ -562,12 +571,18 @@ fn split_noseam_by_arrangement(
     let region_holes: Vec<Vec<OrientedPCurveEdge>> =
         hole_loops.iter().map(|hole| reverse_loop(hole)).collect();
     let collar_interior = patch_interior_point(surface, &hole_loops, open_sections);
+    let has_lens = bounded.iter().any(|(_, region)| region.len() == 2);
     let mut result = Vec::with_capacity(bounded.len() + hole_loops.len());
     for (index, region) in bounded {
         let is_collar = Some(index) == collar_idx;
         result.push(SplitSubFace {
             surface: surface.clone(),
-            precomputed_interior: if is_collar
+            precomputed_interior: if has_lens {
+                let Some(point) = circular_cell_point(surface, &region, &soup, tol) else {
+                    return Ok(unsplit());
+                };
+                Some(point)
+            } else if is_collar
                 && (!region_holes.is_empty()
                     || !region
                         .iter()
@@ -608,6 +623,42 @@ fn split_noseam_by_arrangement(
     }
 
     Ok(result)
+}
+
+/// The tracer walks bounded cells clockwise in the hemisphere chart. The
+/// right side of an increasing arc is toward the negative circle normal.
+/// Step at most half the clearance to any other cutting plane. Projection
+/// back to the sphere can move the sample by at most another step. A chord
+/// approximation instead can jump a band thinner than the chord sagitta.
+fn circular_cell_point(
+    surface: &FaceSurface,
+    cell: &[OrientedPCurveEdge],
+    arcs: &[OrientedPCurveEdge],
+    tol: f64,
+) -> Option<Point3> {
+    let FaceSurface::Sphere(sphere) = surface else {
+        return None;
+    };
+    cell.iter().find_map(|edge| {
+        let EdgeCurve::Circle(c) = &edge.curve_3d else {
+            return None;
+        };
+        let (a, b) = edge.traversal_domain();
+        let middle = c.evaluate(f64::midpoint(a, b));
+        let mut room = sphere.radius();
+        for other in arcs {
+            let EdgeCurve::Circle(d) = &other.curve_3d else {
+                return None;
+            };
+            if (c.center(), c.normal()) != (d.center(), d.normal()) {
+                room = room.min((middle - d.center()).dot(d.normal()).abs());
+            }
+        }
+        let inward = c.u_axis().cross(c.v_axis()) * (a - b).signum();
+        let offset = middle - sphere.center() + inward * (0.5 * room);
+        let point = sphere.center() + offset.normalize().ok()? * sphere.radius();
+        (room > 2.0 * tol && (point - c.center()).dot(inward) > tol).then_some(point)
+    })
 }
 
 /// Reconstruct a sphere face's seam (boundary) as its exact circle and split it
@@ -760,6 +811,40 @@ fn sphere_boundary_normal(edges: &[OrientedPCurveEdge]) -> Option<remus_math::ve
         );
     }
     normal.normalize().ok()
+}
+
+/// A reversed cavity wall can retain only an arc of its equator.
+/// Its traversal gives the oriented hemisphere normal even when the
+/// opening leaves too few vertices for a polygon normal. Use this chart
+/// only for a section lying strictly inside that hemisphere.
+fn cavity_chart_normal(
+    surface: &FaceSurface,
+    edges: &[OrientedPCurveEdge],
+    section: &EdgeCurve,
+    tol: f64,
+) -> Option<remus_math::vec::Vec3> {
+    let (FaceSurface::Sphere(sphere), EdgeCurve::Circle(circle)) = (surface, section) else {
+        return None;
+    };
+    let mut axis = None;
+    for edge in edges {
+        let EdgeCurve::Circle(c) = &edge.curve_3d else {
+            return None;
+        };
+        if (c.center() - sphere.center()).length() <= tol
+            && (c.radius() - sphere.radius()).abs() <= tol
+        {
+            if axis.is_some() {
+                return None;
+            }
+            let (a, b) = edge.traversal_domain();
+            axis = Some(c.u_axis().cross(c.v_axis()) * (b - a).signum());
+        }
+    }
+    let n = axis?;
+    ((circle.center() - sphere.center()).dot(n)
+        > circle.radius() * circle.normal().cross(n).length() + tol)
+        .then_some(n)
 }
 
 /// Twice the signed area of a loop after orthographic projection onto `normal`.
@@ -2281,7 +2366,6 @@ pub(super) fn split_converted_wall_into_bands(
         }
         Some(rings)
     })();
-    let ring_scan = ring_scan;
     let Some(rings) = ring_scan else {
         if std::env::var("BK_WALLBAND").is_ok() {
             match &ring_decline {
@@ -4077,6 +4161,23 @@ pub(super) fn split_face_with_internal_loops(
         loops.iter().map(Vec::len).collect::<Vec<_>>()
     );
 
+    // This emitter gives each loop a disc. A loop winding either
+    // period of a ring torus cannot bound one, even if another section
+    // on the same face really is a disc. In particular two winding rims
+    // and a separate pocket bypass the two-rim band splitter. Decline
+    // that partition so a disjoint input can be cut by component.
+    if let FaceSurface::Torus(torus) = surface
+        && torus.major_radius() > torus.minor_radius()
+        && loops.iter().any(|edges| {
+            let trims = edges.iter().map(|e| (&e.curve_3d, e.traversal_domain()));
+            crate::pave_filler::phase_ff::torus_section_winding(torus, trims) != Some((0, 0))
+        })
+    {
+        return Err(AlgoError::ClassificationFailed(
+            "unresolved torus disc winding".into(),
+        ));
+    }
+
     // Deepened-opening union: a later cut's internal loop can OVERLAP an
     // existing inner wire (the cutter re-opens an area an earlier cut already
     // opened, offset slightly — the snapClip slot stack's 0.01 ledge margins).
@@ -4215,7 +4316,28 @@ pub(super) fn split_face_with_internal_loops(
         // Compute signed area in UV. For single-edge closed curves
         // (circles), sample points along the pcurve since start_uv ~= end_uv
         // gives zero area with just the endpoints.
-        let signed_area = if loop_edges.len() == 1 {
+        let signed_area = if let [edge] = loop_edges.as_slice()
+            && matches!(edge.curve_3d, EdgeCurve::Circle(_))
+            && original_inner_wires.is_empty()
+            && let Some(normal) = (if is_sphere_equator_partition(surface, boundary_edges, tol_3d) {
+                sphere_boundary_normal(boundary_edges)
+            } else if reversed {
+                cavity_chart_normal(surface, boundary_edges, &edge.curve_3d, tol_3d)
+            } else {
+                None
+            })
+            && let Some(area) = sphere_loop_projected_area(loop_edges, normal)
+            && area.abs() > tol_3d * tol_3d
+        {
+            // Longitude folds at a pole, so the UV area cannot orient a
+            // complete circle through one. Read the loop in the hemisphere's
+            // orthographic chart instead, as the collar arrangement does: a
+            // negative area is reversed below, so the disc winds like the
+            // face's own stored boundary. That boundary carries the parent's
+            // sense whether or not the face is flagged reversed, and the hole
+            // built from the disc's reverse opposes it across the shared rim.
+            area
+        } else if loop_edges.len() == 1 {
             // For single-edge closed curves (circles), sample UV points
             // along the 3D curve and project to UV. The pcurve evaluation
             // gives proper UV coordinates for the full circle.
@@ -4306,6 +4428,18 @@ pub(super) fn split_face_with_internal_loops(
                 .or_else(|| sphere_closed_loop_interior(surface, loop_edges))
                 .or_else(|| torus_closed_loop_interior(surface, loop_edges))
                 .unwrap_or(centroid);
+            // On a plane the centroid of a loop that is not convex (a section
+            // rectangle notched by a dimple's circular arc) can lie outside
+            // it, in the notch, and the disc would be classified from the
+            // material beside it. Keep the centroid when it lies inside the
+            // loop; otherwise take an interior point of the loop's polygon.
+            let centroid = if let (FaceSurface::Plane { normal, .. }, None) =
+                (surface, &nested_interior_by_loop[li])
+            {
+                super::sampling::plane_loop_interior(*normal, wire_pts, loop_edges, centroid)
+            } else {
+                centroid
+            };
             // Offset along the face normal by a small amount to ensure
             // the point is clearly inside the opposing solid (not on the
             // coplanar boundary). Use the surface normal direction.
@@ -6553,6 +6687,112 @@ mod tests {
             source_edge_idx: None,
             pave_block_id: None,
             source_topo_edge: None,
+        }
+    }
+
+    /// A slab tilted so each face meets the north hemisphere in one minor
+    /// arc cuts it into a cap lens, a band and the rest. The band is thinner
+    /// than the sagitta of chords sampling its arcs, so a sample read inside
+    /// those chords can land in the cap. Each cell's sample must lie on the
+    /// sides of the exact section planes that bound it.
+    #[test]
+    fn circular_cells_beside_a_thin_band_are_sampled_inside_their_own_cell() {
+        use remus_math::surfaces::SphericalSurface;
+
+        let arc = |circle: &Circle3D, from: Point3, to: Point3, keep: &dyn Fn(Point3) -> bool| {
+            let start = circle.project(from);
+            let end = start + (circle.project(to) - start).rem_euclid(TAU);
+            let forward = keep(circle.evaluate(f64::midpoint(start, end)));
+            let trim = if forward {
+                (start, end)
+            } else {
+                (end - TAU, start)
+            };
+            OrientedPCurveEdge {
+                trim: Some(trim),
+                start_3d: from,
+                end_3d: to,
+                forward,
+                ..arc_edge(circle, start, end, true)
+            }
+        };
+        for (scale, center) in [
+            (1.0, Point3::new(0.0, 0.0, 0.0)),
+            (40.0, Point3::new(3e3, -2e3, 5e2)),
+        ] {
+            let radius = 5.0 * scale;
+            let up = Vec3::new(0.0, 0.0, 1.0);
+            let surface = FaceSurface::Sphere(SphericalSurface::new(center, radius).unwrap());
+            let seam = Circle3D::new(center, up, radius).unwrap();
+            for (tilt, near, width) in [
+                (0.3, 1.5, 1e-3),
+                (0.3, 1.5, 1e-4),
+                (0.6, 3.0, 5e-4),
+                (0.3, 1.5, 0.5),
+            ] {
+                let (near, far) = (near * scale, (near + width) * scale);
+                let normal = Vec3::new(f64::cos(tilt), 0.0, -f64::sin(tilt));
+                let height = |p: Point3| (p - center).dot(normal);
+                let section = |d: f64| {
+                    let x = d / tilt.cos();
+                    let y = (radius * radius - x * x).sqrt();
+                    let circle = Circle3D::new(
+                        center + normal * d,
+                        normal,
+                        (radius * radius - d * d).sqrt(),
+                    )
+                    .unwrap();
+                    (
+                        circle,
+                        center + Vec3::new(x, y, 0.0),
+                        center + Vec3::new(x, -y, 0.0),
+                    )
+                };
+                let ((inner, a2, b2), (outer, a1, b1)) = (section(near), section(far));
+                let north = |p: Point3| (p - center).dot(up) > 0.0;
+                let short = |from: Point3, to: Point3| {
+                    move |p: Point3| (p - from).length() < (to - from).length()
+                };
+                let cap = vec![
+                    arc(&outer, a1, b1, &north),
+                    arc(&seam, b1, a1, &|p| height(p) > far),
+                ];
+                let band = vec![
+                    arc(&inner, a2, b2, &north),
+                    arc(&seam, b2, b1, &short(b2, b1)),
+                    arc(&outer, b1, a1, &north),
+                    arc(&seam, a1, a2, &short(a1, a2)),
+                ];
+                let rest = vec![
+                    arc(&inner, b2, a2, &north),
+                    arc(&seam, a2, b2, &|p| height(p) < near),
+                ];
+                let arcs: Vec<_> = [&cap, &band, &rest]
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .collect();
+                let cells: [(&[OrientedPCurveEdge], f64, f64); 3] = [
+                    (&cap, far, f64::INFINITY),
+                    (&band, near, far),
+                    (&rest, -f64::INFINITY, near),
+                ];
+                for (cell, lo, hi) in cells {
+                    let clockwise = if super::sphere_loop_projected_area(cell, up).unwrap() > 0.0 {
+                        super::reverse_loop(cell)
+                    } else {
+                        cell.to_vec()
+                    };
+                    let p = super::circular_cell_point(&surface, &clockwise, &arcs, 1e-7).unwrap();
+                    assert!(((p - center).length() - radius).abs() < 1e-9 * radius);
+                    assert!(north(p), "{scale} {tilt} {width} {p:?}");
+                    assert!(
+                        lo < height(p) && height(p) < hi,
+                        "{scale} {tilt} {width}: {} not in ({lo}, {hi})",
+                        height(p)
+                    );
+                }
+            }
         }
     }
 

@@ -229,8 +229,8 @@ pub struct FaceVolumeTerm {
     /// translation changes it.
     pub vector_area: Option<Vec3>,
     /// The certificate of a reading taken on the face's fitted boundary (a
-    /// cylinder or cone face with a NURBS trim), `None` for every other
-    /// reading. A qualifying caller checks this reading's convergence and
+    /// cylinder, cone or sphere face with a fitted trim), `None` for every
+    /// other reading. A qualifying caller checks this reading's convergence and
     /// closure against it instead of an order comparison.
     pub fitted_boundary: Option<FittedBoundaryReading>,
     /// For a planar face the exact reader declined and the chord polygon
@@ -258,7 +258,7 @@ struct Value {
     /// The chord-polygon bound of a planar face read by its polygon.
     planar_fan: Option<PlanarFanBound>,
     /// Whether the integrator's choice of path turns on the reference (a
-    /// cylinder or cone face with a fitted trim), or its reading on decisions
+    /// cylinder, cone or sphere face with a fitted trim), or its reading on decisions
     /// against an apex (every cone face; see the module docs): such an entry
     /// answers only a request about its own reference, from identical
     /// content.
@@ -1073,7 +1073,7 @@ fn memoized(topo: &Topology, face: FaceId, request: Request) -> Result<Answer, C
     Ok(answer)
 }
 
-/// Whether `face` is a cylinder or cone face with a fitted (NURBS) trim, the
+/// Whether `face` has a supported fitted (NURBS) trim, the
 /// faces whose full contribution the uncached integrator reads on their
 /// boundary where a flux-collecting reading samples the trim. Unreadable
 /// faces answer `false`; the integrator reports their error.

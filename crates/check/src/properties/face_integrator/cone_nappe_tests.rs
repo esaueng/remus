@@ -35,16 +35,16 @@ use super::{
 /// A band of the cone with apex `apex`, axis `ẑ`, half-angle `a`, between
 /// generator distances `s0 < s1` and longitudes `φ0 < φ1`, on the nappe
 /// `sigma` (`+1` above the apex, `−1` below).
-struct Band {
-    apex: Point3,
-    a: f64,
-    s: (f64, f64),
-    phi: (f64, f64),
-    sigma: f64,
+pub(super) struct Band {
+    pub(super) apex: Point3,
+    pub(super) a: f64,
+    pub(super) s: (f64, f64),
+    pub(super) phi: (f64, f64),
+    pub(super) sigma: f64,
 }
 
 impl Band {
-    fn point(&self, phi: f64, s: f64) -> Point3 {
+    pub(super) fn point(&self, phi: f64, s: f64) -> Point3 {
         let (sin_a, cos_a) = self.a.sin_cos();
         self.apex
             + Vec3::new(
@@ -55,7 +55,7 @@ impl Band {
     }
 
     /// The independent reading of the band about `reference`.
-    fn oracle(&self, reference: Point3) -> FaceContribution {
+    pub(super) fn oracle(&self, reference: Point3) -> FaceContribution {
         let (sin_a, cos_a) = self.a.sin_cos();
         let mut c = zero();
         let gauss = gauss_legendre_points(20);
@@ -101,7 +101,7 @@ impl Band {
     }
 
     /// The band as a face on `carrier`, wound counter-clockwise about the
-    /// outward normal: two rim arcs and two generator lines.
+    /// outward normal. The near rim is a single vertex at the apex.
     fn face(&self, topo: &mut Topology, carrier: ConicalSurface) -> FaceId {
         self.face_with_tolerance(topo, carrier, 1e-9)
     }
@@ -121,10 +121,18 @@ impl Band {
             self.point(self.phi.1, self.s.1),
             self.point(self.phi.0, self.s.1),
         ];
-        let vertices: Vec<_> = corners
-            .iter()
-            .map(|&p| topo.add_vertex(Vertex::new(p, tolerance)))
-            .collect();
+        let apex = self.s.0 == 0.0;
+        let first = topo.add_vertex(Vertex::new(corners[0], tolerance));
+        let vertices = [
+            first,
+            if apex {
+                first
+            } else {
+                topo.add_vertex(Vertex::new(corners[1], tolerance))
+            },
+            topo.add_vertex(Vertex::new(corners[2], tolerance)),
+            topo.add_vertex(Vertex::new(corners[3], tolerance)),
+        ];
         let rim =
             |s: f64| Circle3D::new(self.apex + z * (self.sigma * s * sin_a), z, s * cos_a).unwrap();
         let arc = |topo: &mut Topology, from: usize, to: usize, s: f64| {
@@ -138,28 +146,29 @@ impl Band {
             edge.set_trim(Some((t0, t1)));
             topo.add_edge(edge)
         };
-        let near = arc(topo, 0, 1, self.s.0);
+        let near = (!apex).then(|| arc(topo, 0, 1, self.s.0));
         let far = arc(topo, 3, 2, self.s.1);
         let right = topo.add_edge(Edge::new(vertices[1], vertices[2], EdgeCurve::Line));
         let left = topo.add_edge(Edge::new(vertices[3], vertices[0], EdgeCurve::Line));
         // Counter-clockwise about the outward normal: along +φ on the rim
         // nearer the apex above it, and against +φ below it (the outward
         // normal leans the other way along the axis).
-        let edges = if self.sigma > 0.0 {
-            vec![
-                OrientedEdge::new(near, true),
-                OrientedEdge::new(right, true),
-                OrientedEdge::new(far, false),
-                OrientedEdge::new(left, true),
-            ]
-        } else {
-            vec![
-                OrientedEdge::new(left, false),
-                OrientedEdge::new(far, true),
-                OrientedEdge::new(right, false),
-                OrientedEdge::new(near, false),
-            ]
-        };
+        let mut edges = Vec::new();
+        if let Some(near) = near {
+            edges.push(OrientedEdge::new(near, true));
+        }
+        edges.extend([
+            OrientedEdge::new(right, true),
+            OrientedEdge::new(far, false),
+            OrientedEdge::new(left, true),
+        ]);
+        if self.sigma < 0.0 {
+            edges = edges
+                .into_iter()
+                .rev()
+                .map(|e| OrientedEdge::new(e.edge(), !e.is_forward()))
+                .collect();
+        }
         let wire = topo.add_wire(Wire::new(edges, true).unwrap());
         topo.add_face(Face::new(wire, vec![], FaceSurface::Cone(carrier)))
     }
@@ -184,7 +193,7 @@ fn zero() -> FaceContribution {
     }
 }
 
-fn terms(c: &FaceContribution) -> [(&'static str, f64); 14] {
+pub(super) fn terms(c: &FaceContribution) -> [(&'static str, f64); 14] {
     [
         ("area", c.area),
         ("volume", c.volume),
@@ -204,7 +213,7 @@ fn terms(c: &FaceContribution) -> [(&'static str, f64); 14] {
 }
 
 /// Compare every term, each at its own dimension of `scale`.
-fn assert_close(
+pub(super) fn assert_close(
     label: &str,
     got: &FaceContribution,
     want: &FaceContribution,
@@ -229,7 +238,7 @@ fn assert_close(
 /// The carriers a face on nappe `sigma` can be written on: the one with its
 /// axis along `ẑ` (the face at `v = sigma s`) and the one with its axis
 /// reversed (at `v = −sigma s`).
-fn carriers(band: &Band) -> [(&'static str, ConicalSurface); 2] {
+pub(super) fn carriers(band: &Band) -> [(&'static str, ConicalSurface); 2] {
     let z = Vec3::new(0.0, 0.0, 1.0);
     [
         (
@@ -241,6 +250,31 @@ fn carriers(band: &Band) -> [(&'static str, ConicalSurface); 2] {
             ConicalSurface::new(band.apex, -z, band.a).unwrap(),
         ),
     ]
+}
+
+/// The two generators of a pointed sector reach the same vertex at
+/// different longitudes, including when the rim crosses the chart seam.
+#[test]
+fn cone_sectors_keep_both_longitudes_at_the_apex() {
+    for sigma in [1.0, -1.0] {
+        for phi in [(0.3, 1.9), (5.8, 6.9), (2.9, 3.7), (1.7, 6.2)] {
+            let band = Band {
+                apex: Point3::new(2.0, -3.0, 1.0),
+                a: 0.6,
+                s: (0.0, 2.5),
+                phi,
+                sigma,
+            };
+            let reference = Point3::new(0.5, -2.0, 3.0);
+            let want = band.oracle(reference);
+            for (name, carrier) in carriers(&band) {
+                let mut topo = Topology::new();
+                let face = band.face(&mut topo, carrier);
+                let got = integrate_face_fixed_about(&topo, face, 8, reference).unwrap();
+                assert_close(name, &got, &want, 5.0, 1e-9);
+            }
+        }
+    }
 }
 
 /// A quarter-turn band off the origin, on either nappe, written on either

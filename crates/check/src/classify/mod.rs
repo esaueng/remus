@@ -6,6 +6,8 @@
 //! lies inside, outside, or on the boundary of a B-Rep solid.
 
 pub(crate) mod boundary;
+#[cfg(not(target_arch = "wasm32"))]
+pub use boundary::ray_distances::solid_ray_distances;
 pub use boundary::{PreparedFaceTrim, surface_point_in_face, torus_pole};
 pub mod cache;
 pub(crate) mod graze;
@@ -99,6 +101,7 @@ pub fn classify_point(
 /// vote loop treats this one qualified error as an abstention and tries
 /// another ray.
 pub(crate) const NURBS_RAY_GRAZE: &str = "NURBS ray contact has unresolved crossing parity";
+const TORUS_TRIM_GRAZE: &str = "torus spline trim has unresolved crossing parity";
 pub(crate) const ELLIPTIC_CAP_RAY_GRAZE: &str = "elliptic cap trim has unresolved crossing parity";
 
 fn is_nurbs_ray_graze(error: &CheckError) -> bool {
@@ -107,7 +110,7 @@ fn is_nurbs_ray_graze(error: &CheckError) -> bool {
 
 fn is_unresolved_ray(error: &CheckError) -> bool {
     is_nurbs_ray_graze(error)
-        || matches!(error, CheckError::ClassificationFailed(message) if message == ELLIPTIC_CAP_RAY_GRAZE)
+        || matches!(error, CheckError::ClassificationFailed(message) if message == ELLIPTIC_CAP_RAY_GRAZE || message == TORUS_TRIM_GRAZE)
 }
 
 /// Source of boundary and crossing answers for the shared vote loop.
@@ -161,8 +164,13 @@ impl ClassifySource for OneShotSource<'_> {
 /// # Errors
 ///
 /// Returns an error if the source's topology lookups fail.
+///
+/// Takes the source as a trait object, so the loop compiles once for every
+/// source rather than once per source type; each source call does a whole
+/// boundary test or ray cast, far more than the indirect call.
+#[inline(never)]
 pub(crate) fn classify_point_with_source(
-    source: &impl ClassifySource,
+    source: &dyn ClassifySource,
     point: Point3,
     options: &ClassifyOptions,
 ) -> Result<PointClassification, CheckError> {
@@ -315,11 +323,20 @@ pub(crate) fn face_surface_distance_cached(
             Ok((point - on_surface).length())
         }
         FaceSurface::Torus(tor) => {
-            let (u, v) = tor.project_point(point);
-            let on_surface = tor.evaluate(u, v);
-            Ok((point - on_surface).length())
+            boundary::torus_face_distance(topo, fid, tor, point, tolerance, cache)
         }
         FaceSurface::Nurbs(surface) => {
+            // Newton has no unique longitude at a pole. A clamped
+            // sector corner is itself a surface point, including there.
+            if surface.degree_u() == 2 && surface.control_points().len() == 3 {
+                let row = &surface.control_points()[0];
+                let gap = (point - row[0])
+                    .length()
+                    .min((point - row[row.len() - 1]).length());
+                if gap < tolerance && crate::nurbs_cap::polar_sector(topo, fid, surface) {
+                    return Ok(gap);
+                }
+            }
             let projection = match cache {
                 Some(cache) => remus_math::nurbs::projection::project_point_to_surface_with_grid(
                     surface,
@@ -372,6 +389,11 @@ pub(crate) fn face_trim_contains(
     cache: Option<&boundary::FaceCache>,
     point: Point3,
 ) -> Result<bool, CheckError> {
+    if let FaceSurface::Nurbs(s) = topo.face(fid)?.surface()
+        && crate::nurbs_cap::polar_sector(topo, fid, s)
+    {
+        return Ok(true);
+    }
     if let Some(inside) = boundary::analytic_uv_trim_contains(topo, fid, trim, cache, point)? {
         return Ok(inside);
     }
@@ -379,6 +401,21 @@ pub(crate) fn face_trim_contains(
         return Ok(inside);
     }
     Ok(trim_contains_point(trim, point))
+}
+
+// A ray vote can abstain on a trim graze. For the boundary pre-check
+// accept it only with a 3D witness within the query's own tolerance.
+fn on_face_trim(
+    topo: &Topology,
+    fid: FaceId,
+    trim: &boundary::FaceTrimData,
+    cache: Option<&boundary::FaceCache>,
+    point: Point3,
+    tolerance: f64,
+) -> Result<bool, CheckError> {
+    face_trim_contains(topo, fid, trim, cache, point).or_else(|error| {
+        boundary::torus_trim_contact(topo, fid, point, point, tolerance, error).map(|_| true)
+    })
 }
 
 /// Whether a face's boundary trim is decided in its own `(u, v)` by
@@ -414,9 +451,14 @@ fn is_on_boundary(
                 continue;
             }
             let surface = topo.face(fid)?.surface();
+            if let FaceSurface::Nurbs(s) = surface
+                && crate::nurbs_cap::polar_sector(topo, fid, s)
+            {
+                return Ok(true);
+            }
             if trim_is_uv_decided(surface) || matches!(surface, FaceSurface::Sphere(_)) {
                 let trim = boundary::FaceTrimData::build(topo, fid)?;
-                if face_trim_contains(topo, fid, &trim, None, point)? {
+                if on_face_trim(topo, fid, &trim, None, point, tolerance)? {
                     return Ok(true);
                 }
                 continue;
@@ -1064,6 +1106,21 @@ mod tests {
 
         let shell = topo.add_shell(Shell::new(vec![band, cap1, cap2]).unwrap());
         topo.add_solid(Solid::new(shell, vec![]))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn ray_distances_clip_the_near_half_of_a_torus() {
+        let mut topo = Topology::new();
+        let solid = make_partial_torus_band(&mut topo, 6.0, 2.0, std::f64::consts::FRAC_PI_2);
+        // The diagonal crosses the complete carrier at 2, 6, 14 and 18.
+        // Only its positive quadrant is present.
+        let d = Vec3::new(1.0, 1.0, 0.0);
+        let start = Point3::new(0.0, 0.0, 0.0) - d.normalize().unwrap() * 10.0;
+        let hits = solid_ray_distances(&topo, solid, &[(start, d)]).unwrap();
+        assert_eq!(hits[0].len(), 2, "{hits:?}");
+        assert!((hits[0][0] - 14.0).abs() < 1e-10);
+        assert!((hits[0][1] - 18.0).abs() < 1e-10);
     }
 
     /// Regression: interior points of a partial-turn torus band read Outside.

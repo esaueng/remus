@@ -110,6 +110,7 @@ impl BoundarySkeleton {
     pub fn build(topo: &Topology, faces: &[FaceId]) -> Result<Self, CheckError> {
         let mut ids: Vec<EdgeId> = Vec::new();
         for &fid in faces {
+            super::boundary::check_torus_sampling(topo, fid)?;
             let face = topo.face(fid)?;
             for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied())
             {
@@ -122,8 +123,7 @@ impl BoundarySkeleton {
             }
         }
         // hot: 11,264+ calls, ~1,239,000 n*log2(n) work, n up to 120 in one criterion --test + native perf pass.
-        #[allow(clippy::disallowed_methods)]
-        ids.sort_unstable();
+        remus_topology::edge::sort_edge_ids(&mut ids);
         ids.dedup();
 
         // Unpadded boxes first: the margin scales with their union.

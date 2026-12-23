@@ -11,6 +11,7 @@ use crate::{
 };
 use remus_blend::query::edge_material_frames_at;
 use remus_blend::{BlendEngine, BlendFaceOrigins, BlendResult};
+use remus_math::compact_sort::CollectBTreeSet;
 use remus_math::{
     compact_sort::CompactSort,
     mat::Mat4,
@@ -21,7 +22,7 @@ use remus_topology::{
     Topology,
     builder::make_polygon_wire,
     edge::{EdgeCurve, EdgeId},
-    explorer::solid_faces,
+    explorer::{solid_edges, solid_faces},
     face::{Face, FaceId, FaceSurface},
     solid::SolidId,
     vertex::VertexId,
@@ -29,6 +30,8 @@ use remus_topology::{
 use std::collections::{BTreeMap, BTreeSet};
 
 mod joined_sweeps;
+#[cfg(not(target_arch = "wasm32"))]
+mod rim;
 
 #[derive(Clone)]
 enum Origin {
@@ -45,6 +48,198 @@ struct Tool {
     plane: Option<(Point3, Vec3)>,
     /// For a prism extended past its edge's ends: what it may remove.
     reach: Option<Reach>,
+    /// For a chip that is filled in: how it was swept.
+    sweep: Option<Sweep>,
+}
+
+/// The triangle a cutter is swept from, and its path along the edge.
+///
+/// The cutter only has to supply the chip between the edge and the bevel. Its
+/// third corner lies one setback behind the edge, so that its other two sides
+/// meet no face along a shared carrier. Where the chip is filled in, those two
+/// sides have to stay inside the body, and behind the floor of a blind hole
+/// thinner than the setback they come out below the part. A bore that runs
+/// along behind the edge would be filled in between the cutter's ends. Such a
+/// cut is kept only when neither side shows in the result and no edge of the
+/// body runs behind the chip, and is otherwise tried again with the corner
+/// nearer the edge ([`Self::DEPTHS`]).
+#[derive(Clone, Copy)]
+struct Sweep {
+    /// The start of the edge.
+    edge: Point3,
+    /// The corner behind it.
+    behind: Point3,
+    /// The bevel's two sides.
+    contacts: [Point3; 2],
+    path: Path,
+}
+
+#[derive(Clone, Copy)]
+enum Path {
+    /// About an axis through a point, by an angle.
+    Turn(Point3, Vec3, f64),
+    /// Along a direction, for a length.
+    Run(Vec3, f64),
+}
+
+impl Sweep {
+    /// How far behind the edge the corner is tried, in setbacks. At the last,
+    /// the bare chip, the two sides lie along the edge's own faces, which the
+    /// boolean joins less readily, and which it cannot where the chip also
+    /// lies against the one of the next arc of a split rim.
+    const DEPTHS: [f64; 5] = [1.0, 0.25, 0.0625, 0.015_625, 0.0];
+
+    /// The same sweep with its corner at `depth`.
+    fn at_depth(mut self, depth: f64) -> Self {
+        self.behind = self.edge + (self.behind - self.edge) * depth;
+        self
+    }
+
+    /// The cutter.
+    fn solid(&self, topo: &mut Topology) -> Result<SolidId, OperationsError> {
+        let [first, second] = self.contacts;
+        let along = match self.path {
+            Path::Turn(centre, axis, _) => axis.cross(self.edge - centre),
+            Path::Run(direction, _) => direction,
+        };
+        let profile = triangle_along(topo, self.behind, first, second, along)?;
+        match self.path {
+            Path::Turn(centre, axis, angle) => {
+                crate::revolve::revolve(topo, profile, centre, axis, angle)
+            }
+            Path::Run(direction, length) => {
+                crate::extrude::extrude(topo, profile, direction, length)
+            }
+        }
+    }
+
+    /// Whether an edge of the solid runs through the part of the cutter behind
+    /// the chip, or across its ends there. The body has to be whole in that
+    /// part, so the edge is of something the cutter fills in, or after the cut
+    /// of the ends it was closed with.
+    fn runs_through(&self, topo: &Topology, solid: SolidId) -> Result<bool, OperationsError> {
+        const SAMPLES: u32 = 8;
+        for edge in solid_edges(topo, solid)? {
+            let edge = topo.edge(edge)?;
+            let (from, to) = crate::authoritative_edge_domain(edge, "chamfer cutter")?;
+            let [start, end] = [edge.start(), edge.end()].map(|v| topo.vertex(v));
+            let (start, end) = (start?.point(), end?.point());
+            for i in 0..=SAMPLES {
+                let t = from + (to - from) * f64::from(i) / f64::from(SAMPLES);
+                if self.is_behind(edge.curve().evaluate_with_endpoints(t, start, end)) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether a point is behind the chip, clear of all its faces and of the
+    /// sides that meet at [`Self::behind`].
+    fn is_behind(&self, point: Point3) -> bool {
+        let margin = 10.0 * Tolerance::new().linear;
+        let [first, second] = self.contacts;
+        // The point moved back along the path to the triangle's plane.
+        let point = match self.path {
+            Path::Turn(centre, axis, angle) => {
+                let v = point - centre;
+                let height = axis * axis.dot(v);
+                let from = self.edge - centre;
+                let from = from - axis * axis.dot(from);
+                let radius = (v - height).length();
+                if radius <= margin {
+                    return false;
+                }
+                let turned = axis.cross(from).dot(v).atan2(from.dot(v)) * angle.signum();
+                let slack = margin / radius;
+                if (turned + slack).rem_euclid(std::f64::consts::TAU) > angle.abs() + 2.0 * slack {
+                    return false;
+                }
+                centre + height + from * (radius / from.length())
+            }
+            Path::Run(direction, length) => {
+                let along = direction.dot(point - self.edge);
+                if along < -margin || along > length + margin {
+                    return false;
+                }
+                point - direction * along
+            }
+        };
+        // How far inside a side of the triangle, walked the way round the chip
+        // that goes from the edge to its first contact, the point lies.
+        let turn = (first - self.edge).cross(second - self.edge);
+        let inside = |from: Point3, to: Point3| {
+            turn.dot((to - from).cross(point - from)) / (turn.length() * (to - from).length())
+        };
+        let in_chip = inside(self.edge, first).min(inside(second, self.edge));
+        inside(self.behind, first).min(inside(second, self.behind)) > margin && in_chip < -margin
+    }
+
+    /// Whether two points are the same point of the triangle, each somewhere
+    /// along the path.
+    fn same_station(&self, a: Point3, b: Point3) -> bool {
+        let apart = match self.path {
+            Path::Turn(centre, axis, _) => {
+                let [a, b] = [a - centre, b - centre];
+                let radius = |v: Vec3| v.cross(axis).length();
+                (radius(a) - radius(b)).hypot(axis.dot(a) - axis.dot(b))
+            }
+            Path::Run(direction, _) => (a - b).cross(direction).length(),
+        };
+        apart <= Tolerance::new().linear
+    }
+
+    /// The faces of the cutter that [`Self::behind`] swept: neither the bevel,
+    /// which does not touch it, nor an end, which has all three corners.
+    fn sides(&self, topo: &Topology, cutter: SolidId) -> Result<Vec<FaceId>, OperationsError> {
+        let mut sides = Vec::new();
+        for face in solid_faces(topo, cutter)? {
+            let mut touches = [false; 3];
+            let data = topo.face(face)?;
+            for wire in std::iter::once(data.outer_wire()).chain(data.inner_wires().iter().copied())
+            {
+                for oe in topo.wire(wire)?.edges() {
+                    let edge = topo.edge(oe.edge())?;
+                    for vertex in [edge.start(), edge.end()] {
+                        let point = topo.vertex(vertex)?.point();
+                        for (touches, corner) in touches.iter_mut().zip([
+                            self.behind,
+                            self.contacts[0],
+                            self.contacts[1],
+                        ]) {
+                            *touches |= self.same_station(point, corner);
+                        }
+                    }
+                }
+            }
+            if touches[0] && !(touches[1] && touches[2]) {
+                sides.push(face);
+            }
+        }
+        Ok(sides)
+    }
+
+    /// Whether the result shows either of the two sides behind the edge.
+    fn shows_a_side(
+        &self,
+        topo: &Topology,
+        cutter: SolidId,
+        cut: &Cut,
+    ) -> Result<bool, OperationsError> {
+        let sides = self.sides(topo, cutter)?;
+        for face in solid_faces(topo, cut.solid)? {
+            // A face with its source on record names it; one without can only
+            // be told by its carrier.
+            let shows = match cut.sources.get(&face.index()) {
+                Some(source) => sides.iter().any(|side| side.index() == *source),
+                None => sides.iter().any(|&side| same_carrier(topo, face, side)),
+            };
+            if shows {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// The material an extended prism cutter may take: the chip of its own edge.
@@ -113,6 +308,13 @@ fn build(
             return Ok(None);
         }
         work.insert(seed, [d1, d2]);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let [edge] = seeds
+        && d1.to_bits() == d2.to_bits()
+        && let Some(result) = rim::build(topo, solid, *edge, d1, &adjacency)?
+    {
+        return Ok(Some(result));
     }
     let mut tools = Vec::new();
     for (edge, distances) in work {
@@ -209,7 +411,7 @@ fn apply_tools(
             continue;
         }
         let cut = match &tool.reach {
-            None => cut_with(topo, current, tool, tool.solid, &origins)?,
+            None => swept_cut(topo, current, tool, &origins)?,
             Some(reach) => reached_cut(topo, current, tool, reach, &origins)?,
         };
         origins = cut.origins;
@@ -255,6 +457,8 @@ struct Cut {
     origins: BTreeMap<usize, Origin>,
     /// Result faces with a face of the cutter as their exact source.
     from_tool: BTreeSet<usize>,
+    /// The face each result face came from, where one was recorded.
+    sources: BTreeMap<usize, usize>,
     /// Result faces no source was recorded for (the plain boolean route).
     unsourced: BTreeSet<usize>,
     /// Whether the exact-provenance route built it.
@@ -331,7 +535,11 @@ fn cut_with(
     let mut next = BTreeMap::new();
     let mut from_tool = BTreeSet::new();
     let mut unsourced = BTreeSet::new();
+    let mut recorded = BTreeMap::new();
     for (out, source) in sources {
+        if let Some(source) = source {
+            recorded.insert(out, source);
+        }
         let origin = match source {
             None => {
                 unsourced.insert(out);
@@ -356,9 +564,64 @@ fn cut_with(
         solid: result,
         origins: next,
         from_tool,
+        sources: recorded,
         unsourced,
         faithful,
     })
+}
+
+/// Apply a cutter, and where it fills an edge in, with its corner behind the
+/// edge as deep as it can lie with nothing but whole material around it.
+fn swept_cut(
+    topo: &mut Topology,
+    current: SolidId,
+    tool: &Tool,
+    origins: &BTreeMap<usize, Origin>,
+) -> Result<Cut, OperationsError> {
+    let Some(sweep) = tool.sweep else {
+        return cut_with(topo, current, tool, tool.solid, origins);
+    };
+    let mut refusal = None;
+    for depth in Sweep::DEPTHS {
+        // Only a corner that lies too deep is a reason to move it. A cutter
+        // that cannot be joined at all is refused as it stands: something is in
+        // the way of the bevel, and trying it four more times only takes
+        // longer.
+        let mut too_deep = refusal.is_some();
+        let attempt = remus_topology::transaction::run_transacted(topo, |t| {
+            let sweep = sweep.at_depth(depth);
+            if depth > 0.0 && sweep.runs_through(t, current)? {
+                too_deep = true;
+                return Err(super::unsupported(
+                    "the part is hollow behind the chamfered edge",
+                ));
+            }
+            let cutter = if refusal.is_none() {
+                tool.solid
+            } else {
+                sweep.solid(t)?
+            };
+            let cut = cut_with(t, current, tool, cutter, origins)?;
+            if depth > 0.0
+                && (sweep.shows_a_side(t, cutter, &cut)? || sweep.runs_through(t, cut.solid)?)
+            {
+                too_deep = true;
+                return Err(super::unsupported(
+                    "the part is thinner behind the chamfered edge than the cutter",
+                ));
+            }
+            Ok(cut)
+        });
+        match attempt {
+            Ok(cut) => return Ok(cut),
+            Err(error) if too_deep => {
+                log::debug!("analytic cutter {depth} setbacks deep refused: {error}");
+                refusal = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(refusal.unwrap_or_else(|| super::unsupported("no analytic cutter was tried")))
 }
 
 /// Why a cut was not kept: it reached past its edge, or it failed.
@@ -534,7 +797,7 @@ pub(super) fn normalize_new_planar_wires(
     input: SolidId,
     result: SolidId,
 ) -> Result<(), OperationsError> {
-    let original: BTreeSet<_> = solid_faces(topo, input)?.into_iter().collect();
+    let original: BTreeSet<_> = solid_faces(topo, input)?.into_iter().collect_btree_set();
     for face in solid_faces(topo, result)? {
         if original.contains(&face) {
             continue;
@@ -594,7 +857,7 @@ fn orient_new_faces(
     result: SolidId,
     sources: &[(usize, Option<usize>)],
 ) -> Result<(), OperationsError> {
-    let retained: BTreeSet<_> = solid_faces(topo, input)?.into_iter().collect();
+    let retained: BTreeSet<_> = solid_faces(topo, input)?.into_iter().collect_btree_set();
     let faces = solid_faces(topo, result)?;
     let mut uses: BTreeMap<usize, Vec<(usize, bool)>> = BTreeMap::new();
     for (i, &id) in faces.iter().enumerate() {
@@ -696,6 +959,462 @@ fn orient_new_faces(
     Ok(())
 }
 
+/// Follow the boundary away from a ridge until it reaches the contact.
+/// A split of the same straight side is invisible only if the walk keeps
+/// moving forward on that side and retains the same neighboring carrier.
+fn contact_span(
+    topo: &Topology,
+    adjacency: &remus_topology::adjacency::AdjacencyIndex,
+    face: FaceId,
+    index: usize,
+    vertex: VertexId,
+    offset: Vec3,
+) -> Result<Option<Vec3>, OperationsError> {
+    let uses = topo.wire(topo.face(face)?.outer_wire())?.edges();
+    let origin = topo.vertex(vertex)?.point();
+    let first = uses[index];
+    let forward = first.oriented_start(topo.edge(first.edge())?) == vertex;
+    let mut cursor = vertex;
+    let mut initial = None;
+    let mut projection = 0.;
+    for step in 0..uses.len() {
+        let pos = if forward {
+            index + step
+        } else {
+            index + uses.len() - step
+        };
+        let oe = uses[pos % uses.len()];
+        let edge = topo.edge(oe.edge())?;
+        if !matches!(edge.curve(), EdgeCurve::Line) {
+            return Ok(None);
+        }
+        let (a, b) = (oe.oriented_start(edge), oe.oriented_end(edge));
+        let (from, to) = if forward { (a, b) } else { (b, a) };
+        if from != cursor {
+            return Ok(None);
+        }
+        let [a, b] = adjacency.faces_for_edge(oe.edge()) else {
+            return Ok(None);
+        };
+        let other = if *a == face { *b } else { *a };
+        let span = topo.vertex(to)?.point() - origin;
+        let next = span.dot(offset);
+        if !next.is_finite() || next <= projection {
+            return Ok(None);
+        }
+        if let Some((start, neighbor)) = initial {
+            if !same_carrier(topo, other, neighbor)
+                || span.cross(start).length() > Tolerance::new().linear * start.length()
+            {
+                return Ok(None);
+            }
+        } else {
+            initial = Some((span, other));
+        }
+        if next > offset.length_squared() {
+            return Ok(Some(span));
+        }
+        cursor = to;
+        projection = next;
+    }
+    Ok(None)
+}
+
+/// A local prism cut off square at the ridge vertices can leave part of
+/// its cap on a sloping boss foot, or add material above a pocket mouth.
+/// Instead use the triangular chip bounded by the supports, the bevel
+/// and the actual end planes. Only for a lone ridge with straight sides.
+///
+/// A concave ridge's chip is added material: at each end it first tries to
+/// run on until it meets the plane of the face its supports' sides lead to
+/// (the next wall continued), as [`concave_sections`] reads and proves it,
+/// rather than stopping square to the ridge and leaving a wedge proud of or
+/// short of that wall when the wall is not square to the ridge. Where that
+/// reading does not qualify, the ridge is read below as before, which for
+/// most concave ridges keeps the square-ended prism.
+fn sloped_chip(
+    topo: &mut Topology,
+    solid: SolidId,
+    edge: EdgeId,
+    supports: [FaceId; 2],
+    offsets: [Vec3; 2],
+    direction: Vec3,
+    concave: bool,
+) -> Result<Option<SolidId>, OperationsError> {
+    let tol = Tolerance::new();
+    let adjacency = topo.build_adjacency(solid)?;
+    if concave
+        && let Some(sections) =
+            concave_sections(topo, solid, &adjacency, edge, supports, offsets, direction)?
+    {
+        return chip_solid(topo, sections, direction).map(Some);
+    }
+    let data = topo.edge(edge)?;
+    let mut sections = [[Point3::new(0., 0., 0.); 3]; 2];
+    let mut tilted = false;
+    for (section, vertex) in sections.iter_mut().zip([data.start(), data.end()]) {
+        let p = topo.vertex(vertex)?.point();
+        section[0] = p;
+        let mut end = None;
+        for (i, face) in supports.into_iter().enumerate() {
+            let mut contact = None;
+            let uses = topo.wire(topo.face(face)?.outer_wire())?.edges();
+            for (index, oe) in uses.iter().enumerate() {
+                if oe.edge() == edge {
+                    continue;
+                }
+                let side = topo.edge(oe.edge())?;
+                if side.start() != vertex && side.end() != vertex {
+                    continue;
+                }
+                if contact.is_some() {
+                    return Ok(None);
+                }
+                // Intersect the offset rail with this finite side. Its
+                // projection perpendicular to the ridge must be the offset.
+                let offset = offsets[i];
+                let Some(span) = contact_span(topo, &adjacency, face, index, vertex, offset)?
+                else {
+                    return Ok(None);
+                };
+                let fraction = offset.length_squared() / span.dot(offset);
+                if !(fraction > 0. && fraction < 1.) {
+                    return Ok(None);
+                }
+                let along = span * fraction;
+                let shift = along.dot(direction);
+                if (along - direction * shift - offset).length() > tol.linear {
+                    return Ok(None);
+                }
+                tilted |= shift.abs() > tol.linear;
+                contact = Some(p + along);
+                let [a, b] = adjacency.faces_for_edge(oe.edge()) else {
+                    return Ok(None);
+                };
+                let other = if *a == face { *b } else { *a };
+                // One side can be a seam on a flush wall. The other
+                // must still supply a plane containing the whole section.
+                if !same_carrier(topo, face, other) {
+                    if end.is_some_and(|f| !same_carrier(topo, f, other)) {
+                        return Ok(None);
+                    }
+                    end = Some(other);
+                }
+            }
+            let Some(q) = contact else { return Ok(None) };
+            section[i + 1] = q;
+        }
+        let Some(end) = end else { return Ok(None) };
+        let FaceSurface::Plane { normal, d } = topo.face(end)?.surface() else {
+            return Ok(None);
+        };
+        if normal.dot(direction).abs() <= tol.angular
+            || section
+                .iter()
+                .any(|&q| (crate::dot_normal_point(*normal, q) - d).abs() > tol.linear)
+        {
+            return Ok(None);
+        }
+    }
+    if !tilted {
+        return Ok(None);
+    }
+    let [[_, b, c], [_, e, f]] = sections;
+    if (e - b).dot(direction) <= tol.linear || (f - c).dot(direction) <= tol.linear {
+        return Err(super::unsupported("chamfer contacts cross at the ends"));
+    }
+    chip_solid(topo, sections, direction).map(Some)
+}
+
+/// The chip between two end sections `[ridge, rail 1, rail 2]`, whose
+/// rails run forward along `direction`.
+fn chip_solid(
+    topo: &mut Topology,
+    sections: [[Point3; 3]; 2],
+    direction: Vec3,
+) -> Result<SolidId, OperationsError> {
+    let [[a, b, c], [d, e, f]] = sections;
+    // The two triangles face away from each other. The three side
+    // quadrilaterals follow corresponding vertices along the ridge.
+    let flip = (b - a).cross(c - a).dot(direction) < 0.;
+    let mut specs = Vec::new();
+    for mut vertices in [
+        vec![a, c, b],
+        vec![d, e, f],
+        vec![a, b, e, d],
+        vec![b, c, f, e],
+        vec![c, a, d, f],
+    ] {
+        if flip {
+            vertices.reverse();
+        }
+        let p = vertices[0];
+        let normal = (vertices[1] - p).cross(vertices[2] - p).normalize()?;
+        specs.push(crate::boolean::FaceSpec::Planar {
+            vertices,
+            normal,
+            d: crate::dot_normal_point(normal, p),
+            inner_wires: vec![],
+        });
+    }
+    crate::boolean::assemble_solid_mixed(topo, &specs, Tolerance::new())
+}
+
+/// The end sections of a concave ridge's chip run on to the next walls'
+/// planes ([`concave_end_section`]), or `None` where that reading does not
+/// qualify and the caller keeps its square-ended reading: an end it cannot
+/// read, both ends square to the ridge (the prism is then the same chip),
+/// rails that would cross or meet (a ridge shorter than the turn of the
+/// walls either side takes up at the setbacks), or a footprint that is
+/// not clear.
+///
+/// The chip is material fused onto its two supports and, at each end, onto
+/// the plane of the end face. Only its corners are placed on those faces,
+/// so its whole footprint on each carrier (on a support, the quadrilateral
+/// between the ridge and the rail; at an end, the triangle of the section)
+/// must be clear: no boundary of a face on that carrier may meet it, short
+/// of the lines the chip shares with the body (the ridge, and the sides
+/// the ends lie along). Otherwise the chip would cover a hole, slot or
+/// pocket mouth in that face, or run past its material, and the fuse
+/// would seal or fill it.
+fn concave_sections(
+    topo: &Topology,
+    solid: SolidId,
+    adjacency: &remus_topology::adjacency::AdjacencyIndex,
+    edge: EdgeId,
+    supports: [FaceId; 2],
+    offsets: [Vec3; 2],
+    direction: Vec3,
+) -> Result<Option<[[Point3; 3]; 2]>, OperationsError> {
+    let tol = Tolerance::new();
+    let data = topo.edge(edge)?;
+    let mut sections = [[Point3::new(0., 0., 0.); 3]; 2];
+    let mut ends = [supports[0]; 2];
+    let mut tilted = false;
+    for (k, vertex) in [data.start(), data.end()].into_iter().enumerate() {
+        let Some((section, shifted, end)) =
+            concave_end_section(topo, adjacency, edge, vertex, supports, offsets, direction)?
+        else {
+            return Ok(None);
+        };
+        sections[k] = section;
+        ends[k] = end;
+        tilted |= shifted;
+    }
+    if !tilted {
+        return Ok(None);
+    }
+    let [start, end] = sections;
+    if (0..3).any(|j| (end[j] - start[j]).dot(direction) <= tol.linear) {
+        return Ok(None);
+    }
+    let faces = solid_faces(topo, solid)?;
+    for (i, support) in supports.into_iter().enumerate() {
+        // Ridge, end, rail, start: the rail is where the bevel meets the
+        // support, so a boundary even touching it is in the way.
+        let footprint = [start[0], end[0], end[i + 1], start[i + 1]];
+        let margins = [tol.linear, tol.linear, -tol.linear, tol.linear];
+        if !footprint_clear(topo, &faces, support, &footprint, &margins)? {
+            return Ok(None);
+        }
+    }
+    for (section, end) in sections.into_iter().zip(ends) {
+        // Along the first support, across the bevel, along the second.
+        let margins = [tol.linear, -tol.linear, tol.linear];
+        if !footprint_clear(topo, &faces, end, &section, &margins)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(sections))
+}
+
+/// Whether no boundary edge of a face of `faces` on the plane of `carrier`
+/// meets the convex planar polygon `footprint`, each side moved in by its
+/// margin (out, for a negative one). Lines are clipped exactly; a curve is
+/// clear only when a bound on it (its circle, its ellipse's major circle or
+/// the hull of its positive-weight control points) lies wholly outside one
+/// side; any other curve is in the way.
+fn footprint_clear(
+    topo: &Topology,
+    faces: &[FaceId],
+    carrier: FaceId,
+    footprint: &[Point3],
+    margins: &[f64],
+) -> Result<bool, OperationsError> {
+    let n = footprint.len();
+    let (mut sum, mut count) = (Vec3::new(0., 0., 0.), 0.0);
+    for &p in footprint {
+        sum += p - footprint[0];
+        count += 1.0;
+    }
+    let inside = footprint[0] + sum * (1.0 / count);
+    let normal = (footprint[1] - footprint[0]).cross(footprint[2] - footprint[0]);
+    let mut sides = Vec::with_capacity(n);
+    for (k, &margin) in margins.iter().enumerate() {
+        let (a, b) = (footprint[k], footprint[(k + 1) % n]);
+        let mut inward = normal.cross(b - a).normalize()?;
+        if inward.dot(inside - a) < 0. {
+            inward = -inward;
+        }
+        sides.push((a, inward, margin));
+    }
+    for &face in faces {
+        if !same_carrier(topo, face, carrier) {
+            continue;
+        }
+        let data = topo.face(face)?;
+        for wire in std::iter::once(data.outer_wire()).chain(data.inner_wires().iter().copied()) {
+            for oe in topo.wire(wire)?.edges() {
+                if !edge_outside(topo, oe.edge(), &sides)? {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `edge` misses the convex region `sides` bounds: each side a
+/// point, its inward unit normal and the least inward distance of the
+/// region. See [`footprint_clear`].
+fn edge_outside(
+    topo: &Topology,
+    edge: EdgeId,
+    sides: &[(Point3, Vec3, f64)],
+) -> Result<bool, OperationsError> {
+    let data = topo.edge(edge)?;
+    if matches!(data.curve(), EdgeCurve::Line) {
+        let a = topo.vertex(data.start())?.point();
+        let b = topo.vertex(data.end())?.point();
+        let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+        for &(origin, inward, margin) in sides {
+            let fa = inward.dot(a - origin) - margin;
+            let fb = inward.dot(b - origin) - margin;
+            if !(fa.is_finite() && fb.is_finite()) {
+                return Ok(false);
+            }
+            if fa < 0. && fb < 0. {
+                return Ok(true);
+            }
+            if fa < 0. {
+                lo = lo.max(fa / (fa - fb));
+            } else if fb < 0. {
+                hi = hi.min(fa / (fa - fb));
+            }
+        }
+        return Ok(lo > hi);
+    }
+    for &(origin, inward, margin) in sides {
+        let reach = match data.curve() {
+            EdgeCurve::Circle(circle) => inward.dot(circle.center() - origin) + circle.radius(),
+            EdgeCurve::Ellipse(ellipse) => {
+                inward.dot(ellipse.center() - origin)
+                    + ellipse.semi_major().max(ellipse.semi_minor())
+            }
+            EdgeCurve::NurbsCurve(curve) if curve.weights().iter().all(|&w| w > 0.) => curve
+                .control_points()
+                .iter()
+                .map(|&p| inward.dot(p - origin))
+                .fold(f64::NEG_INFINITY, f64::max),
+            EdgeCurve::Line
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => return Ok(false),
+        };
+        if reach < margin {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The end section of a concave ridge's chip at `vertex`: the vertex and,
+/// on each support, the point where the rail `offsets[i]` from the ridge
+/// crosses the plane of the end face; whether either point lies off the
+/// plane square to the ridge there; and the end face.
+///
+/// The end face is the face across each support's other side at the
+/// vertex, in the wire that carries the ridge (a ridge on a hole's rim
+/// included); both supports must lead to the same plane, or one of them
+/// to its own carrier (a seam). That side lies on both its support and the
+/// end plane, so the crossing is on the side's line: along the side where
+/// the side runs toward the rail, on its continuation where it runs away.
+/// Either way the point must lie on its support face; [`concave_sections`]
+/// proves the rest of the chip's footprint.
+fn concave_end_section(
+    topo: &Topology,
+    adjacency: &remus_topology::adjacency::AdjacencyIndex,
+    edge: EdgeId,
+    vertex: VertexId,
+    supports: [FaceId; 2],
+    offsets: [Vec3; 2],
+    direction: Vec3,
+) -> Result<Option<([Point3; 3], bool, FaceId)>, OperationsError> {
+    let tol = Tolerance::new();
+    let p = topo.vertex(vertex)?.point();
+    let mut end = None;
+    for face in supports {
+        let data = topo.face(face)?;
+        let mut wires =
+            std::iter::once(data.outer_wire()).chain(data.inner_wires().iter().copied());
+        let Some(wire) = wires.find(|&w| {
+            topo.wire(w)
+                .is_ok_and(|w| w.edges().iter().any(|oe| oe.edge() == edge))
+        }) else {
+            return Ok(None);
+        };
+        let mut side = None;
+        for oe in topo.wire(wire)?.edges() {
+            if oe.edge() == edge {
+                continue;
+            }
+            let data = topo.edge(oe.edge())?;
+            if data.start() != vertex && data.end() != vertex {
+                continue;
+            }
+            if side.is_some() || !matches!(data.curve(), EdgeCurve::Line) {
+                return Ok(None);
+            }
+            side = Some(oe.edge());
+        }
+        let Some(side) = side else { return Ok(None) };
+        let [a, b] = adjacency.faces_for_edge(side) else {
+            return Ok(None);
+        };
+        let other = if *a == face { *b } else { *a };
+        if !same_carrier(topo, face, other) {
+            if end.is_some_and(|f| !same_carrier(topo, f, other)) {
+                return Ok(None);
+            }
+            end = Some(other);
+        }
+    }
+    let Some(end) = end else { return Ok(None) };
+    let FaceSurface::Plane { normal, d } = topo.face(end)?.surface() else {
+        return Ok(None);
+    };
+    let across = normal.dot(direction);
+    if across.abs() <= tol.angular || (crate::dot_normal_point(*normal, p) - d).abs() > tol.linear {
+        return Ok(None);
+    }
+    let mut section = [p; 3];
+    let mut shifted = false;
+    for (i, (support, offset)) in supports.into_iter().zip(offsets).enumerate() {
+        let shift = -normal.dot(offset) / across;
+        if !shift.is_finite() {
+            return Ok(None);
+        }
+        let q = p + offset + direction * shift;
+        let on = remus_check::distance::point_to_face(topo, q, support)?;
+        if !on.is_some_and(|(distance, _)| distance <= tol.linear) {
+            return Ok(None);
+        }
+        shifted |= shift.abs() > tol.linear;
+        section[i + 1] = q;
+    }
+    Ok(Some((section, shifted, end)))
+}
+
 fn make_tool(
     topo: &mut Topology,
     solid: SolidId,
@@ -760,6 +1479,7 @@ fn make_tool(
         }
     }
     let mut reach = None;
+    let mut sweep = None;
     let tool_solid = match data.curve() {
         EdgeCurve::Line if surfaces.iter().all(FaceSurface::is_planar) => {
             let direction = (b - a).normalize()?;
@@ -772,43 +1492,12 @@ fn make_tool(
                     frames.outward2,
                     direction,
                 )?;
-            let prism = |topo: &mut Topology, global: bool| {
-                let bounds = crate::measure::conservative_solid_bounding_box(topo, solid)?;
-                let extension = if global {
-                    (bounds.max - bounds.min).length()
-                } else {
-                    0.0
-                };
-                let shift = a - middle - direction * extension;
-                let first = contact[0] + shift;
-                let second = contact[1] + shift;
-                let (apex, first, second) = if global {
-                    // The other two profile sides and both prism caps stay
-                    // strictly outside the complete body bounds. Only the
-                    // bevel plane can intersect it; its contacts are inside
-                    // tool edges, avoiding coincident tool vertices at
-                    // earlier chamfers.
-                    let reach = 2.0 * extension;
-                    let factor = reach / distances[0].min(distances[1]);
-                    (
-                        a - direction * extension - frames.into1 * reach - frames.into2 * reach,
-                        first + (first - second) * factor,
-                        second + (second - first) * factor,
-                    )
-                } else {
-                    (
-                        a - frames.into1 * distances[0] - frames.into2 * distances[1],
-                        first,
-                        second,
-                    )
-                };
-                let profile = triangle_along(topo, apex, first, second, direction)?;
-                crate::extrude::extrude(
-                    topo,
-                    profile,
-                    direction,
-                    (b - a).length() + 2.0 * extension,
-                )
+            let shift = a - middle;
+            let local = Sweep {
+                edge: a,
+                behind: a - frames.into1 * distances[0] - frames.into2 * distances[1],
+                contacts: [contact[0] + shift, contact[1] + shift],
+                path: Path::Run(direction, (b - a).length()),
             };
             if global {
                 reach = Some(Reach {
@@ -829,10 +1518,47 @@ fn make_tool(
                         )?,
                         end_half_spaces(topo, solid, edge, data.end(), supports, direction, seeds)?,
                     ],
-                    local: prism(topo, false)?,
+                    local: local.solid(topo)?,
                 });
             }
-            prism(topo, global)?
+            if !global
+                && seeds.len() == 1
+                && let Some(chip) = sloped_chip(
+                    topo,
+                    solid,
+                    edge,
+                    supports,
+                    [frames.into1 * distances[0], frames.into2 * distances[1]],
+                    direction,
+                    concave,
+                )?
+            {
+                chip
+            } else if global {
+                // The other two profile sides and both prism caps stay
+                // strictly outside the complete body bounds. Only the bevel
+                // plane can intersect it; its contacts are inside tool edges,
+                // avoiding coincident tool vertices at earlier chamfers.
+                let bounds = crate::measure::conservative_solid_bounding_box(topo, solid)?;
+                let extension = (bounds.max - bounds.min).length();
+                let ahead = direction * extension;
+                let reach = 2.0 * extension;
+                let factor = reach / distances[0].min(distances[1]);
+                let [first, second] = local.contacts.map(|contact| contact - ahead);
+                let far = Sweep {
+                    edge: a - ahead,
+                    behind: a - ahead - frames.into1 * reach - frames.into2 * reach,
+                    contacts: [
+                        first + (first - second) * factor,
+                        second + (second - first) * factor,
+                    ],
+                    path: Path::Run(direction, (b - a).length() + 2.0 * extension),
+                };
+                far.solid(topo)?
+            } else {
+                sweep = concave.then_some(local);
+                local.solid(topo)?
+            }
         }
         EdgeCurve::Circle(circle) if analytic_rim(&surfaces, circle.normal()) => {
             let axis = circle.normal();
@@ -844,14 +1570,14 @@ fn make_tool(
                     + axis.cross(v) * angle.sin()
                     + axis * axis.dot(v) * (1.0 - angle.cos())
             };
-            let profile = triangle_along(
-                topo,
-                rotate(middle - frames.into1 * distances[0] - frames.into2 * distances[1]),
-                rotate(contact[0]),
-                rotate(contact[1]),
-                axis.cross(circle.evaluate(lo) - circle.center()),
-            )?;
-            crate::revolve::revolve(topo, profile, circle.center(), axis, hi - lo)?
+            let turned = Sweep {
+                edge: rotate(middle),
+                behind: rotate(middle - frames.into1 * distances[0] - frames.into2 * distances[1]),
+                contacts: contact.map(rotate),
+                path: Path::Turn(circle.center(), axis, hi - lo),
+            };
+            sweep = concave.then_some(turned);
+            turned.solid(topo)?
         }
         EdgeCurve::Line
         | EdgeCurve::Circle(_)
@@ -867,6 +1593,7 @@ fn make_tool(
         radial: matches!(data.curve(), EdgeCurve::Circle(_)),
         plane: None,
         reach,
+        sweep,
     }))
 }
 
@@ -993,6 +1720,7 @@ fn corner_tools_with_distances(
             radial: false,
             plane: Some((points[1], normal)),
             reach: None,
+            sweep: None,
         });
     }
     Ok(result)
@@ -1026,7 +1754,7 @@ fn end_half_spaces(
     let tol = Tolerance::new();
     let faces = solid_faces(topo, solid)?;
     let adjacency = topo.build_adjacency(solid)?;
-    let mut visited = BTreeSet::from([edge]);
+    let mut visited = std::iter::once(edge).collect_btree_set();
     let mut bounds = Vec::new();
     let mut vertex = vertex;
     loop {

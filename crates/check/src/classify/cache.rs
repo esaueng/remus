@@ -520,7 +520,7 @@ impl ClassifySource for CachedSource<'_> {
                     owned_trim = super::boundary::FaceTrimData::build(self.topo, *fid)?;
                     &owned_trim
                 };
-                if super::face_trim_contains(self.topo, *fid, trim_ref, None, point)? {
+                if super::on_face_trim(self.topo, *fid, trim_ref, None, point, tolerance)? {
                     return Ok(true);
                 }
             }

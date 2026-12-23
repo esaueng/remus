@@ -60,10 +60,8 @@ impl RemusKernel {
     ) -> Result<Value, StructuredWasmError> {
         count(coordinates.len())?;
         let points = parse_points_checked(coordinates).map_err(StructuredWasmError::from)?;
-        let solid = self
-            .resolve_solid(solid)
-            .map_err(StructuredWasmError::from)?;
-        let face = self.resolve_face(face).map_err(StructuredWasmError::from)?;
+        let solid = self.resolve_solid_structured(solid)?;
+        let face = self.resolve_face_structured(face)?;
         // Native construction coordinates topology/history atomically. This
         // mutation-local outer scope also covers JS handle/op-ID conversion.
         self.with_imprint_rollback(|kernel| {
@@ -80,7 +78,7 @@ impl RemusKernel {
                         actual: usize::try_from(result.op.value()).unwrap_or(usize::MAX),
                     })
                 })?;
-                Ok(serde_json::json!({
+                Ok(crate::json_out::json_object!({
                     "solid": handle(result.solid.index())?,
                     "innerFace": handle(result.inner_face.index())?,
                     "surroundFace": handle(result.surround_face.index())?,

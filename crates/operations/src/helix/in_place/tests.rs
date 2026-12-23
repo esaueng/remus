@@ -549,7 +549,7 @@ fn spring_fuses_with_a_post_through_two_coils() {
             let v = volume(&topo, fused);
             assert!(v > coil_volume && v < coil_volume + post_volume, "{v}");
         }
-        Err(OperationsError::ExactOnlyUnattainable) => {}
+        Err(OperationsError::ExactOnlyUnattainable { .. }) => {}
         Err(other) => panic!("exact fuse must succeed or refuse typed, got {other:?}"),
     }
 
@@ -616,7 +616,7 @@ fn half_coil_fuses_with_a_box_straddling_its_wire() {
                     "{label}: {v} outside ({lo}, {hi})"
                 );
             }
-            Err(OperationsError::ExactOnlyUnattainable) => {}
+            Err(OperationsError::ExactOnlyUnattainable { .. }) => {}
             Err(other) => panic!("{label}: expected a result or a typed refusal, got {other:?}"),
         }
     }
@@ -1121,3 +1121,4 @@ fn multi_turn_coil_side_reports_each_ray_crossing_once() {
 }
 
 mod clearance;
+mod radial;

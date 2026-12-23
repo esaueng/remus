@@ -23,6 +23,7 @@ use remus_topology::wire::{OrientedEdge, Wire, WireId};
 use remus_topology::{BodyClass, BodyId, Topology};
 
 use crate::dot_normal_point;
+pub use crate::exact_sweep::spline_path::sweep_spline_path;
 
 /// A coordinate frame at a point along the path.
 struct Frame {

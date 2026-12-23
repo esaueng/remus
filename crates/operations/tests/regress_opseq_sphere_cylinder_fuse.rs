@@ -79,7 +79,7 @@ fn check_fixture(
         assert!(
             matches!(
                 error,
-                remus_operations::OperationsError::ExactOnlyUnattainable
+                remus_operations::OperationsError::ExactOnlyUnattainable { .. }
             ),
             "{label}: {error:?}"
         );

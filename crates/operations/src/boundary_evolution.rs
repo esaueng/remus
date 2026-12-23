@@ -40,6 +40,7 @@
 //! claim mentions) or a phantom one (a claim about an entity that is not in
 //! the result) is reported instead of hidden by a count.
 
+use remus_math::compact_sort::CollectBTreeSet;
 use std::collections::{BTreeMap, BTreeSet};
 
 use remus_math::det_hash::{DetLookupHashMap, DetLookupHashSet};
@@ -319,7 +320,7 @@ fn bind_by_geometry(
 /// strike its source from every claim still unresolved: a source that
 /// survives whole as one result entity is absorbed by no other.
 fn settle(claims: &mut BTreeMap<usize, BoundaryEvent>, bound: &[(usize, usize)]) {
-    let sources: BTreeSet<usize> = bound.iter().map(|&(_, source)| source).collect();
+    let sources: BTreeSet<usize> = bound.iter().map(|&(_, source)| source).collect_btree_set();
     for event in claims.values_mut() {
         if let BoundaryEvent::Unresolved { candidates, .. } = event {
             candidates.retain(|candidate| !sources.contains(candidate));
@@ -467,8 +468,8 @@ fn claims_completeness(
     claims: &BTreeMap<usize, BoundaryEvent>,
     result: impl IntoIterator<Item = usize>,
 ) -> CompletenessReport {
-    let result: BTreeSet<usize> = result.into_iter().collect();
-    let attributed: BTreeSet<usize> = claims.keys().copied().collect();
+    let result: BTreeSet<usize> = result.into_iter().collect_btree_set();
+    let attributed: BTreeSet<usize> = claims.keys().copied().collect_btree_set();
     CompletenessReport {
         omitted: result.difference(&attributed).copied().collect(),
         phantom: attributed.difference(&result).copied().collect(),
@@ -589,6 +590,43 @@ pub(crate) trait CollectEntityMap<K: Ord, V>: Iterator<Item = (K, V)> + Sized {
 }
 
 impl<K: Ord, V, I: Iterator<Item = (K, V)>> CollectEntityMap<K, V> for I {}
+
+/// Build sets of history keys without instantiating another bulk sort in
+/// the browser. Equal keys have the same entity kind and slot.
+pub(crate) trait CollectEntityKeys: Iterator<Item = EntityKey> + Sized {
+    fn collect_entity_keys(self) -> BTreeSet<EntityKey> {
+        #[cfg(any(test, target_arch = "wasm32"))]
+        {
+            let mut keys = BTreeSet::new();
+            keys.extend(self);
+            keys
+        }
+        #[cfg(not(any(test, target_arch = "wasm32")))]
+        self.collect()
+    }
+}
+
+impl<I: Iterator<Item = EntityKey>> CollectEntityKeys for I {}
+
+/// Resolve the single live successor required for each modified face by
+/// the boundary history of a draft or a blend resize. The callers check
+/// completeness separately. Stop at the first ambiguous or stale entry.
+pub(crate) fn modified_face_map(
+    topo: &Topology,
+    map: &EvolutionMap,
+) -> Option<BTreeMap<usize, remus_topology::FaceId>> {
+    // Filled by insertion, as `CollectEntityMap` fills its maps: collecting
+    // would compile the standard library's bulk stable sort for this pair
+    // type. The source keys are unique, so the map is the same.
+    let mut faces = BTreeMap::new();
+    for (&source, outputs) in &map.modified {
+        let [output] = outputs.as_slice() else {
+            return None;
+        };
+        faces.insert(source, topo.face_id_from_index(*output)?);
+    }
+    Some(faces)
+}
 
 /// Edge index to its sorted face-use multiset, and vertex index to its
 /// sorted face set, over every shell of `solid`.
@@ -781,6 +819,49 @@ mod tests {
         let actual = rows.into_iter().collect_entity_map();
         assert_eq!(actual.len(), 2);
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn browser_history_set_keeps_entity_kinds_and_iteration_order() {
+        let keys = (0..512).rev().flat_map(|i| {
+            let slot = i % 37;
+            [
+                EntityKey::edge(slot),
+                EntityKey::vertex(slot),
+                EntityKey::face(slot),
+            ]
+        });
+        let expected: BTreeSet<_> = keys.clone().collect();
+        let actual = keys.collect_entity_keys();
+        assert_eq!(actual.len(), 3 * 37);
+        assert!(actual.iter().eq(expected.iter()));
+    }
+
+    #[test]
+    fn modified_faces_must_each_name_one_live_output() {
+        let mut topo = Topology::new();
+        let body = crate::primitives::make_box(&mut topo, 1.0, 2.0, 3.0).unwrap();
+        let faces = solid_faces(&topo, body).unwrap();
+        let mut map = EvolutionMap::exact();
+        assert_eq!(modified_face_map(&topo, &map), Some(BTreeMap::new()));
+        map.add_modified(12, faces[0].index());
+        map.add_modified(4, faces[1].index());
+        assert_eq!(
+            modified_face_map(&topo, &map),
+            Some(BTreeMap::from([(4, faces[1]), (12, faces[0])]))
+        );
+
+        for invalid in [
+            vec![],
+            vec![faces[0].index(), faces[1].index()],
+            vec![usize::MAX],
+        ] {
+            map.modified.insert(4, invalid);
+            assert_eq!(modified_face_map(&topo, &map), None);
+        }
+        topo.delete_solid(body).unwrap();
+        map.modified.insert(4, vec![faces[1].index()]);
+        assert_eq!(modified_face_map(&topo, &map), None);
     }
 
     #[test]

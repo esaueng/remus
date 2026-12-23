@@ -277,7 +277,7 @@ fn monotone_sign(step: &Step, normal: Vec3, margin: f64) -> Option<f64> {
 /// quadrature on every knot span of every piece. That is exact for
 /// polynomial spans up to degree 20 (the integrand has degree `2p − 1`) and
 /// reads the loop's whole shape, so no sampling can miss a thin lobe.
-fn winds_counter_clockwise(lp: &Loop, normal: Vec3) -> bool {
+pub(super) fn winds_counter_clockwise(lp: &Loop, normal: Vec3) -> bool {
     let points = remus_math::quadrature::gauss_legendre_points(20);
     let origin = lp.points[0].0;
     let mut area = 0.0;

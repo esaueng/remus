@@ -416,10 +416,10 @@ impl HealOperator for SewShellsOp {
             .any(|history| !history.edges.is_empty() || !history.vertices.is_empty())
         {
             let (live_edges, live_vertices) = crate::shared::live_boundary_entities(topo)?;
-            let target_edges: std::collections::BTreeSet<_> =
-                solid_edges(topo, solid_id)?.into_iter().collect();
-            let target_vertices: std::collections::BTreeSet<_> =
-                solid_vertices(topo, solid_id)?.into_iter().collect();
+            let mut target_edges = std::collections::BTreeSet::new();
+            target_edges.extend(solid_edges(topo, solid_id)?);
+            let mut target_vertices = std::collections::BTreeSet::new();
+            target_vertices.extend(solid_vertices(topo, solid_id)?);
             for history in histories {
                 for (source, target) in history.edges {
                     if !live_edges.contains(&source) && target_edges.contains(&target) {

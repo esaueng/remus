@@ -212,6 +212,7 @@ pub(super) fn foot_corner(
     planar_edge_sides: &HashMap<usize, f64>,
     radius: f64,
     tol: Tolerance,
+    mitered: bool,
 ) -> Result<Option<FootCorner>, crate::OperationsError> {
     let [first, second] = incident_edges else {
         return Ok(None);
@@ -417,19 +418,34 @@ pub(super) fn foot_corner(
                 continue;
             }
             let edge = topo.edge(edge_id)?;
-            if [edge.start().index(), edge.end().index()]
+            let at_end = [edge.start().index(), edge.end().index()]
                 .iter()
-                .any(|v| *v == vertex_index || far_vertices.contains(v))
-            {
+                .any(|v| *v == vertex_index || far_vertices.contains(v));
+            if at_end && !mitered {
                 continue;
             }
             let (start, end) = (
                 topo.vertex(edge.start())?.point(),
                 topo.vertex(edge.end())?.point(),
             );
+            let straight = matches!(edge.curve(), EdgeCurve::Line);
+            // The miter sweeps a square instead of a disk. Require its
+            // circumscribed circle to clear the other base boundaries.
+            if mitered
+                && (!straight
+                    || segment_distance(vertex, vertex, start, end)
+                        <= std::f64::consts::SQRT_2 * radius + tol.linear)
+            {
+                return Err(crate::OperationsError::Unsupported {
+                    operation: "fillet",
+                    reason: "insufficient clearance for the mitered post corner".into(),
+                });
+            }
+            if at_end {
+                continue;
+            }
             // A curved boundary is read through samples; a point of it lies
             // within one chord of the nearest sample.
-            let straight = matches!(edge.curve(), EdgeCurve::Line);
             let samples: Vec<Point3> = if straight {
                 vec![start, end]
             } else {

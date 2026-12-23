@@ -16,7 +16,6 @@ use remus_topology::Topology;
 use remus_topology::edge::{Edge, EdgeCurve};
 use remus_topology::face::{Face, FaceId, FaceSurface};
 use remus_topology::shell::Shell;
-use remus_topology::solid::Solid;
 use remus_topology::vertex::Vertex;
 use remus_topology::wire::{OrientedEdge, Wire};
 
@@ -77,18 +76,15 @@ fn fix_shape_removes_a_recorded_sliver_from_the_cavity_shell() {
     let block = make_box(&mut topo, 1.0, 1.0, 1.0).unwrap();
     let hollow = shell(&mut topo, block, 0.1, &[]).unwrap();
 
-    // `shell_op` emits the six exterior faces followed by the six cavity
-    // faces in one connected-components shell. Store those two closed
-    // components using the solid's native outer/inner-shell representation.
-    let generated_shell = topo.solid(hollow).unwrap().outer_shell();
-    let generated_faces = topo.shell(generated_shell).unwrap().faces().to_vec();
-    assert_eq!(generated_faces.len(), 12);
-    let outer_shell = topo.add_shell(Shell::new(generated_faces[..6].to_vec()).unwrap());
+    let body = topo.solid(hollow).unwrap();
+    assert_eq!(topo.shell(body.outer_shell()).unwrap().faces().len(), 6);
+    assert_eq!(body.inner_shells().len(), 1);
+    let cavity = body.inner_shells()[0];
+    let mut cavity_faces = topo.shell(cavity).unwrap().faces().to_vec();
+    assert_eq!(cavity_faces.len(), 6);
     let sliver = add_cavity_sliver(&mut topo);
-    let mut cavity_faces = generated_faces[6..].to_vec();
     cavity_faces.push(sliver);
-    let cavity_shell = topo.add_shell(Shell::new(cavity_faces).unwrap());
-    *topo.solid_mut(hollow).unwrap() = Solid::new(outer_shell, vec![cavity_shell]);
+    *topo.shell_mut(cavity).unwrap() = Shell::new(cavity_faces).unwrap();
 
     let (healed, result) = fix_shape(&mut topo, hollow, &FixConfig::default()).unwrap();
     assert!(

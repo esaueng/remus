@@ -33,7 +33,7 @@
 //! both — an unanswerable question under the first claim, and a plain fact under
 //! the second.
 
-use remus_math::compact_sort::CompactSort;
+use remus_math::compact_sort::{CollectBTreeSet, CompactSort};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use remus_math::vec::{Point3, Vec3};
@@ -231,7 +231,7 @@ impl EvolutionMap {
         &self,
         result: impl IntoIterator<Item = usize>,
     ) -> CompletenessReport {
-        let result_set: BTreeSet<usize> = result.into_iter().collect();
+        let result_set: BTreeSet<usize> = result.into_iter().collect_btree_set();
         let attributed = self.attributed_outputs();
         let omitted: Vec<usize> = result_set.difference(&attributed).copied().collect();
         let phantom: Vec<usize> = attributed.difference(&result_set).copied().collect();

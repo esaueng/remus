@@ -15,6 +15,7 @@ use remus_math::compact_sort::CompactSort;
 use std::collections::VecDeque;
 
 use remus_math::det_hash::{DetHashMap, DetHashSet, DetState};
+use remus_math::surfaces::ConicalSurface;
 use remus_math::vec::{Point2, Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::{EdgeCurve, EdgeDomainError, EdgeId};
@@ -90,12 +91,44 @@ pub fn clean_selected_faces(
     cap_planes: &[CapPlane],
     lineage: &mut super::split_types::EdgeLineageLog,
 ) -> Result<(Vec<FaceId>, Vec<Option<FaceId>>), AlgoError> {
-    let (faces, sources, _) = clean_selected_faces_tracked(topo, selected, cap_planes, lineage)?;
+    let (faces, sources, checks) =
+        clean_selected_faces_tracked(topo, selected, cap_planes, lineage)?;
+    checks.check_carriers(topo, &faces)?;
     Ok((faces, sources))
 }
 
-/// Cleaned faces, their sources, and the declined conic × NURBS edges.
-type TrackedCleanFaces = (Vec<FaceId>, Vec<Option<FaceId>>, Vec<EdgeId>);
+/// Cleaned faces, their sources, and outstanding edge checks.
+type TrackedCleanFaces = (Vec<FaceId>, Vec<Option<FaceId>>, MergeChecks);
+
+#[derive(Default)]
+struct MergeChecks {
+    declined: Vec<EdgeId>,
+    provisional: Vec<EdgeId>,
+}
+
+impl MergeChecks {
+    // Shell assembly discards open slivers. Only a use on one of those
+    // discarded faces may fall off its carrier. Check every surviving use,
+    // including copies made by the intervening cleanup passes.
+    fn check_carriers(&self, topo: &Topology, faces: &[FaceId]) -> Result<(), AlgoError> {
+        if self.provisional.is_empty() {
+            return Ok(());
+        }
+        let watched: DetHashSet<_> = self.provisional.iter().copied().collect();
+        for &id in faces {
+            let face = topo.face(id)?;
+            for edge in remus_topology::explorer::face_edges(topo, id)? {
+                if watched.contains(&edge) && !fits_carrier(topo, topo.edge(edge)?, face.surface())?
+                {
+                    return Err(AlgoError::AssemblyFailed(format!(
+                        "merged edge {edge:?} off incident surface {id:?}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
 
 /// [`clean_selected_faces`], also returning the edges of conic × NURBS pairs
 /// the duplicate-edge merge declined to unify (their fitted-copy bound was not
@@ -107,7 +140,9 @@ fn clean_selected_faces_tracked(
     lineage: &mut super::split_types::EdgeLineageLog,
 ) -> Result<TrackedCleanFaces, AlgoError> {
     if selected.is_empty() {
-        return Err(AlgoError::AssemblyFailed("no faces selected".into()));
+        return Err(AlgoError::AssemblyFailed(
+            crate::error::NO_FACES_SELECTED.into(),
+        ));
     }
     log::debug!("BuilderSolid: {} faces selected", selected.len());
     if std::env::var("BK_FACES").is_ok() {
@@ -171,7 +206,7 @@ fn clean_selected_faces_tracked(
         }
     }
     if face_ids.is_empty() {
-        return Ok((whole_tori, whole_tori_sources, Vec::new()));
+        return Ok((whole_tori, whole_tori_sources, MergeChecks::default()));
     }
 
     // BK_FACES=3 dumps after EVERY assembly step (sliver, zero-len, weld,
@@ -245,7 +280,7 @@ fn clean_selected_faces_tracked(
     // same geometric boundary. Merge them by quantized endpoint position so that
     // the BuilderSolid's connectivity flood-fill sees shared edges.
     // This is operation-safe: only operates on BOP-selected faces.
-    let declined = merge_duplicate_edges(topo, &mut face_ids)?;
+    let checks = merge_duplicate_edges(topo, &mut face_ids)?;
     // BK_FACES=1 dumps the selected faces' wires after the merge (edge IDs +
     // curve kinds + endpoints) for diagnosing lost/shared-edge defects.
     // BK_FACES=2 dumps the same AFTER spur-excise + normalize (the result
@@ -303,7 +338,7 @@ fn clean_selected_faces_tracked(
 
     face_ids.extend(whole_tori);
     sources.extend(whole_tori_sources);
-    Ok((face_ids, sources, declined))
+    Ok((face_ids, sources, checks))
 }
 
 /// Refuse assembly when an edge of a declined conic × NURBS pair is left
@@ -360,10 +395,10 @@ pub fn build_solids_with_origins(
     cap_planes: &[CapPlane],
     lineage: &mut super::split_types::EdgeLineageLog,
 ) -> Result<(Vec<SolidId>, FaceProvenance), AlgoError> {
-    let (face_ids, sources, declined) =
+    let (face_ids, sources, checks) =
         clean_selected_faces_tracked(topo, selected, cap_planes, lineage)?;
     reject_endless_cylinder_faces(topo, &face_ids)?;
-    reject_free_declined_edges(topo, &face_ids, &declined)?;
+    reject_free_declined_edges(topo, &face_ids, &checks.declined)?;
 
     // Snapshot provenance now that face_ids / sources are final and parallel:
     // map each result-bound face to the input face it derives from (None for a
@@ -458,8 +493,10 @@ pub fn build_solids_with_origins(
     let solids = assemble_regions(topo, growth, holes, &face_source)?;
     let mut origins = Vec::new();
     for &solid in &solids {
+        let faces = remus_topology::explorer::solid_faces(topo, solid)?;
+        checks.check_carriers(topo, &faces)?;
         origins.extend(
-            remus_topology::explorer::solid_faces(topo, solid)?
+            faces
                 .into_iter()
                 .map(|face| (face, face_source.get(&face).copied().flatten())),
         );
@@ -598,7 +635,32 @@ pub(super) fn orient_revolved_face_wires(
                 }
             }
         } else if let FaceSurface::Sphere(sphere) = &surface {
+            // An optional reading: an outer wire it cannot sample keeps the
+            // longitude chart below, as before.
+            let outer_axis = if inners.is_empty() {
+                None
+            } else {
+                sphere_great_circle_axis(topo, oriented_outer, sphere)
+                    .ok()
+                    .flatten()
+            };
             for &inner in &inners {
+                // A face bounded by one great circle is a closed hemisphere,
+                // and the orthographic chart along that circle's axis reads
+                // it exactly, its pole included: a hole runs against the
+                // outer wire there. The (longitude, latitude) chart folds at
+                // the pole a loop may pass through.
+                if let Some(axis) = outer_axis
+                    && let Some(area) = sphere_hemisphere_loop_area(topo, inner, sphere, axis)?
+                {
+                    if area > 0.0 {
+                        oriented_inners.push(reverse_wire(topo, inner)?);
+                        changed = true;
+                    } else {
+                        oriented_inners.push(inner);
+                    }
+                    continue;
+                }
                 // A hole runs against the chart, like a torus hole; the 3D
                 // oracle remains the fallback where the chart cannot read it.
                 if let Some(area) = sphere_wire_chart_area(topo, inner, sphere)? {
@@ -1239,6 +1301,105 @@ fn measure_revolved_wire_uv_area(
     Ok((area.abs() > remus_math::tolerance::Tolerance::new().relative * magnitude).then_some(area))
 }
 
+/// Samples along a wire, each edge as it is traversed.
+fn sampled_wire_points(topo: &Topology, wire_id: WireId) -> Result<Vec<Point3>, AlgoError> {
+    let mut points = Vec::new();
+    for oriented in topo.wire(wire_id)?.edges() {
+        let edge = topo.edge(oriented.edge())?;
+        let domain = edge.strict_domain().map_err(|error| {
+            AlgoError::AssemblyFailed(format!("cannot orient sphere wire: {error}"))
+        })?;
+        super::pcurve_compute::sample_edge_uniform(
+            edge.curve(),
+            topo.vertex(edge.start())?.point(),
+            topo.vertex(edge.end())?.point(),
+            domain,
+            32,
+            oriented.is_forward(),
+            &mut points,
+        );
+    }
+    Ok(points)
+}
+
+/// Vector area `½ Σ (pᵢ − c) × (pᵢ₊₁ − c)` of a closed polygon about `c`,
+/// and the polygon's length.
+fn vector_area(points: &[Point3], center: Point3) -> (Vec3, f64) {
+    let mut area = Vec3::new(0.0, 0.0, 0.0);
+    let mut length = 0.0;
+    for (i, &p) in points.iter().enumerate() {
+        let q = points[(i + 1) % points.len()];
+        area += (p - center).cross(q - center) * 0.5;
+        length += (q - p).length();
+    }
+    (area, length)
+}
+
+/// The unit axis of the great circle a sphere face's outer wire runs
+/// along, pointing the way the wire winds about it, or `None` when the wire
+/// leaves that circle by more than the linear tolerance (it is then no
+/// hemisphere's rim).
+fn sphere_great_circle_axis(
+    topo: &Topology,
+    wire_id: WireId,
+    sphere: &remus_math::surfaces::SphericalSurface,
+) -> Result<Option<Vec3>, AlgoError> {
+    let points = sampled_wire_points(topo, wire_id)?;
+    if points.len() < 3 {
+        return Ok(None);
+    }
+    let center = sphere.center();
+    let (area, _) = vector_area(&points, center);
+    let Ok(axis) = area.normalize() else {
+        return Ok(None);
+    };
+    // A great circle's chord polygon spans the whole disc; anything much
+    // smaller is a smaller loop that happens to be planar through nothing.
+    let radius = sphere.radius();
+    if area.length() < 0.5 * PI * radius * radius {
+        return Ok(None);
+    }
+    let tol = remus_math::tolerance::Tolerance::new().linear;
+    Ok(points
+        .iter()
+        .all(|&p| (p - center).dot(axis).abs() <= tol)
+        .then_some(axis))
+}
+
+/// Signed area of a wire projected along `axis`, the axis of the great
+/// circle bounding a hemisphere face, positive when it winds about `axis`
+/// like that rim does.
+///
+/// The projection maps a closed hemisphere one to one onto its disc, so a
+/// hole and the rim keep their relative winding there. `None` unless every
+/// sample lies in the closed hemisphere on the side of `axis`, the one the
+/// rim bounds, and off its rim somewhere, or when the area is within a
+/// tolerance band of the loop. A loop on the other side contradicts the
+/// rim's winding, which this chart cannot settle.
+fn sphere_hemisphere_loop_area(
+    topo: &Topology,
+    wire_id: WireId,
+    sphere: &remus_math::surfaces::SphericalSurface,
+    axis: Vec3,
+) -> Result<Option<f64>, AlgoError> {
+    let points = sampled_wire_points(topo, wire_id)?;
+    if points.len() < 3 {
+        return Ok(None);
+    }
+    let center = sphere.center();
+    let tol = remus_math::tolerance::Tolerance::new().linear;
+    let heights = points.iter().map(|&p| (p - center).dot(axis));
+    let (low, high) = heights.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), h| {
+        (lo.min(h), hi.max(h))
+    });
+    if low < -tol || high <= tol {
+        return Ok(None);
+    }
+    let (area, length) = vector_area(&points, center);
+    let area = area.dot(axis);
+    Ok((area.abs() > tol * length).then_some(area))
+}
+
 /// Signed area of a wire in a sphere's `(longitude, latitude)` chart,
 /// positive when the loop runs with the outward normal.
 ///
@@ -1256,25 +1417,10 @@ fn sphere_wire_chart_area(
     // Hole-free poles are the chart's only singularity; a sample this close
     // to one has no usable longitude.
     const POLE_GUARD: f64 = 1e-6;
-    let mut points = Vec::new();
-    for oriented in topo.wire(wire_id)?.edges() {
-        // A closed edge is read like any other: a one-edge disc rim is the
-        // loop the 3D fallback cannot sign, while a latitude circle or a
-        // tilted great circle winds the longitude and declines below.
-        let edge = topo.edge(oriented.edge())?;
-        let domain = edge.strict_domain().map_err(|error| {
-            AlgoError::AssemblyFailed(format!("cannot orient sphere wire: {error}"))
-        })?;
-        super::pcurve_compute::sample_edge_uniform(
-            edge.curve(),
-            topo.vertex(edge.start())?.point(),
-            topo.vertex(edge.end())?.point(),
-            domain,
-            32,
-            oriented.is_forward(),
-            &mut points,
-        );
-    }
+    // A closed edge is read like any other: a one-edge disc rim is the
+    // loop the 3D fallback cannot sign, while a latitude circle or a
+    // tilted great circle winds the longitude and declines below.
+    let points = sampled_wire_points(topo, wire_id)?;
     if points.len() < 3 {
         return Ok(None);
     }
@@ -1930,8 +2076,8 @@ fn revolved_strip_uv_polygon(topo: &Topology, face: &Face) -> Option<Vec<Point2>
     Some(polygon)
 }
 
-/// Robust outward-orientation test for a closed shell, independent of face
-/// curvature and wire winding.
+/// Robust outward-orientation test for a closed shell. Read a pair of
+/// spherical caps by its common rim. Other shells use the flux below.
 ///
 /// `signed_volume_of_shell` signs each face by its surface normal but integrates
 /// the magnitude over CORNER vertices only — a fan that
@@ -1946,6 +2092,9 @@ fn revolved_strip_uv_polygon(topo: &Topology, face: &Face) -> Option<Vec<Point2>
 /// yields negative and is still rejected. Returns `None` when no face yields a
 /// usable contribution so the caller falls back to the volume sign.
 fn shell_is_outward_oriented(topo: &Topology, faces: &[FaceId]) -> Option<bool> {
+    if let Some(outward) = sphere_pair_orientation(topo, faces) {
+        return Some(outward);
+    }
     let origin = Point3::new(0.0, 0.0, 0.0);
     // A sampled pocket rim and its adjoining wall may not match exactly.
     // Read them about the shell so that the residual cannot grow with placement.
@@ -2170,7 +2319,7 @@ fn about(p: Point3, reference: Point3) -> Vec3 {
 /// normalization will leave it: inner wires that repeat an oriented edge are
 /// skipped and dangling edges are pruned. That debris is dropped at assembly
 /// and must not make an otherwise consistent shell read inconsistent.
-fn shell_orientation_is_consistent(topo: &Topology, faces: &[FaceId]) -> bool {
+pub(super) fn shell_orientation_is_consistent(topo: &Topology, faces: &[FaceId]) -> bool {
     let mut uses: DetHashMap<EdgeId, (u32, u32)> = DetHashMap::default();
     for &fid in faces {
         let Ok(face) = topo.face(fid) else {
@@ -2256,7 +2405,10 @@ fn perform_areas(topo: &Topology, shells: &[Vec<FaceId>]) -> (Vec<Vec<FaceId>>, 
         // returns the blank uncut. A shell that is not closed, one that is
         // inconsistently oriented, or one the covered reading does not
         // decide keeps the rules below.
-        let centred = if (shells.len() > 1 || fan.has_holed_plane)
+        // A lone shell is read the same way when its fan is negative. Half a
+        // cone's three corners lie in one plane, so its fan reads rounding of
+        // either sign.
+        let centred = if (shells.len() > 1 || fan.has_holed_plane || signed_vol < 0.0)
             && fan.is_unreliable(topo, shell)
             && shell_is_closed(topo, shell)
             && shell_orientation_is_consistent(topo, shell)
@@ -2327,6 +2479,141 @@ fn perform_areas(topo: &Topology, shells: &[Vec<FaceId>]) -> (Vec<Vec<FaceId>>, 
     );
 
     (growth, holes)
+}
+
+/// Read a shell made of two spherical caps from the circle where they meet.
+/// Its corners can all lie in the circle's plane. Even the UV boxes can
+/// give a negative flux for an outward shell: a narrow cap crossing the
+/// longitude seam can have a box almost a full turn wide.
+///
+/// With radial normals on both spheres, the shell bounds their lens or
+/// their union. With one normal reversed, look at the unreversed sphere.
+/// Its cap toward the other centre is the part *inside* the other sphere.
+/// That cap's boundary turns positively about the axis toward that centre
+/// (the cap stays on the left). A difference keeps the opposite cap, so
+/// its turn is negative. Inverting the shell swaps which sphere we read.
+fn sphere_pair_orientation(topo: &Topology, faces: &[FaceId]) -> Option<bool> {
+    const ROUNDING: f64 = 256.0 * f64::EPSILON;
+    let mut carriers = Vec::new();
+    let mut uses: DetHashMap<EdgeId, Vec<(usize, bool)>> = DetHashMap::default();
+    for &fid in faces {
+        let face = topo.face(fid).ok()?;
+        let FaceSurface::Sphere(s) = face.surface() else {
+            return None;
+        };
+        if !face.inner_wires().is_empty() {
+            return None;
+        }
+        let key = (s.center(), s.radius(), face.is_reversed());
+        let index = carriers.iter().position(|&k| k == key).unwrap_or_else(|| {
+            carriers.push(key);
+            carriers.len() - 1
+        });
+        if index > 1 {
+            return None;
+        }
+        let wire = topo.wire(face.outer_wire()).ok()?;
+        remus_topology::validation::validate_wire_closed(wire, topo).ok()?;
+        for oe in wire.edges() {
+            uses.entry(oe.edge())
+                .or_default()
+                .push((index, oe.is_forward() != face.is_reversed()));
+        }
+    }
+    let &[(a, ra, rev_a), (b, rb, rev_b)] = carriers.as_slice() else {
+        return None;
+    };
+    let d = (b - a).length();
+    if !(d > (ra - rb).abs() && d < ra + rb) {
+        return None;
+    }
+    let axis = (b - a).normalize().ok()?;
+    let mut turn = 0.0;
+    let mut rim = None;
+    for (id, pair) in uses {
+        let &[(i, forward), (j, back)] = pair.as_slice() else {
+            return None;
+        };
+        if forward == back {
+            return None;
+        }
+        let edge = topo.edge(id).ok()?;
+        let EdgeCurve::Circle(circle) = edge.curve() else {
+            return None;
+        };
+        let (lo, hi) = edge.strict_domain().ok()?;
+        let n = circle.u_axis().cross(circle.v_axis());
+        // Only use circular trims on their incident spheres, including
+        // the internal seams. Bound the whole circle by the offset of its
+        // centre from the sphere axis and the error in its slant radius.
+        if (circle.u_axis().length_squared() - 1.0).abs() > ROUNDING
+            || (circle.v_axis().length_squared() - 1.0).abs() > ROUNDING
+            || circle.u_axis().dot(circle.v_axis()).abs() > ROUNDING
+            || (n - circle.normal()).length() > ROUNDING
+            || !circle.normal().length().is_finite()
+        {
+            return None;
+        }
+        for k in [i, j] {
+            let (center, radius, _) = carriers[k];
+            let offset = circle.center() - center;
+            let error =
+                offset.cross(n).length() + (offset.dot(n).hypot(circle.radius()) - radius).abs();
+            if !error.is_finite() || error > ROUNDING * radius {
+                return None;
+            }
+        }
+        for (t, vertex) in [(lo, edge.start()), (hi, edge.end())] {
+            let gap = (circle.evaluate(t) - topo.vertex(vertex).ok()?.point()).length();
+            if !gap.is_finite() || gap > ROUNDING * ra.max(rb) {
+                return None;
+            }
+        }
+        if i == j {
+            continue; // internal seam of a cap
+        }
+        // On B both the effective traversal and the axis reverse, so
+        // the sign is independent of which use we encountered first.
+        if n.cross(axis).length() > ROUNDING {
+            return None;
+        }
+        let traversal = if forward { hi - lo } else { lo - hi };
+        let positive = (traversal * n.dot(axis) > 0.0) == (i == 0);
+        let section = (circle.center(), circle.radius(), positive);
+        if rim.replace(section).is_some_and(|old| old != section) {
+            return None;
+        }
+        turn += traversal.abs();
+    }
+    // The split points are rounded in model coordinates. On a small
+    // section their angular error grows inversely with the rim radius.
+    // Check one turn in length units and decline unresolved rims.
+    let (center, rim_radius, positive) = rim?;
+    let band = ROUNDING * ra.max(rb);
+    if rim_radius <= 2.0 * band || (turn - TAU).abs() * rim_radius > band * TAU {
+        return None;
+    }
+    // A tiny error in the slant radius can hide a large radial error
+    // near tangency. Check the radical plane and the section radius
+    // independently. The factored triangle altitude avoids subtracting
+    // two nearly equal squares. Decline unresolved tangency gaps.
+    let sum = ra + rb;
+    let diff = (ra - rb).abs();
+    if sum - d <= band || d - diff <= band {
+        return None;
+    }
+    let axial = 0.5 * (d + (ra - rb) / d * sum);
+    let expected =
+        0.5 * (sum - d).sqrt() * (sum + d).sqrt() * ((d - diff) / d * (1.0 + diff / d)).sqrt();
+    let radial_budget = (32.0 * f64::EPSILON * ra.max(rb) * (ra.max(rb) / expected))
+        .min(remus_math::tolerance::Tolerance::new().linear);
+    if !((center - a - axis * axial).length() <= band
+        && expected > 0.0
+        && (expected - rim_radius).abs() <= radial_budget)
+    {
+        return None;
+    }
+    Some(if rev_a == rev_b { !rev_a } else { !positive })
 }
 
 /// The orientation of a shell that is one whole torus: `Some(true)` when it
@@ -3688,20 +3975,598 @@ fn shell_probe(topo: &Topology, shell: &[FaceId]) -> Result<Point3, AlgoError> {
 /// the point classifier. A reading that is neither inside nor outside
 /// refuses rather than guesses.
 fn region_contains(topo: &Topology, region: SolidId, probe: Point3) -> Result<bool, AlgoError> {
+    region_reading(topo, region, probe)?
+}
+
+/// [`region_contains`], with a reading that is neither inside nor outside
+/// (the probe on the region's shell) as the inner error, apart from the
+/// classifier's own failures.
+fn region_reading(
+    topo: &Topology,
+    region: SolidId,
+    probe: Point3,
+) -> Result<Result<bool, AlgoError>, AlgoError> {
     let class = crate::classifier::classify_point_with_tolerance(
         topo,
         region,
         probe,
         remus_math::tolerance::Tolerance::default(),
     )?;
-    match class {
+    Ok(match class {
         super::face_class::FaceClass::Inside => Ok(true),
         super::face_class::FaceClass::Outside => Ok(false),
         other => Err(AlgoError::AssemblyFailed(format!(
             "cannot tell which growth region holds a closed shell: a point of it reads \
              {other:?} against one"
         ))),
+    })
+}
+
+/// How far a point of a cavity must be clear of a region's shell (by
+/// [`shell_clearance`]) for its reading against the region to count: four
+/// linear tolerances, or a millionth of the cavity's diagonal when larger.
+fn probe_reach(topo: &Topology, hole: &[FaceId]) -> Result<f64, AlgoError> {
+    let (lo, hi) = shell_bounds(topo, hole)?;
+    let diagonal = (0..3)
+        .map(|axis| (hi[axis] - lo[axis]).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    Ok((4.0 * remus_math::tolerance::Tolerance::default().linear).max(1e-6 * diagonal))
+}
+
+/// A lower bound on the distance from `point` to the shell `faces`, read
+/// from each face's carrier in closed form: the plane, the cylinder or
+/// sphere (by the distance to its axis or centre), the cone (by the two
+/// lines its generators lie on in the point's meridian plane) and the torus
+/// (by the distance to its spine circle). A face lies on its carrier, so the
+/// distance to the carrier bounds the distance to the face from below. The
+/// rounding of the reading is taken off. `None` where a face's carrier has
+/// no closed form (a NURBS face) or the reading is not finite: the distance
+/// is not known.
+///
+/// The point classifier is not reliable on a shell: it reads a point at the
+/// centre of a box's face inside and one at its corner outside. A point
+/// whose bound passes a reach is clear of the shell by that reach, and its
+/// reading can be trusted.
+fn shell_clearance(
+    topo: &Topology,
+    faces: &[FaceId],
+    point: Point3,
+) -> Result<Option<f64>, AlgoError> {
+    let magnitude = |p: Point3| p.x().abs().max(p.y().abs()).max(p.z().abs());
+    let radial = |origin: Point3, axis: Vec3| -> (f64, f64) {
+        let offset = point - origin;
+        let along = offset.dot(axis);
+        ((offset - axis * along).length(), along)
+    };
+    let mut least = f64::INFINITY;
+    for &face_id in faces {
+        let (distance, scale) = match topo.face(face_id)?.surface() {
+            FaceSurface::Plane { normal, d } => {
+                let length = normal.length();
+                (
+                    (normal.dot(point - Point3::new(0.0, 0.0, 0.0)) - d).abs() / length,
+                    magnitude(point) + d.abs() / length,
+                )
+            }
+            FaceSurface::Cylinder(cylinder) => {
+                let (from_axis, _) = radial(cylinder.origin(), cylinder.axis());
+                (
+                    (from_axis - cylinder.radius()).abs(),
+                    magnitude(point) + magnitude(cylinder.origin()) + cylinder.radius(),
+                )
+            }
+            FaceSurface::Sphere(sphere) => (
+                ((point - sphere.center()).length() - sphere.radius()).abs(),
+                magnitude(point) + magnitude(sphere.center()) + sphere.radius(),
+            ),
+            FaceSurface::Cone(cone) => {
+                // Generators run along `(ρ, h) = (cos a, ±sin a)` from the
+                // apex in the point's meridian plane.
+                let (rho, height) = radial(cone.apex(), cone.axis());
+                let (sin, cos) = cone.half_angle().sin_cos();
+                (
+                    rho.mul_add(sin, -height * cos)
+                        .abs()
+                        .min(rho.mul_add(sin, height * cos).abs()),
+                    magnitude(point) + magnitude(cone.apex()),
+                )
+            }
+            FaceSurface::Torus(torus) => {
+                let (rho, height) = radial(torus.center(), torus.z_axis());
+                let from_spine = (rho - torus.major_radius()).hypot(height);
+                (
+                    (from_spine - torus.minor_radius()).abs(),
+                    magnitude(point)
+                        + magnitude(torus.center())
+                        + torus.major_radius()
+                        + torus.minor_radius(),
+                )
+            }
+            FaceSurface::Nurbs(_) => return Ok(None),
+        };
+        // The rounding of the closed forms, generously.
+        let bound = 256.0f64.mul_add(-f64::EPSILON * scale, distance);
+        if !bound.is_finite() {
+            return Ok(None);
+        }
+        least = least.min(bound);
     }
+    Ok(least.is_finite().then_some(least))
+}
+
+/// Whether `point` may lie within `reach` of the shell `faces`: its
+/// [`shell_clearance`] does not pass `reach`, or is not known.
+fn near_shell(
+    topo: &Topology,
+    faces: &[FaceId],
+    point: Point3,
+    reach: f64,
+) -> Result<bool, AlgoError> {
+    Ok(shell_clearance(topo, faces, point)?.is_none_or(|clearance| clearance <= reach))
+}
+
+/// Whether the region of the shell `inner` lies inside the region `outer`
+/// (a solid of its shell `outer_faces` alone), read at the first vertex of
+/// `inner` clear of `outer`'s shell by four linear tolerances, or a
+/// millionth of `inner`'s diagonal when larger; `None` when no vertex is
+/// clear or the reading is on the shell. Two regions' shells do not cross,
+/// so one clear point of `inner` decides.
+fn region_within(
+    topo: &Topology,
+    inner: &[FaceId],
+    outer: SolidId,
+    outer_faces: &[FaceId],
+) -> Result<Option<bool>, AlgoError> {
+    let reach = probe_reach(topo, inner)?;
+    for &face_id in inner {
+        let face = topo.face(face_id)?;
+        for wire_id in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied())
+        {
+            for oriented in topo.wire(wire_id)?.edges() {
+                let point = topo.vertex(topo.edge(oriented.edge())?.start())?.point();
+                if near_shell(topo, outer_faces, point, reach)? {
+                    continue;
+                }
+                return Ok(region_reading(topo, outer, point)?.ok());
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Of the regions `holders`, the one every other holds, read by
+/// [`region_within`]; `None` when they do not nest in one chain or a
+/// reading does not decide.
+fn innermost_holder(
+    topo: &Topology,
+    holders: &[usize],
+    region_faces: &[Vec<FaceId>],
+    region_solids: &[SolidId],
+) -> Result<Option<usize>, AlgoError> {
+    let mut innermost = None;
+    for &inner in holders {
+        let mut inside_all = true;
+        for &outer in holders {
+            if outer == inner {
+                continue;
+            }
+            match region_within(
+                topo,
+                &region_faces[inner],
+                region_solids[outer],
+                &region_faces[outer],
+            )? {
+                Some(true) => {}
+                Some(false) => {
+                    inside_all = false;
+                    break;
+                }
+                None => return Ok(None),
+            }
+        }
+        if inside_all {
+            if innermost.is_some() {
+                return Ok(None);
+            }
+            innermost = Some(inner);
+        }
+    }
+    Ok(innermost)
+}
+
+/// Where [`hole_region`] puts a cavity shell.
+enum HoleReading {
+    /// The growth region that holds it.
+    Region(usize),
+    /// The cavity's probe point lies on a region's shell, so the one-point
+    /// reading cannot tell which region holds it: a cavity touching its
+    /// region there. The error is the refusal to give when nothing else
+    /// decides.
+    OnShell(AlgoError),
+}
+
+/// The growth region that holds the cavity shell `hole`, among the
+/// `candidates` whose boxes hold it: the region whose outer shell contains a
+/// point of the cavity, the innermost when several nest.
+///
+/// A probe point read on a candidate's shell is [`HoleReading::OnShell`].
+/// With touching results allowed (see [`crate::gfa::TouchingResults`]), so
+/// is a probe that may lie within [`probe_reach`] of the shell of any
+/// region in `candidates` or `meeting` (by [`shell_clearance`]), whatever
+/// the classifier reads there: it can read a point of a touching contact
+/// on either side. Several regions holding the probe are then resolved by
+/// [`innermost_holder`], read only at points clear of the other shells.
+///
+/// # Errors
+///
+/// [`AlgoError::AssemblyFailed`] when no region, or no one innermost region,
+/// holds it, or when a region's own probe reads neither inside nor outside
+/// another.
+fn hole_region(
+    topo: &Topology,
+    hole: &[FaceId],
+    candidates: &[usize],
+    meeting: &[usize],
+    region_faces: &[Vec<FaceId>],
+    region_solids: &[SolidId],
+) -> Result<HoleReading, AlgoError> {
+    // A box that holds the cavity is only a pre-filter: two regions'
+    // boxes can both hold it while only one of them does (a washer
+    // around a bar, its box the smaller, was given the bar's cavity and
+    // the bar came back solid), and one region's box can hold a cavity
+    // the region does not. Keep the regions whose outer shell contains
+    // a point of the cavity, which lies inside a region wholly or not at
+    // all since the shells do not meet; a reading that is neither inside
+    // nor outside refuses rather than guesses.
+    let probe = shell_probe(topo, hole)?;
+    // With touching results allowed, a probe that may lie on or near any
+    // region's shell is not read: the classifier is not reliable there
+    // (it reads a box's corner outside the box), and the cavity is read at
+    // its own points instead. The caller then passes every region, not only
+    // those whose boxes hold the cavity's.
+    if crate::gfa::TouchingResults::active() {
+        let reach = probe_reach(topo, hole)?;
+        for &region in candidates.iter().chain(meeting) {
+            if near_shell(topo, &region_faces[region], probe, reach)? {
+                return Ok(HoleReading::OnShell(AlgoError::AssemblyFailed(
+                    "cannot tell which growth region holds a closed shell: its probe lies on \
+                     or near a region's shell"
+                        .into(),
+                )));
+            }
+        }
+    }
+    let mut containing = Vec::with_capacity(candidates.len());
+    for &region in candidates {
+        match region_reading(topo, region_solids[region], probe)? {
+            Ok(true) => containing.push(region),
+            Ok(false) => {}
+            Err(on_shell) => return Ok(HoleReading::OnShell(on_shell)),
+        }
+    }
+    // Several regions hold the cavity only when they nest (a lump in
+    // another's void, the cavity in the lump). The one it belongs to is
+    // the region every other holding region contains, read the same
+    // way from a point of its outer shell. A box's size says nothing
+    // about nesting: a cylinder's corner box can be smaller than the
+    // cube inside its void, and the cube's cavity went to the cylinder.
+    match containing.as_slice() {
+        [] => Err(AlgoError::AssemblyFailed(
+            "closed hole shell is not contained by any growth region".into(),
+        )),
+        [only] => Ok(HoleReading::Region(*only)),
+        several if crate::gfa::TouchingResults::active() => {
+            // Read only at points clear of the other region's shell: regions
+            // can touch, and a vertex of one on the other's shell can read
+            // either way.
+            innermost_holder(topo, several, region_faces, region_solids)?
+                .map(HoleReading::Region)
+                .ok_or_else(|| {
+                    AlgoError::AssemblyFailed(format!(
+                        "closed hole shell lies in {} growth regions whose nesting is not \
+                         one chain",
+                        several.len()
+                    ))
+                })
+        }
+        several => {
+            let mut innermost = Vec::new();
+            for &inner in several {
+                let probe = shell_probe(topo, &region_faces[inner])?;
+                let mut inside_all = true;
+                for &outer in several {
+                    if outer != inner && !region_contains(topo, region_solids[outer], probe)? {
+                        inside_all = false;
+                        break;
+                    }
+                }
+                if inside_all {
+                    innermost.push(inner);
+                }
+            }
+            let [inner] = innermost.as_slice() else {
+                return Err(AlgoError::AssemblyFailed(format!(
+                    "closed hole shell lies in {} growth regions whose nesting is not \
+                     one chain",
+                    several.len()
+                )));
+            };
+            Ok(HoleReading::Region(*inner))
+        }
+    }
+}
+
+/// The one candidate region that holds a cavity touching a growth shell,
+/// read only with touching results allowed (see
+/// [`crate::gfa::TouchingResults`]) once [`hole_region`]'s probe point fell
+/// on a region's shell, or `None` when the reading does not decide.
+///
+/// The cavity's shell meets no region's shell except where they touch, so
+/// it lies wholly inside or wholly outside each region, and its own points
+/// read inside, or on the shell where they touch. Each region is read at
+/// the cavity's sample points (every vertex, points along every edge of
+/// every face, and the builder's interior sample of every face):
+///
+/// - a sample point read on the region's shell, or not shown clear of it by
+///   [`probe_reach`] (by [`shell_clearance`]: the classifier is not
+///   reliable on a shell, and reads a box's corner outside the box), may be
+///   a point where the cavity touches the shell, and decides nothing;
+/// - any other sample point read outside rules the region out: the cavity
+///   is not in its material (a point the classifier cannot read leaves the
+///   cavity unplaced);
+/// - a region at whose every sample point the reading is on its shell is
+///   not read at all, and the cavity is left unplaced;
+/// - at a sample point read strictly inside, both points a step either way
+///   along the face's normal (one in the cavity's void, one in the material
+///   round it) must read inside too, at every step from `1e-4` of the
+///   cavity's diagonal halved down to four linear tolerances, once they
+///   read inside at one: a step longer than the material round the cavity
+///   can cross it (into another region's material through a slot), but a
+///   step shorter than it cannot, so the readings must settle on inside and
+///   stay there for at least the three shortest steps. Anything else leaves
+///   the cavity unplaced.
+///
+/// The cavity is placed in the one candidate that holds it this way, or,
+/// when several do, in the one every other holds ([`innermost_holder`]);
+/// none, or holders that do not nest in one chain, leave it unplaced, and
+/// the result is refused.
+fn touching_hole_region(
+    topo: &Topology,
+    hole: &[FaceId],
+    candidates: &[usize],
+    region_faces: &[Vec<FaceId>],
+    region_solids: &[SolidId],
+) -> Result<Option<usize>, AlgoError> {
+    /// Fractions of each edge's domain the cavity is read at.
+    const FRACTIONS: [f64; 3] = [0.25, 0.5, 0.75];
+    /// The most halvings of the longest step.
+    const HALVINGS: i32 = 16;
+    /// How many of the shortest steps must read inside on both sides.
+    const SETTLED: usize = 3;
+    let tolerance = remus_math::tolerance::Tolerance::default();
+    let (lo, hi) = shell_bounds(topo, hole)?;
+    let diagonal = (0..3)
+        .map(|axis| (hi[axis] - lo[axis]).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    let longest = 1e-4 * diagonal;
+    let shortest = 4.0 * tolerance.linear;
+    let steps: Vec<f64> = (0..=HALVINGS)
+        .map(|halving| longest * 0.5f64.powi(halving))
+        .take_while(|&step| step >= shortest)
+        .collect();
+    if !longest.is_finite() || steps.len() < SETTLED {
+        return Ok(None);
+    }
+    let finite = |p: Point3| p.x().is_finite() && p.y().is_finite() && p.z().is_finite();
+    // The cavity's sample points, each with the unit normal of a face it
+    // lies on where one is read (vertices carry none).
+    let mut samples: Vec<(Point3, Option<Vec3>)> = Vec::new();
+    for &face_id in hole {
+        let face = topo.face(face_id)?;
+        // A point inside the face, as the builder samples faces to classify
+        // them: a cavity can touch the shell all along its edges (a
+        // cylinder inscribed in a block's square, tangent to its sides along
+        // the seam and at the quarter points of its rims), so its edges
+        // alone can read nothing. A face the sampler cannot place a point
+        // in adds none.
+        if let Ok(point) = super::sample_face_interior(topo, face_id, tolerance) {
+            let normal = match face.surface() {
+                FaceSurface::Plane { normal, .. } => Some(*normal),
+                surface => surface
+                    .project_point(point)
+                    .map(|(u, v)| surface.normal(u, v)),
+            };
+            samples.push((point, normal.and_then(|normal| normal.normalize().ok())));
+        }
+        for wire_id in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied())
+        {
+            for oriented in topo.wire(wire_id)?.edges() {
+                let edge = topo.edge(oriented.edge())?;
+                let start = topo.vertex(edge.start())?.point();
+                let end = topo.vertex(edge.end())?.point();
+                samples.push((start, None));
+                samples.push((end, None));
+                // An edge without an authoritative range gives no reading:
+                // the cavity is left unplaced, and the result refused.
+                let Ok((t0, t1)) = crate::pave_filler::helpers::authoritative_edge_domain(
+                    edge,
+                    oriented.edge(),
+                    "touching cavity probe",
+                ) else {
+                    return Ok(None);
+                };
+                for fraction in FRACTIONS {
+                    let point = edge.curve().evaluate_with_endpoints(
+                        (t1 - t0).mul_add(fraction, t0),
+                        start,
+                        end,
+                    );
+                    let normal = match face.surface() {
+                        FaceSurface::Plane { normal, .. } => Some(*normal),
+                        surface => surface
+                            .project_point(point)
+                            .map(|(u, v)| surface.normal(u, v)),
+                    };
+                    samples.push((point, normal.and_then(|normal| normal.normalize().ok())));
+                }
+            }
+        }
+    }
+    if samples.iter().any(|&(point, _)| !finite(point)) {
+        return Ok(None);
+    }
+    // Inside, outside, on the shell (`Some(None)`), or no reading (`None`).
+    let read = |region: usize, point: Point3| -> Option<Option<bool>> {
+        match crate::classifier::classify_point_with_tolerance(
+            topo,
+            region_solids[region],
+            point,
+            tolerance,
+        ) {
+            Ok(super::face_class::FaceClass::Inside) => Some(Some(true)),
+            Ok(super::face_class::FaceClass::Outside) => Some(Some(false)),
+            Ok(_) => Some(None),
+            Err(_) => None,
+        }
+    };
+    let reach = probe_reach(topo, hole)?;
+    let mut holders = Vec::new();
+    'regions: for &region in candidates {
+        let mut inside = Vec::new();
+        let mut on_shell = 0usize;
+        for &(point, normal) in &samples {
+            let Some(reading) = read(region, point) else {
+                return Ok(None);
+            };
+            // On the shell, where the cavity touches it: read on it, or
+            // read either way but within `reach` of it.
+            let Some(side) = reading else {
+                on_shell += 1;
+                continue;
+            };
+            if near_shell(topo, &region_faces[region], point, reach)? {
+                on_shell += 1;
+            } else if side {
+                inside.push((point, normal));
+            } else {
+                // A point of the cavity clear of the region's shell and
+                // outside it: the cavity is not in its material.
+                continue 'regions;
+            }
+        }
+        if inside.is_empty() {
+            // Every point on the shell: no reading of which side the cavity
+            // lies on.
+            if on_shell > 0 {
+                return Ok(None);
+            }
+            continue;
+        }
+        for &(point, normal) in &inside {
+            let Some(normal) = normal else {
+                continue;
+            };
+            let mut settled_at = None;
+            for (index, &step) in steps.iter().enumerate() {
+                let (one, other) = (point + normal * step, point - normal * step);
+                let both = finite(one)
+                    && finite(other)
+                    && read(region, one) == Some(Some(true))
+                    && read(region, other) == Some(Some(true));
+                if both {
+                    settled_at.get_or_insert(index);
+                } else if settled_at.is_some() {
+                    // Inside at a longer step, not at a shorter one.
+                    return Ok(None);
+                }
+            }
+            match settled_at {
+                Some(index) if steps.len() - index >= SETTLED => {}
+                _ => return Ok(None),
+            }
+        }
+        holders.push(region);
+    }
+    match holders.as_slice() {
+        [] => Ok(None),
+        [only] => Ok(Some(*only)),
+        several => innermost_holder(topo, several, region_faces, region_solids),
+    }
+}
+
+/// The growth region a closed cavity shell `hole` belongs to, among the
+/// regions `region_faces` (with their boxes and their solids of the outer
+/// shell alone), read by [`hole_region`] and, where its probe point falls on
+/// a region's shell with touching results allowed, by
+/// [`touching_hole_region`].
+///
+/// # Errors
+///
+/// [`AlgoError::AssemblyFailed`] when no one region can be shown to hold it.
+fn place_hole(
+    topo: &Topology,
+    hole: &[FaceId],
+    region_faces: &[Vec<FaceId>],
+    region_bounds: &[([f64; 3], [f64; 3])],
+    region_solids: &[SolidId],
+) -> Result<usize, AlgoError> {
+    let hole_bounds = shell_bounds(topo, hole)?;
+    let candidates: Vec<usize> = region_bounds
+        .iter()
+        .enumerate()
+        .filter(|(_, bounds)| bounds_enclose(**bounds, hole_bounds))
+        .map(|(index, _)| index)
+        .collect();
+    let meeting: Vec<usize> = region_bounds
+        .iter()
+        .enumerate()
+        .filter(|(_, bounds)| bounds_meet(**bounds, hole_bounds))
+        .map(|(index, _)| index)
+        .collect();
+    // With touching results allowed every region is read: a box is only a
+    // pre-filter, and one taken from a shell's vertices can miss a curved
+    // region's extent, or a touching cavity's box reach past its region's
+    // by rounding.
+    let (candidates, meeting) = if crate::gfa::TouchingResults::active() {
+        let every: Vec<usize> = (0..region_faces.len()).collect();
+        (every.clone(), every)
+    } else {
+        (candidates, meeting)
+    };
+    Ok(
+        match hole_region(
+            topo,
+            hole,
+            &candidates,
+            &meeting,
+            region_faces,
+            region_solids,
+        )? {
+            HoleReading::Region(region) => region,
+            // A cavity touching its region's shell can put the one point
+            // read above on or near that shell. With touching results allowed
+            // it is read again at its own points clear of each shell and beside
+            // them (`touching_hole_region`) in every region; a reading that
+            // still does not decide refuses as before. Any other failure to
+            // place it refuses.
+            HoleReading::OnShell(error) => {
+                if !crate::gfa::TouchingResults::active() {
+                    return Err(error);
+                }
+                let region =
+                    touching_hole_region(topo, hole, &meeting, region_faces, region_solids)?
+                        .ok_or(error)?;
+                crate::gfa::TouchingResults::note_relaxed();
+                region
+            }
+        },
+    )
+}
+
+fn bounds_meet(a: ([f64; 3], [f64; 3]), b: ([f64; 3], [f64; 3])) -> bool {
+    (0..3).all(|axis| a.0[axis] <= b.1[axis] + MERGE_TOL && b.0[axis] <= a.1[axis] + MERGE_TOL)
 }
 
 fn bounds_enclose(outer: ([f64; 3], [f64; 3]), inner: ([f64; 3], [f64; 3])) -> bool {
@@ -3767,6 +4632,7 @@ fn assemble_regions(
                 faces.len()
             )));
         } else {
+            crate::gfa::note_discarded_fragment();
             log::debug!(
                 "BuilderSolid: dropping open {}-face growth sliver",
                 faces.len()
@@ -3807,72 +4673,14 @@ fn assemble_regions(
                     hole.len()
                 )));
             }
+            crate::gfa::note_discarded_fragment();
             log::debug!(
                 "BuilderSolid: dropping open {}-face hole-shell fragment",
                 hole.len()
             );
             continue;
         }
-        let hole_bounds = shell_bounds(topo, hole)?;
-        let candidates: Vec<usize> = region_bounds
-            .iter()
-            .enumerate()
-            .filter(|(_, bounds)| bounds_enclose(**bounds, hole_bounds))
-            .map(|(index, _)| index)
-            .collect();
-        // A box that holds the cavity is only a pre-filter: two regions'
-        // boxes can both hold it while only one of them does (a washer
-        // around a bar, its box the smaller, was given the bar's cavity and
-        // the bar came back solid), and one region's box can hold a cavity
-        // the region does not. Keep the regions whose outer shell contains
-        // a point of the cavity, which lies inside a region wholly or not at
-        // all since the shells do not meet; a reading that is neither inside
-        // nor outside refuses rather than guesses.
-        let probe = shell_probe(topo, hole)?;
-        let mut containing = Vec::with_capacity(candidates.len());
-        for &region in &candidates {
-            if region_contains(topo, region_solids[region], probe)? {
-                containing.push(region);
-            }
-        }
-        // Several regions hold the cavity only when they nest (a lump in
-        // another's void, the cavity in the lump). The one it belongs to is
-        // the region every other holding region contains, read the same
-        // way from a point of its outer shell. A box's size says nothing
-        // about nesting: a cylinder's corner box can be smaller than the
-        // cube inside its void, and the cube's cavity went to the cylinder.
-        let region = match containing.as_slice() {
-            [] => {
-                return Err(AlgoError::AssemblyFailed(
-                    "closed hole shell is not contained by any growth region".into(),
-                ));
-            }
-            [only] => *only,
-            several => {
-                let mut innermost = Vec::new();
-                for &inner in several {
-                    let probe = shell_probe(topo, &region_faces[inner])?;
-                    let mut inside_all = true;
-                    for &outer in several {
-                        if outer != inner && !region_contains(topo, region_solids[outer], probe)? {
-                            inside_all = false;
-                            break;
-                        }
-                    }
-                    if inside_all {
-                        innermost.push(inner);
-                    }
-                }
-                let [inner] = innermost.as_slice() else {
-                    return Err(AlgoError::AssemblyFailed(format!(
-                        "closed hole shell lies in {} growth regions whose nesting is not \
-                         one chain",
-                        several.len()
-                    )));
-                };
-                *inner
-            }
-        };
+        let region = place_hole(topo, hole, &region_faces, &region_bounds, &region_solids)?;
         assigned_holes[region].push(hole.clone());
     }
 
@@ -4738,6 +5546,31 @@ fn conics_share_support(a: &EdgeCurve, b: &EdgeCurve, tol: f64) -> bool {
         | (EdgeCurve::Circle(_), EdgeCurve::Ellipse(_))
         | (EdgeCurve::Ellipse(_), EdgeCurve::Circle(_)) => false,
     }
+}
+
+/// Whether a circle and an ellipse (in either order) are one curve: the same
+/// centre, plane and radius within `tol`, so the ellipse is a circle written
+/// as an ellipse.
+fn circle_is_ellipse(a: &EdgeCurve, b: &EdgeCurve, tol: f64) -> bool {
+    let ((EdgeCurve::Circle(circle), EdgeCurve::Ellipse(ellipse))
+    | (EdgeCurve::Ellipse(ellipse), EdgeCurve::Circle(circle))) = (a, b)
+    else {
+        return false;
+    };
+    // Align the unoriented planes. The chord between the unit normals
+    // times the radius bounds the displacement under that rotation.
+    // Charge translation, rotation and radius change to one length budget.
+    let n = circle.normal();
+    let m = ellipse.normal();
+    let chord = if n.dot(m) < 0.0 { n + m } else { n - m };
+    let radius_error = (ellipse.semi_major() - circle.radius())
+        .abs()
+        .max((ellipse.semi_minor() - circle.radius()).abs());
+    n.cross(m).length() <= 1e-9
+        && (circle.center() - ellipse.center()).length()
+            + circle.radius() * chord.x().hypot(chord.y()).hypot(chord.z())
+            + radius_error
+            <= tol
 }
 
 /// Where the NURBS arc refinement places vertex `p` on an edge with
@@ -5658,6 +6491,155 @@ fn same_merge_family(a: &EdgeCurve, b: &EdgeCurve) -> bool {
     )
 }
 
+/// A short rim split may already represent the same edge as a line
+/// within the merge tolerance. Bound the distance point-for-point by
+/// the endpoint error plus the linear interpolation remainder, using
+/// the major radius as a bound on the second derivative of the arc.
+fn arc_matches_line(
+    topo: &Topology,
+    line: &remus_topology::edge::Edge,
+    arc: &remus_topology::edge::Edge,
+) -> Result<bool, AlgoError> {
+    let Ok((lo, hi)) = arc.strict_domain() else {
+        return Ok(false);
+    };
+    let (radius, start, end) = match arc.curve() {
+        EdgeCurve::Circle(c) => (c.radius(), c.evaluate(lo), c.evaluate(hi)),
+        EdgeCurve::Ellipse(c) => (c.semi_major(), c.evaluate(lo), c.evaluate(hi)),
+        EdgeCurve::Line
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::NurbsCurve(_) => return Ok(false),
+    };
+    let a = topo.vertex(line.start())?.point();
+    let b = topo.vertex(line.end())?.point();
+    let error = |p: Point3, q: Point3| (p - start).length().max((q - end).length());
+    Ok(error(a, b).min(error(b, a)) + radius * (hi - lo).powi(2) / 8. <= MERGE_TOL)
+}
+
+/// How far a segment leaves a cone, on the nappe of its farther end.
+///
+/// The signed distance of a point `h` along the axis and `r` from it is
+/// `r sin a - h cos a`. Along the segment `h` is linear and `r` convex, so the
+/// distance is greatest at an end, and least there or at its one stationary
+/// point.
+fn segment_leaves_cone(cone: &ConicalSurface, a: Point3, b: Point3) -> f64 {
+    let (sin, cos) = cone.half_angle().sin_cos();
+    let [p, q] = [a, b].map(|end| end - cone.apex());
+    let farther = if p.dot(p) >= q.dot(q) { p } else { q };
+    let axis = cone.axis() * farther.dot(cone.axis()).signum();
+    let radial = |w: Vec3| w - axis * w.dot(axis);
+    let (start, step) = (radial(p), radial(q) - radial(p));
+    let (low, rise) = (p.dot(axis), (q - p).dot(axis));
+    let off = |t: f64| {
+        (start + step * t)
+            .length()
+            .mul_add(sin, -(rise.mul_add(t, low) * cos))
+    };
+    let ends = [off(0.0), off(1.0)];
+    let mut leaves = ends[0].abs().max(ends[1].abs());
+    // `(square t + half) / r = slope`, where `r` has the stationary speed.
+    let (square, half) = (step.dot(step), start.dot(step));
+    let slope = rise * cos / sin;
+    let room = square - slope * slope;
+    if room > 0.0 {
+        let clear = start.cross(step);
+        let at = (slope * (clear.dot(clear) / room).sqrt() - half) / square;
+        leaves = leaves.max(off(at.clamp(0.0, 1.0)).abs());
+    }
+    leaves
+}
+
+/// A bound on how far a whole conic `center + u cos t + v sin t` leaves a
+/// cone, infinite for one that reaches the apex's height.
+///
+/// With `r` and `h` as in [`segment_leaves_cone`], `r^2 sin^2 a - h^2 cos^2 a`
+/// is a trigonometric polynomial of degree two, bounded by its harmonics. It
+/// is the distance times `r sin a + h cos a`, which is no less than the least
+/// `h cos a`.
+fn conic_leaves_cone(cone: &ConicalSurface, center: Point3, u: Vec3, v: Vec3) -> f64 {
+    let (sin, cos) = cone.half_angle().sin_cos();
+    let middle = center - cone.apex();
+    let axis = cone.axis() * middle.dot(cone.axis()).signum();
+    let least = middle.dot(axis) - u.dot(axis).hypot(v.dot(axis));
+    if least <= 0.0 {
+        return f64::INFINITY;
+    }
+    // The form `w . w sin^2 a - (w . axis)^2`, as `sin^2 a + cos^2 a = 1`.
+    let form = |w: Vec3, z: Vec3| w.dot(z) * sin * sin - w.dot(axis) * z.dot(axis);
+    let (uu, vv) = (form(u, u), form(v, v));
+    let mean = form(middle, middle) + 0.5 * (uu + vv);
+    let first = 2.0 * form(middle, u).hypot(form(middle, v));
+    let second = (0.5 * (uu - vv)).hypot(form(u, v));
+    (mean.abs() + first + second) / (least * cos)
+}
+
+/// A shared chord and an arc may have the same endpoints and no common
+/// wire (the intervening lens was lost). Before substituting one for the
+/// other, certify the replacement over its whole length on both faces.
+fn fits_carrier(
+    topo: &Topology,
+    edge: &remus_topology::edge::Edge,
+    surface: &FaceSurface,
+) -> Result<bool, AlgoError> {
+    let tol = edge.effective_tolerance(MERGE_TOL);
+    let conic = |center: Point3, u: Vec3, v: Vec3| match surface {
+        FaceSurface::Plane { normal, d } => {
+            let offset = normal.dot(center - Point3::new(0., 0., 0.)) - d;
+            offset.abs() + normal.dot(u).hypot(normal.dot(v)) <= tol
+        }
+        FaceSurface::Cylinder(c) => {
+            // Project the two axes perpendicular to the ruling. The
+            // squared radius about the projected centre has just a
+            // constant and a double-angle harmonic. Bound the entire
+            // conic, charging the centre offset by triangle inequality.
+            let radial = |p: Vec3| p - c.axis() * p.dot(c.axis());
+            let (a, b) = (radial(u), radial(v));
+            let mean = 0.5 * (a.dot(a) + b.dot(b));
+            let amplitude = (0.5 * (a.dot(a) - b.dot(b))).hypot(a.dot(b));
+            let budget = tol - radial(center - c.origin()).length();
+            (mean - amplitude).sqrt() >= c.radius() - budget
+                && (mean + amplitude).sqrt() <= c.radius() + budget
+        }
+        FaceSurface::Cone(c) => conic_leaves_cone(c, center, u, v) <= tol,
+        FaceSurface::Sphere(_) | FaceSurface::Torus(_) | FaceSurface::Nurbs(_) => true,
+    };
+    Ok(match edge.curve() {
+        EdgeCurve::Line => {
+            let a = topo.vertex(edge.start())?.point();
+            let b = topo.vertex(edge.end())?.point();
+            match surface {
+                FaceSurface::Plane { normal, d } => [a, b]
+                    .iter()
+                    .all(|&p| (normal.dot(p - Point3::new(0., 0., 0.)) - d).abs() <= tol),
+                FaceSurface::Cylinder(c) => {
+                    // The furthest point is an endpoint. The nearest is
+                    // the foot on the projected segment, clamped to it.
+                    let radial = |p: Vec3| p - c.axis() * p.dot(c.axis());
+                    let (p, q) = (radial(a - c.origin()), radial(b - c.origin()));
+                    let delta = q - p;
+                    let t = if delta.dot(delta) > 0. {
+                        (-p.dot(delta) / delta.dot(delta)).clamp(0., 1.)
+                    } else {
+                        0.
+                    };
+                    p.length().max(q.length()) <= c.radius() + tol
+                        && (p + delta * t).length() >= c.radius() - tol
+                }
+                FaceSurface::Cone(c) => segment_leaves_cone(c, a, b) <= tol,
+                FaceSurface::Sphere(_) | FaceSurface::Torus(_) | FaceSurface::Nurbs(_) => true,
+            }
+        }
+        EdgeCurve::Circle(c) => conic(c.center(), c.u_axis() * c.radius(), c.v_axis() * c.radius()),
+        EdgeCurve::Ellipse(c) => conic(
+            c.center(),
+            c.u_axis() * c.semi_major(),
+            c.v_axis() * c.semi_minor(),
+        ),
+        EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) | EdgeCurve::NurbsCurve(_) => true,
+    })
+}
+
 /// Whether unifying `dup` into `canonical` in [`merge_duplicate_edges`]
 /// must flip the duplicate's forward flag when rebuilding wires: true when
 /// the duplicate's vertex order runs opposite to the canonical's. For open
@@ -5829,24 +6811,48 @@ fn nurbs_is_conic_like(
     conic_fit::nurbs_certified_on_conic(&arc, curve, s0, s1, FIT_BAND)
 }
 
+/// A branch witness on the edge's stored trim, when available.
+fn merge_arc_midpoint(
+    topo: &Topology,
+    edge: &remus_topology::edge::Edge,
+) -> Result<Option<Point3>, AlgoError> {
+    let (t0, t1) = match edge.strict_domain() {
+        Ok(domain) => domain,
+        // Legacy edges may lack a trim. The caller decides whether
+        // a missing branch witness permits a merge.
+        Err(EdgeDomainError::Missing { .. }) => return Ok(None),
+        Err(error) => {
+            return Err(AlgoError::AssemblyFailed(format!(
+                "cannot merge curved edge with invalid range: {error}"
+            )));
+        }
+    };
+    let start = topo.vertex(edge.start())?.point();
+    let end = topo.vertex(edge.end())?.point();
+    Ok::<Option<Point3>, AlgoError>(Some(edge.curve().evaluate_with_endpoints(
+        t0 + (t1 - t0) * 0.5,
+        start,
+        end,
+    )))
+}
+
 /// Merge duplicate edges across selected faces by quantized endpoint position.
 ///
 /// For each group of edges with the same quantized start/end positions,
 /// picks one canonical edge and rebuilds the other faces' wires to reference it.
 /// Uses snapshot-then-allocate to satisfy the borrow checker.
 #[allow(clippy::too_many_lines)]
-/// Returns the edges of conic × NURBS pairs that were left apart because
-/// their fitted-copy bound was not proven.
+/// Returns declined conic × NURBS pairs and chords to check after assembly.
 fn merge_duplicate_edges(
     topo: &mut Topology,
     face_ids: &mut [FaceId],
-) -> Result<Vec<EdgeId>, AlgoError> {
+) -> Result<MergeChecks, AlgoError> {
     use remus_topology::edge::EdgeId;
 
     let tol = MERGE_TOL;
 
     let mut entries: Vec<EdgeEntry> = Vec::new();
-    let mut declined: Vec<EdgeId> = Vec::new();
+    let mut checks = MergeChecks::default();
 
     for (fi, &fid) in face_ids.iter().enumerate() {
         let face = topo.face(fid)?;
@@ -5869,9 +6875,9 @@ fn merge_duplicate_edges(
     }
 
     // Find groups where multiple DIFFERENT EdgeIds share the same qpair.
-    let mut groups: DetHashMap<QPosEdge, Vec<EdgeId>> = DetHashMap::default();
+    let mut groups: DetHashMap<QPosEdge, Vec<&EdgeEntry>> = DetHashMap::default();
     for entry in &entries {
-        groups.entry(entry.qpair).or_default().push(entry.edge_id);
+        groups.entry(entry.qpair).or_default().push(entry);
     }
 
     // Build edge replacement map: duplicate EdgeId → (canonical EdgeId, needs_flip).
@@ -5883,15 +6889,17 @@ fn merge_duplicate_edges(
     // conic and NURBS pairs). Phase 2 absorbs leftover cross-kind edges
     // (chord/arc lenses, converted-rim twins) into the lowest-index canonical
     // unless the unification would collapse a face loop to a single repeated
-    // edge (B68). Groups are edge-disjoint, so group order cannot affect the
+    // edge (B68) or substitute a curve off an incident analytic carrier.
+    // Groups are edge-disjoint, so group order cannot affect the
     // replacement set.
     let mut replacements: DetHashMap<EdgeId, (EdgeId, bool)> = DetHashMap::default();
-    for edge_ids in groups.values() {
-        // Deduplicate edge IDs (same edge may appear multiple times from different faces)
-        let mut unique: Vec<EdgeId> = edge_ids.clone();
+    for group in groups.values() {
+        // Keep face uses for the carrier test, but merge each edge only once.
+        let mut unique: Vec<EdgeId> = group.iter().map(|e| e.edge_id).collect();
         // hot: 65,536+ calls in one criterion --test + native perf pass.
-        #[allow(clippy::disallowed_methods)]
-        unique.sort_by_key(|e| e.index());
+        // Equal handles are the same edge, so the shared unstable sort leaves
+        // the vector as the stable sort did.
+        remus_topology::edge::sort_edge_ids(&mut unique);
         unique.dedup();
 
         if unique.len() < 2 {
@@ -5946,32 +6954,8 @@ fn merge_duplicate_edges(
                     ) && is_wall_rim_edge(canon_edge)
                         && is_wall_rim_edge(dup_edge);
                     if !both_wall_rims {
-                        let midpoint = |edge: &remus_topology::edge::Edge| {
-                            let (t0, t1) = match edge.strict_domain() {
-                                Ok(domain) => domain,
-                                // Compatibility-only transients that predate stored
-                                // authority retain the historical support+endpoint
-                                // merge. Every new sphere section carries a strict
-                                // range and therefore takes the branch check below.
-                                Err(EdgeDomainError::Missing { .. }) => return Ok(None),
-                                Err(error) => {
-                                    return Err(AlgoError::AssemblyFailed(format!(
-                                        "cannot merge curved edge with invalid range: {error}"
-                                    )));
-                                }
-                            };
-                            let start = topo.vertex(edge.start())?.point();
-                            let end = topo.vertex(edge.end())?.point();
-                            Ok::<Option<Point3>, AlgoError>(Some(
-                                edge.curve().evaluate_with_endpoints(
-                                    t0 + (t1 - t0) * 0.5,
-                                    start,
-                                    end,
-                                ),
-                            ))
-                        };
-                        let canon_midpoint = midpoint(canon_edge)?;
-                        let dup_midpoint = midpoint(dup_edge)?;
+                        let canon_midpoint = merge_arc_midpoint(topo, canon_edge)?;
+                        let dup_midpoint = merge_arc_midpoint(topo, dup_edge)?;
                         if let (Some(canon_midpoint), Some(dup_midpoint)) =
                             (canon_midpoint, dup_midpoint)
                             && (canon_midpoint - dup_midpoint).length() > tol
@@ -6046,8 +7030,7 @@ fn merge_duplicate_edges(
         // exact chord/arc lens co-bounding one wire (B68's bottom segment
         // patch `[chord, arc]`) would degenerate to a doubled edge — deleted
         // by the spur step — while the neighbor face keeps the wrong curve.
-        // Refusing that pair preserves both curves. Every other cross-kind
-        // pair keeps the historical merge. A line/NURBS pair may also bound
+        // Refusing that pair preserves both curves. A line/NURBS pair may also bound
         // a real lens; preserve it unless its control net certifies a
         // line-like fitted carrier.
         // Line-like fitted seams still unify for closure.
@@ -6088,10 +7071,31 @@ fn merge_duplicate_edges(
                         EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_)
                     )
                 );
-                if (mixed_line_conic || mixed_line_nurbs || mixed_conic_nurbs)
+                // A circle and an ellipse sharing both ends bound a real lens
+                // unless the ellipse is that circle: a tilted cylinder's
+                // section by a plane (an ellipse) and the rim of its own cap
+                // (a circle) meet at two points when the cap dips through
+                // the plane, and the sliver between them is material.
+                let mixed_circle_ellipse = matches!(
+                    (canon_edge.curve(), dup_edge.curve()),
+                    (EdgeCurve::Circle(_), EdgeCurve::Ellipse(_))
+                        | (EdgeCurve::Ellipse(_), EdgeCurve::Circle(_))
+                );
+                if (mixed_line_conic
+                    || mixed_line_nurbs
+                    || mixed_conic_nurbs
+                    || mixed_circle_ellipse)
                     && unification_collapses_wire(topo, face_ids, &replacements, canonical, dup)?
                 {
-                    let fitted_copy = if mixed_line_nurbs {
+                    let fitted_copy = if mixed_circle_ellipse {
+                        // Even on identical carriers the two arcs can be
+                        // complementary. Require evidence of the same branch.
+                        circle_is_ellipse(canon_edge.curve(), dup_edge.curve(), tol)
+                            && matches!(
+                                (merge_arc_midpoint(topo, canon_edge)?, merge_arc_midpoint(topo, dup_edge)?),
+                                (Some(p), Some(q)) if (p - q).length() <= tol
+                            )
+                    } else if mixed_line_nurbs {
                         let (line, spline) = if matches!(canon_edge.curve(), EdgeCurve::Line) {
                             (canon_edge, dup_edge)
                         } else {
@@ -6109,7 +7113,7 @@ fn merge_duplicate_edges(
                         };
                         let certified = nurbs_is_conic_like(conic, spline);
                         if !certified {
-                            declined.extend([canonical, dup]);
+                            checks.declined.extend([canonical, dup]);
                         }
                         certified
                     } else {
@@ -6119,6 +7123,64 @@ fn merge_duplicate_edges(
                         continue;
                     }
                 }
+                // A seam vertex can bend a split line out of its plane
+                // even when both pieces are close to the rim. Check the
+                // actual segment on every carrier when the line wins.
+                // For a retained short arc, use its interpolation bound
+                // instead of testing the entire supporting conic.
+                let same_arc = mixed_line_conic
+                    && !matches!(canon_edge.curve(), EdgeCurve::Line)
+                    && arc_matches_line(topo, dup_edge, canon_edge)?;
+                if (mixed_line_conic && !same_arc) || mixed_circle_ellipse {
+                    // Include the faces of same-kind aliases absorbed in
+                    // phase one, as well as both original uses.
+                    let mut fits = true;
+                    let mut fitting_uses = 0;
+                    let mut shared_face = false;
+                    let mut previous = None;
+                    for entry in group {
+                        let mut id = entry.edge_id;
+                        while let Some(&(target, _)) = replacements.get(&id) {
+                            id = target;
+                        }
+                        if id != canonical && id != dup {
+                            continue;
+                        }
+                        shared_face |= previous
+                            .is_some_and(|(face, edge)| face == entry.face_idx && edge != id);
+                        previous = Some((entry.face_idx, id));
+                        if fits_carrier(
+                            topo,
+                            canon_edge,
+                            topo.face(face_ids[entry.face_idx])?.surface(),
+                        )? {
+                            fitting_uses += 1;
+                        } else {
+                            fits = false;
+                        }
+                    }
+                    if !fits {
+                        // Entries are grouped by face. If both sides of a
+                        // lens still occur on one face, retain them both.
+                        if shared_face {
+                            continue;
+                        }
+                        // Two legitimate uses of a chord can have a third
+                        // neighbour on an open wall fragment. Let assembly
+                        // separate it, then check all surviving uses.
+                        if fitting_uses < 2
+                            || !matches!(
+                                (canon_edge.curve(), dup_edge.curve()),
+                                (EdgeCurve::Line, EdgeCurve::Circle(_))
+                            )
+                        {
+                            return Err(AlgoError::AssemblyFailed(format!(
+                                "cannot replace {dup:?} with {canonical:?} off an incident surface"
+                            )));
+                        }
+                        checks.provisional.push(canonical);
+                    }
+                }
                 let needs_flip = merge_needs_flip(topo, canonical, dup, tol)?;
                 replacements.insert(dup, (canonical, needs_flip));
             }
@@ -6126,7 +7188,7 @@ fn merge_duplicate_edges(
     }
 
     if replacements.is_empty() {
-        return Ok(declined);
+        return Ok(checks);
     }
 
     // Flatten chains: phase 2 may redirect a phase-1 canonical (which already
@@ -6303,8 +7365,8 @@ fn merge_duplicate_edges(
         }
         closed_nurbs.compact_sort_unstable();
         log::debug!("MERGENURBS [{}]", closed_nurbs.join(" | "));
-        for (qpair, edge_ids) in &groups {
-            let mut unique: Vec<EdgeId> = edge_ids.clone();
+        for (qpair, group) in &groups {
+            let mut unique: Vec<EdgeId> = group.iter().map(|e| e.edge_id).collect();
             unique.compact_sort_by_key(|e| e.index());
             unique.dedup();
             if unique.len() < 2 {
@@ -6334,7 +7396,7 @@ fn merge_duplicate_edges(
         }
     }
 
-    Ok(declined)
+    Ok(checks)
 }
 
 /// Remove doubled faces: two or more selected faces whose outer wires reference
@@ -6388,8 +7450,9 @@ fn remove_doubled_faces(
             }
         }
         // hot: 19,079+ calls, n up to 368 in one criterion --test + native perf pass.
-        #[allow(clippy::disallowed_methods)]
-        key.sort_by_key(|e| e.index());
+        // Equal handles are the same edge, so the shared unstable sort leaves
+        // the vector as the stable sort did.
+        remus_topology::edge::sort_edge_ids(&mut key);
         groups.entry(key).or_default().push(fi);
     }
 
@@ -7365,6 +8428,49 @@ mod tests {
     use super::*;
     use std::f64::consts::FRAC_PI_2;
 
+    /// A circle and an ellipse are one curve only when the ellipse is that
+    /// circle: a tilted cylinder's plane section (an ellipse) sharing both
+    /// ends with its cap's rim (a circle) bounds a lens of material, and the
+    /// duplicate-edge merge must keep both.
+    #[test]
+    fn a_circle_is_an_ellipse_only_when_it_is_that_circle() {
+        use remus_math::curves::{Circle3D, Ellipse3D};
+
+        let centre = Point3::new(3.0, -2.0, 1.0);
+        let normal = Vec3::new(0.0, 0.0, 1.0);
+        let circle = EdgeCurve::Circle(Circle3D::new(centre, normal, 4.6).unwrap());
+        let same = EdgeCurve::Ellipse(Ellipse3D::new(centre, normal, 4.6, 4.6).unwrap());
+        let section = EdgeCurve::Ellipse(Ellipse3D::new(centre, normal, 5.3, 4.6).unwrap());
+        let moved = EdgeCurve::Ellipse(
+            Ellipse3D::new(centre + Vec3::new(0.0, 0.0, 1e-3), normal, 4.6, 4.6).unwrap(),
+        );
+        let tilted = EdgeCurve::Ellipse(
+            Ellipse3D::new(
+                centre,
+                Vec3::new(0.0, 1e-6, 1.0).normalize().unwrap(),
+                4.6,
+                4.6,
+            )
+            .unwrap(),
+        );
+        assert!(circle_is_ellipse(&circle, &same, MERGE_TOL));
+        assert!(circle_is_ellipse(&same, &circle, MERGE_TOL));
+        for other in [&section, &moved, &tilted] {
+            assert!(!circle_is_ellipse(&circle, other, MERGE_TOL));
+            assert!(!circle_is_ellipse(other, &circle, MERGE_TOL));
+        }
+        assert!(!circle_is_ellipse(&circle, &circle, MERGE_TOL));
+
+        // These curves share the two ends of a diameter, yet the tilt
+        // separates their midpoints by 5e-7 model units.
+        let rim = EdgeCurve::Circle(Circle3D::new(centre, normal, 1000.0).unwrap());
+        let large = EdgeCurve::Ellipse(
+            Ellipse3D::new(centre, Vec3::new(0.0, 5e-10, 1.0), 1000.0, 1000.0).unwrap(),
+        );
+        assert!(!circle_is_ellipse(&rim, &large, MERGE_TOL));
+        assert!(!circle_is_ellipse(&large, &rim, MERGE_TOL));
+    }
+
     /// A whole torus is bounded by its exact reach, `R·|(x·e, y·e)| + r`
     /// along each axis `e`. A ring of radius 1e5 tilted by 1e-8 about x
     /// reaches `R·sin 1e-8 + r = 2.001` above its centre; read as
@@ -7459,6 +8565,102 @@ mod tests {
         assert!(planar_loop_contains(&outer, hole[0], normal));
         assert!(!planar_loop_contains(&outer, disjoint[0], normal));
         assert!(planar_loop_area(&outer, normal) > planar_loop_area(&hole, normal));
+    }
+
+    #[test]
+    fn tiny_spherical_rim_requires_a_resolved_section_radius() {
+        use remus_math::curves::Circle3D;
+        use remus_math::surfaces::SphericalSurface;
+        use remus_topology::{edge::Edge, vertex::Vertex, wire::Wire};
+
+        let read = |half: f64, radius: f64| {
+            let mut t = Topology::new();
+            let c = Circle3D::new(Point3::new(0., 0., 0.), Vec3::new(0., 0., 1.), radius).unwrap();
+            let v = t.add_vertex(Vertex::new(c.evaluate(0.), MERGE_TOL));
+            let mut e = Edge::new(v, v, EdgeCurve::Circle(c));
+            e.set_trim(Some((0., TAU)));
+            let e = t.add_edge(e);
+            let caps = [-half, half].map(|z| {
+                let w = t.add_wire(Wire::new(vec![OrientedEdge::new(e, z < 0.)], true).unwrap());
+                let s = SphericalSurface::new(Point3::new(0., 0., z), 1.).unwrap();
+                t.add_face(Face::new(w, vec![], FaceSurface::Sphere(s)))
+            });
+            sphere_pair_orientation(&t, &caps)
+        };
+        // Slant radii alone cannot distinguish this false rim from one
+        // more than a thousand times larger.
+        assert_eq!(read(1. - 2_f64.powi(-46), 1e-10), None);
+        let half = 1. - 2_f64.powi(-22);
+        let radius = ((1. - half) * (1. + half)).sqrt();
+        assert_eq!(read(half, radius), Some(true));
+        assert_eq!(read(half, radius + 4e-11), None);
+    }
+
+    #[test]
+    fn sphere_pair_orientation_distinguishes_cavities_and_declines_broken_rims() {
+        use remus_math::curves::Circle3D;
+        use remus_math::surfaces::SphericalSurface;
+        use remus_topology::{edge::Edge, vertex::Vertex, wire::Wire};
+
+        // Radius-five spheres centred at z = ±3 meet at radius four.
+        // Reverse the parameter range too to test the stored traversal.
+        for descending in [false, true] {
+            let mut topo = Topology::new();
+            let circle =
+                Circle3D::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 4.0).unwrap();
+            let vertex = topo.add_vertex(Vertex::new(circle.evaluate(0.0), MERGE_TOL));
+            let mut edge = Edge::new(vertex, vertex, EdgeCurve::Circle(circle));
+            edge.set_trim(Some(if descending { (TAU, 0.0) } else { (0.0, TAU) }));
+            let edge = topo.add_edge(edge);
+            let mut cap = |z, positive, reversed| {
+                let wire = topo.add_wire(
+                    Wire::new(vec![OrientedEdge::new(edge, positive != descending)], true).unwrap(),
+                );
+                let sphere = SphericalSurface::new(Point3::new(0.0, 0.0, z), 5.0).unwrap();
+                let mut face = Face::new(wire, vec![], FaceSurface::Sphere(sphere));
+                face.set_reversed(reversed);
+                topo.add_face(face)
+            };
+            let lower = cap(-3.0, false, false);
+            let tool = cap(3.0, false, true);
+            let upper = cap(3.0, false, false);
+            let broken = cap(3.0, true, true);
+            let lens = cap(-3.0, true, false);
+            let off = cap(3.1, false, true);
+            for pair in [[lower, tool], [lens, upper]] {
+                assert_eq!(sphere_pair_orientation(&topo, &pair), Some(true));
+                for id in pair {
+                    let face = topo.face_mut(id).unwrap();
+                    face.set_reversed(!face.is_reversed());
+                }
+                assert_eq!(sphere_pair_orientation(&topo, &pair), Some(false));
+                for id in pair {
+                    let face = topo.face_mut(id).unwrap();
+                    face.set_reversed(!face.is_reversed());
+                }
+            }
+            assert_eq!(sphere_pair_orientation(&topo, &[lower, broken]), None);
+            assert_eq!(sphere_pair_orientation(&topo, &[lower, off]), None);
+            assert_eq!(sphere_pair_orientation(&topo, &[lower]), None);
+
+            // A shear preserves the cross product and both ends of
+            // this closed edge but its middle leaves the sphere.
+            let EdgeCurve::Circle(c) = topo.edge(edge).unwrap().curve() else {
+                unreachable!()
+            };
+            let skew = Circle3D::with_axes(
+                c.center(),
+                c.normal(),
+                c.radius(),
+                c.u_axis(),
+                c.v_axis() + c.u_axis(),
+            )
+            .unwrap();
+            topo.edge_mut(edge)
+                .unwrap()
+                .set_curve(EdgeCurve::Circle(skew));
+            assert_eq!(sphere_pair_orientation(&topo, &[lower, tool]), None);
+        }
     }
 
     #[test]
@@ -9636,6 +10838,134 @@ mod tests {
     }
 
     #[test]
+    fn mixed_edge_replacement_checks_interiors_on_each_carrier() {
+        use remus_math::curves::Circle3D;
+        use remus_math::surfaces::CylindricalSurface;
+        use remus_topology::{edge::Edge, vertex::Vertex};
+
+        let mut topo = Topology::new();
+        let origin = Point3::new(0., 0., 0.);
+        let axis = Vec3::new(0., 0., 1.);
+        let wall = FaceSurface::Cylinder(CylindricalSurface::new(origin, axis, 1.).unwrap());
+        let cap = FaceSurface::Plane {
+            normal: axis,
+            d: 0.,
+        };
+        let a = topo.add_vertex(Vertex::new(Point3::new(1., 0., 0.), MERGE_TOL));
+        let b = topo.add_vertex(Vertex::new(Point3::new(-1., 0., 0.), MERGE_TOL));
+        let c = topo.add_vertex(Vertex::new(Point3::new(1., 0., 1.), MERGE_TOL));
+        let chord = Edge::new(a, b, EdgeCurve::Line);
+        let ruling = Edge::new(a, c, EdgeCurve::Line);
+        assert!(fits_carrier(&topo, &chord, &cap).unwrap());
+        assert!(!fits_carrier(&topo, &chord, &wall).unwrap());
+        assert!(!fits_carrier(&topo, &ruling, &cap).unwrap());
+        assert!(fits_carrier(&topo, &ruling, &wall).unwrap());
+
+        // A small arc can be indistinguishable from its chord, even
+        // though extrapolating its full circle would not be.
+        let circle = Circle3D::new(origin, axis, 1.).unwrap();
+        let p = topo.add_vertex(Vertex::new(circle.evaluate(0.), MERGE_TOL));
+        for (angle, same) in [(1e-5, true), (0.1, false)] {
+            let q = topo.add_vertex(Vertex::new(circle.evaluate(angle), MERGE_TOL));
+            let mut arc = Edge::new(p, q, EdgeCurve::Circle(circle.clone()));
+            arc.set_trim(Some((0., angle)));
+            assert_eq!(
+                arc_matches_line(&topo, &Edge::new(q, p, EdgeCurve::Line), &arc).unwrap(),
+                same
+            );
+        }
+
+        // Both semicircles have the same endpoints on both carriers.
+        for (normal, fits) in [(axis, true), (Vec3::new(0., 1., 0.), false)] {
+            let circle = Circle3D::new(origin, normal, 1.).unwrap();
+            let arc = Edge::new(a, b, EdgeCurve::Circle(circle));
+            for surface in [&wall, &cap] {
+                assert_eq!(fits_carrier(&topo, &arc, surface).unwrap(), fits);
+            }
+        }
+    }
+
+    /// Lines and conics against a cone, held to 2,000 points along each: a
+    /// segment's reading is the farthest of them, a conic's no less. Rulings
+    /// and the cone's own circles and ellipses fit, chords between their
+    /// points do not, on either nappe.
+    #[test]
+    fn edges_are_held_to_a_cone_over_their_whole_length() {
+        let axis = Vec3::new(0.3, -0.4, 0.866).normalize().unwrap();
+        let apex = Point3::new(5.0, -3.0, 2.0);
+        for half_angle in [0.1_f64, 0.7, 1.4] {
+            let cone = ConicalSurface::new(apex, axis, half_angle).unwrap();
+            let (x, y, z) = (cone.x_axis(), cone.y_axis(), cone.axis());
+            let (sin, cos) = half_angle.sin_cos();
+            let from = |p: Point3| {
+                let w = p - apex;
+                let height = w.dot(z);
+                (w - z * height).length() * sin - height.abs() * cos
+            };
+            let farthest = |at: &dyn Fn(f64) -> Point3| {
+                (0..=2000)
+                    .map(|i| from(at(f64::from(i) / 2000.0)).abs())
+                    .fold(0.0, f64::max)
+            };
+            for nappe in [1.0, -1.0] {
+                let on = |u: f64, v: f64| cone.evaluate(u, nappe * v);
+                for (a, b, fits) in [
+                    (apex, on(0.4, 3.0), true),
+                    (on(0.4, 2.0), on(0.4, 7.0), true),
+                    (on(0.4, 3.0), on(0.402, 3.0), false),
+                    (on(0.4, 3.0), on(2.4, 5.0), false),
+                    (on(0.4, 3.0), on(0.4 + PI, 3.0), false),
+                    (on(0.4, 3.0) + z * 1e-3, on(0.4, 4.0), false),
+                ] {
+                    let leaves = segment_leaves_cone(&cone, a, b);
+                    let sampled = farthest(&|t| a + (b - a) * t);
+                    assert_eq!(leaves < 1e-12, fits, "{half_angle}: {leaves:e}");
+                    assert!(leaves >= sampled - 1e-12, "{leaves:e} < {sampled:e}");
+                    assert!(
+                        leaves <= sampled * 1.001 + 1e-12,
+                        "{leaves:e} > {sampled:e}"
+                    );
+                }
+                // A circle square to the axis, then one lifted off, one too
+                // wide and one leaning.
+                let middle = apex + z * (nappe * 3.0 * sin);
+                let radius = 3.0 * cos;
+                for (center, u, v, fits) in [
+                    (middle, x * radius, y * radius, true),
+                    (middle + z * 1e-3, x * radius, y * radius, false),
+                    (middle, x * (1.001 * radius), y * (1.001 * radius), false),
+                    (middle, x * radius, (y + z * 0.01) * radius, false),
+                ] {
+                    let leaves = conic_leaves_cone(&cone, center, u, v);
+                    let sampled = farthest(&|t| {
+                        let (sin, cos) = (TAU * t).sin_cos();
+                        center + u * cos + v * sin
+                    });
+                    assert_eq!(leaves < 1e-12, fits, "{half_angle}: {leaves:e}");
+                    assert!(leaves >= sampled - 1e-12, "{leaves:e} < {sampled:e}");
+                }
+                // The plane `height = low + lean * across` cuts the ellipse
+                // whose ends across lie where the plane meets the rulings.
+                let (low, lean) = (4.0, 0.3 * half_angle.tan());
+                let slope = half_angle.tan();
+                let [far, near] = [low / (slope - lean), -low / (slope + lean)];
+                let (mid, half) = (0.5 * (far + near), 0.5 * (far - near));
+                let level = low + lean * mid;
+                let wide = ((level / slope).powi(2) - mid * mid).sqrt();
+                let center = apex + x * mid + z * (nappe * level);
+                let along = (x + z * (nappe * lean)) * half;
+                let leaves = conic_leaves_cone(&cone, center, along, y * wide);
+                assert!(leaves < 1e-11, "{half_angle}: {leaves:e}");
+                let leaves = conic_leaves_cone(&cone, center, along, y * (wide * 1.001));
+                assert!(leaves > 1e-4 * wide * sin, "{half_angle}: {leaves:e}");
+            }
+            // One that crosses the apex's level has no bound.
+            let level = conic_leaves_cone(&cone, apex, x, y);
+            assert!(level.is_infinite());
+        }
+    }
+
+    #[test]
     fn duplicate_edge_merge_detects_lens_through_same_family_alias() {
         use remus_math::curves::Circle3D;
         use remus_topology::{edge::Edge, face::Face, vertex::Vertex, wire::Wire};
@@ -9870,6 +11200,50 @@ mod tests {
         spline: remus_math::nurbs::curve::NurbsCurve,
         spline_trim: (f64, f64),
     ) -> bool {
+        let (merged, declined) = two_arc_merge(
+            conic,
+            conic_trim,
+            EdgeCurve::NurbsCurve(spline),
+            spline_trim,
+        );
+        assert_eq!(!declined, merged, "declined pairs are reported");
+        merged
+    }
+
+    #[test]
+    fn duplicate_edge_merge_preserves_complementary_circle_ellipse_arcs() {
+        use remus_math::curves::Ellipse3D;
+        let ellipse = Ellipse3D::new_with_ref(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            5.0,
+            5.0,
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let arc = EdgeCurve::Circle(quarter_circle(5.0));
+        let round = EdgeCurve::Ellipse(ellipse);
+        let first = (0.0, FRAC_PI_2);
+        // Both trims run from +X to +Y. Only the first follows the quarter circle.
+        for (trim, expected) in [(first, true), ((TAU, FRAC_PI_2), false)] {
+            assert_eq!(
+                two_arc_merge(arc.clone(), first, round.clone(), trim).0,
+                expected
+            );
+            assert_eq!(
+                two_arc_merge(round.clone(), trim, arc.clone(), first).0,
+                expected
+            );
+        }
+    }
+
+    // Whether the two edges merged and whether assembly reported a declined pair.
+    fn two_arc_merge(
+        conic: EdgeCurve,
+        conic_trim: (f64, f64),
+        second: EdgeCurve,
+        second_trim: (f64, f64),
+    ) -> (bool, bool) {
         use remus_topology::{edge::Edge, vertex::Vertex, wire::Wire};
         let (a, b) = match &conic {
             EdgeCurve::Circle(c) => (c.evaluate(conic_trim.0), c.evaluate(conic_trim.1)),
@@ -9884,8 +11258,8 @@ mod tests {
         let vb = topo.add_vertex(Vertex::new(b, 1e-7));
         let mut arc = Edge::new(va, vb, conic);
         arc.set_trim(Some(conic_trim));
-        let mut sp = Edge::new(va, vb, EdgeCurve::NurbsCurve(spline));
-        sp.set_trim(Some(spline_trim));
+        let mut sp = Edge::new(va, vb, second);
+        sp.set_trim(Some(second_trim));
         let arc_id = topo.add_edge(arc);
         let sp_id = topo.add_edge(sp);
         let wire = topo.add_wire(
@@ -9907,13 +11281,12 @@ mod tests {
             },
         ));
         let mut faces = [face];
-        let declined = merge_duplicate_edges(&mut topo, &mut faces).unwrap();
+        let checks = merge_duplicate_edges(&mut topo, &mut faces).unwrap();
         let result = topo
             .wire(topo.face(faces[0]).unwrap().outer_wire())
             .unwrap();
         let merged = result.edges()[0].edge() == result.edges()[1].edge();
-        assert_eq!(declined.is_empty(), merged, "declined pairs are reported");
-        merged
+        (merged, !checks.declined.is_empty())
     }
 
     /// Rational quadratic spans of the circle `|p| = r` in the xy plane
@@ -10397,6 +11770,96 @@ mod tests {
         assert_eq!(edge.tolerance(), Some(5e-5));
         assert_eq!(edge.strict_domain().unwrap(), (0.0, 1.0));
     }
+
+    /// The orthographic chart along a hemisphere's rim reads only holes on
+    /// the side the rim's winding bounds. A hole on the far side contradicts
+    /// that winding, and an outer wire the chart cannot sample is no reason
+    /// to fail: both keep the longitude chart, as before.
+    #[test]
+    fn hemisphere_chart_reads_only_holes_on_its_side() {
+        use remus_math::curves::Circle3D;
+        use remus_math::surfaces::SphericalSurface;
+        use remus_topology::edge::Edge;
+        use remus_topology::vertex::Vertex;
+        use remus_topology::wire::Wire;
+
+        let (x, y, z) = (
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        let (centre, radius) = (Point3::new(3.0, -2.0, 5.0), 10.0);
+        let sphere = SphericalSurface::with_axis(centre, radius, z).unwrap();
+        // One closed circle edge, run counter-clockwise about its normal.
+        let ring = |topo: &mut Topology, circle: Circle3D, trimmed: bool| {
+            let v = topo.add_vertex(Vertex::new(circle.evaluate(0.0), 1e-7));
+            let mut edge = Edge::new(v, v, EdgeCurve::Circle(circle));
+            if trimmed {
+                edge.set_trim(Some((0.0, TAU)));
+            }
+            let e = topo.add_edge(edge);
+            topo.add_wire(Wire::new(vec![OrientedEdge::new(e, true)], true).unwrap())
+        };
+        // A cap of angular radius 0.3 about a direction 0.6 off a pole, its
+        // circle wound counter-clockwise about the outward normal there,
+        // like the rim: the wrong way for a hole.
+        let hole = |topo: &mut Topology, pole: f64| {
+            let dir = z * (pole * 0.6_f64.cos()) + x * 0.6_f64.sin();
+            let circle = Circle3D::with_axes(
+                centre + dir * (radius * 0.3_f64.cos()),
+                dir,
+                radius * 0.3_f64.sin(),
+                y,
+                dir.cross(y),
+            )
+            .unwrap();
+            ring(topo, circle, true)
+        };
+        let equator = Circle3D::with_axes(centre, z, radius, x, y).unwrap();
+
+        let mut topo = Topology::new();
+        let outer = ring(&mut topo, equator.clone(), true);
+        let axis = sphere_great_circle_axis(&topo, outer, &sphere)
+            .unwrap()
+            .unwrap();
+        assert!((axis - z).length() < 1e-12, "{axis:?}");
+        let north = hole(&mut topo, 1.0);
+        let south = hole(&mut topo, -1.0);
+        assert!(
+            sphere_hemisphere_loop_area(&topo, north, &sphere, axis)
+                .unwrap()
+                .is_some_and(|area| area > 0.0)
+        );
+        assert_eq!(
+            sphere_hemisphere_loop_area(&topo, south, &sphere, axis).unwrap(),
+            None
+        );
+        // The longitude chart still reads the far hole the right way: it
+        // runs with the outward normal there.
+        assert!(
+            sphere_wire_chart_area(&topo, south, &sphere)
+                .unwrap()
+                .is_some_and(|area| area > 0.0)
+        );
+
+        // An outer rim with no trim to sample: the hole is still reversed.
+        let mut topo = Topology::new();
+        let outer = ring(&mut topo, equator, false);
+        let north = hole(&mut topo, 1.0);
+        let face = topo.add_face(Face::new(outer, vec![north], FaceSurface::Sphere(sphere)));
+        orient_revolved_face_wires(
+            &mut topo,
+            &[SelectedFace {
+                face_id: face,
+                source_face: face,
+                reversed: false,
+            }],
+        )
+        .unwrap();
+        let inners = topo.face(face).unwrap().inner_wires();
+        assert_eq!(inners.len(), 1);
+        assert!(!topo.wire(inners[0]).unwrap().edges()[0].is_forward());
+    }
 }
 
 mod conic_fit;
@@ -10406,3 +11869,6 @@ mod helper_oracle_tests;
 
 #[cfg(test)]
 mod arc_refine_oracle_tests;
+
+#[cfg(test)]
+mod touching_hole_tests;

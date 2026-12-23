@@ -737,7 +737,7 @@ pub fn refuse_unless_exact(plans: &[FacePlan]) -> Result<(), crate::OperationsEr
         .iter()
         .any(|plan| matches!(plan.method, SurfaceMethod::SampledFit))
     {
-        return Err(crate::OperationsError::ExactOnlyUnattainable);
+        return Err(crate::OperationsError::ExactOnlyUnattainable { cause: None });
     }
     Ok(())
 }
@@ -1639,8 +1639,8 @@ pub(crate) fn transform_face_surface_recorded(
                 let new_sph = remus_math::surfaces::SphericalSurface::with_frame(
                     new_center,
                     sph_clone.radius() * sx,
-                    transform_sphere_direction(matrix, sph_clone.z_axis())?,
-                    transform_sphere_direction(matrix, sph_clone.x_axis())?,
+                    linear_direction(matrix, sph_clone.z_axis())?,
+                    linear_direction(matrix, sph_clone.x_axis())?,
                 )?;
                 // The moved frame is kept, so only a reflection (which
                 // rebuilds `y = z × x` on the other side) negates `u`.
@@ -1662,7 +1662,9 @@ pub(crate) fn transform_face_surface_recorded(
                     SpherePatch::General => {
                         if !recorder.allow_fit {
                             recorder.refused_face = Some(recorder.refusal_origin.unwrap_or(fid));
-                            return Err(crate::OperationsError::ExactOnlyUnattainable);
+                            return Err(crate::OperationsError::ExactOnlyUnattainable {
+                                cause: None,
+                            });
                         }
                         // Historical fit range, unchanged: the face's
                         // v-extent of the sphere refit as NURBS. Boundary
@@ -1885,7 +1887,7 @@ fn sphere_patch_to_nurbs(
             let (south, _) = split_at(0.0)?;
             transform_nurbs_surface(&south, matrix)
         }
-        SpherePatch::General => Err(crate::OperationsError::ExactOnlyUnattainable),
+        SpherePatch::General => Err(crate::OperationsError::ExactOnlyUnattainable { cause: None }),
     }
 }
 
@@ -2115,21 +2117,28 @@ fn sampled_transformed_nurbs(
     Ok(nurbs)
 }
 
-/// Transforms a direction vector by applying the matrix and subtracting the
-/// translation component, then normalizing.
+/// Bound a placed direction against the normalized linear image. Keep the
+/// historical point difference when it agrees to roundoff: those low bits
+/// also determine seam and intersection choices on existing models. When
+/// the translation costs more precision, or erases the direction entirely,
+/// use the linear image, just as for a sphere's equator.
 fn transform_direction(matrix: &Mat4, dir: Vec3) -> Result<Vec3, crate::OperationsError> {
+    let linear = linear_direction(matrix, dir)?;
     let origin = matrix.mul_point(remus_math::vec::Point3::new(0.0, 0.0, 0.0));
     let tip = matrix.mul_point(remus_math::vec::Point3::new(dir.x(), dir.y(), dir.z()));
-    let raw = Vec3::new(
-        tip.x() - origin.x(),
-        tip.y() - origin.y(),
-        tip.z() - origin.z(),
-    );
-    Ok(raw.normalize()?)
+    // Compare unit vectors, independent of the map's scale. Eight machine
+    // epsilons cover the few rounded operations of a normalized 3D product,
+    // not an allowance proportional to the placement.
+    if let Ok(placed) = (tip - origin).normalize()
+        && (placed - linear).length() <= 8.0 * f64::EPSILON
+    {
+        return Ok(placed);
+    }
+    Ok(linear)
 }
 
-/// Keep a native sphere frame aligned with its equatorial circle after placement.
-fn transform_sphere_direction(matrix: &Mat4, dir: Vec3) -> Result<Vec3, crate::OperationsError> {
+/// Linear image, also used directly to keep a sphere aligned with its equator.
+fn linear_direction(matrix: &Mat4, dir: Vec3) -> Result<Vec3, crate::OperationsError> {
     // Directions use only the linear part, as in the analytic curve writer.
     // Subtracting translated points loses unit-axis precision at large offsets.
     let m = &matrix.0;
@@ -2525,8 +2534,7 @@ fn sorted_edge_vertices(
     mut edge_ids: Vec<EdgeId>,
 ) -> Result<(Vec<VertexId>, Vec<EdgeId>), crate::OperationsError> {
     // hot: 5,120+ calls, ~559,000 n*log2(n) work in one criterion --test + native perf pass.
-    #[allow(clippy::disallowed_methods)]
-    edge_ids.sort_unstable();
+    remus_topology::edge::sort_edge_ids(&mut edge_ids);
     edge_ids.dedup();
     let mut vertex_ids = Vec::with_capacity(edge_ids.len().saturating_mul(2));
     for &eid in &edge_ids {

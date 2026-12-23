@@ -24,6 +24,7 @@
 //! else is left alone. Every join and rebuild runs in a private arena; only
 //! an accepted build is copied into the caller's.
 
+use crate::boundary_evolution::CollectEntityMap;
 use remus_math::compact_sort::CompactSort;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;
@@ -213,7 +214,7 @@ fn rebuild_privately(
         .edge_map
         .iter()
         .map(|(&source, copied)| (copied.index(), source))
-        .collect();
+        .collect_entity_map();
     // Copy edges that carry source edges other than their own copy's.
     let mut carried: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     let Some(&first) = copy.edge_map.get(&refused.index()) else {
@@ -374,13 +375,17 @@ fn merge_where(
     ) else {
         return Ok(None);
     };
-    // `first` ends at the vertex and `second` starts there.
-    let (first, second) = {
+    // `first` ends at the vertex and `second` starts there, each as stored
+    // or, for a segment, the other way round (`turned`): a boolean leaves
+    // the pieces of one side stored head to head.
+    let (first, second, turned) = {
         let (ea, eb) = (topo.edge(a)?, topo.edge(b)?);
         if ea.end() == vertex && eb.start() == vertex {
-            (a, b)
+            (a, b, [false, false])
         } else if eb.end() == vertex && ea.start() == vertex {
-            (b, a)
+            (b, a, [false, false])
+        } else if lines_only {
+            (a, b, [ea.end() != vertex, eb.start() != vertex])
         } else {
             return Ok(None);
         }
@@ -390,7 +395,7 @@ fn merge_where(
         if !matches!((ea.curve(), eb.curve()), (EdgeCurve::Line, EdgeCurve::Line)) {
             return Ok(None);
         }
-        joined_line(topo, ea, eb)?
+        joined_line(topo, (ea, turned[0]), (eb, turned[1]))?
     } else {
         joined_edge(topo, first, second)?
     };
@@ -402,7 +407,7 @@ fn merge_where(
     let mut faces: BTreeSet<usize> = BTreeSet::new();
     let mut rewrites = Vec::with_capacity(uses.len());
     for (face, wire, edges) in &uses {
-        let Some(rewritten) = rewritten_wire(edges, first, second) else {
+        let Some(rewritten) = rewritten_wire(edges, (first, turned[0]), (second, turned[1])) else {
             return Ok(None);
         };
         if !faces.insert(face.index()) {
@@ -505,9 +510,22 @@ fn joined_edge(
 /// distance of the chord (the distance is linear along each piece), so the
 /// joined segment moves no point of the body past the pieces' tolerances.
 /// Neither piece may carry a trim, and the joined segment carries none.
-fn joined_line(topo: &Topology, ea: &Edge, eb: &Edge) -> Result<Option<Edge>, OperationsError> {
-    if ea.end() != eb.start()
-        || ea.start() == eb.end()
+/// Each piece comes with whether it is read against its stored direction.
+fn joined_line(
+    topo: &Topology,
+    (ea, ea_turned): (&Edge, bool),
+    (eb, eb_turned): (&Edge, bool),
+) -> Result<Option<Edge>, OperationsError> {
+    let ends = |edge: &Edge, turned: bool| {
+        if turned {
+            (edge.end(), edge.start())
+        } else {
+            (edge.start(), edge.end())
+        }
+    };
+    let ((from, shared), (meets, to)) = (ends(ea, ea_turned), ends(eb, eb_turned));
+    if shared != meets
+        || from == to
         || ea.start() == ea.end()
         || eb.start() == eb.end()
         || ea.trim().is_some()
@@ -515,11 +533,11 @@ fn joined_line(topo: &Topology, ea: &Edge, eb: &Edge) -> Result<Option<Edge>, Op
     {
         return Ok(None);
     }
-    let shared = topo.vertex(ea.end())?;
+    let shared = topo.vertex(shared)?;
     let (p, v, q) = (
-        topo.vertex(ea.start())?.point(),
+        topo.vertex(from)?.point(),
         shared.point(),
-        topo.vertex(eb.end())?.point(),
+        topo.vertex(to)?.point(),
     );
     let chord = q - p;
     let length = chord.length();
@@ -548,8 +566,8 @@ fn joined_line(topo: &Topology, ea: &Edge, eb: &Edge) -> Result<Option<Edge>, Op
         (first, second) => Some(first.unwrap_or(0.0).max(second.unwrap_or(0.0))),
     };
     Ok(Some(Edge::with_tolerance(
-        ea.start(),
-        eb.end(),
+        from,
+        to,
         EdgeCurve::Line,
         tolerance,
     )))
@@ -589,11 +607,12 @@ fn circle_deviation(a: &Circle3D, b: &Circle3D) -> f64 {
 /// `edges` without `first` and `second`, the orientation the joined edge
 /// takes and where it goes, when the wire uses them once each, one after
 /// the other along their own direction (`first`, `second` forward, or
-/// `second`, `first` reversed, cyclically).
+/// `second`, `first` reversed, cyclically). Each comes with whether its
+/// direction is the other way round than it is stored.
 fn rewritten_wire(
     edges: &[OrientedEdge],
-    first: EdgeId,
-    second: EdgeId,
+    (first, first_turned): (EdgeId, bool),
+    (second, second_turned): (EdgeId, bool),
 ) -> Option<(Vec<OrientedEdge>, bool, usize)> {
     let at_first: Vec<usize> = (0..edges.len())
         .filter(|&i| edges[i].edge() == first)
@@ -605,8 +624,8 @@ fn rewritten_wire(
         return None;
     };
     let (i, j) = (*i, *j);
-    let forward = edges[i].is_forward();
-    if edges[j].is_forward() != forward || edges.len() < 3 {
+    let forward = edges[i].is_forward() != first_turned;
+    if (edges[j].is_forward() != second_turned) != forward || edges.len() < 3 {
         return None;
     }
     let n = edges.len();
@@ -843,7 +862,7 @@ mod tests {
         let mut topo = Topology::new();
         let e = ids(&mut topo, 4);
         let wire = oriented(&[(0, true), (1, true), (2, true), (3, true)], &e);
-        let (rest, forward, at) = rewritten_wire(&wire, e[1], e[2]).unwrap();
+        let (rest, forward, at) = rewritten_wire(&wire, (e[1], false), (e[2], false)).unwrap();
         assert!(forward);
         assert_eq!(at, 1);
         assert_eq!(rest.len(), 2);
@@ -854,11 +873,11 @@ mod tests {
         let mut topo = Topology::new();
         let e = ids(&mut topo, 4);
         let wire = oriented(&[(2, false), (1, false), (0, true), (3, true)], &e);
-        let (_, forward, at) = rewritten_wire(&wire, e[1], e[2]).unwrap();
+        let (_, forward, at) = rewritten_wire(&wire, (e[1], false), (e[2], false)).unwrap();
         assert!(!forward);
         assert_eq!(at, 0);
         let wire = oriented(&[(2, true), (0, true), (3, true), (1, true)], &e);
-        let (rest, forward, at) = rewritten_wire(&wire, e[1], e[2]).unwrap();
+        let (rest, forward, at) = rewritten_wire(&wire, (e[1], false), (e[2], false)).unwrap();
         assert!(forward);
         assert_eq!((at, rest.len()), (2, 2));
     }
@@ -869,13 +888,33 @@ mod tests {
         let e = ids(&mut topo, 4);
         // `second` before `first` going forward.
         let wire = oriented(&[(2, true), (1, true), (0, true), (3, true)], &e);
-        assert!(rewritten_wire(&wire, e[1], e[2]).is_none());
+        assert!(rewritten_wire(&wire, (e[1], false), (e[2], false)).is_none());
         // Not adjacent.
         let wire = oriented(&[(1, true), (0, true), (2, true), (3, true)], &e);
-        assert!(rewritten_wire(&wire, e[1], e[2]).is_none());
+        assert!(rewritten_wire(&wire, (e[1], false), (e[2], false)).is_none());
         // Mixed orientation.
         let wire = oriented(&[(1, true), (2, false), (0, true)], &e);
-        assert!(rewritten_wire(&wire, e[1], e[2]).is_none());
+        assert!(rewritten_wire(&wire, (e[1], false), (e[2], false)).is_none());
+    }
+
+    /// Two pieces stored head to head (`second` read against its stored
+    /// direction) are replaced where a wire runs along both, either way
+    /// round, and left where it turns back.
+    #[test]
+    fn a_pair_stored_head_to_head_is_replaced() {
+        let mut topo = Topology::new();
+        let e = ids(&mut topo, 4);
+        let pair = |wire: &[OrientedEdge]| rewritten_wire(wire, (e[1], false), (e[2], true));
+        let wire = oriented(&[(0, true), (1, true), (2, false), (3, true)], &e);
+        let (rest, forward, at) = pair(&wire).unwrap();
+        assert!(forward);
+        assert_eq!((at, rest.len()), (1, 2));
+        let wire = oriented(&[(0, true), (2, true), (1, false), (3, true)], &e);
+        let (_, forward, at) = pair(&wire).unwrap();
+        assert!(!forward);
+        assert_eq!(at, 1);
+        let wire = oriented(&[(0, true), (1, true), (2, true), (3, true)], &e);
+        assert!(pair(&wire).is_none());
     }
 
     /// Two lines `p → v → q` through vertices of tolerance `tolerance`, the
@@ -887,7 +926,20 @@ mod tests {
         let (start, shared, end) = (vertex(p), vertex(v), vertex(q));
         let first = Edge::new(start, shared, EdgeCurve::Line);
         let second = Edge::new(shared, end, EdgeCurve::Line);
-        joined_line(&topo, &first, &second).unwrap()
+        let joined = joined_line(&topo, (&first, false), (&second, false)).unwrap();
+        // The same pieces stored head to head, or both the other way round,
+        // join alike.
+        let turned = |edge: &Edge| Edge::new(edge.end(), edge.start(), EdgeCurve::Line);
+        for (a, b, ways) in [
+            (first.clone(), turned(&second), (false, true)),
+            (turned(&first), second.clone(), (true, false)),
+            (turned(&first), turned(&second), (true, true)),
+        ] {
+            let again = joined_line(&topo, (&a, ways.0), (&b, ways.1)).unwrap();
+            let ends = |edge: &Edge| (edge.start(), edge.end());
+            assert_eq!(again.as_ref().map(ends), joined.as_ref().map(ends));
+        }
+        joined
     }
 
     /// Collinear pieces, and pieces whose shared vertex is within the

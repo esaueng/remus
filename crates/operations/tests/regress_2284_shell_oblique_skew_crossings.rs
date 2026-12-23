@@ -27,8 +27,8 @@
 //! The curves are now searched exactly (`cavity_crossing/curve.rs`), sphere
 //! faces included. Each body refuses typed just past its contact, with the
 //! source unchanged, at scales 1e-3 (the ball, 1e-2), 1 and 1e3, in place,
-//! moved, turned and tilted; at and just short of the contact it hollows strictly valid beyond
-//! B368, closed, and at the closed-form mass.
+//! moved, turned and tilted. At and just short of contact, the hollow is
+//! strictly valid, closed, and at the closed-form mass.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)]
 
@@ -77,16 +77,7 @@ impl Place {
         }
     }
 
-    /// The shell's assembler refuses these bodies turned and moved 5e5 away
-    /// at scale 1e3, before the cavity check runs, as it refuses the B369
-    /// skew bores there (#2279, open): the circle arcs of their bores' rims
-    /// land off their curves by more than the linear tolerance. Turned about
-    /// the origin ([`Place::Tilted`]) they reach the check at 1e3 too.
-    fn refused_before_the_gate(self, s: f64) -> Option<&'static str> {
-        (matches!(self, Self::Turned) && s > 1.0).then_some("open circle arc endpoints")
-    }
-
-    /// The assembler also refuses the ball over a roof turned and moved at
+    /// The assembler refuses the ball over a roof turned and moved at
     /// scales 1 and 1e3, and tilted at 1e3, at every thickness, before the
     /// cavity check runs: the shank's offset cylinder face gets a boundary
     /// it cannot place in its parameter space.
@@ -265,9 +256,8 @@ fn assert_refused(
     assert_eq!(before, after, "{what}: the refusal changed the source");
 }
 
-/// The hollow is strictly valid beyond B368 (the disconnected-shell report
-/// every closed `shell` result carries), closed at three deflections, and
-/// of mass `expected` to 1e-9.
+/// The hollow is strictly valid, closed at three deflections, and of mass
+/// `expected` to 1e-9.
 fn assert_hollow(topo: &mut Topology, body: SolidId, t: f64, s: f64, expected: f64, what: &str) {
     let hollow = shell(topo, body, t, &[]).expect(what);
     let errors: Vec<String> = validate_solid(topo, hollow)
@@ -276,7 +266,6 @@ fn assert_hollow(topo: &mut Topology, body: SolidId, t: f64, s: f64, expected: f
         .into_iter()
         .filter(|i| i.severity == Severity::Error)
         .map(|i| i.description)
-        .filter(|d| !d.starts_with("shell is disconnected"))
         .collect();
     assert!(errors.is_empty(), "{what}: {errors:?}");
     let bb = solid_bounding_box(topo, hollow).unwrap();
@@ -305,7 +294,7 @@ fn grooved_tube_refuses_just_past_contact_however_placed() {
                 let what = format!("grooved tube s={s} {place:?} t=contact+{past}");
                 let mut topo = Topology::new();
                 let body = grooved_tube(&mut topo, s, place);
-                assert_refused(&mut topo, body, t, place.refused_before_the_gate(s), &what);
+                assert_refused(&mut topo, body, t, None, &what);
             }
         }
     }
@@ -316,9 +305,6 @@ fn grooved_tube_refuses_just_past_contact_however_placed() {
 fn grooved_tube_hollows_up_to_contact_however_placed() {
     for s in SCALES {
         for place in PLACES {
-            if place.refused_before_the_gate(s).is_some() {
-                continue;
-            }
             for short in [1e-3, 1e-6, 0.0] {
                 let t = groove_contact() - short;
                 let what = format!("grooved tube s={s} {place:?} t=contact-{short}");
@@ -343,7 +329,7 @@ fn crossed_bores_refuse_just_past_contact_however_placed() {
                 let what = format!("crossed bores s={s} {place:?} t=0.1+{past}");
                 let mut topo = Topology::new();
                 let body = crossed_bores(&mut topo, s, place);
-                assert_refused(&mut topo, body, t, place.refused_before_the_gate(s), &what);
+                assert_refused(&mut topo, body, t, None, &what);
             }
         }
     }
@@ -354,9 +340,6 @@ fn crossed_bores_refuse_just_past_contact_however_placed() {
 fn crossed_bores_hollow_up_to_contact_however_placed() {
     for s in SCALES {
         for place in PLACES {
-            if place.refused_before_the_gate(s).is_some() {
-                continue;
-            }
             for short in [1e-3, 1e-6, 0.0] {
                 let t = BORES_CONTACT - short;
                 let what = format!("crossed bores s={s} {place:?} t=0.1-{short}");
@@ -432,7 +415,7 @@ fn every_body_hollows_past_contact_within_the_margin() {
                 let expected = ball_hollow_volume(t) * s.powi(3);
                 assert_hollow(&mut topo, body, t * s, s, expected, &what);
             }
-            if place.refused_before_the_gate(s).is_none() {
+            {
                 let t = groove_contact() + 1e-8;
                 let what = format!("grooved tube s={s} {place:?} t=contact+1e-8");
                 let mut topo = Topology::new();

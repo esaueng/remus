@@ -22,6 +22,24 @@ use crate::measure::test_support::assert_volume_near;
 
 use super::*;
 
+#[test]
+fn a_disc_and_a_cylinder_on_its_one_rim_do_not_enclose_material() {
+    let mut topo = Topology::new();
+    let post = crate::primitives::make_cylinder(&mut topo, 3.0, 8.0).unwrap();
+    let faces = remus_topology::explorer::solid_faces(&topo, post).unwrap();
+    let surface = topo.face(faces[0]).unwrap().surface().clone();
+    assert!(matches!(surface, FaceSurface::Cylinder(_)));
+    let cap = faces[1];
+    let rim = topo.face(cap).unwrap().outer_wire();
+    let wall = topo.add_face(Face::new_reversed(rim, vec![], surface));
+    for pair in [[cap, wall], [wall, cap]] {
+        let shell = topo.add_shell(remus_topology::shell::Shell::new(pair.to_vec()).unwrap());
+        let flat = topo.add_solid(remus_topology::solid::Solid::new(shell, vec![]));
+        assert!(validate_boolean_result(&topo, flat).is_err());
+    }
+    validate_boolean_result(&topo, post).unwrap();
+}
+
 mod chart_certificate_gate {
     use super::*;
 
@@ -70,7 +88,7 @@ mod chart_certificate_gate {
             });
             assert!(matches!(
                 result,
-                Err(crate::OperationsError::ExactOnlyUnattainable)
+                Err(crate::OperationsError::ExactOnlyUnattainable { .. })
             ));
             assert_eq!(counts(&topo), before);
             assert_volume_near(&topo, solid, 24.0, 1e-10);
@@ -384,6 +402,215 @@ fn complete_sphere_circle_certificate_rejects_false_native_authority() {
             }
         }
         assert!(!full_sphere_primitive(&topo, &faces), "mutation {mutation}");
+    }
+}
+
+mod spline_containment {
+    //! Exact Boolean operations with a placed, strictly extruded periodic spline.
+    use crate::{
+        OperationsError,
+        boolean::{BooleanOp, BooleanQuality, boolean_with_context},
+        extrude::extrude_preserving_curves,
+        primitives::make_box,
+        transform::transform_solid,
+    };
+    use remus_math::{
+        context::{FallbackPolicy, OperationContext},
+        mat::Mat4,
+        nurbs::{NurbsCurve, decompose::curve_to_bezier_segments},
+        vec::{Point3, Vec3},
+    };
+    use remus_topology::{
+        Topology,
+        edge::{Edge, EdgeCurve},
+        face::{Face, FaceSurface},
+        solid::SolidId,
+        vertex::Vertex,
+        wire::{OrientedEdge, Wire},
+    };
+
+    fn prism(t: &mut Topology, degree: usize, base_weights: [f64; 4]) -> SolidId {
+        let mut points = [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)]
+            .map(|(x, y)| Point3::new(x, y, 0.))
+            .to_vec();
+        points.extend_from_within(..degree);
+        let knots = (0..=points.len() + degree).map(|i| i as f64).collect();
+        let mut weights = base_weights.to_vec();
+        weights.extend_from_within(..degree);
+        let spline = NurbsCurve::new(degree, knots, points, weights).unwrap();
+        let spans = curve_to_bezier_segments(&spline).unwrap();
+        let vertices: Vec<_> = spans
+            .iter()
+            .map(|c| t.add_vertex(Vertex::new(c.control_points()[0], 1e-7)))
+            .collect();
+        let edges = spans
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let domain = c.domain();
+                let mut e = Edge::new(
+                    vertices[i],
+                    vertices[(i + 1) % vertices.len()],
+                    EdgeCurve::NurbsCurve(c),
+                );
+                e.set_trim(Some(domain));
+                OrientedEdge::new(t.add_edge(e), true)
+            })
+            .collect();
+        let w = t.add_wire(Wire::new(edges, true).unwrap());
+        let normal = Vec3::new(0., 0., 1.);
+        let f = t.add_face(Face::new(w, vec![], FaceSurface::Plane { normal, d: 0. }));
+        extrude_preserving_curves(t, f, normal, 3.).unwrap()
+    }
+
+    fn placed(t: &mut Topology, degree: usize, half: f64) -> (SolidId, SolidId) {
+        let a = prism(t, degree, [1.; 4]);
+        let b = make_box(t, 2. * half, 2. * half, 5.).unwrap();
+        let m = Mat4::rotation_x(0.74) * Mat4::rotation_z(0.68);
+        transform_solid(t, a, &m).unwrap();
+        transform_solid(t, b, &(m * Mat4::translation(-half, -half, -1.))).unwrap();
+        (a, b)
+    }
+
+    fn check_contained(degree: usize, area: f64) {
+        let mut t = Topology::new();
+        let (a, b) = placed(&mut t, degree, 1.2);
+        let volume = area * 3.;
+        let ctx = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+        let result = boolean_with_context(&mut t, BooleanOp::Cut, a, b, &ctx);
+        assert!(
+            matches!(result, Err(OperationsError::EmptyResult { .. })),
+            "{result:?}"
+        );
+        for (op, left, right, expected) in [
+            (BooleanOp::Intersect, a, b, volume),
+            (BooleanOp::Intersect, b, a, volume),
+            (BooleanOp::Fuse, a, b, 28.8),
+            (BooleanOp::Fuse, b, a, 28.8),
+            (BooleanOp::Cut, b, a, 28.8 - volume),
+        ] {
+            let out = boolean_with_context(&mut t, op, left, right, &ctx).unwrap();
+            assert_eq!(out.quality, BooleanQuality::Exact);
+            let report = remus_check::validate::validate_solid(
+                &t,
+                out.solid,
+                &remus_check::validate::ValidateOptions::default(),
+            )
+            .unwrap();
+            assert!(report.issues.is_empty(), "{report:?}");
+            let measured = remus_check::properties::solid_volume(
+                &t,
+                out.solid,
+                &remus_check::properties::PropertiesOptions::default(),
+            )
+            .unwrap();
+            assert!(
+                (measured - expected).abs() < 1e-8,
+                "{op:?}: {measured} vs {expected}"
+            );
+            let faces = remus_topology::explorer::solid_faces(&t, out.solid).unwrap();
+            let walls = faces
+                .into_iter()
+                .filter(|&f| {
+                    let surface = t.face(f).unwrap().surface();
+                    matches!(surface, FaceSurface::Nurbs(s) if s.degree_v() == degree)
+                })
+                .count();
+            assert_eq!(walls, if op == BooleanOp::Fuse { 0 } else { 4 });
+            assert_eq!(
+                t.solid(out.solid).unwrap().inner_shells().len(),
+                usize::from(op == BooleanOp::Cut)
+            );
+        }
+    }
+
+    #[test]
+    fn quadratic_in_tilted_box() {
+        // The parabola between successive side midpoints removes a sixth
+        // of a unit square at each corner.
+        check_contained(2, 4. - 4. / 6.);
+    }
+
+    #[test]
+    fn cubic_in_tilted_box() {
+        // The right span is (2/3+t-t², -2/3+t+t²-2t³/3), 0 <= t <= 1.
+        // Four rotated copies give 2 integral(x y' - y x') = 122/45.
+        check_contained(3, 122. / 45.);
+    }
+
+    #[test]
+    fn rational_prism_in_rotated_half_spaces() {
+        let mut t = Topology::new();
+        let a = prism(&mut t, 2, [1., 1.5, 2., 1.5]);
+        let b = make_box(&mut t, 2.4, 2.4, 5.).unwrap();
+        let m = Mat4::rotation_x(0.74) * Mat4::rotation_z(0.68);
+        transform_solid(&mut t, a, &m).unwrap();
+        transform_solid(&mut t, b, &(m * Mat4::translation(-1.2, -1.2, -1.))).unwrap();
+        let tol = remus_math::tolerance::Tolerance::new();
+        let classifier =
+            remus_algo::classifier::try_build_analytic_classifier_with_tolerance(&t, b, tol)
+                .unwrap();
+        let remus_algo::classifier::AnalyticClassifier::ConvexPolyhedron { planes } = &classifier
+        else {
+            panic!("expected rotated planes");
+        };
+        assert!(
+            super::super::certify_spline_inside_polyhedron(&t, a, planes, tol.linear).is_some()
+        );
+        assert!(super::certified_containment(
+            &t,
+            a,
+            b,
+            None,
+            Some(&classifier),
+            tol,
+            true
+        ));
+    }
+
+    #[test]
+    fn distant_oblique_pole_needs_a_resolved_clearance() {
+        let mut t = Topology::new();
+        let a = prism(&mut t, 2, [1.; 4]);
+        let shift = 2e7;
+        transform_solid(&mut t, a, &Mat4::translation(shift, shift, 0.)).unwrap();
+        let n = Vec3::new(0.6, 0.8, 0.);
+        // The pole (1,1) attains the largest projection on this axis.
+        let support = n.dot(Vec3::new(shift + 1., shift + 1., 0.));
+        let linear = remus_math::tolerance::Tolerance::new().linear;
+        let close = support + 1.5 * linear;
+        assert!(close - support > linear);
+        let prove = |d| super::super::certify_spline_inside_polyhedron(&t, a, &[(n, d)], linear);
+        assert!(prove(close).is_none());
+        assert!(prove(support + 4. * linear).is_some());
+    }
+
+    #[test]
+    fn cubic_protrudes_between_interior_vertices() {
+        // All vertices have both coordinates at ±2/3, yet at t=1/2
+        // the right span reaches x=11/12, outside the box.
+        let mut t = Topology::new();
+        let (a, b) = placed(&mut t, 3, 0.8);
+        let tol = remus_math::tolerance::Tolerance::new();
+        let classifier =
+            remus_algo::classifier::try_build_analytic_classifier_with_tolerance(&t, b, tol)
+                .unwrap();
+        assert!(
+            remus_topology::explorer::solid_vertices(&t, a)
+                .unwrap()
+                .iter()
+                .all(|&v| classifier.classify(t.vertex(v).unwrap().point(), tol)
+                    == Some(remus_algo::FaceClass::Inside))
+        );
+        assert!(!super::certified_containment(
+            &t,
+            a,
+            b,
+            None,
+            Some(&classifier),
+            tol,
+            false
+        ));
     }
 }
 
@@ -1170,9 +1397,101 @@ fn cut_overlapping_tool_removes_material_via_gfa() {
     );
 }
 
+/// Exercise the component retry directly. The whole-blank GFA can also
+/// solve these simple pairs, bypassing the recovery under test.
+#[test]
+fn cut_multi_region_input_keeps_cavity_and_disjoint_component() {
+    let mut topo = Topology::new();
+    let block = crate::primitives::make_box(&mut topo, 3.0, 3.0, 3.0).unwrap();
+    let far = make_unit_cube_manifold_at(&mut topo, 10.0, 0.0, 0.0);
+    let blank = boolean(&mut topo, BooleanOp::Fuse, block, far).unwrap();
+    let tool = make_unit_cube_manifold_at(&mut topo, 1.0, 1.0, 1.0);
+    for ctx in [
+        exact_only_context(),
+        remus_math::context::OperationContext::new(),
+    ] {
+        let mut used = false;
+        let cut = cut_multi_region_input(
+            &mut topo,
+            blank,
+            tool,
+            2,
+            &ctx,
+            &boolean_options_from_context(&ctx),
+            &mut used,
+        )
+        .unwrap();
+        assert!(!used);
+        assert_eq!(topo.solid(cut).unwrap().inner_shells().len(), 1);
+        assert_eq!(assembly::face_components(&topo, cut).len(), 2);
+        assert_volume_near(&topo, cut, 27.0, 1e-9);
+        let air = Point3::new(1.5, 1.5, 1.5);
+        assert_eq!(
+            crate::classify::classify_point(&topo, cut, air, 0.01, 1e-7).unwrap(),
+            crate::classify::PointClassification::Outside
+        );
+        assert!((crate::measure::mass_properties(&topo, cut).unwrap().mass - 27.0).abs() < 1e-9);
+        assert!(
+            crate::validate::validate_solid(&topo, cut)
+                .unwrap()
+                .is_valid()
+        );
+    }
+}
+
+#[test]
+fn cut_multi_region_input_skips_swallowed_pieces_and_rolls_back_empty_cut() {
+    let mut topo = Topology::new();
+    let one = make_unit_cube_manifold_at(&mut topo, 1.0, 1.0, 1.0);
+    let two = make_unit_cube_manifold_at(&mut topo, 4.0, 1.0, 1.0);
+    let blank = boolean(&mut topo, BooleanOp::Fuse, one, two).unwrap();
+    let half = crate::primitives::make_box(&mut topo, 3.0, 3.0, 3.0).unwrap();
+    let whole = crate::primitives::make_box(&mut topo, 6.0, 3.0, 3.0).unwrap();
+    let counts = |t: &Topology| {
+        [
+            t.num_vertices(),
+            t.num_edges(),
+            t.num_wires(),
+            t.num_faces(),
+            t.num_shells(),
+            t.num_solids(),
+        ]
+    };
+    for ctx in [
+        exact_only_context(),
+        remus_math::context::OperationContext::new(),
+    ] {
+        let opts = boolean_options_from_context(&ctx);
+        let mut used = false;
+        let cut =
+            cut_multi_region_input(&mut topo, blank, half, 2, &ctx, &opts, &mut used).unwrap();
+        assert!(!used);
+        assert_volume_near(&topo, cut, 1.0, 1e-9);
+        let bounds = crate::measure::solid_bounding_box(&topo, cut).unwrap();
+        assert!((bounds.min.x() - 4.0).abs() < 1e-9);
+        let before = counts(&topo);
+        let recovery = remus_topology::transaction::run_transacted(&mut topo, |topo| {
+            cut_multi_region_input(topo, blank, whole, 2, &ctx, &opts, &mut used)
+        });
+        assert!(
+            matches!(recovery, Err(crate::OperationsError::EmptyResult { .. })),
+            "{recovery:?}"
+        );
+        assert_eq!(counts(&topo), before);
+        let result = boolean_with_context(&mut topo, BooleanOp::Cut, blank, whole, &ctx);
+        assert!(
+            matches!(result, Err(crate::OperationsError::EmptyResult { .. })),
+            "{result:?}"
+        );
+        assert_eq!(counts(&topo), before);
+        assert_volume_near(&topo, blank, 2.0, 1e-9);
+        assert_volume_near(&topo, whole, 54.0, 1e-9);
+    }
+}
+
 /// The multi-region Cut path must not run on a hollow input: `face_components`
-/// walks the outer shell only, and both the per-component split and the
-/// reassembly drop cavity faces, so a hollow solid would silently lose its
+/// walks the outer shell only. The split would omit existing cavity
+/// faces, so a hollow solid would silently lose its
 /// void. The gate must keep the cavity (single-shell GFA path) rather than
 /// route through `cut_multi_region_input`.
 ///
@@ -4830,28 +5149,7 @@ fn non_convex_face_survives_subsequent_cut() {
     assert_volume_near(&topo, result, 2.8125, 0.025);
 }
 
-/// Reproducer: fuse a shelled rounded-rect box with a planar socket loft.
-///
-/// This mimics the gridfinity bin pipeline: extruded rounded-rect box → shell
-/// (remove top face) → fuse with a simple lofted socket shape. The box has
-/// cylindrical barrel faces at the 4 rounded corners. The socket loft has only
-/// planar faces. The analytic boolean handles this fuse (both are "analytic"
-/// surface types: plane + cylinder).
-///
-/// Expected: watertight manifold solid (hole-aware euler 2 — the shelled
-/// box's top rim is a genuine annulus face, so naive V−E+F is 2+1), every
-/// edge used exactly twice, cylinder barrel faces preserved, and volume equal
-/// to the operand sum (the interiors are disjoint, meeting only at z=0).
-///
-/// Regression coverage: the socket wall facets meet the box bottom plane
-/// exactly along their top chords, so every plane×plane FF section line is
-/// COLLINEAR with a clip-polygon edge — `clip_line_to_polygon`'s absolute
-/// parallel epsilon read those as crossings of roundoff residues and emitted
-/// a nondeterministic subset of partial sections (18/36, some sliver-length),
-/// leaving the bottom face partition inconsistent (euler 12, 9 over-shared
-/// edges, mesh fallback at the operations gate).
-#[test]
-fn fuse_shelled_box_with_socket_loft() {
+fn shelled_box_and_socket() -> (Topology, SolidId, SolidId) {
     use remus_math::curves::Circle3D;
 
     // Helper: create a rounded-rect profile with Circle arc edges at corners.
@@ -5041,10 +5339,6 @@ fn fuse_shelled_box_with_socket_loft() {
     assert_eq!(top_faces.len(), 1, "should have exactly 1 top face");
     let shelled = crate::shell_op::shell(&mut topo, box_solid, 1.2, &top_faces).unwrap();
 
-    let shelled_vol = crate::measure::solid_volume(&topo, shelled, 0.01).unwrap();
-    eprintln!("shelled volume: {shelled_vol:.1}");
-    assert!(shelled_vol > 0.0);
-
     // Step 3: Create a simple 2-section socket loft (polygon edges, no arcs).
     let socket_top = make_rr_profile_poly(&mut topo, hw, hd, r, 0.0, nq);
     let socket_bot = make_rr_profile_poly(
@@ -5056,6 +5350,36 @@ fn fuse_shelled_box_with_socket_loft() {
         nq,
     );
     let socket = crate::loft::loft(&mut topo, &[socket_bot, socket_top]).unwrap();
+
+    (topo, shelled, socket)
+}
+
+/// Reproducer: fuse a shelled rounded-rect box with a planar socket loft.
+///
+/// This mimics the gridfinity bin pipeline: extruded rounded-rect box → shell
+/// (remove top face) → fuse with a simple lofted socket shape. The box has
+/// cylindrical barrel faces at the 4 rounded corners. The socket loft has only
+/// planar faces. The analytic boolean handles this fuse (both are "analytic"
+/// surface types: plane + cylinder).
+///
+/// Expected: watertight manifold solid (hole-aware euler 2 — the shelled
+/// box's top rim is a genuine annulus face, so naive V−E+F is 2+1), every
+/// edge used exactly twice, cylinder barrel faces preserved, and volume equal
+/// to the operand sum (the interiors are disjoint, meeting only at z=0).
+///
+/// Regression coverage: the socket wall facets meet the box bottom plane
+/// exactly along their top chords, so every plane×plane FF section line is
+/// COLLINEAR with a clip-polygon edge — `clip_line_to_polygon`'s absolute
+/// parallel epsilon read those as crossings of roundoff residues and emitted
+/// a nondeterministic subset of partial sections (18/36, some sliver-length),
+/// leaving the bottom face partition inconsistent (euler 12, 9 over-shared
+/// edges, mesh fallback at the operations gate).
+#[test]
+fn fuse_shelled_box_with_socket_loft() {
+    let (mut topo, shelled, socket) = shelled_box_and_socket();
+    let shelled_vol = crate::measure::solid_volume(&topo, shelled, 0.01).unwrap();
+    eprintln!("shelled volume: {shelled_vol:.1}");
+    assert!(shelled_vol > 0.0);
 
     let socket_vol = crate::measure::solid_volume(&topo, socket, 0.01).unwrap();
     eprintln!("socket volume: {socket_vol:.1}");
@@ -5136,6 +5460,87 @@ fn fuse_shelled_box_with_socket_loft() {
         euler - inner_wire_count
     );
     assert!(is_manifold, "fused solid should be manifold");
+}
+
+#[test]
+fn socket_chords_leave_the_corner_lenses_on_the_box() {
+    use std::f64::consts::PI;
+
+    // The square between the corner centres stays fixed. The shell adds
+    // four strips and four quarter circles. The socket replaces the latter
+    // by 32 triangles of angle π/16. Its radius varies linearly from 2 to
+    // 4, so the mean radius is 3 and the mean squared radius is 28/3.
+    let side = 33.5;
+    let strips = |r: f64| side * side + 4.0 * side * r;
+    let rounded = |r: f64| strips(r) + PI * r * r;
+    let shell = 16.0 * rounded(4.0) - 14.8 * rounded(2.8);
+    let loft = 5.0 * (strips(3.0) + 16.0 * (PI / 16.0).sin() * (28.0 / 3.0));
+    let tol = Tolerance::new().linear;
+
+    let (base, box_shell, socket) = shelled_box_and_socket();
+    for (a, b) in [(box_shell, socket), (socket, box_shell)] {
+        let mut topo = base.clone();
+        let fused = boolean(&mut topo, BooleanOp::Fuse, a, b).unwrap();
+        let report = crate::validate::validate_solid(&topo, fused).unwrap();
+        assert!(report.is_valid(), "{:?}", report.issues);
+        let volume = crate::measure::mass_properties(&topo, fused).unwrap().mass;
+        assert!((volume - (shell + loft)).abs() < 1e-8, "volume {volume}");
+
+        let mut lenses = 0;
+        for fid in remus_topology::explorer::solid_faces(&topo, fused).unwrap() {
+            let face = topo.face(fid).unwrap();
+            let outer = topo.wire(face.outer_wire()).unwrap();
+            if let FaceSurface::Plane { normal, d } = face.surface()
+                && normal.z().abs() > 1.0 - tol
+                && d.abs() < tol
+                && let [first, second] = outer.edges()
+            {
+                assert!(matches!(
+                    (
+                        topo.edge(first.edge()).unwrap().curve(),
+                        topo.edge(second.edge()).unwrap().curve()
+                    ),
+                    (EdgeCurve::Circle(_), EdgeCurve::Line)
+                        | (EdgeCurve::Line, EdgeCurve::Circle(_))
+                ));
+                lenses += 1;
+            }
+            for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied())
+            {
+                for oe in topo.wire(wid).unwrap().edges() {
+                    let edge = topo.edge(oe.edge()).unwrap();
+                    let p = topo.vertex(edge.start()).unwrap().point();
+                    let q = topo.vertex(edge.end()).unwrap().point();
+                    let (lo, hi) = edge.strict_domain().unwrap();
+                    let mid = edge
+                        .curve()
+                        .evaluate_with_endpoints(f64::midpoint(lo, hi), p, q);
+                    let distance = match face.surface() {
+                        FaceSurface::Plane { normal, d } => {
+                            (normal.dot(mid - Point3::new(0., 0., 0.)) - d).abs()
+                        }
+                        FaceSurface::Cylinder(c) => {
+                            let v = mid - c.origin();
+                            ((v - c.axis() * v.dot(c.axis())).length() - c.radius()).abs()
+                        }
+                        FaceSurface::Cone(_)
+                        | FaceSurface::Sphere(_)
+                        | FaceSurface::Torus(_)
+                        | FaceSurface::Nurbs(_) => panic!("unexpected socket carrier"),
+                    };
+                    assert!(
+                        distance <= tol,
+                        "{fid:?} {:?} off carrier by {distance}",
+                        oe.edge()
+                    );
+                }
+            }
+        }
+        assert_eq!(lenses, 32);
+        let mesh = crate::tessellate::tessellate_solid(&topo, fused, 0.01).unwrap();
+        let quality = crate::tessellate::welded_mesh_quality(&mesh);
+        assert!(quality.is_watertight(), "{quality:?}");
+    }
 }
 
 /// Coincident rounded-rect cap fuse where one solid is a tapered frustum
@@ -8860,6 +9265,80 @@ fn overlapping_components_are_not_disjoint() {
     );
 }
 
+/// A hollow box (outer faces and cavity) with a ball at `ball` of radius
+/// `r`, as the outer-shell components and the cavity's faces.
+fn hollow_box_and_ball(
+    topo: &mut Topology,
+    cavity: ([f64; 3], f64),
+    ball: ([f64; 3], f64),
+) -> (Vec<Vec<FaceId>>, Vec<Vec<FaceId>>) {
+    use remus_math::mat::Mat4;
+    use remus_topology::explorer::solid_faces;
+
+    let outer = crate::primitives::make_box(topo, 20.0, 20.0, 20.0).unwrap();
+    let sphere = |topo: &mut Topology, (c, r): ([f64; 3], f64)| {
+        let s = crate::primitives::make_sphere(topo, r, 16).unwrap();
+        crate::transform::transform_solid(topo, s, &Mat4::translation(c[0], c[1], c[2])).unwrap();
+        s
+    };
+    let void = sphere(topo, cavity);
+    let island = sphere(topo, ball);
+    let comps = [outer, island]
+        .iter()
+        .map(|&s| solid_faces(topo, s).unwrap())
+        .collect();
+    (comps, vec![solid_faces(topo, void).unwrap()])
+}
+
+/// A piece nested in another's outer surface but floating in one of the
+/// solid's cavities is a separate lump (brep-conformance `separate-islands`).
+#[test]
+fn piece_floating_in_a_cavity_is_disjoint() {
+    let mut topo = Topology::new();
+    let (comps, voids) =
+        hollow_box_and_ball(&mut topo, ([10.0; 3], 6.0), ([11.0, 10.5, 10.0], 3.0));
+    assert!(!super::components_are_disjoint_pieces(&topo, &comps));
+    assert!(super::components_are_disjoint_pieces_around(
+        &topo, &comps, &voids
+    ));
+}
+
+/// A cavity elsewhere does not make a buried piece a lump: the piece sits in
+/// material, not in the cavity's air.
+#[test]
+fn piece_buried_beside_a_cavity_is_not_disjoint() {
+    let mut topo = Topology::new();
+    let (comps, voids) = hollow_box_and_ball(&mut topo, ([6.0; 3], 3.0), ([14.0; 3], 2.0));
+    assert!(!super::components_are_disjoint_pieces_around(
+        &topo, &comps, &voids
+    ));
+}
+
+/// A piece crossing the cavity's wall straddles air and material.
+#[test]
+fn piece_crossing_a_cavity_wall_is_not_disjoint() {
+    let mut topo = Topology::new();
+    let (comps, voids) =
+        hollow_box_and_ball(&mut topo, ([10.0; 3], 5.0), ([14.0, 10.0, 10.0], 2.0));
+    assert!(!super::components_are_disjoint_pieces_around(
+        &topo, &comps, &voids
+    ));
+}
+
+/// A piece in a cavity, nearer its wall than the chord error, is refused:
+/// parity against the chord mesh cannot be trusted there.
+#[test]
+fn piece_hugging_a_cavity_wall_is_refused() {
+    let mut topo = Topology::new();
+    // Gap 1e-3 between the ball and the wall; the meshes' chord error is
+    // about 0.17 here.
+    let (comps, voids) =
+        hollow_box_and_ball(&mut topo, ([10.0; 3], 6.0), ([13.999, 10.0, 10.0], 2.0));
+    assert!(!super::components_are_disjoint_pieces_around(
+        &topo, &comps, &voids
+    ));
+}
+
 /// Multi-region Euler acceptance must tolerate genus per piece.
 ///
 /// `euler_balanced` used to compare against a fixed bound of 2, i.e. it assumed
@@ -9694,7 +10173,7 @@ mod fallback_policy_refusal {
         )
         .unwrap_err();
         assert!(
-            matches!(err, crate::OperationsError::ExactOnlyUnattainable),
+            matches!(err, crate::OperationsError::ExactOnlyUnattainable { .. }),
             "expected the typed exact-only refusal, got {err}"
         );
         assert!(!used_fallback, "the refusal must precede any fallback work");
@@ -9717,7 +10196,10 @@ mod fallback_policy_refusal {
             &mut used_fallback,
         );
         assert!(
-            !matches!(result, Err(crate::OperationsError::ExactOnlyUnattainable)),
+            !matches!(
+                result,
+                Err(crate::OperationsError::ExactOnlyUnattainable { .. })
+            ),
             "the permissive policy must not produce the exact-only refusal"
         );
     }
@@ -11403,7 +11885,7 @@ mod exact_result_gate_tests {
                     wrong_union,
                     &remus_algo::gfa::SectionDropScope::enter()
                 ),
-                Err(crate::OperationsError::ExactOnlyUnattainable)
+                Err(crate::OperationsError::ExactOnlyUnattainable { .. })
             ));
         }
     }
@@ -11438,7 +11920,7 @@ mod exact_result_gate_tests {
                 wrong_common,
                 &remus_algo::gfa::SectionDropScope::enter()
             ),
-            Err(crate::OperationsError::ExactOnlyUnattainable)
+            Err(crate::OperationsError::ExactOnlyUnattainable { .. })
         ));
     }
 
@@ -11473,7 +11955,7 @@ mod exact_result_gate_tests {
                     wrong_cut,
                     &remus_algo::gfa::SectionDropScope::enter()
                 ),
-                Err(crate::OperationsError::ExactOnlyUnattainable)
+                Err(crate::OperationsError::ExactOnlyUnattainable { .. })
             ));
         }
     }
@@ -11539,7 +12021,7 @@ mod exact_result_gate_tests {
                 wrong_cut,
                 &remus_algo::gfa::SectionDropScope::enter()
             ),
-            Err(crate::OperationsError::ExactOnlyUnattainable)
+            Err(crate::OperationsError::ExactOnlyUnattainable { .. })
         ));
     }
 }
@@ -12108,7 +12590,7 @@ fn sphere_box_exterior_corner_is_excluded() {
         &mut false,
     );
     let r = match result {
-        Err(crate::OperationsError::ExactOnlyUnattainable) => {
+        Err(crate::OperationsError::ExactOnlyUnattainable { .. }) => {
             let mut approximate = false;
             let fallback = boolean_with_policy(
                 &mut topo,
@@ -12207,17 +12689,17 @@ mod thin_cap_lens_retry {
     #[test]
     fn a_refused_retry_returns_the_first_runs_refusal() {
         let (error, calls) = run(true, |call| match call {
-            0 => OperationsError::ExactOnlyUnattainable,
+            0 => OperationsError::ExactOnlyUnattainable { cause: None },
             _ => OperationsError::Algo(AlgoError::IntersectionFailed("retry".into())),
         });
         assert_eq!(calls, 2);
         assert!(
-            matches!(error, OperationsError::ExactOnlyUnattainable),
+            matches!(error, OperationsError::ExactOnlyUnattainable { .. }),
             "{error}"
         );
         let (error, calls) = run(true, |call| match call {
             0 => OperationsError::Algo(AlgoError::IntersectionFailed("first".into())),
-            _ => OperationsError::ExactOnlyUnattainable,
+            _ => OperationsError::ExactOnlyUnattainable { cause: None },
         });
         assert_eq!(calls, 2);
         assert!(
@@ -12234,7 +12716,7 @@ mod thin_cap_lens_retry {
     #[test]
     fn a_limit_or_cancellation_met_by_the_retry_is_returned() {
         let (error, calls) = run(true, |call| match call {
-            0 => OperationsError::ExactOnlyUnattainable,
+            0 => OperationsError::ExactOnlyUnattainable { cause: None },
             _ => limit(),
         });
         assert_eq!(calls, 2);
@@ -12254,7 +12736,7 @@ mod thin_cap_lens_retry {
             || OperationsError::Math(MathError::Cancelled),
         ] {
             let (error, calls) = run(true, |call| match call {
-                0 => OperationsError::ExactOnlyUnattainable,
+                0 => OperationsError::ExactOnlyUnattainable { cause: None },
                 _ => cancelled(),
             });
             assert_eq!(calls, 2);
@@ -12295,10 +12777,12 @@ mod thin_cap_lens_retry {
             matches!(error, OperationsError::NonManifoldResult),
             "{error}"
         );
-        let (error, calls) = run(false, |_| OperationsError::ExactOnlyUnattainable);
+        let (error, calls) = run(false, |_| OperationsError::ExactOnlyUnattainable {
+            cause: None,
+        });
         assert_eq!(calls, 1);
         assert!(
-            matches!(error, OperationsError::ExactOnlyUnattainable),
+            matches!(error, OperationsError::ExactOnlyUnattainable { .. }),
             "{error}"
         );
     }
@@ -12369,4 +12853,42 @@ fn a_hole_of_balanced_seams_only_is_never_rewound() {
             (second, false)
         ]
     );
+}
+
+/// Only a pair of equal effective senses on different wires warrants a
+/// rewind. In particular a third use invalidates the pair permanently.
+#[test]
+fn winding_evidence_requires_exactly_two_uses() {
+    for count in 1..=5 {
+        for protected in [false, true] {
+            let mut topo = Topology::new();
+            let solid = crate::primitives::make_box(&mut topo, 2.0, 2.0, 2.0).unwrap();
+            let faces = remus_topology::explorer::solid_faces(&topo, solid).unwrap();
+            let v = topo.add_vertex(Vertex::new(Point3::new(1.0, 1.0, 0.0), 1e-7));
+            let edge = topo.add_edge(Edge::new(v, v, EdgeCurve::Line));
+            let mut holes = Vec::new();
+            for &fid in &faces[..count] {
+                let face = topo.face(fid).unwrap();
+                let outer = face.outer_wire();
+                let forward = !face.is_reversed();
+                let hole =
+                    topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, forward)], true).unwrap());
+                topo.set_face_boundary_wires(fid, outer, vec![hole])
+                    .unwrap();
+                holes.push((hole, forward));
+            }
+            // A distinct operand sharing the wires exercises the protection
+            // lookup even when the result itself is not an operand.
+            let shell = topo.solid(solid).unwrap().outer_shell();
+            let operands = [topo.add_solid(remus_topology::solid::Solid::new(shell, Vec::new()))];
+            normalize_hole_windings(&mut topo, solid, if protected { &operands } else { &[] })
+                .unwrap();
+            for (hole, forward) in holes {
+                assert_eq!(
+                    topo.wire(hole).unwrap().edges()[0].is_forward(),
+                    forward ^ (count == 2 && !protected)
+                );
+            }
+        }
+    }
 }

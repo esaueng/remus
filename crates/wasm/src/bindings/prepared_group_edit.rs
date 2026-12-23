@@ -19,8 +19,6 @@
 //! nothing, once the source has changed since preparation; a checkpoint
 //! `restore` that brings the prepared source back keeps it valid.
 
-use std::collections::BTreeMap;
-
 use remus_operations::OperationsError;
 use remus_operations::blend_cluster::PreparedGroupEdit;
 use remus_operations::resize_blend::resize_blend_failure_code;
@@ -37,7 +35,7 @@ pub const MAX_PREPARED_GROUP_EDITS: usize = 16;
 /// are never reused, so a released one cannot alias a later preparation.
 #[derive(Debug, Default)]
 pub struct PreparedGroupEdits {
-    live: BTreeMap<u32, PreparedGroupEdit>,
+    live: Vec<(u32, PreparedGroupEdit)>,
     next: u32,
 }
 
@@ -157,7 +155,7 @@ impl RemusKernel {
     /// Release a prepared group edit. Returns whether `prepared` was live.
     #[wasm_bindgen(js_name = "releasePreparedGroupEdit")]
     pub fn release_prepared_group_edit(&mut self, prepared: u32) -> bool {
-        self.prepared_group_edits.live.remove(&prepared).is_some()
+        super::take_prepared(&mut self.prepared_group_edits.live, prepared).is_some()
     }
 }
 
@@ -203,7 +201,7 @@ impl RemusKernel {
             None => PreparedGroupEdit::prepare_cylinder(self.topo(), solid_id, face_id),
         }
         .map_err(|error| coded(&error))?;
-        self.prepared_group_edits.live.insert(handle, prepared);
+        self.prepared_group_edits.live.push((handle, prepared));
         self.prepared_group_edits.next = next;
         Ok(handle)
     }
@@ -249,7 +247,7 @@ impl RemusKernel {
             })
             .map_err(|reason| StructuredWasmError::from(WasmError::InvalidInput { reason }))?
             .map_err(StructuredWasmError::from_edit)?;
-        Ok(serde_json::json!({
+        Ok(crate::json_out::json_object!({
             "solid": solid_id_to_u32(result.solid),
             "op": u32::try_from(result.op.value()).unwrap_or(u32::MAX),
             "route": route.as_str(),
@@ -264,10 +262,7 @@ impl RemusKernel {
         edit: impl FnOnce(&mut remus_topology::Topology, &mut PreparedGroupEdit) -> T,
     ) -> Result<T, String> {
         // Taken out for the call so the topology can be borrowed mutably.
-        let mut group_edit = self
-            .prepared_group_edits
-            .live
-            .remove(&prepared)
+        let mut group_edit = super::take_prepared(&mut self.prepared_group_edits.live, prepared)
             .ok_or_else(|| {
                 WasmError::InvalidHandle {
                     entity: "prepared group edit",
@@ -276,7 +271,7 @@ impl RemusKernel {
                 .to_string()
             })?;
         let result = edit(self.topo_mut(), &mut group_edit);
-        self.prepared_group_edits.live.insert(prepared, group_edit);
+        self.prepared_group_edits.live.push((prepared, group_edit));
         Ok(result)
     }
 }

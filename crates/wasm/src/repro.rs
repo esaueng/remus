@@ -31,7 +31,10 @@
 //! }
 //! ```
 //!
-//! - `operations` is the exact array accepted by `executeBatchV2`.
+//! - `operations` is the exact array accepted by `executeBatchV2`, except
+//!   for native campaign exports stamped `source=op_seq_81/v3`. Their solid
+//!   operands number successful producers, so replay binds each operand to
+//!   its returned ID before dispatch. Older bundles stay positional.
 //! - `expect` is optional and may be shorter than `operations`; each entry is
 //!   either `null` (no expectation for that step) or exactly one of:
 //!   - `{"ok": <json>}` — the step succeeds with exactly this value;
@@ -54,6 +57,8 @@
 //! requires byte-identical result JSON before any expectation is checked.
 //! Handle values are part of that contract (arena allocation is append-only
 //! and deterministic), which is what lets expectations pin them.
+
+mod opseq81;
 
 use serde::Deserialize;
 use thiserror::Error;
@@ -221,7 +226,7 @@ pub struct ReproBundle {
     /// Reserved for the future operation context; must be empty in schema 1.
     #[serde(default)]
     pub context: serde_json::Map<String, serde_json::Value>,
-    /// The exact operation array accepted by `executeBatchV2`.
+    /// Batch operations, with logical operands for the v3 native campaign.
     pub operations: Vec<serde_json::Value>,
     /// Optional per-operation expectations, aligned by index.
     #[serde(default)]
@@ -271,12 +276,14 @@ impl ReproBundle {
     /// Returns [`ReproError::Nondeterministic`] when replays diverge and
     /// [`ReproError::Failed`] listing every unmet expectation.
     pub fn run(&self) -> Result<(), ReproError> {
-        let ops_json = serde_json::Value::Array(self.operations.clone()).to_string();
-
         let mut first: Option<String> = None;
         for run in 0..DETERMINISM_RUNS {
             let mut kernel = RemusKernel::new();
-            let output = kernel.execute_batch_v2(&ops_json);
+            let output =
+                opseq81::execute(self, &mut kernel).map_err(|failure| ReproError::Failed {
+                    name: self.name.clone(),
+                    failures: vec![failure],
+                })?;
             match &first {
                 None => first = Some(output),
                 Some(reference) if *reference != output => {

@@ -29,6 +29,7 @@
 //! measured envelope deviations.
 
 use crate::boundary_evolution::CollectEntityMap;
+use remus_math::compact_sort::CollectBTreeSet;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;
 
@@ -444,7 +445,7 @@ fn recognize(
 
     // Freeform band: the ball radius and centre come from an exact
     // cross-section circle on an edge interior to the band.
-    let band_set: BTreeSet<_> = faces.iter().copied().collect();
+    let band_set: BTreeSet<_> = faces.iter().copied().collect_btree_set();
     let mut witnesses = Vec::new();
     for &face in &faces {
         for edge in face_edges(topo, face)? {
@@ -639,11 +640,10 @@ pub(super) fn heal_cylinder_sphere_band(
     };
     let wall = copied_face(wall_source)?;
     let sphere_face = copied_face(sphere_source)?;
-    let band_faces: BTreeSet<FaceId> = band
-        .faces
-        .iter()
-        .map(|&face| copied_face(face))
-        .collect::<Result<_, _>>()?;
+    let mut band_faces = BTreeSet::new();
+    for &face in &band.faces {
+        band_faces.insert(copied_face(face)?);
+    }
 
     let mut wall_contacts = BTreeSet::new();
     let mut sphere_contacts = BTreeSet::new();
@@ -849,7 +849,7 @@ pub(super) fn heal_cylinder_sphere_band(
         crate::replace_surface::register_fresh_pcurves_where(
             topo,
             &[wall, sphere_face],
-            |edge, face, _| stored.contains(&(edge.index(), face.index())),
+            &|edge, face, _| stored.contains(&(edge.index(), face.index())),
         )?;
     }
 
@@ -863,7 +863,11 @@ pub(super) fn heal_cylinder_sphere_band(
         .collect();
     let shell = topo.add_shell(Shell::new(kept)?);
     let sharp_solid = topo.add_solid(Solid::new(shell, Vec::new()));
-    let band_sources: BTreeSet<usize> = band.faces.iter().map(|face| face.index()).collect();
+    let band_sources: BTreeSet<usize> = band
+        .faces
+        .iter()
+        .map(|face| face.index())
+        .collect_btree_set();
     let face_map = copied
         .face_map
         .iter()
@@ -873,10 +877,11 @@ pub(super) fn heal_cylinder_sphere_band(
 
     let live_edges: BTreeSet<_> = remus_topology::explorer::solid_edges(topo, sharp_solid)?
         .into_iter()
-        .collect();
-    let live_vertices: BTreeSet<_> = remus_topology::explorer::solid_vertices(topo, sharp_solid)?
-        .into_iter()
-        .collect();
+        .collect_btree_set();
+    // By insertion: `BTreeSet::from_iter` would sort first, compiling a copy
+    // of the standard sort for vertex handles.
+    let mut live_vertices = BTreeSet::new();
+    live_vertices.extend(remus_topology::explorer::solid_vertices(topo, sharp_solid)?);
     let mut boundary_history = Vec::new();
     let edge_sources: BTreeMap<_, _> = copied
         .edge_map
@@ -1042,7 +1047,7 @@ pub fn resize_cylindrical_face_reblended(
         return Ok(None);
     };
     if matches!(band.form, BandForm::Freeform { .. }) && policy == ReblendPolicy::ExactOnly {
-        return Err(OperationsError::ExactOnlyUnattainable);
+        return Err(OperationsError::ExactOnlyUnattainable { cause: None });
     }
     remus_topology::transaction::run_transacted(topo, |topo| {
         reblend(topo, solid, &band, new_radius)
@@ -1092,7 +1097,7 @@ fn reblend(
     let (_, seam_edges) = seam_sphere(topo, resized, new_wall, &sphere)?;
     let resized_faces: BTreeSet<_> = remus_topology::explorer::solid_faces(topo, resized)?
         .into_iter()
-        .collect();
+        .collect_btree_set();
 
     let rebuilt = crate::blend_ops::fillet_cascade(topo, resized, &seam_edges, radius)?;
     if rebuilt.is_partial {
@@ -1113,7 +1118,7 @@ fn reblend(
         }
     }
     if band.form == BandForm::Exact && !approximated.is_empty() {
-        return Err(OperationsError::ExactOnlyUnattainable);
+        return Err(OperationsError::ExactOnlyUnattainable { cause: None });
     }
 
     // The rebuilt band must be recognized again: same form, same radius,
@@ -1166,7 +1171,7 @@ fn reblend(
         // A better-than-source rebuild is accepted and reported exact.
         (BandForm::Freeform { .. }, BandForm::Exact) => ReblendQuality::Exact,
         (BandForm::Exact, BandForm::Freeform { .. }) => {
-            return Err(OperationsError::ExactOnlyUnattainable);
+            return Err(OperationsError::ExactOnlyUnattainable { cause: None });
         }
     };
 

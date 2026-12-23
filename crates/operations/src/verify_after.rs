@@ -677,6 +677,29 @@ impl Ladder {
         })
     }
 
+    /// A ladder after a refusal that says the move shrinks an edge of the
+    /// source to nothing. That is a limit of the source's own topology, not
+    /// of the edit: the body the move ends on may still be an ordinary one
+    /// without that edge, which only a rung that builds another topology
+    /// can find. Any other refusal is returned.
+    pub fn after_lost_edge(refusal: OperationsError) -> Result<Self, OperationsError> {
+        if matches!(
+            &refusal,
+            OperationsError::Offset(remus_offset::OffsetError::TopologyChange {
+                kind: crate::RefusalKind::Limit,
+                edge: Some(_),
+                ..
+            })
+        ) {
+            Ok(Self {
+                refusal,
+                declined: Vec::new(),
+            })
+        } else {
+            Err(refusal)
+        }
+    }
+
     /// Whether rungs may run here: not on a display-only preview frame.
     fn may_climb() -> bool {
         !crate::blend_ops::display_only_blends()
@@ -1051,6 +1074,34 @@ mod tests {
         assert_eq!(topo.num_solids(), 0, "a declined rung is rolled back");
         assert_eq!(ladder.declined().len(), 1);
         assert_eq!(ladder.refuse().to_string(), "invalid input: certificate");
+    }
+
+    /// A limit that names a lost edge starts the ladder that may drop it;
+    /// every other limit, and every other kind of refusal, stands.
+    #[test]
+    fn only_a_lost_edge_starts_a_ladder_after_a_limit() {
+        let mut topo = Topology::new();
+        let solid = make_box(&mut topo, 1.0, 1.0, 1.0).unwrap();
+        let edge = remus_topology::explorer::solid_edges(&topo, solid).unwrap()[0];
+        let refusal = |kind, edge| {
+            OperationsError::Offset(remus_offset::OffsetError::TopologyChange {
+                kind,
+                face: None,
+                edge,
+                reason: "collapsed".into(),
+            })
+        };
+        assert!(Ladder::after_lost_edge(refusal(crate::RefusalKind::Limit, Some(edge))).is_ok());
+        for (kind, edge) in [
+            (crate::RefusalKind::Limit, None),
+            (crate::RefusalKind::Unsupported, Some(edge)),
+            (crate::RefusalKind::InvalidInput, Some(edge)),
+        ] {
+            let back = Ladder::after_lost_edge(refusal(kind, edge))
+                .err()
+                .expect("no ladder");
+            assert_eq!(back.refusal_kind(), kind);
+        }
     }
 
     #[test]

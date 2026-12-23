@@ -261,6 +261,18 @@ pub struct OperationContext {
     /// [`DEFAULT_MAX_ENTITY_TOLERANCE`]. Consumed by the raise paths as the
     /// tolerant-modeling stages land.
     pub max_entity_tolerance: f64,
+    /// Whether a boolean may return a result whose material touches itself
+    /// or another lump with zero thickness: lumps sharing an edge or a
+    /// vertex, a cavity shell touching the outer shell, a wall of zero
+    /// thickness along a tangent line or at a tangent point. Off by default,
+    /// when such results are refused as before. On, they are built where the
+    /// kernel can still represent them soundly (every lump and cavity a
+    /// closed manifold shell of its own, touching the others only along
+    /// shared vertices or coincident edges) and refused otherwise. A result
+    /// built only because this is on must pass full validation, or the
+    /// boolean refuses it as exact-only unattainable, whatever the fallback
+    /// policy.
+    pub allow_touching_results: bool,
 }
 
 impl OperationContext {
@@ -276,6 +288,7 @@ impl OperationContext {
             },
             cancellation: None,
             max_entity_tolerance: DEFAULT_MAX_ENTITY_TOLERANCE,
+            allow_touching_results: false,
         }
     }
 
@@ -311,6 +324,14 @@ impl OperationContext {
     #[must_use]
     pub const fn with_max_entity_tolerance(mut self, cap: f64) -> Self {
         self.max_entity_tolerance = cap;
+        self
+    }
+
+    /// Returns the context with touching results allowed or refused (see
+    /// [`OperationContext::allow_touching_results`]).
+    #[must_use]
+    pub const fn with_touching_results(mut self, allow: bool) -> Self {
+        self.allow_touching_results = allow;
         self
     }
 
@@ -400,6 +421,17 @@ mod tests {
             Tolerance::new(),
             "the cap builder replaces only the cap field"
         );
+    }
+
+    #[test]
+    fn touching_results_are_off_by_default_and_opt_in() {
+        let ctx = OperationContext::new();
+        assert!(!ctx.allow_touching_results);
+        let on = OperationContext::new().with_touching_results(true);
+        assert!(on.allow_touching_results);
+        assert_eq!(on.tolerance, ctx.tolerance);
+        assert_eq!(on.fallback, ctx.fallback);
+        assert_eq!(on.with_touching_results(false), ctx);
     }
 
     #[test]

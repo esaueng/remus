@@ -693,6 +693,20 @@ pub(super) fn periodic_band_is_complete(
         return Ok(false);
     }
     let (m, n) = (points.len(), points[0].len());
+    // `is_periodic_*` compares control points only. The seam is checked
+    // against the carrier's first iso row, so its last must be the same curve:
+    // the same weights too, or a seam of degree two or more opens a slit
+    // between the two.
+    let w = s.weights();
+    let same = |a: f64, b: f64| (a - b).abs() <= 128.0 * f64::EPSILON * a.abs().max(b.abs());
+    let closes = if closed_u {
+        w[0].len() == w[m - 1].len() && w[0].iter().zip(&w[m - 1]).all(|(&a, &b)| same(a, b))
+    } else {
+        w.iter().all(|row| same(row[0], row[n - 1]))
+    };
+    if !closes {
+        return Ok(false);
+    }
     // Before any rim or seam is built: two rims and the seam twice make four
     // edge uses, each of a kind and size its part could be. Closed in `u`,
     // a rim runs along `u` (`degree_u`, `m` control points) and the seam
@@ -836,7 +850,6 @@ pub(super) fn is_complete(
         || s.degree_v() == 0
         || s.control_points().len() != 3
         || s.control_points()[0].len() < 2
-        || s.is_periodic_u()
         || !clamped(s.knots_u(), 2, s.domain_u())
         || !clamped(s.knots_v(), s.degree_v(), s.domain_v())
     {
@@ -845,6 +858,27 @@ pub(super) fn is_complete(
     let points = s.control_points();
     let weights = s.weights();
     let n = points[0].len();
+    let wire = topo.wire(f.outer_wire())?;
+    // A thin lune can look periodic at the linear tolerance. Only
+    // distinct rows with both ends collapsed to distinct points can
+    // override that heuristic, and both whole rows must match exactly.
+    let polar = wire.edges().len() == 2
+        && s.degree_v() == 2
+        && points[0] != points[2]
+        && points[0][0] != points[0][n - 1]
+        && points
+            .iter()
+            .all(|row| row[0] == points[0][0] && row[n - 1] == points[0][n - 1]);
+    // A full biquadratic triangle has two meridians and one
+    // transverse edge. A constant last column needs no fourth edge.
+    let tip = wire.edges().len() == 3
+        && s.degree_v() == 2
+        && n == 3
+        && points.iter().all(|row| row[2] == points[0][2])
+        && points[0][0] != points[2][0];
+    if !polar && s.is_periodic_u() {
+        return Ok(false);
+    }
     let magnitude = points
         .iter()
         .flatten()
@@ -878,7 +912,6 @@ pub(super) fn is_complete(
         )?,
     ];
     let mut coverage: [Vec<(f64, f64)>; 4] = std::array::from_fn(|_| Vec::new());
-    let wire = topo.wire(f.outer_wire())?;
     if remus_topology::validation::validate_wire_closed(wire, topo).is_err() {
         return Ok(false);
     }
@@ -889,6 +922,23 @@ pub(super) fn is_complete(
         };
         let start = topo.vertex(e.start())?.point();
         let end = topo.vertex(e.end())?.point();
+        if polar {
+            let EdgeCurve::NurbsCurve(edge) = e.curve() else {
+                return Ok(false);
+            };
+            let Some(side) = iso[..2].iter().position(|row| row == edge) else {
+                return Ok(false);
+            };
+            let (a, b) = edge.domain();
+            let (lo, hi) = (points[0][0], points[0][n - 1]);
+            if !((range == (a, b) && start == lo && end == hi)
+                || (range == (b, a) && start == hi && end == lo))
+            {
+                return Ok(false);
+            }
+            coverage[side].push((a, b));
+            continue;
+        }
         if !close_point(
             e.curve().evaluate_with_endpoints(range.0, start, end),
             start,
@@ -912,7 +962,20 @@ pub(super) fn is_complete(
                     }
                 }
                 EdgeCurve::Circle(circle)
-                    if side >= 2 && circular_section_matches(curve, circle, range, tolerance) =>
+                    if (side >= 2 || tip)
+                        && circular_section_matches(curve, circle, range, tolerance) =>
+                {
+                    claims.push((side, curve.domain()));
+                }
+                EdgeCurve::Line
+                    if tip
+                        && side == 2
+                        && curve.control_points()[1]
+                            == points[0][0] + (points[2][0] - points[0][0]) * 0.5
+                        && ((curve.control_points()[0] == start
+                            && curve.control_points()[2] == end)
+                            || (curve.control_points()[0] == end
+                                && curve.control_points()[2] == start)) =>
                 {
                     claims.push((side, curve.domain()));
                 }
@@ -939,6 +1002,12 @@ pub(super) fn is_complete(
             _ => return Ok(false),
         };
         coverage[claim.0].push(claim.1);
+    }
+    if tip {
+        coverage[3].push(iso[3].domain());
+    }
+    if polar {
+        return Ok(coverage[0] == [iso[0].domain()] && coverage[1] == [iso[1].domain()]);
     }
     for (side, spans) in coverage.iter_mut().enumerate() {
         spans.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -974,6 +1043,117 @@ mod tests {
     use remus_topology::face::{Face, FaceSurface};
     use remus_topology::vertex::Vertex;
     use remus_topology::wire::{OrientedEdge, Wire};
+
+    #[test]
+    fn close_meridians_at_large_coordinates_need_distinct_exact_rows() {
+        // Quarter turn of a radius-five segment with a 1e-8 sagitta.
+        // Its two meridians are closer than both the periodicity and
+        // translated control-point thresholds.
+        let mut t = Topology::new();
+        let h = 1e-8_f64;
+        let w = 1. - h / 5.;
+        let half_chord = (h * (10. - h)).sqrt();
+        let mid = Point3::new(0., 0., 1e8);
+        let dz = Vec3::new(0., 0., half_chord);
+        let (lo, hi) = (mid - dz, mid + dz);
+        let a = t.add_vertex(Vertex::new(lo, 1e-7));
+        let b = t.add_vertex(Vertex::new(hi, 1e-7));
+        let knots = vec![0., 0., 0., 1., 1., 1.];
+        let r = h * (1. + w) / w;
+        let q = std::f64::consts::FRAC_1_SQRT_2;
+        let points = vec![
+            vec![lo, mid + Vec3::new(r, 0., 0.), hi],
+            vec![lo, mid + Vec3::new(r, r, 0.), hi],
+            vec![lo, mid + Vec3::new(0., r, 0.), hi],
+        ];
+        let weights = vec![1., w, 1.];
+        let s = NurbsSurface::new(
+            2,
+            2,
+            knots.clone(),
+            knots.clone(),
+            points.clone(),
+            vec![weights.clone(), vec![q, q * w, q], weights.clone()],
+        )
+        .unwrap();
+        let edge = |row: usize| {
+            let curve =
+                NurbsCurve::new(2, knots.clone(), points[row].clone(), weights.clone()).unwrap();
+            let mut edge = Edge::new(a, b, EdgeCurve::NurbsCurve(curve));
+            edge.set_trim(Some((0., 1.)));
+            edge
+        };
+        let left = t.add_edge(edge(0));
+        let right = t.add_edge(edge(2));
+        let w = t.add_wire(
+            Wire::new(
+                vec![
+                    OrientedEdge::new(right, true),
+                    OrientedEdge::new(left, false),
+                ],
+                true,
+            )
+            .unwrap(),
+        );
+        let f = t.add_face(Face::new(w, vec![], FaceSurface::Nurbs(s.clone())));
+        assert!(s.is_periodic_u());
+        assert!(is_complete(&t, f, &s).unwrap());
+        *t.edge_mut(right).unwrap() = edge(1);
+        assert!(!is_complete(&t, f, &s).unwrap());
+        *t.edge_mut(right).unwrap() = edge(0);
+        assert!(!is_complete(&t, f, &s).unwrap());
+    }
+
+    #[test]
+    fn two_meridians_require_both_poles_and_the_full_span() {
+        let mut t = Topology::new();
+        let lo = Point3::new(0., 0., -1.);
+        let hi = Point3::new(0., 0., 1.);
+        let a = t.add_vertex(Vertex::new(lo, 1e-7));
+        let b = t.add_vertex(Vertex::new(hi, 1e-7));
+        let knots = vec![0., 0., 0., 1., 1., 1.];
+        let points = vec![
+            vec![lo, Point3::new(1., 0., 0.), hi],
+            vec![lo, Point3::new(1., 1., 0.), hi],
+            vec![lo, Point3::new(0., 1., 0.), hi],
+        ];
+        let surface = NurbsSurface::new(
+            2,
+            2,
+            knots.clone(),
+            knots.clone(),
+            points.clone(),
+            vec![vec![1.; 3]; 3],
+        )
+        .unwrap();
+        let mut add = |i: usize| {
+            let c = NurbsCurve::new(2, knots.clone(), points[i].clone(), vec![1.; 3]).unwrap();
+            let mut edge = Edge::new(a, b, EdgeCurve::NurbsCurve(c));
+            edge.set_trim(Some((0., 1.)));
+            t.add_edge(edge)
+        };
+        let left = add(0);
+        let right = add(2);
+        let w = t.add_wire(
+            Wire::new(
+                vec![
+                    OrientedEdge::new(right, true),
+                    OrientedEdge::new(left, false),
+                ],
+                true,
+            )
+            .unwrap(),
+        );
+        let f = t.add_face(Face::new(w, vec![], FaceSurface::Nurbs(surface.clone())));
+        assert!(is_complete(&t, f, &surface).unwrap());
+        for j in [0, 2] {
+            let mut moved = points.clone();
+            moved[1][j] = moved[1][j] + Vec3::new(1e-12, 0., 0.);
+            assert!(!is_complete(&t, f, &surface.with_control_points(moved).unwrap()).unwrap());
+        }
+        t.edge_mut(right).unwrap().set_trim(Some((0., 0.9)));
+        assert!(!is_complete(&t, f, &surface).unwrap());
+    }
 
     fn quarter_cylinder(split: bool) -> (Topology, FaceId, NurbsSurface) {
         let mut t = Topology::new();
@@ -1571,5 +1751,86 @@ mod tests {
         )
         .unwrap();
         assert!(!periodic_band_is_complete(&t, face, &moved).unwrap());
+    }
+
+    /// A barrel wall closed in `u`: a degree-(2, 2) carrier whose rows run
+    /// from a radius-2 circle at `z = 0` through a radius-2.5 control circle
+    /// at `z = 1.5` to a radius-2 circle at `z = 3`, bounded by the two
+    /// circles and one curved seam (the first row) used each way. `last_mid`
+    /// scales the middle weight of the last row, which `is_periodic_u` (points
+    /// only) does not see.
+    fn barrel_band(last_mid: f64) -> (Topology, FaceId, NurbsSurface) {
+        let mut t = Topology::new();
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let turn = std::f64::consts::TAU;
+        let circles = [(0.0, 2.0), (1.5, 2.5), (3.0, 2.0)]
+            .map(|(h, r)| Circle3D::new_with_ref(Point3::new(0.0, 0.0, h), z, r, x).unwrap());
+        let nets = circles
+            .each_ref()
+            .map(|c| remus_geometry::convert::circle_to_nurbs(c, 0.0, turn).unwrap());
+        let m = nets[0].control_points().len();
+        let mut weights: Vec<Vec<f64>> = nets[0].weights().iter().map(|&w| vec![w; 3]).collect();
+        weights[m - 1][1] *= last_mid;
+        let surface = NurbsSurface::new(
+            2,
+            2,
+            nets[0].knots().to_vec(),
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            (0..m)
+                .map(|i| nets.iter().map(|c| c.control_points()[i]).collect())
+                .collect(),
+            weights,
+        )
+        .unwrap();
+        let seam_curve = NurbsCurve::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            nets.iter().map(|c| c.control_points()[0]).collect(),
+            vec![nets[0].weights()[0]; 3],
+        )
+        .unwrap();
+        let low = t.add_vertex(Vertex::new(circles[0].evaluate(0.0), 1e-7));
+        let high = t.add_vertex(Vertex::new(circles[2].evaluate(0.0), 1e-7));
+        let mut ring = |v, c: &Circle3D| {
+            let mut e = Edge::new(v, v, EdgeCurve::Circle(c.clone()));
+            e.set_trim(Some((0.0, turn)));
+            t.add_edge(e)
+        };
+        let bottom = ring(low, &circles[0]);
+        let top = ring(high, &circles[2]);
+        let mut seam = Edge::new(low, high, EdgeCurve::NurbsCurve(seam_curve));
+        seam.set_trim(Some((0.0, 1.0)));
+        let seam = t.add_edge(seam);
+        let wire = t.add_wire(
+            Wire::new(
+                vec![
+                    OrientedEdge::new(bottom, true),
+                    OrientedEdge::new(seam, true),
+                    OrientedEdge::new(top, false),
+                    OrientedEdge::new(seam, false),
+                ],
+                true,
+            )
+            .unwrap(),
+        );
+        let face = t.add_face(Face::new(wire, vec![], FaceSurface::Nurbs(surface.clone())));
+        (t, face, surface)
+    }
+
+    /// The last row of a closed band must be the first row's curve, weights
+    /// included: with its control points equal but its middle weight doubled
+    /// it bulges off the seam, so the band is open along a slit.
+    #[test]
+    fn closed_band_declines_a_last_row_with_other_weights() {
+        let (t, face, s) = barrel_band(1.0);
+        assert!(s.is_periodic_u() && !s.is_periodic_v());
+        assert!(periodic_band_is_complete(&t, face, &s).unwrap());
+        let (t, face, s) = barrel_band(2.0);
+        assert!(s.is_periodic_u());
+        let (u0, u1) = s.domain_u();
+        let gap = s.evaluate(u0, 0.5) - s.evaluate(u1, 0.5);
+        assert!(gap.length() > 0.05, "the slit opens: {gap:?}");
+        assert!(!periodic_band_is_complete(&t, face, &s).unwrap());
     }
 }

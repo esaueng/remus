@@ -1,6 +1,19 @@
 # Editing features of imported solids
 
-Status: approved 2026-12-18. Phase 0 done (#2503). Phase 1 in progress.
+Status: approved 2026-12-18. Phases 0 and 1 landed (#2503, #2512).
+Phase 2's native slices landed (#2523, #2534, #2537). Phase 3 is in progress.
+Phase 4's first slice (per-face recognition with a whole-face bound, and
+the run-out fit fix) landed (#2723). Phase 4b (certified contacts, arc
+coverage and convexity; bounded members in blend groups) landed (#2790).
+Phase 5a (chamfer resize, and bounded-band resize by delete plus rebuild)
+landed (#2795): every edit row of the feature matrix passes. Phase 5b (the
+feature model `feature_at` and the `edit_feature` entry point, with feature
+move, copy and pattern) landed (#2804): every matrix case reads with its
+dimensions, and every edit, move, copy and pattern matches its fresh twin.
+Phase 6 (the journaled entry points and the core WASM bindings `featureAt`,
+`deleteFaces` and `editFeature`, with contract tests through the direct
+route and both batch envelopes) landed (#2817), after the kernel's gzip
+hard limit was raised to 10 MiB (#2815). OpenZCAD's feature panel is next.
 
 Goal: a user imports a STEP file into OpenZCAD, selects any face, and gets
 the feature it belongs to with its dimensions. They can then delete that
@@ -52,9 +65,9 @@ built fresh at the edited dimension (relative error under `1e-6`).
 | Fillet, three edges at a corner (sphere corner) | blend group only | radius: `resize_blend` |
 | Fillet, hole rim (torus) | all three routes | radius: `resize_blend` |
 | Fillet, boss foot (concave torus) | all three routes | radius: `resize_blend` |
-| Chamfer, straight edge | `defeature`, blend group | distance: **refused** (`resize_blend` reads the plane as a non-blend) |
-| Chamfer, hole rim | not tested: `chamfer` refuses to create one on an inner wire | — |
-| Pipe-tee seam fillet (runs out at both ends) | `delete_faces` (since Phase 2b) | **refused** |
+| Chamfer, straight edge | `defeature`, blend group | distance: `resize_blend` through the blend group (since Phase 5a) |
+| Chamfer, hole rim | `defeature`, blend group (built by `chamfer_v2`) | distance: `resize_blend` through the blend group (since Phase 5a) |
+| Pipe-tee seam fillet (runs out at both ends) | `delete_faces` (since Phase 2b) | radius: `resize_blend` by delete plus rebuild (since Phase 5a) |
 
 The three delete routes are `defeature`, `remove_blends`, and
 `recognize_blend_cluster` followed by `remove_blend_cluster`.
@@ -79,9 +92,15 @@ counts, each of which recurs elsewhere:
    ball, measured as distance from the ball-centre curve, worst in the
    middle of a section. A fresh Remus fillet of the sharp tee shows the same
    error: 5.7e-4 mm at R2, 4.2e-3 mm at R4 and 5.3e-2 mm at R10. The
-   recognizer accepts at most `1e-3 · R`, which is 0.01 mm at R10. The cause
-   is not established. Measured section centres sit about 0.1 mm off the
-   closed form near the seam's quarter points.
+   recognizer accepts at most `1e-3 · R`, which is 0.01 mm at R10.
+   Measured section centres sit about 0.1 mm off the closed form near the
+   seam's quarter points. The cause (Phase 4): the walk put the ball's
+   centre one radius along each support's normal projected into the section
+   plane, which is the rolling ball only while those normals lie in that
+   plane. On two crossing cylinders they tilt out of it, the two projected
+   centres disagree, and the band stands off the ball by about `R³`. Bands
+   that run out at both ends now walk the true rolling ball
+   (`RollingBallBlend`): a fresh R10 band lies within about 1.2e-3 mm.
 
 ### Fixture corpus
 
@@ -136,7 +155,11 @@ and run-out bands. The policy, approved by the owner on 2026-12-18:
     shown to the user before the edit runs. No edit keeps the old surface
     and builds on it.
 
-  Past `t₂` the face is not a blend; it can still be deleted as a face
+  These edit permissions apply once the feature and its contacts have
+  been verified. The Phase 4 per-face tier alone describes distance to
+  the candidate surface and cannot authorize an edit.
+
+  A bound above `t₂` leaves the candidate unproven. It can still be deleted as a face
   set (layer 2), which needs no recognition. Elementary normalization uses
   `max(1e-6, 1e-5 · size)` and the conditions in
   [layer 1](#1-elementary-normalization).
@@ -176,10 +199,11 @@ binding, but no import or edit path runs it.
   editable imports and off for plain viewing imports (translator,
   `lazy:io`). Also offer it as a journaled
   core edit for bodies already in the session. That kernel command is
-  deferred: the kernel sits at its 6 MiB gzip limit, so Layer 1 ships
-  native and in the import path first, and the command lands once size
-  work frees room for it. For the same reason the kernel's existing
-  `convertToElementary` keeps its two-pass conversion for now.
+  deferred: Layer 1 shipped native and in the import path first, while the
+  kernel sat at its 6 MiB gzip limit. The limit is now 10 MiB (ceiling
+  step 3, #2815), so size no longer blocks the command; it is not yet
+  scheduled. Until it lands the kernel's existing `convertToElementary`
+  keeps its two-pass conversion.
 - Fix what it misses: the rational half cylinder; NURBS planes of degree
   (1, 3).
 - Record the measured deviation per converted face, which feeds the quality
@@ -305,7 +329,141 @@ Phase 2 lands in slices:
   13 past the cell depth), disagreeing on none.
 - WASM bindings follow with Phase 6.
 
+#### Phase 3a. Removing complete inner trims
+
+A blind pocket or through cut can hide part of a spline that is already
+in the file. If every rim is a complete inner wire, `delete_faces` can
+expose that part by dropping the wire on a copy, preserving the surface
+and every remaining trim. A through cut may have a plane on the other
+side. No new intersection or extrapolation is needed.
+
+The exact case in `delete_faces/closure/untrim.rs` requires a continuous,
+clamped spline with equal positive weights. Two world coordinates must be
+strictly monotone functions of separate parameters, proved from the
+control net. This makes the surface a graph even inside the hole. The
+projected rim must lie strictly inside its domain. The rim bounds the
+footprint of the recovered patch, and the control hull bounds its height.
+The patch box must clear all other surviving outer faces. The usual cavity,
+validation, mesh and volume checks still apply. The independent boolean
+witness declines on a spline neighbour. A fallback cannot override refusal
+of a whole NURBS rim.
+
+#### Phase 3b. Restoring an open notch at a spline boundary
+
+Tier: core (rewrites the two face boundaries and records their shared edge).
+
+When a pocket breaks through a planar side, a run of each outer wire
+can disappear. Restore one common straight edge between the two surviving
+endpoints if the graph proof above shows the plane cuts exactly one
+clamped boundary of the surface and the entire boundary lies on that
+line. Check the exposed patches against other kept faces. Keep the
+original spline, unaffected edge uses and inner wires. Refuse a fold,
+a curved section, an ambiguous rim or a possible collision.
+
+#### Phase 3c. Restoring a curved notch boundary
+
+Tier: core (records a shared spline edge and both boundary uses).
+
+The same graph and plane can meet along a curved section. Recover a
+single Bézier span when both shoulders are interpolated knots, the
+remaining boundary stays straight and the span bows away from the
+planar cut. Copy its controls and parameter interval directly from the
+clamped surface. No fitting or extension is involved.
+
+#### Phase 3d. Recovering a smooth multi-span boundary
+
+Tier: core (rewrites both face boundaries and records one shared edge).
+
+Between two interpolating shoulder knots, keep every internal knot,
+its multiplicity and the corresponding control points. Clamp only the
+two ends. Require at least C¹ continuity at internal knots so an unseen
+corner cannot disappear inside one edge. Apply the same hull test to
+all spans, including those away from the shoulders.
+
+#### Phase 3e. Separable rational supports
+
+Tier: core (restores trimmed faces and their shared boundary history).
+
+Allow positive rational weights that factor into row and column weights.
+Require each weight divided by the maximum to exceed binary64 epsilon
+so normalization keeps active weights on hidden spans.
+Test the cross products exactly on the stored binary values. The rational
+basis then separates, and the same monotone footprint and control hull
+proofs apply. Copy the actual boundary weights into a recovered spline
+edge. This applies to complete inner rims and open notches.
+
+Other partial rims, general rational or rotated supports outside this graph
+test, and sampled sections with certified branch counts and error bounds
+remain open.
+
 ### 3. Blend recognition from any source
+
+The first Phase 4 slice (4a) reads individual faces. It bounds the
+distance from the untrimmed surface to the full characteristic circles of
+a candidate rolling ball. The support candidates come from samples.
+
+Phase 4b certifies the rest of the face's reading over the whole
+untrimmed domain, on the Bézier patches the bound was proven on:
+
+- **Contacts.** Each side of the band next to a support: every point lies
+  within `reach` of the contact rail `c − R gᵢ(c)`, its offset from the
+  support's carrier is bounded, and so is the angle between the face's
+  normal and the support's. An offset past `t₂` is refused (`OffSupport`),
+  an angle past 0.03 rad is refused (`NotTangent`), a stop short of the
+  contact is reported on the rail.
+- **Arc coverage.** A second bound, to the blend's own arc between the
+  contacts rather than the full circle: a far arc, or sections running past
+  a contact by more than the tangency allowance `R sin 0.03`, are refused
+  (`OffArc`); a smaller overshoot is reported (`arc_bound`).
+- **Convexity.** The side of the centre is certified across the face; a
+  face that meets its supports from opposite sides or folds over its arc is
+  refused (`NotABlend`).
+
+Two pieces are left out and stated: run-out tips no wider than `t₁`, where
+the face has no normal, and rail pieces whose rows move along the spine by
+less than the linear tolerance (a stationary column), whose angle is not
+read. A side seen turning off its support at a sample is refused before
+anything is proven. Not certified: that the face covers the canal surface
+(the bound is one-way), or anything about its trim.
+
+`blend_cluster` takes such a face as a bounded member
+(`BlendMemberForm::BoundedRollingBall`, with its bound and tier) where no
+exact or measured read proves it. It rolls on its certified supports and
+continues only into another bounded face of the same supports and radius.
+Removing a group refuses a bounded member, typed (`NoSharpForm`,
+`Unsupported`), so every edit through a group (resize, move, draft,
+prepared edits, delete by group) fails closed on it; Phase 5a resizes such
+a band by delete plus rebuild instead (see [Edits](#5-edits)). Faces are
+read one at a time, so a face that is neither proven nor bounded refuses
+only the groups that reach it. Each face's bounded read is kept per thread
+while the topology is unchanged, so recognizing from every face of a part
+reads each face once.
+
+Tier: core for the bounded read and resize in `featureAt` and `editFeature`.
+The edit must recheck the selected band against live face handles, rebuild
+it in the same topology transaction and record the result in the journal.
+Keep the general browser blend-group scan unchanged. Only the explicit
+feature query and resize need the whole-face certificate. Reuse Bernstein
+product weights to reduce the cost of that proof without changing its
+bounds or subdivision policy. On a private copy or replay, reuse a successful
+two-cylinder proof only after matching the entire spline net, knots, weights,
+degrees, orientation, supports and measured radius bit for bit. Rediscover
+the face handles, adjacency and band membership for each edit. Keep at most
+four such proofs per thread. A first read of a large band can take seconds.
+
+Crossing cylinders (the tee) still refuse with `NoSharpForm`: their sharp
+edge has no carrier in `SharpCarrier`. For equal radii it is two exact half
+ellipses, so `SharpCarrier::Ellipse` belongs with Phase 5, where removal
+(resize as delete plus rebuild) first reads it; unequal radii give a quartic
+with no closed form and stay refused.
+
+Corpus findings from 4b: the hammer holder's four R8 rounds lie within `t₁`
+of their rolling balls but turn off their cylinders by up to 0.073 rad on
+their rail sides at section widths 0.042–0.045 mm (strictly outside the
+0.010 mm `t₁` tip exemption), and are refused as not tangent (4a's sampled
+check passed them). The R10 tee's bands run about 0.1 mm past their contacts
+(arc bound 0.167, inside the allowance) and read approximate. The
+Gentle-Gecko fillet and the OpenZCAD NURBS plate recognize as before.
 
 Extend `blend_cluster` recognition beyond exact bands and Remus's stored
 sampled carriers:
@@ -365,6 +523,37 @@ stale certificate refuses. It replaces the heuristic `Feature` list in
 
 Tier: core.
 
+Phase 5b landed the first slice (`feature_model.rs`): `Blend`, `Axial`,
+`Prismatic` and `Faces`. `Pattern` recognition and ribs follow later.
+
+- **Blend.** A face of a recognized blend group reads as the reblend stage
+  holding it (its members, radius or distance, root supports, convexity).
+  A NURBS face the group route refuses but `blend_face` bounds reads as a
+  bounded band with `Approximate` quality: its bound, tier
+  and faces.
+- **Axial.** Coaxial cylinder and cone faces, bounded only by straight
+  rulings and coaxial circles, with planes square to the axis between and
+  around them: stages ordered from the opening, each with its form and
+  depths, the end face of a blind feature and the steps between stages.
+  The sense comes from a classified point on the axis inside the first
+  stage, cross-checked with the wall's outward normal, never from a
+  heuristic. Through hole, blind hole, counterbore, countersink and boss;
+  a cone stage's radii and a stage split into several faces are read but
+  not editable, each with its typed reason.
+- **Prismatic.** A planar floor or cap with only straight edges, square
+  planar walls across them, each edge's convexity read from a classified
+  point beside it, and the walls meeting only the base, each other, the
+  slot's ends and host faces at one level parallel to the base. Pocket
+  (all concave), pad (all convex, its walls meeting the host concavely)
+  and through slot (a rectangle with concave walls on two opposite sides).
+  A rectangle reports length and width; other polygons only depth or
+  height.
+- **Faces.** Anything else, with each recognizer's reason.
+
+Every reading carries its editable parameters, whether a face-set delete
+takes it (not when it has a cavity face), its quality, and for axial and
+prismatic features the closed-form volume and a point inside it.
+
 ### 5. Edits
 
 | Edit | Route |
@@ -378,6 +567,78 @@ Tier: core.
 | Copy or pattern a feature | keep the original; apply each new instance of `V` with the exact boolean (never through the delete) |
 | Draft angle | `draft` through blend groups (exists for planar walls) |
 
+Phase 5a, landed for two rows of this table:
+
+- **Chamfer distance.** `resize_blend` on an equal-distance chamfer stripe
+  (a plane along a straight edge, a cone along a circular one) goes through
+  the blend group, as a band radius does: the group is removed to sharp
+  and re-blended with the stripe at its new distance. The re-blend plan
+  splits a chamfer step by distance (dropping tangent-chain expansion on
+  split stages), so one stripe of a chamfered loop with sharp corners
+  resizes alone. Recognition, the witness check and every postcondition
+  are the group route's.
+- **Bounded rolling-ball bands.** After the exact band and group routes
+  refuse, a NURBS seed that `blend_face` certifies in either tier (Phase 4b's
+  whole-face form, contact-rail, arc-coverage and convexity certificates;
+  the tee's run-out bands: the R10 fixture approximate, fresh tees
+  recognized) is resized by delete plus rebuild
+  (`resize_blend/bounded_band.rs`). Every face touching the band, along an
+  edge or at a vertex (run-out bands meet only at their tips), is read
+  again now; each NURBS one must read as the same band (supports on the
+  same two carriers, the same convexity, radii within both bounds) and no
+  non-support analytic face may meet it tangentially along an edge, or the
+  edit refuses. The witness must lie within the reading's bound of the
+  measured radius (the R10 fixture reads 9.988, bound 0.072, so 10 is
+  accepted and 9 refused). On a private clone of the arena, `delete_faces`
+  deletes the whole band and restores the sharp edge from the supports'
+  exact carriers, and `fillet_cascade` fillets that edge at the new radius
+  (zero keeps it sharp). The result passes strict validation, has a closed
+  mesh and moves the volume to the side the band's convexity calls for;
+  only then is it copied back, so a refusal allocates nothing in the
+  caller's arena. `resize_blend_with_quality` reports the edit as
+  `ResizeBlendQuality::Approximate` with the measured radius, the largest
+  bound, the tier and the replaced faces. In the browser, use `editFeature`
+  for this route so the journaled edit reports its quality. The legacy
+  `resizeBlend` binding has no quality field and still refuses fitted bands.
+
+Phase 5b adds one entry point for every row above but the countersink
+angle and drafts: `edit_feature(topo, solid, &FeatureEditSpec)`, in
+`feature_model/edit.rs`. It reads the feature again from the live solid,
+refuses a kind or parameter that no longer matches the caller's
+expectation (`FeatureEditError::Stale`), and runs on a private clone of the
+arena; only an accepted result is copied back, so a refusal leaves the
+arena as it was, high-water marks included.
+
+- **Delete** goes through `delete_faces` with the feature's faces.
+- **Blend radius, chamfer distance** go through
+  `resize_blend_with_quality`, with its quality reported.
+- **Axial radius** goes through `resize_cylindrical_face` (a removed
+  feature's stages must keep narrowing from the opening); **depth, height
+  and stage depth** through `move_faces` on the end face or step;
+  **prismatic depth, height, width and length** through `move_faces` on
+  the floor, cap or far wall.
+- **Move** (axial and prismatic features, square to the axis or extrusion
+  direction) deletes the feature, checks the gap closed by the feature's
+  closed-form volume and the target lies in material (removed feature) or
+  air (added feature), then applies the moved volume with the exact boolean
+  (cut or fuse, never a mesh fallback). The volume is the stages (or the
+  profile over the extent) carried a little past every face that opens
+  onto air or the host, so the boolean meets no coplanar contact. The
+  result must validate strictly, mesh closed and manifold, keep the source
+  volume, and read the feature's side at the new place and material (or
+  air) back at the old one.
+- **Copy and pattern** never delete: each instance's target is checked
+  first, then the volume is applied and the solid's volume must change by
+  exactly one more feature volume (else `Collision` naming the instance),
+  and at the end the original and every instance must read on the
+  feature's side.
+
+Moves, copies and patterns of blends and face sets are typed
+`UnsupportedEdit`. In the STEP matrix every delete, size edit, move, copy
+and pattern matches its fresh twin to `1e-6` (most to rounding); the R10
+fixture resizes to R8 through `edit_feature` in about 30 s of the test's
+55 s (`ci-test`).
+
 The blend-group route needs sharp edges of any kind, not only lines and
 circles. Layer 2's predicted edges supply them, so `SharpCarrier` gains
 ellipses and general section curves.
@@ -389,13 +650,42 @@ Tier: core.
 
 ### 6. API and OpenZCAD
 
-Core bindings, direct and in `executeBatch`:
+Core bindings (`crates/wasm/src/bindings/feature_model.rs`), direct and in
+`executeBatch` and `executeBatchV2` under the same op names:
 
-- `featureAt(faceId)`: kind, faces, parameters, editable parameters,
-  deletable, quality.
-- `deleteFaces(faceIds, options)`: journaled, typed refusals, face, edge and
-  vertex evolution.
-- `editFeature(spec)`: one entry that dispatches to the edits above.
+- `featureAt(solid, face)` (batch `{solid, face}`; read-only): a JSON
+  reading `{kind, seed, faces, parameters, editableParameters, deletable,
+  notDeletableReason?, quality, volume, detail, expect}`. Each parameter is
+  `{name, stage?, value, editable, reason?}`; `editableParameters` lists
+  `{name, stage?}`. `quality` is `{kind: "exact"}` or `{kind:
+  "approximate", maxDeviation, tier, sources}`. `detail` carries the
+  recognizer's reading (a blend's supports and convexity, an axial
+  feature's stages, a prismatic feature's profile, or each recognizer's
+  reason for declining a face set). `expect` is the reading's kind and
+  parameter values, ready to pass back to `editFeature`.
+- `deleteFaces(solid, faces, optionsJson?)` (batch `{solid, faces,
+  options?}`): `delete_faces_journaled`, returning `{solid, op, route,
+  witness: {kind, reason?}}`. Options must be absent, `null` or `{}`; any
+  key is refused as `invalid_argument`. The journal entry (`delete_faces`,
+  construction origin) claims every source face, edge and vertex.
+- `editFeature(solid, specJson)` (batch `{solid, face, expect, edit}`): the
+  spec is `{face, expect: {kind, parameters?: [{name, stage?, value}]},
+  edit}` with `edit` one of `{kind: "delete"}`, `{kind: "set_parameter",
+  parameter, stage?, value}`, `{kind: "move" | "copy", translation: [x, y,
+  z]}` or `{kind: "pattern", translations: [[x, y, z], ...]}`. Unknown keys
+  and non-finite numbers are refused before anything runs. It runs
+  `edit_feature_journaled` and returns `{solid, op, route, deleteRoute?,
+  quality}`. The journal entry (`edit_feature`) carries construction history
+  on a delete, the group route's induced boundary claims on a blend resize,
+  and a geometry-inferred face map elsewhere.
+
+Refusals roll back the arena and the journal. Under `executeBatchV2` and
+the direct route they are structured: `details.kernelCode` is the native
+code (`delete_faces:*`, `feature:*`), `details.refusalKind` one of
+`invalid_input`, `unsupported`, `limit` or `unproven`, with the refusal's
+locators (`face`, `surface`, `faces`, `closures`, `route`, `solid`,
+`expected`, `found`, `kind`, `parameter`, `stage`, `reason`, `edit`,
+`what`, `instance`). The direct route throws `"<code>: <message>"`.
 
 OpenZCAD, which lives in its own repository, shows a feature panel for any
 selected face of an imported body. It records each edit as a history

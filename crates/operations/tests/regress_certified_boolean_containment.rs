@@ -428,7 +428,7 @@ fn uncertain_sphere_cylinder_enclosures_refuse_without_mutation() {
             let expected_refusal = if route < 3 {
                 matches!(
                     error,
-                    remus_operations::OperationsError::ExactOnlyUnattainable
+                    remus_operations::OperationsError::ExactOnlyUnattainable { .. }
                 )
             } else if x == 0.0 {
                 matches!(
@@ -616,7 +616,7 @@ fn box_crossing_torus_hole_never_uses_vertex_containment() {
                     assert!(
                         matches!(
                             error,
-                            remus_operations::OperationsError::ExactOnlyUnattainable
+                            remus_operations::OperationsError::ExactOnlyUnattainable { .. }
                         ),
                         "{error:?}"
                     );
@@ -1252,7 +1252,7 @@ fn half_cylinder_outcome(
             }
             false
         }
-        Err(remus_operations::OperationsError::ExactOnlyUnattainable) => {
+        Err(remus_operations::OperationsError::ExactOnlyUnattainable { .. }) => {
             assert!(
                 gap > 0.0 && gap <= linear,
                 "{op:?} at offset {offset} refused"
@@ -1299,7 +1299,7 @@ fn noncanonical_carrier_overlap_touch_and_nonclear_gaps_still_refuse_atomically(
                     let outcome = boolean_with_context(&mut topo, op, blank, tool, &context);
                     if split_lateral {
                         assert!(
-                            matches!(outcome, Err(OperationsError::ExactOnlyUnattainable)),
+                            matches!(outcome, Err(OperationsError::ExactOnlyUnattainable { .. })),
                             "split={split_lateral}, offset={offset}, tol={linear}, {op:?}"
                         );
                     } else if !half_cylinder_outcome(&topo, op, offset, linear, outcome) {
@@ -1316,11 +1316,11 @@ fn noncanonical_carrier_overlap_touch_and_nonclear_gaps_still_refuse_atomically(
                     if split_lateral && linear == Tolerance::new().linear {
                         assert!(matches!(
                             boolean_with_entity_evolution(&mut topo, op, blank, tool),
-                            Err(OperationsError::ExactOnlyUnattainable)
+                            Err(OperationsError::ExactOnlyUnattainable { .. })
                         ));
                         assert!(matches!(
                             boolean_journaled_with_operation(&mut topo, op, blank, tool),
-                            Err(OperationsError::ExactOnlyUnattainable)
+                            Err(OperationsError::ExactOnlyUnattainable { .. })
                         ));
                     }
                     assert_eq!(live_counts(&topo), before);
@@ -1506,7 +1506,7 @@ fn separated_carriers_with_unknown_boundary_authority_still_refuse_before_mutati
                     assert!(
                         matches!(
                             error,
-                            remus_operations::OperationsError::ExactOnlyUnattainable
+                            remus_operations::OperationsError::ExactOnlyUnattainable { .. }
                         ) || (!split_lateral && trim_refused),
                         "split={split_lateral}, {op:?}/{route}: {error:?}"
                     );
@@ -1585,7 +1585,7 @@ fn carrier_disjoint_certificate_covers_narrow_nurbs_trim_spans() {
     for op in [BooleanOp::Fuse, BooleanOp::Cut, BooleanOp::Intersect] {
         assert!(matches!(
             boolean_with_context(&mut topo, op, a, b, &context),
-            Err(remus_operations::OperationsError::ExactOnlyUnattainable)
+            Err(remus_operations::OperationsError::ExactOnlyUnattainable { .. })
         ));
         assert_eq!(live_counts(&topo), counts);
         assert_eq!(topo.allocated_slot_count(), slots);
@@ -1693,7 +1693,7 @@ fn journaled_torus_enclosure_refuses_before_publishing_history() {
                 remus_operations::journal_ops::boolean_journaled_with_operation(
                     &mut topo, op, blank, torus
                 ),
-                Err(remus_operations::OperationsError::ExactOnlyUnattainable)
+                Err(remus_operations::OperationsError::ExactOnlyUnattainable { .. })
             ));
             assert_eq!(live_counts(&topo), counts_before);
             assert_eq!(topo.journal().snapshot(), journal_before);
@@ -1782,7 +1782,7 @@ fn box_out_of_a_far_cylinder_cap_is_not_certified_contained() {
                 assert!(
                     matches!(
                         outcome,
-                        Err(remus_operations::OperationsError::ExactOnlyUnattainable)
+                        Err(remus_operations::OperationsError::ExactOnlyUnattainable { .. })
                     ),
                     "{label}, {op:?}: {outcome:?}"
                 );
@@ -1830,8 +1830,100 @@ fn tilted_far_box_is_not_certified_contained() {
     assert!(
         matches!(
             outcome,
-            Err(remus_operations::OperationsError::ExactOnlyUnattainable)
+            Err(remus_operations::OperationsError::ExactOnlyUnattainable { .. })
         ),
         "{outcome:?}"
     );
+}
+
+mod bicubic_roofs {
+    //! A section that cuts just a corner off a bicubic roof. Dropping it
+    //! returned all of A as the intersection and all of B as the union.
+    use remus_math::{mat::Mat4, vec::Point3};
+    use remus_operations::{
+        OperationsError,
+        boolean::{BooleanOp, boolean},
+        classify::{PointClassification, classify_point},
+        measure::solid_volume,
+        primitives::make_height_field,
+        transform::transform_solid,
+    };
+    use remus_topology::{Topology, solid::SolidId, topology::live_state};
+
+    fn roofs(high: f64, turn: bool) -> (Topology, SolidId, SolidId) {
+        const K: [f64; 8] = [0., 0., 0., 0., 1., 1., 1., 1.];
+        let mut t = Topology::new();
+        let mut small = vec![vec![4.; 4]; 4];
+        small[0][0] = high;
+        let a = make_height_field(&mut t, [4., 4.], &K, &K, &small).unwrap();
+        let mut large = vec![vec![6.; 4]; 4];
+        large[2][2] = 7.;
+        let b = make_height_field(&mut t, [8., 8.], &K, &K, &large).unwrap();
+        let place = if turn {
+            Mat4::translation(6., -2., -1.) * Mat4::rotation_z(std::f64::consts::FRAC_PI_2)
+        } else {
+            Mat4::translation(-2., -2., -1.)
+        };
+        transform_solid(&mut t, b, &place).unwrap();
+        (t, a, b)
+    }
+
+    #[test]
+    fn a_missing_corner_section_cannot_pass_as_containment() {
+        // The lower crossing fits between the probes of a corner grid.
+        // At (x,x) A's height is 4 + (high - 4)(1 - x/4)^6. For the
+        // unturned B it is 5 + (3t²(1 - t))², t = (x + 2)/8. Even
+        // turned, B's height is at most 5 + (4/9)².
+        for (turn, high, xy, z) in [
+            (false, 5.06, 0.01, 5.03),
+            (false, 6., 0.05, 5.5),
+            (true, 6., 0.05, 5.5),
+        ] {
+            let (mut t, a, b) = roofs(high, turn);
+            let point = Point3::new(xy, xy, z);
+            assert_eq!(
+                classify_point(&t, a, point, 0.01, 1e-7).unwrap(),
+                PointClassification::Inside
+            );
+            assert_eq!(
+                classify_point(&t, b, point, 0.01, 1e-7).unwrap(),
+                PointClassification::Outside
+            );
+            let before = live_state(&t);
+            for (first, second) in [(a, b), (b, a)] {
+                for op in [BooleanOp::Intersect, BooleanOp::Fuse] {
+                    let result = boolean(&mut t, op, first, second);
+                    assert!(
+                        matches!(result, Err(OperationsError::ExactOnlyUnattainable { .. })),
+                        "{op:?} turn={turn} first={first:?}: {result:?}"
+                    );
+                    assert_eq!(live_state(&t), before);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strictly_nested_bicubic_roofs_still_succeed() {
+        // The 5.01 roof overlaps B's control box but never reaches B:
+        // on A's footprint both of B's parameters lie in [1/4, 3/4],
+        // so its minimum height is at least 5 + (9/64)².
+        // Each bicubic Bernstein basis integrates to 1/16 on the unit square.
+        for (turn, high) in [(false, 4.5), (true, 4.5), (false, 5.01), (true, 5.01)] {
+            let (mut t, a, b) = roofs(high, turn);
+            for (first, second) in [(a, b), (b, a)] {
+                for (op, expected) in [
+                    (BooleanOp::Intersect, 64. + high - 4.),
+                    (BooleanOp::Fuse, 388.),
+                ] {
+                    let r = boolean(&mut t, op, first, second).unwrap();
+                    let volume = solid_volume(&t, r, 0.01).unwrap();
+                    assert!(
+                        (volume - expected).abs() < 1e-10,
+                        "{op:?} turn={turn} first={first:?}: {volume}"
+                    );
+                }
+            }
+        }
+    }
 }

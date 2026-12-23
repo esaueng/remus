@@ -7,7 +7,9 @@
 //! faces may come from an import.
 //!
 //! The closure is tried first, then the specialised routes, each in its own
-//! transaction:
+//! transaction. When the selection consumes an inner NURBS wire or opens
+//! a notch on a spline/plane seam, only the closure can certify the
+//! exposed patch and its refusal is final.
 //!
 //! 1. [`DeleteRoute::Closure`]: the general closure of analytic kept faces
 //!    (planes, cylinders, cones, spheres and tori; see the `closure`
@@ -15,8 +17,9 @@
 //!    next kept carrier, new edges are arcs of the exact curves where two
 //!    kept carriers meet, kept faces of one carrier on either side of the
 //!    gap merge across it, and every ambiguity is refused rather than
-//!    resolved by choice. A NURBS kept face, or a pair of carriers whose
-//!    intersection has no closed form here, is refused.
+//!    resolved by choice. A NURBS graph can recover a whole inner trim
+//!    or a notch on a straight or smooth spline boundary. Other NURBS extensions
+//!    and intersections without a closed form here are refused.
 //! 2. [`DeleteRoute::BlendCluster`]: the selection is exactly a recognized
 //!    blend group, or a dependency-closed part of one, removed to its sharp
 //!    parent (curved supports included).
@@ -47,6 +50,7 @@ mod closure;
 mod tests;
 mod witness;
 
+use remus_math::compact_sort::CollectBTreeSet;
 use std::collections::BTreeSet;
 
 use remus_topology::Topology;
@@ -63,7 +67,7 @@ pub use witness::WitnessVerdict;
 /// The route that built a face-set delete's result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeleteRoute {
-    /// The general closure of analytic kept faces.
+    /// Closure on analytic carriers or certified NURBS patches.
     Closure,
     /// Removal of a recognized blend group (or a dependency-closed part of
     /// one) to its sharp parent.
@@ -134,6 +138,29 @@ pub fn delete_faces(
 ) -> Result<DeleteFacesResult, OperationsError> {
     let _span = crate::performance::span("delete_faces");
     let selected = validate_selection(topo, solid, faces)?;
+    // Edge classification can intersect a ray with any source face,
+    // including a hidden span, before the closure checks the graph.
+    for face in remus_topology::explorer::solid_faces(topo, solid)? {
+        if let remus_topology::face::FaceSurface::Nurbs(s) = topo.face(face)?.surface() {
+            let scale = s.max_weight();
+            if s.weights()
+                .iter()
+                .flatten()
+                .any(|w| !(w / scale).is_normal())
+            {
+                let detail = "NURBS weights underflow during first-order evaluation";
+                if selected.contains(&face) {
+                    return Err(invalid(format!("face {}: {detail}", face.index())));
+                }
+                return Err(DeleteFacesError::UnsupportedNeighbour {
+                    face: face.index(),
+                    surface: "NURBS",
+                    detail: detail.into(),
+                }
+                .into());
+            }
+        }
+    }
     let expected = checks::expected_change(topo, solid, &selected);
 
     let closure = run_transacted(topo, |topo| {
@@ -162,6 +189,11 @@ pub fn delete_faces(
         Err(error) => error,
     };
 
+    // A fallback can also close a rim, but it cannot prove
+    // the previously hidden spline patch is clear of the rest of the body.
+    if closure::requires_certified_trim(topo, solid, &selected)? {
+        return Err(closure_error);
+    }
     let mut declined: Vec<String> = Vec::new();
     for route in [
         DeleteRoute::BlendCluster,
@@ -260,12 +292,12 @@ fn validate_selection(
         .faces()
         .iter()
         .copied()
-        .collect();
+        .collect_btree_set();
     let mut cavity: BTreeSet<FaceId> = BTreeSet::new();
     for &shell in data.inner_shells() {
         cavity.extend(topo.shell(shell)?.faces().iter().copied());
     }
-    let selected: BTreeSet<FaceId> = faces.iter().copied().collect();
+    let selected: BTreeSet<FaceId> = faces.iter().copied().collect_btree_set();
     for face in &selected {
         if cavity.contains(face) {
             return Err(invalid(format!(
@@ -304,7 +336,7 @@ fn run_route(
     route: DeleteRoute,
 ) -> Result<DeleteFacesResult, OperationsError> {
     let faces: Vec<FaceId> = selected.iter().copied().collect();
-    let wanted: BTreeSet<usize> = selected.iter().map(|f| f.index()).collect();
+    let wanted: BTreeSet<usize> = selected.iter().map(|f| f.index()).collect_btree_set();
     match route {
         DeleteRoute::Closure => Err(decline(route, "not a fallback route")),
         DeleteRoute::BlendCluster => {
@@ -345,7 +377,12 @@ fn run_route(
         }
         DeleteRoute::RemoveBlends => {
             let removed = crate::remove_blends::remove_blends(topo, solid, &faces)?;
-            let deleted: BTreeSet<usize> = removed.evolution.deleted.iter().copied().collect();
+            let deleted: BTreeSet<usize> = removed
+                .evolution
+                .deleted
+                .iter()
+                .copied()
+                .collect_btree_set();
             if deleted != wanted {
                 return Err(decline(
                     route,
@@ -363,7 +400,7 @@ fn run_route(
         DeleteRoute::Defeature => {
             let (outcome, evolution) =
                 crate::defeature::defeature_with_history(topo, solid, &faces)?;
-            let deleted: BTreeSet<usize> = evolution.deleted.iter().copied().collect();
+            let deleted: BTreeSet<usize> = evolution.deleted.iter().copied().collect_btree_set();
             if deleted != wanted {
                 return Err(decline(
                     route,

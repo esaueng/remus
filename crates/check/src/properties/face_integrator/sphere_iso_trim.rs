@@ -39,6 +39,9 @@
 //!   that rounding times the area's first-order sensitivity to it (#2308
 //!   re-check: a wedge `2e-7` wide read 1.6e-9 low on its longitudes'
 //!   rounding alone). Their sum must stay within [`CERTIFIED`] of the area.
+//! - If world-coordinate rounding costs the certificate, open arcs sharing
+//!   the sphere's centre can be evaluated again about that centre. Only
+//!   the chart is local: the moments still use the placed sphere.
 //! - A meridian's samples take their longitude from its plane, which fixes
 //!   it to a few ulps of a unit vector, not from their positions, whose
 //!   rounding turns `u` by that rounding over the sample's distance from the
@@ -65,10 +68,7 @@ use remus_topology::Topology;
 use remus_topology::edge::EdgeCurve;
 use remus_topology::face::Face;
 
-use super::{
-    FaceContribution, FaceUv, IntegrationRule, PatchScale, TRIM_SAMPLES, UvLoop, UvTrim,
-    integrate_parametric,
-};
+use super::{FaceContribution, FaceUv, IntegrationRule, PatchScale, TRIM_SAMPLES, UvLoop, UvTrim};
 use crate::CheckError;
 
 #[cfg(test)]
@@ -436,6 +436,73 @@ fn read_loop(
     })
 }
 
+/// Re-evaluate the wire sampler's half-open arcs about the sphere centre.
+/// Use the actual evaluation axes and radius, never a reconstructed circle.
+/// Require the omitted ends to meet the next starts to local roundoff:
+/// a junction hidden by world-coordinate rounding need not close locally.
+#[allow(clippy::cast_precision_loss)] // Fixed TRIM_SAMPLES.
+fn local_circle_samples(
+    topo: &Topology,
+    face: &Face,
+    sphere: &SphericalSurface,
+    points: &mut [Point3],
+) -> Option<()> {
+    let edges = topo.wire(face.outer_wire()).ok()?.edges();
+    if edges.len().checked_mul(TRIM_SAMPLES)? != points.len() {
+        return None;
+    }
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let mut previous = None;
+    let joins =
+        |a: Point3, b: Point3| ((a - b) * sphere.radius().recip()).length() <= 32.0 * f64::EPSILON;
+    for (oe, samples) in edges.iter().zip(points.chunks_exact_mut(TRIM_SAMPLES)) {
+        let edge = topo.edge(oe.edge()).ok()?;
+        let EdgeCurve::Circle(c) = edge.curve() else {
+            return None;
+        };
+        if edge.is_closed() || c.center() != sphere.center() {
+            return None;
+        }
+        let (a, b) = edge.strict_domain().ok()?;
+        let span = b - a;
+        if !span.is_finite() || span.abs() > TAU {
+            return None;
+        }
+        // Match the sampler's positional reversal, even on descending
+        // trims. Its last evaluation can round differently from c(b).
+        let parameter = |i: usize| span.mul_add(i as f64 / TRIM_SAMPLES as f64, a);
+        let reversed = match (
+            samples[0] == c.evaluate(a),
+            samples[0] == c.evaluate(parameter(TRIM_SAMPLES)),
+        ) {
+            (true, false) => false,
+            (false, true) => true,
+            _ => return None,
+        };
+        let local = |t: f64| {
+            origin + c.u_axis() * (c.radius() * t.cos()) + c.v_axis() * (c.radius() * t.sin())
+        };
+        // Anchor interpolation to the actual periodic phase. Adding a short
+        // step to a parameter many turns away can consume the local error
+        // budget. Keep the endpoints themselves for the join checks.
+        let phase = a.sin().atan2(a.cos());
+        for (i, p) in samples.iter_mut().enumerate() {
+            let t = if i == 0 {
+                if reversed { b } else { a }
+            } else {
+                let step = if reversed { TRIM_SAMPLES - i } else { i };
+                span.mul_add(step as f64 / TRIM_SAMPLES as f64, phase)
+            };
+            *p = local(t);
+        }
+        if previous.is_some_and(|end| !joins(end, samples[0])) {
+            return None;
+        }
+        previous = Some(local(if reversed { a } else { b }));
+    }
+    joins(previous?, *points.first()?).then_some(())
+}
+
 /// The moments of a sphere face read on its exact `(u, v)` polygon, or
 /// `None` when the face is outside this reading (see the module notes).
 pub(super) fn integrate<const AREA_ONLY: bool>(
@@ -446,6 +513,196 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
     sign: f64,
 ) -> Result<Option<FaceContribution>, CheckError> {
     integrate_polygon(topo, face, sphere, rule, sign, AREA_ONLY)
+}
+
+/// The face's exact `(u, v)` polygon in the frame of its iso axis, and the
+/// polygon's extent: everything [`integrate_polygon`] reads before its first
+/// row, none of it depending on the order. Binds the frame, the extent and
+/// the exact loop to the names given, or returns `Ok(None)` from the
+/// enclosing function when the face is outside this reading (see the module
+/// notes). The face has no inner wires. A macro, so the browser kernel's one
+/// reading stays inline as it was.
+macro_rules! exact_polygon {
+    (
+        $topo:ident, $face:ident, $sphere:ident =>
+        $frame:ident, $u_range:ident, $v_range:ident, $exact:ident
+    ) => {
+        // Each edge's circle and its arc's angular extent: one turn where the
+        // edge stores no domain, which no arc exceeds.
+        let mut rings = Vec::new();
+        let mut extents = Vec::new();
+        for oriented in $topo.wire($face.outer_wire())?.edges() {
+            let edge = $topo.edge(oriented.edge())?;
+            match ring(edge.curve(), $sphere) {
+                Some(r) => rings.push(r),
+                None => return Ok(None),
+            }
+            extents.push(edge.strict_domain().map_or(TAU, |(t0, t1)| (t1 - t0).abs()));
+        }
+        let Some(axis) = iso_axis(&rings) else {
+            return Ok(None);
+        };
+        // Each edge's departure from its iso-line, times its arc's angular
+        // length, bounds what reading it as the line moves the area: a meridian
+        // arc may run past a pole for more than a half turn (#2318 review: an arc
+        // of `π + 2.4` charged over `π` passed a 1.5e-12 error), a latitude's
+        // never exceeds a turn.
+        let mut departure = 0.0;
+        // Each edge's meridian normal, `None` on a latitude.
+        let mut meridians = Vec::with_capacity(rings.len());
+        for (r, &extent) in rings.iter().zip(&extents) {
+            if let Some(d) = r.meridian_departure(axis) {
+                departure += extent.max(PI) * d;
+                meridians.push(Some(r.normal));
+            } else if let Some(d) = r.latitude_departure(axis)
+                && r.radius >= MIN_COLATITUDE.sin()
+            {
+                departure += TAU * d;
+                meridians.push(None);
+            } else {
+                return Ok(None);
+            }
+        }
+        // Latitudes alone bound a cap or a band, whose loop winds about the axis.
+        if meridians.iter().all(Option::is_none) {
+            return Ok(None);
+        }
+        let $frame = SphericalSurface::with_axis($sphere.center(), $sphere.radius(), axis)?;
+        let (mut points, junctions) = crate::util::wire_polygon_curve_sampled_with_junctions(
+            $topo,
+            $face.outer_wire(),
+            TRIM_SAMPLES,
+            TRIM_SAMPLES,
+            &[],
+        )?;
+        if junctions.len() != meridians.len() || junctions.first() != Some(&0) {
+            return Ok(None);
+        }
+        // Each sample's meridian normal, `None` on a latitude.
+        let mut sample_meridians = vec![None; points.len()];
+        for (e, &from) in junctions.iter().enumerate() {
+            let to = junctions.get(e + 1).copied().unwrap_or(points.len());
+            let Some(samples) = sample_meridians.get_mut(from..to) else {
+                return Ok(None);
+            };
+            samples.fill(meridians[e]);
+        }
+        // A bound that is not a number certifies nothing.
+        let certified =
+            |exact: &ExactLoop| departure + exact.lean + exact.rounding <= CERTIFIED * exact.area;
+        let $exact = exact_loop(&points, &sample_meridians, &$frame).filter(certified);
+        let Some($exact) = $exact.or_else(|| {
+            let origin = Point3::new(0.0, 0.0, 0.0);
+            if $sphere.center() == origin {
+                return None;
+            }
+            local_circle_samples($topo, $face, $sphere, &mut points)?;
+            let local = SphericalSurface::with_axis(origin, $sphere.radius(), axis).ok()?;
+            exact_loop(&points, &sample_meridians, &local).filter(certified)
+        }) else {
+            return Ok(None);
+        };
+        let (mut $u_range, mut $v_range) = (
+            (f64::INFINITY, f64::NEG_INFINITY),
+            (f64::INFINITY, f64::NEG_INFINITY),
+        );
+        for p in &$exact.points {
+            $u_range = ($u_range.0.min(p.x()), $u_range.1.max(p.x()));
+            $v_range = ($v_range.0.min(p.y()), $v_range.1.max(p.y()));
+        }
+        if $u_range.1 - $u_range.0 > TAU + RECTILINEAR_TOL {
+            return Ok(None);
+        }
+    };
+}
+
+/// What `exact_polygon!` reads from a face, kept by native builds for the
+/// face's next order.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub(super) struct ExactPolygon {
+    frame: SphericalSurface,
+    u_range: (f64, f64),
+    v_range: (f64, f64),
+    points: Vec<Point2>,
+}
+
+/// The face's [`ExactPolygon`], or `None` when the face is outside this
+/// reading.
+#[cfg(not(target_arch = "wasm32"))]
+fn exact_polygon(
+    topo: &Topology,
+    face: &Face,
+    sphere: &SphericalSurface,
+) -> Result<Option<ExactPolygon>, CheckError> {
+    exact_polygon!(topo, face, sphere => frame, u_range, v_range, exact);
+    Ok(Some(ExactPolygon {
+        frame,
+        u_range,
+        v_range,
+        points: exact.points,
+    }))
+}
+
+/// Everything [`exact_polygon`] reads: the sphere's stored frame, and every
+/// edge of the outer wire in order with its direction, domain, exact circle,
+/// end points, and its end vertices numbered by first use in the wire (the
+/// sampler chains edges by vertex identity). No topology handles enter the
+/// key. `None` for a face whose polygon is not kept: an edge that is no
+/// circle (declined before any sampling), a domain without authority, an
+/// unreadable entity, or a long wire.
+#[cfg(not(target_arch = "wasm32"))]
+fn polygon_key(topo: &Topology, face: &Face, sphere: &SphericalSurface) -> Option<Vec<u64>> {
+    /// Past this many edges a wire's numbering costs more than it saves.
+    const MAX_EDGES: usize = 64;
+    let edges = topo.wire(face.outer_wire()).ok()?.edges();
+    if edges.len() > MAX_EDGES {
+        return None;
+    }
+    let mut key = Vec::with_capacity(14 + 24 * edges.len());
+    key.extend([edges.len() as u64, sphere.radius().to_bits()]);
+    for v in [
+        sphere.center().0,
+        sphere.x_axis().0,
+        sphere.y_axis().0,
+        sphere.z_axis().0,
+    ] {
+        key.extend(v.map(f64::to_bits));
+    }
+    let mut vertices = Vec::with_capacity(2 * edges.len());
+    let mut number = |id| {
+        let n = vertices.iter().position(|&v| v == id).unwrap_or_else(|| {
+            vertices.push(id);
+            vertices.len() - 1
+        });
+        n as u64
+    };
+    for oriented in edges {
+        let edge = topo.edge(oriented.edge()).ok()?;
+        let EdgeCurve::Circle(c) = edge.curve() else {
+            return None;
+        };
+        let (t0, t1) = edge.strict_domain().ok()?;
+        key.extend([
+            u64::from(oriented.is_forward()),
+            number(edge.start()),
+            number(edge.end()),
+            t0.to_bits(),
+            t1.to_bits(),
+            c.radius().to_bits(),
+        ]);
+        for v in [
+            topo.vertex(edge.start()).ok()?.point().0,
+            topo.vertex(edge.end()).ok()?.point().0,
+            c.center().0,
+            c.normal().0,
+            c.u_axis().0,
+            c.v_axis().0,
+        ] {
+            key.extend(v.map(f64::to_bits));
+        }
+    }
+    Some(key)
 }
 
 // Share the exact polygon construction, keeping the Gauss loops specialized.
@@ -461,97 +718,39 @@ fn integrate_polygon(
     if !face.inner_wires().is_empty() {
         return Ok(None);
     }
-    // Each edge's circle and its arc's angular extent: one turn where the
-    // edge stores no domain, which no arc exceeds.
-    let mut rings = Vec::new();
-    let mut extents = Vec::new();
-    for oriented in topo.wire(face.outer_wire())?.edges() {
-        let edge = topo.edge(oriented.edge())?;
-        match ring(edge.curve(), sphere) {
-            Some(r) => rings.push(r),
-            None => return Ok(None),
-        }
-        extents.push(edge.strict_domain().map_or(TAU, |(t0, t1)| (t1 - t0).abs()));
-    }
-    let Some(axis) = iso_axis(&rings) else {
+    // The polygon does not depend on the order: native builds keep it for
+    // the face's next order (`prepared_trims`).
+    #[cfg(not(target_arch = "wasm32"))]
+    let Some(ExactPolygon {
+        frame,
+        u_range,
+        v_range,
+        points,
+    }) = super::prepared_trims::exact_polygon(
+        || polygon_key(topo, face, sphere),
+        || exact_polygon(topo, face, sphere),
+    )?
+    else {
         return Ok(None);
     };
-    // Each edge's departure from its iso-line, times its arc's angular
-    // length, bounds what reading it as the line moves the area: a meridian
-    // arc may run past a pole for more than a half turn (#2318 review: an arc
-    // of `π + 2.4` charged over `π` passed a 1.5e-12 error), a latitude's
-    // never exceeds a turn.
-    let mut departure = 0.0;
-    // Each edge's meridian normal, `None` on a latitude.
-    let mut meridians = Vec::with_capacity(rings.len());
-    for (r, &extent) in rings.iter().zip(&extents) {
-        if let Some(d) = r.meridian_departure(axis) {
-            departure += extent.max(PI) * d;
-            meridians.push(Some(r.normal));
-        } else if let Some(d) = r.latitude_departure(axis)
-            && r.radius >= MIN_COLATITUDE.sin()
-        {
-            departure += TAU * d;
-            meridians.push(None);
-        } else {
-            return Ok(None);
-        }
-    }
-    // Latitudes alone bound a cap or a band, whose loop winds about the axis.
-    if meridians.iter().all(Option::is_none) {
-        return Ok(None);
-    }
-    let frame = SphericalSurface::with_axis(sphere.center(), sphere.radius(), axis)?;
-    let (points, junctions) = crate::util::wire_polygon_curve_sampled_with_junctions(
-        topo,
-        face.outer_wire(),
-        TRIM_SAMPLES,
-        TRIM_SAMPLES,
-        &[],
-    )?;
-    if junctions.len() != meridians.len() || junctions.first() != Some(&0) {
-        return Ok(None);
-    }
-    // Each sample's meridian normal, `None` on a latitude.
-    let mut sample_meridians = vec![None; points.len()];
-    for (e, &from) in junctions.iter().enumerate() {
-        let to = junctions.get(e + 1).copied().unwrap_or(points.len());
-        let Some(samples) = sample_meridians.get_mut(from..to) else {
-            return Ok(None);
-        };
-        samples.fill(meridians[e]);
-    }
-    let Some(exact) = exact_loop(&points, &sample_meridians, &frame) else {
-        return Ok(None);
-    };
-    // A bound that is not a number certifies nothing.
-    let certified = departure + exact.lean + exact.rounding <= CERTIFIED * exact.area;
-    if !certified {
-        return Ok(None);
-    }
-    let (mut u_range, mut v_range) = (
-        (f64::INFINITY, f64::NEG_INFINITY),
-        (f64::INFINITY, f64::NEG_INFINITY),
-    );
-    for p in &exact.points {
-        u_range = (u_range.0.min(p.x()), u_range.1.max(p.x()));
-        v_range = (v_range.0.min(p.y()), v_range.1.max(p.y()));
-    }
-    if u_range.1 - u_range.0 > TAU + RECTILINEAR_TOL {
-        return Ok(None);
-    }
+    #[cfg(target_arch = "wasm32")]
+    exact_polygon!(topo, face, sphere => frame, u_range, v_range, exact);
+    #[cfg(target_arch = "wasm32")]
+    let points = exact.points;
     // No sampler provenance: every vertex is a corner, read on its chords,
     // which are the boundary itself.
     let uv = FaceUv {
-        boundary: UvLoop::new(exact.points, false, false),
+        boundary: UvLoop::new(points, false, false),
         u_periodic: false,
         seamless_outer: true,
         ..FaceUv::default()
     };
-    by_area_mode!(
-        area_only,
-        AREA_ONLY,
-        integrate_parametric::<_, AREA_ONLY>(
+    by_area_mode!(area_only, AREA_ONLY, {
+        #[cfg(not(target_arch = "wasm32"))]
+        let integrate = super::integrate_sphere_parametric::<AREA_ONLY>;
+        #[cfg(target_arch = "wasm32")]
+        let integrate = super::integrate_parametric::<SphericalSurface, AREA_ONLY>;
+        integrate(
             &frame,
             u_range,
             v_range,
@@ -560,6 +759,6 @@ fn integrate_polygon(
             &UvTrim::boundary_of(&uv),
             PatchScale::ANGULAR,
         )
-    )
+    })
     .map(Some)
 }

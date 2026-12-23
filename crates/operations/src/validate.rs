@@ -141,6 +141,277 @@ pub fn euler_characteristic(
     Ok(euler)
 }
 
+/// Return the material's Betti numbers (pieces, tunnels, enclosed voids).
+///
+/// The input must be a valid embedded solid with its voids represented by
+/// inner shells. Each face is a topological disk minus its inner loops, with
+/// periodic sides identified by seam edges. This reads the topology without
+/// validating the geometry or integrating the volume. The caller supplies
+/// the shell roles and correct placement of the voids. Separate components
+/// meeting at a certified common vertex count as connected. For a pair
+/// of components this also recognizes a shared cuboid edge interval,
+/// exact axial sphere tangency, and an exact common generator segment
+/// of a native capped cylinder and a cuboid or parallel cylinder with
+/// coordinate-aligned axes and supports. Split box sides are supported
+/// for panels with two strictly separated monotone chains. Separation
+/// inside a spherical void or the central opening of a ring torus is
+/// also supported.
+///
+/// # Errors
+///
+/// Missing topology propagates a lookup error. Inconsistent incidences,
+/// more than 4,096 outer component pairs and contacts that cannot be resolved
+/// from the bounds, vertices or supported analytic carriers return an unsupported result.
+pub fn solid_betti_numbers(
+    topo: &Topology,
+    solid: SolidId,
+) -> Result<[u64; 3], crate::OperationsError> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let body = topo.solid(solid)?;
+    if topo.is_empty_solid(solid) {
+        return Ok([0; 3]);
+    }
+    let mut seen_faces = BTreeSet::new();
+    let mut vertex_shells = BTreeMap::new();
+    let mut parts = Vec::new();
+    let mut tunnels = 0;
+    let mut voids = 0;
+    for (index, shell) in std::iter::once(body.outer_shell())
+        .chain(body.inner_shells().iter().copied())
+        .enumerate()
+    {
+        let faces = topo.shell(shell)?.faces();
+        if faces.is_empty() || faces.iter().any(|f| !seen_faces.insert(f.index())) {
+            return Err(betti_unsupported("empty shell or repeated face"));
+        }
+        let edges = explorer::edge_to_face_map_for_faces(topo, faces)?;
+        if edges.values().any(|uses| uses.len() != 2) {
+            return Err(betti_unsupported("every edge needs two uses in its shell"));
+        }
+        for component in face_connectivity_components(faces, &edges) {
+            let (v, e, f, holes) = component_counts(topo, &component)?;
+            let twice = 2 - (v - e + f - holes);
+            if twice < 0
+                || twice % 2 != 0
+                || !has_vertex_disks(topo, &component, index, &mut vertex_shells)?
+            {
+                return Err(betti_unsupported(
+                    "boundary is not a closed orientable surface",
+                ));
+            }
+            tunnels += twice.unsigned_abs() / 2;
+            if index == 0 {
+                parts.push(component);
+            } else {
+                voids += 1;
+            }
+        }
+    }
+    let (pieces, cycles) = betti_contacts(topo, &parts, body.inner_shells())?;
+    Ok([pieces, tunnels + cycles, voids])
+}
+
+fn betti_unsupported(reason: &str) -> crate::OperationsError {
+    crate::OperationsError::Unsupported {
+        operation: "solid_betti_numbers",
+        reason: reason.into(),
+    }
+}
+
+// At every corner link the two edge ends that leave the vertex, following
+// the face's effective orientation. A manifold vertex has a single cycle.
+// An end is identified by the edge *and* its side, including on a seam.
+fn has_vertex_disks(
+    topo: &Topology,
+    component: &[FaceId],
+    shell: usize,
+    owners: &mut std::collections::BTreeMap<usize, usize>,
+) -> Result<bool, TopologyError> {
+    use std::collections::BTreeMap;
+    let mut next = BTreeMap::new();
+    let mut first = BTreeMap::new();
+    for &fid in component {
+        let face = topo.face(fid)?;
+        for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+            let edges = topo.wire(wire)?.edges();
+            let Some(mut incoming) = edges.last() else {
+                return Ok(false);
+            };
+            for outgoing in edges {
+                let v = outgoing.oriented_start(topo.edge(outgoing.edge())?);
+                topo.vertex(v)?;
+                if owners
+                    .insert(v.index(), shell)
+                    .is_some_and(|owner| owner != shell)
+                {
+                    return Ok(false);
+                }
+                if incoming.oriented_end(topo.edge(incoming.edge())?) != v {
+                    return Ok(false);
+                }
+                let back = (incoming.edge().index(), !incoming.is_forward());
+                let forward = (outgoing.edge().index(), outgoing.is_forward());
+                let (a, b) = if face.is_reversed() {
+                    (forward, back)
+                } else {
+                    (back, forward)
+                };
+                first.entry(v.index()).or_insert(a);
+                if next.insert(a, b).is_some() {
+                    return Ok(false);
+                }
+                incoming = outgoing;
+            }
+        }
+    }
+    for start in first.into_values() {
+        let mut end = start;
+        loop {
+            let Some(successor) = next.remove(&end) else {
+                return Ok(false);
+            };
+            if successor == start {
+                break;
+            }
+            end = successor;
+        }
+    }
+    Ok(next.is_empty())
+}
+
+struct ComponentExtent {
+    bounds: remus_math::aabb::Aabb3,
+    vertices: Vec<Point3>,
+}
+
+impl ComponentExtent {
+    fn read(topo: &Topology, faces: &[FaceId]) -> Result<Self, crate::OperationsError> {
+        use remus_check::distance::face_bounds::face_bound;
+        let mut vertices = Vec::new();
+        let mut extra = Vec::new();
+        for &id in faces {
+            let face = topo.face(id)?;
+            let mut linear = matches!(face.surface(), FaceSurface::Plane { .. });
+            for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied())
+            {
+                for oe in topo.wire(wire)?.edges() {
+                    let edge = topo.edge(oe.edge())?;
+                    linear &= matches!(edge.curve(), EdgeCurve::Line);
+                    let p = topo.vertex(oe.oriented_start(edge))?.point();
+                    if p.0.iter().any(|x| !x.is_finite()) {
+                        return Err(betti_unsupported("nonfinite component vertex"));
+                    }
+                    vertices.push(p);
+                }
+            }
+            // A linear planar patch attains each coordinate extreme at a
+            // vertex. Keep these exact endpoints for single-point contact.
+            if !linear {
+                let bound = face_bound(topo, id)?;
+                if !bound.prunable {
+                    return Err(betti_unsupported("unknown component extent"));
+                }
+                extra.extend([bound.aabb.min, bound.aabb.max]);
+            }
+        }
+        let bounds =
+            remus_math::aabb::Aabb3::try_from_points(vertices.iter().copied().chain(extra))
+                .ok_or_else(|| betti_unsupported("empty component"))?;
+        Ok(Self { bounds, vertices })
+    }
+
+    fn contact(&self, other: &Self) -> Result<Option<[u64; 3]>, crate::OperationsError> {
+        let (a, b) = (self.bounds, other.bounds);
+        if !a.intersects(b) {
+            return Ok(None);
+        }
+        let lo = std::array::from_fn::<_, 3, _>(|i| a.min.0[i].max(b.min.0[i]));
+        let hi = std::array::from_fn::<_, 3, _>(|i| a.max.0[i].min(b.max.0[i]));
+        let key = |x: [f64; 3]| x.map(|v| if v == 0.0 { 0 } else { v.to_bits() });
+        let vertex = |c: &Self| c.vertices.iter().any(|p| key(p.0) == key(lo));
+        if key(lo) == key(hi) && vertex(self) && vertex(other) {
+            return Ok(Some(key(lo)));
+        }
+        Err(betti_unsupported(
+            "component bounds overlap without a certified point contact",
+        ))
+    }
+}
+
+fn betti_contacts(
+    topo: &Topology,
+    parts: &[Vec<FaceId>],
+    inner: &[remus_topology::shell::ShellId],
+) -> Result<(u64, u64), crate::OperationsError> {
+    use std::collections::{BTreeMap, BTreeSet};
+    if parts.len() == 1 {
+        return Ok((1, 0));
+    }
+    // Bound pair work as in the outer component validation pass.
+    if parts.len().saturating_mul(parts.len().saturating_sub(1)) / 2 > 4096 {
+        return Err(betti_unsupported("component contact budget exceeded"));
+    }
+    // General cylinder projections have no certified face bound. A
+    // complete pair can instead prove its intersection on the carriers.
+    if let [a, b] = parts
+        && inner.is_empty()
+        && betti_pair::cylinder::joined(topo, a, b)
+    {
+        return Ok((1, 0));
+    }
+    let extents = parts
+        .iter()
+        .map(|faces| ComponentExtent::read(topo, faces))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut contacts = BTreeMap::<_, BTreeSet<usize>>::new();
+    for (i, a) in extents.iter().enumerate() {
+        for (j, b) in extents[..i].iter().enumerate() {
+            match a.contact(b) {
+                Ok(Some(point)) => {
+                    contacts.entry(point).or_default().extend([i, j]);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    return match betti_pair::certify(topo, parts, &extents, inner) {
+                        Some(betti_pair::Relation::Separate) => Ok((2, 0)),
+                        Some(betti_pair::Relation::Joined) => Ok((1, 0)),
+                        None => Err(error),
+                    };
+                }
+            }
+        }
+    }
+    // Replace each contact node by a spanning star. Every edge that joins
+    // already connected pieces contributes one independent material cycle.
+    let mut graph = vec![Vec::new(); parts.len()];
+    let mut links = 0_u64;
+    for ids in contacts.values() {
+        let mut iter = ids.iter();
+        if let Some(&i) = iter.next() {
+            for &j in iter {
+                graph[i].push(j);
+                graph[j].push(i);
+                links += 1;
+            }
+        }
+    }
+    let mut seen = vec![false; parts.len()];
+    let mut pieces = 0_u64;
+    for i in 0..parts.len() {
+        if !seen[i] {
+            pieces += 1;
+            let mut stack = vec![i];
+            while let Some(j) = stack.pop() {
+                if !std::mem::replace(&mut seen[j], true) {
+                    stack.extend(&graph[j]);
+                }
+            }
+        }
+    }
+    Ok((pieces, links + pieces - parts.len() as u64))
+}
+
 /// Decompose a solid's faces into edge-connected components.
 ///
 /// Two faces belong to the same component when they share an edge. The
@@ -266,6 +537,90 @@ fn unit_scale(a: &remus_math::aabb::Aabb3, b: &remus_math::aabb::Aabb3) -> f64 {
     unit
 }
 
+// Upper bound on the projection of one positive-weight rational quadratic.
+// For h between max(a,c) and b, the Bernstein form of h - projection
+// has a negative middle coefficient. It stays nonnegative on the span
+// iff the product of the end coefficients is at least the squared middle
+// coefficient. Only lower the upper bound after proving that inequality.
+fn polar_span_bound([a, b, c]: [f64; 3], [wa, wb, wc]: [f64; 3]) -> f64 {
+    let mut lo = a.max(c);
+    if b <= lo {
+        return lo;
+    }
+    let mut hi = b;
+    for _ in 0..56 {
+        let h = lo.midpoint(hi);
+        if h <= lo || h >= hi {
+            break;
+        }
+        let lower = |x: f64, w: f64| ((h - x).next_down() * w).next_down().max(0.);
+        let ends = (lower(a, wa) * lower(c, wc)).next_down();
+        let middle = ((b - h).next_up() * wb).next_up();
+        if ends >= (middle * middle).next_up() {
+            hi = h;
+        } else {
+            lo = h;
+        }
+    }
+    hi
+}
+
+/// A contact between polar shells can be unresolved at every mesh
+/// refinement. Try the direction between their pole midpoints as a
+/// separating axis. The full projected surfaces must separate, using
+/// the same margin as the world boxes. At fixed longitude the latitude
+/// curve is a positive-weight average of the projected column curves.
+pub(crate) fn polar_hull_overlap(topo: &Topology, a: &[FaceId], b: &[FaceId]) -> Option<f64> {
+    let middle = |ids: &[FaceId]| {
+        let FaceSurface::Nurbs(s) = topo.face(*ids.first()?).ok()?.surface() else {
+            return None;
+        };
+        let row = &s.control_points()[0];
+        Some(row[0] + (*row.last()? - row[0]) * 0.5)
+    };
+    let origin = middle(a)?;
+    let axis = (middle(b)? - origin).normalize().ok()?;
+    let support = |ids: &[FaceId], direction: Vec3| {
+        let mut bound = f64::NEG_INFINITY;
+        for &id in ids {
+            let face = topo.face(id).ok()?;
+            let FaceSurface::Nurbs(s) = face.surface() else {
+                return None;
+            };
+            if !crate::measure::helpers::polar_patch(topo, face)
+                || s.validate().is_err()
+                || !s.knots_u().is_sorted()
+                || !s.knots_v().is_sorted()
+            {
+                return None;
+            }
+            let clamped = s.knots_u() == [0., 0., 0., 1., 1., 1.];
+            for j in 0..s.control_points()[0].len() {
+                let mut values = [0.; 3];
+                let mut weights = [0.; 3];
+                for i in 0..3 {
+                    let v = s.control_points()[i][j] - origin;
+                    let value = v.dot(direction) + 32. * f64::EPSILON * v.length();
+                    let w = s.weights()[i][j];
+                    if !(value.is_finite() && w.is_finite() && w > 0.) {
+                        return None;
+                    }
+                    values[i] = value;
+                    weights[i] = w;
+                }
+                let upper = if clamped {
+                    polar_span_bound(values, weights)
+                } else {
+                    values.into_iter().fold(f64::NEG_INFINITY, f64::max)
+                };
+                bound = bound.max(upper);
+            }
+        }
+        Some(bound)
+    };
+    Some(support(a, axis)? + support(b, -axis)?)
+}
+
 /// Whether any two OUTER-shell face components materially overlap in space.
 ///
 /// The hazard is NESTING — a tool fragment left closed but floating inside the
@@ -298,7 +653,9 @@ fn unit_scale(a: &remus_math::aabb::Aabb3, b: &remus_math::aabb::Aabb3) -> f64 {
 /// any inner-shell (cavity) face (containment is a cavity's defining property),
 /// and pairs where either component has genus above zero (a full hollow revolve
 /// stores its toroidal cavity wall as a second outer-shell component — the shape
-/// the historical higher-genus connectivity skip existed for). Whenever the
+/// the historical higher-genus connectivity skip existed for). A piece enclosed
+/// by another is a separate lump only when it stands in air in one of the
+/// solid's cavities ([`island::stands_in_air`]). Whenever the
 /// answer cannot be established the result is `true`, failing toward the
 /// historical "disconnected" report rather than blessing the unknown.
 fn outer_components_materially_overlap(
@@ -319,9 +676,13 @@ fn outer_components_materially_overlap(
 
     // (index into `components`, AABB, genus*2) for each outer-shell component.
     let mut boxes: Vec<(usize, remus_math::aabb::Aabb3, i64)> = Vec::new();
+    // Whether the solid has a cavity an outer component may float in.
+    let mut has_cavity = false;
     for (ci, comp) in components.iter().enumerate() {
         if !outer.is_outer(comp) {
-            continue; // cavity component — containment is expected
+            // A cavity component: containment is expected.
+            has_cavity = true;
+            continue;
         }
         let genus_2 = component_genus_2.get(ci).copied().unwrap_or(0);
         let mut pts: Vec<remus_math::vec::Point3> = Vec::new();
@@ -371,6 +732,11 @@ fn outer_components_materially_overlap(
             if *ga > 0 || *gb > 0 {
                 continue; // higher-genus containment is a cavity wall, not debris
             }
+            if polar_hull_overlap(topo, &components[*ci_a], &components[*ci_b])
+                .is_some_and(|overlap| overlap <= eps)
+            {
+                continue;
+            }
             // Containment is the nesting case. For partial AABB overlap, test
             // every boundary vertex in both directions: accepting the pair
             // solely because neither box contains the other would let ordinary
@@ -390,6 +756,13 @@ fn outer_components_materially_overlap(
                 for (probe_ci, surface_ci, surface_box) in [(*ci_a, *ci_b, b), (*ci_b, *ci_a, a)] {
                     let diag = (surface_box.max - surface_box.min).length();
                     let deflection = (diag / 200.0).max(1e-4);
+                    // A vertex both components use is where they touch: it
+                    // lies on the other's surface, so its ray parity reads
+                    // only which side the fixed ray leaves by (one of two
+                    // equal cylinders' halves, touching at the section's two
+                    // tangent points, read as overlapping in one operand
+                    // order and not the other). Every other vertex is probed.
+                    let shared = component_vertex_indices(topo, &components[surface_ci])?;
                     let mut probes = Vec::new();
                     for &fid in &components[probe_ci] {
                         let face = topo.face(fid)?;
@@ -397,7 +770,11 @@ fn outer_components_materially_overlap(
                             .chain(face.inner_wires().iter().copied())
                         {
                             for oe in topo.wire(wid)?.edges() {
-                                probes.push(topo.vertex(topo.edge(oe.edge())?.start())?.point());
+                                let vid = topo.edge(oe.edge())?.start();
+                                if shared.binary_search(&vid.index()).is_ok() {
+                                    continue;
+                                }
+                                probes.push(topo.vertex(vid)?.point());
                             }
                         }
                     }
@@ -425,7 +802,23 @@ fn outer_components_materially_overlap(
                 return Ok(true);
             };
             match component_encloses_point(topo, &components[outer_ci], probe, deflection) {
-                Some(true) => return Ok(true),
+                // Inside the other's outer surface, the piece is a separate
+                // lump only when it stands in air: proven apart from every
+                // other closed surface of the solid (the other components and
+                // the cavities), so that no crossing is left to check, and
+                // enclosed by an even number of them.
+                Some(true) => {
+                    let others: Vec<&[FaceId]> = components
+                        .iter()
+                        .enumerate()
+                        .filter(|&(k, _)| k != inner_ci)
+                        .map(|(_, faces)| faces.as_slice())
+                        .collect();
+                    if has_cavity && island::stands_in_air(topo, &components[inner_ci], &others) {
+                        continue;
+                    }
+                    return Ok(true);
+                }
                 Some(false) => {}
                 None => return Ok(true),
             }
@@ -520,29 +913,32 @@ struct SurfaceCrossingWork {
 /// A face's mesh as triangles, as [`component_surfaces_cross`] reads it, or
 /// `None` when it holds an `allowance` of triangles and the tessellator
 /// declines a mesh past it before making it
-/// ([`crate::tessellate::with_triangle_allowance`]).
+/// ([`crate::tessellate::with_triangle_allowance`]), or when no mesh held to
+/// the deflection is read for a full-turn band (its certified grid declined;
+/// [`crate::tessellate::tessellate_within_trim_held`]), at any level.
 fn face_triangles(
     topo: &Topology,
     face: FaceId,
     deflection: f64,
     allowance: Option<usize>,
 ) -> Result<Option<Vec<[Point3; 3]>>, crate::OperationsError> {
+    let held = || crate::tessellate::tessellate_within_trim_held(topo, face, deflection);
     let mesh = match allowance {
-        None => crate::tessellate::tessellate_with_uvs(topo, face, deflection)?,
+        None => held()?,
         Some(allowance) => {
-            let (mesh, declined) = crate::tessellate::with_triangle_allowance(allowance, || {
-                crate::tessellate::tessellate_with_uvs(topo, face, deflection)
-            });
+            let (mesh, declined) = crate::tessellate::with_triangle_allowance(allowance, held);
             if declined {
                 return Ok(None);
             }
             mesh?
         }
     };
-    let pos = &mesh.mesh.positions;
+    let Some(mesh) = mesh else {
+        return Ok(None);
+    };
+    let pos = &mesh.positions;
     Ok(Some(
-        mesh.mesh
-            .indices
+        mesh.indices
             .chunks_exact(3)
             .map(|tri| {
                 [
@@ -666,9 +1062,11 @@ struct ActiveFace {
 /// past are declined before they are made. A face meshed otherwise (a NURBS
 /// patch, a chart triangulation of a curved face), or a planar outline that is
 /// not simple, tells its size only once it is made, so it can take its side
-/// past by its own mesh; that, a declined mesh, or candidates past the pairs
-/// end the reading: by the third level unestablished, which fails closed
-/// (`true`), past it keeping the third level's reading (contact).
+/// past by its own mesh; that, a declined mesh (a full-turn band is read only
+/// on its certified grid, at the first reading too, never a mesh no bound holds
+/// to the deflection), or candidates past the pairs end the reading: by the
+/// third level unestablished, which fails closed (`true`), past it keeping the
+/// third level's reading (contact).
 fn component_surfaces_cross(
     topo: &Topology,
     faces: [&[FaceId]; 2],
@@ -1150,14 +1548,14 @@ fn outer_components_internal_wall(
     // Interior samples of `face`: centroids of its own mesh triangles.
     let samples = |fid: FaceId, bbox: &remus_math::aabb::Aabb3| -> Option<Vec<Point3>> {
         let deflection = ((bbox.max - bbox.min).length() / 200.0).max(1e-4);
-        let mesh = crate::tessellate::tessellate_with_uvs(topo, fid, deflection).ok()?;
-        let tris: Vec<_> = mesh.mesh.indices.chunks_exact(3).collect();
+        let mesh = crate::tessellate::tessellate_within_trim(topo, fid, deflection).ok()?;
+        let tris: Vec<_> = mesh.indices.chunks_exact(3).collect();
         let stride = tris.len().div_ceil(MAX_SAMPLES_PER_FACE).max(1);
         Some(
             tris.iter()
                 .step_by(stride)
                 .map(|t| {
-                    let [a, b, c] = [0, 1, 2].map(|k| mesh.mesh.positions[t[k] as usize]);
+                    let [a, b, c] = [0, 1, 2].map(|k| mesh.positions[t[k] as usize]);
                     Point3::new(
                         (a.x() + b.x() + c.x()) / 3.0,
                         (a.y() + b.y() + c.y()) / 3.0,
@@ -1667,6 +2065,8 @@ fn native_pcurve_use_issues(
 ///     certificates satisfy the existing parameter/range tolerance
 /// 14. **Loop containment**: a planar face's inner loops lie inside its outer
 ///     loop and do not cross each other (certified; touching loops pass)
+/// 15. **Cavity placement**: a cavity vertex proven outside the bounds of
+///     the outer shell is an error. This check alone cannot prove containment.
 ///
 /// # Errors
 ///
@@ -1908,54 +2308,13 @@ fn validate_solid_observed(
         observe,
     )?);
 
-    // Only faces on a planar surface bounded entirely by straight edges
-    // require ≥3 unique vertices. Faces with curved edges (Circle,
-    // Ellipse, NURBS) or non-planar surfaces (Cylinder, Sphere, Torus,
-    // etc.) can validly have fewer vertices because the surface/edge
-    // geometry defines the boundary shape.
     let faces = explorer::solid_faces(topo, solid)?;
-    for fid in &faces {
-        let face_data = topo.face(*fid)?;
-        let is_planar = matches!(
-            face_data.surface(),
-            remus_topology::face::FaceSurface::Plane { .. }
-        );
-
-        if is_planar && face_all_edges_straight(topo, face_data)? {
-            let face_verts = explorer::face_vertices(topo, *fid)?;
-            if face_verts.len() < 3 {
-                issues.push(ValidationIssue {
-                    severity: Severity::Error,
-                    description: format!(
-                        "face {} has only {} vertices (need at least 3)",
-                        fid.index(),
-                        face_verts.len()
-                    ),
-                });
-            }
-        }
-    }
-
     let scaled_tol = Tolerance {
         linear: tol.linear * scale,
         angular: tol.angular * scale,
         relative: tol.relative * scale,
     };
-    for fid in &faces {
-        let face = topo.face(*fid)?;
-        if let remus_topology::face::FaceSurface::Plane { normal, .. } = face.surface() {
-            let len = normal.length();
-            if !scaled_tol.approx_eq(len, 1.0) {
-                issues.push(ValidationIssue {
-                    severity: Severity::Warning,
-                    description: format!(
-                        "face {} has non-unit normal (length = {len})",
-                        fid.index()
-                    ),
-                });
-            }
-        }
-    }
+    check_planar_faces(topo, &faces, scaled_tol, Severity::Error, &mut issues)?;
 
     for fid in &faces {
         let face = topo.face(*fid)?;
@@ -1991,102 +2350,15 @@ fn validate_solid_observed(
         }
     }
 
-    // Only meaningful for faces bounded entirely by straight edges.
-    // The polygon area formula uses vertex positions, which is
-    // meaningless when edges are curved (e.g. a cylinder cap has
-    // 1 vertex → zero polygon area despite being a valid disc).
-    let area_tol_sq = scaled_tol.linear * scaled_tol.linear;
-    for fid in &faces {
-        let face = topo.face(*fid)?;
-
-        // Skip non-planar faces and faces with curved edges — the polygon
-        // area formula is only meaningful for planar faces with straight edges.
-        if !matches!(
-            face.surface(),
-            remus_topology::face::FaceSurface::Plane { .. }
-        ) {
-            continue;
-        }
-        if !face_all_edges_straight(topo, face)? {
-            continue;
-        }
-
-        let wire = topo.wire(face.outer_wire())?;
-
-        let mut positions = Vec::new();
-        for oe in wire.edges() {
-            let edge = topo.edge(oe.edge())?;
-            let vid = oe.oriented_start(edge);
-            positions.push(topo.vertex(vid)?.point());
-        }
-
-        if positions.len() >= 3 {
-            let area = polygon_area_3d(&positions);
-            if area < area_tol_sq {
-                issues.push(ValidationIssue {
-                    severity: Severity::Warning,
-                    description: format!(
-                        "face {} has near-zero area ({area:.2e} < {area_tol_sq:.2e})",
-                        fid.index()
-                    ),
-                });
-            }
-        }
-    }
-
-    // Skip intentionally closed edges (like circles) when checking for
-    // coincident start/end vertices.
-    let all_edges = explorer::solid_edges(topo, solid)?;
-    for eid in &all_edges {
-        let edge = topo.edge(*eid)?;
-        if !edge.is_closed() {
-            let p_start = topo.vertex(edge.start())?.point();
-            let p_end = topo.vertex(edge.end())?.point();
-            let dx = p_start.x() - p_end.x();
-            let dy = p_start.y() - p_end.y();
-            let dz = p_start.z() - p_end.z();
-            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-            // Honour a tolerance the edge declares for itself (the way the
-            // classifier and pave filler do): an edge minted from sampled or
-            // marched curves legitimately carries a tolerance above the
-            // global floor, and a gap inside that declared band is honest
-            // noise, not degeneracy. The vertex-inherited fallback is not
-            // consulted: coincident endpoints on default-tolerance vertices
-            // must keep flagging.
-            let covered = edge.tolerance().is_some_and(|t| dist <= t);
-            if dist < tol.linear && !covered {
-                issues.push(ValidationIssue {
-                    severity: Severity::Error,
-                    description: format!(
-                        "edge {} has near-zero length ({dist:.2e} < {:.2e})",
-                        eid.index(),
-                        tol.linear
-                    ),
-                });
-            }
-        }
-    }
-
-    for fid in &faces {
-        let face = topo.face(*fid)?;
-        let wire_ids: Vec<_> = std::iter::once(face.outer_wire())
-            .chain(face.inner_wires().iter().copied())
-            .collect();
-
-        for wire_id in wire_ids {
-            let wire = topo.wire(wire_id)?;
-            if wire.edges().is_empty() {
-                issues.push(ValidationIssue {
-                    severity: Severity::Error,
-                    description: format!(
-                        "wire {} on face {} has no edges",
-                        wire_id.index(),
-                        fid.index()
-                    ),
-                });
-            }
-        }
-    }
+    let all_edges = check_face_areas_and_edges(
+        topo,
+        solid,
+        &faces,
+        tol,
+        scaled_tol,
+        Severity::Error,
+        &mut issues,
+    )?;
 
     // Loop containment: a planar face whose outer loop crosses an inner loop
     // (a blend contact line run past a boss's foot) or whose inner loops cross
@@ -2156,47 +2428,26 @@ fn validate_solid_observed(
         }
     }
 
-    {
-        let mut face_counts = std::collections::HashMap::new();
-        for fid in &faces {
-            *face_counts.entry(fid.index()).or_insert(0usize) += 1;
-        }
-        for (&idx, &count) in &face_counts {
-            if count > 1 {
-                issues.push(ValidationIssue {
-                    severity: Severity::Error,
-                    description: format!("face {idx} appears {count} times in shell (redundant)"),
-                });
-            }
-        }
-    }
+    check_face_and_vertex_references(topo, solid, &faces, &all_edges, &mut issues)?;
 
-    let vertex_set: std::collections::HashSet<usize> = {
-        let verts = explorer::solid_vertices(topo, solid)?;
-        verts.iter().map(|v| v.index()).collect()
-    };
-    for eid in &all_edges {
-        let edge = topo.edge(*eid)?;
-        if !vertex_set.contains(&edge.start().index()) {
-            issues.push(ValidationIssue {
-                severity: Severity::Error,
-                description: format!(
-                    "edge {} start vertex {} not found in solid",
-                    eid.index(),
-                    edge.start().index()
-                ),
-            });
-        }
-        if !vertex_set.contains(&edge.end().index()) {
-            issues.push(ValidationIssue {
-                severity: Severity::Error,
-                description: format!(
-                    "edge {} end vertex {} not found in solid",
-                    eid.index(),
-                    edge.end().index()
-                ),
-            });
-        }
+    // Cavity placement: a cavity shell must lie in the region the outer shell
+    // encloses. One proven to reach outside it (a `BREP_WITH_VOIDS` void beside
+    // its box) passes every check above, each shell being sound alone.
+    for outside in cavity_placement::cavities_outside(topo, solid, scaled_tol.linear)? {
+        let p = outside.point;
+        issues.push(ValidationIssue {
+            severity: Severity::Error,
+            description: format!(
+                "cavity shell {} lies outside the outer shell: its point ({}, {}, {}) is {} \
+                 outside the outer shell's certain bounding box (margin {})",
+                outside.shell.index(),
+                p.x(),
+                p.y(),
+                p.z(),
+                outside.gap,
+                outside.margin
+            ),
+        });
     }
 
     // Orientation consistency: adjacent faces must traverse a shared edge in
@@ -2301,49 +2552,12 @@ pub fn validate_solid_relaxed_with_options(
     let scale = options.tolerance_scale.clamp(0.1, 1000.0);
 
     let faces = explorer::solid_faces(topo, solid)?;
-
-    for fid in &faces {
-        let face_data = topo.face(*fid)?;
-        let is_planar = matches!(
-            face_data.surface(),
-            remus_topology::face::FaceSurface::Plane { .. }
-        );
-
-        if is_planar && face_all_edges_straight(topo, face_data)? {
-            let face_verts = explorer::face_vertices(topo, *fid)?;
-            if face_verts.len() < 3 {
-                issues.push(ValidationIssue {
-                    severity: Severity::Warning,
-                    description: format!(
-                        "face {} has only {} vertices (need at least 3)",
-                        fid.index(),
-                        face_verts.len()
-                    ),
-                });
-            }
-        }
-    }
-
     let scaled_tol = Tolerance {
         linear: tol.linear * scale,
         angular: tol.angular * scale,
         relative: tol.relative * scale,
     };
-    for fid in &faces {
-        let face = topo.face(*fid)?;
-        if let remus_topology::face::FaceSurface::Plane { normal, .. } = face.surface() {
-            let len = normal.length();
-            if !scaled_tol.approx_eq(len, 1.0) {
-                issues.push(ValidationIssue {
-                    severity: Severity::Warning,
-                    description: format!(
-                        "face {} has non-unit normal (length = {len})",
-                        fid.index()
-                    ),
-                });
-            }
-        }
-    }
+    check_planar_faces(topo, &faces, scaled_tol, Severity::Warning, &mut issues)?;
 
     // Wire closure — demoted to Warning for relaxed validation.
     // Boolean assembly can produce faces with technically-open wires
@@ -2374,10 +2588,95 @@ pub fn validate_solid_relaxed_with_options(
         }
     }
 
+    let all_edges = check_face_areas_and_edges(
+        topo,
+        solid,
+        &faces,
+        tol,
+        scaled_tol,
+        Severity::Warning,
+        &mut issues,
+    )?;
+
+    check_face_and_vertex_references(topo, solid, &faces, &all_edges, &mut issues)?;
+
+    Ok(ValidationReport { issues })
+}
+
+// Both validation modes run these passes in the same order. Keep wire
+// closure and the strict shell checks at the call sites between passes.
+fn check_planar_faces(
+    topo: &Topology,
+    faces: &[FaceId],
+    scaled_tol: Tolerance,
+    vertex_severity: Severity,
+    issues: &mut Vec<ValidationIssue>,
+) -> Result<(), TopologyError> {
+    // Only faces on a planar surface bounded entirely by straight edges
+    // require ≥3 unique vertices. Faces with curved edges (Circle,
+    // Ellipse, NURBS) or non-planar surfaces (Cylinder, Sphere, Torus,
+    // etc.) can validly have fewer vertices because the surface/edge
+    // geometry defines the boundary shape.
+    for fid in faces {
+        let face_data = topo.face(*fid)?;
+        let is_planar = matches!(
+            face_data.surface(),
+            remus_topology::face::FaceSurface::Plane { .. }
+        );
+
+        if is_planar && face_all_edges_straight(topo, face_data)? {
+            let face_verts = explorer::face_vertices(topo, *fid)?;
+            if face_verts.len() < 3 {
+                issues.push(ValidationIssue {
+                    severity: vertex_severity,
+                    description: format!(
+                        "face {} has only {} vertices (need at least 3)",
+                        fid.index(),
+                        face_verts.len()
+                    ),
+                });
+            }
+        }
+    }
+
+    for fid in faces {
+        let face = topo.face(*fid)?;
+        if let remus_topology::face::FaceSurface::Plane { normal, .. } = face.surface() {
+            let len = normal.length();
+            if !scaled_tol.approx_eq(len, 1.0) {
+                issues.push(ValidationIssue {
+                    severity: Severity::Warning,
+                    description: format!(
+                        "face {} has non-unit normal (length = {len})",
+                        fid.index()
+                    ),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn check_face_areas_and_edges(
+    topo: &Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+    tol: Tolerance,
+    scaled_tol: Tolerance,
+    length_severity: Severity,
+    issues: &mut Vec<ValidationIssue>,
+) -> Result<Vec<remus_topology::EdgeId>, TopologyError> {
+    // Only meaningful for faces bounded entirely by straight edges.
+    // The polygon area formula uses vertex positions, which is
+    // meaningless when edges are curved (e.g. a cylinder cap has
+    // 1 vertex → zero polygon area despite being a valid disc).
     let area_tol_sq = scaled_tol.linear * scaled_tol.linear;
-    for fid in &faces {
+    for fid in faces {
         let face = topo.face(*fid)?;
 
+        // Skip non-planar faces and faces with curved edges — the polygon
+        // area formula is only meaningful for planar faces with straight edges.
         if !matches!(
             face.surface(),
             remus_topology::face::FaceSurface::Plane { .. }
@@ -2389,6 +2688,7 @@ pub fn validate_solid_relaxed_with_options(
         }
 
         let wire = topo.wire(face.outer_wire())?;
+
         let mut positions = Vec::new();
         for oe in wire.edges() {
             let edge = topo.edge(oe.edge())?;
@@ -2410,10 +2710,8 @@ pub fn validate_solid_relaxed_with_options(
         }
     }
 
-    // Zero-length edges — demoted to Warning in relaxed validation.
-    // Boolean edge splitting can create tiny edges below tolerance.
-    // An edge whose declared tolerance covers the endpoint gap is accepted,
-    // matching the strict path above.
+    // Skip intentionally closed edges (like circles) when checking for
+    // coincident start/end vertices.
     let all_edges = explorer::solid_edges(topo, solid)?;
     for eid in &all_edges {
         let edge = topo.edge(*eid)?;
@@ -2424,10 +2722,17 @@ pub fn validate_solid_relaxed_with_options(
             let dy = p_start.y() - p_end.y();
             let dz = p_start.z() - p_end.z();
             let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            // Honour a tolerance the edge declares for itself (the way the
+            // classifier and pave filler do): an edge minted from sampled or
+            // marched curves legitimately carries a tolerance above the
+            // global floor, and a gap inside that declared band is honest
+            // noise, not degeneracy. The vertex-inherited fallback is not
+            // consulted: coincident endpoints on default-tolerance vertices
+            // must keep flagging.
             let covered = edge.tolerance().is_some_and(|t| dist <= t);
             if dist < tol.linear && !covered {
                 issues.push(ValidationIssue {
-                    severity: Severity::Warning,
+                    severity: length_severity,
                     description: format!(
                         "edge {} has near-zero length ({dist:.2e} < {:.2e})",
                         eid.index(),
@@ -2438,7 +2743,7 @@ pub fn validate_solid_relaxed_with_options(
         }
     }
 
-    for fid in &faces {
+    for fid in faces {
         let face = topo.face(*fid)?;
         let wire_ids: Vec<_> = std::iter::once(face.outer_wire())
             .chain(face.inner_wires().iter().copied())
@@ -2459,9 +2764,19 @@ pub fn validate_solid_relaxed_with_options(
         }
     }
 
+    Ok(all_edges)
+}
+
+fn check_face_and_vertex_references(
+    topo: &Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+    all_edges: &[remus_topology::EdgeId],
+    issues: &mut Vec<ValidationIssue>,
+) -> Result<(), TopologyError> {
     {
         let mut face_counts = std::collections::HashMap::new();
-        for fid in &faces {
+        for fid in faces {
             *face_counts.entry(fid.index()).or_insert(0usize) += 1;
         }
         for (&idx, &count) in &face_counts {
@@ -2478,7 +2793,7 @@ pub fn validate_solid_relaxed_with_options(
         let verts = explorer::solid_vertices(topo, solid)?;
         verts.iter().map(|v| v.index()).collect()
     };
-    for eid in &all_edges {
+    for eid in all_edges {
         let edge = topo.edge(*eid)?;
         if !vertex_set.contains(&edge.start().index()) {
             issues.push(ValidationIssue {
@@ -2502,7 +2817,7 @@ pub fn validate_solid_relaxed_with_options(
         }
     }
 
-    Ok(ValidationReport { issues })
+    Ok(())
 }
 
 /// Compute the area of a 3D polygon using the cross-product method.
@@ -2572,9 +2887,9 @@ pub(crate) fn component_encloses_any_point(
     let mut crossings = vec![0usize; points.len()];
     let mut any_triangle = false;
     for &fid in faces {
-        let mesh = crate::tessellate::tessellate_with_uvs(topo, fid, deflection).ok()?;
-        let pos = &mesh.mesh.positions;
-        for tri in mesh.mesh.indices.chunks_exact(3) {
+        let mesh = crate::tessellate::tessellate_within_trim(topo, fid, deflection).ok()?;
+        let pos = &mesh.positions;
+        for tri in mesh.indices.chunks_exact(3) {
             let (a, b, c) = (
                 pos[tri[0] as usize],
                 pos[tri[1] as usize],
@@ -2619,9 +2934,9 @@ fn component_encloses_any_point_in_mesh_box(
         .ok()?;
     let mut triangles = Vec::new();
     for &fid in faces {
-        let mesh = crate::tessellate::tessellate_with_uvs(topo, fid, deflection).ok()?;
-        let pos = &mesh.mesh.positions;
-        for tri in mesh.mesh.indices.chunks_exact(3) {
+        let mesh = crate::tessellate::tessellate_within_trim(topo, fid, deflection).ok()?;
+        let pos = &mesh.positions;
+        for tri in mesh.indices.chunks_exact(3) {
             triangles.push([
                 pos[tri[0] as usize],
                 pos[tri[1] as usize],
@@ -2653,6 +2968,27 @@ fn component_encloses_any_point_in_mesh_box(
     Some(crossings.into_iter().any(|count| count % 2 == 1))
 }
 
+/// The arena indices of every vertex on `faces`' wires, sorted and unique.
+fn component_vertex_indices(
+    topo: &Topology,
+    faces: &[FaceId],
+) -> Result<Vec<usize>, crate::OperationsError> {
+    let mut indices = Vec::new();
+    for &fid in faces {
+        let face = topo.face(fid)?;
+        for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+            for oe in topo.wire(wid)?.edges() {
+                let edge = topo.edge(oe.edge())?;
+                indices.push(edge.start().index());
+                indices.push(edge.end().index());
+            }
+        }
+    }
+    indices.compact_sort_unstable();
+    indices.dedup();
+    Ok(indices)
+}
+
 /// Any vertex position on `faces`, for use as a probe point.
 pub(crate) fn any_vertex_of(topo: &Topology, faces: &[FaceId]) -> Option<Point3> {
     for &fid in faces {
@@ -2667,6 +3003,10 @@ pub(crate) fn any_vertex_of(topo: &Topology, faces: &[FaceId]) -> Option<Point3>
     }
     None
 }
+
+mod betti_pair;
+mod cavity_placement;
+pub(crate) mod island;
 
 #[cfg(test)]
 mod tests;

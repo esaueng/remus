@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use remus_math::compact_sort::CompactSort;
 use remus_math::curves::Circle3D;
 use remus_math::det_hash::DetHashMap;
+use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::surfaces::ConicalSurface;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
@@ -23,9 +24,9 @@ use remus_topology::wire::{OrientedEdge, Wire};
 use crate::analytic;
 use crate::body_edit::EditScope;
 use crate::builder_utils::{
-    RimRun, add_certified_curve_edge, add_contact_circle, face_axial_range, project_onto_axis,
-    radial_distance, rebuild_rim_wall, refuse_non_line_rim_run_neighbors, rim_wire,
-    wall_band_obstruction, wire_radial_extremum,
+    RimRun, add_certified_curve_edge, add_contact_circle, crossed_cap_loop, face_axial_range,
+    project_onto_axis, radial_distance, rebuild_rim_wall, refuse_non_line_rim_run_neighbors,
+    rim_wire, wall_band_obstruction, wire_radial_extremum,
 };
 use crate::spine::Spine;
 use crate::stripe::{Stripe, StripeResult};
@@ -470,6 +471,7 @@ impl<'a> ChamferBuilder<'a> {
             let mut info =
                 crate::builder_utils::create_chamfer_face_with_contacts(topo, &sr.stripe, c1, c2)?;
             crate::chamfer_spline_rim::orient_surface(topo, info.face, &sr.stripe)?;
+            orient_conical_band(topo, info.face, &sr.stripe)?;
             let neighbor = face_replacements
                 .get(&sr.stripe.face1)
                 .copied()
@@ -928,8 +930,9 @@ fn closed_rim_info(
 
     // At a bore mouth the chamfer must widen the hole. If the contact came out
     // the other way the configuration is not the one this rebuild models, so
-    // leave it alone rather than build something plausible-looking.
-    if matches!(cap_rim_wire, CapRimWire::Inner(_)) && plate_radius <= wall_radius {
+    // leave it alone rather than build something plausible-looking. The hole is
+    // the rim itself: a wall that flares may be wider still at its contact.
+    if matches!(cap_rim_wire, CapRimWire::Inner(_)) && plate_radius <= run.circle.radius() {
         return Ok(None);
     }
 
@@ -973,10 +976,11 @@ fn closed_rim_info(
             }
             if widening {
                 // The cause is the setback: the same rim chamfers fine below
-                // the clearance, so report the achievable distance.
+                // the clearance, so report the achievable distance, which is
+                // measured from the rim: a flaring wall is wider at its contact.
                 return Err(BlendError::RadiusTooLarge {
                     edge: rim_edge,
-                    max_radius: (clearance - wall_radius).max(0.0),
+                    max_radius: (clearance - run.circle.radius()).max(0.0),
                 });
             }
             // The shrinking direction keeps its established behaviour: defer to
@@ -1255,6 +1259,40 @@ fn assemble_closed_rim(
             face: rim.wall_face,
         });
     }
+    // The same for the cap's loops: the contact has to clear them as the rims
+    // assembled so far have left them. Not `RadiusTooLarge`, which would end
+    // the chamfer here: a cutter further on can merge two bands that cross.
+    let current_cap = face_replacements
+        .get(&rim.plane_face)
+        .copied()
+        .unwrap_or(rim.plane_face);
+    let rim_wire_id = {
+        let cap = topo.face(current_cap)?;
+        match rim.cap_rim_wire {
+            CapRimWire::Outer => cap.outer_wire(),
+            CapRimWire::Inner(i) => {
+                *cap.inner_wires()
+                    .get(i)
+                    .ok_or(BlendError::TrimmingFailure {
+                        face: rim.plane_face,
+                    })?
+            }
+        }
+    };
+    if crossed_cap_loop(
+        topo,
+        current_cap,
+        rim_wire_id,
+        (rim.plate_circle.center(), rim.plate_circle.normal()),
+        rim.plate_circle.radius(),
+        matches!(rim.cap_rim_wire, CapRimWire::Inner(_)),
+    )?
+    .is_some()
+    {
+        return Err(BlendError::TrimmingFailure {
+            face: rim.plane_face,
+        });
+    }
     {
         let wall = topo.face(current_wall)?;
         for wire in std::iter::once(wall.outer_wire()).chain(wall.inner_wires().iter().copied()) {
@@ -1320,22 +1358,9 @@ fn assemble_closed_rim(
     // opening the shell. A prior stripe may already have replaced this cap; a
     // rebuild preserves wire count and order, so the recorded index still names
     // the right wire.
-    let cap_orig = topo.face(
-        face_replacements
-            .get(&rim.plane_face)
-            .copied()
-            .unwrap_or(rim.plane_face),
-    )?;
+    let cap_orig = topo.face(current_cap)?;
     let cap_outer_wire_id = cap_orig.outer_wire();
     let cap_inner_wire_ids = cap_orig.inner_wires().to_vec();
-    let rim_wire_id = match rim.cap_rim_wire {
-        CapRimWire::Outer => cap_outer_wire_id,
-        CapRimWire::Inner(i) => *cap_inner_wire_ids
-            .get(i)
-            .ok_or(BlendError::TrimmingFailure {
-                face: rim.plane_face,
-            })?,
-    };
     // The sense the cap runs round the rim, against the rim circle the
     // contacts were built on: for a single closed edge, its use flag.
     let cap_forward = rim
@@ -1470,21 +1495,63 @@ fn orient_planar_band(topo: &mut Topology, band: FaceId) -> Result<(), BlendErro
     Ok(())
 }
 
+/// Flag an open strip's cone band `reversed` where its geometric normal points
+/// into the solid.
+///
+/// A cone's own normal always points away from its axis, which is out of the
+/// body on a post's rim and into it at the mouth of a hole. The strip's loop
+/// is turned to match its neighbours whichever way the flag stands, so a wrong
+/// one still passes for a consistent shell. As in the closed rims, a bevel
+/// faces between the two faces it replaces: its normal agrees with the sum of
+/// theirs at the contacts.
+///
+/// # Errors
+///
+/// Returns [`BlendError`] if a topology lookup fails or a normal cannot be
+/// read at a contact.
+fn orient_conical_band(
+    topo: &mut Topology,
+    band: FaceId,
+    stripe: &Stripe,
+) -> Result<(), BlendError> {
+    if !matches!(topo.face(band)?.surface(), FaceSurface::Cone(_)) {
+        return Ok(());
+    }
+    let middle = |contact: &NurbsCurve| {
+        let (t0, t1) = contact.domain();
+        contact.evaluate(t0.midpoint(t1))
+    };
+    let normal_at = |face: FaceId, point: Point3| -> Result<Vec3, BlendError> {
+        let surface = topo.face(face)?.surface();
+        if let FaceSurface::Plane { normal, .. } = surface {
+            return Ok(*normal);
+        }
+        let (u, v) = surface
+            .project_point(point)
+            .ok_or(BlendError::TrimmingFailure { face })?;
+        Ok(surface.normal(u, v))
+    };
+    let at = [middle(&stripe.contact1), middle(&stripe.contact2)];
+    let mut outward_sum = Vec3::new(0.0, 0.0, 0.0);
+    for (support, point) in [stripe.face1, stripe.face2].into_iter().zip(at) {
+        let normal = normal_at(support, point)?;
+        outward_sum += if topo.face(support)?.is_reversed() {
+            -normal
+        } else {
+            normal
+        };
+    }
+    let reversed = normal_at(band, at[0] + (at[1] - at[0]) * 0.5)?.dot(outward_sum) < 0.0;
+    topo.face_mut(band)?.set_reversed(reversed);
+    Ok(())
+}
+
 /// Decide whether a rim-chamfer cone band must carry `reversed` so its outward
 /// normal points away from the solid.
 ///
-/// Mirrors `torus_band_needs_reversal` in `fillet_builder`: the band's outward
-/// axial direction is the one pointing from the wall contact back toward the
-/// plate, and the band is reversed when the surface's geometric normal at the
-/// mid-generator point opposes it. That rule is tied to how the plate–cylinder
-/// and frustum-cap arms orient their cones, so it stays theirs.
-///
-/// A cone wall whose rim is a hole in the plate (a countersink's entry, a
-/// frustum boss's foot) comes from the plate-past-the-rim construction, and a
-/// concave one fills its corner, which that axial rule gets backwards. There
-/// the band's outward normal is read directly: a bevel faces between the two
-/// faces it replaces, so its normal agrees with the sum of theirs at the
-/// contacts, convex or concave.
+/// A bevel faces between the two faces it replaces, so its normal agrees with
+/// the sum of theirs at the contacts, whether it cuts a corner off or fills one
+/// in, and whichever way the band's own cone happens to open.
 ///
 /// # Errors
 ///
@@ -1511,13 +1578,6 @@ fn cone_band_needs_reversal(
     let n = ParametricSurface::normal(cone, u, v);
 
     let wall = topo.face(rim.wall_face)?;
-    let past_rim = matches!(rim.cap_rim_wire, CapRimWire::Inner(_))
-        && matches!(wall.surface(), FaceSurface::Cone(_));
-    if !past_rim {
-        let axis = cone.axis();
-        let to_plate = rim.plate_circle.center() - rim.wall_circle.center();
-        return Ok(n.dot(axis * axis.dot(to_plate)) < 0.0);
-    }
     let plate = topo.face(rim.plane_face)?;
     // A plane's normal ignores `(u, v)`.
     let mut outward_sum = plate.surface().normal(0.0, 0.0);

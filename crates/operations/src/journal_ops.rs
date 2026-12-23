@@ -22,6 +22,7 @@
 //! A faces-only entry claims nothing about edges and vertices — absent
 //! claims are gaps, never implicit preservation.
 
+use crate::boundary_evolution::CollectEntityKeys;
 use crate::boundary_evolution::CollectEntityMap;
 use remus_algo::bop::BooleanOp;
 use remus_algo::gfa::{self, EdgeEvent, EntityEvolution, VertexEvent};
@@ -114,20 +115,24 @@ pub fn boolean_journaled(
     // thin cap-lens retry starts from the state the first run found.
     crate::boolean::with_thin_cap_lens_retry(topo, |topo| {
         remus_topology::transaction::run_transacted(topo, |topo| {
-            crate::boolean::refuse_uncertified_carrier_relation(topo, solid_a, solid_b)?;
+            let gate_op = match op {
+                BooleanOp::Fuse => crate::boolean::BooleanOp::Fuse,
+                BooleanOp::Cut => crate::boolean::BooleanOp::Cut,
+                BooleanOp::Intersect => crate::boolean::BooleanOp::Intersect,
+            };
+            crate::boolean::check_history_operands(topo, gate_op, solid_a, solid_b)?;
             // Pre-operation scope: both operands' entities, so an operand
             // entity the boolean consumed without a record (the GFA does not
             // record face deletions) severs instead of resolving to a retired
             // handle.
             let pending = begin_scoped(topo, boolean_kind(op), &[solid_a, solid_b])?;
             let drops = gfa::SectionDropScope::enter();
-            let (solid, evolution) =
-                gfa::boolean_with_entity_evolution(topo, op, solid_a, solid_b)?;
-            let gate_op = match op {
-                BooleanOp::Fuse => crate::boolean::BooleanOp::Fuse,
-                BooleanOp::Cut => crate::boolean::BooleanOp::Cut,
-                BooleanOp::Intersect => crate::boolean::BooleanOp::Intersect,
-            };
+            let (solid, evolution) = gfa::boolean_with_entity_evolution(topo, op, solid_a, solid_b)
+                .map_err(|error| {
+                    crate::boolean::empty_proof::empty_or_error(
+                        topo, gate_op, solid_a, solid_b, error, &drops,
+                    )
+                })?;
             crate::boolean::require_exact_boolean_result(
                 topo, gate_op, solid_a, solid_b, solid, &drops,
             )?;
@@ -472,51 +477,62 @@ pub fn linear_pattern_journaled(
         let (compound, history) = crate::pattern::linear_pattern_with_entity_history(
             topo, solid, direction, spacing, count,
         )?;
-        let members = topo.compound(compound)?.solids().to_vec();
-        // Original-instance boundaries: modified-into-themselves, mirroring
-        // the face map. Copies: generated from their copy-time source.
-        let mut boundary_pairs =
-            Vec::with_capacity(history.source_edges.len() + history.source_vertices.len());
-        for &src in &history.source_edges {
-            let key = EntityKey::edge(src);
-            boundary_pairs.push((key, key));
-        }
-        for &src in &history.source_vertices {
-            let key = EntityKey::vertex(src);
-            boundary_pairs.push((key, key));
-        }
-        let mut additional =
-            Vec::with_capacity(history.edge_copies.len() + history.vertex_copies.len());
-        for &(src, dst) in &history.edge_copies {
-            additional.push((
-                EntityKey::edge(dst),
-                EventDraft::Generated {
-                    sources: vec![EntityKey::edge(src)],
-                },
-            ));
-        }
-        for &(src, dst) in &history.vertex_copies {
-            additional.push((
-                EntityKey::vertex(dst),
-                EventDraft::Generated {
-                    sources: vec![EntityKey::vertex(src)],
-                },
-            ));
-        }
-        additional.compact_sort_unstable_by_key(|(subject, _)| *subject);
-        let op = record_entity_evolution_with_outputs(
-            topo,
-            pending,
-            &history.map,
-            &members,
-            &boundary_pairs,
-            &additional,
-        )?;
-        Ok(JournaledPattern {
-            compound,
-            op,
-            map: history.map,
-        })
+        finish_pattern(topo, pending, compound, history)
+    })
+}
+
+// Keep this inside the originating transaction so geometry and all
+// correspondence drafts are committed or rolled back as a unit.
+fn finish_pattern(
+    topo: &mut Topology,
+    pending: PendingOp,
+    compound: remus_topology::CompoundId,
+    history: crate::pattern::PatternEntityHistory,
+) -> Result<JournaledPattern, OperationsError> {
+    let members = topo.compound(compound)?.solids().to_vec();
+    // Original-instance boundaries: modified-into-themselves, mirroring
+    // the face map. Copies: generated from their copy-time source.
+    let mut boundary_pairs =
+        Vec::with_capacity(history.source_edges.len() + history.source_vertices.len());
+    for &src in &history.source_edges {
+        let key = EntityKey::edge(src);
+        boundary_pairs.push((key, key));
+    }
+    for &src in &history.source_vertices {
+        let key = EntityKey::vertex(src);
+        boundary_pairs.push((key, key));
+    }
+    let mut additional =
+        Vec::with_capacity(history.edge_copies.len() + history.vertex_copies.len());
+    for &(src, dst) in &history.edge_copies {
+        additional.push((
+            EntityKey::edge(dst),
+            EventDraft::Generated {
+                sources: vec![EntityKey::edge(src)],
+            },
+        ));
+    }
+    for &(src, dst) in &history.vertex_copies {
+        additional.push((
+            EntityKey::vertex(dst),
+            EventDraft::Generated {
+                sources: vec![EntityKey::vertex(src)],
+            },
+        ));
+    }
+    additional.compact_sort_unstable_by_key(|(subject, _)| *subject);
+    let op = record_entity_evolution_with_outputs(
+        topo,
+        pending,
+        &history.map,
+        &members,
+        &boundary_pairs,
+        &additional,
+    )?;
+    Ok(JournaledPattern {
+        compound,
+        op,
+        map: history.map,
     })
 }
 
@@ -556,51 +572,7 @@ pub fn circular_pattern_journaled(
             axis_direction,
             count,
         )?;
-        let members = topo.compound(compound)?.solids().to_vec();
-        // Original-instance boundaries: modified-into-themselves, mirroring
-        // the face map. Copies: generated from their copy-time source.
-        let mut boundary_pairs =
-            Vec::with_capacity(history.source_edges.len() + history.source_vertices.len());
-        for &src in &history.source_edges {
-            let key = EntityKey::edge(src);
-            boundary_pairs.push((key, key));
-        }
-        for &src in &history.source_vertices {
-            let key = EntityKey::vertex(src);
-            boundary_pairs.push((key, key));
-        }
-        let mut additional =
-            Vec::with_capacity(history.edge_copies.len() + history.vertex_copies.len());
-        for &(src, dst) in &history.edge_copies {
-            additional.push((
-                EntityKey::edge(dst),
-                EventDraft::Generated {
-                    sources: vec![EntityKey::edge(src)],
-                },
-            ));
-        }
-        for &(src, dst) in &history.vertex_copies {
-            additional.push((
-                EntityKey::vertex(dst),
-                EventDraft::Generated {
-                    sources: vec![EntityKey::vertex(src)],
-                },
-            ));
-        }
-        additional.compact_sort_unstable_by_key(|(subject, _)| *subject);
-        let op = record_entity_evolution_with_outputs(
-            topo,
-            pending,
-            &history.map,
-            &members,
-            &boundary_pairs,
-            &additional,
-        )?;
-        Ok(JournaledPattern {
-            compound,
-            op,
-            map: history.map,
-        })
+        finish_pattern(topo, pending, compound, history)
     })
 }
 
@@ -644,51 +616,7 @@ pub fn grid_pattern_journaled(
         let (compound, history) = crate::pattern::grid_pattern_with_entity_history(
             topo, solid, dir_x, dir_y, spacing_x, spacing_y, count_x, count_y,
         )?;
-        let members = topo.compound(compound)?.solids().to_vec();
-        // Original-instance boundaries: modified-into-themselves, mirroring
-        // the face map. Copies: generated from their copy-time source.
-        let mut boundary_pairs =
-            Vec::with_capacity(history.source_edges.len() + history.source_vertices.len());
-        for &src in &history.source_edges {
-            let key = EntityKey::edge(src);
-            boundary_pairs.push((key, key));
-        }
-        for &src in &history.source_vertices {
-            let key = EntityKey::vertex(src);
-            boundary_pairs.push((key, key));
-        }
-        let mut additional =
-            Vec::with_capacity(history.edge_copies.len() + history.vertex_copies.len());
-        for &(src, dst) in &history.edge_copies {
-            additional.push((
-                EntityKey::edge(dst),
-                EventDraft::Generated {
-                    sources: vec![EntityKey::edge(src)],
-                },
-            ));
-        }
-        for &(src, dst) in &history.vertex_copies {
-            additional.push((
-                EntityKey::vertex(dst),
-                EventDraft::Generated {
-                    sources: vec![EntityKey::vertex(src)],
-                },
-            ));
-        }
-        additional.compact_sort_unstable_by_key(|(subject, _)| *subject);
-        let op = record_entity_evolution_with_outputs(
-            topo,
-            pending,
-            &history.map,
-            &members,
-            &boundary_pairs,
-            &additional,
-        )?;
-        Ok(JournaledPattern {
-            compound,
-            op,
-            map: history.map,
-        })
+        finish_pattern(topo, pending, compound, history)
     })
 }
 
@@ -1667,17 +1595,7 @@ pub fn draft_journaled(
             neutral_point,
             angle_radians,
         )?;
-        let face_map = map
-            .modified
-            .iter()
-            .map(|(&source, outputs)| {
-                let [output] = outputs.as_slice() else {
-                    return None;
-                };
-                topo.face_id_from_index(*output)
-                    .map(|target| (source, target))
-            })
-            .collect::<Option<std::collections::BTreeMap<_, _>>>();
+        let face_map = crate::boundary_evolution::modified_face_map(topo, &map);
         let pairs = match face_map {
             Some(face_map) if map.origin.is_exact() && map.is_complete() => {
                 crate::resize_blend::construction_boundary_pairs(topo, solid, result, &face_map)?
@@ -1731,6 +1649,157 @@ pub fn defeature_journaled(
             solid: result.solid,
             op,
             map,
+        })
+    })
+}
+
+/// A journaled face-set delete's result.
+#[derive(Debug)]
+pub struct JournaledDeleteFaces {
+    /// The result solid; the source solid stays in the arena.
+    pub solid: SolidId,
+    /// The journal entry recording the delete's face, edge and vertex
+    /// evolution.
+    pub op: OpId,
+    /// The recorded face-evolution map.
+    pub map: EvolutionMap,
+    /// The route that built the result.
+    pub route: crate::delete_faces::DeleteRoute,
+    /// What the independent witness made of a closure result.
+    pub witness: crate::delete_faces::WitnessVerdict,
+}
+
+/// Delete a set of faces ([`crate::delete_faces::delete_faces`]) and journal
+/// its construction-derived face, edge and vertex history as one entry
+/// (kind `delete_faces`).
+///
+/// Kept faces are recorded `modified` (faces merged across the gap as one
+/// `merged` output), deleted faces `deleted`, and every source edge and
+/// vertex either carried to the result entity it became or `deleted`.
+///
+/// # Errors
+///
+/// The delete's typed refusal ([`crate::delete_faces::DeleteFacesError`]) or
+/// a history error; topology and unpublished journal history are restored
+/// together.
+pub fn delete_faces_journaled(
+    topo: &mut Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+) -> Result<JournaledDeleteFaces, OperationsError> {
+    remus_topology::transaction::run_transacted(topo, |topo| {
+        let pending = begin_scoped(topo, "delete_faces", &[solid])?;
+        let result = crate::delete_faces::delete_faces(topo, solid, faces)?;
+        let (pairs, deleted) = split_boundary_history(result.boundary_history);
+        let op = record_entity_evolution_with_outputs(
+            topo,
+            pending,
+            &result.evolution,
+            &[result.solid],
+            &pairs,
+            &deleted,
+        )?;
+        Ok(JournaledDeleteFaces {
+            solid: result.solid,
+            op,
+            map: result.evolution,
+            route: result.route,
+            witness: result.witness,
+        })
+    })
+}
+
+/// Carried `(source, result)` pairs and `(source, Deleted)` events.
+type SplitHistory = (Vec<(EntityKey, EntityKey)>, Vec<(EntityKey, EventDraft)>);
+
+/// A boundary history's carried pairs and its deletions (sorted by source).
+fn split_boundary_history(history: Vec<(EntityKey, Option<EntityKey>)>) -> SplitHistory {
+    let mut pairs = Vec::new();
+    let mut deleted = Vec::new();
+    for (source, target) in history {
+        match target {
+            Some(target) => pairs.push((source, target)),
+            None => deleted.push((source, EventDraft::Deleted)),
+        }
+    }
+    deleted.compact_sort_unstable_by_key(|(source, _)| *source);
+    (pairs, deleted)
+}
+
+/// A journaled feature edit's result.
+#[derive(Debug)]
+pub struct JournaledFeatureEdit {
+    /// The result solid; the source solid stays in the arena.
+    pub solid: SolidId,
+    /// The journal entry recording the edit's evolution.
+    pub op: OpId,
+    /// The recorded face-evolution map.
+    pub map: EvolutionMap,
+    /// The route that made the edit.
+    pub route: crate::feature_model::FeatureEditRoute,
+    /// How exactly the edit read what it replaced.
+    pub quality: crate::feature_model::FeatureQuality,
+}
+
+/// Edit a feature ([`crate::feature_model::edit_feature`]) and journal its
+/// history as one entry (kind `edit_feature`).
+///
+/// A delete records the face-set delete's construction history (faces,
+/// edges and vertices, as [`delete_faces_journaled`]). Blend resizes record
+/// their face map with edge and vertex claims induced from it, as the
+/// blend-group routes do. Routes that report no face history (a radius,
+/// depth or width edit, and the booleans of a move, copy or pattern) record
+/// a face map inferred from geometry (origin `geometry`, so a consumer
+/// treats it as an inference) with edge and vertex claims induced from it.
+///
+/// # Errors
+///
+/// The edit's typed refusal ([`crate::feature_model::FeatureEditError`] or a
+/// route's own) or a history error; topology and unpublished journal history
+/// are restored together.
+pub fn edit_feature_journaled(
+    topo: &mut Topology,
+    solid: SolidId,
+    spec: &crate::feature_model::FeatureEditSpec,
+) -> Result<JournaledFeatureEdit, OperationsError> {
+    remus_topology::transaction::run_transacted(topo, |topo| {
+        let pending = begin_scoped(topo, "edit_feature", &[solid])?;
+        let edit = crate::feature_model::edit_feature(topo, solid, spec)?;
+        let journaled = match (edit.evolution, edit.boundary_history) {
+            (Some(map), Some(history)) => {
+                let (pairs, deleted) = split_boundary_history(history);
+                let op = record_entity_evolution_with_outputs(
+                    topo,
+                    pending,
+                    &map,
+                    &[edit.solid],
+                    &pairs,
+                    &deleted,
+                )?;
+                JournaledSolidOp {
+                    solid: edit.solid,
+                    op,
+                    map,
+                }
+            }
+            (Some(map), None) => record_group_edit(topo, pending, solid, edit.solid, map)?,
+            (None, _) => {
+                let scale = crate::measure::solid_bounding_box(topo, solid)
+                    .map_or(1.0, |b| (b.max - b.min).length());
+                let map = crate::evolution::build_evolution_by_geometry_with_scale(
+                    &crate::boolean::collect_face_signatures(topo, solid)?,
+                    &crate::boolean::collect_face_signatures(topo, edit.solid)?,
+                    scale,
+                );
+                record_group_edit(topo, pending, solid, edit.solid, map)?
+            }
+        };
+        Ok(JournaledFeatureEdit {
+            solid: journaled.solid,
+            op: journaled.op,
+            map: journaled.map,
+            route: edit.route,
+            quality: edit.quality,
         })
     })
 }
@@ -1837,8 +1906,9 @@ pub fn heal_pipeline_journaled(
         let (result, history) =
             crate::heal::run_heal_pipeline_verified_with_history(topo, solid, process)?;
         let replacements = compose_healing_history(&sources, &history)?;
-        let live_in_result: std::collections::BTreeSet<_> =
-            solid_entity_keys(topo, result.solid)?.into_iter().collect();
+        let live_in_result: std::collections::BTreeSet<_> = solid_entity_keys(topo, result.solid)?
+            .into_iter()
+            .collect_entity_keys();
         // An in-scope source with no claim severs existing references. A
         // boundary identity that only left the repaired solid has no global
         // replacement claim and must also stay outside that entry's scope.
@@ -1886,7 +1956,7 @@ fn compose_healing_history(
         .collect_entity_map();
     for step in steps {
         let replacements = step.replacements.entity_history()?;
-        let live: std::collections::BTreeSet<_> = step.result.iter().copied().collect();
+        let live: std::collections::BTreeSet<_> = step.result.iter().copied().collect_entity_keys();
         for targets in composed.values_mut() {
             let Some(previous) = targets.as_ref() else {
                 continue;
@@ -1949,7 +2019,9 @@ fn record_healing_replacements(
     replacements: &HealingHistory,
 ) -> Result<OpId, OperationsError> {
     use std::collections::{BTreeMap, BTreeSet};
-    let live: BTreeSet<_> = solid_entity_keys(topo, result)?.into_iter().collect();
+    let live: BTreeSet<_> = solid_entity_keys(topo, result)?
+        .into_iter()
+        .collect_entity_keys();
     let mut by_target: BTreeMap<EntityKey, Vec<EntityKey>> = BTreeMap::new();
     let mut draft = EvolutionDraft::construction();
     draft.add_scope(live.iter().copied());
@@ -2172,6 +2244,9 @@ pub fn record_barrier_over_solid(
 
 #[cfg(test)]
 mod cylinder_resize_claims_tests;
+
+#[cfg(test)]
+mod feature_edit_tests;
 
 #[cfg(test)]
 mod healing_history_tests {

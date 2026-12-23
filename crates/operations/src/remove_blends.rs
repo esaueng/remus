@@ -15,6 +15,8 @@
 //! reconstruction's construction records; this module never pairs entities by
 //! distance or nearest geometry.
 
+use crate::boundary_evolution::CollectEntityKeys;
+use remus_math::compact_sort::CollectBTreeSet;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use remus_topology::Topology;
@@ -98,20 +100,26 @@ fn remove_blends_inner(
 ) -> Result<RemoveBlendsResult, OperationsError> {
     let group = recognize_group(topo, solid, seeds)?;
     let source_faces = remus_topology::explorer::solid_faces(topo, solid)?;
-    let removed: BTreeSet<usize> = group.faces.iter().map(|face| face.index()).collect();
+    let removed: BTreeSet<usize> = group
+        .faces
+        .iter()
+        .map(|face| face.index())
+        .collect_btree_set();
 
     let reconstructed =
         crate::resize_blend::remove_recognized_blend_faces(topo, solid, &group.faces)?;
 
     let result_faces = remus_topology::explorer::solid_faces(topo, reconstructed.solid)?;
-    let result_face_set: BTreeSet<FaceId> = result_faces.iter().copied().collect();
-    let mapped_sources: BTreeSet<usize> = reconstructed.face_map.keys().copied().collect();
+    let result_face_set: BTreeSet<FaceId> = result_faces.iter().copied().collect_btree_set();
+    let mapped_sources: BTreeSet<usize> =
+        reconstructed.face_map.keys().copied().collect_btree_set();
     let expected_sources: BTreeSet<usize> = source_faces
         .iter()
         .filter(|face| !removed.contains(&face.index()))
         .map(|face| face.index())
-        .collect();
-    let mapped_targets: BTreeSet<FaceId> = reconstructed.face_map.values().copied().collect();
+        .collect_btree_set();
+    let mapped_targets: BTreeSet<FaceId> =
+        reconstructed.face_map.values().copied().collect_btree_set();
     if mapped_sources != expected_sources
         || mapped_targets != result_face_set
         || reconstructed.face_map.len() != result_faces.len()
@@ -162,7 +170,7 @@ fn recognize_group(
     }
     let solid_faces: BTreeSet<FaceId> = remus_topology::explorer::solid_faces(topo, solid)?
         .into_iter()
-        .collect();
+        .collect_btree_set();
     let mut seeds = seeds.to_vec();
     seeds.compact_sort_unstable_by_key(|face| face.index());
     seeds.dedup();
@@ -219,7 +227,7 @@ fn recognize_group(
     // explicitly seeded band union. Selecting just one incident band must not
     // silently consume its same-radius siblings through the corner.
     for region in regions.values() {
-        let region_set: BTreeSet<_> = region.iter().copied().collect();
+        let region_set: BTreeSet<_> = region.iter().copied().collect_btree_set();
         for &corner in region.iter().filter(|face| {
             topo.face(**face)
                 .is_ok_and(|face| matches!(face.surface(), FaceSurface::Sphere(_)))
@@ -237,7 +245,7 @@ fn recognize_group(
                             )
                         })
                 })
-                .collect();
+                .collect_btree_set();
             let chosen = incident
                 .iter()
                 .filter(|face| selected.contains(face))
@@ -282,9 +290,9 @@ fn carrier_band(
     seed: FaceId,
     region: &[FaceId],
 ) -> Result<Vec<FaceId>, OperationsError> {
-    let region: BTreeSet<_> = region.iter().copied().collect();
+    let region: BTreeSet<_> = region.iter().copied().collect_btree_set();
     let seed_surface = topo.face(seed)?.surface().clone();
-    let mut found = BTreeSet::from([seed]);
+    let mut found = std::iter::once(seed).collect_btree_set();
     let mut queue = VecDeque::from([seed]);
     while let Some(current) = queue.pop_front() {
         for edge in face_edges(topo, current)? {
@@ -312,11 +320,11 @@ fn require_connected(
     adjacency: &remus_topology::adjacency::AdjacencyIndex,
     faces: &[FaceId],
 ) -> Result<(), OperationsError> {
-    let group: BTreeSet<_> = faces.iter().copied().collect();
+    let group: BTreeSet<_> = faces.iter().copied().collect_btree_set();
     let Some(&first) = faces.first() else {
         return Err(invalid("recognized blend group is empty"));
     };
-    let mut reached = BTreeSet::from([first]);
+    let mut reached = std::iter::once(first).collect_btree_set();
     let mut queue = VecDeque::from([first]);
     while let Some(current) = queue.pop_front() {
         for edge in face_edges(topo, current)? {
@@ -391,17 +399,23 @@ fn validate_boundary_history(
     let source_boundaries: BTreeSet<_> = crate::evolution::solid_entity_keys(topo, source)?
         .into_iter()
         .filter(|key| key.kind != EntityKind::Face)
-        .collect();
+        .collect_entity_keys();
     let result_boundaries: BTreeSet<_> = crate::evolution::solid_entity_keys(topo, result)?
         .into_iter()
         .filter(|key| key.kind != EntityKind::Face)
-        .collect();
-    let recorded_sources: BTreeSet<_> = history.iter().map(|(source, _)| *source).collect();
-    let recorded_targets: BTreeSet<_> = history.iter().filter_map(|(_, target)| *target).collect();
+        .collect_entity_keys();
+    let recorded_sources: BTreeSet<_> = history
+        .iter()
+        .map(|(source, _)| *source)
+        .collect_entity_keys();
+    let recorded_targets: BTreeSet<_> = history
+        .iter()
+        .filter_map(|(_, target)| *target)
+        .collect_entity_keys();
     let deleted_sources: BTreeSet<_> = history
         .iter()
         .filter_map(|(source, target)| target.is_none().then_some(*source))
-        .collect();
+        .collect_entity_keys();
     if recorded_sources != source_boundaries
         || recorded_targets != result_boundaries
         || history.iter().any(|(source, target)| {

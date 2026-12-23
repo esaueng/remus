@@ -494,8 +494,7 @@ fn split_polygon(
         // Snap-deduplicate parameters and clamp to the open interval.
         params.retain(|&t| t > 0.0 && t < 1.0);
         // hot: 4,096+ calls in one criterion --test + native perf pass.
-        #[allow(clippy::disallowed_methods)]
-        params.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+        crate::sort_by_partial_order(&mut params);
         dedup_params(&mut params, a1, a2, tol);
 
         // Emit sub-edges between consecutive break points.
@@ -665,12 +664,20 @@ fn select_edges(
     meter: &mut Meter<'_>,
     out: &mut Vec<DirectedEdge>,
 ) -> Result<(), PolygonWorkExceeded> {
-    // Each midpoint classification scans `other` for a shared boundary,
-    // snaps a copy of it, and winds around that copy.
+    // Keep the full per-edge charge (boundary scan, snap, winding) so
+    // sharing the snapped ring cannot move a caller's budget boundary.
     let per_edge = other.len().checked_mul(3).and_then(|n| n.checked_add(1));
     meter.charge(per_edge.and_then(|units| work_product(edges.len(), units)))?;
+    // Both the ring and grid are fixed for this direction. Build the
+    // winding copy only on the first non-boundary midpoint, and release
+    // it before selecting the other direction.
+    let mut snapped = None;
     for e in edges {
-        let class = classify_midpoint(e, other, snapper, tol);
+        #[cfg(test)]
+        if tests::RESNAP_EACH.with(std::cell::Cell::get) {
+            snapped = None;
+        }
+        let class = classify_midpoint(e, other, snapper, tol, &mut snapped);
         let keep = match (op, source, &class) {
             // --- Union: boundary of A∪B = parts of each outside the other,
             // plus each shared edge once (counted on A, same direction). ---
@@ -721,7 +728,13 @@ enum Keep {
 }
 
 /// Classify a sub-edge by its midpoint against `other`.
-fn classify_midpoint(e: &SubEdge, other: &Polygon, snapper: &Snapper, tol: f64) -> MidClass {
+fn classify_midpoint(
+    e: &SubEdge,
+    other: &Polygon,
+    snapper: &Snapper,
+    tol: f64,
+    snapped: &mut Option<Vec<Point2>>,
+) -> MidClass {
     let mid = Point2::new(
         f64::midpoint(e.start.x(), e.end.x()),
         f64::midpoint(e.start.y(), e.end.y()),
@@ -750,8 +763,12 @@ fn classify_midpoint(e: &SubEdge, other: &Polygon, snapper: &Snapper, tol: f64) 
     }
 
     // Interior test by winding number on the snapped ring (consistent keys).
-    let snapped: Vec<Point2> = other.as_slice().iter().map(|&p| snapper.snap(p)).collect();
-    if winding_number(snapper.snap(mid), &snapped) != 0 {
+    let ring = snapped.get_or_insert_with(|| {
+        #[cfg(test)]
+        tests::SNAPPED_VERTICES.with(|n| n.set(n.get() + other.len()));
+        other.as_slice().iter().map(|&p| snapper.snap(p)).collect()
+    });
+    if winding_number(snapper.snap(mid), ring) != 0 {
         MidClass::Inside
     } else {
         MidClass::Outside
@@ -1351,6 +1368,84 @@ mod tests {
 
     fn transposed(points: &[Point2]) -> Vec<Point2> {
         points.iter().map(|p| Point2::new(p.y(), p.x())).collect()
+    }
+
+    thread_local! {
+        pub(super) static RESNAP_EACH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(super) static SNAPPED_VERTICES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn loop_bits(rings: &[Vec<Point2>]) -> Vec<Vec<(u64, u64)>> {
+        rings
+            .iter()
+            .map(|ring| {
+                ring.iter()
+                    .map(|p| (p.x().to_bits(), p.y().to_bits()))
+                    .collect()
+            })
+            .collect()
+    }
+
+    // Dropping the winding copy before each edge restores the original
+    // classifier, including the no-copy exit on a shared boundary.
+    fn compare_winding_work(a: &[Point2], b: &[Point2], op: BooleanOp) -> (usize, usize) {
+        let run = |resnap| {
+            RESNAP_EACH.set(resnap);
+            SNAPPED_VERTICES.set(0);
+            let (result, spent) = spend(a, b, op);
+            (
+                loop_bits(&result.outer),
+                loop_bits(&result.holes),
+                spent,
+                SNAPPED_VERTICES.get(),
+            )
+        };
+        let (outer, holes, spent, old) = run(true);
+        let (new_outer, new_holes, new_spent, new) = run(false);
+        assert_eq!((outer, holes, spent), (new_outer, new_holes, new_spent));
+        assert!(new <= old && new <= a.len() + b.len());
+        (old, new)
+    }
+
+    #[test]
+    fn winding_copy_is_lazy_and_bounded_by_the_input_rings() {
+        for n in [4, 24, 60, 256] {
+            let a = ngon(n, 3.0, 1.0, 2.0);
+            let b = ngon(n, 1.0, 1.0, 2.0);
+            let vertices = a.len() + b.len();
+            assert_eq!(
+                compare_winding_work(&a, &b, BooleanOp::Difference),
+                (2 * a.len() * b.len(), vertices)
+            );
+        }
+        let a = sq(0.0, 0.0, 1.0);
+        assert_eq!(
+            compare_winding_work(&a, &a, BooleanOp::Intersection),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn shared_winding_copy_preserves_ordered_loops_and_work_charges() {
+        let mut reversed = ngon(17, 2.0, 0.5, 0.0);
+        reversed.reverse();
+        for (a, b) in [
+            (ngon(60, 2.0, 0.0, 0.0), reversed),
+            (comb(8), transposed(&comb(8))),
+            (sq(0.0, 0.0, 3.0), rect(1.0, 0.0, 3.0, 1.0)),
+            (sq(0.0, 0.0, 1.0), sq(1.0 + TOL * 0.5, 0.0, 1.0)),
+            (ngon(9, 1e-4, 0.0, 0.0), ngon(11, 1e-4, 1e-4, 0.0)),
+            (ngon(25, 2.0, 1e5, -1e5), ngon(12, 1.5, 1e5 + 1.0, -1e5)),
+        ] {
+            for op in [
+                BooleanOp::Union,
+                BooleanOp::Intersection,
+                BooleanOp::Difference,
+            ] {
+                compare_winding_work(&a, &b, op);
+                compare_winding_work(&b, &a, op);
+            }
+        }
     }
 
     fn spend(a: &[Point2], b: &[Point2], op: BooleanOp) -> (PolygonBooleanResult, usize) {

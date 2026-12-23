@@ -70,6 +70,7 @@
 
 mod repeated_refusal;
 
+use remus_math::compact_sort::CollectBTreeSet;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -377,7 +378,11 @@ fn band_group_on(
         return Ok(Err(Declined::Unrecognized));
     };
     let band = &cluster.members[member];
-    if band.kind != BlendMemberKind::Band {
+    // A band's radius, or a chamfer stripe's distance.
+    if !matches!(
+        band.kind,
+        BlendMemberKind::Band | BlendMemberKind::ChamferBand
+    ) {
         return Ok(Err(Declined::Unrecognized));
     }
     let tolerance = Tolerance::new();
@@ -1417,7 +1422,7 @@ pub fn move_faces_through_neighbor_group(
         absorbed: Vec::new(),
     };
     let work = std::mem::take(&mut group.work);
-    let (work, built) = build_move_with(&group, work, distance, Gate::current(), |restoration| {
+    let (work, built) = build_move_with(&group, work, distance, Gate::current(), &|restoration| {
         selected
             .iter()
             .map(|&face| image_on(restoration, face))
@@ -1446,7 +1451,7 @@ pub(super) fn build_move(
     distance: f64,
     gate: Gate,
 ) -> Result<(Topology, Built), OperationsError> {
-    build_move_with(group, work, distance, gate, |restoration| {
+    build_move_with(group, work, distance, gate, &|restoration| {
         Ok(vec![if restoration.solid == group.restoration.solid {
             face
         } else {
@@ -1463,7 +1468,7 @@ fn build_move_with(
     mut work: Topology,
     distance: f64,
     gate: Gate,
-    moved: impl Fn(&SharpRestoration) -> Result<Vec<FaceId>, OperationsError>,
+    moved: &dyn Fn(&SharpRestoration) -> Result<Vec<FaceId>, OperationsError>,
 ) -> Result<(Topology, Built), OperationsError> {
     let built = with_cut_arcs(group, &mut work, |work, restoration| {
         let faces = moved(restoration)?;
@@ -1660,7 +1665,7 @@ fn group_fillet_as_is(
         return Ok(None);
     }
     // The one group the chain runs into.
-    let mut recognizer = super::Recognizer::new(work, &adjacency);
+    let mut recognizer = super::Recognizer::new(work, Some(solid), &adjacency);
     let mut cluster: Option<(BlendCluster, SharpErrors)> = None;
     for &face in &touched {
         if cluster
@@ -1682,6 +1687,17 @@ fn group_fillet_as_is(
         let Ok(found) = super::assemble(&mut recognizer, face, &members) else {
             continue;
         };
+        // A bounded group cannot be removed here; ignore it so a fillet
+        // chain touching both an exact group and an unrelated bounded one
+        // still proceeds on the exact group.
+        if found
+            .0
+            .members
+            .iter()
+            .any(|member| member.form.is_bounded())
+        {
+            continue;
+        }
         if cluster.is_some() {
             return Ok(None);
         }
@@ -2044,7 +2060,7 @@ fn members_by_record(
             sources_of.entry(output).or_default().insert(source);
         }
     }
-    let carried: BTreeSet<usize> = map.modified.values().flatten().copied().collect();
+    let carried: BTreeSet<usize> = map.modified.values().flatten().copied().collect_btree_set();
     let mut built_between: BTreeMap<&BTreeSet<usize>, Vec<usize>> = BTreeMap::new();
     for (&output, sources) in &sources_of {
         if !carried.contains(&output) && !map.unresolved.contains_key(&output) {

@@ -7,6 +7,8 @@
 
 #![allow(clippy::missing_errors_doc)]
 
+use crate::helpers::TryCollectVec;
+use crate::json_out::PutJson as _;
 use remus_math::curves2d::Curve2D;
 use remus_math::frame::Frame3;
 use remus_math::nurbs::curve::NurbsCurve;
@@ -40,37 +42,27 @@ impl From<ProjectCurveError> for StructuredWasmError {
             } => {
                 let mut structured =
                     Self::resource_limit(error.to_string(), resource, limit, actual);
-                structured
-                    .details_mut()
-                    .insert("kernelCode".to_string(), code.into());
+                structured.details_mut().put("kernelCode", code);
                 structured
             }
             P::ExactBezierDomainUnsupported { .. } => {
                 let mut structured = Self::unsupported(error.to_string());
-                structured
-                    .details_mut()
-                    .insert("kernelCode".to_string(), code.into());
+                structured.details_mut().put("kernelCode", code);
                 structured
             }
             P::InvalidDirection | P::InvalidOptions { .. } | P::PlaneFrameMismatch => {
                 let mut structured = Self::invalid_argument(error.to_string(), None);
-                structured
-                    .details_mut()
-                    .insert("kernelCode".to_string(), code.into());
+                structured.details_mut().put("kernelCode", code);
                 structured
             }
             P::Operations(operations) => {
                 let mut structured = Self::from(operations);
-                structured
-                    .details_mut()
-                    .insert("kernelCode".to_string(), code.into());
+                structured.details_mut().put("kernelCode", code);
                 structured
             }
             other => {
                 let mut structured = Self::operation_failed(other.to_string());
-                structured
-                    .details_mut()
-                    .insert("kernelCode".to_string(), code.into());
+                structured.details_mut().put("kernelCode", code);
                 structured
             }
         }
@@ -272,11 +264,7 @@ fn projected_curves(
     result: &projection::ProjectedCurves,
 ) -> Result<ProjectedCurves, ProjectCurveError> {
     Ok(ProjectedCurves {
-        edges: result
-            .edges
-            .iter()
-            .map(projected_edge)
-            .collect::<Result<_, _>>()?,
+        edges: result.edges.iter().map(projected_edge).try_collect_vec()?,
         face: face_id_to_u32(result.face),
         quality: quality(&result.quality),
         clipped: result.clipped,
@@ -295,7 +283,7 @@ fn solid_projection(
                 .edges
                 .iter()
                 .map(projected_edge)
-                .collect::<Result<_, _>>()
+                .try_collect_vec()
                 .map_err(|error| ProjectCurveError::SourceRefused {
                     index,
                     error: Box::new(error),
@@ -398,7 +386,7 @@ impl RemusKernel {
                 self.resolve_edge(*handle)
                     .map_err(|error| resolution_error(error, Some(index)))
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .try_collect_vec()?;
         let solid_id = self
             .resolve_solid(solid)
             .map_err(|error| resolution_error(error, None))?;
@@ -437,7 +425,7 @@ impl RemusKernel {
                 self.resolve_edge(*handle)
                     .map_err(|error| resolution_error(error, Some(index)))
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .try_collect_vec()?;
         let frame = native_frame(frame)?;
         let curves = projection::project_curves_onto_plane(
             self.topo(),

@@ -13,6 +13,7 @@
 mod arc_merge;
 pub(crate) mod blend_support;
 mod companion_sweep;
+pub(crate) mod hull_sweep;
 mod move_boolean;
 mod radial_clearance;
 pub(crate) mod sphere_rim_resize;
@@ -20,7 +21,9 @@ pub(crate) mod sphere_rim_resize;
 mod verify_after_tests;
 mod wall_boolean;
 mod wall_witness;
+use crate::boundary_evolution::CollectEntityMap;
 use radial_clearance::coaxial_sweep_is_radially_disjoint;
+use remus_math::compact_sort::CollectBTreeSet;
 
 use remus_math::compact_sort::CompactSort;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -75,12 +78,26 @@ pub struct MoveFacesResult {
 /// A coplanar group of planar faces moves along its common outward normal.
 /// Recognized constant-radius blend regions that meet the selection are
 /// removed and rebuilt exactly around the moved faces.
-/// One cylindrical bore wall moves radially along its outward normal, so a
-/// positive distance shrinks the bore and a negative distance widens it.
-/// Cylindrical moves currently require two circular rims on planar supports
-/// perpendicular to the bore axis. The edit is transactional: any
-/// intersection, topology, validation, or volume failure restores the
-/// topology to its pre-call state.
+/// One cylindrical wall moves radially along its outward normal: a positive
+/// distance shrinks a bore and widens a boss, a negative distance widens a
+/// bore and shrinks a boss (radius `r + distance`). Cylindrical moves require
+/// two circular rims on planar supports perpendicular to the axis, and a
+/// boss wall must be a full turn. A radius that would fall to the linear
+/// tolerance or below refuses.
+///
+/// One planar face may also move until it is flush with the face it reaches:
+/// the lower top of a step raised to the upper one, the upper lowered to the
+/// lower, a slot's wall pushed onto the wall facing it. The faces between
+/// them disappear and the ones the move joins become one. A move is flush
+/// when it ends within the linear tolerance (`1e-7`) of the other face's
+/// plane, however far out the part stands (where its coordinates' rounding
+/// cannot tell, the move is not flush), and the moved face is then put on that plane
+/// exactly; a move that goes farther refuses. These results, like a face moved past a boss it
+/// used to cut, do not keep the source's topology, so only this entry point
+/// builds them: every route that returns a history refuses them.
+///
+/// The edit is transactional: any intersection, topology, validation, or
+/// volume failure restores the topology to its pre-call state.
 ///
 /// # Errors
 ///
@@ -103,16 +120,21 @@ pub fn move_faces(
     }
 }
 
-/// The verify-after rung of a plain planar face move the topology-preserving
-/// rebuild refused `unproven`: the boolean construction of an outward move,
-/// kept only when it matches the edit's reading point by point
-/// ([`move_boolean`]). It reaches results whose topology differs from the
-/// source's (a face moved past a boss wall it used to cut), which the
-/// rebuild cannot express. Otherwise `refusal` is returned unchanged.
+/// The verify-after rungs of a plain planar face move the topology-preserving
+/// rebuild refused: the boolean construction of the move, kept only when it
+/// matches the edit's reading point by point ([`move_boolean`]). They reach
+/// results whose topology differs from the source's, which the rebuild
+/// cannot express: a face moved until it is flush with the one it reaches,
+/// and a face moved past a boss wall it used to cut. Otherwise `refusal` is
+/// returned unchanged.
 ///
-/// The rung reads the source and builds on a private arena; only an accepted
+/// The flush rung also follows a refusal that an edge shrinks to nothing:
+/// the riser of a step raised to within a rounding of its upper top. Every
+/// other limit stands.
+///
+/// The rungs read the source and build on a private arena; only an accepted
 /// result is copied into the live arena, so a declined rung leaves the arena
-/// as the refusal left it. Drag-preview frames skip the rung.
+/// as the refusal left it. Drag-preview frames skip them.
 fn move_faces_by_boolean(
     topo: &mut Topology,
     solid: SolidId,
@@ -120,16 +142,24 @@ fn move_faces_by_boolean(
     distance: f64,
     refusal: crate::OperationsError,
 ) -> Result<SolidId, crate::OperationsError> {
-    let mut ladder = crate::verify_after::Ladder::after(refusal)?;
+    let (mut ladder, lost_edge) = match crate::verify_after::Ladder::after(refusal) {
+        Ok(ladder) => (ladder, false),
+        Err(refusal) => (crate::verify_after::Ladder::after_lost_edge(refusal)?, true),
+    };
     let seed = faces
         .iter()
         .fold(distance.to_bits().rotate_left(11), |seed, face| {
             seed ^ (face.index() as u64).rotate_left(23)
         });
     let _span = crate::performance::span("move_faces.boolean_rung");
-    let accepted = ladder.rung(topo, "outward move boolean", |topo| {
-        move_boolean::boolean_rung(topo, solid, faces, distance, seed)
+    let mut accepted = ladder.rung(topo, "flush move boolean", |topo| {
+        move_boolean::flush_rung(topo, solid, faces, distance, seed)
     });
+    if accepted.is_none() && !lost_edge {
+        accepted = ladder.rung(topo, "outward move boolean", |topo| {
+            move_boolean::boolean_rung(topo, solid, faces, distance, seed)
+        });
+    }
     let Some((trial_topo, trial)) = accepted else {
         return Err(ladder.refuse());
     };
@@ -271,8 +301,10 @@ pub fn move_faces_with_options(
 
 /// [`move_faces`] with construction-derived face evolution.
 ///
-/// Planar re-limitation and coaxial bore moves report a total one-to-one face
-/// map. Blend-aware moves keep the same identity for each rebuilt band when
+/// Planar re-limitation and coaxial bore and boss moves report a total
+/// one-to-one face map. A move whose result does not keep the source's
+/// topology (a face moved until it is flush with another, or past a boss it
+/// used to cut) refuses here, though [`move_faces`] builds it. Blend-aware moves keep the same identity for each rebuilt band when
 /// its support pair proves a unique correspondence; more complex regions fail
 /// closed in [`EvolutionMap::unresolved`] rather than guessing.
 ///
@@ -524,7 +556,7 @@ pub(crate) fn move_faces_with_entity_evolution(
         }
         let boundary_pairs;
         let result = if let Some((face, new_radius)) =
-            cylindrical_bore_move_request(topo, solid, faces, distance)?
+            radial_move_request(topo, solid, faces, distance)?
         {
             let source_counts = remus_topology::explorer::solid_entity_counts(topo, solid)?;
             let cylinder = match topo.face(face)?.surface() {
@@ -594,15 +626,7 @@ pub(crate) fn move_faces_with_entity_evolution(
                 .into_iter()
                 .chain(split_edge_pairs(&split_edges))
                 .collect();
-            if !crate::blend_ops::display_only_blends() && move_is_prismatic(topo, solid, faces)? {
-                let _volume = crate::performance::span("move_faces.prismatic_volume");
-                let deflection = verify_deflection(topo, solid);
-                let before = solid_volume(topo, solid, deflection)?;
-                let area = faces.iter().try_fold(0.0, |sum, &face| {
-                    crate::measure::face_area(topo, face, deflection).map(|value| sum + value)
-                })?;
-                check_prismatic_volume(topo, faces, before, area, distance, moved.solid)?;
-            }
+            check_offset_volume(topo, solid, faces, distance, moved.solid)?;
             MoveFacesResult {
                 solid: moved.solid,
                 evolution: exact_face_evolution(topo, &source_faces, moved.solid, moved.face_map)?,
@@ -880,6 +904,27 @@ impl PreparedPlanarMove {
     }
 }
 
+/// [`check_prismatic_volume`] for an unprepared planar move from `solid` to
+/// `result`, where the move is prismatic; nothing on a display-only frame.
+fn check_offset_volume(
+    topo: &Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+    distance: f64,
+    result: SolidId,
+) -> Result<(), crate::OperationsError> {
+    if crate::blend_ops::display_only_blends() || !move_is_prismatic(topo, solid, faces)? {
+        return Ok(());
+    }
+    let _volume = crate::performance::span("move_faces.prismatic_volume");
+    let deflection = verify_deflection(topo, solid);
+    let before = solid_volume(topo, solid, deflection)?;
+    let area = faces.iter().try_fold(0.0, |sum, &face| {
+        crate::measure::face_area(topo, face, deflection).map(|value| sum + value)
+    })?;
+    check_prismatic_volume(topo, faces, before, area, distance, result)
+}
+
 /// The prismatic move's volume oracle: the result must hold `before`
 /// plus `distance` times the moved `area`.
 fn check_prismatic_volume(
@@ -924,18 +969,35 @@ pub(crate) fn exact_face_evolution(
     result: SolidId,
     pairs: impl IntoIterator<Item = (usize, FaceId)>,
 ) -> Result<EvolutionMap, crate::OperationsError> {
-    let map: std::collections::BTreeMap<_, _> = pairs.into_iter().collect();
-    let source: std::collections::BTreeSet<_> =
-        source_faces.iter().map(|face| face.index()).collect();
+    checked_face_evolution(
+        topo,
+        source_faces,
+        result,
+        pairs.into_iter().collect_entity_map(),
+    )
+}
+
+// Share the checks and history construction across the different iterators
+// used by face moves. Only collecting the pairs depends on the iterator.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn checked_face_evolution(
+    topo: &Topology,
+    source_faces: &[FaceId],
+    result: SolidId,
+    map: BTreeMap<usize, FaceId>,
+) -> Result<EvolutionMap, crate::OperationsError> {
+    let source: std::collections::BTreeSet<_> = source_faces
+        .iter()
+        .map(|face| face.index())
+        .collect_btree_set();
     let result_faces = solid_faces(topo, result)?;
-    let outputs: std::collections::BTreeSet<_> = map.values().map(|face| face.index()).collect();
-    let expected_outputs: std::collections::BTreeSet<_> =
-        result_faces.iter().map(|face| face.index()).collect();
-    if map
-        .keys()
-        .copied()
-        .collect::<std::collections::BTreeSet<_>>()
-        != source
+    let outputs: std::collections::BTreeSet<_> =
+        map.values().map(|face| face.index()).collect_btree_set();
+    let expected_outputs: std::collections::BTreeSet<_> = result_faces
+        .iter()
+        .map(|face| face.index())
+        .collect_btree_set();
+    if map.keys().copied().collect_btree_set() != source
         || outputs != expected_outputs
         || map.len() != result_faces.len()
     {
@@ -961,7 +1023,13 @@ pub(crate) fn exact_face_evolution(
 /// intentionally independent of booleans. Radial edits reuse the established
 /// exact cylindrical resize construction here at L3, after refusing every
 /// trim configuration that construction cannot preserve exactly.
-fn cylindrical_bore_move_request(
+///
+/// The new radius follows the wall's outward normal: a bore's points to its
+/// axis, so its radius falls by `distance`; a boss's points away, so its
+/// radius grows by it. A boss wall must be a full turn between two circles
+/// on planes square to its axis. Any other outward wall keeps the
+/// `radial_move_outward_wall` refusal.
+fn radial_move_request(
     topo: &Topology,
     solid: SolidId,
     faces: &[FaceId],
@@ -1017,12 +1085,17 @@ fn cylindrical_bore_move_request(
         }
         .into());
     }
-    if !reference_data.is_reversed() {
+    let bore = reference_data.is_reversed();
+    let supported = bore
+        || (reference_data.inner_wires().is_empty()
+            && cylindrical_face_is_full_turn(topo, reference, &cylinder)?
+            && validate_cylindrical_bore_boundary(topo, solid, reference, &cylinder).is_ok());
+    if !supported {
         return Err(remus_offset::OffsetError::UnsupportedMoveFace {
             face: reference,
             surface_type: reference_data.surface().type_tag(),
             cause: remus_offset::UnsupportedMoveCause::RadialMoveOutwardWall,
-            reason: "radial move supports inward-facing bore walls only".into(),
+            reason: "radial move supports an outward wall only as a full turn between two circles on planes square to its axis".into(),
         }
         .into());
     }
@@ -1037,7 +1110,11 @@ fn cylindrical_bore_move_request(
     }
 
     validate_cylindrical_bore_boundary(topo, solid, reference, &cylinder)?;
-    let new_radius = cylinder.radius() - distance;
+    let new_radius = if bore {
+        cylinder.radius() - distance
+    } else {
+        cylinder.radius() + distance
+    };
     if new_radius <= tolerance.linear {
         return Err(remus_offset::OffsetError::TopologyChange {
             kind: if new_radius <= 0.0 {
@@ -1048,8 +1125,10 @@ fn cylindrical_bore_move_request(
             face: Some(reference),
             edge: None,
             reason: format!(
-                "radial move collapses the bore: radius {} - distance {distance} <= {}",
+                "radial move collapses the {}: radius {} {} distance {distance} <= {}",
+                if bore { "bore" } else { "boss" },
                 cylinder.radius(),
+                if bore { '-' } else { '+' },
                 tolerance.linear
             ),
         }
@@ -1182,6 +1261,13 @@ fn prepare_offset_sweep(
 
 /// Build a tentative offset under the caller's rollback scope. Check both
 /// the source sweep and any growth in the rebuilt footprint before commit.
+///
+/// The sweep's boxes run along the world's axes, so on a turned part they
+/// can meet a face the move stays clear of. One face's move is then built
+/// when separating planes prove it clear of every face it does not border
+/// ([`hull_sweep`]) and it goes through on a private copy
+/// ([`clear_move_builds`]); otherwise the boxes' refusal stands, with the
+/// arena as they left it, its handle slots included.
 fn offset_faces_checked(
     topo: &mut Topology,
     solid: SolidId,
@@ -1189,9 +1275,64 @@ fn offset_faces_checked(
     distance: f64,
     swept: Option<&SweptRegionCheck>,
 ) -> Result<(remus_offset::MoveFacesEntityResult, SplitEdges), crate::OperationsError> {
-    if let Some(swept) = swept {
-        swept.check_offset_before_rebuild(topo, distance)?;
+    if let Some(swept) = swept
+        && let Err(refusal) = swept.check_offset_before_rebuild(topo, distance)
+    {
+        let &[face] = faces else {
+            return Err(refusal);
+        };
+        if !hull_sweep::sweep_is_clear(topo, solid, face, swept.normal * distance)
+            || clear_move_builds(topo, solid, face, distance).is_err()
+        {
+            return Err(refusal);
+        }
+        return offset_faces_rebuilt(topo, solid, faces, distance, Some(swept))
+            .map_err(|_| refusal);
     }
+    offset_faces_rebuilt(topo, solid, faces, distance, swept)
+}
+
+/// The move of one face whose sweep separating planes cleared, tried on a
+/// private copy of `solid` through every check the edit runs after it: a
+/// rebuild refused in the caller's arena would retire handle slots there,
+/// which the boxes' refusal never did.
+fn clear_move_builds(
+    topo: &Topology,
+    solid: SolidId,
+    face: FaceId,
+    distance: f64,
+) -> Result<(), crate::OperationsError> {
+    let (mut trial, solid, face) = private_copy(topo, solid, face)?;
+    let swept = prepare_offset_sweep(&trial, solid, &[face])?;
+    let (moved, _) = offset_faces_rebuilt(&mut trial, solid, &[face], distance, swept.as_ref())?;
+    check_offset_volume(&trial, solid, &[face], distance, moved.solid)?;
+    validate_moved_solid(&trial, &[face], moved.solid)
+}
+
+/// `solid` alone in an arena of its own, with its image and that of `face`.
+pub(crate) fn private_copy(
+    topo: &Topology,
+    solid: SolidId,
+    face: FaceId,
+) -> Result<(Topology, SolidId, FaceId), crate::OperationsError> {
+    let mut copy = Topology::new();
+    let copied = crate::copy::copy_solid_between_with_entity_map(topo, &mut copy, solid)?;
+    let face = copied.face_map.get(&face.index()).copied().ok_or_else(|| {
+        crate::OperationsError::InvalidInput {
+            reason: format!("face {} is not a face of the solid", face.index()),
+        }
+    })?;
+    Ok((copy, copied.solid, face))
+}
+
+/// [`offset_faces_checked`] once the source sweep is clear.
+fn offset_faces_rebuilt(
+    topo: &mut Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+    distance: f64,
+    swept: Option<&SweptRegionCheck>,
+) -> Result<(remus_offset::MoveFacesEntityResult, SplitEdges), crate::OperationsError> {
     let moved = crate::performance::timed("move_faces.offset_engine", || {
         remus_offset::move_faces_with_entity_map(topo, solid, faces, distance)
     });
@@ -2124,7 +2265,7 @@ pub(crate) fn resize_cylindrical_face_with(
             crate::resize_blend::ReblendPolicy::ExactOnly,
         ) {
             Ok(Some(result)) => return Ok(result.solid),
-            Ok(None) | Err(crate::OperationsError::ExactOnlyUnattainable) => {}
+            Ok(None) | Err(crate::OperationsError::ExactOnlyUnattainable { .. }) => {}
             Err(error) => return Err(error),
         }
 
@@ -2477,7 +2618,7 @@ fn remap_radius_history_sources(
     Ok(mapped)
 }
 
-fn cylindrical_face_is_full_turn(
+pub(crate) fn cylindrical_face_is_full_turn(
     topo: &Topology,
     face: FaceId,
     cylinder: &remus_math::surfaces::CylindricalSurface,

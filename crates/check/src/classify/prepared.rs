@@ -306,9 +306,20 @@ impl<'a> PreparedSolid<'a> {
                     )
                     | Err(_) => (None, false, false),
                 };
-            let trim_window = match (&trim, topo.face(fid)) {
-                (Some(trim), Ok(face)) => TrimWindow::of(face.surface(), trim),
-                _ => None,
+            // A full sector can bulge beyond its rim's projection.
+            let trim_window = if let (Some(trim), Ok(face)) = (&trim, topo.face(fid)) {
+                let is_sector = if let FaceSurface::Nurbs(s) = face.surface() {
+                    crate::nurbs_cap::polar_sector(topo, fid, s)
+                } else {
+                    false
+                };
+                if is_sector {
+                    None
+                } else {
+                    TrimWindow::of(face.surface(), trim)
+                }
+            } else {
+                None
             };
             let prefilter = prefilter && trim.is_some();
             let strip_prefilter = strip_prefilter && trim.is_some();
@@ -479,12 +490,13 @@ impl<'a> PreparedSolid<'a> {
                     owned_trim = super::boundary::FaceTrimData::build(self.topo, prepared.fid)?;
                     &owned_trim
                 };
-                if super::face_trim_contains(
+                if super::on_face_trim(
                     self.topo,
                     prepared.fid,
                     trim,
                     Some(&prepared.cache),
                     point,
+                    tolerance,
                 )? {
                     return Ok(true);
                 }
@@ -539,12 +551,13 @@ impl<'a> PreparedSolid<'a> {
                     owned_trim = super::boundary::FaceTrimData::build(self.topo, prepared.fid)?;
                     &owned_trim
                 };
-                if super::face_trim_contains(
+                if super::on_face_trim(
                     self.topo,
                     prepared.fid,
                     trim,
                     Some(&prepared.cache),
                     point,
+                    tolerance,
                 )? {
                     return Ok(true);
                 }

@@ -25,6 +25,7 @@ import { runKernelCorrectnessPackaged } from './kernel-correctness-packaged.mjs'
 import { runNextKernelCorrectnessPackaged } from './kernel-correctness-next-packaged.mjs';
 import { runMaximumDistancePackaged } from './maximum-distance-packaged.mjs';
 import { runDraftAnalysisPackaged } from './draft-analysis-packaged.mjs';
+import { runFeatureModelPackaged } from './feature-model-packaged.mjs';
 import { runWasmParserReferencesPackaged } from './wasm-parser-refs-packaged.mjs';
 import { runVariableFilletInputPackaged } from './variable-fillet-input-packaged.mjs';
 import { runVariableFilletBoundariesPackaged } from './variable-fillet-boundaries-packaged.mjs';
@@ -266,6 +267,45 @@ console.log('ok - RemusIo created; kernel module carries the arena codec only');
     k.free();
   }
   console.log('ok - exact sweep options scale and turn the profile');
+}
+
+// Revolve options: a cone sector whose profile stands on the axis keeps one
+// vertex per corner there only when the caller asks. `revolve` keeps one per
+// ring, as saved projects find its faces by their vertices.
+{
+  const k = new RemusKernel();
+  try {
+    const face = k.makePlanarFaceFromWire(k.makeWire(Uint32Array.of(
+      k.makeLineEdge(0, 0, 0, 6, 0, 0),
+      k.makeLineEdge(6, 0, 0, 0, 0, 8),
+      k.makeLineEdge(0, 0, 8, 0, 0, 0),
+    ), true));
+    const counts = (solid) => [
+      k.getSolidFaces(solid).length, k.getSolidEdges(solid).length, k.getSolidVertices(solid).length,
+    ];
+    const kept = k.revolve(face, 0, 0, 0, 0, 0, 1, 180);
+    const shared = k.revolveWithOptions(face, 0, 0, 0, 0, 0, 1, 180, '{"axisCorners":"shared"}');
+    assert.deepEqual(counts(kept), [8, 15, 9]);
+    assert.deepEqual(counts(shared), [6, 9, 5]);
+    for (const solid of [kept, shared]) {
+      const half = (Math.PI * 36 * 8) / 6;
+      const volume = k.volume(solid, DEFLECTION);
+      assert.ok(Math.abs(volume - half) / half < 1e-9, `${volume} vs ${half}`);
+    }
+    assert.throws(
+      () => k.revolveWithOptions(face, 0, 0, 0, 0, 0, 1, 180, '{"axisCorner":"shared"}'),
+      /^Error: invalid_argument: .*unknown option/,
+    );
+    assert.throws(
+      () => k.revolveWithOptions(
+        face, 0, 0, 0, 0, 0, 1, 180, '{"axisCorners":"unknown","axisCorners":"shared"}',
+      ),
+      /^Error: invalid_argument: .*given twice/,
+    );
+  } finally {
+    k.free();
+  }
+  console.log('ok - revolve options choose the corners on the axis');
 }
 
 // M04 loft guide: two equal squares whose corner (-1, -1) follows the parabola
@@ -1985,6 +2025,7 @@ part(() => runCylindricalOcclusionPackaged({ RemusKernel }));
 part(() => runNextKernelCorrectnessPackaged({ RemusKernel }));
 part(() => runMaximumDistancePackaged({ RemusKernel }));
 part(() => runDraftAnalysisPackaged({ RemusKernel }));
+part(() => runFeatureModelPackaged({ RemusKernel, RemusIo }));
 
 part(() => runKernelCorrectnessPackaged({ RemusKernel }));
 part(() => runOpseqF5Packaged({ RemusKernel }));

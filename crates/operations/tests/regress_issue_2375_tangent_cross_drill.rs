@@ -184,14 +184,14 @@ fn bar_cut_by_an_internally_tangent_drill_is_refused() {
             assert!(
                 matches!(
                     boolean(&mut topo, BooleanOp::Cut, bar, drill),
-                    Err(OperationsError::ExactOnlyUnattainable)
+                    Err(OperationsError::ExactOnlyUnattainable { .. })
                 ),
                 "{label}: the default cut must refuse"
             );
             assert!(
                 matches!(
                     boolean_with_context(&mut topo, BooleanOp::Cut, bar, drill, &exact_only()),
-                    Err(OperationsError::ExactOnlyUnattainable)
+                    Err(OperationsError::ExactOnlyUnattainable { .. })
                 ),
                 "{label}: the exact-only cut must refuse"
             );
@@ -369,7 +369,7 @@ fn cross_drill_grazing_the_floor_is_refused_whatever_the_seam() {
         assert!(
             matches!(
                 boolean(&mut topo, BooleanOp::Cut, puck, drill),
-                Err(OperationsError::ExactOnlyUnattainable)
+                Err(OperationsError::ExactOnlyUnattainable { .. })
             ),
             "spin {spin}: the zero-thickness cut must refuse"
         );
@@ -967,7 +967,7 @@ fn shallow_breakthrough_is_exact_or_refused() {
                 let probes = [(Point3::new(0.0, 0.0, c), Outside)];
                 assert_exact_solid(&topo, solid, drilled_puck_volume(c), 0.05, &probes, &label);
             }
-            Err(OperationsError::ExactOnlyUnattainable) => {
+            Err(OperationsError::ExactOnlyUnattainable { .. }) => {
                 assert_eq!(live_counts(&topo), before, "{label}: the arena changed");
             }
             Err(e) => panic!("{label}: {e}"),
@@ -999,7 +999,7 @@ fn drill_fused_into_a_bore_it_touches_from_inside_is_refused() {
     let before = live_counts(&topo);
     assert!(matches!(
         boolean(&mut topo, BooleanOp::Fuse, bored, drill),
-        Err(OperationsError::ExactOnlyUnattainable)
+        Err(OperationsError::ExactOnlyUnattainable { .. })
     ));
     assert_eq!(live_counts(&topo), before);
 
@@ -1042,14 +1042,14 @@ fn assert_refused(topo: &mut Topology, op: BooleanOp, a: SolidId, b: SolidId, la
     assert!(
         matches!(
             boolean(topo, op, a, b),
-            Err(OperationsError::ExactOnlyUnattainable)
+            Err(OperationsError::ExactOnlyUnattainable { .. })
         ),
         "{label}: the default boolean must refuse"
     );
     assert!(
         matches!(
             boolean_with_context(topo, op, a, b, &exact_only()),
-            Err(OperationsError::ExactOnlyUnattainable)
+            Err(OperationsError::ExactOnlyUnattainable { .. })
         ),
         "{label}: the exact-only boolean must refuse"
     );
@@ -1710,7 +1710,7 @@ fn region_routes_refuse_the_pinched_cut() {
         assert!(
             matches!(
                 run(&mut topo, BooleanOp::Cut, bar, drill),
-                Err(OperationsError::ExactOnlyUnattainable)
+                Err(OperationsError::ExactOnlyUnattainable { .. })
             ),
             "{label}: the pinched cut must refuse"
         );
@@ -1778,7 +1778,7 @@ fn assert_refused_everywhere(
     assert!(
         matches!(
             boolean_regions(topo, op, a, b),
-            Err(OperationsError::ExactOnlyUnattainable)
+            Err(OperationsError::ExactOnlyUnattainable { .. })
         ),
         "{label}: the regions route must refuse"
     );
@@ -1789,7 +1789,7 @@ fn assert_refused_everywhere(
     assert!(
         matches!(
             boolean_compound_regions(topo, op, ca, cb),
-            Err(OperationsError::ExactOnlyUnattainable)
+            Err(OperationsError::ExactOnlyUnattainable { .. })
         ),
         "{label}: the compound regions route must refuse"
     );
@@ -1856,7 +1856,7 @@ fn a_lump_beside_the_contact_does_not_hide_the_pinch() {
     assert!(
         matches!(
             boolean_compound_regions(&mut topo, BooleanOp::Cut, ca, cb),
-            Err(OperationsError::ExactOnlyUnattainable)
+            Err(OperationsError::ExactOnlyUnattainable { .. })
         ),
         "two-member compound: the pinched cut must refuse"
     );
@@ -2564,7 +2564,7 @@ fn below_the_resolved_scales_the_cut_is_refused() {
             });
             let refused = boolean_with_context(&mut topo, BooleanOp::Cut, bar, drill, &context);
             assert!(
-                matches!(refused, Err(OperationsError::ExactOnlyUnattainable)),
+                matches!(refused, Err(OperationsError::ExactOnlyUnattainable { .. })),
                 "{label}: got {:?}",
                 refused.map(|o| o.quality)
             );
@@ -2573,7 +2573,7 @@ fn below_the_resolved_scales_the_cut_is_refused() {
             // solver that failed (#2375 review, round 4).
             let refused = boolean_regions(&mut topo, BooleanOp::Cut, bar, drill);
             assert!(
-                matches!(refused, Err(OperationsError::ExactOnlyUnattainable)),
+                matches!(refused, Err(OperationsError::ExactOnlyUnattainable { .. })),
                 "{label}: regions {:?}",
                 refused.map(|r| r.regions.len())
             );
@@ -2583,13 +2583,13 @@ fn below_the_resolved_scales_the_cut_is_refused() {
             );
             let refused = boolean_compound_regions(&mut topo, BooleanOp::Cut, ca, cb);
             assert!(
-                matches!(refused, Err(OperationsError::ExactOnlyUnattainable)),
+                matches!(refused, Err(OperationsError::ExactOnlyUnattainable { .. })),
                 "{label}: compound regions {:?}",
                 refused.map(|r| r.regions.len())
             );
             let refused = boolean_with_entity_evolution(&mut topo, BooleanOp::Cut, bar, drill);
             assert!(
-                matches!(refused, Err(OperationsError::ExactOnlyUnattainable)),
+                matches!(refused, Err(OperationsError::ExactOnlyUnattainable { .. })),
                 "{label}: entity evolution {:?}",
                 refused.map(|r| r.0)
             );
@@ -2855,11 +2855,14 @@ fn faces_on_own_carriers(topo: &Topology, solid: SolidId, axis: usize, r: f64) -
 /// face on the blank's own carriers), and the fuse the
 /// two lumps, valid, at every scale down to
 /// `1e-4`, either side of the tangency, through the exact-only and the
-/// default plain boolean, with the operands unchanged. The empty
-/// intersection is refused atomically, as at full scale. Before, at `7e-4`
-/// and `1e-4` the neck where the carriers touch refused every operation.
+/// default plain boolean, with the operands unchanged. The intersection, in
+/// either order, is the empty solid with nothing else added: the operands
+/// are certified apart by a clear gap past the tolerance (it was refused
+/// atomically before that certificate). Before, at `7e-4` and `1e-4` the
+/// neck where the carriers touch refused every operation.
 #[test]
 fn trimmed_clear_of_the_contact_every_operation_reads_its_lumps() {
+    let mut empty_intersections = 0;
     for scale in [1.0, 1e-2, 7e-4, 1e-4] {
         for dy in [-3e-8, 3e-8, 2e-7] {
             let mut topo = Topology::new();
@@ -2884,6 +2887,7 @@ fn trimmed_clear_of_the_contact_every_operation_reads_its_lumps() {
                         Some((lumps[0].0 + lumps[1].0, lumps[0].1 + lumps[1].1, true)),
                     ),
                     (BooleanOp::Intersect, bar, drill, None),
+                    (BooleanOp::Intersect, drill, bar, None),
                 ] {
                     let label = format!("scale {scale}, dy {dy}, {op:?}, exact-only {exact}");
                     let before = live_counts(&topo);
@@ -2946,7 +2950,20 @@ fn trimmed_clear_of_the_contact_every_operation_reads_its_lumps() {
                             );
                             assert_eq!(got.2, valid, "{label}: valid");
                         }
-                        (Err(OperationsError::ExactOnlyUnattainable), None) if exact => {
+                        (Ok(solid), None) => {
+                            // Newly proven: the operands are apart by
+                            // `0.0351` times the scale, far past the
+                            // tolerance, along an oblique plane. Nothing but
+                            // the empty sentinel (one shell, one solid) is
+                            // added.
+                            assert!(topo.is_empty_solid(solid), "{label}: not empty");
+                            let mut grown = before;
+                            grown[4] += 1;
+                            grown[5] += 1;
+                            assert_eq!(live_counts(&topo), grown, "{label}: the arena changed");
+                            empty_intersections += 1;
+                        }
+                        (Err(OperationsError::ExactOnlyUnattainable { .. }), None) if exact => {
                             assert_eq!(live_counts(&topo), before, "{label}: the arena changed");
                         }
                         (Err(e), None) if !exact => {
@@ -2965,6 +2982,10 @@ fn trimmed_clear_of_the_contact_every_operation_reads_its_lumps() {
             }
         }
     }
+    // Every intersection, at every scale and placement, in both orders and
+    // under both policies, is the certified empty solid: none falls back to
+    // the refusal arms above.
+    assert_eq!(empty_intersections, 4 * 3 * 2 * 2);
     // The invariant sees a section: the drill less the bar trimmed to
     // `x ≥ 6.8` alone, which crosses it, keeps edges on the bar's wall.
     let mut topo = Topology::new();
@@ -2998,7 +3019,7 @@ fn a_single_trim_clear_of_the_neck_reads_as_before() {
                         let before = live_counts(&topo);
                         let plain = boolean_with_context(&mut topo, op, a, b, &exact_only());
                         assert!(
-                            matches!(plain, Err(OperationsError::ExactOnlyUnattainable)),
+                            matches!(plain, Err(OperationsError::ExactOnlyUnattainable { .. })),
                             "{label}: {:?}",
                             plain.map(|o| o.quality)
                         );

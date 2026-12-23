@@ -23,6 +23,9 @@ mod chart_certificate;
 mod closed_form_split_tests;
 #[cfg(test)]
 mod closed_loops_separation_tests;
+#[cfg(test)]
+mod cone_apex_cap_tests;
+mod cone_rulings;
 mod containment;
 mod conversion;
 mod edge_splitting;
@@ -50,7 +53,7 @@ pub(in crate::builder) use special_cases::cylinder_cone_remainder_interior;
 
 pub use conversion::collect_wire_points;
 
-use remus_math::compact_sort::CompactSort;
+use remus_math::compact_sort::{CollectBTreeSet, CompactSort};
 use remus_math::context::OperationContext;
 use remus_math::det_hash::{DetHashMap, DetHashSet};
 use remus_math::vec::{Point2, Point3, Vec3};
@@ -64,7 +67,9 @@ use super::pcurve_compute::{
 };
 use super::plane_frame::PlaneFrame;
 use super::split_types::{OrientedPCurveEdge, SectionEdge, SplitSubFace, SurfaceInfo};
-use super::wire_builder::{build_wire_loops, build_wire_loops_dcel, build_wire_loops_with_winding};
+use super::wire_builder::{
+    WireMetric, build_wire_loops, build_wire_loops_dcel, build_wire_loops_with_winding,
+};
 
 thread_local! {
     /// Set while [`split_face_2d`] retries a planar face whose established
@@ -126,6 +131,34 @@ fn boundary_weld_band(edges: &[OrientedPCurveEdge], linear: f64) -> f64 {
     )
     .map_or(0.0, |bounds| (bounds.max - bounds.min).length());
     local_weld_band(linear, extent)
+}
+
+/// A chord anchored at a rim corner must retain its other exact split
+/// on the arc. Use the input endpoints: snapping the first of two near
+/// misses must not turn it into evidence for keeping the second.
+fn anchored_rim_split(
+    boundary: &[OrientedPCurveEdge],
+    sections: &[SectionEdge],
+    start: bool,
+) -> bool {
+    let [chord] = sections else {
+        return false;
+    };
+    if !matches!(chord.curve_3d, EdgeCurve::Line) {
+        return false;
+    }
+    let corner = if start { chord.end } else { chord.start };
+    let incident = |e: &OrientedPCurveEdge, x: Point3| {
+        (x - e.start_3d).length() <= 1e-12 || (x - e.end_3d).length() <= 1e-12
+    };
+    boundary
+        .iter()
+        .any(|e| matches!(e.curve_3d, EdgeCurve::Line) && incident(e, corner))
+        && [chord.start, chord.end].iter().all(|&x| {
+            boundary
+                .iter()
+                .any(|e| matches!(e.curve_3d, EdgeCurve::Circle(_)) && incident(e, x))
+        })
 }
 
 /// Parameter `t` in `(0,1)` along segment `a0->a1` where it crosses segment
@@ -3286,7 +3319,8 @@ fn loops_orphan_boundary_edges(
             (b, a, kind, mid)
         })
     };
-    let covered: std::collections::BTreeSet<_> = loops.iter().flatten().filter_map(&key).collect();
+    let covered: std::collections::BTreeSet<_> =
+        loops.iter().flatten().filter_map(&key).collect_btree_set();
     boundary
         .iter()
         .filter_map(&key)
@@ -5910,6 +5944,24 @@ fn loops_have_out_and_back(loops: &[Vec<OrientedPCurveEdge>], tol: f64) -> bool 
     false
 }
 
+/// Whether a loop of three or more edges runs one edge both ways: two of its
+/// edges are one curve traversed in opposite directions. A region of a
+/// subdivision runs each edge once, on one side; the angular walker emits
+/// both twins of a section in one loop when it has woven past a junction.
+#[cfg(not(target_arch = "wasm32"))]
+fn loops_run_both_twins(loops: &[Vec<OrientedPCurveEdge>], tol: f64) -> bool {
+    loops.iter().filter(|lp| lp.len() >= 3).any(|lp| {
+        lp.iter().enumerate().any(|(i, a)| {
+            (a.start_3d - a.end_3d).length() > tol
+                && lp[i + 1..].iter().any(|b| {
+                    (a.start_3d - b.end_3d).length() <= tol
+                        && (a.end_3d - b.start_3d).length() <= tol
+                        && loop_edges_coincide(a, b, tol)
+                })
+        })
+    })
+}
+
 /// Whether a loop is a straight section run out and back on itself and
 /// nothing else: two line pcurves, each the other reversed. It encloses no
 /// area; [`loops_have_out_and_back`] reads only loops of three or more
@@ -6011,6 +6063,29 @@ pub fn split_face_2d(
         return Ok(parts);
     };
     let surface = face.surface().clone();
+    // A bicubic roof can lose a spline section across a corner,
+    // even if another section split the face. No chart can rescue this
+    // partition. A grid cannot exclude the missing piece: a crossing
+    // arbitrarily near the corner can lie between all its probes.
+    if matches!(&surface, FaceSurface::Nurbs(n) if n.degree_u() == 3 && n.degree_v() == 3) {
+        if bicubic_sections_left_out(sections, &parts, tol.linear, || {
+            split_face_2d_impl(
+                topo,
+                face_id,
+                &[],
+                rank,
+                tol,
+                frame,
+                info,
+                edge_images,
+                context,
+                None,
+            )
+        })? {
+            crate::gfa::note_unrescued_partition();
+        }
+        return Ok(parts);
+    }
     if !matches!(
         surface,
         FaceSurface::Plane { .. } | FaceSurface::Cylinder(_) | FaceSurface::Cone(_)
@@ -6141,6 +6216,25 @@ pub fn split_face_2d(
         log::debug!("split_face_2d: face {face_id:?} rescue admitted but not certified");
         crate::gfa::note_uncertified_rescue();
     }
+    // A plane can lose a spline even when other sections made a split.
+    // Assembly can then discard an open fragment and close back onto the
+    // plane. A tangent can also look like a missed section, so wait for
+    // evidence from assembly before reporting an incomplete partition.
+    if left_out
+        && matches!(surface, FaceSurface::Plane { .. })
+        && matches!(rescued, chart_arrangement::ChartSplit::Unsupported)
+    {
+        // Only mixed partitions need a second pass over the sub-face edges.
+        let splines = sections
+            .iter()
+            .filter(|s| matches!(s.curve_3d, EdgeCurve::NurbsCurve(_)));
+        let count = splines.clone().count();
+        if count > 0 && (count == sections.len() || sections_left_out(splines, &parts, tol.linear))
+        {
+            log::debug!("split_face_2d: plane {face_id:?} partition leaves out a spline section");
+            crate::gfa::note_omitted_plane_spline();
+        }
+    }
     // A cylinder lateral no chart admits keeps the established result. The
     // checks above are estimates, and a section left out is often a sliver
     // welded away by design (`regress_parallel_cylinder_thin_lens.rs`). But
@@ -6160,7 +6254,193 @@ pub fn split_face_2d(
         log::debug!("split_face_2d: face {face_id:?} failed partition has no chart rescue");
         crate::gfa::note_unrescued_partition();
     }
+    // A cone lateral the established splitter returned nothing for, while a
+    // section not proved clear of it divides it and the wire builder threw a
+    // loop away, has no partition at all: the caller would keep the whole
+    // lateral and classify it by one point. A tilted plane cutting a closed
+    // ellipse round a pointed cone's apex lost both regions this way, and
+    // an intersection with a box holding all but the tip came back as the
+    // whole cone. Report it to the operation's gate. (The established
+    // result a cone keeps unreported above is a partition with pieces.)
+    // Only a section across the cone's parallels counts: a circle about the
+    // axis (a ball resting in the cone, touching it along a parallel) is the
+    // contact the whole lateral is rightly kept for.
+    if !spur
+        && parts.is_empty()
+        && discarded_loops
+        && !matches!(rescued, chart_arrangement::ChartSplit::Certified(_))
+        && let FaceSurface::Cone(cone) = &surface
+        && sections
+            .iter()
+            .any(|section| !is_cone_parallel(cone, &section.curve_3d, tol.linear))
+    {
+        log::debug!("split_face_2d: cone face {face_id:?} has no partition for its sections");
+        crate::gfa::note_unrescued_partition();
+    }
+    // A cone lateral whose parts leave out a section across its parallels
+    // has lost the region that section bounds just the same: a box whose
+    // side plane splits the lateral, while its tilted top cuts a closed
+    // ellipse round the apex, kept the tip in the intersection and was
+    // accepted as exact. Report it too. A section along a parallel divides
+    // nothing, as above, and does not count.
+    if !spur
+        && left_out
+        && !parts.is_empty()
+        && let FaceSurface::Cone(cone) = &surface
+        && dividing.iter().any(|&section| {
+            !is_cone_parallel(cone, &section.curve_3d, tol.linear)
+                && sections_left_out(std::iter::once(section), &parts, tol.linear)
+        })
+    {
+        log::debug!("split_face_2d: cone face {face_id:?} partition leaves out a section");
+        crate::gfa::note_unrescued_partition();
+    }
     Ok(parts)
+}
+
+/// An empty split means the caller keeps the original face. Compare
+/// against its actual wires too: a section retracing a spline trim is
+/// already carried, even when no new part was emitted.
+fn bicubic_sections_left_out(
+    sections: &[SectionEdge],
+    parts: &[SplitSubFace],
+    tol: f64,
+    unsplit: impl FnOnce() -> Result<Vec<SplitSubFace>, AlgoError>,
+) -> Result<bool, AlgoError> {
+    let whole;
+    let checked = if parts.is_empty() {
+        whole = unsplit()?;
+        &whole[..]
+    } else {
+        parts
+    };
+    Ok(sections
+        .iter()
+        .any(|s| bicubic_section_left_out(s, checked, tol)))
+}
+
+/// A corner section can leave a face and return between any two samples.
+/// Compare the stored carrier and its full interval instead. A retained
+/// spline may have been split into multiple trims in either direction.
+/// For a line, the tolerance tube around the finite segment is convex:
+/// it contains the entire positive-weight spline if it contains its net.
+/// Decline different curve representations for which neither proof holds.
+fn bicubic_section_left_out(section: &SectionEdge, parts: &[SplitSubFace], tol: f64) -> bool {
+    let EdgeCurve::NurbsCurve(curve) = &section.curve_3d else {
+        return false;
+    };
+    // Never reconstruct a short or closed spline's interval from
+    // endpoints: they need not distinguish its parameter branches.
+    let Some((a, b)) = section.trim else {
+        return true;
+    };
+    let (lo, hi) = (a.min(b), a.max(b));
+    if lo >= hi || !lo.is_finite() || !hi.is_finite() {
+        return true;
+    }
+    let mut spans = Vec::new();
+    let mut lines = Vec::new();
+    for part in parts {
+        for wire in std::iter::once(&part.outer_wire).chain(&part.inner_wires) {
+            for edge in wire {
+                if let EdgeCurve::NurbsCurve(retained) = &edge.curve_3d {
+                    if retained == curve
+                        && let Some((u, v)) = edge.trim
+                        && u.is_finite()
+                        && v.is_finite()
+                    {
+                        spans.push((u.min(v), u.max(v)));
+                    }
+                } else if matches!(edge.curve_3d, EdgeCurve::Line) {
+                    lines.push((edge.start_3d, edge.end_3d));
+                }
+            }
+        }
+    }
+    !interval_covered(&mut spans, lo, hi) && !spline_on_lines(curve, lo, hi, &lines, tol)
+}
+
+/// No parameter slack: a gap of even one ulp may hide a whole knot span.
+fn interval_covered(spans: &mut [(f64, f64)], mut end: f64, goal: f64) -> bool {
+    spans.compact_sort_by(|x, y| x.0.total_cmp(&y.0));
+    for &(start, stop) in spans.iter() {
+        if start > end {
+            break;
+        }
+        end = end.max(stop);
+    }
+    end >= goal
+}
+
+/// Trim before reading the hull: a remote span can leave the rim. A
+/// knot split can snap to a nearby knot. A larger hull still bounds
+/// the entire requested trim, but a shorter one could omit a bow.
+fn spline_on_lines(
+    curve: &remus_math::nurbs::NurbsCurve,
+    lo: f64,
+    hi: f64,
+    lines: &[(Point3, Point3)],
+    tol: f64,
+) -> bool {
+    use remus_math::nurbs::knot_ops::curve_split;
+    if lines.is_empty() || curve.validate_weights().is_err() {
+        return false;
+    }
+    let mut span = curve.clone();
+    if hi < span.domain().1 {
+        let Ok((left, _)) = curve_split(&span, hi) else {
+            return false;
+        };
+        span = left;
+    }
+    if lo > span.domain().0 {
+        let Ok((_, right)) = curve_split(&span, lo) else {
+            return false;
+        };
+        span = right;
+    }
+    let (start, stop) = span.domain();
+    if !(start <= lo && hi <= stop) {
+        return false;
+    }
+    let net = span.control_points();
+    if lines
+        .iter()
+        .any(|&(a, b)| net.iter().all(|&p| segment_distance_3d(p, a, b) <= tol))
+    {
+        return true;
+    }
+    // A split rim must cover the entire hull along one world coordinate
+    // without gaps. At the same coordinate each control and each line
+    // endpoint must stay within half a tolerance of the chord's line;
+    // convexity then bounds their separation by one tolerance.
+    let origin = net[0];
+    let d = net[net.len() - 1] - origin;
+    let k = (0..3)
+        .max_by(|&i, &j| d.0[i].abs().total_cmp(&d.0[j].abs()))
+        .unwrap_or(0);
+    if d.0[k] == 0.0 {
+        return false;
+    }
+    let near = |p: Point3| {
+        let v = p - origin;
+        (v - d * (v.0[k] / d.0[k])).length() <= 0.5 * tol
+    };
+    let (mut min, mut max) = (origin.0[k], origin.0[k]);
+    for &p in net {
+        if !near(p) {
+            return false;
+        }
+        min = min.min(p.0[k]);
+        max = max.max(p.0[k]);
+    }
+    let mut spans = Vec::new();
+    for &(a, b) in lines {
+        if near(a) && near(b) {
+            spans.push((a.0[k].min(b.0[k]), a.0[k].max(b.0[k])));
+        }
+    }
+    interval_covered(&mut spans, min, max)
 }
 
 /// Traversal samples of one sub-face wire edge.
@@ -6185,6 +6465,118 @@ fn wire_edge_samples(e: &OrientedPCurveEdge, n: usize) -> Vec<Point3> {
                 .evaluate_with_endpoints(from + (to - from) * f, ns, ne)
         })
         .collect()
+}
+
+/// An interior point of a cone sub-face that surrounds its carrier's apex:
+/// the only boundary edges reaching the apex are one ruling, run out to the
+/// apex and back (the seam of a pointed cone cut off by a loop that winds
+/// round the axis). The face then covers a whole punctured neighbourhood of
+/// the apex, out to its nearest other boundary point, so the carrier point
+/// halfway there (on any ruling) is inside it.
+///
+/// The chart polygon cannot say this: the apex is a whole line `v = 0` of the
+/// `(u, v)` chart but one point of the wire, so the lifted loop closes across
+/// the far end of the seam instead of along the apex, and its interior is
+/// the band on the other side of the loop.
+///
+/// Only a cap whose rim is not wholly parallels (circles square to the axis,
+/// centred on it) is read here: an oblique plane's conic or a marched
+/// section. A cap rimmed by a parallel, the cut of an ordinary pointed cone
+/// square to its axis, keeps the established chart reading.
+///
+/// `None` for any other sub-face.
+fn cone_apex_cap_interior(sub_face: &SplitSubFace) -> Option<Point3> {
+    /// Samples per curved boundary edge for the nearest boundary point.
+    const SAMPLES: usize = 64;
+    let FaceSurface::Cone(cone) = &sub_face.surface else {
+        return None;
+    };
+    let apex = cone.apex();
+    let reach = sub_face
+        .outer_wire
+        .iter()
+        .flat_map(|e| [e.start_3d, e.end_3d])
+        .map(|p| (p - apex).length())
+        .fold(0.0_f64, f64::max);
+    // The linear tolerance, the rounding of a large cone's size, or the
+    // rounding of the apex's own coordinates where the part lies far out.
+    let placement = (apex - Point3::new(0.0, 0.0, 0.0)).length();
+    let near = 1e-7_f64
+        .max(1e-9 * reach)
+        .max(64.0 * f64::EPSILON * placement);
+    let at_apex = |p: Point3| (p - apex).length() <= near;
+    let axis = cone.axis();
+    let off_axis = |p: Point3| {
+        let d = p - apex;
+        (d - axis * d.dot(axis)).length()
+    };
+    let parallel = |e: &OrientedPCurveEdge| match &e.curve_3d {
+        EdgeCurve::Circle(circle) => {
+            off_axis(circle.center()) <= near
+                && circle.normal().cross(axis).length() * circle.radius() <= near
+        }
+        EdgeCurve::Line
+        | EdgeCurve::NurbsCurve(_)
+        | EdgeCurve::Ellipse(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_) => false,
+    };
+    // The edges meeting the apex: exactly one ruling, out and back.
+    let touching: Vec<&OrientedPCurveEdge> = sub_face
+        .outer_wire
+        .iter()
+        .chain(sub_face.inner_wires.iter().flatten())
+        .filter(|e| at_apex(e.start_3d) || at_apex(e.end_3d))
+        .collect();
+    let [out, back] = touching.as_slice() else {
+        return None;
+    };
+    let foot = |e: &OrientedPCurveEdge| {
+        if at_apex(e.start_3d) {
+            e.end_3d
+        } else {
+            e.start_3d
+        }
+    };
+    let (foot_out, foot_back) = (foot(out), foot(back));
+    // One runs into the apex and the other out of it, from one foot.
+    if !matches!(out.curve_3d, EdgeCurve::Line)
+        || !matches!(back.curve_3d, EdgeCurve::Line)
+        || at_apex(out.end_3d) == at_apex(back.end_3d)
+        || at_apex(foot_out)
+        || (foot_out - foot_back).length() > near
+    {
+        return None;
+    }
+    let rim = || {
+        sub_face
+            .outer_wire
+            .iter()
+            .chain(sub_face.inner_wires.iter().flatten())
+            .filter(|e| !std::ptr::eq(*e, *out) && !std::ptr::eq(*e, *back))
+    };
+    if rim().all(parallel) {
+        return None;
+    }
+    // Nearest boundary point other than the apex, as a parameter along the
+    // rulings: every boundary sample's `v` has the seam foot's sign.
+    let (u_seam, v_foot) = cone.project_point(foot_out);
+    let mut v_near = v_foot.abs();
+    for e in rim() {
+        for p in wire_edge_samples(e, SAMPLES) {
+            let (_, v) = cone.project_point(p);
+            if v * v_foot <= 0.0 {
+                return None;
+            }
+            v_near = v_near.min(v.abs());
+        }
+    }
+    // A quarter turn off the seam: `evaluate` places a negative `v` half a
+    // turn round, which stays off the seam too.
+    Some(cone.evaluate(
+        u_seam + std::f64::consts::FRAC_PI_2,
+        0.5 * v_near * v_foot.signum(),
+    ))
 }
 
 /// Retry the established split of a planar face whose first result failed
@@ -7088,6 +7480,42 @@ fn loops_cross(loops: &[Vec<Point2>]) -> bool {
     false
 }
 
+/// Whether `curve` runs along one of `cone`'s parallels: a circle centred
+/// on the axis in a plane square to it, or a positive-weight NURBS whose
+/// control points (and so, by the hull property, the whole curve) lie
+/// within `linear` of one height along the axis.
+fn is_cone_parallel(
+    cone: &remus_math::surfaces::ConicalSurface,
+    curve: &EdgeCurve,
+    linear: f64,
+) -> bool {
+    let axis = cone.axis();
+    match curve {
+        EdgeCurve::Circle(circle) => {
+            let offset = circle.center() - cone.apex();
+            let off_axis = offset - axis * offset.dot(axis);
+            let tilt = circle.normal().cross(axis).length() * circle.radius();
+            off_axis.length() <= linear && tilt <= linear
+        }
+        EdgeCurve::NurbsCurve(nurbs) => {
+            if !nurbs.weights().iter().all(|w| w.is_finite() && *w > 0.0) {
+                return false;
+            }
+            let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+            for point in nurbs.control_points() {
+                let height = (*point - cone.apex()).dot(axis);
+                low = low.min(height);
+                high = high.max(height);
+            }
+            high - low <= linear
+        }
+        EdgeCurve::Line
+        | EdgeCurve::Ellipse(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_) => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn split_face_2d_established(
     topo: &Topology,
@@ -7672,6 +8100,7 @@ fn split_face_2d_impl(
                 })
                 .collect())
         };
+        let cone_trim = crate::cone_trim::ConeTrim::of_face(face_id, &surface, *tol);
         filtered_sections = Vec::with_capacity(sections.len());
         for s in sections {
             let mut uniform_in_hole = true;
@@ -7680,7 +8109,14 @@ fn split_face_2d_impl(
                 let t = i as f64 / HOLE_PROBE_SAMPLES as f64;
                 let p = evaluate_edge_at_t(&s.curve_3d, s.start, s.end, s.domain(), t);
                 let uv = to_uv(p)?;
-                if !is_inside_any_hole(&uv, &original_inner_wires) {
+                // A hole across a cone's chart seam has its corners on two
+                // turns of the axis, and its polygon takes in the rest of
+                // the turn: a point proved on the face is in no hole.
+                if !is_inside_any_hole(&uv, &original_inner_wires)
+                    || cone_trim
+                        .as_ref()
+                        .is_some_and(|trim| trim.includes(topo, p))
+                {
                     uniform_in_hole = false;
                     break;
                 }
@@ -7755,6 +8191,22 @@ fn split_face_2d_impl(
     } else {
         sections
     };
+
+    // A cone face cut by rulings alone (planes through its apex) falls into
+    // the sectors between them.
+    if original_inner_wires.is_empty()
+        && let Some(sectors) = cone_rulings::split_cone_by_rulings(
+            &surface,
+            &boundary_edges,
+            sections,
+            rank,
+            reversed,
+            face_id,
+            tol.linear,
+        )?
+    {
+        return Ok(sectors);
+    }
 
     // If no section edges, the face is unsplit -- return as-is with original holes.
     let relocated_cone_seam = if original_inner_wires.is_empty()
@@ -8454,6 +8906,9 @@ fn split_face_2d_impl(
             let mut moved = false;
             for pick_start in [true, false] {
                 let p = if pick_start { s.start } else { s.end };
+                if anchored_rim_split(&boundary_edges, sections, pick_start) {
+                    continue;
+                }
                 let snapped = anchors
                     .iter()
                     .find(|a| {
@@ -9461,8 +9916,16 @@ fn split_face_2d_impl(
         all_edges
     };
 
+    let metric = WireMetric {
+        tol: tol.linear,
+        cylinder_radius: if let FaceSurface::Cylinder(cyl) = &surface {
+            Some(cyl.radius())
+        } else {
+            None
+        },
+    };
     // Build wire loops via angular-sorting traversal.
-    let mut loops = build_wire_loops(&all_edges, tol.linear, u_periodic, v_periodic);
+    let mut loops = build_wire_loops(&all_edges, metric, u_periodic, v_periodic);
     // A promoted hole's pieces bound regions on both sides of the turn rule's
     // convention: the tooth spaces between internal gear teeth meet the bore
     // circle at the tip corners, where the default rule turns back up the
@@ -9474,7 +9937,7 @@ fn split_face_2d_impl(
             .any(|l| l.len() > 1 && loop_retraces_itself(l, tol.linear))
     {
         let mirrored =
-            build_wire_loops_with_winding(&all_edges, tol.linear, u_periodic, v_periodic, true);
+            build_wire_loops_with_winding(&all_edges, metric, u_periodic, v_periodic, true);
         if !mirrored
             .iter()
             .any(|l| l.len() > 1 && loop_retraces_itself(l, tol.linear))
@@ -9501,9 +9964,8 @@ fn split_face_2d_impl(
         if signed_area_2d(&boundary_pts) < 0.0 {
             cw_loops = true;
             if loops.len() <= 1 {
-                let retry = build_wire_loops_with_winding(
-                    &all_edges, tol.linear, u_periodic, v_periodic, true,
-                );
+                let retry =
+                    build_wire_loops_with_winding(&all_edges, metric, u_periodic, v_periodic, true);
                 if retry.len() > loops.len() {
                     loops = retry;
                 }
@@ -9542,7 +10004,7 @@ fn split_face_2d_impl(
         let area_of =
             |lp: &[OrientedPCurveEdge]| signed_area_2d(&sample_wire_loop_uv_via_frame(lp, frame));
         let boundary = &all_edges[..n_boundary_edges];
-        let dcel = build_wire_loops_dcel(&all_edges, tol.linear, false, false);
+        let dcel = build_wire_loops_dcel(&all_edges, metric, false, false);
         let min_area = tol.linear * tol.linear;
         let regions = loops
             .iter()
@@ -9556,6 +10018,54 @@ fn split_face_2d_impl(
         if boundary_area.abs() > min_area
             && dcel.len() > regions
             && wound_like_boundary
+            && !loops_have_out_and_back(&dcel, tol.linear)
+            && !loops_have_line_slit(&dcel, tol.linear)
+            && !loops_orphan_boundary_edges(&dcel, boundary, tol.linear)
+            && !wire_loops_duplicate_cover(&dcel, tol.linear)
+            && !wire_loops_have_degenerate_area(&dcel, tol.linear)
+            && !wire_loops_self_cross(&dcel, tol.linear)
+        {
+            loops = dcel;
+        }
+    }
+
+    // The same failure on a non-periodic NURBS face, where a section can end
+    // on another inside the face: a right ruled wall's level section cut to
+    // a cap ends on the ruling that crosses the cap's outline (or on a
+    // ruling another plane leaves whole). When that stem turns right of the
+    // walker's travel, the straight continuation it ranks last is the only
+    // way round the region, so the walk takes the stem and comes back over
+    // its twin, and one loop runs both twins of a section edge. The DCEL
+    // trace enumerates the subdivision; adopt it under the planar rescue's
+    // checks, loops read on their own pcurves.
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(surface, FaceSurface::Nurbs(_))
+        && !u_periodic
+        && !v_periodic
+        && original_inner_wires.is_empty()
+        && all_edges.len() > n_boundary_edges
+        && loops_run_both_twins(&loops, tol.linear)
+        && crate::pave_filler::ruled_crossings::whole_right_wall(topo, face_id, tol.linear)
+            .is_some()
+    {
+        let area_of = |lp: &[OrientedPCurveEdge]| signed_area_2d(&sample_wire_loop_uv(lp));
+        let boundary = &all_edges[..n_boundary_edges];
+        let dcel = build_wire_loops_dcel(&all_edges, metric, false, false);
+        let min_area = tol.linear * tol.linear;
+        let boundary_area = area_of(boundary);
+        let areas: Vec<f64> = dcel.iter().map(|lp| area_of(lp)).collect();
+        let wound_like_boundary = areas
+            .iter()
+            .all(|&area| area.abs() > min_area && (area > 0.0) == (boundary_area > 0.0));
+        // A subdivision's regions add up to the face (each section is read
+        // once each way, on its own pcurve).
+        let covers_the_face =
+            (areas.iter().sum::<f64>() - boundary_area).abs() <= 1e-6 * boundary_area.abs();
+        if boundary_area.abs() > min_area
+            && dcel.len() > loops.len()
+            && wound_like_boundary
+            && covers_the_face
+            && !loops_run_both_twins(&dcel, tol.linear)
             && !loops_have_out_and_back(&dcel, tol.linear)
             && !loops_have_line_slit(&dcel, tol.linear)
             && !loops_orphan_boundary_edges(&dcel, boundary, tol.linear)
@@ -9960,7 +10470,7 @@ fn split_face_2d_impl(
         } else {
             all_edges.clone()
         };
-        let dcel = build_wire_loops_dcel(&dcel_input, tol.linear, u_periodic, v_periodic);
+        let dcel = build_wire_loops_dcel(&dcel_input, metric, u_periodic, v_periodic);
         // No pinch-split on the DCEL result: this branch is u-periodic by its
         // gate, and on a full-period face the band orbit legitimately
         // revisits the glued seam node with both visits stored at the same
@@ -10017,7 +10527,7 @@ fn split_face_2d_impl(
             // when it is strictly healthier — more loops and none of the broken
             // signatures.
             let retry =
-                build_wire_loops_with_winding(&all_edges, tol.linear, u_periodic, v_periodic, true);
+                build_wire_loops_with_winding(&all_edges, metric, u_periodic, v_periodic, true);
             // Adoption bar: zero degenerate areas, NO NEW broken flags relative to
             // the greedy result, and a strict improvement — either the greedy had
             // degenerate loops (which the retry cleared) or the retry partitions
@@ -10074,7 +10584,7 @@ fn split_face_2d_impl(
         // deleting the notch strip). The DCEL face trace enumerates the true
         // subdivision; adopt it only when it strictly refines the greedy
         // partition and is clean by every loop-health signature.
-        let dcel = build_wire_loops_dcel(&all_edges, tol.linear, u_periodic, v_periodic);
+        let dcel = build_wire_loops_dcel(&all_edges, metric, u_periodic, v_periodic);
         // This branch is u-periodic by its gate: the pinch splitter is
         // unsafe on the glued seam graph (see the DCEL consult above), so
         // the trace is used as-is. The broken-loop flags are RELATIVE to the
@@ -10116,7 +10626,7 @@ fn split_face_2d_impl(
         // every boundary edge and is clean by the same health bars as the
         // duplicated-ring adoption (period-aware area, no duplicate cover, no
         // new self-cross or nesting); otherwise the greedy result stands.
-        let dcel = build_wire_loops_dcel(&all_edges, tol.linear, u_periodic, v_periodic);
+        let dcel = build_wire_loops_dcel(&all_edges, metric, u_periodic, v_periodic);
         let boundary = &all_edges[..n_boundary_edges.min(all_edges.len())];
         if !loops_orphan_boundary_edges(&dcel, boundary, tol.linear)
             && !wire_loops_duplicate_cover(&dcel, tol.linear)
@@ -10149,7 +10659,7 @@ fn split_face_2d_impl(
         && (original_inner_wires.is_empty()
             || line_sections_clear_of_round_holes(sections, &original_inner_wires, tol.linear))
     {
-        let dcel = build_wire_loops_dcel(&all_edges, tol.linear, false, false);
+        let dcel = build_wire_loops_dcel(&all_edges, metric, false, false);
         if dcel.len() > loops.len()
             && !wire_loops_have_degenerate_area(&dcel, tol.linear)
             && !wire_loops_self_cross(&dcel, tol.linear)
@@ -10179,7 +10689,7 @@ fn split_face_2d_impl(
         && matches!(&surface, FaceSurface::Cylinder(_))
         && wire_loops_self_cross(&loops, tol.linear)
     {
-        let dcel = build_wire_loops_dcel(&all_edges, tol.linear, false, false);
+        let dcel = build_wire_loops_dcel(&all_edges, metric, false, false);
         if dcel.len() > loops.len()
             && !wire_loops_have_degenerate_area(&dcel, tol.linear)
             && !wire_loops_self_cross(&dcel, tol.linear)
@@ -10788,10 +11298,93 @@ pub fn face_has_curved_lens_holes(topo: &Topology, face_id: FaceId) -> bool {
     })
 }
 
+/// A plane sub-face's interior sample read again from denser samples of its
+/// curved edges when the sample from eight samples per edge does not clear
+/// that polygon by twice the chords' measured deviation from their curves.
+///
+/// A thin region between two curved edges (the lens two nearly parallel
+/// spline prisms leave on a cap between neighbouring wall crossings, a few
+/// ten-thousandths wide) can be narrower than the sagitta of its chords: the
+/// polygon's interior then lies partly outside the region, its sample landed
+/// in the neighbouring material, and the lens was classified with it and left
+/// out of the shell. Each refinement quadruples the samples on every curved
+/// edge, up to 512; the first sample that clears its polygon by twice that
+/// polygon's measured deviation is taken. `None` when the first sample already
+/// clears it (it is kept as it was), when the wire has no curved edge, or when
+/// no refinement clears it.
+#[cfg(not(target_arch = "wasm32"))]
+fn plane_interior_clear_of_chords(
+    wire: &[OrientedPCurveEdge],
+    frame: &PlaneFrame,
+    sample: Point2,
+) -> Option<Point2> {
+    use super::classify_2d::{distance_to_polygon_boundary, point_in_polygon_2d};
+    // The refinement scans the whole polygon once per candidate chord; keep
+    // it to faces whose densest polygon stays small.
+    const MAX_POINTS: usize = 1 << 15;
+    let clears = |uv: Point2, pts: &[Point2], deviation: f64| {
+        point_in_polygon_2d(uv, pts) && distance_to_polygon_boundary(uv, pts) > 2.0 * deviation
+    };
+    // Cap the work before evaluating any new points. Each straight
+    // edge contributes one point and each curve contributes the full grid.
+    let curved = wire
+        .iter()
+        .filter(|edge| !matches!(edge.curve_3d, EdgeCurve::Line))
+        .count();
+    let fits =
+        |n: usize| (wire.len() - curved).saturating_add(curved.saturating_mul(n)) <= MAX_POINTS;
+    if curved == 0 || !fits(8) {
+        return None;
+    }
+    let (pts, deviation) = sampling::sample_wire_loop_uv_via_frame_measured(wire, frame, 8);
+    if deviation == 0.0 || clears(sample, &pts, deviation) {
+        return None;
+    }
+    for samples in [32, 128, 512] {
+        if !fits(samples) {
+            return None;
+        }
+        let (pts, deviation) =
+            sampling::sample_wire_loop_uv_via_frame_measured(wire, frame, samples);
+        let uv = sample_interior_point(&pts);
+        if clears(uv, &pts, deviation) {
+            return Some(uv);
+        }
+    }
+    None
+}
+
+/// Whether a plane cell trimmed by `edge` has its interior sample read again
+/// by [`plane_interior_clear_of_chords`]: a spline, or a conic other than a
+/// circle (the ellipse, parabola or hyperbola a plane cuts from a cylinder or
+/// cone it crosses at a slant).
+///
+/// A noncircular conic bows past its eight-sample chords like a spline: a
+/// box face crossing an inclined frustum leaves a strip about 0.76 wide
+/// between an ellipse arc and the box's edge, whose chords miss the arc by
+/// 1.25e-2, and the polygon's centroid landed 4.2e-3 past the arc, in the
+/// neighbouring material, so the strip was classified with it and the
+/// union refused. Cells bounded only by lines and circles keep their
+/// first sample. A circular rim can be a tangent contact (a boss tangent to a
+/// block side) whose original material witness must stand.
+#[cfg(not(target_arch = "wasm32"))]
+const fn retries_plane_witness(edge: &OrientedPCurveEdge) -> bool {
+    match edge.curve_3d {
+        EdgeCurve::NurbsCurve(_)
+        | EdgeCurve::Ellipse(_)
+        | EdgeCurve::Parabola(_)
+        | EdgeCurve::Hyperbola(_) => true,
+        EdgeCurve::Line | EdgeCurve::Circle(_) => false,
+    }
+}
+
 /// Get a point guaranteed inside a sub-face's outer wire (in UV space),
 /// not inside any inner wire (hole), then evaluate it to 3D via the surface.
 #[allow(clippy::too_many_lines)]
 pub fn interior_point_3d(sub_face: &SplitSubFace, frame: Option<&PlaneFrame>) -> Point3 {
+    if let Some(point) = cone_apex_cap_interior(sub_face) {
+        return point;
+    }
     if sub_face.inner_wires.is_empty()
         && !sub_face.outer_wire.is_empty()
         && sub_face
@@ -10831,6 +11424,14 @@ pub fn interior_point_3d(sub_face: &SplitSubFace, frame: Option<&PlaneFrame>) ->
         sample_wire_loop_uv(&sub_face.outer_wire)
     };
     let mut interior_uv = sample_interior_point(&pts_2d);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let (FaceSurface::Plane { .. }, Some(f)) = (&sub_face.surface, frame)
+        && sub_face.inner_wires.is_empty()
+        && sub_face.outer_wire.iter().any(retries_plane_witness)
+        && let Some(uv) = plane_interior_clear_of_chords(&sub_face.outer_wire, f, interior_uv)
+    {
+        interior_uv = uv;
+    }
 
     // Periodic lateral walls (cone/cylinder): the closed boundary circles
     // share a seam, and `sample_wire_loop_uv` can emit a lopsided uv polygon
@@ -10842,23 +11443,13 @@ pub fn interior_point_3d(sub_face: &SplitSubFace, frame: Option<&PlaneFrame>) ->
     // cavity face on a Cut). Snap v to the axial midpoint, which is interior
     // between the two bounding circles at the sampled u. Mirrors the
     // sphere-cap fix above.
+    // Prefer a clear local chord if the middle meets the boundary. See
+    // `axial_middle_sample`.
     if matches!(
         &sub_face.surface,
         FaceSurface::Cone(_) | FaceSurface::Cylinder(_)
-    ) && !pts_2d.is_empty()
-    {
-        let v_min = pts_2d.iter().map(|p| p.y()).fold(f64::INFINITY, f64::min);
-        let v_max = pts_2d
-            .iter()
-            .map(|p| p.y())
-            .fold(f64::NEG_INFINITY, f64::max);
-        let range = v_max - v_min;
-        if range > 1e-9 {
-            let margin = 0.05 * range;
-            if interior_uv.y() < v_min + margin || interior_uv.y() > v_max - margin {
-                interior_uv = Point2::new(interior_uv.x(), 0.5 * (v_min + v_max));
-            }
-        }
+    ) {
+        interior_uv = super::classify_2d::axial_middle_sample(interior_uv, &pts_2d);
     }
 
     // Sphere cap fix: sphere sub-faces with degenerate UV boundaries (thin
@@ -12974,6 +13565,168 @@ mod tests {
 
     fn z_frame() -> PlaneFrame {
         PlaneFrame::from_normal_and_point(Vec3::new(0.0, 0.0, 1.0), Point3::new(0.0, 0.0, 0.0))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn plane_retry_caps_the_grid_before_sampling() {
+        let circle = remus_math::curves::Circle3D::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            1.0,
+        )
+        .unwrap();
+        // A point outside the circle forces a retry. The first grid fits
+        // exactly at 4096 arcs. At 1025 arcs the retry is already too large.
+        for (count, expected) in [(4097, 0), (4096, 8), (1025, 8)] {
+            let angle = |i: i32| std::f64::consts::TAU * f64::from(i) / f64::from(count);
+            let wire: Vec<_> = (0..count)
+                .map(|i| {
+                    let mut arc =
+                        hole_edge(EdgeCurve::Circle(circle.clone()), (angle(i), angle(i + 1)));
+                    arc.end_3d = circle.evaluate(angle(i + 1));
+                    arc
+                })
+                .collect();
+            sampling::LAST_MEASURED_GRID.set(0);
+            let p = plane_interior_clear_of_chords(&wire, &z_frame(), Point2::new(2.0, 0.0));
+            assert!(p.is_none());
+            assert_eq!(sampling::LAST_MEASURED_GRID.get(), expected, "{count} arcs");
+        }
+    }
+
+    /// A strip `x ∈ [arc(y), 0]`, `y ∈ [0, 6.29]` on `z = 0` whose left side
+    /// is a conic arc bowing towards `x = 0` (the cell a box face keeps
+    /// beside an inclined frustum): the centroid of its eight-sample
+    /// polygon lies between a chord and the arc, outside the strip. The
+    /// retried sample must lie in the strip, clear of the arc.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_strip_beside_a_noncircular_conic_is_witnessed_inside_it() {
+        use remus_math::curves::{Ellipse3D, Hyperbola3D, Parabola3D};
+        /// The conic's name, curve, native trim, traversal sense, and its
+        /// implicit reading: positive in the strip, negative past the arc.
+        type Case = (
+            &'static str,
+            EdgeCurve,
+            (f64, f64),
+            bool,
+            Box<dyn Fn(Point3) -> f64>,
+        );
+        const H: f64 = 6.29;
+        let (x, y, z) = (
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        // Ellipse: centre (−1.75, H/2 + 0.4), semi-axis 4 along y, 1 along x.
+        let ellipse_centre = Point3::new(-1.75, 0.5 * H + 0.4, 0.0);
+        let ellipse = Ellipse3D::with_axes(ellipse_centre, z, 4.0, 1.0, y, x).unwrap();
+        let in_ellipse = move |p: Point3| {
+            let (dx, dy) = (p.x() - ellipse_centre.x(), p.y() - ellipse_centre.y());
+            dx * dx + (dy / 4.0) * (dy / 4.0) - 1.0
+        };
+        let e_top = ((H - ellipse_centre.y()) / 4.0).acos();
+        let e_bottom = (-ellipse_centre.y() / 4.0).acos();
+        // Hyperbola: vertex (−0.75, H/2 + 1.95), opening towards −x,
+        // semi-axes 1.5 and 2.5.
+        let hyperbola_centre = Point3::new(0.75, 0.5 * H + 1.95, 0.0);
+        let hyperbola = Hyperbola3D::with_axes(hyperbola_centre, -z, -x, 1.5, 2.5).unwrap();
+        let in_hyperbola = move |p: Point3| {
+            let (dx, dy) = (p.x() - hyperbola_centre.x(), p.y() - hyperbola_centre.y());
+            // Positive between the branch and x = 0, like the ellipse's
+            // reading outside the ellipse.
+            1.0 - (dx / 1.5) * (dx / 1.5) + (dy / 2.5) * (dy / 2.5)
+        };
+        let h_top = ((H - hyperbola_centre.y()) / 2.5).asinh();
+        let h_bottom = (-hyperbola_centre.y() / 2.5).asinh();
+        // Parabola x = -1.70 - (y - cy)² / 10. The centroid lies
+        // just past the arc, between its two central samples.
+        let cy = 0.5 * H + 0.4;
+        let parabola = Parabola3D::with_axes(Point3::new(-1.70, cy, 0.0), -x, y, 2.5).unwrap();
+        let cases: [Case; 3] = [
+            (
+                "parabola",
+                EdgeCurve::Parabola(parabola),
+                (-cy, H - cy),
+                false,
+                Box::new(move |p| p.x() + 1.70 + (p.y() - cy).powi(2) / 10.0),
+            ),
+            (
+                "ellipse",
+                EdgeCurve::Ellipse(ellipse),
+                (e_top, e_bottom),
+                true,
+                Box::new(in_ellipse),
+            ),
+            (
+                "hyperbola",
+                EdgeCurve::Hyperbola(hyperbola),
+                (h_bottom, h_top),
+                false,
+                Box::new(in_hyperbola),
+            ),
+        ];
+        let frame = z_frame();
+        for (name, curve, trim, forward, conic) in cases {
+            let (t_top, t_bottom) = if forward { trim } else { (trim.1, trim.0) };
+            let origin = Point3::new(0.0, 0.0, 0.0);
+            let top = curve.evaluate_with_endpoints(t_top, origin, origin);
+            let bottom = curve.evaluate_with_endpoints(t_bottom, origin, origin);
+            let line = |a: Point3, b: Point3| OrientedPCurveEdge {
+                curve_3d: EdgeCurve::Line,
+                trim: None,
+                pcurve: dummy_pcurve(),
+                start_uv: frame.project(a),
+                end_uv: frame.project(b),
+                start_3d: a,
+                end_3d: b,
+                forward: true,
+                source_edge_idx: None,
+                pave_block_id: None,
+                source_topo_edge: None,
+            };
+            let mut arc = line(top, bottom);
+            arc.curve_3d = curve;
+            arc.trim = Some(trim);
+            arc.forward = forward;
+            // Lower the right corner for the parabola so the centroid is
+            // between sample heights instead of at the middle node.
+            let right = if name == "parabola" { H - 2.2 } else { H };
+            let (o, up) = (Point3::new(0.0, 0.0, 0.0), Point3::new(0.0, right, 0.0));
+            // Widen the strip so its first sample already clears the chords.
+            let (a, b) = (o + x * 10.0, up + x * 10.0);
+            let wide = [line(a, b), line(b, top), arc.clone(), line(bottom, a)];
+            let initial =
+                sample_interior_point(&sampling::sample_wire_loop_uv_via_frame(&wide, &frame));
+            assert!(
+                plane_interior_clear_of_chords(&wide, &frame, initial).is_none(),
+                "{name}"
+            );
+            let wire = vec![line(o, up), line(up, top), arc, line(bottom, o)];
+            // The first sample lies past the arc: the case needs the retry.
+            let first =
+                sample_interior_point(&sampling::sample_wire_loop_uv_via_frame(&wire, &frame));
+            let first = frame.evaluate(first.x(), first.y());
+            assert!(
+                conic(first) < 0.0,
+                "{name}: first sample {first:?} in the strip"
+            );
+            let sub_face = SplitSubFace {
+                surface: FaceSurface::Plane { normal: z, d: 0.0 },
+                outer_wire: wire,
+                inner_wires: Vec::new(),
+                reversed: false,
+                parent: make_unit_square_face(&mut Topology::new()),
+                rank: Rank::A,
+                precomputed_interior: None,
+            };
+            let p = interior_point_3d(&sub_face, Some(&frame));
+            assert!(
+                conic(p) > 1e-3 && p.x() < -1e-3 && p.y() > 1e-3 && p.y() < H - 1e-3,
+                "{name}: witness {p:?} outside the strip"
+            );
+        }
     }
 
     #[test]

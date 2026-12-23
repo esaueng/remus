@@ -169,7 +169,7 @@ fn torus_sphere_march_budget_refuses_without_mutating_operands() {
         let ctx = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
         assert!(matches!(
             boolean_with_context(&mut topo, op, a, b, &ctx),
-            Err(remus_operations::OperationsError::ExactOnlyUnattainable)
+            Err(remus_operations::OperationsError::ExactOnlyUnattainable { .. })
         ));
         assert_eq!(counts(&topo), before);
         for operand in [a, b] {

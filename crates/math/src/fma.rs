@@ -88,13 +88,20 @@ pub(crate) mod dispatch {
         super::fma(x, a, super::fma(y, b, z * c))
     }
 
-    /// A finite result from the qualified vector function in this WASM instance.
-    pub fn finite_dot3(left: [f64; 3], right: [f64; 3]) -> Option<f64> {
-        let dot = DOT3.with(|slot| slot.get().copied().flatten())?;
-        let result = dot(left[0], right[0], left[1], right[1], left[2], right[2]);
-        // A non-finite inner term cannot contribute to a finite dot product.
-        // Re-evaluate non-finite results with the original NaN handling.
-        result.is_finite().then_some(result)
+    // Share the dispatch and fallback, but take the six terms as scalars.
+    // Passing two arrays across this call boundary would require each caller
+    // to spill its vectors to linear memory and this function to reload them.
+    #[inline(never)]
+    pub fn dot3(x: f64, a: f64, y: f64, b: f64, z: f64, c: f64) -> f64 {
+        if let Some(dot) = DOT3.with(|slot| slot.get().copied().flatten()) {
+            let result = dot(x, a, y, b, z, c);
+            // A non-finite inner term cannot contribute to a finite dot product.
+            // Re-evaluate non-finite results with the original NaN handling.
+            if result.abs() < f64::INFINITY {
+                return result;
+            }
+        }
+        super::fma(x, a, super::fma(y, b, z * c))
     }
 
     pub(super) fn install_dot3(install: impl FnOnce(usize) -> bool) {

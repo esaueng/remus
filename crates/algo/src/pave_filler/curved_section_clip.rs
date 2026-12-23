@@ -693,6 +693,69 @@ pub(super) fn clip_section(
     })
 }
 
+/// Outward-rounded distance bound for a cubic Bézier segment on a
+/// ring torus and a plane. In coordinates about the torus centre let
+/// z be the height, ρ the distance to the axis, q = |p|² - R² - r².
+/// The quartic q² + 4R²(z²-r²) factors as
+/// ((ρ-R)²+z²-r²)((ρ+R)²+z²-r²). Its absolute value bounds the distance
+/// to the tube times r(R²-r²). Keep |axis|² as a common factor.
+/// The polynomial hull tests all parameters including both endpoints.
+pub(super) fn torus_plane_span_within(
+    controls: &[Point3; 4],
+    torus: &remus_math::surfaces::ToroidalSurface,
+    normal: remus_math::vec::Vec3,
+    d: f64,
+    tolerance: f64,
+) -> bool {
+    let origin = torus.center();
+    let axis = torus.z_axis().0.map(I::exact);
+    let normal = normal.0.map(I::exact);
+    let square = |x: I| x.mul(x);
+    let norm2 = |v: [I; 3]| v.into_iter().fold(I::exact(0.), |a, x| a.add(square(x)));
+    let plane_limit = square(I::exact(tolerance)).mul(norm2(normal)).lo;
+    let mut q = [I::exact(0.); 7];
+    let mut axial = [I::exact(0.); 4];
+    let mut plane = [I::exact(-d); 4];
+    for j in 0..3 {
+        let local = std::array::from_fn::<_, 4, _>(|k| {
+            let x = I::exact(controls[k].0[j]);
+            plane[k] = plane[k].add(x.mul(normal[j]));
+            let value = x.sub(I::exact(origin.0[j]));
+            axial[k] = axial[k].add(value.mul(axis[j]));
+            value
+        });
+        for (sum, x) in q.iter_mut().zip(bernstein::product(&local, &local)) {
+            *sum = sum.add(x);
+        }
+    }
+    if !(plane_limit > 0.
+        && plane_limit.is_finite()
+        && plane.iter().all(|&p| square(p).hi <= plane_limit))
+    {
+        return false;
+    }
+    let big2 = square(I::exact(torus.major_radius()));
+    let small = I::exact(torus.minor_radius());
+    let small2 = square(small);
+    let axis2 = norm2(axis);
+    let limit = big2
+        .sub(small2)
+        .mul(small)
+        .mul(axis2)
+        .mul(I::exact(tolerance))
+        .lo;
+    let q = q.map(|x| x.sub(big2).sub(small2));
+    let z2 = bernstein::product(&axial, &axial);
+    let tube: Vec<_> = z2.iter().map(|x| x.sub(small2.mul(axis2))).collect();
+    let factor = I::exact(4.).mul(big2);
+    limit.is_finite()
+        && limit > 0.
+        && bernstein::product(&q, &q)
+            .into_iter()
+            .zip(bernstein::product(&tube, &[I::exact(1.); 7]))
+            .all(|(xx, t)| xx.mul(axis2).add(t.mul(factor)).abs_max() <= limit)
+}
+
 /// Outward-rounded whole-span distance to a cylindrical carrier and the
 /// range of its radial normal projected on `direction`. The latter's sign
 /// distinguishes regular cylinder-cylinder quadratic branches. Coefficients

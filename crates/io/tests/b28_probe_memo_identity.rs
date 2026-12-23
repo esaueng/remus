@@ -44,8 +44,14 @@
 //! holder's four octant faces, three quarter great circles meeting at right
 //! angles, had read the corner at their pole cut off, 2.5e-5 short of their
 //! closed form πr²/2 = 14.137 166 941 154 07 (r = 3), which they now meet to
-//! 2e-14. Every other face's term is unchanged, and the probe now sits
-//! 1.7e-7 below the converged 50 245.236 12.
+//! 2e-14. Every other face's term is unchanged. It was re-recorded again
+//! (50 245.227 377 378 08 before, 8.1e-4 higher) when sphere faces began
+//! reading their own boundary however it is stored (#2938): the holder has
+//! four more such octants, each with one circle 1e-9 off the sphere's centre
+//! in the file, which the exact polygon declines and the 128-chord trim had
+//! read with its corner cut off. They now meet the same closed form, and an
+//! independent reading of their stored curves (checked below). The probe sits
+//! 1.6e-7 below the converged 50 245.236 12.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -53,14 +59,17 @@
 mod fitted_face_oracle;
 
 use remus_check::properties::face_cache::{
-    enable_thread_face_cache, set_thread_face_cache_limits, thread_face_cache_stats,
+    enable_thread_face_cache, integrate_face_volume_about_memoized, set_thread_face_cache_limits,
+    thread_face_cache_stats,
 };
 use remus_io::arena_io::{deserialize_solids, serialize_solids};
 use remus_io::step::reader::read_step;
+use remus_math::vec::{Point3, Vec3};
 use remus_operations::measure::face_area;
 use remus_operations::validate::{ValidationOptions, validate_solid_with_budget_probes};
 use remus_topology::Topology;
 use remus_topology::explorer::solid_faces;
+use remus_topology::face::FaceSurface;
 use remus_topology::solid::SolidId;
 
 /// Fixture, then (faces, signed volume) of its one measured outer shell.
@@ -69,7 +78,7 @@ const FIXTURES: [(&str, &str, usize, f64); 4] = [
         "hammer holder",
         include_str!("data/shapr3d_hammer_holder.step"),
         160,
-        50_245.227_377_378_08,
+        50_245.228_189_240_92,
     ),
     (
         "bored plate",
@@ -90,6 +99,65 @@ const FIXTURES: [(&str, &str, usize, f64); 4] = [
         9_499.999_999_999_985,
     ),
 ];
+
+/// The sphere faces of `solid` read at the projection of their trims: for each, the term
+/// the probe sums about the origin and the same term from the stored boundary
+/// alone. A face is the fan of spherical triangles from its middle to dense
+/// points of its curves; Richardson extrapolation takes out the chords.
+fn fitted_sphere_faces(topo: &Topology, solid: SolidId) -> Vec<(f64, f64)> {
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let mut out = Vec::new();
+    for id in solid_faces(topo, solid).expect("faces") {
+        let face = topo.face(id).unwrap();
+        let FaceSurface::Sphere(sphere) = face.surface() else {
+            continue;
+        };
+        let wire = topo.wire(face.outer_wire()).unwrap();
+        let term = integrate_face_volume_about_memoized(topo, id, 5, origin).unwrap();
+        if term.fitted_boundary.is_none() {
+            continue;
+        }
+        assert!(face.inner_wires().is_empty(), "one loop each on this body");
+        let read = |count: u32| {
+            let mut points: Vec<Vec3> = Vec::new();
+            for oe in wire.edges() {
+                let edge = topo.edge(oe.edge()).unwrap();
+                let [p, q] = [edge.start(), edge.end()].map(|v| topo.vertex(v).unwrap().point());
+                let (a, b) = edge.strict_domain().unwrap();
+                let mut run: Vec<Vec3> = (0..=count)
+                    .map(|i| {
+                        let t = a + (b - a) * f64::from(i) / f64::from(count);
+                        let at = edge.curve().evaluate_with_endpoints(t, p, q);
+                        (at - sphere.center()).normalize().unwrap()
+                    })
+                    .collect();
+                if !oe.is_forward() {
+                    run.reverse();
+                }
+                points.extend(run);
+            }
+            let zero = Vec3::new(0.0, 0.0, 0.0);
+            let middle = points.iter().fold(zero, |sum, n| sum + *n);
+            let m = middle.normalize().unwrap();
+            let next = points.iter().cycle().skip(1);
+            points
+                .iter()
+                .zip(next)
+                .fold((0.0, zero), |(angle, area), (a, b)| {
+                    let across = a.cross(*b);
+                    let half = m.dot(across).atan2(1.0 + m.dot(*a) + a.dot(*b) + b.dot(m));
+                    (angle + 2.0 * half, area + across * 0.5)
+                })
+        };
+        let ((a, u), (b, v)) = (read(1024), read(2048));
+        let (angle, area) = (b + (b - a) / 3.0, v + (v - u) * (1.0 / 3.0));
+        let r = sphere.radius();
+        let volume = (r * angle + (sphere.center() - origin).dot(area)) * r * r / 3.0;
+        let sign = if face.is_reversed() { -1.0 } else { 1.0 };
+        out.push((term.volume, sign * volume));
+    }
+    out
+}
 
 struct CacheOff;
 
@@ -167,6 +235,19 @@ fn b28_probes_are_identical_with_the_face_cache() {
         // holder, none on the plates.
         let fitted = fitted_face_oracle::assert_fitted_faces_match(&topo, solid, 1e-9);
         assert_eq!(fitted, usize::from(label == "hammer holder") * 8, "{label}");
+        let spheres = fitted_sphere_faces(&topo, solid);
+        // Its four octants with a circle just off the sphere.
+        for (kernel, oracle) in &spheres {
+            assert!(
+                (kernel - oracle).abs() <= 1e-9,
+                "{label}: {kernel} vs oracle {oracle}"
+            );
+        }
+        assert_eq!(
+            spheres.len(),
+            usize::from(label == "hammer holder") * 4,
+            "{label}"
+        );
 
         enable_thread_face_cache();
         let cold = read(&topo, solid);

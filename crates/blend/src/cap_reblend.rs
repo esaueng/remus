@@ -24,6 +24,7 @@ pub use touch::{rebuild_touching_cap_in_place, restore_touching_support_limits_i
 mod flush;
 pub use flush::rebuild_flush_cap_in_place;
 
+use remus_math::compact_sort::CollectBTreeSet;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, TAU};
 
@@ -1356,12 +1357,12 @@ fn reblend_impl(
         return Err(refusal("cap and rim must belong to the source"));
     }
     let adjacency = topo.build_adjacency(solid)?;
-    let declared: BTreeSet<_> = rims.iter().copied().collect();
+    let declared: BTreeSet<_> = rims.iter().copied().collect_btree_set();
     let adjacent: BTreeSet<_> = remus_topology::explorer::face_edges(topo, cap)?
         .into_iter()
         .flat_map(|edge| adjacency.faces_for_edge(edge).iter().copied())
         .filter(|&face| face != cap)
-        .collect();
+        .collect_btree_set();
     if declared.len() != rims.len() || declared != adjacent {
         return Err(refusal(
             "cap reconstruction requires its complete distinct band group",

@@ -174,10 +174,12 @@ pub fn plan_reblend(
 ) -> Result<Vec<Vec<ReblendStage>>, OperationsError> {
     let tolerance = Tolerance::new();
     for (&member, &radius) in radii {
-        let band = cluster
-            .members
-            .get(member)
-            .is_some_and(|data| data.kind == BlendMemberKind::Band);
+        let band = cluster.members.get(member).is_some_and(|data| {
+            matches!(
+                data.kind,
+                BlendMemberKind::Band | BlendMemberKind::ChamferBand
+            )
+        });
         if !band || !removed.contains(&member) {
             return Err(invalid(format!(
                 "member {member} is not a removed band of the group"
@@ -223,25 +225,41 @@ pub fn plan_reblend(
     let mut chamfers: Vec<ReblendStage> = Vec::new();
     for step in &cluster.reblend_order {
         if let StageBlend::Chamfer { .. } = step.blend {
-            let mut sharp_edges: Vec<usize> = step
-                .sharp_edges
-                .iter()
-                .copied()
-                .filter(|&index| {
-                    cluster
-                        .sharp_edges
-                        .get(index)
-                        .is_some_and(|edge| removed.contains(&edge.member))
-                })
-                .collect();
-            sharp_edges.compact_sort_unstable();
-            if !sharp_edges.is_empty() {
-                chamfers.push(ReblendStage {
-                    radius: step.radius,
-                    blend: step.blend,
-                    sharp_edges,
-                    radii: Vec::new(),
-                });
+            // One stage per distance: a resized stripe splits off its step.
+            let mut by_distance: Vec<ReblendStage> = Vec::new();
+            for &index in &step.sharp_edges {
+                let Some(edge) = cluster.sharp_edges.get(index) else {
+                    continue;
+                };
+                if !removed.contains(&edge.member) {
+                    continue;
+                }
+                let radius = radii.get(&edge.member).copied().unwrap_or(step.radius);
+                match by_distance
+                    .iter_mut()
+                    .find(|stage| stage.radius.to_bits() == radius.to_bits())
+                {
+                    Some(stage) => stage.sharp_edges.push(index),
+                    None => by_distance.push(ReblendStage {
+                        radius,
+                        blend: step.blend,
+                        sharp_edges: vec![index],
+                        radii: Vec::new(),
+                    }),
+                }
+            }
+            let split = by_distance.len() > 1;
+            for mut stage in by_distance {
+                if split {
+                    // Each split distance cuts only its own exact sharp
+                    // edges instead of expanding back across the whole G1
+                    // tangent chain.
+                    stage.blend = StageBlend::Chamfer {
+                        tangent_chain: false,
+                    };
+                }
+                stage.sharp_edges.compact_sort_unstable();
+                chamfers.push(stage);
             }
             continue;
         }

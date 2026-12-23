@@ -878,6 +878,80 @@ mod tests {
         assert_eq!(result, PointClassification::Outside);
     }
 
+    /// A large rim round keeps the outer quarter of a spindle torus.
+    /// At height 3/5 of the way up the round, the generating circle
+    /// extends 4/5 of its radius to either side of the centre. Revolving
+    /// the negative endpoint gives a second intersection *inside* the solid.
+    #[test]
+    fn cylinder_rim_owns_only_the_outer_quarter_of_the_tube() {
+        use PointClassification::{Inside, OnBoundary, Outside};
+        use remus_topology::explorer::solid_edges;
+
+        let (radius, height) = (8.0, 20.0);
+        for (round, shift) in [
+            (2.0, 0.0),
+            (4.0, 0.0),
+            (6.0, 0.0),
+            (radius - 0.001, 0.0),
+            (radius - 0.000_001, 0.0),
+            // The cap rim's height relative to the tube centre rounds
+            // down far enough to change the implicit sheet sign.
+            (radius - 0.000_002, 100_000.0),
+        ] {
+            let mut topo = Topology::new();
+            let cylinder = make_cylinder(&mut topo, radius, height).unwrap();
+            let rim = solid_edges(&topo, cylinder)
+                .unwrap()
+                .into_iter()
+                .find(|&id| {
+                    let e = topo.edge(id).unwrap();
+                    e.start() == e.end() && topo.vertex(e.start()).unwrap().point().z() > 0.0
+                })
+                .unwrap();
+            let solid = crate::blend_ops::fillet_cascade(&mut topo, cylinder, &[rim], round)
+                .unwrap()
+                .solid;
+
+            if shift != 0.0 {
+                let move_up = remus_math::mat::Mat4::translation(0.0, 0.0, shift);
+                crate::transform::transform_solid(&mut topo, solid, &move_up).unwrap();
+            }
+            let height = height + shift;
+            let ring = radius - round;
+            let z = height - round + 0.6 * round;
+            let outer = ring + 0.8 * round;
+            let mut probes = vec![
+                (Point3::new(0.0, 0.0, z), Inside),
+                (Point3::new(0.0, outer, z), OnBoundary),
+                (Point3::new(0.0, outer - 5e-7, z), Inside),
+                (Point3::new(0.0, outer + 5e-7, z), Outside),
+                (Point3::new(0.0, 0.0, height), OnBoundary),
+                (Point3::new(0.0, 0.0, shift + 1.0), Inside),
+            ];
+            // Just inside the tube, beside the remaining flat cap. This
+            // point is within tolerance of the outer sheet even when the
+            // two sheets are closer together than that tolerance.
+            let rise = (round * round - 1e-8).sqrt();
+            probes.push((
+                Point3::new(ring + 1e-4, 0.0, height - round + rise - 5e-8),
+                OnBoundary,
+            ));
+            if ring < 0.8 * round {
+                probes.push((Point3::new(0.8 * round - ring, 0.0, z), Inside));
+            }
+            let points: Vec<_> = probes.iter().map(|&(p, _)| p).collect();
+            let batch = classify_points(&topo, solid, &points, 0.01, 1e-7).unwrap();
+            for ((point, expected), got) in probes.into_iter().zip(batch) {
+                assert_eq!(got, expected, "round {round}, point {point:?}");
+                assert_eq!(
+                    classify_point(&topo, solid, point, 0.01, 1e-7).unwrap(),
+                    expected,
+                    "round {round}, point {point:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn point_inside_torus() {
         let mut topo = Topology::new();

@@ -1321,8 +1321,7 @@ pub fn intersect_plane_torus(
             let median_spacing = {
                 let mut spac: Vec<f64> = pts.windows(2).map(|w| (w[1] - w[0]).length()).collect();
                 // hot: n up to 149, ~18k n*log2(n) work in one criterion --test + native perf pass.
-                #[allow(clippy::disallowed_methods)]
-                spac.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                crate::sort_by_partial_order(&mut spac);
                 spac.get(spac.len() / 2).copied().unwrap_or(0.0)
             };
             // Wrap when the closing gap is within ~2 point-spacings (measured
@@ -3324,8 +3323,12 @@ fn try_algebraic_intersection(
         (AnalyticSurface::Torus(t1), AnalyticSurface::Torus(t2)) => algebraic_torus_torus(t1, t2),
         (AnalyticSurface::Torus(t), AnalyticSurface::Cone(c))
         | (AnalyticSurface::Cone(c), AnalyticSurface::Torus(t)) => algebraic_torus_cone(t, c),
-        (AnalyticSurface::Cone(c), AnalyticSurface::Sphere(s))
-        | (AnalyticSurface::Sphere(s), AnalyticSurface::Cone(c)) => algebraic_cone_sphere(c, s),
+        (AnalyticSurface::Cone(c), AnalyticSurface::Sphere(s)) => {
+            algebraic_cone_sphere(c, s, v_range_a)
+        }
+        (AnalyticSurface::Sphere(s), AnalyticSurface::Cone(c)) => {
+            algebraic_cone_sphere(c, s, v_range_b)
+        }
         // Plane pairs: exact closed forms, never the marcher.
         (
             AnalyticSurface::Plane { normal: n1, d: d1 },
@@ -3851,62 +3854,108 @@ pub fn exact_torus_sphere(
     sphere: &SphericalSurface,
 ) -> Result<Option<Vec<ExactIntersectionCurve>>, MathError> {
     let axis = torus.z_axis();
-    let delta = sphere.center() - torus.center();
-    let delta_vec = Vec3::new(delta.x(), delta.y(), delta.z());
-    let d = delta_vec.dot(axis);
-    if (delta_vec - axis * d).length() > 1e-7 {
+    let origin = torus.center();
+    let delta = sphere.center() - origin;
+    let d = delta.dot(axis);
+    // An almost axial sphere need not meet the torus in rings at all.
+    // Require each component of the cross product to vanish as stored,
+    // including the subtraction residual of the two centres.
+    if (delta - axis * d).length() > EXACT_SECTION_ANGULAR_EPS * d.abs()
+        || ![
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ]
+        .into_iter()
+        .all(|e| axes_coplanarity(origin, axis, sphere.center(), e) == Some(true))
+    {
         return Ok(None);
     }
 
     let big_r = torus.major_radius();
     let r = torus.minor_radius();
-    let r_s = sphere.radius();
-    let a = 2.0 * big_r * r;
-    let b = -2.0 * d * r;
-    let c = r_s.fma(r_s, -big_r.fma(big_r, r.fma(r, d * d)));
-    let amp = a.hypot(b);
-    if amp < 1e-12 {
-        // Degenerate torus (R = 0 and d = 0) — defer.
+    let s = sphere.radius();
+    let Some((near, far, chord)) = meridian_gaps(torus, sphere) else {
         return Ok(None);
-    }
-    let ratio = c / amp;
-    if ratio.abs() > 1.0 + 1e-12 {
-        // The sphere misses the tube entirely — exactly no intersection.
-        return Ok(Some(vec![]));
-    }
-    let phase = b.atan2(a);
-    let spread = ratio.clamp(-1.0, 1.0).acos();
-    let vs: &[f64] = if spread.abs() < 1e-10 || (std::f64::consts::PI - spread).abs() < 1e-10 {
-        &[phase]
-    } else {
-        // v = phase ± spread — two distinct tube angles.
-        &[0.0, 1.0]
     };
+    if near < 0.0 || far < 0.0 {
+        return Ok(Some(Vec::new()));
+    }
+    // The meridian circles are L apart. The chord midpoint measured
+    // from the tube centre has signed offset (s² − r² − L²)/(2L).
+    // At inner contact this is −r, the opposite of the outer contact.
+    // Factoring the chord height keeps distinct roots even when taking
+    // acos of the rounded cosine would collapse them.
+    let length = big_r.hypot(d);
+    let (ux, uz) = (big_r / length, -d / length);
+    let offset = 0.5 * (chord / length);
+    let height = 0.5 * (near.sqrt() / length) * far.sqrt();
+    let mid = (offset.fma(ux, big_r), offset * uz);
     let mut circles = Vec::new();
-    let mut emit = |v: f64| -> Result<(), MathError> {
-        let radius = r.fma(v.cos(), big_r);
-        if radius <= 1e-12 {
-            return Ok(());
+    let count = if near > 0.0 && far > 0.0 { 2 } else { 1 };
+    for h in [height, -height].into_iter().take(count) {
+        let radius = h.fma(-uz, mid.0);
+        let z = h.fma(ux, mid.1);
+        if radius <= 0.0 || !radius.is_finite() || !z.is_finite() {
+            return Ok(None);
         }
-        let z = r * v.sin();
-        let c0 = torus.center();
         let center = Point3::new(
-            axis.x().fma(z, c0.x()),
-            axis.y().fma(z, c0.y()),
-            axis.z().fma(z, c0.z()),
+            axis.x().fma(z, origin.x()),
+            axis.y().fma(z, origin.y()),
+            axis.z().fma(z, origin.z()),
         );
+        // Re-read the stored centre. A distant placement can round away
+        // the offset, even when the local meridian solve is well resolved.
+        let realized = center - origin;
+        let axial = realized.dot(axis);
+        let drift = (realized - axis * axial).length();
+        let error = (radius - big_r).hypot(axial) - r;
+        let sphere_error = radius.hypot(axial - d) - s;
+        let limit = (64.0 * f64::EPSILON * length.max(r).max(s)).min(Tolerance::new().linear);
+        if !drift.is_finite() || drift + error.abs().max(sphere_error.abs()) > limit {
+            return Ok(None);
+        }
+        if let Some(ExactIntersectionCurve::Circle(first)) = circles.first()
+            && first.center() == center
+            && first.radius().to_bits() == radius.to_bits()
+        {
+            return Ok(None);
+        }
         circles.push(ExactIntersectionCurve::Circle(Circle3D::new(
             center, axis, radius,
         )?));
-        Ok(())
-    };
-    if vs.len() == 1 {
-        emit(phase)?;
-    } else {
-        emit(phase + spread)?;
-        emit(phase - spread)?;
     }
     Ok(Some(circles))
+}
+
+/// Exact signs for the meridian intersection. With L² = R² + |delta|²,
+/// the first two numbers are (s+r)² − L² and L² − (s−r)². The third
+/// is the signed chord numerator s² − r² − L². Keep the low parts of
+/// the coordinates before squaring, even at a translated contact.
+fn meridian_gaps(torus: &ToroidalSurface, sphere: &SphericalSurface) -> Option<(f64, f64, f64)> {
+    let (major, r, s) = (torus.major_radius(), torus.minor_radius(), sphere.radius());
+    let mut chord = AxisExpansion::default();
+    chord.add_product(s, s)?;
+    chord.add_product(-r, r)?;
+    chord.add_product(-major, major)?;
+    for (x, y) in sphere.center().0.into_iter().zip(torus.center().0) {
+        let hi = x - y;
+        let b = x - hi;
+        let lo = (x - (hi + b)) + (b - y);
+        if !hi.is_finite() || !lo.is_finite() {
+            return None;
+        }
+        chord.add_product(-hi, hi)?;
+        chord.add_product(-2.0 * hi, lo)?;
+        chord.add_product(-lo, lo)?;
+    }
+    let numerator = chord.0.iter().sum();
+    chord.add_product(2.0 * r, r)?;
+    chord.add_product(2.0 * r, s)?;
+    let near = chord.0.iter().sum();
+    chord.add_product(-4.0 * r, s)?;
+    let far = -chord.0.iter().sum::<f64>();
+    Some((near, far, numerator))
 }
 
 /// Shared coaxiality test for the exact ring routes: the axes must be
@@ -4231,12 +4280,60 @@ fn algebraic_torus_cone(
     Ok(Some(exact_rings_to_marched(&exacts)?))
 }
 
-/// Algebraic cone-sphere intersection for an axis-centred sphere (NURBS form
-/// for the general bounded path). Delegates to [`exact_cone_sphere`].
+/// A bounded cone starting at its apex can touch the sphere at that
+/// single point. Marching through the singularity can fit a tiny closed
+/// curve there, spuriously splitting a hemisphere. Otherwise retain the
+/// axis-centred rings or defer to the marcher.
 fn algebraic_cone_sphere(
     cone: &ConicalSurface,
     sphere: &SphericalSurface,
+    band: Option<(f64, f64)>,
 ) -> Result<Option<Vec<IntersectionCurve>>, MathError> {
+    if let Some((0.0, hi)) = band
+        && hi.is_finite()
+        && hi > 0.0
+        && let Some(power) = sphere_power_at(
+            cone.apex(),
+            sphere.center(),
+            Vec3::new(0.0, 0.0, 0.0),
+            sphere.radius(),
+        )
+    {
+        // With d = apex - centre and unit ruling g, sphere power along
+        // a ruling is power(apex) + 2v d·g + v². Bound d·g over all
+        // longitudes, reserving rounding in the unit frame, projection
+        // and trig. The opposite nappe need not be clear.
+        let d = cone.apex() - sphere.center();
+        let (sin, cos) = cone.half_angle().sin_cos();
+        let axial = d.dot(cone.axis()) * sin;
+        let spread = d.cross(cone.axis()).length() * cos + EXACT_SECTION_ANGULAR_EPS * d.length();
+        let lower = axial - spread;
+        if lower > 0.0 {
+            if power >= 0.0 {
+                return Ok(Some(Vec::new()));
+            }
+            // A real crossing wholly inside the corrector's stopping
+            // distance from the apex cannot be certified as a point.
+            if -power <= 2.0 * lower * CORRECTOR_STOP {
+                // Every ruling starts inside and moves outwards. Even
+                // the fastest one can still be inside at the trim end.
+                // Round the power gain up and reserve for the rounded
+                // magnitude of the expansion at the apex.
+                let upper = (axial + spread).next_up();
+                let gain = (hi * (2.0 * upper + hi).next_up()).next_up();
+                if gain < (-power * (1.0 - EXACT_SECTION_ANGULAR_EPS)).next_down() {
+                    return Ok(Some(Vec::new()));
+                }
+                return Err(MathError::ConvergenceFailure { iterations: 0 });
+            }
+        } else if power == 0.0 && axial + spread >= 0.0 {
+            // The second root -2 d·g can meet the singular apex. A
+            // march there cannot distinguish a point from a crossing.
+            // If all rulings enter the ball, the other root stays away
+            // from the apex and the ordinary section path still applies.
+            return Err(MathError::ConvergenceFailure { iterations: 0 });
+        }
+    }
     let Some(exacts) = exact_cone_sphere(cone, sphere)? else {
         return Ok(None);
     };
@@ -5624,6 +5721,51 @@ impl AxisExpansion {
     }
 }
 
+/// Signed sphere power `|point - center - offset|² - radius²` with an
+/// exact sign for stored inputs. The offset remains a separate addend so a
+/// displaced centre need not be representable. Returns `None` outside the
+/// expansion's product range. The magnitude is rounded to a single float.
+#[doc(hidden)]
+#[must_use]
+pub fn sphere_power_at(point: Point3, center: Point3, offset: Vec3, radius: f64) -> Option<f64> {
+    if !radius.is_finite() || radius <= 0.0 {
+        return None;
+    }
+    let mut power = AxisExpansion::default();
+    power.add_product(-radius, radius)?;
+    for ((x, y), shift) in point.0.into_iter().zip(center.0).zip(offset.0) {
+        let hi = x - y;
+        let b = x - hi;
+        let lo = (x - (hi + b)) + (b - y);
+        let terms = [hi, lo, -shift];
+        if !terms.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        for term in terms {
+            for other in terms {
+                power.add_product(term, other)?;
+            }
+        }
+    }
+    Some(power.0.iter().sum())
+}
+
+/// True only when the stored point is proved to lie on the line, using
+/// the three exact components of the cross product with its direction.
+#[doc(hidden)]
+#[must_use]
+pub fn certified_on_axis(point: Point3, origin: Point3, direction: Vec3) -> bool {
+    direction.0.iter().all(|x| x.is_finite())
+        && direction.0.iter().any(|x| *x != 0.0)
+        && [
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ]
+        .into_iter()
+        .all(|unit| axes_coplanarity(origin, direction, point, unit) == Some(true))
+}
+
 /// Whether the stored axis lines `o₁ + t·a₁` and `o₂ + t·a₂` lie in one
 /// plane: the scalar triple product `(o₂ − o₁)·(a₁ × a₂)` is exactly zero.
 ///
@@ -6156,11 +6298,9 @@ fn sample_cylinder_cylinder(
     // Closest approach of two skew lines:
     let delta = Vec3::new(o1.x() - o2.x(), o1.y() - o2.y(), o1.z() - o2.z());
     let cross_len = cross.length();
-    if cross_len > 1e-12 {
-        let axis_dist = delta.dot(cross).abs() / cross_len;
-        if axis_dist > r1 + r2 + Tolerance::new().linear {
-            return Ok(Some(vec![])); // No intersection
-        }
+    let signed_distance = delta.dot(cross) / cross_len;
+    if cross_len > 1e-12 && signed_distance.abs() > r1 + r2 + Tolerance::new().linear {
+        return Ok(Some(vec![])); // No intersection
     }
 
     // Where the quadratic is formed: about the stored origins, or, for a
@@ -6379,8 +6519,7 @@ fn sample_cylinder_cylinder(
         let radial = q - c.axis() * q.dot(c.axis());
         (radial.length() - c.radius()).abs()
     };
-    let roots_at = |u: f64| -> Option<(f64, f64)> {
-        let (b_coeff, disc) = quadratic_at(u);
+    let roots_for = |u: f64, (b_coeff, disc): (f64, f64)| -> Option<(f64, f64)> {
         // Clamp tiny negative discriminant (floating-point noise near tangent
         // crossing points where disc → 0) rather than dropping the sample.
         if disc < -Tolerance::new().linear {
@@ -6427,8 +6566,53 @@ fn sample_cylinder_cylinder(
     };
 
     #[allow(clippy::cast_precision_loss)]
-    let u_at = |i: usize| u_offset + TAU * i as f64 / n_samples as f64;
-    let mut samples: Vec<Option<(f64, f64)>> = (0..n_samples).map(|i| roots_at(u_at(i))).collect();
+    let angle = |offset: f64, i: usize| offset + TAU * i as f64 / n_samples as f64;
+    let mut samples = Vec::with_capacity(n_samples);
+    let mut discs = Vec::with_capacity(n_samples);
+    for i in 0..n_samples {
+        let u = angle(u_offset, i);
+        let quadratic = quadratic_at(u);
+        samples.push(roots_for(u, quadratic));
+        discs.push(quadratic.1);
+    }
+    // A shallow external crossing can fit wholly between two grid lines.
+    // At angle θ from the common normal pointing towards c2, the ruling
+    // misses c2's axis by |d − r1 cos θ|. For |r1 − r2| < d < r1 + r2
+    // there is exactly one window, centred on θ = 0. Seed it there when
+    // the ordinary grid missed it, retaining the same tip bisections,
+    // root checks and oval fit. Leave contact inside the tangency band alone.
+    // A clamped double root can lie within the wall target yet far from
+    // the section. Only the unclamped sign tells us a ruling reached it.
+    // A change of seam can put one true ruling in the same narrow
+    // window, surrounded by clamped false tips. Recenter that case too.
+    let recovered = signed_distance.abs() > (r1 - r2).abs()
+        && r1 + r2 - signed_distance.abs() > tangent_band
+        && discs.iter().filter(|&&disc| disc >= 0.0).nth(1).is_none();
+    let offset = if recovered {
+        let toward = cross * -signed_distance.signum();
+        let u = toward.dot(y1).atan2(toward.dot(x1));
+        let crest = quadratic_at(u);
+        if crest.1 <= disc_rounding {
+            return Ok(None);
+        }
+        // With at most one true sample the half-width cannot exceed
+        // one step. Verify both brackets before dropping the old grid.
+        samples.fill(None);
+        samples[0] = roots_for(u, crest);
+        for (i, disc) in discs.iter_mut().enumerate() {
+            *disc = quadratic_at(angle(u, i)).1;
+        }
+        if ![discs[1], discs[n_samples - 1]]
+            .iter()
+            .all(|&v| v < -disc_rounding)
+        {
+            return Ok(None);
+        }
+        u
+    } else {
+        u_offset
+    };
+    let u_at = |i: usize| angle(offset, i);
     let step = TAU / n_samples as f64;
     // Inaccurate roots are a refusal (`None`: the marcher decides), never a
     // section: dropping the samples would read as a gap or as no crossing.
@@ -6453,7 +6637,6 @@ fn sample_cylinder_cylinder(
     // sample `i`, inside `(0, step)`, and the centre it was read about where
     // that is the axes' closest points.
     let disc_at = |u: f64| quadratic_at(u).1;
-    let discs: Vec<f64> = (0..n_samples).map(|i| disc_at(u_at(i))).collect();
     let mut dip_after: Vec<Option<(f64, Option<Vec3>)>> = vec![None; n_samples];
     // Samples lying inside a gap that splits their window: their roots are
     // the clamp's, not the section's, and are dropped once every dip is
@@ -6685,13 +6868,15 @@ fn sample_cylinder_cylinder(
     // band) miss the section itself ([`cylinder_section_distance_bound`]),
     // and refused when a root does: `Ok(())`, or `Err(at_points)`, whether a
     // fit point (a root, which no denser grid reads better) is off. Only a
-    // guide: what is kept is decided by `qualified_reading`. A reading about
-    // the stored origins is kept as it always was.
+    // guide for anchored readings, which must pass `qualified_reading`.
+    // Apply the same section-distance test to a recovered shallow oval,
+    // where the wall normals are nearly opposite throughout.
     let held = |curve: &crate::nurbs::curve::NurbsCurve, pts: &[Point3]| {
         use crate::traits::ParametricCurve;
-        let (Some(_), Some(bands)) = (anchor, bands) else {
+        if anchor.is_none() && !recovered {
             return Ok(());
-        };
+        }
+        let bands = bands.unwrap_or([None, None]);
         let weld = 100.0 * Tolerance::new().linear;
         let in_band = |c: &CylindricalSurface, band: Option<(f64, f64)>, p: Point3| {
             band.is_none_or(|(lo, hi)| {
@@ -6774,7 +6959,7 @@ fn sample_cylinder_cylinder(
             let Some(roots): Option<Vec<(f64, (f64, f64))>> = (0..density)
                 .map(|i| {
                     let u = TAU * (i as f64 + 0.5) / density as f64;
-                    roots_at(u)
+                    roots_for(u, quadratic_at(u))
                         .filter(|&r| roots_on_partner(u, r))
                         .map(|r| (u, r))
                 })
@@ -10477,6 +10662,69 @@ mod tests {
         )
         .unwrap();
         assert!(exact_torus_cone(&torus, &cone_off).unwrap().is_none());
+    }
+
+    #[test]
+    fn cone_sphere_apex_requires_a_one_sided_band_and_outgoing_rulings() {
+        let apex = Point3::new(1.0, 2.0, 3.0);
+        let cone = ConicalSurface::new(apex, Vec3::new(1.0, 2.0, 3.0), 1.0).unwrap();
+        // An oblique contact normal, with squared distance 3² + 4² = 5².
+        let sphere = SphericalSurface::new(Point3::new(1.0, -1.0, -1.0), 5.0).unwrap();
+        let wall = AnalyticSurface::Cone(&cone);
+        let ball = AnalyticSurface::Sphere(&sphere);
+        let band = Some((0.0, 12.0));
+        for (a, b, va, vb) in [(wall, ball, band, None), (ball, wall, None, band)] {
+            assert!(
+                intersect_analytic_analytic_bounded(a, b, 32, va, vb)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        // Negative v includes the other nappe, which cuts the sphere.
+        for range in [None, Some((-12.0, 0.0)), Some((-12.0, 12.0))] {
+            assert!(
+                algebraic_cone_sphere(&cone, &sphere, range)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        // Turn the sphere towards the cone. The apex is still on the
+        // sphere and the second root now gives an ordinary section ring.
+        let axis = Vec3::new(0.0, 0.0, 1.0);
+        let cone = ConicalSurface::new(apex, axis, std::f64::consts::FRAC_PI_4).unwrap();
+        let sphere = SphericalSurface::new(apex + axis * 2.0, 2.0).unwrap();
+        let rings = algebraic_cone_sphere(&cone, &sphere, band)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rings.len(), 1);
+        for p in &rings[0].points {
+            assert!((p.point.z() - 5.0).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn cone_sphere_apex_exit_beyond_trim_is_not_a_crossing() {
+        let cone = ConicalSurface::new(
+            Point3::new(0., 0., 0.),
+            Vec3::new(0., 0., 1.),
+            std::f64::consts::FRAC_PI_4,
+        )
+        .unwrap();
+        let sphere = SphericalSurface::new(Point3::new(0., 0., f64::EPSILON - 1.), 1.).unwrap();
+        let wall = AnalyticSurface::Cone(&cone);
+        let ball = AnalyticSurface::Sphere(&sphere);
+        // Along every ruling the exit is just under sqrt(2) eps.
+        for (hi, clear) in [(f64::EPSILON / 8., true), (f64::EPSILON * 2., false)] {
+            let band = Some((0., hi));
+            for (a, b, va, vb) in [(wall, ball, band, None), (ball, wall, None, band)] {
+                let result = intersect_analytic_analytic_bounded(a, b, 32, va, vb);
+                if clear {
+                    assert!(result.unwrap().is_empty());
+                } else {
+                    assert!(matches!(result, Err(MathError::ConvergenceFailure { .. })));
+                }
+            }
+        }
     }
 
     #[test]

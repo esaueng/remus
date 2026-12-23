@@ -65,9 +65,14 @@ impl EditScope {
         topo: &Topology,
         input_faces: impl IntoIterator<Item = FaceId>,
     ) -> Result<Self, BlendError> {
+        Self::with_faces(topo, input_faces.into_iter().collect())
+    }
+
+    /// [`Self::new`] on the collected input faces, built once for every
+    /// caller's iterator.
+    fn with_faces(topo: &Topology, mut input_faces: Vec<FaceId>) -> Result<Self, BlendError> {
         // Arena order is part of rewrite ordering, regardless of the caller's
         // face order. All later allocations have indices above this prefix.
-        let mut input_faces: Vec<FaceId> = input_faces.into_iter().collect();
         input_faces.compact_sort_unstable_by_key(|face| face.index());
         input_faces.dedup();
         let mut input_vertices = DetHashSet::default();
@@ -480,10 +485,12 @@ fn copy_face(
     Ok(copy_id)
 }
 
-/// Carry each boundary use of `from` that `to` keeps unchanged (the same
-/// edge, the same way round, used once on each face) onto `to`: its p-curve
-/// and its periodic winding. Faces built afresh along a cut get none, so a
-/// cut keeps the parameter-space data of the uses it does not touch. A use
+/// Carry each boundary use of `from` that `to` keeps unchanged onto `to`: its
+/// p-curve and its periodic winding.
+///
+/// Unchanged is the same edge, the same way round, used once on each face.
+/// Faces built afresh along a cut get none, so a cut keeps the
+/// parameter-space data of the uses it does not touch. A use
 /// on a new or split edge has no source use and gets nothing; the two uses
 /// of a seam are keyed by their direction and never trade data; a use that
 /// occurs twice on either face is left alone.

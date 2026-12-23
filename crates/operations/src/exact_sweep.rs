@@ -3725,7 +3725,11 @@ fn sweep_chain(
     Ok(topo.add_solid(Solid::new(shell, vec![])))
 }
 
+mod planar_path;
+pub(crate) mod spline_path;
 mod translational;
+
+pub use planar_path::{PlanarPathSegment, PlanarSection, sweep_planar_path};
 
 #[cfg(test)]
 mod tests;

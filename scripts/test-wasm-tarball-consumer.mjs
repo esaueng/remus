@@ -25,6 +25,7 @@ import { runKernelCorrectnessPackaged } from './kernel-correctness-packaged.mjs'
 import { runNextKernelCorrectnessPackaged } from './kernel-correctness-next-packaged.mjs';
 import { runMaximumDistancePackaged } from './maximum-distance-packaged.mjs';
 import { runDraftAnalysisPackaged } from './draft-analysis-packaged.mjs';
+import { runFeatureModelPackaged } from './feature-model-packaged.mjs';
 import { runWasmParserReferencesPackaged } from './wasm-parser-refs-packaged.mjs';
 import { runVariableFilletInputPackaged } from './variable-fillet-input-packaged.mjs';
 import { runVariableFilletBoundariesPackaged } from './variable-fillet-boundaries-packaged.mjs';
@@ -173,6 +174,7 @@ try {
   part(() => runNextKernelCorrectnessPackaged(packageExports));
   part(() => runMaximumDistancePackaged(packageExports));
   part(() => runDraftAnalysisPackaged(packageExports));
+  part(() => runFeatureModelPackaged({ ...packageExports, ...ioExports }));
   part(() => runWasmParserReferencesPackaged(packageExports));
   part(() => runVariableFilletInputPackaged(packageExports));
   part(() => runVariableFilletBoundariesPackaged(packageExports));

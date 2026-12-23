@@ -43,9 +43,9 @@ use remus_math::traits::ParametricSurface;
 use remus_math::vec::{Point2, Point3};
 
 use crate::BlendError;
-use crate::blend_func::{BlendFunction, BlendParams};
+use crate::blend_func::BlendParams;
 use crate::section::CircSection;
-use crate::walker::{Walker, section_arc};
+use crate::walker::{Stations, section_arc};
 
 pub mod cross_drill;
 
@@ -103,8 +103,8 @@ pub type Support<'a> = (&'a dyn ParametricSurface, (Option<f64>, Option<f64>));
 /// [`MAX_STATIONS`] stations still leave a contact further from its support
 /// than [`recordable_deviation`]; [`BlendError::Math`] when a curve or
 /// surface cannot be built, and governor refusals.
-pub fn fit_closed_walk<F: BlendFunction>(
-    walker: &Walker<'_, F>,
+pub fn fit_closed_walk(
+    walker: &dyn Stations,
     walked: &[CircSection],
     supports: [Support<'_>; 2],
 ) -> Result<ClosedWalkFit, BlendError> {
@@ -132,7 +132,7 @@ pub fn fit_closed_walk<F: BlendFunction>(
     }
 }
 
-fn walk_failure<F: BlendFunction>(walker: &Walker<'_, F>, t: f64, residual: f64) -> BlendError {
+fn walk_failure(walker: &dyn Stations, t: f64, residual: f64) -> BlendError {
     BlendError::WalkingFailure {
         edge: walker.spine().edges()[0],
         t,
@@ -142,7 +142,7 @@ fn walk_failure<F: BlendFunction>(walker: &Walker<'_, F>, t: f64, residual: f64)
 
 /// Normalized stations where a segment starts: `0` and every chain vertex
 /// where the spine's tangent turns by more than [`CORNER_TURN`], ascending.
-fn segment_breaks<F: BlendFunction>(walker: &Walker<'_, F>) -> Result<Vec<f64>, BlendError> {
+fn segment_breaks(walker: &dyn Stations) -> Result<Vec<f64>, BlendError> {
     let spine = walker.spine();
     let length = spine.length();
     let mut breaks = vec![0.0];
@@ -229,8 +229,8 @@ fn layout(breaks: &[f64], n: usize) -> Layout {
     Layout { stations, segments }
 }
 
-fn fit_with_stations<F: BlendFunction>(
-    walker: &Walker<'_, F>,
+fn fit_with_stations(
+    walker: &dyn Stations,
     walked: &[CircSection],
     supports: [Support<'_>; 2],
     breaks: &[f64],

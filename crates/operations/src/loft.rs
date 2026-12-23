@@ -1,8 +1,8 @@
 // Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Loft operation: create a solid by interpolating between profile faces.
 //!
-//! The loft connects two or more planar profiles by creating ruled (linear)
-//! surfaces between corresponding profile edges.
+//! [`loft()`] connects planar profiles with ruled surfaces. Native `loft_through`
+//! interpolates parallel circular sections with smooth sides.
 
 use remus_math::curves2d::{Curve2D, Line2D};
 use remus_math::nurbs::fitting::interpolate_with_params;
@@ -173,8 +173,213 @@ fn validate_loft_result(topo: &Topology, solid: SolidId) -> Result<(), crate::Op
     if report.is_valid() {
         Ok(())
     } else {
-        Err(crate::OperationsError::ExactOnlyUnattainable)
+        Err(crate::OperationsError::ExactOnlyUnattainable { cause: None })
     }
+}
+
+/// Loft a tapered post between explicit, already placed sections.
+///
+/// The caller supplies the top section scaled about its sketch origin and
+/// translated along the sketch normal. The nominal scale and height must
+/// be positive. The two section boundaries define the constructed shape,
+/// with redundant subdivisions of straight sides removed. Curved sections
+/// require complete circles or corresponding line and circular arc edges.
+///
+/// # Errors
+/// Rejects nonpositive or nonfinite dimensions and sections with holes.
+/// Refuses unmatched sections and dimensions inconsistent with the sections.
+/// Propagates construction and validation errors from [`loft`].
+pub fn loft_tapered(
+    topo: &mut Topology,
+    base: FaceId,
+    top: FaceId,
+    scale: f64,
+    height: f64,
+) -> Result<SolidId, crate::OperationsError> {
+    if !scale.is_finite()
+        || scale <= 0.0
+        || !height.is_finite()
+        || height <= 0.0
+        || !topo.face(base)?.inner_wires().is_empty()
+        || !topo.face(top)?.inner_wires().is_empty()
+    {
+        return Err(crate::OperationsError::InvalidInput {
+            reason: "a tapered loft needs two single-loop sections and positive scale and height"
+                .into(),
+        });
+    }
+    let profiles = [base, top];
+    remus_topology::transaction::run_validated(
+        topo,
+        |topo| {
+            for id in profiles {
+                let wire = topo.wire(topo.face(id)?.outer_wire())?;
+                for oe in wire.edges() {
+                    if !matches!(topo.edge(oe.edge())?.curve(), EdgeCurve::Line) {
+                        // A tapered profile must keep its curved walls. A
+                        // polygon sampled on those walls is not the profile.
+                        return curved_taper(topo, profiles, scale, height);
+                    }
+                }
+            }
+            let mut rings = loft_profile_polygons(topo, &profiles)?;
+            let [a, b] = rings.as_mut_slice() else {
+                return Err(unmatched_taper());
+            };
+            strip_straight_splits(a);
+            strip_straight_splits(b);
+            align_taper(a, b, scale, height)?;
+            loft_polygons(topo, &mut rings)
+        },
+        |topo, solid| validate_loft_result(topo, *solid),
+    )
+}
+
+fn unmatched_taper() -> crate::OperationsError {
+    crate::OperationsError::Unsupported {
+        operation: "tapered loft",
+        reason: "the supplied sections have no certified scaled correspondence".into(),
+    }
+}
+
+fn curved_taper(
+    topo: &mut Topology,
+    profiles: [FaceId; 2],
+    scale: f64,
+    height: f64,
+) -> Result<SolidId, crate::OperationsError> {
+    let [base, top] = profiles;
+    let tol = Tolerance::new();
+    let valid_height = |v: Vec3, normal: Vec3| {
+        let h = v.dot(normal).abs();
+        h > tol.linear && (h - height).abs() <= tol.linear
+    };
+    if let [Some((a, n, r)), Some((b, m, s))] =
+        profiles.map(|id| face_full_circle_section(topo, id))
+    {
+        if !valid_height(b - a, n)
+            || n.cross(m).length() > tol.angular
+            || (s - r * scale).abs() > tol.linear
+        {
+            return Err(unmatched_taper());
+        }
+        if let Some(s) = try_loft_coaxial_circle_stack(topo, &profiles)? {
+            return Ok(s);
+        }
+        return try_loft_parallel_circle_stack(topo, &profiles)?.ok_or_else(unmatched_taper);
+    }
+
+    let a = profile_oriented_edges(topo, base)?.ok_or_else(unmatched_taper)?;
+    let b = profile_oriented_edges(topo, top)?.ok_or_else(unmatched_taper)?;
+    let FaceSurface::Plane { normal, .. } = topo.face(base)?.surface() else {
+        return Err(unmatched_taper());
+    };
+    let n = normal.normalize()?;
+    let p = a[0].start;
+    let q = b[0].start;
+    if a.len() != b.len() || !valid_height(q - p, n) {
+        return Err(unmatched_taper());
+    }
+    let matches = |u: Point3, v: Point3| {
+        (u - p).dot(n).abs() <= tol.linear && ((v - q) - (u - p) * scale).length() <= tol.linear
+    };
+    for (lo, hi) in a.iter().zip(&b) {
+        if !matches(lo.start, hi.start) || !matches(lo.end, hi.end) {
+            return Err(unmatched_taper());
+        }
+        if matches!((&lo.curve, &hi.curve), (EdgeCurve::Line, EdgeCurve::Line)) {
+            continue;
+        }
+        let (EdgeCurve::Circle(c), EdgeCurve::Circle(d), Some((u, v)), Some((w, x))) =
+            (&lo.curve, &hi.curve, lo.trim, hi.trim)
+        else {
+            return Err(unmatched_taper());
+        };
+        // Endpoints and radius alone cannot distinguish complementary arcs.
+        if !matches(c.center(), d.center())
+            || (c.radius() * scale - d.radius()).abs() > tol.linear
+            || !matches(c.evaluate(u.midpoint(v)), d.evaluate(w.midpoint(x)))
+        {
+            return Err(unmatched_taper());
+        }
+    }
+    try_loft_matching_curved_profiles(topo, &profiles)?.ok_or_else(unmatched_taper)
+}
+
+// Retain reversals and even very shallow corners. A point is redundant
+// only when it lies strictly between its neighbours on their line in 3D.
+fn strip_straight_splits(ring: &mut Vec<Point3>) {
+    use remus_math::predicates::orient2d;
+    let n = ring.len();
+    if n <= 3 {
+        return;
+    }
+    let project = |p: Point3| {
+        [
+            Point2::new(p.x(), p.y()),
+            Point2::new(p.x(), p.z()),
+            Point2::new(p.y(), p.z()),
+        ]
+    };
+    let mut corners = Vec::with_capacity(n);
+    for (i, &p) in ring.iter().enumerate() {
+        let a = ring[(i + n - 1) % n];
+        let b = ring[(i + 1) % n];
+        let [u, v, w] = [a, p, b].map(project);
+        if (p - a).dot(b - p) > 0.0 && (0..3).all(|k| orient2d(u[k], v[k], w[k]) == 0.0) {
+            continue;
+        }
+        corners.push(p);
+    }
+    *ring = corners;
+}
+
+/// A positive scale preserves cyclic order. An outward-oriented bottom
+/// face and top face have opposite winding, and can start at different
+/// vertices. Match their centred corners before constructing any wall.
+fn align_taper(
+    a: &[Point3],
+    b: &mut [Point3],
+    scale: f64,
+    height: f64,
+) -> Result<(), crate::OperationsError> {
+    use crate::winding::{newell_normal, polygon_centroid};
+    if a.len() < 3 || a.len() != b.len() {
+        return Err(unmatched_taper());
+    }
+    let ca = polygon_centroid(a);
+    let cb = polygon_centroid(b);
+    let normal = newell_normal(a).normalize()?;
+    let tol = Tolerance::new().linear;
+    let separation = (cb - ca).dot(normal).abs();
+    if !separation.is_finite() || separation <= tol || (separation - height).abs() > tol {
+        return Err(unmatched_taper());
+    }
+    if normal.dot(newell_normal(b)) < 0.0 {
+        b.reverse();
+    }
+    // A short chamfer can put two plausible starting corners inside
+    // the same tolerance ball. Compare whole cycles before rotating.
+    let mut best = None;
+    let mut least_error = f64::INFINITY;
+    for first in 0..b.len() {
+        let mut worst = 0.0_f64;
+        for (i, &p) in a.iter().enumerate() {
+            let q = b[(first + i) % b.len()];
+            let error = ((q - cb) - (p - ca) * scale).length();
+            if !error.is_finite() || error > tol || (p - ca).dot(normal).abs() > tol {
+                worst = f64::INFINITY;
+                break;
+            }
+            worst = worst.max(error);
+        }
+        if worst < least_error {
+            least_error = worst;
+            best = Some(first);
+        }
+    }
+    b.rotate_left(best.ok_or_else(unmatched_taper)?);
+    Ok(())
 }
 
 /// Loft two or more profiles into a solid.
@@ -207,8 +412,6 @@ pub fn loft(topo: &mut Topology, profiles: &[FaceId]) -> Result<SolidId, crate::
 
 #[allow(clippy::too_many_lines)]
 fn loft_impl(topo: &mut Topology, profiles: &[FaceId]) -> Result<SolidId, crate::OperationsError> {
-    let tol = Tolerance::new();
-
     if profiles.len() < 2 {
         return Err(crate::OperationsError::InvalidInput {
             reason: "loft requires at least 2 profiles".into(),
@@ -248,6 +451,14 @@ fn loft_impl(topo: &mut Topology, profiles: &[FaceId]) -> Result<SolidId, crate:
         .map(canonical_polygon_junctions)
         .collect();
 
+    loft_polygons(topo, &mut profile_verts)
+}
+
+fn loft_polygons(
+    topo: &mut Topology,
+    profile_verts: &mut [Vec<Point3>],
+) -> Result<SolidId, crate::OperationsError> {
+    let tol = Tolerance::new();
     // Resample all profiles to the maximum vertex count so that lofting
     // between different-resolution profiles (e.g. rectangle ↔ circle) works.
     let n = profile_verts.iter().map(Vec::len).max().unwrap_or(0);
@@ -256,7 +467,7 @@ fn loft_impl(topo: &mut Topology, profiles: &[FaceId]) -> Result<SolidId, crate:
             reason: "loft profiles must have at least 3 vertices".into(),
         });
     }
-    for verts in &mut profile_verts {
+    for verts in profile_verts.iter_mut() {
         if verts.len() != n {
             *verts = resample_closed_polygon(verts, n);
         }
@@ -265,7 +476,7 @@ fn loft_impl(topo: &mut Topology, profiles: &[FaceId]) -> Result<SolidId, crate:
     // Ensure profile vertex winding is CCW relative to the stacking direction.
     // The side normal formula `edge_dir.cross(connect_dir)` gives outward normals
     // only when vertices go CCW from the stacking direction.
-    let _ = ensure_ccw_profiles(&mut profile_verts);
+    let _ = ensure_ccw_profiles(profile_verts);
 
     let num_profiles = profile_verts.len();
     let num_sections = num_profiles - 1;
@@ -2272,6 +2483,11 @@ fn enter_profile_at(
     entered.set_reversed(face.is_reversed());
     Ok(topo.add_face(entered))
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+mod through;
+#[cfg(not(target_arch = "wasm32"))]
+pub use through::loft_through;
 
 mod guide;
 pub use guide::loft_with_guide;

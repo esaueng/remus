@@ -7,6 +7,8 @@
     clippy::too_many_lines
 )]
 
+use crate::helpers::CollectSomeVec;
+use crate::helpers::TryCollectVec;
 use wasm_bindgen::prelude::*;
 
 use remus_math::nurbs::curve::NurbsCurve;
@@ -15,8 +17,8 @@ use remus_topology::edge::{Edge, EdgeCurve};
 use remus_topology::face::{Face, FaceSurface};
 
 use crate::error::{
-    WasmError, validate_finite, validate_move_faces_work, validate_positive, validate_work_count,
-    validate_work_product,
+    StructuredWasmError, WasmError, validate_finite, validate_move_faces_work, validate_positive,
+    validate_work_count, validate_work_product,
 };
 use crate::handles::{
     compound_id_to_u32, edge_id_to_u32, face_id_to_u32, shell_id_to_u32, solid_id_to_u32,
@@ -25,7 +27,7 @@ use crate::handles::{
 use remus_geometry::extrema::point_to_nurbs_surface;
 
 use crate::helpers::{
-    TOL, classify_to_string, create_apex_face, fillet_failure_js_error, panic_message,
+    RepeatedKey, TOL, classify_to_string, create_apex_face, fillet_failure_js_error, panic_message,
     parse_points, silhouettes_json, try_chamfer_with_origins, try_fillet_with_origins,
 };
 use crate::kernel::RemusKernel;
@@ -36,7 +38,7 @@ use remus_operations::extrude::extrude;
 use remus_operations::offset_wire::JoinType;
 use remus_operations::push_pull::{move_faces, push_pull_face, resize_cylindrical_face};
 use remus_operations::resize_blend::{blend_region, resize_blend, resize_blend_failure_code};
-use remus_operations::revolve::revolve;
+use remus_operations::revolve::{AxisCorners, RevolveOptions, revolve_with_options};
 use remus_operations::sweep::{sweep, sweep_wire};
 use remus_topology::transaction::run_transacted;
 
@@ -347,7 +349,7 @@ pub(super) fn loft_with_options_impl(
                     ))),
                 }
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .try_collect_vec()?;
         let ruled = options
             .get("ruled")
             .and_then(serde_json::Value::as_bool)
@@ -432,7 +434,7 @@ fn parse_loft_guide(guide: &serde_json::Value) -> Result<remus_math::nurbs::Nurb
                 values
                     .iter()
                     .map(serde_json::Value::as_f64)
-                    .collect::<Option<Vec<_>>>()
+                    .collect_some_vec()
             })
             .ok_or_else(|| format!("a loft guide's \"{key}\" must be an array of numbers"))
     };
@@ -461,7 +463,7 @@ fn parse_loft_guide(guide: &serde_json::Value) -> Result<remus_math::nurbs::Nurb
                 )),
             }
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .try_collect_vec()?;
     let weights = if guide.get("weights").is_some() {
         numbers("weights")?
     } else {
@@ -469,6 +471,43 @@ fn parse_loft_guide(guide: &serde_json::Value) -> Result<remus_math::nurbs::Nurb
     };
     remus_math::nurbs::NurbsCurve::new(degree, knots, control_points, weights)
         .map_err(|error| format!("the loft guide is not a valid NURBS curve: {error}"))
+}
+
+/// The refusal of a `revolveWithOptions` call that gives `key` twice.
+pub(super) fn repeated_revolve_key(key: &str) -> StructuredWasmError {
+    StructuredWasmError::invalid_argument(
+        format!("revolveWithOptions: \"{key}\" is given twice"),
+        Some(key),
+    )
+}
+
+/// Parse the options object of `revolveWithOptions` (direct and batch). The
+/// caller refuses repeated keys, which a parsed object no longer shows.
+///
+/// # Errors
+///
+/// A non-object, an unknown key, or a value the key does not take.
+pub(super) fn parse_revolve_options(options: &serde_json::Value) -> Result<RevolveOptions, String> {
+    let object = options
+        .as_object()
+        .ok_or_else(|| "revolveWithOptions: options must be an object".to_owned())?;
+    let mut parsed = RevolveOptions::new();
+    for (key, value) in object {
+        if key != "axisCorners" {
+            return Err(format!(
+                "revolveWithOptions: unknown option \"{key}\" (this kernel builds \"axisCorners\")"
+            ));
+        }
+        let corners = value.as_str().and_then(AxisCorners::from_code);
+        let corners = corners.ok_or_else(|| {
+            format!(
+                "revolveWithOptions: option \"axisCorners\" must be \"perRing\" or \"shared\", \
+                 got {value}"
+            )
+        })?;
+        parsed = parsed.with_axis_corners(corners);
+    }
+    Ok(parsed)
 }
 
 /// Parse the options object of `sweepExactWithOptions` (direct and batch).
@@ -711,10 +750,7 @@ impl RemusKernel {
     #[wasm_bindgen(js_name = "loft")]
     #[allow(clippy::needless_pass_by_value)]
     pub fn loft_faces(&mut self, faces: Vec<u32>) -> Result<u32, JsError> {
-        let face_ids: Vec<remus_topology::face::FaceId> = faces
-            .iter()
-            .map(|&h| self.resolve_face(h))
-            .collect::<Result<_, _>>()?;
+        let face_ids: Vec<remus_topology::face::FaceId> = self.resolve_faces(&faces)?;
         let solid_id =
             self.with_topology_transaction(|topo| remus_operations::loft::loft(topo, &face_ids))?;
         Ok(solid_id_to_u32(solid_id))
@@ -735,10 +771,7 @@ impl RemusKernel {
     #[wasm_bindgen(js_name = "loftSmooth")]
     #[allow(clippy::needless_pass_by_value)]
     pub fn loft_smooth_faces(&mut self, faces: Vec<u32>) -> Result<u32, JsError> {
-        let face_ids: Vec<remus_topology::face::FaceId> = faces
-            .iter()
-            .map(|&h| self.resolve_face(h))
-            .collect::<Result<_, _>>()?;
+        let face_ids: Vec<remus_topology::face::FaceId> = self.resolve_faces(&faces)?;
         let solid_id = self.with_topology_transaction(|topo| {
             remus_operations::loft::loft_smooth(topo, &face_ids)
         })?;
@@ -768,10 +801,7 @@ impl RemusKernel {
     pub fn loft_with_options(&mut self, faces: Vec<u32>, options: &str) -> Result<u32, JsError> {
         let opts = parse_loft_options(options)?;
 
-        let face_ids: Vec<remus_topology::face::FaceId> = faces
-            .iter()
-            .map(|&h| self.resolve_face(h))
-            .collect::<Result<_, _>>()?;
+        let face_ids: Vec<remus_topology::face::FaceId> = self.resolve_faces(&faces)?;
         let solid_id = loft_with_options_impl(self.topo_mut(), face_ids, &opts)?;
         Ok(solid_id_to_u32(solid_id))
     }
@@ -796,10 +826,7 @@ impl RemusKernel {
     ) -> Result<u32, JsError> {
         validate_positive(thickness, "thickness")?;
         let solid_id = self.resolve_solid(solid)?;
-        let open_face_ids: Vec<remus_topology::face::FaceId> = open_faces
-            .iter()
-            .map(|&h| self.resolve_face(h))
-            .collect::<Result<_, _>>()?;
+        let open_face_ids: Vec<remus_topology::face::FaceId> = self.resolve_faces(&open_faces)?;
         let result = self.with_topology_transaction(|topo| {
             remus_operations::shell_op::shell(topo, solid_id, thickness, &open_face_ids)
         })?;
@@ -856,10 +883,7 @@ impl RemusKernel {
     ) -> Result<u32, JsError> {
         validate_positive(distance, "distance")?;
         let solid_id = self.resolve_solid(solid)?;
-        let edge_ids: Vec<remus_topology::edge::EdgeId> = edge_handles
-            .iter()
-            .map(|&h| self.resolve_edge(h))
-            .collect::<Result<_, _>>()?;
+        let edge_ids: Vec<remus_topology::edge::EdgeId> = self.resolve_edges(&edge_handles)?;
         let result = crate::helpers::try_chamfer(self.topo_mut(), solid_id, &edge_ids, distance)?;
         Ok(solid_id_to_u32(result))
     }
@@ -957,10 +981,7 @@ impl RemusKernel {
         }
         validate_positive(radius, "radius")?;
         let solid_id = self.resolve_solid(solid)?;
-        let edge_ids: Vec<remus_topology::edge::EdgeId> = edge_handles
-            .iter()
-            .map(|&h| self.resolve_edge(h))
-            .collect::<Result<_, _>>()?;
+        let edge_ids: Vec<remus_topology::edge::EdgeId> = self.resolve_edges(&edge_handles)?;
         // `fillet_whole_selection` runs the engine chain and enforces the rule
         // that the answer covers every edge named (see its doc comment for what
         // used to happen instead). The catch_unwind helps on native targets
@@ -1027,10 +1048,7 @@ impl RemusKernel {
     ) -> Result<FaceEvolutionPayloadV1, JsError> {
         validate_positive(distance, "distance")?;
         let solid_id = self.resolve_solid(solid)?;
-        let edge_ids: Vec<remus_topology::edge::EdgeId> = edge_handles
-            .iter()
-            .map(|&handle| self.resolve_edge(handle))
-            .collect::<Result<_, _>>()?;
+        let edge_ids: Vec<remus_topology::edge::EdgeId> = self.resolve_edges(&edge_handles)?;
         let source_faces: Vec<u32> = remus_topology::explorer::solid_faces(&self.topo, solid_id)?
             .into_iter()
             .map(face_id_to_u32)
@@ -1067,10 +1085,7 @@ impl RemusKernel {
         }
         validate_positive(radius, "radius")?;
         let solid_id = self.resolve_solid(solid)?;
-        let edge_ids: Vec<remus_topology::edge::EdgeId> = edge_handles
-            .iter()
-            .map(|&h| self.resolve_edge(h))
-            .collect::<Result<_, _>>()?;
+        let edge_ids: Vec<remus_topology::edge::EdgeId> = self.resolve_edges(&edge_handles)?;
 
         // catch_unwind like `fillet` does. As there, it only helps on native
         // targets (wasm32 is panic=abort); a caught unwind leaves a
@@ -1141,8 +1156,10 @@ impl RemusKernel {
     /// Move a supported face selection through exact neighbor re-limitation.
     ///
     /// The qualified domain includes coherent planar groups, holed planar
-    /// supports with incident analytic fillet bands, and inward coaxial bore
-    /// walls. Returns a new solid handle (`u32`).
+    /// supports with incident analytic fillet bands, bore walls and full-turn
+    /// boss walls (moved radially along their outward normal), and one planar
+    /// face moved until it is flush with the face it reaches, which then
+    /// become one. Returns a new solid handle (`u32`).
     ///
     /// # Errors
     ///
@@ -1159,10 +1176,7 @@ impl RemusKernel {
         let face_count = u32::try_from(faces.len()).unwrap_or(u32::MAX);
         validate_work_count(face_count, "faces")?;
         let solid_id = self.resolve_solid(solid)?;
-        let face_ids = faces
-            .into_iter()
-            .map(|face| self.resolve_face(face))
-            .collect::<Result<Vec<_>, _>>()?;
+        let face_ids = self.resolve_faces(&faces)?;
         validate_move_faces_topology_work(&self.topo, solid_id, &face_ids)?;
         // `move_faces` owns its native rollback transaction. Avoid taking a
         // second full arena snapshot at the WASM boundary; the operation
@@ -1211,7 +1225,7 @@ impl RemusKernel {
         let solid_id = self.resolve_solid(solid)?;
         let face_id = self.resolve_face(face)?;
         let region = blend_region(self.topo(), solid_id, face_id)?;
-        serde_json::to_string(&serde_json::json!({
+        serde_json::to_string(&crate::json_out::json_object!({
             "faces": region.faces.into_iter().map(face_id_to_u32).collect::<Vec<_>>(),
             "radius": region.radius,
         }))
@@ -1399,27 +1413,110 @@ impl RemusKernel {
         dz: f64,
         angle_degrees: f64,
     ) -> Result<u32, JsError> {
-        validate_finite(ox, "ox")?;
-        validate_finite(oy, "oy")?;
-        validate_finite(oz, "oz")?;
-        validate_finite(dx, "dx")?;
-        validate_finite(dy, "dy")?;
-        validate_finite(dz, "dz")?;
+        Ok(self.revolve_with_options_impl(
+            face,
+            [ox, oy, oz],
+            [dx, dy, dz],
+            angle_degrees,
+            RevolveOptions::new(),
+        )?)
+    }
+
+    /// `revolve` with options, as a JSON object; every key is optional and
+    /// an unknown key or value is refused (an older kernel never ignores an
+    /// option it cannot build):
+    ///
+    /// - `axisCorners`: what a turn of less than 360 degrees makes of a
+    ///   profile corner on the axis. `"perRing"` (default) is what `revolve`
+    ///   builds: one vertex per ring, joined by arcs of no length, with
+    ///   bands of no area along a profile edge on the axis. `"shared"` keeps
+    ///   each such corner one vertex, and each edge along the axis one edge
+    ///   that the two end caps share. The solid is the same; its faces,
+    ///   edges and vertices are not, so a caller that finds them again by
+    ///   what they measure keeps one choice for the life of a feature. With
+    ///   `"shared"` a conical wall whose profile edge starts on the axis also
+    ///   faces out; `"perRing"` can leave it turned inside out, as `revolve`
+    ///   does, and the solid then measures wrong.
+    ///
+    /// Returns a solid handle (`u32`).
+    ///
+    /// # Errors
+    ///
+    /// As `revolve`; an options text that is not a JSON object, or that gives
+    /// a key twice. The message starts with the code `executeBatchV2` gives
+    /// (its `kernelCode` where it has one), as `invalid_argument: `. The
+    /// session is left unchanged.
+    #[wasm_bindgen(js_name = "revolveWithOptions")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn revolve_with_options(
+        &mut self,
+        face: u32,
+        ox: f64,
+        oy: f64,
+        oz: f64,
+        dx: f64,
+        dy: f64,
+        dz: f64,
+        angle_degrees: f64,
+        options: &str,
+    ) -> Result<u32, JsError> {
+        self.revolve_with_options_text(face, [ox, oy, oz], [dx, dy, dz], angle_degrees, options)
+            .map_err(super::feature_model::structured_to_js)
+    }
+
+    /// [`Self::revolve_with_options`] before its refusal becomes a `JsError`,
+    /// which only a wasm target can make.
+    pub(super) fn revolve_with_options_text(
+        &mut self,
+        face: u32,
+        origin: [f64; 3],
+        direction: [f64; 3],
+        angle_degrees: f64,
+        options: &str,
+    ) -> Result<u32, StructuredWasmError> {
+        let invalid = |error: serde_json::Error| StructuredWasmError::invalid_json(&error);
+        let repeated: RepeatedKey = serde_json::from_str(options).map_err(invalid)?;
+        if let Some(key) = repeated.0 {
+            return Err(repeated_revolve_key(&key));
+        }
+        let options = parse_revolve_options(&serde_json::from_str(options).map_err(invalid)?)?;
+        Ok(self.revolve_with_options_impl(face, origin, direction, angle_degrees, options)?)
+    }
+
+    fn revolve_with_options_impl(
+        &mut self,
+        face: u32,
+        origin: [f64; 3],
+        direction: [f64; 3],
+        angle_degrees: f64,
+        options: RevolveOptions,
+    ) -> Result<u32, WasmError> {
+        for (value, name) in origin
+            .into_iter()
+            .zip(["ox", "oy", "oz"])
+            .chain(direction.into_iter().zip(["dx", "dy", "dz"]))
+        {
+            validate_finite(value, name)?;
+        }
         validate_finite(angle_degrees, "angle_degrees")?;
         if angle_degrees <= 0.0 || angle_degrees > 360.0 {
             return Err(WasmError::InvalidInput {
                 reason: format!("angle_degrees must be in (0, 360], got {angle_degrees}"),
-            }
-            .into());
+            });
         }
 
         let face_id = self.resolve_face(face)?;
-        let origin = Point3::new(ox, oy, oz);
-        let direction = Vec3::new(dx, dy, dz);
-        let angle_radians = angle_degrees.to_radians();
-
+        let [ox, oy, oz] = origin;
+        let [dx, dy, dz] = direction;
         let solid_id = self.with_topology_transaction(|topo| {
-            revolve(topo, face_id, origin, direction, angle_radians)
+            revolve_with_options(
+                topo,
+                face_id,
+                Point3::new(ox, oy, oz),
+                Vec3::new(dx, dy, dz),
+                angle_degrees.to_radians(),
+                options,
+            )
         })?;
 
         Ok(solid_id_to_u32(solid_id))
@@ -1960,10 +2057,7 @@ impl RemusKernel {
             validate_finite(value, name)?;
         }
         let solid_id = self.resolve_solid(solid)?;
-        let face_ids: Vec<remus_topology::face::FaceId> = face_handles
-            .iter()
-            .map(|&h| self.resolve_face(h))
-            .collect::<Result<_, _>>()?;
+        let face_ids: Vec<remus_topology::face::FaceId> = self.resolve_faces(&face_handles)?;
         let result = remus_operations::draft::draft(
             self.topo_mut(),
             solid_id,
@@ -2057,10 +2151,7 @@ impl RemusKernel {
         edge_handles: &[u32],
     ) -> Result<u32, WasmError> {
         let face_id = self.resolve_face(face)?;
-        let edges = edge_handles
-            .iter()
-            .map(|&h| self.resolve_edge(h))
-            .collect::<Result<Vec<_>, _>>()?;
+        let edges = self.resolve_edges(edge_handles)?;
         let solid_id =
             remus_operations::exact_sweep::sweep_exact(self.topo_mut(), face_id, &edges)?;
         Ok(solid_id_to_u32(solid_id))
@@ -2116,10 +2207,7 @@ impl RemusKernel {
         options: &remus_operations::exact_sweep::ExactSweepOptions,
     ) -> Result<u32, WasmError> {
         let face_id = self.resolve_face(face)?;
-        let edges = edge_handles
-            .iter()
-            .map(|&h| self.resolve_edge(h))
-            .collect::<Result<Vec<_>, _>>()?;
+        let edges = self.resolve_edges(edge_handles)?;
         let solid_id = remus_operations::exact_sweep::sweep_exact_with_options(
             self.topo_mut(),
             face_id,
@@ -2676,19 +2764,6 @@ impl RemusKernel {
             validate_finite(value, name)?;
         }
         validate_positive(deflection, "deflection")?;
-        for (v, name) in [
-            (origin_x, "origin_x"),
-            (origin_y, "origin_y"),
-            (origin_z, "origin_z"),
-            (dir_x, "dir_x"),
-            (dir_y, "dir_y"),
-            (dir_z, "dir_z"),
-            (x_axis_x, "x_axis_x"),
-            (x_axis_y, "x_axis_y"),
-            (x_axis_z, "x_axis_z"),
-        ] {
-            validate_finite(v, name)?;
-        }
         let solid_id = self.resolve_solid(solid)?;
         let result = remus_operations::projection::project_edges(
             &self.topo,
@@ -2705,7 +2780,7 @@ impl RemusKernel {
                 .map(|poly| poly.iter().flat_map(|p| [p.x(), p.y()]).collect())
                 .collect()
         };
-        let json = serde_json::json!({
+        let json = crate::json_out::json_object!({
             "visible": flatten(&result.visible),
             "hidden": flatten(&result.hidden),
         });
@@ -3115,10 +3190,7 @@ impl RemusKernel {
         // in `blend_ops::fillet_v2` rather than duplicated as a constant here:
         // "fillet every edge" of a real part is ordinary work.
         let solid_id = self.resolve_solid(solid)?;
-        let edge_ids: Vec<_> = edge_handles
-            .iter()
-            .map(|&h| self.resolve_edge(h))
-            .collect::<Result<_, _>>()?;
+        let edge_ids: Vec<_> = self.resolve_edges(&edge_handles)?;
         let result =
             remus_operations::blend_ops::fillet_v2(self.topo_mut(), solid_id, &edge_ids, radius)
                 .map_err(|e| fillet_failure_js_error(&e))?;
@@ -3211,10 +3283,7 @@ impl RemusKernel {
         validate_positive(d1, "d1")?;
         validate_positive(d2, "d2")?;
         let solid_id = self.resolve_solid(solid)?;
-        let edge_ids: Vec<_> = edge_handles
-            .iter()
-            .map(|&h| self.resolve_edge(h))
-            .collect::<Result<_, _>>()?;
+        let edge_ids: Vec<_> = self.resolve_edges(&edge_handles)?;
         let result =
             remus_operations::blend_ops::chamfer_v2(self.topo_mut(), solid_id, &edge_ids, d1, d2)
                 .map_err(|e| fillet_failure_js_error(&e))?;
@@ -3244,10 +3313,7 @@ impl RemusKernel {
             return Err(JsError::new("angle must be less than π/2"));
         }
         let solid_id = self.resolve_solid(solid)?;
-        let edge_ids: Vec<_> = edge_handles
-            .iter()
-            .map(|&h| self.resolve_edge(h))
-            .collect::<Result<_, _>>()?;
+        let edge_ids: Vec<_> = self.resolve_edges(&edge_handles)?;
         let result = remus_operations::blend_ops::chamfer_distance_angle(
             self.topo_mut(),
             solid_id,
@@ -3304,10 +3370,7 @@ impl RemusKernel {
             return Err(JsError::new("angle must be less than π/2"));
         }
         let solid_id = self.resolve_solid(solid)?;
-        let edge_ids: Vec<remus_topology::edge::EdgeId> = edge_handles
-            .iter()
-            .map(|&handle| self.resolve_edge(handle))
-            .collect::<Result<_, _>>()?;
+        let edge_ids: Vec<remus_topology::edge::EdgeId> = self.resolve_edges(&edge_handles)?;
         let source_faces: Vec<u32> = remus_topology::explorer::solid_faces(&self.topo, solid_id)?
             .into_iter()
             .map(face_id_to_u32)
@@ -3353,10 +3416,7 @@ impl RemusKernel {
             crate::error::validate_positive(spacing, "approximation_spacing")?;
         }
         let solid_id = self.resolve_solid(solid)?;
-        let open_face_ids: Vec<remus_topology::face::FaceId> = open_faces
-            .iter()
-            .map(|&h| self.resolve_face(h))
-            .collect::<Result<_, _>>()?;
+        let open_face_ids: Vec<remus_topology::face::FaceId> = self.resolve_faces(&open_faces)?;
         let outcome = shell_outcome_with_evolution(
             self.topo_mut(),
             solid_id,
@@ -3494,7 +3554,7 @@ impl RemusKernel {
             .iter()
             .zip(params.iter())
             .map(|(&h, &p)| self.resolve_face(h).map(|f| (f, p)))
-            .collect::<Result<_, _>>()?;
+            .try_collect_vec()?;
         let solid_id = self.with_sweep_rollback(|kernel| {
             run_transacted(kernel.topo_mut(), |topo| {
                 remus_operations::sweep::multi_section_sweep(topo, &spine, &sections, ruled)

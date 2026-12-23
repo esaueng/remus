@@ -903,6 +903,57 @@ struct SetbackCorner {
     /// How far along the sharp edge, from the vertex, the ball's station is:
     /// the sharp edge survives from there on.
     reach: f64,
+    /// Shared support and bisector for a square inset corner.
+    inset_mitre: Option<(FaceId, (Vec3, f64))>,
+    /// Where a mitred corner whose walls lean steps off its mitre plane.
+    step: Option<MitreStepEnd>,
+}
+
+/// The step of an oblique mitre ([`crate::fillet::mitre::oblique_mitre`]) at
+/// one vertex: the lower stripe ends on the mitre plane at `kink` on its
+/// wall, and the upper stripe's end runs on from `kink` along its section by
+/// that wall to `foot` on the sharp edge, where its own wall contact ends.
+#[derive(Clone, Copy)]
+struct MitreStepEnd {
+    lower_edge: EdgeId,
+    upper_edge: EdgeId,
+    /// The face both stripes share.
+    cap: FaceId,
+    lower_wall: FaceId,
+    upper_wall: FaceId,
+    /// The lower wall's plane `(unit normal, n·p)`.
+    lower_plane: (Vec3, f64),
+    /// The mitre plane.
+    mitre: (Vec3, f64),
+    kink: Point3,
+    foot: Point3,
+}
+
+impl MitreStepEnd {
+    /// The points the lower wall takes in place of the vertex, in wire
+    /// order: the kink beside the lower stripe's edge, the foot beside the
+    /// sharp one.
+    fn lower_wall_corner(&self, prev_edge: usize, next_edge: usize) -> Option<[Point3; 2]> {
+        if prev_edge == self.lower_edge.index() {
+            Some([self.kink, self.foot])
+        } else if next_edge == self.lower_edge.index() {
+            Some([self.foot, self.kink])
+        } else {
+            None
+        }
+    }
+
+    /// The two halves of the upper stripe's end, in the order of its
+    /// contacts on `first` and on its other face: on the mitre plane from
+    /// the cap's contact to the kink, on the lower wall from the kink to the
+    /// foot.
+    fn upper_end_planes(&self, first: FaceId) -> [(Vec3, f64); 2] {
+        if first == self.cap {
+            [self.mitre, self.lower_plane]
+        } else {
+            [self.lower_plane, self.mitre]
+        }
+    }
 }
 
 /// Qualify a vertex where two straight stripes of one side meet and the
@@ -936,6 +987,7 @@ fn setback_corner(
     planar_edge_sides: &HashMap<usize, f64>,
     radius: f64,
     tol: Tolerance,
+    mitered: bool,
 ) -> Result<Option<SetbackCorner>, crate::OperationsError> {
     let [first, second] = incident_edges else {
         return Ok(None);
@@ -1093,7 +1145,62 @@ fn setback_corner(
     {
         return Ok(None);
     }
-    Ok(Some(SetbackCorner { center, reach }))
+    // In the complementary solid a convex rim has the same geometry as
+    // a pocket floor. Orient the wall normals into the common support.
+    let mut step = None;
+    let inset_mitre = if side > 0.0 || mitered {
+        crate::fillet::mitre::mitre_plane(
+            cap_n,
+            wall_a_n * side,
+            wall_b_n * side,
+            vertex,
+            dir_a,
+            dir_b,
+            tol,
+        )
+        .or_else(|| {
+            // Opted-in mitres also take a square turn whose walls lean.
+            let (plane, oblique) = crate::fillet::mitre::oblique_mitre(
+                cap_n * side,
+                wall_a_n * side,
+                wall_b_n * side,
+                center,
+                vertex,
+                [dir_a, dir_b],
+                dir_sharp,
+                sharp_len,
+                radius,
+                tol,
+            )
+            .filter(|_| mitered)?;
+            if let Some(oblique) = oblique {
+                let (edges, walls, normals) =
+                    ([*first, *second], [wall_a, wall_b], [wall_a_n, wall_b_n]);
+                let lower = oblique.lower;
+                step = Some(MitreStepEnd {
+                    lower_edge: edges[lower],
+                    upper_edge: edges[1 - lower],
+                    cap,
+                    lower_wall: walls[lower],
+                    upper_wall: walls[1 - lower],
+                    lower_plane: (normals[lower], dot_normal_point(normals[lower], vertex)),
+                    mitre: plane,
+                    kink: oblique.kink,
+                    foot: oblique.foot,
+                });
+            }
+            Some(plane)
+        })
+        .map(|plane| (cap, plane))
+    } else {
+        None
+    };
+    Ok(Some(SetbackCorner {
+        center,
+        reach,
+        inset_mitre,
+        step,
+    }))
 }
 
 /// Qualify a vertex where exactly one concave and one convex straight
@@ -1115,7 +1222,9 @@ fn setback_corner(
 /// The mitre plane of a two-stripe reflex corner (see
 /// [`crate::fillet::mitre`]): both selected edges straight, convex and
 /// two-plane, sharing one cap face, and the vertex bounded by exactly the cap
-/// and the two walls. `None` outside that cell.
+/// and the two walls. A qualified post foot is the complementary case.
+/// `None` outside that cell.
+#[allow(clippy::too_many_arguments)]
 fn mitre_corner(
     topo: &Topology,
     vertex_index: usize,
@@ -1124,16 +1233,18 @@ fn mitre_corner(
     vertex_faces: &HashMap<usize, Vec<FaceId>>,
     planar_edge_sides: &HashMap<usize, f64>,
     tol: Tolerance,
+    post_foot: bool,
 ) -> Result<Option<(Vec3, f64)>, crate::OperationsError> {
     let [first, second] = incident_edges else {
         return Ok(None);
     };
-    let convex = |edge: &EdgeId| {
+    let orientation = if post_foot { -1.0 } else { 1.0 };
+    let same_side = |edge: &EdgeId| {
         planar_edge_sides
             .get(&edge.index())
-            .is_some_and(|s| *s < 0.0)
+            .is_some_and(|s| *s * orientation < 0.0)
     };
-    if !convex(first) || !convex(second) {
+    if !same_side(first) || !same_side(second) {
         return Ok(None);
     }
     let (Some(faces_a), Some(faces_b)) = (
@@ -1197,7 +1308,13 @@ fn mitre_corner(
         return Ok(None);
     };
     Ok(crate::fillet::mitre::mitre_plane(
-        cap_n, wall_a_n, wall_b_n, vertex, dir_a, dir_b, tol,
+        cap_n,
+        wall_a_n * orientation,
+        wall_b_n * orientation,
+        vertex,
+        dir_a,
+        dir_b,
+        tol,
     ))
 }
 
@@ -1773,7 +1890,16 @@ pub fn fillet_rolling_ball(
     edges: &[EdgeId],
     radius: f64,
 ) -> Result<SolidId, crate::OperationsError> {
-    Ok(fillet_rolling_ball_with_origins(topo, solid, edges, radius, false)?.0)
+    Ok(fillet_rolling_ball_with_origins(topo, solid, edges, radius, RollingBallMode::Standard)?.0)
+}
+
+/// Keep the public rolling-ball paths distinct from the native experiment.
+#[derive(Clone, Copy)]
+pub enum RollingBallMode {
+    Standard,
+    CloseRunouts,
+    #[cfg(not(target_arch = "wasm32"))]
+    Mitered,
 }
 
 /// [`fillet_rolling_ball`] with construction-derived face provenance.
@@ -1784,11 +1910,11 @@ pub fn fillet_rolling_ball(
 /// ([`remus_blend::BlendError::EdgesNotBlended`]) instead of disappearing
 /// from an otherwise plausible result.
 ///
-/// `close_runouts` lets a straight stripe whose end meets no cap face close
+/// `RollingBallMode::CloseRunouts` lets a straight stripe whose end meets no cap face close
 /// with a section facet (see the detection below). Callers that try this
-/// engine ahead of the walking builder pass `false`, so a selection the
+/// engine ahead of the walking builder pass `Standard`, so a selection the
 /// walking builder already handles keeps its result; the cascade's last
-/// attempt passes `true`.
+/// attempt passes `CloseRunouts`.
 ///
 /// The body runs inside the closure so `run_transacted` sees every failure
 /// exit; keeping the function name (rather than extracting a `_transacted`
@@ -1800,8 +1926,14 @@ pub fn fillet_rolling_ball_with_origins(
     solid: SolidId,
     edges: &[EdgeId],
     radius: f64,
-    close_runouts: bool,
+    mode: RollingBallMode,
 ) -> Result<(SolidId, BlendFaceOrigins), crate::OperationsError> {
+    let (close_runouts, mitered) = match mode {
+        RollingBallMode::Standard => (false, false),
+        RollingBallMode::CloseRunouts => (true, false),
+        #[cfg(not(target_arch = "wasm32"))]
+        RollingBallMode::Mitered => (false, true),
+    };
     // Band-fit refusals that hold unless the stripe ends on a wall whose
     // boundary split was the obstacle (see `wall_runout`). They live outside
     // the transaction so that a failure before the runout verdict still
@@ -1956,17 +2088,21 @@ pub fn fillet_rolling_ball_with_origins(
 
         let target_set: HashSet<usize> = filtered_edges.iter().map(|e| e.index()).collect();
         let mut vertex_fillet_edges: HashMap<usize, Vec<EdgeId>> = HashMap::default();
+        // A vertex becomes a corner on its second incident stripe. Keep that
+        // traversal order for patch emission: even a fixed-seed hash table
+        // changes iteration order when a fresh solid gets different arena
+        // indices, changing the order of the face integrals in mass properties.
+        let mut corner_order = Vec::new();
 
         for &edge_id in &filtered_edges {
             let edge = topo.edge(edge_id)?;
-            vertex_fillet_edges
-                .entry(edge.start().index())
-                .or_default()
-                .push(edge_id);
-            vertex_fillet_edges
-                .entry(edge.end().index())
-                .or_default()
-                .push(edge_id);
+            for vertex in [edge.start(), edge.end()] {
+                let incident = vertex_fillet_edges.entry(vertex.index()).or_default();
+                incident.push(edge_id);
+                if incident.len() == 2 {
+                    corner_order.push(vertex.index());
+                }
+            }
         }
 
         // Qualify the material side of every straight two-plane stripe once.
@@ -2011,11 +2147,12 @@ pub fn fillet_rolling_ball_with_origins(
             // two-plane section (#1740). A smaller probe only gets more local,
             // so retry closer in before giving up.
             let mut side = None;
+            let mut tangent = false;
             for _ in 0..4 {
                 match concavity.concavity(edge_id, faces[0], faces[1], probe)? {
                     crate::query::EdgeConcavity::Convex => side = Some(-1.0),
                     crate::query::EdgeConcavity::Concave => side = Some(1.0),
-                    crate::query::EdgeConcavity::Tangent => {}
+                    crate::query::EdgeConcavity::Tangent => tangent = true,
                     crate::query::EdgeConcavity::Unknown => {
                         probe = (probe * 0.25).max(tol.linear * 10.0);
                         continue;
@@ -2024,11 +2161,56 @@ pub fn fillet_rolling_ball_with_origins(
                 break;
             }
             let Some(side) = side else {
+                // Two planes meeting tangentially (a coplanar seam) leave no
+                // sharp edge for a ball to round.
+                if tangent {
+                    return Err(crate::OperationsError::Unsupported {
+                        operation: "fillet",
+                        reason: "rolling-ball fillet: the edge joins two planes tangentially, \
+                                 so there is no sharp edge to round"
+                            .into(),
+                    });
+                }
+                // An undecided stripe takes the unqualified fallback, which
+                // lays each contact one radius out along its face. That is
+                // the ball's contact only where the planes are square; on any
+                // other dihedral the ball touches `radius / tan(θ/2)` out,
+                // `θ` the angle between the faces (a 0.1° knife edge: a
+                // thousand radii), and the fallback
+                // would round a different, smaller corner and still pass
+                // every structural check. Refuse rather than build it.
+                if let (Some(normal_a), Some(normal_b)) = (
+                    topo.face(faces[0])?.effective_plane_normal(),
+                    topo.face(faces[1])?.effective_plane_normal(),
+                ) && let (Ok(normal_a), Ok(normal_b)) =
+                    (normal_a.normalize(), normal_b.normalize())
+                    && radius * normal_a.dot(normal_b).abs() > tol.linear
+                {
+                    return Err(crate::OperationsError::Unsupported {
+                        operation: "fillet",
+                        reason: "rolling-ball fillet could not decide the material side of a \
+                                 sharp edge between two planes that are not square"
+                            .into(),
+                    });
+                }
                 continue;
             };
             planar_edge_sides.insert(edge_id.index(), side);
         }
         drop(concavity);
+        if mitered
+            && (user_edges.len() != edges.len()
+                || planar_edge_sides.len() != filtered_edges.len()
+                || vertex_fillet_edges
+                    .values()
+                    .any(|incident| incident.len() > 2)
+                || corner_order.is_empty())
+        {
+            return Err(crate::OperationsError::Unsupported {
+                operation: "fillet",
+                reason: "mitered fillet needs straight planar runs and two-edge corners".into(),
+            });
+        }
 
         // A qualified N-way vertex has one ball tangent to every incident
         // planar face. Store it before computing setbacks: projecting this
@@ -2053,7 +2235,9 @@ pub fn fillet_rolling_ball_with_origins(
         // stays sharp have the same tangent ball, whatever angles the planes
         // meet at; it stations them exactly as it does an N-way corner. The
         // sharp edge resumes at the ball's station on it.
+        let mut inset_corners: HashMap<FaceId, Vec<_>> = HashMap::default();
         let mut setback_reach: HashMap<usize, f64> = HashMap::default();
+        let mut mitre_steps: HashMap<usize, MitreStepEnd> = HashMap::default();
         for (&vertex_index, incident_edges) in &vertex_fillet_edges {
             if let Some(corner) = setback_corner(
                 topo,
@@ -2065,9 +2249,19 @@ pub fn fillet_rolling_ball_with_origins(
                 &planar_edge_sides,
                 radius,
                 tol,
+                mitered,
             )? {
                 exact_corner_balls.insert(vertex_index, corner.center);
                 setback_reach.insert(vertex_index, corner.reach);
+                if let Some(step) = corner.step {
+                    mitre_steps.insert(vertex_index, step);
+                }
+                if let Some((floor, plane)) = corner.inset_mitre {
+                    inset_corners
+                        .entry(floor)
+                        .or_default()
+                        .push((vertex_index, plane));
+                }
             }
         }
         let exact_corner_balls = exact_corner_balls;
@@ -2377,6 +2571,7 @@ pub fn fillet_rolling_ball_with_origins(
                 &planar_edge_sides,
                 radius,
                 tol,
+                mitered,
             )? {
                 foot_corners.insert(vertex_index, corner);
             }
@@ -2525,6 +2720,9 @@ pub fn fillet_rolling_ball_with_origins(
             {
                 continue;
             }
+            // Consume the qualified foot before emitting contacts so that
+            // no horn patch can survive in the mitered construction.
+            let post_foot = mitered && foot_corners.remove(&vertex_index).is_some();
             let Some(plane) = mitre_corner(
                 topo,
                 vertex_index,
@@ -2533,6 +2731,7 @@ pub fn fillet_rolling_ball_with_origins(
                 &vertex_faces,
                 &planar_edge_sides,
                 tol,
+                post_foot,
             )?
             else {
                 continue;
@@ -2829,6 +3028,19 @@ pub fn fillet_rolling_ball_with_origins(
             }
         }
 
+        // The other outward wall of a selected, convex, straight two-plane
+        // stripe. Unknown and concave sides do not certify an inward trim.
+        let convex_wall = |edge: EdgeId, support: usize| -> Option<Vec3> {
+            if *planar_edge_sides.get(&edge.index())? >= 0.0 {
+                return None;
+            }
+            let wall = edge_to_faces
+                .get(&edge.index())?
+                .iter()
+                .find(|face| face.index() != support)?;
+            face_polygons.get(&wall.index())?.normal.normalize().ok()
+        };
+
         // Phase 2d: Detect adjacent fillet overlap on planar faces.
         // When two target edges share a vertex on a common planar face, the rolling
         // ball on each edge creates a contact setback along the other edge from that
@@ -2885,8 +3097,54 @@ pub fn fillet_rolling_ball_with_origins(
                     continue;
                 }
 
+                // Across one *unselected* straight edge, Phase 2b only checks
+                // each stripe separately. If the walls at its ends face
+                // directly away from each other, each contact consumes one
+                // radius along the span. Beyond equality the remaining edge
+                // runs backwards, even though the shell can still close.
+                // Inclined walls can have smaller setbacks or swallow a face.
+                let span = poly.wire_edge_ids[next_i];
+                let opposite = poly.wire_edge_ids[next_next_i];
+                if !target_set.contains(&span.index())
+                    && target_set.contains(&opposite.index())
+                    && matches!(topo.edge(span)?.curve(), EdgeCurve::Line)
+                    && let Some(left) = convex_wall(edge_id, face_key)
+                    && let Some(right) = convex_wall(opposite, face_key)
+                {
+                    let across = poly.positions[next_next_i] - poly.positions[next_i];
+                    let width = across.length();
+                    let max_radius = 0.5 * width;
+                    if radius > max_radius
+                        && !tol.approx_eq(radius, max_radius)
+                        && let Ok(axis) = across.normalize()
+                        && (left + axis).length() <= tol.angular
+                        && (right - axis).length() <= tol.angular
+                        && poly.normal.dot(axis).abs() <= tol.angular
+                    {
+                        return Err(remus_blend::BlendError::RadiusTooLarge {
+                            edge: edge_id,
+                            max_radius,
+                        }
+                        .into());
+                    }
+                }
+
+                // Where one ball touches every face at the corner, the stripe
+                // stops at that ball's station whatever angles they meet at.
+                // The polygon's angle alone reads the stripe beside it as if
+                // its two faces were square.
+                let station = |k: usize, along: Vec3| -> Option<f64> {
+                    let vertex = poly.vertex_ids[k].index();
+                    let three = vertex_fillet_edges.get(&vertex)?.len() >= 3;
+                    let center = exact_corner_balls.get(&vertex).filter(|_| three)?;
+                    Some((*center - poly.positions[k]).dot(along) / e_len)
+                };
+
                 // Setback from start vertex if the previous polygon edge is a target.
                 let setback_start: f64 = 'start: {
+                    if let Some(station) = station(i_e, e_vec) {
+                        break 'start station;
+                    }
                     let prev_target = target_set.contains(&poly.wire_edge_ids[prev_i].index());
                     if prev_target {
                         // Interior angle at start: between (E forward) and (prev backward from start).
@@ -2911,6 +3169,9 @@ pub fn fillet_rolling_ball_with_origins(
 
                 // Setback from end vertex if the next polygon edge is also a target.
                 let setback_end: f64 = 'end: {
+                    if let Some(station) = station(next_i, -e_vec) {
+                        break 'end station;
+                    }
                     let next_target = target_set.contains(&poly.wire_edge_ids[next_i].index());
                     if next_target {
                         // Interior angle at end: between (E backward from end) and (next forward).
@@ -3184,10 +3445,38 @@ pub fn fillet_rolling_ball_with_origins(
         // Replace angle heuristics at qualified N-way corners with the exact
         // common-ball station. This is identical to R at an orthogonal box
         // corner and differs materially at an oblique pyramid apex.
+        //
+        // Where a face's angle at the vertex is obtuse enough, the ball's
+        // centre projects onto an edge at or behind the vertex: that stripe's
+        // centreline meets the ball past the edge's end, and its end section
+        // lies outside the edge's span (a skewed parallelepiped). At a fully
+        // rounded vertex, every edge of its fan selected, every face there is
+        // trimmed between two stripe contacts, so the stripe runs on along its
+        // straight edge to that station and all stripes end on the ball's
+        // tangency points. Elsewhere such a station keeps the angle estimate.
+        let mut full_ball_corners = HashSet::default();
         for (&vertex_index, &center) in &exact_corner_balls {
             let Some(incident_edges) = vertex_fillet_edges.get(&vertex_index) else {
                 continue;
             };
+            let fully_rounded = {
+                let mut faces: Vec<usize> = vertex_faces
+                    .get(&vertex_index)
+                    .map_or(&[][..], Vec::as_slice)
+                    .iter()
+                    .map(|face| face.index())
+                    .collect();
+                faces.compact_sort_by_key(|face| *face);
+                faces.dedup();
+                let mut edges: Vec<usize> = incident_edges.iter().map(|e| e.index()).collect();
+                edges.compact_sort_by_key(|edge| *edge);
+                edges.dedup();
+                // A closed fan of k faces has k edges.
+                faces.len() >= 3 && faces.len() == edges.len()
+            };
+            if fully_rounded {
+                full_ball_corners.insert(vertex_index);
+            }
             for &edge_id in incident_edges {
                 let edge = topo.edge(edge_id)?;
                 let start = topo.vertex(edge.start())?.point();
@@ -3201,7 +3490,7 @@ pub fn fillet_rolling_ball_with_origins(
                     continue;
                 };
                 let setback = (center - vertex).dot(away);
-                if setback > tol.linear {
+                if setback > tol.linear || fully_rounded {
                     setback_map.insert((edge_id.index(), vertex_index), setback);
                 }
             }
@@ -3250,6 +3539,53 @@ pub fn fillet_rolling_ball_with_origins(
                          ({start_setback:.6} + {end_setback:.6}) reach edge length {edge_len:.6}"
                     ),
                 });
+            }
+        }
+
+        // The inset contacts still need room for both setbacks (checked
+        // above), but the wall contacts run all the way to the vertex.
+        // On a complete rectangular concave loop the fillet is the union
+        // of the four runs. At each height the nearer wall determines the
+        // boundary, so adjacent cylinders meet on their bisector, from
+        // the sharp wall edge to the inset floor corner. A ball octant
+        // and ledge here would fill material outside both runs.
+        // The default needs all four corners on one rectangular floor.
+        // Opt-in mitres qualify per endpoint, including on open chains.
+        let mut floor_mitres: HashSet<usize> = HashSet::default();
+        for (floor, corners) in inset_corners {
+            let face = topo.face(floor)?;
+            if !mitered
+                && (corners.len() != 4
+                    || !face.inner_wires().is_empty()
+                    || topo.wire(face.outer_wire())?.edges().len() != 4)
+            {
+                continue;
+            }
+            for (vertex, plane) in corners {
+                for edge in &vertex_fillet_edges[&vertex] {
+                    let key = (edge.index(), vertex);
+                    planar_runout_planes.insert(key, plane);
+                    if mitered {
+                        mitre_runouts.insert(key);
+                    } else {
+                        floor_mitres.insert(edge.index());
+                    }
+                    setback_map.remove(&key);
+                }
+            }
+        }
+
+        if mitered {
+            for &vertex in &corner_order {
+                if vertex_fillet_edges[&vertex]
+                    .iter()
+                    .any(|edge| !planar_runout_planes.contains_key(&(edge.index(), vertex)))
+                {
+                    return Err(crate::OperationsError::Unsupported {
+                        operation: "fillet",
+                        reason: "no exact bisector for the selected corner".into(),
+                    });
+                }
             }
         }
 
@@ -3448,28 +3784,33 @@ pub fn fillet_rolling_ball_with_origins(
                            edge_len: f64,
                            setback_map: &HashMap<(usize, usize), f64>|
          -> (f64, f64) {
-            let fraction = |sb: f64| -> f64 {
-                if edge_len > tol.linear {
-                    (sb / edge_len).clamp(0.0, 0.49)
-                } else {
-                    0.0
+            let fraction = |vertex: VertexId| {
+                if edge_len <= tol.linear {
+                    return 0.0;
                 }
-            };
-            let setback = |vertex: VertexId| {
-                setback_map
+                let setback = setback_map
                     .get(&(edge_id.index(), vertex.index()))
                     .copied()
-                    .unwrap_or(0.0)
+                    .unwrap_or(0.0);
+                let fraction = setback / edge_len;
+                // The overlap check already compared the two signed stations.
+                // Clipping a fully rounded end to either the vertex or the
+                // midpoint would pull the stripe off its corner ball.
+                if full_ball_corners.contains(&vertex.index()) {
+                    fraction
+                } else {
+                    fraction.clamp(0.0, 0.49)
+                }
             };
             (
                 handover_fractions
                     .get(&(edge_id.index(), start.index()))
                     .copied()
-                    .unwrap_or_else(|| fraction(setback(start))),
+                    .unwrap_or_else(|| fraction(start)),
                 handover_fractions
                     .get(&(edge_id.index(), end.index()))
                     .copied()
-                    .unwrap_or_else(|| 1.0 - fraction(setback(end))),
+                    .unwrap_or_else(|| 1.0 - fraction(end)),
             )
         };
 
@@ -3665,26 +4006,40 @@ pub fn fillet_rolling_ball_with_origins(
                             (p + ld1 * radius, p + ld2 * radius)
                         };
                     if let Some(&plane) = planar_runout_planes.get(&(edge_id.index(), vid.index()))
-                        && let (Some((runout1, delta1)), Some((runout2, delta2))) = (
-                            intersect_contact_line_with_plane(
-                                contact1,
-                                p_end - p_start,
-                                plane,
-                                tol,
-                            ),
-                            intersect_contact_line_with_plane(
-                                contact2,
-                                p_end - p_start,
-                                plane,
-                                tol,
-                            ),
-                        )
-                        && (mitre_runouts.contains(&(edge_id.index(), vid.index()))
-                            || ((0.0..=1.0).contains(&(t + delta1))
-                                && (0.0..=1.0).contains(&(t + delta2))))
                     {
-                        contact1 = runout1;
-                        contact2 = runout2;
+                        let mitre = floor_mitres.contains(&edge_id.index())
+                            || mitre_runouts.contains(&(edge_id.index(), vid.index()));
+                        // On a bevel one rail can already lie on the end plane.
+                        // Subtracting world plane offsets may put that station
+                        // just outside [0,1] and discard both contacts. Test the
+                        // zero advance locally at the end vertex in that case.
+                        let project = |contact: Point3| {
+                            let hit = intersect_contact_line_with_plane(
+                                contact,
+                                p_end - p_start,
+                                plane,
+                                tol,
+                            )?;
+                            if !mitre
+                                && !(0.0..=1.0).contains(&(t + hit.1))
+                                && (t == 0.0 || t.to_bits() == 1.0_f64.to_bits())
+                                && plane.0.dot(contact - p).abs()
+                                    <= tol.angular * (contact - p).length()
+                                && (hit.0 - contact).length() <= tol.linear
+                            {
+                                return Some((contact, 0.0));
+                            }
+                            Some(hit)
+                        };
+                        if let (Some((runout1, delta1)), Some((runout2, delta2))) =
+                            (project(contact1), project(contact2))
+                            && (mitre
+                                || ((0.0..=1.0).contains(&(t + delta1))
+                                    && (0.0..=1.0).contains(&(t + delta2))))
+                        {
+                            contact1 = runout1;
+                            contact2 = runout2;
+                        }
                     }
 
                     // At G1 junctions, keep the first edge's contacts.
@@ -3736,6 +4091,24 @@ pub fn fillet_rolling_ball_with_origins(
             for ((ei, fi), pt) in corner.contacts() {
                 fillet_contact_map.insert((vi, ei, fi), pt);
             }
+        }
+
+        // An oblique mitre's upper stripe ends its wall contact where it
+        // meets the sharp edge, not on the mitre plane; the lower stripe's
+        // wall contact ends at the kink, which the runout above found.
+        for (&vi, step) in &mitre_steps {
+            let at_kink = fillet_contact_map
+                .get(&(vi, step.lower_edge.index(), step.lower_wall.index()))
+                .is_some_and(|&contact| (contact - step.kink).length() <= tol.linear);
+            if !at_kink {
+                return Err(crate::OperationsError::InvalidInput {
+                    reason: "oblique mitre: the lower stripe's wall contact misses its kink".into(),
+                });
+            }
+            fillet_contact_map.insert(
+                (vi, step.upper_edge.index(), step.upper_wall.index()),
+                step.foot,
+            );
         }
 
         // Lone straight stripes ending at a convex four-plane corner (a
@@ -4181,6 +4554,10 @@ pub fn fillet_rolling_ball_with_origins(
 
         // Phase 3: Build modified (trimmed) planar faces.
         let mut all_specs: Vec<FaceSpec> = Vec::new();
+        // The arc stripes emitted as exact tori, by their index in
+        // `all_specs`: their corners are distinct contacts however near the
+        // ball's centre runs to the axis, and assembly must keep them apart.
+        let mut arc_torus_specs: Vec<usize> = Vec::new();
         let mut all_spec_origins: Vec<FaceSpecOrigin> = Vec::new();
 
         // At a corner where exactly two filleted edges meet (sharing one face), the
@@ -4626,6 +5003,19 @@ pub fn fillet_rolling_ball_with_origins(
                 // For fillet-adjacent vertices, use Phase 4's exact contact.
                 let vi = poly.vertex_ids[i].index();
                 let fi = face_id.index();
+                if let Some(points) = mitre_steps
+                    .get(&vi)
+                    .filter(|step| step.lower_wall == face_id)
+                    .and_then(|step| {
+                        step.lower_wall_corner(
+                            poly.wire_edge_ids[prev_i].index(),
+                            poly.wire_edge_ids[i].index(),
+                        )
+                    })
+                {
+                    new_verts.extend(points);
+                    continue;
+                }
                 if let Some(points) = split_runouts
                     .get(&vi)
                     .and_then(|split| split.side_corner(fi, pos, prev_pos, next_pos, tol))
@@ -4700,6 +5090,19 @@ pub fn fillet_rolling_ball_with_origins(
                         let pos = topo.vertex(ids[j])?.point();
                         let prev_pos = topo.vertex(ids[prev_j])?.point();
                         let next_pos = topo.vertex(ids[next_j])?.point();
+                        if let Some(points) = mitre_steps
+                            .get(&ids[j].index())
+                            .filter(|step| step.lower_wall == face_id)
+                            .and_then(|step| {
+                                step.lower_wall_corner(
+                                    oes[prev_j].edge().index(),
+                                    oes[j].edge().index(),
+                                )
+                            })
+                        {
+                            trimmed.extend(points);
+                            continue;
+                        }
                         if let Some(points) = split_runouts.get(&ids[j].index()).and_then(|split| {
                             split.side_corner(face_id.index(), pos, prev_pos, next_pos, tol)
                         }) {
@@ -5102,7 +5505,49 @@ pub fn fillet_rolling_ball_with_origins(
                     (edge.start(), contact1_start, contact2_start),
                     (edge.end(), contact1_end, contact2_end),
                 ] {
-                    if let Some(split) = split_runouts
+                    if let Some(step) = mitre_steps
+                        .get(&vertex.index())
+                        .filter(|step| step.upper_edge == edge_id)
+                    {
+                        // An oblique mitre's upper stripe: the mitre's
+                        // ellipse up to the kink, then its section by the
+                        // lower wall (a circle when that wall is square to
+                        // the stripe, which the assembly mints itself).
+                        let planes = step.upper_end_planes(f1);
+                        for (plane, a, b) in
+                            [(planes[0], start, step.kink), (planes[1], step.kink, end)]
+                        {
+                            let (_, va) = cylinder.project_point(a);
+                            let (_, vb) = cylinder.project_point(b);
+                            if let Some((curve, trim)) =
+                                cylinder_plane_ellipse(&cylinder, plane, a, b, tol)
+                            {
+                                analytic_boundary_curves.push(
+                                    crate::boolean::BoundaryCurveOverride {
+                                        start: a,
+                                        end: b,
+                                        curve,
+                                        trim,
+                                    },
+                                );
+                            } else if (va - vb).abs() > tol.linear {
+                                return Err(crate::OperationsError::InvalidInput {
+                                    reason: "oblique mitre end is neither a circle nor an \
+                                             ellipse of the stripe"
+                                        .into(),
+                                });
+                            }
+                        }
+                        let offset = step.kink - cylinder.origin();
+                        let axis = cylinder.axis();
+                        if ((offset - axis * offset.dot(axis)).length() - radius).abs() > tol.linear
+                        {
+                            return Err(crate::OperationsError::InvalidInput {
+                                reason: "oblique mitre kink is off the stripe".into(),
+                            });
+                        }
+                        kinks.push((start, end, step.kink));
+                    } else if let Some(split) = split_runouts
                         .get(&vertex.index())
                         .filter(|split| split.edge == edge_id.index())
                     {
@@ -5155,6 +5600,17 @@ pub fn fillet_rolling_ball_with_origins(
                             end,
                             curve,
                             trim,
+                        });
+                    } else if floor_mitres.contains(&edge_id.index())
+                        || (mitered && mitre_runouts.contains(&(edge_id.index(), vertex.index())))
+                    {
+                        return Err(crate::OperationsError::InvalidInput {
+                            reason: if mitered {
+                                "mitre needs an exact elliptical section"
+                            } else {
+                                "floor mitre needs an exact elliptical section"
+                            }
+                            .into(),
                         });
                     } else if let Some(kink) = wall_runouts
                         .get(&(edge_id.index(), vertex.index()))
@@ -5229,6 +5685,16 @@ pub fn fillet_rolling_ball_with_origins(
                 continue;
             }
 
+            if mitered || floor_mitres.contains(&edge_id.index()) {
+                return Err(crate::OperationsError::InvalidInput {
+                    reason: if mitered {
+                        "mitre needs an exact cylindrical stripe"
+                    } else {
+                        "floor mitre needs an exact cylindrical stripe"
+                    }
+                    .into(),
+                });
+            }
             // A two-plane runout is built only on the exact cylinder above.
             if [edge.start(), edge.end()].iter().any(|vertex| {
                 split_runouts
@@ -5384,6 +5850,7 @@ pub fn fillet_rolling_ball_with_origins(
                     } else {
                         vec![contact2_start, contact1_start, contact1_end, contact2_end]
                     };
+                    arc_torus_specs.push(all_specs.len());
                     push_face_spec(
                         &mut all_specs,
                         &mut all_spec_origins,
@@ -5612,11 +6079,16 @@ pub fn fillet_rolling_ball_with_origins(
         // For 3+ edges these points form a polygon closed by an analytic sphere cap;
         // for exactly 2 edges they form a four-sided patch that also picks up the
         // preserved point on the unfilleted edge (see the fillet_count == 2 branch).
-        for (&vi, contacts) in &vertex_contacts {
-            let fillet_count = vertex_fillet_edges.get(&vi).map_or(0, Vec::len);
-            if fillet_count < 2 {
+        for vi in corner_order {
+            // An oblique mitre needs no corner face: its stripes' ends and
+            // the lower wall's step close it.
+            if mitre_steps.contains_key(&vi) {
                 continue;
             }
+            let Some(contacts) = vertex_contacts.get(&vi) else {
+                continue;
+            };
+            let fillet_count = vertex_fillet_edges.get(&vi).map_or(0, Vec::len);
             // A foot corner closes with its horn torus, bounded by the two
             // stripes' end sections and the base arc; it never falls through
             // to the ball paths below.
@@ -5678,6 +6150,11 @@ pub fn fillet_rolling_ball_with_origins(
                 if !already {
                     blend_points.push(pt);
                 }
+            }
+            if mitered && blend_points.len() != 2 {
+                return Err(crate::OperationsError::InvalidInput {
+                    reason: "mitered runs must share both section endpoints".into(),
+                });
             }
             if blend_points.len() < 3 {
                 continue;
@@ -6086,8 +6563,17 @@ pub fn fillet_rolling_ball_with_origins(
                 // equidistance qualification. Four or more faces require the
                 // explicit all-plane solve above; a normal-sum estimate can happen
                 // to be equidistant while carrying the wrong radius.
-                if (ordered_points.len() == 3 || exact_corner_balls.contains_key(&vi))
-                    && let Some(spec) = build_sphere_cap(&ordered_points, sphere_center, is_concave)
+                let solved_radius = exact_corner_balls.contains_key(&vi).then_some(radius);
+                // A cap is stored wound about its sphere's own radial normal
+                // and marked reversed where the material is outside the ball,
+                // so a concave corner's points run the other way round.
+                let mut cap_points = ordered_points.clone();
+                if is_concave {
+                    cap_points.reverse();
+                }
+                if (cap_points.len() == 3 || solved_radius.is_some())
+                    && let Some(spec) =
+                        sphere_cap_on_ball(&cap_points, sphere_center, is_concave, solved_radius)
                 {
                     push_face_spec(
                         &mut all_specs,
@@ -6459,11 +6945,37 @@ pub fn fillet_rolling_ball_with_origins(
             tol,
         )?;
 
+        // Consecutive corners of each exact arc torus, as the earlier phases
+        // left them: where the ball's centre runs a hair off the axis (a
+        // round down the crease between two rounds of nearly its radius),
+        // the two contacts on the plane lie only that far apart.
+        let torus_corners: Vec<(Point3, Point3)> = arc_torus_specs
+            .iter()
+            .filter_map(|&index| {
+                if let Some(FaceSpec::Surface {
+                    vertices,
+                    surface: FaceSurface::Torus(_),
+                    ..
+                }) = all_specs.get(index)
+                {
+                    Some(vertices)
+                } else {
+                    None
+                }
+            })
+            .flat_map(|vertices| {
+                vertices
+                    .iter()
+                    .zip(vertices.iter().cycle().skip(1))
+                    .map(|(&a, &b)| (a, b))
+            })
+            .collect();
         let assembly = crate::boolean::assemble_solid_mixed_rewired(
             topo,
             &all_specs,
             &analytic_boundary_curves,
             &rewired_outers,
+            &torus_corners,
             tol,
         )?;
         let solid_id = assembly.solid;
@@ -6651,6 +7163,15 @@ pub(super) fn build_sphere_cap(
     sphere_center: Point3,
     is_concave: bool,
 ) -> Option<FaceSpec> {
+    sphere_cap_on_ball(points, sphere_center, is_concave, None)
+}
+
+fn sphere_cap_on_ball(
+    points: &[Point3],
+    sphere_center: Point3,
+    is_concave: bool,
+    solved_radius: Option<f64>,
+) -> Option<FaceSpec> {
     if points.len() < 3 {
         return Option::None;
     }
@@ -6671,6 +7192,22 @@ pub(super) fn build_sphere_cap(
     {
         return Option::None;
     }
+
+    // A solved tangent ball and its bounding arcs share the specified
+    // radius. Averaging distances between rounded world positions can
+    // separate those carriers, especially for small parts far from zero.
+    // Only substitute the solved radius when every projected contact
+    // rounds back to the stored point. Otherwise keep the legacy cap.
+    let r = solved_radius
+        .filter(|&solved| {
+            solved.is_finite()
+                && solved >= 1e-12
+                && directions
+                    .iter()
+                    .zip(points)
+                    .all(|(&d, &point)| sphere_center + d * (solved / d.length()) == point)
+        })
+        .unwrap_or(r);
 
     let mean = directions
         .iter()
@@ -6728,7 +7265,7 @@ pub(super) fn build_sphere_cap(
 /// near contacts — so a corner stationed off its tangent ball keeps the
 /// approximating patch it had.
 #[allow(clippy::too_many_arguments)]
-fn build_two_edge_corner_exact(
+pub(super) fn build_two_edge_corner_exact(
     p: Point3,
     near1: Point3,
     far: Point3,
@@ -6988,6 +7525,35 @@ mod rational_arc_tests {
     #![allow(clippy::unwrap_used)]
     use super::rational_arc_control_point;
     use remus_math::vec::Point3;
+
+    #[test]
+    fn solved_radius_must_reproduce_the_stored_contacts() {
+        use super::{FaceSpec, sphere_cap_on_ball};
+        use remus_math::vec::Vec3;
+
+        let cap_radius = |x, solved| {
+            let center = Point3::new(x, x, x);
+            let points = [
+                center + Vec3::new(0.2, 0.0, 0.0),
+                center + Vec3::new(0.0, 0.2, 0.0),
+                center + Vec3::new(0.0, 0.0, 0.2),
+            ];
+            match sphere_cap_on_ball(&points, center, false, solved) {
+                Some(FaceSpec::SphereCapFace { sphere, .. }) => Some(sphere.radius().to_bits()),
+                _ => None,
+            }
+        };
+        // The rounded offset is 0.200000762939453125. Even though this
+        // differs from 0.2 by more than a part per million, moving by 0.2
+        // reproduces all three contacts exactly at this placement.
+        let far = 2.0_f64.powi(33);
+        assert_eq!(cap_radius(far, Some(0.2)), Some(0.2_f64.to_bits()));
+        assert_ne!(cap_radius(far, None), cap_radius(far, Some(0.2)));
+        // An actual displacement at the origin must not be rounded away.
+        let original = cap_radius(0.0, None);
+        assert!(original.is_some());
+        assert_eq!(cap_radius(0.0, Some(0.2 + 1e-9)), original);
+    }
 
     /// Mutation survivor (2026-09-06): the z component of the bisector was
     /// only reachable through a three-stripe corner whose analytic sphere cap

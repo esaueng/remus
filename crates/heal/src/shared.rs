@@ -45,7 +45,10 @@ pub fn ensure_exclusive_shell(
     solid_id: SolidId,
     shell_id: ShellId,
 ) -> Result<(), HealError> {
-    let faces: BTreeSet<_> = topo.shell(shell_id)?.faces().iter().copied().collect();
+    // Sets here are filled by insertion: `BTreeSet::from_iter` sorts first,
+    // compiling this crate a copy of the standard sort for face handles.
+    let mut faces = BTreeSet::new();
+    faces.extend(topo.shell(shell_id)?.faces().iter().copied());
     let mut wires = BTreeSet::new();
     let mut edges = BTreeSet::new();
     for &fid in &faces {
@@ -75,17 +78,19 @@ pub fn ensure_exclusive_shell(
         }
     }
     let selected = topo.solid(solid_id)?;
-    let owned_shells: BTreeSet<_> = std::iter::once(selected.outer_shell())
-        .chain(selected.inner_shells().iter().copied())
-        .collect();
-    let foreign_shells: BTreeSet<_> = topo
-        .solids()
-        .iter()
-        .filter(|(id, _)| *id != solid_id)
-        .flat_map(|(_, solid)| {
-            std::iter::once(solid.outer_shell()).chain(solid.inner_shells().iter().copied())
-        })
-        .collect();
+    let mut owned_shells = BTreeSet::new();
+    owned_shells.extend(
+        std::iter::once(selected.outer_shell()).chain(selected.inner_shells().iter().copied()),
+    );
+    let mut foreign_shells = BTreeSet::new();
+    foreign_shells.extend(
+        topo.solids()
+            .iter()
+            .filter(|(id, _)| *id != solid_id)
+            .flat_map(|(_, solid)| {
+                std::iter::once(solid.outer_shell()).chain(solid.inner_shells().iter().copied())
+            }),
+    );
     for (sid, shell) in topo.shells().iter() {
         // Match Topology's lifecycle roots: an ordinary shell abandoned by
         // an earlier boundary reconstruction is retained history, not an
@@ -99,9 +104,8 @@ pub fn ensure_exclusive_shell(
             return Err(refused());
         }
     }
-    let selected_faces: BTreeSet<_> = remus_topology::explorer::solid_faces(topo, solid_id)?
-        .into_iter()
-        .collect();
+    let mut selected_faces = BTreeSet::new();
+    selected_faces.extend(remus_topology::explorer::solid_faces(topo, solid_id)?);
     let mut selected_wires = BTreeSet::new();
     for &fid in &selected_faces {
         let face = topo.face(fid)?;

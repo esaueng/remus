@@ -131,6 +131,95 @@ fn torus_has_trimmed_boundary(
     Ok(false)
 }
 
+/// A cone face triangulated inside its actual outer wire by the chart CDT,
+/// against a local pool, with uvs and normals read from the carrier.
+///
+/// `None` when the chart CDT emits no triangles, so the caller keeps its
+/// established path.
+fn cone_chart_cdt(
+    topo: &Topology,
+    face: FaceId,
+    face_data: &remus_topology::face::Face,
+    cone: &remus_math::surfaces::ConicalSurface,
+    deflection: f64,
+    angular_tol: f64,
+    curvature_floor: bool,
+) -> Result<Option<TriangleMeshUV>, crate::OperationsError> {
+    let mut mesh = super::TriangleMesh::default();
+    super::nonplanar::tessellate_nonplanar_cdt(
+        topo,
+        face,
+        face_data,
+        deflection,
+        angular_tol,
+        curvature_floor,
+        false,
+        &remus_math::det_hash::DetHashMap::default(),
+        &mut mesh,
+        &mut super::PointMergeMap::default(),
+    )?;
+    if mesh.indices.is_empty() {
+        return Ok(None);
+    }
+    let uvs = mesh
+        .positions
+        .iter()
+        .map(|&p| {
+            let (u, v) = cone.project_point(p);
+            [u, v]
+        })
+        .collect();
+    for (normal, &point) in mesh.normals.iter_mut().zip(&mesh.positions) {
+        let (u, v) = cone.project_point(point);
+        *normal = cone.normal(u, v);
+    }
+    Ok(Some(TriangleMeshUV { mesh, uvs }))
+}
+
+/// Whether a cone face's outer wire winds round the carrier's axis with no
+/// edge the wire uses twice: no seam ruling opens the loop in the `(u, v)`
+/// chart, so the chart CDT would close it across the period and mesh the
+/// band on the far side of it. Read from the wire's own samples.
+fn cone_wire_winds_without_seam(
+    topo: &Topology,
+    wire: &remus_topology::wire::Wire,
+    cone: &remus_math::surfaces::ConicalSurface,
+    deflection: f64,
+    angular_tol: f64,
+) -> Result<bool, crate::OperationsError> {
+    use std::f64::consts::{PI, TAU};
+    let mut uses = remus_math::det_hash::DetHashMap::<usize, usize>::default();
+    for oe in wire.edges() {
+        let count = uses.entry(oe.edge().index()).or_default();
+        *count += 1;
+        if *count > 1 {
+            return Ok(false);
+        }
+    }
+    let mut winding = 0.0_f64;
+    let mut previous: Option<f64> = None;
+    for oe in wire.edges() {
+        let mut points = super::edge_sampling::sample_edge(
+            topo,
+            topo.edge(oe.edge())?,
+            deflection,
+            angular_tol,
+            false,
+        )?;
+        if !oe.is_forward() {
+            points.reverse();
+        }
+        for point in points {
+            let u = cone.project_point(point).0;
+            if let Some(last) = previous {
+                winding += (u - last + PI).rem_euclid(TAU) - PI;
+            }
+            previous = Some(u);
+        }
+    }
+    Ok(winding.abs() > PI)
+}
+
 fn cylinder_has_stepped_rims(
     topo: &Topology,
     face: &remus_topology::face::Face,
@@ -188,6 +277,114 @@ pub fn tessellate_with_uvs_a(
     angular_tol: f64,
 ) -> Result<TriangleMeshUV, crate::OperationsError> {
     tessellate_with_uvs_floor(topo, face, deflection, angular_tol, false)
+}
+
+/// A face's mesh for reading where its material's boundary lies (strict
+/// validation's overlap veto), never for display.
+///
+/// It is [`tessellate_with_uvs`]'s mesh, except for a NURBS face with no
+/// inner wires. [`tessellate_with_uvs`] meshes such a face over its whole
+/// carrier, which can reach far past the face: a boolean cuts a ruled wall
+/// short, and its carrier runs on through the other components of the
+/// result. Here the face is triangulated inside its own boundary, as the
+/// solid path triangulates it. When that triangulation fails or holds no
+/// triangle, the carrier's mesh is returned as before.
+///
+/// A face certified to be its carrier's whole parameter rectangle (a band
+/// closed in one direction between two whole rims and one seam, such as an
+/// in-place helical sweep's wall: `nurbs_face_is_full_turn_band`, read on
+/// the edges' exact curves) has no unused carrier, so it is meshed on its
+/// carrier, on a grid whose every cell is certified within `deflection` of
+/// its triangles ([`super::certified_grid`]), the chord bound the overlap
+/// veto reads its meshes by. Triangulated inside its boundary instead, a
+/// many-turn coil's wall took one side of the veto past its triangle budget,
+/// which fails closed, and a coil 0.037 clear of a cylinder read as
+/// overlapping it; meshed by the adaptive quadtree, whose depth is capped, its
+/// chords sagged 0.11 off a 16-turn coil's crest, and a rod reaching 0.1 into
+/// it read as clear. A grid past the caller's triangle allowance is declined
+/// (an error, the allowance marked declined); one that cannot be read, or
+/// outside an allowance is past its cap, leaves the face to the triangulation
+/// inside its boundary here, a mesh no bound holds to the deflection, which
+/// the overlap veto never takes ([`tessellate_within_trim_held`]).
+///
+/// # Errors
+///
+/// Returns an error if the face geometry cannot be tessellated.
+pub fn tessellate_within_trim(
+    topo: &Topology,
+    face: FaceId,
+    deflection: f64,
+) -> Result<super::TriangleMesh, crate::OperationsError> {
+    match within_trim(topo, face, deflection, false)? {
+        Some(mesh) => Ok(mesh),
+        None => Ok(tessellate_with_uvs(topo, face, deflection)?.mesh),
+    }
+}
+
+/// [`tessellate_within_trim`] for the overlap veto, which reads each mesh as
+/// standing within `deflection` of its face: `None` for a full-turn band whose
+/// certified grid is not read, never a mesh another way.
+///
+/// # Errors
+///
+/// As [`tessellate_within_trim`].
+pub fn tessellate_within_trim_held(
+    topo: &Topology,
+    face: FaceId,
+    deflection: f64,
+) -> Result<Option<super::TriangleMesh>, crate::OperationsError> {
+    within_trim(topo, face, deflection, true)
+}
+
+/// [`tessellate_within_trim`], with `held` a band whose grid is not read
+/// returning `None`.
+fn within_trim(
+    topo: &Topology,
+    face: FaceId,
+    deflection: f64,
+    held: bool,
+) -> Result<Option<super::TriangleMesh>, crate::OperationsError> {
+    let face_data = topo.face(face)?;
+    let oriented = |mut mesh: super::TriangleMesh| {
+        if face_data.is_reversed() {
+            for n in &mut mesh.normals {
+                *n = -*n;
+            }
+            for tri in mesh.indices.chunks_exact_mut(3) {
+                tri.swap(1, 2);
+            }
+        }
+        mesh
+    };
+    if let FaceSurface::Nurbs(surface) = face_data.surface()
+        && remus_check::properties::face_integrator::nurbs_face_is_full_turn_band(topo, face)
+            .unwrap_or(false)
+    {
+        match super::certified_grid::certified_grid(surface, deflection)? {
+            Some(mesh) => return Ok(Some(oriented(mesh))),
+            None if held => return Ok(None),
+            None => {}
+        }
+    }
+    if matches!(face_data.surface(), FaceSurface::Nurbs(_)) && face_data.inner_wires().is_empty() {
+        let mut mesh = super::TriangleMesh::default();
+        let trimmed = super::nonplanar::tessellate_nonplanar_cdt(
+            topo,
+            face,
+            face_data,
+            deflection,
+            remus_math::chord::DEFAULT_ANGULAR_TOL,
+            false,
+            false,
+            &remus_math::det_hash::DetHashMap::default(),
+            &mut mesh,
+            &mut super::PointMergeMap::default(),
+        );
+        if trimmed.is_ok() && !mesh.indices.is_empty() {
+            return Ok(Some(oriented(mesh)));
+        }
+    }
+    Ok(Some(tessellate_with_uvs(topo, face, deflection)?.mesh))
 }
 
 /// Like [`tessellate_with_uvs_a`] with an explicit curvature-floor selector.
@@ -319,16 +516,86 @@ pub(super) fn tessellate_with_uvs_floor(
                 // Boolean results can bound a cone by a winding chain of marched
                 // NURBS pieces; the plain analytic sweep below ignores the
                 // boundary and skins the full parametric band, so classify
-                // meshes lose the wall lobes. Try the locally sampled cycle-rim
-                // band first; it declines anything that is not a two-rim band.
-                let has_nurbs_boundary = {
-                    let wire = topo.wire(face_data.outer_wire())?;
-                    wire.edges().iter().any(|oe| {
-                        topo.edge(oe.edge())
-                            .is_ok_and(|e| matches!(e.curve(), EdgeCurve::NurbsCurve(_)))
+                // meshes lose the wall lobes. Try the locally sampled band first.
+                // A sector also needs the sampled rim: the apex's arbitrary
+                // longitude must not extend the sweep past either ruling.
+                let wire = topo.wire(face_data.outer_wire())?;
+                // A wall cut by planes oblique to its axis is bounded by
+                // ellipse, parabola or hyperbola sections. The band sweep
+                // below skins their whole parametric rectangle, and the band
+                // mesher declines them, so triangulate inside the actual
+                // wire, as the solid path does, against a local pool.
+                let plane_section = wire.edges().iter().any(|oe| {
+                    topo.edge(oe.edge()).is_ok_and(|e| {
+                        matches!(
+                            e.curve(),
+                            EdgeCurve::Ellipse(_)
+                                | EdgeCurve::Hyperbola(_)
+                                | EdgeCurve::Parabola(_)
+                        )
                     })
+                });
+                // A section cutting off the cone's tip leaves a cap that
+                // runs its seam out to the apex: the chart CDT closes its
+                // polygon across the seam's far end, so fan the rim to the
+                // apex instead, as the solid path does.
+                let reaches_apex = wire.edges().iter().any(|oe| {
+                    topo.edge(oe.edge()).is_ok_and(|e| {
+                        [e.start(), e.end()].iter().any(|&vid| {
+                            topo.vertex(vid).is_ok_and(|vertex| {
+                                (vertex.point() - cone.apex()).length() <= vertex.tolerance()
+                            })
+                        })
+                    })
+                });
+                // A cap cut off the tip by an oblique plane whose section is
+                // the face's only boundary winds round the axis with no seam,
+                // so the chart CDT cannot bound it either: only the apex fan
+                // meshes it, and when the fan declines the face keeps the
+                // established path below.
+                let seamless_cap = plane_section
+                    && !reaches_apex
+                    && cone_wire_winds_without_seam(topo, wire, cone, deflection, angular_tol)?;
+                let chart = || {
+                    cone_chart_cdt(
+                        topo,
+                        face,
+                        face_data,
+                        cone,
+                        deflection,
+                        angular_tol,
+                        curvature_floor,
+                    )
                 };
-                if has_nurbs_boundary
+                let fan = || {
+                    super::nonplanar::tessellate_band_face_local(
+                        topo,
+                        face_data,
+                        deflection,
+                        angular_tol,
+                    )
+                };
+                // A sector fans too, unless its rim steps along a ruling.
+                let sector = remus_check::util::cone_sector_walk(topo, face_data)?.is_some();
+                let section_mesh = if sector {
+                    match fan()? {
+                        Some(mesh) => Some(mesh),
+                        None => chart()?,
+                    }
+                } else if plane_section && (reaches_apex || seamless_cap) {
+                    fan()?
+                } else if plane_section {
+                    chart()?
+                } else {
+                    None
+                };
+                let try_local = wire.edges().iter().any(|oe| {
+                    topo.edge(oe.edge())
+                        .is_ok_and(|e| matches!(e.curve(), EdgeCurve::NurbsCurve(_)))
+                });
+                if let Some(mesh) = section_mesh {
+                    Ok(mesh)
+                } else if try_local
                     && let Some(band) = super::nonplanar::tessellate_band_face_local(
                         topo,
                         face_data,
@@ -450,20 +717,33 @@ pub(super) fn tessellate_with_uvs_floor(
             // torus trimmed by curves that are not its iso-circles (a corner
             // blend cut by a neighbouring round) is not that box, so the
             // sweep skins far more than the face; triangulate inside the
-            // actual wire, as the solid path does, against a local pool.
-            let mut mesh = super::TriangleMesh::default();
-            super::nonplanar::tessellate_nonplanar_cdt(
+            // actual wire, as the solid path does, against a local pool. A
+            // periodic band (a tube piece between two cuts across it) bounds
+            // no chart polygon; it is meshed by the solid path's band mesher.
+            let mut mesh = if let Some(band) = super::solid::tessellate_torus_band_face(
                 topo,
                 face,
-                face_data,
                 deflection,
                 angular_tol,
                 curvature_floor,
-                false,
-                &remus_math::det_hash::DetHashMap::default(),
-                &mut mesh,
-                &mut super::PointMergeMap::default(),
-            )?;
+            )? {
+                band
+            } else {
+                let mut mesh = super::TriangleMesh::default();
+                super::nonplanar::tessellate_nonplanar_cdt(
+                    topo,
+                    face,
+                    face_data,
+                    deflection,
+                    angular_tol,
+                    curvature_floor,
+                    false,
+                    &remus_math::det_hash::DetHashMap::default(),
+                    &mut mesh,
+                    &mut super::PointMergeMap::default(),
+                )?;
+                mesh
+            };
             let uvs = mesh
                 .positions
                 .iter()

@@ -32,6 +32,8 @@
 
 #![allow(clippy::missing_errors_doc)]
 
+use crate::helpers::TryCollectVec;
+use crate::json_out::PutJson as _;
 use std::collections::HashSet;
 
 use remus_math::compact_sort::CompactSort;
@@ -96,8 +98,8 @@ pub(super) fn face_move_quality_json(
 ) -> Value {
     use remus_operations::face_move_quality::FaceMoveQuality;
     match quality {
-        FaceMoveQuality::Exact => serde_json::json!({"quality": "exact"}),
-        FaceMoveQuality::SampledCapJoin { stations } => serde_json::json!({
+        FaceMoveQuality::Exact => crate::json_out::json_object!({"quality": "exact"}),
+        FaceMoveQuality::SampledCapJoin { stations } => crate::json_out::json_object!({
             "quality": "approximate", "construction": "sampledCapJoin", "cornerStations": stations,
         }),
     }
@@ -106,12 +108,12 @@ pub(super) fn face_move_quality_json(
 pub(super) fn face_move_evolution_json(map: &remus_operations::evolution::EvolutionMap) -> Value {
     let mut deleted: Vec<_> = map.deleted.iter().copied().collect();
     deleted.compact_sort_unstable();
-    serde_json::json!({
+    crate::json_out::json_object!({
         "origin": map.origin.as_str(),
-        "modified": map.modified,
-        "generated": map.generated,
+        "modified": serde_json::json!(map.modified),
+        "generated": serde_json::json!(map.generated),
         "deleted": deleted,
-        "unresolved": map.unresolved,
+        "unresolved": serde_json::json!(map.unresolved),
     })
 }
 
@@ -515,10 +517,7 @@ impl RemusKernel {
                 remus_operations::push_pull::with_move_options(options, || {
                     kernel.move_faces_multi_detailed_body(solid, faces, distances)
                 })?;
-            details.insert(
-                "ambiguousRim".into(),
-                Value::from(options.ambiguous_rim.code()),
-            );
+            details.put("ambiguousRim", options.ambiguous_rim.code());
             Ok((solid, details))
         })
     }
@@ -539,12 +538,9 @@ impl RemusKernel {
         )
         .map_err(|error| input.refusal(error))?;
         let mut details = Map::new();
-        details.insert("quality".into(), Value::from("exact"));
-        details.insert("distances".into(), Value::from(distances.to_vec()));
-        details.insert(
-            "faceEvolution".into(),
-            face_move_evolution_json(&result.evolution),
-        );
+        details.put("quality", "exact");
+        details.put("distances", distances.to_vec());
+        details.put("faceEvolution", face_move_evolution_json(&result.evolution));
         Ok((solid_id_to_u32(result.solid), details))
     }
 
@@ -584,10 +580,7 @@ impl RemusKernel {
                 remus_operations::push_pull::with_move_options(options, || {
                     kernel.move_faces_detailed_body(solid, faces, distance, None)
                 })?;
-            details.insert(
-                "ambiguousRim".into(),
-                Value::from(options.ambiguous_rim.code()),
-            );
+            details.put("ambiguousRim", options.ambiguous_rim.code());
             Ok((solid, details))
         })
     }
@@ -603,10 +596,7 @@ impl RemusKernel {
         let permission = face_move_permission(corner_stations)?;
         validate_work_count(u32::try_from(faces.len()).unwrap_or(u32::MAX), "faces")?;
         let solid_id = self.resolve_solid(solid)?;
-        let face_ids = faces
-            .iter()
-            .map(|&face| self.resolve_face(face))
-            .collect::<Result<Vec<_>, _>>()?;
+        let face_ids = self.resolve_faces(faces)?;
         super::operations::validate_move_faces_topology_work(self.topo(), solid_id, &face_ids)?;
         let input = MoveInput::capture(self.topo(), solid_id)?;
         let result = remus_operations::face_move_quality::move_faces_with_quality(
@@ -621,7 +611,7 @@ impl RemusKernel {
             .as_object()
             .cloned()
             .unwrap_or_default();
-        details.insert("distance".into(), Value::from(distance));
+        details.put("distance", distance);
         Ok((solid_id_to_u32(result.result.solid), details))
     }
 
@@ -638,7 +628,7 @@ impl RemusKernel {
             let edge_ids = edge_handles
                 .iter()
                 .map(|&handle| kernel.resolve_edge(handle))
-                .collect::<Result<Vec<_>, _>>()?;
+                .try_collect_vec()?;
             let input_faces = face_set(kernel.topo(), solid_id)?;
             let result = crate::helpers::fillet_whole_selection_result(
                 kernel.topo_mut(),
@@ -673,7 +663,7 @@ impl RemusKernel {
             let edge_ids = edge_handles
                 .iter()
                 .map(|&handle| kernel.resolve_edge(handle))
-                .collect::<Result<Vec<_>, _>>()?;
+                .try_collect_vec()?;
             let input_faces = face_set(kernel.topo(), solid_id)?;
             let (result, _, engine) = crate::helpers::try_chamfer_with_engine(
                 kernel.topo_mut(),
@@ -713,7 +703,7 @@ impl RemusKernel {
             let open_face_ids = open_faces
                 .iter()
                 .map(|&handle| kernel.resolve_face(handle))
-                .collect::<Result<Vec<_>, _>>()?;
+                .try_collect_vec()?;
             let outcome = shell_outcome_with_evolution(
                 kernel.topo_mut(),
                 solid_id,
@@ -725,15 +715,15 @@ impl RemusKernel {
             let mut details = Map::new();
             match outcome.quality {
                 ShellQuality::Exact => {
-                    details.insert("quality".into(), Value::from(QUALITY_EXACT));
+                    details.put("quality", QUALITY_EXACT);
                 }
                 ShellQuality::Approximate {
                     deflection,
                     sampled_faces,
                 } => {
-                    details.insert("quality".into(), Value::from(QUALITY_APPROXIMATE));
-                    details.insert("deflection".into(), Value::from(deflection));
-                    details.insert("sampledFaces".into(), Value::from(sampled_faces));
+                    details.put("quality", QUALITY_APPROXIMATE);
+                    details.put("deflection", deflection);
+                    details.put("sampledFaces", sampled_faces);
                 }
             }
             Ok((solid_id_to_u32(outcome.solid), details))
@@ -774,10 +764,10 @@ impl RemusKernel {
             )?;
             let mut details = Map::new();
             if sampled.is_empty() {
-                details.insert("quality".into(), Value::from(QUALITY_EXACT));
+                details.put("quality", QUALITY_EXACT);
             } else {
-                details.insert("quality".into(), Value::from(QUALITY_APPROXIMATE));
-                details.insert("sampledFaces".into(), Value::from(sampled));
+                details.put("quality", QUALITY_APPROXIMATE);
+                details.put("sampledFaces", sampled);
             }
             Ok((solid_id_to_u32(result), details))
         })
@@ -936,18 +926,16 @@ impl RemusKernel {
                             None,
                             false,
                         )?;
-                        details.insert("radius".into(), Value::from(radius));
+                        details.put("radius", radius);
                         let mut reblend = Map::new();
-                        reblend.insert("radius".into(), Value::from(reblended.blend_radius));
-                        reblend.insert(
-                            "sourceBand".into(),
-                            Value::from(
-                                reblended
-                                    .source_band
-                                    .iter()
-                                    .map(|&band| face_id_to_u32(band))
-                                    .collect::<Vec<_>>(),
-                            ),
+                        reblend.put("radius", reblended.blend_radius);
+                        reblend.put(
+                            "sourceBand",
+                            reblended
+                                .source_band
+                                .iter()
+                                .map(|&band| face_id_to_u32(band))
+                                .collect::<Vec<_>>(),
                         );
                         if let ReblendQuality::Approximate {
                             source_deviation,
@@ -955,14 +943,14 @@ impl RemusKernel {
                             ..
                         } = reblended.quality
                         {
-                            reblend.insert("sourceDeviation".into(), Value::from(source_deviation));
-                            reblend.insert("resultDeviation".into(), Value::from(result_deviation));
+                            reblend.put("sourceDeviation", source_deviation);
+                            reblend.put("resultDeviation", result_deviation);
                         }
-                        details.insert("reblend".into(), Value::Object(reblend));
+                        details.put("reblend", Value::Object(reblend));
                         return Ok((handle, details));
                     }
                     Ok(None) => {}
-                    Err(OperationsError::ExactOnlyUnattainable) => {
+                    Err(OperationsError::ExactOnlyUnattainable { .. }) => {
                         return Err(StructuredWasmError::exact_only_unattainable(
                             "the wall's seam fillet is a freeform (NURBS) rolling-ball band with \
                              no exact form; rebuilding it on the resized wall needs \
@@ -987,7 +975,7 @@ impl RemusKernel {
                     None,
                     false,
                 )?;
-                details.insert("radius".into(), Value::from(radius));
+                details.put("radius", radius);
                 Ok((handle, details))
             },
         )
@@ -1010,7 +998,7 @@ impl RemusKernel {
             let edge_ids = edge_handles
                 .iter()
                 .map(|&handle| kernel.resolve_edge(handle))
-                .collect::<Result<Vec<_>, _>>()?;
+                .try_collect_vec()?;
             let input_faces = face_set(kernel.topo(), solid_id)?;
             let result = engine(kernel.topo_mut(), solid_id, &edge_ids).map_err(|error| {
                 StructuredWasmError::blend_failure_at(error, kernel.topo(), solid_id, &edge_ids)
@@ -1032,13 +1020,13 @@ impl RemusKernel {
                     .skipped
                     .iter()
                     .map(|&(edge, reason)| {
-                        serde_json::json!({
+                        crate::json_out::json_object!({
                             "edge": edge_id_to_u32(edge),
                             "reason": reason.as_str(),
                         })
                     })
                     .collect::<Vec<_>>();
-                details.insert("skippedEdges".into(), Value::from(skipped));
+                details.put("skippedEdges", skipped);
             }
             Ok((handle, details))
         })
@@ -1194,13 +1182,13 @@ fn blend_outcome(
     }
     let mut details = Map::new();
     if let Some(engine) = engine {
-        details.insert("engine".into(), Value::from(engine_name(engine)));
+        details.put("engine", engine_name(engine));
     }
     if approximate.is_empty() {
-        details.insert("quality".into(), Value::from(QUALITY_EXACT));
+        details.put("quality", QUALITY_EXACT);
     } else {
-        details.insert("quality".into(), Value::from(QUALITY_APPROXIMATE));
-        details.insert("approximateFaces".into(), Value::from(approximate));
+        details.put("quality", QUALITY_APPROXIMATE);
+        details.put("approximateFaces", approximate);
     }
     Ok((solid_id_to_u32(result), details))
 }

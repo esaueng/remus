@@ -682,3 +682,104 @@ fn a_tee_placed_far_out_still_fillets() {
     assert!(report.is_valid(), "{:?}", report.issues);
     assert_band_census(&topo, solid, filleted, 2);
 }
+
+/// An equal tee built from primitives, as the blend qualifier builds its
+/// `pipe-tee` parts: a run of `radius` along x over `±half_length`, a branch
+/// of the same radius along z up to `branch_height`, both bored `wall` thick.
+/// The branch wall's seam ruling lies in `y = 0`, the tee's plane of symmetry.
+fn native_tee(radius: f64, wall: f64, half_length: f64, branch_height: f64) -> (Topology, SolidId) {
+    use remus_math::mat::Mat4;
+    use remus_operations::boolean::{BooleanOp, boolean};
+    use remus_operations::primitives::make_cylinder;
+    use remus_operations::transform::transform_solid;
+    let run_cylinder = |topo: &mut Topology, r: f64, x0: f64, length: f64| {
+        let solid = make_cylinder(topo, r, length).unwrap();
+        transform_solid(topo, solid, &Mat4::rotation_y(std::f64::consts::FRAC_PI_2)).unwrap();
+        transform_solid(topo, solid, &Mat4::translation(x0, 0.0, 0.0)).unwrap();
+        solid
+    };
+    let mut topo = Topology::new();
+    let run = run_cylinder(&mut topo, radius, -half_length, 2.0 * half_length);
+    let branch = make_cylinder(&mut topo, radius, branch_height).unwrap();
+    let mut solid = remus_operations::compound_ops::fuse_solids(&mut topo, &[run, branch]).unwrap();
+    let bore = radius - wall;
+    let run_bore = run_cylinder(
+        &mut topo,
+        bore,
+        -half_length - radius,
+        2.0f64.mul_add(half_length, 2.0 * radius),
+    );
+    solid = boolean(&mut topo, BooleanOp::Cut, solid, run_bore).unwrap();
+    let branch_bore = make_cylinder(&mut topo, bore, branch_height + radius).unwrap();
+    solid = boolean(&mut topo, BooleanOp::Cut, solid, branch_bore).unwrap();
+    (topo, solid)
+}
+
+/// The middle section of a symmetric tee's walk lies on the branch wall's
+/// seam ruling, so it is the seam crossing itself. A second, bisected copy
+/// of it once went in beside it: a zero-length span in both contacts and a
+/// zero-width strip of the band, which put one vertex twice on the band's
+/// boundary and left a folded triangle in its mesh (the blend qualifier's
+/// native `pipe-tee` seeds 18, 39 and 201 read `result_mesh_open`). Each
+/// walked contact must advance at every station, and the mesh at the
+/// qualifier's deflection (a ten-thousandth of the part's diagonal) must be
+/// closed and manifold with no collapsed triangle.
+#[test]
+fn a_seam_crossing_on_a_walked_section_adds_no_zero_length_span() {
+    let (topo, solid) = native_tee(11.5, 3.5, 29.0, 33.0);
+    for (label, seam_radius, r) in [("outer", 11.5, 3.4375), ("bore", 8.0, 1.25)] {
+        let label = format!("{label} R{r}");
+        let mut topo = topo.clone();
+        let edges = seam(&topo, solid, seam_radius);
+        assert_eq!(edges.len(), 4, "{label}: the seam's quarter ellipses");
+        let filleted = fillet(&mut topo, solid, &edges, r);
+        let mut walked = 0;
+        for edge in solid_edges(&topo, filleted).unwrap() {
+            let data = topo.edge(edge).unwrap();
+            let EdgeCurve::NurbsCurve(curve) = data.curve() else {
+                continue;
+            };
+            if curve.degree() != 1 {
+                continue;
+            }
+            walked += 1;
+            let (start, end) = data.trim().unwrap_or((0.0, 1.0));
+            let knots = curve.knots();
+            for (i, pair) in curve.control_points().windows(2).enumerate() {
+                // The span between poles `i` and `i + 1` runs over
+                // `[knots[i + 1], knots[i + 2]]`; only spans the trim uses
+                // are part of the edge.
+                if knots[i + 2] <= start || knots[i + 1] >= end {
+                    continue;
+                }
+                let gap = (pair[1] - pair[0]).length();
+                assert!(
+                    gap > 1e-9,
+                    "{label}: edge {edge:?} stalls between poles {i} and {} at {:?}",
+                    i + 1,
+                    pair[0]
+                );
+            }
+        }
+        assert!(walked >= 4, "{label}: {walked} walked contacts");
+        let bbox = measure::solid_bounding_box(&topo, solid).unwrap();
+        let deflection = (bbox.max - bbox.min).length() * 1e-4;
+        let mesh =
+            remus_operations::tessellate::tessellate_solid(&topo, filleted, deflection).unwrap();
+        let census = remus_operations::tessellate::edge_census(&mesh);
+        assert_eq!(census.boundary_edges, 0, "{label}: mesh boundary edges");
+        assert_eq!(
+            census.non_manifold_edges, 0,
+            "{label}: mesh non-manifold edges"
+        );
+        for triangle in mesh.indices.chunks_exact(3) {
+            assert!(
+                triangle[0] != triangle[1]
+                    && triangle[1] != triangle[2]
+                    && triangle[0] != triangle[2],
+                "{label}: collapsed triangle {triangle:?}"
+            );
+        }
+        verify(&topo, filleted, &label);
+    }
+}

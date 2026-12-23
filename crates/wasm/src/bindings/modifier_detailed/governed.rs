@@ -15,8 +15,9 @@
 //! process a `cancel()` call while WASM runs; there the step budget is the
 //! bound, and the token covers pre-cancellation and shared-memory hosts.
 
+use crate::helpers::TryCollectVec;
+use crate::json_out::PutJson as _;
 use remus_math::context::{OperationContext, WorkBudgets};
-use serde_json::Value;
 use tsify::Tsify as _;
 use wasm_bindgen::prelude::*;
 
@@ -125,7 +126,7 @@ impl RemusKernel {
             let edge_ids = edge_handles
                 .iter()
                 .map(|&handle| kernel.resolve_edge(handle))
-                .collect::<Result<Vec<_>, _>>()?;
+                .try_collect_vec()?;
             let input_faces = face_set(kernel.topo(), solid_id)?;
             let governed = if v2 {
                 remus_operations::blend_ops::fillet_v2_with_context(
@@ -155,7 +156,7 @@ impl RemusKernel {
                 Some(governed.result.engine),
                 exact_only,
             )?;
-            details.insert("walkSteps".to_string(), Value::from(governed.walk_steps));
+            details.put("walkSteps", governed.walk_steps);
             Ok((value, details))
         })
     }
@@ -256,7 +257,7 @@ mod tests {
         )
     }
 
-    fn json(result: &SolidOperationDetailedResult) -> Value {
+    fn json(result: &SolidOperationDetailedResult) -> serde_json::Value {
         serde_json::to_value(result).unwrap()
     }
 

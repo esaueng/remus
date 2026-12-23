@@ -2,7 +2,9 @@
 //!
 //! The gap the deleted faces leave is closed from the kept faces around it,
 //! each grown within its own carrier: a plane, cylinder, cone, sphere or
-//! torus (a NURBS kept face is refused).
+//! torus. For a NURBS neighbour, the exact cases in `untrim` and
+//! `notch` recover whole inner wires or a certified domain boundary without
+//! moving a vertex or fitting a curve.
 //!
 //! 1. **Wound.** The edges between deleted and kept faces, chained into
 //!    loops in the direction their kept faces use them. Where several wound
@@ -65,11 +67,16 @@
 //!    same two faces in a line are joined. The result is built on a private
 //!    arena and copied into the caller's.
 //!
-//! Anything outside this (a NURBS kept face, a pair of carriers with no
+//! Anything outside this (another partial NURBS rim, a pair of carriers with no
 //! closed-form intersection here, a closure the classes do not agree on)
 //! is refused with a typed reason; nothing is written to the caller's arena
 //! before the result is complete. New and re-cut edges carry no pcurves.
 
+mod notch;
+mod untrim;
+pub(super) use untrim::requires_certified_trim;
+
+use remus_math::compact_sort::CollectBTreeSet;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;
 
@@ -216,8 +223,10 @@ struct Node {
     alive: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 enum EdgeKind {
+    /// Exact clamped boundary span shared by the two sides of a notch.
+    Section(Box<remus_math::nurbs::curve::NurbsCurve>),
     /// A source edge carried with both ends where they were.
     Kept(EdgeId),
     /// A source line, circle or ellipse whose ends moved.
@@ -281,6 +290,18 @@ struct Analysis {
     wound_edge: BTreeMap<EdgeId, Option<usize>>,
     /// Result faces: representative source face, members, cycles (outer first).
     groups: Vec<Group>,
+    /// Local changes that leave the remaining trims intact.
+    untrim: BTreeMap<FaceId, TrimEdit>,
+}
+
+enum TrimEdit {
+    RemoveInner(BTreeSet<usize>),
+    /// The open outer wire, in stored order, followed by a shared edge.
+    Bridge {
+        kept: Vec<OrientedEdge>,
+        edge: usize,
+        forward: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -418,8 +439,25 @@ fn analyse(
         }
         .into());
     }
-    let wound_set: BTreeSet<EdgeId> = wounds.iter().map(|w| w.edge).collect();
-    let wound_vertices: BTreeSet<VertexId> = wounds.iter().map(|w| w.from).collect();
+    let wound_set: BTreeSet<EdgeId> = wounds.iter().map(|w| w.edge).collect_btree_set();
+    // By insertion: `BTreeSet::from_iter` would sort first, compiling a copy
+    // of the standard sort for vertex handles.
+    let mut wound_vertices: BTreeSet<VertexId> = BTreeSet::new();
+    wound_vertices.extend(wounds.iter().map(|w| w.from));
+
+    // Do this before classifying any carrier. An entire inner rim can
+    // disappear without needing any carrier-carrier intersection.
+    for wound in &wounds {
+        if matches!(topo.face(wound.kept)?.surface(), FaceSurface::Nurbs(_)) {
+            if wounds
+                .iter()
+                .any(|w| kept_at.contains_key(&w.from) || kept_at.contains_key(&w.to))
+            {
+                return notch::analyse(topo, outer_faces, selected, &wounds, &kept_at, wound.kept);
+            }
+            return untrim::analyse(topo, outer_faces, selected, &wounds);
+        }
+    }
 
     // Edge-connected components of the deleted faces.
     let selected_list: Vec<FaceId> = selected.iter().copied().collect();
@@ -440,7 +478,7 @@ fn analyse(
 
     // Classes of every kept face the closure may read: those with a wound
     // edge or a wound vertex.
-    let mut candidates: BTreeSet<FaceId> = wounds.iter().map(|w| w.kept).collect();
+    let mut candidates: BTreeSet<FaceId> = wounds.iter().map(|w| w.kept).collect_btree_set();
     for vertex in &wound_vertices {
         for face in vertex_faces.get(vertex).into_iter().flatten() {
             if !selected.contains(face) {
@@ -608,7 +646,7 @@ fn analyse(
                 .flatten()
                 .filter(|face| !selected.contains(face))
                 .map(|face| class_of[face])
-                .collect();
+                .collect_btree_set();
             let all_planar = at_classes.iter().all(|&c| classes[c].plane().is_some());
             if kept_edges.is_empty() {
                 if incoming.kept == outgoing.kept {
@@ -749,7 +787,7 @@ fn analyse(
     // Touched kept faces, rebuilt: those with a wound edge, planar faces at
     // a wound vertex, and curved faces at a wound vertex that moves or
     // vanishes. Untouched faces are carried as they are.
-    let mut touched: BTreeSet<FaceId> = wounds.iter().map(|w| w.kept).collect();
+    let mut touched: BTreeSet<FaceId> = wounds.iter().map(|w| w.kept).collect_btree_set();
     for vertex in &wound_vertices {
         let changes = matches!(fates.get(vertex), Some(Fate::Move(_) | Fate::Vanish));
         for face in vertex_faces.get(vertex).into_iter().flatten() {
@@ -1005,13 +1043,13 @@ fn analyse(
                 (across, piece.to, piece.from, !own_forward),
             ]
             .into_iter()
-            .collect();
+            .collect_btree_set();
             let index = if let Some(index) = existing {
                 let ours: BTreeSet<(usize, usize, usize, bool)> = halves
                     .iter()
                     .filter(|h| h.edge == index)
                     .map(|h| (h.class, h.from, h.to, h.forward))
-                    .collect();
+                    .collect_btree_set();
                 if ours != wanted {
                     return Err(ambiguous(
                         2,
@@ -1136,6 +1174,7 @@ fn analyse(
         kept_edge,
         wound_edge,
         groups,
+        untrim: BTreeMap::new(),
     };
     join_collinear(&mut analysis, eps);
     Ok(analysis)
@@ -1154,7 +1193,7 @@ fn no_meeting(
         .flatten()
         .filter(|face| selected.contains(face))
         .map(|face| face.index())
-        .collect();
+        .collect_btree_set();
     let curved = vertex_faces
         .get(&vertex)
         .into_iter()
@@ -1915,7 +1954,9 @@ fn trace(
             }
             cycle_face.push(members.first().copied());
         }
-        let roots: BTreeSet<usize> = (0..faces.len()).map(|i| root(&mut parent, i)).collect();
+        let roots: BTreeSet<usize> = (0..faces.len())
+            .map(|i| root(&mut parent, i))
+            .collect_btree_set();
         let lone = match (roots.len(), roots.first()) {
             (1, Some(&only)) => Some(only),
             _ => None,
@@ -1983,7 +2024,10 @@ fn trace(
         }
     }
     // Every touched face must end in a group.
-    let grouped: BTreeSet<FaceId> = groups.iter().flat_map(|g| g.members.clone()).collect();
+    let grouped: BTreeSet<FaceId> = groups
+        .iter()
+        .flat_map(|g| g.members.clone())
+        .collect_btree_set();
     if let Some(face) = touched.iter().find(|f| !grouped.contains(f)) {
         return Err(ambiguous(
             0,
@@ -2198,6 +2242,13 @@ fn build(
         }
         edge_work[index] = Some(match edge.kind {
             EdgeKind::Kept(source) => copy_edge(source)?,
+            EdgeKind::Section(ref curve) => {
+                let a = node_vertex[edge.a].ok_or_else(lost)?;
+                let b = node_vertex[edge.b].ok_or_else(lost)?;
+                let mut new = Edge::new(a, b, EdgeCurve::NurbsCurve((**curve).clone()));
+                new.set_trim(Some(curve.domain()));
+                work.add_edge(new)
+            }
             EdgeKind::Recut(_) | EdgeKind::New => {
                 let (Some(a), Some(b)) = (node_vertex[edge.a], node_vertex[edge.b]) else {
                     return Err(lost().into());
@@ -2214,6 +2265,37 @@ fn build(
         });
     }
     let mut result_face_of: BTreeMap<FaceId, FaceId> = BTreeMap::new();
+    for (&source, edit) in &analysis.untrim {
+        let face = copy_face(source)?;
+        let data = work.face(face)?;
+        let mut outer = data.outer_wire();
+        let mut inner = data.inner_wires().to_vec();
+        match edit {
+            TrimEdit::RemoveInner(omit) => {
+                inner = inner
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, wire)| (!omit.contains(&i)).then_some(wire))
+                    .collect();
+            }
+            TrimEdit::Bridge {
+                kept,
+                edge,
+                forward,
+            } => {
+                let mut uses = Vec::with_capacity(kept.len() + 1);
+                for oe in kept {
+                    uses.push(OrientedEdge::new(copy_edge(oe.edge())?, oe.is_forward()));
+                }
+                uses.push(OrientedEdge::new(
+                    edge_work[*edge].ok_or_else(lost)?,
+                    *forward,
+                ));
+                outer = work.add_wire(Wire::new(uses, true)?);
+            }
+        }
+        work.set_face_boundary_wires(face, outer, inner)?;
+    }
     for group in &analysis.groups {
         // Cycles run the way the face's material turns; a reversed face
         // stores its wires the way its surface turns.
@@ -2236,7 +2318,7 @@ fn build(
             result_face_of.insert(member, face);
         }
     }
-    let reps: BTreeSet<FaceId> = analysis.groups.iter().map(|g| g.rep).collect();
+    let reps: BTreeSet<FaceId> = analysis.groups.iter().map(|g| g.rep).collect_btree_set();
     let mut faces = Vec::new();
     for &face in &analysis.outer_faces {
         if selected.contains(&face) || (analysis.touched.contains(&face) && !reps.contains(&face)) {

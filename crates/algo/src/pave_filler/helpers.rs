@@ -512,7 +512,8 @@ pub(crate) fn planar_nurbs_as_plane(surface: &FaceSurface, tol: Tolerance) -> Op
 ///
 /// `None` for carriers without a cheap finite bound (parabola, hyperbola) and
 /// for non-finite or degenerate data; such edges are never gated.
-pub(super) fn conservative_curve_aabb(
+#[allow(clippy::redundant_pub_crate)]
+pub(crate) fn conservative_curve_aabb(
     curve: &EdgeCurve,
     start: Point3,
     end: Point3,
@@ -568,7 +569,8 @@ pub(super) fn finite_aabb(points: impl IntoIterator<Item = Point3>) -> Option<Aa
 /// which curve or surface evaluation (and the box arithmetic) can stray past
 /// the exact bound at that magnitude. Infinite for a non-finite box, so a
 /// gate built on it never fires.
-pub(super) fn coordinate_slack(bbox: Aabb3) -> f64 {
+#[allow(clippy::redundant_pub_crate)]
+pub(crate) fn coordinate_slack(bbox: Aabb3) -> f64 {
     let mut largest = 0.0_f64;
     for c in [bbox.min, bbox.max]
         .iter()

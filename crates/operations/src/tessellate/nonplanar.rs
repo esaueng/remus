@@ -66,8 +66,8 @@ fn is_cone_rim_chord(surface: &FaceSurface, start: Point3, end: Point3, deflecti
 /// LOCALLY at the requested deflection instead of pulled from the solid
 /// tessellation's shared edge pool, so the `tessellate(topo, face, defl)`
 /// route (which feeds `classify_point`'s meshes) gets the same watertight
-/// wavy-band handling as the solid path. Returns `Ok(None)` when the face is
-/// not a two-full-winding-rim band; the caller falls back.
+/// wavy-band handling as the solid path. Also accepts a cone with a
+/// single rim fanning to the apex. Otherwise the caller falls back.
 pub(super) fn tessellate_band_face_local(
     topo: &Topology,
     face_data: &remus_topology::face::Face,
@@ -111,6 +111,7 @@ pub(super) fn tessellate_band_face_local(
         remus_topology::vertex::VertexId,
     )> = Vec::new();
     let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut conic_rim = false;
     for oe in wire.edges() {
         let e = topo.edge(oe.edge())?;
         match e.curve() {
@@ -131,6 +132,18 @@ pub(super) fn tessellate_band_face_local(
                     curved.push((oe.edge(), e.start(), e.end()));
                 }
             }
+            // An oblique section's conic arcs rim a pointed cone's tip like
+            // spline arcs do; the apex fan checks their winding. A closed
+            // conic is a whole tip cap's rim with no seam. Only the fan takes
+            // them: the two-rim band sweep below declines a conic rim.
+            EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_)
+                if matches!(face_data.surface(), FaceSurface::Cone(_)) =>
+            {
+                conic_rim = true;
+                if seen.insert(oe.edge().index()) {
+                    curved.push((oe.edge(), e.start(), e.end()));
+                }
+            }
             EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
                 return Ok(None);
             }
@@ -142,6 +155,9 @@ pub(super) fn tessellate_band_face_local(
         by_vertex.entry(sv).or_default().push(j);
         by_vertex.entry(ev).or_default().push(j);
     }
+    // A sector's rim runs from one ruling to another. The fan checks both
+    // and their common apex before emitting any triangles.
+    let sector = remus_check::util::cone_sector_walk(topo, face_data)?.is_some();
     let mut used = vec![false; curved.len()];
     let mut cycles: Vec<Vec<usize>> = Vec::new();
     for start in 0..curved.len() {
@@ -168,12 +184,12 @@ pub(super) fn tessellate_band_face_local(
             cycle.push(next);
             closed = at == origin;
         }
-        if !closed {
+        if !closed && !sector {
             return Ok(None);
         }
         cycles.push(cycle);
     }
-    if cycles.len() == 1 && matches!(face_data.surface(), FaceSurface::Cone(_)) {
+    if sector || (cycles.len() == 1 && matches!(face_data.surface(), FaceSurface::Cone(_))) {
         let mut mesh = TriangleMesh::default();
         let mut pool = DetHashMap::default();
         let mut points = PointMergeMap::default();
@@ -189,14 +205,21 @@ pub(super) fn tessellate_band_face_local(
                         reason: "cone face mesh exceeds index capacity".into(),
                     }
                 })?;
-                let id = *points
-                    .entry(point_merge_key(point, MERGE_GRID))
-                    .or_insert_with(|| {
-                        mesh.positions.push(point);
-                        let (u, v) = project(point);
-                        mesh.normals.push(surf_normal(u, v));
-                        next
-                    });
+                // Sampled endpoints are the exact topological vertices.
+                // A grid weld could collapse adjacent samples on a small
+                // sector, causing the fan to decline and the UV box to leak.
+                let key = if sector {
+                    let [x, y, z] = point.0.map(|v| v.to_bits().cast_signed());
+                    (x, y, z)
+                } else {
+                    point_merge_key(point, MERGE_GRID)
+                };
+                let id = *points.entry(key).or_insert_with(|| {
+                    mesh.positions.push(point);
+                    let (u, v) = project(point);
+                    mesh.normals.push(surf_normal(u, v));
+                    next
+                });
                 ids.push(id);
             }
             pool.insert(oriented.edge().index(), ids);
@@ -214,7 +237,7 @@ pub(super) fn tessellate_band_face_local(
         }
         return Ok(None);
     }
-    if cycles.len() != 2 {
+    if cycles.len() != 2 || conic_rim {
         return Ok(None);
     }
     let wrap_pi = |d: f64| -> f64 { (d + TAU / 2.0).rem_euclid(TAU) - TAU / 2.0 };
@@ -880,13 +903,17 @@ pub(super) fn tessellate_cone_apex_fan_shared(
 
     // A connected, monotone full-turn rim can include exact rational
     // side-wall sections. Its generators still fan to the same apex.
-    // Distinct sector generators and reversing rims must decline.
+    // A sector has an open rim and two distinct rulings to the same
+    // apex. Keep the shared rim order, from the one ruling round to the
+    // other, and leave that fan open.
     let wire = topo.wire(face_data.outer_wire())?;
+    let sector_walk = remus_check::util::cone_sector_walk(topo, face_data)?;
+    let sector = sector_walk.is_some();
     let mut seam_edge_indices = Vec::new();
     let mut rim = Vec::new();
-    let mut needs_winding_check = false;
+    let mut needs_winding_check = sector;
     let mut seam_uses = Vec::new();
-    for oe in wire.edges() {
+    for oe in sector_walk.as_deref().unwrap_or_else(|| wire.edges()) {
         let edge = topo.edge(oe.edge())?;
         let rim_chord = matches!(edge.curve(), EdgeCurve::Line)
             && is_cone_rim_chord(
@@ -900,12 +927,18 @@ pub(super) fn tessellate_cone_apex_fan_shared(
             seam_uses.push(*oe);
             continue;
         }
+        // An oblique section's conic lies on the cone like a spline rim
+        // (a winding loop cutting off a pointed cone's tip): every ruling
+        // from the apex to its samples is on the cone, so the fan holds the
+        // rim chords' deflection once the winding check finds the rim
+        // monotone through one turn.
         match edge.curve() {
             EdgeCurve::Circle(_) => {}
-            EdgeCurve::NurbsCurve(_) | EdgeCurve::Line => needs_winding_check = true,
-            EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
-                return Ok(false);
-            }
+            EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Line
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => needs_winding_check = true,
         }
         let Some(ids) = edge_global_indices.get(&oe.edge().index()) else {
             return Ok(false);
@@ -922,23 +955,52 @@ pub(super) fn tessellate_cone_apex_fan_shared(
         }
         rim.extend(ordered.into_iter().skip(usize::from(!rim.is_empty())));
     }
-    if seam_uses.len() != 2
-        || seam_uses[0].edge() != seam_uses[1].edge()
-        || seam_uses[0].is_forward() == seam_uses[1].is_forward()
-    {
-        return Ok(false);
+    // A loop winding once round the axis with no ruling to the apex (an
+    // oblique plane cutting off a pointed cone's tip, its section one closed
+    // conic) bounds the tip cap: the rulings from the apex to its samples
+    // cover it once, so it fans like a seamed cap, to an apex vertex of its
+    // own that no other face meets.
+    let seamless = seam_uses.is_empty();
+    if seamless {
+        if rim.len() < 4 || rim.first() != rim.last() {
+            return Ok(false);
+        }
+        rim.pop();
+        // Its loop must stay off the apex: a vertex there is a ruling's end
+        // the loop would have to reach along a seam.
+        for oe in wire.edges() {
+            let edge = topo.edge(oe.edge())?;
+            for vid in [edge.start(), edge.end()] {
+                let vertex = topo.vertex(vid)?;
+                if (vertex.point() - cone.apex()).length() <= vertex.tolerance() {
+                    return Ok(false);
+                }
+            }
+        }
+        needs_winding_check = true;
     }
-    if rim.len() < 4 || rim.first() != rim.last() {
-        return Ok(false);
+    let (first, second) = match seam_uses.as_slice() {
+        [] => (None, None),
+        [first, second] => (Some(first), Some(second)),
+        _ => return Ok(false),
+    };
+    if sector {
+        if rim.len() < 2 || rim.first() == rim.last() {
+            return Ok(false);
+        }
+    } else if let (Some(first), Some(second)) = (first, second) {
+        if first.is_forward() == second.is_forward() || rim.len() < 4 || rim.first() != rim.last() {
+            return Ok(false);
+        }
+        rim.pop();
     }
-    rim.pop();
     if rim.iter().any(|&g| (g as usize) >= merged.positions.len()) {
         return Ok(false);
     }
     if needs_winding_check {
         let mut winding = 0.0;
         let mut travel = 0.0;
-        for i in 0..rim.len() {
+        for i in 0..rim.len() - usize::from(sector) {
             let a = cone.project_point(merged.positions[rim[i] as usize]).0;
             let b = cone
                 .project_point(merged.positions[rim[(i + 1) % rim.len()] as usize])
@@ -947,7 +1009,12 @@ pub(super) fn tessellate_cone_apex_fan_shared(
             winding += step;
             travel += step.abs();
         }
-        if (winding.abs() - TAU).abs() > 1e-6 || travel - winding.abs() > 1e-6 {
+        let turns = if sector {
+            winding.abs() < TAU
+        } else {
+            (winding.abs() - TAU).abs() <= 1e-6
+        };
+        if !turns || travel - winding.abs() > 1e-6 {
             return Ok(false);
         }
     }
@@ -966,6 +1033,13 @@ pub(super) fn tessellate_cone_apex_fan_shared(
         return Ok(false);
     }
     let apex_slack = rim_extent * 1e-9;
+    if seamless
+        && rim
+            .iter()
+            .any(|&g| (merged.positions[g as usize] - apex_pos).length() <= apex_slack)
+    {
+        return Ok(false);
+    }
     let mut apex_gid: Option<u32> = None;
     for &se in &seam_edge_indices {
         let Some(ids) = edge_global_indices.get(&se) else {
@@ -986,24 +1060,48 @@ pub(super) fn tessellate_cone_apex_fan_shared(
             }
         }
     }
-    let Some(apex_gid) = apex_gid else {
-        return Ok(false);
+    // The seamless cap's apex is appended after the fan is proven sound.
+    let apex_gid = match apex_gid {
+        Some(gid) => gid,
+        None if seamless => u32::try_from(merged.positions.len()).map_err(|_| {
+            crate::OperationsError::InvalidInput {
+                reason: "cone face mesh exceeds index capacity".into(),
+            }
+        })?,
+        None => return Ok(false),
     };
     if rim.contains(&apex_gid) {
         return Ok(false);
     }
 
-    // Order the rim by its angle around the cone axis so consecutive pairs are
-    // adjacent on the circle. The ids are distinct, so an unstable sort is both
-    // equivalent and cheaper (no merge buffer, less codegen).
-    // ties: rim vertices at one angle tie, and their order picks the consecutive pairs.
-    #[allow(clippy::disallowed_methods)]
-    rim.sort_unstable_by(|&a, &b| {
-        let ua = cone.project_point(merged.positions[a as usize]).0;
-        let ub = cone.project_point(merged.positions[b as usize]).0;
-        ua.partial_cmp(&ub).unwrap_or(std::cmp::Ordering::Equal)
-    });
-
+    if let (true, Some(first), Some(second)) = (sector, first, second) {
+        // Each end must be joined directly to the tip. An intermediate
+        // sample on a ruling would leave a T-junction on the neighbour.
+        let other = |edge: &OrientedEdge| match *edge_global_indices
+            .get(&edge.edge().index())?
+            .as_slice()
+        {
+            [a, b] if a == apex_gid => Some(b),
+            [a, b] if b == apex_gid => Some(a),
+            _ => None,
+        };
+        let ends = (other(first), other(second));
+        let (start, end) = (rim.first().copied(), rim.last().copied());
+        if ends != (start, end) && ends != (end, start) {
+            return Ok(false);
+        }
+    } else {
+        // Order the rim by its angle around the cone axis so consecutive pairs are
+        // adjacent on the circle. The ids are distinct, so an unstable sort is both
+        // equivalent and cheaper (no merge buffer, less codegen).
+        // ties: rim vertices at one angle tie, and their order picks the consecutive pairs.
+        #[allow(clippy::disallowed_methods)]
+        rim.sort_unstable_by(|&a, &b| {
+            let ua = cone.project_point(merged.positions[a as usize]).0;
+            let ub = cone.project_point(merged.positions[b as usize]).0;
+            ua.partial_cmp(&ub).unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
     // Emit default-oriented (non-reversed) triangles, matching the convention
     // of `tessellate_analytic`; `tessellate_face_with_shared_edges` applies the
     // face's `is_reversed` flip afterwards.
@@ -1012,13 +1110,16 @@ pub(super) fn tessellate_cone_apex_fan_shared(
     // failure this path exists to prevent.
     let n = rim.len();
     let mut tris: Vec<u32> = Vec::with_capacity(n * 3);
-    for i in 0..n {
+    let position = |g: u32| {
+        if seamless && g == apex_gid {
+            apex_pos
+        } else {
+            merged.positions[g as usize]
+        }
+    };
+    for i in 0..(n - usize::from(sector)) {
         let (a, b, c) = (rim[i], rim[(i + 1) % n], apex_gid);
-        let (pa, pb, pc) = (
-            merged.positions[a as usize],
-            merged.positions[b as usize],
-            merged.positions[c as usize],
-        );
+        let (pa, pb, pc) = (position(a), position(b), position(c));
         let (e1, e2) = (pb - pa, pc - pa);
         let geo = e1.cross(e2);
         // Relative degeneracy test: a sliver is one whose normal is negligible
@@ -1032,6 +1133,16 @@ pub(super) fn tessellate_cone_apex_fan_shared(
             tri.swap(1, 2);
         }
         tris.extend_from_slice(&tri);
+    }
+    if seamless {
+        // The apex has no normal of its own; give it the rim's mean.
+        let mean = rim.iter().fold(Vec3::new(0.0, 0.0, 0.0), |sum, &g| {
+            let (u, v) = cone.project_point(merged.positions[g as usize]);
+            sum + cone.normal(u, v)
+        });
+        let normal = mean.normalize().unwrap_or_else(|_| cone.axis());
+        merged.positions.push(apex_pos);
+        merged.normals.push(normal);
     }
     merged.indices.extend_from_slice(&tris);
 
@@ -1516,6 +1627,21 @@ pub(super) fn tessellate_torus_notch_band(
     if face_data.inner_wires().len() != 1 {
         return Ok(false);
     }
+    // A rim that folds back over the tube angle is no function of it: the
+    // rows below, swept across `v`-sorted rings, would join samples the wire
+    // does not join.
+    if torus_folded_band::tessellate_folded_torus_band(
+        topo,
+        face_data,
+        torus,
+        deflection,
+        angular_tol,
+        edge_global_indices,
+        merged,
+        point_to_global,
+    )? {
+        return Ok(true);
+    }
     let t1 = torus.clone();
     let t2 = torus.clone();
     let project = move |p: Point3| t1.project_point(p);
@@ -1929,7 +2055,7 @@ pub(super) fn tessellate_latitude_band_shared(
         | FaceSurface::Cylinder(_)
         | FaceSurface::Cone(_) => return Ok(false),
     };
-    let Some(floor) = collect_var_v_ring(
+    let Some((floor, max_gap)) = collect_var_v_ring(
         topo,
         variable_wid,
         project.as_ref(),
@@ -1941,6 +2067,31 @@ pub(super) fn tessellate_latitude_band_shared(
     else {
         return Ok(false);
     };
+    // Near a pole, adjacent rim samples can span a large longitude
+    // interval. Sweeping those columns out to the equator would carry
+    // the same angular gap into every row, violating the chord budget.
+    // Prefer the checked hemisphere chart for a tilted circular hole.
+    // If that chart declines, keep the collar's boundary-preserving path.
+    #[allow(clippy::cast_precision_loss)]
+    let coarse_at_equator = max_gap * full_circle_cols as f64 > std::f64::consts::TAU;
+    if variable_wid == inner_wid
+        && coarse_at_equator
+        && let FaceSurface::Sphere(sphere) = face_data.surface()
+        && let [rim] = topo.wire(inner_wid)?.edges()
+        && matches!(topo.edge(rim.edge())?.curve(), EdgeCurve::Circle(_))
+        && tessellate_sphere_holed_hemisphere_shared(
+            topo,
+            face_data,
+            sphere,
+            deflection,
+            angular_tol,
+            edge_global_indices,
+            merged,
+            point_to_global,
+        )?
+    {
+        return Ok(true);
+    }
     // The collar must straddle the cap (the floor sits on the far side of the
     // cap latitude). Reject a near-flat outer wire (would be Case 1).
     let floor_v_min = floor.iter().map(|r| r.1).fold(f64::INFINITY, f64::min);
@@ -2198,7 +2349,7 @@ fn collect_constant_v_ring(
 /// longitude fully but at a non-constant `v`.
 type VarRing = Vec<(f64, f64, u32)>;
 
-/// Collect a wire's shared boundary vertices as a longitude-sorted [`VarRing`],
+/// Collect a wire's longitude-sorted [`VarRing`] and largest longitude gap,
 /// or `None` if the wire is not a closed loop winding the carrier's axis once,
 /// monotonically in longitude (built only from lines, circles, or NURBS
 /// sections). Unlike [`collect_constant_v_ring`], the latitude may vary with
@@ -2226,7 +2377,7 @@ fn collect_var_v_ring(
     clearance: f64,
     edge_global_indices: &DetHashMap<usize, Vec<u32>>,
     merged: &TriangleMesh,
-) -> Result<Option<VarRing>, crate::OperationsError> {
+) -> Result<Option<(VarRing, f64)>, crate::OperationsError> {
     let wire = topo.wire(wire_id)?;
     let mut gids: Vec<u32> = Vec::new();
     for oe in wire.edges() {
@@ -2288,7 +2439,7 @@ fn collect_var_v_ring(
     if max_gap > std::f64::consts::PI {
         return Ok(None);
     }
-    Ok(Some(ring))
+    Ok(Some((ring, max_gap)))
 }
 
 /// Whether a [`VarRing`]'s samples, given in wire order by their offsets from
@@ -3871,6 +4022,10 @@ pub(super) fn tessellate_nonplanar_cdt(
         boundary_uv,
         deflection,
     )?;
+    // The apex of a cone sector (see `cone_sector_walk`) is a segment of its
+    // chart, from the one ruling to the other. Lift the rest of the boundary
+    // on its own, from ruling to ruling; the segment closes it below.
+    let sector_apex = take_sector_apex(topo, face_data, &mut boundary_3d, &mut boundary_uv)?;
 
     // A boundary sample lies on the face, so a chart point that misses it by
     // more than the deflection came from a Newton start in the wrong basin.
@@ -4013,7 +4168,7 @@ pub(super) fn tessellate_nonplanar_cdt(
             let first_u = boundary_uv[0].0;
             let last_u = boundary_uv.last().map_or(first_u, |p| p.0);
             let close_diff = first_u - last_u;
-            if close_diff.abs() > period * 0.5 {
+            if close_diff.abs() > period * 0.5 && sector_apex.is_none() {
                 let u_mid = boundary_uv.iter().map(|p| p.0).sum::<f64>() / boundary_uv.len() as f64;
                 let shift = target_mid - u_mid;
                 for pt in &mut boundary_uv {
@@ -4040,6 +4195,14 @@ pub(super) fn tessellate_nonplanar_cdt(
             }
         }
     }
+
+    if let Some(apex) = sector_apex {
+        for end in [boundary_uv.len() - 1, 0] {
+            boundary_uv.push((boundary_uv[end].0, 0.0));
+            boundary_3d.push(apex);
+        }
+    }
+    let n_boundary = boundary_3d.len();
 
     // A spliced walk is a chart polygon only if its lift closes: the step
     // back from the last sample to the first, read in the unwrapped chart,
@@ -4974,16 +5137,18 @@ pub(super) fn tessellate_nonplanar_cdt(
         };
         // Whether emission keeps a triangle (super-triangle vertices are
         // skipped by `check` itself): not inside a hole.
-        let emitted = |cdt: &Cdt, (i0, i1, i2): (usize, usize, usize)| {
+        let emitted = |cdt: &Cdt, ids: &[Option<u32>], (i0, i1, i2): (usize, usize, usize)| {
             let verts = cdt.vertices();
             let centroid = Point2::new(
                 (verts[i0].x() + verts[i1].x() + verts[i2].x()) / 3.0,
                 (verts[i0].y() + verts[i1].y() + verts[i2].y()) / 3.0,
             );
             let (u, v) = from_cdt(centroid);
-            !hole_uvs
-                .iter()
-                .any(|hole| point_in_polygon_2d(hole, Point2::new(u, v)))
+            // Interior points carry no shared id, and none repeats.
+            let [a, b, c] = [i0, i1, i2].map(|id| ids.get(id).copied().flatten().ok_or(id));
+            let collapsed = sector_apex.is_some() && repeats_vertex([a, b, c]);
+            let in_hole = |hole: &Vec<_>| point_in_polygon_2d(hole, Point2::new(u, v));
+            !collapsed && !hole_uvs.iter().any(in_hole)
         };
         let check =
             |cdt: &Cdt, ids: &[Option<u32>], reuse: &Reuse, tris: &[(usize, usize, usize)]| {
@@ -4993,7 +5158,7 @@ pub(super) fn tessellate_nonplanar_cdt(
                     cdt.vertices(),
                     |id| position(cdt, ids, reuse, id),
                     |id| removable(cdt, ids, reuse, id),
-                    |tri| emitted(cdt, tri),
+                    |tri| emitted(cdt, ids, tri),
                 )
             };
         let (first, first_drop) = check(&cdt, &cdt_to_global, &interior_samples, &triangles);
@@ -5063,7 +5228,7 @@ pub(super) fn tessellate_nonplanar_cdt(
                     && next_triangles
                         .iter()
                         .filter(|&&(i0, i1, i2)| i0 >= 3 && i1 >= 3 && i2 >= 3)
-                        .filter(|&&tri| emitted(&next, tri))
+                        .filter(|&&tri| emitted(&next, &next_ids, tri))
                         .map(|&(i0, i1, i2)| {
                             [i0, i1, i2].map(|id| position(&next, &next_ids, &next_reuse, id))
                         })
@@ -5153,6 +5318,10 @@ pub(super) fn tessellate_nonplanar_cdt(
         {
             continue;
         }
+        // The triangle over a sector's apex segment is that point's own.
+        if sector_apex.is_some() && repeats_vertex([g0, g1, g2]) {
+            continue;
+        }
         emitted_triangles.push([g0, g1, g2]);
     }
 
@@ -5188,6 +5357,53 @@ pub(super) fn tessellate_nonplanar_cdt(
     }
 
     Ok(())
+}
+
+/// Whether two corners of a triangle are one mesh vertex.
+fn repeats_vertex<T: PartialEq>([a, b, c]: [T; 3]) -> bool {
+    a == b || b == c || c == a
+}
+
+/// One boundary sample of a chart mesh: its point, its shared mesh vertex,
+/// its edge, and whether the wire runs that edge forward.
+type BoundarySample = (Point3, u32, remus_topology::edge::EdgeId, bool);
+
+/// Take the apex out of a cone sector's sampled boundary, which is left
+/// running from the ruling that leaves the apex round to the one that arrives
+/// there. `None`, and the boundary untouched, for every other face and for a
+/// boundary whose samples do not visit the apex exactly once.
+fn take_sector_apex(
+    topo: &Topology,
+    face_data: &remus_topology::face::Face,
+    samples: &mut Vec<BoundarySample>,
+    uvs: &mut Vec<(f64, f64)>,
+) -> Result<Option<BoundarySample>, crate::OperationsError> {
+    let FaceSurface::Cone(cone) = face_data.surface() else {
+        return Ok(None);
+    };
+    let Some(walk) = remus_check::util::cone_sector_walk(topo, face_data)? else {
+        return Ok(None);
+    };
+    let from_apex = |point: Point3| (point - cone.apex()).length();
+    let leaving = topo.edge(walk[0].edge())?;
+    let apex = topo.vertex(walk[0].oriented_start(leaving))?.point();
+    let near = from_apex(apex) + remus_math::tolerance::Tolerance::new().linear;
+    let at_apex: Vec<bool> = samples
+        .iter()
+        .map(|sample| from_apex(sample.0) <= near)
+        .collect();
+    let n = samples.len();
+    let mut starts = (0..n).filter(|&i| !at_apex[i] && at_apex[(i + n - 1) % n]);
+    let (Some(start), None) = (starts.next(), starts.next()) else {
+        return Ok(None);
+    };
+    samples.rotate_left(start);
+    uvs.rotate_left(start);
+    let kept = at_apex.iter().filter(|&&apex| !apex).count();
+    let apex = samples[kept];
+    samples.truncate(kept);
+    uvs.truncate(kept);
+    Ok(Some(apex))
 }
 
 /// A cone face's interior CDT points and their surface samples (B289).
@@ -5256,7 +5472,11 @@ pub(super) fn validate_interior_grid_size(
     n_v: usize,
 ) -> Result<(), crate::OperationsError> {
     let candidates = n_u.saturating_sub(1).checked_mul(n_v.saturating_sub(1));
-    if candidates.is_none_or(|count| count > MAX_INTERIOR_GRID_POINTS) {
+    validate_interior_point_count(candidates.unwrap_or(usize::MAX))
+}
+
+fn validate_interior_point_count(count: usize) -> Result<(), crate::OperationsError> {
+    if count > MAX_INTERIOR_GRID_POINTS {
         return Err(crate::OperationsError::InvalidInput {
             reason: format!(
                 "non-planar face tessellation grid exceeds the {MAX_INTERIOR_GRID_POINTS}-point work limit"
@@ -6939,6 +7159,7 @@ pub(super) mod cone_fold_repair;
 mod cylinder_strip;
 mod narrow_band;
 mod sheared_chart;
+mod torus_folded_band;
 
 pub(super) use narrow_band::tessellate_narrow_ruled_band_shared;
 #[cfg(test)]
@@ -7751,10 +7972,9 @@ fn sphere_conic_loop_on_sphere(
         let Some(c) = sphere_boundary_conic(edge.curve()) else {
             return Ok(false);
         };
-        let Ok((a, b)) = edge.strict_domain() else {
-            return Ok(false);
-        };
-        if end != next_start || (b - a).abs() > std::f64::consts::TAU {
+        // strict_domain limits open arcs to one turn and checks numerical
+        // closure for anchored full turns, whose span can round above TAU.
+        if end != next_start || edge.strict_domain().is_err() {
             return Ok(false);
         }
         let d = c.center - sphere.center();
@@ -8004,8 +8224,52 @@ fn sphere_holes_separated(
     true
 }
 
-/// A complete native equator and qualified inner loops bound a holed
-/// hemisphere. Each inner loop must be a native conic or certified NURBS
+/// A plane clipping a hemisphere leaves an equatorial arc and a small
+/// circle arc (either may be partitioned). Along the equator the bounded
+/// region lies to the left of the directed arc, so its sense selects the
+/// pole even when the clipping arc cuts off that pole. Check the *whole*
+/// outer loop against that hemisphere before using its stereographic chart.
+fn clipped_equator_side(
+    topo: &Topology,
+    sphere: &remus_math::surfaces::SphericalSurface,
+    outer: &[OrientedEdge],
+) -> Result<Option<f64>, crate::OperationsError> {
+    if !sphere_conic_loop_on_sphere(topo, sphere, outer)? {
+        return Ok(None);
+    }
+    let mut side = None;
+    let mut clipped = false;
+    for oriented in outer {
+        let edge = topo.edge(oriented.edge())?;
+        let EdgeCurve::Circle(circle) = edge.curve() else {
+            return Ok(None);
+        };
+        if (circle.center() - sphere.center()).length() > sphere.radius() * 1e-10
+            || circle.normal().cross(sphere.z_axis()).length() > 1e-10
+        {
+            clipped = true;
+            continue;
+        }
+        let (a, b) = crate::authoritative_edge_domain(edge, "clipped equator")?;
+        let turn = (b - a)
+            * circle.u_axis().cross(circle.v_axis()).dot(sphere.z_axis())
+            * if oriented.is_forward() { 1.0 } else { -1.0 };
+        if !turn.is_finite() || turn == 0.0 || side.is_some_and(|s| s * turn < 0.0) {
+            return Ok(None);
+        }
+        side = Some(turn.signum());
+    }
+    if clipped
+        && let Some(sign) = side
+        && sphere_native_arcs_in_hemisphere(topo, sphere, outer, sign)?
+    {
+        return Ok(side);
+    }
+    Ok(None)
+}
+
+/// A complete or clipped native equator and qualified holes bound a
+/// hemisphere patch. Each inner loop must be a native conic or certified NURBS
 /// loop on the same hemisphere, sampled strictly inside the equator and
 /// outside every other inner loop. Project from the excluded pole, constrain
 /// all shared loops, and accept only a triangulation with every boundary
@@ -8030,7 +8294,15 @@ fn tessellate_sphere_holed_hemisphere_shared(
         Vec::new(),
         FaceSurface::Sphere(sphere.clone()),
     );
-    let Some(side) = analytic_sphere_equator_direction(topo, &equator)? else {
+    let outer = topo.wire(face.outer_wire())?;
+    let equator_side = analytic_sphere_equator_direction(topo, &equator)?;
+    let side = if let Some(side) = equator_side {
+        side
+    } else if outer.is_closed()
+        && let Some(side) = clipped_equator_side(topo, sphere, outer.edges())?
+    {
+        side
+    } else {
         return Ok(false);
     };
     let mut hole_wires = Vec::with_capacity(face.inner_wires().len());
@@ -8049,13 +8321,18 @@ fn tessellate_sphere_holed_hemisphere_shared(
     let result = (|| {
         let boundary = collect_boundary_loop(
             topo,
-            topo.wire(face.outer_wire())?.edges(),
+            outer.edges(),
             deflection,
             angular_tol,
             edge_global_indices,
             merged,
             point_to_global,
         )?;
+        if equator_side.is_none()
+            && sphere_boundary_hemisphere(sphere, &boundary, &merged.positions) != Some(side)
+        {
+            return Ok(false);
+        }
         let mut holes = Vec::with_capacity(hole_wires.len());
         for hole_edges in &hole_wires {
             let hole = collect_boundary_loop(
@@ -8115,8 +8392,8 @@ fn tessellate_sphere_holed_hemisphere_shared(
 /// sphere. Primitive spheres with polygonal equators retain their existing
 /// dispatch and triangle semantics.
 ///
-/// A complete native equator with qualified disjoint inner loops uses the bounded
-/// holed-hemisphere chart above. All other inner-wire faces defer unchanged.
+/// A complete or clipped equator with qualified disjoint inner loops uses the
+/// bounded hemisphere chart above. Other inner-wire faces defer unchanged.
 ///
 /// Returns `Ok(true)` when the face was tessellated here;
 /// `Ok(false)` defers to the CDT/snap path.
@@ -8689,6 +8966,23 @@ fn unreachable_default_mesh() -> TriangleMesh {
     TriangleMesh::default()
 }
 
+/// Projection of the snap grid onto one axis, modulo 4096 cells. A clear
+/// bit proves the whole plane is empty. Aliases only cost an extra probe
+/// of the original grid, including for negative cell coordinates.
+#[cfg(not(target_arch = "wasm32"))]
+struct SnapAxis([u64; 64]);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SnapAxis {
+    fn mark(&mut self, cell: i64) {
+        self.0[((cell >> 6) & 63) as usize] |= 1 << (cell & 63);
+    }
+
+    fn may_contain(&self, cell: i64) -> bool {
+        self.0[((cell >> 6) & 63) as usize] & (1 << (cell & 63)) != 0
+    }
+}
+
 /// Snap-based fallback tessellation for non-planar faces.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn tessellate_nonplanar_snap(
@@ -8815,12 +9109,27 @@ pub(super) fn tessellate_nonplanar_snap(
     let inv_cell = 1.0 / snap_tol;
     let mut snap_grid: DetHashMap<(i64, i64, i64), Vec<u32>> =
         DetHashMap::with_capacity_and_hasher(snap_targets.len(), remus_math::det_hash::DetState);
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut axes = [const { SnapAxis([0; 64]) }; 3];
     for &(target_pos, gid) in &snap_targets {
         let cx = (target_pos.x() * inv_cell).round() as i64;
         let cy = (target_pos.y() * inv_cell).round() as i64;
         let cz = (target_pos.z() * inv_cell).round() as i64;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            axes[0].mark(cx);
+            axes[1].mark(cy);
+            axes[2].mark(cz);
+        }
         snap_grid.entry((cx, cy, cz)).or_default().push(gid);
     }
+
+    #[cfg(target_arch = "wasm32")]
+    let full_scan = true;
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    let full_scan = super::tests::mesh_passes::FULL_SNAP.get();
+    #[cfg(all(not(test), not(target_arch = "wasm32")))]
+    let full_scan = false;
 
     for (i, &pos) in face_mesh.positions.iter().enumerate() {
         let cx = (pos.x() * inv_cell).round() as i64;
@@ -8828,24 +9137,53 @@ pub(super) fn tessellate_nonplanar_snap(
         let cz = (pos.z() * inv_cell).round() as i64;
         let mut best_gid = None;
         let mut best_dist = snap_tol;
-        // Check 3x3x3 neighborhood for snap matches.
-        for dx in -1_i64..=1 {
-            for dy in -1_i64..=1 {
-                for dz in -1_i64..=1 {
-                    if let Some(gids) = snap_grid.get(&(cx + dx, cy + dy, cz + dz)) {
-                        for &gid in gids {
-                            let target_pos = merged.positions[gid as usize];
-                            let dist = (pos - target_pos).length();
-                            if dist < best_dist {
-                                best_dist = dist;
-                                best_gid = Some(gid);
-                            }
-                        }
+        let mut visit = |x, y, z| {
+            if let Some(gids) = snap_grid.get(&(x, y, z)) {
+                for &gid in gids {
+                    let target_pos = merged.positions[gid as usize];
+                    let dist = (pos - target_pos).length();
+                    if dist < best_dist {
+                        best_dist = dist;
+                        best_gid = Some(gid);
+                    }
+                }
+            }
+        };
+        // The original traversal remains the browser path and the
+        // independent native test reference for equal-distance ties.
+        if full_scan {
+            for dx in -1_i64..=1 {
+                for dy in -1_i64..=1 {
+                    for dz in -1_i64..=1 {
+                        visit(cx + dx, cy + dy, cz + dz);
                     }
                 }
             }
         }
-
+        #[cfg(not(target_arch = "wasm32"))]
+        if !full_scan {
+            // Most grid vertices are far from every boundary sample. Prune
+            // empty planes but retain the exact cell and gid order for ties.
+            let xs = [cx - 1, cx, cx + 1];
+            let ys = [cy - 1, cy, cy + 1];
+            let zs = [cz - 1, cz, cz + 1];
+            for x in xs {
+                if !axes[0].may_contain(x) {
+                    continue;
+                }
+                for y in ys {
+                    if !axes[1].may_contain(y) {
+                        continue;
+                    }
+                    for z in zs {
+                        if !axes[2].may_contain(z) {
+                            continue;
+                        }
+                        visit(x, y, z);
+                    }
+                }
+            }
+        }
         if let Some(gid) = best_gid {
             local_to_global.push(gid);
         } else {
