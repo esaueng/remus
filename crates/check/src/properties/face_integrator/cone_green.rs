@@ -31,6 +31,15 @@
 //! three Gauss points in `s` (exact for quintics), each edge composite
 //! Gauss–Legendre on its own parameter.
 //!
+//! On a face that neither winds round the axis nor comes to the apex, `F`
+//! may start on any line `v₀(u)` instead, as what it starts with is then a
+//! function of `u` alone and cancels round the boundary. A face between
+//! ellipses starts it on the plane of the trim that runs farthest round
+//! ([`Reading::base`]): from the apex, or from the lowest corner of a band
+//! that leans, columns far longer than a thin band is wide would leave its
+//! moments to what their rounding does not cancel. Where they still reach
+//! too far ([`MOST_COLUMNS`]) the face keeps the sampled path.
+//!
 //! Each point of a curved trim is read on the cone at its own longitude: its angular
 //! rate is `dP/dt · t̂(u) / ρ` with `ρ` its own distance from the axis, and
 //! its `v` the cone's projection. A point further than [`NURBS_ON_SURFACE`]
@@ -60,6 +69,10 @@ use crate::CheckError;
 /// quadrature point may come before the face keeps the sampled path: near
 /// the apex the angular rate is singular and the edge rule loses accuracy.
 const APEX_CLEARANCE: f64 = 1e-6;
+
+/// The most the columns of an elliptic face may cover between them, against
+/// the face's own area.
+const MOST_COLUMNS: f64 = 64.0;
 
 /// The face's contribution and vector area by Green's theorem, with the
 /// certificate of its curved edges.
@@ -114,11 +127,12 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
         cone,
         reference: rule.reference,
         axis_clearance: APEX_CLEARANCE * length_scale,
-        base: 0.0,
+        base: None,
     };
-    if !fitted && let Some(base) = reading.base(topo, &wires)? {
-        reading.base = base;
+    if !fitted {
+        reading.base = reading.base(topo, &wires)?;
     }
+    let mut columns = 0.0;
 
     for wire_id in wires {
         for oriented in topo.wire(wire_id)?.edges() {
@@ -141,10 +155,12 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
             if !is_curved(span.curve) {
                 let intervals: Vec<_> = pieces(lo, hi, EDGE_PIECES).collect();
                 let mut measure = EdgeMeasure::default();
-                if !reading.edge::<AREA_ONLY>(&span, direction, &intervals, &mut acc, &mut measure)
-                {
+                let Some(more) =
+                    reading.edge::<AREA_ONLY>(&span, direction, &intervals, &mut acc, &mut measure)
+                else {
                     return Ok(None);
-                }
+                };
+                columns += more;
                 continue;
             }
             // As on the cylinder: span by span, then every span halved, and
@@ -162,21 +178,25 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
             let (mut coarse, mut fine) = (Accumulator::default(), Accumulator::default());
             let (mut coarse_measure, mut fine_measure) =
                 (EdgeMeasure::default(), EdgeMeasure::default());
-            if !reading.edge::<AREA_ONLY>(
-                &span,
-                direction,
-                &coarse_pieces,
-                &mut coarse,
-                &mut coarse_measure,
-            ) || !reading.edge::<AREA_ONLY>(
-                &span,
-                direction,
-                &fine_pieces,
-                &mut fine,
-                &mut fine_measure,
-            ) {
+            let (Some(_), Some(more)) = (
+                reading.edge::<AREA_ONLY>(
+                    &span,
+                    direction,
+                    &coarse_pieces,
+                    &mut coarse,
+                    &mut coarse_measure,
+                ),
+                reading.edge::<AREA_ONLY>(
+                    &span,
+                    direction,
+                    &fine_pieces,
+                    &mut fine,
+                    &mut fine_measure,
+                ),
+            ) else {
                 return Ok(None);
-            }
+            };
+            columns += more;
             if !readings_agree(&coarse, &fine, length_scale) {
                 return Ok(None);
             }
@@ -187,6 +207,11 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
             );
             acc.absorb(&fine);
         }
+    }
+    // Columns that reach far past a thin face take most of their digits from
+    // each other, the higher moments' first.
+    if !fitted && columns > MOST_COLUMNS * acc.area {
+        return Ok(None);
     }
     Ok(finish(acc, sign, &fitted_edges))
 }
@@ -202,14 +227,40 @@ struct Reading<'a> {
     cone: &'a ConicalSurface,
     reference: Point3,
     axis_clearance: f64,
-    /// The `v` every column starts at, `F(u, v) = ∫_base^v f(u, s) ds`.
-    base: f64,
+    /// The section every column starts on, `F(u, v) = ∫_base^v f(u, s) ds`; the
+    /// apex where there is none.
+    base: Option<Base>,
+}
+
+/// The section of the cone by the plane of one of its trims.
+struct Base {
+    normal: Vec3,
+    /// How far the plane lies from the apex along `normal`.
+    away: f64,
+}
+
+impl Base {
+    /// The plane of a circle or an ellipse, seen from `apex`.
+    fn of(curve: &EdgeCurve, apex: Point3) -> Option<Self> {
+        let (normal, centre) = match curve {
+            EdgeCurve::Circle(c) => (c.normal(), c.center()),
+            EdgeCurve::Ellipse(e) => (e.normal(), e.center()),
+            EdgeCurve::Line
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => return None,
+        };
+        let away = normal.dot(centre - apex);
+        Some(Self { normal, away })
+    }
 }
 
 /// A boundary point as the cone reads it.
 struct Foot {
     u: f64,
     v: f64,
+    /// How far above the base it lies.
+    column: f64,
     /// How far reading it at its own height moves it.
     off: f64,
     du_dt: f64,
@@ -218,16 +269,18 @@ struct Foot {
 }
 
 impl Reading<'_> {
-    /// The least `v` of the boundary, where columns may start there instead of
-    /// at the apex: on a face that neither closes round the axis nor comes to
-    /// the apex the line they start on changes nothing but the rounding. Two
-    /// rims that all but meet are each far larger than what lies between them.
+    /// Where columns may start on a section of the cone instead of at the apex:
+    /// on a face that neither closes round the axis nor comes to the apex the
+    /// line they start on changes nothing but the rounding. Two rims that all
+    /// but meet are each far larger than what lies between them, so the columns
+    /// start on the plane of the trim that runs farthest round the axis: over a
+    /// thin band they are then no longer than the band is wide.
     fn base(
         &self,
         topo: &Topology,
         wires: &[remus_topology::wire::WireId],
-    ) -> Result<Option<f64>, CheckError> {
-        let (mut least, mut turn) = (f64::INFINITY, 0.0);
+    ) -> Result<Option<Base>, CheckError> {
+        let (mut base, mut widest, mut turn) = (None, 0.0, 0.0);
         for &wire in wires {
             for oriented in topo.wire(wire)?.edges() {
                 let edge = topo.edge(oriented.edge())?;
@@ -247,20 +300,25 @@ impl Reading<'_> {
                     start: start.point(),
                     end: end.point(),
                 };
-                let way = if oriented.is_forward() { 1.0 } else { -1.0 };
+                let mut run = 0.0;
                 for (p0, p1) in pieces(from, to, EDGE_PIECES) {
                     let half = (p1 - p0) / 2.0;
                     for gp in gauss_legendre_points(EDGE_ORDER) {
                         let Some(foot) = self.foot(&span, half.mul_add(gp.x, p0 + half)) else {
                             return Ok(None);
                         };
-                        least = least.min(foot.v);
-                        turn += way * gp.w * half * foot.du_dt;
+                        run += gp.w * half * foot.du_dt;
                     }
+                }
+                turn += if oriented.is_forward() { run } else { -run };
+                if run.abs() > widest
+                    && let Some(plane) = Base::of(edge.curve(), self.cone.apex())
+                {
+                    (base, widest) = (Some(plane), run.abs());
                 }
             }
         }
-        Ok((turn.abs() < 1.0 && least.is_finite()).then_some(least))
+        Ok(base.filter(|_| turn.abs() < 1.0))
     }
 
     /// The point of `span` at `t`, seen from the apex. A line or a conic is laid
@@ -313,6 +371,20 @@ impl Reading<'_> {
         if off > (NURBS_ON_SURFACE * rho).max(NURBS_ON_SURFACE_ABS) {
             return None;
         }
+        let column = match &self.base {
+            // The base lies on the point's own generator, where the plane cuts
+            // it: `n · w` for the generator's direction `w`.
+            Some(base) => {
+                let along = (offset - axis * height) * (cos_a / rho) + axis * sin_a;
+                let rate = base.normal.dot(along);
+                let start = base.away / rate;
+                if !(start > 0.0 && start.is_finite()) {
+                    return None;
+                }
+                rate.mul_add(v, -base.away) / rate
+            }
+            None => v,
+        };
         let (_, du_vec, dv_vec) = cone.point_and_partials(u, v);
         // ∂P/∂u has the chart radius `v cos a` as its length; a point at its
         // own radius ρ moves in u at that radius over ρ times the plain
@@ -326,6 +398,7 @@ impl Reading<'_> {
         Some(Foot {
             u,
             v,
+            column,
             off: off / sin_a,
             du_dt,
             speeds: (dp_dt.length(), (du_vec * du_dt + dv_vec * dv_dt).length()),
@@ -334,7 +407,8 @@ impl Reading<'_> {
 
     /// Add `−∮ F du` along `span` over `intervals` (run in `direction`), one
     /// Gauss–Legendre rule per interval, and what its points read of the edge
-    /// to `measure`. `false` where [`Self::foot`] reads none of them.
+    /// to `measure`. The area its columns cover, whichever way they count;
+    /// `None` where [`Self::foot`] reads none of them.
     fn edge<const AREA_ONLY: bool>(
         &self,
         span: &EdgeSpan<'_>,
@@ -342,28 +416,29 @@ impl Reading<'_> {
         intervals: &[(f64, f64)],
         acc: &mut Accumulator,
         measure: &mut EdgeMeasure,
-    ) -> bool {
+    ) -> Option<f64> {
         let mut scratch = DerivativeScratch::new();
         let edge_points = gauss_legendre_points(EDGE_ORDER);
         let axial_points = gauss_legendre_points(AXIAL_ORDER);
         let cone = self.cone;
+        let cos_a = cone.half_angle().cos();
+        let mut covered = 0.0;
         for &(p0, p1) in intervals {
             let half = (p1 - p0) / 2.0;
             let mid = p0 + half;
             for gp in edge_points {
-                let Some(foot) = self.foot(span, half.mul_add(gp.x, mid)) else {
-                    return false;
-                };
+                let foot = self.foot(span, half.mul_add(gp.x, mid))?;
                 measure.add(gp.w * half, foot.off, foot.speeds.0, foot.speeds.1);
                 // −∮ F du, F(u, v) = (v − b) ∫₀¹ f(u, b + (v − b) s) ds.
-                let column = foot.v - self.base;
+                let Foot { v, column, .. } = foot;
                 let line_weight = -(direction * gp.w * half) * foot.du_dt * column;
+                covered += (line_weight * (v - 0.5 * column) * cos_a).abs();
                 for sp in axial_points {
                     let s = 0.5 * (sp.x + 1.0);
                     acc.add::<_, AREA_ONLY>(
                         cone,
                         foot.u,
-                        self.base + column * s,
+                        column.mul_add(s - 1.0, v),
                         line_weight * 0.5 * sp.w,
                         self.reference,
                         &mut scratch,
@@ -371,6 +446,6 @@ impl Reading<'_> {
                 }
             }
         }
-        true
+        Some(covered)
     }
 }

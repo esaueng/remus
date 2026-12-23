@@ -587,6 +587,66 @@ fn a_thin_band_far_out_keeps_its_second_moments() {
     }
 }
 
+/// Horizontal cuts across a steep, tilted cone, far thinner than the way down
+/// to the lowest corner of the band between them.
+#[test]
+fn a_thin_band_across_a_steep_cone_keeps_its_second_moments() {
+    let (lean, above) = (0.35_f64, 8192.0);
+    let (sin, cos) = lean.sin_cos();
+    let near = Section {
+        apex: Point3::new(0.0, 0.0, 1e7),
+        axis: Vec3::new(-sin, 0.0, cos),
+        // `t̂ sin θ + â cos θ` is the vertical.
+        tilt_dir: Vec3::new(cos, 0.0, sin),
+        a: std::f64::consts::FRAC_PI_2 - 0.3,
+        theta: lean,
+        d: above,
+    };
+    let reference = Point3::new(-above * lean.tan(), 0.0, 1e7 + above);
+    let cone = near.cone();
+    for (thick, within) in [(0.015_625, 1e-4), (0.5, 1e-5), (32.0, 1e-8)] {
+        let far = Section {
+            d: near.d + thick,
+            ..near
+        };
+        let mut topo = Topology::new();
+        let ends = (1.2, 1.25);
+        let (face, _) = sector_between(&mut topo, [&near, &far], ends);
+        let (centre, major, long, short) = near.ellipse();
+        let rim = Ellipse3D::new_with_ref(centre, near.normal(), long, short, major).unwrap();
+        let [u0, u1] = [ends.0, ends.1].map(|t| {
+            let (u, _) = cone.project_point(rim.evaluate(t));
+            u
+        });
+        // `∫ z² dV = ∫ ⅓ z³ n_z dA`, a ruling at a time.
+        let from = near.apex - reference;
+        let (sin_a, cos_a) = near.a.sin_cos();
+        let mut exact = 0.0;
+        for node in gauss_legendre_points(20) {
+            let half = 0.5 * (u1 - u0);
+            let along = cone.evaluate(half.mul_add(node.x, u0 + half), 1.0) - near.apex;
+            let out = (along - near.axis * sin_a) * (sin_a / cos_a) - near.axis * cos_a;
+            let rate = near.normal().dot(along);
+            let (start, run) = (near.d / rate, thick / rate);
+            for step in gauss_legendre_points(4) {
+                let v = run.mul_add(0.5 * (step.x + 1.0), start);
+                let z = (from + along * v).z();
+                let share = node.w * half * step.w * 0.5 * run * cos_a * v;
+                exact += share * z.powi(3) * out.z() / 3.0;
+            }
+        }
+        for order in [3, 5, 8] {
+            let read = integrate_face_fixed_about(&topo, face, order, reference).unwrap();
+            let got = read.volume_second_z;
+            assert!(
+                (got / exact - 1.0).abs() < within,
+                "{thick} thick, order {order}: {got} vs {exact}, {:e} off",
+                got / exact - 1.0
+            );
+        }
+    }
+}
+
 /// An ellipse stored beside the cone is not read on it.
 #[test]
 fn an_ellipse_off_the_cone_keeps_the_sampled_reading() {
