@@ -869,6 +869,75 @@ fn a_frame_round_a_large_window_keeps_its_second_moments() {
     }
 }
 
+/// A frame a tenth wide round a window two hundred long: the columns under its
+/// rims come to over four hundred times the frame, and adding them one after
+/// another left it 3e-11 off.
+#[test]
+fn a_long_frame_loses_no_digits_to_its_columns() {
+    let apex = Point3::new(0.0, 0.0, 0.0);
+    let axis = Vec3::new(0.0, 0.0, 1.0);
+    let at = |theta: f64, d: f64| Section {
+        apex,
+        axis,
+        tilt_dir: Vec3::new(1.0, 0.0, 0.0),
+        a: 0.5,
+        theta,
+        d,
+    };
+    let sections = [
+        at(0.0, 100.0),
+        at(1e-5, 100.1),
+        at(0.0, 299.9),
+        at(0.0, 300.0),
+    ];
+    let inset = 0.1 / 300.0;
+    let band = Window {
+        sections: [&sections[0], &sections[3]],
+        turn: (0.2, 0.7),
+        arcs: [6, 6],
+    };
+    let window = Window {
+        sections: [&sections[1], &sections[2]],
+        turn: (0.2 + inset, 0.7 - inset),
+        arcs: [6, 6],
+    };
+    let mut topo = Topology::new();
+    let face = band.face(&mut topo, Some(&window));
+    let reference = apex + axis * 100.0;
+    // Four strips: below and above the window, and beside it.
+    let strip = |low: usize, high: usize, turn: (f64, f64)| {
+        Window {
+            sections: [&sections[low], &sections[high]],
+            turn,
+            arcs: [1, 1],
+        }
+        .terms(reference)
+    };
+    let parts = [
+        strip(0, 1, window.turn),
+        strip(2, 3, window.turn),
+        strip(0, 3, (0.2, 0.2 + inset)),
+        strip(0, 3, (0.7 - inset, 0.7)),
+    ];
+    let exact: Vec<f64> = (0..4).map(|i| parts.iter().map(|p| p[i]).sum()).collect();
+    for order in [3, 5, 8] {
+        let read = integrate_face_fixed_about(&topo, face, order, reference).unwrap();
+        let got = [
+            read.area,
+            read.volume_second_x,
+            read.volume_second_y,
+            read.volume_second_z,
+        ];
+        for (i, (got, exact)) in got.into_iter().zip(&exact).enumerate() {
+            assert!(
+                (got / exact - 1.0).abs() < 2e-12,
+                "order {order}, term {i}: {got} vs {exact}, {:e} off",
+                got / exact - 1.0
+            );
+        }
+    }
+}
+
 /// An ellipse stored beside the cone is not read on it.
 #[test]
 fn an_ellipse_off_the_cone_keeps_the_sampled_reading() {

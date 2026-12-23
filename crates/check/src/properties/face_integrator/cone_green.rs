@@ -122,11 +122,7 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
     if !(curved && reach.is_finite() && reach > 0.0) {
         return Ok(None);
     }
-    let fresh = || Accumulator {
-        moments: rule.moments,
-        ..Accumulator::default()
-    };
-    let mut acc = fresh();
+    let mut acc = Sum::default();
     let mut fitted_edges = FittedEdges::default();
     // Every term compared at its own dimension of this length: how far the
     // boundary reaches from the apex, plus how far the integration reference
@@ -192,7 +188,7 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
             // Every term, even for a volume-only rule: the edge is kept on
             // the same agreement whatever the request, so a volume-only
             // reading takes the path the full one takes, bit for bit.
-            let (mut coarse, mut fine) = (Accumulator::default(), Accumulator::default());
+            let (mut coarse, mut fine) = (Sum::default(), Sum::default());
             let (mut coarse_measure, mut fine_measure) =
                 (EdgeMeasure::default(), EdgeMeasure::default());
             let (Some(_), Some(more)) = (
@@ -214,6 +210,7 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
                 return Ok(None);
             };
             columns.add(&more);
+            let (coarse, fine) = (coarse.total(), fine.total());
             if !readings_agree(&coarse, &fine, length_scale) {
                 return Ok(None);
             }
@@ -222,13 +219,17 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
                 (&fine, fine_measure),
                 span.end_reach(lo, hi, rule.reference),
             );
-            acc.absorb(&fine);
+            acc.add(fine);
         }
         for (k, [_, to]) in ends.iter().enumerate() {
             let [from, _] = &ends[(k + 1) % ends.len()];
             reading.bridge::<AREA_ONLY>(to, from, &mut acc);
         }
     }
+    let acc = Accumulator {
+        moments: rule.moments,
+        ..acc.total()
+    };
     // From the apex, columns that reach far past a thin face take most of their
     // digits from each other, the higher moments' first.
     if !fitted
@@ -254,6 +255,36 @@ struct Reading<'a> {
     /// The section every column starts on, `F(u, v) = ∫_base^v f(u, s) ds`; the
     /// apex where there is none.
     base: Option<Base>,
+}
+
+/// Parts of a reading added up in pairs, then pairs of pairs. A long rim's
+/// columns can come to hundreds of times the frame between it and a window, and
+/// parts added one after another would each leave a rounding of that whole.
+#[derive(Default)]
+struct Sum {
+    /// The sum of `2^k` parts at place `k`, where there is one.
+    pairs: Vec<Option<Accumulator>>,
+}
+
+impl Sum {
+    fn add(&mut self, mut part: Accumulator) {
+        for place in &mut self.pairs {
+            let Some(other) = place.take() else {
+                *place = Some(part);
+                return;
+            };
+            part.absorb(&other);
+        }
+        self.pairs.push(Some(part));
+    }
+
+    fn total(self) -> Accumulator {
+        let mut total = Accumulator::default();
+        for part in self.pairs.into_iter().flatten() {
+            total.absorb(&part);
+        }
+        total
+    }
 }
 
 /// What the columns under a boundary come to.
@@ -479,14 +510,15 @@ impl Reading<'_> {
     /// begins. Places round, and each edge's own way, so the two are a little
     /// apart; round a loop left open there, a column would count by its whole
     /// length, however far below the face it starts.
-    fn bridge<const AREA_ONLY: bool>(&self, from: &Foot, to: &Foot, acc: &mut Accumulator) {
+    fn bridge<const AREA_ONLY: bool>(&self, from: &Foot, to: &Foot, acc: &mut Sum) {
         use std::f64::consts::{PI, TAU};
         let gap = (to.u - from.u + PI).rem_euclid(TAU) - PI;
         let column = 0.5 * (from.column + to.column);
         let v = 0.5 * (from.v + to.v);
         let mut scratch = DerivativeScratch::new();
+        let mut part = Accumulator::default();
         for sp in gauss_legendre_points(AXIAL_ORDER) {
-            acc.add::<_, AREA_ONLY>(
+            part.add::<_, AREA_ONLY>(
                 self.cone,
                 0.5f64.mul_add(gap, from.u),
                 column.mul_add(0.5 * (sp.x + 1.0) - 1.0, v),
@@ -495,6 +527,7 @@ impl Reading<'_> {
                 &mut scratch,
             );
         }
+        acc.add(part);
     }
 
     /// Add `−∮ F du` along `span` over `intervals` (run in `direction`), one
@@ -505,7 +538,7 @@ impl Reading<'_> {
         span: &EdgeSpan<'_>,
         direction: f64,
         intervals: &[(f64, f64)],
-        acc: &mut Accumulator,
+        acc: &mut Sum,
         measure: &mut EdgeMeasure,
     ) -> Option<Columns> {
         let mut scratch = DerivativeScratch::new();
@@ -517,6 +550,7 @@ impl Reading<'_> {
         for &(p0, p1) in intervals {
             let half = (p1 - p0) / 2.0;
             let mid = p0 + half;
+            let mut part = Accumulator::default();
             for gp in edge_points {
                 let foot = self.foot(span, half.mul_add(gp.x, mid))?;
                 measure.add(gp.w * half, foot.off, foot.speeds.0, foot.speeds.1);
@@ -529,7 +563,7 @@ impl Reading<'_> {
                 });
                 for sp in axial_points {
                     let s = 0.5 * (sp.x + 1.0);
-                    acc.add::<_, AREA_ONLY>(
+                    part.add::<_, AREA_ONLY>(
                         cone,
                         foot.u,
                         column.mul_add(s - 1.0, v),
@@ -539,6 +573,7 @@ impl Reading<'_> {
                     );
                 }
             }
+            acc.add(part);
         }
         Some(columns)
     }
