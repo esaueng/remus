@@ -1542,9 +1542,6 @@ fn solid_is_caps_and_full_turn_bands(
 /// round a bend read 5.7e-4 low). The certified reading still has to pass
 /// every guard of [`qualified_face_integral_volume`]; a declined one keeps
 /// the mesh.
-///
-/// A cone's window may run up to its apex. The section there is a point, so
-/// three edges are left: the rim and two rulings, or one ruling used twice.
 fn solid_is_swept_windows(topo: &Topology, solid: SolidId) -> Result<bool, crate::OperationsError> {
     const MAX_FACES: usize = 512;
     let faces = remus_topology::explorer::solid_faces(topo, solid)?;
@@ -1561,11 +1558,9 @@ fn solid_is_swept_windows(topo: &Topology, solid: SolidId) -> Result<bool, crate
             | FaceSurface::Cone(_)
             | FaceSurface::Torus(_)
             | FaceSurface::Nurbs(_) => {
-                let edges = topo.wire(face.outer_wire())?.edges();
-                let window = edges.len() == 4
-                    || matches!(face.surface(), FaceSurface::Cone(cone)
-                        if edges.len() == 3 && ends_at(topo, edges, cone.apex()));
-                if !window || !face.inner_wires().is_empty() {
+                if !face.inner_wires().is_empty()
+                    || topo.wire(face.outer_wire())?.edges().len() != 4
+                {
                     return Ok(false);
                 }
                 curved = true;
@@ -1573,18 +1568,6 @@ fn solid_is_swept_windows(topo: &Topology, solid: SolidId) -> Result<bool, crate
         }
     }
     Ok(curved)
-}
-
-/// Whether an edge of a wire ends within the linear tolerance of `p`.
-fn ends_at(topo: &Topology, edges: &[remus_topology::wire::OrientedEdge], p: Point3) -> bool {
-    let tolerance = remus_math::tolerance::Tolerance::new().linear;
-    let mut ends = edges.iter().filter_map(|oe| topo.edge(oe.edge()).ok());
-    ends.any(|edge| {
-        [edge.start(), edge.end()].into_iter().any(|end| {
-            topo.vertex(end)
-                .is_ok_and(|end| (end.point() - p).length() <= tolerance)
-        })
-    })
 }
 
 /// Distance from `p` to `surface` (infinite when it cannot be measured);

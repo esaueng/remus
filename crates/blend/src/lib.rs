@@ -42,6 +42,8 @@ pub(crate) mod stripe;
 pub(crate) mod trimmer;
 pub(crate) mod walker;
 
+pub use body_edit::carry_unchanged_uses;
+
 #[cfg(feature = "bench-internals")]
 #[doc(hidden)]
 pub use walker::benchmark_plane_pair_walk;

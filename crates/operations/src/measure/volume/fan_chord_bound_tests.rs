@@ -3,8 +3,8 @@
 //!
 //! The fan reads a planar face the exact reader declines as its sampled
 //! boundary's polygon, whatever the Gauss order, so the order comparison
-//! gave such a face no disagreement. Here the decline comes from the on-axis
-//! point edge an older partial revolve held, widened into a `1e-8·s` loop: too
+//! gave such a face no disagreement. Here the decline comes from the
+//! partial revolve's on-axis point edge widened into a `1e-8·s` loop: too
 //! wide to be read as a point chord, its own moments rounding noise off the
 //! origin. Every sector cap then falls to the fan and loses its arc's chord
 //! slivers (32 chords per edge).
@@ -42,10 +42,7 @@ fn sector(topo: &mut Topology, s: f64, axis: Point3, angle: f64) -> SolidId {
             d: -e2.dot(axis - Point3::new(0.0, 0.0, 0.0)),
         },
     ));
-    let solid = crate::revolve::revolve(topo, face, axis, d, angle).unwrap();
-    let step = angle / (angle / std::f64::consts::FRAC_PI_2).ceil();
-    super::point_edge_cap_tests::put_back_point_arcs(topo, solid, axis, d, step);
-    solid
+    crate::revolve::revolve(topo, face, axis, d, angle).unwrap()
 }
 
 /// Move the middle control point of every point-sized NURBS edge (the

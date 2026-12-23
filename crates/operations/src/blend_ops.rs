@@ -22,6 +22,7 @@ use crate::fillet::RollingBallMode;
 pub(crate) mod preview_checks;
 mod refusal_location;
 pub(crate) mod ridge_continuation;
+mod rim_clearance;
 mod runout_clearance;
 
 pub use refusal_location::{RefusalSite, locate_blend_refusal};
@@ -553,6 +554,13 @@ impl<'a> BlendBaseline<'a> {
 /// every attempt because it overflows the scoped mesh memo — and that mesh
 /// and its winding sums were 90% of such a fillet's time.
 ///
+/// A probe that comes out on the far side of a plate thinner than itself
+/// reads a post's foot as a corner. So the edge's own two faces are asked as
+/// well, by their outward normals and the sides of the edge they lie on. That
+/// reading depends on nothing behind them, but it does on the winding of the
+/// input's wires, which need not be right. Where the two differ, the closest
+/// probe that can tell decides.
+///
 /// An edge the exact probe cannot classify (an error from a trim it cannot
 /// sample) is retried on the robust mesh classifier, built at most once, so
 /// every edge that was classified before still is.
@@ -578,48 +586,57 @@ fn blended_edge_convexities(
         EdgeConcavity::Tangent => Some(None),
         EdgeConcavity::Unknown => None,
     };
+    // The answer of a probe sequence for an edge its faces read as `faces`.
+    let settle =
+        |faces: Option<bool>,
+         verdict_at: &mut dyn FnMut(f64) -> Result<EdgeConcavity, crate::OperationsError>|
+         -> Result<Option<bool>, crate::OperationsError> {
+            let mut closest = None;
+            for probe in probes {
+                match decide(verdict_at(probe)?) {
+                    Some(Some(convex)) => {
+                        closest = Some(convex);
+                        if faces.is_none_or(|faces| faces == convex) {
+                            break;
+                        }
+                    }
+                    Some(None) if closest.is_none() => return Ok(None),
+                    Some(None) => break,
+                    None => {}
+                }
+            }
+            Ok(closest)
+        };
     let mut exact = crate::query::ConcavityProbe::new(topo, input_solid);
     let mut robust: Option<crate::classify::RobustClassifier<'_>> = None;
     edges
         .iter()
         .filter_map(|&edge| {
-            let exact_answer = match *adjacency.faces_for_edge(edge) {
-                [face_a, face_b] if face_a != face_b => {
-                    let mut answer = Ok(None);
-                    for probe in probes {
-                        match exact.concavity(edge, face_a, face_b, probe) {
-                            Ok(verdict) => {
-                                if let Some(decided) = decide(verdict) {
-                                    answer = Ok(decided);
-                                    break;
-                                }
-                            }
-                            Err(error) => {
-                                answer = Err(error);
-                                break;
-                            }
-                        }
-                    }
-                    answer
-                }
-                // Non-manifold or a self-seam: Unknown on either classifier.
-                _ => Ok(None),
+            // Non-manifold or a self-seam: Unknown on either classifier.
+            let [face_a, face_b] = *adjacency.faces_for_edge(edge) else {
+                return None;
             };
-            if let Ok(answer) = exact_answer {
+            if face_a == face_b {
+                return None;
+            }
+            let faces = remus_blend::query::edge_material_frames_at(topo, edge, face_a, face_b)
+                .ok()
+                .flatten()
+                .and_then(|frames| frames.concave())
+                .map(|concave| !concave);
+            if let Ok(answer) = settle(faces, &mut |probe| {
+                exact.concavity(edge, face_a, face_b, probe)
+            }) {
                 return answer;
             }
             let classifier = robust.get_or_insert_with(|| {
                 crate::classify::RobustClassifier::new(topo, input_solid, 0.01, 1.0e-7)
             });
-            for probe in probes {
-                let verdict =
-                    crate::query::edge_concavity_with(topo, adjacency, edge, probe, classifier)
-                        .ok()?;
-                if let Some(answer) = decide(verdict) {
-                    return answer;
-                }
-            }
-            None
+            settle(faces, &mut |probe| {
+                crate::query::edge_concavity_with(topo, adjacency, edge, probe, classifier)
+            })
+            .ok()
+            .flatten()
         })
         .collect()
 }
@@ -846,7 +863,8 @@ fn validate_complete_blend(
     }
     let mut baseline = BlendBaseline::new(topo, input_solid);
     validate_blend_solid_against_input(&mut baseline, operation, result.solid)?;
-    validate_blend_volume(&mut baseline, operation, result.solid, edges, size)
+    validate_blend_volume(&mut baseline, operation, result.solid, edges, size)?;
+    rim_clearance::refuse_rim_band_crossings(topo, operation, result)
 }
 
 /// The baseline-regression half of [`validate_complete_blend`], for engines
@@ -2655,9 +2673,40 @@ pub fn fillet_cascade(
                 // cavity-free analytic family is attempted only after their final
                 // refusal, outside the outer-shell proxy used by cavity carrying.
                 crate::fillet::arc_torus::inner_tangent_tab_fillet(topo, solid, edges, radius)
+                    .or_else(|_| section_round_attempt(topo, solid, edges, radius))
                     .or(Err(refusal))
             })
         })
+    })
+}
+
+/// The section round ([`crate::fillet::section_round`]) under the guards
+/// every engine's result passes.
+fn section_round_attempt(
+    topo: &mut Topology,
+    solid: SolidId,
+    edges: &[EdgeId],
+    radius: f64,
+) -> Result<BlendResult, OperationsError> {
+    // A cancelled or spent run gets no further attempt.
+    remus_blend::governor::checkpoint()?;
+    let edges = dedup_seed_edges(edges);
+    transactional(topo, |topo| {
+        let result = crate::fillet::section_round::section_round(topo, solid, &edges, radius)
+            .ok_or_else(|| OperationsError::Unsupported {
+                operation: "fillet",
+                reason: "no constant section holds the round".into(),
+            })?;
+        reject_open_shell(topo, result.solid)?;
+        validate_complete_blend(
+            topo,
+            "fillet",
+            solid,
+            &result,
+            &edges,
+            BlendSize::Fillet { radius },
+        )?;
+        Ok(result)
     })
 }
 
