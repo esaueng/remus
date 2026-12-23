@@ -18,6 +18,8 @@ use crate::face::{Face, FaceId, FaceSurface};
 use crate::vertex::Vertex;
 use crate::wire::{OrientedEdge, Wire, WireId};
 
+mod projected_area;
+
 mod winding {
     //! Qualified winding of planar NURBS boundaries.
     //!
@@ -268,6 +270,11 @@ mod winding {
                 forward: forward == (range.0 < range.1),
                 pieces,
             })
+        }
+
+        /// The poles of every span the edge traces, and of nothing beyond.
+        pub(super) fn poles(&self) -> impl Iterator<Item = Point3> + '_ {
+            self.pieces.iter().flat_map(|piece| &piece.points).copied()
         }
 
         pub(super) fn points(&self) -> Vec<Point3> {
@@ -835,9 +842,33 @@ pub fn wire_plane(topo: &Topology, wire_id: WireId) -> Result<(Vec3, f64), crate
     verified_plane(&sampled)?.ok_or(crate::TopologyError::NotPlanar)
 }
 
+/// Whether a closed wire runs clockwise as seen against `axis`, that is,
+/// whether the area it encloses is negative when projected along `axis`.
+///
+/// Every edge is read over the span it traces, never at samples or vertices
+/// alone, and its knots may have any multiplicity. Unlike for [`wire_plane`],
+/// the wire need not lie in a plane.
+///
+/// # Errors
+///
+/// Returns an error if the wire has no edges, if `axis` has no direction, or
+/// if the sign of the projected area cannot be proven with a bounded amount of
+/// work, as for a loop that encloses no area seen that way.
+pub fn wire_is_clockwise(
+    topo: &Topology,
+    wire_id: WireId,
+    axis: Vec3,
+) -> Result<bool, crate::TopologyError> {
+    let axis = axis.normalize().map_err(|_| projected_area::undecided())?;
+    projected_area::is_clockwise(topo, wire_id, axis)
+}
+
 /// Sample points and tolerance gathered from a wire for planarity testing.
 struct WireSamples {
     points: Vec<Point3>,
+    /// The same with the poles of the traced spans in place of all poles, when
+    /// the wire traces only a part of some spline. Empty otherwise.
+    traced: Vec<Point3>,
     /// Boundary points in wire-traversal order, used to orient the plane
     /// normal consistently with the wire winding (right-hand rule). Unlike
     /// `points`, these are strictly ordered along the loop so Newell's method
@@ -858,13 +889,16 @@ struct WireSamples {
 }
 
 /// A spline lies in a plane iff all its control points do, so the poles are
-/// the exact planarity witnesses; a conic is intrinsically planar and four
+/// the exact planarity witnesses (those of its traced spans, where an edge
+/// ends before its carrier does); a conic is intrinsically planar and four
 /// well-spaced points pin its inclusion; a line needs only its endpoints.
 fn sample_wire_for_planarity(
     topo: &Topology,
     edges: &[OrientedEdge],
 ) -> Result<WireSamples, crate::TopologyError> {
     let mut points = Vec::with_capacity(edges.len() * 4);
+    let mut traced = Vec::new();
+    let mut partial = false;
     let mut ordered = Vec::with_capacity(edges.len() * 4);
     let mut tol = Tolerance::new().linear;
     let mut conic_plane = None;
@@ -903,6 +937,7 @@ fn sample_wire_for_planarity(
         };
 
         let ordered_before = ordered.len();
+        let points_before = points.len();
         match edge.curve() {
             EdgeCurve::Line => {
                 points.push(start_pt);
@@ -969,20 +1004,27 @@ fn sample_wire_for_planarity(
                 // The poles witness planarity; the winding needs points on the
                 // curve itself, since a chord cannot say which way it bulges.
                 points.extend_from_slice(nc.control_points());
+                let domain = traced_domain()?;
+                let (lo, hi) = nc.domain();
+                partial |= domain.0.min(domain.1) > lo || domain.0.max(domain.1) < hi;
                 match winding::NurbsRun::new(
                     nc,
-                    traced_domain()?,
+                    domain,
                     oe.is_forward(),
                     ordered.len(),
                     &mut remaining_winding_pieces,
                 ) {
                     Ok(run) => {
                         ordered.extend(run.points());
+                        traced.extend(run.poles());
                         nurbs_winding.push(run);
                     }
                     Err(_) => winding_failed = true,
                 }
             }
+        }
+        if !matches!(edge.curve(), EdgeCurve::NurbsCurve(_)) {
+            traced.extend_from_slice(&points[points_before..]);
         }
         if !matches!(edge.curve(), EdgeCurve::Line | EdgeCurve::NurbsCurve(_)) {
             match winding::analytic_correction(
@@ -1000,8 +1042,12 @@ fn sample_wire_for_planarity(
         }
     }
 
+    if !partial || winding_failed {
+        traced.clear();
+    }
     Ok(WireSamples {
         points,
+        traced,
         ordered,
         nurbs_winding,
         analytic_area_correction,
@@ -1066,22 +1112,39 @@ fn plane_from(point: Point3, normal: Vec3) -> (Vec3, f64) {
 /// Obtain a candidate plane (conic-derived or scatter-fit) and verify that
 /// every sample lies within tolerance of it. Returns `None` when no plane
 /// can be formed or verification fails.
+///
+/// A trimmed spline may leave the plane beyond its trim. Its traced spans are
+/// asked only when the whole poles do not lie in one plane.
 fn verified_plane(samples: &WireSamples) -> Result<Option<(Vec3, f64)>, crate::TopologyError> {
-    let Some((mut normal, mut d)) = samples
-        .conic_plane
-        .or_else(|| fit_plane(&samples.points, samples.tol_sq))
-    else {
-        return Ok(None);
-    };
+    if let Some(plane) = plane_through(samples, &samples.points) {
+        return oriented_plane(samples, plane).map(Some);
+    }
+    Ok(plane_through(samples, &samples.traced)
+        .and_then(|plane| oriented_plane(samples, plane).ok()))
+}
 
+/// The plane all `points` lie in within tolerance.
+fn plane_through(samples: &WireSamples, points: &[Point3]) -> Option<(Vec3, f64)> {
+    if points.is_empty() {
+        return None;
+    }
+    let (normal, d) = samples
+        .conic_plane
+        .or_else(|| fit_plane(points, samples.tol_sq))?;
     let origin = Point3::new(0.0, 0.0, 0.0);
-    for p in &samples.points {
+    for p in points {
         let dist = normal.dot(*p - origin) - d;
         if dist * dist > samples.tol_sq {
-            return Ok(None);
+            return None;
         }
     }
+    Some((normal, d))
+}
 
+fn oriented_plane(
+    samples: &WireSamples,
+    (mut normal, mut d): (Vec3, f64),
+) -> Result<(Vec3, f64), crate::TopologyError> {
     // Orient the normal consistently with the wire winding (right-hand rule).
     // `fit_plane` and a conic's intrinsic plane both yield a normal whose sign
     // is independent of traversal order; downstream consumers (e.g. extrude)
@@ -1105,7 +1168,7 @@ fn verified_plane(samples: &WireSamples) -> Result<Option<(Vec3, f64)>, crate::T
         normal = -normal;
         d = -d;
     }
-    Ok(Some((normal, d)))
+    Ok((normal, d))
 }
 
 /// Newell's-method normal for an ordered loop of boundary points. The result

@@ -29,7 +29,6 @@
 2 crates/operations/src/compound_ops.rs
 1 crates/operations/src/defeature.rs
 1 crates/operations/src/draft.rs
-1 crates/operations/src/extrude.rs
 1 crates/operations/src/feature_recognition.rs
 1 crates/operations/src/fillet/mod.rs
 1 crates/operations/src/fillet/rolling_ball.rs
