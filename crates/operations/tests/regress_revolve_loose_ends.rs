@@ -16,6 +16,11 @@
 //! for an edge that states 1e-3, and a full turn was refused for the corner
 //! its wire began with, as every other was held to a plane through that one.
 //!
+//! Held to a plane half way between the farthest points instead, a loose hole
+//! moved both caps 2e-6 off an outline that states 1e-7, and the corner the
+//! wire began with still decided whether the caps were flat. An arc let past
+//! the side it meets within what their corner states crossed it outside that.
+//!
 //! Oracle: `θ/2 ∮ ρ² dz` on the sides as drawn, corner to corner, by fine
 //! chords, and the distance of every edge of the body from the faces it
 //! bounds, on their own equations.
@@ -24,6 +29,7 @@
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
+use remus_math::compact_sort::CompactSort;
 use remus_math::curves::{Circle3D, Ellipse3D};
 use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::nurbs::surface::NurbsSurface;
@@ -34,8 +40,8 @@ use remus_operations::revolve::{AxisCorners, RevolveOptions, revolve_with_option
 use remus_operations::validate::validate_solid;
 use remus_topology::Topology;
 use remus_topology::edge::{Edge, EdgeCurve};
-use remus_topology::explorer::edge_to_face_map;
-use remus_topology::face::{Face, FaceSurface};
+use remus_topology::explorer::{edge_to_face_map, solid_faces};
+use remus_topology::face::{Face, FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 use remus_topology::vertex::Vertex;
 use remus_topology::wire::{OrientedEdge, Wire};
@@ -45,11 +51,13 @@ const BOTH: [f64; 2] = [FRAC_PI_2, TAU];
 /// An edge's curve and its trim.
 type Side = (EdgeCurve, Option<(f64, f64)>);
 
-/// A profile whose second and third sides may be curves, the others straight.
+/// A profile whose sides after the first may be curves.
 struct Profile {
     corners: Vec<Point3>,
     right: Side,
     top: Side,
+    /// The fourth side.
+    last: Side,
     corner_tolerance: f64,
     edge_tolerance: Option<f64>,
     on_spline: bool,
@@ -85,6 +93,25 @@ fn reversed((curve, trim): &Side) -> Side {
     }
 }
 
+/// The plane `y = 0`, as itself or as a spline.
+fn carrier(on_spline: bool) -> FaceSurface {
+    if on_spline {
+        let poles = vec![
+            vec![at(-200.0, -200.0), at(-200.0, 200.0)],
+            vec![at(200.0, -200.0), at(200.0, 200.0)],
+        ];
+        let knots = vec![0.0, 0.0, 1.0, 1.0];
+        let weights = vec![vec![1.0; 2]; 2];
+        let spline = NurbsSurface::new(1, 1, knots.clone(), knots, poles, weights);
+        FaceSurface::Nurbs(spline.unwrap())
+    } else {
+        FaceSurface::Plane {
+            normal: Vec3::new(0.0, -1.0, 0.0),
+            d: 0.0,
+        }
+    }
+}
+
 impl Profile {
     fn turned(&self, sweep: f64) -> (Topology, Result<SolidId, OperationsError>) {
         let mut topo = Topology::new();
@@ -99,6 +126,7 @@ impl Profile {
             let mut side = match i {
                 1 => self.right.clone(),
                 2 => self.top.clone(),
+                3 => self.last.clone(),
                 _ => STRAIGHT,
             };
             let backward = self.backward >> i & 1 == 1;
@@ -117,23 +145,7 @@ impl Profile {
         }
         uses.rotate_left(self.first);
         let wire = topo.add_wire(Wire::new(uses, true).unwrap());
-        let surface = if self.on_spline {
-            let at = |x: f64, z: f64| Point3::new(x, 0.0, z);
-            let poles = vec![
-                vec![at(-200.0, -200.0), at(-200.0, 200.0)],
-                vec![at(200.0, -200.0), at(200.0, 200.0)],
-            ];
-            let knots = vec![0.0, 0.0, 1.0, 1.0];
-            FaceSurface::Nurbs(
-                NurbsSurface::new(1, 1, knots.clone(), knots, poles, vec![vec![1.0; 2]; 2])
-                    .unwrap(),
-            )
-        } else {
-            FaceSurface::Plane {
-                normal: Vec3::new(0.0, -1.0, 0.0),
-                d: 0.0,
-            }
-        };
+        let surface = carrier(self.on_spline);
         let face = topo.add_face(Face::new(wire, vec![], surface));
         let origin = Point3::new(0.0, 0.0, 0.0);
         let axis = Vec3::new(0.0, 0.0, 1.0);
@@ -152,6 +164,7 @@ impl Profile {
             let side = match i {
                 1 => &self.right,
                 2 => &self.top,
+                3 => &self.last,
                 _ => continue,
             };
             if let Some((low, high)) = side.1 {
@@ -329,6 +342,7 @@ fn an_arc_that_ends_beside_the_axis_lies_on_its_faces() {
                 corners: vec![at(0.0, 0.0), at(6.0, 0.0), at(6.0, 5.0), at(0.0, corner)],
                 right: STRAIGHT,
                 top: (EdgeCurve::Circle(circle.clone()), Some((0.0, end))),
+                last: STRAIGHT,
                 corner_tolerance: 1e-3,
                 edge_tolerance,
                 on_spline: false,
@@ -359,6 +373,7 @@ fn a_corner_beside_the_plane_keeps_the_axis_in_it() {
                     corners: vec![on(0.0, first, 0.0), at(6.0, 0.0), at(6.0, 5.0), to],
                     right: STRAIGHT,
                     top: bezier(vec![at(6.0, 5.0), at(5.0, 10.0), at(3.0, 10.0), to]),
+                    last: STRAIGHT,
                     corner_tolerance: 1e-7,
                     edge_tolerance: None,
                     on_spline,
@@ -402,6 +417,7 @@ fn an_arc_closed_at_the_axis_is_the_drawn_arc_elsewhere() {
                 corners: vec![at(0.0, 0.0), at(far.x(), 0.0), far, pole],
                 right: STRAIGHT,
                 top: (EdgeCurve::Circle(circle.clone()), Some(trim)),
+                last: STRAIGHT,
                 corner_tolerance: 1e-3,
                 edge_tolerance: Some(1e-7),
                 on_spline: false,
@@ -463,6 +479,7 @@ fn a_side_stored_backward_keeps_the_caps_on_their_boundary() {
                     corners,
                     right: STRAIGHT,
                     top: STRAIGHT,
+                    last: STRAIGHT,
                     corner_tolerance: 1e-7,
                     edge_tolerance: Some(1e-7),
                     on_spline: true,
@@ -504,6 +521,7 @@ fn a_rim_is_as_near_both_arcs_beside_it_as_it_states() {
                 corners: corners.clone(),
                 right: (ring(at(-2.0, 0.0), under), Some((-ends(under), 0.0))),
                 top: (ring(at(-2.0, 0.0), over), Some((0.0, ends(over)))),
+                last: STRAIGHT,
                 corner_tolerance: 1e-3,
                 edge_tolerance: Some(1e-3),
                 on_spline: arrangement % 2 == 1,
@@ -523,11 +541,12 @@ fn a_rim_is_as_near_both_arcs_beside_it_as_it_states() {
     }
 }
 
-/// Arcs that end on the axis and run 7e-4 past the straight spline they meet at
-/// a corner that states 1e-3: the two meet there, and do not cross. One that
-/// ends farther from the corner than it states is refused, on either side.
+/// Arcs that end on the axis and beside a corner that states 1e-3, where they
+/// meet a straight spline: one that stops short of it is joined to it, one
+/// that runs past crosses it and is refused, and so is one that ends farther
+/// from the corner than it states.
 #[test]
-fn an_arc_that_ends_past_its_neighbour_meets_it() {
+fn an_arc_that_ends_past_its_neighbour_is_refused() {
     let circle = Circle3D::with_axes(
         at(-2.0, 0.0),
         Vec3::new(0.0, -1.0, 0.0),
@@ -542,7 +561,7 @@ fn an_arc_that_ends_past_its_neighbour_meets_it() {
     let corner = circle.evaluate(far) + inward * (5e-4 / 8.0);
     let pole = at(0.0, 60.0_f64.sqrt());
     for (past, meets) in [
-        (7e-4, true),
+        (7e-4, false),
         (-7e-4, true),
         (2e-4, true),
         (2e-3, false),
@@ -550,7 +569,7 @@ fn an_arc_that_ends_past_its_neighbour_meets_it() {
         (0.05, false),
         (0.6, false),
     ] {
-        for arrangement in 0..32_u32 {
+        for arrangement in (0..32_u32).step_by(if meets { 7 } else { 1 }) {
             let profile = Profile {
                 corners: vec![at(0.0, 0.0), at(9.0, 3.0), corner, pole],
                 right: bezier(vec![at(9.0, 3.0), corner]),
@@ -558,6 +577,7 @@ fn an_arc_that_ends_past_its_neighbour_meets_it() {
                     EdgeCurve::Circle(circle.clone()),
                     Some((far - past / 8.0, 0.25_f64.acos() - 1e-5)),
                 ),
+                last: STRAIGHT,
                 corner_tolerance: 1e-3,
                 edge_tolerance: Some(1e-3),
                 on_spline: arrangement % 2 == 1,
@@ -573,6 +593,367 @@ fn an_arc_that_ends_past_its_neighbour_meets_it() {
             } else {
                 assert!(profile.turned(sweep).1.is_err(), "{label}");
             }
+        }
+    }
+}
+
+/// An arc of radius 4 that runs past a straight spline 0.025 from the corner
+/// they share, which states 0.02125. They cross there, wherever along the
+/// spline that is, halving points of its parameter among them.
+#[test]
+fn a_crossing_beside_a_shared_corner_is_refused() {
+    let (u, v) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+    let circle = Circle3D::with_axes(at(2.0, 0.0), u.cross(v), 4.0, u, v).unwrap();
+    let on = |t: f64| circle.evaluate(t);
+    let corner = on(0.0) + (on(0.0125) - on(0.0)) * 0.5;
+    let crossing = on(0.0125);
+    assert!((crossing - corner).length() > 0.0249);
+    let mut shares: Vec<f64> = (0..=20)
+        .map(|i| 0.0005_f64.mul_add(i.into(), 0.495))
+        .collect();
+    shares.extend([0.25, 0.75, 0.375, 0.625, 0.6875, 0.3, 0.7]);
+    for share in shares {
+        // The spline runs to the corner and crosses the arc at this share.
+        let far = corner + (crossing - corner) * (1.0 / (1.0 - share));
+        for arrangement in 0..12_u32 {
+            let profile = Profile {
+                corners: vec![on(0.01625), far, corner],
+                right: bezier(vec![far, corner]),
+                top: (
+                    EdgeCurve::Circle(circle.clone()),
+                    Some((0.007_125, 0.01625)),
+                ),
+                last: STRAIGHT,
+                corner_tolerance: 0.02125,
+                edge_tolerance: None,
+                on_spline: arrangement % 2 == 1,
+                axis_corners: AxisCorners::PerRing,
+                backward: arrangement * 5 % 8,
+                unwound: arrangement > 5,
+                first: arrangement as usize % 3,
+            };
+            for sweep in BOTH {
+                let refused = profile.turned(sweep).1;
+                assert!(
+                    matches!(&refused, Err(OperationsError::InvalidInput { reason })
+                        if reason.contains("crossing")),
+                    "{share} along, {arrangement}, turned {sweep:.2}: {refused:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A straight spline out of a half circle through any point of it, the middle
+/// where the circle is cut into quarters among them, crosses it.
+#[test]
+fn a_crossing_where_an_arc_is_cut_is_refused() {
+    let (u, v) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+    let circle = Circle3D::with_axes(at(6.0, 0.0), u.cross(v), 3.0, u, v).unwrap();
+    for share in [0.5, 0.25, 0.375, 0.3, 0.47, 0.6] {
+        for rise in [6.0, 7.5, 11.0] {
+            // Past the disc, so that the next side runs clear of it.
+            let through = circle.evaluate(PI * share);
+            let far = at(9.5, through.z() + rise);
+            let within = through + (through - far) * 0.1;
+            for arrangement in 0..16_u32 {
+                let profile = Profile {
+                    corners: vec![at(3.0, 0.0), within, far, at(9.0, 0.0)],
+                    right: bezier(vec![within, far]),
+                    top: STRAIGHT,
+                    last: (EdgeCurve::Circle(circle.clone()), Some((0.0, PI))),
+                    corner_tolerance: 1e-7,
+                    edge_tolerance: None,
+                    on_spline: arrangement % 2 == 1,
+                    axis_corners: AxisCorners::PerRing,
+                    backward: arrangement,
+                    unwound: arrangement > 7,
+                    first: arrangement as usize % 4,
+                };
+                let refused = profile.turned(BOTH[arrangement as usize % 2]).1;
+                assert!(
+                    matches!(&refused, Err(OperationsError::InvalidInput { reason })
+                        if reason.contains("crossing")),
+                    "{share} round, {rise} up, {arrangement}: {refused:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Splines of several spans that wander between two straight sides: refused
+/// where they cross themselves as drawn, within a span or over a knot, and
+/// built where they do not.
+#[test]
+fn a_spline_is_refused_where_it_crosses_itself() {
+    const CHORDS: usize = 300;
+    let mut state = 1_u64;
+    let mut random = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as f64 / (1_u64 << 31) as f64
+    };
+    let turn = |a: Point3, b: Point3, c: Point3| (b - a).cross(c - a).y() > 0.0;
+    let (mut crossed, mut clear) = (0, 0);
+    for seed in 0..240_u32 {
+        let degree = 2 + seed as usize % 2;
+        let count = degree + 2 + seed as usize % 5;
+        let mut poles = vec![at(9.0, 0.0)];
+        for i in 1..count - 1 {
+            // Upward on the whole, so that about half of them cross.
+            let up = 8.0 * i as f64 / (count - 1) as f64;
+            let z = 5.0_f64.mul_add(random() - 0.5, up + 1.0);
+            poles.push(at(10.0_f64.mul_add(random(), 4.0), z.clamp(0.5, 9.5)));
+        }
+        poles.push(at(9.0, 10.0));
+        let spans = count - degree;
+        let mut knots = vec![0.0; degree];
+        knots.extend((0..=spans).map(|i| i as f64 / spans as f64));
+        knots.extend(vec![1.0; degree]);
+        let curve = NurbsCurve::new(degree, knots, poles, vec![1.0; count]).unwrap();
+        let drawn: Vec<_> = (0..=CHORDS)
+            .map(|i| curve.evaluate(i as f64 / CHORDS as f64))
+            .collect();
+        let crosses = drawn.windows(2).enumerate().any(|(i, a)| {
+            drawn[i + 1..].windows(2).skip(1).any(|b| {
+                turn(a[0], a[1], b[0]) != turn(a[0], a[1], b[1])
+                    && turn(b[0], b[1], a[0]) != turn(b[0], b[1], a[1])
+            })
+        });
+        let profile = Profile {
+            corners: vec![at(3.0, 0.0), at(9.0, 0.0), at(9.0, 10.0), at(3.0, 10.0)],
+            right: (EdgeCurve::NurbsCurve(curve), None),
+            top: STRAIGHT,
+            last: STRAIGHT,
+            corner_tolerance: 1e-7,
+            edge_tolerance: None,
+            on_spline: seed % 3 == 1,
+            axis_corners: AxisCorners::PerRing,
+            backward: seed & 15,
+            unwound: seed % 7 > 3,
+            first: seed as usize % 4,
+        };
+        let built = profile.turned(BOTH[seed as usize / 4 % 2]).1;
+        if crosses {
+            crossed += 1;
+            assert!(
+                matches!(&built, Err(OperationsError::InvalidInput { reason })
+                    if reason.contains("crossing")),
+                "{seed} crosses itself: {built:?}"
+            );
+        } else {
+            clear += 1;
+            assert!(built.is_ok(), "{seed} is clear of itself: {built:?}");
+        }
+    }
+    assert!(crossed > 40 && clear > 40, "{crossed} {clear}");
+}
+
+/// A loop of straight sides: its corners, and what each side states.
+type Loop = Vec<(Point3, Option<f64>)>;
+
+/// A body turned from straight-sided loops, the first the outline, each begun
+/// at its corner `first`.
+struct Turned {
+    topo: Topology,
+    body: SolidId,
+}
+
+fn turned_loops(
+    loops: &[Loop],
+    sweep: f64,
+    first: usize,
+    backward: bool,
+    on_spline: bool,
+) -> Result<Turned, OperationsError> {
+    let mut topo = Topology::new();
+    let mut wires = Vec::new();
+    for sides in loops {
+        let corner = |&(p, _): &(Point3, Option<f64>)| Vertex::new(p, 1e-3);
+        let corners: Vec<_> = sides.iter().map(|c| topo.add_vertex(corner(c))).collect();
+        let mut uses = Vec::new();
+        for (i, &(_, stated)) in sides.iter().enumerate() {
+            let (from, to) = (corners[i], corners[(i + 1) % corners.len()]);
+            let (from, to) = if backward { (to, from) } else { (from, to) };
+            let edge = Edge::with_tolerance(from, to, EdgeCurve::Line, stated);
+            uses.push(OrientedEdge::new(topo.add_edge(edge), !backward));
+        }
+        uses.rotate_left(first % corners.len());
+        wires.push(topo.add_wire(Wire::new(uses, true).unwrap()));
+    }
+    let face = topo.add_face(Face::new(wires[0], wires[1..].to_vec(), carrier(on_spline)));
+    let (origin, axis) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+    let options = RevolveOptions::new().with_axis_corners(AxisCorners::Shared);
+    let body = revolve_with_options(&mut topo, face, origin, axis, sweep, options)?;
+    Ok(Turned { topo, body })
+}
+
+impl Turned {
+    /// The caps: the faces no turned rim bounds.
+    fn caps(&self) -> Vec<FaceId> {
+        let faces = solid_faces(&self.topo, self.body).unwrap();
+        let straight = |use_: &OrientedEdge| {
+            let edge = self.topo.edge(use_.edge()).unwrap();
+            matches!(edge.curve(), EdgeCurve::Line)
+        };
+        let is_cap = |face: &FaceId| {
+            let wire = self.topo.face(*face).unwrap().outer_wire();
+            self.topo.wire(wire).unwrap().edges().iter().all(straight)
+        };
+        faces.into_iter().filter(is_cap).collect()
+    }
+
+    /// The kinds of the caps' carriers.
+    fn kinds(&self) -> String {
+        let kind = |&face: &FaceId| self.topo.face(face).unwrap().surface().type_tag();
+        let mut kinds: Vec<_> = self.caps().iter().map(kind).collect();
+        kinds.compact_sort_unstable();
+        kinds.join(" ")
+    }
+
+    /// The middle of every edge and the point of each flat cap nearest to the
+    /// origin: what tells two bodies built alike apart.
+    fn places(&self) -> Vec<Point3> {
+        let mut places = Vec::new();
+        for index in edge_to_face_map(&self.topo, self.body).unwrap().into_keys() {
+            let edge = self.topo.edge_id_from_index(index).unwrap();
+            let edge = self.topo.edge(edge).unwrap();
+            let ends = [edge.start(), edge.end()].map(|v| self.topo.vertex(v).unwrap().point());
+            let (a, b) = edge.strict_domain().unwrap();
+            let middle = f64::midpoint(a, b);
+            let curve = edge.curve();
+            places.push(curve.evaluate_with_endpoints(middle, ends[0], ends[1]));
+        }
+        for cap in self.caps() {
+            if let FaceSurface::Plane { normal, d } = self.topo.face(cap).unwrap().surface() {
+                places.push(Point3::new(0.0, 0.0, 0.0) + *normal * *d);
+            }
+        }
+        places
+    }
+
+    /// Holds every edge on a cap to the cap within what the edge states, or
+    /// 1e-7, and gives how far the worst that states no more than that is off.
+    fn holds_caps(&self, label: &str) -> f64 {
+        let topo = &self.topo;
+        let caps = self.caps();
+        let mut tight = 0.0_f64;
+        for (index, faces) in edge_to_face_map(topo, self.body).unwrap() {
+            let edge = topo.edge(topo.edge_id_from_index(index).unwrap()).unwrap();
+            let stated = edge.tolerance().unwrap_or(1e-7);
+            for face in faces {
+                let surface = topo.face(face).unwrap().surface();
+                if !caps.contains(&face) {
+                    continue;
+                }
+                for v in [edge.start(), edge.end()] {
+                    let far = off(surface, topo.vertex(v).unwrap().point());
+                    assert!(far <= stated + 1e-12, "{label}: {far:e} off, {stated:e}");
+                    if stated <= 1e-7 {
+                        tight = tight.max(far);
+                    }
+                }
+            }
+        }
+        tight
+    }
+}
+
+/// How far any of `others` is from the nearest of `places`, one for one.
+fn apart(places: &[Point3], others: &[Point3]) -> f64 {
+    assert_eq!(places.len(), others.len());
+    let nearest = |&p: &Point3| {
+        let gaps = places.iter().map(|&q| (p - q).length());
+        gaps.fold(f64::INFINITY, f64::min)
+    };
+    others.iter().map(nearest).fold(0.0, f64::max)
+}
+
+/// `θ ∬ ρ dA`, holes taken out, of loops of straight sides.
+fn loops_volume(loops: &[Loop], sweep: f64) -> f64 {
+    let moment = |sides: &Loop| {
+        let ends = sides.iter().zip(sides.iter().cycle().skip(1));
+        let sum: f64 = ends
+            .map(|((p, _), (q, _))| (p.x() * q.z() - q.x() * p.z()) * (p.x() + q.x()) / 6.0)
+            .sum();
+        sum.abs()
+    };
+    let holes: f64 = loops[1..].iter().map(moment).sum();
+    (moment(&loops[0]) - holes) * sweep
+}
+
+/// A 20 x 5 rectangle whose edges state 1e-7 with a 4 x 3 hole 4e-6 off its
+/// plane that states 4e-5: the caps stay on the rectangle.
+#[test]
+fn a_loose_hole_does_not_move_the_caps() {
+    let on = |y: f64, stated: Option<f64>, corners: [[f64; 2]; 4]| -> Loop {
+        let corner = |[x, z]: [f64; 2]| (Point3::new(x, y, z), stated);
+        corners.into_iter().map(corner).collect()
+    };
+    for stated in [Some(1e-7), None] {
+        for lift in [4e-6, -4e-6, 3.9e-5] {
+            let outline = on(0.0, stated, [[1., 0.], [21., 0.], [21., 5.], [1., 5.]]);
+            let hole = on(lift, Some(4e-5), [[8., 1.], [8., 4.], [12., 4.], [12., 1.]]);
+            let loops = [outline, hole];
+            // Pappus: 100 about 11 from the axis less 12 about 10.
+            let volume = FRAC_PI_2 * 980.0;
+            assert!((loops_volume(&loops, FRAC_PI_2) - volume).abs() < 1e-9);
+            for start in 0..8 {
+                let label = format!("{stated:?}, hole {lift:e} off, start {start}");
+                let made = turned_loops(&loops, FRAC_PI_2, start % 4, start > 3, false);
+                let made = made.unwrap_or_else(|e| panic!("{label}: {e}"));
+                let report = validate_solid(&made.topo, made.body).unwrap();
+                assert!(report.is_valid(), "{label}: {:?}", report.issues);
+                let mass = mass_properties(&made.topo, made.body).unwrap().mass;
+                assert!((mass / volume - 1.0).abs() < 1e-9, "{label}: {mass}");
+                assert_eq!(made.kinds(), "plane plane", "{label}");
+                let tight = made.holds_caps(&label);
+                assert!(tight < 1e-13, "{label}: outline {tight:e} off its caps");
+            }
+        }
+    }
+    // One that states less than it is off leaves no plane for a flat cap.
+    let outline = on(0.0, None, [[1., 0.], [21., 0.], [21., 5.], [1., 5.]]);
+    let hole = on(4e-6, Some(3e-6), [[8., 1.], [8., 4.], [12., 4.], [12., 1.]]);
+    let loops = [outline, hole];
+    for start in 0..8 {
+        assert!(turned_loops(&loops, FRAC_PI_2, start % 4, start > 3, false).is_err());
+    }
+}
+
+/// A quadrilateral with one corner 3e-5 off the plane of the others and edges
+/// that state 1e-7 has caps that hold its edges, from whichever corner its
+/// wire begins: no plane does. Edges that state enough have flat ones.
+#[test]
+fn no_corner_decides_whether_caps_are_flat() {
+    let corners = [(1., 0., 0.), (21., 0., 0.), (11., 3e-5, 5.), (1., 0., 5.)];
+    for (stated, flat) in [
+        (None, false),
+        (Some(1e-7), false),
+        (Some(1.4e-5), false),
+        (Some(1.6e-5), true),
+        (Some(1e-3), true),
+    ] {
+        let corner = |(x, y, z)| (Point3::new(x, y, z), stated);
+        let loops = [corners.into_iter().map(corner).collect::<Loop>()];
+        let volume = loops_volume(&loops, FRAC_PI_2);
+        let mut places = Vec::new();
+        for start in 0..8 {
+            let label = format!("{stated:?}, start {start}");
+            let made = turned_loops(&loops, FRAC_PI_2, start % 4, start > 3, false);
+            let made = made.unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert!(validate_solid(&made.topo, made.body).unwrap().is_valid());
+            let kinds = if flat { "plane plane" } else { "nurbs nurbs" };
+            assert_eq!(made.kinds(), kinds, "{label}");
+            made.holds_caps(&label);
+            // A flat cap's edges are half of 3e-5 off it, over an area of 75.
+            let mass = mass_properties(&made.topo, made.body).unwrap().mass;
+            assert!((mass / volume - 1.0).abs() < 1e-5, "{label}: {mass}");
+            places.push(made.places());
+        }
+        for others in &places {
+            assert!(apart(&places[0], others) < 1e-12, "{places:?}");
         }
     }
 }
@@ -601,6 +982,7 @@ fn no_corner_decides_the_plane_alone() {
                 corners: corners.clone(),
                 right: STRAIGHT,
                 top: (EdgeCurve::Ellipse(oval.clone()), Some((0.0, PI))),
+                last: STRAIGHT,
                 corner_tolerance: 1e-7,
                 edge_tolerance: Some(1e-7),
                 on_spline,
@@ -614,6 +996,67 @@ fn no_corner_decides_the_plane_alone() {
             holds(&label, &profile, &[sweep], 1e-7);
         }
     }
+}
+
+/// A hole in an outline no plane holds, which turned all the way needs none,
+/// is taken out whichever way its wire runs; it was added where it ran the
+/// way the outline does.
+#[test]
+fn a_hole_in_no_plane_is_taken_out_either_way() {
+    let corner = |(x, y, z)| (Point3::new(x, y, z), None);
+    let outline = [(1., 0., 0.), (7., 0., 0.), (6., 1e-5, 5.), (1., 0., 6.)];
+    let hole = [(3., 0., 2.), (5., 0., 2.), (4., 0., 3.)];
+    for unwound in [false, true] {
+        for hole_unwound in [false, true] {
+            let mut loops: [Loop; 2] = [
+                outline.into_iter().map(corner).collect(),
+                hole.into_iter().map(corner).collect(),
+            ];
+            for (sides, turn) in loops.iter_mut().zip([unwound, hole_unwound]) {
+                if turn {
+                    sides.reverse();
+                }
+            }
+            let volume = loops_volume(&loops, TAU);
+            for start in 0..4 {
+                let label = format!("{unwound} {hole_unwound} from {start}");
+                let made = turned_loops(&loops, TAU, start, false, true);
+                let made = made.unwrap_or_else(|e| panic!("{label}: {e}"));
+                assert!(validate_solid(&made.topo, made.body).unwrap().is_valid());
+                let mass = mass_properties(&made.topo, made.body).unwrap().mass;
+                assert!((mass / volume - 1.0).abs() < 1e-5, "{label}: {mass}");
+            }
+        }
+    }
+}
+
+/// An outline with a corner 9e-8 off the axis to one side of its plane, which
+/// stays where it is while the end cap turns: every edge is within what it
+/// states of both caps, or the caps are not flat.
+#[test]
+fn a_corner_beside_the_axis_is_held_to_both_caps() {
+    let mut built = 0;
+    for stated in [Some(1e-8), Some(5e-8), None, Some(1e-6)] {
+        for low in [0.0, 9e-8, -9e-8] {
+            for far in [0.0, 9e-8, -9e-8, 1.8e-7] {
+                for sweep in [FRAC_PI_2, PI, 4.5] {
+                    let corners = [(0., low, 0.), (7., far, 0.), (6., far, 5.), (0., low, 6.)];
+                    let corner = |(x, y, z)| (Point3::new(x, y, z), stated);
+                    let loops = [corners.into_iter().map(corner).collect::<Loop>()];
+                    let label = format!("{stated:?}, {low:e} to {far:e}, turned {sweep:.1}");
+                    let Ok(made) = turned_loops(&loops, sweep, 0, false, false) else {
+                        continue;
+                    };
+                    built += 1;
+                    made.holds_caps(&label);
+                    let mass = mass_properties(&made.topo, made.body).unwrap().mass;
+                    let volume = loops_volume(&loops, sweep);
+                    assert!((mass / volume - 1.0).abs() < 1e-6, "{label}: {mass}");
+                }
+            }
+        }
+    }
+    assert!(built > 80, "{built} built");
 }
 
 /// `SplitMix64`.
@@ -709,6 +1152,7 @@ fn sides_that_end_anywhere_within_their_corners_lie_on_their_faces() {
             corners: corners.to_vec(),
             right: STRAIGHT,
             top,
+            last: STRAIGHT,
             corner_tolerance: tolerance,
             edge_tolerance: draws.pick(&[None, Some(1e-7), Some(tolerance)]),
             on_spline: draws.pick(&[false, true]),
@@ -736,4 +1180,71 @@ fn sides_that_end_anywhere_within_their_corners_lie_on_their_faces() {
         holds(&label, &profile, &[sweep], 1e-7 + tolerance);
     }
     assert!(domes >= 3, "{domes} domes built");
+}
+
+/// Outlines with a hole, each wire at a level of its own, each corner off it
+/// and each edge stating something of its own. From every corner, and with
+/// every edge stored either way, the answer is one: the same refusal, or caps
+/// of the same kind that hold each edge within what it states, and the volume.
+#[test]
+fn every_start_gives_the_same_caps() {
+    let mut draws = Draws(4096);
+    let (mut flat, mut curved, mut refused) = (0, 0, 0);
+    for case in 0..36 {
+        let tight = case % 2 == 0;
+        let mut wire = |corners: &[[f64; 2]], tight: bool| -> Loop {
+            let lift = if tight { 0.0 } else { draws.hair(1e-8, 3e-5) };
+            let stray = if tight { 0.0 } else { draws.hair(1e-8, 3e-5) };
+            let states = if tight {
+                [None, Some(1e-7), None, Some(1e-7)]
+            } else {
+                [None, Some(1e-5), Some(1e-4), Some(1e-3)]
+            };
+            corners
+                .iter()
+                .map(|&[x, z]| {
+                    let y = stray.mul_add(draws.pick(&[0.0, 1.0, -1.0]), lift);
+                    (Point3::new(x, y, z), draws.pick(&states))
+                })
+                .collect()
+        };
+        let mut loops = vec![wire(&[[1., 0.], [21., 0.], [16., 5.], [2., 6.]], tight)];
+        if case % 3 == 1 {
+            loops.push(wire(&[[8., 1.], [9., 4.], [12., 3.]], false));
+        }
+        let volume = loops_volume(&loops, FRAC_PI_2);
+        let mut answers = Vec::new();
+        for start in 0..8 {
+            let label = format!("case {case}, start {start}");
+            match turned_loops(&loops, FRAC_PI_2, start % 4, start > 3, false) {
+                Ok(made) => {
+                    assert!(
+                        validate_solid(&made.topo, made.body).unwrap().is_valid(),
+                        "{label}"
+                    );
+                    made.holds_caps(&label);
+                    if start == case % 8 {
+                        let mass = mass_properties(&made.topo, made.body).unwrap().mass;
+                        assert!((mass / volume - 1.0).abs() < 1e-4, "{label}: {mass}");
+                    }
+                    answers.push((made.kinds(), made.places()));
+                }
+                Err(e) => answers.push((e.to_string(), Vec::new())),
+            }
+        }
+        let (first, places) = &answers[0];
+        for (answer, others) in &answers {
+            assert_eq!(answer, first, "case {case}");
+            assert!(apart(places, others) < 1e-12, "case {case}: {answers:?}");
+        }
+        match first.as_str() {
+            "plane plane" => flat += 1,
+            "nurbs nurbs" => curved += 1,
+            _ => refused += 1,
+        }
+    }
+    assert!(
+        flat > 2 && curved > 2 && refused > 2,
+        "{flat} {curved} {refused}"
+    );
 }

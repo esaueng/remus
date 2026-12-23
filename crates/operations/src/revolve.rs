@@ -29,53 +29,12 @@ mod polar;
 /// Minimum radial distance threshold for non-degenerate arcs.
 const MIN_RADIAL_LEN: f64 = 1e-12;
 
-/// A partial-revolve profile boundary is treated as planar when its deviation
-/// from the best-fit plane is below this fraction of the boundary's size.
-const PLANARITY_REL_TOL: f64 = 1e-6;
 /// Linear classification threshold for analytic revolution bands, in mm.
 const ANALYTIC_BAND_TOL_MM: f64 = 1e-9;
 /// Dimensionless dot-product threshold for axis-in-plane checks.
 const AXIS_IN_PLANE_DOT_TOL: f64 = 1e-9;
 /// Scale-relative threshold for rejecting zero-area profile polygons.
 const DEGENERATE_PROFILE_AREA_REL_TOL: f64 = 1e-9;
-
-/// Reject cap wires whose trimmed curve geometry leaves the proposed plane.
-///
-/// Checking vertices alone is insufficient: a spline or conic can have both
-/// endpoints on a plane while bowing away from it. Sampling every trimmed edge
-/// also covers inner wires, which become holes in both partial-revolve caps.
-fn validate_cap_wires_planar(
-    topo: &Topology,
-    wire_ids: impl IntoIterator<Item = remus_topology::wire::WireId>,
-    plane_point: Point3,
-    normal: Vec3,
-    tolerance: f64,
-) -> Result<(), crate::OperationsError> {
-    const CURVE_INTERVALS: usize = 32;
-
-    for wire_id in wire_ids {
-        for oriented in topo.wire(wire_id)?.edges() {
-            let edge = topo.edge(oriented.edge())?;
-            let start = topo.vertex(edge.start())?.point();
-            let end = topo.vertex(edge.end())?.point();
-            let (t0, t1) =
-                crate::authoritative_edge_domain(edge, "revolve cap-planarity validation")?;
-            for index in 0..=CURVE_INTERVALS {
-                #[allow(clippy::cast_precision_loss)]
-                let fraction = index as f64 / CURVE_INTERVALS as f64;
-                let point =
-                    edge.curve()
-                        .evaluate_with_endpoints(t0 + (t1 - t0) * fraction, start, end);
-                if (point - plane_point).dot(normal).abs() > tolerance {
-                    return Err(crate::OperationsError::InvalidInput {
-                        reason: "partial revolve cap boundary is not planar".into(),
-                    });
-                }
-            }
-        }
-    }
-    Ok(())
-}
 
 /// Rotate a point around an axis (origin + unit direction) by angle θ.
 ///
@@ -3172,56 +3131,32 @@ fn revolve_impl(
         }
     };
 
-    // Whether the end caps can be exact planes. Decided from the boundary
-    // itself: the stored surface may be non-planar while the boundary ring is
-    // planar (a sphere patch on a planar ring).
-    // They then lie half way between the farthest corners and edges on either
-    // side of the profile's plane, so that no corner decides where.
-    let scale = wire_positions
-        .iter()
-        .map(|p| (*p - wire_positions[0]).length())
-        .fold(0.0, f64::max);
-    let (caps_planar, cap_point) = if is_full {
-        (true, wire_positions[0])
+    // The end caps are flat only where one plane holds every edge of every
+    // wire within what the edge states, whatever surface carries the profile
+    // (a sphere patch on a planar ring has flat ends).
+    let flat_cap = if is_full {
+        None
     } else {
-        let middle = meridian::middle(topo, &wire_ids, input_normal, axis_origin, axis)?;
-        // Of the corners from one another: a wire of one edge has one.
-        let (low, high) = wire_positions
-            .iter()
-            .map(|p| (*p - wire_positions[0]).dot(input_normal))
-            .fold((0.0_f64, 0.0_f64), |(a, b), d| (a.min(d), b.max(d)));
-        ((high - low) / 2.0 <= PLANARITY_REL_TOL * scale, middle)
+        meridian::flat_cap(topo, &wire_ids, input_normal, (axis_origin, axis), angle)?
     };
-
-    if !is_full {
-        if caps_planar {
-            let cap_tolerance = (PLANARITY_REL_TOL * scale).max(tol.linear);
-            validate_cap_wires_planar(
-                topo,
-                std::iter::once(input_wire_id).chain(inner_wire_ids.iter().copied()),
-                cap_point,
-                input_normal,
-                cap_tolerance,
-            )?;
-        } else {
-            if !inner_wire_ids.is_empty() {
+    if !is_full && flat_cap.is_none() {
+        if !inner_wire_ids.is_empty() {
+            return Err(crate::OperationsError::InvalidInput {
+                reason: "partial revolve of a non-planar profile boundary with holes \
+                         is not supported"
+                    .into(),
+            });
+        }
+        for oe in topo.wire(input_wire_id)?.edges() {
+            if !matches!(
+                topo.edge(oe.edge())?.curve(),
+                remus_topology::edge::EdgeCurve::Line
+            ) {
                 return Err(crate::OperationsError::InvalidInput {
-                    reason: "partial revolve of a non-planar profile boundary with holes \
-                             is not supported"
+                    reason: "partial revolve of a non-planar profile boundary with \
+                             curved edges is not supported"
                         .into(),
                 });
-            }
-            for oe in topo.wire(input_wire_id)?.edges() {
-                if !matches!(
-                    topo.edge(oe.edge())?.curve(),
-                    remus_topology::edge::EdgeCurve::Line
-                ) {
-                    return Err(crate::OperationsError::InvalidInput {
-                        reason: "partial revolve of a non-planar profile boundary with \
-                                 curved edges is not supported"
-                            .into(),
-                    });
-                }
             }
         }
     }
@@ -3261,7 +3196,7 @@ fn revolve_impl(
     let collapse_axis = (has_curve
         && holds_sphere_meridian(topo, face, axis_origin, axis_direction)?)
         || (shares
-            && caps_planar
+            && (is_full || flat_cap.is_some())
             && meets_axis_on_one_side(topo, face, &samples, input_normal, axis_origin, axis)?);
     let (num_segs, seg_angle) = arc_segmentation(angle);
     let num_boundaries = if is_full { num_segs } else { num_segs + 1 };
@@ -3274,21 +3209,19 @@ fn revolve_impl(
 
         // A hole must run opposite the normalized outer loop, regardless of
         // its supplied winding. Its wall then uses the same traversal rule.
-        let flip_traversal = if (has_curve || planar) && wire_id != input_wire_id {
-            if planar {
-                meridian::signed_area(topo, &original_oriented, input_normal)?
-                    .turns_ccw()
-                    .ok_or_else(|| meridian::refusal("a hole whose winding is unresolved"))?
-            } else {
-                let points = profile_winding_samples(topo, &original_oriented)?;
-                // The outer loop was normalized to clockwise in the radial
-                // chart. A full turn has no cap normal, and a complete circle
-                // on a spline plane may have only one stored vertex.
-                !profile_chart_is_ccw(topo, &original_oriented, &points, axis_origin, axis)?
-                    .ok_or_else(|| meridian::refusal("unresolved meridian hole winding"))?
-            }
-        } else {
+        let flip_traversal = if wire_id == input_wire_id {
             flip_traversal
+        } else if planar {
+            meridian::signed_area(topo, &original_oriented, input_normal)?
+                .turns_ccw()
+                .ok_or_else(|| meridian::refusal("a hole whose winding is unresolved"))?
+        } else {
+            let points = profile_winding_samples(topo, &original_oriented)?;
+            // The outer loop was normalized to clockwise in the radial
+            // chart. A full turn has no cap normal, and a complete circle
+            // on a spline plane may have only one stored vertex.
+            !profile_chart_is_ccw(topo, &original_oriented, &points, axis_origin, axis)?
+                .ok_or_else(|| meridian::refusal("unresolved meridian hole winding"))?
         };
 
         // A whole meridian has a single sweep seam used in both directions.
@@ -3575,6 +3508,14 @@ fn revolve_impl(
                 } else {
                     edges.push(topo.add_edge(Edge::new(start, end, EdgeCurve::Line)));
                 }
+                // A turned edge lies on its cap no closer than the edge itself.
+                let stated = topo.edge(oe.edge())?.tolerance();
+                if let Some(&turned) = edges.last() {
+                    let turned = topo.edge_mut(turned)?;
+                    if stated > turned.tolerance() {
+                        turned.set_tolerance(stated)?;
+                    }
+                }
             }
             ring_edges.push(edges);
         }
@@ -3628,10 +3569,10 @@ fn revolve_impl(
         }
 
         let bottom_normal = -input_normal;
-        let fid = if caps_planar {
+        let fid = if let Some(point) = flat_cap {
             let wire = Wire::new(reversed_edges, true).map_err(crate::OperationsError::Topology)?;
             let wid = topo.add_wire(wire);
-            let bottom_d = dot_normal_point(bottom_normal, cap_point);
+            let bottom_d = dot_normal_point(bottom_normal, point);
             topo.add_face(Face::new(
                 wid,
                 bottom_inner_wires,
@@ -3809,9 +3750,9 @@ fn revolve_impl(
         }
 
         let rotated_normal = rotate_vec(input_normal, axis, angle);
-        let top_pos = rotate_point(cap_point, axis_origin, axis, angle);
 
-        let fid = if caps_planar {
+        let fid = if let Some(point) = flat_cap {
+            let top_pos = rotate_point(point, axis_origin, axis, angle);
             let top_d = dot_normal_point(rotated_normal, top_pos);
             topo.add_face(Face::new(
                 top_wire_id,
