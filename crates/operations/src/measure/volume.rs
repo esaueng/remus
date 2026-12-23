@@ -12,7 +12,7 @@ use remus_topology::solid::SolidId;
 
 use crate::tessellate;
 
-use super::helpers::{collect_solid_vertex_points, compute_angular_range};
+use super::helpers::{collect_solid_vertex_points, compute_angular_range, turn_between};
 
 mod long_prism;
 mod perforated_plate;
@@ -1801,19 +1801,82 @@ fn quadric_face_has_nurbs_trim(topo: &Topology, fid: FaceId) -> bool {
             wire.edges().iter().any(|oe| {
                 topo.edge(oe.edge()).is_ok_and(|edge| {
                     matches!(edge.curve(), EdgeCurve::NurbsCurve(_))
-                        && !nurbs_edge_is_iso_v_parallel(topo, edge, surface)
+                        && !edge_is_iso_v_parallel(topo, edge, surface)
                 })
             })
         })
     })
 }
 
-/// Whether a NURBS edge on a quadric wall runs along one iso-`v` parallel
+/// Whether a cylinder or cone wall without holes, which the closed forms
+/// cannot integrate round its boundary, is not the rectangle
+/// `[u_min, u_max] x [v_min, v_max]` they would fall back to.
+///
+/// [`quadric_face_has_nurbs_trim`] and [`quadric_wall_is_notched_band`] each send a
+/// kind of trimmed wall elsewhere, and one conic or one stepped rim alone is
+/// integrated in closed form. A partial revolve's rims are NURBS arcs, which
+/// the closed forms decline; cut across at an angle, such a wall was read as
+/// its whole rectangle, up to 24 % heavy (#2916).
+///
+/// A rectangle's boundary is rulings and parallels at its two heights. An
+/// unresolvable edge counts as another boundary (fail closed).
+fn quadric_wall_leaves_its_rectangle(topo: &Topology, fid: FaceId, reference: Point3) -> bool {
+    let Ok(face) = topo.face(fid) else {
+        return false;
+    };
+    let surface = face.surface();
+    let closed_form = match surface {
+        FaceSurface::Cylinder(_) => line_circle_cylinder_signed_volume(topo, fid, reference),
+        FaceSurface::Cone(_) => line_circle_cone_signed_volume(topo, fid, reference),
+        FaceSurface::Plane { .. }
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_)
+        | FaceSurface::Nurbs(_) => return false,
+    };
+    if closed_form.is_some() || !face.inner_wires().is_empty() {
+        return false;
+    }
+    let Ok(wire) = topo.wire(face.outer_wire()) else {
+        return false;
+    };
+    let mut heights: Vec<f64> = Vec::new();
+    for oriented in wire.edges() {
+        let Ok(edge) = topo.edge(oriented.edge()) else {
+            return true;
+        };
+        let along_the_chart = match edge.curve() {
+            EdgeCurve::Line => true,
+            EdgeCurve::Circle(_) | EdgeCurve::NurbsCurve(_) => {
+                edge_is_iso_v_parallel(topo, edge, surface)
+            }
+            EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => false,
+        };
+        if !along_the_chart {
+            return true;
+        }
+        for vertex in [edge.start(), edge.end()] {
+            let Some((_, v)) = topo
+                .vertex(vertex)
+                .ok()
+                .and_then(|vertex| surface.project_point(vertex.point()))
+            else {
+                return true;
+            };
+            heights.push(v);
+        }
+    }
+    let lo = heights.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = heights.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let level = remus_math::tolerance::Tolerance::new().linear * 100.0;
+    heights.iter().any(|&v| (v - lo).min(hi - v) > level)
+}
+
+/// Whether an edge on a quadric wall runs along one iso-`v` parallel
 /// (a coaxial circle or arc) — the same boundary the Circle arm of the
 /// rectangle integrators accepts. Sampled along the edge, not at its
 /// endpoints, so an intersection curve that returns to its start height
 /// still reads as a trim. Unresolvable edges count as trims (fail closed).
-fn nurbs_edge_is_iso_v_parallel(
+fn edge_is_iso_v_parallel(
     topo: &Topology,
     edge: &remus_topology::edge::Edge,
     surface: &FaceSurface,
@@ -3861,9 +3924,8 @@ fn solid_volume_uncached(
     // already declines those faces (see `exact_boundary`). But that gate only
     // guards the exact path — when the direct path below is reached for
     // another reason (here: a reversed torus bore wall), the planes fall back
-    // to their OWN tessellation, whose NURBS-rim sampling walks the raw knot
-    // domain instead of the edge's trim span and drops ~1.5 mm² per face. A
-    // box bored by an oblique torus then reads ~3 % light (fuzz
+    // to their OWN tessellation, whose NURBS rims do not meet their
+    // neighbours'. A box bored by an oblique torus then read ~3 % light (fuzz
     // `modifier_ops`, 2026-09-13/16: 35.27 vs the mesh's 36.41) while the
     // closed whole-solid mesh — shared rim vertices, no per-face sampling —
     // measures it exactly. So when a NURBS face is present, prefer the closed
@@ -3921,9 +3983,16 @@ fn solid_volume_uncached(
         // wall, a NURBS face's own mesh), so the open case takes the exact
         // face integral instead — a countersunk bracket whose floor cap
         // cracked read 28.9 mm³ heavy through the rectangle.
-        if has_nurbs || has_quadric_nurbs_trim || has_non_band_sphere {
+        let reference = remus_check::properties::integration_reference(topo, solid)
+            .unwrap_or(Point3::new(0.0, 0.0, 0.0));
+        let has_trimmed_wall = remus_topology::explorer::solid_faces(topo, solid)?
+            .iter()
+            .any(|&fid| quadric_wall_leaves_its_rectangle(topo, fid, reference));
+        if has_nurbs || has_quadric_nurbs_trim || has_non_band_sphere || has_trimmed_wall {
             let why = if has_quadric_nurbs_trim {
                 "NURBS-trimmed quadric wall"
+            } else if has_trimmed_wall {
+                "quadric wall trimmed short of its rectangle"
             } else if has_nurbs {
                 "NURBS face"
             } else {
@@ -3934,10 +4003,9 @@ fn solid_volume_uncached(
             }
         }
         // Even without a NURBS face on the solid, a NURBS-TRIMMED plane falls
-        // back to its own tessellation below, which samples the raw knot
-        // domain rather than the edge trim (see above). Route those bodies to
-        // the closed mesh too — unless every face integrates in closed form,
-        // in which case no per-face mesh is built at all.
+        // back to its own tessellation below (see above). Route those bodies
+        // to the closed mesh too — unless every face integrates in closed
+        // form, in which case no per-face mesh is built at all.
         // Keep this fallback scoped to the torus-bore failure: on small
         // partial revolves the direct analytic integration is more accurate
         // than the closed mesh even when a planar cap declines this gate.
@@ -3957,9 +4025,8 @@ fn solid_volume_uncached(
                             .is_none_or(|exact| !exact.exact_boundary)
                 })
             })
-            // Open: the direct path's NURBS-rimmed planes would sample their
-            // raw knot domain (~3 % light), so the exact face integral —
-            // or a typed refusal for an unqualified torus trim — instead.
+            // Open: the exact face integral — or a typed refusal for an
+            // unqualified torus trim — instead of the direct path.
             && let Some(volume) = required_closed_mesh_volume(
                 topo,
                 solid,
@@ -4474,6 +4541,121 @@ fn line_circle_cylinder_signed_volume(
     Some(if face.is_reversed() { -volume } else { volume })
 }
 
+/// The middle of a NURBS edge: of the part of its curve the edge uses, which a
+/// boolean may have cut down to a fraction of the whole. The middle of the
+/// whole curve can lie beyond the edge, and widened a wall's angular range by
+/// what had been cut away (#2916).
+fn nurbs_edge_midpoint(
+    edge: &remus_topology::edge::Edge,
+    curve: &remus_math::nurbs::curve::NurbsCurve,
+) -> Point3 {
+    let (t0, t1) = edge.strict_domain().unwrap_or_else(|_| curve.domain());
+    curve.evaluate(f64::midpoint(t0, t1))
+}
+
+/// The angles a cylinder or cone wall runs between, read round its boundary, or
+/// `None` unless that is one loop of rulings and parallels that comes back to
+/// the angle it started from, goes round once, or passes the apex once.
+///
+/// [`compute_angular_range`] guesses the range from the widest gap between a
+/// few angles. A wall whose spans have been merged into one arc shows it three,
+/// and past two thirds of a turn the gap it leaves open is not the widest: a
+/// 270° ring read as a whole one, 22 % heavy. A rim split in 10° and 350° leaves
+/// a gap of 175°, and a whole wall read as part of one, a third light.
+fn wall_angular_run(
+    topo: &Topology,
+    wire: &remus_topology::wire::Wire,
+    surface: &FaceSurface,
+) -> Option<(f64, f64)> {
+    use std::f64::consts::{PI, TAU};
+    /// How nearly the boundary has to come back to where it started, which is
+    /// also how far a ruling may lean.
+    const CLOSED: f64 = 1e-9;
+    let (origin, axis, x_axis, y_axis) = match surface {
+        FaceSurface::Cylinder(c) => (c.origin(), c.axis(), c.x_axis(), c.y_axis()),
+        FaceSurface::Cone(c) => (c.apex(), c.axis(), c.x_axis(), c.y_axis()),
+        FaceSurface::Plane { .. }
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_)
+        | FaceSurface::Nurbs(_) => return None,
+    };
+    let across = |p: Point3| {
+        let v = p - origin;
+        v - axis * v.dot(axis)
+    };
+    let angle = |v: Vec3| v.dot(y_axis).atan2(v.dot(x_axis));
+    let linear = remus_math::tolerance::Tolerance::new().linear;
+
+    let on_axis = |vertex| Some(across(topo.vertex(vertex).ok()?.point()).length() <= linear);
+
+    // The apex has every angle, so a loop that passes it is read from there on
+    // and need not come back to the angle it left with.
+    let uses = wire.edges();
+    let mut leaves_apex = Vec::new();
+    for (at, oe) in uses.iter().enumerate() {
+        let edge = topo.edge(oe.edge()).ok()?;
+        if on_axis(oe.oriented_start(edge))? && !on_axis(oe.oriented_end(edge))? {
+            leaves_apex.push(at);
+        }
+    }
+    let (first, passes_apex) = match leaves_apex[..] {
+        [] => (0, false),
+        [at] => (at, true),
+        _ => return None,
+    };
+
+    let mut run = 0.0_f64;
+    let (mut low, mut high) = (0.0_f64, 0.0_f64);
+    for oe in uses[first..].iter().chain(&uses[..first]) {
+        let edge = topo.edge(oe.edge()).ok()?;
+        let start = topo.vertex(edge.start()).ok()?.point();
+        let end = topo.vertex(edge.end()).ok()?.point();
+        let (from, to) = (across(start), across(end));
+        let at_apex = (from.length() <= linear, to.length() <= linear);
+        let swept = match edge.curve() {
+            // A ruling to the apex, or an edge shrunk into it.
+            EdgeCurve::Line if at_apex != (false, false) => 0.0,
+            EdgeCurve::Circle(_) | EdgeCurve::NurbsCurve(_) if at_apex == (true, true) => 0.0,
+            EdgeCurve::Line => {
+                let leaned = (angle(to) - angle(from) + PI).rem_euclid(TAU) - PI;
+                if (leaned * from.length()).abs() > linear {
+                    return None;
+                }
+                leaned
+            }
+            EdgeCurve::Circle(_) | EdgeCurve::NurbsCurve(_) => {
+                if at_apex != (false, false) || !edge_is_iso_v_parallel(topo, edge, surface) {
+                    return None;
+                }
+                let vertices = (angle(from), angle(to));
+                let apart = linear / from.length();
+                turn_between(vertices, edge.strict_domain().ok()?, apart, |t| {
+                    angle(across(edge.curve().evaluate_with_endpoints(t, start, end)))
+                })?
+            }
+            EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+                return None;
+            }
+        };
+        run += if oe.is_forward() { swept } else { -swept };
+        low = low.min(run);
+        high = high.max(run);
+    }
+    let closes = passes_apex || run.abs().min((run.abs() - TAU).abs()) <= CLOSED;
+    if !closes || high - low <= CLOSED || high - low > TAU + CLOSED {
+        return None;
+    }
+    let first = uses.get(first)?;
+    let edge = topo.edge(first.edge()).ok()?;
+    let first = if passes_apex {
+        first.oriented_end(edge)
+    } else {
+        first.oriented_start(edge)
+    };
+    let (u, _) = surface.project_point(topo.vertex(first).ok()?.point())?;
+    Some((u + low, u + high))
+}
+
 fn analytic_cylinder_signed_volume(
     topo: &Topology,
     face_id: FaceId,
@@ -4532,14 +4714,13 @@ fn analytic_cylinder_signed_volume(
                 u_vals.push(u);
             }
             // A revolution-band boundary is a rational NURBS arc, not an
-            // `EdgeCurve::Circle`. Sample its domain midpoint too, or a partial
+            // `EdgeCurve::Circle`. Sample its midpoint too, or a partial
             // (sub-2π) band has only its two endpoint angles, `compute_angular_range`
             // falls back to the full 2π, and the band over-counts (gh #968).
             if !edge.is_closed()
                 && let remus_topology::edge::EdgeCurve::NurbsCurve(nc) = edge.curve()
             {
-                let (t0, t1) = nc.domain();
-                let (u, _) = cyl.project_point(nc.evaluate(f64::midpoint(t0, t1)));
+                let (u, _) = cyl.project_point(nurbs_edge_midpoint(edge, nc));
                 u_vals.push(u);
             }
         }
@@ -4552,7 +4733,8 @@ fn analytic_cylinder_signed_volume(
         return Ok(0.0);
     }
 
-    let u_range = compute_angular_range(&mut u_vals);
+    let u_range = wall_angular_run(topo, wire, face.surface())
+        .unwrap_or_else(|| compute_angular_range(&mut u_vals));
 
     let r = cyl.radius();
     let x_axis = cyl.x_axis();
@@ -4685,6 +4867,17 @@ struct PlanarFaceExact {
     exact_boundary: bool,
 }
 
+/// What [`read_planar_face`] made of a face's boundary.
+enum PlanarFaceReading {
+    /// The closed-form integral.
+    Exact(PlanarFaceExact),
+    /// The holes take up `by` more than the outer boundary encloses, so the
+    /// loops do not bound one region. `arc_length` as in [`PlanarFaceExact`].
+    HolesExceedIt { by: f64, arc_length: f64 },
+    /// Not a boundary this reads.
+    Declined,
+}
+
 /// Exact signed volume contribution of any line-and-arc-bounded PLANAR face.
 ///
 /// See [`planar_cap_signed_volume`] for the derivation; this is the unrestricted
@@ -4693,9 +4886,20 @@ fn planar_face_signed_volume(
     topo: &Topology,
     face_id: FaceId,
 ) -> Result<Option<PlanarFaceExact>, crate::OperationsError> {
+    Ok(match read_planar_face(topo, face_id)? {
+        PlanarFaceReading::Exact(exact) => Some(exact),
+        PlanarFaceReading::HolesExceedIt { .. } | PlanarFaceReading::Declined => None,
+    })
+}
+
+/// [`planar_face_signed_volume`], and why there is none.
+fn read_planar_face(
+    topo: &Topology,
+    face_id: FaceId,
+) -> Result<PlanarFaceReading, crate::OperationsError> {
     let face = topo.face(face_id)?;
     let FaceSurface::Plane { normal, d } = face.surface() else {
-        return Ok(None);
+        return Ok(PlanarFaceReading::Declined);
     };
     let normal = *normal;
     // `d` is the offset along the STORED normal (`P·n = d`); the divergence
@@ -4703,7 +4907,7 @@ fn planar_face_signed_volume(
     // that hand in an unnormalised plane.
     let n_len = normal.length();
     if n_len <= 0.0 || !n_len.is_finite() {
-        return Ok(None);
+        return Ok(PlanarFaceReading::Declined);
     }
     let d = *d / n_len;
 
@@ -4711,7 +4915,7 @@ fn planar_face_signed_volume(
     // seen from +normal yields a positive signed area.
     let frame = match remus_math::frame::Frame3::from_normal(Point3::new(0.0, 0.0, 0.0), normal) {
         Ok(f) => f,
-        Err(_) => return Ok(None),
+        Err(_) => return Ok(PlanarFaceReading::Declined),
     };
     let (ex, ey) = (frame.x, frame.y);
 
@@ -4721,7 +4925,7 @@ fn planar_face_signed_volume(
     // class), which would ADD the hole's disc. A hole is inside the outer by
     // definition, so |outer| − Σ|hole| is the geometric area either way.
     let Some(outer) = planar_wire_signed_area2(topo, face.outer_wire(), ex, ey)? else {
-        return Ok(None);
+        return Ok(PlanarFaceReading::Declined);
     };
     let mut arc_edges = outer.arc_edges;
     let mut arc_length = outer.arc_length;
@@ -4730,7 +4934,7 @@ fn planar_face_signed_volume(
     let mut holes = Vec::with_capacity(face.inner_wires().len());
     for &iw in face.inner_wires() {
         let Some(hole) = planar_wire_signed_area2(topo, iw, ex, ey)? else {
-            return Ok(None);
+            return Ok(PlanarFaceReading::Declined);
         };
         holes.push(hole);
     }
@@ -4746,7 +4950,7 @@ fn planar_face_signed_volume(
     let depths = match nesting {
         InnerLoopNesting::Nested(depths) => Some(depths),
         InnerLoopNesting::Flat | InnerLoopNesting::Invalid => None,
-        InnerLoopNesting::Undecided(_) => return Ok(None),
+        InnerLoopNesting::Undecided(_) => return Ok(PlanarFaceReading::Declined),
     };
     for (k, hole) in holes.iter().enumerate() {
         arc_edges += hole.arc_edges;
@@ -4759,7 +4963,11 @@ fn planar_face_signed_volume(
         }
     }
     if area_mag2 < 0.0 {
-        return Ok(None); // holes exceed the outer boundary — not a sane cap
+        // Not a sane cap.
+        return Ok(PlanarFaceReading::HolesExceedIt {
+            by: -area_mag2 / 2.0,
+            arc_length,
+        });
     }
 
     // `area_mag2/2` is the geometric area. The divergence-theorem contribution
@@ -4769,7 +4977,7 @@ fn planar_face_signed_volume(
     // from the outward offset, not from the wire winding.
     let area = area_mag2 / 2.0;
     let d_out = if face.is_reversed() { -d } else { d };
-    Ok(Some(PlanarFaceExact {
+    Ok(PlanarFaceReading::Exact(PlanarFaceExact {
         volume: d_out * area / 3.0,
         area,
         arc_edges,
@@ -5218,8 +5426,7 @@ fn rectangle_cone_signed_volume(
             if !edge.is_closed()
                 && let remus_topology::edge::EdgeCurve::NurbsCurve(nc) = edge.curve()
             {
-                let (t0, t1) = nc.domain();
-                let (u, v) = cone.project_point(nc.evaluate(f64::midpoint(t0, t1)));
+                let (u, v) = cone.project_point(nurbs_edge_midpoint(edge, nc));
                 if v.abs() > 1e-9 {
                     u_vals.push(u);
                 }
@@ -5233,7 +5440,8 @@ fn rectangle_cone_signed_volume(
         return Ok(0.0);
     }
 
-    let u_range = compute_angular_range(&mut u_vals);
+    let u_range = wall_angular_run(topo, wire, &FaceSurface::Cone(cone.clone()))
+        .unwrap_or_else(|| compute_angular_range(&mut u_vals));
 
     let (sin_a, cos_a) = cone.half_angle().sin_cos();
     let x_axis = cone.x_axis();
@@ -5539,8 +5747,7 @@ fn analytic_torus_signed_volume(
                         Some(circle_edge_midpoint(edge, circle, sv, ev))
                     }
                     remus_topology::edge::EdgeCurve::NurbsCurve(nc) => {
-                        let (t0, t1) = nc.domain();
-                        Some(nc.evaluate(f64::midpoint(t0, t1)))
+                        Some(nurbs_edge_midpoint(edge, nc))
                     }
                     // Only circle and swept-circle NURBS rims widen the
                     // angular range here. Straight lines and conic arcs add
@@ -6026,6 +6233,19 @@ fn planar_face_area_is_consistent(
     arc_length: f64,
     deflection: f64,
 ) -> bool {
+    planar_face_area_agrees(topo, face_id, area, arc_length, deflection, 0.0)
+}
+
+/// [`planar_face_area_is_consistent`] with `strip` more area that the mesh may
+/// lose.
+fn planar_face_area_agrees(
+    topo: &Topology,
+    face_id: FaceId,
+    area: f64,
+    arc_length: f64,
+    deflection: f64,
+    strip: f64,
+) -> bool {
     /// Multiple of the ideal chord budget allowed before the closed form is
     /// treated as describing a different region than the mesh does.
     const SLACK: f64 = 16.0;
@@ -6043,7 +6263,8 @@ fn planar_face_area_is_consistent(
     } else {
         deflection
     };
-    let budget = SLACK * (2.0 / 3.0) * arc_length * probe.max(0.0) + 1e-9 * area.abs().max(1.0);
+    let budget =
+        SLACK * (2.0 / 3.0) * arc_length * probe.max(0.0) + 1e-9 * area.abs().max(1.0) + strip;
     // A small straight-edged outline in a coordinate plane is proven to pass
     // the mesh comparison below without building the mesh (see
     // `planar_outline`); anything it cannot certify is meshed as before.
@@ -6053,6 +6274,58 @@ fn planar_face_area_is_consistent(
         return true;
     }
     face_mesh_area_agrees(topo, face_id, area, probe, budget)
+}
+
+/// Whether some planar face's own tessellation covers another area than its
+/// lines and arcs enclose (see [`planar_face_area_is_consistent`]), or has to
+/// because its holes are larger than the face.
+///
+/// A mesh joins points closer than the linear tolerance, so it may lose a strip
+/// that wide along the boundary. That is all of a sliver face, and no sign of
+/// loops that do not bound one region.
+fn has_mismeshed_flat_face(
+    topo: &Topology,
+    solid: SolidId,
+    deflection: f64,
+) -> Result<bool, crate::OperationsError> {
+    let linear = remus_math::tolerance::Tolerance::new().linear;
+    for id in remus_topology::explorer::solid_faces(topo, solid)? {
+        let reading = read_planar_face(topo, id)?;
+        if matches!(reading, PlanarFaceReading::Declined) {
+            continue;
+        }
+        let face = topo.face(id)?;
+        let mut boundary = 0.0;
+        for &wire in std::iter::once(&face.outer_wire()).chain(face.inner_wires()) {
+            for oe in topo.wire(wire)?.edges() {
+                let edge = topo.edge(oe.edge())?;
+                let (start, end) = (topo.vertex(edge.start())?, topo.vertex(edge.end())?);
+                boundary += (end.point() - start.point()).length();
+            }
+        }
+        let mismeshed = match reading {
+            PlanarFaceReading::Exact(exact) => {
+                let strip = linear * (boundary + exact.arc_length);
+                exact.exact_boundary
+                    && !planar_face_area_agrees(
+                        topo,
+                        id,
+                        exact.area,
+                        exact.arc_length,
+                        deflection,
+                        strip,
+                    )
+            }
+            PlanarFaceReading::HolesExceedIt { by, arc_length } => {
+                by > linear * (boundary + arc_length)
+            }
+            PlanarFaceReading::Declined => false,
+        };
+        if mismeshed {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The mesh half of [`planar_face_area_is_consistent`]: whether the face's
@@ -6110,6 +6383,22 @@ pub fn volume_from_direct_face_tessellation(
     // Exact whenever the whole boundary integrates in closed form.
     if let Some(v) = exact_analytic_face_volume(topo, solid, deflection, false) {
         return Ok(v);
+    }
+    // A flat face whose own mesh covers another area than its boundary
+    // encloses has loops that do not bound one region: a boolean can cut a
+    // face along a line that crosses a hole and leave the hole whole in
+    // one piece. The sum over the faces still comes out right when each is
+    // integrated round its loops, but not from that piece's mesh, which
+    // read a bored prism 6.8 % heavy (#2916).
+    if has_mismeshed_flat_face(topo, solid, deflection)?
+        && let Some(volume) = required_closed_mesh_volume(
+            topo,
+            solid,
+            deflection,
+            "flat face its own mesh does not cover",
+        )?
+    {
+        return Ok(volume);
     }
 
     // Outer shell plus every cavity shell: a reversed cavity face's signed
