@@ -518,6 +518,117 @@ fn a_trace_that_goes_back_little_by_little_stays() {
         // 6e-8 mm each.
         assert_eq!(read(&[-1.5e-8]), "circle", "{}", label(&sheet, "one"));
         assert_eq!(read(&[-1.5e-8; 2]), "spline", "{}", label(&sheet, "two"));
+        // Nor with a stretch forward between them.
+        let apart = [-1.5e-8, 0.1, -1.5e-8];
+        assert_eq!(read(&apart), "spline", "{}", label(&sheet, "apart"));
+    }
+}
+
+/// What a trace starts short of the arc and what it then goes back add up
+/// too, whether a trim is declared or not.
+#[test]
+fn a_trace_that_starts_early_and_goes_back_stays() {
+    for sheet in sheets().into_iter().filter(|sheet| sheet.axes.1 > 3.9) {
+        let (from, sweep) = sheet.arc;
+        let read = |early: f64, back: f64| {
+            let pieces = (sweep / 2.0 + 0.05).ceil();
+            let on = (sweep + early + back) / pieces;
+            let turns = [vec![-back], vec![on; pieces as usize]].concat();
+            let spline = sheet.pieces(from - early, &turns, 1.0);
+            [Sheet::trimmed(&spline, 0.0, pieces + 1.0, true), spline].map(|spline| {
+                let (topo, solid) = import(&sheet.step(&spline));
+                conics(&topo, solid)[0].0
+            })
+        };
+        // 6e-8 mm each.
+        let one = 1.5e-8;
+        assert_eq!(read(one, 0.0), ["circle"; 2], "{}", label(&sheet, "early"));
+        assert_eq!(read(0.0, one), ["circle"; 2], "{}", label(&sheet, "back"));
+        let [declared, _] = read(one, one);
+        assert_eq!(declared, "spline", "{}", label(&sheet, "both"));
+    }
+}
+
+/// So do what it is off along the arc and what it is off across it, each of
+/// which an end may be on its own.
+#[test]
+fn a_trace_off_along_the_arc_and_across_it_stays() {
+    for sheet in sheets().into_iter().filter(|sheet| sheet.axes.1 > 3.9) {
+        let (from, sweep) = sheet.arc;
+        let read = |along: f64, across: f64| {
+            let wide = 4.0 * (1.0 + across);
+            let spline = Sheet {
+                axes: (wide, wide),
+                ..sheet
+            }
+            .spline(from + along, sweep, 1.0);
+            let pieces = (sweep / (TAU / 3.0) - 1e-9).ceil();
+            let step = sheet.step(&Sheet::trimmed(&spline, 0.0, pieces, true));
+            let (topo, solid) = import(&step);
+            conics(&topo, solid)[0].0
+        };
+        // 8e-8 mm, and 4e-8 mm.
+        let (along, across) = (2e-8, 1e-8);
+        assert_eq!(read(along, 0.0), "circle", "{}", label(&sheet, "along"));
+        assert_eq!(read(0.0, across), "circle", "{}", label(&sheet, "across"));
+        assert_eq!(read(along, across), "spline", "{}", label(&sheet, "both"));
+        // 8e-8 mm across is as near as that along.
+        assert_eq!(read(0.0, 2e-8), "circle", "{}", label(&sheet, "wide"));
+    }
+}
+
+/// Knots that go down by a rounding are read, but the pieces between them
+/// are not in order, and what they trace is not worked out.
+#[test]
+fn a_spline_whose_knots_go_down_is_not_the_arc() {
+    for sheet in sheets().into_iter().filter(|sheet| sheet.axes.1 > 3.9) {
+        let (from, _) = sheet.arc;
+        let spline = sheet.pieces(from, &[0.3; 3], 1.0);
+        let written = "((3,2,2,3),(0.,1.,2.,3.),";
+        assert!(spline.contains(written));
+        for (knots, kind) in [
+            ("((3,1,1,1,1,3),(0.,1.,1.,2.,2.,3.),", "circle"),
+            (
+                "((3,1,1,1,1,3),(0.,1.0000000000000002,1.,2.,2.,3.),",
+                "spline",
+            ),
+        ] {
+            let sheet = Sheet {
+                arc: (from, 0.9),
+                ..sheet
+            };
+            let step = sheet.step(&spline.replace(written, knots));
+            let (topo, solid) = import(&step);
+            assert_eq!(conics(&topo, solid)[0].0, kind, "{knots}");
+        }
+    }
+}
+
+/// Weights count against each other only, and those whose products leave the
+/// range of the arithmetic prove nothing: an arc short of the edge's is not
+/// taken for it, however they are scaled.
+#[test]
+fn an_arc_short_of_the_edges_is_refused_with_any_weights() {
+    for forward in [true, false] {
+        let sheet = Sheet {
+            axes: (4.0, 4.0),
+            upright: true,
+            arc: (0.0, FRAC_PI_2 / 2.0),
+            forward,
+        };
+        let read = |sweep: f64, size: f64| {
+            let weights = [1.0, (sweep / 2.0).cos(), 1.0].map(|weight| weight * size);
+            let spline = quadratic(&piece(&sheet, (0.0, sweep)), &weights, 2);
+            read_step(&sheet.step(&spline), &mut Topology::new())
+        };
+        for size in [1e-20, 1.0, 1e20] {
+            assert!(read(sheet.arc.1, size).is_ok(), "{size:e}");
+        }
+        for size in [2e-162, 1e-161, 1.0, 1e160] {
+            for short in (1..60).map(|k| f64::from(k).mul_add(-1e-3, sheet.arc.1)) {
+                assert!(read(short, size).is_err(), "{size:e}: {short} is read");
+            }
+        }
     }
 }
 

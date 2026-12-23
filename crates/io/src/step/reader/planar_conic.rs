@@ -55,15 +55,15 @@ pub(super) fn exact_use(
         exact.evaluate(exact.t_start()),
         exact.evaluate(exact.t_end()),
     ))?;
-    // No point of the conic moves further than its major axis per radian.
+    // One tolerance covers all that separates the spline from the use: no
+    // point of the conic moves further than its major axis per radian.
+    let left = |spent: f64| (tolerance - spent) / conic.major - arc.retraced;
     let covers = if let Some((first, last)) = declared {
         let (first, last) = (spline.evaluate(first), spline.evaluate(last));
-        arc.is(low, high, tolerance / conic.major)
+        arc.is(low, high, left(arc.miss))
             && (gaps((first, last)).is_some() || gaps((last, first)).is_some())
     } else {
-        // What separates a vertex from the spline at most.
-        let slack = (tolerance - gap - arc.miss) / conic.major;
-        slack >= 0.0 && arc.contains(low, high, slack)
+        arc.contains(low, high, left(gap + arc.miss))
     };
     covers.then_some(exact)
 }
@@ -127,7 +127,7 @@ impl ChartConic {
 
     /// The parameters of this conic `spline` runs over between the declared
     /// trim's ends, or over its whole domain; `None` unless every point of
-    /// it is within `tolerance` of the conic, and it runs one way.
+    /// it is within `tolerance` of the conic.
     fn arc_of(
         &self,
         spline: &NurbsCurve2D,
@@ -145,6 +145,11 @@ impl ChartConic {
         let domain = (knots[2], knots[poles.len()]);
         let (low, high) = declared.map_or(domain, |(from, to)| (from.min(to), from.max(to)));
         if !(domain.0 <= low && low < high && high <= domain.1) {
+            return None;
+        }
+        // A knot below the one before it, which rounding may leave, takes
+        // the pieces out of order.
+        if knots.windows(2).any(|pair| pair[0] > pair[1]) {
             return None;
         }
         // A knot counted three times may be a break, which STEP allows a
@@ -194,11 +199,10 @@ impl ChartConic {
         let arc = TracedArc {
             start: start?,
             sweep: run.at,
+            retraced: run.up.min(run.down),
             miss,
         };
-        let one_way = run.fell.min(run.rose) <= tolerance / self.major;
-        (miss <= tolerance && one_way && arc.start.is_finite() && arc.sweep.is_finite())
-            .then_some(arc)
+        (miss <= tolerance && arc.start.is_finite() && arc.sweep.is_finite()).then_some(arc)
     }
 
     /// The conic from `from` to `to`, two of the edge's parameters.
@@ -231,6 +235,9 @@ impl ChartConic {
 struct TracedArc {
     start: f64,
     sweep: f64,
+    /// How far in all the spline runs against its sweep, which is also the
+    /// most it runs past either end.
+    retraced: f64,
     /// The spline's greatest distance from the conic.
     miss: f64,
 }
@@ -239,26 +246,22 @@ struct TracedArc {
 #[derive(Default)]
 struct Run {
     at: f64,
-    lowest: f64,
-    highest: f64,
-    /// How far it has gone down from its highest place.
-    fell: f64,
-    /// How far it has gone up from its lowest place.
-    rose: f64,
+    /// How far it has gone up in all, and how far down.
+    up: f64,
+    down: f64,
 }
 
 impl Run {
     fn to(&mut self, at: f64) {
+        self.up += (at - self.at).max(0.0);
+        self.down += (self.at - at).max(0.0);
         self.at = at;
-        self.lowest = self.lowest.min(at);
-        self.highest = self.highest.max(at);
-        self.fell = self.fell.max(self.highest - at);
-        self.rose = self.rose.max(at - self.lowest);
     }
 }
 
 impl TracedArc {
     /// Whether this is the arc from `low` to `high`, whole turns aside.
+    /// Nothing is within a negative `slack`.
     fn is(self, low: f64, high: f64, slack: f64) -> bool {
         let from = self.start.min(self.start + self.sweep);
         let apart = (from - low + PI).rem_euclid(TAU) - PI;
@@ -266,11 +269,12 @@ impl TracedArc {
     }
 
     /// Whether the arc from `low` to `high` is part of this one, whole turns
-    /// aside.
+    /// aside. Nothing is within a negative `slack`.
     fn contains(self, low: f64, high: f64, slack: f64) -> bool {
         let from = self.start.min(self.start + self.sweep);
         let turns = ((low + slack - from) / TAU).floor() * TAU;
-        high - low <= TAU + slack
+        slack >= 0.0
+            && high - low <= TAU + slack
             && (self.sweep.abs() >= TAU - slack || high <= from + turns + self.sweep.abs() + slack)
     }
 }
@@ -306,22 +310,26 @@ impl Homogeneous {
 
 /// How far a quadratic piece can leave the unit circle anywhere on it.
 ///
-/// With homogeneous coordinates `x`, `y`, `w` the quartic `x^2 + y^2 - w^2`
-/// lies within its Bernstein coefficients, and dividing by the least `w^2`
-/// bounds `|r^2 - 1|`, which is at least `|r - 1|`.
+/// With homogeneous coordinates `x`, `y`, `w` the quartics `x^2 + y^2 - w^2`
+/// and `w^2` have Bernstein coefficients, the second's all positive, and their
+/// quotient `r^2 - 1` lies within the quotients of the coefficients. `None`
+/// where a weight is so large or so small that one of them has no value.
 fn conic_miss(piece: &[Homogeneous; 3]) -> Option<f64> {
     let [a, b, c] = *piece;
-    let least = a.w.min(b.w).min(c.w);
-    let most = [
-        a.polar(a),
-        a.polar(b),
-        (a.polar(c) + 2.0 * b.polar(b)) / 3.0,
-        b.polar(c),
-        c.polar(c),
-    ]
-    .into_iter()
-    .map(f64::abs)
-    .fold(0.0, f64::max);
-    let miss = most / (least * least);
-    (least > 0.0 && miss.is_finite()).then_some(miss)
+    let across = |off: f64, weight: f64| (off / weight).abs();
+    let quotients = [
+        across(a.polar(a), a.w * a.w),
+        across(a.polar(b), a.w * b.w),
+        across(
+            2.0f64.mul_add(b.polar(b), a.polar(c)),
+            2.0f64.mul_add(b.w * b.w, a.w * c.w),
+        ),
+        across(b.polar(c), b.w * c.w),
+        across(c.polar(c), c.w * c.w),
+    ];
+    let most = quotients.into_iter().fold(0.0, f64::max);
+    // `|r - 1| = |r^2 - 1| / (r + 1)`, and `r` is at least `sqrt(1 - most)`.
+    let miss = most / (1.0 + (1.0 - most).max(0.0).sqrt());
+    let positive = a.w.min(b.w).min(c.w) > 0.0;
+    (positive && quotients.into_iter().all(f64::is_finite)).then_some(miss)
 }
