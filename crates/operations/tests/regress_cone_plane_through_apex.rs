@@ -450,9 +450,10 @@ fn a_plane_near_the_rim_cuts_right_or_not_at_all() {
                 let mass = mass_properties(&topo, part).unwrap().mass;
                 // The section may stand off by the modelling tolerance.
                 let section = 2.0 * (2.0 * A * depth).sqrt() * A.hypot(H) * setup.scale.powi(2);
-                let slack = 1e-7 * section + 1e-12 * setup.placed(setup.over(disc)).0;
-                for got in [measured, mass] {
-                    let off = (got - volume).abs();
+                let whole = setup.placed(setup.over(disc)).0;
+                // The masses read a frustum's wall by a sampled quadrature.
+                for (got, within) in [(measured, 1e-12), (mass, 1e-10)] {
+                    let (off, slack) = ((got - volume).abs(), 1e-7 * section + within * whole);
                     assert!(off <= slack, "{label}: volume {got}, not {volume}");
                 }
             }
