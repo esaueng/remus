@@ -2956,15 +2956,13 @@ fn revolve_impl(
     let wire_ids: Vec<_> = std::iter::once(input_wire_id)
         .chain(inner_wire_ids.iter().copied())
         .collect();
-    let plane_normal = if stored_plane_normal.is_some() {
-        stored_plane_normal
+    let read_plane = if stored_plane_normal.is_some() {
+        None
     } else {
         meridian::boundary_plane(topo, &wire_ids, axis_origin, axis)?
     };
-    if let (None, Some(normal)) = (stored_plane_normal, plane_normal) {
-        let first = topo.wire(input_wire_id)?.edges()[0];
-        let corner = first.oriented_start(topo.edge(first.edge())?);
-        let point = topo.vertex(corner)?.point();
+    let plane_normal = stored_plane_normal.or_else(|| read_plane.map(|(normal, _)| normal));
+    if let Some((normal, point)) = read_plane {
         let d = dot_normal_point(normal, point);
         let carrier = topo.face(face)?.surface().clone();
         topo.face_mut(face)?
@@ -3177,33 +3175,31 @@ fn revolve_impl(
     // Whether the end caps can be exact planes. Decided from the boundary
     // itself: the stored surface may be non-planar while the boundary ring is
     // planar (a sphere patch on a planar ring).
-    let caps_planar = if is_full {
-        true
+    // They then lie half way between the farthest corners and edges on either
+    // side of the profile's plane, so that no corner decides where.
+    let scale = wire_positions
+        .iter()
+        .map(|p| (*p - wire_positions[0]).length())
+        .fold(0.0, f64::max);
+    let (caps_planar, cap_point) = if is_full {
+        (true, wire_positions[0])
     } else {
-        let plane_pt = wire_positions[0];
-        let max_dev = wire_positions
+        let middle = meridian::middle(topo, &wire_ids, input_normal, axis_origin, axis)?;
+        // Of the corners from one another: a wire of one edge has one.
+        let (low, high) = wire_positions
             .iter()
-            .map(|p| (*p - plane_pt).dot(input_normal).abs())
-            .fold(0.0, f64::max);
-        let scale = wire_positions
-            .iter()
-            .map(|p| (*p - plane_pt).length())
-            .fold(0.0, f64::max);
-        max_dev <= PLANARITY_REL_TOL * scale
+            .map(|p| (*p - wire_positions[0]).dot(input_normal))
+            .fold((0.0_f64, 0.0_f64), |(a, b), d| (a.min(d), b.max(d)));
+        ((high - low) / 2.0 <= PLANARITY_REL_TOL * scale, middle)
     };
 
     if !is_full {
         if caps_planar {
-            let plane_point = wire_positions[0];
-            let scale = wire_positions
-                .iter()
-                .map(|point| (*point - plane_point).length())
-                .fold(0.0, f64::max);
             let cap_tolerance = (PLANARITY_REL_TOL * scale).max(tol.linear);
             validate_cap_wires_planar(
                 topo,
                 std::iter::once(input_wire_id).chain(inner_wire_ids.iter().copied()),
-                plane_point,
+                cap_point,
                 input_normal,
                 cap_tolerance,
             )?;
@@ -3404,14 +3400,48 @@ fn revolve_impl(
             }
         }
 
-        // Where a patch ends beside its corner its rim is the patch's own, and
-        // the corner's ball holds it.
-        let rims: Vec<Option<Point3>> = (0..n)
-            .map(|i| {
-                let after = pieces[i].as_ref().map(|piece| piece.ends()[0]);
-                after.or_else(|| Some(pieces[(i + n - 1) % n].as_ref()?.ends()[1]))
-            })
-            .collect();
+        // Beside a patch, a rim is where the sides that meet there end, half
+        // way where two curves end apart: a corner holds each, not both to one
+        // another. An edge states no more than its corner does, so where that is
+        // farther from either side than stated the rim is the corner's own,
+        // which no side ends farther from.
+        let mut rims: Vec<Option<Point3>> = Vec::with_capacity(n);
+        for i in 0..n {
+            let before = (i + n - 1) % n;
+            if pieces[i].is_none() && pieces[before].is_none() {
+                rims.push(None);
+                continue;
+            }
+            let side = |i: usize| meridian::Side::read(topo, input_oriented[i], pieces[i].as_ref());
+            let sides = [side(before)?, side(i)?];
+            let corner = topo.vertex(ring_verts[0][i])?;
+            let stated = corner.tolerance().max(tol.linear);
+            let corner = corner.point();
+            let ends = [
+                sides[0].ends().map(|ends| ends[1]),
+                sides[1].ends().map(|ends| ends[0]),
+            ];
+            if radial_axial(corner, axis_origin, axis).0 < tol.linear {
+                rims.push(None);
+                continue;
+            }
+            let far = |end: &Point3| (*end - corner).length() > stated;
+            if ends.iter().flatten().any(far) {
+                return Err(meridian::refusal(
+                    "a side that ends farther from a corner than it states",
+                ));
+            }
+            let between = match ends {
+                [Some(a), Some(b)] => Some(a + (b - a) * 0.5),
+                [end, None] | [None, end] => end,
+            };
+            let near = |at: &Point3| {
+                sides
+                    .iter()
+                    .all(|side| side.distance(*at, corner) <= stated)
+            };
+            rims.push(between.filter(near).or(Some(corner)));
+        }
         for seg in 0..num_segs {
             let next = next_ring_index(seg, num_segs, is_full);
             #[allow(clippy::cast_precision_loss)]
@@ -3601,7 +3631,7 @@ fn revolve_impl(
         let fid = if caps_planar {
             let wire = Wire::new(reversed_edges, true).map_err(crate::OperationsError::Topology)?;
             let wid = topo.add_wire(wire);
-            let bottom_d = dot_normal_point(bottom_normal, input_positions[0]);
+            let bottom_d = dot_normal_point(bottom_normal, cap_point);
             topo.add_face(Face::new(
                 wid,
                 bottom_inner_wires,
@@ -3779,7 +3809,7 @@ fn revolve_impl(
         }
 
         let rotated_normal = rotate_vec(input_normal, axis, angle);
-        let top_pos = topo.vertex(outer.ring_verts[last_ring][0])?.point();
+        let top_pos = rotate_point(cap_point, axis_origin, axis, angle);
 
         let fid = if caps_planar {
             let top_d = dot_normal_point(rotated_normal, top_pos);

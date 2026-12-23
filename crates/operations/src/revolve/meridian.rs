@@ -1051,62 +1051,155 @@ pub(super) fn signed_area(
     }
 }
 
-/// The normal, one way or the other, of the plane every edge of a boundary
-/// lies in to the tolerance; `None` where there is no such plane, or no one.
+/// A profile's boundary as it is swept: its corners, points all along its
+/// edges, and the Bézier pieces of its curves.
+struct Outline {
+    corners: Vec<Point3>,
+    points: Vec<Point3>,
+    pieces: Vec<NurbsCurve>,
+    /// Twice the vector areas of the outer wire, through its corners and
+    /// through its points: neither depends on where the wire begins.
+    areas: [Vec3; 2],
+}
+
+impl Outline {
+    fn read(
+        topo: &Topology,
+        wires: &[WireId],
+        origin: Point3,
+        axis: Vec3,
+    ) -> Result<Self, OperationsError> {
+        const STEPS: u32 = 8;
+        let area = |points: &[Point3]| {
+            let turns = points
+                .windows(2)
+                .map(|w| (w[0] - points[0], w[1] - points[0]));
+            turns.fold(Vec3::new(0.0, 0.0, 0.0), |sum, (a, b)| sum + a.cross(b))
+        };
+        let zero = Vec3::new(0.0, 0.0, 0.0);
+        let mut read = Self {
+            corners: Vec::new(),
+            points: Vec::new(),
+            pieces: Vec::new(),
+            areas: [zero, zero],
+        };
+        for (index, &wire) in wires.iter().enumerate() {
+            for use_ in topo.wire(wire)?.edges() {
+                let edge = topo.edge(use_.edge())?;
+                let corner = topo.vertex(use_.oriented_start(edge))?.point();
+                read.corners.push(corner);
+                read.points.push(corner);
+                if matches!(edge.curve(), EdgeCurve::Line) {
+                    continue;
+                }
+                let run = swept(topo, edge, origin, axis)?;
+                let mut inside = Vec::with_capacity(run.len() * STEPS as usize);
+                for piece in &run {
+                    let (a, b) = piece.domain();
+                    inside.extend((0..=STEPS).map(|i| {
+                        piece.evaluate((b - a).mul_add(f64::from(i) / f64::from(STEPS), a))
+                    }));
+                }
+                if !use_.is_forward() {
+                    inside.reverse();
+                }
+                read.points.extend(inside);
+                read.pieces.extend(run);
+            }
+            if index == 0 {
+                read.areas = [area(&read.corners), area(&read.points)];
+            }
+        }
+        Ok(read)
+    }
+
+    /// A point of the plane square to `normal` half way between the farthest
+    /// points of the boundary on either side: no corner is farther from it
+    /// than half of what the boundary strays, whichever comes first.
+    fn middle(&self, normal: Vec3) -> Point3 {
+        let first = self.corners[0];
+        let offsets = self.points.iter().map(|&p| (p - first).dot(normal));
+        let (low, high) = offsets.fold((0.0_f64, 0.0_f64), |(a, b), d| (a.min(d), b.max(d)));
+        first + normal * f64::midpoint(low, high)
+    }
+
+    /// The plane through the axis that the boundary strays from least, near
+    /// the one square to `normal`, which is square to the axis.
+    fn through_axis(&self, normal: Vec3, origin: Point3, axis: Vec3) -> Option<Vec3> {
+        let across = normal.cross(axis);
+        let read = |p: &Point3| ((*p - origin).dot(across), (*p - origin).dot(normal));
+        let places: Vec<(f64, f64)> = self.points.iter().map(read).collect();
+        let most = |of: &dyn Fn(&(f64, f64)) -> f64| places.iter().map(of).fold(0.0, f64::max);
+        let strays = |lean: f64| most(&|&(r, y)| lean.mul_add(-r, y).abs());
+        // Leaning by more takes the farthest point farther than all are now.
+        let bound = 2.0 * strays(0.0) / most(&|&(r, _)| r.abs());
+        let (mut low, mut high) = (-bound, bound);
+        for _ in 0..100 {
+            let third = (high - low) / 3.0;
+            if strays(low + third) <= strays(high - third) {
+                high -= third;
+            } else {
+                low += third;
+            }
+        }
+        (normal - across * f64::midpoint(low, high))
+            .normalize()
+            .ok()
+    }
+}
+
+/// A point of the plane square to `normal` that a boundary strays from least.
+pub(super) fn middle(
+    topo: &Topology,
+    wires: &[WireId],
+    normal: Vec3,
+    origin: Point3,
+    axis: Vec3,
+) -> Result<Point3, OperationsError> {
+    Ok(Outline::read(topo, wires, origin, axis)?.middle(normal))
+}
+
+/// The plane every edge of a boundary lies in to the tolerance, by its normal,
+/// one way or the other, and a point of it; `None` where there is no such
+/// plane, or no one.
 ///
-/// It is the plane through the axis where that holds, so that a corner's own
-/// error does not tilt it off the axis, or that of the corners, or where they
-/// give none that holds, of points along the edges too. Each edge is held to
-/// it as it is swept, all along: neither its poles, nor its knots, nor where
-/// the wires begin matter.
+/// It is square to the plane through the axis where one holds the boundary, so
+/// that a corner's own error does not tilt it off the axis, or to that of the
+/// corners, or where they give none that holds, of points along the edges too.
+/// It lies half way between the farthest points on either side. Each edge is
+/// held to it as it is swept, all along: neither its poles, nor its knots, nor
+/// how it is stored, nor where the wires begin matter.
 pub(super) fn boundary_plane(
     topo: &Topology,
     wires: &[WireId],
     origin: Point3,
     axis: Vec3,
-) -> Result<Option<Vec3>, OperationsError> {
-    const STEPS: u32 = 32;
-    let (mut corners, mut inside, mut pieces) = (Vec::new(), Vec::new(), Vec::new());
-    for &wire in wires {
-        for use_ in topo.wire(wire)?.edges() {
-            let edge = topo.edge(use_.edge())?;
-            let start = topo.vertex(edge.start())?.point();
-            let end = topo.vertex(edge.end())?.point();
-            // In the order the wire runs: the caps' planes hold its first corner.
-            let walked = [use_.oriented_start(edge), use_.oriented_end(edge)];
-            for corner in walked {
-                corners.push(topo.vertex(corner)?.point());
-            }
-            if matches!(edge.curve(), EdgeCurve::Line) {
-                continue;
-            }
-            let (a, b) = crate::authoritative_edge_domain(edge, "revolve boundary plane")?;
-            inside.extend((1..STEPS).map(|i| {
-                let t = (b - a).mul_add(f64::from(i) / f64::from(STEPS), a);
-                edge.curve().evaluate_with_endpoints(t, start, end)
-            }));
-            pieces.extend(swept(topo, edge, origin, axis)?);
-        }
-    }
+) -> Result<Option<(Vec3, Point3)>, OperationsError> {
     let lin = Tolerance::new().linear;
-    let points = [corners.as_slice(), inside.as_slice()].concat();
-    let turns = points.iter().map(|&p| axis.cross(p - origin));
+    let outline = Outline::read(topo, wires, origin, axis)?;
+    let turns = outline.points.iter().map(|&p| axis.cross(p - origin));
     let widest = turns.fold(Vec3::new(0.0, 0.0, 0.0), |far, to| {
         if to.length() > far.length() { to } else { far }
     });
     let through_axis = widest.normalize().ok().filter(|_| widest.length() > lin);
+    let least = through_axis.and_then(|normal| outline.through_axis(normal, origin, axis));
+    let [by_corners, by_points] = outline.areas.map(|area| area.normalize().ok());
     for (normal, holds_axis) in [
         (through_axis, true),
-        (plane_normal(&corners), false),
-        (plane_normal(&points), false),
+        (least, true),
+        (by_corners, false),
+        (plane_normal(&outline.corners), false),
+        (by_points, false),
+        (plane_normal(&outline.points), false),
     ] {
         let Some(normal) = normal else { continue };
+        let middle = outline.middle(normal);
         let level = |p: &Point3| {
-            (*p - corners[0]).dot(normal).abs() <= lin
+            (*p - middle).dot(normal).abs() <= lin
                 && (!holds_axis || (*p - origin).dot(normal).abs() <= lin)
         };
-        if corners.iter().all(level) && lies(&pieces, level)? {
-            return Ok(Some(normal));
+        if outline.corners.iter().all(level) && lies(&outline.pieces, level)? {
+            return Ok(Some((normal, middle)));
         }
     }
     Ok(None)
@@ -1137,7 +1230,9 @@ fn plane_normal(points: &[Point3]) -> Option<Vec3> {
 /// to side, one along it and one across. Pieces are halved until that or a
 /// strip between them settles it. A contact, or a crossing no deeper than the
 /// tolerance, proves nothing and is left to the construction, and so is what
-/// the budget leaves open.
+/// the budget leaves open. An arc is swept to its own end, which may be past
+/// the side it meets there: a crossing no farther from their corner than the
+/// corner states is where the two meet.
 pub(super) fn refuse_crossing_curves(
     topo: &Topology,
     wires: &[WireId],
@@ -1146,8 +1241,12 @@ pub(super) fn refuse_crossing_curves(
     axis: Vec3,
 ) -> Result<(), OperationsError> {
     let (u, v) = in_plane(normal.normalize()?)?;
+    let lin = Tolerance::new().linear;
     let mut about = None;
     let mut pieces = Vec::new();
+    // The corners of each side, and whether it is an arc that ends beside
+    // them, within what they state.
+    let mut sides: Vec<[(VertexId, bool); 2]> = Vec::new();
     let mut curved = false;
     for &wire in wires {
         for use_ in topo.wire(wire)?.edges() {
@@ -1163,6 +1262,18 @@ pub(super) fn refuse_crossing_curves(
             let segment =
                 matches!(edge.curve(), EdgeCurve::Line) || straight(topo, edge, origin, axis)?;
             curved |= !matches!(edge.curve(), EdgeCurve::Line | EdgeCurve::Circle(_));
+            let mut loose = [false; 2];
+            if let EdgeCurve::Circle(circle) = edge.curve() {
+                let (a, b) = crate::authoritative_edge_domain(edge, "revolve meridian")?;
+                for (loose, (t, corner)) in
+                    loose.iter_mut().zip([(a, edge.start()), (b, edge.end())])
+                {
+                    let corner = topo.vertex(corner)?;
+                    let gap = (circle.evaluate(t) - corner.point()).length();
+                    *loose = gap > lin && gap <= corner.tolerance();
+                }
+            }
+            sides.push([(edge.start(), loose[0]), (edge.end(), loose[1])]);
             let run = if segment {
                 let poles = vec![start, end];
                 vec![NurbsCurve::new(
@@ -1175,32 +1286,52 @@ pub(super) fn refuse_crossing_curves(
                 swept(topo, edge, origin, axis)?
             };
             for piece in run {
-                pieces.push(NurbsCurve::new(
+                let piece = NurbsCurve::new(
                     piece.degree(),
                     piece.knots().to_vec(),
                     piece.control_points().iter().map(laid).collect(),
                     piece.weights().to_vec(),
-                )?);
+                )?;
+                pieces.push((sides.len() - 1, piece));
             }
         }
     }
-    if !curved {
+    let (true, Some(about)) = (curved, about) else {
         return Ok(());
-    }
+    };
+    // Where two sides may meet beside a corner they share, and how far off.
+    let meet = |i: usize, j: usize| -> Result<Vec<(Point3, f64)>, OperationsError> {
+        let mut balls = Vec::new();
+        for (corner, loose) in sides[i].iter().filter(|_| i != j) {
+            let shared = |&&(other, _): &&(VertexId, bool)| other == *corner;
+            if sides[j]
+                .iter()
+                .filter(shared)
+                .any(|&(_, other)| *loose || other)
+            {
+                let corner = topo.vertex(*corner)?;
+                let to = corner.point() - about;
+                let at = Point3::new(to.dot(u), to.dot(v), 0.0);
+                balls.push((at, corner.tolerance().max(lin)));
+            }
+        }
+        Ok(balls)
+    };
     // A piece that runs one way along its chord does not cross itself. Any
     // other, and one that closes on itself, is cut until its halves do.
     let mut whole = Vec::with_capacity(pieces.len());
     let mut cuts = 0;
     let mut open = pieces;
-    while let Some(piece) = open.pop() {
+    while let Some((side, piece)) = open.pop() {
         if cuts == CROSSING_PAIRS || one_way(&piece) {
-            whole.push(piece);
+            whole.push((side, piece));
         } else {
             cuts += 1;
-            open.extend(halves(&piece)?);
+            open.extend(halves(&piece)?.map(|half| (side, half)));
         }
     }
-    let boxed = |c: &NurbsCurve| Aabb3::from_points(c.control_points().iter().copied());
+    let boxed =
+        |(_, c): &(usize, NurbsCurve)| Aabb3::from_points(c.control_points().iter().copied());
     let boxes: Vec<_> = whole.iter().map(boxed).enumerate().collect();
     let tree = Bvh::build(&boxes);
     let mut near = Vec::new();
@@ -1208,7 +1339,8 @@ pub(super) fn refuse_crossing_curves(
         near.clear();
         tree.query_overlap_into(bounds, &mut near);
         for &j in near.iter().filter(|&&j| j < *i) {
-            if cross_over(&whole[*i], &whole[j])? {
+            let ((a, one), (b, other)) = (&whole[*i], &whole[j]);
+            if cross_over(one, other, &meet(*a, *b)?)? {
                 return Err(OperationsError::InvalidInput {
                     reason: "revolve profile contains crossing edges".into(),
                 });
@@ -1229,8 +1361,13 @@ fn one_way(piece: &NurbsCurve) -> bool {
         || (chord.length() > 0.0 && steps().all(|step| step.dot(chord) >= 0.0))
 }
 
-/// Whether two Bézier pieces in the plane `z = 0` are proven to cross.
-fn cross_over(a: &NurbsCurve, b: &NurbsCurve) -> Result<bool, OperationsError> {
+/// Whether two Bézier pieces in the plane `z = 0` are proven to cross, outside
+/// the balls `meet` names by their centres and radii.
+fn cross_over(
+    a: &NurbsCurve,
+    b: &NurbsCurve,
+    meet: &[(Point3, f64)],
+) -> Result<bool, OperationsError> {
     let lin = Tolerance::new().linear;
     // The poles of one across the other's strip: whether they all lie past one
     // side of it, and whether its ends lie past either.
@@ -1256,11 +1393,30 @@ fn cross_over(a: &NurbsCurve, b: &NurbsCurve) -> Result<bool, OperationsError> {
         if !boxes[0].intersects(boxes[1]) {
             continue;
         }
+        // The least and the greatest distance from a centre to what both hold.
+        let shared = |centre: Point3| {
+            let reach = |of: &dyn Fn(Point3) -> f64| {
+                let low = of(boxes[0].min).max(of(boxes[1].min)) - of(centre);
+                let high = of(boxes[0].max).min(of(boxes[1].max)) - of(centre);
+                (low.max(-high).max(0.0), high.max(-low))
+            };
+            let (x, y) = (reach(&|p| p.x()), reach(&|p| p.y()));
+            (x.0.hypot(y.0), x.1.hypot(y.1))
+        };
+        if meet
+            .iter()
+            .any(|&(centre, radius)| shared(centre).1 <= radius)
+        {
+            continue;
+        }
+        let clear = meet
+            .iter()
+            .all(|&(centre, radius)| shared(centre).0 > radius);
         let (over, under) = (across(&a, &b), across(&b, &a));
         if [over, under].iter().flatten().any(|read| read.0) {
             continue;
         }
-        if let (Some((_, true)), Some((_, true))) = (over, under) {
+        if let (true, Some((_, true)), Some((_, true))) = (clear, over, under) {
             return Ok(true);
         }
         let (long, short) = (polygon_length(&a), polygon_length(&b));
@@ -1426,7 +1582,9 @@ fn held(
 /// Only the last stretch before such an end moves, a few times as long as the
 /// end is far from its vertex, and leaves the arc along its tangent; the rest
 /// is the arc itself. The stretch is longer where only so it stays clear of
-/// the axis, up to the whole arc.
+/// the axis, up to the whole arc. An end within the tolerance of its vertex
+/// moves the whole arc, by no more than that: the arc then stays one Bézier
+/// piece, whose surface is measured in closed form.
 fn closed(
     form: &NurbsCurve,
     at: (bool, bool),
@@ -1441,8 +1599,8 @@ fn closed(
     // Of the arc, for each end that moves.
     let share = |named: bool, i: usize, next: usize, vertex: Point3| {
         let gap = (points[i] - vertex).length();
-        let moves = leaves(form, (named && i == 0, named && i > 0), ends);
-        moves.then(|| 4.0 * gap / (points[i] - points[next]).length())
+        (named && gap > Tolerance::new().linear)
+            .then(|| 4.0 * gap / (points[i] - points[next]).length())
     };
     let shares = [
         share(at.0, 0, 1, ends[0]),
@@ -1470,7 +1628,93 @@ fn closed(
     Ok(whole)
 }
 
+/// What a side of the profile sweeps, seen in the profile's plane: the band
+/// through the ends of a line, the torus or sphere of an arc, or a patch.
+pub(super) enum Side<'a> {
+    Line,
+    Arc(remus_math::curves::Circle3D, [Point3; 2]),
+    Patch(&'a Piece),
+}
+
+impl<'a> Side<'a> {
+    pub(super) fn read(
+        topo: &Topology,
+        use_: OrientedEdge,
+        piece: Option<&'a Piece>,
+    ) -> Result<Self, OperationsError> {
+        if let Some(piece) = piece {
+            return Ok(Self::Patch(piece));
+        }
+        let edge = topo.edge(use_.edge())?;
+        let EdgeCurve::Circle(circle) = edge.curve() else {
+            return Ok(Self::Line);
+        };
+        let (a, b) = crate::authoritative_edge_domain(edge, "revolve meridian")?;
+        let mut ends = [a, b].map(|t| circle.evaluate(t));
+        if !use_.is_forward() {
+            ends.reverse();
+        }
+        Ok(Self::Arc(circle.clone(), ends))
+    }
+
+    /// Where the side itself ends, in the wire's order, which may be beside
+    /// its corners; a line's band ends at them.
+    pub(super) fn ends(&self) -> Option<[Point3; 2]> {
+        match self {
+            Self::Line => None,
+            Self::Arc(_, ends) => Some(*ends),
+            Self::Patch(piece) => Some(piece.ends()),
+        }
+    }
+
+    /// How far `at`, beside the `corner` the side starts or ends at, is from
+    /// what the side sweeps, or a little more.
+    pub(super) fn distance(&self, at: Point3, corner: Point3) -> f64 {
+        match self {
+            Self::Line => (at - corner).length(),
+            Self::Arc(circle, _) => {
+                let to = at - circle.center();
+                let high = to.dot(circle.normal());
+                ((to - circle.normal() * high).length() - circle.radius()).hypot(high)
+            }
+            Self::Patch(piece) => piece.distance(at),
+        }
+    }
+}
+
 impl Piece {
+    /// The distance from `at`, beside an end of the piece, to the nearest
+    /// point of it found.
+    fn distance(&self, at: Point3) -> f64 {
+        const HALVINGS: i32 = 40;
+        let (a, b) = self.curve.domain();
+        let off = |t: f64| (self.curve.evaluate(t) - at).length();
+        // Closer and closer to both ends, in order.
+        let near = |i: i32| 0.5_f64.powi(HALVINGS - i);
+        let shares = (0..HALVINGS).map(near);
+        let mut steps = vec![a];
+        steps.extend(shares.clone().map(|share| share.mul_add(b - a, a)));
+        steps.extend(shares.rev().skip(1).map(|share| share.mul_add(a - b, b)));
+        steps.push(b);
+        let nearest = (0..steps.len()).min_by(|&i, &j| off(steps[i]).total_cmp(&off(steps[j])));
+        let nearest = nearest.unwrap_or(0);
+        let mut low = steps[nearest.saturating_sub(1)];
+        let mut high = steps[(nearest + 1).min(steps.len() - 1)];
+        let mut least = off(steps[nearest]);
+        for _ in 0..100 {
+            let third = (high - low) / 3.0;
+            let (p, q) = (low + third, high - third);
+            let (far, near) = (off(p), off(q));
+            least = least.min(far).min(near);
+            if far <= near {
+                high = q;
+            } else {
+                low = p;
+            }
+        }
+        least
+    }
+
     pub(super) fn poles(&self) -> [bool; 2] {
         [self.poles.0, self.poles.1]
     }
