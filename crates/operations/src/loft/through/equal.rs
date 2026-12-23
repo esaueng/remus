@@ -11,6 +11,10 @@
 //! control nets, which bounds the distance between the two curves over their
 //! whole length. Finding the common points is a search, but what it finds is
 //! only used once the nets agree, so a miss declines and never misleads.
+//!
+//! The sections are not compared with each other but with the loops the prism
+//! will be raised from, where arcs of one circle have become that circle. So
+//! no rim of the prism is farther than the tolerance from its section.
 
 use std::collections::VecDeque;
 use std::f64::consts::{FRAC_PI_2, TAU};
@@ -19,6 +23,7 @@ use remus_math::curves::Circle3D;
 use remus_math::det_hash::DetHashMap;
 use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::vec::{Point3, Vec3};
+use remus_topology::vertex::Vertex;
 use remus_topology::wire::WireId;
 
 use super::{
@@ -318,10 +323,19 @@ fn read_loop(
     tol: f64,
 ) -> Result<Option<VecDeque<Piece>>, OperationsError> {
     let mut out: VecDeque<Piece> = VecDeque::new();
-    for oe in topo.wire(wire)?.edges() {
+    let wire = topo.wire(wire)?;
+    remus_topology::validation::validate_wire_closed(wire, topo)?;
+    for oe in wire.edges() {
         let edge = topo.edge(oe.edge())?;
-        let ends = [edge.start(), edge.end()];
-        let [start, end] = [topo.vertex(ends[0])?.point(), topo.vertex(ends[1])?.point()];
+        let ends = [topo.vertex(edge.start())?, topo.vertex(edge.end())?];
+        let mut stated = ends
+            .map(Vertex::tolerance)
+            .into_iter()
+            .chain(edge.tolerance());
+        if stated.any(|t| !t.is_finite() || t < 0.0) {
+            return Ok(None);
+        }
+        let [start, end] = ends.map(Vertex::point);
         let whole = matches!(edge.curve(), EdgeCurve::Circle(_))
             && edge.is_closed()
             && edge.trim().is_none();
@@ -400,7 +414,13 @@ fn traces(mut a: VecDeque<Piece>, mut b: VecDeque<Piece>, tol: f64) -> bool {
     }
 
     let mut splits = 0;
-    while let (Some(p), Some(q)) = (a.pop_front(), b.pop_front()) {
+    loop {
+        let (p, q) = match (a.pop_front(), b.pop_front()) {
+            (Some(p), Some(q)) => (p, q),
+            (None, None) => return true,
+            // One loop goes on where the other has closed.
+            (Some(_), None) | (None, Some(_)) => return false,
+        };
         if (p.end() - q.end()).length() <= tol {
             if !within(p.apart(&q), tol) {
                 return false;
@@ -426,7 +446,6 @@ fn traces(mut a: VecDeque<Piece>, mut b: VecDeque<Piece>, tol: f64) -> bool {
             return false;
         }
     }
-    a.is_empty() && b.is_empty()
 }
 
 fn same_loop(a: &VecDeque<Piece>, b: &VecDeque<Piece>, tol: f64) -> bool {
@@ -447,22 +466,42 @@ fn same_region(a: &Outline, b: &Outline, tol: f64) -> bool {
     })
 }
 
-/// The height of the stack if every section is the first one, moved along
-/// `axis`.
-pub(super) fn height(
+/// The first section's loops as the prism takes them, and how far it rises.
+pub(super) struct Prism {
+    /// For each loop, the outer one first, the circle it becomes, if it is one.
+    circles: Vec<Option<Circle3D>>,
+    height: f64,
+}
+
+/// Whether every pole of a loop, and so the loop, is within `tol` of a plane
+/// through the anchor's point `on`.
+fn flat(outline: &VecDeque<Piece>, normal: Vec3, on: Vec3, tol: f64) -> bool {
+    let poles = outline.iter().flat_map(|piece| &piece.0);
+    poles
+        .map(|&pole| (place(pole) - on).dot(normal).abs())
+        .all(|gap| within(gap, tol))
+}
+
+/// The prism every section is a section of, each within the tolerance.
+pub(super) fn prism(
     topo: &Topology,
     profiles: &[FaceId],
     axis: Vec3,
-) -> Result<Option<f64>, OperationsError> {
+) -> Result<Option<Prism>, OperationsError> {
     let linear = Tolerance::new().linear;
     let mut anchor = None;
+    let mut circles = Vec::new();
     let mut first: Option<Outline> = None;
     let mut last = 0.0;
     for &id in profiles {
         remus_topology::validation::validate_face_loops(topo, id)?;
         let face = topo.face(id)?;
-        if !matches!(face.surface(), FaceSurface::Plane { .. }) {
+        let FaceSurface::Plane { normal, d } = face.surface() else {
             return Err(invalid("sections must be planar"));
+        };
+        let unit = normal.normalize()?;
+        if !within(unit.cross(axis).length(), Tolerance::new().angular) {
+            return Err(invalid("section planes must be parallel"));
         }
         let wires: Vec<WireId> = std::iter::once(face.outer_wire())
             .chain(face.inner_wires().iter().copied())
@@ -492,23 +531,55 @@ pub(super) fn height(
             return Err(invalid("section heights must rise"));
         }
         last = rise;
+        // The section's own plane, from the anchor and moved down with it.
+        let above = d / normal.length() - dot_normal_point(unit, anchor);
+        let on = unit * above - axis * rise;
         let mut loops = Vec::with_capacity(wires.len());
-        for wire in wires {
+        for &wire in &wires {
             let Some(read) = read_loop(topo, wire, anchor, -axis * rise, tol)? else {
                 return Ok(None);
             };
+            if !flat(&read, unit, on, tol) {
+                return Err(invalid("section leaves its plane"));
+            }
             loops.push(read);
         }
         let outline = Outline(loops);
-        if let Some(first) = &first {
-            if !same_region(first, &outline, tol) {
-                return Ok(None);
+        if first.is_none() {
+            // The caps go through the first loop's first vertex.
+            let mut built = Vec::with_capacity(wires.len());
+            for (&wire, own) in wires.iter().zip(&outline.0) {
+                let circle = read_circle(topo, wire, axis).ok();
+                let rim = match &circle {
+                    Some(circle) => {
+                        let start = circle.evaluate(0.0);
+                        let curve = EdgeCurve::Circle(circle.clone());
+                        match pieces(&curve, (0.0, TAU), [start, start], anchor) {
+                            Some(rim) => rim.into(),
+                            None => return Ok(None),
+                        }
+                    }
+                    None => own.clone(),
+                };
+                if !flat(&rim, axis, Vec3::new(0.0, 0.0, 0.0), tol) {
+                    return Ok(None);
+                }
+                circles.push(circle);
+                built.push(rim);
             }
-        } else {
-            first = Some(outline);
+            first = Some(Outline(built));
+        }
+        if !first
+            .as_ref()
+            .is_some_and(|first| same_region(first, &outline, tol))
+        {
+            return Ok(None);
         }
     }
-    Ok(Some(last))
+    Ok(Some(Prism {
+        circles,
+        height: last,
+    }))
 }
 
 /// Raise a copy of the profile. A loop that is one circle becomes one edge
@@ -516,7 +587,7 @@ pub(super) fn height(
 pub(super) fn raise(
     topo: &mut Topology,
     profile: FaceId,
-    height: f64,
+    prism: &Prism,
     axis: Vec3,
     cap_normal: Vec3,
 ) -> Result<SolidId, OperationsError> {
@@ -528,10 +599,10 @@ pub(super) fn raise(
         .vertex(topo.edge(topo.wire(wires[0])?.edges()[0].edge())?.start())?
         .point();
     let mut loops = Vec::with_capacity(wires.len());
-    for wire in wires {
-        loops.push(match read_circle(topo, wire, axis) {
-            Ok(circle) => ring(topo, circle)?,
-            Err(_) => copy_loop(topo, wire)?,
+    for (wire, circle) in wires.into_iter().zip(&prism.circles) {
+        loops.push(match circle {
+            Some(circle) => ring(topo, circle.clone())?,
+            None => copy_loop(topo, wire)?,
         });
     }
     let surface = FaceSurface::Plane {
@@ -539,7 +610,7 @@ pub(super) fn raise(
         d: dot_normal_point(cap_normal, on),
     };
     let copy = topo.add_face(Face::new(loops.remove(0), loops, surface));
-    crate::extrude::extrude_preserving_curves(topo, copy, axis, height)
+    crate::extrude::extrude_preserving_curves(topo, copy, axis, prism.height)
 }
 
 fn ring(topo: &mut Topology, circle: Circle3D) -> Result<WireId, OperationsError> {

@@ -606,3 +606,255 @@ fn sections_that_only_look_equal_are_not_joined_into_a_prism() {
         assert!(loft_through(&mut topo, &falling).is_err());
     }
 }
+
+/// Loft two one-loop or holed sections, three apart.
+fn loft_two(topo: &mut Topology, sections: [FaceId; 2]) -> Result<SolidId, String> {
+    let before = topo.allocated_slot_count();
+    loft_through(topo, &sections).map_err(|error| {
+        assert_eq!(topo.allocated_slot_count(), before, "{error}");
+        error.to_string()
+    })
+}
+
+/// A loop that goes on where the other has closed is another loop, whichever
+/// section has the piece too many and wherever in the loop it comes.
+#[test]
+fn a_piece_too_many_is_not_dropped() {
+    // From the circle's seam out to x = 4.25 and back to it.
+    let lobe = |c: P2, sign: f64| {
+        let at = |x: f64, y: f64| [c[0] + sign * x, c[1] + sign * y];
+        Cubic(
+            [at(0.0, 0.0), at(3.0, 1.5), at(3.0, -1.5), at(0.0, 0.0)],
+            0.0,
+            1.0,
+        )
+    };
+    let hair = [Line([2.0, 0.0], [3.0, 0.0]), Line([3.0, 0.0], [2.0, 0.0])];
+    let circle = || vec![Arc([0.0, 0.0], 2.0, 0.0, TAU)];
+    let halves = || vec![Arc([0.0, 0.0], 2.0, 0.0, PI), Arc([0.0, 0.0], 2.0, PI, PI)];
+    let with = |mut segs: Vec<Seg>, extra: &[Seg]| {
+        segs.extend_from_slice(extra);
+        segs
+    };
+    let twice = with(circle(), &circle());
+    let corner = [6.0, 6.0];
+    for frame in Frame::all() {
+        for (what, plain, extended) in [
+            ("a lobe", circle(), with(circle(), &[lobe([2.0, 0.0], 1.0)])),
+            (
+                "a lobe on halves",
+                halves(),
+                with(halves(), &[lobe([2.0, 0.0], 1.0)]),
+            ),
+            ("a hair", circle(), with(circle(), &hair)),
+            ("two turns", circle(), twice.clone()),
+            ("a lobe at a corner", square(6.0), {
+                let mut segs = square(6.0);
+                segs.insert(2, lobe(corner, 1.0));
+                segs
+            }),
+        ] {
+            let n = extended.len();
+            for start in 0..n {
+                for backwards in [false, true] {
+                    let w = Written {
+                        first: start,
+                        backwards,
+                        ..Written::default()
+                    };
+                    for swap in [false, true] {
+                        let mut topo = Topology::new();
+                        let (low, high) = if swap {
+                            ((&extended, w), (&plain, written(0, 0)))
+                        } else {
+                            ((&plain, written(0, 0)), (&extended, w))
+                        };
+                        let pair = [
+                            frame.section(&mut topo, from_ref(low.0), 0.0, low.1),
+                            frame.section(&mut topo, from_ref(high.0), 3.0, high.1),
+                        ];
+                        let got = loft_two(&mut topo, pair);
+                        assert!(got.is_err(), "{what} from {start}, {backwards}, {swap}");
+                        // The same as holes of one plate.
+                        let mut topo = Topology::new();
+                        let plate = |topo: &mut Topology, (segs, w): (&Vec<Seg>, Written), h| {
+                            let loops = [square(9.0), segs.clone()];
+                            frame.section(topo, &loops, h, w)
+                        };
+                        let pair = [plate(&mut topo, low, 0.0), plate(&mut topo, high, 3.0)];
+                        let got = loft_two(&mut topo, pair);
+                        assert!(got.is_err(), "hole: {what} from {start}");
+                    }
+                }
+            }
+        }
+        let one = [square(6.0), hole([-3.0, 0.0], 1.5)];
+        let two = [square(6.0), hole([-3.0, 0.0], 1.5), hole([3.0, 0.0], 1.5)];
+        for (low, high) in [(&one[..], &two[..]), (&two[..], &one[..])] {
+            let mut topo = Topology::new();
+            let pair = [
+                frame.section(&mut topo, low, 0.0, written(0, 0)),
+                frame.section(&mut topo, high, 3.0, written(0, 0)),
+            ];
+            assert!(loft_two(&mut topo, pair).is_err());
+        }
+    }
+}
+
+/// Arcs a little off one circle become that circle, and sections a little off
+/// each other become one: the rims stay within the tolerance all the same.
+#[test]
+fn rims_stay_within_the_tolerance_of_every_section() {
+    const OFF: f64 = 7e-8;
+    let frame = Frame::flat();
+    let circle = |x: f64| vec![Arc([x, 0.0], 2.0, 0.0, PI), Arc([x, 0.0], 2.0, PI, PI)];
+    let shifted = |first: f64, second: f64| {
+        let mut segs = circle(first);
+        segs[1] = Arc([second, 0.0], 2.0, PI, PI);
+        segs
+    };
+    for (what, low, high) in [
+        ("the same way", shifted(0.0, OFF), shifted(OFF, 2.0 * OFF)),
+        ("the other half", shifted(OFF, 0.0), shifted(2.0 * OFF, OFF)),
+        ("one arc", shifted(0.0, OFF), shifted(0.0, OFF)),
+        ("one section", circle(0.0), circle(OFF)),
+    ] {
+        for first in 0..2 {
+            let mut topo = Topology::new();
+            let pair = [
+                frame.section(&mut topo, from_ref(&low), 0.0, written(first, 0)),
+                frame.section(&mut topo, from_ref(&high), 3.0, written(first, 0)),
+            ];
+            let solid = loft_two(&mut topo, pair).unwrap();
+            let mut rims = 0;
+            for id in solid_edges(&topo, solid).unwrap() {
+                let edge = topo.edge(id).unwrap();
+                let ends = [edge.start(), edge.end()].map(|v| topo.vertex(v).unwrap().point());
+                let (a, b) = edge.strict_domain().unwrap();
+                let points = (0..=64).map(|i| {
+                    let t = a + (b - a) * f64::from(i) / 64.0;
+                    edge.curve().evaluate_with_endpoints(t, ends[0], ends[1])
+                });
+                let points: Vec<_> = points.collect();
+                let segs = match (points[0].z(), points[32].z()) {
+                    (0.0, 0.0) => &low,
+                    (3.0, 3.0) => &high,
+                    _ => continue,
+                };
+                rims += 1;
+                for p in points {
+                    // Clear of the ends, where the halves need not meet.
+                    let half = usize::from(p.y() < 0.0);
+                    if p.y().abs() < 1e-3 {
+                        continue;
+                    }
+                    let Arc(c, r, ..) = segs[half] else {
+                        unreachable!()
+                    };
+                    let gap = ((p.x() - c[0]).hypot(p.y() - c[1]) - r).abs();
+                    assert!(gap <= 1e-7, "{what}: a rim {gap:e} off its section");
+                }
+            }
+            assert!(rims >= 2, "{what}: {rims}");
+        }
+    }
+}
+
+/// A section must lie in its own plane and be closed, and its holes must be
+/// inside it.
+#[test]
+fn faulty_sections_are_refused_as_before() {
+    let shapes = || {
+        [
+            vec![vec![Arc([0.0, 0.0], 2.0, 0.0, TAU)]],
+            vec![square(2.0)],
+            vec![rounded(1.0, 1.0, 0.5)],
+            vec![oval(Oval, 0.0)],
+            vec![square(6.0), hole([3.0, 0.0], 1.0)],
+        ]
+    };
+    for frame in [
+        Frame::flat(),
+        Frame::turned(Point3::new(1.0, 2.0, 3.0), 1.0),
+    ] {
+        for (i, loops) in shapes().iter().enumerate() {
+            for fault in 0..4 {
+                for upper in [false, true] {
+                    let mut topo = Topology::new();
+                    let pair = [
+                        frame.section(&mut topo, loops, 0.0, written(0, 0)),
+                        frame.section(&mut topo, loops, 3.0, written(0, 0)),
+                    ];
+                    let id = pair[usize::from(upper)];
+                    let wire = topo.face(id).unwrap().outer_wire();
+                    match fault {
+                        // The plane one off, or a little.
+                        0 | 1 => {
+                            let by = [1.0, 1e-6][fault];
+                            let FaceSurface::Plane { normal, d } =
+                                *topo.face(id).unwrap().surface()
+                            else {
+                                unreachable!()
+                            };
+                            let surface = FaceSurface::Plane { normal, d: d + by };
+                            topo.face_mut(id).unwrap().set_surface(surface);
+                        }
+                        // The plane leans.
+                        2 => {
+                            let normal = (frame.normal() + frame.x * 1e-5).normalize().unwrap();
+                            let on = frame.at([0.0, 0.0], if upper { 3.0 } else { 0.0 });
+                            let d = normal.dot(on - Point3::new(0.0, 0.0, 0.0));
+                            let surface = FaceSurface::Plane { normal, d };
+                            topo.face_mut(id).unwrap().set_surface(surface);
+                        }
+                        // The wire says that it is open.
+                        _ => {
+                            let edges = topo.wire(wire).unwrap().edges().to_vec();
+                            let open = topo.add_wire(Wire::new(edges, false).unwrap());
+                            let old = topo.face(id).unwrap().clone();
+                            let face =
+                                Face::new(open, old.inner_wires().to_vec(), old.surface().clone());
+                            let open = topo.add_face(face);
+                            let pair = if upper {
+                                [pair[0], open]
+                            } else {
+                                [open, pair[1]]
+                            };
+                            let got = loft_two(&mut topo, pair);
+                            assert!(got.is_err(), "shape {i}, an open wire, {upper}");
+                            continue;
+                        }
+                    }
+                    let got = loft_two(&mut topo, pair);
+                    assert!(got.is_err(), "shape {i}, fault {fault}, {upper}");
+                }
+            }
+        }
+        // What `main` says of circles it still says.
+        let mut topo = Topology::new();
+        let loops = [vec![Arc([0.0, 0.0], 2.0, 0.0, TAU)]];
+        let pair = [0.0, 3.0].map(|h| frame.section(&mut topo, &loops, h, written(0, 0)));
+        let FaceSurface::Plane { normal, d } = *topo.face(pair[1]).unwrap().surface() else {
+            unreachable!()
+        };
+        let surface = FaceSurface::Plane { normal, d: d + 1.0 };
+        topo.face_mut(pair[1]).unwrap().set_surface(surface);
+        let said = loft_two(&mut topo, pair).unwrap_err();
+        assert!(said.contains("circle leaves the section plane"), "{said}");
+
+        for (what, loops) in [
+            ("outside", [square(2.0), hole([5.0, 0.0], 1.0)]),
+            ("across", [square(2.0), hole([2.0, 0.0], 1.0)]),
+            ("round it", [square(2.0), hole([0.0, 0.0], 4.0)]),
+            (
+                "outside a circle",
+                [vec![Arc([0.0, 0.0], 2.0, 0.0, TAU)], hole([5.0, 0.0], 1.0)],
+            ),
+            ("round an ellipse", [oval(Oval, 0.0), hole([0.0, 0.0], 4.0)]),
+        ] {
+            let mut topo = Topology::new();
+            let pair = [0.0, 3.0].map(|h| frame.section(&mut topo, &loops, h, written(0, 0)));
+            assert!(loft_through(&mut topo, &pair).is_err(), "a hole {what}");
+        }
+    }
+}
