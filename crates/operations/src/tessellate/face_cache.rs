@@ -713,7 +713,10 @@ pub(super) fn face_key(
     }
 
     if let (FaceSurface::Torus(_), Some(body)) = (face.surface(), body) {
-        b.flag(body.winds_left(topo, face_id)?);
+        let told = body.told_side(topo, face_id)?;
+        b.flag(told.is_some());
+        b.flag(told == Some(true));
+        b.flag(body.is_solid());
     }
 
     let wires: Vec<_> = std::iter::once(face.outer_wire())

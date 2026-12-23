@@ -5,6 +5,7 @@
 
 use std::f64::consts::TAU;
 
+use remus_math::curves::Circle3D;
 use remus_math::det_hash::{DetHashMap, DetHashSet};
 use remus_math::mat::Mat4;
 use remus_math::nurbs::fitting::interpolate;
@@ -22,7 +23,7 @@ use remus_topology::wire::{OrientedEdge, Wire};
 
 use crate::boolean::{BooleanOp, boolean};
 use crate::primitives::{make_cone, make_cylinder, make_torus};
-use crate::tessellate::nonplanar::torus_region::test_hooks;
+use crate::tessellate::nonplanar::torus_region::{FaceLoops, open_edges, test_hooks};
 use crate::tessellate::{
     BodyShells, TriangleMesh, boundary_edge_count, non_manifold_edge_count, tessellate_face_of,
     tessellate_sheet_with_tolerance, tessellate_solid, tessellate_solid_grouped_with_tolerance,
@@ -164,7 +165,29 @@ fn area_left_of(torus: &ToroidalSurface, loops: &[Loop]) -> f64 {
     area.rem_euclid(whole)
 }
 
-/// The torus face left of `loops`, the first its outer wire, as a sheet.
+/// A flat triangle on the torus's axis, clear of the torus, left of its loop.
+fn flat_beside(topo: &mut Topology, torus: &ToroidalSurface) -> FaceId {
+    let normal = torus.z_axis();
+    let middle = torus.center() + normal * (4.0 * torus.minor_radius());
+    let (x, y) = (torus.x_axis(), normal.cross(torus.x_axis()));
+    let corners = [0.0, 1.0, 2.0].map(|k: f64| {
+        let (sin, cos) = (k * TAU / 3.0).sin_cos();
+        let out = (x * cos + y * sin) * torus.minor_radius();
+        topo.add_vertex(Vertex::new(middle + out, 1e-7))
+    });
+    let uses = (0..3)
+        .map(|k| {
+            let edge = Edge::new(corners[k], corners[(k + 1) % 3], EdgeCurve::Line);
+            OrientedEdge::new(topo.add_edge(edge), true)
+        })
+        .collect();
+    let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+    let d = (middle - ORIGIN).dot(normal);
+    topo.add_face(Face::new(wire, vec![], FaceSurface::Plane { normal, d }))
+}
+
+/// The torus face left of `loops`, the first its outer wire, as a sheet. A
+/// flat face beside it tells its side where the loops do not.
 fn trimmed(torus: &ToroidalSurface, loops: &[Loop], reversed: bool) -> Trimmed {
     let mut topo = Topology::new();
     let at = |[u, v]: [f64; 2]| torus.evaluate(u, v);
@@ -219,7 +242,8 @@ fn trimmed(torus: &ToroidalSurface, loops: &[Loop], reversed: bool) -> Trimmed {
     );
     face.set_reversed(reversed);
     let face = topo.add_face(face);
-    let sheet = topo.add_shell(Shell::new(vec![face]).unwrap());
+    let flat = flat_beside(&mut topo, torus);
+    let sheet = topo.add_shell(Shell::new(vec![face, flat]).unwrap());
     topo.set_shell_body_class(sheet, BodyClass::Sheet).unwrap();
     Trimmed {
         topo,
@@ -314,10 +338,21 @@ fn check_mesh(body: &Trimmed, mesh: &TriangleMesh, deflection: f64) -> Result<()
 
 /// The face's mesh in a body and on its own.
 fn check(body: &Trimmed, deflection: f64) -> Result<(), String> {
-    let mesh = tessellate_sheet_with_tolerance(&body.topo, body.sheet, deflection, ANGULAR)
+    let mut mesh = tessellate_sheet_with_tolerance(&body.topo, body.sheet, deflection, ANGULAR)
         .map_err(|e| e.to_string())?;
+    // Less the flat face that tells the sheet's side.
+    mesh.indices = mesh
+        .indices
+        .chunks_exact(3)
+        .filter(|t| {
+            let p = mesh.positions[t[0] as usize];
+            off(&body.torus, p).0.abs() < 0.5 * body.torus.minor_radius()
+        })
+        .flatten()
+        .copied()
+        .collect();
     check_mesh(body, &mesh, deflection)?;
-    let shells = BodyShells::of_faces(&[body.face]);
+    let shells = BodyShells::of_faces(body.topo.shell(body.sheet).unwrap().faces());
     let alone = tessellate_face_of(&body.topo, &shells, body.face, deflection)
         .map_err(|e| format!("alone: {e}"))?;
     check_mesh(body, &alone, deflection).map_err(|e| format!("alone: {e}"))
@@ -527,7 +562,8 @@ fn loops_that_bound_no_region_are_declined() {
     }
 }
 
-/// Triangles of the body's torus faces that face into it.
+/// Triangles of the body's torus faces that face into it and are wider than
+/// the deflection.
 fn inward_on_rings(topo: &Topology, solid: SolidId, deflection: f64) -> usize {
     let (mesh, offsets) =
         tessellate_solid_grouped_with_tolerance(topo, solid, deflection, ANGULAR).unwrap();
@@ -544,7 +580,10 @@ fn inward_on_rings(topo: &Topology, solid: SolidId, deflection: f64) -> usize {
         for t in mesh.indices[range[0] as usize..range[1] as usize].chunks_exact(3) {
             let [a, b, c] = [t[0], t[1], t[2]].map(|i| mesh.positions[i as usize]);
             let out = off(torus, a + (b - a + (c - a)) * (1.0 / 3.0)).1;
-            inward += usize::from(((b - a).cross(c - a).dot(out) < 0.0) != face.is_reversed());
+            let normal = (b - a).cross(c - a);
+            let sides = [b - a, c - b, a - c].map(Vec3::length);
+            let wide = normal.length() > deflection * sides.into_iter().fold(0.0, f64::max);
+            inward += usize::from(wide && (normal.dot(out) < 0.0) != face.is_reversed());
         }
     }
     inward
@@ -789,16 +828,18 @@ fn bodies_with_several_loops_on_a_torus_face_mesh_whole() {
             cone(1.76, 0.64, 11.31, [90.0, 270.0], [-0.71, 0.42, 2.05]),
         ),
     ];
-    let mut told = 0;
     for (name, op, a, b) in bodies {
         let (mut topo, solid, volume) = combined(op, a, b);
         let mut stored = vec![(solid, "as made")];
-        // With no flat face nothing tells which way a shell winds its wires.
-        let flat = |&face: &FaceId| topo.face(face).unwrap().surface().is_planar();
-        if solid_faces(&topo, solid).unwrap().iter().any(flat) {
-            stored.push((rewound(&mut topo, solid), "rewound"));
+        // Told by the flat faces, or in a ring less a rod by the bore's wall.
+        stored.push((rewound(&mut topo, solid), "rewound"));
+        for (&(solid, how), left) in stored.iter().zip([true, false]) {
+            let body = BodyShells::of_solid(solid);
+            for face in solid_faces(&topo, solid).unwrap() {
+                let side = body.told_side(&topo, face).unwrap();
+                assert_eq!(side, Some(left), "{name}, {how}");
+            }
         }
-        told += stored.len() - 1;
         for deflection in [0.1, 0.02] {
             for &(solid, how) in &stored {
                 let found = meshes_whole(&topo, solid, volume, deflection);
@@ -810,7 +851,6 @@ fn bodies_with_several_loops_on_a_torus_face_mesh_whole() {
         });
         assert!(before.iter().any(Result::is_err), "{name} needs no loops");
     }
-    assert!(told >= 3, "{told} bodies wound both ways");
 }
 
 /// A piece of a ring with a rod run through it: the hole in its torus face
@@ -843,5 +883,291 @@ fn a_hole_round_the_tube_of_a_torus_face_meshes_whole() {
         assert!(found.is_ok(), "{deflection}: {found:?}");
         let before = test_hooks::without_region_mesh(|| tessellate_solid(&topo, solid, deflection));
         assert!(before.is_err(), "{deflection}: meshed without the loops");
+    }
+}
+
+/// The patch `u` in `0.4..1.4`, `v` in `0.3..1.2` of a torus of radii 3 and 1,
+/// its four sides exact circular arcs, its one loop stored counter-clockwise
+/// or clockwise, as the one face of a shell.
+fn arc_patch(clockwise: bool, reversed: bool) -> (Topology, ShellId, FaceId) {
+    let torus = placed(1.0, ORIGIN, 3.0);
+    let mut topo = Topology::new();
+    let ((u0, u1), (v0, v1)) = ((0.4, 1.4), (0.3, 1.2));
+    let corners = [(u0, v0), (u1, v0), (u1, v1), (u0, v1)]
+        .map(|(u, v)| topo.add_vertex(Vertex::new(torus.evaluate(u, v), 1e-7)));
+    let z = torus.z_axis();
+    let parallel = |v: f64| {
+        let (sin, cos) = v.sin_cos();
+        let (x, y) = (torus.x_axis(), torus.y_axis());
+        Circle3D::with_axes(ORIGIN + z * sin, z, 3.0 + cos, x, y).unwrap()
+    };
+    let meridian = |u: f64| {
+        let (sin, cos) = u.sin_cos();
+        let out = torus.x_axis() * cos + torus.y_axis() * sin;
+        Circle3D::with_axes(ORIGIN + out * 3.0, out.cross(z), 1.0, out, z).unwrap()
+    };
+    let sides = [
+        (0, 1, parallel(v0), (u0, u1), true),
+        (1, 2, meridian(u1), (v0, v1), true),
+        (3, 2, parallel(v1), (u0, u1), false),
+        (0, 3, meridian(u0), (v0, v1), false),
+    ];
+    let mut uses: Vec<OrientedEdge> = sides
+        .into_iter()
+        .map(|(a, b, circle, trim, forward)| {
+            let mut edge = Edge::new(corners[a], corners[b], EdgeCurve::Circle(circle));
+            edge.set_trim(Some(trim));
+            OrientedEdge::new(topo.add_edge(edge), forward)
+        })
+        .collect();
+    if clockwise {
+        uses = uses
+            .iter()
+            .rev()
+            .map(|u| OrientedEdge::new(u.edge(), !u.is_forward()))
+            .collect();
+    }
+    let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+    let mut face = Face::new(wire, vec![], FaceSurface::Torus(torus));
+    face.set_reversed(reversed);
+    let face = topo.add_face(face);
+    let shell = topo.add_shell(Shell::new(vec![face]).unwrap());
+    (topo, shell, face)
+}
+
+/// A lone patch whose loop nothing tells the winding of keeps the mesh it has
+/// from the chart mesher, either way it is stored: as a sheet, as the one face
+/// of a solid, and on its own. Review of #3004: stored clockwise it became the
+/// rest of the torus, 114.96 for 3.34.
+#[test]
+fn a_patch_nothing_tells_the_side_of_is_not_turned_inside_out() {
+    // `r (R + r cos v)` over the rectangle.
+    let area = 3.0_f64.mul_add(0.9, 1.2_f64.sin() - 0.3_f64.sin());
+    for (clockwise, reversed) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut topo, shell, face) = arc_patch(clockwise, reversed);
+        let solid = topo.add_solid(Solid::new(shell, vec![]));
+        let of_solid = BodyShells::of_solid(solid);
+        let of_sheet = BodyShells::of_faces(&[face]);
+        for body in [&of_solid, &of_sheet] {
+            assert_eq!(body.told_side(&topo, face).unwrap(), None);
+        }
+        let mut sheet = topo.clone();
+        sheet.set_shell_body_class(shell, BodyClass::Sheet).unwrap();
+        for deflection in [0.1, 0.03, 0.005] {
+            let meshes = || {
+                [
+                    tessellate_sheet_with_tolerance(&sheet, shell, deflection, ANGULAR).unwrap(),
+                    tessellate_solid(&topo, solid, deflection).unwrap(),
+                    tessellate_face_of(&topo, &of_sheet, face, deflection).unwrap(),
+                    tessellate_face_of(&topo, &of_solid, face, deflection).unwrap(),
+                ]
+                .map(|mesh| (mesh.positions, mesh.normals, mesh.indices))
+            };
+            let found = meshes();
+            // On its own the face is swept round the whole tube, as before.
+            assert_eq!(found, test_hooks::without_region_mesh(meshes));
+            for (positions, _, indices) in &found[..2] {
+                let covered: f64 = indices
+                    .chunks_exact(3)
+                    .map(|t| {
+                        let [a, b, c] = [t[0], t[1], t[2]].map(|i| positions[i as usize]);
+                        0.5 * (b - a).cross(c - a).length()
+                    })
+                    .sum();
+                assert!(
+                    (covered - area).abs() < 3.0 * deflection,
+                    "{covered} for {area}: {clockwise}, {reversed}, {deflection}"
+                );
+            }
+        }
+    }
+}
+
+/// Loops tell the side they bound a face on together, whichever way they are
+/// stored; one loop, or two round the torus, do not.
+#[test]
+fn several_loops_tell_their_side() {
+    let torus = placed(1.0, ORIGIN, 3.0);
+    let untold = ["a coil twice round the tube", "a torus with a bite"];
+    for (name, loops) in layouts() {
+        let turned: Vec<Loop> = loops.iter().map(|l| l.clone().back()).collect();
+        for (loops, left) in [(loops, true), (turned, false)] {
+            let mut positions = Vec::new();
+            let ids = loops
+                .iter()
+                .map(|l| {
+                    (0..200_u32)
+                        .map(|k| {
+                            let [u, v] = l.chart(f64::from(k) / 200.0);
+                            positions.push(torus.evaluate(u, v));
+                            u32::try_from(positions.len() - 1).unwrap()
+                        })
+                        .collect()
+                })
+                .collect();
+            let told = FaceLoops::of(ids).told_side(&torus, &positions);
+            assert_eq!(told, (!untold.contains(&name)).then_some(left), "{name}");
+        }
+    }
+}
+
+/// A cylinder or cone wall alone tells how its shell winds its wires.
+#[test]
+fn a_round_wall_tells_its_side() {
+    let mut topo = Topology::new();
+    let part = |shape, turns, to| Placed { shape, turns, to };
+    let rod = |radius, height| Shape::Cylinder { radius, height };
+    let taper = |bottom, top, height| Shape::Cone {
+        bottom,
+        top,
+        height,
+    };
+    let bar = part(rod(3.0, 12.0), [20.0, 50.0], [1.0, 2.0, 3.0]);
+    let drill = part(rod(1.2, 20.0), [80.0, 10.0], [1.2, 2.1, 3.5]);
+    let big = part(rod(2.9, 20.0), [100.0, 40.0], [1.0, 2.0, 3.0]);
+    let point = part(taper(4.0, 0.0, 7.0), [0.0; 2], [0.0; 3]);
+    let frustum = part(taper(1.0, 3.0, 5.0), [70.0, 0.0], [300.0, 0.0, 9.0]);
+    let across = part(rod(0.8, 20.0), [0.0; 2], [300.2, 0.1, 9.0]);
+    let beside = part(rod(1.0, 20.0), [90.0, 0.0], [0.0, 0.3, -1.5]);
+    let mut walls = 0;
+    for (op, a, b) in [
+        (BooleanOp::Cut, bar, drill),
+        (BooleanOp::Fuse, bar, drill),
+        (BooleanOp::Intersect, bar, big),
+        (BooleanOp::Cut, bar, big),
+        (BooleanOp::Cut, point, beside),
+        (BooleanOp::Intersect, point, beside),
+        (BooleanOp::Fuse, frustum, across),
+    ] {
+        let [a, b] = [a, b].map(|part| part.build(&mut topo));
+        let solid = boolean(&mut topo, op, a, b).unwrap();
+        let back = rewound(&mut topo, solid);
+        for (solid, left) in [(solid, true), (back, false)] {
+            for face in solid_faces(&topo, solid).unwrap() {
+                let round = matches!(
+                    topo.face(face).unwrap().surface(),
+                    FaceSurface::Cylinder(_) | FaceSurface::Cone(_)
+                );
+                if round {
+                    let told = BodyShells::of_faces(&[face]).told_side(&topo, face);
+                    assert_eq!(told.unwrap(), Some(left), "{op:?}, {solid:?}, {face:?}");
+                    walls += 1;
+                }
+            }
+        }
+    }
+    assert!(walls >= 30, "{walls} walls");
+}
+
+/// The edges a mesh leaves open against a table of them all.
+#[test]
+fn open_edges_are_those_of_a_table() {
+    let mut seed = 7_u64;
+    let mut next = |below: u32| {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        u32::try_from(seed >> 40).unwrap() % below
+    };
+    let (mut refused, mut read) = (0, 0);
+    for case in 0..4000 {
+        let own = [0, 5, 40][case % 3];
+        // A fan or strip of a grid, some with a triangle turned or repeated.
+        let (wide, high) = (2 + next(4), 2 + next(4));
+        let at = |i: u32, j: u32| 30 + i * (high + 1) + j;
+        let mut indices = Vec::new();
+        for (i, j) in (0..wide).flat_map(|i| (0..high).map(move |j| (i, j))) {
+            let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1));
+            for t in [[a, b, c], [a, c, d]] {
+                if next(6) > 0 {
+                    indices.extend(t);
+                }
+            }
+        }
+        if next(3) == 0 {
+            indices.extend([at(next(2), 0), at(1, 1), at(0, next(3))]);
+        }
+        let mut uses: DetHashMap<(u32, u32), usize> = DetHashMap::default();
+        for t in indices.chunks_exact(3) {
+            for edge in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                *uses.entry(edge).or_default() += 1;
+            }
+        }
+        let sound = uses.iter().all(|(&(a, b), &n)| a != b && n == 1);
+        let expected: Option<DetHashSet<(u32, u32)>> = sound.then(|| {
+            let open = uses.keys().filter(|&&(a, b)| !uses.contains_key(&(b, a)));
+            open.copied().collect()
+        });
+        let found = open_edges(own, &indices);
+        read += usize::from(found.is_some());
+        refused += usize::from(found.is_none());
+        let distinct = found.map(|open| {
+            let count = open.len();
+            let open: DetHashSet<_> = open.into_iter().collect();
+            assert_eq!(open.len(), count);
+            open
+        });
+        assert_eq!(distinct, expected);
+    }
+    assert!(refused > 200 && read > 2000, "{refused}, {read}");
+}
+
+/// An untrimmed torus has no loops to mend, so its triangles are not read.
+#[test]
+fn an_untrimmed_torus_is_not_audited() {
+    let mut topo = Topology::new();
+    let ring = make_torus(&mut topo, 5.0, 1.0, 32).unwrap();
+    let audits = |topo: &Topology, solid| {
+        test_hooks::auditing(|| tessellate_solid(topo, solid, 0.05).unwrap()).1
+    };
+    assert_eq!(audits(&topo, ring), 0);
+    let rod = make_cylinder(&mut topo, 0.5, 9.0).unwrap();
+    transform_solid(&mut topo, rod, &Mat4::translation(5.0, 0.0, -4.0)).unwrap();
+    let drilled = boolean(&mut topo, BooleanOp::Cut, ring, rod).unwrap();
+    assert!(audits(&topo, drilled) > 0);
+}
+
+/// A mesh that closes on the loops and folds by less than the deflection is
+/// the face; one that folds by more is not. `issue_1833` measured a volume from
+/// two deflections, and a sliver of area `1.1e-6` had the face meshed anew at
+/// one of them alone.
+#[test]
+fn a_fold_narrower_than_the_deflection_is_no_flaw() {
+    let torus = placed(1.0, ORIGIN, 3.0);
+    let (cells, step) = (6_u32, 0.1);
+    let at = |i: u32, j: u32| i * (cells + 1) + j;
+    let mut flat = Vec::new();
+    for i in 0..=cells {
+        for j in 0..=cells {
+            flat.push([f64::from(i) * step, f64::from(j) * step]);
+        }
+    }
+    let mut indices = Vec::new();
+    for (i, j) in (0..cells).flat_map(|i| (0..cells).map(move |j| (i, j))) {
+        let [a, b, c, d] = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)];
+        indices.extend([a, b, c, a, c, d]);
+    }
+    let rim: Vec<u32> = (0..cells)
+        .map(|k| at(k, 0))
+        .chain((0..cells).map(|k| at(cells, k)))
+        .chain((0..cells).map(|k| at(cells - k, cells)))
+        .chain((0..cells).map(|k| at(0, cells - k)))
+        .collect();
+    // The vertex pushed over its neighbour's place by this much folds the
+    // triangles between them.
+    for (over, narrow) in [(0.001, true), (0.05, false)] {
+        let mut flat = flat.clone();
+        let moved = flat[at(3, 3) as usize];
+        flat[at(3, 3) as usize] = [moved[0] + step + over, moved[1]];
+        let points: Vec<Point3> = flat.iter().map(|&[u, v]| torus.evaluate(u, v)).collect();
+        for (ids, left) in [
+            (rim.clone(), true),
+            (rim.iter().rev().copied().collect(), false),
+        ] {
+            let loops = FaceLoops::of(vec![ids]);
+            let side = |fold| loops.covered_side(&torus, &points, 0, &indices, fold);
+            assert_eq!(side(0.0), None, "{over}");
+            assert_eq!(side(0.02), narrow.then_some(left), "{over}");
+        }
     }
 }

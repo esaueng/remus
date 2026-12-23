@@ -70,6 +70,10 @@ use crate::CheckError;
 /// that tells a side.
 const CLEAR_SINE: f64 = 1e-3;
 
+/// Most a chord of a wall's loop may turn round its axis and still tell which
+/// way it goes.
+const MOST_TURN: f64 = 3.0;
+
 #[derive(Debug, Clone)]
 pub(super) struct SphereArcTrim(SphereTrim);
 
@@ -243,21 +247,62 @@ impl BodyShells {
                 Err(_) => Self::of_solid(*solid).winds_left(topo, face),
             };
         }
+        let Some((faces, flats)) = self.shell_of(topo, face)? else {
+            return Ok(true);
+        };
+        let told = flats.tell(topo, faces, &boundary_edges(topo, face)?)?;
+        Ok(told.unwrap_or(true))
+    }
+
+    /// Whether `face` lies left of its stored loops, as [`Self::winds_left`],
+    /// where its shell tells: `None` where nothing does.
+    ///
+    /// Where flat faces and corners say nothing, the shell's cylinder and cone
+    /// walls are read too: a wall is the bounded side of its loops, the other
+    /// one running on along the axis. They tell only where they agree.
+    ///
+    /// # Errors
+    /// Returns an error when a topology lookup fails.
+    pub fn told_side(&self, topo: &Topology, face: FaceId) -> Result<Option<bool>, CheckError> {
+        if let Body::Told(solid, _) = &self.of {
+            return Self::of_solid(*solid).told_side(topo, face);
+        }
+        let Some((faces, flats)) = self.shell_of(topo, face)? else {
+            return Ok(None);
+        };
+        let told = flats.tell(topo, faces, &boundary_edges(topo, face)?)?;
+        if told.is_some() {
+            return Ok(told);
+        }
+        if let Some(&known) = flats.walls.get() {
+            return Ok(known);
+        }
+        let found = walls_wind_left(topo, faces)?;
+        Ok(*flats.walls.get_or_init(|| found))
+    }
+
+    /// Whether the faces are those of a solid, not a sheet or loose faces.
+    #[must_use]
+    pub const fn is_solid(&self) -> bool {
+        matches!(self.of, Body::Solid(_) | Body::Told(..))
+    }
+
+    /// The faces of the shell that holds `face`, and what tells their side.
+    fn shell_of(
+        &self,
+        topo: &Topology,
+        face: FaceId,
+    ) -> Result<Option<(&[FaceId], &Flats)>, CheckError> {
         let shells = if let Some(shells) = self.shells.get() {
             shells
         } else {
             let read = self.read(topo)?;
             self.shells.get_or_init(|| read)
         };
-        let Some((faces, flats)) = shells.of.get(&face).map(|&k| &shells.shells[k]) else {
-            return Ok(true);
-        };
-        let told = flats.get_or_init(|| Flats::of(topo, faces)).tell(
-            topo,
-            faces,
-            &boundary_edges(topo, face)?,
-        )?;
-        Ok(told.unwrap_or(true))
+        Ok(shells.of.get(&face).map(|&k| {
+            let (faces, flats) = &shells.shells[k];
+            (&faces[..], flats.get_or_init(|| Flats::of(topo, faces)))
+        }))
     }
 
     fn read(&self, topo: &Topology) -> Result<Shells, CheckError> {
@@ -311,6 +356,8 @@ struct Flats {
     /// What the faces tell apart from the edges asked about, without splines
     /// and with them.
     told: [OnceLock<Option<bool>>; 2],
+    /// What the cylinder and cone walls tell, where nothing above does.
+    walls: OnceLock<Option<bool>>,
 }
 
 /// A loop of a plane or spline, read once however many faces lie on it.
@@ -381,6 +428,7 @@ impl Flats {
             loops,
             on,
             told: [OnceLock::new(), OnceLock::new()],
+            walls: OnceLock::new(),
         }
     }
 
@@ -641,6 +689,96 @@ fn spline_normal(spline: &NurbsSurface, corner: &Vertex) -> Option<Vec3> {
         return None;
     }
     spline.normal(foot.u, foot.v).ok()
+}
+
+/// The side the cylinder and cone walls among `faces` lie on of their stored
+/// loops; `None` where none tells or two disagree.
+fn walls_wind_left(topo: &Topology, faces: &[FaceId]) -> Result<Option<bool>, CheckError> {
+    let mut told = None;
+    for &face in faces {
+        let Some(left) = wall_side(topo, topo.face(face)?)? else {
+            continue;
+        };
+        if told.is_some_and(|told| told != left) {
+            return Ok(None);
+        }
+        told = Some(left);
+    }
+    Ok(told)
+}
+
+/// Whether a cylinder or cone wall lies left of its loops looking down its
+/// stored normal, which points away from the axis.
+///
+/// The area left of the loops is minus the integral of `g(h)` over the angle
+/// they turn, `h` along the axis and `g` its height, or on a cone from its apex
+/// half its square; the area on their right has the other sign, and only the
+/// bounded side is a wall. `None` for a cone face below its apex, loops that do
+/// not close round a cylinder, and a sliver whose sign the chords may turn.
+fn wall_side(topo: &Topology, face: &Face) -> Result<Option<bool>, CheckError> {
+    let (from, axis, cone) = match face.surface() {
+        FaceSurface::Cylinder(wall) => (wall.origin(), wall.axis(), false),
+        FaceSurface::Cone(wall) => (wall.apex(), wall.axis(), true),
+        FaceSurface::Plane { .. }
+        | FaceSurface::Nurbs(_)
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_) => return Ok(None),
+    };
+    let mut loops = Vec::new();
+    let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+    for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+        crate::perf::add_shell_side_steps(topo.wire(wire)?.edges().len());
+        let points: Vec<(f64, Vec3)> = crate::util::wire_polygon_curve_sampled(topo, wire, 64, 32)?
+            .into_iter()
+            .map(|point| {
+                let out = point - from;
+                let height = out.dot(axis);
+                (low, high) = (low.min(height), high.max(height));
+                (height, out - axis * height)
+            })
+            .collect();
+        loops.push(points);
+    }
+    let hair = 1e-9 * high.abs();
+    if cone && low < -hair {
+        return Ok(None);
+    }
+    // At a cone's apex there is no angle, and nothing to add either.
+    let turn = |a: Vec3, b: Vec3| {
+        if cone && a.length().min(b.length()) <= hair {
+            0.0
+        } else {
+            axis.dot(a.cross(b)).atan2(a.dot(b))
+        }
+    };
+    let steps = || {
+        loops.iter().flat_map(|points| {
+            points
+                .iter()
+                .zip(points.iter().cycle().skip(1))
+                .map(|(&(h, a), &(k, b))| (0.5 * (h + k), turn(a, b)))
+        })
+    };
+    let (mut round, mut turned) = (0.0, 0.0);
+    for (_, angle) in steps() {
+        if angle.abs() > MOST_TURN {
+            return Ok(None);
+        }
+        round += angle;
+        turned += angle.abs();
+    }
+    let g = |h: f64| if cone { 0.5 * h * h } else { h };
+    // Loops that close leave the height they are measured from free.
+    let base = if round.abs() < 1e-6 {
+        g(low)
+    } else if cone {
+        0.0
+    } else {
+        return Ok(None);
+    };
+    let left: f64 = steps().map(|(h, angle)| -(g(h) - base) * angle).sum();
+    let told = left.abs() > CLEAR_SINE * (g(high) - base) * turned;
+    Ok(told.then_some(left > 0.0))
 }
 
 /// Whether a planar face lies left of one of its loops looking down its

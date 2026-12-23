@@ -748,26 +748,36 @@ pub(super) fn mend_lone_torus_mesh(
     else {
         return Ok(None);
     };
-    let Some(mut loops) = FaceLoops::read(topo, face, &plan.edge_chains)? else {
+    let Some(loops) = FaceLoops::read(topo, face, &plan.edge_chains)? else {
         return Ok(None);
     };
     let merged = &mut plan.merged;
-    let covers = |loops: &FaceLoops, rim: &[Point3]| {
-        mesh.is_some_and(|mesh| covers_left_of(torus, &loops.loops, rim, mesh, deflection))
+    let covers = |left: bool| {
+        mesh.is_some_and(|mesh| {
+            covers_left_of(
+                torus,
+                &loops.wound(left),
+                &merged.positions,
+                mesh,
+                deflection,
+            )
+        })
     };
-    if !body.winds_left(topo, face_id)? {
-        loops = loops.turned();
-    }
-    if covers(&loops, &merged.positions) {
+    let told = match body.told_side(topo, face_id)? {
+        None => loops.told_side(torus, &merged.positions),
+        told => told,
+    };
+    // As in `mend_torus_mesh`: the side is never assumed over a mesh of it.
+    let kept = match told {
+        Some(left) => covers(left),
+        None => !body.is_solid() || covers(true) || covers(false),
+    };
+    if kept {
         return Ok(None);
     }
-    let sound = mesh_torus_region(torus, &loops.loops, deflection, angular_tol, merged)
-        && patch_closes(
-            &loops.steps,
-            face.surface(),
-            &merged.positions,
-            &merged.indices,
-        );
+    let left = told.unwrap_or(true);
+    let sound = mesh_torus_region(torus, &loops.wound(left), deflection, angular_tol, merged)
+        && loops.covered_side(torus, &merged.positions, 0, &merged.indices, 0.0) == Some(left);
     Ok(sound.then_some(plan.merged))
 }
 
@@ -3734,34 +3744,17 @@ fn wall_patch_closed(
             }
         }
     }
-    Ok(patch_closes(
-        &boundary,
-        face_data.surface(),
-        positions,
-        indices,
-    ))
-}
-
-/// Whether `indices` close on `boundary` (each step of the loops with the
-/// face on their left, and how often it is taken), use every other edge once
-/// each way, and face along `surface`'s outward normal.
-fn patch_closes(
-    boundary: &DetHashMap<(u32, u32), u32>,
-    surface: &FaceSurface,
-    positions: &[Point3],
-    indices: &[u32],
-) -> bool {
     let mut directed: DetHashMap<(u32, u32), u32> = DetHashMap::default();
     for t in indices.chunks_exact(3) {
         if t[0] == t[1] || t[1] == t[2] || t[2] == t[0] {
-            return false;
+            return Ok(false);
         }
         let (Some(&a), Some(&b), Some(&c)) = (
             positions.get(t[0] as usize),
             positions.get(t[1] as usize),
             positions.get(t[2] as usize),
         ) else {
-            return false;
+            return Ok(false);
         };
         // Into the wall: the triangle's normal against the carrier's.
         let centroid = Point3::new(
@@ -3771,9 +3764,12 @@ fn patch_closes(
         );
         // A plane has no chart (its normal reads no parameters); every
         // other carrier projects.
-        let (u, v) = surface.project_point(centroid).unwrap_or_default();
-        if (b - a).cross(c - a).dot(surface.normal(u, v)) < 0.0 {
-            return false;
+        let (u, v) = face_data
+            .surface()
+            .project_point(centroid)
+            .unwrap_or_default();
+        if (b - a).cross(c - a).dot(face_data.surface().normal(u, v)) < 0.0 {
+            return Ok(false);
         }
         for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
             *directed.entry((a, b)).or_insert(0) += 1;
@@ -3782,17 +3778,17 @@ fn patch_closes(
     let count =
         |map: &DetHashMap<(u32, u32), u32>, a: u32, b: u32| map.get(&(a, b)).copied().unwrap_or(0);
     for &(a, b) in boundary.keys() {
-        if count(&directed, a, b) != count(boundary, a, b)
-            || count(&directed, b, a) != count(boundary, b, a)
+        if count(&directed, a, b) != count(&boundary, a, b)
+            || count(&directed, b, a) != count(&boundary, b, a)
         {
-            return false;
+            return Ok(false);
         }
     }
-    directed.iter().all(|(&(a, b), &forward)| {
+    Ok(directed.iter().all(|(&(a, b), &forward)| {
         boundary.contains_key(&(a, b))
             || boundary.contains_key(&(b, a))
             || (forward == 1 && count(&directed, b, a) == 1)
-    })
+    }))
 }
 
 /// Mesh a ring torus face again from its loops when the triangles it has, from
@@ -3801,7 +3797,15 @@ fn patch_closes(
 ///
 /// The band and chart meshers each take some layouts of loops, and the
 /// fallback below them reads only the outer wire. What they mesh soundly is
-/// left as it is, and so is a face the loops alone do not mesh either.
+/// left as it is, and so is a face the loops alone do not mesh either. A fold
+/// narrower than the deflection is no reason to mesh a face again: the two
+/// meshes stand off the torus differently, and a body's volume would jump
+/// between two deflections.
+///
+/// Which side of its loops the face lies on is read off its shell, else off the
+/// loops together. Where neither tells, triangles that close on them either way
+/// round are the face, and a sheet keeps what it has; only a solid's face is
+/// then read on the left, as every other reading of the solid takes it.
 #[allow(clippy::too_many_arguments)]
 fn mend_torus_mesh(
     topo: &Topology,
@@ -3816,34 +3820,40 @@ fn mend_torus_mesh(
     merged: &mut TriangleMesh,
     point_to_global: &mut PointMergeMap,
 ) -> Result<bool, crate::OperationsError> {
-    let closes = |loops: &FaceLoops, merged: &TriangleMesh| {
-        merged.indices.len() > idx_start
-            && patch_closes(
-                &loops.steps,
-                face_data.surface(),
-                &merged.positions,
-                &merged.indices[idx_start..],
-            )
-    };
-    let Some(mut loops) = FaceLoops::read(topo, face_data, edge_global_indices)? else {
+    let Some(loops) = FaceLoops::read(topo, face_data, edge_global_indices)? else {
         return Ok(false);
     };
     if loops.loops.is_empty() {
-        return Ok(closes(&loops, merged));
+        // Nothing trims the whole torus, so nothing here can mend it.
+        return Ok(merged.indices.len() > idx_start);
     }
-    if !body.winds_left(topo, face_id)? {
-        loops = loops.turned();
-    }
-    if closes(&loops, merged) {
-        return Ok(true);
-    }
+    let covered = |merged: &TriangleMesh, fold: f64| {
+        loops.covered_side(
+            torus,
+            &merged.positions,
+            pos_start,
+            &merged.indices[idx_start..],
+            fold,
+        )
+    };
+    let told = match body.told_side(topo, face_id)? {
+        None => loops.told_side(torus, &merged.positions),
+        told => told,
+    };
+    let left = match (told, covered(merged, deflection)) {
+        (Some(left), covered) if covered == Some(left) => return Ok(true),
+        (Some(left), _) => left,
+        (None, Some(_)) => return Ok(true),
+        (None, None) if body.is_solid() => true,
+        (None, None) => return Ok(false),
+    };
     let old = (
         merged.positions.split_off(pos_start),
         merged.normals.split_off(pos_start),
         merged.indices.split_off(idx_start),
     );
-    if mesh_torus_region(torus, &loops.loops, deflection, angular_tol, merged)
-        && closes(&loops, merged)
+    if mesh_torus_region(torus, &loops.wound(left), deflection, angular_tol, merged)
+        && covered(merged, 0.0) == Some(left)
     {
         #[allow(clippy::cast_possible_truncation)]
         point_to_global.retain(|_, id| *id < pos_start as u32);

@@ -16,12 +16,15 @@
 //! copy some turns on, then one between the two walks this leaves, open the
 //! torus first.
 //!
-//! The stored wires keep the face on their left as seen against the carrier's
+//! The loops are run with the face on their left as seen against the carrier's
 //! outward normal, so the walk runs counter-clockwise round the face and
 //! nothing is judged by size; a shell that winds its wires the other way has
-//! them turned round first. The polygon's corners are the shared samples of
+//! them turned round first. The caller says which side that is, and must know:
+//! one loop bounds a patch as well as the rest of the torus. The polygon's corners are the shared samples of
 //! the edges as they are, and a cut's points are made once and used on both
 //! of its sides, so the mesh meets its neighbours and itself.
+
+use std::borrow::Cow;
 
 use remus_math::cdt::Cdt;
 use remus_math::compact_sort::CompactSort;
@@ -556,7 +559,7 @@ impl FaceLoops {
         Ok(Some(Self::of(loops)))
     }
 
-    fn of(mut loops: Vec<Vec<u32>>) -> Self {
+    pub(in crate::tessellate) fn of(mut loops: Vec<Vec<u32>>) -> Self {
         let mut steps: DetHashMap<(u32, u32), u32> = DetHashMap::default();
         for ids in &loops {
             for (&a, &b) in ids.iter().zip(ids.iter().cycle().skip(1)) {
@@ -577,11 +580,163 @@ impl FaceLoops {
         Self { loops, steps }
     }
 
-    /// The same loops run the other way.
-    pub(in crate::tessellate) fn turned(&self) -> Self {
+    /// The loops run so that a face `left` of them as stored, or right of them,
+    /// lies on their left.
+    pub(in crate::tessellate) fn wound(&self, left: bool) -> Cow<'_, [Vec<u32>]> {
+        if left {
+            return Cow::Borrowed(&self.loops);
+        }
         let back = |ids: &Vec<u32>| ids.iter().rev().copied().collect();
-        Self::of(self.loops.iter().map(back).collect())
+        Cow::Owned(self.loops.iter().map(back).collect())
     }
+
+    /// Whether `indices` are the mesh of the face on one side of the loops, and
+    /// whether that is the left: they face out but for folds no wider than
+    /// `fold`, use every edge once each way, and each step of the loops once
+    /// with the face on its left, or once with it on its right. Vertices from
+    /// `own` on are the mesh's own.
+    pub(in crate::tessellate) fn covered_side(
+        &self,
+        torus: &ToroidalSurface,
+        positions: &[Point3],
+        own: usize,
+        indices: &[u32],
+        fold: f64,
+    ) -> Option<bool> {
+        if self.steps.values().any(|&count| count != 1)
+            || !faces_out(torus, positions, indices, fold)?
+        {
+            return None;
+        }
+        let open = open_edges(own, indices)?;
+        if open.len() != self.steps.len() || open.is_empty() {
+            return None;
+        }
+        [true, false].into_iter().find(|&left| {
+            open.iter()
+                .all(|&(a, b)| self.steps.contains_key(&if left { (a, b) } else { (b, a) }))
+        })
+    }
+
+    /// The side of the loops the face lies on, where they tell it together: a
+    /// face is one piece, and on the wrong side of a patch and its window, of a
+    /// band and its window, or of two bites out of the ring lie several. `None`
+    /// for one loop, or two round the torus, which part it in two pieces alike.
+    pub(in crate::tessellate) fn told_side(
+        &self,
+        torus: &ToroidalSurface,
+        positions: &[Point3],
+    ) -> Option<bool> {
+        if self.loops.len() < 2 {
+            return None;
+        }
+        let period = Period([std::f64::consts::TAU; 2]);
+        let walks = walks(torus, &self.loops, positions, period)?;
+        if walks.iter().fold([0, 0], |sum, w| add(sum, w.winding)) != [0, 0] {
+            return None;
+        }
+        let round = walks.iter().filter(|w| w.winding != [0, 0]).count();
+        let areas: Vec<f64> = walks
+            .iter()
+            .filter(|w| w.winding == [0, 0])
+            .map(|w| w.twice_area(period))
+            .collect();
+        let patches = areas.iter().filter(|&&area| area > 0.0).count();
+        match (round, patches, areas.len() - patches) {
+            (2, 0, 1..) | (0, 0 | 1, 2..) => Some(true),
+            (2, 1.., 0) | (0, 2.., 0 | 1) => Some(false),
+            (0, 1, 1) => Some(areas.iter().sum::<f64>() > 0.0),
+            _ => None,
+        }
+    }
+}
+
+/// Whether every triangle wider than `fold` faces out of the tube; `None` for a
+/// vertex amiss.
+fn faces_out(
+    torus: &ToroidalSurface,
+    positions: &[Point3],
+    indices: &[u32],
+    fold: f64,
+) -> Option<bool> {
+    #[cfg(test)]
+    test_hooks::audit();
+    for t in indices.chunks_exact(3) {
+        let a = *positions.get(t[0] as usize)?;
+        let ab = *positions.get(t[1] as usize)? - a;
+        let ac = *positions.get(t[2] as usize)? - a;
+        let normal = ab.cross(ac);
+        if normal.dot(outward(torus, a + (ab + ac) * (1.0 / 3.0))) < 0.0 {
+            let longest = ab.length().max(ac.length()).max((ac - ab).length());
+            if normal.length() > fold * longest {
+                return Some(false);
+            }
+        }
+    }
+    Some(true)
+}
+
+/// The edges used one way and not the other; `None` where one is used twice
+/// the same way. Vertices from `own` on, the mesh's own, are taken by number,
+/// so the few before it alone are looked up.
+///
+/// Each vertex's steps on are held against the steps to it, without a table of
+/// edges: this reads every triangle of every trimmed torus face.
+pub(in crate::tessellate) fn open_edges(own: usize, indices: &[u32]) -> Option<Vec<(u32, u32)>> {
+    let last = indices.iter().max().map_or(0, |&id| id as usize + 1);
+    let ours = last.saturating_sub(own);
+    let mut shared: Vec<u32> = Vec::new();
+    let mut known: DetHashMap<u32, usize> = DetHashMap::default();
+    let places: Vec<usize> = indices
+        .iter()
+        .map(|&id| {
+            (id as usize).checked_sub(own).unwrap_or_else(|| {
+                *known.entry(id).or_insert_with(|| {
+                    shared.push(id);
+                    ours + shared.len() - 1
+                })
+            })
+        })
+        .collect();
+    let count = ours + shared.len();
+    // The steps of the triangles' corners, by the vertex they are at.
+    let mut from = vec![0_usize; count + 1];
+    for &place in &places {
+        from[place + 1] += 1;
+    }
+    for k in 0..count {
+        from[k + 1] += from[k];
+    }
+    let mut next = from.clone();
+    let mut steps = vec![(0, 0); places.len()];
+    for t in places.chunks_exact(3) {
+        for (at, on, back) in [(0, 1, 2), (1, 2, 0), (2, 0, 1)] {
+            let slot = &mut next[t[at]];
+            steps[*slot] = (t[on], t[back]);
+            *slot += 1;
+        }
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let id = |place: usize| {
+        place
+            .checked_sub(ours)
+            .map_or_else(|| (own + place) as u32, |k| shared[k])
+    };
+    let (mut on, mut back) = (vec![usize::MAX; count], vec![usize::MAX; count]);
+    let mut open = Vec::new();
+    for at in 0..count {
+        let steps = &steps[from[at]..from[at + 1]];
+        for &(to, of) in steps {
+            if to == at || on[to] == at || back[of] == at {
+                return None;
+            }
+            on[to] = at;
+            back[of] = at;
+        }
+        let ends = steps.iter().filter(|&&(to, _)| back[to] != at);
+        open.extend(ends.map(|&(to, _)| (id(at), id(to))));
+    }
+    Some(open)
 }
 
 /// Area of the face left of `walks`, in `[0, whole)`, by Green's theorem along
@@ -622,8 +777,9 @@ fn area_left_of(torus: &ToroidalSurface, walks: &[Walk], period: Period) -> Opti
 }
 
 /// Whether a mesh with vertices of its own is that of the face left of
-/// `loops` (ids into `rim`): it faces out, uses every edge once each way but
-/// for a rim as long as the loops, and lies on their left.
+/// `loops` (ids into `rim`): it faces out but for folds within the deflection,
+/// uses every edge once each way but for a rim as long as the loops, and lies
+/// on their left.
 pub(in crate::tessellate) fn covers_left_of(
     torus: &ToroidalSurface,
     loops: &[Vec<u32>],
@@ -631,22 +787,27 @@ pub(in crate::tessellate) fn covers_left_of(
     mesh: &TriangleMesh,
     deflection: f64,
 ) -> bool {
+    if faces_out(torus, &mesh.positions, &mesh.indices, deflection) != Some(true) {
+        return false;
+    }
+    // A slit's sides may each have vertices of their own: joined by place.
+    let Some(ends) = open_edges(0, &mesh.indices) else {
+        return false;
+    };
+    let at = |i: u32| mesh.positions[i as usize];
     let key = |p: Point3| point_merge_key(p, MERGE_GRID);
     let mut edges: DetHashMap<_, f64> = DetHashMap::default();
-    let mut area = 0.0;
-    for t in mesh.indices.chunks_exact(3) {
-        let [a, b, c] = [t[0], t[1], t[2]].map(|i| mesh.positions[i as usize]);
-        let normal = (b - a).cross(c - a);
-        area += 0.5 * normal.length();
-        if normal.dot(outward(torus, a + (b - a + (c - a)) * (1.0 / 3.0))) < 0.0 {
+    for (a, b) in ends {
+        let (p, q) = (at(a), at(b));
+        if edges.insert((key(p), key(q)), (q - p).length()).is_some() {
             return false;
         }
-        for (p, q) in [(a, b), (b, c), (c, a)] {
-            if edges.insert((key(p), key(q)), (q - p).length()).is_some() {
-                return false;
-            }
-        }
     }
+    let area: f64 = mesh
+        .indices
+        .chunks_exact(3)
+        .map(|t| 0.5 * (at(t[1]) - at(t[0])).cross(at(t[2]) - at(t[0])).length())
+        .sum();
     let steps = || {
         loops.iter().flat_map(|ids| {
             ids.iter()
@@ -1129,6 +1290,18 @@ pub(in crate::tessellate) mod test_hooks {
     thread_local! {
         static OFF: Cell<bool> = const { Cell::new(false) };
         static REACHED: Cell<usize> = const { Cell::new(0) };
+        static AUDITS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn audit() {
+        AUDITS.set(AUDITS.get() + 1);
+    }
+
+    /// Run `f` and count the meshes whose triangles were read.
+    pub(in crate::tessellate) fn auditing<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        let before = AUDITS.get();
+        let result = f();
+        (result, AUDITS.get() - before)
     }
 
     pub(super) fn enter() -> bool {
