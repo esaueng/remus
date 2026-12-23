@@ -67,9 +67,8 @@ impl Step {
         self.add(&format!("DIRECTION('',({x:?},{y:?},{z:?}))"))
     }
 
-    /// A placement at the origin.
-    fn placement(&mut self, axis: [f64; 3], reference: [f64; 3]) -> u64 {
-        let origin = self.point([0.0; 3]);
+    fn placement(&mut self, origin: [f64; 3], axis: [f64; 3], reference: [f64; 3]) -> u64 {
+        let origin = self.point(origin);
         let axis = self.direction(axis);
         let reference = self.direction(reference);
         self.add(&format!(
@@ -77,28 +76,32 @@ impl Step {
         ))
     }
 
-    /// The straight edge from the ball's centre to `to`, on the sphere.
-    fn spoke(&mut self, centre: u64, (vertex, to): (u64, [f64; 3])) -> u64 {
-        let origin = self.point([0.0; 3]);
-        let direction = self.direction(to.map(|x| x / RADIUS));
+    /// The straight edge from the octant's corner to `to`, on the sphere.
+    fn spoke(&mut self, (corner, from): (u64, [f64; 3]), (vertex, to): (u64, [f64; 3])) -> u64 {
+        let origin = self.point(from);
+        let along = minus(to, from);
+        let direction = self.direction(along.map(|x| x / length(along)));
         let vector = self.add(&format!("VECTOR('',#{direction},1.)"));
         let line = self.add(&format!("LINE('',#{origin},#{vector})"));
-        self.add(&format!("EDGE_CURVE('',#{centre},#{vertex},#{line},.T.)"))
+        self.add(&format!("EDGE_CURVE('',#{corner},#{vertex},#{line},.T.)"))
     }
 
-    /// The quarter circle about `axis` from `from` to `to`, whose one
-    /// pcurve on `sphere` is a straight cubic B-spline between the two
-    /// points of `trace`, or the polyline through more of them.
+    /// The circle arc about `axis` through `centre` from `from` to `to`,
+    /// whose one pcurve on `sphere` is a straight cubic B-spline between the
+    /// two points of `trace`, or the polyline through more of them, trimmed
+    /// to `declared` in steps of it.
     fn arc(
         &mut self,
         sphere: u64,
-        axis: [f64; 3],
+        (centre, axis): ([f64; 3], [f64; 3]),
         (from, start): (u64, [f64; 3]),
         to: u64,
-        trace: &[[f64; 2]],
+        (trace, declared): (&[[f64; 2]], Option<f64>),
     ) -> u64 {
-        let placement = self.placement(axis, start.map(|x| x / RADIUS));
-        let circle = self.add(&format!("CIRCLE('',#{placement},{:?})", self.carrier));
+        let out = minus(start, centre);
+        let radius = self.carrier - RADIUS + length(out);
+        let placement = self.placement(centre, axis, out.map(|x| x / length(out)));
+        let circle = self.add(&format!("CIRCLE('',#{placement},{radius:?})"));
         let (degree, poles, knots) = if let [[u0, v0], [u1, v1]] = *trace {
             let between = |t: f64| [u0 + t * (u1 - u0), v0 + t * (v1 - v0)];
             let poles = [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0].map(between).to_vec();
@@ -118,9 +121,14 @@ impl Step {
                 .into_iter()
                 .map(|[u, v]| format!("CARTESIAN_POINT('',({u:?},{v:?}))")),
         );
-        let spline = self.add(&format!(
+        let mut spline = self.add(&format!(
             "B_SPLINE_CURVE_WITH_KNOTS('',{degree},({poles}),.UNSPECIFIED.,.F.,.F.,{knots},.UNSPECIFIED.)"
         ));
+        if let Some(end) = declared {
+            spline = self.add(&format!(
+                "TRIMMED_CURVE('',#{spline},(PARAMETER_VALUE(0.)),(PARAMETER_VALUE({end:?})),.T.,.PARAMETER.)"
+            ));
+        }
         let context = self.add(
             "( GEOMETRIC_REPRESENTATION_CONTEXT(2) PARAMETRIC_REPRESENTATION_CONTEXT() \
 REPRESENTATION_CONTEXT('2D SPACE','') )",
@@ -172,6 +180,14 @@ FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n{}ENDSEC;\nEND-ISO-10303-21
     }
 }
 
+fn minus(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn length([x, y, z]: [f64; 3]) -> f64 {
+    x.hypot(y).hypot(z)
+}
+
 /// How a ball octant's file departs from the exact one.
 #[derive(Clone, Copy)]
 struct Octant {
@@ -187,6 +203,11 @@ struct Octant {
     detour: Option<f64>,
     /// The pcurve from `y` stops short and turns so, not the one from `x`.
     from_y: bool,
+    /// That pcurve declares its trim, and it ends where the turn does.
+    declared: bool,
+    /// The octant's corner lies at `y = -1`, so the arc from `x` to the pole
+    /// is one of a small circle, whose longitude runs from 0 to `atan(1/2)`.
+    small_circle: bool,
     /// Radius of the circles the arcs lie on.
     carrier: f64,
     /// The file's declared uncertainty.
@@ -201,6 +222,8 @@ impl Octant {
         short: 0.0,
         detour: None,
         from_y: false,
+        declared: false,
+        small_circle: false,
         carrier: RADIUS,
         uncertainty: 1e-7,
     };
@@ -222,39 +245,84 @@ fn octant_file(octant: Octant) -> String {
         ..Step::default()
     };
     let (x, y, z) = ([RADIUS, 0.0, 0.0], [0.0, RADIUS, 0.0], [0.0, 0.0, RADIUS]);
-    let [o, vx, vy, vz] = [[0.0; 3], x, y, z].map(|at| {
+    let corner = [0.0, if octant.small_circle { -1.0 } else { 0.0 }, 0.0];
+    let [o, vx, vy, vz] = [corner, x, y, z].map(|at| {
         let point = step.point(at);
         step.add(&format!("VERTEX_POINT('',#{point})"))
     });
+    let origin = [0.0; 3];
     let (sin, cos) = octant.reference.sin_cos();
-    let frame = step.placement([0.0, 0.0, 1.0], [cos, sin, 0.0]);
+    let frame = step.placement(origin, [0.0, 0.0, 1.0], [cos, sin, 0.0]);
     let sphere = step.add(&format!("SPHERICAL_SURFACE('',#{frame},{RADIUS:?})"));
     let uv = |u: f64, v: f64| [u - octant.reference + octant.turned, v];
     let off = |at: [f64; 2]| [at[0] + octant.equator_off[0], at[1] + octant.equator_off[1]];
     let quarter = FRAC_PI_2;
     let equator = step.arc(
         sphere,
-        [0.0, 0.0, 1.0],
+        (origin, [0.0, 0.0, 1.0]),
         (vx, x),
         vy,
-        &[off(uv(0.0, 0.0)), off(uv(quarter, 0.0))],
+        (&[off(uv(0.0, 0.0)), off(uv(quarter, 0.0))], None),
     );
     let mut meridians = [0.0, quarter].map(|u| vec![uv(u, 0.0), uv(u, quarter)]);
+    // The plane of the arc from `x`: its outward normal, and its centre.
+    let mut front = ([0.0, -1.0, 0.0], origin);
+    if octant.small_circle {
+        // The plane x - 2y + z = 2.
+        let sixth = 1.0 / 6.0_f64.sqrt();
+        let third = 1.0 / 3.0;
+        front = ([sixth, -2.0 * sixth, sixth], [third, -2.0 * third, third]);
+        let from = minus(x, front.1);
+        let to = minus(z, front.1);
+        let radius = length(from);
+        let sweep = 2.0 * (0.5 * length(minus(z, x)) / radius).asin();
+        meridians[0] = (0..64)
+            .map(|step| {
+                let angle = sweep * f64::from(step) / 64.0;
+                let (a, b) = (
+                    (sweep - angle).sin() / sweep.sin(),
+                    angle.sin() / sweep.sin(),
+                );
+                let [x, y, z] = [0, 1, 2].map(|k| a * from[k] + b * to[k] + front.1[k]);
+                uv(y.atan2(x), z.atan2(x.hypot(y)))
+            })
+            .chain([uv(0.5_f64.atan(), quarter)])
+            .collect();
+    }
     let turning = usize::from(octant.from_y);
     let below = quarter - octant.short;
-    meridians[turning][1][1] = below;
+    let mut declared = [None; 2];
+    if let Some(last) = meridians[turning].last_mut() {
+        last[1] = below;
+    }
     if let Some(u) = octant.detour {
         meridians[turning].extend([[u, below], [u, 1.7]]);
+        if octant.declared {
+            declared[turning] = Some(meridians[turning].len() as f64 - 2.0);
+        }
     }
-    let from_x = step.arc(sphere, [0.0, -1.0, 0.0], (vx, x), vz, &meridians[0]);
-    let from_y = step.arc(sphere, [1.0, 0.0, 0.0], (vy, y), vz, &meridians[1]);
-    let [ox, oy, oz] = [(vx, x), (vy, y), (vz, z)].map(|to| step.spoke(o, to));
+    let from_x = step.arc(
+        sphere,
+        (front.1, front.0),
+        (vx, x),
+        vz,
+        (&meridians[0], declared[0]),
+    );
+    let from_y = step.arc(
+        sphere,
+        (origin, [1.0, 0.0, 0.0]),
+        (vy, y),
+        vz,
+        (&meridians[1], declared[1]),
+    );
+    let [ox, oy, oz] = [(vx, x), (vy, y), (vz, z)].map(|to| step.spoke((o, corner), to));
     let mut plane = |normal: [f64; 3], reference: [f64; 3]| {
-        let frame = step.placement(normal, reference);
+        let frame = step.placement(corner, normal, reference);
         step.add(&format!("PLANE('',#{frame})"))
     };
+    let along = minus(x, corner);
     let floor = plane([0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
-    let front = plane([0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+    let front = plane(front.0, along.map(|x| x / length(along)));
     let side = plane([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
     let faces = [
         step.face([(equator, true), (from_y, true), (from_x, false)], sphere),
@@ -483,33 +551,89 @@ fn a_loose_edge_keeps_its_lift_count_through_a_write() {
     }
 }
 
-/// Every longitude is the pole's, so a pcurve may turn there. One that ends
-/// within half a turn of its edge's keeps its trim through a write; one that
-/// turns further would be read back on another lift, and is refused.
+/// Reopens `solid` after each of a few moves.
+fn assert_reopens(topo: &mut Topology, solid: SolidId, case: &str) {
+    for k in 0..=12 {
+        let k = f64::from(k);
+        let written = write_step(topo, &[solid]).unwrap();
+        let again = read_step_with_report(&written, &mut Topology::new());
+        assert!(again.is_ok(), "{case}, move {k}: {}", again.unwrap_err());
+        let moved = Mat4::translation(36.0, -27.0, 45.0)
+            * Mat4::rotation_x(0.7 * (k + 1.0))
+            * Mat4::rotation_z(0.61 * (k + 1.0));
+        transform_solid(topo, solid, &moved).unwrap();
+    }
+}
+
+/// Every longitude is the pole's, so a pcurve may turn there and end at any
+/// other within three quarters of a turn, whether the file declares its trim
+/// or not. It keeps that trim through a write. One that turns further adds a
+/// turn its edge does not make and is refused.
 #[test]
 fn a_longitude_turned_at_the_pole_survives_a_write_or_is_refused() {
-    let file = |turn: f64| {
-        let reference = PI - 1e-8;
-        octant_file(Octant {
-            reference,
-            short: 4e-8,
-            detour: Some(turn - reference),
-            ..Octant::EXACT
-        })
-    };
-    for turn in [3.0, 1.0] {
-        let (topo, solid) = import(&file(turn));
-        let (again, reread) = import(&write_step(&topo, &[solid]).unwrap());
-        for (topo, solid) in [(&topo, solid), (&again, reread)] {
-            assert_uses_lift(topo, solid, &[(-1, 0); 3]);
+    let own = -PI + 1e-8;
+    for from_y in [false, true] {
+        for declared in [false, true] {
+            // 8e-8 mm from the pole.
+            let file = |turn: f64| {
+                octant_file(Octant {
+                    reference: if from_y { FRAC_PI_2 } else { 0.0 } - own,
+                    short: 4e-8,
+                    detour: Some(own + turn),
+                    from_y,
+                    declared,
+                    ..Octant::EXACT
+                })
+            };
+            // An undeclared trim is looked for at the longitude the pole
+            // projects to, half a turn from the arc's.
+            let turns: &[f64] = if declared {
+                &[1.0, -1.0, 3.0, PI - 1e-8, PI, PI + 1e-8, 3.3, 4.7, -4.7]
+            } else {
+                &[PI - 1e-8, PI, 3.3, 4.7, 7.0]
+            };
+            for &turn in turns {
+                let (mut topo, solid) = import(&file(turn));
+                assert_reopens(&mut topo, solid, &format!("{from_y} {declared} {turn}"));
+            }
+            if declared {
+                for turn in [4.8, 5.0, -5.0, TAU, -TAU, 7.0] {
+                    let error =
+                        read_step_with_report(&file(turn), &mut Topology::new()).unwrap_err();
+                    assert!(
+                        matches!(&error, IoError::ParseError { reason } if reason.contains("not oriented endpoints")),
+                        "{turn}: {error}"
+                    );
+                }
+            }
         }
     }
-    for turn in [PI + 1e-8, 3.3] {
-        let error = read_step_with_report(&file(turn), &mut Topology::new()).unwrap_err();
-        assert!(
-            matches!(&error, IoError::ParseError { reason } if reason.contains("not oriented endpoints")),
-            "{turn}: {error}"
-        );
+}
+
+/// The edge itself turns on its way from a pole when it is an arc of a small
+/// circle. That is not counted to the pcurve's own turn there.
+#[test]
+fn a_small_circle_keeps_its_turn_at_the_pole() {
+    for reference in [0.0, 1.3] {
+        for turned in [0.0, TAU] {
+            let file = |turn: f64| {
+                octant_file(Octant {
+                    reference,
+                    turned,
+                    detour: Some(0.5_f64.atan() - reference + turned + turn),
+                    declared: true,
+                    small_circle: true,
+                    ..Octant::EXACT
+                })
+            };
+            for turn in [0.0, 1.0, -1.0, 3.1, -3.1, PI, -PI, 4.0, -4.0] {
+                let (mut topo, solid) = import(&file(turn));
+                assert_reopens(&mut topo, solid, &format!("{reference} {turned} {turn}"));
+            }
+            for turn in [TAU, -TAU] {
+                assert!(read_step_with_report(&file(turn), &mut Topology::new()).is_err());
+            }
+        }
     }
 }
 
@@ -537,39 +661,23 @@ fn a_pole_reopens_after_any_move() {
 }
 
 /// Nor does it matter how near half a turn a pcurve turns at the pole, or
-/// how far beside it within the file's tolerance: the side it turned to is
-/// read off the pcurve, clear of the pole, and not off points a move rounds.
+/// how far beside it within the file's tolerance: how far it turned is read
+/// off the pcurve, clear of the pole, and not off points a move rounds.
 #[test]
 fn half_a_turn_at_the_pole_reopens_after_any_move() {
+    let own = -PI + 1e-8;
     for from_y in [false, true] {
-        let start = if from_y { FRAC_PI_2 } else { 0.0 };
         for (short, uncertainty) in [(0.0, 1e-7), (4e-8, 1e-7), (1e-4, 1e-3)] {
-            for less in [1e-9, 1e-12] {
-                // The arc's own longitude is -π + 1e-8.
+            for past in [-1e-9, -1e-12, 0.0, 1e-12, 1e-9] {
                 let (mut topo, solid) = import(&octant_file(Octant {
-                    reference: start + PI - 1e-8,
+                    reference: if from_y { FRAC_PI_2 } else { 0.0 } - own,
                     short,
-                    detour: Some(1e-8 - less),
+                    detour: Some(own + PI + past),
                     from_y,
                     uncertainty,
                     ..Octant::EXACT
                 }));
-                for k in 1..=12 {
-                    let k = f64::from(k);
-                    let moved = Mat4::translation(36.0, -27.0, 45.0)
-                        * Mat4::rotation_x(0.7 * k)
-                        * Mat4::rotation_z(0.61 * k);
-                    transform_solid(&mut topo, solid, &moved).unwrap();
-                    let report = read_step_with_report(
-                        &write_step(&topo, &[solid]).unwrap(),
-                        &mut Topology::new(),
-                    );
-                    assert!(
-                        report.is_ok(),
-                        "{from_y} {short} {less} {k}: {}",
-                        report.unwrap_err()
-                    );
-                }
+                assert_reopens(&mut topo, solid, &format!("{from_y} {short} {past}"));
             }
         }
     }
