@@ -27,9 +27,11 @@ use super::helpers::{collect_solid_face_ids, collect_wire_positions};
 /// without holes (the pieces a cut leaves of a lemon or an apple), unless
 /// the integrator declines the trim. Native builds additionally integrate
 /// complete rational ring tori and hemisphere caps after affine transforms.
-/// Other NURBS faces sum the triangle areas
-/// of the face's trimmed tessellation: the region bounded by the outer wire
-/// minus the inner wires, never the whole carrier patch.
+/// Other trimmed NURBS faces are integrated along their own boundary
+/// (`remus_check::properties::face_integrator::nurbs_face_area_on_boundary`).
+/// Where that is declined, and on whole patches, the triangle areas
+/// of the face's trimmed tessellation are summed: the region bounded by the
+/// outer wire minus the inner wires, never the whole carrier patch.
 ///
 /// The result is deflection-independent on every path except the NURBS-face
 /// tessellation and the sampled planar fallback; both are documented at the
@@ -133,6 +135,13 @@ fn face_area_uncached(
                 return Ok(area);
             }
             super::nurbs_area_memo::memoized(topo, face_id, surface, deflection, || {
+                if let Ok(Some(area)) =
+                    remus_check::properties::face_integrator::nurbs_face_area_on_boundary(
+                        topo, face_id,
+                    )
+                {
+                    return Ok(area);
+                }
                 let mesh = tessellate::tessellate_face_for_measurement(topo, face_id, deflection)?;
                 Ok(triangle_mesh_area(&mesh))
             })

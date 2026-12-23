@@ -471,7 +471,7 @@ pub(crate) fn require_exact_boolean_result(
 
 /// Whether `error` is the caller's own limit or cancellation: a stop that no
 /// other computation may answer for.
-const fn stops_the_operation(error: &crate::OperationsError) -> bool {
+pub(crate) const fn stops_the_operation(error: &crate::OperationsError) -> bool {
     use remus_algo::error::AlgoError;
     use remus_math::MathError;
     matches!(

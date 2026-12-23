@@ -1728,10 +1728,21 @@ fn collect_face_geoms(topo: &Topology, solid: SolidId) -> Result<Vec<FaceGeom>, 
                     // plus no angular gap in the samples is a full-period band
                     // with arc-chained rims, not a partial patch — `None` from
                     // `largest_u_gap` means "no trim", never "fall back".
+                    //
+                    // A wall between two rulings has its gap from them, never
+                    // from how far apart the samples lie: an edge has three
+                    // between its ends, so a long arc leaves wider gaps on
+                    // the wall than a narrow wedge does beside it.
                     let u_gap = if has_closed_circle {
                         None
                     } else {
-                        largest_u_gap(&u_samples)
+                        crate::pointed_sector::pointed_sector_gap(topo, face, cone)
+                            .or_else(|| {
+                                crate::pointed_sector::gap_between_rulings(
+                                    topo, face, cone, &u_samples,
+                                )
+                            })
+                            .or_else(|| largest_u_gap(&u_samples))
                     };
                     result.push(FaceGeom::Cone {
                         surface: cone.clone(),
@@ -2939,33 +2950,38 @@ pub fn is_cone_apex(surface: &remus_topology::face::FaceSurface, p: Point3) -> b
         if (p - cone.apex()).length() <= Tolerance::default().linear)
 }
 
-/// Largest angular gap between sorted circumferential samples — the arc the
-/// partial-cylinder face does NOT cover. `None` for too-few samples or a gap
-/// too small to be a genuine partial arc.
-pub fn largest_u_gap(u_samples: &[f64]) -> Option<(f64, f64)> {
+/// Samples along a boundary leave gaps of their own up to this angle, so a
+/// narrower one is not told from them.
+pub const LEAST_U_GAP: f64 = 0.2;
+
+/// The gaps between circumferential samples, each from its lower end to its
+/// upper in the sense of growing angles. None for fewer than two samples.
+pub fn u_gaps(u_samples: &[f64]) -> Vec<(f64, f64)> {
     use std::f64::consts::TAU;
     let mut us: Vec<f64> = u_samples.iter().map(|&u| u.rem_euclid(TAU)).collect();
     // hot: n up to 260, ~600k n*log2(n) work in one criterion --test + native perf pass.
     remus_math::sort_by_partial_order(&mut us);
     us.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
     if us.len() < 2 {
-        return None;
+        return Vec::new();
     }
+    let next = us.iter().skip(1).copied().chain([us[0] + TAU]);
+    us.iter().copied().zip(next).collect()
+}
+
+/// Largest angular gap between sorted circumferential samples — the arc the
+/// partial-cylinder face does NOT cover. `None` for too-few samples or a gap
+/// too small to be a genuine partial arc.
+pub fn largest_u_gap(u_samples: &[f64]) -> Option<(f64, f64)> {
     let mut best = 0.0_f64;
     let mut gap = (0.0, 0.0);
-    for i in 0..us.len() {
-        let lo = us[i];
-        let hi = if i + 1 < us.len() {
-            us[i + 1]
-        } else {
-            us[0] + TAU
-        };
+    for (lo, hi) in u_gaps(u_samples) {
         if hi - lo > best {
             best = hi - lo;
-            gap = (lo, hi.rem_euclid(TAU));
+            gap = (lo, hi.rem_euclid(std::f64::consts::TAU));
         }
     }
-    if best > 0.2 { Some(gap) } else { None }
+    if best > LEAST_U_GAP { Some(gap) } else { None }
 }
 
 /// Test if a 3D point lies inside a planar face polygon by projecting to 2D.
