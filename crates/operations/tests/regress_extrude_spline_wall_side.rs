@@ -890,3 +890,58 @@ fn a_hole_just_off_its_plane_keeps_its_winding() {
         });
     }
 }
+
+/// A crescent of two parabolic arches and a short closing line. The upper
+/// arch is trimmed before its carrier leaves the plane. The deeper, lower one
+/// runs almost its whole way in the first 0.19 of its parameters, up to a
+/// knot of full multiplicity: four points at even parameters miss its depth
+/// and wind the loop the wrong way.
+fn arches_at_uneven_speed() -> Vec<Piece> {
+    let (from, turn, to) = (-5.0, 4.8, 4.9);
+    // `y = k (x^2 / 25 - 1)` as a cubic between two abscissas.
+    let parabola = |k: f64, a: f64, b: f64| -> [P2; 4] {
+        let y = |x: f64| k * (x * x / 25.0 - 1.0);
+        let slope = |x: f64| 2.0 * k * x / 25.0;
+        let third = (b - a) / 3.0;
+        [
+            [a, y(a)],
+            [a + third, y(a) + slope(a) * third],
+            [b - third, y(b) - slope(b) * third],
+            [b, y(b)],
+        ]
+    };
+    let lower = [parabola(4.0, from, turn), parabola(4.0, turn, to)].concat();
+    let knots = [[0.0; 4], [0.19; 4], [1.0; 4]].concat();
+    let lower = Piece::rational(knots, &lower, &[1.0; 8]);
+    let upper = parabola(2.0, to, from);
+    let poles = [&upper[..], &[[-11.0, 6.0], [8.0, 9.0], [10.0, 12.0]]].concat();
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 4.0, 4.0, 4.0, 4.0];
+    let upper = Piece::rational(knots, &poles, &[1.0; 7])
+        .lifted(&[0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 5.0])
+        .trimmed(0.0, 1.0);
+    let close = Piece::line(lower.at(1.0).0, upper.start());
+    vec![lower, close, upper]
+}
+
+#[test]
+fn a_full_knot_and_an_uneven_speed_keep_the_winding() {
+    let arches = arches_at_uneven_speed();
+    for frame in [
+        Frame::flat(),
+        Frame::turned(1.0, Point3::new(1e3, -2e3, 3e3)),
+    ] {
+        let n = frame.normal();
+        for sweep in [n * 3.0, n * -3.0, n * 1.5 + frame.u - frame.v * 0.7] {
+            each_storage(3, |stored| {
+                let around = Stored {
+                    backwards: !stored.backwards,
+                    ..PLAIN
+                };
+                let what = format!("{stored:?} along {sweep:?}");
+                check(&what, &frame, &[(arches.clone(), stored)], sweep);
+                let loops = [(block(14.0, 14.0), around), (arches.clone(), stored)];
+                check(&format!("hole {what}"), &frame, &loops, sweep);
+            });
+        }
+    }
+}

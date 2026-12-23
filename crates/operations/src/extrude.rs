@@ -340,65 +340,23 @@ pub fn split_closed_edge(
     Ok(edge_ids)
 }
 
-/// Sample points along a wire's oriented edges for winding detection.
-///
-/// Walking only the wire vertices is unreliable for wires with fewer than
-/// three distinct vertices — notably a two-edge loop of one curved arc plus
-/// one closing line (a half-ellipse or half-circle), whose two endpoints are
-/// collinear and give the Newell normal zero signed area. Sampling the
-/// interior of each curved edge (via its trimmed domain) yields a
-/// non-degenerate polygon that captures the true winding, so the side-face
-/// outward-normal heuristic in [`side_face_surface`] orients correctly.
-fn winding_sample_points(
-    topo: &Topology,
-    oriented: &[OrientedEdge],
-) -> Result<Vec<Point3>, crate::OperationsError> {
-    let mut pts = Vec::with_capacity(oriented.len() * 3);
-    for oe in oriented {
-        let edge = topo.edge(oe.edge())?;
-        let p_start = topo.vertex(edge.start())?.point();
-        let p_end = topo.vertex(edge.end())?.point();
-        let curve = edge.curve();
-        // Sample fractions along the natural edge direction. Reverse them
-        // when the edge is traversed backward so the polygon is walked in
-        // wire order. Lines add only their endpoint; curved edges add
-        // interior samples so the arc's bulge contributes signed area.
-        let fracs: &[f64] = match curve {
-            EdgeCurve::Line => &[0.0],
-            _ => &[0.0, 0.25, 0.5, 0.75],
-        };
-        let (d0, d1) = crate::authoritative_edge_domain(edge, "extrude profile-winding sampling")?;
-        for &f in fracs {
-            let f = if oe.is_forward() { f } else { 1.0 - f };
-            let t = d0 + (d1 - d0) * f;
-            pts.push(curve.evaluate_with_endpoints(t, p_start, p_end));
-        }
-    }
-    Ok(pts)
-}
-
 /// Whether a profile wire runs clockwise seen against `axis`.
 ///
 /// Reads the qualified winding of the planar wire, including each trimmed
 /// knot span: sparse parameter samples can invert a nonuniform rational arc,
 /// and a loop of two curved edges has no winding in its vertices at all. A
-/// wire that lies in no plane has the sign of its area projected along the
-/// axis, which its samples decide only where that sign cannot be proven.
+/// wire without a plane takes the proven sign of its area projected along the
+/// axis. Where neither is proven the sweep is refused.
 fn profile_wire_is_cw(
     topo: &Topology,
     wire: WireId,
-    oriented: &[OrientedEdge],
     axis: Vec3,
 ) -> Result<bool, crate::OperationsError> {
     match remus_topology::builder::wire_plane(topo, wire) {
         Ok((normal, _)) => Ok(normal.dot(axis) < 0.0),
-        Err(remus_topology::TopologyError::NotPlanar) => {
-            if let Ok(cw) = remus_topology::builder::wire_is_clockwise(topo, wire, axis) {
-                return Ok(cw);
-            }
-            let points = winding_sample_points(topo, oriented)?;
-            Ok(crate::winding::is_cw_winding(&points, &axis))
-        }
+        Err(remus_topology::TopologyError::NotPlanar) => Ok(
+            remus_topology::builder::wire_is_clockwise(topo, wire, axis)?,
+        ),
         Err(error) => Err(error.into()),
     }
 }
@@ -1313,7 +1271,7 @@ fn extrude_with_policy(
     // Detect CW-wound outer wire (e.g. from brepjs polygon approximations).
     // CW winding makes `edge_dir.cross(offset)` point inward instead of outward;
     // the side-face surface builder uses this to flip side normals.
-    let outer_is_cw = profile_wire_is_cw(topo, input_wire_id, input_oriented, winding_axis)?;
+    let outer_is_cw = profile_wire_is_cw(topo, input_wire_id, winding_axis)?;
 
     // Orient the cap-deriving normal by the extrusion direction, NOT the wire
     // winding. The two caps are at the input plane F and the swept plane F+offset;
@@ -1480,7 +1438,7 @@ fn extrude_with_policy(
         // CW (negative signed area) is the standard B-Rep hole convention;
         // CCW (positive signed area) occurs when callers use math-convention
         // circle generation.  We support both.
-        let is_cw = profile_wire_is_cw(topo, inner_wire_id, &iwd.oriented, winding_axis)?;
+        let is_cw = profile_wire_is_cw(topo, inner_wire_id, winding_axis)?;
 
         for i in 0..iw_n {
             let next = (i + 1) % iw_n;

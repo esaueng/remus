@@ -18,6 +18,8 @@ use crate::face::{Face, FaceId, FaceSurface};
 use crate::vertex::Vertex;
 use crate::wire::{OrientedEdge, Wire, WireId};
 
+mod projected_area;
+
 mod winding {
     //! Qualified winding of planar NURBS boundaries.
     //!
@@ -844,36 +846,21 @@ pub fn wire_plane(topo: &Topology, wire_id: WireId) -> Result<(Vec3, f64), crate
 /// whether the area it encloses is negative when projected along `axis`.
 ///
 /// Every edge is read over the span it traces, never at samples or vertices
-/// alone. Unlike for [`wire_plane`], the wire need not lie in a plane.
+/// alone, and its knots may have any multiplicity. Unlike for [`wire_plane`],
+/// the wire need not lie in a plane.
 ///
 /// # Errors
 ///
 /// Returns an error if the wire has no edges, if `axis` has no direction, or
-/// if the sign of the projected area cannot be proven within the work budget
-/// of [`wire_plane`], as for a loop that encloses no area seen that way.
+/// if the sign of the projected area cannot be proven with a bounded amount of
+/// work, as for a loop that encloses no area seen that way.
 pub fn wire_is_clockwise(
     topo: &Topology,
     wire_id: WireId,
     axis: Vec3,
 ) -> Result<bool, crate::TopologyError> {
-    let edges = topo.wire(wire_id)?.edges();
-    if edges.is_empty() {
-        return Err(crate::TopologyError::Empty {
-            entity: "wire (no edges)",
-        });
-    }
-    let axis = axis.normalize().map_err(|_| winding::refusal())?;
-    let samples = sample_wire_for_planarity(topo, edges)?;
-    if samples.winding_failed {
-        return Err(winding::refusal());
-    }
-    winding::is_reversed(
-        &samples.ordered,
-        &samples.nurbs_winding,
-        axis,
-        samples.analytic_area_correction,
-        samples.analytic_area_error,
-    )
+    let axis = axis.normalize().map_err(|_| projected_area::undecided())?;
+    projected_area::is_clockwise(topo, wire_id, axis)
 }
 
 /// Sample points and tolerance gathered from a wire for planarity testing.

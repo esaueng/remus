@@ -731,3 +731,111 @@ fn winding_against_an_axis_reads_the_traced_spans() {
         }
     }
 }
+
+/// A loop of one spline over the given knots and poles, closed by a line.
+fn closed_by_a_line(
+    topo: &mut Topology,
+    degree: usize,
+    knots: Vec<f64>,
+    poles: &[[f64; 3]],
+    weights: Vec<f64>,
+    trim: (f64, f64),
+) -> Wire {
+    let poles = poles.iter().map(|&[x, y, z]| Point3::new(x, y, z));
+    let curve = NurbsCurve::new(degree, knots, poles.collect(), weights).unwrap();
+    let ends = [trim.0, trim.1].map(|t| topo.add_vertex(Vertex::new(curve.evaluate(t), 1e-7)));
+    let mut edge = Edge::new(ends[0], ends[1], EdgeCurve::NurbsCurve(curve));
+    edge.set_trim(Some(trim));
+    let edge = topo.add_edge(edge);
+    let line = topo.add_edge(Edge::new(ends[1], ends[0], EdgeCurve::Line));
+    let uses = [edge, line].map(|id| OrientedEdge::new(id, true));
+    Wire::new(uses.to_vec(), true).unwrap()
+}
+
+fn winds_both_ways(topo: &mut Topology, wire: Wire, clockwise: bool) {
+    let z = Vec3::new(0.0, 0.0, 1.0);
+    let back = backwards(&wire);
+    for (wire, clockwise) in [(wire, clockwise), (back, !clockwise)] {
+        let id = topo.add_wire(wire);
+        assert_eq!(wire_is_clockwise(topo, id, z).unwrap(), clockwise);
+        assert_eq!(wire_is_clockwise(topo, id, -z).unwrap(), !clockwise);
+    }
+}
+
+/// Knots of every multiplicity, and spans a million times shorter than their
+/// neighbours, are only places where a new span starts.
+#[test]
+fn winding_survives_full_knots_and_very_uneven_spans() {
+    // The first span holds nearly the whole arch below the axis; the second,
+    // over nearly all parameters, a small one above it.
+    let below = [[0.0, 0.0], [3.0, -6.0], [7.0, -6.0], [10.0, 0.0]];
+    let above = [[10.0, 0.0], [10.1, 0.3], [10.3, 0.3], [10.4, 0.0]];
+    for first in [0.19, 1e-3, 1e-6, 1e-12] {
+        for (count, tail) in [(4, &above[..]), (3, &above[1..])] {
+            let knots = [vec![0.0; 4], vec![first; count], vec![1.0; 4]].concat();
+            let poles = below.iter().chain(tail).map(|&[x, y]| [x, y, 0.0]);
+            let poles: Vec<_> = poles.collect();
+            let mut topo = Topology::new();
+            let weights = vec![1.0; poles.len()];
+            let wire = closed_by_a_line(&mut topo, 3, knots, &poles, weights, (0.0, 1.0));
+            winds_both_ways(&mut topo, wire, false);
+        }
+    }
+}
+
+/// A rational span is bounded by its weights, however far apart they are.
+#[test]
+fn winding_of_a_rational_loop_is_proven_from_bounds() {
+    // An S whose two bows weigh on either side of its chord. The heavy poles
+    // decide which one is larger, against the control polygon.
+    let poles = [
+        [0.0, 0.0, 0.0],
+        [2.0, 5.0, 0.0],
+        [4.0, -4.0, 0.0],
+        [6.0, 0.0, 0.0],
+    ];
+    let knots = [[0.0; 4], [1.0; 4]].concat();
+    for (weights, clockwise) in [
+        ([1.0, 1.0, 1.0, 1.0], true),
+        ([1.0, 1e-3, 1.0, 1.0], false),
+        ([1e-3, 1.0, 1e-3, 1e-3], true),
+        ([1e-3, 1e-3, 1.0, 1e-3], false),
+    ] {
+        let mut topo = Topology::new();
+        let wire = closed_by_a_line(
+            &mut topo,
+            3,
+            knots.clone(),
+            &poles,
+            weights.to_vec(),
+            (0.0, 1.0),
+        );
+        winds_both_ways(&mut topo, wire, clockwise);
+    }
+}
+
+/// A figure of eight encloses as much one way as the other: no answer.
+#[test]
+fn a_loop_without_a_winding_is_refused() {
+    let poles = [
+        [0.0, 0.0, 0.0],
+        [2.0, 4.0, 0.0],
+        [4.0, -4.0, 0.0],
+        [6.0, 0.0, 0.0],
+    ];
+    let knots = [[0.0; 4], [1.0; 4]].concat();
+    for weights in [[1.0; 4], [1.0, 1e-3, 1e-3, 1.0]] {
+        let mut topo = Topology::new();
+        let wire = closed_by_a_line(
+            &mut topo,
+            3,
+            knots.clone(),
+            &poles,
+            weights.to_vec(),
+            (0.0, 1.0),
+        );
+        let id = topo.add_wire(wire);
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        assert!(wire_is_clockwise(&topo, id, up).is_err());
+    }
+}
