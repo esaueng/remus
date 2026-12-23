@@ -8,6 +8,8 @@
 //! the weight. What the quartic misses is a polynomial too, so its Bernstein
 //! coefficients bound it, and it shrinks a thousandfold as the span is
 //! halved. The extremes of the weight bound the spans too uneven for that.
+//! They are cheap, so they are asked first, and the quartic only of the spans
+//! they leave too open.
 //!
 //! Spans are read off the curve's knots one by one, so a knot of any
 //! multiplicity only starts a new span, however short the span before it. A
@@ -60,6 +62,55 @@ impl Bounds {
     }
 }
 
+/// What a span adds to the area over its chord.
+struct Bow {
+    held: Bounds,
+    /// What closer bounds are found from, until they have been.
+    finer: Option<Finer>,
+}
+
+/// The integral of `numerator / weights²`, both in Bernstein form, and what
+/// rounding may have changed in it.
+struct Finer {
+    numerator: Vec<f64>,
+    weights: Vec<f64>,
+    loose: f64,
+}
+
+impl Bow {
+    fn known(held: Bounds) -> Self {
+        Self { held, finer: None }
+    }
+
+    /// How far apart the bounds are if closer ones can still be had.
+    fn open(&self) -> f64 {
+        let width = self.held.width();
+        match self.finer {
+            None => 0.0,
+            Some(_) if width.is_nan() => f64::INFINITY,
+            Some(_) => width,
+        }
+    }
+
+    /// Bound the span against the quartic.
+    fn close(&mut self) {
+        let Some(finer) = self.finer.take() else {
+            return;
+        };
+        if let Some(near) = over_square(&finer.numerator, &finer.weights) {
+            // The quartic stays below twice the largest `1/w²`.
+            self.held.lo = self.held.lo.max(near.lo - 2.0 * finer.loose);
+            self.held.hi = self.held.hi.min(near.hi + 2.0 * finer.loose);
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many spans this thread has bounded against a quartic.
+    static QUARTICS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[allow(clippy::cast_precision_loss)]
 fn choose(n: usize, k: usize) -> f64 {
     (0..k.min(n - k)).fold(1.0, |value, i| value * (n - i) as f64 / (i + 1) as f64)
@@ -86,6 +137,8 @@ fn product(a: &[f64], b: &[f64]) -> Vec<f64> {
 /// of `r`. `None` if that is too large to help.
 #[allow(clippy::cast_precision_loss)]
 fn over_square(numerator: &[f64], weights: &[f64]) -> Option<Bounds> {
+    #[cfg(test)]
+    QUARTICS.with(|count| count.set(count.get() + 1));
     let at = |t: f64| {
         let mut net = weights.to_vec();
         while net.len() > 1 {
@@ -139,9 +192,10 @@ impl Span {
         [self.0[0], self.0[self.0.len() - 1]].map(|(p, w)| p * w.recip())
     }
 
-    /// Twice the area between the span and its chord, seen along `axis`.
+    /// Twice the area between the span and its chord, seen along `axis`, held
+    /// by the extremes of the weight.
     #[allow(clippy::cast_precision_loss)]
-    fn over_chord(&self, axis: Vec3) -> Bounds {
+    fn over_chord(&self, axis: Vec3) -> Bow {
         let degree = self.0.len() - 1;
         let start = self.ends()[0];
         // The span off its own start, and the lengths its rounding grows with.
@@ -179,19 +233,16 @@ impl Span {
         let loose = lengths * f64::EPSILON * (16 * (degree + 1)) as f64 / light;
         // Each Bernstein polynomial of this degree has the integral 1/2p.
         let mean = (2 * degree) as f64;
-        let mut held = Bounds {
+        let held = Bounds {
             lo: (up / heavy - down / light - loose) / mean,
             hi: (up / light - down / heavy + loose) / mean,
         };
-        if light < heavy {
-            let weights: Vec<f64> = self.0.iter().map(|&(_, w)| w).collect();
-            if let Some(near) = over_square(&numerator, &weights) {
-                // The quartic stays below twice the largest `1/w²`.
-                held.lo = held.lo.max(near.lo - 2.0 * loose / mean);
-                held.hi = held.hi.min(near.hi + 2.0 * loose / mean);
-            }
-        }
-        held
+        let finer = (light < heavy).then(|| Finer {
+            numerator,
+            weights: self.0.iter().map(|&(_, w)| w).collect(),
+            loose: loose / mean,
+        });
+        Bow { held, finer }
     }
 
     fn halves(&self) -> [Self; 2] {
@@ -256,7 +307,7 @@ fn spans(
 /// Twice the area of the loop seen along `axis`.
 ///
 /// `far` is how far out the points were whose place was rounded on its own.
-fn area(steps: &[Step], bows: &[Bounds], axis: Vec3, far: f64) -> Bounds {
+fn area(steps: &[Step], bows: &[Bow], axis: Vec3, far: f64) -> Bounds {
     let mut points = Vec::with_capacity(2 * steps.len());
     let mut sum = Bounds { lo: 0.0, hi: 0.0 };
     for (step, bow) in steps.iter().zip(bows) {
@@ -265,8 +316,8 @@ fn area(steps: &[Step], bows: &[Bounds], axis: Vec3, far: f64) -> Bounds {
             Step::Span(span) => points.extend(span.ends()),
             Step::Arc(ends, ..) => points.extend(ends),
         }
-        sum.lo += bow.lo;
-        sum.hi += bow.hi;
+        sum.lo += bow.held.lo;
+        sum.hi += bow.held.hi;
     }
     let (mut chords, mut loose) = (0.0, 0.0);
     for (&a, &b) in points.iter().zip(points.iter().cycle().skip(1)) {
@@ -351,16 +402,21 @@ pub(super) fn is_clockwise(
         }
         steps.push(Step::Arc(ends.map(|p| p - anchor), bow.dot(axis), error));
     }
+    settle(steps, axis, far)
+}
 
+/// Whether the loop of these steps runs clockwise: bounds of its area drawn
+/// closer until they agree on the sign.
+fn settle(mut steps: Vec<Step>, axis: Vec3, far: f64) -> Result<bool, TopologyError> {
     let bow = |step: &Step| match step {
-        Step::Corner(_) => Bounds { lo: 0.0, hi: 0.0 },
+        Step::Corner(_) => Bow::known(Bounds { lo: 0.0, hi: 0.0 }),
         Step::Span(span) => span.over_chord(axis),
-        Step::Arc(_, bow, error) => Bounds {
+        Step::Arc(_, bow, error) => Bow::known(Bounds {
             lo: bow - error,
             hi: bow + error,
-        },
+        }),
     };
-    let mut bows: Vec<Bounds> = steps.iter().map(bow).collect();
+    let mut bows: Vec<Bow> = steps.iter().map(bow).collect();
     let mut left = MIN_SPLITS.max(SPLITS_PER_SPAN * steps.len());
     loop {
         let area = area(&steps, &bows, axis, far);
@@ -370,12 +426,23 @@ pub(super) fn is_clockwise(
         if area.hi < 0.0 {
             return Ok(true);
         }
+        // Bound the spans that leave the most open against the quartic, and
+        // halve none before that is done for all.
+        let widest = bows.iter().map(Bow::open).fold(0.0, f64::max);
+        if widest > 0.0 {
+            for bow in &mut bows {
+                if bow.open() >= 0.25 * widest {
+                    bow.close();
+                }
+            }
+            continue;
+        }
         // Halve the spans that leave the most open.
         let widest = steps
             .iter()
             .zip(&bows)
             .filter(|(step, _)| matches!(step, Step::Span(_)))
-            .map(|(_, bow)| bow.width())
+            .map(|(_, bow)| bow.held.width())
             .fold(0.0, f64::max);
         if left == 0 || !area.width().is_finite() || widest <= 0.0 {
             return Err(undecided());
@@ -383,7 +450,7 @@ pub(super) fn is_clockwise(
         let (old_steps, old_bows) = (std::mem::take(&mut steps), std::mem::take(&mut bows));
         for (step, known) in old_steps.into_iter().zip(old_bows) {
             match step {
-                Step::Span(span) if left > 0 && known.width() >= 0.25 * widest => {
+                Step::Span(span) if left > 0 && known.held.width() >= 0.25 * widest => {
                     left -= 1;
                     for half in span.halves() {
                         let half = Step::Span(half);
@@ -397,5 +464,72 @@ pub(super) fn is_clockwise(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::cast_precision_loss)]
+mod tests {
+    use super::*;
+
+    const Z: Vec3 = Vec3::new(0.0, 0.0, 1.0);
+
+    /// A cubic wave over `[x, x + 0.1]` as a rational span of degree 15.
+    fn wave(x: f64, rise: f64, weights: [f64; 4]) -> Vec<(Vec3, f64)> {
+        let poles = [[0.0, 0.0], [0.025, -0.1], [0.075, 0.1], [0.1, 0.0]];
+        let raised = |net: [f64; 4]| product(&net, &[1.0; 13]);
+        let [xs, ys] = [(0, x), (1, rise)]
+            .map(|(axis, off)| raised([0, 1, 2, 3].map(|i| (off + poles[i][axis]) * weights[i])));
+        let nets = xs.into_iter().zip(ys).zip(raised(weights));
+        nets.map(|((x, y), w)| (Vec3::new(x, y, 0.0), w)).collect()
+    }
+
+    /// How many quartics it takes to prove the winding, either way round, of
+    /// a slot `gap` wide between two waves, 256 spans long. One span of the
+    /// lower side has weights of its own.
+    fn quartics(gap: f64, weights: [f64; 4], odd: [f64; 4]) -> usize {
+        let side = |rise: f64, own: [f64; 4]| {
+            (0..256).map(move |i| {
+                wave(
+                    f64::from(i) * 0.1,
+                    rise,
+                    if i == 100 { own } else { weights },
+                )
+            })
+        };
+        let mut nets: Vec<_> = side(0.0, odd).collect();
+        nets.extend(side(gap, weights).rev().map(|mut net| {
+            net.reverse();
+            net
+        }));
+        let mut counts = [false, true].map(|clockwise| {
+            if clockwise {
+                nets.reverse();
+                for net in &mut nets {
+                    net.reverse();
+                }
+            }
+            let steps = nets.iter().cloned().map(|net| Step::Span(Span(net)));
+            let before = QUARTICS.get();
+            assert_eq!(settle(steps.collect(), Z, 0.0).unwrap(), clockwise);
+            QUARTICS.get() - before
+        });
+        counts.sort_unstable();
+        assert_eq!(counts[0], counts[1]);
+        counts[0]
+    }
+
+    /// The quartics are the dear part of a bound: a loop the extremes of the
+    /// weights settle takes none, and one that a single span leaves open
+    /// takes one.
+    #[test]
+    fn quartics_are_spent_only_where_the_sign_is_open() {
+        let even = [1.0, 0.75, 0.75, 1.0];
+        assert_eq!(quartics(1.0, even, even), 0);
+        // Every span is needed, once each: none has to be halved.
+        assert_eq!(quartics(1e-4, even, even), 512);
+        let flat = [1.0; 4];
+        assert_eq!(quartics(1e-5, flat, flat), 0);
+        assert_eq!(quartics(1e-5, flat, even), 1);
     }
 }
