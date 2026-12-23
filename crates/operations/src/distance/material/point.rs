@@ -12,7 +12,9 @@ use remus_topology::edge::EdgeCurve;
 /// Interior points project to themselves. Supports straight-edged planar
 /// shells with holes and cavities, balls, ring tori, and full native
 /// cylinders and cones. Additional interiors may be certified by all of
-/// their oriented face supports.
+/// their oriented face supports. Native builds bound the distance to any
+/// other trimmed boundary globally, to within 2.5e-8 plus how far its
+/// stored edges stray from their faces (at most 1e-7).
 ///
 /// # Errors
 /// Refuses unsupported minima, nonfinite inputs or unresolved membership.
@@ -42,6 +44,25 @@ pub fn points_to_material_distance(
         return Err(unresolved());
     }
     let body = Body::prepare(topo, solid_id)?;
+    let results = closed_form(topo, points, solid_id, &body);
+    // Bodies without a closed form: a global bound over the whole trimmed
+    // boundary, met by a proven point of it. Whatever it leaves open keeps
+    // the refusal.
+    #[cfg(not(target_arch = "wasm32"))]
+    if results.is_err()
+        && let Ok(Some(found)) = super::certified::points(topo, points, solid_id)
+    {
+        return Ok(found);
+    }
+    results
+}
+
+fn closed_form(
+    topo: &Topology,
+    points: &[Point3],
+    solid_id: SolidId,
+    body: &Body<'_>,
+) -> Result<Vec<DistanceResult>, OperationsError> {
     if body
         .faces
         .iter()
@@ -84,7 +105,7 @@ pub fn points_to_material_distance(
             .map(|&p| ball(p, t.center(), super::tube_offset(t, p), t.minor_radius()))
             .collect();
     }
-    let profile = revolution(topo, &body);
+    let profile = revolution(topo, body);
     points
         .iter()
         .map(|&p| {

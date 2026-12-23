@@ -153,7 +153,13 @@ fn curved_interior_without_a_shared_vertex() {
         check(&t, a, b, 0.0);
         check(&t, a, cone, 0.0);
         check(&t, ring, b, 0.0);
-        assert!(material_distance(&t, a, ring).is_err());
+        // The rod stands in the ring's hole: 2 - 0.5 - 1.
+        for (first, second) in [(a, ring), (ring, a)] {
+            let hit = material_distance(&t, first, second).unwrap();
+            assert!((hit.distance - 0.5).abs() < 2.6e-8, "{hit:?}");
+            let apart = (hit.point_b - hit.point_a).length();
+            assert!((apart - hit.distance).abs() < 1e-10, "{hit:?}");
+        }
     }
 }
 
@@ -176,7 +182,9 @@ fn off_center_skew_rods_straddle_tangency() {
             assert!(p.x().hypot(p.y()) < 1.0 && (p.y() - 3.0 - delta).hypot(p.z() - 8.0) < 2.0);
         } else {
             for (first, second) in [(a, b), (b, a)] {
-                assert!(material_distance(&t, first, second).is_err());
+                // A quarter of the gap is the certificate's accuracy.
+                let hit = material_distance(&t, first, second).unwrap();
+                assert!((hit.distance - delta).abs() < 2.6e-8, "{hit:?}");
             }
         }
     }

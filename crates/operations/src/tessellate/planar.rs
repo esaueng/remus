@@ -1619,7 +1619,12 @@ pub(super) fn tessellate_planar(
                 }
                 .clamp(8, 4096);
                 let forward = oe.is_forward()
-                    != super::edge_sampling::nurbs_runs_end_to_start(topo, edge, nurbs)?;
+                    != super::edge_sampling::nurbs_trim_runs_backwards(
+                        topo,
+                        edge,
+                        nurbs,
+                        (u0, u1),
+                    )?;
                 #[allow(clippy::cast_precision_loss)]
                 sample_curve(
                     &|t| nurbs.evaluate(t),

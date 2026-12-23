@@ -13,7 +13,17 @@ use remus_topology::vertex::Vertex;
 use remus_topology::wire::{OrientedEdge, Wire};
 
 use super::*;
-use crate::properties::face_integrator::integrate_face_fixed_about;
+use crate::properties::face_integrator::{integrate_face_area, integrate_face_fixed_about};
+
+thread_local! {
+    /// Patches sampled along their boundary on this thread.
+    static SAMPLED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Called where [`circular_patch`] samples a boundary to find its middle.
+pub(super) fn count_sampled_patch() {
+    SAMPLED.set(SAMPLED.get() + 1);
+}
 
 fn direction(m: Mat4, v: Vec3) -> Vec3 {
     Vec3::new(
@@ -762,6 +772,207 @@ fn a_gap_on_a_small_rim_costs_no_more_than_its_length() {
                 );
             }
         }
+    }
+}
+
+/// A gap between two sides belongs to the boundary of every integral or of
+/// none: about the sphere's centre the volume is a third of the area. With
+/// the gap closed in the area alone, one of 8e-11 parted them by 3.6e-9 of
+/// this strip.
+#[test]
+fn a_gap_moves_the_volume_with_the_area() {
+    let (low, top, width) = (0.11_f64, 0.1156_f64, 0.38_f64);
+    let radial = |h: f64| ((1. - h) * (1. + h)).sqrt();
+    let m = Mat4::rotation_y(0.39) * Mat4::rotation_x(0.27);
+    let [x, y, z] = [(1., 0., 0.), (0., 1., 0.), (0., 0., 1.)]
+        .map(|(a, b, c)| direction(m, Vec3::new(a, b, c)));
+    let along = x * width.cos() + y * width.sin();
+    let (from, to) = (low.asin(), top.asin());
+    for (centre, slack) in [(0., 1e-13), (8192., 1e-10)] {
+        let centre = Point3::new(centre, 0., 0.);
+        for side in 0..4 {
+            for gap in [0., 1e-12, 1e-11, 8e-11, 1e-10, 1e-9, 1e-8, 1e-7] {
+                for (reversed, sign) in [(false, 1.), (true, -1.)] {
+                    let circle =
+                        |c, axis, r, start| Circle3D::new_with_ref(c, axis, r, start).unwrap();
+                    let mut spans = [
+                        (circle(centre + z * low, z, radial(low), x), 0., width),
+                        (circle(centre, along.cross(z), 1., along), from, to),
+                        (circle(centre + z * top, -z, radial(top), along), 0., width),
+                        (
+                            circle(centre, -x.cross(z), 1., x * radial(top) + z * top),
+                            0.,
+                            to - from,
+                        ),
+                    ];
+                    spans[side].2 -= gap;
+                    let (mut t, id) = patch(centre, 1., z, spans);
+                    t.face_mut(id).unwrap().set_reversed(reversed);
+                    let label = format!("side {side}, gap {gap:e} at {centre:?}");
+                    let got = integrate_face_fixed_about(&t, id, 8, centre).unwrap();
+                    let area = integrate_face_area(&t, id, 8).unwrap();
+                    let expected = width * (top - low);
+                    assert!(
+                        (got.area - expected).abs() < slack + gap,
+                        "{label}: {}",
+                        got.area
+                    );
+                    let parted = (3. * sign * got.volume / got.area - 1.).abs();
+                    assert!(
+                        parted < 1e-14,
+                        "{label}: volume and area part by {parted:e}"
+                    );
+                    let parted = (area / got.area - 1.).abs();
+                    assert!(parted < 1e-14, "{label}: areas part by {parted:e}");
+                }
+            }
+        }
+    }
+}
+
+/// Only a small face is sampled to find its middle, and for its area alone
+/// only one with corners. Either way both requests read one area.
+#[test]
+fn only_a_face_that_needs_its_middle_is_sampled() {
+    let origin = Point3::new(0., 0., 0.);
+    let cap = |degrees: f64| {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let axis = Vec3::new(0.4, 0.2, 0.9).normalize().unwrap();
+        let mut t = Topology::new();
+        let circle = Circle3D::new(origin + axis * cos, axis, sin).unwrap();
+        let outer = ring(&mut t, &circle, 2);
+        let sphere = SphericalSurface::new(origin, 1.).unwrap();
+        let id = t.add_face(Face::new(outer, vec![], FaceSurface::Sphere(sphere)));
+        // 1 - cos, without its cancellation.
+        (t, id, TAU * 2. * (0.5 * degrees.to_radians()).sin().powi(2))
+    };
+    // A triangle of great circles, none square to another, with its corners
+    // at `z` and at two points of the plane `z = 1`.
+    let triangle = |p: (f64, f64), q: (f64, f64)| {
+        let [a, b, c] =
+            [(0., 0.), p, q].map(|(x, y): (f64, f64)| Vec3::new(x, y, 1.).normalize().unwrap());
+        let side = |a: Vec3, b: Vec3| {
+            let axis = a.cross(b).normalize().unwrap();
+            let circle = Circle3D::new_with_ref(origin, axis, 1., a).unwrap();
+            (circle, 0., a.cross(b).length().atan2(a.dot(b)))
+        };
+        let frame = Vec3::new(0.4, 0.2, 0.9).normalize().unwrap();
+        let (t, id) = patch(origin, 1., frame, [side(a, b), side(b, c), side(c, a)]);
+        let half = a.cross(b).dot(c).atan2(1. + a.dot(b) + b.dot(c) + c.dot(a));
+        (t, id, 2. * half)
+    };
+    // The samplings an area alone takes, and those the moments take.
+    for (label, (t, id, expected), counts) in [
+        ("cap of 1 degree", cap(1.), [0, 1]),
+        ("cap of 10 degrees", cap(10.), [0, 1]),
+        ("cap of 13 degrees", cap(13.), [0, 0]),
+        ("cap of 45 degrees", cap(45.), [0, 0]),
+        ("cap of 170 degrees", cap(170.), [0, 0]),
+        ("small corner", triangle((0.1, 0.01), (0.03, 0.12)), [1, 1]),
+        ("large corner", triangle((1., 0.1), (0.3, 1.2)), [0, 0]),
+        // No larger than a small face, but a radian long.
+        ("long corner", triangle((1.5, 0.1), (1.5, 0.2)), [0, 0]),
+    ] {
+        SAMPLED.set(0);
+        let area = integrate_face_area(&t, id, 8).unwrap();
+        assert_eq!(SAMPLED.replace(0), counts[0], "{label}: area alone");
+        let got = integrate_face_fixed_about(&t, id, 8, origin).unwrap();
+        assert_eq!(SAMPLED.get(), counts[1], "{label}: moments");
+        assert_eq!(area.to_bits(), got.area.to_bits(), "{label}");
+        assert!((area / expected - 1.).abs() < 1e-13, "{label}: {area}");
+        assert!((3. * got.volume / area - 1.).abs() < 1e-13, "{label}");
+    }
+}
+
+/// A face that is long and very narrow, between two points of the plane `y = 0`
+/// and two close to the pole between them, has moments across it many orders
+/// below its area. They are lost unless it is read about its own middle, also
+/// where its two far corners, which no sample stands on, lie farther from the
+/// middle than any sample may.
+#[test]
+fn a_long_narrow_corner_keeps_the_moment_across_it() {
+    let origin = Point3::new(0., 0., 0.);
+    let pole = Point3::new(0., 0., 1.);
+    for reach in [0.1_f64, 0.2, 0.2021] {
+        for wide in [2e-4, 2e-3] {
+            let long = reach.tan();
+            let corners = [(long, 0.), (0., wide), (-long, 0.), (0., -wide)]
+                .map(|(x, y): (f64, f64)| Vec3::new(x, y, 1.).normalize().unwrap());
+            let spans = [0, 1, 2, 3].map(|i| {
+                let (a, b) = (corners[i], corners[(i + 1) % 4]);
+                let axis = a.cross(b).normalize().unwrap();
+                let circle = Circle3D::new_with_ref(origin, axis, 1., a).unwrap();
+                (circle, 0., a.cross(b).length().atan2(a.dot(b)))
+            });
+            let frame = Vec3::new(0.4, 0.2, 0.9).normalize().unwrap();
+            let (t, id) = patch(origin, 1., frame, spans);
+            // In the plane `z = 1`, seen from the centre, the face is a
+            // rhombus and `dS = dx dy / (1 + x² + y²)^1.5`. Four equal
+            // quarters; about the pole `∫ y² dV` is `∫ n_y⁴ dS / 3`.
+            let (mut area, mut second) = (0., 0.);
+            for g in gauss_legendre_points(20) {
+                for h in gauss_legendre_points(20) {
+                    let x = 0.5 * (g.x + 1.);
+                    let width = wide * (1. - x);
+                    let (x, y) = (long * x, 0.5 * (h.x + 1.) * width);
+                    let far = 1. + x * x + y * y;
+                    let weight = 0.25 * g.w * h.w * long * width / far.powf(1.5);
+                    area += 4. * weight;
+                    second += 4. * weight * y.powi(4) / (3. * far * far);
+                }
+            }
+            let got = integrate_face_fixed_about(&t, id, 8, pole).unwrap();
+            let label = format!("{reach} long, {wide} wide");
+            assert!(
+                (got.area / area - 1.).abs() < 1e-11,
+                "{label}: {}",
+                got.area
+            );
+            let off = got.volume_second_y / second - 1.;
+            assert!(
+                off.abs() < 1e-9,
+                "{label}: {} is {off:e} off",
+                got.volume_second_y
+            );
+        }
+    }
+}
+
+/// The boundary every integral reads is one closed curve: along it the steps
+/// `(n × dn) × n` add up to nothing.
+#[test]
+fn a_boundary_with_gaps_is_closed_once_for_every_integral() {
+    let [x, y, z] = [(1., 0., 0.), (0., 1., 0.), (0., 0., 1.)].map(|(a, b, c)| Vec3::new(a, b, c));
+    let side = |axis: Vec3, start: Vec3, short: f64| Arc {
+        axis,
+        height: 0.,
+        radial: 1.,
+        start,
+        sweep: FRAC_PI_2 - short,
+    };
+    let rim = || Arc {
+        axis: -(x + y + z).normalize().unwrap(),
+        height: -0.96,
+        radial: 0.28,
+        start: (x - y).normalize().unwrap(),
+        sweep: TAU,
+    };
+    let steps = |boundary: &[Arc]| {
+        let samples = boundary.iter().flat_map(Arc::fine_samples);
+        let zero = Vec3::new(0., 0., 0.);
+        samples.fold(zero, |sum, (n, w)| sum + w.cross(n)).length()
+    };
+    for gap in [0., 1e-12, 8e-11, 1e-10] {
+        let open = vec![
+            side(z, x, gap),
+            side(x, y, 0.),
+            side(y, z, 0.5 * gap),
+            rim(),
+        ];
+        assert!((steps(&open) - gap * 1.25_f64.sqrt()).abs() < 2e-15);
+        let shut = closed(open);
+        assert_eq!(shut.len(), if gap > 0. { 6 } else { 4 });
+        assert!(steps(&shut) < 2e-15, "{gap:e}: {:e}", steps(&shut));
     }
 }
 

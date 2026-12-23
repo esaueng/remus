@@ -144,6 +144,54 @@ fn circle_intersect_segment_polygon_vertex_on_circle() {
 }
 
 #[test]
+fn circle_intersect_segment_ending_on_the_circle_whichever_side_rounding_puts_it() {
+    // A cone's ruling from its rim up to its apex, eight high. Its foot lies
+    // on the rim's plane but for rounding, a little above or below it.
+    let c = Circle3D::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 6.0).unwrap();
+    let apex = Point3::new(0.0, 0.0, 8.0);
+    for lift in [0.0, 2e-15, -2e-15, 1e-9, -1e-9, 5e-8, -5e-8] {
+        let foot = Point3::new(0.0, 6.0, lift);
+        for (start, end) in [(foot, apex), (apex, foot)] {
+            let hits = c.intersect_segment(start, end, 1e-7);
+            assert_eq!(hits.len(), 1, "foot {lift:e} off the plane");
+            let (p, t) = hits[0];
+            assert!((p - foot).length() < 1e-7);
+            assert!((c.evaluate(t) - foot).length() < 1e-7);
+        }
+    }
+    // One that ends 8e-8 off the plane and 8e-8 outside the circle is
+    // 1.13e-7 from it.
+    let unit = Circle3D::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 1.0).unwrap();
+    for (out, hits) in [(8e-8, 0), (4e-8, 1)] {
+        let foot = Point3::new(1.0 + out, 0.0, 8e-8);
+        let top = Point3::new(1.0 + out, 0.0, 8.0);
+        assert_eq!(unit.intersect_segment(foot, top, 1e-7).len(), hits);
+        assert_eq!(unit.intersect_segment(top, foot, 1e-7).len(), hits);
+    }
+    // A short one that stays 1.03e-7 away, and one so shallow that it meets
+    // the plane 8e-6 past an end 8.9e-8 from the circle (reviews of #2927).
+    let at = |z: f64, out: f64| Point3::new(1.0 + out, 0.0, z);
+    let far = Point3::new(1.0 + 4e-8, 100.0, 1.0);
+    for (start, end, hits) in [
+        (at(5e-8, 9e-8), at(1.6e-7, 9e-8), 0),
+        (at(8e-8, 4e-8), far, 1),
+    ] {
+        assert_eq!(unit.intersect_segment(start, end, 1e-7).len(), hits);
+        assert_eq!(unit.intersect_segment(end, start, 1e-7).len(), hits);
+    }
+    // One whose ends are both above the plane, by heights whose product is
+    // zero (re-check of #2927).
+    let (low, high) = (Point3::new(2.0, 0.0, 1e-170), Point3::new(3.0, 0.0, 2e-170));
+    assert!(unit.intersect_segment(low, high, 1e-172).is_empty());
+    assert!(unit.intersect_segment(high, low, 1e-172).is_empty());
+    // One that ends clear of the plane does not reach the circle.
+    for lift in [2e-7, 1e-3] {
+        let foot = Point3::new(0.0, 6.0, lift);
+        assert!(c.intersect_segment(foot, apex, 1e-7).is_empty());
+    }
+}
+
+#[test]
 fn circle_intersect_segment_no_crossing() {
     // Segment fully on one side of circle's plane, no crossing.
     let c = Circle3D::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 1.0).unwrap();

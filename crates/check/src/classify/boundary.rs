@@ -1636,7 +1636,7 @@ fn count_sphere_cap_crossings_with_trim(
     Ok(Some(crossings))
 }
 
-mod bezier_trim;
+pub mod bezier_trim;
 mod cylinder_cap_band;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod ray_distances;

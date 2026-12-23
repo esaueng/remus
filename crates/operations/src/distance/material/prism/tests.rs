@@ -464,9 +464,31 @@ fn stacked_and_side_by_side_controls_are_not_overlap() {
         // Stacked with a gap, a tiny gap, and sharing the cap plane.
         for z in [5.5, 5.0 + 1e-6, 5.0] {
             let mut t = Topology::new();
-            let (a, _) = prism(&mut t, at(round, 5.0, 0.0), motion);
+            let (a, ma) = prism(&mut t, at(round, 5.0, 0.0), motion);
             let (b, _) = prism(&mut t, at(round, 3.0, z), motion);
-            assert_unclaimed(&t, a, b);
+            if z > 5.0 {
+                assert_unclaimed(&t, a, b);
+                // The rims are nearest all the way round.
+                let hit = material_distance(&t, a, b).unwrap();
+                assert!((hit.distance - (z - 5.0)).abs() < 5e-8, "{hit:?}");
+                continue;
+            }
+            // Contact is no shared interior; a point common to both caps
+            // reads zero, or the pair stays refused.
+            for (first, second) in [(a, b), (b, a)] {
+                let x = Body::prepare(&t, first).unwrap();
+                let y = Body::prepare(&t, second).unwrap();
+                assert_eq!(
+                    shared_interior(&t, (first, &x), (second, &y)).unwrap(),
+                    None
+                );
+                if let Ok(hit) = material_distance(&t, first, second) {
+                    let p = ma.inverse().unwrap().mul_point(hit.point_a);
+                    assert!(hit.distance < 5e-8, "{hit:?}");
+                    assert!((p.z() - 5.0).abs() < 5e-8, "{p:?}");
+                    assert!(clearance(&outline(round), [p.x(), p.y()]) > -1e-4, "{p:?}");
+                }
+            }
         }
         // Side by side: 4.4 apart, near-round radius below 2.
         let mut t = Topology::new();
@@ -497,7 +519,8 @@ fn material_around_a_cavity_is_not_the_cavity() {
 
 #[test]
 fn other_families_keep_their_route() {
-    // A box against a prism is not a prism pair: the general refusal stays.
+    // A box against a prism is not a prism pair: the general search finds
+    // their overlap.
     let mut t = Topology::new();
     let (a, _) = prism(&mut t, at(circle(2.0, 0.0, 0.0), 5.0, 0.0), identity());
     let b = crate::primitives::make_box(&mut t, 1.0, 1.0, 1.0).unwrap();
@@ -505,7 +528,15 @@ fn other_families_keep_their_route() {
         let px = Body::prepare(&t, x).unwrap();
         let py = Body::prepare(&t, y).unwrap();
         assert_eq!(shared_interior(&t, (x, &px), (y, &py)).unwrap(), None);
-        assert!(material_distance(&t, x, y).is_err());
+        let hit = material_distance(&t, x, y).unwrap();
+        assert_eq!(hit.distance, 0.0);
+        let p = hit.point_a;
+        assert!(
+            [p.x(), p.y(), p.z()]
+                .iter()
+                .all(|c| (-1e-9..=1.0 + 1e-9).contains(c))
+        );
+        assert!(clearance(&outline(circle(2.0, 0.0, 0.0)), [p.x(), p.y()]) > -1e-4);
     }
 }
 

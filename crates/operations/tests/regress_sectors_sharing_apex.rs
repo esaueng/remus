@@ -209,6 +209,9 @@ enum Outcome {
     /// Refused under `ExactOnly` by the operations layer's acceptance of the
     /// solid the engine built (the engine itself returned a solid).
     AcceptanceRefusal,
+    /// Refused under `ExactOnly`, the engine finding no outer shell among the
+    /// faces it kept.
+    NoOuterShellRefusal,
     /// Anything else, described.
     Wrong(String),
 }
@@ -258,6 +261,9 @@ fn run(topo: &mut Topology, op: BooleanOp, p: SolidId, q: SolidId, want: (f64, f
                     if m.starts_with("cone faces sharing an apex") =>
                 {
                     Outcome::SharedApexRefusal
+                }
+                Err(AlgoError::AssemblyFailed(m)) if m.starts_with("no outer shell found") => {
+                    Outcome::NoOuterShellRefusal
                 }
                 Ok(_) => Outcome::AcceptanceRefusal,
                 Err(e) => Outcome::Wrong(format!("refused, the engine giving {e:?}")),
@@ -436,9 +442,12 @@ fn every_pointed_pair_is_refused_as_sharing_an_apex() {
 
 /// A hemisphere has no cone: a disc and a sphere. Against a pointed sector
 /// whose rim crosses its disc, the pair is a plane and a cone, which the
-/// shared-apex refusal leaves alone. The engine builds a solid for each, and
-/// the operations layer's `ExactOnly` acceptance refuses it, as before; no
-/// boolean is wrong, and none is the shared-apex refusal.
+/// shared-apex refusal leaves alone. The disc cuts the cone along two
+/// rulings, but the two spherical faces, of one ball and only partly
+/// overlapping, are not split against each other, so no result closes: the
+/// operations layer's `ExactOnly` acceptance refuses the solid the engine
+/// builds, or the engine finds no outer shell. No boolean is wrong, and none
+/// is the shared-apex refusal.
 #[test]
 fn hemisphere_crossings_keep_their_own_path() {
     let (h1, h2) = (FRAC_PI_2, 0.8);
@@ -450,7 +459,10 @@ fn hemisphere_crossings_keep_their_own_path() {
         assert!((q - g).abs() < 1e-9, "Ω {s}: {q} against {g}");
         for (name, outcome) in check_pair(base, h1, turned(base, s), h2, s) {
             assert!(
-                matches!(outcome, Outcome::Exact | Outcome::AcceptanceRefusal),
+                matches!(
+                    outcome,
+                    Outcome::Exact | Outcome::AcceptanceRefusal | Outcome::NoOuterShellRefusal
+                ),
                 "s {s} {name}: {outcome:?}"
             );
         }
