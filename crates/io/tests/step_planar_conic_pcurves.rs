@@ -8,7 +8,7 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 use std::fmt::Write as _;
 
 use remus_io::step::{read_step, write_step};
@@ -690,6 +690,48 @@ fn an_arc_short_of_the_edges_is_refused_with_any_weights() {
                 assert!(read(short, size).is_err(), "{size:e}: {short} is read");
             }
         }
+    }
+}
+
+/// Nor is another curve taken for the arc, or one that ends off its vertex,
+/// where the squares of the weights overflow or lose their digits.
+#[test]
+fn another_curve_stays_with_any_weights() {
+    for forward in [true, false] {
+        let sheet = Sheet {
+            axes: (4.0, 4.0),
+            upright: true,
+            arc: (0.0, FRAC_PI_2),
+            forward,
+        };
+        let taken = |out: [f64; 3], weights: [f64; 3]| {
+            let half = FRAC_PI_2 / 2.0;
+            let poles = [
+                sheet.at(0.0, out[0]),
+                sheet.at(half, out[1] / half.cos()),
+                sheet.at(FRAC_PI_2, out[2]),
+            ];
+            let spline = quadratic(&poles, &weights, 2);
+            [Sheet::trimmed(&spline, 0.0, 1.0, true), spline].map(|spline| {
+                let mut topo = Topology::new();
+                read_step(&sheet.step(&spline), &mut topo)
+                    .is_ok_and(|solids| conics(&topo, solids[0])[0].0 == "circle")
+            })
+        };
+        let middle = FRAC_PI_4.cos();
+        for size in [1.0, 1e154, 1e160, 3.15e-162, 1e-161, 2e-154, 1e-320] {
+            let weights = |middle: f64| [size, middle * size, size];
+            assert_eq!(taken([1.0; 3], weights(0.8)), [false; 2], "{size:e}");
+            assert_eq!(taken([1.02; 3], weights(middle)), [false; 2], "{size:e}");
+        }
+        assert_eq!(taken([1.0; 3], [1.0, middle, 1.0]), [true; 2]);
+        // The same arc at another speed, whose weights are uneven.
+        let uneven = |ratio: f64| [1.0, middle * ratio, ratio * ratio];
+        assert_eq!(taken([1.0; 3], uneven(0.1)), [true; 2]);
+        // Next to the others the last pole's 1e-4 mm are lost to rounding.
+        let off = [1.0, 1.0, 1.0 + 2.5e-5];
+        let light = [1.0, 2.0_f64.powi(-40), 2.0_f64.powi(-79)];
+        assert_eq!(taken(off, light), [false; 2]);
     }
 }
 

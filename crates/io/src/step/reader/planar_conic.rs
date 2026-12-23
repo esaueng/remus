@@ -61,6 +61,12 @@ pub(super) fn exact_use(
     covers.then_some(exact)
 }
 
+/// The least weight of a spline, as a share of its greatest, for which its
+/// distance from a conic is worked out: a light pole is reached from heavier
+/// ones, and takes on their rounding. An arc of nearly half a turn in one
+/// piece, the most uneven that exporters write, stays well above it.
+const LEAST_WEIGHT_RATIO: f64 = 1.0e-3;
+
 /// A circle or an ellipse in a plane's chart, in the parameter of the edge
 /// it comes from: `center + cosine * cos(t) + sine * sin(t)`.
 struct ChartConic {
@@ -147,8 +153,16 @@ impl ChartConic {
         if runs.any(|(at, run)| run[0] >= run[2] && !ends.contains(&at)) {
             return None;
         }
+        // Only the weights' ratios count. Next to the largest their squares
+        // and products are ordinary numbers, which the distance needs.
+        let heaviest = weights.iter().copied().fold(0.0, f64::max);
+        let lightest = weights.iter().copied().fold(f64::INFINITY, f64::min);
+        let width = knots[knots.len() - 1] - knots[0];
+        if !(lightest / heaviest >= LEAST_WEIGHT_RATIO && width.is_finite()) {
+            return None;
+        }
         let homogeneous = |index: usize| {
-            let (offset, weight) = (poles[index] - self.center, weights[index]);
+            let (offset, weight) = (poles[index] - self.center, weights[index] / heaviest);
             // Coordinates in which the conic is the unit circle and a point
             // of it at `t` is `(cos t, sin t)`.
             Homogeneous {
@@ -301,7 +315,8 @@ impl Homogeneous {
 /// With homogeneous coordinates `x`, `y`, `w` the quartics `x^2 + y^2 - w^2`
 /// and `w^2` have Bernstein coefficients, the second's all positive, and their
 /// quotient `r^2 - 1` lies within the quotients of the coefficients. `None`
-/// where a weight is so large or so small that one of them has no value.
+/// where a pole is so far out that one of them has no value. The weights are
+/// positive and at most one, and none is so small that its square loses digits.
 fn conic_miss(piece: &[Homogeneous; 3]) -> Option<f64> {
     let [a, b, c] = *piece;
     let across = |off: f64, weight: f64| (off / weight).abs();
@@ -318,6 +333,5 @@ fn conic_miss(piece: &[Homogeneous; 3]) -> Option<f64> {
     let most = quotients.into_iter().fold(0.0, f64::max);
     // `|r - 1| = |r^2 - 1| / (r + 1)`, and `r` is at least `sqrt(1 - most)`.
     let miss = most / (1.0 + (1.0 - most).max(0.0).sqrt());
-    let positive = a.w.min(b.w).min(c.w) > 0.0;
-    (positive && quotients.into_iter().all(f64::is_finite)).then_some(miss)
+    quotients.into_iter().all(f64::is_finite).then_some(miss)
 }
