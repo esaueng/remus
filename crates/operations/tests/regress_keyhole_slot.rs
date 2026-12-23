@@ -271,6 +271,23 @@ fn the_slot_may_end_anywhere_in_the_hole() {
     }
 }
 
+/// A side of the slot beside the hole or past its edge: the floor then meets
+/// the hole's rim, at a knot of it.
+#[test]
+fn the_slot_may_be_wider_than_the_hole() {
+    for sides in [[-2.5, 3.5], [-3.5, 3.5], [-1.0, 5.0], [-6.0, 1.0]] {
+        for bore in [Some(8.0), None] {
+            for turn in [1.0, 2.2] {
+                let key = Keyhole {
+                    sides,
+                    ..keyhole(bore, turn)
+                };
+                key.check(HERE, true);
+            }
+        }
+    }
+}
+
 #[test]
 fn a_keyhole_is_cut_the_same_at_every_size_and_place() {
     for bore in [Some(8.0), None] {

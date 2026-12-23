@@ -24,7 +24,7 @@ use super::outline::{Piece, Rest, Trace, arc_from, centres, cross, touch};
 
 /// Two sides meeting at less than this angle, and not smoothly, are left to
 /// refuse: whether they are one face to the ball would be a guess.
-const LEAST_BEND: f64 = 1e-3;
+pub(super) const LEAST_BEND: f64 = 1e-3;
 /// The most sides one round may walk over, each way.
 const MOST_SIDES: usize = 16;
 /// How near half a turn, or nothing, a round's own arc may come.
@@ -84,7 +84,8 @@ pub(super) struct Round {
     /// against two.
     pub(super) rides: bool,
     pub(super) centre: Vec2,
-    /// From the end on the first side to the end on the second.
+    /// From the end on the first side to the end on the second: an arc of the
+    /// ball, or a chamfer's straight cut.
     pub(super) arc: Piece,
 }
 
@@ -207,7 +208,7 @@ impl<S: Section> Planner<'_, S> {
 
     /// A face both rounds reach on which they do not stay clear of each
     /// other.
-    fn crossed(&self, a: &Round, b: &Round) -> Option<FaceId> {
+    pub(super) fn crossed(&self, a: &Round, b: &Round) -> Option<FaceId> {
         let reach = |round: &Round| -> Vec<(FaceId, EdgeId, f64, f64)> {
             round
                 .taken()
@@ -329,7 +330,7 @@ impl<S: Section> Planner<'_, S> {
     }
 
     /// Whether the material fills less than half the turn round `corner`.
-    fn convex(&self, a: &Side, b: &Side, corner: Vec2) -> Option<bool> {
+    pub(super) fn convex(&self, a: &Side, b: &Side, corner: Vec2) -> Option<bool> {
         let out = a.trace.out(corner)?;
         let bend = out.dot(b.piece.leaves()?);
         if bend.abs() >= LEAST_BEND {
