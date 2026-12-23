@@ -519,8 +519,10 @@ fn hits_everywhere(build: impl Fn(&mut Topology) -> SolidId, rays: &[(Point3, Ve
 }
 
 /// A cylinder of radius 2 and height 5 whose wall is a closed rational patch
-/// of that radius and a bit, taller than the wall, its seam at `turn`.
-fn closed_wall(turn: f64, bit: f64) -> impl Fn(&mut Topology) -> SolidId {
+/// of that radius and a bit, taller than the wall, its seam at `turn`. The
+/// two sides that meet there run up at paces that differ by `skew`, and stand
+/// `open` apart, one within and one without the radius.
+fn closed_wall(turn: f64, [bit, skew, open]: [f64; 3]) -> impl Fn(&mut Topology) -> SolidId {
     move |topo: &mut Topology| {
         let solid = make_cylinder(topo, 2.0, 5.0).unwrap();
         let wall = solid_faces(topo, solid)
@@ -534,20 +536,25 @@ fn closed_wall(turn: f64, bit: f64) -> impl Fn(&mut Topology) -> SolidId {
         let half = std::f64::consts::FRAC_1_SQRT_2;
         let row = |k: i32| {
             let (sin, cos) = (f64::from(k) * TAU / 8.0 + turn).sin_cos();
+            let bit = match k {
+                0 => bit - 0.5 * open,
+                8 => bit + 0.5 * open,
+                _ => bit,
+            };
             let r = (2.0 + bit) / if k % 2 == 0 { 1.0 } else { half };
-            [-0.5, 5.5]
+            [-0.5, 2.5 + skew * (f64::from(k) / 8.0 - 0.5), 5.5]
                 .map(|z| Point3::new(r * cos, r * sin, z))
                 .to_vec()
         };
-        let weight = |k: i32| vec![if k % 2 == 0 { 1.0 } else { half }; 2];
+        let weight = |k: i32| vec![if k % 2 == 0 { 1.0 } else { half }; 3];
         let knots = [
             0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
         ];
         let patch = NurbsSurface::new(
             2,
-            1,
+            2,
             knots.to_vec(),
-            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
             (0..9).map(row).collect(),
             (0..9).map(weight).collect(),
         )
@@ -563,20 +570,34 @@ fn closed_wall(turn: f64, bit: f64) -> impl Fn(&mut Topology) -> SolidId {
 fn a_rim_across_the_seam_of_its_patch_is_on_it() {
     let across = |y: f64| (4.0 - y * y).sqrt();
     let chord = [3.0 - across(0.43), 3.0 + across(0.43)];
-    for turn in [0.31, 1e-6, -1e-9, 1.3, 2.9, -0.8] {
-        hits_everywhere(
-            closed_wall(turn, 0.0),
-            &[
-                (Point3::new(0.65, 0.43, -1.0), Z, &[1.0, 6.0]),
-                (Point3::new(-3.0, 0.43, 2.2), X, &chord),
-            ],
-        );
+    let rays: [(Point3, Vec3, &[f64]); 2] = [
+        (Point3::new(0.65, 0.43, -1.0), Z, &[1.0, 6.0]),
+        (Point3::new(-3.0, 0.43, 2.2), X, &chord),
+    ];
+    for turn in [0.31_f64, 1e-6, -1e-9, 1.3, 2.9, -0.8] {
+        // The sides of the seam may run at paces of their own, but not where
+        // the wall's own seam lies along it, as it does at `-1e-9`.
+        let skews: &[f64] = if turn.abs() < 1e-8 {
+            &[0.0]
+        } else {
+            &[0.0, 0.1, -2.0]
+        };
+        for &skew in skews {
+            hits_everywhere(closed_wall(turn, [0.0, skew, 0.0]), &rays);
+        }
         // Off its rims all round, the wall leaves the boundary open.
         let mut topo = Topology::new();
-        let solid = closed_wall(turn, 2e-5)(&mut topo);
+        let solid = closed_wall(turn, [2e-5, 0.0, 0.0])(&mut topo);
         let ray = (Point3::new(0.65, 0.43, -1.0), Z);
         let hits = solid_ray_distances(&topo, solid, &[ray]);
         assert!(hits.is_err(), "seam at {turn}: {hits:?}");
+    }
+    // The sides may not quite meet. The wall is bent for it a quarter turn to
+    // either side of the seam, clear of both rays.
+    for open in [3e-6, 1.2e-5, 1.7e-5] {
+        for skew in [0.0, 0.1] {
+            hits_everywhere(closed_wall(-1.5, [0.0, skew, open]), &rays);
+        }
     }
 }
 

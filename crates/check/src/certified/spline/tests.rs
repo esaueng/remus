@@ -34,7 +34,19 @@ fn unit_circle(turn: f64) -> Vec<([f64; 2], f64)> {
 
 /// A round wall about `z` of `spans` equal spans in height, its seam at
 /// `turn`.
-fn wall(turn: f64, radius: f64, (low, high): (f64, f64), spans: i32) -> Chart {
+fn wall(turn: f64, radius: f64, heights: (f64, f64), spans: i32) -> Chart {
+    loose_wall(turn, radius, heights, spans, [0.0; 2])
+}
+
+/// The same with sides that run up at paces that differ by `skew`, and `open`
+/// apart, one within and one without the radius.
+fn loose_wall(
+    turn: f64,
+    radius: f64,
+    (low, high): (f64, f64),
+    spans: i32,
+    [skew, open]: [f64; 2],
+) -> Chart {
     let circle = unit_circle(turn);
     let heights: Vec<f64> = (0..=spans)
         .map(|k| low + (high - low) * f64::from(k) / f64::from(spans))
@@ -42,8 +54,20 @@ fn wall(turn: f64, radius: f64, (low, high): (f64, f64), spans: i32) -> Chart {
     let mut knots: Vec<f64> = (0..=spans).map(f64::from).collect();
     knots.insert(0, 0.0);
     knots.push(f64::from(spans));
-    let row = |&([x, y], _): &([f64; 2], f64)| {
-        let at = |&z: &f64| Point3::new(radius * x, radius * y, z);
+    let row = |(k, &([x, y], _)): (usize, &([f64; 2], f64))| {
+        let r = match k {
+            0 => radius - 0.5 * open,
+            8 => radius + 0.5 * open,
+            _ => radius,
+        };
+        // Nothing at either end, and the most half way up.
+        let bent = |z: f64| {
+            let share = (z - low) / (high - low);
+            #[allow(clippy::cast_precision_loss)]
+            let side = k as f64 / 8.0 - 0.5;
+            4.0 * share * (1.0 - share) * skew * side
+        };
+        let at = |&z: &f64| Point3::new(r * x, r * y, z + bent(z));
         heights.iter().map(at).collect()
     };
     let patch = NurbsSurface::new(
@@ -51,7 +75,7 @@ fn wall(turn: f64, radius: f64, (low, high): (f64, f64), spans: i32) -> Chart {
         1,
         ROUND.to_vec(),
         knots,
-        circle.iter().map(row).collect(),
+        circle.iter().enumerate().map(row).collect(),
         circle.iter().map(|c| vec![c.1; heights.len()]).collect(),
     );
     Chart::over(&patch.unwrap()).unwrap()
@@ -91,6 +115,24 @@ fn a_rim_is_followed_from_its_first_point() {
             }
             let chart = wall(turn, 2.0, (2e-5, 5.5), spans);
             assert!(standoff(&chart, &rim, (0.0, TAU)).0 > LIMIT);
+        }
+    }
+}
+
+/// Which way the sides of a seam run along it, and whether they quite meet,
+/// is not asked of them.
+#[test]
+fn a_rim_goes_over_a_seam_whose_sides_differ() {
+    let rim = circle(ZERO, X, Y, 2.0);
+    for turn in [0.0, 0.31, -1e-9, 1e-6, FRAC_PI_2, 2.9] {
+        for skew in [0.0, 0.1, -2.0] {
+            for open in [0.0, 3e-6, 1.2e-5, 1.7e-5] {
+                let chart = loose_wall(turn, 2.0, (-0.5, 5.5), 64, [skew, open]);
+                let (off, searches) = standoff(&chart, &rim, (0.0, TAU));
+                let what = format!("seam at {turn}, skew {skew}, {open} open: {off}");
+                assert!(off <= LIMIT, "{what}");
+                assert!(searches <= 4, "{what}, {searches} searches");
+            }
         }
     }
 }
