@@ -57,7 +57,7 @@ fn vec_json(v: Vec3) -> Value {
 
 /// A direct call's refusal: the message prefixed with its stable code (the
 /// native `kernelCode` when there is one, as in `executeBatchV2`).
-fn structured_to_js(error: StructuredWasmError) -> JsError {
+pub(super) fn structured_to_js(error: StructuredWasmError) -> JsError {
     let message = error.message().to_string();
     let (code, _, _) = error.into_direct_parts();
     JsError::new(&format!("{code}: {message}"))

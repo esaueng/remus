@@ -3129,8 +3129,22 @@ pub fn fillet_rolling_ball_with_origins(
                     }
                 }
 
+                // Where one ball touches every face at the corner, the stripe
+                // stops at that ball's station whatever angles they meet at.
+                // The polygon's angle alone reads the stripe beside it as if
+                // its two faces were square.
+                let station = |k: usize, along: Vec3| -> Option<f64> {
+                    let vertex = poly.vertex_ids[k].index();
+                    let three = vertex_fillet_edges.get(&vertex)?.len() >= 3;
+                    let center = exact_corner_balls.get(&vertex).filter(|_| three)?;
+                    Some((*center - poly.positions[k]).dot(along) / e_len)
+                };
+
                 // Setback from start vertex if the previous polygon edge is a target.
                 let setback_start: f64 = 'start: {
+                    if let Some(station) = station(i_e, e_vec) {
+                        break 'start station;
+                    }
                     let prev_target = target_set.contains(&poly.wire_edge_ids[prev_i].index());
                     if prev_target {
                         // Interior angle at start: between (E forward) and (prev backward from start).
@@ -3155,6 +3169,9 @@ pub fn fillet_rolling_ball_with_origins(
 
                 // Setback from end vertex if the next polygon edge is also a target.
                 let setback_end: f64 = 'end: {
+                    if let Some(station) = station(next_i, -e_vec) {
+                        break 'end station;
+                    }
                     let next_target = target_set.contains(&poly.wire_edge_ids[next_i].index());
                     if next_target {
                         // Interior angle at end: between (E backward from end) and (next forward).
@@ -6547,13 +6564,16 @@ pub fn fillet_rolling_ball_with_origins(
                 // explicit all-plane solve above; a normal-sum estimate can happen
                 // to be equidistant while carrying the wrong radius.
                 let solved_radius = exact_corner_balls.contains_key(&vi).then_some(radius);
-                if (ordered_points.len() == 3 || solved_radius.is_some())
-                    && let Some(spec) = sphere_cap_on_ball(
-                        &ordered_points,
-                        sphere_center,
-                        is_concave,
-                        solved_radius,
-                    )
+                // A cap is stored wound about its sphere's own radial normal
+                // and marked reversed where the material is outside the ball,
+                // so a concave corner's points run the other way round.
+                let mut cap_points = ordered_points.clone();
+                if is_concave {
+                    cap_points.reverse();
+                }
+                if (cap_points.len() == 3 || solved_radius.is_some())
+                    && let Some(spec) =
+                        sphere_cap_on_ball(&cap_points, sphere_center, is_concave, solved_radius)
                 {
                     push_face_spec(
                         &mut all_specs,
