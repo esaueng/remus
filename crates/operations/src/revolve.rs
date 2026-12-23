@@ -1591,10 +1591,7 @@ fn analytic_plan_in_frame(
     let scale = pts2
         .iter()
         .fold(0.0_f64, |scale, (x, y)| scale.max(x.abs()).max(y.abs()));
-    let area2 = 2.0
-        * meridian::vector_area(topo, &oriented)?
-            .0
-            .dot(e_r.cross(axis));
+    let area2 = 2.0 * meridian::signed_area(topo, &oriented, e_r.cross(axis))?.value;
     if area2.abs() <= scale * scale * DEGENERATE_PROFILE_AREA_REL_TOL {
         return Ok(None); // degenerate (zero-area) profile — defer
     }
@@ -2462,15 +2459,16 @@ fn profile_winding_samples(
 }
 
 /// Traversal winding in the (radial, axial) chart about `axis`, or `None`
-/// for a degenerate loop, from its vector `area` ([`meridian::vector_area`]).
+/// for a degenerate loop ([`meridian::signed_area`]).
 /// Use the farthest-off-axis sample for the radial basis, matching
 /// [`try_analytic_full_revolution`].
 fn profile_chart_is_ccw(
+    topo: &Topology,
+    oriented: &[OrientedEdge],
     pts: &[Point3],
-    area: Vec3,
     axis_origin: Point3,
     axis: Vec3,
-) -> Option<bool> {
+) -> Result<Option<bool>, crate::OperationsError> {
     let mut e_r: Option<Vec3> = None;
     let mut best_r = 0.0_f64;
     for &p in pts {
@@ -2482,20 +2480,10 @@ fn profile_chart_is_ccw(
             e_r = radial.normalize().ok();
         }
     }
-    let e_r = e_r?; // None when the whole profile is on the axis.
-
-    // Measured from a point of the loop, so a small one, or an origin far
-    // along the axis, cannot set the area threshold by its placement.
-    let chart_origin = *pts.first()?;
-    let scale = pts.iter().fold(0.0_f64, |scale, p| {
-        let v = *p - chart_origin;
-        scale.max(v.dot(e_r).abs()).max(v.dot(axis).abs())
-    });
-    let area2 = 2.0 * area.dot(e_r.cross(axis));
-    if area2.abs() <= scale * scale * 1e-9 {
-        return None;
-    }
-    Some(area2 > 0.0)
+    let Some(e_r) = e_r else {
+        return Ok(None); // the whole profile is on the axis
+    };
+    Ok(meridian::signed_area(topo, oriented, e_r.cross(axis))?.turns_ccw())
 }
 
 /// Revolve a face around an axis to produce a solid of revolution.
@@ -2818,7 +2806,8 @@ fn revolve_impl(
     // A curved edge on any loop needs its rotated copies on every ring of
     // the sweep, including the shared end-cap boundary: the meridians of a
     // torus or a sphere, or the edges of its own exact patches. Never sweep
-    // the chord between its ends.
+    // the chord between its ends, unless the edge is a spline that runs it:
+    // that sweeps as a line does, with a line's corners.
     let mut has_curve = false;
     let mut has_patch = false;
     let mut has_pole = false;
@@ -2826,7 +2815,9 @@ fn revolve_impl(
         let edge = topo.edge(edge_id)?;
         if !matches!(edge.curve(), EdgeCurve::Line) {
             has_curve = true;
-            if torus_meridian(edge, true, axis_origin, axis, axis_direction).is_none() {
+            if torus_meridian(edge, true, axis_origin, axis, axis_direction).is_none()
+                && !meridian::straight(edge)?
+            {
                 has_patch = true;
                 for end in [edge.start(), edge.end()] {
                     let (radius, _) = radial_axial(topo.vertex(end)?.point(), axis_origin, axis);
@@ -2960,36 +2951,49 @@ fn revolve_impl(
             });
         }
     }
-    let (area, area_error) = meridian::vector_area(topo, topo.wire(input_wire_id)?.edges())?;
     let input_normal = {
+        let unresolved = || meridian::refusal("a curved profile whose winding is unresolved");
+        let along_ccw = |normal: Vec3| -> Result<Vec3, crate::OperationsError> {
+            let area = meridian::signed_area(topo, oriented, normal)?;
+            if has_curve && area.turns_ccw().is_none() {
+                return Err(unresolved());
+            }
+            Ok(if area.value < 0.0 { -normal } else { normal })
+        };
         if let Some(normal) = stored_plane_normal {
             // Planar profile: keep the stored normal, corrected to CCW.
-            let ccw = area.dot(normal);
-            if has_curve && ccw.abs() <= area_error {
-                return Err(meridian::refusal(
-                    "a curved profile whose winding is unresolved",
-                ));
+            along_ccw(normal)?
+        } else if !is_full && wire_positions.len() < 3 {
+            return Err(crate::OperationsError::InvalidInput {
+                reason: "partial revolve of a non-planar profile requires a polygonal boundary"
+                    .into(),
+            });
+        } else if has_curve {
+            // The plane the boundary lies in, held to it below. A full turn
+            // of meridians without a patch has no use for it.
+            match meridian::plane_normal(&samples) {
+                Some(normal) if has_patch || !is_full => along_ccw(normal)?,
+                Some(normal) => normal,
+                None if is_full && !has_patch => axis,
+                None => return Err(unresolved()),
             }
-            if ccw < 0.0 { -normal } else { normal }
-        } else if is_full {
-            // A full revolution has no caps, so the profile normal is unused;
-            // accept any boundary (including a single closed edge). Derive a
-            // best-effort normal, falling back to the axis when degenerate.
-            area.normalize().unwrap_or(axis)
         } else {
-            // A partial revolution closes its ends with cap faces. A planar
-            // boundary gets exact Plane caps; a non-planar polygonal (all
-            // line-edge, hole-free) boundary gets bilinear/Coons caps whose
-            // boundary iso-curves are exactly the ring chords. A non-planar
-            // boundary with curved edges or holes has no exact cap fill and
-            // stays a typed refusal.
-            if wire_positions.len() < 3 {
-                return Err(crate::OperationsError::InvalidInput {
-                    reason: "partial revolve of a non-planar profile requires a polygonal boundary"
-                        .into(),
-                });
+            // A full revolution of a polygon has no caps, so the profile
+            // normal is unused; accept any boundary, falling back to the axis
+            // when degenerate. A partial revolution closes its ends with cap
+            // faces: a planar boundary gets exact Plane caps, a non-planar
+            // hole-free one bilinear/Coons caps whose boundary iso-curves are
+            // exactly the ring chords.
+            let about = samples[0];
+            let area = (0..samples.len()).fold(Vec3::new(0.0, 0.0, 0.0), |area, i| {
+                let next = samples[(i + 1) % samples.len()];
+                area + (samples[i] - about).cross(next - about)
+            });
+            if is_full {
+                area.normalize().unwrap_or(axis)
+            } else {
+                area.normalize()?
             }
-            area.normalize()?
         }
     };
 
@@ -3089,7 +3093,7 @@ fn revolve_impl(
     let flip_traversal = if planar {
         !meridian::side(topo, &wire_ids, input_normal, axis_origin, axis)?
     } else {
-        profile_chart_is_ccw(&samples, area, axis_origin, axis).unwrap_or(false)
+        profile_chart_is_ccw(topo, oriented, &samples, axis_origin, axis)?.unwrap_or(false)
     };
     let input_normal = if flip_traversal {
         -input_normal
@@ -3119,24 +3123,17 @@ fn revolve_impl(
         // A hole must run opposite the normalized outer loop, regardless of
         // its supplied winding. Its wall then uses the same traversal rule.
         let flip_traversal = if has_curve && wire_id != input_wire_id {
-            let (area, area_error) = meridian::vector_area(topo, &original_oriented)?;
             if is_full && !planar {
                 let points = profile_winding_samples(topo, &original_oriented)?;
                 // The outer loop was normalized to clockwise in the radial
                 // chart. A full turn has no cap normal, and a complete circle
                 // on a spline plane may have only one stored vertex.
-                !profile_chart_is_ccw(&points, area, axis_origin, axis).ok_or_else(|| {
-                    crate::OperationsError::Unsupported {
-                        operation: "revolve",
-                        reason: "unresolved meridian hole winding".into(),
-                    }
-                })?
+                !profile_chart_is_ccw(topo, &original_oriented, &points, axis_origin, axis)?
+                    .ok_or_else(|| meridian::refusal("unresolved meridian hole winding"))?
             } else {
-                let ccw = area.dot(input_normal);
-                if ccw.abs() <= area_error {
-                    return Err(meridian::refusal("a hole whose winding is unresolved"));
-                }
-                ccw > 0.0
+                meridian::signed_area(topo, &original_oriented, input_normal)?
+                    .turns_ccw()
+                    .ok_or_else(|| meridian::refusal("a hole whose winding is unresolved"))?
             }
         } else {
             flip_traversal
@@ -3173,6 +3170,11 @@ fn revolve_impl(
             if matches!(edge.curve(), EdgeCurve::Line)
                 || torus_meridian(edge, true, axis_origin, axis, axis_direction).is_some()
             {
+                input_oriented.push(oe);
+                pieces.push(None);
+                continue;
+            }
+            if let Some(oe) = meridian::evened(topo, oe)? {
                 input_oriented.push(oe);
                 pieces.push(None);
                 continue;
@@ -3312,8 +3314,9 @@ fn revolve_impl(
             Vec::with_capacity(num_boundaries);
         let mut on_axis = vec![false; n];
         for (i, oe) in input_oriented.iter().enumerate() {
+            let edge = topo.edge(oe.edge())?;
             on_axis[i] = collapse_axis
-                && matches!(topo.edge(oe.edge())?.curve(), EdgeCurve::Line)
+                && (matches!(edge.curve(), EdgeCurve::Line) || meridian::straight(edge)?)
                 && ring_verts[1..].iter().all(|ring| {
                     ring[i] == ring_verts[0][i] && ring[(i + 1) % n] == ring_verts[0][(i + 1) % n]
                 });

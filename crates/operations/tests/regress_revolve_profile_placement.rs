@@ -17,15 +17,20 @@
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
+use remus_math::context::{FallbackPolicy, OperationContext};
 use remus_math::curves::{Circle3D, Ellipse3D};
+use remus_math::mat::Mat4;
 use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::nurbs::surface::NurbsSurface;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::OperationsError;
+use remus_operations::boolean::{BooleanOp, boolean_with_context};
 use remus_operations::classify::{PointClassification, classify_point};
 use remus_operations::measure::{mass_properties, solid_volume};
+use remus_operations::primitives::make_cylinder;
 use remus_operations::revolve::revolve;
 use remus_operations::tessellate::tessellate_solid_grouped_with_tolerance;
+use remus_operations::transform::transform_solid;
 use remus_operations::validate::validate_solid;
 use remus_topology::Topology;
 use remus_topology::edge::{Edge, EdgeCurve};
@@ -995,4 +1000,336 @@ fn held_layout(
         expected.swap_remove(found);
     }
     assert!(expected.is_empty(), "{label}: {} missing", expected.len());
+}
+
+/// A face on a plane whose outline `corners` give in order, from the corner
+/// `first` on and run either way, its edges lines but for `drawn[i]` between
+/// corner `i` and the next.
+fn sided(
+    topo: &mut Topology,
+    on: &Plane,
+    corners: &[[f64; 2]],
+    drawn: &[Option<Drawn>],
+    (first, backwards): (usize, bool),
+) -> remus_topology::face::FaceId {
+    let vertices: Vec<_> = corners
+        .iter()
+        .map(|&q| topo.add_vertex(Vertex::new(on.at(q), 1e-7)))
+        .collect();
+    let n = corners.len();
+    let mut uses: Vec<_> = (0..n)
+        .map(|k| {
+            let i = (k + first) % n;
+            let (curve, trim) = drawn[i]
+                .as_ref()
+                .map_or((EdgeCurve::Line, None), |d| d.curve(on));
+            let mut edge = Edge::new(vertices[i], vertices[(i + 1) % n], curve);
+            edge.set_trim(trim);
+            OrientedEdge::new(topo.add_edge(edge), true)
+        })
+        .collect();
+    if backwards {
+        uses.reverse();
+        uses = uses
+            .iter()
+            .map(|u| OrientedEdge::new(u.edge(), !u.is_forward()))
+            .collect();
+    }
+    let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+    let normal = on.normal();
+    let d = normal.dot(on.o - Point3::new(0.0, 0.0, 0.0));
+    topo.add_face(Face::new(wire, vec![], FaceSurface::Plane { normal, d }))
+}
+
+/// `θ ∬ r dA` of a polygon in a plane holding the axis.
+fn pappus(corners: &[[f64; 2]], sweep: f64) -> f64 {
+    let n = corners.len();
+    let turned: f64 = (0..n)
+        .map(|i| {
+            let ([r, z], [s, w]) = (corners[i], corners[(i + 1) % n]);
+            r.mul_add(w, -(s * z)) * (r + s) / 6.0
+        })
+        .sum();
+    turned.abs() * sweep
+}
+
+/// The straight segment between two points, stored as a spline.
+fn segment(a: [f64; 2], b: [f64; 2], poles: &[f64], weights: &[f64]) -> Drawn {
+    let p = poles.len() - 1;
+    let mut knots = vec![0.0; p + 1];
+    knots.extend(vec![1.0; p + 1]);
+    let at = |t: &f64| {
+        [
+            (b[0] - a[0]).mul_add(*t, a[0]),
+            (b[1] - a[1]).mul_add(*t, a[1]),
+        ]
+    };
+    Drawn::Spline(
+        p,
+        knots,
+        poles.iter().map(at).collect(),
+        weights.to_vec(),
+        [0.0, 1.0],
+    )
+}
+
+/// A straight side stored as a spline whose weights crowd all of it against
+/// one end of its parameter. An area integrated along it missed what lies
+/// there, and turned the body inside out from some corners of its wire.
+#[test]
+fn a_weighted_straight_side_turns_the_same_way_from_every_corner() {
+    let corners = [[3.0, 2.0], [2.0, 0.0], [4.0, 0.0], [2.8, 0.5]];
+    let on = plane(0.0, 0.0);
+    // The wall between the first two corners faces the axis and up.
+    let q = PI / 4.0;
+    let on_wall = Point3::new(2.5 * q.cos(), 2.5 * q.sin(), 1.0);
+    let out = Vec3::new(-0.4_f64.sqrt(), -0.4_f64.sqrt(), 0.2_f64.sqrt());
+    for side in 0..4 {
+        for weights in [[1e-8, 1.0], [1.0, 1e-100]] {
+            let mut drawn = vec![None; 4];
+            drawn[side] = Some(segment(
+                corners[side],
+                corners[(side + 1) % 4],
+                &[0.0, 1.0],
+                &weights,
+            ));
+            for first in 0..4 {
+                for backwards in [false, true] {
+                    // The whole turn takes longest to measure.
+                    let sweeps: &[f64] = if weights[0] < 1.0 {
+                        &[FRAC_PI_2, TAU]
+                    } else {
+                        &[FRAC_PI_2]
+                    };
+                    for &sweep in sweeps {
+                        let label = format!(
+                            "side {side} weighted {weights:?} from {first}, \
+                             backwards {backwards}, turned {sweep}"
+                        );
+                        let mut topo = Topology::new();
+                        let start = (first, backwards);
+                        let face = sided(&mut topo, &on, &corners, &drawn, start);
+                        let (origin, along) = about_z();
+                        let body = revolve(&mut topo, face, origin, along, sweep).unwrap();
+                        let report = validate_solid(&topo, body).unwrap();
+                        assert!(report.is_valid(), "{label}: {:?}", report.issues);
+                        let mass = mass_properties(&topo, body).unwrap().mass;
+                        let volume = pappus(&corners, sweep);
+                        assert!((mass / volume - 1.0).abs() < 1e-9, "{label}: {mass}");
+                        if side == 0 {
+                            continue;
+                        }
+                        let walls = solid_faces(&topo, body).unwrap().into_iter().filter(|&f| {
+                            let face = topo.face(f).unwrap();
+                            let FaceSurface::Cone(cone) = face.surface() else {
+                                return false;
+                            };
+                            let (u, v) = cone.project_point(on_wall);
+                            if (cone.evaluate(u, v) - on_wall).length() > 1e-9 {
+                                return false;
+                            }
+                            let normal = cone.normal(u, v);
+                            let faced = if face.is_reversed() { -normal } else { normal };
+                            assert!((faced - out).length() < 1e-9, "{label}: {faced:?}");
+                            true
+                        });
+                        assert!(walls.count() > 0, "{label}");
+                    }
+                }
+            }
+        }
+    }
+    assert!((pappus(&corners, FRAC_PI_2) - 4.550_073_36).abs() < 1e-8);
+}
+
+/// Every face of a body: its carrier, and its corners' number and mean.
+fn faces_met(topo: &Topology, body: SolidId) -> Vec<(&'static str, usize, Vec3)> {
+    let zero = Point3::new(0.0, 0.0, 0.0);
+    solid_faces(topo, body)
+        .unwrap()
+        .into_iter()
+        .map(|f| {
+            let face = topo.face(f).unwrap();
+            let uses = topo.wire(face.outer_wire()).unwrap().edges();
+            let sum = uses.iter().fold(Vec3::new(0.0, 0.0, 0.0), |sum, u| {
+                let corner = u.oriented_start(topo.edge(u.edge()).unwrap());
+                sum + (topo.vertex(corner).unwrap().point() - zero)
+            });
+            #[allow(clippy::cast_precision_loss)]
+            let mean = sum * (1.0 / uses.len() as f64);
+            (face.surface().type_tag(), uses.len(), mean)
+        })
+        .collect()
+}
+
+/// A spline that runs a straight segment sweeps its wall with the corners the
+/// line has, so a saved reference to a face beside it still finds it. One that
+/// ended on the axis closed there in a single corner instead.
+#[test]
+fn a_straight_spline_keeps_a_lines_corners() {
+    let outlines: [&[[f64; 2]]; 4] = [
+        &[[4.0, 0.0], [0.0, 6.0], [0.0, 0.0]],
+        &[[0.0, 0.0], [6.0, 8.0], [0.0, 8.0]],
+        &[[5.0, 0.0], [5.0, 6.0], [3.0, 6.0], [0.0, 3.0], [0.0, 0.0]],
+        &[[2.0, 0.0], [4.0, 0.0], [3.0, 2.0]],
+    ];
+    let stored: [(&[f64], &[f64]); 4] = [
+        (&[0.0, 1.0], &[1.0, 1.0]),
+        (&[0.0, 1.0], &[1e-8, 1.0]),
+        (&[0.0, 0.75, 1.0], &[1.0, 1.0, 1.0]),
+        (&[0.0, 0.2, 0.9, 1.0], &[1.0, 3.0, 0.5, 1.0]),
+    ];
+    let leaning = Plane {
+        o: Point3::new(5.0, -3.0, 7.0),
+        x: Vec3::new(2.0, 1.0, -2.0).normalize().unwrap(),
+        z: Vec3::new(1.0, 2.0, 2.0).normalize().unwrap(),
+    };
+    for corners in outlines {
+        let n = corners.len();
+        for side in 0..n {
+            for (poles, weights) in stored {
+                for (on, sweep) in [(plane(0.0, 0.0), FRAC_PI_2), (leaning, 4.5)] {
+                    let label = format!(
+                        "{corners:?}, side {side} by {poles:?} {weights:?}, turned {sweep}"
+                    );
+                    let mut drawn = vec![None; n];
+                    let next = corners[(side + 1) % n];
+                    drawn[side] = Some(segment(corners[side], next, poles, weights));
+                    let mut topo = Topology::new();
+                    let mut turn = |drawn: &[Option<Drawn>]| {
+                        let face = sided(&mut topo, &on, corners, drawn, (0, false));
+                        revolve(&mut topo, face, on.o, on.z, sweep)
+                            .unwrap_or_else(|e| panic!("{label}: {e}"))
+                    };
+                    let (line, body) = (turn(&vec![None; n]), turn(&drawn));
+                    let report = validate_solid(&topo, body).unwrap();
+                    assert!(report.is_valid(), "{label}: {:?}", report.issues);
+                    let mass = mass_properties(&topo, body).unwrap().mass;
+                    let volume = pappus(corners, sweep);
+                    assert!((mass / volume - 1.0).abs() < 1e-9, "{label}: {mass}");
+                    let count = |s| {
+                        (
+                            solid_vertices(&topo, s).unwrap().len(),
+                            solid_edges(&topo, s).unwrap().len(),
+                        )
+                    };
+                    assert_eq!(count(body), count(line), "{label}");
+                    // Its own wall has the ruled carrier `main` gave it.
+                    let (mut kept, faces) = (faces_met(&topo, line), faces_met(&topo, body));
+                    assert_eq!(kept.len(), faces.len(), "{label}");
+                    for (tag, sides, mean) in faces {
+                        let met = kept.iter().position(|(other, m, at)| {
+                            *m == sides
+                                && (*at - mean).length() < 1e-9
+                                && (*other == tag || tag == "nurbs")
+                        });
+                        let met = met.unwrap_or_else(|| panic!("{label}: {tag} at {mean:?}"));
+                        kept.swap_remove(met);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut topo = Topology::new();
+    let cone = outlines[0];
+    let side = segment(cone[0], cone[1], &[0.0, 1.0], &[1.0, 1.0]);
+    let drawn = [Some(side), None, None];
+    let face = sided(&mut topo, &plane(0.0, 0.0), cone, &drawn, (0, false));
+    let (origin, along) = about_z();
+    let body = revolve(&mut topo, face, origin, along, FRAC_PI_2).unwrap();
+    assert_eq!(solid_vertices(&topo, body).unwrap().len(), 6);
+    assert_eq!(solid_edges(&topo, body).unwrap().len(), 9);
+    let faces = faces_met(&topo, body);
+    assert_eq!(faces.len(), 5);
+    let wall = Vec3::new(1.0, 1.0, 3.0);
+    assert!(
+        faces
+            .iter()
+            .any(|(_, n, at)| *n == 4 && (*at - wall).length() < 1e-12)
+    );
+}
+
+/// A profile a few millionths thin keeps its side wherever it lies: the
+/// rounding of coordinates that do not vary over it says nothing about which
+/// way it winds.
+#[test]
+fn a_thin_profile_keeps_its_side_wherever_it_lies() {
+    let h = 3e-6;
+    let corners = [[2.0, 0.0], [12.0, 0.0], [12.0, h], [2.0, h]];
+    // The top bows up to `3h/2`, evenly about `r = 7`.
+    let top = Drawn::Spline(
+        2,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        vec![[12.0, h], [7.0, 2.0 * h], [2.0, h]],
+        vec![1.0; 3],
+        [0.0, 1.0],
+    );
+    let volume = FRAC_PI_2 * 7.0 * 10.0 * (4.0 / 3.0 * h);
+    assert!((volume - 4.398_230e-4).abs() < 1e-10);
+    let drawn = [None, None, Some(top), None];
+    let upright = plane(0.0, 0.0);
+    let tipped = Plane {
+        o: upright.o,
+        x: Vec3::new(0.6, 0.8, 0.0),
+        z: upright.z,
+    };
+    for on in [upright, tipped] {
+        for (x, y, z) in [
+            (0.0, 0.0, 0.0),
+            (0.0, 1e4, 0.0),
+            (0.0, 1e8, 0.0),
+            (0.0, -1e8, 0.0),
+            (1e8, 0.0, 0.0),
+            (1e6, 1e6, 0.0),
+            (-1e8, 1e8, 0.0),
+            (3e5, -2e5, 1e3),
+        ] {
+            let on = Plane {
+                o: Point3::new(x, y, z),
+                ..on
+            };
+            for backwards in [false, true] {
+                for first in 0..4 {
+                    let label = format!("{:?} along {:?}, from {first}", on.o, on.x);
+                    let mut topo = Topology::new();
+                    let face = sided(&mut topo, &on, &corners, &drawn, (first, backwards));
+                    let body = revolve(&mut topo, face, on.o, on.z, FRAC_PI_2)
+                        .unwrap_or_else(|e| panic!("{label}: {e}"));
+                    let report = validate_solid(&topo, body).unwrap();
+                    assert!(report.is_valid(), "{label}: {:?}", report.issues);
+                    let mass = mass_properties(&topo, body).unwrap().mass;
+                    assert!((mass / volume - 1.0).abs() < 1e-3, "{label}: {mass}");
+                }
+            }
+        }
+    }
+}
+
+/// A quarter of a cone, square corners on its axis, drilled blind into its
+/// round side: the cut is refused, on `main` too, with one edge left free.
+#[test]
+#[ignore = "ready repro: the exact cut leaves one free edge on the quarter cone's axis corners"]
+fn a_quarter_cone_takes_a_blind_hole() {
+    let mut topo = Topology::new();
+    let on = plane(0.0, 0.0);
+    let cone = [[6.0, 0.0], [0.0, 8.0], [0.0, 0.0]];
+    let face = sided(&mut topo, &on, &cone, &[None, None, None], (0, false));
+    let (origin, along) = about_z();
+    let blank = revolve(&mut topo, face, origin, along, FRAC_PI_2).unwrap();
+    let drill = make_cylinder(&mut topo, 0.6, 6.0).unwrap();
+    // The drill's own axis laid along the bisector, from `r = 2.5` out.
+    let half = FRAC_PI_2 / 2.0;
+    let laid = Mat4::translation(2.5 * half.cos(), 2.5 * half.sin(), 2.4)
+        * Mat4::rotation_z(half)
+        * Mat4::rotation_y(FRAC_PI_2);
+    transform_solid(&mut topo, drill, &laid).unwrap();
+    let mut context = OperationContext::new();
+    context.fallback = FallbackPolicy::ExactOnly;
+    let bored = boolean_with_context(&mut topo, BooleanOp::Cut, blank, drill, &context)
+        .unwrap()
+        .solid;
+    assert!(validate_solid(&topo, bored).unwrap().is_valid());
+    let mass = mass_properties(&topo, bored).unwrap().mass;
+    assert!((mass - 73.487_741_221_374).abs() < 1e-7, "{mass}");
 }

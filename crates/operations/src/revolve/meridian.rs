@@ -11,7 +11,6 @@ use std::f64::consts::{FRAC_PI_2, PI};
 
 use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::nurbs::surface::NurbsSurface;
-use remus_math::quadrature::gauss_legendre_points;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
@@ -26,8 +25,8 @@ use crate::OperationsError;
 /// Halvings after which a meridian not proven clear of the axis is refused.
 const CLEARANCE_DEPTH: u32 = 24;
 
-/// How often an arc is halved to integrate the area it sweeps.
-const AREA_DEPTH: u32 = 12;
+/// Cuts of a loop's splines after which the sign of its area is unresolved.
+const AREA_CUTS: usize = 8192;
 
 /// Middle weight, the cosine of half its angle, past which an arc is too
 /// shallow for its poles to give its circle's plane and centre back.
@@ -377,71 +376,339 @@ fn smooth_pieces(curve: &NurbsCurve, a: f64, b: f64) -> Result<Vec<NurbsCurve>, 
     Ok(pieces)
 }
 
-/// The vector area of a loop of edges as they run, half the sum of `(p − o) ×
-/// dp` round it, and a bound on its error: exact for lines, and integrated
-/// along the curves themselves for the rest. The side a profile's material is
-/// on is read from it, as the polygon of a curved loop's corners, or of any
-/// few points along it, can run the other way.
-pub(super) fn vector_area(
-    topo: &Topology,
-    uses: &[OrientedEdge],
-) -> Result<(Vec3, f64), OperationsError> {
-    let mut area = Vec3::new(0.0, 0.0, 0.0);
-    let (mut error, mut reach) = (0.0, 0.0_f64);
-    let Some(first) = uses.first() else {
-        return Ok((area, error));
-    };
-    let about = topo.vertex(topo.edge(first.edge())?.start())?.point();
-    for use_ in uses {
-        let edge = topo.edge(use_.edge())?;
-        let start = topo.vertex(edge.start())?.point();
-        let end = topo.vertex(edge.end())?.point();
-        let mut along = Vec3::new(0.0, 0.0, 0.0);
-        reach = reach.max((start - about).length());
-        if matches!(edge.curve(), EdgeCurve::Line) {
-            along = (start - about).cross(end - about) * 0.5;
-        } else {
-            let range = crate::authoritative_edge_domain(edge, "revolve meridian")?;
-            for (_, _, form) in forms(edge.curve(), range, 1)? {
-                let mut open: Vec<_> = beziers(&form)?.into_iter().map(|c| (c, 0)).collect();
-                while let Some((piece, depth)) = open.pop() {
-                    for p in piece.control_points() {
-                        reach = reach.max((*p - about).length());
-                    }
-                    let two = halves(&piece)?;
-                    let whole = swept_area(&piece, about);
-                    let split = swept_area(&two[0], about) + swept_area(&two[1], about);
-                    let off = (whole - split).length();
-                    if off <= 1e-13 * reach * reach || depth == AREA_DEPTH {
-                        along += split;
-                        error += off;
-                    } else {
-                        open.extend(two.map(|half| (half, depth + 1)));
-                    }
-                }
-            }
-        }
-        area = if use_.is_forward() {
-            area + along
-        } else {
-            area - along
-        };
-    }
-    // The coordinates round by where the loop lies, the products by its size.
-    let placed = (about - Point3::new(0.0, 0.0, 0.0)).length() + reach;
-    let rounding = (1e-14 * reach).mul_add(reach, 8.0 * f64::EPSILON * placed * reach);
-    Ok((area, error + rounding))
+/// Whether `edge` is a spline that runs one straight segment between its ends:
+/// every pole of the stretch it takes lies on the chord, within the rounding
+/// of their coordinates. Its weights and parameter only say how fast it runs
+/// there, so it sweeps what the line between its corners does.
+pub(super) fn straight(edge: &Edge) -> Result<bool, OperationsError> {
+    Ok(straight_run(edge)?.is_some())
 }
 
-/// Half the integral of `(p − about) × dp` along a Bézier piece over `[0, 1]`.
-fn swept_area(piece: &NurbsCurve, about: Point3) -> Vec3 {
-    gauss_legendre_points(8)
-        .iter()
-        .fold(Vec3::new(0.0, 0.0, 0.0), |sum, point| {
-            let t = 0.5_f64.mul_add(point.x, 0.5);
-            let step = piece.derivatives(t, 1)[1];
-            sum + (piece.evaluate(t) - about).cross(step) * (0.25 * point.w)
-        })
+/// The stretch of a [`straight`] spline its edge takes.
+fn straight_run(edge: &Edge) -> Result<Option<NurbsCurve>, OperationsError> {
+    let EdgeCurve::NurbsCurve(curve) = edge.curve() else {
+        return Ok(None);
+    };
+    curve.validate()?;
+    let (a, b) = crate::authoritative_edge_domain(edge, "revolve meridian")?;
+    let run = part(curve, a.min(b), a.max(b))?;
+    let points = run.control_points();
+    let lin = Tolerance::new().linear;
+    let first = points[0];
+    let chord = points[points.len() - 1] - first;
+    let length = chord.length();
+    if length <= lin {
+        return Ok(None);
+    }
+    let along = chord * (1.0 / length);
+    let rounding = (16.0 * f64::EPSILON * (super::largest_coordinate(points) + length)).min(lin);
+    let on_chord = points.iter().all(|&p| {
+        let off = p - first;
+        let at = off.dot(along);
+        (-rounding..=length + rounding).contains(&at) && (off - along * at).length() <= rounding
+    });
+    Ok(on_chord.then_some(run))
+}
+
+/// The use of a [`straight`] spline's edge that its ruled wall meets, or
+/// `None` for any other edge: the edge itself where it runs its segment
+/// evenly, as the wall's own side does, and otherwise a new one between the
+/// same corners that does.
+pub(super) fn evened(
+    topo: &mut Topology,
+    use_: OrientedEdge,
+) -> Result<Option<OrientedEdge>, OperationsError> {
+    let edge = topo.edge(use_.edge())?;
+    let Some(run) = straight_run(edge)? else {
+        return Ok(None);
+    };
+    let weights = run.weights();
+    if weights.len() == 2 && weights.iter().all(|w| w.to_bits() == weights[0].to_bits()) {
+        return Ok(Some(use_));
+    }
+    let ends = [edge.start(), edge.end()];
+    let curve = NurbsCurve::new(
+        1,
+        vec![0.0, 0.0, 1.0, 1.0],
+        vec![topo.vertex(ends[0])?.point(), topo.vertex(ends[1])?.point()],
+        vec![1.0; 2],
+    )?;
+    let curve = EdgeCurve::NurbsCurve(curve);
+    let mut even = Edge::with_tolerance(ends[0], ends[1], curve, edge.tolerance());
+    even.set_trim(Some((0.0, 1.0)));
+    Ok(Some(OrientedEdge::new(
+        topo.add_edge(even),
+        use_.is_forward(),
+    )))
+}
+
+/// The signed area of a closed loop of edges, and how far from it the value
+/// given can be.
+#[derive(Clone, Copy)]
+pub(super) struct SignedArea {
+    pub(super) value: f64,
+    error: f64,
+}
+
+impl SignedArea {
+    /// Whether the loop turns counterclockwise, or `None` where the data do
+    /// not say.
+    pub(super) fn turns_ccw(self) -> Option<bool> {
+        (self.value.abs() > self.error).then_some(self.value > 0.0)
+    }
+}
+
+/// A Bézier stretch of a spline in the plane of its loop, and how far the area
+/// between it and its chord can be from none.
+struct Stretch {
+    curve: NurbsCurve,
+    /// Where the edge it is a stretch of begins, and which way that runs.
+    from: Point3,
+    sign: f64,
+    slack: f64,
+    /// Length of its control polygon, which its own is no longer than.
+    length: f64,
+}
+
+impl Stretch {
+    fn new(curve: NurbsCurve, from: Point3, sign: f64) -> Self {
+        let points = curve.control_points();
+        let (first, last) = (points[0], points[points.len() - 1]);
+        // A closed one is measured from a line through its end instead.
+        let far = points.iter().fold(last - first, |far, &p| {
+            let to = p - first;
+            if last == first && to.length() > far.length() {
+                to
+            } else {
+                far
+            }
+        });
+        // Weights are positive: the curve lies in the hull of its poles, and
+        // crosses a line no more often than their polygon does. So it is no
+        // higher over the chord than they are, and runs no longer along it.
+        let (mut high, mut run) = (0.0_f64, 0.0);
+        if let Ok(along) = far.normalize() {
+            for p in points {
+                high = high.max(cross(along, *p - first).abs());
+            }
+            for w in points.windows(2) {
+                run += along.dot(w[1] - w[0]).abs();
+            }
+        }
+        let length = points.windows(2).map(|w| (w[1] - w[0]).length()).sum();
+        Self {
+            slack: high * run,
+            curve,
+            from,
+            sign,
+            length,
+        }
+    }
+
+    /// Twice the area its chord sweeps about the start of its edge.
+    fn chord(&self) -> f64 {
+        let points = self.curve.control_points();
+        self.sign * cross(points[0] - self.from, points[points.len() - 1] - self.from)
+    }
+}
+
+/// The third component of `a × b`, of two vectors in the plane of a loop.
+fn cross(a: Vec3, b: Vec3) -> f64 {
+    a.x().mul_add(b.y(), -(a.y() * b.x()))
+}
+
+/// `x − sin x`, or `sinh x − x`, without cancellation.
+fn past_sine(x: f64, hyperbolic: bool) -> f64 {
+    if x.abs() >= 1.0 {
+        return if hyperbolic {
+            x.sinh() - x
+        } else {
+            x - x.sin()
+        };
+    }
+    let square = if hyperbolic { x * x } else { -x * x };
+    let mut term = x * x * x / 6.0;
+    let mut sum = 0.0;
+    for k in 2..12 {
+        sum += term;
+        let n = 2.0 * f64::from(k);
+        term *= square / (n * (n + 1.0));
+    }
+    sum
+}
+
+/// The area of a loop of edges as they run, seen against `normal`, decided
+/// from what is stored.
+///
+/// The loop is laid in its plane from one of its own corners, so where it lies
+/// changes nothing but the coordinates it is stored with, and how far a
+/// corner is off the plane does not count. Its area is that of the polygon of
+/// its corners, and between each curve and its chord. A conic's is a closed
+/// form. A spline's lies between bounds its poles give, and the spline is cut,
+/// where they are widest, until they leave the sign of the whole in no doubt.
+/// What is left is rounding, which is bounded too, so an unresolved sign is
+/// that of an area lost in it.
+pub(super) fn signed_area(
+    topo: &Topology,
+    uses: &[OrientedEdge],
+    normal: Vec3,
+) -> Result<SignedArea, OperationsError> {
+    let normal = normal.normalize()?;
+    let least = [
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    ]
+    .into_iter()
+    .fold(None, |best: Option<Vec3>, e| match best {
+        Some(b) if b.dot(normal).abs() <= e.dot(normal).abs() => Some(b),
+        _ => Some(e),
+    })
+    .unwrap_or(normal);
+    let u = normal.cross(least).normalize()?;
+    let v = normal.cross(u);
+    let Some(first) = uses.first() else {
+        return Ok(SignedArea {
+            value: 0.0,
+            error: 0.0,
+        });
+    };
+    let about = topo.vertex(topo.edge(first.edge())?.start())?.point();
+    let laid = |p: Point3| {
+        let to = p - about;
+        Point3::new(to.dot(u), to.dot(v), 0.0)
+    };
+
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    // Twice the area, and what of it is in doubt.
+    let (mut twice, mut doubt) = (0.0, 0.0);
+    let (mut reach, mut length, mut steps) = (0.0_f64, 0.0, 0.0);
+    let mut open = Vec::new();
+    for use_ in uses {
+        let edge = topo.edge(use_.edge())?;
+        let start = laid(topo.vertex(edge.start())?.point());
+        let end = laid(topo.vertex(edge.end())?.point());
+        let sign = if use_.is_forward() { 1.0 } else { -1.0 };
+        twice += sign * cross(start - origin, end - origin);
+        reach = reach.max((start - origin).length());
+        length += (end - start).length();
+        steps += 1.0;
+        let (x, y, scale, hyperbolic) = match edge.curve() {
+            EdgeCurve::Line => continue,
+            EdgeCurve::Circle(c) => (c.u_axis(), c.v_axis(), c.radius() * c.radius(), false),
+            EdgeCurve::Ellipse(e) => {
+                let scale = e.semi_major() * e.semi_minor();
+                (e.u_axis(), e.v_axis(), scale, false)
+            }
+            EdgeCurve::Hyperbola(h) => {
+                let scale = -h.semi_major() * h.semi_minor();
+                (h.u_axis(), h.v_axis(), scale, true)
+            }
+            EdgeCurve::Parabola(p) => {
+                let (a, b) = crate::authoritative_edge_domain(edge, "revolve meridian")?;
+                let handed = sign * p.axis_dir().cross(p.u_axis()).dot(normal);
+                let (run, scale) = (b - a, handed / (12.0 * p.focal_length()));
+                twice -= scale * run * run * run;
+                let shift = (a.abs() + b.abs()).max(run.abs());
+                doubt += 16.0 * f64::EPSILON * scale.abs() * run * run * shift;
+                continue;
+            }
+            EdgeCurve::NurbsCurve(curve) => {
+                curve.validate()?;
+                let (a, b) = crate::authoritative_edge_domain(edge, "revolve meridian")?;
+                let sign = if a < b { sign } else { -sign };
+                let (a, b) = (a.min(b), a.max(b));
+                let poles = curve.control_points().iter().map(|&p| laid(p)).collect();
+                let curve = NurbsCurve::new(
+                    curve.degree(),
+                    curve.knots().to_vec(),
+                    poles,
+                    curve.weights().to_vec(),
+                )?;
+                let mut breaks = vec![a];
+                breaks.extend(curve.knots().iter().filter(|&&k| a < k && k < b));
+                breaks.push(b);
+                breaks.dedup();
+                let mut from = None;
+                for w in breaks.windows(2) {
+                    let piece = part(&curve, w[0], w[1])?;
+                    let from = *from.get_or_insert_with(|| piece.control_points()[0]);
+                    open.push(Stretch::new(piece, from, sign));
+                }
+                continue;
+            }
+        };
+        let (a, b) = crate::authoritative_edge_domain(edge, "revolve meridian")?;
+        let (run, scale) = (b - a, sign * scale * x.cross(y).dot(normal));
+        let bulge = past_sine(run, hyperbolic);
+        twice += scale * bulge;
+        // The sine's own rounding, where it is not summed, and the trim's.
+        let sine = if run.abs() < 1.0 { 0.0 } else { run.abs() };
+        let speed = if hyperbolic {
+            run * run / 2.0 * run.cosh()
+        } else {
+            (run * run / 2.0).min(2.0)
+        };
+        doubt += 16.0
+            * f64::EPSILON
+            * scale.abs()
+            * speed.mul_add(a.abs() + b.abs(), bulge.abs() + sine);
+    }
+
+    let mut cuts = 0;
+    loop {
+        let (mut sum, mut slack, mut far, mut run) = (twice, 0.0, reach, length);
+        for stretch in &open {
+            sum += stretch.chord();
+            slack += 2.0 * stretch.slack;
+            run += stretch.length;
+            for p in stretch.curve.control_points() {
+                far = far.max((*p - origin).length());
+            }
+        }
+        // Every point rounds by its distance from the first corner a few times
+        // for each term and each cut.
+        #[allow(clippy::cast_precision_loss)]
+        let terms = steps + (open.len() + cuts) as f64;
+        let rounding = 32.0f64.mul_add(f64::EPSILON * terms * far * run, doubt);
+        let read = SignedArea {
+            value: sum / 2.0,
+            error: f64::midpoint(slack, rounding),
+        };
+        if read.turns_ccw().is_some() || slack <= rounding || cuts >= AREA_CUTS {
+            return Ok(read);
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let widest = slack / (4.0 * open.len() as f64);
+        let mut next = Vec::with_capacity(open.len() + 1);
+        for stretch in open {
+            if stretch.slack < widest {
+                next.push(stretch);
+                continue;
+            }
+            cuts += 1;
+            for half in halves(&stretch.curve)? {
+                next.push(Stretch::new(half, stretch.from, stretch.sign));
+            }
+        }
+        open = next;
+    }
+}
+
+/// The normal of the plane a boundary lies in, one way or the other, read from
+/// the widest of its corners and points along it; `None` for one on a line.
+pub(super) fn plane_normal(points: &[Point3]) -> Option<Vec3> {
+    let first = *points.first()?;
+    let widest = |of: &dyn Fn(Point3) -> Vec3| {
+        points
+            .iter()
+            .map(|&p| of(p))
+            .fold(Vec3::new(0.0, 0.0, 0.0), |far, to| {
+                if to.length() > far.length() { to } else { far }
+            })
+    };
+    let along = widest(&|p| p - first).normalize().ok()?;
+    widest(&|p| along.cross(p - first)).normalize().ok()
 }
 
 /// Which side of the line its points turn square to the plane at, seen along
@@ -716,3 +983,6 @@ pub(super) fn on_centre_side(
     let past = (farthest - a.min(b)).rem_euclid(2.0 * PI);
     reach(a) > lin && reach(b) > lin && past > (b - a).abs()
 }
+
+#[cfg(test)]
+mod area_tests;
