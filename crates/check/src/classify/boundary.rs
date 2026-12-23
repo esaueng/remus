@@ -949,6 +949,8 @@ pub struct FaceCache {
     /// Re-centred stereographic trim of a sphere face whose trim holds a pole
     /// of the sphere's chart or winds its axis.
     sphere_stereo_trim: OnceLock<sphere_stereo::StereoReading>,
+    /// The chart that reads a lone point's trim on a sphere face.
+    sphere_lone_chart: OnceLock<SphereChart>,
 }
 
 type UvLoop = Vec<(f64, f64)>;
@@ -2942,7 +2944,8 @@ pub fn count_face_ray_crossings_cached(
 /// sphere, and only what no chart reads by the chorded 3D polygon.
 ///
 /// Beside a chord of its chart a ray abstains from the vote. A `lone` point
-/// has no other ray to ask, and keeps the polygon there.
+/// has no other ray to ask, and keeps the polygon there and wherever no chart
+/// is known to read the face on its right side ([`SphereChart`]).
 fn count_sphere_hits(
     topo: &Topology,
     face_id: FaceId,
@@ -2963,20 +2966,105 @@ fn count_sphere_hits(
     } else if let Some(count) = count_sphere_arc_trim_crossings(topo, face_id, cache, points, sph)?
     {
         Ok(count)
-    } else if let Some(count) =
-        count_sphere_chart_crossings(topo, face_id, trim, cache, points, sph)?
-    {
-        Ok(count)
     } else {
-        match count_sphere_stereo_crossings(topo, face_id, cache, points, sph) {
-            Ok(Some(count)) => return Ok(count),
-            Err(CheckError::ClassificationFailed(_)) if lone => {}
-            other => {
-                other?;
+        let charted = if lone {
+            match lone_sphere_chart(topo, face_id, trim, cache, sph)? {
+                SphereChart::Longitudes => {
+                    count_sphere_chart_crossings(topo, face_id, trim, cache, points, sph)?
+                }
+                SphereChart::Stereographic => {
+                    match count_sphere_stereo_crossings(topo, face_id, cache, points, sph) {
+                        Err(CheckError::ClassificationFailed(_)) => None,
+                        other => other?,
+                    }
+                }
+                SphereChart::Unknown => None,
             }
+        } else if let Some(count) =
+            count_sphere_chart_crossings(topo, face_id, trim, cache, points, sph)?
+        {
+            Some(count)
+        } else {
+            count_sphere_stereo_crossings(topo, face_id, cache, points, sph)?
+        };
+        match charted {
+            Some(count) => Ok(count),
+            None => count_3d_polygon_crossings_with_trim(topo, face_id, trim, points),
         }
-        count_3d_polygon_crossings_with_trim(topo, face_id, trim, points)
     }
+}
+
+/// The chart that reads a sphere face's trim on the side the face lies.
+#[derive(Debug, Clone, Copy)]
+enum SphereChart {
+    /// Longitude and latitude, where the face is what its outer loop holds
+    /// there.
+    Longitudes,
+    /// A stereographic chart, which reads any face that lies left of its
+    /// loops.
+    Stereographic,
+    /// Neither is known to.
+    Unknown,
+}
+
+/// Which chart reads `face_id` for a lone point.
+///
+/// A loop clear of both poles is a simple polygon in longitude and latitude,
+/// but the face may be what lies outside it, poles and all: a ball with a cap
+/// cut off its side. The way round of the loop there and the side the shell
+/// winds tell which.
+fn lone_sphere_chart(
+    topo: &Topology,
+    face_id: FaceId,
+    trim: Option<&FaceTrimData>,
+    cache: Option<&FaceCache>,
+    sphere: &remus_math::surfaces::SphericalSurface,
+) -> Result<SphereChart, CheckError> {
+    if let Some(chart) = cache.and_then(|cache| cache.sphere_lone_chart.get()) {
+        return Ok(*chart);
+    }
+    let owned;
+    let trim = if let Some(trim) = trim {
+        trim
+    } else {
+        owned = FaceTrimData::build(topo, face_id)?;
+        &owned
+    };
+    let chart = match sphere_arcs::shell_winds_left(topo, face_id)? {
+        Some(left)
+            if sphere_trim_reads_in_chart(trim, sphere)
+                && loop_turns_left_in_chart(&trim.outer, sphere) == Some(left) =>
+        {
+            SphereChart::Longitudes
+        }
+        Some(true) => SphereChart::Stereographic,
+        Some(false) | None => SphereChart::Unknown,
+    };
+    Ok(cache.map_or(chart, |cache| {
+        *cache.sphere_lone_chart.get_or_init(|| chart)
+    }))
+}
+
+/// Whether a loop the longitude and latitude chart reads as a simple polygon
+/// runs round it to the left; `None` where it holds next to no area there.
+fn loop_turns_left_in_chart(
+    polygon: &[Point3],
+    sphere: &remus_math::surfaces::SphericalSurface,
+) -> Option<bool> {
+    use std::f64::consts::{PI, TAU};
+    let (from_u, from_v) = sphere.project_point(*polygon.first()?);
+    let (mut u, mut v) = (0.0, 0.0);
+    let (mut twice, mut size) = (0.0_f64, 0.0_f64);
+    for point in &polygon[1..] {
+        let (to_u, to_v) = sphere.project_point(*point);
+        let next_u = u + (to_u - from_u - u + PI).rem_euclid(TAU) - PI;
+        let next_v = to_v - from_v;
+        let part = u * next_v - next_u * v;
+        twice += part;
+        size += part.abs();
+        (u, v) = (next_u, next_v);
+    }
+    (twice.abs() > 1e-9 * size).then_some(twice > 0.0)
 }
 
 fn count_cylinder_hits(

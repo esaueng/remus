@@ -11,6 +11,11 @@
 //! it lies in no other ball, and of what they share where it lies in every
 //! other. From outside, the nearest point of the union is that of the nearest
 //! ball.
+//!
+//! No rule of the format says which way round the loops of a shell run. The
+//! same solids with every loop turned round are held to the same answers, and
+//! so is a ball with a cap cut off its side along a spline, whose loop is clear
+//! of the poles the face holds.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -19,6 +24,9 @@ use std::f64::consts::TAU;
 use remus_check::classify::{
     ClassifyOptions, PointClassification, PreparedFaceTrim, classify_point, surface_point_in_face,
 };
+use remus_geometry::convert::curve_to_nurbs::circle_to_nurbs;
+use remus_io::step::reader::read_step;
+use remus_io::step::write_step;
 use remus_math::compact_sort::CompactSort;
 use remus_math::curves::Circle3D;
 use remus_math::mat::Mat4;
@@ -108,9 +116,35 @@ fn corners(balls: [Ball; 3]) -> Option<[Point3; 2]> {
     height.is_finite().then(|| [foot + up, foot - up])
 }
 
+/// Which side of their loops the faces of a shell lie on.
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Left,
+    Right,
+}
+
+impl Side {
+    /// A loop that runs with its face on the left, for this side.
+    fn wind(self, mut uses: Vec<OrientedEdge>) -> Wire {
+        if self == Self::Right {
+            uses.reverse();
+            for oriented in &mut uses {
+                *oriented = OrientedEdge::new(oriented.edge(), !oriented.is_forward());
+            }
+        }
+        Wire::new(uses, true).unwrap()
+    }
+}
+
 /// The boundary of the balls' union, or of what they share: one face for each
-/// ball, on the left of its loops, whichever way the shell faces.
-fn shell_of(topo: &mut Topology, balls: &[Ball], kind: Kind, reversed: bool) -> ShellId {
+/// ball, whichever way the shell faces.
+fn shell_of(
+    topo: &mut Topology,
+    balls: &[Ball],
+    kind: Kind,
+    side: Side,
+    reversed: bool,
+) -> ShellId {
     let count = balls.len();
     let mut met: Vec<([usize; 3], Point3, VertexId)> = Vec::new();
     for i in 0..count {
@@ -181,7 +215,7 @@ fn shell_of(topo: &mut Topology, balls: &[Ball], kind: Kind, reversed: bool) -> 
                 wire.push(OrientedEdge::new(edge, forward));
                 at = to;
             }
-            wires.push(topo.add_wire(Wire::new(wire, true).unwrap()));
+            wires.push(topo.add_wire(side.wind(wire)));
         }
         if wires.is_empty() {
             continue;
@@ -195,7 +229,11 @@ fn shell_of(topo: &mut Topology, balls: &[Ball], kind: Kind, reversed: bool) -> 
 }
 
 fn solid_of(topo: &mut Topology, balls: &[Ball], kind: Kind) -> SolidId {
-    let shell = shell_of(topo, balls, kind, false);
+    wound_solid_of(topo, balls, kind, Side::Left)
+}
+
+fn wound_solid_of(topo: &mut Topology, balls: &[Ball], kind: Kind, side: Side) -> SolidId {
+    let shell = shell_of(topo, balls, kind, side, false);
     let solid = topo.add_solid(Solid::new(shell, Vec::new()));
     let report = validate_solid(topo, solid).unwrap();
     assert!(report.is_valid(), "{:?}", report.issues);
@@ -267,7 +305,7 @@ fn what_balls_share_is_bounded_where_every_other_covers() {
 #[test]
 fn a_void_and_a_mirror_image_read_alike() {
     let mut topo = Topology::new();
-    let void = shell_of(&mut topo, &JOINED, Kind::Union, true);
+    let void = shell_of(&mut topo, &JOINED, Kind::Union, Side::Left, true);
     let block = make_box(&mut topo, 20.0, 20.0, 20.0).unwrap();
     transform_solid(&mut topo, block, &Mat4::translation(-10.0, -10.0, -10.0)).unwrap();
     let walls = topo.solid(block).unwrap().outer_shell();
@@ -280,12 +318,118 @@ fn a_void_and_a_mirror_image_read_alike() {
     assert_faces(&topo, cluster, &turned, Kind::Union);
 }
 
+/// Two faces that share an edge would run on through each other past a corner
+/// if they lay on the other side of their loops. Two balls make no corner, and
+/// a lens turned round is their union number for number, so three at least.
+#[test]
+fn a_shell_may_wind_its_loops_the_other_way_round() {
+    for (balls, kind) in [(&JOINED[..], Kind::Union), (&CROSSED[..], Kind::Shared)] {
+        for count in 3..=balls.len() {
+            let mut topo = Topology::new();
+            let balls = &balls[..count];
+            let solid = wound_solid_of(&mut topo, balls, kind, Side::Right);
+            assert_faces(&topo, solid, balls, kind);
+
+            let step = write_step(&topo, &[solid]).unwrap();
+            let mut read = Topology::new();
+            let solids = read_step(&step, &mut read).unwrap();
+            assert_eq!(solids.len(), 1);
+            assert_faces(&read, solids[0], balls, kind);
+        }
+    }
+    let mut topo = Topology::new();
+    let void = shell_of(&mut topo, &JOINED, Kind::Union, Side::Right, true);
+    let block = make_box(&mut topo, 1.0, 1.0, 1.0).unwrap();
+    let walls = topo.solid(block).unwrap().outer_shell();
+    let hollow = topo.add_solid(Solid::new(walls, vec![void]));
+    assert_faces(&topo, hollow, &JOINED, Kind::Union);
+}
+
+/// The unit ball cut by a plane 0.8 from its middle, along a spline.
+#[test]
+fn a_spline_rim_leaves_the_ball_or_its_cap() {
+    let (middle, depth) = (Point3::new(0.0, 0.0, 0.0), 0.8);
+    for axis in [
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, -1.0, 0.0),
+        Vec3::new(0.8, 0.1, 0.3),
+        Vec3::new(-0.5, 0.6, -0.2),
+        Vec3::new(0.0, 0.0, 1.0),
+    ] {
+        let axis = axis.normalize().unwrap();
+        for ball in [true, false] {
+            let mut topo = Topology::new();
+            let foot = middle + axis * depth;
+            let rim = Circle3D::new(foot, axis, 0.6).unwrap();
+            let spline = circle_to_nurbs(&rim, 0.0, TAU).unwrap();
+            let at = topo.add_vertex(Vertex::new(rim.evaluate(0.0), 1e-7));
+            let whole = spline.domain();
+            let mut rim = Edge::new(at, at, EdgeCurve::NurbsCurve(spline));
+            rim.set_trim(Some(whole));
+            let rim = topo.add_edge(rim);
+            // The rim runs left round the axis, so round the cap.
+            let mut face = |surface: FaceSurface, forward: bool| {
+                let wire = vec![OrientedEdge::new(rim, forward)];
+                let wire = topo.add_wire(Wire::new(wire, true).unwrap());
+                topo.add_face(Face::new(wire, Vec::new(), surface))
+            };
+            let out = if ball { axis } else { -axis };
+            let d = (foot - middle).dot(out);
+            let round = FaceSurface::Sphere(SphericalSurface::new(middle, 1.0).unwrap());
+            let (round, flat) = (
+                face(round, !ball),
+                face(FaceSurface::Plane { normal: out, d }, ball),
+            );
+            let shell = topo.add_shell(Shell::new(vec![round, flat]).unwrap());
+            let solid = topo.add_solid(Solid::new(shell, Vec::new()));
+            let report = validate_solid(&topo, solid).unwrap();
+            assert!(report.is_valid(), "{:?}", report.issues);
+
+            let trim = PreparedFaceTrim::new(&topo, round).unwrap();
+            for direction in directions(900) {
+                let height = direction.dot(axis);
+                if (height - depth).abs() < 1e-3 {
+                    continue;
+                }
+                let point = middle + direction;
+                let expected = (height < depth) == ball;
+                let once = surface_point_in_face(&topo, round, point).unwrap();
+                let read = trim.contains(point).unwrap();
+                assert_eq!((read, once), (expected, expected), "{axis:?} {point:?}");
+            }
+            for (out, far) in [(2.0, 1.2), (-2.0, 1.0)] {
+                let expected = if ball {
+                    far
+                } else {
+                    [1.0, 2.8][usize::from(out < 0.0)]
+                };
+                let point = middle + axis * out;
+                // A flat face with a spline rim has no certified distance: a
+                // query that needs it is refused.
+                if let Ok(read) = point_to_solid_distance(&topo, point, solid) {
+                    let read = read.distance;
+                    assert!(
+                        (read - expected).abs() < 1e-9,
+                        "{axis:?} {ball} {out}: {read}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_cluster_is_as_far_as_its_nearest_ball() {
     for count in 2..=JOINED.len() {
         let mut topo = Topology::new();
         let balls = &JOINED[..count];
-        let cluster = solid_of(&mut topo, balls, Kind::Union);
+        // A pair turned round is a lens (see above).
+        let side = if count % 2 == 0 {
+            Side::Left
+        } else {
+            Side::Right
+        };
+        let cluster = wound_solid_of(&mut topo, balls, Kind::Union, side);
         let middle = Point3::new(0.8, -0.4, 0.4);
         let points: Vec<Point3> = [6.5, 8.0, 20.0]
             .into_iter()
