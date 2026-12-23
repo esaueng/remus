@@ -43,6 +43,8 @@ pub(crate) mod trimmer;
 pub(crate) mod walker;
 
 pub use body_edit::carry_unchanged_uses;
+pub use chamfer_extrusion::{is_extrusion_along, register_pcurves as register_chamfer_pcurves};
+pub use chamfer_spline_rim::ruled_surface;
 
 #[cfg(feature = "bench-internals")]
 #[doc(hidden)]
