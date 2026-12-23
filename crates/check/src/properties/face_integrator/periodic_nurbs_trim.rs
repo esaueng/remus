@@ -433,6 +433,10 @@ impl AcrossLine {
 /// then those farthest from the ones before.
 const ACROSS: [f64; 8] = [0.0, 0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875];
 
+/// How far round a pole an edge that comes to it may turn over the way it has
+/// left, as a share of what lies between it and the other edge.
+const MOST_TURN: f64 = 1.0 / 64.0;
+
 /// How far a sample's foot may stand off the boundary it was taken from.
 const SLACK: f64 = 2e-7;
 
@@ -717,42 +721,29 @@ impl<'a> Rounds<'a> {
     }
 
     /// Whether both edges at a gap, run on in the carrier's own parameters,
-    /// come to the side at `at` that is a pole before they meet.
+    /// come to the side at `at` that is a pole.
     ///
-    /// There every line to the pole holds its place round it, however the
-    /// carrier bends or slants: two edges that come to it are as far apart
-    /// round it at the pole as where they end. Those of a corner beside it have
-    /// met by then and parted again, or one runs past it.
+    /// Every line to the pole holds its place round it, however the carrier
+    /// bends or slants. One that passes beside it turns round it, by its miss
+    /// over how far from the pole it ends. Kept from the pole, two edges that
+    /// do come to it lose the wedge between them; taken there past a corner of
+    /// their own, they gain one as wide as they turn. So each may turn by only
+    /// a small share of the way from one to the other.
     fn comes_to(&self, gap: &Gap, axis: usize, at: f64) -> bool {
         let Some(period) = self.period[axis] else {
             return false;
         };
         let beside = |x: f64| (x / period).round().fma(-period, x);
-        // Of each edge: the place round the pole and the way left where it
-        // ends, and how much it goes round over that way.
-        let runs = gap.ends.map(|(end, back)| {
-            let [end, back] = [end, back].map(|p| (self.project)(p));
-            let left = at - read(end, 1 - axis);
-            let gone = read(end, 1 - axis) - read(back, 1 - axis);
-            let round = beside(read(end, axis) - read(back, axis));
-            (read(end, axis), left, round * (left / gone), left / gone)
-        });
-        let [
-            (x, left, round, onward),
-            (y, other_left, other_round, other_onward),
-        ] = runs;
-        if !(onward > 0.0 && other_onward > 0.0) {
-            return false;
-        }
-        // From where the nearer one ends to the pole.
-        let [mine, other] = if left.abs() < other_left.abs() {
-            [0.0, 1.0 - left / other_left]
-        } else {
-            [1.0 - other_left / left, 0.0]
-        };
-        let there = beside(y - x) + other_round.fma(other, -(round * mine));
-        let at_pole = there + other_round.fma(1.0 - other, -(round * (1.0 - mine)));
-        there * at_pole > 0.0 && at_pole.abs() < 5.0 * there.abs()
+        let [one, other] = gap.ends.map(|(end, back)| [end, back].map(self.project));
+        let apart = beside(read(other[0], axis) - read(one[0], axis)).abs();
+        let most = MOST_TURN * apart.min(0.125 * period);
+        [one, other].into_iter().all(|[end, back]| {
+            let [end_height, back_height] = [end, back].map(|p| read(p, 1 - axis));
+            // The way left, over the way from the point farther back.
+            let onward = (at - end_height) / (end_height - back_height);
+            let turn = beside(read(end, axis) - read(back, axis)) * onward;
+            onward > 0.0 && turn.abs() <= most
+        })
     }
 
     /// The gap at which a loop that is on no pole comes to one. `open` says

@@ -1031,21 +1031,69 @@ fn rulings_of_a_slanted_cone_come_to_its_apex() {
     }
 }
 
+/// The great circle from one point of the dome to another.
+fn great_circle((a, b): (f64, f64), (c, d): (f64, f64)) -> Drawn {
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let (p, q) = (on_dome(a, b) - origin, on_dome(c, d) - origin);
+    let along = p.cross(q).normalize().unwrap();
+    let turn = p.cross(q).length().atan2(p.dot(q));
+    let from = p.normalize().unwrap();
+    (circle(origin, along, RADIUS, from), Some((0.0, turn)))
+}
+
+/// A triangle of great circles on the dome and its closed form. The side into
+/// the last corner (1) or out of it (2) is `short` there, and the vertex there
+/// states `loose`.
+fn triangle(
+    surface: &NurbsSurface,
+    corners: [(f64, f64); 3],
+    (cut, short): (usize, f64),
+    loose: f64,
+) -> (Topology, FaceId, f64) {
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let [p, q, r] = corners.map(|(a, b)| (on_dome(a, b) - origin) * RADIUS.recip());
+    // Van Oosterom and Strackee's solid angle.
+    let over = p.dot(q) + q.dot(r) + r.dot(p) + 1.0;
+    let area = 2.0 * p.dot(q.cross(r)).atan2(over).abs() * RADIUS * RADIUS;
+    let edge = |p: (f64, f64), q: (f64, f64)| {
+        let (curve, trim) = great_circle(p, q);
+        let (a, b) = trim.unwrap();
+        let trim = match cut {
+            1 if q == corners[2] => (a, b - short),
+            2 if p == corners[2] => (a + short, b),
+            _ => (a, b),
+        };
+        (curve, Some(trim))
+    };
+    let mut drawing = Drawing {
+        topo: Topology::new(),
+        at: &on_dome,
+        edge: &edge,
+        vertices: vec![],
+        edges: vec![],
+    };
+    let wire = drawing.wire(&corners);
+    let Drawing {
+        mut topo, vertices, ..
+    } = drawing;
+    let tip = on_dome(corners[2].0, corners[2].1);
+    for (p, vertex) in vertices {
+        let beside = (p - tip).length() < 1e-9;
+        let stated = if beside { loose } else { 1e-7 };
+        *topo.vertex_mut(vertex).unwrap() = Vertex::new(p, stated);
+    }
+    let face = Face::new(wire, vec![], FaceSurface::Nurbs(surface.clone()));
+    let face = topo.add_face(face);
+    (topo, face, area)
+}
+
 /// The tip of a triangle just below the pole is no visit to it, though both
 /// sides head for the pole as well as for the tip, one ends short of it, and
 /// the vertex is loose enough to hold the pole.
 #[test]
 fn a_triangle_beside_a_pole_keeps_its_own_tip() {
     let surface = restated(&dome(), 1.0, false);
-    let (pole, origin) = (0.25 * TAU, Point3::new(0.0, 0.0, 0.0));
-    // The great circle from the first point to the second.
-    let side = |(a, b): (f64, f64), (c, d): (f64, f64)| {
-        let (p, q) = (on_dome(a, b) - origin, on_dome(c, d) - origin);
-        let along = p.cross(q).normalize().unwrap();
-        let turn = p.cross(q).length().atan2(p.dot(q));
-        let from = p.normalize().unwrap();
-        (circle(origin, along, RADIUS, from), Some((0.0, turn)))
-    };
+    let pole = 0.25 * TAU;
     for at in [0.0, 0.5 * TAU] {
         for (half, base, tip) in [
             (0.04, 0.012, 0.010),
@@ -1057,39 +1105,9 @@ fn a_triangle_beside_a_pole_keeps_its_own_tip() {
                 (at + half, pole - base),
                 (at, pole - tip),
             ];
-            let [p, q, r] = corners.map(|(a, b)| (on_dome(a, b) - origin) * RADIUS.recip());
-            // Van Oosterom and Strackee's solid angle.
-            let over = p.dot(q) + q.dot(r) + r.dot(p) + 1.0;
-            let area = 2.0 * p.dot(q.cross(r)).atan2(over).abs() * RADIUS * RADIUS;
             for (cut, short) in [(1, 5e-4), (2, 5e-4), (1, 1e-6)] {
-                let edge = |p: (f64, f64), q: (f64, f64)| {
-                    let (curve, trim) = side(p, q);
-                    let (a, b) = trim.unwrap();
-                    let trim = match cut {
-                        1 if q == corners[2] => (a, b - short),
-                        2 if p == corners[2] => (a + short, b),
-                        _ => (a, b),
-                    };
-                    (curve, Some(trim))
-                };
-                let mut drawing = Drawing {
-                    topo: Topology::new(),
-                    at: &on_dome,
-                    edge: &edge,
-                    vertices: vec![],
-                    edges: vec![],
-                };
-                let wire = drawing.wire(&corners);
-                let Drawing {
-                    mut topo, vertices, ..
-                } = drawing;
-                for (p, vertex) in vertices {
-                    let beside = (p - on_dome(at, pole - tip)).length() < 1e-9;
-                    let stated = if beside { 1.01 * RADIUS * tip } else { 1e-7 };
-                    *topo.vertex_mut(vertex).unwrap() = Vertex::new(p, stated);
-                }
-                let face = Face::new(wire, vec![], FaceSurface::Nurbs(surface.clone()));
-                let face = topo.add_face(face);
+                let loose = 1.01 * RADIUS * tip;
+                let (topo, face, area) = triangle(&surface, corners, (cut, short), loose);
                 let read = integrate_face(&topo, face, 5).unwrap().area;
                 // The sides are read by the chords of their samples, and the
                 // cut is bridged along the side itself.
@@ -1097,6 +1115,76 @@ fn a_triangle_beside_a_pole_keeps_its_own_tip() {
                     (read - area).abs() < 5e-3 * area,
                     "{at}, {half} wide, {tip} below, side {cut} {short} short: {read}, not {area}"
                 );
+            }
+        }
+    }
+}
+
+/// What a straight line in the angles from where a side stops to the corner
+/// `to` leaves out of the great circle it stands for.
+fn left_out(from: (f64, f64), to: (f64, f64), short: f64) -> f64 {
+    let (curve, trim) = great_circle(from, to);
+    let EdgeCurve::Circle(circle) = curve else {
+        return f64::NAN;
+    };
+    let end = trim.unwrap().1;
+    // The place of a point beside `to` round the pole, and its height.
+    let angles = |t: f64| {
+        let p = circle.evaluate(t);
+        let round = p.y().atan2(p.x()) - to.0;
+        let round = (round / TAU).round().mul_add(-TAU, round);
+        (round, (p.z() / RADIUS).asin())
+    };
+    let (start, height) = angles(end - short);
+    // Under the circle less under the line, over the place round the pole.
+    let steps = 2000;
+    let mut sum = 0.0;
+    let (mut before, mut above) = (start, height);
+    for k in 1..=steps {
+        let t = short.mul_add(-(1.0 - f64::from(k) / f64::from(steps)), end);
+        let (round, on) = angles(t);
+        let line = |x: f64| (height - to.1).mul_add(x / start, to.1).sin();
+        let gap = 0.5 * (above.sin() - line(before) + on.sin() - line(round));
+        sum += gap * (round - before);
+        (before, above) = (round, on);
+    }
+    sum.abs() * RADIUS * RADIUS
+}
+
+/// A side that passes close beside the pole turns the faster the nearer it is,
+/// so one that ends well before the tip hardly turns yet. It is taken to the
+/// tip all the same, and not to the pole beyond.
+#[test]
+fn a_side_that_passes_beside_a_pole_ends_at_its_tip() {
+    let surface = restated(&dome(), 1.0, false);
+    let pole = 0.25 * TAU;
+    for from in [0.25, -0.1, 3.0] {
+        for (wide, base, tip) in [
+            (0.25, 0.008, 0.002),
+            (0.1, 0.008, 0.002),
+            (0.5, 0.008, 0.001),
+            (0.25, 0.08, 0.02),
+            (0.06, 0.2, 0.004),
+        ] {
+            for share in [0.3, 1.05, 2.0] {
+                // The tip stands over either end of the base, and the side
+                // from the other one stops short of it.
+                for (cut, over) in [(1, from), (2, from + wide)] {
+                    let corners = [(from, pole - base), (from + wide, pole - base)];
+                    let corners = [corners[0], corners[1], (over, pole - tip)];
+                    let short = share * tip;
+                    let loose = 1.1 * RADIUS * tip.max(short);
+                    let (topo, face, area) = triangle(&surface, corners, (cut, short), loose);
+                    let read = integrate_face(&topo, face, 8).unwrap().area;
+                    // The cut is bridged straight in the carrier's parameters.
+                    let start = corners[if cut == 1 { 1 } else { 0 }];
+                    let area = area - left_out(start, corners[2], short);
+                    assert!(
+                        (read - area).abs() < 5e-3 * area,
+                        "{from}, {wide} wide, {base} to {tip} below, side {cut} {short} short: \
+                         {read}, not {area}"
+                    );
+                }
             }
         }
     }
