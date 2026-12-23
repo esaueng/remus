@@ -243,6 +243,18 @@ impl BodyShells {
                 Err(_) => Self::of_solid(*solid).winds_left(topo, face),
             };
         }
+        Ok(self.told_side(topo, face)?.unwrap_or(true))
+    }
+
+    /// [`Self::winds_left`], and `None` where the shell that holds `face` says
+    /// nothing, for a caller that would rather not guess.
+    ///
+    /// # Errors
+    /// Returns an error when a topology lookup fails.
+    pub fn told_side(&self, topo: &Topology, face: FaceId) -> Result<Option<bool>, CheckError> {
+        if let Body::Told(solid, _) = &self.of {
+            return Self::of_solid(*solid).told_side(topo, face);
+        }
         let shells = if let Some(shells) = self.shells.get() {
             shells
         } else {
@@ -250,14 +262,11 @@ impl BodyShells {
             self.shells.get_or_init(|| read)
         };
         let Some((faces, flats)) = shells.of.get(&face).map(|&k| &shells.shells[k]) else {
-            return Ok(true);
+            return Ok(None);
         };
-        let told = flats.get_or_init(|| Flats::of(topo, faces)).tell(
-            topo,
-            faces,
-            &boundary_edges(topo, face)?,
-        )?;
-        Ok(told.unwrap_or(true))
+        flats
+            .get_or_init(|| Flats::of(topo, faces))
+            .tell(topo, faces, &boundary_edges(topo, face)?)
     }
 
     fn read(&self, topo: &Topology) -> Result<Shells, CheckError> {

@@ -29,10 +29,12 @@ use std::f64::consts::TAU;
 use remus_math::aabb::Aabb3;
 use remus_math::curves::Circle3D;
 use remus_math::mat::Mat4;
+use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::nurbs::surface::NurbsSurface;
 use remus_math::surfaces::{CylindricalSurface, SphericalSurface, ToroidalSurface};
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::boolean::{BooleanOp, boolean};
+use remus_operations::heal::unify_faces;
 use remus_operations::measure;
 use remus_operations::primitives;
 use remus_operations::revolve::revolve;
@@ -784,11 +786,307 @@ fn a_slice_of_a_ball_and_the_rest_of_it_have_their_own_boxes() {
             }
         };
         let quarter = TAU / 4.0;
-        assert_box(
-            &topo,
-            part,
-            [-reach(2.0 * quarter), -reach(3.0 * quarter), -r],
-            [reach(0.0), reach(quarter), r],
-        );
+        let turned = wound_the_other_way(&mut topo, part);
+        for part in [part, turned] {
+            assert_box(
+                &topo,
+                part,
+                [-reach(2.0 * quarter), -reach(3.0 * quarter), -r],
+                [reach(0.0), reach(quarter), r],
+            );
+        }
+    }
+}
+
+/// A groove part of the way round a ball leaves the caps above and below it,
+/// joined where it stops, and with them the ball's whole box: as cut, with the
+/// halves of the ball merged into one face with one loop, and with every loop
+/// of either run the other way, which only its flat walls tell.
+#[test]
+fn a_ball_grooved_part_of_the_way_round_keeps_its_box() {
+    let (r, floor, low, high) = (10.0_f64, 8.0_f64, 1.0_f64, 4.0_f64);
+    // The exact engine refuses the long groove at the other turns, and one
+    // across the ball's equator, gaps of its own.
+    let short = (0..6).map(|turn| (200.0_f64, turn));
+    for (sweep, turn) in short.chain([(342.0, 0), (342.0, 3)]) {
+        let mut topo = Topology::new();
+        let ball = primitives::make_sphere(&mut topo, r, 32).unwrap();
+        let corners = [(floor, low), (r + 1.0, low), (r + 1.0, high), (floor, high)]
+            .map(|(x, z)| Point3::new(x, 0.0, z));
+        let wire = make_polygon_wire(&mut topo, &corners, TOL).unwrap();
+        let profile = make_face_from_wire(&mut topo, wire).unwrap();
+        let (origin, up) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let tool = revolve(&mut topo, profile, origin, up, sweep.to_radians()).unwrap();
+        let place = Mat4::rotation_z(f64::from(turn) * TAU / 6.0 + 0.1);
+        transform_solid(&mut topo, tool, &place).unwrap();
+        let part = boolean(&mut topo, BooleanOp::Cut, ball, tool).unwrap();
+        let turned = wound_the_other_way(&mut topo, part);
+        assert_box(&topo, part, [-r; 3], [r; 3]);
+        assert_box(&topo, turned, [-r; 3], [r; 3]);
+        unify_faces(&mut topo, part).unwrap();
+        let turned = wound_the_other_way(&mut topo, part);
+        assert_box(&topo, part, [-r; 3], [r; 3]);
+        assert_box(&topo, turned, [-r; 3], [r; 3]);
+    }
+}
+
+/// The same body with every loop of its faces run the other way, as a solid
+/// extruded against its profile's normal stores them.
+fn wound_the_other_way(topo: &mut Topology, solid: SolidId) -> SolidId {
+    let shell = topo.solid(solid).unwrap().outer_shell();
+    let faces = topo.shell(shell).unwrap().faces().to_vec();
+    let mut turned = Vec::new();
+    for face in faces {
+        let face = topo.face(face).unwrap().clone();
+        let mut wires = Vec::new();
+        for &wire in std::iter::once(&face.outer_wire()).chain(face.inner_wires()) {
+            let mut uses = topo.wire(wire).unwrap().edges().to_vec();
+            uses.reverse();
+            for used in &mut uses {
+                *used = OrientedEdge::new(used.edge(), !used.is_forward());
+            }
+            wires.push(topo.add_wire(Wire::new(uses, true).unwrap()));
+        }
+        let inner = wires.split_off(1);
+        let mut copy = Face::new(wires[0], inner, face.surface().clone());
+        copy.set_reversed(face.is_reversed());
+        turned.push(topo.add_face(copy));
+    }
+    let shell = topo.add_shell(Shell::new(turned).unwrap());
+    topo.add_solid(Solid::new(shell, vec![]))
+}
+
+/// A slanted rim stored as a spline may run at another pace in each of its
+/// spans, and turn just past its own beginning where nothing the samples show
+/// says so: read off the first three of them, the turn seemed fifteen steps
+/// away, and the box once stopped 0.015 short of the rim.
+#[test]
+fn a_slanted_spline_rim_is_bounded_by_its_highest_point() {
+    let (r, rise) = (10.0_f64, 0.3_f64);
+    let breaks = [0.0, 0.06, 0.13, 0.4, 0.7, 1.0];
+    let angles = [-0.1, 0.34, 0.5, 2.2, 4.2, TAU - 0.1];
+    for (turn, along) in (0..8).flat_map(|turn| [(turn, true), (turn, false)]) {
+        let place = Mat4::rotation_z(f64::from(turn) * 0.7);
+        // The rim, one rational quadratic arc to a span, either way round.
+        let on = |angle: f64, reach: f64| {
+            let (x, y) = (reach * angle.cos(), reach * angle.sin());
+            place.mul_point(Point3::new(x, y, rise.mul_add(x, 5.0)))
+        };
+        let (mut poles, mut weights) = (vec![on(angles[0], r)], vec![1.0]);
+        for pair in angles.windows(2) {
+            let half = 0.5 * (pair[1] - pair[0]);
+            poles.extend([on(pair[0] + half, r / half.cos()), on(pair[1], r)]);
+            weights.extend([half.cos(), 1.0]);
+        }
+        let mut knots = vec![0.0];
+        knots.extend(breaks.iter().flat_map(|&at| [at, at]));
+        knots.push(1.0);
+        if !along {
+            poles.reverse();
+            weights.reverse();
+            knots.reverse();
+            for knot in &mut knots {
+                *knot = 1.0 - *knot;
+            }
+        }
+        let rim = NurbsCurve::new(2, knots, poles.clone(), weights).unwrap();
+        let mut topo = Topology::new();
+        let low = |p: Point3| Point3::new(p.x(), p.y(), 0.0);
+        let top = topo.add_vertex(Vertex::new(poles[0], TOL));
+        let foot = topo.add_vertex(Vertex::new(low(poles[0]), TOL));
+        let (origin, up) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let ring = Circle3D::new(origin, up, r).unwrap();
+        let begin = ring.project(low(poles[0]));
+        let mut base = Edge::new(foot, foot, EdgeCurve::Circle(ring));
+        base.set_trim(Some((begin, begin + TAU)));
+        let mut rim = Edge::new(top, top, EdgeCurve::NurbsCurve(rim));
+        rim.set_trim(Some((0.0, 1.0)));
+        let [base, rim, seam] =
+            [base, rim, Edge::new(foot, top, EdgeCurve::Line)].map(|edge| topo.add_edge(edge));
+        let slant = place.mul_point(Point3::new(-rise, 0.0, 1.0)) - origin;
+        let slant = slant.normalize().unwrap();
+        let wall = CylindricalSurface::new(origin, up, r).unwrap();
+        let level = |normal: Vec3, at: Point3| FaceSurface::Plane {
+            normal,
+            d: normal.dot(at - origin),
+        };
+        let faces = [
+            (vec![(base, false)], level(-up, origin)),
+            (vec![(rim, along)], level(slant, poles[0])),
+            (
+                vec![(base, true), (seam, true), (rim, !along), (seam, false)],
+                FaceSurface::Cylinder(wall),
+            ),
+        ]
+        .map(|(uses, surface)| {
+            let uses = uses.into_iter().map(|(e, f)| OrientedEdge::new(e, f));
+            let wire = topo.add_wire(Wire::new(uses.collect(), true).unwrap());
+            topo.add_face(Face::new(wire, vec![], surface))
+        });
+        let shell = topo.add_shell(Shell::new(faces.to_vec()).unwrap());
+        let solid = topo.add_solid(Solid::new(shell, vec![]));
+        assert_box(&topo, solid, [-r, -r, 0.0], [r, r, r.mul_add(rise, 5.0)]);
+        let other = wound_the_other_way(&mut topo, solid);
+        assert_box(&topo, other, [-r, -r, 0.0], [r, r, r.mul_add(rise, 5.0)]);
+    }
+}
+
+/// The box of what lies between `inner` and `outer` from the axis and within
+/// `height` of the middle, over `sweep` from the angle `from`.
+fn band_box([inner, outer]: [f64; 2], height: f64, from: f64, sweep: f64) -> ([f64; 3], [f64; 3]) {
+    let reach = |toward: f64| {
+        let past = (toward - from).rem_euclid(TAU);
+        if past <= sweep {
+            return outer;
+        }
+        let nearest = past.cos().max((past - sweep).cos());
+        nearest * if nearest > 0.0 { outer } else { inner }
+    };
+    let [e, n, w, s] = [0.0, 1.0, 2.0, 3.0].map(|quarter| reach(quarter * TAU / 4.0));
+    ([-w, -s, -height], [e, n, height])
+}
+
+/// A band most of the way round a ring stops where it stops. Its opening may
+/// be narrower than a few of the steps its boundary is read by, and then once
+/// counted for none: the box was the whole ring's, 19 too wide.
+#[test]
+fn a_band_most_of_the_way_round_a_ring_keeps_its_own_box() {
+    let (major, minor) = (200.0, 5.0);
+    for (sweep, turn) in [200.0, 250.0, 290.0, 310.0, 340.0, 356.0]
+        .into_iter()
+        .flat_map(|sweep| (0..5).map(move |turn| (sweep, turn)))
+    {
+        let sweep = f64::to_radians(sweep);
+        // The middle of the opening, on +X first.
+        let from = 0.5 * (TAU - sweep) + f64::from(turn) * 0.9;
+        let mut topo = Topology::new();
+        let band = revolved_ring(&mut topo, major, minor, sweep);
+        transform_solid(&mut topo, band, &Mat4::rotation_z(from)).unwrap();
+        let (low, high) = band_box([major - minor, major + minor], minor, from, sweep);
+        assert_box(&topo, band, low, high);
+        let other = wound_the_other_way(&mut topo, band);
+        assert_box(&topo, other, low, high);
+    }
+}
+
+/// Half a disc swept round, its round side out or in, has a wall on the ring
+/// without a seam. The flat ends beside it tell which side of its loop it is.
+#[test]
+fn half_a_band_of_a_ring_keeps_its_own_box() {
+    let (major, minor) = (200.0_f64, 5.0_f64);
+    for (degrees, side) in [200.0, 290.0, 310.0, 340.0]
+        .into_iter()
+        .flat_map(|degrees| [(degrees, 1.0), (degrees, -1.0)])
+    {
+        let sweep = f64::to_radians(degrees);
+        let from = 0.5 * (TAU - sweep) + 0.3;
+        let mut topo = Topology::new();
+        let ends = [-side, side]
+            .map(|z| topo.add_vertex(Vertex::new(Point3::new(major, 0.0, z * minor), TOL)));
+        let around = Vec3::new(0.0, -1.0, 0.0);
+        let circle = Circle3D::new(Point3::new(major, 0.0, 0.0), around, minor).unwrap();
+        let begin = circle.project(topo.vertex(ends[0]).unwrap().point());
+        let mut arc = Edge::new(ends[0], ends[1], EdgeCurve::Circle(circle));
+        arc.set_trim(Some((begin, begin + 0.5 * TAU)));
+        let arc = topo.add_edge(arc);
+        let chord = topo.add_edge(Edge::new(ends[1], ends[0], EdgeCurve::Line));
+        let uses = [arc, chord].map(|edge| OrientedEdge::new(edge, true));
+        let wire = topo.add_wire(Wire::new(uses.to_vec(), true).unwrap());
+        let face = make_face_from_wire(&mut topo, wire).unwrap();
+        let (origin, up) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let half = revolve(&mut topo, face, origin, up, sweep).unwrap();
+        transform_solid(&mut topo, half, &Mat4::rotation_z(from)).unwrap();
+        let radii = if side > 0.0 {
+            [major, major + minor]
+        } else {
+            [major - minor, major]
+        };
+        let (low, high) = band_box(radii, minor, from, sweep);
+        for solid in [half, wound_the_other_way(&mut topo, half)] {
+            assert_box(&topo, solid, low, high);
+        }
+    }
+}
+
+/// One loop on a ring bounds a patch of it, or the rest of it, as where a
+/// groove is milled into it most of the way round. A flat wall on one of the
+/// loop's edges tells the two apart, whichever way the loops are stored.
+#[test]
+fn a_loop_on_a_ring_bounds_a_patch_or_the_rest_of_it() {
+    let (major, minor, half) = (20.0_f64, 5.0_f64, 0.2_f64);
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    for (degrees, patch) in [20.0, 120.0, 200.0, 270.0, 310.0, 345.0]
+        .into_iter()
+        .flat_map(|degrees| [(degrees, true), (degrees, false)])
+    {
+        let (from, sweep) = (0.4_f64, f64::to_radians(degrees));
+        let ring = ToroidalSurface::new(Point3::new(0.0, 0.0, 0.0), major, minor).unwrap();
+        let mut topo = Topology::new();
+        // Round the inside of the ring, on the patch's left.
+        let middle = 0.5 * TAU;
+        let at = [
+            (from, middle - half),
+            (from + sweep, middle - half),
+            (from + sweep, middle + half),
+            (from, middle + half),
+        ];
+        let corners = at.map(|(u, v)| topo.add_vertex(Vertex::new(ring.evaluate(u, v), TOL)));
+        let edges = [0, 1, 2, 3].map(|k| {
+            let ((u, v), next) = (at[k], (k + 1) % 4);
+            let (out, across) = (
+                Vec3::new(u.cos(), u.sin(), 0.0),
+                Vec3::new(u.sin(), -u.cos(), 0.0),
+            );
+            let origin = Point3::new(0.0, 0.0, 0.0);
+            // Along the axis' turn below, up the far end, and back.
+            let (center, normal, radius, by) = match k {
+                0 => (
+                    origin + up * (minor * v.sin()),
+                    up,
+                    minor.mul_add(v.cos(), major),
+                    sweep,
+                ),
+                1 => (origin + out * major, across, minor, 2.0 * half),
+                2 => (
+                    origin + up * (minor * v.sin()),
+                    -up,
+                    minor.mul_add(v.cos(), major),
+                    sweep,
+                ),
+                _ => (origin + out * major, -across, minor, 2.0 * half),
+            };
+            let circle = Circle3D::new(center, normal, radius).unwrap();
+            let begin = circle.project(ring.evaluate(u, v));
+            let mut edge = Edge::new(corners[k], corners[next], EdgeCurve::Circle(circle));
+            edge.set_trim(Some((begin, begin + by)));
+            topo.add_edge(edge)
+        });
+        let mut uses = edges.map(|edge| OrientedEdge::new(edge, patch)).to_vec();
+        if !patch {
+            uses.reverse();
+        }
+        let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+        let wall = topo.add_face(Face::new(wire, vec![], FaceSurface::Torus(ring)));
+        // The flat end where the loop begins, facing out of the material.
+        let chord = topo.add_edge(Edge::new(corners[0], corners[3], EdgeCurve::Line));
+        let uses = [edges[3], chord].map(|edge| OrientedEdge::new(edge, !patch));
+        let wire = topo.add_wire(Wire::new(uses.to_vec(), true).unwrap());
+        let along = Vec3::new(-from.sin(), from.cos(), 0.0);
+        let end = FaceSurface::Plane {
+            normal: if patch { -along } else { along },
+            d: 0.0,
+        };
+        let end = topo.add_face(Face::new(wire, vec![], end));
+        let shell = topo.add_shell(Shell::new(vec![wall, end]).unwrap());
+        let solid = topo.add_solid(Solid::new(shell, vec![]));
+        let (low, high) = if patch {
+            let radii = [major - minor, minor.mul_add(-half.cos(), major)];
+            band_box(radii, minor * half.sin(), from, sweep)
+        } else {
+            band_box([major - minor, major + minor], minor, 0.0, TAU)
+        };
+        for solid in [solid, wound_the_other_way(&mut topo, solid)] {
+            assert_box(&topo, solid, low, high);
+        }
     }
 }
