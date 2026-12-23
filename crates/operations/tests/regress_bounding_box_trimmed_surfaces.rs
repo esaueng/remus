@@ -42,6 +42,7 @@ use remus_operations::transform::transform_solid;
 use remus_topology::Topology;
 use remus_topology::builder::{make_circle_edge, make_face_from_wire, make_polygon_wire};
 use remus_topology::edge::{Edge, EdgeCurve};
+use remus_topology::explorer::solid_faces;
 use remus_topology::face::{Face, FaceSurface};
 use remus_topology::shell::Shell;
 use remus_topology::solid::{Solid, SolidId};
@@ -827,6 +828,48 @@ fn a_ball_grooved_part_of_the_way_round_keeps_its_box() {
         let turned = wound_the_other_way(&mut topo, part);
         assert_box(&topo, part, [-r; 3], [r; 3]);
         assert_box(&topo, turned, [-r; 3], [r; 3]);
+    }
+}
+
+/// Two balls joined at a common rim, with a block they do not touch in their
+/// shell. Nothing on the balls tells how their loops run, and the block tells
+/// how its own do. Where that is the other way round, the box holds the balls
+/// however theirs run.
+#[test]
+fn a_block_beside_two_joined_balls_does_not_shrink_their_box() {
+    let (r, other, apart, at) = (5.0_f64, 3.75_f64, 6.25_f64, 4.0_f64);
+    let (origin, along) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
+    for (balls_turned, block_turned) in [(false, false), (false, true), (true, true)] {
+        let mut topo = Topology::new();
+        let rim = make_circle_edge(&mut topo, origin + along * at, along, 3.0, TOL).unwrap();
+        // Looking along the axis the rim runs clockwise about the first ball's
+        // part, which lies behind it, and counter-clockwise about the other's.
+        let faces = [(0.0, r, false), (apart, other, true)].map(|(x, r, forward)| {
+            let ball = SphericalSurface::new(origin + along * x, r).unwrap();
+            let used = OrientedEdge::new(rim, forward);
+            let wire = topo.add_wire(Wire::new(vec![used], true).unwrap());
+            topo.add_face(Face::new(wire, vec![], FaceSurface::Sphere(ball)))
+        });
+        let shell = topo.add_shell(Shell::new(faces.to_vec()).unwrap());
+        let mut balls = topo.add_solid(Solid::new(shell, vec![]));
+        if balls_turned {
+            balls = wound_the_other_way(&mut topo, balls);
+        }
+        let mut block = primitives::make_box(&mut topo, 1.0, 1.0, 1.0).unwrap();
+        transform_solid(&mut topo, block, &Mat4::translation(0.0, 8.0, 0.0)).unwrap();
+        if block_turned {
+            block = wound_the_other_way(&mut topo, block);
+        }
+        for block_first in [false, true] {
+            let mut order = [balls, block];
+            if block_first {
+                order.reverse();
+            }
+            let faces = order.map(|solid| solid_faces(&topo, solid).unwrap());
+            let shell = topo.add_shell(Shell::new(faces.concat()).unwrap());
+            let both = topo.add_solid(Solid::new(shell, vec![]));
+            assert_box(&topo, both, [-r, -r, -r], [apart + other, 9.0, r]);
+        }
     }
 }
 

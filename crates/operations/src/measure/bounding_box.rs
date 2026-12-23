@@ -914,6 +914,11 @@ fn sphere_patch_domain(
         if let Ok(Some(told)) = body.told_left(topo, face_id) {
             left = told;
         } else {
+            // Other bodies of the shell that wind the other way are no proof
+            // that this one does, but leave its side open.
+            if !matches!(body.winds_left(topo, face_id), Ok(true)) {
+                return whole;
+            }
             u = arc_covered_closed(topo, face_id, &us, &|p| project(p).0);
         }
     }

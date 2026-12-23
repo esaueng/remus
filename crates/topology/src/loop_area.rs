@@ -7,7 +7,7 @@
 //! two turned the sign over.
 
 use remus_math::nurbs::curve::NurbsCurve;
-use remus_math::quadrature::gauss_legendre_points;
+use remus_math::quadrature::{MAX_ORDER, gauss_legendre_points};
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
 
@@ -168,7 +168,7 @@ impl Sum {
         self.reach = self.reach.max(reach);
     }
 
-    /// The spans of a spline from `t0` to `t1`; its length there.
+    /// The spans of a spline from `t0` to `t1`; no less than its length there.
     fn along_spline(&mut self, spline: &NurbsCurve, t0: f64, t1: f64) -> f64 {
         let (low, high) = (t0.min(t1), t0.max(t1));
         let mut stops = vec![low];
@@ -194,7 +194,8 @@ impl Sum {
         length
     }
 
-    /// A piece of a spline from its first pole to its last; its length.
+    /// A piece of a spline from its first pole to its last; no less than its
+    /// length.
     ///
     /// A straight one is its chord. Any other is read where the reading is
     /// proven to the loop's own tolerance, and in halves elsewhere. What is
@@ -209,13 +210,12 @@ impl Sum {
             let slack = self.slack((piece.from - ORIGIN).length() + reach.longest);
             let little = 0.1 * slack * reach.longest;
             let (from, to) = (piece.from, piece.end());
-            let mut whole = (NOTHING, (to - piece.start()).length(), reach.between());
-            if whole.2 > little {
-                let piece = piece.evened();
+            let mut whole = (NOTHING, reach.between());
+            if whole.1 > little && !piece.lost {
+                let piece = piece.clone().evened();
                 let doubt = piece.doubt(&reach);
                 if doubt <= little {
-                    let (twice, run) = piece.read();
-                    whole = (twice, run, doubt);
+                    whole = (piece.read(), doubt);
                 } else if self.halvings < most {
                     self.halvings += 1;
                     let [first, second] = piece.halves();
@@ -223,11 +223,11 @@ impl Sum {
                     continue;
                 }
             }
-            let (twice, run, doubt) = whole;
+            let (twice, doubt) = whole;
             self.go_to(from + to);
             self.twice += twice;
             self.doubt += doubt;
-            length += run;
+            length += piece.no_longer_than(3);
         }
         length
     }
@@ -253,11 +253,15 @@ const MOST_HALVINGS: usize = 128;
 /// The part of a spline within one knot span, by poles of its own: a Bezier
 /// curve that has nothing to do with the spline's parameter. Weights far apart
 /// crowd most of an arc into a little of that, where few numbers lie.
+#[derive(Clone)]
 struct Piece {
     /// What the poles are counted from: one of them, so that they are as
     /// exact far out as at the origin.
     from: Point3,
     poles: Vec<Pole>,
+    /// Whether a weight is so much lighter than the heaviest that no number
+    /// holds it any more: only the poles still say where the curve runs.
+    lost: bool,
 }
 
 /// A pole, from where its piece counts them, and its weight.
@@ -320,6 +324,7 @@ impl Piece {
                 weight: weight / heaviest,
             })
             .collect();
+        let lost = own.iter().any(|pole| pole.weight < f64::MIN_POSITIVE);
         // The spline's polar form: `k` of its arguments at `high`, the others
         // at `low`.
         let mut poles = own.clone();
@@ -345,6 +350,7 @@ impl Piece {
         Self {
             from: points[0],
             poles,
+            lost,
         }
     }
 
@@ -358,10 +364,12 @@ impl Piece {
 
     /// The same curve run at another pace, so that its ends weigh the same.
     fn evened(mut self) -> Self {
+        let degree = (self.poles.len() - 1) as f64;
         let [first, last] = [0, self.poles.len() - 1].map(|k| self.poles[k].weight);
-        let by = (first / last).powf(1.0 / (self.poles.len() - 1) as f64);
-        if by.is_normal() && first.to_bits() != last.to_bits() {
-            let mut factor = 1.0;
+        let by = first.powf(1.0 / degree) / last.powf(1.0 / degree);
+        // Both ends meet halfway: neither gets lighter than the lighter was.
+        let mut factor = last.sqrt() / first.sqrt();
+        if by.is_normal() && factor.is_normal() && first.to_bits() != last.to_bits() {
             for pole in &mut self.poles {
                 pole.weight *= factor;
                 factor *= by;
@@ -382,8 +390,23 @@ impl Piece {
                 .collect();
         }
         second.reverse();
-        let from = self.from;
-        [first, second].map(|poles| Self { from, poles })
+        let (from, lost) = (self.from, self.lost);
+        [first, second].map(|poles| Self { from, poles, lost })
+    }
+
+    /// No less than its length, and hardly more: the way along its poles, taken
+    /// of its halves, `more` times, where that is much more than its chord.
+    fn no_longer_than(&self, more: usize) -> f64 {
+        let along = self.poles.windows(2);
+        let along: f64 = along.map(|pair| (pair[1].at - pair[0].at).length()).sum();
+        if more == 0 || self.lost || along <= 1.01 * (self.end() - self.start()).length() {
+            return along;
+        }
+        let halves = self.halves();
+        halves
+            .iter()
+            .map(|half| half.no_longer_than(more - 1))
+            .sum()
     }
 
     fn reach(&self) -> Reach {
@@ -405,14 +428,14 @@ impl Piece {
     }
 
     /// How many points [`Self::read`] takes: enough to be exact where all
-    /// weights are the same.
+    /// weights are the same, up to a degree of [`MAX_ORDER`].
     fn points(&self) -> usize {
         let (low, high) = self.weights();
         let degree = self.poles.len() - 1;
         if high > low {
             MOST_POINTS
         } else {
-            degree.min(MOST_POINTS)
+            degree.min(MAX_ORDER)
         }
     }
 
@@ -436,7 +459,7 @@ impl Piece {
             return 0.0;
         }
         let (middle, half) = (0.5 * (low + high), 0.5 * (high - low));
-        let most = 6.0 * f64::from(degree) * reach.far * reach.wide * high * high;
+        let most = 6.0 * f64::from(degree) * reach.far * reach.wide;
         let off = |share: f64| {
             let a = (share * middle / half)
                 .powf(1.0 / f64::from(degree))
@@ -445,8 +468,8 @@ impl Piece {
                 return f64::INFINITY;
             }
             let r = a + a.mul_add(a, -1.0).sqrt();
-            let least = middle - half * a.powi(degree);
-            2.0 * most * a.powi(2 * degree - 1) / (least * least) * r.powi(-exact) / (r - 1.0)
+            let heavier = high / (middle - half * a.powi(degree));
+            2.0 * most * a.powi(2 * degree - 1) * heavier * heavier * r.powi(-exact) / (r - 1.0)
         };
         [0.3, 0.6, 0.8]
             .into_iter()
@@ -454,10 +477,10 @@ impl Piece {
             .fold(f64::INFINITY, f64::min)
     }
 
-    /// Twice the area between it and its chord, and its length.
-    fn read(&self) -> (Vec3, f64) {
+    /// Twice the area between it and its chord.
+    fn read(&self) -> Vec3 {
         let start = self.start();
-        let (mut twice, mut run) = (NOTHING, 0.0);
+        let mut twice = NOTHING;
         let mut poles = Vec::with_capacity(self.poles.len());
         for node in gauss_legendre_points(self.points()) {
             let [share, rest] = [node.x, -node.x].map(|x| 0.5f64.mul_add(x, 0.5));
@@ -476,9 +499,8 @@ impl Piece {
                 * (b.weight / here.weight);
             let along = (b.at - a.at) * pace;
             twice += (here.at - start).cross(along) * node.w;
-            run += along.length() * node.w;
         }
-        (twice, run)
+        twice
     }
 }
 
@@ -933,6 +955,88 @@ mod tests {
             (EdgeCurve::NurbsCurve(two), 1.0, 0.0),
         ];
         assert_side(&curves, -1e4 * gap, "two cubics");
+    }
+
+    /// A weight as light as numbers go, and one halfway to the other end's in
+    /// size: the curve of three equal weights, run at another pace.
+    #[test]
+    fn an_arc_with_a_weight_as_light_as_numbers_go_is_no_other_arc() {
+        let clamped = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let arc = |high: f64, weights: [f64; 3]| {
+            let poles = [(0.0, 0.0), (5.0, high), (10.0, 0.0)];
+            let poles = poles.map(|(x, y)| Point3::new(x, y, 0.0)).to_vec();
+            NurbsCurve::new(2, clamped.clone(), poles, weights.to_vec()).unwrap()
+        };
+        let (light, least) = (f64::MIN_POSITIVE, f64::from_bits(1));
+        for (weights, told) in [
+            ([light, light.sqrt(), 1.0], true),
+            ([1.0, light.sqrt(), light], true),
+            ([1e-200, 1e-100, 1.0], true),
+            ([1.0, 1e100, 1e200], true),
+            // Too light for a number of full length: told by the poles alone,
+            // which leave both sides open.
+            ([least, least.sqrt(), 1.0], false),
+            ([1.0, least.sqrt(), least], false),
+            ([1e-300, 1.0, 1e300], false),
+        ] {
+            let curves = [
+                (EdgeCurve::NurbsCurve(arc(6.0, weights)), 0.0, 1.0),
+                (EdgeCurve::NurbsCurve(arc(7.0, [1.0; 3])), 1.0, 0.0),
+            ];
+            if told {
+                assert_side(&curves, 10.0 / 3.0, &format!("{weights:?}"));
+                continue;
+            }
+            let mut topo = Topology::new();
+            let wire = looped(&mut topo, &curves, false);
+            let area = loop_area(&topo, wire).unwrap().unwrap();
+            assert!((area.vector.dot(UP) - 10.0 / 3.0).abs() <= area.doubt);
+            assert_eq!(area.turns_left_about(UP), None);
+        }
+    }
+
+    /// A parabola in poles of a high degree over the same one in poles of its
+    /// own, a little to its side.
+    #[test]
+    fn an_arc_of_a_high_degree_is_read_as_the_arc_it_is() {
+        for degree in [2_u32, 9, 15, 16, 17, 20] {
+            let n = f64::from(degree);
+            let poles = (0..=degree).map(|i| {
+                let i = f64::from(i);
+                Point3::new(100.0 * i / n, 100.0 * i * (n - i) / (n * (n - 1.0)), 0.0)
+            });
+            let size = degree as usize + 1;
+            let knots = [vec![0.0; size], vec![1.0; size]].concat();
+            let high = NurbsCurve::new(size - 1, knots, poles.collect(), vec![1.0; size]).unwrap();
+            let poles = [(0.0, 0.001), (50.0, 50.001), (100.0, 0.001)];
+            let poles = poles.map(|(x, y)| Point3::new(x, y, 0.0)).to_vec();
+            let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+            let low = NurbsCurve::new(2, knots, poles, vec![1.0; 3]).unwrap();
+            let curves = [
+                (EdgeCurve::NurbsCurve(high), 0.0, 1.0),
+                (EdgeCurve::NurbsCurve(low), 1.0, 0.0),
+            ];
+            assert_side(&curves, 0.1, &format!("degree {degree}"));
+        }
+    }
+
+    /// An arc that turns back before the points it is read at: the loop is as
+    /// long as it is, and its area no more than its tolerance times that.
+    #[test]
+    fn a_way_there_and_back_counts_for_the_length_of_a_loop() {
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let poles = [(0.0, 0.0), (-100.0 / 3.0, 0.0), (100.0, 1.86e-6)];
+        let poles = poles.map(|(x, y)| Point3::new(x, y, 0.0)).to_vec();
+        let arc = NurbsCurve::new(2, knots, poles, vec![1.0; 3]).unwrap();
+        for back in [false, true] {
+            let mut topo = Topology::new();
+            let curves = [(EdgeCurve::NurbsCurve(arc.clone()), 0.0, 1.0)];
+            let wire = looped(&mut topo, &curves, back);
+            let area = loop_area(&topo, wire).unwrap().unwrap();
+            // There and back on the arc is 113.3 long, the chord 100.
+            assert!(area.doubt > 640.0 / 3.0 * 1e-7 && area.doubt < 2.3e-5);
+            assert_eq!(area.turns_left_about(UP), None);
+        }
     }
 
     /// Straight sides far out whose poles do not follow each other: they are as
