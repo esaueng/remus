@@ -247,6 +247,17 @@ fn check(
     frame: &Frame,
     loops: &[Vec<Seg>],
     written: &[Written],
+    size: (f64, f64),
+) -> (Topology, SolidId) {
+    let sections: Vec<_> = written.iter().map(|&w| (loops, w)).collect();
+    check_each(what, frame, &sections, size)
+}
+
+/// As `check`, each section with loops of its own.
+fn check_each(
+    what: &str,
+    frame: &Frame,
+    written: &[(&[Vec<Seg>], Written)],
     (area, outline): (f64, f64),
 ) -> (Topology, SolidId) {
     let mut topo = Topology::new();
@@ -254,7 +265,7 @@ fn check(
     let sections: Vec<_> = written
         .iter()
         .zip(heights)
-        .map(|(&w, h)| frame.section(&mut topo, loops, h, w))
+        .map(|(&(loops, w), h)| frame.section(&mut topo, loops, h, w))
         .collect();
     let solid = loft_through(&mut topo, &sections).unwrap_or_else(|e| panic!("{what}: {e}"));
     let report = remus_operations::validate::validate_solid(&topo, solid).unwrap();
@@ -855,6 +866,135 @@ fn faulty_sections_are_refused_as_before() {
             let mut topo = Topology::new();
             let pair = [0.0, 3.0].map(|h| frame.section(&mut topo, &loops, h, written(0, 0)));
             assert!(loft_through(&mut topo, &pair).is_err(), "a hole {what}");
+        }
+    }
+}
+
+/// Edges only a few tolerances long, beside where a loop starts or where the
+/// circle it becomes does, hide neither from the walk along the loops.
+#[test]
+fn short_edges_beside_the_start_do_not_matter() {
+    // The loop with the edges on both sides of its first corner cut `e` off.
+    let cut = |mut segs: Vec<Seg>, e: f64| {
+        let share = |seg: &Seg| {
+            let (a, b) = (seg.at(0.0), seg.at(1e-6));
+            e * 1e-6 / (a[0] - b[0]).hypot(a[1] - b[1])
+        };
+        let (first, last) = (segs.remove(0), segs.pop().unwrap());
+        let (s, t) = (share(&first), 1.0 - share(&last));
+        let mut out = vec![first.part(0.0, s), first.part(s, 1.0)];
+        out.extend(segs);
+        out.extend([last.part(0.0, t), last.part(t, 1.0)]);
+        out
+    };
+    let short = |c: P2, middle: f64, e: f64| {
+        let half = 0.25 * e;
+        vec![
+            Arc(c, 2.0, middle - half, 2.0 * half),
+            Arc(c, 2.0, middle + half, TAU - 2.0 * half),
+        ]
+    };
+    let halves = |c: P2| vec![Arc(c, 2.0, 0.0, PI), Arc(c, 2.0, PI, PI)];
+    let round = (4.0 * PI, 4.0 * PI);
+    let plate = |hole: Vec<Seg>| [square(6.0), hole];
+    let centre = [0.5, -0.25];
+    for frame in [
+        Frame::flat(),
+        Frame::turned(Point3::new(1.0, 2.0, 3.0), 1.0),
+    ] {
+        for e in [3e-7, 1e-6, 5e-6, 2e-5, 1e-4] {
+            let mut stacks = vec![
+                (
+                    "a square",
+                    vec![cut(square(2.0), e)],
+                    vec![square(2.0)],
+                    (16.0, 16.0),
+                    [6, 0, 0],
+                ),
+                (
+                    "an ellipse",
+                    vec![cut(oval(Conic, 0.3), e)],
+                    vec![oval(Conic, 0.3)],
+                    (6.0 * PI, oval_length()),
+                    [2, 0, 4],
+                ),
+            ];
+            for quarter in 0..4 {
+                let middle = FRAC_PI_2 * f64::from(quarter);
+                let (one, two) = (short(centre, middle, e), halves(centre));
+                stacks.push((
+                    "a circle",
+                    vec![one.clone()],
+                    vec![two.clone()],
+                    round,
+                    [2, 1, 0],
+                ));
+                stacks.push((
+                    "a hole",
+                    plate(one).to_vec(),
+                    plate(two).to_vec(),
+                    (144.0 - round.0, 48.0 + round.1),
+                    [6, 1, 0],
+                ));
+            }
+            // The mesh of a wall only 3e-7 wide has a gap, however it is made.
+            if e < 1e-6 {
+                stacks.drain(..2);
+            }
+            for (what, cut, plain, size, faces) in &stacks {
+                let (w, what) = (written(0, 0), format!("{what} {e:e}"));
+                for pair in [[cut, plain], [plain, cut], [cut, cut]] {
+                    let pair = pair.map(|loops| (&loops[..], w));
+                    let (topo, solid) = check_each(&what, &frame, &pair, *size);
+                    let got = carriers(&topo, solid);
+                    assert_eq!(got[1], faces[1], "{what}: {got:?}");
+                    assert!(got[0] >= faces[0], "{what}: {got:?}");
+                    assert_eq!(got[2] > 0, faces[2] > 0, "{what}: {got:?}");
+                }
+            }
+        }
+    }
+}
+
+/// A spline is held to its section's plane by where it runs, not by poles
+/// that it stays well inside of.
+#[test]
+fn a_spline_leaves_its_plane_only_where_the_curve_does() {
+    // Straight seen from above, its inner poles this far up and down.
+    let build = |frame: &Frame, up: [f64; 2]| {
+        let mut topo = Topology::new();
+        let pair = [0, 1].map(|i| {
+            let h = [0.0, 3.0][i];
+            let id = frame.section(&mut topo, &[square(2.0)], h, written(0, 0));
+            let wire = topo.face(id).unwrap().outer_wire();
+            let edge = topo.wire(wire).unwrap().edges()[0].edge();
+            let poles = [
+                (-2.0, 0.0),
+                (-2.0 / 3.0, up[i]),
+                (2.0 / 3.0, -up[i]),
+                (2.0, 0.0),
+            ];
+            let poles = poles.map(|(x, z)| frame.at([x, -2.0], h + z));
+            let knots = [[0.0; 4], [1.0; 4]].concat();
+            let curve = NurbsCurve::new(3, knots, poles.to_vec(), vec![1.0; 4]).unwrap();
+            let edge = topo.edge_mut(edge).unwrap();
+            edge.set_curve(EdgeCurve::NurbsCurve(curve));
+            edge.set_trim(Some((0.0, 1.0)));
+            id
+        });
+        let solid = loft_two(&mut topo, pair)?;
+        remus_operations::measure::solid_volume(&topo, solid, 1e-3)
+            .map_err(|error| error.to_string())
+    };
+    for frame in [
+        Frame::flat(),
+        Frame::turned(Point3::new(1.0, 2.0, 3.0), 1.0),
+    ] {
+        // The curve goes 0.2887 as far as its poles.
+        let volume = build(&frame, [7.5e-8, 1.5e-7]).unwrap();
+        assert!((volume - 48.0).abs() <= 1e-6, "{volume}");
+        for up in [[0.0, 6e-7], [6e-7, 0.0], [6e-7, 6e-7]] {
+            assert!(build(&frame, up).is_err(), "{up:?}");
         }
     }
 }

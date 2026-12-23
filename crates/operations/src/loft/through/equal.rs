@@ -144,17 +144,19 @@ impl Piece {
         let mut near = vec![(self.clone(), 0.0)];
         let mut width = 1.0_f64;
         for _ in 0..LEVELS {
-            width *= 0.5;
+            let half = 0.5 * width;
             let mut next = Vec::new();
-            for (piece, from) in near {
+            for (piece, from) in &near {
                 let [left, right] = piece.split(0.5);
-                next.extend([(left, from), (right, from + width)]);
+                next.extend([(left, *from), (right, from + half)]);
             }
             next.retain(|(piece, _)| piece.box_gap(point) <= reach);
+            // A piece a few reaches long is near all over. The parts it has
+            // been cut in are short enough to start from.
             if next.len() > 64 {
-                return None;
+                break;
             }
-            near = next;
+            (near, width) = (next, half);
         }
         let mut best: Option<(f64, f64)> = None;
         for (_, from) in near {
@@ -386,7 +388,7 @@ fn read_loop(
 }
 
 /// Whether two loops trace one curve within `tol`, in the same direction.
-fn traces(mut a: VecDeque<Piece>, mut b: VecDeque<Piece>, tol: f64) -> bool {
+fn traces(a: &VecDeque<Piece>, mut b: VecDeque<Piece>, tol: f64) -> bool {
     // Start `b` where `a` starts.
     let Some(start) = a.front().map(Piece::start) else {
         return false;
@@ -403,16 +405,24 @@ fn traces(mut a: VecDeque<Piece>, mut b: VecDeque<Piece>, tol: f64) -> bool {
     let Some(cut) = b.pop_front() else {
         return false;
     };
+    // From a corner that is as good as there, or else from the very place.
+    let mut corner = b.clone();
     if (cut.start() - start).length() <= tol {
-        b.push_front(cut);
+        corner.push_front(cut.clone());
     } else if (cut.end() - start).length() <= tol {
-        b.push_back(cut);
-    } else {
-        let [left, right] = cut.split(t);
-        b.push_front(right);
-        b.push_back(left);
+        corner.push_back(cut.clone());
     }
+    if corner.len() > b.len() && side_by_side(a.clone(), corner, tol) {
+        return true;
+    }
+    let [left, right] = cut.split(t);
+    b.push_front(right);
+    b.push_back(left);
+    side_by_side(a.clone(), b, tol)
+}
 
+/// Whether two loops keep within `tol` of each other from start to end.
+fn side_by_side(mut a: VecDeque<Piece>, mut b: VecDeque<Piece>, tol: f64) -> bool {
     let mut splits = 0;
     loop {
         let (p, q) = match (a.pop_front(), b.pop_front()) {
@@ -421,26 +431,29 @@ fn traces(mut a: VecDeque<Piece>, mut b: VecDeque<Piece>, tol: f64) -> bool {
             // One loop goes on where the other has closed.
             (Some(_), None) | (None, Some(_)) => return false,
         };
-        if (p.end() - q.end()).length() <= tol {
-            if !within(p.apart(&q), tol) {
-                return false;
-            }
+        let level = (p.end() - q.end()).length() <= tol;
+        if level && a.is_empty() == b.is_empty() && within(p.apart(&q), tol) {
             continue;
         }
         splits += 1;
         if splits > MAX_SPLITS {
             return false;
         }
-        let (short, cut) = if let Some((t, _)) = q.find(p.end(), tol) {
-            let [short, rest] = q.split(t);
-            b.push_front(rest);
-            (p, short)
-        } else if let Some((t, _)) = p.find(q.end(), tol) {
-            let [short, rest] = p.split(t);
-            a.push_front(rest);
-            (q, short)
-        } else {
-            return false;
+        // Pieces that end as good as together may still not be one stretch of
+        // the curve. The one that goes on past the other's end meets it best.
+        let on = [q.find(p.end(), tol), p.find(q.end(), tol)];
+        let (short, cut) = match on {
+            [Some((t, gap)), other] if !level || other.is_none_or(|(_, o)| gap <= o) => {
+                let [short, rest] = q.split(t);
+                b.push_front(rest);
+                (p, short)
+            }
+            [_, Some((t, _))] => {
+                let [short, rest] = p.split(t);
+                a.push_front(rest);
+                (q, short)
+            }
+            [_, None] => return false,
         };
         if !within(short.apart(&cut), tol) {
             return false;
@@ -449,9 +462,9 @@ fn traces(mut a: VecDeque<Piece>, mut b: VecDeque<Piece>, tol: f64) -> bool {
 }
 
 fn same_loop(a: &VecDeque<Piece>, b: &VecDeque<Piece>, tol: f64) -> bool {
-    traces(a.clone(), b.clone(), tol) || {
+    traces(a, b.clone(), tol) || {
         let back = b.iter().rev().cloned().map(Piece::reversed).collect();
-        traces(a.clone(), back, tol)
+        traces(a, back, tol)
     }
 }
 
@@ -473,13 +486,21 @@ pub(super) struct Prism {
     height: f64,
 }
 
-/// Whether every pole of a loop, and so the loop, is within `tol` of a plane
-/// through the anchor's point `on`.
+/// Whether a loop is within `tol` of a plane through the anchor's point `on`:
+/// its poles are, or those of its pieces cut in up to eight are.
 fn flat(outline: &VecDeque<Piece>, normal: Vec3, on: Vec3, tol: f64) -> bool {
-    let poles = outline.iter().flat_map(|piece| &piece.0);
-    poles
-        .map(|&pole| (place(pole) - on).dot(normal).abs())
-        .all(|gap| within(gap, tol))
+    fn held(piece: &Piece, near: &dyn Fn(Vec3) -> bool, cuts: u8) -> bool {
+        piece.0.iter().all(|&pole| near(place(pole)))
+            || (cuts > 0
+                && near(piece.start())
+                && near(piece.end())
+                && piece
+                    .split(0.5)
+                    .iter()
+                    .all(|half| held(half, near, cuts - 1)))
+    }
+    let near = |p: Vec3| within((p - on).dot(normal).abs(), tol);
+    outline.iter().all(|piece| held(piece, &near, 3))
 }
 
 /// The prism every section is a section of, each within the tolerance.
@@ -564,12 +585,15 @@ pub(super) fn prism(
                 if !flat(&rim, axis, Vec3::new(0.0, 0.0, 0.0), tol) {
                     return Ok(None);
                 }
+                // Any other loop is its own rim.
+                if circle.is_some() && !same_loop(&rim, own, tol) {
+                    return Ok(None);
+                }
                 circles.push(circle);
                 built.push(rim);
             }
             first = Some(Outline(built));
-        }
-        if !first
+        } else if !first
             .as_ref()
             .is_some_and(|first| same_region(first, &outline, tol))
         {
