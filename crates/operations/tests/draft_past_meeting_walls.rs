@@ -713,3 +713,118 @@ fn a_box_closes_as_well_far_from_the_origin() {
         }
     }
 }
+
+/// A pull that leans off the wall it drafts, about a point far from the origin:
+/// the wall turns about the line where it crosses the neutral plane, and where
+/// that is does not depend on where the body is.
+#[test]
+fn a_hinge_far_from_the_origin_is_where_it_is_near_it() {
+    let [w, d, h] = [6_400.0, 8_600.0, 5_700.0];
+    let pull = Vec3::new(1.0, 0.1, 0.0);
+    // `x + y / 10` is 46.7 at the neutral point, and the wall is on `y = 0`.
+    let over = 2.0 / 1.0_f64.hypot(0.1);
+    let end = -46.7 * over;
+    // It meets the wall across from it at `x = reach`, short of the end.
+    let reach = (d - end) / over;
+    for out in [0.0, 1e6, 3_333_333.3, 1e7, 1e11] {
+        for along in [Vec3::new(1.0, 0.0, 0.0), Vec3::new(-1.0, 0.0, 0.7)] {
+            let label = format!("{out:e} out along {along:?}");
+            let mut topo = Topology::new();
+            let body = make_box(&mut topo, w, d, h).unwrap();
+            let place = along * out;
+            let moved = Mat4::translation(place.x(), place.y(), place.z());
+            transform_solid(&mut topo, body, &moved).unwrap();
+            let wall = facing(&topo, body, Vec3::new(0.0, -1.0, 0.0));
+            let neutral = at(place.x(), 467.0, 0.0);
+            let angle = -2.0_f64.atan();
+            let wedge = draft(&mut topo, body, &[wall], pull, neutral, angle)
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(census(&topo, wedge), [5, 9, 6], "{label}");
+            let mut ends = 0;
+            for v in solid_vertices(&topo, wedge).unwrap() {
+                let y = topo.vertex(v).unwrap().point().y();
+                if y < 1.0 {
+                    // A few units in the last place of a body this size.
+                    let slack = 8.0 * f64::EPSILON * d;
+                    assert!((y - end).abs() < slack, "{label}: {y}, not {end}");
+                    ends += 1;
+                }
+            }
+            assert_eq!(ends, 2, "{label}");
+            if out < 2e7 {
+                holds(&label, &topo, wedge, h * reach * (d - end) / 2.0);
+            }
+        }
+    }
+}
+
+/// A cube turned about its height so that the ends of edges at one corner of
+/// its base come out more than the tolerance apart: they are one corner, as no
+/// edge is that short, and its walls close to a pyramid.
+#[test]
+fn ends_of_edges_at_one_corner_are_joined() {
+    for (side, turn) in [
+        (3e8, 0.047_13),
+        (3e8, 0.0),
+        (1e7, 0.047_13),
+        (10.0, 0.047_13),
+    ] {
+        let label = format!("{side:e} wide, turned {turn}");
+        let mut topo = Topology::new();
+        let body = make_box(&mut topo, side, side, side).unwrap();
+        transform_solid(&mut topo, body, &Mat4::rotation_z(turn)).unwrap();
+        let walls = walls(&topo, body);
+        let pyramid = draft_inward(&mut topo, body, &walls, UP, at(0.0, 0.0, 0.0), FRAC_PI_4)
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(census(&topo, pyramid), [5, 8, 5], "{label}");
+        let volume = solid_volume(&topo, pyramid, side / 100.0).unwrap();
+        let want = side.powi(3) / 6.0;
+        assert!((volume / want - 1.0).abs() < 1e-9, "{label}: {volume}");
+        assert!(
+            validate_solid(&topo, pyramid).unwrap().is_valid(),
+            "{label}"
+        );
+    }
+}
+
+/// A rhombus 2 long and 2e-6 across, drafted until its top is down to a part of
+/// that: the blunt corners of the top come as near to each other as the ends of
+/// edges that are joined, with no edge between them. It is what its planes
+/// enclose or is refused.
+#[test]
+fn near_corners_with_no_edge_between_them_are_not_taken_for_one() {
+    let half = 1e-6;
+    let outline = [(-1.0, 0.0), (0.0, -half), (1.0, 0.0), (0.0, half)];
+    let outline = outline.map(|(x, y)| at(x, y, 0.0));
+    // From its middle to a side.
+    let inner = half / 1.0_f64.hypot(half);
+    let mut built = Vec::new();
+    for part in [0.5, 0.25, 0.15, 0.105, 0.095, 0.07, 0.05, 0.01, 0.0, -0.5] {
+        let label = format!("{part} left");
+        let mut topo = Topology::new();
+        let body = prism(&mut topo, &outline, UP);
+        let walls = walls(&topo, body);
+        let angle = (inner * (1.0 - part)).atan();
+        let hinge = at(0.0, 0.0, 0.0);
+        let Ok(tapered) = draft_inward(&mut topo, body, &walls, UP, hinge, angle) else {
+            continue;
+        };
+        // The section shrinks in proportion, to nothing at `height`.
+        let height = 1.0 / (1.0 - part);
+        let whole = 2.0 * half * height / 3.0;
+        let volume = if part > 0.0 {
+            whole * part.mul_add(-part * part, 1.0)
+        } else {
+            whole
+        };
+        let got = solid_volume(&topo, tapered, 0.1).unwrap();
+        assert!(
+            (got / volume - 1.0).abs() < 1e-6,
+            "{label}: {got}, not {volume}"
+        );
+        let faces = if part > 0.0 { [6, 12, 8] } else { [5, 8, 5] };
+        assert_eq!(census(&topo, tapered), faces, "{label}");
+        built.push(part);
+    }
+    assert!(built.contains(&0.15), "{built:?}");
+}

@@ -248,9 +248,7 @@ pub fn draft_with_evolution(
     let pull = pull_direction.normalize()?;
     let taper = Taper {
         pull,
-        // Neutral plane: passes through neutral_point with normal = pull
-        // direction.
-        neutral_d: dot_normal_point(pull, neutral_point),
+        neutral_point,
         tan_angle: angle_radians.tan(),
     };
 
@@ -267,14 +265,14 @@ pub fn draft_with_evolution(
 }
 
 /// The taper a draft applies: a point at signed height `h` above the neutral
-/// plane (`pull · p = neutral_d`) is displaced along its face's outward
-/// normal by `h * tan_angle`.
+/// plane (`pull · (p - neutral_point) = 0`) is displaced along its face's
+/// outward normal by `h * tan_angle`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Taper {
     /// Unit pull direction.
     pull: Vec3,
-    /// The neutral plane's `d` in `pull · p = d`.
-    neutral_d: f64,
+    /// A point of the neutral plane.
+    neutral_point: Point3,
     /// Tangent of the draft angle.
     tan_angle: f64,
 }
@@ -344,9 +342,10 @@ fn draft_sharp_inner(
     let tol = Tolerance::new();
     let Taper {
         pull,
-        neutral_d,
+        neutral_point,
         tan_angle,
     } = taper;
+    let neutral_d = dot_normal_point(pull, neutral_point);
 
     let solid_data = topo.solid(solid)?;
     let cavity_shells = solid_data.inner_shells().to_vec();

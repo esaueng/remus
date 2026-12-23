@@ -6,8 +6,8 @@
 //! places, so the construction by relocated corners refuses.
 //!
 //! A body whose every vertex is certain to lie inside the plane of its every
-//! face is convex and is what those planes enclose, so the drafted body is what the tapered
-//! planes enclose. Its edges are read from the planes, two at a time, each cut
+//! face is convex and is what those planes enclose, so the drafted body is what
+//! the tapered planes enclose. Its edges are read from the planes, two at a time, each cut
 //! to where all the others allow it, and its corners are solved again from
 //! every plane that meets there. Nothing here moves a plane or closes a gap:
 //! where the edges do not bound each face in one cycle there is no answer.
@@ -20,6 +20,11 @@
 //! Everything is read from a corner of the body, so that the rounding of it
 //! follows the size of the body and not its place; only the corners found are
 //! put back in their place.
+//!
+//! Nothing is promised for a body larger than about 2.8e7, or farther than that
+//! from the origin: one rounding of a coordinate there is more than a sixteenth
+//! of the linear tolerance (`tol / (16 ε)`, the range blend groups have too).
+//! Many such bodies are drafted all the same.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -80,7 +85,7 @@ pub(super) fn specs(
     let Some((corners, margin)) = convex_corners(topo, all_faces, place, &old, eps)? else {
         return Ok(None);
     };
-    let neutral_d = taper.neutral_d - crate::dot_normal_point(taper.pull, place);
+    let neutral_d = taper.pull.dot(taper.neutral_point - place);
     let tilted = old.iter().zip(all_faces).zip(drafted);
     let new: Vec<Plane> = tilted
         .map(|((&plane, &face), &drafted)| {
@@ -120,11 +125,19 @@ pub(super) fn specs(
     }
 
     // The corners: ends of edges at one place, solved from all planes there.
+    // Each end may be the tolerance off its corner, so two may be twice that
+    // apart. No edge is that short, but corners with none between them can be
+    // as near, across a thin body. Taken for one, they leave a corner too few
+    // for the edges, and nothing makes up for it: a corner taken for two would,
+    // but the faces round a corner follow each other along its edges, so one of
+    // them is then left with an open outline.
     let mut places: Vec<(Point3, BTreeSet<usize>)> = Vec::new();
     let mut joined: Vec<[usize; 2]> = Vec::with_capacity(edges.len());
     for edge in &edges {
         joined.push(edge.ends.map(|end| {
-            let near = places.iter().position(|(p, _)| (*p - end).length() <= tol);
+            let near = places
+                .iter()
+                .position(|(p, _)| (*p - end).length() <= 2.0 * tol);
             let at = near.unwrap_or_else(|| {
                 places.push((end, BTreeSet::new()));
                 places.len() - 1
