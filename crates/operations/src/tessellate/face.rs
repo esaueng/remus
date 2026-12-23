@@ -86,6 +86,25 @@ pub(super) fn cylinder_has_non_standard_boundary(
     Ok(has_nurbs || has_ellipse || (all_line && wire.edges().len() > 4))
 }
 
+/// A torus face's mesh with the parameters and outward normal of every vertex
+/// read from the carrier.
+fn with_torus_uvs(
+    torus: &remus_math::surfaces::ToroidalSurface,
+    mut mesh: super::TriangleMesh,
+) -> TriangleMeshUV {
+    let uvs = mesh
+        .positions
+        .iter()
+        .zip(&mut mesh.normals)
+        .map(|(&point, normal)| {
+            let (u, v) = torus.project_point(point);
+            *normal = torus.normal(u, v);
+            [u, v]
+        })
+        .collect();
+    TriangleMeshUV { mesh, uvs }
+}
+
 /// Is this torus face bounded by anything other than its own iso-circles?
 ///
 /// Every curved edge of a parametric-rectangle torus face is a parallel (a
@@ -432,8 +451,8 @@ fn in_body(
 /// robustness and fallback volume accuracy depend on the density), display
 /// and export callers pass `false` (the chord formula already bounds sag).
 ///
-/// With a `body` the general fill may take trimmed sphere faces; see
-/// `tessellate_sphere_cap_shared`.
+/// With a `body`, a trimmed sphere or torus face of it that no other mesher
+/// takes is meshed from its loops, sampled here.
 pub(super) fn tessellate_with_uvs_floor(
     topo: &Topology,
     face: FaceId,
@@ -763,62 +782,86 @@ pub(super) fn tessellate_with_uvs_floor(
             // actual wire, as the solid path does, against a local pool. A
             // periodic band (a tube piece between two cuts across it) bounds
             // no chart polygon; it is meshed by the solid path's band mesher.
-            let mut mesh = if let Some(band) = super::solid::tessellate_torus_band_face(
+            let band = super::solid::tessellate_torus_band_face(
                 topo,
                 face,
                 deflection,
                 angular_tol,
                 curvature_floor,
-            )? {
-                band
-            } else {
-                let mut mesh = super::TriangleMesh::default();
-                super::nonplanar::tessellate_nonplanar_cdt(
+            )?;
+            let meshed = band.map_or_else(
+                || {
+                    let mut mesh = super::TriangleMesh::default();
+                    super::nonplanar::tessellate_nonplanar_cdt(
+                        topo,
+                        face,
+                        face_data,
+                        deflection,
+                        angular_tol,
+                        curvature_floor,
+                        false,
+                        &remus_math::det_hash::DetHashMap::default(),
+                        &mut mesh,
+                        &mut super::PointMergeMap::default(),
+                    )
+                    .map(|()| mesh)
+                },
+                Ok,
+            );
+            // What these leave open or lay on the wrong side of the loops.
+            let mended = if let Some(body) = body {
+                super::solid::mend_lone_torus_mesh(
                     topo,
+                    body,
                     face,
-                    face_data,
                     deflection,
                     angular_tol,
                     curvature_floor,
-                    false,
-                    &remus_math::det_hash::DetHashMap::default(),
-                    &mut mesh,
-                    &mut super::PointMergeMap::default(),
-                )?;
-                mesh
+                    meshed.as_ref().ok(),
+                )?
+            } else {
+                None
             };
-            let uvs = mesh
-                .positions
-                .iter()
-                .map(|&p| {
-                    let (u, v) = torus.project_point(p);
-                    [u, v]
-                })
-                .collect();
-            for (normal, &point) in mesh.normals.iter_mut().zip(&mesh.positions) {
-                let (u, v) = torus.project_point(point);
-                *normal = torus.normal(u, v);
-            }
-            Ok(TriangleMeshUV { mesh, uvs })
+            Ok(with_torus_uvs(torus, mended.map_or(meshed, Ok)?))
         }
         FaceSurface::Torus(torus) => {
-            let u_range = compute_angular_range(topo, face_data, |p| torus.project_point(p))?;
-            let v_range = compute_torus_v_range(topo, face_data, torus)?;
-            let nu = segments_for_chord_deviation_a(
-                torus.major_radius(),
-                u_range.1 - u_range.0,
-                deflection,
-                angular_tol,
-                true,
-            );
-            let nv = segments_for_chord_deviation_a(
-                torus.minor_radius(),
-                v_range.1 - v_range.0,
-                deflection,
-                angular_tol,
-                true,
-            );
-            tessellate_analytic(torus, u_range, v_range, nu, nv, AnalyticKind::General)
+            // The sweep reads the outer wire alone.
+            let holed = if let Some(body) = body
+                && !face_data.inner_wires().is_empty()
+            {
+                super::solid::mend_lone_torus_mesh(
+                    topo,
+                    body,
+                    face,
+                    deflection,
+                    angular_tol,
+                    curvature_floor,
+                    None,
+                )?
+            } else {
+                None
+            };
+            if let Some(mesh) = holed {
+                Ok(with_torus_uvs(torus, mesh))
+            } else {
+                let u_range = compute_angular_range(topo, face_data, |p| torus.project_point(p))?;
+                let v_range = compute_torus_v_range(topo, face_data, torus)?;
+                let nu = segments_for_chord_deviation_a(
+                    torus.major_radius(),
+                    u_range.1 - u_range.0,
+                    deflection,
+                    angular_tol,
+                    true,
+                );
+                let nv = segments_for_chord_deviation_a(
+                    torus.minor_radius(),
+                    v_range.1 - v_range.0,
+                    deflection,
+                    angular_tol,
+                    true,
+                );
+                tessellate_analytic(torus, u_range, v_range, nu, nv, AnalyticKind::General)
+            }
         }
     }?;
 

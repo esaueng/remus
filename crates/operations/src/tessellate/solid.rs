@@ -21,6 +21,7 @@ use super::edge_sampling::{
 };
 use super::face_cache::{self, RetentionClass};
 use super::mesh_ops::fill_sub_deflection_triangular_gaps;
+use super::nonplanar::torus_region::{FaceLoops, covers_left_of, mesh_torus_region};
 use super::nonplanar::{
     BandOutcome, StalledRims, revolution_band_shared, tessellate_cone_apex_fan_shared,
     tessellate_converted_wall_band_shared, tessellate_latitude_band_shared,
@@ -651,22 +652,10 @@ pub(super) fn tessellate_torus_band_face(
             }
         }
     }
-    let faces = [face_id];
-    let edge_face_map = remus_topology::explorer::edge_to_face_map_for_faces(topo, &faces)?;
-    let edge_indices: Vec<usize> = edge_face_map.keys().copied().collect();
     // A non-band face may still admit the existing chart triangulation
     // even when it cannot use the shared boundary plan.
-    let Ok(mut plan) = build_boundary_plan(
-        topo,
-        &edge_face_map,
-        &faces,
-        &edge_indices,
-        None,
-        deflection,
-        angular_tol,
-        circle_floor,
-        None,
-    ) else {
+    let Ok(mut plan) = single_face_plan(topo, face_id, deflection, angular_tol, circle_floor)
+    else {
         return Ok(None);
     };
 
@@ -734,6 +723,76 @@ pub(super) fn tessellate_torus_band_face(
         return Ok(None);
     }
     Ok(Some(plan.merged))
+}
+
+/// A torus face of `body` meshed alone from its loops, where `mesh` is not that
+/// of the face.
+///
+/// On its own boundary plan and wound along the carrier's outward normal, by
+/// [`mesh_torus_region`]. `None` when `mesh` is the face's, or the loops mesh
+/// nothing that closes on them.
+pub(super) fn mend_lone_torus_mesh(
+    topo: &Topology,
+    body: &BodyShells,
+    face_id: FaceId,
+    deflection: f64,
+    angular_tol: f64,
+    circle_floor: bool,
+    mesh: Option<&TriangleMesh>,
+) -> Result<Option<TriangleMesh>, crate::OperationsError> {
+    let face = topo.face(face_id)?;
+    let FaceSurface::Torus(torus) = face.surface() else {
+        return Ok(None);
+    };
+    let Ok(mut plan) = single_face_plan(topo, face_id, deflection, angular_tol, circle_floor)
+    else {
+        return Ok(None);
+    };
+    let Some(mut loops) = FaceLoops::read(topo, face, &plan.edge_chains)? else {
+        return Ok(None);
+    };
+    let merged = &mut plan.merged;
+    let covers = |loops: &FaceLoops, rim: &[Point3]| {
+        mesh.is_some_and(|mesh| covers_left_of(torus, &loops.loops, rim, mesh, deflection))
+    };
+    if !body.winds_left(topo, face_id)? {
+        loops = loops.turned();
+    }
+    if covers(&loops, &merged.positions) {
+        return Ok(None);
+    }
+    let sound = mesh_torus_region(torus, &loops.loops, deflection, angular_tol, merged)
+        && patch_closes(
+            &loops.steps,
+            face.surface(),
+            &merged.positions,
+            &merged.indices,
+        );
+    Ok(sound.then_some(plan.merged))
+}
+
+/// The boundary plan of one face on its own.
+fn single_face_plan(
+    topo: &Topology,
+    face_id: FaceId,
+    deflection: f64,
+    angular_tol: f64,
+    circle_floor: bool,
+) -> Result<BoundaryPlan, crate::OperationsError> {
+    let faces = [face_id];
+    let edge_face_map = remus_topology::explorer::edge_to_face_map_for_faces(topo, &faces)?;
+    let edge_indices: Vec<usize> = edge_face_map.keys().copied().collect();
+    build_boundary_plan(
+        topo,
+        &edge_face_map,
+        &faces,
+        &edge_indices,
+        None,
+        deflection,
+        angular_tol,
+        circle_floor,
+        None,
+    )
 }
 
 /// Tessellate a first-class sheet body into a merged, boundary-preserving
@@ -3675,17 +3734,34 @@ fn wall_patch_closed(
             }
         }
     }
+    Ok(patch_closes(
+        &boundary,
+        face_data.surface(),
+        positions,
+        indices,
+    ))
+}
+
+/// Whether `indices` close on `boundary` (each step of the loops with the
+/// face on their left, and how often it is taken), use every other edge once
+/// each way, and face along `surface`'s outward normal.
+fn patch_closes(
+    boundary: &DetHashMap<(u32, u32), u32>,
+    surface: &FaceSurface,
+    positions: &[Point3],
+    indices: &[u32],
+) -> bool {
     let mut directed: DetHashMap<(u32, u32), u32> = DetHashMap::default();
     for t in indices.chunks_exact(3) {
         if t[0] == t[1] || t[1] == t[2] || t[2] == t[0] {
-            return Ok(false);
+            return false;
         }
         let (Some(&a), Some(&b), Some(&c)) = (
             positions.get(t[0] as usize),
             positions.get(t[1] as usize),
             positions.get(t[2] as usize),
         ) else {
-            return Ok(false);
+            return false;
         };
         // Into the wall: the triangle's normal against the carrier's.
         let centroid = Point3::new(
@@ -3695,12 +3771,9 @@ fn wall_patch_closed(
         );
         // A plane has no chart (its normal reads no parameters); every
         // other carrier projects.
-        let (u, v) = face_data
-            .surface()
-            .project_point(centroid)
-            .unwrap_or_default();
-        if (b - a).cross(c - a).dot(face_data.surface().normal(u, v)) < 0.0 {
-            return Ok(false);
+        let (u, v) = surface.project_point(centroid).unwrap_or_default();
+        if (b - a).cross(c - a).dot(surface.normal(u, v)) < 0.0 {
+            return false;
         }
         for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
             *directed.entry((a, b)).or_insert(0) += 1;
@@ -3709,17 +3782,80 @@ fn wall_patch_closed(
     let count =
         |map: &DetHashMap<(u32, u32), u32>, a: u32, b: u32| map.get(&(a, b)).copied().unwrap_or(0);
     for &(a, b) in boundary.keys() {
-        if count(&directed, a, b) != count(&boundary, a, b)
-            || count(&directed, b, a) != count(&boundary, b, a)
+        if count(&directed, a, b) != count(boundary, a, b)
+            || count(&directed, b, a) != count(boundary, b, a)
         {
-            return Ok(false);
+            return false;
         }
     }
-    Ok(directed.iter().all(|(&(a, b), &forward)| {
+    directed.iter().all(|(&(a, b), &forward)| {
         boundary.contains_key(&(a, b))
             || boundary.contains_key(&(b, a))
             || (forward == 1 && count(&directed, b, a) == 1)
-    }))
+    })
+}
+
+/// Mesh a ring torus face again from its loops when the triangles it has, from
+/// the given starts on, do not close on its boundary or face into it, and tell
+/// whether it is left with triangles that do.
+///
+/// The band and chart meshers each take some layouts of loops, and the
+/// fallback below them reads only the outer wire. What they mesh soundly is
+/// left as it is, and so is a face the loops alone do not mesh either.
+#[allow(clippy::too_many_arguments)]
+fn mend_torus_mesh(
+    topo: &Topology,
+    face_id: FaceId,
+    face_data: &Face,
+    torus: &remus_math::surfaces::ToroidalSurface,
+    (pos_start, idx_start): (usize, usize),
+    deflection: f64,
+    angular_tol: f64,
+    body: &BodyShells,
+    edge_global_indices: &DetHashMap<usize, Vec<u32>>,
+    merged: &mut TriangleMesh,
+    point_to_global: &mut PointMergeMap,
+) -> Result<bool, crate::OperationsError> {
+    let closes = |loops: &FaceLoops, merged: &TriangleMesh| {
+        merged.indices.len() > idx_start
+            && patch_closes(
+                &loops.steps,
+                face_data.surface(),
+                &merged.positions,
+                &merged.indices[idx_start..],
+            )
+    };
+    let Some(mut loops) = FaceLoops::read(topo, face_data, edge_global_indices)? else {
+        return Ok(false);
+    };
+    if loops.loops.is_empty() {
+        return Ok(closes(&loops, merged));
+    }
+    if !body.winds_left(topo, face_id)? {
+        loops = loops.turned();
+    }
+    if closes(&loops, merged) {
+        return Ok(true);
+    }
+    let old = (
+        merged.positions.split_off(pos_start),
+        merged.normals.split_off(pos_start),
+        merged.indices.split_off(idx_start),
+    );
+    if mesh_torus_region(torus, &loops.loops, deflection, angular_tol, merged)
+        && closes(&loops, merged)
+    {
+        #[allow(clippy::cast_possible_truncation)]
+        point_to_global.retain(|_, id| *id < pos_start as u32);
+        return Ok(true);
+    }
+    merged.positions.truncate(pos_start);
+    merged.normals.truncate(pos_start);
+    merged.indices.truncate(idx_start);
+    merged.positions.extend(old.0);
+    merged.normals.extend(old.1);
+    merged.indices.extend(old.2);
+    Ok(false)
 }
 
 /// Tessellate a single face, of `body` where one is named, reusing shared edge
@@ -4053,6 +4189,7 @@ pub(super) fn tessellate_face_with_shared_edges(
                     point_to_global,
                 )?);
 
+        let mut refusal = None;
         if !handled_band {
             let pos_save = merged.positions.len();
             let nrm_save = merged.normals.len();
@@ -4080,7 +4217,7 @@ pub(super) fn tessellate_face_with_shared_edges(
                     point_to_global.retain(|_, v| (*v as usize) < pos_save);
                 }
 
-                tessellate_nonplanar_snap(
+                let snapped = tessellate_nonplanar_snap(
                     topo,
                     face_id,
                     face_data,
@@ -4090,7 +4227,35 @@ pub(super) fn tessellate_face_with_shared_edges(
                     edge_global_indices,
                     merged,
                     point_to_global,
-                )?;
+                );
+                // A torus face of a body may still mesh from its loops.
+                if let Err(error) = snapped {
+                    if body.is_none() || !matches!(face_data.surface(), FaceSurface::Torus(_)) {
+                        return Err(error);
+                    }
+                    merged.positions.truncate(pos_save);
+                    merged.normals.truncate(nrm_save);
+                    merged.indices.truncate(idx_save);
+                    refusal = Some(error);
+                }
+            }
+        }
+        if let (FaceSurface::Torus(torus), Some(body)) = (face_data.surface(), body) {
+            let sound = mend_torus_mesh(
+                topo,
+                face_id,
+                face_data,
+                torus,
+                (pos_start, idx_start),
+                deflection,
+                angular_tol,
+                body,
+                edge_global_indices,
+                merged,
+                point_to_global,
+            )?;
+            if !sound && let Some(error) = refusal {
+                return Err(error);
             }
         }
     }

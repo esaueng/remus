@@ -31,7 +31,7 @@ use super::{
 
 /// The shared samples of `wire`, in the order it runs them, closed without
 /// repeating its first sample; `None` when an edge has none.
-fn wire_samples(
+pub(super) fn wire_samples(
     topo: &Topology,
     wire: WireId,
     edge_global_indices: &DetHashMap<usize, Vec<u32>>,
