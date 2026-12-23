@@ -734,6 +734,9 @@ impl SphericalSurface {
     /// `u` is the longitudinal angle [0, 2π), `v` is the latitude [-π/2, π/2].
     #[must_use]
     pub fn project_point(&self, point: Point3) -> (f64, f64) {
+        /// Distance from the axis, per distance from the centre, within
+        /// which a point is beside a pole.
+        const BESIDE_POLE: f64 = 1e-3;
         let to_pt = Vec3::new(
             point.x() - self.center.x(),
             point.y() - self.center.y(),
@@ -747,7 +750,14 @@ impl SphericalSurface {
         let y = self.y_axis.dot(to_pt);
         let z = self.z_axis.dot(to_pt);
         let u = projection_angle(y, x);
-        let v = (z / r).clamp(-1.0, 1.0).asin();
+        // Beside a pole `z / r` rounds to one and its arcsine loses up to
+        // 1.5e-8 rad; the distance from the axis keeps them.
+        let across = x.hypot(y);
+        let v = if across < BESIDE_POLE * r {
+            z.atan2(across)
+        } else {
+            (z / r).clamp(-1.0, 1.0).asin()
+        };
         (u, v)
     }
 

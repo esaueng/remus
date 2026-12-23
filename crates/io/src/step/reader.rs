@@ -8705,7 +8705,15 @@ impl<'a> StepBuilder<'a> {
             coedge.is_forward(),
             periodic_axes(surface),
             |point| Self::surface_uv(surface, point).ok(),
-        );
+        )
+        .map(|mut trace| {
+            // Beside a pole or an apex an angle is rounding, not a branch.
+            if matches!(surface, FaceSurface::Sphere(_) | FaceSurface::Cone(_)) {
+                trace.retain(|at| !is_at_pole(surface, *at));
+            }
+            trace
+        });
+        let principal = (principal_start, principal_end);
         let leaving = use_start_uv_direction(
             surface,
             edge,
@@ -8716,13 +8724,37 @@ impl<'a> StepBuilder<'a> {
             coedge.is_forward(),
             principal_start,
         );
-        let (expected_start, expected_end) = lift_pcurve_endpoint_branches(
-            surface,
-            &curve,
-            (principal_start, principal_end),
-            principal_trace.as_deref(),
-            leaving,
+        // The oriented vertices' UVs on the branch `curve` runs on, given
+        // the trim the file declares for it.
+        let expected_on = |curve: &Curve2D, declared| {
+            let mut trace = principal_trace.clone();
+            let around = trace.as_deref().unwrap_or_default();
+            let pole = sphere_pole_branches(surface, edge, curve, declared, principal, around);
+            if let (Some(trace), Some(clear)) = (&mut trace, pole.clear) {
+                trace.retain(|at| surface.parallel_radius(at.y()).is_some_and(|r| r >= clear));
+            }
+            let trace = trace.as_deref();
+            let (start, end) =
+                lift_pcurve_endpoint_branches(surface, curve, pole.ends, trace, leaving);
+            (start + pole.turned.0, end + pole.turned.1)
+        };
+        let (expected_start, expected_end) = expected_on(&curve, declared_range);
+        let reach = edge.effective_tolerance(
+            self.topo
+                .vertex(start_vertex)?
+                .tolerance()
+                .max(self.topo.vertex(end_vertex)?.tolerance()),
         );
+        let winding_of = |ends| {
+            pcurve_winding(
+                surface,
+                ends,
+                principal,
+                (start_point, end_point),
+                reach,
+                pcurve_ref,
+            )
+        };
         // How a closed edge's use winds round the surface's periodic axes,
         // which its pcurve's trace must repeat.
         let periodic = periodic_axes(surface);
@@ -8854,11 +8886,30 @@ impl<'a> StepBuilder<'a> {
                 self.model_tolerance_cap,
                 pcurve_ref,
                 reserve,
-                |ends| {
-                    pcurve_winding(surface, ends, (principal_start, principal_end), pcurve_ref)
-                        .is_ok()
-                },
-            )?
+                |ends| winding_of(ends).is_ok(),
+            )
+            .and_then(|range| {
+                // An export declares this trim. Ends that are lifts of their
+                // vertices by distance alone must be the ones a reader of
+                // that trim takes: at a pole, where every longitude is the
+                // vertex's, a trace can turn past the lift it would.
+                let ends = (curve.evaluate(range.0), curve.evaluate(range.1));
+                let ends_at_pole = matches!(surface, FaceSurface::Sphere(_))
+                    && (is_at_pole(surface, principal.0) || is_at_pole(surface, principal.1));
+                if !ends_at_pole && PeriodicWinding::of_use(surface, ends, principal, 0.0).is_ok() {
+                    return Ok(range);
+                }
+                select_pcurve_range(
+                    &curve,
+                    range,
+                    expected_on(&curve, Some(range)),
+                    periodic,
+                    loop_winding,
+                    pcurve_ref,
+                    on_vertex,
+                )
+                .map_err(|error| hold_budget.take().unwrap_or(error))
+            })?
         };
         if let Some(error) = hold_budget.take() {
             return Err(error);
@@ -8884,19 +8935,13 @@ impl<'a> StepBuilder<'a> {
             pcurve.evaluate(pcurve.t_end()),
         );
         if let Some(cone) = cone {
-            let tolerance = edge.effective_tolerance(
-                self.topo
-                    .vertex(start_vertex)?
-                    .tolerance()
-                    .max(self.topo.vertex(end_vertex)?.tolerance()),
-            );
             // Measured from the apex, so the part's placement adds no
             // rounding to the gap.
             let endpoints_match = [(ends.0, start_point), (ends.1, end_point)]
                 .into_iter()
                 .all(|(uv, vertex)| {
                     let gap = (cone_offset(cone, uv.x(), uv.y()) - (vertex - cone.apex())).length();
-                    gap.is_finite() && gap <= tolerance
+                    gap.is_finite() && gap <= reach
                 });
             let line_proof = if certified_trace(pcurve.curve()) {
                 certify_line(pcurve.curve(), range)
@@ -8910,7 +8955,7 @@ impl<'a> StepBuilder<'a> {
                 });
             }
         }
-        let winding = pcurve_winding(surface, ends, (principal_start, principal_end), pcurve_ref)?;
+        let winding = winding_of(ends)?;
         Ok((pcurve, winding))
     }
 
@@ -13134,17 +13179,20 @@ const fn periodic_axes(surface: &FaceSurface) -> (bool, bool) {
 /// lies on the vertex at `point` in model space (see
 /// [`derive_pcurve_range`]).
 ///
-/// Only on a surface with no periodic axis: a lift there is another point
-/// of the parameter domain, never a slow one. The ball is the linear
-/// tolerance plus the rounding of the vertex's coordinates, never a
-/// tolerance the file can raise, and nothing is held where that rounding
-/// passes the tolerance (past `tol / (128 ε)`, about 3.5 km), so no
-/// placement widens the ball past twice the tolerance. The whole step from
+/// The ball is the linear tolerance plus the rounding of the vertex's
+/// coordinates, never a tolerance the file can raise, and nothing is held
+/// where that rounding passes the tolerance (past `tol / (128 ε)`, about
+/// 3.5 km), so no placement widens the ball past twice the tolerance. The whole step from
 /// `expected` to `uv` must be certified in the ball, not sampled: on a
 /// plane the image of the step is the chord between its ends; on a NURBS
 /// surface it lies in the convex hull of the control net of the parameter
 /// rectangle the step spans (positive weights), so a step across a fold or
-/// a closed surface's seam, whose net reaches the far side, is refused.
+/// a closed surface's seam, whose net reaches the far side, is refused. On
+/// a cylinder, cone, sphere or torus it is no longer than the step's angles
+/// and heights times the radii they turn on, so a step to another lift,
+/// which runs the whole way round, is refused. So is half a turn or more
+/// on a circle small enough to lie in the ball: the nearest lift of such an
+/// end is not `expected`.
 /// `reserve` charges the net's refinement (control points written, knots)
 /// to the import's geometry budget and says whether it may go ahead.
 fn pcurve_end_on_vertex(
@@ -13170,7 +13218,7 @@ fn pcurve_end_on_vertex(
         // Affine: the step's image is the chord between its two ends.
         FaceSurface::Plane { .. } => [uv, expected]
             .iter()
-            .all(|at| surface.evaluate(at.x(), at.y()).is_some_and(&inside)),
+            .all(|at| chart_point(surface, at.x(), at.y()).is_some_and(&inside)),
         FaceSurface::Nurbs(nurbs) => rectangle_control_net(
             nurbs,
             (expected.x(), uv.x()),
@@ -13181,7 +13229,181 @@ fn pcurve_end_on_vertex(
         FaceSurface::Cylinder(_)
         | FaceSurface::Cone(_)
         | FaceSurface::Sphere(_)
-        | FaceSurface::Torus(_) => false,
+        | FaceSurface::Torus(_) => {
+            // How far the point moves per unit of `v`, which also bounds how
+            // fast the radius of the parallel changes.
+            let speed = match surface {
+                FaceSurface::Sphere(sphere) => sphere.radius(),
+                FaceSurface::Torus(torus) => torus.minor_radius(),
+                FaceSurface::Cylinder(_)
+                | FaceSurface::Cone(_)
+                | FaceSurface::Plane { .. }
+                | FaceSurface::Nurbs(_) => 1.0,
+            };
+            let step = uv - expected;
+            let half = std::f64::consts::PI;
+            let wraps = matches!(surface, FaceSurface::Sphere(_) | FaceSurface::Torus(_));
+            if step.x().abs() >= half || (wraps && step.y().abs() >= half) {
+                return false;
+            }
+            let along = speed * step.y().abs();
+            let Some((from, radius)) = surface
+                .evaluate(expected.x(), expected.y())
+                .zip(surface.parallel_radius(expected.y()))
+            else {
+                return false;
+            };
+            let round = (radius + along) * step.x().abs();
+            // A NaN or infinite reach is not inside.
+            (from - point).length() + round.hypot(along) <= ball
+        }
+    }
+}
+
+/// Whether the parallel through `at` is one point to the linear tolerance, as
+/// at a sphere's pole and a cone's apex.
+fn is_at_pole(surface: &FaceSurface, at: Point2) -> bool {
+    surface
+        .parallel_radius(at.y())
+        .is_some_and(|radius| radius * std::f64::consts::PI <= Tolerance::new().linear)
+}
+
+/// Turn at a pole past which a trace adds a whole turn to its edge's: halfway
+/// to one from the half turn any two longitudes can be apart.
+const MAX_POLE_TURN: f64 = 1.5 * std::f64::consts::PI;
+
+/// What a use's pcurve says of its ends at a pole of a sphere.
+struct PoleBranches {
+    /// The principal UVs, a pole's with the longitude the pcurve arrives on.
+    ends: (Point2, Point2),
+    /// From there to the end the edge's turn reaches: the pcurve's own, or a
+    /// whole turn or more from it.
+    turned: (Vec2, Vec2),
+    /// The parallel radius the longitude was read at, when not the pole's own.
+    clear: Option<f64>,
+}
+
+/// `principal` with the longitude of a vertex at a pole of a sphere read off
+/// the use's pcurve.
+///
+/// Every longitude evaluates to the pole, so projecting the vertex says
+/// nothing about the one the pcurve arrives on. Only an end the pcurve
+/// itself has at the pole is read, and only when just one of its two ends
+/// is there: the ends of its declared range, or else of its own domain, or
+/// where a line crosses the pole's latitude. Otherwise, on a closed edge and
+/// on any other surface, `principal` is unchanged.
+///
+/// Beside the pole a trace may turn by any angle and stay within tolerance of
+/// its edge. So of a declared range the longitude is read not at the pole but
+/// where the trace first gets half as far from the axis as it ever does: from
+/// there on the edge's own points are its neighbours. How far the trace turned
+/// from it to its end is then the pcurve's alone, which a write or a move of
+/// the solid does not change. An end on the vertex is one at any longitude, so
+/// that turn is taken with it, as long as it stays within [`MAX_POLE_TURN`] of
+/// the edge's own there: `around` holds the edge's points in use order, and
+/// only one that winds round the pole turns enough to tell.
+fn sphere_pole_branches(
+    surface: &FaceSurface,
+    edge: &Edge,
+    curve: &Curve2D,
+    declared: Option<(f64, f64)>,
+    principal: (Point2, Point2),
+    around: &[Point2],
+) -> PoleBranches {
+    use std::f64::consts::{FRAC_PI_2, TAU};
+    /// Steps a declared range is looked over in.
+    const STEPS: u32 = 64;
+    let still = Vec2::new(0.0, 0.0);
+    let unread = PoleBranches {
+        ends: principal,
+        turned: (still, still),
+        clear: None,
+    };
+    let FaceSurface::Sphere(sphere) = surface else {
+        return unread;
+    };
+    let off_pole = |at: Point2| !is_at_pole(surface, at);
+    if edge.start() == edge.end() || (off_pole(principal.0) && off_pole(principal.1)) {
+        return unread;
+    }
+    let linear = Tolerance::new().linear;
+    let radius = |at: &Point2| surface.parallel_radius(at.y()).unwrap_or(0.0);
+    let trace: Vec<Point2> = declared.map_or_else(Vec::new, |(start, end)| {
+        (0..=STEPS)
+            .map(|step| (end - start).mul_add(f64::from(step) / f64::from(STEPS), start))
+            .map(|parameter| curve.evaluate(parameter))
+            .filter(|at| at.0.iter().all(|value| value.is_finite()))
+            .collect()
+    });
+    let clear = 0.5 * trace.iter().map(radius).fold(0.0, f64::max);
+    let is_clear = |at: &&Point2| radius(at) >= clear;
+    // How far the edge itself turns short of that radius, to a quarter turn:
+    // nothing on a circle through the pole, which turns a twelfth at most, so
+    // the rounding of the points beside the pole does not come in.
+    let own_turn = |at_start: bool| {
+        let mut turn = 0.0;
+        let mut outward: Vec<&Point2> = around.iter().collect();
+        if !at_start {
+            outward.reverse();
+        }
+        for step in outward.windows(2) {
+            if radius(step[0]) >= clear {
+                break;
+            }
+            turn += periodic_difference(*step[0], *step[1], (true, false)).x();
+        }
+        (turn / FRAC_PI_2).round() * FRAC_PI_2
+    };
+    // The longitude the pcurve arrives on, and the turn from there to its end.
+    let read = |vertex: Point2, at_start: bool| -> Option<(f64, f64)> {
+        if off_pole(vertex) {
+            return None;
+        }
+        let ends = match (declared, curve) {
+            (Some((start, end)), _) => [curve.evaluate(start), curve.evaluate(end)],
+            (None, Curve2D::Nurbs(nurbs)) => {
+                let (start, end) = nurbs.domain();
+                [nurbs.evaluate(start), nurbs.evaluate(end)]
+            }
+            (None, Curve2D::Line(line)) if line.direction().y() != 0.0 => {
+                let height = (vertex.y() - line.origin().y()) / line.direction().y();
+                let crossing = line.evaluate(height).x();
+                return crossing.is_finite().then_some((crossing, 0.0));
+            }
+            (None, Curve2D::Line(_) | Curve2D::Circle(_) | Curve2D::Ellipse(_)) => return None,
+        };
+        let there = ends.map(|end| {
+            end.x().is_finite() && sphere.radius() * (end.y() - vertex.y()).abs() <= linear
+        });
+        let (end, clear) = match there {
+            [true, false] => (ends[0], trace.iter().find(is_clear)),
+            [false, true] => (ends[1], trace.iter().rev().find(is_clear)),
+            _ => return None,
+        };
+        let Some(clear) = clear else {
+            return Some((end.x(), 0.0));
+        };
+        let turn = end.x() - clear.x();
+        let added = turn - own_turn(at_start);
+        let whole = if added.abs() < MAX_POLE_TURN {
+            0.0
+        } else {
+            (added / TAU).round() * TAU
+        };
+        Some((clear.x(), turn - whole))
+    };
+    let (first, second) = (read(principal.0, true), read(principal.1, false));
+    let was_read = first.is_some() || second.is_some();
+    let at = |vertex: Point2, found: Option<(f64, f64)>| {
+        found.map_or((vertex, still), |(u, turn)| {
+            (Point2::new(u, vertex.y()), Vec2::new(turn, 0.0))
+        })
+    };
+    let (start, end) = (at(principal.0, first), at(principal.1, second));
+    PoleBranches {
+        ends: (start.0, end.0),
+        turned: (start.1, end.1),
+        clear: declared.filter(|_| was_read).map(|_| clear),
     }
 }
 
@@ -13407,8 +13629,17 @@ fn select_pcurve_range(
     // surface moves slowly along one axis.
     let hits = |parameter: f64, expected: Point2, at_start: bool| {
         let on_curve = curve.evaluate(parameter);
-        periodic_difference(on_curve, expected, periodic).length() <= tolerance
-            || on_vertex(on_curve, expected, at_start)
+        let step = periodic_difference(on_curve, expected, periodic);
+        // The vertex's own lift next to the curve: a step to any other
+        // crosses the surface.
+        let lift = |value: f64, expected: f64, step: f64, periodic: bool| {
+            if periodic { value - step } else { expected }
+        };
+        let expected = Point2::new(
+            lift(on_curve.x(), expected.x(), step.x(), periodic.0),
+            lift(on_curve.y(), expected.y(), step.y(), periodic.1),
+        );
+        step.length() <= tolerance || on_vertex(on_curve, expected, at_start)
     };
     // Whole periods between an end and its lifted vertex. Both ends must sit
     // the same number of periods away, so the declared trace sweeps the same
@@ -14344,68 +14575,40 @@ fn lift_onto_line(
     Some((start, end))
 }
 
+/// The lift count a use stores, by [`PeriodicWinding::of_use`].
+///
+/// An end on a whole turn of its vertex's UV up to rounding has one. An end
+/// further off has one only when its point lies on the vertex, within
+/// `reach` (the tolerance the writer will hold it to) and never more than
+/// the linear tolerance, however loose the file makes its edges.
 fn pcurve_winding(
     surface: &FaceSurface,
-    (start, end): (Point2, Point2),
-    (principal_start, principal_end): (Point2, Point2),
+    ends: (Point2, Point2),
+    principal: (Point2, Point2),
+    vertices: (Point3, Point3),
+    reach: f64,
     pcurve_ref: u64,
 ) -> Result<PeriodicWinding, IoError> {
-    let winding = |a: f64, b: f64, pa: f64, pb: f64, period: f64| -> Result<i32, IoError> {
-        let classify = |value: f64, principal: f64| -> Result<i32, IoError> {
-            const BRANCH_TOLERANCE: f64 = 1e-10;
-            let arithmetic_uncertainty =
-                8.0 * f64::EPSILON * value.abs().max(principal.abs()).max(period);
-            let turns = (value - principal) / period;
-            let nearest = turns.round();
-            if !turns.is_finite()
-                || arithmetic_uncertainty > BRANCH_TOLERANCE
-                || (turns - nearest).abs() * period > BRANCH_TOLERANCE
-                || nearest < f64::from(i32::MIN)
-                || nearest > f64::from(i32::MAX)
-            {
-                return Err(IoError::ParseError {
-                    reason: format!(
-                        "PCURVE #{pcurve_ref} coordinate {value} cannot be certified as an integral lift of principal coordinate {principal}"
-                    ),
-                });
+    PeriodicWinding::of_use(surface, ends, principal, 0.0)
+        .or_else(|lift| {
+            let tolerance = Tolerance::new().linear.min(reach);
+            let on_vertex = |uv: Point2, vertex: Point3| {
+                surface
+                    .evaluate(uv.x(), uv.y())
+                    .is_some_and(|at| (at - vertex).length() <= tolerance)
+            };
+            if on_vertex(ends.0, vertices.0) && on_vertex(ends.1, vertices.1) {
+                PeriodicWinding::of_use(surface, ends, principal, tolerance)
+            } else {
+                Err(lift)
             }
-            #[allow(clippy::cast_possible_truncation)]
-            Ok(nearest as i32)
-        };
-        let first = classify(a, pa)?;
-        let second = classify(b, pb)?;
-        Ok(if first == second { first } else { 0 })
-    };
-    let (u, v) = match surface {
-        FaceSurface::Cylinder(_) | FaceSurface::Cone(_) | FaceSurface::Sphere(_) => (
-            winding(
-                start.x(),
-                end.x(),
-                principal_start.x(),
-                principal_end.x(),
-                std::f64::consts::TAU,
-            )?,
-            0,
-        ),
-        FaceSurface::Torus(_) => (
-            winding(
-                start.x(),
-                end.x(),
-                principal_start.x(),
-                principal_end.x(),
-                std::f64::consts::TAU,
-            )?,
-            winding(
-                start.y(),
-                end.y(),
-                principal_start.y(),
-                principal_end.y(),
-                std::f64::consts::TAU,
-            )?,
-        ),
-        FaceSurface::Plane { .. } | FaceSurface::Nurbs(_) => (0, 0),
-    };
-    Ok(PeriodicWinding::new(u, v))
+        })
+        .map_err(|lift| IoError::ParseError {
+            reason: format!(
+                "PCURVE #{pcurve_ref} coordinate {} cannot be certified as an integral lift of principal coordinate {}",
+                lift.value, lift.principal
+            ),
+        })
 }
 
 fn step_plane_ref_direction(normal: Vec3) -> Vec3 {
@@ -17898,6 +18101,188 @@ mod tests {
     /// [`pcurve_end_on_vertex`] with an unlimited geometry budget.
     fn held(surface: &FaceSurface, vertex: Point3, uv: Point2, expected: Point2) -> bool {
         pcurve_end_on_vertex(surface, vertex, uv, expected, |_, _| true)
+    }
+
+    /// On a curved analytic surface an angle is held by the distance it
+    /// spans there: an end off its vertex by 5e-8 mm is on it and one off by
+    /// 5e-7 mm is not, whatever the radius, and another lift never is.
+    #[test]
+    fn a_pcurve_end_is_held_to_its_vertex_in_model_space_on_curved_surfaces() {
+        use remus_math::surfaces::{
+            ConicalSurface, CylindricalSurface, SphericalSurface, ToroidalSurface,
+        };
+        use std::f64::consts::{FRAC_PI_4, PI, TAU};
+        let (origin, up) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let at = Point2::new(1.0, 0.25);
+        for (surface, along) in [
+            (
+                FaceSurface::Cylinder(CylindricalSurface::new(origin, up, 0.01).unwrap()),
+                1.0,
+            ),
+            (
+                FaceSurface::Cylinder(CylindricalSurface::new(origin, up, 300.0).unwrap()),
+                1.0,
+            ),
+            (
+                FaceSurface::Cone(ConicalSurface::new(origin, up, FRAC_PI_4).unwrap()),
+                1.0,
+            ),
+            (
+                FaceSurface::Sphere(SphericalSurface::new(origin, 0.02).unwrap()),
+                0.02,
+            ),
+            (
+                FaceSurface::Torus(ToroidalSurface::new(origin, 40.0, 0.03).unwrap()),
+                0.03,
+            ),
+        ] {
+            let tag = surface.type_tag();
+            let vertex = surface.evaluate(at.x(), at.y()).unwrap();
+            let round = surface.parallel_radius(at.y()).unwrap();
+            for (du, dv) in [(1.0 / round, 0.0), (0.0, 1.0 / along)] {
+                let off = |mm: f64| Point2::new(at.x() + du * mm, at.y() + dv * mm);
+                assert!(held(&surface, vertex, off(5e-8), at), "{tag} {du} {dv}");
+                assert!(!held(&surface, vertex, off(5e-7), at), "{tag} {du} {dv}");
+            }
+            // The gap of the vertex's own projection counts too.
+            let apart = vertex + (vertex - origin) * (8e-8 / (vertex - origin).length());
+            assert!(held(&surface, apart, at, at), "{tag}");
+            let off = Point2::new(at.x() + 5e-8 / round, at.y());
+            assert!(!held(&surface, apart, off, at), "{tag}");
+            // The surface point is the vertex's, a whole turn away.
+            let turned = Point2::new(at.x() + TAU, at.y());
+            assert!(!held(&surface, vertex, turned, at), "{tag}");
+        }
+        // Circles so small that a whole turn moves nothing: another lift is
+        // still not the end, or the trace winds where its edge does not.
+        let at = Point2::new(1.0, 0.5);
+        for (surface, wraps) in [
+            (
+                FaceSurface::Cylinder(CylindricalSurface::new(origin, up, 1e-8).unwrap()),
+                false,
+            ),
+            (
+                FaceSurface::Torus(ToroidalSurface::new(origin, 1e-8, 5e-9).unwrap()),
+                true,
+            ),
+        ] {
+            let vertex = surface.evaluate(at.x(), at.y()).unwrap();
+            for sense in [1.0, -1.0] {
+                let round = |angle: f64| Point2::new(at.x() + sense * angle, at.y());
+                assert!(held(&surface, vertex, round(3.0), at));
+                assert!(!held(&surface, vertex, round(PI), at));
+                assert!(!held(&surface, vertex, round(TAU), at));
+                let up = Point2::new(at.x(), at.y() + sense * TAU);
+                assert!(!wraps || !held(&surface, vertex, up, at));
+            }
+        }
+    }
+
+    /// A pole's longitude is the one the pcurve arrives on, read off its one
+    /// end there; anything less certain leaves the projection's.
+    #[test]
+    fn a_pole_takes_its_longitude_from_the_pcurve() {
+        use std::f64::consts::{FRAC_PI_2, PI, TAU};
+        let ball = FaceSurface::Sphere(
+            remus_math::surfaces::SphericalSurface::new(Point3::new(0.0, 0.0, 0.0), 3.0).unwrap(),
+        );
+        let mut topo = Topology::new();
+        let [a, b] = [Point3::new(3.0, 0.0, 0.0), Point3::new(0.0, 0.0, 3.0)]
+            .map(|at| topo.add_vertex(Vertex::new(at, Tolerance::new().linear)));
+        let (open, closed) = (
+            Edge::new(a, b, EdgeCurve::Line),
+            Edge::new(b, b, EdgeCurve::Line),
+        );
+        let pole = Point2::new(0.0, FRAC_PI_2);
+        let side = Point2::new(1.0, 0.0);
+        let there = Point2::new(1.2, FRAC_PI_2);
+        let spline = |from, to| Curve2D::Nurbs(NurbsCurve2D::from_line(from, to).unwrap());
+        let line = Curve2D::Line(Line2D::new(side, there - side).unwrap());
+        let read_at = |edge: &Edge, curve: &Curve2D, declared| {
+            sphere_pole_branches(&ball, edge, curve, declared, (side, pole), &[])
+        };
+        let read = |edge: &Edge, curve: &Curve2D, declared| read_at(edge, curve, declared).ends;
+        assert_eq!(read(&open, &spline(side, there), None), (side, there));
+        assert_eq!(read(&open, &spline(there, side), None), (side, there));
+        let (_, crossing) = read(&open, &line, None);
+        assert!((crossing - there).length() < 1e-12, "{crossing:?}");
+        let length = (there - side).length();
+        // A declared range is read at half its greatest radius, latitude 60°
+        // here, to a step of it, and the turn from there to its end with it.
+        let declared = read_at(&open, &line, Some((0.0, length)));
+        let v = (declared.ends.1.x() - side.x()) / 0.2 * FRAC_PI_2;
+        assert!((1.02..=PI / 3.0).contains(&v), "{v}");
+        assert!((declared.clear.unwrap() - 1.5).abs() < 1e-12);
+        let end = declared.ends.1 + declared.turned.1;
+        assert!((end - there).length() < 1e-12, "{end:?}");
+        let undeclared = read_at(&open, &line, None);
+        assert!(undeclared.clear.is_none() && undeclared.turned.1.x() == 0.0);
+        // So a trace that arrives at one longitude and turns at the pole to
+        // another is told apart from one that arrives there. Three quarters
+        // of a turn are too many.
+        for turn in [0.2, -3.0, 4.7, 4.8, TAU] {
+            let there = Point2::new(side.x() + turn, FRAC_PI_2);
+            let poles = vec![side, Point2::new(side.x(), FRAC_PI_2), there];
+            let knots = vec![0.0, 0.0, 0.5, 1.0, 1.0];
+            let turning = Curve2D::Nurbs(NurbsCurve2D::new(1, knots, poles, vec![1.0; 3]).unwrap());
+            assert_eq!(read(&open, &turning, None), (side, there));
+            let turned = if turn < 4.75 { turn } else { turn - TAU };
+            for declared in [(0.0, 1.0), (1.0, 0.0)] {
+                let found = read_at(&open, &turning, Some(declared));
+                let arrives = found.ends.1 - Point2::new(side.x(), FRAC_PI_2);
+                assert!(arrives.length() < 1e-12, "{arrives:?}");
+                assert!((found.turned.1.x() - turned).abs() < 1e-12);
+                assert_eq!(found.turned.0, Vec2::new(0.0, 0.0));
+            }
+        }
+        // An edge that winds round the pole itself takes a pcurve that does;
+        // a third of these turns lie short of latitude 60°.
+        let winding = |turns: f64| {
+            let at = |t: f64| Point2::new(side.x() + turns * TAU * t, FRAC_PI_2 * t);
+            let edge: Vec<_> = (0..200).map(|k| at(f64::from(k) / 200.0)).collect();
+            (
+                Curve2D::Line(Line2D::new(at(0.0), at(1.0) - at(0.0)).unwrap()),
+                edge,
+                at(1.0),
+            )
+        };
+        for (edge_turns, turns, same) in [
+            (3.0, 3.0, true),
+            (-3.0, -3.0, true),
+            (3.0, 0.0, false),
+            (0.0, 3.0, false),
+            (-3.0, 3.0, false),
+        ] {
+            let (_, around, _) = winding(edge_turns);
+            let (curve, _, end) = winding(turns);
+            let length = (end - side).length();
+            for (range, principal, reversed) in [
+                ((0.0, length), (side, pole), false),
+                ((length, 0.0), (pole, side), true),
+            ] {
+                let mut around = around.clone();
+                if reversed {
+                    around.reverse();
+                }
+                let found =
+                    sphere_pole_branches(&ball, &open, &curve, Some(range), principal, &around);
+                let (at, turned) = if reversed {
+                    (found.ends.0, found.turned.0)
+                } else {
+                    (found.ends.1, found.turned.1)
+                };
+                let whole = (end - (at + turned)).x() / TAU;
+                assert!((whole - whole.round()).abs() < 1e-9);
+                assert_eq!(whole.round() == 0.0, same, "{edge_turns} {turns} {whole}");
+            }
+        }
+        // No end there, both ends there, and a closed edge say nothing.
+        let short = Point2::new(1.1, 1.0);
+        let along = Point2::new(2.0, FRAC_PI_2);
+        assert_eq!(read(&open, &spline(side, short), None), (side, pole));
+        assert_eq!(read(&open, &spline(there, along), None), (side, pole));
+        assert_eq!(read(&open, &line, Some((0.0, 0.5 * length))), (side, pole));
+        assert_eq!(read(&closed, &spline(side, there), None), (side, pole));
     }
 
     /// A pcurve end held to its vertex in model space: on a sheet whose `u`
@@ -21692,6 +22077,8 @@ mod tests {
             &FaceSurface::Cylinder(cylinder),
             (line.evaluate(0.0), line.evaluate(1.0)),
             (Point2::new(0.0, 0.0), Point2::new(0.0, 1.0)),
+            (Point3::new(1.0, 0.0, 0.0), Point3::new(1.0, 0.0, 1.0)),
+            1e-7,
             77,
         )
         .unwrap_err();

@@ -34,6 +34,13 @@ fn check(actual: &[f64], expected: &[f64]) {
     }
 }
 
+/// The hits of a ray, each point once.
+fn distinct(hits: &[f64]) -> Vec<f64> {
+    let mut hits = hits.to_vec();
+    hits.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+    hits
+}
+
 #[test]
 fn batch_keeps_order_and_lengths_including_extreme_scales() {
     let mut topo = Topology::new();
@@ -191,7 +198,7 @@ fn graze_shallow_chord_and_unresolved_pair_are_distinct() {
 }
 
 #[test]
-fn invalid_ray_or_freeform_face_refuses_the_batch() {
+fn an_invalid_ray_refuses_the_batch_and_a_flat_patch_is_crossed() {
     let mut topo = Topology::new();
     let solid = make_box(&mut topo, 1.0, 1.0, 1.0).unwrap();
     let p = Point3::new(0.5, 0.5, 0.5);
@@ -220,7 +227,10 @@ fn invalid_ray_or_freeform_face_refuses_the_batch() {
     topo.face_mut(face)
         .unwrap()
         .set_surface(FaceSurface::Nurbs(patch));
-    assert!(solid_ray_distances(&topo, solid, &[(p, X)]).is_err());
+    // The patch is the bottom face itself.
+    let hits = solid_ray_distances(&topo, solid, &[(p, X), (p, -Z)]).unwrap();
+    check(&hits[0], &[0.5]);
+    check(&hits[1], &[0.5]);
     assert!(solid_ray_distances(&topo, solid, &[]).unwrap().is_empty());
 }
 
@@ -544,7 +554,7 @@ fn oblique_chord_crosses_one_fillet_patch_twice() {
 }
 
 #[test]
-fn fillet_rejects_unresolved_contacts_and_incomplete_boundaries() {
+fn fillet_refuses_tangents_and_closes_boundaries_short_by_rounding() {
     let mut topo = Topology::new();
     let solid = linear_round(&mut topo);
     let good = (Point3::new(-1., 6., 5.), X);
@@ -568,9 +578,12 @@ fn fillet_rejects_unresolved_contacts_and_incomplete_boundaries() {
         .remove_pcurve_oriented(id, face, side.is_forward())
         .unwrap()
         .unwrap();
-    // This ray misses the patch box. Unsupported trims still fail the batch.
+    // This ray misses the patch box. The edge itself still trims the patch.
     let miss = (Point3::new(-1., 1., 5.), X);
-    assert!(solid_ray_distances(&topo, solid, &[miss]).is_err());
+    check(
+        &solid_ray_distances(&topo, solid, &[miss]).unwrap()[0],
+        &[1., 9.],
+    );
     topo.set_pcurve_oriented(id, face, side.is_forward(), pc)
         .unwrap();
     check(
@@ -580,7 +593,11 @@ fn fillet_rejects_unresolved_contacts_and_incomplete_boundaries() {
     topo.edge_mut(id)
         .unwrap()
         .set_trim(Some((0., 1_f64.next_down())));
-    assert!(solid_ray_distances(&topo, solid, &[miss]).is_err());
+    // An edge short of its vertex by rounding leaves no gap.
+    check(
+        &solid_ray_distances(&topo, solid, &[miss]).unwrap()[0],
+        &[1., 9.],
+    );
 }
 
 fn xy(x: f64, y: f64) -> Point3 {
@@ -981,11 +998,11 @@ fn fitted_bore_holes_exclude_both_sides_and_keep_the_inner_wall() {
     let dx = (9.0_f64 - 0.36).sqrt();
     check(&hits[3], &[6. - dx, 6. + dx]);
     check(&hits[4], &[1., 6., 8., 13.]);
-    // A transversal root within the fitted edge's tolerance must not be
-    // assigned to a side by its nearest chord.
+    // A transversal root within the fitted edge's tolerance is on the side
+    // the hole's own cylinder puts it, not the edge's nearest chord.
     let contact = (Point3::new(-6., 0.6, 6.8 + 1e-9), X);
-    let err = solid_ray_distances(&topo, solid, &[contact]).unwrap_err();
-    assert!(err.to_string().contains("curved ray trim contact"), "{err}");
+    let hits = solid_ray_distances(&topo, solid, &[contact]).unwrap();
+    check(&hits[0], &[6. - dx, 6. + dx]);
 }
 
 #[test]
@@ -1535,16 +1552,22 @@ fn smooth_loft_crosses_quarter_turn_knots_and_both_sides_of_a_station() {
     check(&hits[3], &[1., 3., 7., 9.]);
     check(&hits[4], &[2., 4.]);
     check(&hits[5], &[]);
-    for ambiguous in [
-        chord(4.),
-        chord(4_f64.next_up()),
-        // Only the last quarter of the rim is close in front of the ray.
-        (Point3::new(0., 0.5, 4. + 1e-11), X),
-        (Point3::new(0., -4., 2.), Vec3::new(0., 1., 0.)),
-        (Point3::new(2., -4., 2.), Vec3::new(0., 1., 0.)),
+    // Through the rim between two bands, along a knot line, and with only
+    // the last quarter of the rim in front of the ray.
+    let y = Vec3::new(0., 1., 0.);
+    for (ray, expected) in [
+        (chord(4.), vec![4., 6.]),
+        (chord(4_f64.next_up()), vec![4., 6.]),
+        ((Point3::new(0., 0.5, 4. + 1e-11), X), vec![0.75_f64.sqrt()]),
+        ((Point3::new(0., -4., 2.), y), vec![2., 6.]),
     ] {
-        assert!(solid_ray_distances(&topo, solid, &[chord(1.), ambiguous]).is_err());
+        let hits = solid_ray_distances(&topo, solid, &[chord(1.), ray]).unwrap();
+        check(&hits[0], &[5. - r, 5. + r]);
+        check(&distinct(&hits[1]), &expected);
     }
+    // Tangent to the waist's side at one point.
+    let tangent = (Point3::new(2., -4., 2.), y);
+    assert!(solid_ray_distances(&topo, solid, &[chord(1.), tangent]).is_err());
 }
 
 #[test]
@@ -1788,11 +1811,9 @@ fn fitted_torus_sections_select_the_material_across_both_seams() {
         let outer = (25_f64 - 0.0001).sqrt();
         check(&hits[4], &[6. - outer, 6. - inner, 6. + inner, 6. + outer]);
         check(&hits[5], &[]);
-        let err = solid_ray_distances(&topo, solid, &[equator(1e-10)]).unwrap_err();
-        assert!(
-            err.to_string().contains("unresolved torus section contact"),
-            "{err}"
-        );
+        // Within the sections' tolerance of the plane, on its material side.
+        let hits = solid_ray_distances(&topo, solid, &[equator(1e-10)]).unwrap();
+        check(&hits[0], &[1., 3., 9., 11.]);
 
         // Reversing only one loop destroys the band, even far from its rims.
         let id = solid_faces(&topo, solid)
@@ -2121,6 +2142,14 @@ fn setback_split_section_must_cover_the_whole_band() {
     topo.edge_mut(split)
         .unwrap()
         .set_trim(Some((0., 0.5_f64.next_down())));
+    // Short by rounding: the edges still close the band.
+    check(
+        &solid_ray_distances(&topo, solid, &[ray]).unwrap()[0],
+        &[2., 12.],
+    );
+    topo.edge_mut(split)
+        .unwrap()
+        .set_trim(Some((0., 0.5 - 1e-3)));
     assert!(solid_ray_distances(&topo, solid, &[ray]).is_err());
 }
 
@@ -2355,9 +2384,13 @@ fn diagonal_rays_distinguish_a_g2_setback_gap_from_a_shared_edge() {
     }
     assert_eq!(sides.len(), 2);
     assert!(sides[0] * sides[1] < 0.);
+    // The gap is a few ulps wide: the rim is crossed once, wherever the
+    // rounded charts lie beside it.
+    let mut gapped = Vec::new();
     for ray in &rays[..5] {
         assert_eq!(plane(ray.0).to_bits(), offset.to_bits());
-        assert!(solid_ray_distances(&gap_topo, solid, &[*ray]).is_err());
+        let hits = solid_ray_distances(&gap_topo, solid, &[*ray]).unwrap();
+        gapped.push(distinct(&hits[0]));
     }
     let hits = solid_ray_distances(&topo, solid, &rays).unwrap();
     assert_eq!(hits.len(), rays.len());
@@ -2367,6 +2400,7 @@ fn diagonal_rays_distinguish_a_g2_setback_gap_from_a_shared_edge() {
         .into_iter()
         .zip(hits)
         .chain(rays[5..].iter().copied().zip(clear))
+        .chain(rays[..5].iter().copied().zip(gapped))
     {
         // Independently bisect the edge in the ray plane z-x=constant.
         let (mut lo, mut hi) = (0., 1.);
@@ -2729,7 +2763,7 @@ fn near_equal_crease_round_rays_meet_only_its_own_torus_sheet() {
     // place it could change sheet, so every column crosses the patch's
     // sheet where the ball's path puts it, `(ρ − (rr − 2))² + h² = 4` (and
     // the other sheet, `(ρ + rr − 2)² + h² = 4`, nowhere), beside the
-    // singular point too. A column through it is refused.
+    // singular point too, and through it.
     for concave in [true, false] {
         for rr in [2.000_001, 2.000_002] {
             let mut topo = Topology::new();
@@ -2779,13 +2813,13 @@ fn near_equal_crease_round_rays_meet_only_its_own_torus_sheet() {
                     .unwrap();
                 check(&hits[0], &[50. - top, 50. - bottom]);
             }
-            // On the axis the crossings themselves do not separate.
+            // On the axis the crossings of the two sheets do not separate,
+            // and both are where the ball's path puts them.
+            let h = (4. - (rr - 2.).powi(2)).sqrt();
+            let z = if concave { centre - h } else { centre + h };
             let ray = [(Point3::new(rr, rr, 50.), -Z)];
-            let err = solid_ray_distances(&topo, solid, &ray).unwrap_err();
-            assert!(
-                err.to_string().contains("line-torus contact"),
-                "concave {concave} rr {rr}: {err}"
-            );
+            let hits = solid_ray_distances(&topo, solid, &ray).unwrap();
+            check(&hits[0], &[50. - z, 50. - floor]);
         }
     }
 }
@@ -3397,7 +3431,7 @@ fn lower_lens_wall(
 }
 
 #[test]
-fn trimmed_spline_wall_refuses_hits_within_its_band_and_off_patch_trims() {
+fn trimmed_spline_wall_sides_hits_within_its_band_and_refuses_off_patch_trims() {
     let mut topo = Topology::new();
     let solid = notched_lens(&mut topo, BooleanOp::Fuse);
     let y = Vec3::new(0., 1., 0.);
@@ -3408,9 +3442,12 @@ fn trimmed_spline_wall_refuses_hits_within_its_band_and_off_patch_trims() {
     check(&hits[0], &[2. + x * x, 4. - x * x]);
     let x: f64 = 0.25 - 1e-6;
     check(&hits[1], &[1.5, 4. - x * x]);
+    // Within the ruling's tolerance, on the side of it each ray is.
     for dx in [1e-9, -1e-9] {
-        let err = solid_ray_distances(&topo, solid, &[near(dx)]).unwrap_err();
-        assert!(err.to_string().contains("extrusion ray trim"), "{err}");
+        let hits = solid_ray_distances(&topo, solid, &[near(dx)]).unwrap();
+        let x = 0.25 + dx;
+        let first = if dx > 0. { 2. + x * x } else { 1.5 };
+        check(&hits[0], &[first, 4. - x * x]);
     }
 
     // The lone wall: hits beside and above the notch only.
@@ -3906,12 +3943,14 @@ fn near_equal_crease_round_corner_scan_reads_every_ray() {
                     assert_eq!(got.len(), chunk.len(), "{concave} {rr} {k}");
                     answered += got.len();
                     for (got, want) in got.iter().zip(want) {
+                        // A corner may be listed once per face or once.
+                        let (got, want) = (distinct(got), distinct(want));
                         assert_eq!(
                             got.len(),
                             want.len(),
                             "{concave} {rr} {k}: {got:?} {want:?}"
                         );
-                        for (g, w) in got.iter().zip(want) {
+                        for (g, w) in got.iter().zip(&want) {
                             assert!(
                                 (g - k * w).abs() < 1e-9 * (1. + k * w),
                                 "{concave} {rr} {k}: {got:?} {want:?}"

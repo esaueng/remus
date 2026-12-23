@@ -3,7 +3,7 @@
 //! [`pair`] bounds the distance between the two trimmed boundaries from below
 //! over all of them ([`search`]) and answers with a proven pair of boundary
 //! points once the two meet within a quarter of the linear tolerance, plus
-//! what the stored edges stray from their faces ([`off`]). Boundaries proven
+//! what the stored edges stray from their faces. Boundaries proven
 //! apart leave each connected part of one wholly inside or wholly outside the
 //! other body, so one point of each part settles containment ([`inside`]).
 //! Zero is a proven common point. Everything else (boundaries that rounding
@@ -14,21 +14,17 @@
 
 mod cross;
 mod inside;
-mod model;
-mod off;
 mod search;
-mod shape;
-mod trim;
 
 use super::DistanceResult;
 use crate::OperationsError;
-use model::{Id, Model};
+use remus_check::certified::model::{Id, Model};
+use remus_check::certified::shape::{self, NONE, State};
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::explorer::solid_vertices;
 use remus_topology::solid::SolidId;
 use search::{Found, Outcome};
-use shape::{NONE, State};
 use std::collections::VecDeque;
 
 /// A stored vertex near which the arithmetic is done.
@@ -37,6 +33,13 @@ fn origin(topo: &Topology, solid: SolidId) -> Result<Option<Point3>, OperationsE
         Some(&v) => Some(topo.vertex(v)?.point()),
         None => None,
     })
+}
+
+/// How far an edge may be from its faces.
+const STRAY: f64 = 1e-7;
+
+fn read(topo: &Topology, solid: SolidId, origin: Point3) -> Result<Option<Model>, OperationsError> {
+    Ok(Model::read(topo, solid, origin, STRAY, None)?)
 }
 
 /// What a pair is.
@@ -156,10 +159,10 @@ pub(super) fn pair(
     let Some(origin) = origin(topo, a)? else {
         return Ok(None);
     };
-    let Some(mut left) = Model::read(topo, a, origin)? else {
+    let Some(mut left) = read(topo, a, origin)? else {
         return Ok(None);
     };
-    let Some(mut right) = Model::read(topo, b, origin)? else {
+    let Some(mut right) = read(topo, b, origin)? else {
         return Ok(None);
     };
     let common = |p: Vec3| {
@@ -217,7 +220,7 @@ pub(super) fn points(
     let Some(origin) = origin(topo, solid)? else {
         return Ok(None);
     };
-    let Some(mut body) = Model::read(topo, solid, origin)? else {
+    let Some(mut body) = read(topo, solid, origin)? else {
         return Ok(None);
     };
     let mut answers = Vec::with_capacity(queries.len());
