@@ -58,7 +58,7 @@ use super::chart_arrangement::ChartSplit;
 use super::chart_arrangement::{
     Authority, FaceChart, GraphEdge, Node, Piece, interior_clearance, node_for, trace_subfaces,
 };
-use super::chart_certificate::{CertConfig, ChartMap, exact_curve_supported};
+use super::chart_certificate::{CertConfig, ChartMap, LEFT_OUT_SHARE, exact_curve_supported};
 use super::trimmed_cylinder_chart::split_at_nodes;
 use crate::ds::Rank;
 use crate::periodic_chart::{
@@ -1016,6 +1016,7 @@ fn partition_admitted(
         cert: CertConfig {
             mismatch_cap,
             ball_cap: 100.0 * mismatch_cap,
+            left_out: LEFT_OUT_SHARE * merge,
         },
         min_clearance: interior_clearance(tol) / floor,
     };

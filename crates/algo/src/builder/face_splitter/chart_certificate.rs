@@ -1186,41 +1186,55 @@ struct PieceSpans {
     cut: [Vec<Point2>; 2],
 }
 
-/// The share of the distance a curve may end from its node that a span at the
-/// piece's end may stay within to be left out, as part of that miss.
+/// The share of the distance within which two points are one node that a span
+/// at a piece's end may stay within, from that end, to be left out.
 ///
 /// A piece may end just past a knot, where another curve met it to rounding:
 /// that other curve then ends as near the knot as the node, and no refinement
-/// tells it from the two spans the knot parts.
-const LEFT_OUT_SHARE: f64 = 0.05;
+/// tells it from the two spans the knot parts. Whatever the stretch left out
+/// meets besides, it meets at the node. That holds for a length on the body
+/// alone: an angle that small is a long way round a wide cylinder.
+pub(super) const LEFT_OUT_SHARE: f64 = 0.05;
 
-/// Leave out the spans at one end of a piece that stay within `reach` of their
-/// node, as long as `least` spans are left. Answers how far the piece strays
-/// from the node there, and points whose hull holds what was left out.
+/// Leave out the spans at one end of a piece that stay within `cfg.left_out`
+/// of that end, as long as `least` spans are left. Answers how far the piece
+/// strays from its node there, and points whose hull holds what was left out.
 fn leave_out_end(
     spans: &mut Vec<Span>,
     at_start: bool,
     node: Point2,
-    reach: f64,
+    cfg: &CertConfig,
     least: usize,
 ) -> (f64, Vec<Point2>) {
     let mut cut = Vec::new();
     let end = if at_start {
-        spans.first().map(|span| span.s)
+        spans.first().map(|span| (span.s, span.geom.start()))
     } else {
-        spans.last().map(|span| span.e)
+        spans.last().map(|span| (span.e, span.geom.end()))
     };
-    let mut miss = end.map_or(0.0, |end| (end - node).length());
+    let Some((end, tip)) = end else {
+        return (0.0, cut);
+    };
+    let near = |p: &[f64; 3]| {
+        let d = [p[0] - tip[0], p[1] - tip[1], p[2] - tip[2]];
+        d[0].hypot(d[1]).hypot(d[2]) < cfg.left_out
+    };
+    let mut miss = (end - node).length();
     while spans.len() > least {
         let k = if at_start { 0 } else { spans.len() - 1 };
-        let Some(hull) = quad(spans[k].s, spans[k].e, spans[k].cone) else {
+        let within = spans[k]
+            .geom
+            .hull()
+            .is_some_and(|hull| hull.iter().all(near));
+        let hull = quad(spans[k].s, spans[k].e, spans[k].cone);
+        let (true, Some(hull)) = (within, hull) else {
             break;
         };
         let far = hull
             .iter()
             .map(|p| (*p - node).length())
             .fold(miss, f64::max);
-        if far.partial_cmp(&reach) != Some(Ordering::Less) {
+        if far.partial_cmp(&cfg.mismatch_cap) != Some(Ordering::Less) {
             break;
         }
         miss = far;
@@ -1236,6 +1250,9 @@ pub(super) struct CertConfig {
     pub(super) mismatch_cap: f64,
     /// Largest node ball radius.
     pub(super) ball_cap: f64,
+    /// How far, on the body, a stretch at a piece's end may stay from that end
+    /// to be left out ([`LEFT_OUT_SHARE`]).
+    pub(super) left_out: f64,
 }
 
 /// A certified piece: its polyline and leaving angles.
@@ -1516,9 +1533,8 @@ fn certify_with_pair_budget(
             cur = end;
         }
         let least = if e.node_a == e.node_b { 3 } else { 1 };
-        let reach = LEFT_OUT_SHARE * cfg.mismatch_cap;
-        let (d_a, cut_a) = leave_out_end(&mut spans, true, na, reach, least);
-        let (d_b, cut_b) = leave_out_end(&mut spans, false, nb, reach, least);
+        let (d_a, cut_a) = leave_out_end(&mut spans, true, na, cfg, least);
+        let (d_b, cut_b) = leave_out_end(&mut spans, false, nb, cfg, least);
         if !(d_a <= cfg.mismatch_cap && d_b <= cfg.mismatch_cap) {
             log::debug!("chart_certificate: curve ends miss their nodes");
             decline!();

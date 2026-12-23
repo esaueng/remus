@@ -377,6 +377,49 @@ fn a_sliver_past_a_knot_where_another_piece_ends_is_left_out() {
     }
 }
 
+/// What a piece leaves out at its end is measured on the body. On a cylinder
+/// the chart counts angles, and the stretch in which a curve turned back to
+/// cross its neighbour a second time was once left out as a tenth of a
+/// millionth of a turn, 0.00015 round a cylinder of radius 1000.
+#[test]
+fn a_second_crossing_near_a_node_is_left_out_by_its_distance_on_the_body() {
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let (x, up) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+    let axes = [x, Vec3::new(0.0, 1.0, 0.0), up];
+    let map = ChartMap::Cylinder { origin, axes };
+    // As the face charts set it for a tolerance of 1e-7.
+    let merge = 1e-6;
+    let mismatch_cap = 1e-9 + 2.0 * merge / std::f64::consts::FRAC_2_PI;
+    let cfg = CertConfig {
+        mismatch_cap,
+        ball_cap: 100.0 * mismatch_cap,
+        left_out: LEFT_OUT_SHARE * merge,
+    };
+    for radius in [1.0, 1000.0] {
+        let ring = Circle3D::new_with_ref(origin, up, radius, x).unwrap();
+        for (away, left_out) in [(1e-9, true), (1e-7, false), (1.5e-4, false)] {
+            // Out of the node, back across the ring `away` from it, and down.
+            let angle: f64 = away / radius;
+            let at = |z: f64| Point3::new(radius * angle.cos(), radius * angle.sin(), z);
+            let points = [ring.evaluate(0.0), at(away), at(-away), at(-2.0)];
+            let knots = vec![0.0, 0.0, 0.25, 0.5, 1.0, 1.0];
+            let rim = NurbsCurve::new(1, knots, points.to_vec(), vec![1.0; 4]).unwrap();
+            let mut nodes = Vec::new();
+            let rim = edge(&mut nodes, &map, EdgeCurve::NurbsCurve(rim), 0.0, 1.0);
+            let ring = edge(&mut nodes, &map, EdgeCurve::Circle(ring.clone()), 0.0, 1.0);
+            let ring = GraphEdge {
+                node_a: rim.node_a,
+                ..ring
+            };
+            assert_eq!(
+                certify(&map, &[rim, ring], &nodes, &cfg).is_some(),
+                left_out,
+                "radius {radius}, {away:e} away"
+            );
+        }
+    }
+}
+
 /// The sliver rule bounds the weights as well as the fraction: a light end
 /// beside a heavy control point can leave it within any fraction, and that
 /// sliver is still refused.
@@ -419,6 +462,7 @@ fn cfg() -> CertConfig {
     CertConfig {
         mismatch_cap: 1e-9,
         ball_cap: 1e-7,
+        left_out: 5e-11,
     }
 }
 
