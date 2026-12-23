@@ -74,16 +74,16 @@ jobs:
             exit 0
           fi
           python3 "$CHECKERS/scripts/reuse-wasm-qualification.py" --checkout "$GITHUB_WORKSPACE"
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: steps.packages.outputs.changed == 'true'
         with:
           node-version: 24
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         if: steps.packages.outputs.changed == 'true' && steps.qualification.outputs.reused != 'true'
         with:
           shared-key: wasm-package
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         if: steps.packages.outputs.changed == 'true' && steps.qualification.outputs.reused != 'true'
         with:
           tool: wasm-pack@0.15.0

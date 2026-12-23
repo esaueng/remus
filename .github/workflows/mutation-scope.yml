@@ -31,6 +31,10 @@ on:
       - 'crates/operations/tests/pclass_torus_sphere_seams.rs'
       - '.github/workflows/mutation-scope.yml'
 
+concurrency:
+  group: mutation-scope-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -49,7 +53,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-mutants@27.0.0
       - run: python3 scripts/test-mutants-scope.py

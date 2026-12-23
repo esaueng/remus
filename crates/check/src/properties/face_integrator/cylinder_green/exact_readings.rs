@@ -103,6 +103,7 @@ mod native {
             MomentRequest::Full => 0,
             MomentRequest::VolumeAreaAndFlux => 1,
             MomentRequest::SignedVolume => 2,
+            MomentRequest::BoundaryArea => 3,
         };
         let mut key = vec![u64::from(area_only), moments, sign.to_bits()];
         key.push(cylinder.radius().to_bits());

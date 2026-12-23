@@ -92,7 +92,14 @@ fn face() -> (Topology, FaceId) {
     (topo, face)
 }
 
+/// The area `face_area` measures with no memo: the boundary reading, else the
+/// mesh of the trimmed region.
 fn measurement_oracle(topo: &Topology, face: FaceId, deflection: f64) -> f64 {
+    if let Some(area) =
+        remus_check::properties::face_integrator::nurbs_face_area_on_boundary(topo, face).unwrap()
+    {
+        return area;
+    }
     let mesh = crate::tessellate::tessellate_face_for_measurement(topo, face, deflection).unwrap();
     let mut area = 0.0;
     for triangle in mesh.indices.chunks_exact(3) {

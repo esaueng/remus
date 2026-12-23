@@ -21,7 +21,9 @@
 //!
 //! Outside (refuse typed `Unsupported` with rollback, missing primitive
 //! named; never labelled `Exact`, never silently approximated):
-//! - oblique plane–sphere cuts (B76: 0.0009–0.096 off at every thickness);
+//! - oblique plane–sphere cuts once their walls meet (B76 from 0.5). Below
+//!   that the vertex construction misses by 0.0009–0.096 and hands over to the
+//!   cavity built from moved carriers (`shell_op/moved_skin.rs`), exact there;
 //! - oblique plane–cylinder fuse seams with holed laterals (B78: 0.004–0.72
 //!   off at every thickness, plus 3–5 indexed / 0 welded open-thin leaks and
 //!   11/0 open-thick leaks pre-campaign, all now refused);
@@ -30,8 +32,8 @@
 //!
 //! PROMINENT NARROWING: B76 thin (0.05–0.4) and B78 thin (0.05–0.16)
 //! previously hollowed `Exact` with indexed+welded closure despite 1.8–29.3%
-//! carrier miss; they were mislabelled and now refuse at every thickness,
-//! like the thick collapse. Valid planar cups, cylinder cups, hollow spheres,
+//! carrier miss; they were mislabelled. B78 now refuses at every thickness,
+//! like the thick collapse; B76 thin is exact again, on its carriers. Valid planar cups, cylinder cups, hollow spheres,
 //! pocketed blocks, bored plates, and (via the coaxial repair) drilled
 //! spheres still hollow exactly — no blanket refusal.
 //!
@@ -41,7 +43,7 @@
 //! Base bodies are validated before blaming shell construction. Failures
 //! preserve topology, attributes, journal, naming, and usable handles.
 //! Collapse transitions are tested on both sides (L-bracket fold
-//! excise-vs-survive; B76/B78 all-refuse, no exact side).
+//! excise-vs-survive; B76 exact-vs-refuse at 0.5; B78 all-refuse).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -487,20 +489,21 @@ fn assert_shell_refuses(
     assert!(validate_solid_relaxed(topo, body).unwrap().is_valid());
 }
 
+/// The cavity is the body with every face moved in, so its arcs lie on both
+/// their carriers. At half the box's width its walls meet, and it refuses.
 #[test]
-fn b76_oblique_cut_refuses_at_every_thickness_with_base_pinned() {
+fn b76_oblique_cut_is_exact_until_its_walls_meet_with_base_pinned() {
     for t in [0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6] {
+        let what = format!("B76 closed t={t}");
         let mut topo = Topology::new();
         let body = b76_base(&mut topo);
         assert_base_valid(&topo, body, &format!("B76 t={t}"));
-        assert_shell_refuses(
-            &mut topo,
-            body,
-            t,
-            &[],
-            &format!("B76 closed t={t}"),
-            "sphere",
-        );
+        if t < 0.5 {
+            let hollow = shell(&mut topo, body, t, &[]).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_exact_positive(&topo, hollow, 0.0, &what, 1e-7);
+        } else {
+            assert_shell_refuses(&mut topo, body, t, &[], &what, "sphere");
+        }
     }
 }
 
@@ -598,7 +601,7 @@ fn open_mixed_crossings_refuse_without_breaking_valid_cups() {
 
 #[test]
 fn thickness_scale_placement_matrix() {
-    // Thickness transitions: B76/B78 refuse on both sides of the old 30%
+    // Thickness transitions: B78 refuses on both sides of the old 30%
     // boundary (0.16 vs 0.18) — the campaign tests collapse transitions on
     // both sides by refusing both, not by moving the threshold.
     for t in [0.16, 0.18] {
@@ -636,17 +639,16 @@ fn thickness_scale_placement_matrix() {
     // success.
     let place = Mat4::translation(10.0, -20.0, 30.0);
     for t in [0.1, 0.6] {
+        let what = format!("B76 placed t={t}");
         let mut topo = Topology::new();
         let body = b76_base(&mut topo);
         transform_solid(&mut topo, body, &place).unwrap();
-        assert_shell_refuses(
-            &mut topo,
-            body,
-            t,
-            &[],
-            &format!("B76 placed t={t}"),
-            "sphere",
-        );
+        if t < 0.5 {
+            let hollow = shell(&mut topo, body, t, &[]).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_exact_positive(&topo, hollow, 0.0, &what, 1e-7);
+        } else {
+            assert_shell_refuses(&mut topo, body, t, &[], &what, "sphere");
+        }
     }
     {
         let mut topo = Topology::new();
