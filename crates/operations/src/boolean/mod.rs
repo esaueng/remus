@@ -5317,8 +5317,11 @@ fn operands_are_represented(
                 return true;
             }
             // A point strictly inside BOTH operands witnesses material the cut
-            // owed the caller. Anything less certain (on a boundary, or
-            // unclassifiable) accepts, so this can only reject on a witness.
+            // owed the caller, unless the result is clear of it: a cap of a
+            // ball round its pole keeps the ball's box and face count and has
+            // lost most of the ball. Anything less certain about the operands
+            // (on a boundary, or unclassifiable) accepts, so this can only
+            // reject on a witness.
             let Ok(b_box) = crate::measure::solid_bounding_box(topo, b) else {
                 return true;
             };
@@ -5341,9 +5344,19 @@ fn operands_are_represented(
                     Ok(crate::classify::PointClassification::Inside)
                 )
             };
+            let mut in_result = None;
+            let mut kept = |p| {
+                let classifier = in_result.get_or_insert_with(|| {
+                    crate::classify::RobustClassifier::new(topo, result, deflection, tol.linear)
+                });
+                !matches!(
+                    classifier.classify(p),
+                    Ok(crate::classify::PointClassification::Outside)
+                )
+            };
             if probes
                 .iter()
-                .any(|&p| inside(&mut in_b, p) && inside(&mut in_a, p))
+                .any(|&p| inside(&mut in_b, p) && inside(&mut in_a, p) && kept(p))
             {
                 return false;
             }

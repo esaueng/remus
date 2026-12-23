@@ -41,6 +41,7 @@ mod rim_chain_oracle_tests;
 mod sampling;
 #[cfg(test)]
 mod section_clearance_tests;
+mod sphere_band;
 #[cfg(test)]
 mod sphere_loops_separation_tests;
 // Shadow differential of the legacy emitters against the arrangement
@@ -11394,6 +11395,9 @@ pub fn interior_point_3d(sub_face: &SplitSubFace, frame: Option<&PlaneFrame>) ->
         && let Some(point) =
             special_cases::sphere_closed_loop_interior(&sub_face.surface, &sub_face.outer_wire)
     {
+        return point;
+    }
+    if let Some(point) = sphere_band::sphere_band_interior(sub_face) {
         return point;
     }
 
