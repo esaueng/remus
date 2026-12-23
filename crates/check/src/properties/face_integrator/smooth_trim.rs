@@ -33,7 +33,7 @@ use remus_math::fma::FusedMulAdd;
 use remus_math::vec::Point2;
 
 use super::loop_index::IntervalIndex;
-use super::{FaceUv, UvLoop, UvTrim};
+use super::{FaceUv, UShifts, UvLoop, UvTrim};
 
 #[cfg(test)]
 mod certificate_tests;
@@ -761,15 +761,10 @@ impl UvTrim<'_> {
         limit: usize,
     ) -> Option<Vec<f64>> {
         let (lo, hi) = u_range;
-        let shifts: &[f64] = if self.u_periodic {
-            &[0.0, TAU, -TAU]
-        } else {
-            &[0.0]
-        };
         let mut breaks = vec![lo, hi];
         breaks.extend_from_slice(knots_u);
-        let push = |breaks: &mut Vec<f64>, u: f64| -> Option<()> {
-            for &shift in shifts {
+        let push = |breaks: &mut Vec<f64>, u: f64, shifts: UShifts| -> Option<()> {
+            for shift in shifts.each() {
                 if u + shift > lo && u + shift < hi {
                     if breaks.len() >= limit {
                         return None;
@@ -786,13 +781,14 @@ impl UvTrim<'_> {
             .chain(&curves.bands);
         for ((l, wraps), lc) in self.loops().into_iter().zip(loop_curves) {
             let n = l.points.len();
+            let shifts = self.u_shifts(l, u_range);
             for j in 0..n {
                 let is_break = l.is_corner(j)
                     || lc.is_chord(j)
                     || lc.is_chord(j + n - 1)
                     || l.is_u_extremum(j, wraps);
                 if is_break {
-                    push(&mut breaks, l.points[j].x())?;
+                    push(&mut breaks, l.points[j].x(), shifts)?;
                 }
             }
             if n < 2 {
@@ -814,7 +810,8 @@ impl UvTrim<'_> {
                     // exactly.
                     #[allow(clippy::float_cmp)]
                     if k == a.y() || k == b.y() {
-                        push(&mut breaks, if k == a.y() { a.x() } else { b.x() })?;
+                        let u = if k == a.y() { a.x() } else { b.x() };
+                        push(&mut breaks, u, shifts)?;
                         continue;
                     }
                     let t = if lc.is_chord(i) {
@@ -835,7 +832,7 @@ impl UvTrim<'_> {
                         }
                         0.5 * (t0 + t1)
                     };
-                    push(&mut breaks, (b.x() - a.x()).fma(t, a.x()))?;
+                    push(&mut breaks, (b.x() - a.x()).fma(t, a.x()), shifts)?;
                 }
             }
         }
