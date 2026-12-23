@@ -14,6 +14,7 @@ use remus_check::properties::face_integrator::{
     integrate_face, integrate_face_area, integrate_face_with_options,
 };
 use remus_math::curves::Circle3D;
+use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::nurbs::surface::NurbsSurface;
 use remus_math::surfaces::CylindricalSurface;
 use remus_math::vec::{Point3, Vec3};
@@ -192,16 +193,39 @@ fn a_slotted_wall_reads_the_same_on_a_chart_of_any_period() {
     }
 }
 
-/// A wall that ends on the seam, and one all round but for a sliver, each with
-/// a slot, on charts that run over their last quarter at another pace, so that
-/// loops are only sampled. The slotted wall is read on a chart of any period,
-/// `2π` written with a few digits included: not the rest of the cylinder, nor
-/// the slot again a turn on.
+/// The same wall, run over its last quarter at another pace.
+fn uneven_carrier(period: f64, exchanged: bool) -> NurbsSurface {
+    let even = carrier(period, exchanged);
+    let paced = |k: usize| [SQRT_2, 2.0].get(k.wrapping_sub(7)).copied();
+    let weights = even.weights().iter().enumerate().map(|(row, weights)| {
+        let round = |column: usize| if exchanged { column } else { row };
+        let paced = |(column, w)| paced(round(column)).unwrap_or(1.0) * w;
+        weights.iter().enumerate().map(paced).collect()
+    });
+    NurbsSurface::new(
+        even.degree_u(),
+        even.degree_v(),
+        even.knots_u().to_vec(),
+        even.knots_v().to_vec(),
+        even.control_points().to_vec(),
+        weights.collect(),
+    )
+    .unwrap()
+}
+
+/// A wall that ends on the seam, one all round but for a sliver, and two the
+/// seam runs through, inside the slot of one, on charts that run over their
+/// last quarter at another pace. The slotted wall is read on a chart of any
+/// period, `2π` written with a few digits included: not the rest of the
+/// cylinder, nor the slot again a turn on, nor the wall past the end of the
+/// spline.
 #[test]
 fn a_wall_up_to_the_seam_reads_the_same_on_a_chart_of_any_period() {
     let layouts = [
         ([-1.0, 0.0], [-0.75, -0.5]),
         ([0.0002, TAU - 0.0003], [0.0004, 0.08]),
+        ([-1.0, 1.5], [-0.2, 0.2]),
+        ([-2.0, 2.5], [0.4, 0.9]),
     ];
     // As a file may spell them.
     #[allow(clippy::approx_constant)]
@@ -217,24 +241,11 @@ fn a_wall_up_to_the_seam_reads_the_same_on_a_chart_of_any_period() {
             heights: [0.23, 0.43],
         };
         let want = wall.area() - slot.area();
-        for period in periods.into_iter().chain(rounded) {
+        let charts = periods.into_iter().chain(rounded);
+        for (period, exchanged) in charts.flat_map(|p| [(p, false), (p, true)]) {
             let mut topo = Topology::new();
-            let id = face(&mut topo, (period, false), wall, &[slot]);
-            let even = carrier(period, false);
-            let paced = |row: usize| [SQRT_2, 2.0].get(row.wrapping_sub(7)).copied();
-            let weights = even.weights().iter().enumerate().map(|(row, weights)| {
-                let by = paced(row).unwrap_or(1.0);
-                weights.iter().map(|w| w * by).collect()
-            });
-            let uneven = NurbsSurface::new(
-                even.degree_u(),
-                even.degree_v(),
-                even.knots_u().to_vec(),
-                even.knots_v().to_vec(),
-                even.control_points().to_vec(),
-                weights.collect(),
-            );
-            let uneven = FaceSurface::Nurbs(uneven.unwrap());
+            let id = face(&mut topo, (period, exchanged), wall, &[slot]);
+            let uneven = FaceSurface::Nurbs(uneven_carrier(period, exchanged));
             topo.face_mut(id).unwrap().set_surface(uneven);
             let options = PropertiesOptions {
                 gauss_order: 8,
@@ -245,14 +256,89 @@ fn a_wall_up_to_the_seam_reads_the_same_on_a_chart_of_any_period() {
                 integrate_face(&topo, id, 8),
                 integrate_face_with_options(&topo, id, &options),
             ] {
-                let what = format!("angles {angles:?}, chart {period}: {read:?}");
+                let what = format!("angles {angles:?}, chart {period} {exchanged}: {read:?}");
                 let read = read.unwrap_or_else(|_| unreachable!("{what}"));
                 assert!((read.area - want).abs() < 1e-7, "{what} for {want}");
                 let off = (read.volume - want * RADIUS / 3.0).abs();
                 assert!(off < 1e-7, "{what} for {want}");
             }
             let area = integrate_face_area(&topo, id, 8).unwrap();
-            assert!((area - want).abs() < 1e-7, "chart {period}: {area}");
+            assert!(
+                (area - want).abs() < 1e-7,
+                "chart {period} {exchanged}: {area}"
+            );
+        }
+    }
+}
+
+/// A wall all round but for a gap, whose rims are splines that run over their
+/// first three quarters in a sliver of their parameter: two neighbouring
+/// samples lie more than half a turn apart, and the boundary still keeps off
+/// the seam between them. No line across the wall tells which way it runs, so
+/// it is read as projected: on a chart narrower than a turn nothing moves it.
+#[test]
+fn a_rim_sampled_once_in_half_a_turn_does_not_cross_the_seam() {
+    let wall = Patch {
+        angles: [0.057_224, 6.167_427],
+        heights: [0.13, 0.66],
+    };
+    let slot = Patch {
+        angles: [0.4, 0.8],
+        heights: [0.23, 0.43],
+    };
+    let want = wall.area() - slot.area();
+    let rim = |z: f64| {
+        let [a, b] = wall.angles;
+        let quarter = (b - a) / 4.0;
+        let middle = (0.5 * quarter).cos();
+        let at = |k: u32| {
+            let on = k.is_multiple_of(2);
+            let (sin, cos) = (0.5 * quarter).mul_add(f64::from(k), a).sin_cos();
+            let r = if on { RADIUS } else { RADIUS / middle };
+            (
+                Point3::new(r * cos, r * sin, z),
+                if on { 1.0 } else { middle },
+            )
+        };
+        let (poles, weights) = (0..=8).map(at).unzip();
+        let ends = [0.0, 1.0e-4, 2.0e-4, 3.0e-4, 1.0];
+        let mut knots = vec![0.0];
+        knots.extend(ends.iter().flat_map(|&t| [t, t]));
+        knots.push(1.0);
+        NurbsCurve::new(2, knots, poles, weights).unwrap()
+    };
+    for period in [0.01, 1.0, 3.0] {
+        for (uneven, exchanged) in [(false, false), (true, false), (false, true), (true, true)] {
+            let make = if uneven { uneven_carrier } else { carrier };
+            let carrier = make(period, exchanged);
+            let mut topo = Topology::new();
+            let id = face(&mut topo, (period, exchanged), wall, &[slot]);
+            topo.face_mut(id)
+                .unwrap()
+                .set_surface(FaceSurface::Nurbs(carrier));
+            let outer = topo.face(id).unwrap().outer_wire();
+            let uses = topo.wire(outer).unwrap().edges().to_vec();
+            for (rim, used) in wall.heights.map(rim).into_iter().zip([uses[0], uses[2]]) {
+                let edge = topo.edge_mut(used.edge()).unwrap();
+                edge.set_curve(EdgeCurve::NurbsCurve(rim));
+                edge.set_trim(Some((0.0, 1.0)));
+            }
+            let options = PropertiesOptions {
+                gauss_order: 8,
+                adaptive_eps: 1e-9,
+                max_depth: 12,
+            };
+            let reads = [
+                integrate_face(&topo, id, 8).unwrap().area,
+                integrate_face_with_options(&topo, id, &options)
+                    .unwrap()
+                    .area,
+                integrate_face_area(&topo, id, 8).unwrap(),
+            ];
+            for area in reads {
+                let what = format!("chart {period} {exchanged}, uneven {uneven}");
+                assert!((area - want).abs() < 1e-7, "{what}: {area} for {want}");
+            }
         }
     }
 }

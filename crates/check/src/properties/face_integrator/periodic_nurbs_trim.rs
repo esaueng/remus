@@ -74,6 +74,19 @@ impl Gap {
     }
 }
 
+/// Whether the second weight of every pair is the first times one factor, to
+/// the rounding of a quotient.
+fn one_factor_apart(ends: impl Iterator<Item = (f64, f64)>) -> bool {
+    let mut ends = ends.peekable();
+    let Some(&(first, last)) = ends.peek() else {
+        return false;
+    };
+    ends.all(|(near, far)| {
+        let (one, other) = (near / first, far / last);
+        (one - other).abs() <= 4.0 * f64::EPSILON * other.abs()
+    })
+}
+
 /// Whether a face can be read across its carrier's seam: a clamped carrier
 /// closed in at least one parameter, whose two images of the seam have the
 /// same parameters along it, and every edge with its own span. The existing
@@ -85,18 +98,29 @@ pub(super) fn closed_carrier(
 ) -> Result<Option<ClosedCarrier>, CheckError> {
     let weights = surface.weights();
     // Matching poles alone do not give the same parameter at both images:
-    // different end weights can reparameterize the seam.
+    // different end weights can reparameterize the seam. Weights that differ
+    // by one factor all along it do not: they only change the pace across.
     let axes = [
         (
             surface.is_periodic_u(),
             clamped(surface.knots_u(), surface.degree_u(), surface.domain_u())
-                && weights.first() == weights.last(),
+                && weights
+                    .first()
+                    .zip(weights.last())
+                    .is_some_and(|(near, far)| {
+                        let ends = near.iter().copied().zip(far.iter().copied());
+                        near.len() == far.len() && one_factor_apart(ends)
+                    }),
             surface.domain_u(),
         ),
         (
             surface.is_periodic_v(),
             clamped(surface.knots_v(), surface.degree_v(), surface.domain_v())
-                && weights.iter().all(|row| row.first() == row.last()),
+                && one_factor_apart(
+                    weights
+                        .iter()
+                        .filter_map(|row| Some((*row.first()?, *row.last()?))),
+                ),
             surface.domain_v(),
         ),
     ];
@@ -1102,10 +1126,13 @@ pub(super) struct LiftedNurbsTrim {
 }
 
 impl LiftedNurbsTrim {
-    /// The face's region with every wire lifted, or `None` when the outer
-    /// wire meets no seam (its samples are then their own images), when it or
-    /// a hole cannot be lifted, or when a hole lies in no one image of the
-    /// region.
+    /// The face's region with every wire lifted, or `None` when it or a hole
+    /// cannot be lifted, or when a hole lies in no one image of the region.
+    ///
+    /// `None` as well where the outer wire meets no seam (its samples are then
+    /// their own images) and every closed parameter closes after `2π`: the
+    /// trimmed rule reads such a chart by whole turns. On any other a turn is
+    /// no period, and the rule would take what lies `2π` apart for one place.
     ///
     /// A seam-aligned ruling can move from one end of the native window to
     /// the other without widening the bounds. Use the sample's turn to
@@ -1122,7 +1149,9 @@ impl LiftedNurbsTrim {
         let period = carrier.period;
         let rounds = Rounds::new(surface, carrier, domain, project, between);
         let outer = rounds.lift(0, &outline.points, &outline.junctions, &outline.sides);
-        let Some(outer) = outer.filter(|outer| outer.moved) else {
+        let turns = |period: f64| (period - std::f64::consts::TAU).abs() <= 1e-12;
+        let by_turns = period.into_iter().flatten().all(turns);
+        let Some(outer) = outer.filter(|outer| outer.moved || !by_turns) else {
             return Ok(None);
         };
         if signed_area(&outer.points).abs() <= DEGENERATE_UV_AREA {
