@@ -1123,7 +1123,8 @@ fn cone_boundary_or_sampled<const AREA_ONLY: bool>(
     sampled: FaceContribution,
 ) -> Result<FaceContribution, CheckError> {
     if rule.requested_refinement().is_none()
-        && let Some(reading) = cone_green::integrate::<AREA_ONLY>(topo, face, cone, &rule, sign)?
+        && let Some(reading) =
+            cone_green::integrate::<AREA_ONLY>(topo, face, cone, &rule, sign, sampled.area)?
         && reads_sampled_region(&reading.contribution, &sampled)
     {
         rule.record_boundary_reading(reading.flux, reading.fitted);

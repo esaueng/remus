@@ -164,6 +164,7 @@ fn the_closure_allowance_holds_what_projection_moves_on_a_cone() {
                 &section.cone(),
                 &collecting_rule(&sink),
                 1.0,
+                0.0,
             )
             .unwrap()
             .expect("the boundary reading");
@@ -307,7 +308,7 @@ fn a_volume_only_reading_takes_the_full_readings_path_bit_for_bit() {
                 ..light
             };
             let read = |rule: &IntegrationRule<'_>| {
-                cone_green::integrate::<false>(&topo, &data, &section.cone(), rule, 1.0)
+                cone_green::integrate::<false>(&topo, &data, &section.cone(), rule, 1.0, 0.0)
                     .unwrap()
                     .unwrap()
             };

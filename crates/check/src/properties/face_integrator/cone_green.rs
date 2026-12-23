@@ -65,17 +65,20 @@ const APEX_CLEARANCE: f64 = 1e-6;
 /// certificate of its curved edges.
 ///
 /// `None` when the face has no trim that is curved in `(u, v)`
-/// ([`is_curved`]), when the caller reads area only, when a boundary edge is a hyperbola or parabola or has no
-/// stored domain, when a boundary point leaves the cone or nears its apex,
-/// when a curved edge's two readings disagree or measure something
-/// non-finite, or when the boundary does not enclose positive area: the
-/// caller keeps its sampled path then.
+/// ([`is_curved`]), when the caller reads area only, when a boundary edge is
+/// a hyperbola or parabola or has no stored domain, when a boundary point
+/// leaves the cone or nears its apex, when a curved edge's two readings
+/// disagree or measure something non-finite, or when the boundary does not
+/// enclose positive area: the caller keeps its sampled path then. So it does
+/// where the only curved trims are ellipses and this reading differs from
+/// `sampled_area` by no more than the boundary's stored places round by.
 pub(super) fn integrate<const AREA_ONLY: bool>(
     topo: &Topology,
     face: &Face,
     cone: &ConicalSurface,
     rule: &IntegrationRule<'_>,
     sign: f64,
+    sampled_area: f64,
 ) -> Result<Option<GreenReading>, CheckError> {
     // Curved trims only, and only for a moment reading (module docs).
     if AREA_ONLY {
@@ -84,14 +87,19 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
     let wires: Vec<_> = std::iter::once(face.outer_wire())
         .chain(face.inner_wires().iter().copied())
         .collect();
-    let mut curved = false;
+    let (mut curved, mut fitted) = (false, false);
     let mut reach = 0.0_f64;
+    let far = |p: Point3| p.0.iter().fold(0.0_f64, |most, x| most.max(x.abs()));
+    let mut place = far(cone.apex());
     for &wire_id in &wires {
         for oriented in topo.wire(wire_id)?.edges() {
             let edge = topo.edge(oriented.edge())?;
             curved |= is_curved(edge.curve());
+            fitted |= matches!(edge.curve(), EdgeCurve::NurbsCurve(_));
             for vertex in [edge.start(), edge.end()] {
-                reach = reach.max((topo.vertex(vertex)?.point() - cone.apex()).length());
+                let point = topo.vertex(vertex)?.point();
+                reach = reach.max((point - cone.apex()).length());
+                place = place.max(far(point));
             }
         }
     }
@@ -108,11 +116,16 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
     // boundary reaches from the apex, plus how far the integration reference
     // lies from it.
     let length_scale = reach + (cone.apex() - rule.reference).length();
-    let reading = Reading {
+    let mut reading = Reading {
         cone,
         reference: rule.reference,
         axis_clearance: APEX_CLEARANCE * length_scale,
+        base: 0.0,
     };
+    if !fitted && let Some(base) = reading.base(topo, &wires)? {
+        reading.base = base;
+    }
+    let mut length = 0.0;
 
     for wire_id in wires {
         for oriented in topo.wire(wire_id)?.edges() {
@@ -134,15 +147,12 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
             };
             if !is_curved(span.curve) {
                 let intervals: Vec<_> = pieces(lo, hi, EDGE_PIECES).collect();
-                if !reading.edge::<AREA_ONLY>(
-                    &span,
-                    direction,
-                    &intervals,
-                    &mut acc,
-                    &mut EdgeMeasure::default(),
-                ) {
+                let mut measure = EdgeMeasure::default();
+                if !reading.edge::<AREA_ONLY>(&span, direction, &intervals, &mut acc, &mut measure)
+                {
                     return Ok(None);
                 }
+                length += measure.length;
                 continue;
             }
             // As on the cylinder: span by span, then every span halved, and
@@ -183,8 +193,15 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
                 (&fine, fine_measure),
                 span.end_reach(lo, hi, rule.reference),
             );
+            length += fine_measure.length;
             acc.absorb(&fine);
         }
+    }
+    // A strip of the boundary's length and as wide as its places round by. On
+    // a sliver of a few tolerances far from the origin that is more than the
+    // chords of its samples leave out, and there is nothing to better.
+    if !fitted && (acc.area.abs() - sampled_area).abs() <= f64::EPSILON * place * length {
+        return Ok(None);
     }
     Ok(finish(acc, sign, &fitted_edges))
 }
@@ -200,14 +217,118 @@ struct Reading<'a> {
     cone: &'a ConicalSurface,
     reference: Point3,
     axis_clearance: f64,
+    /// The `v` every column starts at, `F(u, v) = ∫_base^v f(u, s) ds`.
+    base: f64,
+}
+
+/// A boundary point as the cone reads it.
+struct Foot {
+    u: f64,
+    v: f64,
+    /// How far reading it at its own height moves it.
+    off: f64,
+    du_dt: f64,
+    /// The speeds of the stored point and of its foot.
+    speeds: (f64, f64),
 }
 
 impl Reading<'_> {
+    /// The least `v` of the boundary, where columns may start there instead of
+    /// at the apex: on a face that neither closes round the axis nor comes to
+    /// the apex the line they start on changes nothing but the rounding. Two
+    /// rims that all but meet are each far larger than what lies between them.
+    fn base(
+        &self,
+        topo: &Topology,
+        wires: &[remus_topology::wire::WireId],
+    ) -> Result<Option<f64>, CheckError> {
+        let (mut least, mut turn) = (f64::INFINITY, 0.0);
+        for &wire in wires {
+            for oriented in topo.wire(wire)?.edges() {
+                let edge = topo.edge(oriented.edge())?;
+                let [start, end] = [topo.vertex(edge.start())?, topo.vertex(edge.end())?];
+                let at_apex = [start, end].iter().any(|vertex| {
+                    let reach = (vertex.point() - self.cone.apex()).length();
+                    reach <= self.axis_clearance + vertex.tolerance()
+                });
+                let Ok((from, to)) = edge.strict_domain() else {
+                    return Ok(None);
+                };
+                if at_apex {
+                    return Ok(None);
+                }
+                let span = EdgeSpan {
+                    curve: edge.curve(),
+                    start: start.point(),
+                    end: end.point(),
+                };
+                let way = if oriented.is_forward() { 1.0 } else { -1.0 };
+                for (p0, p1) in pieces(from, to, EDGE_PIECES) {
+                    let half = (p1 - p0) / 2.0;
+                    for gp in gauss_legendre_points(EDGE_ORDER) {
+                        let Some(foot) = self.foot(&span, half.mul_add(gp.x, p0 + half)) else {
+                            return Ok(None);
+                        };
+                        least = least.min(foot.v);
+                        turn += way * gp.w * half * foot.du_dt;
+                    }
+                }
+            }
+        }
+        Ok((turn.abs() < 1.0 && least.is_finite()).then_some(least))
+    }
+
+    /// The point of `span` at `t` on the cone. `None` when the edge is not a
+    /// curve this path reads, or the point lies off the cone, at or beyond its
+    /// apex, or too near its axis.
+    fn foot(&self, span: &EdgeSpan<'_>, t: f64) -> Option<Foot> {
+        let cone = self.cone;
+        let axis = cone.axis();
+        let (sin_a, cos_a) = cone.half_angle().sin_cos();
+        let curved = is_curved(span.curve);
+        let point = span.curve.evaluate_with_endpoints(t, span.start, span.end);
+        let dp_dt = velocity(span.curve, t, span.start, span.end)?;
+        let offset = point - cone.apex();
+        let height = offset.dot(axis);
+        let rho = (offset - axis * height).length();
+        if rho.partial_cmp(&self.axis_clearance) != Some(std::cmp::Ordering::Greater) {
+            return None;
+        }
+        let (u, v) = cone.project_point(point);
+        if v.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+            return None;
+        }
+        // Distance from the generator through the point's own meridian.
+        let off = if curved {
+            (rho * sin_a - height * cos_a).abs()
+        } else {
+            0.0
+        };
+        if off > (NURBS_ON_SURFACE * rho).max(NURBS_ON_SURFACE_ABS) {
+            return None;
+        }
+        let (_, du_vec, dv_vec) = cone.point_and_partials(u, v);
+        // ∂P/∂u has the chart radius `v cos a` as its length; a point at its
+        // own radius ρ moves in u at that radius over ρ times the plain
+        // quotient. Straight trims keep the plain quotient.
+        let rate_scale = if curved { du_vec.length() / rho } else { 1.0 };
+        let du_dt = rate_scale * dp_dt.dot(du_vec) / du_vec.dot(du_vec);
+        // The point is read at its own height (`v = h / sin a`, see
+        // `ConicalSurface::project_point`), which moves it radially by
+        // `off / sin a`, and at that height's rate.
+        let dv_dt = dp_dt.dot(axis) / sin_a;
+        Some(Foot {
+            u,
+            v,
+            off: off / sin_a,
+            du_dt,
+            speeds: (dp_dt.length(), (du_vec * du_dt + dv_vec * dv_dt).length()),
+        })
+    }
+
     /// Add `−∮ F du` along `span` over `intervals` (run in `direction`), one
     /// Gauss–Legendre rule per interval, and what its points read of the edge
-    /// to `measure`. `false` when the edge is not a curve this path reads, or
-    /// a point lies off the cone, at or beyond its apex, or too near its
-    /// axis.
+    /// to `measure`. `false` where [`Self::foot`] reads none of them.
     fn edge<const AREA_ONLY: bool>(
         &self,
         span: &EdgeSpan<'_>,
@@ -220,63 +341,23 @@ impl Reading<'_> {
         let edge_points = gauss_legendre_points(EDGE_ORDER);
         let axial_points = gauss_legendre_points(AXIAL_ORDER);
         let cone = self.cone;
-        let axis = cone.axis();
-        let (sin_a, cos_a) = cone.half_angle().sin_cos();
-        let curved = is_curved(span.curve);
         for &(p0, p1) in intervals {
             let half = (p1 - p0) / 2.0;
             let mid = p0 + half;
             for gp in edge_points {
-                let t = half.mul_add(gp.x, mid);
-                let point = span.curve.evaluate_with_endpoints(t, span.start, span.end);
-                let Some(dp_dt) = velocity(span.curve, t, span.start, span.end) else {
+                let Some(foot) = self.foot(span, half.mul_add(gp.x, mid)) else {
                     return false;
                 };
-                let offset = point - cone.apex();
-                let height = offset.dot(axis);
-                let rho = (offset - axis * height).length();
-                if rho.partial_cmp(&self.axis_clearance) != Some(std::cmp::Ordering::Greater) {
-                    return false;
-                }
-                let (u, v) = cone.project_point(point);
-                if v.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
-                    return false;
-                }
-                // Distance from the generator through the point's own
-                // meridian.
-                let off = if curved {
-                    (rho * sin_a - height * cos_a).abs()
-                } else {
-                    0.0
-                };
-                if off > (NURBS_ON_SURFACE * rho).max(NURBS_ON_SURFACE_ABS) {
-                    return false;
-                }
-                let (_, du_vec, dv_vec, _, _) =
-                    cone.span_hinted_point_and_partials_with_scratch(u, v, &mut scratch);
-                // ∂P/∂u has the chart radius `v cos a` as its length; a point
-                // at its own radius ρ moves in u at that radius over ρ times
-                // the plain quotient. Straight trims keep the plain quotient.
-                let rate_scale = if curved { du_vec.length() / rho } else { 1.0 };
-                let du_dt = rate_scale * dp_dt.dot(du_vec) / du_vec.dot(du_vec);
-                // The point is read at its own height (`v = h / sin a`, see
-                // `ConicalSurface::project_point`), which moves it radially
-                // by `off / sin a`, and at that height's rate.
-                let dv_dt = dp_dt.dot(axis) / sin_a;
-                measure.add(
-                    gp.w * half,
-                    off / sin_a,
-                    dp_dt.length(),
-                    (du_vec * du_dt + dv_vec * dv_dt).length(),
-                );
-                // −∮ F du, F(u, v) = v ∫₀¹ f(u, v s) ds.
-                let line_weight = -(direction * gp.w * half) * du_dt * v;
+                measure.add(gp.w * half, foot.off, foot.speeds.0, foot.speeds.1);
+                // −∮ F du, F(u, v) = (v − b) ∫₀¹ f(u, b + (v − b) s) ds.
+                let column = foot.v - self.base;
+                let line_weight = -(direction * gp.w * half) * foot.du_dt * column;
                 for sp in axial_points {
                     let s = 0.5 * (sp.x + 1.0);
                     acc.add::<_, AREA_ONLY>(
                         cone,
-                        u,
-                        v * s,
+                        foot.u,
+                        self.base + column * s,
                         line_weight * 0.5 * sp.w,
                         self.reference,
                         &mut scratch,

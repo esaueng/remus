@@ -26,6 +26,7 @@ use std::f64::consts::{PI, TAU};
 use remus_geometry::convert::curve_to_nurbs::circle_to_nurbs;
 use remus_math::curves::{Circle3D, Ellipse3D};
 use remus_math::nurbs::NurbsCurve;
+use remus_math::quadrature::gauss_legendre_points;
 use remus_math::surfaces::ConicalSurface;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
@@ -403,6 +404,78 @@ fn an_elliptic_section_integrates_to_the_closed_form_cone() {
     }
 }
 
+/// Between two rims that all but meet, far from the apex and farther from the
+/// origin, lies a sliver many orders smaller than either rim cuts off the cone.
+#[test]
+fn a_sliver_between_two_elliptic_sections_keeps_its_area() {
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let lower = Section {
+        apex: Point3::new(32768.0, -65536.0, 16384.0),
+        axis: up,
+        tilt_dir: Vec3::new(1.0, 0.0, 0.0),
+        a: 1.0,
+        theta: 0.35,
+        d: 2048.0,
+    };
+    for (thick, within) in [(2.048e-6, 5e-7), (1e-3, 1e-7), (1.0, 1e-10)] {
+        let upper = Section {
+            d: lower.d + thick,
+            ..lower
+        };
+        let mut topo = Topology::new();
+        let (from, to) = (1.2, 1.201);
+        // The sections are alike from the apex: one parameter, one ruling.
+        let rims = [&lower, &upper].map(|section| {
+            let (centre, major, long, short) = section.ellipse();
+            Ellipse3D::new_with_ref(centre, section.normal(), long, short, major).unwrap()
+        });
+        let ends = rims
+            .each_ref()
+            .map(|rim| [from, to].map(|t| topo.add_vertex(Vertex::new(rim.evaluate(t), 1e-9))));
+        let [low, high] = [0, 1].map(|i| {
+            let mut edge = Edge::new(ends[i][0], ends[i][1], EdgeCurve::Ellipse(rims[i].clone()));
+            edge.set_trim(Some((from, to)));
+            topo.add_edge(edge)
+        });
+        let [first, second] =
+            [0, 1].map(|i| topo.add_edge(Edge::new(ends[0][i], ends[1][i], EdgeCurve::Line)));
+        let uses = [(low, true), (second, true), (high, false), (first, false)];
+        let uses = uses.map(|(edge, way)| OrientedEdge::new(edge, way));
+        let wire = topo.add_wire(Wire::new(uses.to_vec(), true).unwrap());
+        let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Cone(lower.cone())));
+
+        // Over the angle `u` a ruling reaches `d / (n · g(u))` from the apex.
+        let round = |t: f64| {
+            let out = rims[0].evaluate(t) - lower.apex;
+            out.y().atan2(out.x())
+        };
+        let (u0, u1) = (round(from), round(to));
+        let (sin_a, cos_a) = lower.a.sin_cos();
+        let reference = lower.apex + Vec3::new(900.0, 700.0, 2500.0);
+        let (mut area, mut volume) = (0.0, 0.0);
+        for node in gauss_legendre_points(20) {
+            let half = 0.5 * (u1 - u0);
+            let (sin, cos) = half.mul_add(node.x, u0 + half).sin_cos();
+            let along = Vec3::new(cos_a * cos, cos_a * sin, sin_a);
+            let share = 1.0 / lower.normal().dot(along).powi(2);
+            let slice = node.w * half * 0.5 * cos_a * share * thick * (2.0 * lower.d + thick);
+            let out = Vec3::new(sin_a * cos, sin_a * sin, -cos_a);
+            area += slice;
+            volume += slice * (lower.apex - reference).dot(out) / 3.0;
+        }
+        for order in [3, 5, 8] {
+            let read = integrate_face_fixed_about(&topo, face, order, reference).unwrap();
+            for (got, exact) in [(read.area, area), (read.volume, volume)] {
+                assert!(
+                    (got / exact - 1.0).abs() < within,
+                    "{thick} thick, order {order}: {got} vs {exact}, {:e} off",
+                    got / exact - 1.0
+                );
+            }
+        }
+    }
+}
+
 /// An ellipse stored beside the cone is not read on it.
 #[test]
 fn an_ellipse_off_the_cone_keeps_the_sampled_reading() {
@@ -415,7 +488,7 @@ fn an_ellipse_off_the_cone_keeps_the_sampled_reading() {
         ..*section
     };
     let read = |cone: &ConicalSurface| {
-        cone_green::integrate::<false>(&topo, &face, cone, &rule(None), 1.0).unwrap()
+        cone_green::integrate::<false>(&topo, &face, cone, &rule(None), 1.0, 0.0).unwrap()
     };
     assert!(read(&section.cone()).is_some());
     assert!(read(&beside.cone()).is_none());
@@ -557,13 +630,14 @@ fn the_boundary_path_is_scoped_to_fitted_moment_readings() {
     let fitted = pointed_face(&mut topo, section);
     let cone = section.cone();
     let face = topo.face(fitted).unwrap().clone();
-    let moments = cone_green::integrate::<false>(&topo, &face, &cone, &rule(None), 1.0)
+    let moments = cone_green::integrate::<false>(&topo, &face, &cone, &rule(None), 1.0, 0.0)
         .unwrap()
         .unwrap();
     let sink = Cell::new(None);
-    let collecting = cone_green::integrate::<false>(&topo, &face, &cone, &rule(Some(&sink)), 1.0)
-        .unwrap()
-        .unwrap();
+    let collecting =
+        cone_green::integrate::<false>(&topo, &face, &cone, &rule(Some(&sink)), 1.0, 0.0)
+            .unwrap()
+            .unwrap();
     assert_eq!(
         collecting.contribution.volume.to_bits(),
         moments.contribution.volume.to_bits()
@@ -589,7 +663,7 @@ fn the_boundary_path_is_scoped_to_fitted_moment_readings() {
         "{fitted_reading:?}"
     );
     assert!(
-        cone_green::integrate::<true>(&topo, &face, &cone, &rule(None), 1.0)
+        cone_green::integrate::<true>(&topo, &face, &cone, &rule(None), 1.0, 0.0)
             .unwrap()
             .is_none()
     );
@@ -609,7 +683,7 @@ fn the_boundary_path_is_scoped_to_fitted_moment_readings() {
     let exact = topo.add_face(Face::new(wire, vec![], FaceSurface::Cone(cone.clone())));
     let face = topo.face(exact).unwrap().clone();
     assert!(
-        cone_green::integrate::<false>(&topo, &face, &cone, &rule(None), 1.0)
+        cone_green::integrate::<false>(&topo, &face, &cone, &rule(None), 1.0, 0.0)
             .unwrap()
             .is_none()
     );
@@ -633,7 +707,7 @@ fn a_rim_off_the_cone_keeps_the_sampled_reading() {
     let face_id = topo.add_face(Face::new(wire, vec![], FaceSurface::Cone(cone.clone())));
     let face = topo.face(face_id).unwrap().clone();
     assert!(
-        cone_green::integrate::<false>(&topo, &face, &cone, &rule(None), 1.0)
+        cone_green::integrate::<false>(&topo, &face, &cone, &rule(None), 1.0, 0.0)
             .unwrap()
             .is_none()
     );
