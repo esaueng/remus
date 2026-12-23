@@ -1,0 +1,163 @@
+//! The structured band over a wall whose rim climbs almost along a ruling:
+//! the join of the two rims must not fold there. The rims are given sample by
+//! sample, so the walls stand at full size whatever a boolean fits.
+#![allow(clippy::unwrap_used, clippy::cast_precision_loss)]
+
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+use remus_math::det_hash::DetHashMap;
+use remus_math::nurbs::curve::NurbsCurve;
+use remus_math::surfaces::CylindricalSurface;
+use remus_math::vec::{Point3, Vec3};
+use remus_topology::Topology;
+use remus_topology::edge::{Edge, EdgeCurve};
+use remus_topology::face::{Face, FaceSurface};
+use remus_topology::vertex::Vertex;
+use remus_topology::wire::{OrientedEdge, Wire};
+
+use super::{BandOutcome, StalledRims, TriangleMesh, revolution_band_shared};
+use crate::tessellate::edge_census;
+
+const R: f64 = 10.0;
+
+/// One turn of a rim, as `(angle, height)` samples in order.
+type Rim = Vec<(f64, f64)>;
+
+fn flat(n: usize, phase: f64, height: f64) -> Rim {
+    (0..n)
+        .map(|k| (phase + TAU * k as f64 / n as f64, height))
+        .collect()
+}
+
+/// A rim at height 20 with half a round hole, 0.3 either way of angle 1, taken
+/// out of the wall under it (`dip` 3) or left standing on it (`dip` -3).
+fn half_hole(dip: f64) -> Rim {
+    let m = 64;
+    let mut rim: Rim = (0..=m)
+        .map(|k| {
+            let a = PI * f64::from(k) / f64::from(m) - FRAC_PI_2;
+            (0.3_f64.mul_add(a.sin(), 1.0), dip.mul_add(-a.cos(), 20.0))
+        })
+        .collect();
+    let rest = TAU - 0.6;
+    rim.extend((1..20).map(|k| (1.3 + rest * f64::from(k) / 20.0, 20.0)));
+    rim
+}
+
+/// The band between two rims, and its outcome.
+fn band(rims: [&Rim; 2], stalled: StalledRims) -> (BandOutcome, TriangleMesh) {
+    let mut topo = Topology::new();
+    let mut mesh = TriangleMesh::default();
+    let mut pool = DetHashMap::default();
+    let mut edges = Vec::new();
+    for rim in rims {
+        let first = u32::try_from(mesh.positions.len()).unwrap();
+        for &(u, v) in rim {
+            mesh.positions
+                .push(Point3::new(R * u.cos(), R * u.sin(), v));
+            mesh.normals.push(Vec3::new(0.0, 0.0, 0.0));
+        }
+        // Four fitted pieces, each its own samples' polyline.
+        let n = rim.len();
+        let ends = [0, n / 4, n / 2, 3 * n / 4, n];
+        let id = |k: usize| first + u32::try_from(k % n).unwrap();
+        let corners = [0, 1, 2, 3]
+            .map(|k| topo.add_vertex(Vertex::new(mesh.positions[id(ends[k]) as usize], 1e-7)));
+        for k in 0..4 {
+            let ids: Vec<u32> = (ends[k]..=ends[k + 1]).map(id).collect();
+            let points: Vec<Point3> = ids.iter().map(|&i| mesh.positions[i as usize]).collect();
+            let last = points.len() - 1;
+            let mut knots = vec![0.0];
+            knots.extend((0..=last).map(|i| i as f64));
+            knots.push(last as f64);
+            let curve = NurbsCurve::new(1, knots, points, vec![1.0; last + 1]).unwrap();
+            let mut edge = Edge::new(
+                corners[k],
+                corners[(k + 1) % 4],
+                EdgeCurve::NurbsCurve(curve),
+            );
+            edge.set_trim(Some((0.0, last as f64)));
+            let edge = topo.add_edge(edge);
+            pool.insert(edge.index(), ids);
+            edges.push((edge, corners[0]));
+        }
+    }
+    let seam = topo.add_edge(Edge::new(edges[0].1, edges[4].1, EdgeCurve::Line));
+    let mut uses: Vec<_> = edges[..4]
+        .iter()
+        .map(|&(edge, _)| OrientedEdge::new(edge, true))
+        .collect();
+    uses.push(OrientedEdge::new(seam, true));
+    uses.extend(
+        edges[4..]
+            .iter()
+            .rev()
+            .map(|&(edge, _)| OrientedEdge::new(edge, false)),
+    );
+    uses.push(OrientedEdge::new(seam, false));
+    let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+    let wall = CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), R);
+    let face = Face::new(wire, vec![], FaceSurface::Cylinder(wall.unwrap()));
+    let outcome = revolution_band_shared(&topo, &face, &pool, &mut mesh, stalled).unwrap();
+    (outcome, mesh)
+}
+
+/// Closed but for its two rims, every sample of both used; and whether every
+/// triangle faces out, by its area in the unrolled wall.
+fn assert_joined(what: &str, mesh: &TriangleMesh) -> bool {
+    let samples = mesh.positions.len();
+    let census = edge_census(mesh);
+    assert_eq!(
+        (census.boundary_edges, census.non_manifold_edges),
+        (samples, 0),
+        "{what}: open inside its rims"
+    );
+    assert_eq!(mesh.indices.len(), 3 * samples, "{what}");
+    mesh.indices.chunks_exact(3).all(|tri| {
+        let [a, b, c] = [0, 1, 2].map(|k| mesh.positions[tri[k] as usize]);
+        let wrap = |p: Point3| {
+            let u = p.y().atan2(p.x()) - a.y().atan2(a.x());
+            (u + PI).rem_euclid(TAU) - PI
+        };
+        let (ub, uc) = (wrap(b), wrap(c));
+        let reach = ub.max(uc).max(0.0) - ub.min(uc).min(0.0);
+        assert!(reach < 1.1, "{what}: a triangle {reach} round");
+        // The join reads chords, `sin u` for `u`: short by `u^3 / 6` at most.
+        let short = reach.powi(3) / 6.0 * 25.0;
+        ub * (c.z() - a.z()) - uc * (b.z() - a.z()) > -short
+    })
+}
+
+#[test]
+fn a_rim_that_climbs_beside_a_ruling_joins_without_a_fold() {
+    for step in 0..60 {
+        let phase = TAU / 12.0 * f64::from(step) / 60.0;
+        for (height, dip) in [(0.0, 3.0), (0.0, -3.0), (40.0, 3.0), (40.0, -3.0)] {
+            let (far, rim) = (flat(12, phase, height), half_hole(dip));
+            for rims in [[&far, &rim], [&rim, &far]] {
+                let what = format!("phase {phase} height {height} dip {dip}");
+                let (outcome, mesh) = band(rims, StalledRims::Decline);
+                assert_eq!(outcome, BandOutcome::Meshed, "{what}");
+                assert!(assert_joined(&what, &mesh), "{what}: folded");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_tab_within_one_step_of_the_far_rim_is_left_to_the_chart_mesh() {
+    // Up one side of the tab the far rim must have gone on, down the other it
+    // must not have: its samples stand at 0.8 and 1.32.
+    let far = flat(12, 0.8, 0.0);
+    let mut rim = vec![(1.0, 20.0), (1.001, 25.0), (1.1, 25.0), (1.101, 20.0)];
+    rim.extend((1..20).map(|k| (1.101 + (TAU - 0.101) * f64::from(k) / 20.0, 20.0)));
+    for rims in [[&far, &rim], [&rim, &far]] {
+        let (outcome, mesh) = band(rims, StalledRims::Decline);
+        assert_eq!(outcome, BandOutcome::Stalled);
+        assert!(mesh.indices.is_empty());
+        // Asked for all the same, it closes on its rims.
+        let (outcome, mesh) = band(rims, StalledRims::Sweep);
+        assert_eq!(outcome, BandOutcome::Meshed);
+        assert!(!assert_joined("tab", &mesh));
+    }
+}

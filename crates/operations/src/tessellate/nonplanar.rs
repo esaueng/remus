@@ -410,8 +410,9 @@ pub(super) enum BandOutcome {
     /// The face is not a band this mesher reads.
     Declined,
     /// A wavy rim stands still in angle over some step (see
-    /// [`WAVY_RIM_STALL_SLOPE`]); nothing was emitted. The sweep can still be
-    /// run with [`StalledRims::Sweep`].
+    /// [`WAVY_RIM_STALL_SLOPE`]), or no order of the two rims' samples joins
+    /// them without a fold; nothing was emitted. The sweep can still be run
+    /// with [`StalledRims::Sweep`].
     Stalled,
 }
 
@@ -452,8 +453,8 @@ pub(super) enum StalledRims {
 /// Returns [`BandOutcome::Meshed`] when the band was handled here,
 /// [`BandOutcome::Declined`] when it is not a simple band (the caller then
 /// falls back to the snap or CDT path), and [`BandOutcome::Stalled`] when a
-/// wavy rim stands still in angle over some step and `stalled` is
-/// [`StalledRims::Decline`].
+/// wavy rim stands still in angle over some step, or the join would still
+/// fold, and `stalled` is [`StalledRims::Decline`].
 #[allow(clippy::too_many_lines)]
 pub(super) fn revolution_band_shared(
     topo: &Topology,
@@ -837,7 +838,53 @@ pub(super) fn revolution_band_shared(
     };
     let lo = with_angles(&rims[0], merged);
     let hi = with_angles(&rims[1], merged);
-    stitch_rings(merged, &lo, &hi, &emit);
+
+    // How far a triangle of the join, in the join's own corner order, faces
+    // out of the wall: `emit`'s reading.
+    let facing = |[a, b, c]: [u32; 3]| {
+        let [pa, pb, pc] = [a, b, c].map(|id| merged.positions[id as usize]);
+        let (u, v) = project(pa);
+        (pb - pa).cross(pc - pa).dot(surf_normal(u, v))
+    };
+    // The join orders the corners of all its triangles alike, so all of them
+    // face out or, with the rims the other way up, all of them in.
+    let mut joined: Vec<([u32; 3], f64)> = Vec::with_capacity(lo.len() + hi.len());
+    stitch_ring_triangles(&lo, &hi, |_, _| true, |tri| joined.push((tri, facing(tri))));
+    let side = joined.iter().map(|&(_, out)| out).sum::<f64>().signum();
+    if joined.iter().all(|&(_, out)| out * side >= 0.0) {
+        for ([a, b, c], _) in joined {
+            emit(merged, a, b, c);
+        }
+        return Ok(BandOutcome::Meshed);
+    }
+
+    // Some triangle lies folded over its neighbours. A rim that climbs the
+    // wall nearly along a ruling (a hole's rim beside its widest point) has
+    // the wall on one side of its step only, and the other rim's sample next
+    // in angle may stand on the other. `emit` would turn that one triangle
+    // to face out, against the winding of the three beside it. Go on along
+    // the other rim first wherever that does not fold.
+    joined.clear();
+    stitch_ring_triangles(
+        &lo,
+        &hi,
+        |next, other| {
+            facing(next) * side >= 0.0 || other.is_none_or(|other| facing(other) * side < 0.0)
+        },
+        |tri| joined.push((tri, facing(tri))),
+    );
+    if stalled == StalledRims::Decline && joined.iter().any(|&(_, out)| out * side < 0.0) {
+        return Ok(BandOutcome::Stalled);
+    }
+    // Wound alike, not one by one: the band closes on its rims even where the
+    // caller asked for a sweep that still folds.
+    merged
+        .indices
+        .extend(joined.into_iter().flat_map(
+            |([a, b, c], _)| {
+                if side < 0.0 { [a, c, b] } else { [a, b, c] }
+            },
+        ));
 
     Ok(BandOutcome::Meshed)
 }
@@ -2610,6 +2657,21 @@ fn stitch_rings(
     hi: &LatRing,
     emit: &impl Fn(&mut TriangleMesh, u32, u32, u32),
 ) {
+    stitch_ring_triangles(lo, hi, |_, _| true, |[a, b, c]| emit(merged, a, b, c));
+}
+
+/// The triangles of [`stitch_rings`], in order, with a say in each step:
+/// `keep(next, other)` is asked with the triangle of the ring whose next
+/// vertex comes first in longitude and that of the other ring, and answers
+/// whether to take `next`. There is no other once that ring has gone round, or
+/// stands past `next`'s vertex already: a ring goes ahead by one step at most,
+/// so no triangle reaches further round than one step of each ring.
+fn stitch_ring_triangles(
+    lo: &LatRing,
+    hi: &LatRing,
+    mut keep: impl FnMut([u32; 3], Option<[u32; 3]>) -> bool,
+    mut emit: impl FnMut([u32; 3]),
+) {
     if lo.len() < 2 || hi.len() < 2 {
         return;
     }
@@ -2648,13 +2710,19 @@ fn stitch_rings(
         let hi_next = if j < nh { hi_ang[j + 1] } else { f64::INFINITY };
         // Advance whichever ring's next vertex comes first in longitude; the new
         // triangle's apex stays on the ring that did not advance.
-        if stitch_advances_lower(lo_next, hi_next) {
-            let li_next = lo[(i + 1) % nl].1;
-            emit(merged, li, li_next, hj);
+        let lower = [li, lo[(i + 1) % nl].1, hj];
+        let upper = [li, hi[(j + 1) % nh].1, hj];
+        let lower_first = stitch_advances_lower(lo_next, hi_next);
+        let advance_lower = if lower_first {
+            keep(lower, (j < nh && hi_ang[j] <= lo_next).then_some(upper))
+        } else {
+            !keep(upper, (i < nl && lo_ang[i] <= hi_next).then_some(lower))
+        };
+        if advance_lower {
+            emit(lower);
             i += 1;
         } else {
-            let hj_next = hi[(j + 1) % nh].1;
-            emit(merged, li, hj_next, hj);
+            emit(upper);
             j += 1;
         }
     }
@@ -3670,6 +3738,10 @@ mod frame_storage_oracle_tests;
 #[cfg(test)]
 #[path = "nonplanar/stitch_tie_tests.rs"]
 mod stitch_tie_tests;
+
+#[cfg(test)]
+#[path = "nonplanar/steep_rim_tests.rs"]
+mod steep_rim_tests;
 
 thread_local! {
     /// Set while [`with_spliced_cylinder_walks`] runs its attempt.
