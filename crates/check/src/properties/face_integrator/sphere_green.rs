@@ -837,8 +837,10 @@ pub(super) fn integrate(
         return None;
     }
     let flux = moments[0][0] * (radius * radius);
-    let terms = near_terms(sphere, rule, &samples)
-        .unwrap_or_else(|| patch_terms(sphere, rule, boundary.omega, flux, &moments));
+    let terms = near_middle(&samples).map_or_else(
+        || patch_terms(sphere, rule, boundary.omega, flux, &moments),
+        |middle| near_terms(sphere, rule, middle, &samples),
+    );
     Some(GreenReading {
         contribution: terms.finish(sign),
         flux: flux * sign,

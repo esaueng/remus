@@ -811,21 +811,40 @@ pub(super) fn circular_patch(
     sign: f64,
     area_only: bool,
 ) -> Option<FaceContribution> {
-    let (boundary, area) = circular_domain(topo, face, sphere)?;
-    let boundary = closed(boundary);
-    let samples: Vec<_> = boundary.iter().flat_map(Arc::fine_samples).collect();
-    // A small face's angle comes from the samples its other terms do. The
-    // closed form's whole turns leave it their rounding.
-    let area = near_middle(&samples).map_or(area, |middle| fan_angle(middle, &samples));
-    if area_only {
+    let (boundary, angle) = circular_domain(topo, face, sphere)?;
+    let contribution = |area: f64| {
         let acc = Accumulator {
             area: area * sphere.radius() * sphere.radius(),
             ..Accumulator::default()
         };
-        return Some(acc.finish(sign));
+        acc.finish(sign)
+    };
+    // Only a small face is read about its own middle. Complete rims give even
+    // that one its angle exactly: the closed form loses it to the whole turns
+    // of its corners alone. An area that needs no samples builds none.
+    let rims = boundary.iter().all(Arc::full);
+    let small = !(area_only && rims) && may_be_near(&boundary, angle);
+    if area_only && !small {
+        return Some(contribution(angle));
+    }
+    let boundary = if rims { boundary } else { closed(boundary) };
+    let samples: Vec<_> = if small {
+        #[cfg(test)]
+        tests::count_sampled_patch();
+        boundary.iter().flat_map(Arc::fine_samples).collect()
+    } else {
+        Vec::new()
+    };
+    let middle = near_middle(&samples);
+    let area = match middle {
+        Some(middle) if !rims => fan_angle(middle, &samples),
+        _ => angle,
+    };
+    if area_only {
+        return Some(contribution(area));
     }
     let moments = boundary_moments(boundary.iter().flat_map(Arc::samples), area);
-    let flux = if boundary.iter().all(Arc::full) {
+    let flux = if rims {
         // Each complete rim contributes its signed projected disk.
         boundary.iter().fold(Vec3::new(0.0, 0.0, 0.0), |sum, rim| {
             sum + rim.axis * (PI * (rim.radial * sphere.radius()).powi(2))
@@ -834,8 +853,10 @@ pub(super) fn circular_patch(
         moments[0][0] * (sphere.radius() * sphere.radius())
     };
     rule.record_flux(flux * sign);
-    let mut acc = near_terms(sphere, rule, &samples)
-        .unwrap_or_else(|| patch_terms(sphere, rule, area, flux, &moments));
+    let mut acc = middle.map_or_else(
+        || patch_terms(sphere, rule, area, flux, &moments),
+        |middle| near_terms(sphere, rule, middle, &samples),
+    );
     acc.area = area * sphere.radius() * sphere.radius();
     Some(acc.finish(sign))
 }
@@ -889,6 +910,28 @@ pub(super) fn fan_angle(middle: Vec3, samples: &[(Vec3, Vec3)]) -> f64 {
 /// [`near_terms`] reads it.
 const NEAR: f64 = 0.98;
 
+/// Whether the face of solid angle `angle` left of `boundary` can lie [`NEAR`]
+/// its middle, decided without sampling it: such a face is no larger than the
+/// cap about that middle, and no two of its points lie farther apart than the
+/// cap's rim is wide. One percent covers what the closed form and the samples
+/// can differ by.
+fn may_be_near(boundary: &[Arc], angle: f64) -> bool {
+    const SLACK: f64 = 1.01;
+    if angle > SLACK * TAU * (1.0 - NEAR) {
+        return false;
+    }
+    let mut points = boundary
+        .iter()
+        .flat_map(|side| [side.point(0.0), side.point(0.5 * side.sweep)]);
+    let Some(first) = points.next() else {
+        return false;
+    };
+    points.all(|p| {
+        let chord = p - first;
+        chord.dot(chord) <= SLACK * 4.0 * (1.0 - NEAR * NEAR)
+    })
+}
+
 /// The middle of the boundary `samples` run along, where all of them lie
 /// [`NEAR`] it and it is a small part of the sphere they bound.
 ///
@@ -917,13 +960,13 @@ pub(super) fn near_middle(samples: &[(Vec3, Vec3)]) -> Option<Vec3> {
 ///
 /// smooth in `√t`. Every sampled point is `m` plus a displacement exact
 /// relative to `δ`, and `f` is the integrand the sampled rules take, about
-/// the caller's reference. `None` for a face that is not small.
+/// the caller's reference. `middle` is the face's [`near_middle`].
 pub(super) fn near_terms(
     sphere: &SphericalSurface,
     rule: IntegrationRule<'_>,
+    middle: Vec3,
     samples: &[(Vec3, Vec3)],
-) -> Option<Accumulator> {
-    let middle = near_middle(samples)?;
+) -> Accumulator {
     let radius = sphere.radius();
     let origin = Point3::new(0.0, 0.0, 0.0);
     let base = origin + ((sphere.center() - rule.reference) + middle * radius);
@@ -950,7 +993,7 @@ pub(super) fn near_terms(
             );
         }
     }
-    Some(acc)
+    acc
 }
 
 /// A patch's terms about the caller's reference, from its solid angle, its

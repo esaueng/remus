@@ -15,6 +15,16 @@ use remus_topology::wire::{OrientedEdge, Wire};
 use super::*;
 use crate::properties::face_integrator::{integrate_face_area, integrate_face_fixed_about};
 
+thread_local! {
+    /// Patches sampled along their boundary on this thread.
+    static SAMPLED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Called where [`circular_patch`] samples a boundary to find its middle.
+pub(super) fn count_sampled_patch() {
+    SAMPLED.set(SAMPLED.get() + 1);
+}
+
 fn direction(m: Mat4, v: Vec3) -> Vec3 {
     Vec3::new(
         m.0[0][0] * v.x() + m.0[0][1] * v.y() + m.0[0][2] * v.z(),
@@ -817,6 +827,59 @@ fn a_gap_moves_the_volume_with_the_area() {
                 }
             }
         }
+    }
+}
+
+/// Only a small face is sampled to find its middle, and for its area alone
+/// only one with corners. Either way both requests read one area.
+#[test]
+fn only_a_face_that_needs_its_middle_is_sampled() {
+    let origin = Point3::new(0., 0., 0.);
+    let cap = |degrees: f64| {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let axis = Vec3::new(0.4, 0.2, 0.9).normalize().unwrap();
+        let mut t = Topology::new();
+        let circle = Circle3D::new(origin + axis * cos, axis, sin).unwrap();
+        let outer = ring(&mut t, &circle, 2);
+        let sphere = SphericalSurface::new(origin, 1.).unwrap();
+        let id = t.add_face(Face::new(outer, vec![], FaceSurface::Sphere(sphere)));
+        // 1 - cos, without its cancellation.
+        (t, id, TAU * 2. * (0.5 * degrees.to_radians()).sin().powi(2))
+    };
+    // A triangle of great circles, none square to another, with its corners
+    // at `z` and at two points of the plane `z = 1`.
+    let triangle = |p: (f64, f64), q: (f64, f64)| {
+        let [a, b, c] =
+            [(0., 0.), p, q].map(|(x, y): (f64, f64)| Vec3::new(x, y, 1.).normalize().unwrap());
+        let side = |a: Vec3, b: Vec3| {
+            let axis = a.cross(b).normalize().unwrap();
+            let circle = Circle3D::new_with_ref(origin, axis, 1., a).unwrap();
+            (circle, 0., a.cross(b).length().atan2(a.dot(b)))
+        };
+        let frame = Vec3::new(0.4, 0.2, 0.9).normalize().unwrap();
+        let (t, id) = patch(origin, 1., frame, [side(a, b), side(b, c), side(c, a)]);
+        let half = a.cross(b).dot(c).atan2(1. + a.dot(b) + b.dot(c) + c.dot(a));
+        (t, id, 2. * half)
+    };
+    // The samplings an area alone takes, and those the moments take.
+    for (label, (t, id, expected), counts) in [
+        ("cap of 1 degree", cap(1.), [0, 1]),
+        ("cap of 10 degrees", cap(10.), [0, 1]),
+        ("cap of 45 degrees", cap(45.), [0, 0]),
+        ("cap of 170 degrees", cap(170.), [0, 0]),
+        ("small corner", triangle((0.1, 0.01), (0.03, 0.12)), [1, 1]),
+        ("large corner", triangle((1., 0.1), (0.3, 1.2)), [0, 0]),
+        // No larger than a small face, but a radian long.
+        ("long corner", triangle((1.5, 0.1), (1.5, 0.2)), [0, 0]),
+    ] {
+        SAMPLED.set(0);
+        let area = integrate_face_area(&t, id, 8).unwrap();
+        assert_eq!(SAMPLED.replace(0), counts[0], "{label}: area alone");
+        let got = integrate_face_fixed_about(&t, id, 8, origin).unwrap();
+        assert_eq!(SAMPLED.get(), counts[1], "{label}: moments");
+        assert_eq!(area.to_bits(), got.area.to_bits(), "{label}");
+        assert!((area / expected - 1.).abs() < 1e-13, "{label}: {area}");
+        assert!((3. * got.volume / area - 1.).abs() < 1e-13, "{label}");
     }
 }
 
