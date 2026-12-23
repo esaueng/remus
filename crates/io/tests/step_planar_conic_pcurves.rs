@@ -511,7 +511,7 @@ fn a_spline_that_ends_off_its_vertices_is_refused_as_before() {
             .into_iter()
             .chain(trimmed(from + near, sweep, wide))
             // Neither allowance is used up, but the two together are.
-            .chain(trimmed(from + 2.45e-8, sweep, 1.0 + 1.2e-8))
+            .chain(trimmed(from + 2.45e-8, sweep, 1.0 + 0.9e-8))
         {
             let refused = read_step(&sheet.step(&spline), &mut Topology::new()).unwrap_err();
             assert!(refused.to_string().contains("PCURVE #46"), "{refused}");

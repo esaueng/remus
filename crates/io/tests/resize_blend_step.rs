@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use remus_check::validate::{CheckId, ValidateOptions, validate_solid};
+use remus_check::validate::{ValidateOptions, validate_solid};
 use remus_io::step::reader::read_step;
 use remus_io::step::writer::write_step;
 use remus_math::tolerance::Tolerance;
@@ -34,13 +34,6 @@ const HAMMER_HOLDER_VOLUME: f64 = 50_245.219_468_635_71;
 
 fn assert_valid(topo: &Topology, solid: SolidId) {
     let report = validate_solid(topo, solid, &ValidateOptions::default()).expect("validate solid");
-    assert!(report.is_valid(), "validation issues: {:?}", report.issues);
-}
-
-fn assert_valid_with_unproved_step_pcurves(topo: &Topology, solid: SolidId) {
-    let mut options = ValidateOptions::default();
-    options.disabled_checks.insert(CheckId::EdgeSameParameter);
-    let report = validate_solid(topo, solid, &options).expect("validate STEP solid");
     assert!(report.is_valid(), "validation issues: {:?}", report.issues);
 }
 
@@ -380,31 +373,67 @@ fn shapr3d_periodic_step_resizes_and_unfillets_exactly() {
 }
 
 #[test]
-fn occt_multi_fillet_step_refuses_without_mutating_input() {
-    let mut topo = Topology::new();
-    let input = read_step(
-        include_str!("data/openzcad_e_analytic_fillet_plate.step"),
-        &mut topo,
-    )
-    .expect("read Open CASCADE STEP")[0];
-    assert_valid_with_unproved_step_pcurves(&topo, input);
-    let band = solid_faces(&topo, input)
-        .expect("faces")
-        .into_iter()
-        .find(|face| {
-            matches!(
-                topo.face(*face).expect("face").surface(),
-                FaceSurface::Cylinder(cylinder)
-                    if Tolerance::new().approx_eq(cylinder.radius(), 3.0)
-            )
-        })
-        .expect("Open CASCADE fillet band");
-    let counts = solid_entity_counts(&topo, input).expect("counts");
-    let before = volume(&topo, input);
+fn a_plate_fillet_bound_by_spline_pcurves_resizes_and_unfillets_exactly() {
+    // A 40 x 24 x 10 plate with a radius-3 fillet on every upright edge. Its
+    // top and bottom faces trim the fillets' arcs with rational splines.
+    let step = include_str!("data/openzcad_e_analytic_fillet_plate.step");
+    let filleted_volume = |radii: [f64; 4]| {
+        let cut: f64 = radii
+            .iter()
+            .map(|radius| radius * radius * (1.0 - std::f64::consts::FRAC_PI_4))
+            .sum();
+        10.0 * (40.0 * 24.0 - cut)
+    };
 
-    let error = resize_blend(&mut topo, input, band, 3.0, 2.0).unwrap_err();
-    assert_eq!(resize_blend_failure_code(&error), "resize-blend-failed");
-    assert_eq!(solid_entity_counts(&topo, input).expect("counts"), counts);
-    assert!(Tolerance::new().approx_eq(volume(&topo, input), before));
-    assert_valid_with_unproved_step_pcurves(&topo, input);
+    for new_radius in [2.0, 4.0, 0.0] {
+        for index in 0..4 {
+            let mut topo = Topology::new();
+            let input = read_step(step, &mut topo).expect("read STEP")[0];
+            assert_valid(&topo, input);
+            let bands: Vec<FaceId> = solid_faces(&topo, input)
+                .expect("faces")
+                .into_iter()
+                .filter(|face| {
+                    matches!(
+                        topo.face(*face).expect("face").surface(),
+                        FaceSurface::Cylinder(cylinder)
+                            if Tolerance::new().approx_eq(cylinder.radius(), 3.0)
+                    )
+                })
+                .collect();
+            assert_eq!(bands.len(), 4);
+            let counts = solid_entity_counts(&topo, input).expect("counts");
+            let before = volume(&topo, input);
+            assert!(Tolerance::new().approx_eq(before, filleted_volume([3.0; 4])));
+
+            let resized = resize_blend(&mut topo, input, bands[index], 3.0, new_radius)
+                .expect("resize one fillet of the plate");
+            assert_valid(&topo, resized.solid);
+            assert!(resized.evolution.origin.is_exact());
+            assert!(resized.evolution.deleted.contains(&bands[index].index()));
+            let expected = filleted_volume([new_radius, 3.0, 3.0, 3.0]);
+            assert!(Tolerance::new().approx_eq(volume(&topo, resized.solid), expected));
+            let (faces, edges, vertices) =
+                solid_entity_counts(&topo, resized.solid).expect("result counts");
+            if new_radius > 0.0 {
+                assert_eq!((faces, edges, vertices), counts);
+                let _ = blend_face(&topo, resized.solid, new_radius);
+            } else {
+                assert_eq!(
+                    (faces, edges, vertices),
+                    (counts.0 - 1, counts.1 - 3, counts.2 - 2)
+                );
+            }
+
+            let written = write_step(&topo, &[resized.solid]).expect("write resized plate");
+            let mut roundtrip_topo = Topology::new();
+            let roundtrip = read_step(&written, &mut roundtrip_topo).expect("re-read plate")[0];
+            assert_valid(&roundtrip_topo, roundtrip);
+            assert!(Tolerance::new().approx_eq(volume(&roundtrip_topo, roundtrip), expected));
+
+            assert_eq!(solid_entity_counts(&topo, input).expect("counts"), counts);
+            assert!(Tolerance::new().approx_eq(volume(&topo, input), before));
+            assert_valid(&topo, input);
+        }
+    }
 }

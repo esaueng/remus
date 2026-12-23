@@ -12,3 +12,5 @@ spline is bound as before (`crates/io/tests/step_planar_conic_pcurves.rs`). Two
 boolean tests on such an import excused its caps as unproved
 (`regress_issue_1242_swept_tube_cut.rs`,
 `regress_issue_1833_crossing_sweeps_cut.rs`); their results now validate clean.
+Resizing a fillet of an imported plate was refused for the same reason and is now
+exact (`crates/io/tests/resize_blend_step.rs`).
