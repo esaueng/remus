@@ -7,9 +7,10 @@
 //! which walked a rim stored against its curve the wrong way and folded back
 //! over itself. A quarter ring cut along a chord read 62 % heavy.
 //!
-//! The bored prism's top is cut along a tangent line that crosses the bore.
-//! One of the pieces keeps the bore as a whole hole although it only borders
-//! half of it, and its own mesh covers twice its area.
+//! The bored prism's top is split along a line that crosses the bore, as a
+//! tangent tool left it. One of the pieces keeps the bore as a whole hole
+//! although it only borders half of it, and its own mesh covers twice its
+//! area. The boolean no longer gives such a body, so it is made here.
 //!
 //! A full rim split into a few trims of unequal length leaves a wide gap
 //! between its angles, and a tapered wall was read as only a part of the turn.
@@ -23,6 +24,7 @@ use remus_geometry::convert::curve_to_nurbs::circle_to_nurbs;
 use remus_math::curves::Circle3D;
 use remus_math::mat::Mat4;
 use remus_math::vec::{Point3, Vec3};
+use remus_operations::OperationsError;
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::extrude::extrude;
 use remus_operations::heal::unify_faces;
@@ -31,11 +33,13 @@ use remus_operations::primitives::{make_box, make_cone, make_cylinder};
 use remus_operations::revolve::revolve;
 use remus_operations::tessellate::tessellate;
 use remus_operations::transform::transform_solid;
+use remus_operations::validate::validate_solid;
 use remus_topology::Topology;
 use remus_topology::builder::{make_face_from_wire, make_polygon_wire};
 use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
 use remus_topology::explorer::{solid_edges, solid_faces};
-use remus_topology::face::{FaceId, FaceSurface};
+use remus_topology::face::{Face, FaceId, FaceSurface};
+use remus_topology::shell::Shell;
 use remus_topology::solid::SolidId;
 use remus_topology::vertex::Vertex;
 use remus_topology::wire::{OrientedEdge, Wire};
@@ -271,6 +275,59 @@ fn a_ring_segment_with_its_walls_merged() {
     }
 }
 
+/// Splits the prism's top along the x axis from corner to corner, straight
+/// across the bore, which stays whole in the part on the `side` of `y`.
+fn split_top(topo: &mut Topology, prism: SolidId, side: f64) {
+    let top = solid_faces(topo, prism)
+        .unwrap()
+        .into_iter()
+        .find(|&face| {
+            let outer = topo.wire(topo.face(face).unwrap().outer_wire()).unwrap();
+            outer.edges().iter().all(|run| {
+                let start = topo.edge(run.edge()).unwrap().start();
+                topo.vertex(start).unwrap().point().z() > 8.9
+            })
+        })
+        .unwrap();
+    let face = topo.face(top).unwrap().clone();
+    let runs = topo.wire(face.outer_wire()).unwrap().edges().to_vec();
+    let from = |run: &OrientedEdge| {
+        let edge = topo.edge(run.edge()).unwrap();
+        run.oriented_start(edge)
+    };
+    let corners = [10.0, -10.0].map(|x| {
+        let at = Point3::new(x, 0.0, 9.0);
+        let near = |run: &&OrientedEdge| (topo.vertex(from(run)).unwrap().point() - at).length();
+        from(runs.iter().find(|run| near(run) < 1e-6).unwrap())
+    });
+    // Each half runs from one corner to the other, and back along the line.
+    let halves = [corners, [corners[1], corners[0]]].map(|[first, last]| {
+        let start = runs.iter().position(|run| from(run) == first).unwrap();
+        let around = runs.iter().cycle().skip(start);
+        let half = around.enumerate();
+        half.take_while(|(at, run)| *at == 0 || from(run) != last)
+            .map(|(_, run)| *run)
+            .collect::<Vec<_>>()
+    });
+    let y_of = |half: &[OrientedEdge]| topo.vertex(from(&half[1])).unwrap().point().y();
+    let bored = usize::from(y_of(&halves[0]) * side < 0.0);
+    let line = topo.add_edge(Edge::new(corners[0], corners[1], EdgeCurve::Line));
+    let wires = [0, 1].map(|half| {
+        let mut runs = halves[half].clone();
+        runs.push(OrientedEdge::new(line, half == 1));
+        topo.add_wire(Wire::new(runs, true).unwrap())
+    });
+    topo.set_face_boundary_wires(top, wires[bored], face.inner_wires().to_vec())
+        .unwrap();
+    let mut other = Face::new(wires[1 - bored], Vec::new(), face.surface().clone());
+    other.set_reversed(face.is_reversed());
+    let other = topo.add_face(other);
+    let mut faces = solid_faces(topo, prism).unwrap();
+    faces.push(other);
+    let shell = topo.add_shell(Shell::new(faces).unwrap());
+    topo.solid_mut(prism).unwrap().set_outer_shell(shell);
+}
+
 /// The tool only touches the top, so the prism keeps its volume. A wide bore is
 /// larger than the piece of the top it is left whole in.
 #[test]
@@ -292,14 +349,30 @@ fn a_bored_prism_split_along_a_tangent_line() {
         let bored = boolean(&mut topo, BooleanOp::Cut, prism, bore).unwrap();
         let want = 9.0 * (radius * radius).mul_add(-PI, 270.0);
         assert_volume(&topo, bored, want, &format!("bored {radius}"));
+        for side in [-1.0, 1.0] {
+            let mut topo = topo.clone();
+            split_top(&mut topo, bored, side);
+            let what = format!("bored {radius}, split with the bore on side {side}");
+            assert_volume(&topo, bored, want, &what);
+        }
         for x in [0.0, 1.0, 3.0] {
             let mut topo = topo.clone();
             let tool = make_cylinder(&mut topo, 8.0, 39.0).unwrap();
             let place = Mat4::translation(x, 0.0, 17.0) * Mat4::rotation_y(FRAC_PI_2);
             transform_solid(&mut topo, tool, &place).unwrap();
-            let touched = boolean(&mut topo, BooleanOp::Cut, bored, tool).unwrap();
+            // Refused, or a sound body: never one whose top runs across its bore.
             let what = format!("bored {radius}, touched from x = {x}");
-            assert_volume(&topo, touched, want, &what);
+            match boolean(&mut topo, BooleanOp::Cut, bored, tool) {
+                Err(OperationsError::ExactOnlyUnattainable { .. }) => {
+                    assert_volume(&topo, bored, want, &what);
+                }
+                Err(other) => unreachable!("{what}: {other}"),
+                Ok(touched) => {
+                    let report = validate_solid(&topo, touched).unwrap();
+                    assert!(report.is_valid(), "{what}: {report:?}");
+                    assert_volume(&topo, touched, want, &what);
+                }
+            }
         }
     }
 }
