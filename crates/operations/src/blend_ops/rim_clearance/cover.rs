@@ -12,14 +12,29 @@
 //! lies wholly on the face or wholly off it, and one query of one of its
 //! points tells which.
 //!
+//! Why each carrier's nets leave no point of a face out:
+//!
+//! - A coordinate that is linear on a plane, and the height along the axis of
+//!   a cylinder, have no greatest value inside a face, only on its edges. So
+//!   the edges' extent is the face's. An edge may lie off the carrier within
+//!   its tolerance, and the extent is widened by that.
+//! - On a cone the same holds but for the apex, which a face can hold with no
+//!   edge near it: a cap is bounded by one rim. The heights then run on to
+//!   the apex (see [`holds_apex`]).
+//! - A sphere's pole, or the far side of a sphere or torus with no edge but a
+//!   seam, is held because the whole carrier is. So is a NURBS surface,
+//!   closed or collapsed at a pole or not.
+//!
 //! [`Cover::may_enter`] answers `false` only when every piece is kept out.
 //! `true` is no finding: the face may cross, or the proof ran out of steps.
 
 use std::f64::consts::{FRAC_PI_2, TAU};
 
+use remus_check::util::cone_face_may_hold_apex;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::Point3;
 use remus_topology::Topology;
+use remus_topology::edge::EdgeCurve;
 use remus_topology::face::{FaceId, FaceSurface};
 
 use super::{Ring, nearest};
@@ -77,7 +92,7 @@ impl Cover {
             }
             slack = slack.max(data.effective_tolerance(tolerance));
         }
-        let Some(carrier) = carrier_pieces(topo.face(face)?.surface(), &frame, &edges) else {
+        let Some(carrier) = carrier_pieces(topo, face, &frame, &edges, slack)? else {
             return Ok(None);
         };
         let mut boundary = Vec::with_capacity(edges.len());
@@ -133,18 +148,24 @@ impl Cover {
             if ring.reach_of(&points) <= depth {
                 continue;
             }
-            // A net's first control point is a point of the piece.
+            // A net's first and last control points are points of the piece.
             let corner = points[0];
+            let far = points[points.len() - 1];
             if sheet == Sheet::Carrier {
                 let Some(bounds) = Bounds::of(net.iter().flatten()) else {
                     return true;
                 };
-                if queries > 0 && self.boundary.iter().all(|b| b.gap(&bounds) > self.slack) {
-                    queries -= 1;
-                    match nearest(topo, corner, self.face) {
-                        Ok(None) => continue,
-                        Ok(Some((distance, _))) if distance > self.slack => continue,
-                        Ok(Some(_)) => sheet = Sheet::On,
+                if queries > 1 && self.boundary.iter().all(|b| b.gap(&bounds) > self.slack) {
+                    queries -= 2;
+                    // One of them may be an apex or a pole, where a trim is
+                    // hardest to read, so both must be off the face.
+                    let off = |point| {
+                        nearest(topo, point, self.face)
+                            .map(|found| found.is_none_or(|(distance, _)| distance > self.slack))
+                    };
+                    match off(corner).and_then(|first| Ok(first && off(far)?)) {
+                        Ok(true) => continue,
+                        Ok(false) => sheet = Sheet::On,
                         Err(_) => return true,
                     }
                 }
@@ -174,22 +195,50 @@ impl Cover {
     }
 }
 
+/// Whether a cone face may hold its apex with no edge there. `false` is
+/// proven: its outer wire does not wind round the axis. A NURBS edge is only
+/// sampled for that, so a face with one is taken to hold it.
+fn holds_apex(topo: &Topology, face: FaceId) -> Result<bool, OperationsError> {
+    for used in topo.wire(topo.face(face)?.outer_wire())?.edges() {
+        if matches!(topo.edge(used.edge())?.curve(), EdgeCurve::NurbsCurve(_)) {
+            return Ok(true);
+        }
+    }
+    Ok(cone_face_may_hold_apex(topo, face).unwrap_or(true))
+}
+
 /// Nets that hold as much of a carrier as a face with these edges can reach:
 /// the rectangle about them in a plane, the band between their heights on a
-/// cylinder or cone, and all of any other carrier.
-fn carrier_pieces(surface: &FaceSurface, frame: &Frame, edges: &[Piece]) -> Option<Vec<Patch>> {
+/// cylinder or cone, on to the apex where the face may hold it, and all of
+/// any other carrier. The edges lie within `slack` of the carrier.
+fn carrier_pieces(
+    topo: &Topology,
+    face: FaceId,
+    frame: &Frame,
+    edges: &[Piece],
+    slack: f64,
+) -> Result<Option<Vec<Patch>>, OperationsError> {
+    let surface = topo.face(face)?.surface();
+    let apex = matches!(surface, FaceSurface::Cone(_)) && holds_apex(topo, face)?;
+    Ok(carrier_nets(surface, frame, edges, slack, apex))
+}
+
+/// [`carrier_pieces`] of a face that holds its carrier's apex if `apex`.
+fn carrier_nets(
+    surface: &FaceSurface,
+    frame: &Frame,
+    edges: &[Piece],
+    slack: f64,
+    apex: bool,
+) -> Option<Vec<Patch>> {
+    let extent = |coordinate: &dyn Fn(Point3) -> f64| {
+        extent(edges, coordinate).map(|(low, high)| (low - slack, high + slack))
+    };
     let turned = |axes: &Axes, meridians: &[Vec<[f64; 3]>]| -> Vec<Patch> {
         quarters(0.0, TAU)
             .into_iter()
             .flat_map(|turn| meridians.iter().map(move |m| axes.revolve(m, turn)))
             .collect()
-    };
-    // Between the least and greatest heights along the axis, `slope` out from
-    // it for each of them.
-    let band = |axes: &Axes, radius: f64, slope: f64| -> Option<Vec<Patch>> {
-        let (low, high) = extent(edges, |p| axes.local(p)[2])?;
-        let end = |height: f64| [slope.mul_add(height, radius), height, 1.0];
-        Some(turned(axes, &[vec![end(low), end(high)]]))
     };
     match surface {
         FaceSurface::Plane { normal, d } => {
@@ -206,22 +255,35 @@ fn carrier_pieces(surface: &FaceSurface, frame: &Frame, edges: &[Piece]) -> Opti
                 axes.y = axes.z.cross(x).normalize().ok()?;
                 axes.x = axes.y.cross(axes.z);
             }
-            let xs = extent(edges, |p| axes.local(p)[0])?;
-            let ys = extent(edges, |p| axes.local(p)[1])?;
+            let xs = extent(&|p| axes.local(p)[0])?;
+            let ys = extent(&|p| axes.local(p)[1])?;
             let at = |x: f64, y: f64| homogeneous(foot + axes.x * x + axes.y * y, 1.0);
             Some(vec![vec![
                 vec![at(xs.0, ys.0), at(xs.0, ys.1)],
                 vec![at(xs.1, ys.0), at(xs.1, ys.1)],
             ]])
         }
-        FaceSurface::Cylinder(c) => band(
-            &Axes::new(frame.local(c.origin()), c.axis())?,
-            c.radius(),
-            0.0,
-        ),
+        FaceSurface::Cylinder(c) => {
+            let axes = Axes::new(frame.local(c.origin()), c.axis())?;
+            let (low, high) = extent(&|p| axes.local(p)[2])?;
+            let end = |height: f64| [c.radius(), height, 1.0];
+            Some(turned(&axes, &[vec![end(low), end(high)]]))
+        }
         FaceSurface::Cone(c) => {
+            let axes = Axes::new(frame.local(c.apex()), c.axis())?;
+            let (low, high) = extent(&|p| axes.local(p)[2])?;
+            // Heights are measured from the apex, and a face keeps to one
+            // side of it: a net across it would join the two.
+            let (low, high) = if low >= -2.0 * slack {
+                (if apex { 0.0 } else { low.max(0.0) }, high)
+            } else if high <= 2.0 * slack {
+                (low, if apex { 0.0 } else { high.min(0.0) })
+            } else {
+                return None;
+            };
             let (sin, cos) = c.half_angle().sin_cos();
-            band(&Axes::new(frame.local(c.apex()), c.axis())?, 0.0, cos / sin)
+            let end = |height: f64| [cos / sin * height, height, 1.0];
+            Some(turned(&axes, &[vec![end(low), end(high)]]))
         }
         FaceSurface::Sphere(s) => {
             let arcs: Vec<_> = quarters(-FRAC_PI_2, FRAC_PI_2)
