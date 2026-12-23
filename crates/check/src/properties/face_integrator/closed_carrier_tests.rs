@@ -900,10 +900,10 @@ fn a_triangle_beside_a_pole_keeps_its_own_tip() {
                 let face = Face::new(wire, vec![], FaceSurface::Nurbs(surface.clone()));
                 let face = topo.add_face(face);
                 let read = integrate_face(&topo, face, 5).unwrap().area;
-                // What the cut side leaves out: up to the triangle over the cut.
-                let gone = RADIUS * RADIUS * short * (base - tip);
+                // The sides are read by the chords of their samples, and the
+                // cut is bridged along the side itself.
                 assert!(
-                    (read - area).abs() < 1e-6 * area + gone,
+                    (read - area).abs() < 5e-3 * area,
                     "{at}, {half} wide, {tip} below, side {cut} {short} short: {read}, not {area}"
                 );
             }
