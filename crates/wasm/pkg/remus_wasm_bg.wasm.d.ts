@@ -374,6 +374,7 @@ export const remuskernel_reverseShape: (a: number, b: number) => [number, number
 export const remuskernel_revolve: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number];
 export const remuskernel_revolveDetailed: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number];
 export const remuskernel_revolveJournaled: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
+export const remuskernel_revolveWithOptions: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number];
 export const remuskernel_rotateSolid: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number];
 export const remuskernel_runHealPipeline: (a: number, b: number, c: number, d: number) => [number, number, number];
 export const remuskernel_runHealPipelineJournaled: (a: number, b: number, c: number, d: number) => [number, number, number, number];

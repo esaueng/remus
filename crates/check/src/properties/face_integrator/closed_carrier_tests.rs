@@ -138,9 +138,7 @@ fn circle(center: Point3, axis: Vec3, radius: f64, zero: Vec3) -> EdgeCurve {
 /// The areas and volumes about the origin of a face at the orders the callers
 /// use, held to `area` and `volume`.
 fn holds(topo: &Topology, face: FaceId, area: f64, volume: f64, what: &str) {
-    // Boundary samples are projected onto the carrier to a few 1e-9, and three
-    // points a cell read a rational quarter turn to about 1e-8.
-    for (order, within) in [(3, 2e-8), (5, 1e-8), (8, 1e-8)] {
+    for (order, within) in [(3, 1e-11), (5, 1e-11), (8, 1e-11)] {
         let read = integrate_face(topo, face, order).unwrap();
         for (got, want) in [(read.area, area), (read.volume.abs(), volume)] {
             assert!(

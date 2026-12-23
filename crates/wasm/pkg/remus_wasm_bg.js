@@ -8579,6 +8579,51 @@ export class RemusKernel {
         }
     }
     /**
+     * `revolve` with options, as a JSON object; every key is optional and
+     * an unknown key or value is refused (an older kernel never ignores an
+     * option it cannot build):
+     *
+     * - `axisCorners`: what a turn of less than 360 degrees makes of a
+     *   profile corner on the axis. `"perRing"` (default) is what `revolve`
+     *   builds: one vertex per ring, joined by arcs of no length, with
+     *   bands of no area along a profile edge on the axis. `"shared"` keeps
+     *   each such corner one vertex, and each edge along the axis one edge
+     *   that the two end caps share. The solid is the same; its faces,
+     *   edges and vertices are not, so a caller that finds them again by
+     *   what they measure keeps one choice for the life of a feature. With
+     *   `"shared"` a conical wall whose profile edge starts on the axis also
+     *   faces out; `"perRing"` can leave it turned inside out, as `revolve`
+     *   does, and the solid then measures wrong.
+     *
+     * Returns a solid handle (`u32`).
+     *
+     * # Errors
+     *
+     * As `revolve`; an options text that is not a JSON object, or that gives
+     * a key twice. The message starts with the code `executeBatchV2` gives
+     * (its `kernelCode` where it has one), as `invalid_argument: `. The
+     * session is left unchanged.
+     * @param {number} face
+     * @param {number} ox
+     * @param {number} oy
+     * @param {number} oz
+     * @param {number} dx
+     * @param {number} dy
+     * @param {number} dz
+     * @param {number} angle_degrees
+     * @param {string} options
+     * @returns {number}
+     */
+    revolveWithOptions(face, ox, oy, oz, dx, dy, dz, angle_degrees, options) {
+        const ptr0 = passStringToWasm0(options, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.remuskernel_revolveWithOptions(this.__wbg_ptr, face, ox, oy, oz, dx, dy, dz, angle_degrees, ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0] >>> 0;
+    }
+    /**
      * Rotate a solid (in place) by `degrees` about the line through
      * `(pivotX, pivotY, pivotZ)` along `(axisX, axisY, axisZ)`, by the
      * right-hand rule.
