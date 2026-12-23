@@ -5,10 +5,11 @@
 //! loops they joined. The rest is cut wherever it comes back to a vertex.
 //!
 //! Every edge is taken in panels whose control hull lies in a ball about its
-//! first point that reaches neither the axis nor the tube's centre circle.
-//! `(x, y)` and `(ρ - R, z)` do not lengthen a distance, so each angle turns
-//! by less than a quarter turn from that point: the way round from one end of
-//! a panel to anything on it is the short one, and no turn goes unseen.
+//! first point that misses the tube's centre circle, and, seen along the axis,
+//! in one that misses the axis. `(x, y)` and `(ρ - R, z)` do not lengthen a
+//! distance, so each angle turns by less than a quarter turn from that point:
+//! the way round from one end of a panel to anything on it is the short one,
+//! and no turn goes unseen.
 
 use std::f64::consts::{PI, TAU};
 
@@ -443,12 +444,15 @@ impl Lifter<'_> {
         let net = run.net(self.torus.center(), lo, hi)?;
         let (first, last) = (net.first()?.point, net.last()?.point);
         let foot = Foot::of(self.torus, first);
-        let reach = net
-            .iter()
-            .map(|control| (control.point - first).length())
-            .fold(0.0, |most, r| if r > most || r.is_nan() { r } else { most });
+        let axis = self.torus.z_axis();
+        let turns = net.iter().any(|control| {
+            let step = control.point - first;
+            let across = step - axis * step.dot(axis);
+            let inside = across.length() <= BALL * foot.rho && step.length() <= BALL * foot.tube;
+            !inside
+        });
         let up = run.sense > 0.0;
-        if reach.is_nan() || reach > BALL * foot.rho.min(foot.tube) {
+        if turns {
             let middle = f64::midpoint(lo, hi);
             if halved >= MAX_HALVINGS || !(lo < middle && middle < hi) {
                 return None;

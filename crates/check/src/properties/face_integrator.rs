@@ -2964,9 +2964,14 @@ fn torus_boundary_reading(
         // grid's vector-area error into its volume. The default outline
         // suffices as a region check where the two agree; the finest decides
         // where they do not.
+        // Every sum is taken, whatever the caller asks for, so that no
+        // request changes the path.
+        let flux = Cell::new(None);
         let central = IntegrationRule {
             reference: s.center(),
-            flux: None,
+            adaptive: None,
+            moments: MomentRequest::Full,
+            flux: Some(&flux),
             boundary: None,
             ..rule
         };
@@ -2975,16 +2980,15 @@ fn torus_boundary_reading(
             Ok(Some(band)) => Ok(band),
             Err(error) => Err(error),
         };
-        let against = |sampled: &FaceContribution| {
-            boundary.reading(
-                sign,
-                Some(&|exact: &FaceContribution| reads_sampled_region(exact, sampled)),
-            )
+        let against = |contribution: FaceContribution| {
+            let flux = flux.take()?;
+            let sampled = torus_green::CentralReading { contribution, flux };
+            boundary.reading(sign, Some(&sampled))
         };
         match coarse {
-            Ok(sampled) => against(&sampled).or_else(|| {
+            Ok(sampled) => against(sampled).or_else(|| {
                 let fine = integrate_torus_sampled(false, topo, face_id, s, central, sign).ok()?;
-                against(&fine)
+                against(fine)
             }),
             Err(_) => boundary.reading(sign, None),
         }

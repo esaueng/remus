@@ -28,7 +28,10 @@
 //! rings open. With `W` the ring's own values the face is `S + kW` for the
 //! one `k` that puts its area in `(0, W]`. The rule holds for loops that do
 //! not cross and whose material sides agree, which [`crossing`] and
-//! [`Boundary::is_one_layer`] check.
+//! [`Boundary::is_one_layer`] check. Loops stored the wrong way round bound
+//! what the face leaves of the ring instead; a patch and the rest of the ring
+//! can share their area and their volume about the centre, so the sampled
+//! reading picks between the two by every sum it has ([`Boundary::reading`]).
 //!
 //! **Convergence.** Each stretch is read whole and halved, and halved further
 //! where the two differ. Both that check and the region check read about the
@@ -44,7 +47,7 @@ use remus_topology::edge::EdgeCurve;
 use remus_topology::face::Face;
 
 use super::cylinder_green::{EdgeMeasure, FittedEdges, GreenReading, finish};
-use super::{Accumulator, FaceContribution};
+use super::{Accumulator, FaceContribution, reads_sampled_region};
 use crate::CheckError;
 
 mod chart;
@@ -58,9 +61,19 @@ use chart::{Bridge, Foot, Loop, Panel, Run};
 /// radius: the neighbouring surfaces' own bound (`NURBS_ON_SURFACE`).
 const ON_SURFACE: f64 = 1e-3;
 
-/// Smallest gap between the ring's radius and the tube's, relative to the
-/// tube's: nearer a horn torus the ring angle has no bounded rate.
-const RING_MARGIN: f64 = 1e-6;
+/// Largest rounding of a boundary point's coordinates, relative to its distance
+/// from the axis: nearer to it the point no longer has a ring angle. The radii
+/// decide nothing, and what a loop encloses may come nearer, as the densities
+/// are smooth in both angles there.
+const ANGLE_GRAIN: f64 = 1e-3;
+
+/// Largest misfit of a reading with the sampled one of the same region: the
+/// sampled rule's own error.
+const SAMPLED: f64 = 1e-3;
+
+/// How many times farther than the region taken the other one must be from the
+/// sampled reading.
+const CLEARLY: f64 = 4.0;
 
 /// Gauss points along a stretch of the boundary.
 const ALONG: usize = 8;
@@ -102,7 +115,7 @@ pub(super) fn has_curved_trim(topo: &Topology, face: &Face, torus: &ToroidalSurf
 }
 
 fn is_ring(torus: &ToroidalSurface) -> bool {
-    torus.major_radius() > torus.minor_radius() * (1.0 + RING_MARGIN)
+    torus.major_radius() > torus.minor_radius()
 }
 
 /// Whether a curve runs along a parallel or a meridian of the torus, or is
@@ -236,6 +249,8 @@ struct Surface<'a> {
     torus: &'a ToroidalSurface,
     /// The caller's reference, from the torus's centre.
     reference: Point3,
+    /// Rounding of a boundary point's coordinates.
+    grain: f64,
 }
 
 impl Surface<'_> {
@@ -328,7 +343,7 @@ impl Surface<'_> {
     }
 
     /// One Gauss rule along `lo..hi` of a panel, run its loop's way. `None`
-    /// where a point stands off the torus.
+    /// where a point stands off the torus or beside its axis.
     fn rule(
         &self,
         run: &Run<'_>,
@@ -344,7 +359,8 @@ impl Surface<'_> {
             let (p, dp) = panel.at(half.mul_add(node.x, lo + half))?;
             let foot = Foot::of(self.torus, p);
             let offset = (foot.tube - small).abs();
-            if offset.is_nan() || offset > ON_SURFACE * small {
+            if offset.is_nan() || offset > ON_SURFACE * small || self.grain > ANGLE_GRAIN * foot.rho
+            {
                 return None;
             }
             let axis = self.torus.z_axis();
@@ -420,13 +436,56 @@ pub(super) struct Boundary<'a> {
 /// about the torus's centre for the checks that accept it.
 struct Reading {
     reading: GreenReading,
-    central: FaceContribution,
+    central: CentralReading,
+}
+
+/// A face's sums about the torus's centre, its vector area with them.
+pub(super) struct CentralReading {
+    pub(super) contribution: FaceContribution,
+    pub(super) flux: Vec3,
+}
+
+impl CentralReading {
+    /// Every sum with its power of length.
+    fn terms(&self) -> [(f64, i32); 17] {
+        let c = &self.contribution;
+        [
+            (c.area, 2),
+            (self.flux.x(), 2),
+            (self.flux.y(), 2),
+            (self.flux.z(), 2),
+            (c.volume, 3),
+            (c.centroid_x, 3),
+            (c.centroid_y, 3),
+            (c.centroid_z, 3),
+            (c.volume_moment_x, 4),
+            (c.volume_moment_y, 4),
+            (c.volume_moment_z, 4),
+            (c.volume_second_x, 5),
+            (c.volume_second_y, 5),
+            (c.volume_second_z, 5),
+            (c.volume_product_xy, 5),
+            (c.volume_product_xz, 5),
+            (c.volume_product_yz, 5),
+        ]
+    }
+
+    /// The largest difference from a `sampled` reading in any sum, each
+    /// against the sampled area times its remaining powers of `length`.
+    fn misfit(&self, sampled: &Self, length: f64) -> f64 {
+        let area = sampled.contribution.area.max(f64::MIN_POSITIVE);
+        self.terms()
+            .into_iter()
+            .zip(sampled.terms())
+            .map(|((x, power), (y, _))| (x - y).abs() / (area * length.powi(power - 2)))
+            .fold(0.0, |most, d| if d > most || d.is_nan() { d } else { most })
+    }
 }
 
 impl<'a> Boundary<'a> {
     /// `None` where the face has no trim this path is for, a loop has no
     /// certified lift, the loops wind in more than one way, a point stands
-    /// off the torus, or the sums do not converge.
+    /// off the torus or beside its axis, or the sums do not converge.
     pub(super) fn read(
         topo: &'a Topology,
         face: &Face,
@@ -443,8 +502,11 @@ impl<'a> Boundary<'a> {
             return Ok(None);
         };
         let from_center = reference - torus.center();
+        let origin = torus.center() - Point3::new(0.0, 0.0, 0.0);
+        let length = torus.major_radius() + torus.minor_radius();
         let surface = Surface {
             torus,
+            grain: GRAIN * (origin.length() + length),
             reference: Point3::new(from_center.x(), from_center.y(), from_center.z()),
         };
         Ok(Self::integrate(&surface, loops, columns, reference))
@@ -485,8 +547,7 @@ impl<'a> Boundary<'a> {
         // Coordinates far from the origin round. That moves a stretch over its
         // length, and turns it over its columns: a spline's tangent is a
         // difference of its control points.
-        let origin = torus.center() - Point3::new(0.0, 0.0, 0.0);
-        let grain = GRAIN * (origin.length() + length);
+        let grain = surface.grain;
         let around = ring.central.area;
         let winds = loops.iter().any(Loop::winds);
         let area = into_ring(rough.area, around).0.min(if winds {
@@ -602,7 +663,10 @@ impl<'a> Boundary<'a> {
             return None;
         }
         total.absorb(&self.ring.scaled(f64::from(rings)));
-        let central = total.central.finish(sign);
+        let central = CentralReading {
+            flux: total.central.flux(sign),
+            contribution: total.central.finish(sign),
+        };
         let reading = finish(total.about, sign, &self.fitted)?;
         Some((Reading { reading, central }, rings))
     }
@@ -620,35 +684,55 @@ impl<'a> Boundary<'a> {
         })
     }
 
-    /// The face's reading that `agrees`, or where `agrees` is `None` (the
-    /// sampled path refuses the face) the one its loops alone settle.
+    /// The face's reading that measures the region `sampled` does, or where
+    /// that is `None` (the sampled path refuses the face) the one its loops
+    /// alone settle.
+    ///
+    /// Loops stored the wrong way round bound another region than the one the
+    /// face is taken for, and only the sampled path can say which it is. Both
+    /// regions are compared with it in every sum: one must fit it to its own
+    /// error and the other clearly not.
     pub(super) fn reading(
         &self,
         sign: f64,
-        agrees: Option<&dyn Fn(&FaceContribution) -> bool>,
+        sampled: Option<&CentralReading>,
     ) -> Option<GreenReading> {
-        let stored = vec![false; self.loops.len()];
-        let against = self.against_convention();
-        let mut candidates = vec![stored];
-        if let Some(turned) = against
+        let mut candidates = vec![vec![false; self.loops.len()]];
+        if let Some(turned) = self.against_convention()
             && turned.contains(&true)
         {
-            // Loops stored the wrong way round bound another region than the
-            // one the face is taken for. Only the sampled path can say.
-            agrees?;
+            sampled?;
             candidates.push(turned);
         }
+        let length = self.torus.major_radius() + self.torus.minor_radius();
+        let mut best: Option<(f64, Vec<bool>, Reading, i32)> = None;
+        let mut next = f64::INFINITY;
         for turned in candidates {
             let Some((read, rings)) = self.region(&turned, sign) else {
                 continue;
             };
-            if agrees.is_none_or(|agrees| agrees(&read.central)) {
-                return (self.is_one_layer(&turned, rings)
-                    && !crossing::any(self.torus, &self.loops, self.offset))
-                .then_some(read.reading);
+            let misfit = sampled.map_or(0.0, |sampled| read.central.misfit(sampled, length));
+            if misfit.is_nan() {
+                return None;
+            }
+            match &best {
+                Some((least, ..)) if *least <= misfit => next = next.min(misfit),
+                _ => {
+                    next = best.map_or(next, |(least, ..)| least);
+                    best = Some((misfit, turned, read, rings));
+                }
             }
         }
-        None
+        let (misfit, turned, read, rings) = best?;
+        let fits = sampled.is_none_or(|sampled| {
+            misfit <= SAMPLED
+                && next > SAMPLED.max(CLEARLY * misfit)
+                && reads_sampled_region(&read.central.contribution, &sampled.contribution)
+        });
+        (fits
+            && self.is_one_layer(&turned, rings)
+            && !crossing::any(self.torus, &self.loops, self.offset))
+        .then_some(read.reading)
     }
 
     /// Whether the material lies one layer deep left of every loop and not at

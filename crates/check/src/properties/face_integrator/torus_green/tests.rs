@@ -298,9 +298,13 @@ fn fixture_error(ring: &Ring, region: &Region, stored: &Storage, area: f64) -> f
                 let t = TAU * f64::from(i) / 256.0;
                 let ([p, dp, ddp], [q, dq, ddq]) =
                     (ring.along(path, t), ring.along(path, t + step));
-                let middle = (p + q) * 0.5
-                    + (dp - dq) * (5.0 * step / 32.0)
-                    + (ddp + ddq) * (step * step / 64.0);
+                let middle = if stored.cubic {
+                    (p + q) * 0.5 + (dp - dq) * (step / 8.0)
+                } else {
+                    (p + q) * 0.5
+                        + (dp - dq) * (5.0 * step / 32.0)
+                        + (ddp + ddq) * (step * step / 64.0)
+                };
                 off = off.max((middle - ring.along(path, t + 0.5 * step)[0]).length());
                 length += dp.length() * TAU / 256.0;
             }
@@ -311,6 +315,7 @@ fn fixture_error(ring: &Ring, region: &Region, stored: &Storage, area: f64) -> f
 }
 
 /// How a region is stored.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone)]
 struct Storage {
     /// Edges per loop, and where the first starts.
@@ -320,8 +325,13 @@ struct Storage {
     against: bool,
     reversed: bool,
     seams: (f64, f64),
-    /// Quintic spans per loop.
+    /// Spans per loop, quintic unless `cubic`.
     spans: usize,
+    cubic: bool,
+    /// Whether the first half of a curve takes a fifth of its knots' range.
+    uneven: bool,
+    /// Whether every loop is stored the wrong way round.
+    turned: bool,
 }
 
 impl Default for Storage {
@@ -333,16 +343,26 @@ impl Default for Storage {
             reversed: false,
             seams: (0.0, 0.0),
             spans: 384,
+            cubic: false,
+            uneven: false,
+            turned: false,
         }
     }
 }
 
-/// The spline through `path`'s own points, tangents and curvatures: six
-/// control points a span, triple knots.
-fn fitted(ring: &Ring, path: &Path, (from, to): (f64, f64), spans: usize) -> NurbsCurve {
+/// The spline through `path`'s own points and tangents (and curvatures, where
+/// it is quintic), its inner knots as often as its degree.
+fn fitted(
+    ring: &Ring,
+    path: &Path,
+    (from, to): (f64, f64),
+    spans: usize,
+    stored: &Storage,
+) -> NurbsCurve {
     let step = (to - from) / spans as f64;
     let center = ring.surface.center();
-    let mut points = Vec::with_capacity(5 * spans + 1);
+    let degree = if stored.cubic { 3 } else { 5 };
+    let mut points = Vec::with_capacity(degree * spans + 1);
     let at: Vec<_> = (0..=spans)
         .map(|i| ring.along(path, step.mul_add(i as f64, from)))
         .collect();
@@ -350,19 +370,38 @@ fn fitted(ring: &Ring, path: &Path, (from, to): (f64, f64), spans: usize) -> Nur
     for pair in at.windows(2) {
         let [p, dp, ddp] = pair[0];
         let [q, dq, ddq] = pair[1];
-        points.push(center + (p + dp * (step / 5.0)));
-        points.push(center + (p + dp * (2.0 * step / 5.0) + ddp * (step * step / 20.0)));
-        points.push(center + (q - dq * (2.0 * step / 5.0) + ddq * (step * step / 20.0)));
-        points.push(center + (q - dq * (step / 5.0)));
+        if stored.cubic {
+            points.push(center + (p + dp * (step / 3.0)));
+            points.push(center + (q - dq * (step / 3.0)));
+        } else {
+            points.push(center + (p + dp * (step / 5.0)));
+            points.push(center + (p + dp * (2.0 * step / 5.0) + ddp * (step * step / 20.0)));
+            points.push(center + (q - dq * (2.0 * step / 5.0) + ddq * (step * step / 20.0)));
+            points.push(center + (q - dq * (step / 5.0)));
+        }
         points.push(center + q);
     }
-    let mut knots = vec![0.0; 6];
-    for i in 1..spans {
-        knots.extend([i as f64; 5]);
+    // A curve that closes ends where it starts, to the bit.
+    if let [first, .., last] = &mut points[..]
+        && (*last - *first).length() < 1e-9 * ring.size()
+    {
+        *last = *first;
     }
-    knots.extend([spans as f64; 6]);
+    let knot = |i: usize| {
+        let share = i as f64 / spans as f64;
+        match stored.uneven {
+            true if share <= 0.5 => 0.4 * share,
+            true => 1.6_f64.mul_add(share - 0.5, 0.2),
+            false => share,
+        }
+    };
+    let mut knots = vec![0.0; degree + 1];
+    for i in 1..spans {
+        knots.resize(knots.len() + degree, knot(i));
+    }
+    knots.resize(knots.len() + degree + 1, 1.0);
     let count = points.len();
-    NurbsCurve::new(5, knots, points, vec![1.0; count]).unwrap()
+    NurbsCurve::new(degree, knots, points, vec![1.0; count]).unwrap()
 }
 
 fn spline_edge(topo: &mut Topology, ends: [VertexId; 2], curve: NurbsCurve) -> EdgeId {
@@ -389,10 +428,10 @@ fn wire(topo: &mut Topology, ring: &Ring, path: &Path, stored: &Storage) -> Wire
         .map(|i| {
             let ends = [vertices[i], vertices[(i + 1) % count]];
             let edge = if stored.against {
-                let curve = fitted(ring, path, (at[i + 1], at[i]), spans);
+                let curve = fitted(ring, path, (at[i + 1], at[i]), spans, stored);
                 spline_edge(topo, [ends[1], ends[0]], curve)
             } else {
-                let curve = fitted(ring, path, (at[i], at[i + 1]), spans);
+                let curve = fitted(ring, path, (at[i], at[i + 1]), spans, stored);
                 spline_edge(topo, ends, curve)
             };
             OrientedEdge::new(edge, !stored.against)
@@ -436,7 +475,13 @@ fn build(topo: &mut Topology, ring: &Ring, region: &Region, stored: &Storage) ->
     let mut wires: Vec<_> = region
         .loops
         .iter()
-        .map(|path| wire(topo, ring, path, stored))
+        .map(|path| {
+            if stored.turned {
+                wire(topo, ring, &path.backwards(), stored)
+            } else {
+                wire(topo, ring, path, stored)
+            }
+        })
         .collect();
     let outer = if region.seamed {
         seams(topo, ring, stored.seams)
@@ -535,8 +580,15 @@ fn compare(
     let mut topo = Topology::new();
     let face = build(&mut topo, ring, region, stored);
     let from = reference - ring.surface.center();
-    let exact = region.terms(ring, from);
+    let mut exact = region.terms(ring, from);
     assert!(exact[0] > 0.0, "the fixture has no area");
+    if stored.turned && region.loops.iter().any(Path::winds) {
+        // A loop that closes is taken for its inside or its outside whichever
+        // way it is stored; a band is what lies left of its rims.
+        for (term, all) in exact.iter_mut().zip(whole(ring, from)) {
+            *term = all - *term;
+        }
+    }
     let reach = ring.size() + from.length();
     let near = |read: &Terms| error(read, &exact, reach, stored.reversed);
     let new = read(&topo, face, reference, false);
@@ -680,7 +732,11 @@ fn apart(a: ((f64, f64), (f64, f64)), b: ((f64, f64), (f64, f64)), gap: f64) -> 
 fn random_case(seed: u64) -> Case {
     let mut random = Random(seed);
     let scale = 10_f64.powf(random.within(-2.0, 2.0));
-    let ratio = 10_f64.powf(random.within(-1.5, -0.05));
+    // The ring's radius from 1.0000005 to 100 times the tube's.
+    let ratio = match random.below(3) {
+        0 => (1.0 + 10_f64.powf(random.within(-6.3, 0.0))).recip(),
+        _ => 10_f64.powf(random.within(-2.0, -0.05)),
+    };
     let far = [0.0, 0.0, 1.0, 1e3, 1e5][random.below(5)];
     let axis = random.direction();
     let ring = Ring::new(
@@ -690,7 +746,53 @@ fn random_case(seed: u64) -> Case {
         ratio * scale,
     );
     let round = random.sign();
-    let (kind, region) = match random.below(8) {
+    let (kind, region) = match random.below(9) {
+        8 => {
+            // Loops that take about half of the ring, as what they leave does.
+            let long = random.within(2.3, 2.7);
+            // Half of them about the tube's top or bottom and leaning so far
+            // that the second harmonic of the tube's angle drops out as well:
+            // what they leave then has their volume about the centre too.
+            let twin = random.next() < 0.5;
+            let mut middle = (random.within(-PI, PI), random.within(-PI, PI));
+            if twin {
+                let aside = random.sign() * 10_f64.powf(random.within(-5.0, -1.0));
+                middle.1 = random.sign() * (0.5 * PI + aside);
+            }
+            // Half the second root of the first Bessel function.
+            let lean = |round: f64| {
+                if twin {
+                    (3.507_793_33_f64.powi(2) - round * round).sqrt()
+                } else {
+                    0.0
+                }
+            };
+            // The share of the ring an oval `round` high takes.
+            let share = |round: f64| {
+                let step = PI / 64.0;
+                let height = round.hypot(lean(round));
+                (0..64).fold(0.0, |sum, i| {
+                    let (s, c) = (step * (f64::from(i) + 0.5) - 0.5 * PI).sin_cos();
+                    let rho = ratio.mul_add(height.mul_add(s, middle.1).cos(), 1.0);
+                    sum + step * 2.0 * long * round * c * c * rho / (TAU * TAU)
+                })
+            };
+            let off = random.sign() * 10_f64.powf(random.within(-7.0, -1.3));
+            let mut round = TAU / long;
+            for _ in 0..30 {
+                round *= (0.5 + off) / share(round);
+            }
+            let mut path = Path::oval(middle, (long, round));
+            path.v.terms.push((1.0, lean(round), 0.0));
+            let hole = random.next() < 0.5;
+            (
+                "half the ring",
+                Region {
+                    seamed: hole,
+                    loops: vec![if hole { path.backwards() } else { path }],
+                },
+            )
+        }
         0 => {
             let middle = (random.within(-PI, PI), random.within(-PI, PI));
             let size = [
@@ -821,19 +923,23 @@ fn random_case(seed: u64) -> Case {
         }
     };
     let stored = Storage {
-        edges: 1 + random.below(4),
+        edges: [1, 1, 2, 3, 4][random.below(5)],
         start: random.within(0.0, TAU),
         against: random.next() < 0.5,
         reversed: random.next() < 0.5,
         seams: (random.within(-PI, PI), random.within(-PI, PI)),
-        ..Storage::default()
+        spans: 384,
+        cubic: random.next() < 0.5,
+        uneven: random.next() < 0.3,
+        turned: random.next() < 0.3,
     };
     let reference = [
         ring.surface.center(),
         ORIGIN,
         ring.point(random.within(-PI, PI), 0.0),
         ring.surface.center() + random.direction() * (30.0 * scale),
-    ][random.below(4)];
+        ring.surface.center() + random.direction() * (1e3 * scale),
+    ][random.below(5)];
     Case {
         kind,
         ring,
@@ -1168,7 +1274,13 @@ fn edges_short_of_their_vertices() {
         topo.add_vertex(Vertex::new(point, 1e-5))
     });
     let uses = [(0.0, [0, 1]), (PI, [1, 0])].map(|(t, [a, b])| {
-        let curve = fitted(&ring, &path, (t + 1e-6, t + PI - 1e-6), 192);
+        let curve = fitted(
+            &ring,
+            &path,
+            (t + 1e-6, t + PI - 1e-6),
+            192,
+            &Storage::default(),
+        );
         let edge = spline_edge(&mut topo, [vertices[a], vertices[b]], curve);
         OrientedEdge::new(edge, true)
     });
@@ -1196,7 +1308,7 @@ fn a_band_slit_along_a_seam() {
         topo.add_vertex(Vertex::new(point, 1e-7))
     });
     let edges = [(&first, ends[0]), (&second, ends[1])].map(|(path, vertex)| {
-        let curve = fitted(&ring, path, (0.0, TAU), 384);
+        let curve = fitted(&ring, path, (0.0, TAU), 384, &Storage::default());
         spline_edge(&mut topo, [vertex, vertex], curve)
     });
     // Straight across the chart from one rim's start to the other's.
@@ -1213,7 +1325,7 @@ fn a_band_slit_along_a_seam() {
             terms: vec![],
         },
     };
-    let curve = fitted(&ring, &across, (0.0, 1.0), 64);
+    let curve = fitted(&ring, &across, (0.0, 1.0), 64, &Storage::default());
     let seam = spline_edge(&mut topo, ends, curve);
     let uses = [
         (edges[0], true),
@@ -1395,6 +1507,136 @@ fn loops_that_bound_no_region_are_left_alone() {
             assert!(!boundary, "{what}");
             assert_eq!(new.map(f64::to_bits), old.map(f64::to_bits), "{what}");
         }
+    }
+}
+
+/// A rational quadratic along a chart line from `from` to `to`, a parallel or
+/// a meridian of the ring, in spans under a quarter turn.
+fn chart_line(ring: &Ring, from: (f64, f64), to: (f64, f64)) -> NurbsCurve {
+    let (du, dv) = (to.0 - from.0, to.1 - from.1);
+    let count = 4;
+    let half = 0.5 * (du + dv) / f64::from(count);
+    let at = |i: f64| {
+        let share = i / f64::from(2 * count);
+        (share.mul_add(du, from.0), share.mul_add(dv, from.1))
+    };
+    let (mut points, mut weights, mut knots) = (Vec::new(), Vec::new(), vec![0.0; 3]);
+    for i in 0..=2 * count {
+        let (u, v) = at(f64::from(i));
+        let on = ring.point(u, v);
+        if i % 2 == 0 {
+            points.push(on);
+            weights.push(1.0);
+            if i > 0 {
+                knots.extend([f64::from(i); 2]);
+            }
+            continue;
+        }
+        // The corner of the tangents, out from the arc's own centre.
+        let center = if dv == 0.0 {
+            ring.surface.center() + ring.surface.z_axis() * (ring.minor() * v.sin())
+        } else {
+            ring.surface.center() + ring.place(u, 0.0).0 * ring.major()
+        };
+        points.push(center + (on - center) * half.cos().recip());
+        weights.push(half.cos());
+    }
+    knots.push(f64::from(2 * count));
+    NurbsCurve::new(2, knots, points, weights).unwrap()
+}
+
+/// A rectangle of the chart that takes half of the ring: what it leaves has
+/// the same area and nearly its volume about the centre, and differs in its
+/// vector area and moments. The wire's own way round is wrong in the second
+/// face of each pair; both are the rectangle.
+#[test]
+fn a_rectangle_as_large_as_the_ring_it_leaves() {
+    let ring = Ring::new(ORIGIN, Vec3::new(0.0, 0.0, 1.0), 3.0, 1.0);
+    let place = |u: f64| {
+        // The given corners stand on the world's axes.
+        let s = &ring.surface;
+        u - s.x_axis().y().atan2(s.x_axis().x())
+    };
+    let (u0, u1, v0, v1): (f64, f64, f64, f64) = (place(-2.125), place(2.125), -0.66, 4.04);
+    let corners = [(u0, v0), (u1, v0), (u1, v1), (u0, v1)];
+    let reference = Point3::new(10.0, 0.0, 0.0);
+    let mut exact = [0.0; 17];
+    let nodes = gauss_legendre_points(20);
+    for a in nodes {
+        for b in nodes {
+            let u = (u1 - u0).mul_add(0.5 * (a.x + 1.0), u0);
+            let v = (v1 - v0).mul_add(0.5 * (b.x + 1.0), v0);
+            let weight = 0.25 * a.w * b.w * (u1 - u0) * (v1 - v0);
+            for (sum, term) in exact
+                .iter_mut()
+                .zip(densities(&ring, reference - ORIGIN, u, v))
+            {
+                *sum += weight * term;
+            }
+        }
+    }
+    assert!((exact[4] - 16.432_078_31).abs() < 1e-8, "{}", exact[4]);
+    assert!((exact[1] - 3.959_366_50).abs() < 1e-8, "{}", exact[1]);
+    for reversed in [false, true] {
+        for backward in [false, true] {
+            let mut topo = Topology::new();
+            let vertices =
+                corners.map(|(u, v)| topo.add_vertex(Vertex::new(ring.point(u, v), 1e-7)));
+            let order: [usize; 4] = if backward { [0, 3, 2, 1] } else { [0, 1, 2, 3] };
+            let uses = (0..4)
+                .map(|i| {
+                    let (a, b) = (order[i], order[(i + 1) % 4]);
+                    let curve = chart_line(&ring, corners[a], corners[b]);
+                    let edge = spline_edge(&mut topo, [vertices[a], vertices[b]], curve);
+                    OrientedEdge::new(edge, true)
+                })
+                .collect();
+            let outer = topo.add_wire(Wire::new(uses, true).unwrap());
+            let mut face = Face::new(outer, vec![], FaceSurface::Torus(ring.surface.clone()));
+            face.set_reversed(reversed);
+            let face = topo.add_face(face);
+            let (read, boundary) = read(&topo, face, reference, false).unwrap();
+            let off = error(&read, &exact, 14.0, reversed);
+            assert!(
+                boundary && off < 1e-10,
+                "backward {backward}, reversed {reversed}: {off:e}"
+            );
+        }
+    }
+}
+
+/// A ring all but closed on its axis: a patch far from the axis, one round
+/// the closed waist and what each leaves are read on their boundary. A
+/// boundary that runs through the waist itself is left to the sampled path.
+#[test]
+fn a_ring_nearly_closed_on_its_axis() {
+    let axis = Vec3::new(0.0, 0.0, 1.0);
+    let ring = Ring::new(ORIGIN, axis, 100.000_05, 100.0);
+    let stored = Storage {
+        cubic: true,
+        uneven: true,
+        ..Storage::default()
+    };
+    for (what, middle, size) in [
+        ("away", (0.25, 0.35), (0.75, 0.7)),
+        ("round the waist", (0.25, PI), (0.75, 0.7)),
+    ] {
+        let patch = Path::oval(middle, size);
+        assert_exact(&ring, &plain(vec![patch.clone()]), &stored, what);
+        assert_exact(&ring, &seamed(vec![patch.backwards()]), &stored, what);
+    }
+    let mut topo = Topology::new();
+    let through = plain(vec![Path::oval((0.25, PI - 0.7), (0.75, 0.7))]);
+    let closed = Ring::new(ORIGIN, axis, 100.0 * (1.0 + 1e-9), 100.0);
+    let face = build(&mut topo, &closed, &through, &stored);
+    let (new, old) = (
+        read(&topo, face, ORIGIN, false),
+        read(&topo, face, ORIGIN, true),
+    );
+    assert_eq!(new.is_some(), old.is_some());
+    if let (Some((new, boundary)), Some((old, _))) = (new, old) {
+        assert!(!boundary);
+        assert_eq!(new.map(f64::to_bits), old.map(f64::to_bits));
     }
 }
 
