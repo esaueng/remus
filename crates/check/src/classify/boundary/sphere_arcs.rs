@@ -108,7 +108,7 @@ pub fn shell_winds_left(topo: &Topology, face_id: FaceId) -> Result<Option<bool>
 /// their stored surface normals, asked for the body with the faces `asked`
 /// (empty where no body is meant).
 ///
-/// Told by the shells that hold the face ([`told_by`]), those that say nothing
+/// Told by the shells that hold the face (`told_by`), those that say nothing
 /// left out. Where they differ, the shells made up of `asked` faces decide, and
 /// `None` is returned if there is none or they differ too. Where none says
 /// anything, a flat face anywhere in the topology that shares an edge with this
