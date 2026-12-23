@@ -8705,7 +8705,14 @@ impl<'a> StepBuilder<'a> {
             coedge.is_forward(),
             periodic_axes(surface),
             |point| Self::surface_uv(surface, point).ok(),
-        );
+        )
+        .map(|mut trace| {
+            // Beside a pole or an apex an angle is rounding, not a branch.
+            if matches!(surface, FaceSurface::Sphere(_) | FaceSurface::Cone(_)) {
+                trace.retain(|at| !is_at_pole(surface, *at));
+            }
+            trace
+        });
         let principal = (principal_start, principal_end);
         let leaving = use_start_uv_direction(
             surface,
@@ -8717,13 +8724,18 @@ impl<'a> StepBuilder<'a> {
             coedge.is_forward(),
             principal_start,
         );
-        let (expected_start, expected_end) = lift_pcurve_endpoint_branches(
-            surface,
-            &curve,
-            sphere_pole_branches(surface, edge, &curve, declared_range, principal),
-            principal_trace.as_deref(),
-            leaving,
-        );
+        // The oriented vertices' UVs on the branch `curve` runs on, given
+        // the trim the file declares for it.
+        let expected_on = |curve: &Curve2D, declared| {
+            lift_pcurve_endpoint_branches(
+                surface,
+                curve,
+                sphere_pole_branches(surface, edge, curve, declared, principal),
+                principal_trace.as_deref(),
+                leaving,
+            )
+        };
+        let (expected_start, expected_end) = expected_on(&curve, declared_range);
         let reach = edge.effective_tolerance(
             self.topo
                 .vertex(start_vertex)?
@@ -8872,7 +8884,27 @@ impl<'a> StepBuilder<'a> {
                 pcurve_ref,
                 reserve,
                 |ends| winding_of(ends).is_ok(),
-            )?
+            )
+            .and_then(|range| {
+                // An export declares this trim. Ends that are lifts of their
+                // vertices by distance alone must be the ones a reader of
+                // that trim takes: at a pole, where every longitude is the
+                // vertex's, a trace can turn past the lift it would.
+                let ends = (curve.evaluate(range.0), curve.evaluate(range.1));
+                if PeriodicWinding::of_use(surface, ends, principal, 0.0).is_ok() {
+                    return Ok(range);
+                }
+                select_pcurve_range(
+                    &curve,
+                    range,
+                    expected_on(&curve, Some(range)),
+                    periodic,
+                    loop_winding,
+                    pcurve_ref,
+                    on_vertex,
+                )
+                .map_err(|error| hold_budget.take().unwrap_or(error))
+            })?
         };
         if let Some(error) = hold_budget.take() {
             return Err(error);
@@ -13223,6 +13255,14 @@ fn pcurve_end_on_vertex(
     }
 }
 
+/// Whether the parallel through `at` is one point to the linear tolerance, as
+/// at a sphere's pole and a cone's apex.
+fn is_at_pole(surface: &FaceSurface, at: Point2) -> bool {
+    surface
+        .parallel_radius(at.y())
+        .is_some_and(|radius| radius * std::f64::consts::PI <= Tolerance::new().linear)
+}
+
 /// `principal` with the longitude of a vertex at a pole of a sphere read off
 /// the use's pcurve.
 ///
@@ -13247,10 +13287,7 @@ fn sphere_pole_branches(
     }
     let linear = Tolerance::new().linear;
     let branch = |vertex: Point2| {
-        let at_pole = surface
-            .parallel_radius(vertex.y())
-            .is_some_and(|radius| radius * std::f64::consts::PI <= linear);
-        if !at_pole {
+        if !is_at_pole(surface, vertex) {
             return vertex;
         }
         let ends = match (declared, curve) {

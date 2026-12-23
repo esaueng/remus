@@ -67,8 +67,9 @@ impl PeriodicWinding {
     /// the parallel of the end or of its vertex is no longer than the linear
     /// tolerance (a sphere's pole, a cone's apex) an angle that is no such
     /// rounding says nothing about the lift, and the other end alone decides
-    /// it. A `tolerance` of zero admits rounding only, at a pole or an apex
-    /// too.
+    /// it: there the two parallels' radii may differ by `tolerance`, and the
+    /// angle is not measured. A `tolerance` of zero admits rounding only, at
+    /// a pole or an apex too.
     ///
     /// This is the one rule for STEP import, STEP export and transforms.
     /// `tolerance` says only whether there is a count, never which one, so a
@@ -87,7 +88,13 @@ impl PeriodicWinding {
         let parallel = |end: Point2, vertex: Point2| {
             let radius = surface.parallel_radius(end.y())?;
             let at_vertex = surface.parallel_radius(vertex.y())?;
-            Some((radius, is_point(radius) || is_point(at_vertex)))
+            Some(if is_point(radius) || is_point(at_vertex) {
+                Circle::Point {
+                    apart: (radius - at_vertex).abs(),
+                }
+            } else {
+                Circle::Round { radius }
+            })
         };
         let (Some(start_parallel), Some(end_parallel)) =
             (parallel(ends.0, principal.0), parallel(ends.1, principal.1))
@@ -105,7 +112,11 @@ impl PeriodicWinding {
         );
         let v = if let FaceSurface::Torus(torus) = surface {
             let radius = torus.minor_radius();
-            let meridian = (radius, is_point(radius));
+            let meridian = if is_point(radius) {
+                Circle::Point { apart: 0.0 }
+            } else {
+                Circle::Round { radius }
+            };
             agree(
                 whole_turns(ends.0.y(), principal.0.y(), meridian, tolerance)?,
                 whole_turns(ends.1.y(), principal.1.y(), meridian, tolerance)?,
@@ -127,19 +138,28 @@ pub struct UncertifiedLift {
     pub principal: f64,
 }
 
+/// The circle a pcurve end's periodic coordinate turns on.
+#[derive(Clone, Copy)]
+enum Circle {
+    /// Wide enough for an angle on it to be a distance.
+    Round { radius: f64 },
+    /// One point to the linear tolerance, at the end or at its vertex, whose
+    /// circles' radii differ by `apart`.
+    Point { apart: f64 },
+}
+
 /// Whether a circle of `radius` is one point to the linear tolerance: no two
 /// of its points lie further apart along it.
 fn is_point(radius: f64) -> bool {
     radius * std::f64::consts::PI <= Tolerance::new().linear
 }
 
-/// Whole turns from `principal` to `value`, on a circle of `radius`; `None`
-/// where the angle says nothing (`anywhere`) and `value` is no lift up to
-/// rounding.
+/// Whole turns from `principal` to `value` on `circle`; `None` where it is a
+/// point and `value` is no lift up to rounding.
 fn whole_turns(
     value: f64,
     principal: f64,
-    (radius, anywhere): (f64, bool),
+    circle: Circle,
     tolerance: f64,
 ) -> Result<Option<i32>, UncertifiedLift> {
     use std::f64::consts::TAU;
@@ -159,11 +179,15 @@ fn whole_turns(
     if residual > ROUNDING {
         // Zero tolerance admits rounding only, also at an apex, where the
         // radius is zero too. A NaN radius or tolerance refuses.
-        let on_vertex = tolerance > 0.0 && radius * residual <= tolerance;
+        let moved = match circle {
+            Circle::Round { radius } => radius * residual,
+            Circle::Point { apart } => apart,
+        };
+        let on_vertex = tolerance > 0.0 && moved <= tolerance;
         if !on_vertex {
             return Err(refused);
         }
-        if anywhere {
+        if matches!(circle, Circle::Point { .. }) {
             return Ok(None);
         }
     }
@@ -409,12 +433,18 @@ mod tests {
             let ends = (Point2::new(-0.5, 0.0), Point2::new(-0.5, end));
             let at = (Point2::new(TAU - 0.5, 0.0), Point2::new(0.0, vertex));
             for tolerance in [1e-7, 1e-5, 1e-3] {
-                assert_eq!(
-                    PeriodicWinding::of_use(&small, ends, at, tolerance),
-                    Ok(PeriodicWinding::new(-1, 0)),
-                    "{end} {vertex} {tolerance}"
-                );
+                // Whatever longitude the vertex at the pole projects to.
+                for longitude in [0.0, 1.0, 2.5, -3.0] {
+                    let at = (at.0, Point2::new(longitude, at.1.y()));
+                    assert_eq!(
+                        PeriodicWinding::of_use(&small, ends, at, tolerance),
+                        Ok(PeriodicWinding::new(-1, 0)),
+                        "{end} {vertex} {tolerance} {longitude}"
+                    );
+                }
             }
+            // An end off the pole by more than the tolerance is not there.
+            assert!(PeriodicWinding::of_use(&small, ends, at, 7e-8).is_err());
         }
         // Both ends at poles, on no lift either end names.
         let at = ((0.0, -FRAC_PI_2), (0.0, FRAC_PI_2));

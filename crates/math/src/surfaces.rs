@@ -747,7 +747,9 @@ impl SphericalSurface {
         let y = self.y_axis.dot(to_pt);
         let z = self.z_axis.dot(to_pt);
         let u = projection_angle(y, x);
-        let v = (z / r).clamp(-1.0, 1.0).asin();
+        // Not `asin(z / r)`: next to a pole its argument rounds to one and
+        // the latitude is lost to 1.5e-8 rad.
+        let v = z.atan2(x.hypot(y));
         (u, v)
     }
 

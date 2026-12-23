@@ -87,23 +87,39 @@ impl Step {
     }
 
     /// The quarter circle about `axis` from `from` to `to`, whose one
-    /// pcurve on `sphere` is a straight cubic B-spline between `uv`.
+    /// pcurve on `sphere` is a straight cubic B-spline between the two
+    /// points of `trace`, or the polyline through more of them.
     fn arc(
         &mut self,
         sphere: u64,
         axis: [f64; 3],
         (from, start): (u64, [f64; 3]),
         to: u64,
-        uv: ([f64; 2], [f64; 2]),
+        trace: &[[f64; 2]],
     ) -> u64 {
         let placement = self.placement(axis, start.map(|x| x / RADIUS));
         let circle = self.add(&format!("CIRCLE('',#{placement},{:?})", self.carrier));
-        let ([u0, v0], [u1, v1]) = uv;
-        let between = |t: f64| [u0 + t * (u1 - u0), v0 + t * (v1 - v0)];
-        let poles = [uv.0, between(1.0 / 3.0), between(2.0 / 3.0), uv.1];
-        let poles = self.list(poles.map(|[u, v]| format!("CARTESIAN_POINT('',({u:?},{v:?}))")));
+        let (degree, poles, knots) = if let [[u0, v0], [u1, v1]] = *trace {
+            let between = |t: f64| [u0 + t * (u1 - u0), v0 + t * (v1 - v0)];
+            let poles = [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0].map(between).to_vec();
+            (3, poles, "(4,4),(0.,1.)".to_owned())
+        } else {
+            let last = trace.len() - 1;
+            let inner = "1,".repeat(last - 1);
+            let knots: Vec<_> = (0..=last).map(|k| format!("{k}.")).collect();
+            (
+                1,
+                trace.to_vec(),
+                format!("(2,{inner}2),({})", knots.join(",")),
+            )
+        };
+        let poles = self.list(
+            poles
+                .into_iter()
+                .map(|[u, v]| format!("CARTESIAN_POINT('',({u:?},{v:?}))")),
+        );
         let spline = self.add(&format!(
-            "B_SPLINE_CURVE_WITH_KNOTS('',3,({poles}),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.)"
+            "B_SPLINE_CURVE_WITH_KNOTS('',{degree},({poles}),.UNSPECIFIED.,.F.,.F.,{knots},.UNSPECIFIED.)"
         ));
         let context = self.add(
             "( GEOMETRIC_REPRESENTATION_CONTEXT(2) PARAMETRIC_REPRESENTATION_CONTEXT() \
@@ -167,6 +183,8 @@ struct Octant {
     reference: f64,
     /// How far below the pole the pcurve from `x` ends.
     short: f64,
+    /// A longitude that pcurve turns to there and runs on past the pole at.
+    detour: Option<f64>,
     /// Radius of the circles the arcs lie on.
     carrier: f64,
     /// The file's declared uncertainty.
@@ -179,6 +197,7 @@ impl Octant {
         equator_off: [0.0; 2],
         reference: 0.0,
         short: 0.0,
+        detour: None,
         carrier: RADIUS,
         uncertainty: 1e-7,
     };
@@ -215,21 +234,20 @@ fn octant_file(octant: Octant) -> String {
         [0.0, 0.0, 1.0],
         (vx, x),
         vy,
-        (off(uv(0.0, 0.0)), off(uv(quarter, 0.0))),
+        &[off(uv(0.0, 0.0)), off(uv(quarter, 0.0))],
     );
-    let from_x = step.arc(
-        sphere,
-        [0.0, -1.0, 0.0],
-        (vx, x),
-        vz,
-        (uv(0.0, 0.0), uv(0.0, quarter - octant.short)),
-    );
+    let below = quarter - octant.short;
+    let mut meridian = vec![uv(0.0, 0.0), uv(0.0, below)];
+    if let Some(u) = octant.detour {
+        meridian.extend([[u, below], [u, 1.7]]);
+    }
+    let from_x = step.arc(sphere, [0.0, -1.0, 0.0], (vx, x), vz, &meridian);
     let from_y = step.arc(
         sphere,
         [1.0, 0.0, 0.0],
         (vy, y),
         vz,
-        (uv(quarter, 0.0), uv(quarter, quarter)),
+        &[uv(quarter, 0.0), uv(quarter, quarter)],
     );
     let [ox, oy, oz] = [(vx, x), (vy, y), (vz, z)].map(|to| step.spoke(o, to));
     let mut plane = |normal: [f64; 3], reference: [f64; 3]| {
@@ -442,17 +460,79 @@ fn an_end_off_in_both_directions_is_held_to_its_whole_distance() {
 
 /// An edge looser than the kernel's tolerance does not change the lift count
 /// its use is written with: a pcurve that stops just short of the pole takes
-/// its lift from the other end, in the reader and in the writer.
+/// its lift from the other end, in the reader and in the writer, also after
+/// a move that turns the longitude the pole itself projects to.
 #[test]
 fn a_loose_edge_keeps_its_lift_count_through_a_write() {
-    let (topo, solid) = import(&octant_file(Octant {
+    let lifts = [(0, 0), (0, 0), (-1, 0)];
+    let (mut topo, solid) = import(&octant_file(Octant {
         reference: 0.5,
         short: 4e-8,
         carrier: RADIUS + 1e-5,
         uncertainty: 1e-3,
         ..Octant::EXACT
     }));
-    assert_uses_lift(&topo, solid, &[(0, 0), (0, 0), (-1, 0)]);
+    assert_uses_lift(&topo, solid, &lifts);
     let (again, reread) = import(&write_step(&topo, &[solid]).unwrap());
-    assert_uses_lift(&again, reread, &[(0, 0), (0, 0), (-1, 0)]);
+    assert_uses_lift(&again, reread, &lifts);
+    for angle in [0.7, -1.9, 2.6] {
+        let moved = Mat4::translation(3.0, -4.0, 5.0) * Mat4::rotation_x(angle);
+        transform_solid(&mut topo, solid, &moved).unwrap();
+        assert_uses_lift(&topo, solid, &lifts);
+        let (again, reread) = import(&write_step(&topo, &[solid]).unwrap());
+        assert_uses_lift(&again, reread, &lifts);
+    }
+}
+
+/// Every longitude is the pole's, so a pcurve may turn there. One that ends
+/// within half a turn of its edge's keeps its trim through a write; one that
+/// turns further would be read back on another lift, and is refused.
+#[test]
+fn a_longitude_turned_at_the_pole_survives_a_write_or_is_refused() {
+    let file = |turn: f64| {
+        let reference = PI - 1e-8;
+        octant_file(Octant {
+            reference,
+            short: 4e-8,
+            detour: Some(turn - reference),
+            ..Octant::EXACT
+        })
+    };
+    for turn in [3.0, 1.0] {
+        let (topo, solid) = import(&file(turn));
+        let (again, reread) = import(&write_step(&topo, &[solid]).unwrap());
+        for (topo, solid) in [(&topo, solid), (&again, reread)] {
+            assert_uses_lift(topo, solid, &[(-1, 0); 3]);
+        }
+    }
+    for turn in [PI + 1e-8, 3.3] {
+        let error = read_step_with_report(&file(turn), &mut Topology::new()).unwrap_err();
+        assert!(
+            matches!(&error, IoError::ParseError { reason } if reason.contains("not oriented endpoints")),
+            "{turn}: {error}"
+        );
+    }
+}
+
+/// A solid whose pcurves meet at a pole reopens wherever it is moved: the
+/// pole's projection loses no digits of its latitude, and the rounding of
+/// the edge's points beside it is not read as a longitude.
+#[test]
+fn a_pole_reopens_after_any_move() {
+    // Off the sphere's seam, where a vertex may project to either side.
+    let written = octant_file(Octant {
+        reference: -0.5,
+        ..Octant::EXACT
+    });
+    for k in 1..=40 {
+        let k = f64::from(k);
+        let (mut topo, solid) = import(&written);
+        let moved = Mat4::translation(20.0 + k, -27.0, 45.0)
+            * Mat4::rotation_x(0.37 * k)
+            * Mat4::rotation_z(0.61 * k);
+        transform_solid(&mut topo, solid, &moved).unwrap();
+        assert_uses(&topo, solid, 0);
+        let (again, reread) = import(&write_step(&topo, &[solid]).unwrap());
+        assert_uses(&again, reread, 0);
+    }
 }
