@@ -20,13 +20,25 @@
 //! blend is never refused on an estimate. A cell that stays unsettled down to
 //! [`FINEST`] of the ring, as where a face only touches it, proves nothing;
 //! see [`refuse_rim_band_crossings`] for when that is refused as well.
+//!
+//! A face that only touches the ring would take every query the search has and
+//! still settle nothing. So a search that does not end at once also holds the
+//! face against the ring in pieces, by the control points that bound them (see
+//! [`cover`]). Where that proves that no point of the face lies inside, there
+//! is no crossing left to search for.
+
+mod cover;
+#[cfg(test)]
+mod cover_tests;
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use remus_blend::BlendResult;
+use remus_check::CheckError;
 use remus_check::distance::face_bounds::{edge_span_bound, face_bound};
 use remus_check::distance::point_to_face;
 use remus_math::aabb::Aabb3;
+use remus_math::det_hash::DetHashMap;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::EdgeId;
@@ -35,6 +47,7 @@ use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::wire::OrientedEdge;
 
 use crate::OperationsError;
+use cover::Cover;
 
 /// How far into the ring a point must lie to cross it, relative to the ring's
 /// thinner side: past the rounding of a nearest point, far below any real
@@ -45,6 +58,8 @@ const DEPTH: f64 = 1e-5;
 const FINEST: f64 = 1e-4;
 /// Distance queries one face may take before it is left unsettled.
 const QUERIES: usize = 1 << 13;
+/// The queries at which a search is held against the face's cover.
+const PROOFS: [usize; 3] = [4, 32, 256];
 /// Two directions are the same axis within this sine.
 const PARALLEL: f64 = 1e-9;
 
@@ -64,6 +79,19 @@ pub(super) fn refuse_rim_band_crossings(
     topo: &Topology,
     operation: &'static str,
     result: &BlendResult,
+) -> Result<(), OperationsError> {
+    let verdict = refuse_crossings(topo, operation, result, Covers::default());
+    #[cfg(test)]
+    cover_tests::compare(topo, operation, result);
+    verdict
+}
+
+/// [`refuse_rim_band_crossings`] with the covers read so far.
+fn refuse_crossings(
+    topo: &Topology,
+    operation: &'static str,
+    result: &BlendResult,
+    mut covers: Covers,
 ) -> Result<(), OperationsError> {
     let Some(origins) = &result.face_origins else {
         return Ok(());
@@ -96,7 +124,7 @@ pub(super) fn refuse_rim_band_crossings(
     }
     for (band, supports, ring) in rings {
         let ends = ends_of(topo, band, &supports, &faces)?;
-        let Some(ring) = ring.between(topo, &ends) else {
+        let Some(ring) = ring.between(topo, &ends, &mut covers) else {
             continue;
         };
         let bound = ring.bound();
@@ -108,9 +136,10 @@ pub(super) fn refuse_rim_band_crossings(
             {
                 continue;
             }
-            let crossing = match ring.reached_by(topo, *face) {
+            let must_be_clear = ring.wide && ring.sweep.is_none();
+            let crossing = match ring.reached_by(topo, *face, must_be_clear, &mut covers) {
                 Reach::Clear => continue,
-                Reach::Unsettled if !ring.wide || ring.sweep.is_some() => continue,
+                Reach::Unsettled if !must_be_clear => continue,
                 Reach::Unsettled => "is not proven clear of",
                 Reach::Crosses(_) => "runs through",
             };
@@ -125,6 +154,31 @@ pub(super) fn refuse_rim_band_crossings(
         }
     }
     Ok(())
+}
+
+/// The covers of the faces read so far; `None` for one that has none.
+#[derive(Default)]
+struct Covers {
+    read: DetHashMap<FaceId, Option<Cover>>,
+    /// Leave every face to the search, as if none could be read.
+    #[cfg(test)]
+    unread: bool,
+}
+
+impl Covers {
+    /// Whether a query of `face` may answer with a point that crosses `ring`;
+    /// `false` is proven, at the cost of at most about `effort` queries.
+    fn may_enter(&mut self, topo: &Topology, face: FaceId, ring: &Ring, effort: usize) -> bool {
+        #[cfg(test)]
+        if self.unread {
+            return true;
+        }
+        self.read
+            .entry(face)
+            .or_insert_with(|| Cover::of(topo, face).ok().flatten())
+            .as_ref()
+            .is_none_or(|cover| cover.may_enter(topo, ring, DEPTH * ring.thinner_side(), effort))
+    }
 }
 
 /// The faces a band ends on: those that share an edge with it and are not its
@@ -154,6 +208,17 @@ fn ends_of(
         }
     }
     Ok(ends)
+}
+
+/// The point of a face nearest to `point`, and how far it is.
+fn nearest(
+    topo: &Topology,
+    point: Point3,
+    face: FaceId,
+) -> Result<Option<(f64, Point3)>, CheckError> {
+    #[cfg(test)]
+    cover_tests::count_query();
+    point_to_face(topo, point, face)
 }
 
 /// What a search of a ring for one face found.
@@ -451,6 +516,84 @@ impl Ring {
         depth
     }
 
+    /// The depth in the ring no point of a piece exceeds, from the control
+    /// points whose hull holds the piece.
+    ///
+    /// Each of the ring's sides bounds the depth, and each is read so that it
+    /// is greatest at a control point: heights are linear, the distance from
+    /// the axis is convex, and it is no less than its part along any one
+    /// direction, which is linear.
+    fn reach_of(&self, points: &[Point3]) -> f64 {
+        let Frame { origin, axis, x, y } = self.frame;
+        let read: Vec<[f64; 3]> = points
+            .iter()
+            .map(|&p| {
+                let v = p - origin;
+                [x.dot(v), y.dot(v), axis.dot(v)]
+            })
+            .collect();
+        let greatest =
+            |of: &dyn Fn(&[f64; 3]) -> f64| read.iter().map(of).fold(f64::NEG_INFINITY, f64::max);
+        let (ex, ey) = read
+            .iter()
+            .fold((0.0, 0.0), |(ex, ey), p| (ex + p[0], ey + p[1]));
+        let length = f64::hypot(ex, ey);
+        let (ex, ey) = if length > 0.0 {
+            (ex / length, ey / length)
+        } else {
+            (1.0, 0.0)
+        };
+        let most_out = |p: &[f64; 3]| p[0].hypot(p[1]);
+        let least_out = |p: &[f64; 3]| ex * p[0] + ey * p[1];
+
+        let [a, b, c] = self.corners;
+        let turn = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        let mut reach = f64::INFINITY;
+        for (from, to) in [(a, b), (b, c), (c, a)] {
+            let (ux, uy) = (to[0] - from[0], to[1] - from[1]);
+            let scale = turn.signum() / ux.hypot(uy);
+            let (up, out) = (ux * scale, -uy * scale);
+            reach = reach.min(greatest(&|p| {
+                let distance = if out < 0.0 { least_out(p) } else { most_out(p) };
+                up * (p[2] - from[1]) + out * (distance - from[0])
+            }));
+        }
+        if let Some((centre, radius)) = self.ball {
+            let low = -greatest(&|p| -least_out(p));
+            let across = (greatest(&most_out) - centre[0])
+                .abs()
+                .max((low.max(0.0) - centre[0]).abs());
+            let along = greatest(&|p| (p[2] - centre[1]).abs());
+            reach = reach.min(across.hypot(along) - radius);
+        }
+        if let Some((start, sweep)) = self.sweep {
+            // How far a point lies past each of the wedge's two ends. In a
+            // wedge of at most half a turn neither is less than the depth
+            // where the depth is positive; a wider one leaves out only what
+            // lies behind both.
+            let (sin, cos) = start.sin_cos();
+            let after = greatest(&|p| cos * p[1] - sin * p[0]);
+            let (sin, cos) = (start + sweep).sin_cos();
+            let before = greatest(&|p| sin * p[0] - cos * p[1]);
+            if sweep <= PI {
+                reach = reach.min(after.min(before).max(0.0));
+            } else if after <= 0.0 && before <= 0.0 {
+                reach = reach.min(0.0);
+            }
+        }
+        reach
+    }
+
+    /// What reading a point in the ring's frame may be out by.
+    fn rounding(&self) -> f64 {
+        let Frame { origin, .. } = self.frame;
+        let size = [origin.x(), origin.y(), origin.z(), self.range(0).1]
+            .into_iter()
+            .chain(self.corners.map(|corner| corner[1]))
+            .fold(0.0_f64, |size, x| size.max(x.abs()));
+        64.0 * f64::EPSILON * size
+    }
+
     /// The ring as far as the faces it ends on leave it, or `None` when they
     /// leave nothing.
     ///
@@ -458,14 +601,14 @@ impl Ring {
     /// closes its end need not lie in a half plane through the axis: another
     /// round there bulges into the ring's last few degrees. The ring stops
     /// short of the farthest such a face reaches.
-    fn between(mut self, topo: &Topology, ends: &[FaceId]) -> Option<Self> {
+    fn between(mut self, topo: &Topology, ends: &[FaceId], covers: &mut Covers) -> Option<Self> {
         const STEPS: f64 = 64.0;
         let Some((mut start, mut sweep)) = self.sweep else {
             return Some(self);
         };
         let step = sweep / STEPS;
         for &end in ends {
-            while let Reach::Crosses(at) = self.reached_by(topo, end) {
+            while let Reach::Crosses(at) = self.reached_by(topo, end, false, covers) {
                 let from = (self.frame.read(at).1 - start).rem_euclid(TAU);
                 if from < sweep * 0.5 {
                     start += from + step;
@@ -483,7 +626,19 @@ impl Ring {
     }
 
     /// Search the ring for `face`.
-    fn reached_by(&self, topo: &Topology, face: FaceId) -> Reach {
+    ///
+    /// A search that does not end at once is held against the face's cover,
+    /// each time with effort in step with the queries taken so far. Once no
+    /// query can answer with a crossing, nothing is left to find but whether
+    /// the face is clear, and only `must_be_clear` asks that: the first cell
+    /// left unsettled then answers it.
+    fn reached_by(
+        &self,
+        topo: &Topology,
+        face: FaceId,
+        must_be_clear: bool,
+        covers: &mut Covers,
+    ) -> Reach {
         let size = self.size();
         let thin = self.thinner_side();
         let (out_low, out_high) = self.range(0);
@@ -491,7 +646,7 @@ impl Ring {
         // One look from the middle settles a face far from the whole ring.
         let middle = self.frame.origin + self.frame.axis * along_low.midpoint(along_high);
         let whole = out_high.hypot((along_high - along_low) * 0.5);
-        if let Ok(Some((distance, _))) = point_to_face(topo, middle, face)
+        if let Ok(Some((distance, _))) = nearest(topo, middle, face)
             && distance > whole
         {
             return Reach::Clear;
@@ -522,6 +677,7 @@ impl Ring {
             })
             .collect();
         let mut unsettled = false;
+        let mut may_cross = true;
         let mut queries = 0;
         while let Some((at, half)) = cells.pop() {
             // The section's own depth says whether the cell holds any ring.
@@ -536,7 +692,13 @@ impl Ring {
             if queries > QUERIES {
                 return Reach::Unsettled;
             }
-            match point_to_face(topo, self.point(section, at[2]), face) {
+            if may_cross && PROOFS.contains(&queries) {
+                may_cross = covers.may_enter(topo, face, self, queries);
+                if !may_cross && (unsettled || !must_be_clear) {
+                    return Reach::Unsettled;
+                }
+            }
+            match nearest(topo, self.point(section, at[2]), face) {
                 Ok(Some((distance, nearest))) => {
                     if self.depth(nearest) > DEPTH * thin {
                         return Reach::Crosses(nearest);
@@ -550,6 +712,9 @@ impl Ring {
                 Err(_) => {}
             }
             if radius < FINEST * thin {
+                if !may_cross {
+                    return Reach::Unsettled;
+                }
                 unsettled = true;
                 continue;
             }

@@ -8,6 +8,11 @@
 //! Two thirds of a turn measured the area of the whole cone, and its display
 //! mesh folded over the missing part or left it open.
 //!
+//! Its flat faces end on arcs stored as rational splines, which the boolean's
+//! ray classifier read by a few chords: a ray through the sliver between an
+//! arc and its chord crossed a face that is not there, and two such rays put
+//! a point of the material outside.
+//!
 //! Oracles: a sector `θ` of a cone holds `θ R² H / 6` and its wall has the
 //! area `θ R √(R² + H²) / 2`; likewise for a frustum.
 
@@ -15,6 +20,8 @@
 
 use std::f64::consts::TAU;
 
+use remus_algo::FaceClass;
+use remus_algo::classifier::classify_ray_cast;
 use remus_math::curves::{Circle3D, Ellipse3D};
 use remus_math::mat::Mat4;
 use remus_math::surfaces::ConicalSurface;
@@ -284,4 +291,76 @@ fn a_lone_wall_meshes_between_its_own_rulings() {
             );
         }
     }
+}
+
+/// A ring with a square section but for its bore, which narrows to a point
+/// halfway up, over a sector. Points beside its round edges, over and under
+/// the arcs' chords, and all over it are in it where their own radius, height
+/// and longitude say.
+fn check_points(s: f64, placement: Mat4) {
+    let profile = [(0.0, 4.0), (2.0, 0.0), (R, 0.0), (R, H), (2.0, H)];
+    let place = placement * Mat4::scale(s, s, s);
+    let mut state = 1_u64;
+    let mut random = || {
+        state = state.wrapping_mul(6_364_136_223_846_793_005) ^ 0x2F;
+        state = state.wrapping_add(1_442_695_040_888_963_407);
+        f64::from(u32::try_from(state >> 32).unwrap()) / f64::from(u32::MAX)
+    };
+    for (sweep, turn) in sectors().step_by(4) {
+        let mut topo = Topology::new();
+        let solid = revolved(&mut topo, &profile, turn, sweep);
+        transform_solid(&mut topo, solid, &place).unwrap();
+        let (mut held, mut empty) = (0, 0);
+        let mut misread = Vec::new();
+        for i in 0..400 {
+            let r = match i % 5 {
+                0 | 1 => 0.05f64.mul_add(random() - 0.6, 2.0),
+                2 | 3 => 0.1f64.mul_add(random() - 0.8, R),
+                _ => 1.1 * R * random(),
+            };
+            let z = 1.2f64.mul_add(random(), -0.1) * H;
+            // Half of them over the sector itself, however narrow.
+            let angle = random() * if i % 2 == 0 { sweep } else { TAU };
+            let bore = (z - 4.0).abs() / 2.0;
+            let sides = [angle, angle - sweep, TAU - angle].map(|t| r * t.abs());
+            let clear = [z, z - H, r - R, r - bore, r].map(f64::abs);
+            if sides.iter().chain(&clear).any(|&gap| gap < 2e-3) {
+                continue;
+            }
+            let within = 0.0 < z && z < H && bore < r && r < R && angle < sweep;
+            let (sin, cos) = (turn + angle).sin_cos();
+            let point = place.mul_point(Point3::new(r * cos, r * sin, z));
+            let want = if within {
+                held += 1;
+                FaceClass::Inside
+            } else {
+                empty += 1;
+                FaceClass::Outside
+            };
+            if classify_ray_cast(&topo, solid, point).unwrap() != want {
+                misread.push((r, z, angle, want));
+            }
+        }
+        let label = format!("scale {s}, {:.0} deg from {turn}", sweep.to_degrees());
+        assert!(held > 40 && empty > 40, "{label}: {held} {empty}");
+        assert!(misread.is_empty(), "{label}: {misread:?}");
+    }
+}
+
+#[test]
+fn points_beside_a_sectors_round_edges_are_read_by_the_arcs() {
+    check_points(1.0, Mat4::identity());
+    check_points(1.0, Mat4::rotation_x(0.7) * Mat4::rotation_z(1.1));
+}
+
+#[test]
+fn points_beside_a_small_sectors_round_edges_are_read_by_the_arcs() {
+    let turned = Mat4::rotation_x(0.7) * Mat4::rotation_z(1.1);
+    check_points(0.01, Mat4::translation(40.0, -70.0, 25.0) * turned);
+}
+
+#[test]
+fn points_beside_a_large_sectors_round_edges_are_read_by_the_arcs() {
+    let turned = Mat4::rotation_x(2.0) * Mat4::rotation_z(0.4);
+    check_points(100.0, Mat4::translation(4e3, -7e3, 1e3) * turned);
 }

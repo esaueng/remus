@@ -89,6 +89,74 @@ impl Sector {
         edge
     }
 
+    /// The same face for a whole turn, closed on its first ruling: the wall of
+    /// a cone with a notch in its base, whose rim steps.
+    fn closed_face(&self, topo: &mut Topology, carrier: ConicalSurface) -> FaceId {
+        let open = self.face(topo, carrier);
+        let mut uses = topo
+            .wire(topo.face(open).unwrap().outer_wire())
+            .unwrap()
+            .edges()
+            .to_vec();
+        if self.sigma > 0.0 {
+            uses = reversed(&uses);
+        }
+        let last = uses.len() - 1;
+        let foot = topo.edge(uses[0].edge()).unwrap().end();
+        let (first, end) = (self.rim[0].1, self.rim[self.rim.len() - 1].1);
+        if (first - end).abs() < 1e-9 * end {
+            let arc = topo.edge(uses[last - 1].edge()).unwrap();
+            let mut closing = Edge::new(arc.start(), foot, arc.curve().clone());
+            closing.set_trim(arc.trim());
+            uses[last - 1] = OrientedEdge::new(topo.add_edge(closing), true);
+        } else {
+            // The rim steps along the seam's own ruling.
+            let from = topo.edge(uses[last].edge()).unwrap().start();
+            let step = topo.add_edge(Edge::new(from, foot, EdgeCurve::Line));
+            uses.insert(last, OrientedEdge::new(step, true));
+        }
+        let last = uses.len() - 1;
+        uses[last] = OrientedEdge::new(uses[0].edge(), false);
+        if self.sigma > 0.0 {
+            uses = reversed(&uses);
+        }
+        let outer = topo.add_wire(Wire::new(uses, true).unwrap());
+        let face = topo.face(open).unwrap();
+        let (surface, holes) = (face.surface().clone(), face.inner_wires().to_vec());
+        topo.add_face(Face::new(outer, holes, surface))
+    }
+
+    /// The closed face with its seam cut in two `near` the apex.
+    fn split_seam_face(&self, topo: &mut Topology, carrier: ConicalSurface, near: f64) -> FaceId {
+        let closed = self.closed_face(topo, carrier);
+        let face = topo.face(closed).unwrap();
+        let (surface, holes) = (face.surface().clone(), face.inner_wires().to_vec());
+        let uses = topo.wire(face.outer_wire()).unwrap().edges().to_vec();
+        let count = |edge| uses.iter().filter(|used| used.edge() == edge).count();
+        let seam = uses.iter().map(OrientedEdge::edge).find(|&e| count(e) == 2);
+        let seam = topo.edge(seam.unwrap()).unwrap();
+        let (apex, foot) = (seam.start(), seam.end());
+        let [top, base] = [apex, foot].map(|v| topo.vertex(v).unwrap().point());
+        let cut = top + (base - top) * (near / (base - top).length());
+        let cut = topo.add_vertex(Vertex::new(cut, 1e-7));
+        let halves = [(apex, cut), (cut, foot)]
+            .map(|(from, to)| topo.add_edge(Edge::new(from, to, EdgeCurve::Line)));
+        let mut split = Vec::new();
+        for used in &uses {
+            if count(used.edge()) == 1 {
+                split.push(*used);
+            } else {
+                let mut both = halves.map(|half| OrientedEdge::new(half, used.is_forward()));
+                if !used.is_forward() {
+                    both.reverse();
+                }
+                split.extend(both);
+            }
+        }
+        let outer = topo.add_wire(Wire::new(split, true).unwrap());
+        topo.add_face(Face::new(outer, holes, surface))
+    }
+
     fn face(&self, topo: &mut Topology, carrier: ConicalSurface) -> FaceId {
         let at = |topo: &mut Topology, phi: f64, s: f64| {
             let point = self.band((0.0, s), (0.0, 0.0)).point(phi, s);
@@ -179,7 +247,7 @@ fn add(sum: &mut FaceContribution, part: &FaceContribution, sign: f64) {
 
 /// Every reader of `sector`, on either carrier, against the oracle.
 fn assert_reads(label: &str, sector: &Sector, relative: f64) {
-    assert_altered_reads(label, sector, relative, &|_, _| {});
+    assert_built_reads(label, sector, relative, &Sector::face);
 }
 
 /// The same once `alter` has changed how the face is stored.
@@ -189,14 +257,27 @@ fn assert_altered_reads(
     relative: f64,
     alter: &dyn Fn(&mut Topology, FaceId),
 ) {
+    assert_built_reads(label, sector, relative, &|sector, topo, carrier| {
+        let face = sector.face(topo, carrier);
+        alter(topo, face);
+        face
+    });
+}
+
+/// The same for the face `build` makes of it.
+fn assert_built_reads(
+    label: &str,
+    sector: &Sector,
+    relative: f64,
+    build: &dyn Fn(&Sector, &mut Topology, ConicalSurface) -> FaceId,
+) {
     let reach = sector.rim.iter().fold(0.0_f64, |most, arc| most.max(arc.1));
     let reference = sector.apex + Vec3::new(-0.7, 1.9, 0.4) * reach;
     let want = sector.oracle(reference);
     for (name, carrier) in carriers(&sector.band((0.0, reach), (0.0, 1.0))) {
         let label = format!("{label}, {name}");
         let mut topo = Topology::new();
-        let face = sector.face(&mut topo, carrier);
-        alter(&mut topo, face);
+        let face = build(sector, &mut topo, carrier);
         let walk = cone_sector_walk(&topo, topo.face(face).unwrap()).unwrap();
         assert!(walk.is_some(), "{label}: not read as a sector");
         let got = integrate_face_fixed_about(&topo, face, 8, reference).unwrap();
@@ -283,6 +364,69 @@ fn a_sector_with_a_stepped_rim_reads_its_own_outline() {
                 hole: None,
             };
             assert_reads(&format!("from {from}, nappe {sigma}"), &sector, 1e-9);
+        }
+    }
+}
+
+/// The wall of a whole pointed cone with a notch, or two, in its base: its
+/// rim steps up along one ruling and down along another, and it is closed on a
+/// seam, which may stand in the notch, beside it or away from it (review of
+/// #2927: read as the whole cone, a notched one of 158.75 measured 249.33).
+#[test]
+fn a_whole_turn_with_a_stepped_rim_reads_its_own_outline() {
+    let half = TAU / 2.0;
+    for sigma in [1.0, -1.0] {
+        for from in [0.0, 0.3, 4.0] {
+            for (scale, rim) in [
+                (1.0, vec![(1.0, 2.5), (1.4, 1.0), (TAU - 2.4, 2.5)]),
+                (1e-2, vec![(1.0, 1.0), (half, 2.5), (half - 1.0, 1.0)]),
+                (1e2, vec![(half, 1.0), (half, 2.5)]),
+                (
+                    1.0,
+                    vec![
+                        (1.0, 2.5),
+                        (0.5, 1.0),
+                        (1.5, 2.5),
+                        (2.0, 2.0),
+                        (TAU - 5.0, 2.5),
+                    ],
+                ),
+            ] {
+                let hole = (rim.len() == 5).then_some(((0.3, 0.8), (from + 1.2, from + 2.2)));
+                let sector = Sector {
+                    apex: Point3::new(2.0 * scale, -3.0 * scale, scale),
+                    a: 0.6,
+                    sigma,
+                    from,
+                    rim: rim.iter().map(|&(sweep, s)| (sweep, s * scale)).collect(),
+                    hole,
+                };
+                let label = format!("{rim:?} from {from}, nappe {sigma}, scale {scale}");
+                assert_built_reads(&label, &sector, 1e-9, &Sector::closed_face);
+            }
+        }
+    }
+}
+
+/// The same wall with its seam cut in two within the tolerance of the apex:
+/// the short piece is all there, and the wall is still read by its own outline
+/// (review of #2927: a cut 5e-8 from the apex read as the whole cone).
+#[test]
+fn a_seam_cut_beside_the_apex_leaves_the_outline_alone() {
+    for sigma in [1.0, -1.0] {
+        for near in [1e-8, 5e-8, 9e-8, 2e-7, 0.3] {
+            let sector = Sector {
+                apex: Point3::new(2.0, -3.0, 1.0),
+                a: 0.6,
+                sigma,
+                from: 0.3,
+                rim: vec![(1.0, 2.5), (1.4, 1.0), (TAU - 2.4, 2.5)],
+                hole: None,
+            };
+            let label = format!("cut {near:e} from the apex, nappe {sigma}");
+            assert_built_reads(&label, &sector, 1e-9, &|sector, topo, carrier| {
+                sector.split_seam_face(topo, carrier, near)
+            });
         }
     }
 }

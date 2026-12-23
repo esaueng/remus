@@ -1186,6 +1186,10 @@ pub fn face_aabb(topo: &Topology, face_id: FaceId) -> Result<Aabb3, CheckError> 
 /// one ruling, and leaves it along another: a sector, such as half of a
 /// pointed cone. `None` for every other face.
 ///
+/// A whole turn between the two uses of one ruling is a sector too where its
+/// rim steps along another ruling, as the wall of a pointed cone with a notch
+/// in its base.
+///
 /// The outer wire's edges in order, from the ruling that leaves the apex round
 /// to the one that arrives there. An edge that never leaves the apex (a
 /// partial revolve sweeps one from a profile vertex on its axis) is left out.
@@ -1193,8 +1197,9 @@ pub fn face_aabb(topo: &Topology, face_id: FaceId) -> Result<Aabb3, CheckError> 
 /// The apex has no longitude: [`ConicalSurface::project_point`] answers any
 /// angle there. In a sector's chart it is the segment from one ruling to the
 /// other, so a reader that takes the projected angle bends the sector towards
-/// it. A pointed face closed by one doubled ruling is a whole turn instead,
-/// and its seam says where the chart is cut.
+/// it. A pointed face closed by one doubled ruling whose rim keeps to arcs
+/// (or conics or splines) is a whole turn instead, which its readers know:
+/// its seam says where the chart is cut.
 ///
 /// [`ConicalSurface::project_point`]: remus_math::surfaces::ConicalSurface::project_point
 ///
@@ -1232,11 +1237,20 @@ pub fn cone_sector_walk(
             at_apex(oriented.oriented_end(edge))?,
         );
         if ends == (true, true) {
-            let EdgeCurve::NurbsCurve(curve) = edge.curve() else {
-                return Ok(None);
+            // A seam cut close to the apex starts with a line that is all
+            // there.
+            let stays = match edge.curve() {
+                EdgeCurve::Line => true,
+                EdgeCurve::NurbsCurve(curve) => {
+                    let mut poles = curve.control_points().iter();
+                    poles.all(|&pole| (pole - apex).length() <= near)
+                }
+                EdgeCurve::Circle(_)
+                | EdgeCurve::Ellipse(_)
+                | EdgeCurve::Hyperbola(_)
+                | EdgeCurve::Parabola(_) => false,
             };
-            let mut poles = curve.control_points().iter();
-            if poles.any(|&pole| (pole - apex).length() > near) {
+            if !stays {
                 return Ok(None);
             }
             continue;
@@ -1256,14 +1270,32 @@ pub fn cone_sector_walk(
         return Ok(None);
     }
     walk.rotate_left(leaving);
-    // Rulings from one vertex of the rim are a seam, whether one edge or two.
+    // Rulings from one vertex of the rim are a seam, whether one edge or two;
+    // a rim that steps still needs the chart cut there.
     // From two vertices they bound a sector, whose rim says how far it turns:
     // how near its ends stand says nothing, as the sector or the gap it
     // leaves may be thinner than any tolerance.
     let (first, last) = (walk[0], walk[walk.len() - 1]);
     let out = first.oriented_end(topo.edge(first.edge())?);
     let back = last.oriented_start(topo.edge(last.edge())?);
-    Ok((out != back).then_some(walk))
+    if out != back {
+        return Ok(Some(walk));
+    }
+    // What is left once the seam is taken off both ends, in however many
+    // pieces, is the rim.
+    let mut rim = &walk[1..walk.len() - 1];
+    while let [out, inner @ .., back] = rim
+        && out.edge() == back.edge()
+        && out.is_forward() != back.is_forward()
+    {
+        rim = inner;
+    }
+    for oriented in rim {
+        if matches!(topo.edge(oriented.edge())?.curve(), EdgeCurve::Line) {
+            return Ok(Some(walk));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether a cone face may hold its carrier's apex without its boundary

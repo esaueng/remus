@@ -210,6 +210,30 @@ struct ChordArc {
     radius: f64,
     /// How far the arc stands off its chord.
     sagitta: f64,
+    /// Whether the circle was read in the face's own plane, as a spline arc's
+    /// is ([`super::conic_span::circle_of_span`]).
+    level: bool,
+}
+
+/// The circle an edge runs along, and whether the plane of its face gave it.
+type EdgeCircle = (remus_math::curves::Circle3D, bool);
+
+/// Those of `arcs` that lie in the plane `normal . x = d`.
+///
+/// A native circle states its own plane. One read in the face's plane has that
+/// normal, and lies as close to the plane as its edge does.
+fn arcs_in_plane(arcs: Vec<Option<ChordArc>>, normal: Vec3, d: f64) -> Vec<Option<ChordArc>> {
+    arcs.into_iter()
+        .map(|arc| {
+            arc.filter(|arc| {
+                let off = (dot_normal_point(normal, arc.center) - d).abs();
+                if arc.level {
+                    return off <= (2e-9 * arc.radius).max(Tolerance::default().linear);
+                }
+                arc.axis.cross(normal).length() <= 1e-9 && off <= 1e-9 * arc.radius.max(1.0)
+            })
+        })
+        .collect()
 }
 
 /// The coordinate plane a planar face's polygons are projected into: the one
@@ -1273,18 +1297,21 @@ pub(super) fn wire_polygon(
     topo: &Topology,
     wire_id: remus_topology::wire::WireId,
 ) -> Result<Vec<Point3>, AlgoError> {
-    wire_polygon_arcs(topo, wire_id).map(|(verts, _)| verts)
+    wire_polygon_arcs(topo, wire_id, None).map(|(verts, _)| verts)
 }
 
 /// [`wire_polygon`] with, for each segment from `verts[i]` to the next
-/// vertex, the circle it is a chord of when its edge is a circular arc.
+/// vertex, the circle it is a chord of when its edge is a circular arc. A
+/// spline edge's is read in the plane of the face, given by its `normal`.
 fn wire_polygon_arcs(
     topo: &Topology,
     wire_id: remus_topology::wire::WireId,
+    normal: Option<Vec3>,
 ) -> Result<(Vec<Point3>, Vec<Option<ChordArc>>), AlgoError> {
     let wire = topo.wire(wire_id)?;
 
-    let mut polylines: Vec<(Vec<Point3>, Option<remus_math::curves::Circle3D>)> =
+    // Each edge's points, and its circle.
+    let mut polylines: Vec<(Vec<Point3>, Option<EdgeCircle>)> =
         Vec::with_capacity(wire.edges().len());
     for oe in wire.edges() {
         let edge = topo.edge(oe.edge())?;
@@ -1313,7 +1340,11 @@ fn wire_polygon_arcs(
             pts.reverse();
         }
         let circle = if let remus_topology::edge::EdgeCurve::Circle(circle) = edge.curve() {
-            Some(circle.clone())
+            Some((circle.clone(), false))
+        } else if let (remus_topology::edge::EdgeCurve::NurbsCurve(curve), Some(normal)) =
+            (edge.curve(), normal)
+        {
+            super::conic_span::circle_of_span(curve, normal).map(|circle| (circle, true))
         } else {
             None
         };
@@ -1321,7 +1352,7 @@ fn wire_polygon_arcs(
     }
 
     // `segs[i]` is the circle of the segment ending at `verts[i + 1]`.
-    let mut segs: Vec<Option<remus_math::curves::Circle3D>> = Vec::new();
+    let mut segs: Vec<Option<EdgeCircle>> = Vec::new();
     let join_tol = 1e-6;
     let mut used = vec![false; polylines.len()];
     let mut verts: Vec<Point3> =
@@ -1395,7 +1426,7 @@ fn wire_polygon_arcs(
             .iter()
             .enumerate()
             .map(|(i, &a)| {
-                let circle = segs[i].as_ref()?;
+                let (circle, level) = segs[i].as_ref()?;
                 let b = verts[(i + 1) % verts.len()];
                 let radius = circle.radius();
                 let half = (b - a).length() / 2.0;
@@ -1405,6 +1436,7 @@ fn wire_polygon_arcs(
                     axis: circle.normal(),
                     radius,
                     sagitta,
+                    level: *level,
                 })
             })
             .collect()
@@ -1687,7 +1719,9 @@ fn collect_face_geoms(topo: &Topology, solid: SolidId) -> Result<Vec<FaceGeom>, 
                     let (u, v) = cone.project_point(*p);
                     pv_min = pv_min.min(v);
                     pv_max = pv_max.max(v);
-                    u_samples.push(u);
+                    if !is_cone_apex(face.surface(), *p) {
+                        u_samples.push(u);
+                    }
                 }
                 if pv_min.is_finite() && pv_max > pv_min {
                     // As in the cylinder path above: no closed circle edge
@@ -1857,7 +1891,13 @@ fn collect_face_geoms(topo: &Topology, solid: SolidId) -> Result<Vec<FaceGeom>, 
             }
         }
 
-        let (verts, outer_arcs) = wire_polygon_arcs(topo, face.outer_wire())?;
+        let plane_normal =
+            if let remus_topology::face::FaceSurface::Plane { normal, .. } = face.surface() {
+                Some(*normal)
+            } else {
+                None
+            };
+        let (verts, outer_arcs) = wire_polygon_arcs(topo, face.outer_wire(), plane_normal)?;
         if verts.len() < 3 {
             continue;
         }
@@ -1901,18 +1941,12 @@ fn collect_face_geoms(topo: &Topology, solid: SolidId) -> Result<Vec<FaceGeom>, 
 
         let mut holes = Vec::with_capacity(face.inner_wires().len());
         for &iw in face.inner_wires() {
-            let hole = wire_polygon_arcs(topo, iw)?;
+            let hole = wire_polygon_arcs(topo, iw, plane_normal)?;
             if hole.0.len() >= 3 {
                 holes.push(hole);
             }
         }
 
-        let plane_normal =
-            if let remus_topology::face::FaceSurface::Plane { normal, .. } = face.surface() {
-                Some(*normal)
-            } else {
-                None
-            };
         let raw_normal = plane_normal.unwrap_or_else(|| newell_normal(&verts));
         let normal = if face.is_reversed() {
             -raw_normal
@@ -1927,15 +1961,7 @@ fn collect_face_geoms(topo: &Topology, solid: SolidId) -> Result<Vec<FaceGeom>, 
             if plane_normal.is_none() {
                 return Vec::new();
             }
-            arcs.into_iter()
-                .map(|arc| {
-                    arc.filter(|arc| {
-                        arc.axis.cross(normal).length() <= 1e-9
-                            && (dot_normal_point(normal, arc.center) - d).abs()
-                                <= 1e-9 * arc.radius.max(1.0)
-                    })
-                })
-                .collect()
+            arcs_in_plane(arcs, normal, d)
         };
         let outer = (verts, coplanar(outer_arcs));
         let holes = holes
@@ -2905,6 +2931,14 @@ pub fn u_in_gap(u: f64, gap: (f64, f64)) -> bool {
     }
 }
 
+/// Whether `p` lies on the apex of a cone, to the linear tolerance. The apex
+/// has no longitude: the one its projection answers is arbitrary, and must not
+/// count among the angles a face's boundary covers.
+pub fn is_cone_apex(surface: &remus_topology::face::FaceSurface, p: Point3) -> bool {
+    matches!(surface, remus_topology::face::FaceSurface::Cone(cone)
+        if (p - cone.apex()).length() <= Tolerance::default().linear)
+}
+
 /// Largest angular gap between sorted circumferential samples — the arc the
 /// partial-cylinder face does NOT cover. `None` for too-few samples or a gap
 /// too small to be a genuine partial arc.
@@ -3150,6 +3184,61 @@ mod tests {
         ));
         let shell = topo.add_shell(Shell::new(vec![face]).unwrap());
         topo.add_solid(Solid::new(shell, vec![]))
+    }
+
+    /// An arc that bends by a hundred thousandth of its length tells its own
+    /// plane to a billionth of a turn at best. It corrects the chords of the
+    /// flat face it bounds all the same, as it is read in the face's plane.
+    #[test]
+    fn a_shallow_spline_arc_corrects_the_face_it_bounds() {
+        let poles = [
+            Point3::new(
+                4.600_195_691_958_739_5,
+                0.242_475_044_828_509_32,
+                -1.426_153_674_757_420_8,
+            ),
+            Point3::new(
+                0.264_711_450_757_353_5,
+                -0.449_795_092_618_123_84,
+                0.211_905_249_210_282_92,
+            ),
+            Point3::new(
+                -4.070_933_844_602_567,
+                -1.142_648_932_670_757_4,
+                1.849_290_975_434_830_1,
+            ),
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let weights = vec![1.0, 0.999_999_995_333_085_7, 1.0];
+        let curve =
+            remus_math::nurbs::curve::NurbsCurve::new(2, knots, poles.to_vec(), weights).unwrap();
+        let normal = Vec3::new(
+            0.335_183_216_877_445_07,
+            -0.750_052_624_807_675_6,
+            0.570_151_971_971_336_9,
+        );
+        let inward = normal.cross(poles[2] - poles[0]).normalize().unwrap() * 3.0;
+        // Turned about its chord the plane still holds it, turned across not.
+        let across = poles[2] - poles[0];
+        for (tilt, held) in [(inward * 0.0, 4), (inward * 1e-6, 4), (across * 1e-6, 0)] {
+            let normal = (normal + tilt).normalize().unwrap();
+            let mut topo = Topology::new();
+            let [a, b, c, d] = [poles[0], poles[2], poles[2] + inward, poles[0] + inward]
+                .map(|p| topo.add_vertex(Vertex::new(p, 1e-7)));
+            let mut arc = Edge::new(a, b, EdgeCurve::NurbsCurve(curve.clone()));
+            arc.set_trim(Some((0.0, 1.0)));
+            let sides = [
+                arc,
+                Edge::new(b, c, EdgeCurve::Line),
+                Edge::new(c, d, EdgeCurve::Line),
+                Edge::new(d, a, EdgeCurve::Line),
+            ]
+            .map(|edge| OrientedEdge::new(topo.add_edge(edge), true));
+            let wire = topo.add_wire(Wire::new(sides.to_vec(), true).unwrap());
+            let (verts, arcs) = wire_polygon_arcs(&topo, wire, Some(normal)).unwrap();
+            let arcs = arcs_in_plane(arcs, normal, dot_normal_point(normal, verts[0]));
+            assert_eq!(arcs.iter().flatten().count(), held, "tilted by {tilt:?}");
+        }
     }
 
     #[test]
