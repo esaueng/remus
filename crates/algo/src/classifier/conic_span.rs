@@ -39,14 +39,17 @@ pub(super) fn circle_of_span(curve: &NurbsCurve) -> Option<Circle3D> {
     // Both ends are tangent to the circle, so its centre lies across the middle
     // of the chord from where the tangents meet. Taken square to the chord, as
     // the way there from the tangents' corner turns with the least rounding.
-    let half = (p2 - p0) * 0.5;
-    let foot = p0 + half;
-    let rise = (p1 - foot) - half * ((p1 - foot).dot(half) / half.dot(half));
-    let centre = foot - rise * (half.dot(half) / rise.dot(rise));
-    let (a, b, c) = (p0 - centre, p1 - centre, p2 - centre);
+    // All of it is read from the first pole: a point between two poles rounds
+    // by the arc's place, and would tip the plane of a small arc far out.
+    let (corner, end) = (p1 - p0, p2 - p0);
+    let half = end * 0.5;
+    let rise = (corner - half) - half * ((corner - half).dot(half) / half.dot(half));
+    let from_start = half - rise * (half.dot(half) / rise.dot(rise));
+    let (a, b, c) = (-from_start, corner - from_start, end - from_start);
     let square = a.dot(a).midpoint(c.dot(c));
     let radius = square.sqrt();
-    let normal = rise.cross(half).normalize().ok()?;
+    let normal = corner.cross(end).normalize().ok()?;
+    let centre = p0 + from_start;
     // The tolerance, less how far the curve may stand off the circle's plane,
     // and less what the numbers read here round by: an arc that hardly bends
     // has a circle too large to tell. The middle pole counts by its weight, as
@@ -251,6 +254,64 @@ mod tests {
         ];
         let curve = NurbsCurve::new(2, knots(), poles, vec![1.0, 0.001_015, 1.0]).unwrap();
         assert!(circle_of_span(&curve).is_none());
+    }
+
+    /// A small arc far out keeps the plane its poles lie in: the ray
+    /// classifier corrects by no circle tipped from its face by over 1e-9.
+    #[test]
+    fn a_small_arc_far_out_keeps_the_plane_of_its_poles() {
+        let knots = || vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let out = Vec3::new(1.0, 1.0, 1.0).normalize().unwrap();
+        let tip = |curve: &NurbsCurve| {
+            let circle = circle_of_span(curve).unwrap();
+            circle.normal().cross(out).length()
+        };
+        let poles = vec![
+            Point3::new(10_000.0, 10_000.0, 10_000.0),
+            Point3::new(
+                10_000.001_501_575_754,
+                10_000.001_226_908_353,
+                9_999.997_271_515_893,
+            ),
+            Point3::new(
+                10_000.002_728_484_107,
+                10_000.002_728_484_107,
+                9_999.994_543_031_786,
+            ),
+        ];
+        let weights = vec![1.0, 0.998_315_303_901_526_3, 1.0];
+        assert!(tip(&NurbsCurve::new(2, knots(), poles, weights).unwrap()) < 1e-9);
+
+        // Poles exactly in the plane `x + y + z = 3 place`, on a grid the
+        // numbers there hold.
+        let across = Vec3::new(1.0, -1.0, 0.0).normalize().unwrap();
+        let up = out.cross(across);
+        for place in [0.0, 1e4, -3e5] {
+            let grid = if place == 0.0 {
+                2.0_f64.powi(-44)
+            } else {
+                2.0_f64.powi(-34)
+            };
+            for chord in [0.007, 0.3, 40.0] {
+                for half in [0.03_f64, 0.2, 0.9, 1.4] {
+                    for k in 0..12 {
+                        let (sin, cos) = (0.5 * f64::from(k)).sin_cos();
+                        let along = (across * cos + up * sin) * chord;
+                        let rise = (up * cos - across * sin) * (0.5 * chord * half.tan());
+                        let at = |v: Vec3| {
+                            let (x, y) =
+                                ((v.x() / grid).round() * grid, (v.y() / grid).round() * grid);
+                            Point3::new(place + x, place + y, place - (x + y))
+                        };
+                        let poles = vec![at(along * -0.5), at(rise), at(along * 0.5)];
+                        let curve =
+                            NurbsCurve::new(2, knots(), poles, vec![1.0, half.cos(), 1.0]).unwrap();
+                        let tip = tip(&curve);
+                        assert!(tip < 1e-12, "{place} {chord} {half} {k}: {tip:e}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
