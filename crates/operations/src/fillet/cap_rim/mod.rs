@@ -46,7 +46,11 @@ pub fn cap_rims(
     let linear = tolerance.linear;
     (radius > 10.0 * linear).then_some(())?;
     // A round runs the whole of its edge's chain, as every engine's does.
-    let edges = &remus_blend::g1_chain::expand_g1_chain(topo, solid, edges, tolerance).ok()?;
+    let run = remus_blend::g1_chain::expand_g1_chain(topo, solid, edges, tolerance).ok()?;
+    // The chain leaves out an edge that is not on the body's outer shell; one
+    // the caller named is not rounded then, whatever becomes of the others.
+    (!edges.is_empty() && edges.iter().all(|edge| run.contains(edge))).then_some(())?;
+    let edges = &run;
     let mut left: DetHashSet<EdgeId> = edges.iter().copied().collect();
     let mut body = solid;
     let mut origins: Option<BlendFaceOrigins> = None;

@@ -905,20 +905,24 @@ fn a_round_far_from_the_origin_is_right_or_refused() {
 /// `case` built, changed by `edit`, and rounded: the result right against the
 /// plan, or refused with nothing changed. Whether it was built.
 fn attempt(case: &Case, edit: impl Fn(&mut Topology, SolidId) -> SolidId) -> bool {
+    attempt_at(case, 1.0, edit)
+}
+
+fn attempt_at(case: &Case, scale: f64, edit: impl Fn(&mut Topology, SolidId) -> SolidId) -> bool {
     let mut topo = Topology::new();
-    let base = built(&mut topo, case, 1.0);
+    let base = built(&mut topo, case, scale);
     let base = edit(&mut topo, base);
     let report = validate_solid(&topo, base).unwrap();
     assert!(report.is_valid(), "{}: {:?}", case.name, report.issues);
-    let edges = picks(&topo, base, case, 1.0, &Mat4::identity());
+    let edges = picks(&topo, base, case, scale, &Mat4::identity());
     let before = mass_properties(&topo, base).unwrap().mass;
     let state = live_state(&topo);
-    let result = cap_rim_attempt(&mut topo, base, &edges, case.radius);
+    let result = cap_rim_attempt(&mut topo, base, &edges, case.radius * scale);
     let Ok(result) = result else {
         assert_eq!(live_state(&topo), state, "{}: changed", case.name);
         return false;
     };
-    let how = (1.0, &Mat4::identity(), 1e-9);
+    let how = (scale, &Mat4::identity(), 1e-9);
     assert_right(&topo, &result, case, how, before, &case.name);
     true
 }
@@ -1134,6 +1138,191 @@ fn a_pin_or_a_roof_in_the_ball_s_way_stops_a_foot_round() {
             assert_eq!(built, hair > 0.0, "roof {hair}");
         }
         assert!(!built || hair > 0.0, "roof {hair}");
+    }
+}
+
+/// A pocket whose floor is a wide triangle with a bowed base, only the base
+/// rounded.
+fn tent(radius: f64) -> Case {
+    let lean = 2.0 * (0.2_f64 / 3.0).atan();
+    Case {
+        name: format!("tent, radius {radius}"),
+        kind: Kind::Floor,
+        loops: vec![plan(
+            &[(-3.0, 0.0, lean), (3.0, 0.0, 0.0), (0.0, 2.0, 0.0)],
+            &[0],
+        )],
+        radius,
+    }
+}
+
+/// The radius of the ball that touches the bowed base and both sides at once:
+/// `0.2` under the axis' foot, on `2x + 3y = 6`.
+const SNUG: f64 = 6.6 / (3.0 + 3.605_551_275_463_989);
+
+/// A pin on the pocket's floor, in the middle, `near` from the base's lowest
+/// point to its own nearest.
+fn pin_in_tent(near: f64, scale: f64) -> impl Fn(&mut Topology, SolidId) -> SolidId {
+    move |topo, solid| {
+        let pin = make_cylinder(topo, 0.1 * scale, 3.0 * scale).unwrap();
+        let to = Mat4::translation(0.0, (near - 0.1) * scale, (FLOOR - 1.0) * scale);
+        transform_solid(topo, pin, &to).unwrap();
+        boolean(topo, BooleanOp::Fuse, solid, pin).unwrap()
+    }
+}
+
+/// A ball too large to come between the walls either side of a named edge
+/// never touches that edge, so there is no round along it, pin or no pin. One
+/// that does come between them is stopped by a pin only where it reaches it.
+#[test]
+fn a_ball_the_next_walls_keep_off_the_edge_rounds_nothing() {
+    for scale in [1e-2, 1.0, 1e2] {
+        for radius in [1.3, 1.1, 1.01, SNUG + 1e-6, SNUG - 1e-6, 0.99, 0.9, 0.6] {
+            let case = tent(radius);
+            let built = attempt_at(&case, scale, |_, solid| solid);
+            assert!(!built || radius < SNUG, "{} at {scale}", case.name);
+            assert!(built || radius > 0.995, "{} at {scale}", case.name);
+        }
+        // The reviewed part: the ball would stand 0.35 from the pin.
+        assert!(!attempt_at(&tent(1.3), scale, pin_in_tent(1.65, scale)));
+        for (radius, hair) in [
+            (0.75, 1e-2),
+            (0.75, -1e-2),
+            (0.6, 1e-2),
+            (0.6, -1e-2),
+            (0.6, 0.3),
+        ] {
+            let case = tent(radius);
+            let pin = pin_in_tent(2.0 * radius + hair, scale);
+            let built = attempt_at(&case, scale, pin);
+            assert_eq!(built, hair > 0.0, "{}, pin {hair} at {scale}", case.name);
+        }
+    }
+    // Through the public function too.
+    let case = tent(1.3);
+    let mut topo = Topology::new();
+    let base = built(&mut topo, &case, 1.0);
+    let base = pin_in_tent(1.65, 1.0)(&mut topo, base);
+    let edges = picks(&topo, base, &case, 1.0, &Mat4::identity());
+    let state = live_state(&topo);
+    assert!(fillet_cascade_mitered(&mut topo, base, &edges, 1.3).is_err());
+    assert_eq!(live_state(&topo), state);
+}
+
+/// One wall that bends back over the edge from both its ends: the ball fits
+/// under it or it does not, though what it fills is clear either way.
+#[test]
+fn a_wall_that_bends_back_over_the_edge_must_leave_room_for_the_ball() {
+    for hair in HAIR {
+        // A slice off a circle of five, `2 + hair` high.
+        let high = 2.0 + hair;
+        let half = (25.0 - (5.0 - high).powi(2)).sqrt();
+        let case = Case {
+            name: format!("slice {hair}"),
+            kind: Kind::Floor,
+            loops: vec![plan(
+                &[(-half, 0.0, 0.0), (half, 0.0, half.atan2(5.0 - high))],
+                &[0],
+            )],
+            radius: 1.0,
+        };
+        let built = attempt(&case, |_, solid| solid);
+        if hair.abs() > 1e-3 {
+            assert_eq!(built, hair > 0.0, "slice {hair}");
+        }
+        assert!(!built || hair > 0.0, "slice {hair}");
+    }
+}
+
+/// Where the edge ends at a wall that turns away from it, and then curls on
+/// round into the open: right while the wall stays behind the ball, and
+/// refused once it has come round in front of it.
+#[test]
+fn a_wall_that_curls_round_in_front_of_the_ball_stops_it() {
+    for (sweep, clear) in [(1.2, true), (2.6, true), (5.2, false)] {
+        let end = PI + sweep;
+        let end = (1.5 + 1.5 * f64::cos(end), 1.5 * f64::sin(end));
+        let mut run = plan(
+            &[
+                (-6.0, 0.0, 0.0),
+                (0.0, 0.0, 0.5 * sweep),
+                (end.0, end.1, 0.0),
+                (8.0, 8.0, 0.0),
+                (-6.0, 8.0, 0.0),
+            ],
+            &[0],
+        );
+        // By its chord an arc over half a turn is read as the rest of it.
+        run.segs[1] = Seg::Arc {
+            c: (1.5, 0.0),
+            r: 1.5,
+            start: PI,
+            sweep,
+        };
+        let case = Case {
+            name: format!("curl of {sweep}"),
+            kind: Kind::Floor,
+            loops: vec![run],
+            radius: 1.0,
+        };
+        assert_eq!(attempt(&case, |_, solid| solid), clear, "{}", case.name);
+    }
+}
+
+/// A next wall too short for the ball to come to rest against lets it roll on
+/// towards the corner, where a pin may stand in its way.
+#[test]
+fn a_ball_that_rolls_on_past_a_short_wall_is_not_taken_to_have_stopped() {
+    // The wall leaves the edge at thirty degrees and ends 2.05 on, past where
+    // it cuts the round. The ball would touch its carrier 3.73 along, but
+    // rolls on almost a radius further, to the wall's end.
+    let (x, y) = (3.0 - 2.05 * 0.75_f64.sqrt(), 1.025);
+    let case = Case {
+        name: "short next wall".into(),
+        kind: Kind::Floor,
+        loops: vec![plan(
+            &[
+                (-6.0, 0.0, 0.0),
+                (3.0, 0.0, 0.0),
+                (x, y, 0.0),
+                (9.0, 3.0, 0.0),
+                (9.0, 9.0, 0.0),
+                (-6.0, 9.0, 0.0),
+            ],
+            &[0],
+        )],
+        radius: 1.0,
+    };
+    let pin = |topo: &mut Topology, solid| {
+        let pin = make_cylinder(topo, 0.1, 3.0).unwrap();
+        transform_solid(topo, pin, &Mat4::translation(0.6, 1.9, FLOOR - 1.0)).unwrap();
+        boolean(topo, BooleanOp::Fuse, solid, pin).unwrap()
+    };
+    assert!(!attempt(&case, pin));
+}
+
+/// An edge of another body named beside one of this body's is not dropped and
+/// reported as rounded with it: nothing is built.
+#[test]
+fn an_edge_of_another_body_is_not_left_out() {
+    let case = tent(0.8);
+    for scale in [1e-2, 1.0, 1e2] {
+        let mut topo = Topology::new();
+        let base = built(&mut topo, &case, scale);
+        let other = make_box(&mut topo, 4.0 * scale, 4.0 * scale, 4.0 * scale).unwrap();
+        let away = Mat4::translation(20.0 * scale, 0.0, 0.0);
+        transform_solid(&mut topo, other, &away).unwrap();
+        let own = picks(&topo, base, &case, scale, &Mat4::identity())[0];
+        let foreign = solid_edges(&topo, other).unwrap()[0];
+        let radius = 0.8 * scale;
+        let state = live_state(&topo);
+        for edges in [[own, foreign], [foreign, own]] {
+            assert!(cap_rim_attempt(&mut topo, base, &edges, radius).is_err());
+            assert!(fillet_cascade_mitered(&mut topo, base, &edges, radius).is_err());
+            assert_eq!(live_state(&topo), state, "changed at {scale}");
+        }
+        let result = cap_rim_attempt(&mut topo, base, &[own, own], radius).unwrap();
+        assert_eq!(result.succeeded, [own]);
     }
 }
 

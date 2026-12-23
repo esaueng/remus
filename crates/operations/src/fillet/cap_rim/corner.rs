@@ -46,7 +46,7 @@ impl Trace {
     }
 
     /// The gradient of the edge's equation at `p`, `1 + κw` long.
-    fn gradient(self, p: Vec2) -> Vec2 {
+    pub(super) fn gradient(self, p: Vec2) -> Vec2 {
         self.inward + p * self.curvature
     }
 

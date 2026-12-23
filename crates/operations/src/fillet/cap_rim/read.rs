@@ -435,6 +435,65 @@ impl Cap {
         Some(())
     }
 
+    /// How far the wall of `side` reaches along its edge, as a span of the
+    /// edge's own parameter, all of its height taken together. `None` for a
+    /// curved wall that runs all the way round, or whose boundary is not
+    /// rulings and level arcs.
+    pub(super) fn reach(&self, topo: &Topology, side: &Side) -> Option<(f64, f64)> {
+        let mut span = (0.0_f64, side.shape.length());
+        match side.shape {
+            Shape::Straight { along, .. } => {
+                let hull = crate::push_pull::hull_sweep::FaceHull::read(topo, side.wall)?;
+                for point in hull.points {
+                    let at = along.dot(self.plan(point) - side.start);
+                    span = (span.0.min(at), span.1.max(at));
+                }
+            }
+            Shape::Round { sweep, .. } => {
+                // Followed round the wall's outer boundary from the edge. The
+                // others are holes in it.
+                let wire = topo.face(side.wall).ok()?.outer_wire();
+                let uses = topo.wire(wire).ok()?.edges();
+                let first = uses.iter().position(|used| used.edge() == side.edge)?;
+                let mut turned = 0.0;
+                let mut run = (0.0_f64, 0.0_f64);
+                let mut own = 0.0;
+                for used in uses[first..].iter().chain(&uses[..first]) {
+                    let edge = topo.edge(used.edge()).ok()?;
+                    let turns = match edge.curve() {
+                        EdgeCurve::Line => 0.0,
+                        EdgeCurve::Circle(circle)
+                            if circle.normal().cross(self.rise).length() <= self.square =>
+                        {
+                            let (t0, t1) = edge.strict_domain().ok()?;
+                            let about = -circle.normal().dot(self.rise).signum();
+                            let about = if self.convex { about } else { -about };
+                            let ahead = if used.is_forward() { 1.0 } else { -1.0 };
+                            (t1 - t0) * about * ahead * sweep.signum()
+                        }
+                        EdgeCurve::Circle(_)
+                        | EdgeCurve::Ellipse(_)
+                        | EdgeCurve::NurbsCurve(_)
+                        | EdgeCurve::Hyperbola(_)
+                        | EdgeCurve::Parabola(_) => return None,
+                    };
+                    if used.edge() == side.edge {
+                        own += turns;
+                    }
+                    turned += turns;
+                    run = (run.0.min(turned), run.1.max(turned));
+                }
+                // An edge the wire uses twice, or a wire that winds.
+                ((own.abs() - side.shape.length()).abs() <= 1e-9 && turned.abs() <= 1e-6)
+                    .then_some(())?;
+                let start = if own < 0.0 { side.shape.length() } else { 0.0 };
+                span = (span.0.min(start + run.0), span.1.max(start + run.1));
+            }
+            Shape::Other => return None,
+        }
+        Some(span)
+    }
+
     /// The faces the round along a side lies against.
     pub(super) fn carries(&self, index: usize) -> [FaceId; 4] {
         let side = &self.sides[index];
