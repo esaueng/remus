@@ -101,12 +101,12 @@ fn converted_holed_plate_matches_the_native_plate() {
         for (&face, &exact) in faces.iter().zip(&native) {
             let area = face_area(&topo, face, deflection).unwrap();
             let inner_wires = topo.face(face).unwrap().inner_wires().len();
-            // An inscribed mesh: a hole polygon loses at most its perimeter
-            // times the sag from the hole, so the face reads high; a curved
-            // wall reads low by about 4d/(3r) of its area.
+            // A holed face is read on its own boundary, whatever the
+            // deflection. A curved wall is read off its inscribed mesh, low by
+            // about 4d/(3r) of its area.
             let (low, high) = if inner_wires == 1 {
                 holed += 1;
-                (0.0, 2.0 * PI * RADIUS * deflection)
+                (1e-12 * exact, 1e-12 * exact)
             } else if (exact - bore_exact).abs() < 1e-9 {
                 (2.0 * deflection / RADIUS * exact, 0.0)
             } else {
