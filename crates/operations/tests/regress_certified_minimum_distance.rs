@@ -1355,6 +1355,90 @@ fn rational_ring(topo: &mut Topology, ring: SolidId, patch: bool, seams: bool, o
     }
 }
 
+/// A ring whose seams meet on its inner rim, on x: `rim` round the axis and
+/// a stored circle round the tube, or exact rational circles for both.
+fn ring_seamed_inside(
+    topo: &mut Topology,
+    big: f64,
+    small: f64,
+    rim: Option<NurbsCurve>,
+) -> SolidId {
+    let solid = ring(topo, big, small).solid;
+    let (x, y, z) = (
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    );
+    let circle = |centre: Point3, radius: f64, x: Vec3, y: Vec3| {
+        Circle3D::with_axes(centre, x.cross(y), radius, x, y).unwrap()
+    };
+    let exact = |circle: Circle3D| SweptCurve::Circle(circle).to_nurbs(0.0, TAU).unwrap();
+    let tube = circle(p(big, 0.0, 0.0), small, x * -1.0, z * -1.0);
+    let curves = rim.map_or_else(
+        || {
+            let rim = exact(circle(p(0.0, 0.0, 0.0), big - small, x, y));
+            [rim, exact(tube.clone())].map(EdgeCurve::NurbsCurve)
+        },
+        |rim| [EdgeCurve::NurbsCurve(rim), EdgeCurve::Circle(tube.clone())],
+    );
+    let face = topo.face(solid_faces(topo, solid).unwrap()[0]).unwrap();
+    let uses = topo.wire(face.outer_wire()).unwrap().edges().to_vec();
+    for (oe, curve) in uses.iter().zip(curves) {
+        let vertex = topo.edge(oe.edge()).unwrap().start();
+        let inner = p(big - small, 0.0, 0.0);
+        topo.vertex_mut(vertex).unwrap().set_point(inner);
+        let domain = if let EdgeCurve::NurbsCurve(c) = &curve {
+            c.domain()
+        } else {
+            (0.0, TAU)
+        };
+        let edge = topo.edge_mut(oe.edge()).unwrap();
+        edge.set_curve(curve);
+        edge.set_trim(Some(domain));
+    }
+    solid
+}
+
+/// Near the inner rim of a ring whose hole is small next to it, the bound of
+/// a seam's standoff must not lose the hole to the rounding of the ring.
+#[test]
+fn a_ring_with_a_tiny_hole_reads_its_inner_seam() {
+    // The seam as a square with its corners on the rim, 2.2e-6 off between.
+    let (big, gap) = (1024.0, 2.0_f64.powi(-17));
+    let corners = [(1, 0), (0, 1), (-1, 0), (0, -1), (1, 0)];
+    let corners = corners.map(|(x, y)| p(gap * f64::from(x), gap * f64::from(y), 0.0));
+    let knots = vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0];
+    let square = NurbsCurve::new(1, knots, corners.to_vec(), vec![1.0; 5]).unwrap();
+    let mut topo = Topology::new();
+    let ring = ring_seamed_inside(&mut topo, big, big - gap, Some(square));
+    let outside = p(2.0 * big + 1.0, 0.0, 0.0);
+    for query in [p(0.5 * gap, 0.5 * gap, 0.0), outside] {
+        if let Ok(hits) = points_to_material_distance(&topo, &[query], ring) {
+            panic!("answered {} by a square seam", hits[0].distance);
+        }
+    }
+    let ring = ring_seamed_inside(&mut topo, big, big - gap, None);
+    let hits = points_to_material_distance(&topo, &[outside], ring).unwrap();
+    assert!((hits[0].distance - (1.0 + gap)).abs() <= 2.6e-8, "{hits:?}");
+    // Exact seams, from holes of a tenth of the ring to a billionth.
+    for big in [1.0, 100.0] {
+        for power in 1..=9 {
+            let small = big - big * 0.1_f64.powi(power);
+            let mut topo = Topology::new();
+            let ring = ring_seamed_inside(&mut topo, big, small, None);
+            let query = p(big + small + 0.5, 0.0, 0.0);
+            let what = format!("({big}, {small})");
+            let hits = points_to_material_distance(&topo, &[query], ring);
+            let hits = hits.unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!((hits[0].distance - 0.5).abs() <= 2.6e-8, "{what}: {hits:?}");
+            let ball = ball(&mut topo, 0.125).at(&mut topo, query.x(), 0.0, 0.0);
+            let hit = material_distance(&topo, ring, ball.solid);
+            let hit = hit.unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!((hit.distance - 0.375).abs() <= 2.6e-8, "{what}: {hit:?}");
+        }
+    }
+}
+
 #[test]
 fn a_rim_that_leaves_its_wall_for_a_sliver_is_refused() {
     // The lower rim of the rod as a spline that at one point steps out by

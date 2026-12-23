@@ -9,6 +9,11 @@
 //! that the largest is about one, which keeps those products in range however
 //! small or large the stored weights are, and a quotient that is no number, or
 //! whose divisor has lost its digits, bounds nothing: it counts as infinite.
+//!
+//! Where terms cancel, the coefficients carry a bound of their rounding
+//! ([`Poly`]), and a standoff counts it: rounding can refuse a curve, never
+//! hide that it is off. Rounding of the control points themselves only moves
+//! the curve; it is charged by the size of the numbers.
 
 use super::shape::{Curve, Surface, ZERO, least, level, most, unit, vector};
 use remus_math::nurbs::NurbsCurve;
@@ -242,6 +247,61 @@ fn product(a: &[f64], b: &[f64]) -> Vec<f64> {
     times(a, b, 0.0, |x, y, share| x * y * share)
 }
 
+/// A polynomial in Bernstein form, and the most that rounding has moved each
+/// of its coefficients.
+struct Poly {
+    at: Vec<f64>,
+    lost: Vec<f64>,
+}
+
+impl Poly {
+    fn new(at: &[f64]) -> Self {
+        Self {
+            at: at.to_vec(),
+            lost: vec![0.0; at.len()],
+        }
+    }
+
+    fn times(&self, other: &Self) -> Self {
+        let at = product(&self.at, &other.at);
+        // Each term is rounded a few times, and once more by every term it
+        // is summed with.
+        #[allow(clippy::cast_precision_loss)]
+        let grain = f64::EPSILON * (4 + at.len()) as f64;
+        let pairs = |p: &Self| -> Vec<(f64, f64)> {
+            p.at.iter()
+                .map(|x| x.abs())
+                .zip(p.lost.iter().copied())
+                .collect()
+        };
+        let lost = times(
+            &pairs(self),
+            &pairs(other),
+            0.0,
+            |(x, e): (f64, f64), (y, f): (f64, f64), share| {
+                (x * f + y * e + e * f + grain * x * y) * share
+            },
+        );
+        Self { at, lost }
+    }
+
+    /// Add `scale` times another of the same degree. The scale may be off by
+    /// a few roundings.
+    fn plus(mut self, other: &Self, scale: f64) -> Self {
+        for (i, (x, e)) in self.at.iter_mut().zip(&mut self.lost).enumerate() {
+            let y = other.at[i] * scale;
+            *e += other.lost[i] * scale.abs() + f64::EPSILON * (x.abs() + 4.0 * y.abs());
+            *x += y;
+        }
+        self
+    }
+
+    /// The most each coefficient can be, either way.
+    fn most(&self) -> impl Iterator<Item = f64> + '_ {
+        self.at.iter().zip(&self.lost).map(|(x, e)| x.abs() + e)
+    }
+}
+
 /// A quotient of coefficients that bounds something: infinite where the
 /// divisor is not a positive number with all its digits.
 fn quotient(over: f64, under: f64) -> f64 {
@@ -252,9 +312,17 @@ fn quotient(over: f64, under: f64) -> f64 {
     }
 }
 
-/// The most a ratio of two polynomials can be, the lower one positive.
-fn ratio(over: &[f64], under: &[f64]) -> f64 {
-    most(over.iter().zip(under).map(|(a, &b)| quotient(a.abs(), b)))
+/// The most a ratio of two polynomials can be, by the sizes of the upper
+/// one's coefficients, the lower one positive.
+fn ratio(over: impl Iterator<Item = f64>, under: &[f64]) -> f64 {
+    most(over.zip(under).map(|(a, &b)| quotient(a, b)))
+}
+
+/// What rounding may have moved the points of an arc of this degree by after
+/// so many cuts, its numbers of this size.
+#[allow(clippy::cast_precision_loss)]
+fn rounding(size: f64, degree: usize, cuts: usize) -> f64 {
+    f64::EPSILON * size * (16 + degree * (4 + cuts)) as f64
 }
 
 /// A bound of how far an arc stands off a surface, infinite where there is
@@ -269,27 +337,25 @@ fn bound(surface: &Surface, arc: &Arc) -> f64 {
         arc.net.iter().map(|&(p, w)| (p - o * w).dot(d)).collect()
     };
     // The square of one coordinate, or the sum of several.
-    let squares = |parts: &[(&[f64], f64)]| -> Vec<f64> {
-        let mut sum = vec![0.0; 2 * w.len() - 1];
-        for (part, scale) in parts {
-            for (s, x) in sum.iter_mut().zip(product(part, part)) {
-                *s += x * scale;
-            }
-        }
-        sum
+    let squares = |parts: &[(&[f64], f64)]| -> Poly {
+        let zero = Poly::new(&vec![0.0; 2 * w.len() - 1]);
+        parts.iter().fold(zero, |sum, &(part, scale)| {
+            let part = Poly::new(part);
+            sum.plus(&part.times(&part), scale)
+        })
     };
     let square = product(&w, &w);
     match surface {
-        Surface::Plane { o, n, .. } => ratio(&along(*o, *n), &w),
+        Surface::Plane { o, n, .. } => ratio(along(*o, *n).iter().map(|x| x.abs()), &w),
         Surface::Cylinder { frame, r } => {
             let (x, y) = (along(frame.o, frame.x), along(frame.o, frame.y));
             let off = squares(&[(&x, 1.0), (&y, 1.0), (&w, -r * r)]);
-            ratio(&off, &square) / r
+            ratio(off.most(), &square) / r
         }
         Surface::Sphere { frame, r } => {
             let [x, y, z] = [frame.x, frame.y, frame.z].map(|d| along(frame.o, d));
             let off = squares(&[(&x, 1.0), (&y, 1.0), (&z, 1.0), (&w, -r * r)]);
-            ratio(&off, &square) / r
+            ratio(off.most(), &square) / r
         }
         Surface::Cone { frame, sin, cos } => {
             let [x, y, z] = [frame.x, frame.y, frame.z].map(|d| along(frame.o, d));
@@ -302,24 +368,33 @@ fn bound(surface: &Surface, arc: &Arc) -> f64 {
             }
             let s = sin * sin;
             let off = squares(&[(&x, s), (&y, s), (&z, -cos * cos)]);
-            (ratio(&off, &square) / least).min(apex)
+            (ratio(off.most(), &square) / least).min(apex)
         }
         Surface::Torus { frame, big, small } => {
             let [x, y, z] = [frame.x, frame.y, frame.z].map(|d| along(frame.o, d));
             // With `d` the distance to the centre circle and `e` to the
             // point of it across the axis, `(d² − r²)(e² − r²)` is
-            // `(|p|² + R² − r²)² − 4R²ρ²`, or `m² + 4R²(z² − r²)` with
-            // `m = |p|² − R² − r²`: that has no fourth power of a large
-            // `R` to cancel.
-            let level = -(big * big + small * small);
-            let m = squares(&[(&x, 1.0), (&y, 1.0), (&z, 1.0), (&w, level)]);
+            // `(|p|² + c)² − 4R²ρ²`, `c = (R − r)(R + r)`: near the inner
+            // rim of a ring whose hole is small its terms are as small as
+            // `ρ`. It is also `m² + 4R²(z² − r²)`, `m = |p|² − R² − r²`,
+            // whose terms are as small as `r` on a thin ring. One of the two
+            // loses little to rounding anywhere on any ring.
+            let square = Poly::new(&w).times(&Poly::new(&w));
+            let c = (big - small) * (big + small);
+            let far = 4.0 * big * big;
+            let a = squares(&[(&x, 1.0), (&y, 1.0), (&z, 1.0), (&w, c)]);
+            let wide = squares(&[(&x, 1.0), (&y, 1.0)]);
+            let wide = a.times(&a).plus(&wide.times(&square), -far);
+            let level = big * big + small * small;
+            let m = squares(&[(&x, 1.0), (&y, 1.0), (&z, 1.0), (&w, -level)]);
             let tall = squares(&[(&z, 1.0), (&w, -small * small)]);
-            let off: Vec<f64> = product(&m, &m)
-                .iter()
-                .zip(product(&tall, &square))
-                .map(|(a, b)| a + 4.0 * big * big * b)
-                .collect();
-            let fourth = product(&square, &square);
+            let thin = m.times(&m).plus(&tall.times(&square), far);
+            // Both are the same polynomial.
+            let off = wide.most().zip(thin.most()).map(|(a, b)| {
+                // A value that is no number bounds nothing.
+                if a <= b { a } else { b }
+            });
+            let fourth = square.times(&square).at;
             let flat: Vec<_> = x
                 .iter()
                 .zip(&y)
@@ -332,16 +407,19 @@ fn bound(surface: &Surface, arc: &Arc) -> f64 {
             let length = f64::hypot(middle.0, middle.1);
             let rho = if length > 0.0 {
                 let along = |(x, y): &(f64, f64)| (x * middle.0 + y * middle.1) / length;
-                least(flat.iter().map(along)).max(0.0)
+                // Never more than it is, however it is rounded.
+                let grain = 8.0 * f64::EPSILON * most(flat.iter().map(|(x, y)| x.hypot(*y)));
+                (least(flat.iter().map(along)) - grain).max(0.0)
             } else {
                 0.0
             };
             let above = least(z.iter().zip(&w).map(|(z, w)| z / w));
             let below = least(z.iter().zip(&w).map(|(z, w)| -z / w));
             let height = above.max(below).max(0.0);
-            let least = (rho + big - small) * (rho + big + small) + height * height;
+            // `e² − r²`, without a difference but that of the radii.
+            let least = rho * (rho + 2.0 * big) + height * height + c;
             if least > 0.0 && least.is_finite() {
-                ratio(&off, &fourth) / least / small
+                ratio(off, &fourth) / least / small
             } else {
                 f64::INFINITY
             }
@@ -380,23 +458,29 @@ fn round(surface: &Surface, curve: &Curve) -> Option<f64> {
 /// How far any point of a curve stands off a surface: a proven bound, and
 /// infinite where there is none below `limit`.
 pub(super) fn surface(surface: &Surface, curve: &Curve, lo: f64, hi: f64, limit: f64) -> f64 {
-    let rounding = 16.0 * f64::EPSILON * (surface.size() + curve.size());
+    let size = surface.size() + curve.size();
     if let Some(off) = round(surface, curve) {
-        return off + rounding;
+        return off + rounding(size, 2, 0);
     }
-    let Some(mut stack) = arcs(curve, lo, hi) else {
+    let Some(arcs) = arcs(curve, lo, hi) else {
         return f64::INFINITY;
     };
-    let (mut worst, mut count) = (0.0_f64, 0);
-    while let Some(arc) = stack.pop() {
+    let size = size + most(arcs.iter().flat_map(Arc::points).map(Vec3::length));
+    let degree = degree_of(&arcs);
+    // Halving does not settle what rounding took.
+    let fine = FINE.max(4.0 * rounding(size, degree, 0));
+    let mut stack: Vec<_> = arcs.into_iter().map(|arc| (arc, 0)).collect();
+    let (mut worst, mut count, mut deepest) = (0.0_f64, 0, 0);
+    while let Some((arc, cuts)) = stack.pop() {
         count += 1;
+        deepest = deepest.max(cuts);
         let off = standoff(surface, &arc);
         // Halving settles a bound that is loose, not a curve that is off.
         let point = |f: f64| {
             let p = arc.at(f);
             Arc::new(&[p], &[1.0], 0.0, 0.0).map_or(f64::INFINITY, |p| standoff(surface, &p))
         };
-        if off <= FINE || off <= worst {
+        if off <= fine || off <= worst {
             worst = worst.max(off);
             continue;
         }
@@ -412,9 +496,14 @@ pub(super) fn surface(surface: &Surface, curve: &Curve, lo: f64, hi: f64, limit:
             worst = worst.max(off);
             continue;
         }
-        stack.extend(arc.cut(0.5));
+        stack.extend(arc.cut(0.5).map(|half| (half, cuts + 1)));
     }
-    worst + rounding
+    worst + rounding(size, degree, deepest)
+}
+
+/// The highest degree among some arcs.
+fn degree_of(arcs: &[Arc]) -> usize {
+    arcs.iter().map(|a| a.net.len() - 1).max().unwrap_or(0)
 }
 
 /// A side of a spline patch, cut into its spans.
@@ -462,7 +551,8 @@ impl Side {
     /// The farthest any point of a stretch of the side is from `p`.
     pub(super) fn reach(&self, from: f64, to: f64, p: Vec3) -> f64 {
         let arcs = self.between(from, to);
-        most(arcs.iter().flat_map(Arc::points).map(|q| (q - p).length()))
+        let off = most(arcs.iter().flat_map(Arc::points).map(|q| (q - p).length()));
+        off + rounding(self.curve.size() + p.length(), degree_of(&arcs), 2)
     }
 
     /// The most two sides over the same knots differ at one parameter.
@@ -471,7 +561,8 @@ impl Side {
             return f64::INFINITY;
         }
         let pairs = self.spans.iter().zip(&other.spans);
-        most(pairs.map(|(a, b)| difference(a, b)))
+        let size = self.curve.size() + other.curve.size();
+        most(pairs.map(|(a, b)| difference(a, b))) + rounding(size, 2 * degree_of(&self.spans), 0)
     }
 
     /// A bound of how far a curve and the stretch of the side between two
@@ -485,7 +576,7 @@ impl Side {
         nearest: &dyn Fn(Vec3, f64, f64) -> (f64, f64),
         limit: f64,
     ) -> f64 {
-        let rounding = 16.0 * f64::EPSILON * (curve.size() + self.curve.size());
+        let mut cuts = 0;
         let ends = most(
             [(lo, from), (hi, to)].map(|(t, s)| (curve.jet(t).p - self.curve.jet(s).p).length()),
         );
@@ -506,14 +597,23 @@ impl Side {
                 }))
             }
             Curve::Ellipse { .. } => self
-                .sweeps(curve, (lo, hi), (from, to), limit)
-                .unwrap_or_else(|| self.matches(curve, (lo, hi), (from, to), nearest, limit)),
+                .sweeps(curve, (lo, hi), (from, to), limit, &mut cuts)
+                .unwrap_or_else(|| {
+                    self.matches(curve, (lo, hi), (from, to), nearest, limit, &mut cuts)
+                }),
             Curve::Parabola { .. } | Curve::Hyperbola { .. } | Curve::Nurbs(_) => {
-                self.matches(curve, (lo, hi), (from, to), nearest, limit)
+                self.matches(curve, (lo, hi), (from, to), nearest, limit, &mut cuts)
             }
         };
         if off <= limit {
-            off.max(ends) + rounding
+            // An arc of another curve is quadratic at most.
+            let own = if let Curve::Nurbs(c) = curve {
+                c.degree()
+            } else {
+                2
+            };
+            let size = curve.size() + self.curve.size();
+            off.max(ends) + rounding(size, own + degree_of(&self.spans), cuts)
         } else {
             f64::INFINITY
         }
@@ -527,6 +627,7 @@ impl Side {
         (lo, hi): (f64, f64),
         (from, to): (f64, f64),
         limit: f64,
+        deepest: &mut usize,
     ) -> Option<f64> {
         let Curve::Ellipse { frame, a, b } = curve else {
             return None;
@@ -541,10 +642,11 @@ impl Side {
         let over = limit / a.max(b);
         let mut angle = lo;
         let mut worst = 0.0_f64;
-        let mut stack = self.between(from, to);
-        stack.reverse();
+        let run = self.between(from, to).into_iter().rev();
+        let mut stack: Vec<_> = run.map(|arc| (arc, 0)).collect();
         let mut count = 0;
-        while let Some(arc) = stack.pop() {
+        while let Some((arc, cuts)) = stack.pop() {
+            *deepest = cuts.max(*deepest);
             count += 1;
             if count > 256 {
                 return None;
@@ -563,7 +665,7 @@ impl Side {
                 })
                 .collect();
             let Some(turns) = turns else {
-                stack.extend(arc.cut(0.5).into_iter().rev());
+                stack.extend(arc.cut(0.5).into_iter().rev().map(|half| (half, cuts + 1)));
                 continue;
             };
             if turns
@@ -579,16 +681,13 @@ impl Side {
                     .map(|&(p, w)| (p - frame.o * w).dot(d) / scale)
                     .collect()
             };
-            let (x, y) = (coordinate(frame.x, a), coordinate(frame.y, b));
-            let square = product(&w, &w);
-            let off: Vec<f64> = product(&x, &x)
-                .iter()
-                .zip(product(&y, &y))
-                .zip(&square)
-                .map(|((x, y), w)| x + y - w)
-                .collect();
-            let level = ratio(&coordinate(frame.z, 1.0), &w);
-            worst = worst.max((ratio(&off, &square) * a.max(b)).hypot(level));
+            let [x, y, square] = [coordinate(frame.x, a), coordinate(frame.y, b), w.clone()]
+                .map(|c| Poly::new(&c))
+                .map(|c| c.times(&c));
+            let off = x.plus(&y, 1.0).plus(&square, -1.0);
+            let level = coordinate(frame.z, 1.0);
+            let level = ratio(level.iter().map(|z| z.abs()), &w);
+            worst = worst.max((ratio(off.most(), &square.at) * a.max(b)).hypot(level));
             if worst > limit {
                 return None;
             }
@@ -605,6 +704,7 @@ impl Side {
         (from, to): (f64, f64),
         nearest: &dyn Fn(Vec3, f64, f64) -> (f64, f64),
         limit: f64,
+        deepest: &mut usize,
     ) -> f64 {
         let Some(arcs) = arcs(curve, lo, hi) else {
             return f64::INFINITY;
@@ -631,11 +731,12 @@ impl Side {
                     None => return f64::INFINITY,
                 }
             };
-            stack.push((arc, at, next));
+            stack.push((arc, at, next, 0));
             at = next;
         }
         let (mut worst, mut count) = (0.0_f64, 0);
-        while let Some((arc, a, b)) = stack.pop() {
+        while let Some((arc, a, b, cuts)) = stack.pop() {
+            *deepest = cuts.max(*deepest);
             count += 1;
             if count > ARCS {
                 return f64::INFINITY;
@@ -660,8 +761,8 @@ impl Side {
                 let f = (joint - a) / (b - a);
                 if f > 0.0 && f < 1.0 {
                     let [first, second] = arc.cut(f);
-                    stack.push((second, joint, b));
-                    stack.push((first, a, joint));
+                    stack.push((second, joint, b, cuts + 1));
+                    stack.push((first, a, joint, cuts + 1));
                     continue;
                 }
             }
@@ -682,8 +783,8 @@ impl Side {
                 continue;
             }
             let [first, second] = arc.cut(0.5);
-            stack.push((second, s, b));
-            stack.push((first, a, s));
+            stack.push((second, s, b, cuts + 1));
+            stack.push((first, a, s, cuts + 1));
         }
         worst
     }
@@ -702,3 +803,6 @@ fn difference(a: &Arc, b: &Arc) -> f64 {
             .map(|(d, &w)| quotient(d.length(), w)),
     )
 }
+
+#[cfg(test)]
+mod tests;
