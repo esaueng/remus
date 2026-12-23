@@ -15,6 +15,7 @@ use remus_math::compact_sort::CompactSort;
 use std::collections::VecDeque;
 
 use remus_math::det_hash::{DetHashMap, DetHashSet, DetState};
+use remus_math::surfaces::ConicalSurface;
 use remus_math::vec::{Point2, Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::{EdgeCurve, EdgeDomainError, EdgeId};
@@ -2404,7 +2405,10 @@ fn perform_areas(topo: &Topology, shells: &[Vec<FaceId>]) -> (Vec<Vec<FaceId>>, 
         // returns the blank uncut. A shell that is not closed, one that is
         // inconsistently oriented, or one the covered reading does not
         // decide keeps the rules below.
-        let centred = if (shells.len() > 1 || fan.has_holed_plane)
+        // A lone shell is read the same way when its fan is negative. Half a
+        // cone's three corners lie in one plane, so its fan reads rounding of
+        // either sign.
+        let centred = if (shells.len() > 1 || fan.has_holed_plane || signed_vol < 0.0)
             && fan.is_unreliable(topo, shell)
             && shell_is_closed(topo, shell)
             && shell_orientation_is_consistent(topo, shell)
@@ -6513,6 +6517,63 @@ fn arc_matches_line(
     Ok(error(a, b).min(error(b, a)) + radius * (hi - lo).powi(2) / 8. <= MERGE_TOL)
 }
 
+/// How far a segment leaves a cone, on the nappe of its farther end.
+///
+/// The signed distance of a point `h` along the axis and `r` from it is
+/// `r sin a - h cos a`. Along the segment `h` is linear and `r` convex, so the
+/// distance is greatest at an end, and least there or at its one stationary
+/// point.
+fn segment_leaves_cone(cone: &ConicalSurface, a: Point3, b: Point3) -> f64 {
+    let (sin, cos) = cone.half_angle().sin_cos();
+    let [p, q] = [a, b].map(|end| end - cone.apex());
+    let farther = if p.dot(p) >= q.dot(q) { p } else { q };
+    let axis = cone.axis() * farther.dot(cone.axis()).signum();
+    let radial = |w: Vec3| w - axis * w.dot(axis);
+    let (start, step) = (radial(p), radial(q) - radial(p));
+    let (low, rise) = (p.dot(axis), (q - p).dot(axis));
+    let off = |t: f64| {
+        (start + step * t)
+            .length()
+            .mul_add(sin, -(rise.mul_add(t, low) * cos))
+    };
+    let ends = [off(0.0), off(1.0)];
+    let mut leaves = ends[0].abs().max(ends[1].abs());
+    // `(square t + half) / r = slope`, where `r` has the stationary speed.
+    let (square, half) = (step.dot(step), start.dot(step));
+    let slope = rise * cos / sin;
+    let room = square - slope * slope;
+    if room > 0.0 {
+        let clear = start.cross(step);
+        let at = (slope * (clear.dot(clear) / room).sqrt() - half) / square;
+        leaves = leaves.max(off(at.clamp(0.0, 1.0)).abs());
+    }
+    leaves
+}
+
+/// A bound on how far a whole conic `center + u cos t + v sin t` leaves a
+/// cone, infinite for one that reaches the apex's height.
+///
+/// With `r` and `h` as in [`segment_leaves_cone`], `r^2 sin^2 a - h^2 cos^2 a`
+/// is a trigonometric polynomial of degree two, bounded by its harmonics. It
+/// is the distance times `r sin a + h cos a`, which is no less than the least
+/// `h cos a`.
+fn conic_leaves_cone(cone: &ConicalSurface, center: Point3, u: Vec3, v: Vec3) -> f64 {
+    let (sin, cos) = cone.half_angle().sin_cos();
+    let middle = center - cone.apex();
+    let axis = cone.axis() * middle.dot(cone.axis()).signum();
+    let least = middle.dot(axis) - u.dot(axis).hypot(v.dot(axis));
+    if least <= 0.0 {
+        return f64::INFINITY;
+    }
+    // The form `w . w sin^2 a - (w . axis)^2`, as `sin^2 a + cos^2 a = 1`.
+    let form = |w: Vec3, z: Vec3| w.dot(z) * sin * sin - w.dot(axis) * z.dot(axis);
+    let (uu, vv) = (form(u, u), form(v, v));
+    let mean = form(middle, middle) + 0.5 * (uu + vv);
+    let first = 2.0 * form(middle, u).hypot(form(middle, v));
+    let second = (0.5 * (uu - vv)).hypot(form(u, v));
+    (mean.abs() + first + second) / (least * cos)
+}
+
 /// A shared chord and an arc may have the same endpoints and no common
 /// wire (the intervening lens was lost). Before substituting one for the
 /// other, certify the replacement over its whole length on both faces.
@@ -6540,10 +6601,8 @@ fn fits_carrier(
             (mean - amplitude).sqrt() >= c.radius() - budget
                 && (mean + amplitude).sqrt() <= c.radius() + budget
         }
-        FaceSurface::Cone(_)
-        | FaceSurface::Sphere(_)
-        | FaceSurface::Torus(_)
-        | FaceSurface::Nurbs(_) => true,
+        FaceSurface::Cone(c) => conic_leaves_cone(c, center, u, v) <= tol,
+        FaceSurface::Sphere(_) | FaceSurface::Torus(_) | FaceSurface::Nurbs(_) => true,
     };
     Ok(match edge.curve() {
         EdgeCurve::Line => {
@@ -6567,10 +6626,8 @@ fn fits_carrier(
                     p.length().max(q.length()) <= c.radius() + tol
                         && (p + delta * t).length() >= c.radius() - tol
                 }
-                FaceSurface::Cone(_)
-                | FaceSurface::Sphere(_)
-                | FaceSurface::Torus(_)
-                | FaceSurface::Nurbs(_) => true,
+                FaceSurface::Cone(c) => segment_leaves_cone(c, a, b) <= tol,
+                FaceSurface::Sphere(_) | FaceSurface::Torus(_) | FaceSurface::Nurbs(_) => true,
             }
         }
         EdgeCurve::Circle(c) => conic(c.center(), c.u_axis() * c.radius(), c.v_axis() * c.radius()),
@@ -10825,6 +10882,86 @@ mod tests {
             for surface in [&wall, &cap] {
                 assert_eq!(fits_carrier(&topo, &arc, surface).unwrap(), fits);
             }
+        }
+    }
+
+    /// Lines and conics against a cone, held to 2,000 points along each: a
+    /// segment's reading is the farthest of them, a conic's no less. Rulings
+    /// and the cone's own circles and ellipses fit, chords between their
+    /// points do not, on either nappe.
+    #[test]
+    fn edges_are_held_to_a_cone_over_their_whole_length() {
+        let axis = Vec3::new(0.3, -0.4, 0.866).normalize().unwrap();
+        let apex = Point3::new(5.0, -3.0, 2.0);
+        for half_angle in [0.1_f64, 0.7, 1.4] {
+            let cone = ConicalSurface::new(apex, axis, half_angle).unwrap();
+            let (x, y, z) = (cone.x_axis(), cone.y_axis(), cone.axis());
+            let (sin, cos) = half_angle.sin_cos();
+            let from = |p: Point3| {
+                let w = p - apex;
+                let height = w.dot(z);
+                (w - z * height).length() * sin - height.abs() * cos
+            };
+            let farthest = |at: &dyn Fn(f64) -> Point3| {
+                (0..=2000)
+                    .map(|i| from(at(f64::from(i) / 2000.0)).abs())
+                    .fold(0.0, f64::max)
+            };
+            for nappe in [1.0, -1.0] {
+                let on = |u: f64, v: f64| cone.evaluate(u, nappe * v);
+                for (a, b, fits) in [
+                    (apex, on(0.4, 3.0), true),
+                    (on(0.4, 2.0), on(0.4, 7.0), true),
+                    (on(0.4, 3.0), on(0.402, 3.0), false),
+                    (on(0.4, 3.0), on(2.4, 5.0), false),
+                    (on(0.4, 3.0), on(0.4 + PI, 3.0), false),
+                    (on(0.4, 3.0) + z * 1e-3, on(0.4, 4.0), false),
+                ] {
+                    let leaves = segment_leaves_cone(&cone, a, b);
+                    let sampled = farthest(&|t| a + (b - a) * t);
+                    assert_eq!(leaves < 1e-12, fits, "{half_angle}: {leaves:e}");
+                    assert!(leaves >= sampled - 1e-12, "{leaves:e} < {sampled:e}");
+                    assert!(
+                        leaves <= sampled * 1.001 + 1e-12,
+                        "{leaves:e} > {sampled:e}"
+                    );
+                }
+                // A circle square to the axis, then one lifted off, one too
+                // wide and one leaning.
+                let middle = apex + z * (nappe * 3.0 * sin);
+                let radius = 3.0 * cos;
+                for (center, u, v, fits) in [
+                    (middle, x * radius, y * radius, true),
+                    (middle + z * 1e-3, x * radius, y * radius, false),
+                    (middle, x * (1.001 * radius), y * (1.001 * radius), false),
+                    (middle, x * radius, (y + z * 0.01) * radius, false),
+                ] {
+                    let leaves = conic_leaves_cone(&cone, center, u, v);
+                    let sampled = farthest(&|t| {
+                        let (sin, cos) = (TAU * t).sin_cos();
+                        center + u * cos + v * sin
+                    });
+                    assert_eq!(leaves < 1e-12, fits, "{half_angle}: {leaves:e}");
+                    assert!(leaves >= sampled - 1e-12, "{leaves:e} < {sampled:e}");
+                }
+                // The plane `height = low + lean * across` cuts the ellipse
+                // whose ends across lie where the plane meets the rulings.
+                let (low, lean) = (4.0, 0.3 * half_angle.tan());
+                let slope = half_angle.tan();
+                let [far, near] = [low / (slope - lean), -low / (slope + lean)];
+                let (mid, half) = (0.5 * (far + near), 0.5 * (far - near));
+                let level = low + lean * mid;
+                let wide = ((level / slope).powi(2) - mid * mid).sqrt();
+                let center = apex + x * mid + z * (nappe * level);
+                let along = (x + z * (nappe * lean)) * half;
+                let leaves = conic_leaves_cone(&cone, center, along, y * wide);
+                assert!(leaves < 1e-11, "{half_angle}: {leaves:e}");
+                let leaves = conic_leaves_cone(&cone, center, along, y * (wide * 1.001));
+                assert!(leaves > 1e-4 * wide * sin, "{half_angle}: {leaves:e}");
+            }
+            // One that crosses the apex's level has no bound.
+            let level = conic_leaves_cone(&cone, apex, x, y);
+            assert!(level.is_infinite());
         }
     }
 

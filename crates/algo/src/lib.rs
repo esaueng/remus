@@ -31,6 +31,7 @@ pub mod gfa;
 mod memo;
 pub mod pcurve_memo;
 pub mod perf;
+pub(crate) mod pointed_sector;
 pub mod ray_geom_memo;
 pub(crate) mod ruling_trim;
 pub mod wire_area_memo;
