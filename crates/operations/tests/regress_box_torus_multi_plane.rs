@@ -16,6 +16,7 @@
 use std::f64::consts::{PI, TAU};
 
 use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
+use remus_check::properties::accumulator::GProps;
 use remus_math::compact_sort::CompactSort;
 use remus_math::context::{FallbackPolicy, OperationContext};
 use remus_math::mat::Mat4;
@@ -427,10 +428,10 @@ struct Tally {
     worst: f64,
 }
 
-/// Regression limit on the relative mass error. The B-rep is analytic but
-/// the quadrature uses chordal trims. This is a measured accuracy check,
-/// not a bound on the chord error of arbitrary torus sections.
-const VOLUME_TOL: f64 = 2e-5;
+/// Regression limit on the relative mass error. The torus faces are read on
+/// their own boundary, so what remains is how well the booleans' sections
+/// follow the carriers, an absolute length that shows at the smallest scale.
+const VOLUME_TOL: f64 = 1e-7;
 
 #[allow(clippy::too_many_lines)]
 /// Run intersect, both cuts and fuse on `case`, each result held to the
@@ -1018,4 +1019,138 @@ fn winding_rims_do_not_restore_a_swallowed_block() {
     assert!(is_watertight(
         &tessellate_solid(&topo, cut.solid, 0.01).unwrap()
     ));
+}
+
+/// A body's mass, centre and inertia from its closed form: `along` its frame's
+/// axes about its centre.
+fn closed_form(mass: f64, center: V, frame: Frame, along: V) -> GProps {
+    // `∫ (P − centre)_a (P − centre)_b` from the second moments along the axes.
+    let half = 0.5 * (along[0] + along[1] + along[2]);
+    let axes = [frame.x, frame.y, frame.z];
+    let product = |a: usize, b: usize| -> f64 {
+        (0..3)
+            .map(|i| (half - along[i]) * axes[i][a] * axes[i][b])
+            .sum()
+    };
+    let [xx, yy, zz] = [0, 1, 2].map(|a| product(a, a));
+    GProps {
+        mass,
+        center: Point3::new(center[0], center[1], center[2]),
+        inertia: [
+            yy + zz,
+            xx + zz,
+            xx + yy,
+            product(0, 1),
+            product(0, 2),
+            product(1, 2),
+        ],
+    }
+}
+
+/// How far two bodies' masses, centres and inertias are apart, each against
+/// what the mass gives over `reach`.
+fn apart(a: &GProps, b: &GProps, reach: f64) -> f64 {
+    let turn = (0..6).map(|i| (a.inertia[i] - b.inertia[i]).abs() / (b.mass * reach * reach));
+    turn.fold((a.mass - b.mass).abs() / b.mass, f64::max)
+        .max((a.center - b.center).length() / reach)
+}
+
+/// Sections of a ring by the planes of a box are fitted splines on the tube.
+/// Read by chords in the ring's chart they left the parts up to `1e-5` of the
+/// ring short. On their own boundary the parts add up to the ring, the box
+/// and both, in every moment, and to what the slices of the tube give. The
+/// slab's rims run once round the tube each and were right before (a control).
+#[test]
+fn every_moment_of_the_parts_adds_up() {
+    let mut worst = 0.0_f64;
+    for case in split_rings() {
+        let (t, b) = (case.torus, case.boxf);
+        let (major, minor, size) = (case.major, case.minor, case.size);
+        let whole = torus_volume(major, minor);
+        let (r2, s2) = (major * major, minor * minor);
+        let across = whole * (0.5 * r2 + 0.625 * s2);
+        let ring = closed_form(
+            whole,
+            t.origin,
+            t,
+            [across, across, whole * (r2 + 0.75 * s2)],
+        );
+        let block = size.iter().product::<f64>();
+        let middle = [0, 1, 2]
+            .map(|i| b.origin[i] + 0.5 * (size[0] * b.x[i] + size[1] * b.y[i] + size[2] * b.z[i]));
+        let [x, y, z] = size.map(|s| s * s);
+        let turn = [y + z, x + z, x + y].map(|s| block * s / 12.0);
+        let block = closed_form(block, middle, b, turn);
+        let common = torus_in_box(t, major, minor, b, size);
+
+        let ctx = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+        let measure = |op, ring_first| {
+            let mut topo = Topology::new();
+            let x = make_box(&mut topo, size[0], size[1], size[2]).unwrap();
+            transform_solid(&mut topo, x, &b.matrix()).unwrap();
+            let y = make_torus(&mut topo, major, minor, 32).unwrap();
+            transform_solid(&mut topo, y, &t.matrix()).unwrap();
+            let (x, y) = if ring_first { (y, x) } else { (x, y) };
+            let out = boolean_with_context(&mut topo, op, x, y, &ctx)
+                .unwrap_or_else(|error| panic!("{} {op:?} {ring_first}: {error}", case.name));
+            mass_properties(&topo, out.solid)
+                .unwrap_or_else(|error| panic!("{} {op:?} {ring_first}: {error}", case.name))
+        };
+        let shared = measure(BooleanOp::Intersect, false);
+        let sum = |a: &GProps, b: &GProps| {
+            let mut sum = a.clone();
+            sum.add(b);
+            sum
+        };
+        let reach = major + minor + size.iter().fold(0.0, |a: f64, s| a.max(*s));
+        let both = sum(&ring, &block);
+        let mut check = |what: &str, off: f64| {
+            eprintln!("{} {what}: {off:.1e}", case.name);
+            worst = worst.max(off);
+        };
+        check("shared", (shared.mass - common).abs() / whole);
+        let less = measure(BooleanOp::Cut, true);
+        check("ring", apart(&sum(&less, &shared), &ring, reach));
+        let less = measure(BooleanOp::Cut, false);
+        check("box", apart(&sum(&less, &shared), &block, reach));
+        let fused = measure(BooleanOp::Fuse, false);
+        check("both", apart(&sum(&fused, &shared), &both, reach));
+    }
+    assert!(worst < 1e-9, "{worst:e}");
+}
+
+/// A ring split by an edge, a corner and two parallel planes of a box, and by
+/// an edge and a corner that stand inside the tube.
+fn split_rings() -> Vec<Case> {
+    let ring = |name: &str, lean: (V, f64), corner: V, size: V| {
+        let [x, y, z] = rotation(lean.0, lean.1);
+        Case {
+            name: name.into(),
+            torus: Frame {
+                origin: [0.0; 3],
+                x: [1.0, 0.0, 0.0],
+                y: [0.0, 1.0, 0.0],
+                z: [0.0, 0.0, 1.0],
+            },
+            major: 4.9925,
+            minor: 1.1989,
+            boxf: Frame {
+                origin: [0, 1, 2].map(|i| corner[0] * x[i] + corner[1] * y[i] + corner[2] * z[i]),
+                x,
+                y,
+                z,
+            },
+            size,
+        }
+    };
+    let (some, more) = (([1.0, 2.0, 0.5], 0.4), ([-1.0, 1.0, 2.0], 0.9));
+    let cube = [12.0; 3];
+    vec![
+        ring("edge", some, [0.4, 0.3, -6.0], cube),
+        ring("corner", some, [0.4, 0.3, 0.2], cube),
+        ring("slab", some, [-1.3, -8.0, -8.0], [1.9, 16.0, 16.0]),
+        ring("edge in the tube", more, [4.0, -6.0, 0.3], cube),
+        ring("corner in the tube", more, [3.2, 2.9, 0.1], cube),
+        chain_case(),
+    ]
 }
