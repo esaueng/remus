@@ -354,9 +354,10 @@ fn maximum_affine_nurbs_unsafe_chart_roundoff_is_unresolved_and_read_only() {
             .unwrap()
             .coedges()
             .to_vec();
+        let mut along = 0;
         for coedge in uses {
             let pcurve = topo.coedge_pcurve(coedge).unwrap().unwrap();
-            let Curve2D::Line(line) = pcurve.curve() else {
+            let Curve2D::Line(line) = pcurve.curve().clone() else {
                 unreachable!("fixture uses Line2D pcurves")
             };
             let shifted = PCurve::new(
@@ -372,17 +373,26 @@ fn maximum_affine_nurbs_unsafe_chart_roundoff_is_unresolved_and_read_only() {
             );
             topo.set_coedge_pcurve(coedge, shifted).unwrap();
             let usage = topo.coedge(coedge).unwrap();
-            assert!(matches!(
-                remus_topology::validation::check_same_parameter_strict(
-                    &topo,
-                    usage.edge(),
-                    face,
-                    usage.is_forward(),
-                    0,
-                ),
-                Err(remus_topology::validation::CurveUseValidationError::SameParameterProofUnavailable { .. })
-            ));
+            let proof = remus_topology::validation::check_same_parameter_strict(
+                &topo,
+                usage.edge(),
+                face,
+                usage.is_forward(),
+                0,
+            );
+            // Along `u` every step is rounded to its place by the offset. A
+            // use that stands still at a knot's own value loses nothing.
+            if line.direction().x().abs() > 0.0 {
+                along += 1;
+                assert!(matches!(
+                    proof,
+                    Err(remus_topology::validation::CurveUseValidationError::SameParameterProofUnavailable { .. })
+                ));
+            } else {
+                proof.unwrap();
+            }
         }
+        assert_eq!(along, 2);
     }
     let before = remus_io::arena_io::serialize_solid(&topo, body).unwrap();
     let tick = topo.mutation_ticks();

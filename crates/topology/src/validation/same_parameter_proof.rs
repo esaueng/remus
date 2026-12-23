@@ -1,7 +1,8 @@
-//! Narrow, fail-closed `SameParameter` certificates.
+//! Fail-closed `SameParameter` certificates.
 //!
 //! These routines authorize only curve/surface families whose complete
-//! definitions give a global residual bound.  Point evaluations below are
+//! definitions give a global residual bound; [`enclosure`] takes every pair
+//! they leave open.  Point evaluations below are
 //! witnesses inside an analytic or derivative-control-net bound; they are
 //! never treated as a sampling proof by themselves.
 
@@ -913,6 +914,9 @@ mod nurbs_boundary {
     }
 }
 pub(super) use nurbs_boundary::{nurbs_isocurve, plane_nurbs};
+
+pub(super) mod enclosure;
+mod interval;
 
 const STRICT_TOLERANCE: f64 = Tolerance::new().linear;
 const MAX_SPHERE_INTERVALS: usize = 65_536;

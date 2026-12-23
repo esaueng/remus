@@ -276,7 +276,9 @@ Quick reference — find the right file for any task:
 | Shape explorer (iterate children) | `explorer.rs` |
 | PCurve registry | `pcurve.rs` |
 | Topology validation | `validation.rs` |
-| Narrow whole-interval SameParameter certificates | `validation/same_parameter_proof.rs` |
+| Closed-form whole-interval SameParameter certificates | `validation/same_parameter_proof.rs` |
+| SameParameter certificate for any curve/surface pair, by enclosure | `validation/same_parameter_proof/enclosure.rs` |
+| Outward-rounded intervals and Taylor expansions over them | `validation/same_parameter_proof/interval.rs` |
 | Test utilities (`test-utils` feature) | `test_utils.rs` |
 | Coedge — one directed use of an edge by a face boundary | `coedge.rs` |
 | Circular boundary walks and equator certificates for spherical trims | `sphere_trim.rs` |

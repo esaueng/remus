@@ -576,7 +576,7 @@ does not itself promote or demote anything.
   writer bytes.
 - Known gaps: attribute round trips
   (`docs/design/deferred-e3b-step-names-and-colors.md`), AP242 schema output,
-  general SameParameter proofs beyond the certified curve/surface matrix, and
+  reparameterization of pcurves that trace their edge at another speed, and
   validation properties for independent non-solid geometry (currently a typed
   writer refusal).
 
@@ -770,9 +770,9 @@ claim, and they are the first implementation targets of the program:
    measured no-consumer and one-release deletion gate is met.
 2. **Stored trim domains are landed.** The 132-site production reader ratchet
    is at zero and every measured result writer preserves explicit non-Line
-   ranges. Strict SameParameter/SameRange validation is exhaustive only for
-   its certified curve/surface combinations; unsupported combinations refuse
-   with stable capability diagnostics rather than reconstructing authority.
+   ranges. Strict SameParameter/SameRange validation covers every
+   curve/surface combination; a use its arithmetic cannot decide refuses with
+   stable capability diagnostics rather than reconstructing authority.
 3. **Evolution is construction-derived where declared, not yet per-use.**
    Boolean vertex/edge/face events, a lineage journal, and persistent
    references exist. Coedge-use evolution and complete records for every
