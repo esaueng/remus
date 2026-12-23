@@ -36,6 +36,8 @@ use crate::boolean::{FaceSpec, assemble_solid_mixed_with_history};
 use crate::dot_normal_point;
 use crate::evolution::EvolutionMap;
 
+mod closing;
+
 /// Operation name carried by [`OperationsError::Unsupported`] refusals.
 const OP: &str = "draft";
 
@@ -108,6 +110,13 @@ impl Plane {
 /// contributing their new planes: the neighbours are re-trimmed against the
 /// taper rather than left behind, and the shell closes.
 ///
+/// Walls that lean together can meet before they reach the face they carry. On
+/// a convex body of planar faces that face is then gone, and the walls end at
+/// the ridge or apex where they meet, or on a wall that is not drafted: the
+/// result is what the tapered planes enclose. A draft that would make one of
+/// the drafted faces themselves vanish is refused, and so is any vanishing
+/// face on another body.
+///
 /// Faces the draft does not move are carried through verbatim, keeping their
 /// surface, their curved edges and all of their inner wires. A face the draft
 /// does move keeps its inner wires too — and if the draft would move an inner
@@ -148,7 +157,8 @@ impl Plane {
 /// that must be rebuilt carries a curved
 /// edge that is not a blend's, a relocated corner would leave its own face's
 /// plane or travel implausibly far, the taper slides two corners of a
-/// rebuilt wire past each other (the face would fold over its neighbours),
+/// rebuilt wire past each other (the face would fold over its neighbours)
+/// on a body that is not convex and planar,
 /// or the drafted shell fails validation. Through a blend group it is also
 /// returned when the group does not remove to its sharp edges, or does not
 /// re-fillet on the drafted body; the refusal names the step, and names the
@@ -201,7 +211,8 @@ pub fn draft_inward(
 /// exactly one input face — drafted faces are rebuilt on their tilted plane,
 /// re-trimmed neighbours keep their surface with a substituted boundary, and
 /// untouched faces are copied — so the map records each as `modified`,
-/// straight from the construction, never from geometric matching.
+/// straight from the construction, never from geometric matching. An input
+/// face the walls close over is recorded as `deleted`.
 ///
 /// Through a blend group the retained faces are still construction-derived,
 /// composed over the removal, the sharp draft and the re-fillet. A removed
@@ -243,7 +254,7 @@ pub fn draft_with_evolution(
         tan_angle: angle_radians.tan(),
     };
 
-    match draft_sharp(topo, solid, draft_faces, taper) {
+    match draft_corners(topo, solid, draft_faces, taper, true) {
         Ok(sharp) => Ok((sharp.solid, sharp.evolution)),
         // A curved face in the way may be a blend the draft can go through;
         // anything else is the sharp construction's own refusal.
@@ -299,12 +310,24 @@ pub(crate) fn draft_sharp(
     draft_faces: &[FaceId],
     taper: Taper,
 ) -> Result<SharpDraft, SharpRefusal> {
+    draft_corners(topo, solid, draft_faces, taper, false)
+}
+
+/// [`draft_sharp`], or, where that refuses and faces `may_vanish`, the convex
+/// body the tapered planes enclose ([`closing`]).
+fn draft_corners(
+    topo: &mut Topology,
+    solid: SolidId,
+    draft_faces: &[FaceId],
+    taper: Taper,
+    may_vanish: bool,
+) -> Result<SharpDraft, SharpRefusal> {
     let mut curved = Vec::new();
     // The construction assembles the drafted body, with any cavity it
     // carries, before its last checks (validation, enclosed volume). A
     // refusal there is rolled back with everything it built.
     remus_topology::transaction::run_transacted(topo, |topo| {
-        draft_sharp_inner(topo, solid, draft_faces, taper, &mut curved)
+        draft_sharp_inner(topo, solid, draft_faces, taper, may_vanish, &mut curved)
     })
     .map_err(|error| SharpRefusal { error, curved })
 }
@@ -315,6 +338,7 @@ fn draft_sharp_inner(
     solid: SolidId,
     draft_faces: &[FaceId],
     taper: Taper,
+    may_vanish: bool,
     curved: &mut Vec<FaceId>,
 ) -> Result<SharpDraft, OperationsError> {
     let tol = Tolerance::new();
@@ -344,7 +368,8 @@ fn draft_sharp_inner(
         drafted[pos] = true;
     }
 
-    let mut planes = face_planes(topo, &all_faces)?;
+    let before = face_planes(topo, &all_faces)?;
+    let mut planes = before.clone();
     // Each drafted face with its plane before and after the taper.
     let mut tilts: Vec<(FaceId, Plane, Plane)> = Vec::new();
 
@@ -386,48 +411,35 @@ fn draft_sharp_inner(
 
     require_cavities_clear(topo, &cavity_shells, &tilts, eps)?;
 
-    let mut moved: BTreeMap<usize, Point3> = BTreeMap::new();
-    let mut resolved: BTreeSet<usize> = BTreeSet::new();
-    for (pos, &fid) in all_faces.iter().enumerate() {
-        if !drafted[pos] {
-            continue;
+    let relocated = relocate_corners(
+        topo, &all_faces, &drafted, &planes, &faces_at, max_travel, eps, curved,
+    )
+    .and_then(|moved| {
+        let specs = build_specs(
+            topo, solid, &all_faces, &drafted, &planes, &moved, eps, tol, curved,
+        )?;
+        Ok((moved, specs.into_iter().enumerate().collect::<Vec<_>>()))
+    });
+    let (moved, specs) = match relocated {
+        Ok(built) => built,
+        Err(refusal) if may_vanish && curved.is_empty() => {
+            let closed = closing::specs(topo, &all_faces, &drafted, [&before, &planes], eps)?;
+            (BTreeMap::new(), closed.ok_or(refusal)?)
         }
-        for vid in wire_vertices(topo, topo.face(fid)?.outer_wire())? {
-            if !resolved.insert(vid.index()) {
-                continue;
-            }
-            let original = topo.vertex(vid)?.point();
-            let at = faces_at
-                .get(&vid.index())
-                .ok_or_else(|| unsupported(format!("vertex {} belongs to no face", vid.index())))?;
-            let corner = resolve_corner(at, &planes, &all_faces, vid.index(), eps, curved)?;
-            let travel = (corner - original).length();
-            if travel > max_travel {
-                return Err(unsupported(format!(
-                    "the draft would move corner {} by {travel:.6}, far beyond the \
-                     {max_travel:.6} a taper of this angle can reach; the faces \
-                     meeting there are too near-parallel to re-trim",
-                    vid.index()
-                )));
-            }
-            // Leave untouched corners bit-identical to the input so the faces
-            // that merely copy them still share exactly one vertex.
-            if travel > tol.linear {
-                moved.insert(vid.index(), corner);
-            }
-        }
-    }
-
-    let specs = build_specs(
-        topo, solid, &all_faces, &drafted, &planes, &moved, eps, tol, curved,
-    )?;
-    debug_assert_eq!(specs.len(), all_faces.len());
+        Err(refusal) => return Err(refusal),
+    };
+    let (sources, specs): (Vec<usize>, Vec<FaceSpec>) = specs.into_iter().unzip();
     let assembly = assemble_solid_mixed_with_history(topo, &specs, tol)?;
     let result = assembly.solid;
     let mut evolution = EvolutionMap::exact();
-    for (i, out) in assembly.faces_by_spec.iter().enumerate() {
-        if let (Some(out), Some(src)) = (out, all_faces.get(i)) {
-            evolution.add_modified(src.index(), out.index());
+    for (&source, out) in sources.iter().zip(&assembly.faces_by_spec) {
+        if let Some(out) = out {
+            evolution.add_modified(all_faces[source].index(), out.index());
+        }
+    }
+    for (source, face) in all_faces.iter().enumerate() {
+        if !sources.contains(&source) {
+            evolution.add_deleted(face.index());
         }
     }
     // The draft rebuilt the outer shell only. Each cavity was proven clear of
@@ -466,6 +478,54 @@ fn draft_sharp_inner(
         evolution,
         moved,
     })
+}
+
+/// Where each corner of a drafted face goes, by vertex index; one that stays
+/// has no entry.
+#[allow(clippy::too_many_arguments)]
+fn relocate_corners(
+    topo: &Topology,
+    all_faces: &[FaceId],
+    drafted: &[bool],
+    planes: &[Option<Plane>],
+    faces_at: &BTreeMap<usize, BTreeSet<usize>>,
+    max_travel: f64,
+    eps: f64,
+    curved: &mut Vec<FaceId>,
+) -> Result<BTreeMap<usize, Point3>, OperationsError> {
+    let tol = Tolerance::new();
+    let mut moved: BTreeMap<usize, Point3> = BTreeMap::new();
+    let mut resolved: BTreeSet<usize> = BTreeSet::new();
+    for (pos, &fid) in all_faces.iter().enumerate() {
+        if !drafted[pos] {
+            continue;
+        }
+        for vid in wire_vertices(topo, topo.face(fid)?.outer_wire())? {
+            if !resolved.insert(vid.index()) {
+                continue;
+            }
+            let original = topo.vertex(vid)?.point();
+            let at = faces_at
+                .get(&vid.index())
+                .ok_or_else(|| unsupported(format!("vertex {} belongs to no face", vid.index())))?;
+            let corner = resolve_corner(at, planes, all_faces, vid.index(), eps, curved)?;
+            let travel = (corner - original).length();
+            if travel > max_travel {
+                return Err(unsupported(format!(
+                    "the draft would move corner {} by {travel:.6}, far beyond the \
+                     {max_travel:.6} a taper of this angle can reach; the faces \
+                     meeting there are too near-parallel to re-trim",
+                    vid.index()
+                )));
+            }
+            // Leave untouched corners bit-identical to the input so the faces
+            // that merely copy them still share exactly one vertex.
+            if travel > tol.linear {
+                moved.insert(vid.index(), corner);
+            }
+        }
+    }
+    Ok(moved)
 }
 
 /// Refuse a draft that is not proven to leave every cavity shell enclosed.
@@ -563,7 +623,9 @@ fn tilt(
     // M = I + tan * n (x) pull, so M^-1 = I - tan * n (x) pull / denom
     // (Sherman-Morrison) and M^-T n = n - tan * pull / denom.
     let denom = 1.0 + tan_angle * n.dot(pull);
-    if denom.abs() <= MIN_PLANE_TRIPLE_DET {
+    // Heights along the pull scale by `denom`: at zero the face comes level, and
+    // below it the draft has turned the face over.
+    if denom <= MIN_PLANE_TRIPLE_DET {
         return Err(unsupported(format!(
             "a draft of this angle folds face {} back onto itself",
             fid.index()

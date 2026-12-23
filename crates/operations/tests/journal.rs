@@ -764,7 +764,13 @@ fn successive_draft_preserves_all_original_entity_references() {
 #[test]
 fn journaled_draft_refusals_restore_topology_and_history() {
     use remus_math::vec::{Point3, Vec3};
-    for angle in [0.0, -1.4, f64::NAN, f64::INFINITY] {
+    // The third leaves nothing of the face it drafts.
+    for (angle, neutral) in [
+        (0.0, 0.0),
+        (f64::NAN, 0.0),
+        (-1.4, -20.0),
+        (f64::INFINITY, 0.0),
+    ] {
         let mut topo = Topology::new();
         let source = make_box(&mut topo, 10.0, 10.0, 10.0).unwrap();
         let face = solid_faces(&topo, source)
@@ -795,7 +801,7 @@ fn journaled_draft_refusals_restore_topology_and_history() {
             source,
             &[face],
             Vec3::new(0.0, 0.0, 1.0),
-            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(0.0, 0.0, neutral),
             angle,
         )
         .expect_err("invalid or folding draft must refuse");
@@ -806,6 +812,72 @@ fn journaled_draft_refusals_restore_topology_and_history() {
             (remus_operations::measure::solid_volume(&topo, source, 0.01).unwrap() - 1000.0).abs()
                 < 1e-6
         );
+    }
+}
+
+/// A wall drafted until it meets the opposite one closes over the top. Every
+/// face that stays is bound by construction and the top is gone. No edge or
+/// corner is bound to another one: which of them stay is left unresolved.
+#[test]
+fn a_journaled_draft_that_closes_over_a_face_leaves_its_reference_dangling() {
+    use remus_math::vec::{Point3, Vec3};
+    use remus_topology::journal::{EventDraft, EvolutionDraft};
+    let mut topo = Topology::new();
+    let source = make_box(&mut topo, 10.0, 10.0, 10.0).unwrap();
+    let keys = remus_operations::journal_ops::solid_entity_keys(&topo, source).unwrap();
+    let pending = topo.journal_begin("source_fixture");
+    let mut made = EvolutionDraft::construction();
+    made.add_scope(keys.iter().copied());
+    for &key in &keys {
+        let sources = Vec::new();
+        made.push(key, EventDraft::Generated { sources });
+    }
+    let anchor = topo.journal_record_evolution(pending, made).unwrap();
+    let looking = |topo: &Topology, solid, along: Vec3| {
+        solid_faces(topo, solid).unwrap().into_iter().find(|&face| {
+            let normal = topo.face(face).unwrap().effective_plane_normal().unwrap();
+            normal.dot(along) > 0.99
+        })
+    };
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let wall = looking(&topo, source, Vec3::new(1.0, 0.0, 0.0)).unwrap();
+    let top = looking(&topo, source, up).unwrap();
+    let result = remus_operations::journal_ops::draft_journaled(
+        &mut topo,
+        source,
+        &[wall],
+        up,
+        Point3::new(0.0, 0.0, 0.0),
+        -1.4,
+    )
+    .unwrap();
+    let wedge = 500.0 / 1.4_f64.tan();
+    let volume = remus_operations::measure::solid_volume(&topo, result.solid, 0.01).unwrap();
+    assert!((volume / wedge - 1.0).abs() < 1e-12, "{volume}, {wedge}");
+    for kind in [EntityKind::Face, EntityKind::Edge, EntityKind::Vertex] {
+        let of_kind: Vec<_> = keys.iter().filter(|key| key.kind == kind).collect();
+        for (index, key) in of_kind.into_iter().enumerate() {
+            let reference = PersistentRef::operation_output(anchor, kind, index);
+            match resolve(&topo, &reference) {
+                Resolution::Bound {
+                    entity,
+                    provenance: Provenance::Construction,
+                } => {
+                    assert_eq!(kind, EntityKind::Face);
+                    assert_ne!(key.index, top.index());
+                    assert_eq!(result.map.modified[&key.index], [entity.index]);
+                }
+                Resolution::Dangling { deleted_at } => {
+                    assert_eq!((deleted_at, kind), (result.op, EntityKind::Face));
+                    assert_eq!(key.index, top.index());
+                }
+                Resolution::UnresolvedAcrossOperation { op, .. } => {
+                    assert_eq!(op, result.op);
+                    assert_ne!(kind, EntityKind::Face);
+                }
+                other => panic!("{key:?}: {other:?}"),
+            }
+        }
     }
 }
 
