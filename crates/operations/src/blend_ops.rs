@@ -23,6 +23,8 @@ pub(crate) mod preview_checks;
 mod refusal_location;
 pub(crate) mod ridge_continuation;
 mod rim_clearance;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use rim_clearance::loose_bound;
 mod runout_clearance;
 
 pub use refusal_location::{RefusalSite, locate_blend_refusal};
@@ -851,6 +853,20 @@ fn validate_complete_blend(
     edges: &[EdgeId],
     size: BlendSize,
 ) -> Result<(), OperationsError> {
+    validate_blend_result(topo, operation, input_solid, result, edges, size)?;
+    rim_clearance::refuse_rim_band_crossings(topo, operation, result)
+}
+
+/// [`validate_complete_blend`] without its search round circular rims, for an
+/// engine that has proven its bands clear of the rest of the body.
+fn validate_blend_result(
+    topo: &Topology,
+    operation: &'static str,
+    input_solid: SolidId,
+    result: &BlendResult,
+    edges: &[EdgeId],
+    size: BlendSize,
+) -> Result<(), OperationsError> {
     // Validation tessellates and integrates; do not start it for a governed
     // blend that has already been cancelled.
     remus_blend::governor::checkpoint()?;
@@ -863,8 +879,7 @@ fn validate_complete_blend(
     }
     let mut baseline = BlendBaseline::new(topo, input_solid);
     validate_blend_solid_against_input(&mut baseline, operation, result.solid)?;
-    validate_blend_volume(&mut baseline, operation, result.solid, edges, size)?;
-    rim_clearance::refuse_rim_band_crossings(topo, operation, result)
+    validate_blend_volume(&mut baseline, operation, result.solid, edges, size)
 }
 
 /// The baseline-regression half of [`validate_complete_blend`], for engines
@@ -2773,6 +2788,18 @@ pub fn fillet_cascade_mitered(
     edges: &[EdgeId],
     radius: f64,
 ) -> Result<BlendResult, OperationsError> {
+    mitered_engines(topo, solid, edges, radius)
+        .or_else(|refusal| cap_rim_attempt(topo, solid, edges, radius).or(Err(refusal)))
+}
+
+/// The engines [`fillet_cascade_mitered`] tries, in their order.
+#[cfg(not(target_arch = "wasm32"))]
+fn mitered_engines(
+    topo: &mut Topology,
+    solid: SolidId,
+    edges: &[EdgeId],
+    radius: f64,
+) -> Result<BlendResult, OperationsError> {
     if edges.len() >= 2 && radius.is_finite() && radius > 0. {
         let seeds = dedup_seed_edges(edges);
         // A failed read cannot establish a mitre. Leave the ordinary
@@ -2791,6 +2818,40 @@ pub fn fillet_cascade_mitered(
         }
     }
     fillet_cascade(topo, solid, edges, radius)
+}
+
+/// Rounds along flat caps joined in closed form
+/// ([`crate::fillet::cap_rim`]), under the guards every engine's result
+/// passes.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn cap_rim_attempt(
+    topo: &mut Topology,
+    solid: SolidId,
+    edges: &[EdgeId],
+    radius: f64,
+) -> Result<BlendResult, OperationsError> {
+    // A cancelled or spent run gets no further attempt.
+    remus_blend::governor::checkpoint()?;
+    let edges = dedup_seed_edges(edges);
+    transactional(topo, |topo| {
+        let result =
+            crate::fillet::cap_rim::cap_rims(topo, solid, &edges, radius).ok_or_else(|| {
+                OperationsError::Unsupported {
+                    operation: "fillet",
+                    reason: "no flat cap holds the rounds".into(),
+                }
+            })?;
+        reject_open_shell(topo, result.solid)?;
+        validate_blend_result(
+            topo,
+            "fillet",
+            solid,
+            &result,
+            &edges,
+            BlendSize::Fillet { radius },
+        )?;
+        Ok(result)
+    })
 }
 
 /// How the selected turns of [`fillet_cascade_mitered`] qualify.
