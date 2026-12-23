@@ -204,6 +204,10 @@ pub(super) fn evident(
                 work.done.set(work.done.get() + pair.done.get());
                 let sound = |root: &Root| {
                     let Root { s, uv, point } = *root;
+                    // A meeting just past an end is none of the edge's.
+                    if !(0.0..=1.0).contains(&s) {
+                        return false;
+                    }
                     let along = edge.tangent(s);
                     let plain = |a: Vec3, b: Vec3| a.length() > PLAIN * b.length();
                     let crosses = face

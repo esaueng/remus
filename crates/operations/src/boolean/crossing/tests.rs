@@ -5,6 +5,7 @@
 
 use remus_math::context::OperationContext;
 use remus_math::mat::Mat4;
+use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::builder::{make_circle_edge, make_planar_face};
@@ -14,10 +15,10 @@ use remus_topology::shell::Shell;
 use remus_topology::solid::{Solid, SolidId};
 use remus_topology::wire::{OrientedEdge, Wire};
 
-use super::body::{Body, Trim};
+use super::body::{Body, FaceG, Trim};
 use super::{Scale, Work, corners, pierce, tangle, trace};
 use crate::boolean::{BooleanOp, boolean};
-use crate::primitives::{make_box, make_cylinder, make_sphere};
+use crate::primitives::{make_box, make_cylinder, make_height_field, make_sphere};
 use crate::transform::transform_solid;
 
 fn block(topo: &mut Topology, from: [f64; 3], to: [f64; 3], place: &Mat4) -> SolidId {
@@ -26,6 +27,11 @@ fn block(topo: &mut Topology, from: [f64; 3], to: [f64; 3], place: &Mat4) -> Sol
     let at = Mat4::translation(from[0], from[1], from[2]);
     transform_solid(topo, solid, &(*place * at)).unwrap();
     solid
+}
+
+/// Whether solids stand as made of two bodies at the kernel's own tolerance.
+fn stand(topo: &Topology, bodies: [SolidId; 2], made: &[SolidId]) -> bool {
+    corners::stand(topo, bodies, made, Tolerance::new())
 }
 
 /// As built, small, and turned far out.
@@ -42,7 +48,7 @@ fn places() -> [Mat4; 3] {
 fn make(topo: &Topology, [a, b]: [SolidId; 2], want: &[[f64; 3]], place: &Mat4) {
     let bodies = [a, b].map(|solid| Body::read(topo, solid).unwrap());
     let bodies = [&bodies[0], &bodies[1]];
-    let scale = Scale::of(bodies);
+    let scale = Scale::of(bodies, 1e-7);
     let context = OperationContext::default();
     let work = Work::limited(&context, u64::MAX);
     let got: Vec<Point3> = pierce::evident(topo, bodies, scale, &work)
@@ -127,7 +133,7 @@ fn trace(
     let bodies = [&bodies[0], &bodies[1]];
     let context = OperationContext::default();
     let work = Work::limited(&context, u64::MAX);
-    let got = trace::evident(topo, bodies, Scale::of(bodies), &work);
+    let got = trace::evident(topo, bodies, Scale::of(bodies, 1e-7), &work);
     let back = place.inverse().unwrap();
     for &at in &got {
         let far = off(back.mul_point(at));
@@ -179,11 +185,11 @@ fn faces_that_cross_clear_of_their_boundaries_make_edges() {
             make(&topo, pair, &[], &place);
             for op in [BooleanOp::Fuse, BooleanOp::Cut, BooleanOp::Intersect] {
                 let made = boolean(&mut topo, op, pair[0], pair[1]).unwrap();
-                assert!(corners::stand(&topo, pair, &[made]), "{op:?}");
+                assert!(stand(&topo, pair, &[made]), "{op:?}");
             }
-            assert!(!corners::stand(&topo, pair, &[pair[0]]));
-            assert!(!corners::stand(&topo, pair, &pair));
-            assert!(!corners::stand(&topo, pair, &[]));
+            assert!(!stand(&topo, pair, &[pair[0]]));
+            assert!(!stand(&topo, pair, &pair));
+            assert!(!stand(&topo, pair, &[]));
         }
     }
 }
@@ -207,8 +213,52 @@ fn bodies_that_touch_are_asked_for_nothing() {
     for other in others {
         make(&topo, [base, other], &[], &place);
         assert_eq!(trace(&topo, [base, other], &place, |_| f64::NAN), 0);
-        assert!(corners::stand(&topo, [base, other], &[]));
+        assert!(stand(&topo, [base, other], &[]));
     }
+}
+
+/// Two roofs of 48 by 48 spans that cross: each patch is paired with the few
+/// of the other roof beside it, up to a limit, and never with all 2,304.
+#[test]
+fn roofs_of_many_spans_are_paired_by_place() {
+    let spans = 48_usize;
+    #[allow(clippy::cast_precision_loss)]
+    let share = |i: usize, n: usize| i as f64 / n as f64;
+    let mut knots = vec![0.0; 3];
+    knots.extend((0..=spans).map(|i| share(i, spans)));
+    knots.extend([1.0; 3]);
+    let poles = spans + 3;
+    let mut topo = Topology::new();
+    let roofs = [1.0, -1.0].map(|side: f64| {
+        let height = |i: usize, j: usize| {
+            let [x, y] = [i, j].map(|k| share(k, poles - 1) - 0.5);
+            side.mul_add(0.8 * x + 0.3 * y, 5.0) + 0.1 * (9.0 * x).sin() * (7.0 * y).cos()
+        };
+        let row = |i: usize| (0..poles).map(|j| height(i, j)).collect();
+        let heights: Vec<Vec<f64>> = (0..poles).map(row).collect();
+        make_height_field(&mut topo, [10.0, 10.0], &knots, &knots, &heights).unwrap()
+    });
+    let bodies = roofs.map(|solid| Body::read(&topo, solid).unwrap());
+    let roof = |body: &Body| body.faces.iter().position(FaceG::is_spline).unwrap();
+    let faces = [0, 1].map(|k| &bodies[k].faces[roof(&bodies[k])]);
+    assert_eq!(faces[0].patches.len(), spans * spans);
+    let rounds = faces.map(FaceG::round);
+    let rounds = [&rounds[0], &rounds[1]];
+    let near = |most| trace::near(faces, rounds, 1e-7, most);
+    let (every, compared) = near(usize::MAX >> 6);
+    // A patch lies over nine of the other roof's at most.
+    assert!((spans..=9 * spans * spans).contains(&every.len()));
+    assert!(compared < 4 * spans.pow(3), "{compared} compared");
+    let most = every.len() / 2;
+    let (some, compared) = near(most);
+    assert!(some.len() == most || compared == 64 * most, "{compared}");
+    assert!(some.len() <= most && compared <= 64 * most, "{compared}");
+    let context = OperationContext::default();
+    let work = Work::limited(&context, u64::MAX);
+    let bodies = [&bodies[0], &bodies[1]];
+    let found = trace::evident(&topo, bodies, Scale::of(bodies, 1e-7), &work);
+    assert!(!found.is_empty());
+    assert!(work.done.get() < 20_000, "{} steps", work.done.get());
 }
 
 /// A right result has every corner; an operand, or nothing at all, has not.
@@ -220,11 +270,11 @@ fn a_result_is_held_to_its_corners() {
         let b = block(&mut topo, [1.0, 2.0, 3.0], [9.0; 3], &place);
         for op in [BooleanOp::Fuse, BooleanOp::Cut, BooleanOp::Intersect] {
             let made = boolean(&mut topo, op, a, b).unwrap();
-            assert!(corners::stand(&topo, [a, b], &[made]), "{op:?}");
+            assert!(stand(&topo, [a, b], &[made]), "{op:?}");
         }
-        assert!(!corners::stand(&topo, [a, b], &[a]));
-        assert!(!corners::stand(&topo, [a, b], &[a, b]));
-        assert!(!corners::stand(&topo, [a, b], &[]));
+        assert!(!stand(&topo, [a, b], &[a]));
+        assert!(!stand(&topo, [a, b], &[a, b]));
+        assert!(!stand(&topo, [a, b], &[]));
     }
 }
 
@@ -286,7 +336,7 @@ fn faces_of_a_result_agree_on_every_edge() {
     let rod = make_cylinder(&mut topo, 1.0, 6.0).unwrap();
     transform_solid(&mut topo, rod, &Mat4::translation(2.0, 2.0, -1.0)).unwrap();
     let made = boolean(&mut topo, BooleanOp::Cut, base, rod).unwrap();
-    assert!(corners::stand(&topo, [base, rod], &[made]));
+    assert!(stand(&topo, [base, rod], &[made]));
     let faces = solid_faces(&topo, made).unwrap();
     let holed: Vec<_> = faces
         .iter()
@@ -308,13 +358,13 @@ fn faces_of_a_result_agree_on_every_edge() {
         let outline = topo.face(face).unwrap().outer_wire();
         topo.set_face_boundary_wires(face, outline, vec![turned])
             .unwrap();
-        assert!(corners::stand(&topo, [base, rod], &[made]));
+        assert!(stand(&topo, [base, rod], &[made]));
     }
     let side = faces.iter().find(|f| !holed.contains(f)).copied().unwrap();
     let face = topo.face_mut(side).unwrap();
     let reversed = face.is_reversed();
     face.set_reversed(!reversed);
-    assert!(!corners::stand(&topo, [base, rod], &[made]));
+    assert!(!stand(&topo, [base, rod], &[made]));
 }
 
 /// A wall's outline has corners of its own along each rim. A point right over

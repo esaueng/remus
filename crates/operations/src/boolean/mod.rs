@@ -244,7 +244,7 @@ fn exact_result_is_acceptable(
                 && (op != BooleanOp::Intersect
                     || intersect_multi_region_semantically_safe(topo, result, a, b, tol))))
         && material.agree(topo, op, a, b, &[result], tol)
-        && corners_stand(topo, [a, b], &[result])
+        && corners_stand(topo, [a, b], &[result], tol)
         && split_rims_are_trimmed(topo, [a, b], result)
         && free_of_tangent_line_contact(topo, op, a, b, result, tol)
 }
@@ -748,7 +748,8 @@ fn require_region_material(
 ) -> Result<(), crate::OperationsError> {
     require_chart_certificates(drops)?;
     let solids: Vec<SolidId> = regions.iter().map(|region| region.solid).collect();
-    if !corners_stand(topo, [a, b], &solids) {
+    let tol = remus_math::tolerance::Tolerance::new();
+    if !corners_stand(topo, [a, b], &solids, tol) {
         return Err(exact_only_refusal(
             "the regions leave out a corner their operands make",
         ));
@@ -1009,7 +1010,12 @@ use crossing::corners_stand;
 
 /// The browser kernel carries no reader for the corners two bodies make.
 #[cfg(target_arch = "wasm32")]
-const fn corners_stand(_: &Topology, _: [SolidId; 2], _: &[SolidId]) -> bool {
+const fn corners_stand(
+    _: &Topology,
+    _: [SolidId; 2],
+    _: &[SolidId],
+    _: remus_math::tolerance::Tolerance,
+) -> bool {
     true
 }
 
@@ -2340,7 +2346,7 @@ fn finish_boolean(
                     .as_ref()
                     .is_none_or(|c| c.verify(topo, result).is_ok())
                 && material.agree(topo, op, a, b, &[], tol)
-                && corners_stand(topo, [a, b], &[])
+                && corners_stand(topo, [a, b], &[], tol)
             {
                 log::info!(
                     "GFA intersect empty in {:.1}ms (no common faces)",
@@ -2551,7 +2557,7 @@ fn finish_boolean(
                         || (euler_balanced(euler_eff, inner_wire_count, 1) && closed_manifold));
                 let material_ok = |topo: &Topology| {
                     material.agree(topo, op, a, b, &[result], tol)
-                        && corners_stand(topo, [a, b], &[result])
+                        && corners_stand(topo, [a, b], &[result], tol)
                         && split_rims_are_trimmed(topo, [a, b], result)
                         && edge_carriers::OperandEdges::new(&[a, b], tol).admit(topo, result)
                 };

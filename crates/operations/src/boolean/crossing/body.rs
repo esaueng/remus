@@ -956,8 +956,10 @@ impl Body {
     }
 
     /// Whether the two faces of every edge run it opposite ways, or would
-    /// with some holes of flat faces turned round: a boolean stores those as
-    /// they come, and turns them last.
+    /// with some whole wires turned round. A boolean may store one wire of a
+    /// face the other way than the rest: it turns the holes of flat faces
+    /// last, and leaves those of a ball and the outline of a wall with a ring
+    /// that touches it. A face with every wire turned faces the wrong way.
     pub fn faces_agree(&self, flagged: bool) -> bool {
         let clash = |edge: usize| {
             let uses = &self.edges[edge].uses;
@@ -968,15 +970,18 @@ impl Body {
             uses.iter().all(|u| u.face == uses[0].face)
         };
         let mut turned = vec![false; self.edges.len()];
-        let flat = self.faces.iter().filter(|face| face.is_plane());
-        for hole in flat.flat_map(|face| face.wires.iter().skip(1)) {
-            if hole.iter().all(|&(edge, _)| clash(edge) || slit(edge)) {
-                for &(edge, _) in hole {
-                    turned[edge] ^= clash(edge);
+        for face in &self.faces {
+            let whole =
+                |wire: &Vec<(usize, bool)>| wire.iter().all(|&(edge, _)| clash(edge) || slit(edge));
+            let outline = !face.wires.iter().skip(1).all(whole);
+            let from = usize::from(!outline);
+            for wire in face.wires.iter().skip(from).filter(|wire| whole(wire)) {
+                for &(edge, _) in wire {
+                    turned[edge] |= clash(edge);
                 }
             }
         }
-        (0..self.edges.len()).all(|edge| clash(edge) == turned[edge])
+        (0..self.edges.len()).all(|edge| turned[edge] || !clash(edge))
     }
 
     /// The faces and edges of a solid's boundary, every edge of it run both

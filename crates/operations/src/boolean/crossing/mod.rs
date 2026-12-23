@@ -56,16 +56,17 @@ struct Scale {
 }
 
 impl Scale {
-    fn of(bodies: [&body::Body; 2]) -> Self {
+    /// For two bodies whose features nearer than `near` coincide.
+    fn of(bodies: [&body::Body; 2], near: f64) -> Self {
         let size = bodies
             .map(body::Body::extent)
             .into_iter()
             .fold(f64::INFINITY, f64::min);
         Self {
             size,
-            apart: NEAR,
+            apart: near,
             least: 1e-6 * size,
-            near: NEAR,
+            near,
         }
     }
 }

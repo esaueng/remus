@@ -413,3 +413,90 @@ fn a_prism_extruded_either_way_from_a_profile_run_either_way() {
         }
     }
 }
+
+/// A crank whose corner stops a hair short of a rod's wall while its arm runs
+/// through the rod. The edge that would meet the wall if it went on makes no
+/// corner there, and what the arm makes is given.
+#[test]
+fn an_edge_that_ends_a_hair_short_of_a_wall_makes_no_corner() {
+    let half = |y: f64| 0.5 * y.mul_add((1.0 - y * y).sqrt(), y.asin());
+    // The rod's section past x = 0.8 and y = -0.5.
+    let both = 1.5 * (half(0.6) - half(-0.5) - 0.8 * 1.1);
+    let (rod_alone, crank_height) = (2.0 * PI, 1.5);
+    for gap in [2.2e-7, 3e-7, 4e-7, 1e-6, 1e-4] {
+        let corner = 1.0 + gap;
+        let outline = [
+            [-0.2, corner],
+            [0.0, corner],
+            [0.0, 1.5],
+            [0.8, 1.5],
+            [0.8, -0.5],
+            [1.5, -0.5],
+            [1.5, 2.0],
+            [-0.2, 2.0],
+        ];
+        let crank_alone = crank_height * (0.2 * (2.0 - corner) + 0.8 * 0.5 + 0.7 * 2.5);
+        for (op, swap, want) in [
+            (BooleanOp::Fuse, false, rod_alone + crank_alone - both),
+            (BooleanOp::Cut, false, rod_alone - both),
+            (BooleanOp::Cut, true, crank_alone - both),
+            (BooleanOp::Intersect, false, both),
+        ] {
+            let mut topo = Topology::new();
+            let rod = Rod([0.0; 3], 1.0, 2.0).make(&mut topo);
+            let points = outline.map(|[x, y]| Point3::new(x, y, 0.2));
+            let wire = make_polygon_wire(&mut topo, &points, 1e-7).unwrap();
+            let up = Vec3::new(0.0, 0.0, 1.0);
+            let plane = FaceSurface::Plane { normal: up, d: 0.2 };
+            let profile = topo.add_face(Face::new(wire, vec![], plane));
+            let crank = extrude(&mut topo, profile, up, crank_height).unwrap();
+            let pair = if swap { [crank, rod] } else { [rod, crank] };
+            let what = format!("{op:?}, swapped {swap}, {gap:e} short");
+            let got = volume(&mut topo, op, pair, &what).unwrap_or_else(|| panic!("{what}"));
+            assert!((got - want).abs() < 1e-7, "{what}: {got} for {want}");
+        }
+    }
+}
+
+/// A post turned about its axis that dips into a block by less than the
+/// tolerance the caller asks for: the two only touch, so no corner is asked
+/// for where its edges run into the block's top. Dipped in by far more, they
+/// have all eight.
+#[test]
+fn a_dip_within_the_callers_tolerance_makes_no_corner() {
+    for unit in [1.0, 10.0, 100.0] {
+        for (dip, deep) in [(1e-5, false), (3e-5, false), (1e-2, true)] {
+            for (op, swap) in [
+                (BooleanOp::Fuse, false),
+                (BooleanOp::Cut, false),
+                (BooleanOp::Cut, true),
+            ] {
+                let mut topo = Topology::new();
+                let side = 0.1 * unit;
+                let block = make_box(&mut topo, side, side, side).unwrap();
+                let post = make_box(&mut topo, 0.5 * side, 0.5 * side, side).unwrap();
+                let at = Mat4::translation(0.03 * unit, 0.04 * unit, side - dip * unit);
+                transform_solid(&mut topo, post, &(at * Mat4::rotation_z(0.2))).unwrap();
+                let mut context = exactly();
+                context.tolerance.linear = 1e-4 * unit;
+                let pair = if swap { [post, block] } else { [block, post] };
+                let what = format!("{op:?}, swapped {swap}, size {unit}, dip {dip}");
+                let out = boolean_with_context(&mut topo, op, pair[0], pair[1], &context)
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert!(
+                    validate_solid(&topo, out.solid).unwrap().is_valid(),
+                    "{what}"
+                );
+                let shared = 0.0025 * dip;
+                let want = match (op, swap) {
+                    (BooleanOp::Fuse, _) => 0.00125 - shared,
+                    (_, false) => 0.001 - shared,
+                    (_, true) => 0.00025 - shared,
+                };
+                let got = solid_volume(&topo, out.solid, 0.01 * unit).unwrap() / unit.powi(3);
+                let off = if deep { 1e-9 } else { 0.0025 * 2e-4 };
+                assert!((got - want).abs() < off, "{what}: {got} for {want}");
+            }
+        }
+    }
+}

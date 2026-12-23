@@ -13,9 +13,10 @@
 use remus_check::properties::loop_nesting::face_loop_containment_defect;
 use remus_math::compact_sort::CompactSort;
 use remus_math::context::OperationContext;
+use remus_math::tolerance::Tolerance;
 use remus_math::vec::Point3;
 use remus_topology::Topology;
-use remus_topology::explorer::{solid_faces, solid_vertices};
+use remus_topology::explorer::{solid_edges, solid_faces, solid_vertices};
 use remus_topology::solid::SolidId;
 
 use super::body::{Body, EdgeG};
@@ -45,9 +46,16 @@ struct Proven {
 
 /// Whether the solids `made` of two bodies have a corner and an edge wherever
 /// the bodies are proven to make one, and faces that agree. A pair nothing is
-/// proven of passes, as does a result that cannot be read.
-pub fn stand(topo: &Topology, bodies: [SolidId; 2], made: &[SolidId]) -> bool {
-    let Some(proven) = prove(topo, bodies) else {
+/// proven of passes, as does a result that cannot be read. A boolean joins
+/// what comes nearer than its `tolerance`, or than a vertex or an edge states,
+/// so no corner is asked for where the bodies cross by less.
+pub fn stand(
+    topo: &Topology,
+    bodies: [SolidId; 2],
+    made: &[SolidId],
+    tolerance: Tolerance,
+) -> bool {
+    let Some(proven) = prove(topo, bodies, tolerance.linear) else {
         return true;
     };
     let made: Vec<(SolidId, Option<Body>)> = made
@@ -154,7 +162,24 @@ impl Proven {
     }
 }
 
-fn prove(topo: &Topology, operands: [SolidId; 2]) -> Option<Proven> {
+/// The largest tolerance a vertex or an edge of a solid states.
+fn stated(topo: &Topology, solid: SolidId) -> Option<f64> {
+    let mut most = 0.0_f64;
+    for id in solid_vertices(topo, solid).ok()? {
+        most = most.max(topo.vertex(id).ok()?.tolerance());
+    }
+    for id in solid_edges(topo, solid).ok()? {
+        most = most.max(topo.edge(id).ok()?.tolerance().unwrap_or(0.0));
+    }
+    Some(most)
+}
+
+fn prove(topo: &Topology, operands: [SolidId; 2], tolerance: f64) -> Option<Proven> {
+    let near = operands
+        .iter()
+        .try_fold(tolerance.max(NEAR), |near, &solid| {
+            Some(near.max(stated(topo, solid)?))
+        })?;
     let read = |solid| {
         Body::read(topo, solid)
             .inspect_err(|Stop(reason)| log::debug!("nothing is proven: {reason}"))
@@ -162,7 +187,7 @@ fn prove(topo: &Topology, operands: [SolidId; 2]) -> Option<Proven> {
     };
     let (a, b) = (read(operands[0])?, read(operands[1])?);
     let bodies = [&a, &b];
-    let scale = Scale::of(bodies);
+    let scale = Scale::of(bodies, near);
     let farthest = bodies.iter().map(|b| b.farthest()).fold(0.0, f64::max);
     if farthest * f64::EPSILON > NEAR / 16.0 {
         return None;
@@ -182,7 +207,7 @@ fn prove(topo: &Topology, operands: [SolidId; 2]) -> Option<Proven> {
         operands,
         corners,
         edges,
-        reach: (REACH * scale.size).max(10.0 * NEAR),
+        reach: (REACH * scale.size).max(10.0 * near),
         flagged: bodies
             .iter()
             .all(|body| !body.turned)

@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 
+use remus_math::compact_sort::CompactSort;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 
@@ -14,6 +15,11 @@ type Chart = (f64, f64);
 
 /// How often a pair of patches is halved.
 const DEPTH: u32 = 90;
+
+/// The most pairs of patches looked at of two faces, and how many of them are
+/// told apart by their boxes in the time one step takes.
+const MOST_PAIRS: usize = 1 << 12;
+const BOXES_A_STEP: usize = 64;
 
 /// A point on both faces, with the unit tangent of the curve through it.
 #[derive(Clone, Copy, Debug)]
@@ -120,11 +126,14 @@ impl Pair<'_, '_> {
     /// Points on the crossing curves, at least one on each closed curve if
     /// the work allows. All of the faces is looked at coarsely before any of
     /// it closely, as a little work done in one place may find nothing.
-    fn seeds(&self, open: Vec<[&Patch; 2]>, found: &mut Vec<Node>) -> Result<(), Stop> {
-        let mut open: VecDeque<(Patch, Patch, u32)> = open
-            .into_iter()
-            .map(|[p, q]| (p.clone(), q.clone(), DEPTH))
-            .collect();
+    fn seeds(&self, near: &[[&Patch; 2]], found: &mut Vec<Node>) -> Result<(), Stop> {
+        let mut open: VecDeque<(Patch, Patch, u32)> = VecDeque::new();
+        for [p, q] in near {
+            self.work.step()?;
+            if let Some(halves) = self.look(p, q, DEPTH, found)? {
+                open.extend(halves.map(|(p, q)| (p, q, DEPTH - 1)));
+            }
+        }
         while let Some((p, q, depth)) = open.pop_front() {
             self.work.step()?;
             if let Some(halves) = self.look(&p, &q, depth, found)? {
@@ -211,6 +220,49 @@ impl Pair<'_, '_> {
     }
 }
 
+/// The pairs of patches of two faces whose boxes come within `gap` of each
+/// other, up to `most` of them, and how many boxes were compared for it, at
+/// most `64 most`.
+pub(super) fn near<'a>(
+    faces: [&'a FaceG; 2],
+    rounds: [&Box3; 2],
+    gap: f64,
+    most: usize,
+) -> (Vec<[&'a Patch; 2]>, usize) {
+    // Those that come near the other face, in the order they begin along x.
+    let [ours, theirs] = [0, 1].map(|k| {
+        let hull = |p: &'a Patch| (Box3::round(std::iter::once((&p.corners[..], p.fat))), p);
+        let mut near: Vec<(Box3, &Patch)> = faces[k]
+            .patches
+            .iter()
+            .map(hull)
+            .filter(|(hull, _)| !hull.apart(rounds[1 - k], gap))
+            .collect();
+        near.compact_sort_by(|a, b| a.0.start().total_cmp(&b.0.start()));
+        near
+    });
+    let (mut pairs, mut compared) = (Vec::new(), 0);
+    let mut theirs = &theirs[..];
+    for (round, p) in &ours {
+        // What ends before this one ends before all that follow.
+        let gone = |(other, _): &&(Box3, _)| other.end() + gap < round.start();
+        theirs = &theirs[theirs.iter().take_while(gone).count()..];
+        for (other, q) in theirs {
+            if other.start() > round.end() + gap {
+                break;
+            }
+            compared += 1;
+            if !round.apart(other, gap) {
+                pairs.push([*p, *q]);
+            }
+            if pairs.len() == most || compared == BOXES_A_STEP * most {
+                return (pairs, compared);
+            }
+        }
+    }
+    (pairs, compared)
+}
+
 /// Points where a face of one body plainly crosses a face of the other, clear
 /// of the boundaries of both. Pairs that touch or take too long are passed
 /// over, so points may be missing, but none is wrong.
@@ -236,22 +288,11 @@ pub(super) fn evident(
             if work.done.get() > ALL_STEPS {
                 return all;
             }
-            // The patches that come near the other face, two by two.
-            let near = |k: usize, at: usize, round: &Box3| -> Vec<&Patch> {
-                let patches = bodies[k].faces[at].patches.iter();
-                let hull = |p: &Patch| Box3::round(std::iter::once((&p.corners[..], p.fat)));
-                patches
-                    .filter(|p| !hull(p).apart(round, scale.apart))
-                    .collect()
-            };
-            let [p, q] = [near(0, i, other), near(1, j, round)];
-            let open: Vec<[&Patch; 2]> = p
-                .iter()
-                .flat_map(|p| q.iter().map(move |q| [*p, *q]))
-                .collect();
+            let faces = [&bodies[0].faces[i], &bodies[1].faces[j]];
+            let (open, compared) = near(faces, [round, other], scale.apart, MOST_PAIRS);
             let steps = Work::limited(work.context, PAIR_STEPS + open.len() as u64);
             let pair = Pair {
-                faces: [&bodies[0].faces[i], &bodies[1].faces[j]],
+                faces,
                 bodies,
                 at: [i, j],
                 trims: [trim, other_trim],
@@ -260,8 +301,9 @@ pub(super) fn evident(
             };
             let mut found = Vec::new();
             // What was found before a pair is given up stands.
-            pair.seeds(open, &mut found).ok();
-            work.done.set(work.done.get() + steps.done.get());
+            pair.seeds(&open, &mut found).ok();
+            let boxes = (compared / BOXES_A_STEP) as u64;
+            work.done.set(work.done.get() + steps.done.get() + boxes);
             all.extend(found.iter().filter(|n| pair.is_plain(n)).map(|n| n.point));
         }
     }
