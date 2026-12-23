@@ -603,6 +603,7 @@ impl Document {
                     pcurve,
                     topo.vertex(a)?.point(),
                     topo.vertex(b)?.point(),
+                    0.0,
                 )
                 .map_err(|_| unsupported("periodic branch precision"))?;
                 topo.set_coedge_periodic_winding(coedge_id, winding)?;

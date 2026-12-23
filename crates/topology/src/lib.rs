@@ -47,7 +47,7 @@ pub mod vertex;
 pub mod wire;
 
 pub use arena::Arena;
-pub use coedge::{Coedge, CoedgeId, PeriodicWinding};
+pub use coedge::{Coedge, CoedgeId, PeriodicWinding, UncertifiedLift};
 pub use compound::CompoundId;
 pub use compsolid::CompSolidId;
 pub use edge::EdgeId;
