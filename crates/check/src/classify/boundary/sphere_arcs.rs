@@ -221,7 +221,8 @@ impl BodyShells {
         self.shells.get().map_or(named, |read| {
             let shells = read.shells.iter().map(|(faces, flats)| {
                 let on = flats.get().map_or(0, |flats| {
-                    map_bytes(&flats.on) + flats.on.values().map(vec_bytes).sum::<usize>()
+                    let on = flats.on.values().map(vec_bytes).sum::<usize>();
+                    vec_bytes(&flats.loops) + map_bytes(&flats.on) + on
                 });
                 vec_bytes(faces) + on
             });
@@ -301,33 +302,70 @@ fn boundary_edges(topo: &Topology, face_id: FaceId) -> Result<Vec<EdgeId>, Check
     Ok(edges)
 }
 
-/// The planes and splines among faces wound alike by the edges they are on, in
-/// the faces' order.
+/// The loops of the planes and splines among faces wound alike, in the faces'
+/// order and each face's, by the edges they use.
 #[derive(Debug, Clone)]
 struct Flats {
+    loops: Vec<FlatLoop>,
     on: DetHashMap<EdgeId, Vec<usize>>,
     /// What the faces tell apart from the edges asked about, without splines
     /// and with them.
     told: [OnceLock<Option<bool>>; 2],
 }
 
+/// A loop of a plane or spline, read once however many faces lie on it.
+#[derive(Debug, Clone)]
+struct FlatLoop {
+    face: FaceId,
+    wire: WireId,
+    outer: bool,
+    spline: bool,
+    /// The side the face lies on of it, where it tells one.
+    side: OnceLock<Option<bool>>,
+}
+
+impl FlatLoop {
+    fn side(&self, topo: &Topology) -> Result<Option<bool>, CheckError> {
+        if let Some(&side) = self.side.get() {
+            return Ok(side);
+        }
+        let side = match flat_normal(topo.face(self.face)?.surface()) {
+            Some(normal) => planar_loop_side(topo, self.wire, self.outer, normal)?,
+            None => None,
+        };
+        Ok(*self.side.get_or_init(|| side))
+    }
+}
+
 impl Flats {
     fn of(topo: &Topology, faces: &[FaceId]) -> Self {
+        let mut loops = Vec::new();
         let mut on: DetHashMap<EdgeId, Vec<usize>> = DetHashMap::default();
         let mut steps = faces.len();
-        for (k, &face) in faces.iter().enumerate() {
-            let Ok(face) = topo.face(face) else {
+        for &face_id in faces {
+            let Ok(face) = topo.face(face_id) else {
                 continue;
             };
-            match face.surface() {
-                FaceSurface::Plane { .. } | FaceSurface::Nurbs(_) => {}
+            let spline = match face.surface() {
+                FaceSurface::Plane { .. } => false,
+                FaceSurface::Nurbs(_) => true,
                 FaceSurface::Cylinder(_)
                 | FaceSurface::Cone(_)
                 | FaceSurface::Sphere(_)
                 | FaceSurface::Torus(_) => continue,
-            }
-            for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied())
+            };
+            for (number, wire) in std::iter::once(face.outer_wire())
+                .chain(face.inner_wires().iter().copied())
+                .enumerate()
             {
+                let k = loops.len();
+                loops.push(FlatLoop {
+                    face: face_id,
+                    wire,
+                    outer: number == 0,
+                    spline,
+                    side: OnceLock::new(),
+                });
                 let uses = topo.wire(wire).map_or(&[][..], |wire| wire.edges());
                 steps += uses.len();
                 for used in uses {
@@ -340,6 +378,7 @@ impl Flats {
         }
         crate::perf::add_shell_side_steps(steps);
         Self {
+            loops,
             on,
             told: [OnceLock::new(), OnceLock::new()],
         }
@@ -362,7 +401,7 @@ impl Flats {
         edges: &[EdgeId],
     ) -> Result<Option<bool>, CheckError> {
         for (splines, told) in [false, true].into_iter().zip(&self.told) {
-            if let Some(left) = self.tell_beside(topo, faces, edges, splines)? {
+            if let Some(left) = self.tell_beside(topo, edges, splines)? {
                 return Ok(Some(left));
             }
             let anywhere = if let Some(&known) = told.get() {
@@ -378,11 +417,10 @@ impl Flats {
         Ok(None)
     }
 
-    /// The side the first flat face on one of `edges` tells.
+    /// The side the first flat loop on one of `edges` tells.
     fn tell_beside(
         &self,
         topo: &Topology,
-        faces: &[FaceId],
         edges: &[EdgeId],
         splines: bool,
     ) -> Result<Option<bool>, CheckError> {
@@ -392,8 +430,10 @@ impl Flats {
         found.dedup();
         crate::perf::add_shell_side_steps(found.len());
         for k in found {
-            let face = topo.face(faces[k])?;
-            if let Some(left) = flat_face_side(topo, face, Some(edges), splines)? {
+            let flat = &self.loops[k];
+            if flat.spline == splines
+                && let Some(left) = flat.side(topo)?
+            {
                 return Ok(Some(left));
             }
         }
@@ -441,14 +481,12 @@ fn flat_face_side(
         .chain(face.inner_wires().iter().copied())
         .enumerate()
     {
-        if let Some(edges) = on
-            && !topo
-                .wire(wire)?
-                .edges()
-                .iter()
-                .any(|oriented| edges.contains(&oriented.edge()))
-        {
-            continue;
+        if let Some(edges) = on {
+            let uses = topo.wire(wire)?.edges();
+            crate::perf::add_shell_side_steps(uses.len());
+            if !uses.iter().any(|used| edges.contains(&used.edge())) {
+                continue;
+            }
         }
         let normal = match normal {
             Some(normal) => normal,
@@ -613,6 +651,7 @@ fn planar_loop_side(
     outer: bool,
     normal: Vec3,
 ) -> Result<Option<bool>, CheckError> {
+    crate::perf::add_shell_side_steps(topo.wire(wire)?.edges().len());
     let along = crate::util::polygon_normal(&crate::util::wire_polygon(topo, wire)?).dot(normal);
     // A degenerate loop's Newell normal is a placeholder.
     Ok((along.abs() >= 0.5).then_some((along > 0.0) == outer))

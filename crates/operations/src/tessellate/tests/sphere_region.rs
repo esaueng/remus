@@ -1996,6 +1996,141 @@ fn scaling_an_edit_of_another_body_costs_a_sphere_face_nothing() {
     assert_eq!(steps(1000), few);
 }
 
+/// The unit block with `side` by `side` hemispheres standing on its top.
+#[cfg(feature = "perf-counters")]
+fn bossed_block(side: u32) -> (Topology, SolidId) {
+    let mut topo = Topology::new();
+    let block = make_box(&mut topo, 1.0, 1.0, 1.0).unwrap();
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let step = 1.0 / f64::from(side);
+    let radius = 0.37 * step;
+    let (mut faces, mut holes) = (Vec::new(), Vec::new());
+    for k in 0..side * side {
+        let [x, y] = [k % side, k / side].map(|k| (f64::from(k) + 0.5) * step);
+        let center = Point3::new(x, y, 1.0);
+        let at = topo.add_vertex(Vertex::new(center + Vec3::new(radius, 0.0, 0.0), 1e-7));
+        let mut rim = Edge::new(
+            at,
+            at,
+            EdgeCurve::Circle(
+                Circle3D::new_with_ref(center, up, radius, Vec3::new(1.0, 0.0, 0.0)).unwrap(),
+            ),
+        );
+        rim.set_trim(Some((0.0, TAU)));
+        let rim = topo.add_edge(rim);
+        let [hole, foot] = [false, true]
+            .map(|on| topo.add_wire(Wire::new(vec![OrientedEdge::new(rim, on)], true).unwrap()));
+        holes.push(hole);
+        let ball = FaceSurface::Sphere(SphericalSurface::new(center, radius).unwrap());
+        faces.push(topo.add_face(Face::new(foot, vec![], ball)));
+    }
+    let mut holes = Some(holes);
+    for face in solid_faces(&topo, block).unwrap() {
+        let face = topo.face(face).unwrap();
+        let (wire, surface) = (face.outer_wire(), face.surface().clone());
+        let top = matches!(surface, FaceSurface::Plane { normal, .. } if normal.dot(up) > 0.5);
+        let inner = holes.take_if(|_| top).unwrap_or_default();
+        faces.push(topo.add_face(Face::new(wire, inner, surface)));
+    }
+    assert!(holes.is_none());
+    let shell = topo.add_shell(Shell::new(faces).unwrap());
+    let solid = topo.add_solid(Solid::new(shell, vec![]));
+    (topo, solid)
+}
+
+/// A flat sheet with `n` half discs out of one side, and on each half circle a
+/// piece of a ball.
+#[cfg(feature = "perf-counters")]
+fn scalloped_sheet(n: u32) -> (Topology, Vec<FaceId>) {
+    let mut topo = Topology::new();
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let mut vertex = |x: f64, y: f64| topo.add_vertex(Vertex::new(Point3::new(x, y, 0.0), 1e-7));
+    let last = f64::from(4 * n);
+    let corners = [(last, 0.0), (0.0, 0.0), (0.0, -2.0), (last, -2.0)].map(|(x, y)| vertex(x, y));
+    let feet: Vec<_> = (0..n)
+        .rev()
+        .map(|k| f64::from(4 * k) + 2.0)
+        .map(|x| (x, vertex(x + 1.0, 0.0), vertex(x - 1.0, 0.0)))
+        .collect();
+    let mut uses = Vec::new();
+    let mut faces = Vec::new();
+    let mut from = corners[0];
+    let mut line = |topo: &mut Topology, from, to| {
+        let edge = topo.add_edge(Edge::new(from, to, EdgeCurve::Line));
+        uses.push(OrientedEdge::new(edge, true));
+    };
+    let mut dips = Vec::new();
+    for (x, right, left) in feet {
+        line(&mut topo, from, right);
+        let center = Point3::new(x, 0.0, 0.0);
+        // Clockwise about `up` below the side, and over the top of the ball.
+        let [dip, over] = [up * -1.0, Vec3::new(0.0, -1.0, 0.0)].map(|axis| {
+            let circle =
+                Circle3D::new_with_ref(center, axis, 1.0, Vec3::new(1.0, 0.0, 0.0)).unwrap();
+            let mut edge = Edge::new(right, left, EdgeCurve::Circle(circle));
+            edge.set_trim(Some((0.0, PI)));
+            topo.add_edge(edge)
+        });
+        dips.push(dip);
+        let piece = vec![OrientedEdge::new(dip, false), OrientedEdge::new(over, true)];
+        let piece = topo.add_wire(Wire::new(piece, true).unwrap());
+        let ball = FaceSurface::Sphere(SphericalSurface::new(center, 1.0).unwrap());
+        faces.push(topo.add_face(Face::new(piece, vec![], ball)));
+        from = left;
+    }
+    for to in [corners[1], corners[2], corners[3], corners[0]] {
+        line(&mut topo, from, to);
+        from = to;
+    }
+    for (k, dip) in dips.into_iter().enumerate() {
+        uses.insert(2 * k + 1, OrientedEdge::new(dip, true));
+    }
+    let outline = topo.add_wire(Wire::new(uses, true).unwrap());
+    let sheet = FaceSurface::Plane { normal: up, d: 0.0 };
+    faces.push(topo.add_face(Face::new(outline, vec![], sheet)));
+    (topo, faces)
+}
+
+/// The sides of many sphere faces are told off one plane by reading each of its
+/// loops once, not once a face: neither when each stands in a hole of its own
+/// nor when all lie along its outline.
+#[cfg(feature = "perf-counters")]
+#[test]
+fn scaling_sphere_faces_on_one_plane_are_told_in_one_pass_over_its_loops() {
+    use remus_check::classify::{ClassificationCache, ClassifyOptions, PointClassification};
+    use remus_check::perf::take_shell_side_steps;
+    let bosses = |side: u32| {
+        let (topo, solid) = bossed_block(side);
+        let _ = take_shell_side_steps();
+        let mut cache = ClassificationCache::with_capacity(1);
+        let step = 1.0 / f64::from(side);
+        for (above, expected) in [
+            (0.3_f64, PointClassification::Inside),
+            (0.4, PointClassification::Outside),
+        ] {
+            let at = Point3::new(0.5 * step, 0.5 * step, above.mul_add(step, 1.0));
+            let found = cache.classify_point(&topo, solid, at, &ClassifyOptions::default());
+            assert_eq!(found.unwrap(), expected, "{side}, {above}");
+        }
+        take_shell_side_steps()
+    };
+    let scallops = |n: u32| {
+        let (topo, faces) = scalloped_sheet(n);
+        let body = BodyShells::of_faces(&faces);
+        let _ = take_shell_side_steps();
+        for &face in &faces {
+            assert!(body.winds_left(&topo, face).unwrap());
+        }
+        take_shell_side_steps()
+    };
+    for (what, few, many) in [
+        ("in holes", bosses(8), bosses(16)),
+        ("along the outline", scallops(64), scallops(256)),
+    ] {
+        assert!(few > 0 && many <= 5 * few, "{what}: {few} and {many}");
+    }
+}
+
 /// Loops that bound no region, a patch with no room to project from, and one
 /// past the work limit leave the mesh and the merge map as they were.
 #[test]
