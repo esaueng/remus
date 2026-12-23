@@ -8,6 +8,23 @@ repository. The
 
 ## Unreleased
 
+* **One corner on the axis for partial revolves, on request.** A revolve of
+  less than a full turn whose profile meets the axis gives every ring of the
+  sweep its own copy of a corner on the axis, joined by arcs of no length.
+  `revolve_with_options` with `AxisCorners::Shared` (WASM and batch:
+  `revolveWithOptions` with `{"axisCorners": "shared"}`) keeps each such
+  corner one vertex and each edge along the axis one edge. The solid is the
+  same and cuts and fuses more reliably, but its faces, edges and vertices
+  differ, so every existing entry point keeps the old layout. An
+  application that finds faces again by their vertices asks for the new one
+  on new features only.
+
+  In both layouts, a conical wall whose profile edge starts on the axis is no
+  longer turned inside out, which read volumes up to a quarter wrong. The
+  boolean engine no longer counts a cone's apex among the angles a wall
+  covers, so some holes drilled into pointed sectors that were refused, or
+  cut wrongly, are now right.
+
 * **Spherical pockets.** A tilted cut can leave a complete circular hole
   inside a spherical face bounded by two arcs. Area, volume and mass
   properties now include the inner rim when its entire cap is strictly

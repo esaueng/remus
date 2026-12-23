@@ -38,7 +38,7 @@ use remus_operations::extrude::extrude;
 use remus_operations::offset_wire::JoinType;
 use remus_operations::push_pull::{move_faces, push_pull_face, resize_cylindrical_face};
 use remus_operations::resize_blend::{blend_region, resize_blend, resize_blend_failure_code};
-use remus_operations::revolve::revolve;
+use remus_operations::revolve::{AxisCorners, RevolveOptions, revolve_with_options};
 use remus_operations::sweep::{sweep, sweep_wire};
 use remus_topology::transaction::run_transacted;
 
@@ -471,6 +471,34 @@ fn parse_loft_guide(guide: &serde_json::Value) -> Result<remus_math::nurbs::Nurb
     };
     remus_math::nurbs::NurbsCurve::new(degree, knots, control_points, weights)
         .map_err(|error| format!("the loft guide is not a valid NURBS curve: {error}"))
+}
+
+/// Parse the options object of `revolveWithOptions` (direct and batch).
+///
+/// # Errors
+///
+/// A non-object, an unknown key, or a value the key does not take.
+pub(super) fn parse_revolve_options(options: &serde_json::Value) -> Result<RevolveOptions, String> {
+    let object = options
+        .as_object()
+        .ok_or_else(|| "revolveWithOptions: options must be an object".to_owned())?;
+    let mut parsed = RevolveOptions::new();
+    for (key, value) in object {
+        if key != "axisCorners" {
+            return Err(format!(
+                "revolveWithOptions: unknown option \"{key}\" (this kernel builds \"axisCorners\")"
+            ));
+        }
+        let corners = value.as_str().and_then(AxisCorners::from_code);
+        let corners = corners.ok_or_else(|| {
+            format!(
+                "revolveWithOptions: option \"axisCorners\" must be \"perRing\" or \"shared\", \
+                 got {value}"
+            )
+        })?;
+        parsed = parsed.with_axis_corners(corners);
+    }
+    Ok(parsed)
 }
 
 /// Parse the options object of `sweepExactWithOptions` (direct and batch).
@@ -1376,27 +1404,94 @@ impl RemusKernel {
         dz: f64,
         angle_degrees: f64,
     ) -> Result<u32, JsError> {
-        validate_finite(ox, "ox")?;
-        validate_finite(oy, "oy")?;
-        validate_finite(oz, "oz")?;
-        validate_finite(dx, "dx")?;
-        validate_finite(dy, "dy")?;
-        validate_finite(dz, "dz")?;
+        Ok(self.revolve_with_options_impl(
+            face,
+            [ox, oy, oz],
+            [dx, dy, dz],
+            angle_degrees,
+            RevolveOptions::new(),
+        )?)
+    }
+
+    /// `revolve` with options, as a JSON object; every key is optional and
+    /// an unknown key or value is refused (an older kernel never ignores an
+    /// option it cannot build):
+    ///
+    /// - `axisCorners`: what a turn of less than 360 degrees makes of a
+    ///   profile corner on the axis. `"perRing"` (default) is what `revolve`
+    ///   builds: one vertex per ring, joined by arcs of no length, with
+    ///   bands of no area along a profile edge on the axis. `"shared"` keeps
+    ///   each such corner one vertex, and each edge along the axis one edge
+    ///   that the two end caps share. The solid is the same; its faces,
+    ///   edges and vertices are not, so a caller that finds them again by
+    ///   what they measure keeps one choice for the life of a feature.
+    ///
+    /// Returns a solid handle (`u32`).
+    ///
+    /// # Errors
+    ///
+    /// As `revolve`; a malformed options object. The session is left
+    /// unchanged.
+    #[wasm_bindgen(js_name = "revolveWithOptions")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn revolve_with_options(
+        &mut self,
+        face: u32,
+        ox: f64,
+        oy: f64,
+        oz: f64,
+        dx: f64,
+        dy: f64,
+        dz: f64,
+        angle_degrees: f64,
+        options: &str,
+    ) -> Result<u32, JsError> {
+        let options: serde_json::Value = serde_json::from_str(options)
+            .map_err(|error| JsError::new(&format!("revolveWithOptions: options: {error}")))?;
+        let options = parse_revolve_options(&options).map_err(|error| JsError::new(&error))?;
+        Ok(self.revolve_with_options_impl(
+            face,
+            [ox, oy, oz],
+            [dx, dy, dz],
+            angle_degrees,
+            options,
+        )?)
+    }
+
+    fn revolve_with_options_impl(
+        &mut self,
+        face: u32,
+        origin: [f64; 3],
+        direction: [f64; 3],
+        angle_degrees: f64,
+        options: RevolveOptions,
+    ) -> Result<u32, WasmError> {
+        for (value, name) in origin
+            .into_iter()
+            .zip(["ox", "oy", "oz"])
+            .chain(direction.into_iter().zip(["dx", "dy", "dz"]))
+        {
+            validate_finite(value, name)?;
+        }
         validate_finite(angle_degrees, "angle_degrees")?;
         if angle_degrees <= 0.0 || angle_degrees > 360.0 {
             return Err(WasmError::InvalidInput {
                 reason: format!("angle_degrees must be in (0, 360], got {angle_degrees}"),
-            }
-            .into());
+            });
         }
 
         let face_id = self.resolve_face(face)?;
-        let origin = Point3::new(ox, oy, oz);
-        let direction = Vec3::new(dx, dy, dz);
-        let angle_radians = angle_degrees.to_radians();
-
+        let [ox, oy, oz] = origin;
+        let [dx, dy, dz] = direction;
         let solid_id = self.with_topology_transaction(|topo| {
-            revolve(topo, face_id, origin, direction, angle_radians)
+            revolve_with_options(
+                topo,
+                face_id,
+                Point3::new(ox, oy, oz),
+                Vec3::new(dx, dy, dz),
+                angle_degrees.to_radians(),
+                options,
+            )
         })?;
 
         Ok(solid_id_to_u32(solid_id))

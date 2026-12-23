@@ -18,7 +18,7 @@ use remus_operations::extrude::extrude;
 use remus_operations::measure;
 use remus_operations::push_pull::{move_faces, push_pull_face, resize_cylindrical_face};
 use remus_operations::query::opposing_planar_face_pairs;
-use remus_operations::revolve::revolve;
+use remus_operations::revolve::{RevolveOptions, revolve_with_options};
 use remus_operations::sweep::sweep;
 use remus_operations::transform::transform_solid;
 use remus_topology::edge::EdgeCurve;
@@ -436,6 +436,7 @@ fn batch_op_kind(op: &str) -> Option<BatchOpKind> {
         | "cutThreadDetailed"
         | "imprintPlanarPolygon"
         | "revolve"
+        | "revolveWithOptions"
         | "revolveDetailed"
         | "sweep"
         | "sweepWire"
@@ -2010,7 +2011,13 @@ impl RemusKernel {
                     .map_err(StructuredWasmError::from)?;
                 Ok(serde_json::Value::from(solid_id_to_u32(solid)))
             }
-            "revolve" => {
+            "revolve" | "revolveWithOptions" => {
+                let options = match args.get("options") {
+                    Some(options) if op == "revolveWithOptions" && !options.is_null() => {
+                        super::operations::parse_revolve_options(options)?
+                    }
+                    Some(_) | None => RevolveOptions::new(),
+                };
                 let f = get_u32(args, "face")?;
                 let angle_degrees = get_f64(args, "angle")?;
                 let ox = get_optional_f64(args, "originX")?.unwrap_or(0.0);
@@ -2021,12 +2028,13 @@ impl RemusKernel {
                 let az = get_optional_f64(args, "axisZ")?.unwrap_or(1.0);
                 let face_id = self.resolve_face_structured(f)?;
                 // Convert degrees to radians to match the direct WASM binding.
-                let solid = revolve(
+                let solid = revolve_with_options(
                     self.topo_mut(),
                     face_id,
                     Point3::new(ox, oy, oz),
                     Vec3::new(ax, ay, az),
                     angle_degrees.to_radians(),
+                    options,
                 )
                 .map_err(StructuredWasmError::from)?;
                 Ok(serde_json::Value::from(solid_id_to_u32(solid)))

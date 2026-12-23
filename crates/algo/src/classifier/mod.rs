@@ -7,6 +7,8 @@
 //! - **Ray cast**: Multi-ray fallback for general solids.
 
 mod analytic;
+#[cfg(test)]
+pub(crate) mod pointed_sector_tests;
 mod ray_cast;
 pub(crate) mod sphere_patch;
 mod torus_patch;
@@ -23,7 +25,7 @@ pub use ray_cast::{
     ray_cast_inside_votes_cached, ray_cast_inside_votes_cached_with_tolerance,
     ray_cast_inside_votes_with_tolerance, ray_cast_rays_cached,
 };
-pub(crate) use ray_cast::{largest_u_gap, u_in_gap};
+pub(crate) use ray_cast::{is_cone_apex, largest_u_gap, u_in_gap};
 pub(crate) use sphere_patch::{ShellWinding, sphere_face_windings};
 
 use remus_math::tolerance::Tolerance;
