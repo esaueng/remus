@@ -459,6 +459,39 @@ fn sample_edge_curve(
     }
 }
 
+/// How far a run round an axis turns, signed, given the angles at points along
+/// it in order, each up to whole turns. The run never turns back and makes at
+/// most one turn. How evenly the points lie on it does not matter.
+///
+/// Each step is read the short way round. Only one of them can really be more
+/// than half a turn. It then reads backwards by what it lacks of a whole one,
+/// which is more than all the others have left between them. So the others
+/// always say which way the run goes, and the largest is put right by them.
+pub(super) fn turn_along(angles: &[f64]) -> f64 {
+    use std::f64::consts::{PI, TAU};
+    /// What rounding may leave of steps that stand still.
+    const STILL: f64 = 1e-9;
+    let steps = || {
+        angles
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0] + PI).rem_euclid(TAU) - PI)
+    };
+    let largest = steps().fold(0.0, |largest: f64, step| {
+        if step.abs() > largest.abs() {
+            step
+        } else {
+            largest
+        }
+    });
+    let turn: f64 = steps().sum();
+    let others = turn - largest;
+    if others.abs() > STILL && others * largest < 0.0 {
+        turn + TAU.copysign(others)
+    } else {
+        turn
+    }
+}
+
 /// Compute the angular range `(u_start, u_end)` from a set of projected u values.
 ///
 /// Detects the largest angular gap and treats it as the boundary between the
@@ -620,4 +653,36 @@ pub fn axial_band(
         high,
         rims: [rims[0].2.clone(), rims[1].2.clone()],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::turn_along;
+    use std::f64::consts::TAU;
+
+    /// Both ways round, however unevenly the points lie on the arc.
+    #[test]
+    fn a_turn_is_followed_whatever_its_steps() {
+        let runs: [&[f64]; 6] = [
+            &[0.0, 90.0, 180.0, 258.0],
+            &[0.0, 30.0, 55.0, 250.0, 270.0],
+            &[0.0, 0.0, 0.0, 10.0, 90.0],
+            &[0.0, 90.0, 180.0, 270.0, 360.0],
+            &[0.0, 1.0, 182.0, 183.0],
+            &[0.0, 1e-6, 2e-6],
+        ];
+        for run in runs {
+            for start in [0.0_f64, 100.0, 359.5] {
+                for sign in [1.0, -1.0] {
+                    let angles: Vec<f64> = run
+                        .iter()
+                        .map(|&at| f64::mul_add(sign, at, start).to_radians().rem_euclid(TAU))
+                        .collect();
+                    let want = (sign * run[run.len() - 1]).to_radians();
+                    let got = turn_along(&angles);
+                    assert!((got - want).abs() < 1e-12, "{run:?} {start} {sign}: {got}");
+                }
+            }
+        }
+    }
 }

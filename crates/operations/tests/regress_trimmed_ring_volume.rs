@@ -20,6 +20,7 @@ use remus_math::mat::Mat4;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::extrude::extrude;
+use remus_operations::heal::unify_faces;
 use remus_operations::measure::solid_volume;
 use remus_operations::primitives::{make_box, make_cylinder};
 use remus_operations::revolve::revolve;
@@ -241,7 +242,29 @@ fn a_trimmed_flat_end_is_meshed_once_over() {
     }
 }
 
-/// The tool only touches the top, so the prism keeps its volume.
+/// The faces of each wall merged into one, whose rim is then a single arc. Past
+/// two thirds of a turn it was read as the whole one.
+#[test]
+fn a_ring_segment_with_its_walls_merged() {
+    for ring in rings(&[180.0, 250.0, 270.0, 340.0]) {
+        let mut topo = Topology::new();
+        let whole = ring.build(&mut topo);
+        let tool = block(&mut topo, [0.0, -0.1, -1.0], [20.0, 2.0, 9.0]);
+        let mut cut_topo = topo.clone();
+        let cut = boolean(&mut cut_topo, BooleanOp::Cut, whole, tool).unwrap();
+        let area = integral(0.0, 8.0, |z| ring.area(z));
+        let below = integral(0.0, 8.0, |z| ring.area_below(z, 2.0));
+        for (topo, solid, want) in [(topo, whole, area), (cut_topo, cut, area - below)] {
+            let mut topo = topo;
+            assert!(unify_faces(&mut topo, solid).unwrap() > 0);
+            let what = format!("merged, {} degrees, {:?}", ring.degrees, ring.outer);
+            assert_volume(&topo, solid, want, &what);
+        }
+    }
+}
+
+/// The tool only touches the top, so the prism keeps its volume. A wide bore is
+/// larger than the piece of the top it is left whole in.
 #[test]
 fn a_bored_prism_split_along_a_tangent_line() {
     let hexagon = [
@@ -252,20 +275,23 @@ fn a_bored_prism_split_along_a_tangent_line() {
         (-5.0, -9.0),
         (5.0, -9.0),
     ];
-    let mut topo = Topology::new();
-    let profile = polygon(&mut topo, &hexagon.map(|(x, y)| Point3::new(x, y, 0.0)));
-    let prism = extrude(&mut topo, profile, Vec3::new(0.0, 0.0, 1.0), 9.0).unwrap();
-    let bore = make_cylinder(&mut topo, 5.0, 30.0).unwrap();
-    transform_solid(&mut topo, bore, &Mat4::translation(0.0, 1.0, -10.0)).unwrap();
-    let bored = boolean(&mut topo, BooleanOp::Cut, prism, bore).unwrap();
-    let want = 9.0 * 25.0_f64.mul_add(-PI, 270.0);
-    assert_volume(&topo, bored, want, "bored");
-    for x in [0.0, 1.0, 3.0] {
-        let mut topo = topo.clone();
-        let tool = make_cylinder(&mut topo, 8.0, 39.0).unwrap();
-        let place = Mat4::translation(x, 0.0, 17.0) * Mat4::rotation_y(FRAC_PI_2);
-        transform_solid(&mut topo, tool, &place).unwrap();
-        let touched = boolean(&mut topo, BooleanOp::Cut, bored, tool).unwrap();
-        assert_volume(&topo, touched, want, &format!("touched from x = {x}"));
+    for (radius, off) in [(5.0_f64, 1.0), (7.0, 0.0), (8.5, 0.0)] {
+        let mut topo = Topology::new();
+        let profile = polygon(&mut topo, &hexagon.map(|(x, y)| Point3::new(x, y, 0.0)));
+        let prism = extrude(&mut topo, profile, Vec3::new(0.0, 0.0, 1.0), 9.0).unwrap();
+        let bore = make_cylinder(&mut topo, radius, 30.0).unwrap();
+        transform_solid(&mut topo, bore, &Mat4::translation(0.0, off, -10.0)).unwrap();
+        let bored = boolean(&mut topo, BooleanOp::Cut, prism, bore).unwrap();
+        let want = 9.0 * (radius * radius).mul_add(-PI, 270.0);
+        assert_volume(&topo, bored, want, &format!("bored {radius}"));
+        for x in [0.0, 1.0, 3.0] {
+            let mut topo = topo.clone();
+            let tool = make_cylinder(&mut topo, 8.0, 39.0).unwrap();
+            let place = Mat4::translation(x, 0.0, 17.0) * Mat4::rotation_y(FRAC_PI_2);
+            transform_solid(&mut topo, tool, &place).unwrap();
+            let touched = boolean(&mut topo, BooleanOp::Cut, bored, tool).unwrap();
+            let what = format!("bored {radius}, touched from x = {x}");
+            assert_volume(&topo, touched, want, &what);
+        }
     }
 }

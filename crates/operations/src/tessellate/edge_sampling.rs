@@ -592,8 +592,11 @@ pub(super) fn sample_edge_with_params(
     Ok((points, params))
 }
 
+/// Whether a trim leaves out part of a curve's knot domain. Knots have no unit,
+/// so a short domain is read in proportion to its own length.
 fn nurbs_is_subspan((t0, t1): (f64, f64), (u0, u1): (f64, f64)) -> bool {
-    (t0 - u0).abs() > 1e-12 || (t1 - u1).abs() > 1e-12
+    let slack = 1e-12 * (u1 - u0).abs().min(1.0);
+    (t0 - u0).abs() > slack || (t1 - u1).abs() > slack
 }
 
 /// Sample a curved edge and evaluate its curve midway between each pair of
@@ -1003,3 +1006,19 @@ pub fn sample_wire_positions(
 #[cfg(test)]
 #[path = "edge_measure_oracle_tests.rs"]
 mod measure_oracle_tests;
+
+#[cfg(test)]
+mod trim_tests {
+    use super::nurbs_is_subspan;
+
+    /// The same arc with its knots counted in other units keeps its trim.
+    #[test]
+    fn a_trim_is_read_in_proportion_to_its_domain() {
+        for unit in [1e-12, 1.0, 1e6] {
+            let domain = (0.0, unit);
+            assert!(!nurbs_is_subspan(domain, domain));
+            assert!(nurbs_is_subspan((0.25 * unit, unit), domain));
+            assert!(nurbs_is_subspan((unit, 0.25 * unit), domain));
+        }
+    }
+}

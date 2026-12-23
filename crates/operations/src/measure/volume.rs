@@ -12,7 +12,7 @@ use remus_topology::solid::SolidId;
 
 use crate::tessellate;
 
-use super::helpers::{collect_solid_vertex_points, compute_angular_range};
+use super::helpers::{collect_solid_vertex_points, compute_angular_range, turn_along};
 
 mod long_prism;
 mod perforated_plate;
@@ -4553,6 +4553,90 @@ fn nurbs_edge_midpoint(
     curve.evaluate(f64::midpoint(t0, t1))
 }
 
+/// The angles a cylinder or cone wall runs between, read round its boundary, or
+/// `None` unless that is one loop of rulings and parallels that comes back to
+/// the angle it started from.
+///
+/// [`compute_angular_range`] guesses the range from the widest gap between a
+/// few angles. A wall whose spans have been merged into one arc shows it three,
+/// and past two thirds of a turn the gap it leaves open is not the widest: a
+/// 270° ring read as a whole one, 22 % heavy.
+fn wall_angular_run(
+    topo: &Topology,
+    wire: &remus_topology::wire::Wire,
+    surface: &FaceSurface,
+) -> Option<(f64, f64)> {
+    use std::f64::consts::TAU;
+    const STEPS: u32 = 16;
+    /// How nearly the boundary has to come back to where it started, which is
+    /// also how far a ruling may lean.
+    const CLOSED: f64 = 1e-9;
+    let (origin, axis, x_axis, y_axis) = match surface {
+        FaceSurface::Cylinder(c) => (c.origin(), c.axis(), c.x_axis(), c.y_axis()),
+        FaceSurface::Cone(c) => (c.apex(), c.axis(), c.x_axis(), c.y_axis()),
+        FaceSurface::Plane { .. }
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_)
+        | FaceSurface::Nurbs(_) => return None,
+    };
+    let across = |p: Point3| {
+        let v = p - origin;
+        v - axis * v.dot(axis)
+    };
+    let angle = |v: Vec3| v.dot(y_axis).atan2(v.dot(x_axis));
+    let linear = remus_math::tolerance::Tolerance::new().linear;
+
+    let mut run = 0.0_f64;
+    let (mut low, mut high) = (0.0_f64, 0.0_f64);
+    for oe in wire.edges() {
+        let edge = topo.edge(oe.edge()).ok()?;
+        let start = topo.vertex(edge.start()).ok()?.point();
+        let end = topo.vertex(edge.end()).ok()?.point();
+        let (from, to) = (across(start), across(end));
+        if from.length().min(to.length()) <= linear {
+            return None; // the angle at the axis is anyone's
+        }
+        let swept = match edge.curve() {
+            EdgeCurve::Line => {
+                let leaned = turn_along(&[angle(from), angle(to)]);
+                if (leaned * from.length()).abs() > linear {
+                    return None;
+                }
+                leaned
+            }
+            EdgeCurve::Circle(_) | EdgeCurve::NurbsCurve(_) => {
+                if !edge_is_iso_v_parallel(topo, edge, surface) {
+                    return None;
+                }
+                let (t0, t1) = edge.strict_domain().ok()?;
+                let angles: Vec<f64> = (0..=STEPS)
+                    .map(|step| {
+                        let t = (t1 - t0).mul_add(f64::from(step) / f64::from(STEPS), t0);
+                        angle(across(edge.curve().evaluate_with_endpoints(t, start, end)))
+                    })
+                    .collect();
+                // The vertices say exactly where it ends, which leaves the
+                // samples to say how often it comes round.
+                let apart = angle(to) - angle(from);
+                apart + ((turn_along(&angles) - apart) / TAU).round() * TAU
+            }
+            EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+                return None;
+            }
+        };
+        run += if oe.is_forward() { swept } else { -swept };
+        low = low.min(run);
+        high = high.max(run);
+    }
+    if run.abs() > CLOSED || high - low <= CLOSED || high - low > TAU + CLOSED {
+        return None;
+    }
+    let first = wire.edges().first()?;
+    let first = first.oriented_start(topo.edge(first.edge()).ok()?);
+    let (u, _) = surface.project_point(topo.vertex(first).ok()?.point())?;
+    Some((u + low, u + high))
+}
+
 fn analytic_cylinder_signed_volume(
     topo: &Topology,
     face_id: FaceId,
@@ -4630,7 +4714,8 @@ fn analytic_cylinder_signed_volume(
         return Ok(0.0);
     }
 
-    let u_range = compute_angular_range(&mut u_vals);
+    let u_range = wall_angular_run(topo, wire, face.surface())
+        .unwrap_or_else(|| compute_angular_range(&mut u_vals));
 
     let r = cyl.radius();
     let x_axis = cyl.x_axis();
@@ -4763,6 +4848,17 @@ struct PlanarFaceExact {
     exact_boundary: bool,
 }
 
+/// What [`read_planar_face`] made of a face's boundary.
+enum PlanarFaceReading {
+    /// The closed-form integral.
+    Exact(PlanarFaceExact),
+    /// The holes take up more than the outer boundary encloses, so the loops
+    /// do not bound one region.
+    HolesExceedIt,
+    /// Not a boundary this reads.
+    Declined,
+}
+
 /// Exact signed volume contribution of any line-and-arc-bounded PLANAR face.
 ///
 /// See [`planar_cap_signed_volume`] for the derivation; this is the unrestricted
@@ -4771,9 +4867,20 @@ fn planar_face_signed_volume(
     topo: &Topology,
     face_id: FaceId,
 ) -> Result<Option<PlanarFaceExact>, crate::OperationsError> {
+    Ok(match read_planar_face(topo, face_id)? {
+        PlanarFaceReading::Exact(exact) => Some(exact),
+        PlanarFaceReading::HolesExceedIt | PlanarFaceReading::Declined => None,
+    })
+}
+
+/// [`planar_face_signed_volume`], and why there is none.
+fn read_planar_face(
+    topo: &Topology,
+    face_id: FaceId,
+) -> Result<PlanarFaceReading, crate::OperationsError> {
     let face = topo.face(face_id)?;
     let FaceSurface::Plane { normal, d } = face.surface() else {
-        return Ok(None);
+        return Ok(PlanarFaceReading::Declined);
     };
     let normal = *normal;
     // `d` is the offset along the STORED normal (`P·n = d`); the divergence
@@ -4781,7 +4888,7 @@ fn planar_face_signed_volume(
     // that hand in an unnormalised plane.
     let n_len = normal.length();
     if n_len <= 0.0 || !n_len.is_finite() {
-        return Ok(None);
+        return Ok(PlanarFaceReading::Declined);
     }
     let d = *d / n_len;
 
@@ -4789,7 +4896,7 @@ fn planar_face_signed_volume(
     // seen from +normal yields a positive signed area.
     let frame = match remus_math::frame::Frame3::from_normal(Point3::new(0.0, 0.0, 0.0), normal) {
         Ok(f) => f,
-        Err(_) => return Ok(None),
+        Err(_) => return Ok(PlanarFaceReading::Declined),
     };
     let (ex, ey) = (frame.x, frame.y);
 
@@ -4799,7 +4906,7 @@ fn planar_face_signed_volume(
     // class), which would ADD the hole's disc. A hole is inside the outer by
     // definition, so |outer| − Σ|hole| is the geometric area either way.
     let Some(outer) = planar_wire_signed_area2(topo, face.outer_wire(), ex, ey)? else {
-        return Ok(None);
+        return Ok(PlanarFaceReading::Declined);
     };
     let mut arc_edges = outer.arc_edges;
     let mut arc_length = outer.arc_length;
@@ -4808,7 +4915,7 @@ fn planar_face_signed_volume(
     let mut holes = Vec::with_capacity(face.inner_wires().len());
     for &iw in face.inner_wires() {
         let Some(hole) = planar_wire_signed_area2(topo, iw, ex, ey)? else {
-            return Ok(None);
+            return Ok(PlanarFaceReading::Declined);
         };
         holes.push(hole);
     }
@@ -4824,7 +4931,7 @@ fn planar_face_signed_volume(
     let depths = match nesting {
         InnerLoopNesting::Nested(depths) => Some(depths),
         InnerLoopNesting::Flat | InnerLoopNesting::Invalid => None,
-        InnerLoopNesting::Undecided(_) => return Ok(None),
+        InnerLoopNesting::Undecided(_) => return Ok(PlanarFaceReading::Declined),
     };
     for (k, hole) in holes.iter().enumerate() {
         arc_edges += hole.arc_edges;
@@ -4837,7 +4944,7 @@ fn planar_face_signed_volume(
         }
     }
     if area_mag2 < 0.0 {
-        return Ok(None); // holes exceed the outer boundary — not a sane cap
+        return Ok(PlanarFaceReading::HolesExceedIt); // not a sane cap
     }
 
     // `area_mag2/2` is the geometric area. The divergence-theorem contribution
@@ -4847,7 +4954,7 @@ fn planar_face_signed_volume(
     // from the outward offset, not from the wire winding.
     let area = area_mag2 / 2.0;
     let d_out = if face.is_reversed() { -d } else { d };
-    Ok(Some(PlanarFaceExact {
+    Ok(PlanarFaceReading::Exact(PlanarFaceExact {
         volume: d_out * area / 3.0,
         area,
         arc_edges,
@@ -5310,7 +5417,8 @@ fn rectangle_cone_signed_volume(
         return Ok(0.0);
     }
 
-    let u_range = compute_angular_range(&mut u_vals);
+    let u_range = wall_angular_run(topo, wire, &FaceSurface::Cone(cone.clone()))
+        .unwrap_or_else(|| compute_angular_range(&mut u_vals));
 
     let (sin_a, cos_a) = cone.half_angle().sin_cos();
     let x_axis = cone.x_axis();
@@ -6132,19 +6240,29 @@ fn planar_face_area_is_consistent(
 }
 
 /// Whether some planar face's own tessellation covers another area than its
-/// lines and arcs enclose (see [`planar_face_area_is_consistent`]).
+/// lines and arcs enclose (see [`planar_face_area_is_consistent`]), or has to
+/// because its holes are larger than the face.
 fn has_mismeshed_flat_face(
     topo: &Topology,
     solid: SolidId,
     deflection: f64,
 ) -> Result<bool, crate::OperationsError> {
     for face in remus_topology::explorer::solid_faces(topo, solid)? {
-        let Some(exact) = planar_face_signed_volume(topo, face)? else {
-            continue;
+        let mismeshed = match read_planar_face(topo, face)? {
+            PlanarFaceReading::Exact(exact) => {
+                exact.exact_boundary
+                    && !planar_face_area_is_consistent(
+                        topo,
+                        face,
+                        exact.area,
+                        exact.arc_length,
+                        deflection,
+                    )
+            }
+            PlanarFaceReading::HolesExceedIt => true,
+            PlanarFaceReading::Declined => false,
         };
-        if exact.exact_boundary
-            && !planar_face_area_is_consistent(topo, face, exact.area, exact.arc_length, deflection)
-        {
+        if mismeshed {
             return Ok(true);
         }
     }
