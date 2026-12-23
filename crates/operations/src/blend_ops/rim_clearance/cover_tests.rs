@@ -719,6 +719,182 @@ fn a_ring_between_a_cone_caps_rim_and_its_apex_is_entered() {
     }
 }
 
+/// The case the re-check of the covers found: a cone cap as tall as its
+/// tolerance, whose side of the apex the widened heights do not tell.
+#[test]
+fn a_cone_cap_as_small_as_its_tolerance_is_left_to_the_search() {
+    let mut topo = Topology::new();
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let cone = ConicalSurface::new(Point3::new(0.0, 0.0, 0.0), up, 0.4).unwrap();
+    let (tan, size) = (0.4_f64.tan(), 1e-8);
+    let deep = 2e-11 / 0.4_f64.sin();
+    let out = 3.5e-8 / tan - deep;
+    let mut crossed = 0;
+    for reversed in [false, true] {
+        for rim in [-1e-7, 1e-7] {
+            let face = rimmed(
+                &mut topo,
+                FaceSurface::Cone(cone.clone()),
+                &[(rim, 1e-7 / tan, true)],
+                reversed,
+            );
+            for axis in [up, -up] {
+                let x = Vec3::new(1.0, 0.0, 0.0);
+                let ring = Ring {
+                    frame: Frame {
+                        origin: Point3::new(0.0, 0.0, 0.0),
+                        axis,
+                        x,
+                        y: axis.cross(x),
+                    },
+                    corners: [[out, 3.5e-8], [out + size, 3.5e-8], [out, 3.5e-8 - size]],
+                    ball: None,
+                    sweep: Some((0.2, 1.0)),
+                    wide: false,
+                };
+                let [alone, covered] = [true, false].map(|unread| {
+                    let mut covers = Covers {
+                        unread,
+                        ..Covers::default()
+                    };
+                    ring.reached_by(&topo, face, false, &mut covers)
+                });
+                assert_eq!(
+                    format!("{alone:?}"),
+                    format!("{covered:?}"),
+                    "rim at {rim}, axis {axis:?}"
+                );
+                crossed += usize::from(matches!(alone, Reach::Crosses(_)));
+            }
+        }
+    }
+    assert!(crossed >= 4, "only {crossed} rings were crossed");
+}
+
+/// What a tolerance could decide wrongly is held on both sides or not at all.
+#[test]
+fn no_cover_rests_on_a_tolerance() {
+    let mut topo = Topology::new();
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let steep = |angle: f64| FaceSurface::Cone(ConicalSurface::new(origin, up, angle).unwrap());
+    let on = |angle: f64, height: f64, turn: f64| {
+        let (sin, cos) = turn.sin_cos();
+        let out = height / angle.tan();
+        Point3::new(out * cos, out * sin, height)
+    };
+    let polygon = |topo: &mut Topology, surface: FaceSurface, corners: &[(Point3, f64)]| {
+        let corners: Vec<_> = corners
+            .iter()
+            .map(|&(p, tolerance)| topo.add_vertex(Vertex::new(p, tolerance)))
+            .collect();
+        let edges = (0..corners.len())
+            .map(|i| {
+                let next = corners[(i + 1) % corners.len()];
+                let edge = topo.add_edge(Edge::new(corners[i], next, EdgeCurve::Line));
+                OrientedEdge::new(edge, true)
+            })
+            .collect();
+        let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+        topo.add_face(Face::new(wire, Vec::new(), surface))
+    };
+    let covered = |topo: &Topology, face| Cover::of(topo, face).unwrap();
+
+    // A wide cone so flat that its whole height is within the tolerance.
+    let flat = 5e-9_f64;
+    let face = rimmed(
+        &mut topo,
+        steep(flat),
+        &[(10.0 * flat.tan(), 10.0, true)],
+        false,
+    );
+    assert!(covered(&topo, face).is_none(), "a flat cone");
+
+    // A cap that passes the apex by less than its tolerance is held there.
+    let low = [(origin + up * -5e-8, 1e-7)];
+    let high = [0.0, 2.0, 4.0].map(|turn| (on(0.4, 2.0, turn), 1e-7));
+    let face = polygon(&mut topo, steep(0.4), &[&high[..], &low[..]].concat());
+    let cover = covered(&topo, face).unwrap();
+    assert!(cover.holds(on(0.4, -5e-8, 1.0)) && cover.holds(on(0.4, 1.0, 5.0)));
+
+    // A thin needle's wire passes the axis on a side its tolerance does not
+    // tell, and a loose vertex may be the apex though its edges are not.
+    for (angle, corners) in [
+        (
+            1.57,
+            [(1.0, 0.0), (1.0, 0.5), (2.0, 0.2)].map(|(h, t)| (on(1.57, h, t), 1e-3)),
+        ),
+        (
+            0.4,
+            [
+                (on(0.4, 0.05, 0.0), 0.2),
+                (on(0.4, 2.0, 0.3), 1e-7),
+                (on(0.4, 2.0, 0.0), 1e-7),
+            ],
+        ),
+    ] {
+        let face = polygon(&mut topo, steep(angle), &corners);
+        let cover = covered(&topo, face).unwrap();
+        assert!(cover.holds(on(angle, 0.01, 2.0)), "half-angle {angle}");
+    }
+
+    // Nothing says which wire of a face is its rim.
+    let rim = ring_edge(&mut topo, up, 2.0, 2.0 / 0.4_f64.tan());
+    let rim = topo.add_wire(Wire::new(vec![OrientedEdge::new(rim, true)], true).unwrap());
+    let hole = [(1.0, 0.0), (1.2, 0.0), (1.2, 0.3)].map(|(h, t)| (on(0.4, h, t), 1e-7));
+    let hole = polygon(&mut topo, steep(0.4), &hole);
+    let hole = topo.face(hole).unwrap().outer_wire();
+    let face = topo.add_face(Face::new(hole, vec![rim], steep(0.4)));
+    assert!(covered(&topo, face).unwrap().holds(on(0.4, 0.1, 2.0)));
+
+    // A sliver whose longest edge stands on its plane gives no direction.
+    let plane = FaceSurface::Plane { normal: up, d: 0.0 };
+    let sliver = [[0.0, 0.0, 0.0], [3e-24, 0.0, 9e-8], [0.0, 2e-8, 9e-8]]
+        .map(|[x, y, z]| (Point3::new(x, y, z), 1e-7));
+    let face = polygon(&mut topo, plane, &sliver);
+    let cover = covered(&topo, face).unwrap();
+    for (corner, _) in sliver {
+        let foot = Point3::new(corner.x(), corner.y(), 0.0);
+        assert!(cover.holds(foot), "{foot:?}");
+    }
+
+    // A span between two knots that count as one, though it is 5 long.
+    let row = |x: f64| [0.0, 1.0].map(|y| Point3::new(x, y, 0.0)).to_vec();
+    let sheet = NurbsSurface::new(
+        1,
+        1,
+        vec![0.0, 0.0, 5e-16, 1.0, 1.0],
+        vec![0.0, 0.0, 1.0, 1.0],
+        vec![row(0.0), row(5.0), row(6.0)],
+        vec![vec![1.0; 2]; 3],
+    )
+    .unwrap();
+    let square = [[0.0, 0.0], [6.0, 0.0], [6.0, 1.0], [0.0, 1.0]]
+        .map(|[x, y]| (Point3::new(x, y, 0.0), 1e-7));
+    let face = polygon(&mut topo, FaceSurface::Nurbs(sheet), &square);
+    assert!(covered(&topo, face).is_none(), "a span no wider than 5e-16");
+
+    // A ring no thicker than the rounding where it lies is never left out.
+    let solid = block(&mut topo, [0.0; 3], [1.0; 3]);
+    let face = solid_faces(&topo, solid).unwrap()[0];
+    let cover = covered(&topo, face).unwrap();
+    for size in [0.0, 1e-9] {
+        let ring = Ring {
+            frame: Frame {
+                origin: Point3::new(1e6, 0.0, 0.0),
+                axis: up,
+                x: Vec3::new(1.0, 0.0, 0.0),
+                y: Vec3::new(0.0, 1.0, 0.0),
+            },
+            corners: [[1.0, 0.0], [1.0 + size, 0.0], [1.0, size]],
+            ball: None,
+            sweep: None,
+            wide: false,
+        };
+        assert!(cover.may_enter(&topo, &ring, DEPTH * ring.thinner_side(), 32));
+    }
+}
+
 /// Whatever a query of a face answers with lies in one of its cover's pieces.
 #[test]
 fn a_cover_holds_every_answer_a_query_gives() {

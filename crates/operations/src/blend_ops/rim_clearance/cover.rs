@@ -25,12 +25,19 @@
 //!   seam, is held because the whole carrier is. So is a NURBS surface,
 //!   closed or collapsed at a pole or not.
 //!
+//! No tolerance may decide what is left out. A face or ring about as small as
+//! its tolerance has no side to be told by it, so whatever is chosen (a
+//! cone's nappe, whether a wire winds round its axis, a plane's directions)
+//! is chosen from what was measured before any widening, and where that does
+//! not decide it there is no cover, or the cover holds both answers.
+//!
 //! [`Cover::may_enter`] answers `false` only when every piece is kept out.
 //! `true` is no finding: the face may cross, or the proof ran out of steps.
 
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use remus_check::util::cone_face_may_hold_apex;
+use remus_math::surfaces::ConicalSurface;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::Point3;
 use remus_topology::Topology;
@@ -47,6 +54,11 @@ use crate::distance::exact_trim::{
 /// Halvings a proof may take in place of one query. A query of a plane costs
 /// about as much as this many, and one of a NURBS face far more.
 const HALVINGS: usize = 16;
+
+/// Distinct knots nearer than this are not told apart when a NURBS curve or
+/// surface is cut into Bézier pieces (which compares knots to `1e-15`), and
+/// the span between them, however long, may be lost.
+const KNOTS_APART: f64 = 1e-14;
 
 /// What is known of a piece.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -79,6 +91,11 @@ impl Cover {
         let mut edges: Vec<Piece> = Vec::new();
         for edge in face_edges(topo, face)? {
             let data = topo.edge(edge)?;
+            if let EdgeCurve::NurbsCurve(curve) = data.curve()
+                && !told_apart(curve.knots())
+            {
+                return Ok(None);
+            }
             let Some(read) = edge_pieces(topo, edge, &frame)? else {
                 return Ok(None);
             };
@@ -90,7 +107,10 @@ impl Cover {
                 // A sewn vertex may lie off its curve.
                 edges.push(vec![homogeneous(frame.local(vertex.point()), 1.0)]);
             }
-            slack = slack.max(data.effective_tolerance(tolerance));
+            // An edge may state less than its vertices do.
+            slack = slack
+                .max(data.effective_tolerance(tolerance))
+                .max(tolerance);
         }
         let Some(carrier) = carrier_pieces(topo, face, &frame, &edges, slack)? else {
             return Ok(None);
@@ -135,6 +155,10 @@ impl Cover {
         effort: usize,
     ) -> bool {
         let depth = depth - self.rounding - ring.rounding();
+        // Of a ring no thicker than the rounding nothing can be told.
+        if depth.is_nan() || depth <= 0.0 {
+            return true;
+        }
         let mut halvings = HALVINGS * effort;
         let mut queries = effort;
         let mut stack = self.pieces.clone();
@@ -195,22 +219,119 @@ impl Cover {
     }
 }
 
+/// Whether no two distinct knots are too near to cut a curve between them.
+fn told_apart(knots: &[f64]) -> bool {
+    knots
+        .windows(2)
+        .all(|pair| pair[1].to_bits() == pair[0].to_bits() || pair[1] - pair[0] >= KNOTS_APART)
+}
+
 /// Whether a cone face may hold its apex with no edge there. `false` is
-/// proven: its outer wire does not wind round the axis. A NURBS edge is only
-/// sampled for that, so a face with one is taken to hold it.
-fn holds_apex(topo: &Topology, face: FaceId) -> Result<bool, OperationsError> {
-    for used in topo.wire(topo.face(face)?.outer_wire())?.edges() {
+/// proven: it has one wire, which does not wind round the axis and keeps
+/// farther than `margin` from it, so that no edge within its tolerance
+/// winds either. A NURBS edge is only sampled for that, so a face with one is
+/// taken to hold its apex; so is one with inner wires, as nothing says which
+/// of them is the rim.
+fn holds_apex(
+    topo: &Topology,
+    face: FaceId,
+    axes: &Axes,
+    edges: &[Piece],
+    margin: f64,
+) -> Result<bool, OperationsError> {
+    let data = topo.face(face)?;
+    if !data.inner_wires().is_empty() {
+        return Ok(true);
+    }
+    for used in topo.wire(data.outer_wire())?.edges() {
         if matches!(topo.edge(used.edge())?.curve(), EdgeCurve::NurbsCurve(_)) {
             return Ok(true);
         }
     }
+    if edges.iter().any(|piece| from_axis(axes, piece) <= margin) {
+        return Ok(true);
+    }
     Ok(cone_face_may_hold_apex(topo, face).unwrap_or(true))
+}
+
+/// A distance from the axis that no point of a piece comes nearer than: the
+/// least its control points reach along one direction square to the axis.
+fn from_axis(axes: &Axes, piece: &Piece) -> f64 {
+    let flat: Vec<[f64; 2]> = piece
+        .iter()
+        .map(|&p| axes.local(projected(p)))
+        .map(|[x, y, _]| [x, y])
+        .collect();
+    let (x, y) = flat
+        .iter()
+        .fold((0.0, 0.0), |(x, y), p| (x + p[0], y + p[1]));
+    let length = f64::hypot(x, y);
+    if length > 0.0 {
+        flat.iter()
+            .map(|p| (x / length).mul_add(p[0], y / length * p[1]))
+            .fold(f64::INFINITY, f64::min)
+    } else {
+        0.0
+    }
+}
+
+/// The straight meridians of a cone, between heights from its apex, that hold
+/// a face with these edges, or `None` when they do not tell which side of the
+/// apex the face lies on.
+///
+/// The side is read from the edges' heights as they are. A face that keeps
+/// within `slack` of the apex, or passes it by more on both sides, has none.
+/// One that comes that near only at one end, as where it is pointed, is held
+/// a little way past the apex too: two nets, for one across the apex would
+/// join the sides.
+fn cone_heights(
+    topo: &Topology,
+    face: FaceId,
+    axes: &Axes,
+    frame: &Frame,
+    edges: &[Piece],
+    slack: f64,
+) -> Result<Option<Vec<(f64, f64)>>, OperationsError> {
+    let Some((low, high)) = extent(edges, |p| axes.local(p)[2]) else {
+        return Ok(None);
+    };
+    let apex = (axes.origin - Point3::new(0.0, 0.0, 0.0)).length();
+    let size = edges
+        .iter()
+        .flatten()
+        .map(|&p| (projected(p) - axes.origin).length())
+        .fold(apex, f64::max);
+    let margin = slack + 2.0 * frame.error + 1e-12 * size;
+    let side = match (low < -margin, high > margin) {
+        (false, true) => 1.0,
+        (true, false) => -1.0,
+        (true, true) | (false, false) => return Ok(None),
+    };
+    let (near, far) = if side > 0.0 {
+        (low, high)
+    } else {
+        (-high, -low)
+    };
+    let (near, far) = (near - margin, far + margin);
+    let heights = if near <= 0.0 {
+        vec![(0.0, far), (near, 0.0)]
+    } else if holds_apex(topo, face, axes, edges, margin)? {
+        vec![(0.0, far)]
+    } else {
+        vec![(near, far)]
+    };
+    Ok(Some(
+        heights
+            .into_iter()
+            .map(|(from, to)| (side * from, side * to))
+            .collect(),
+    ))
 }
 
 /// Nets that hold as much of a carrier as a face with these edges can reach:
 /// the rectangle about them in a plane, the band between their heights on a
-/// cylinder or cone, on to the apex where the face may hold it, and all of
-/// any other carrier. The edges lie within `slack` of the carrier.
+/// cylinder or cone (see [`cone_heights`]), and all of any other carrier. The
+/// edges lie within `slack` of the carrier.
 fn carrier_pieces(
     topo: &Topology,
     face: FaceId,
@@ -219,26 +340,54 @@ fn carrier_pieces(
     slack: f64,
 ) -> Result<Option<Vec<Patch>>, OperationsError> {
     let surface = topo.face(face)?.surface();
-    let apex = matches!(surface, FaceSurface::Cone(_)) && holds_apex(topo, face)?;
-    Ok(carrier_nets(surface, frame, edges, slack, apex))
+    if let FaceSurface::Cone(cone) = surface {
+        return cone_nets(topo, face, cone, frame, edges, slack);
+    }
+    Ok(carrier_nets(surface, frame, edges, slack))
 }
 
-/// [`carrier_pieces`] of a face that holds its carrier's apex if `apex`.
+/// [`carrier_pieces`] of a cone.
+fn cone_nets(
+    topo: &Topology,
+    face: FaceId,
+    cone: &ConicalSurface,
+    frame: &Frame,
+    edges: &[Piece],
+    slack: f64,
+) -> Result<Option<Vec<Patch>>, OperationsError> {
+    let Some(axes) = Axes::new(frame.local(cone.apex()), cone.axis()) else {
+        return Ok(None);
+    };
+    let (sin, cos) = cone.half_angle().sin_cos();
+    let end = |height: f64| [cos / sin * height, height, 1.0];
+    Ok(
+        cone_heights(topo, face, &axes, frame, edges, slack)?.map(|heights| {
+            let meridians: Vec<_> = heights
+                .into_iter()
+                .map(|(from, to)| vec![end(from), end(to)])
+                .collect();
+            turned(&axes, &meridians)
+        }),
+    )
+}
+
+/// Meridians turned all the way round an axis, a quarter at a time.
+fn turned(axes: &Axes, meridians: &[Vec<[f64; 3]>]) -> Vec<Patch> {
+    quarters(0.0, TAU)
+        .into_iter()
+        .flat_map(|turn| meridians.iter().map(move |m| axes.revolve(m, turn)))
+        .collect()
+}
+
+/// [`carrier_pieces`] of any carrier but a cone, which has none here.
 fn carrier_nets(
     surface: &FaceSurface,
     frame: &Frame,
     edges: &[Piece],
     slack: f64,
-    apex: bool,
 ) -> Option<Vec<Patch>> {
     let extent = |coordinate: &dyn Fn(Point3) -> f64| {
         extent(edges, coordinate).map(|(low, high)| (low - slack, high + slack))
-    };
-    let turned = |axes: &Axes, meridians: &[Vec<[f64; 3]>]| -> Vec<Patch> {
-        quarters(0.0, TAU)
-            .into_iter()
-            .flat_map(|turn| meridians.iter().map(move |m| axes.revolve(m, turn)))
-            .collect()
     };
     match surface {
         FaceSurface::Plane { normal, d } => {
@@ -251,7 +400,12 @@ fn carrier_nets(
                 .map(|edge| projected(edge[1]) - projected(edge[0]))
                 .max_by(|a, b| a.length_squared().total_cmp(&b.length_squared()));
             let mut axes = Axes::new(foot, *normal)?;
-            if let Some(x) = along.and_then(|x| x.normalize().ok()) {
+            // An edge as short as its tolerance may stand on the plane, and
+            // then gives no direction in it.
+            let along = along
+                .and_then(|x| x.normalize().ok())
+                .filter(|x| axes.z.dot(*x).abs() < 0.5);
+            if let Some(x) = along {
                 axes.y = axes.z.cross(x).normalize().ok()?;
                 axes.x = axes.y.cross(axes.z);
             }
@@ -269,22 +423,7 @@ fn carrier_nets(
             let end = |height: f64| [c.radius(), height, 1.0];
             Some(turned(&axes, &[vec![end(low), end(high)]]))
         }
-        FaceSurface::Cone(c) => {
-            let axes = Axes::new(frame.local(c.apex()), c.axis())?;
-            let (low, high) = extent(&|p| axes.local(p)[2])?;
-            // Heights are measured from the apex, and a face keeps to one
-            // side of it: a net across it would join the two.
-            let (low, high) = if low >= -2.0 * slack {
-                (if apex { 0.0 } else { low.max(0.0) }, high)
-            } else if high <= 2.0 * slack {
-                (low, if apex { 0.0 } else { high.min(0.0) })
-            } else {
-                return None;
-            };
-            let (sin, cos) = c.half_angle().sin_cos();
-            let end = |height: f64| [cos / sin * height, height, 1.0];
-            Some(turned(&axes, &[vec![end(low), end(high)]]))
-        }
+        FaceSurface::Cone(_) => None,
         FaceSurface::Sphere(s) => {
             let arcs: Vec<_> = quarters(-FRAC_PI_2, FRAC_PI_2)
                 .into_iter()
@@ -301,7 +440,9 @@ fn carrier_nets(
             let axes = Axes::new(frame.local(t.center()), t.z_axis())?;
             Some(turned(&axes, &arcs))
         }
-        FaceSurface::Nurbs(surface) => surface_patches(surface, frame),
+        FaceSurface::Nurbs(surface) => (told_apart(surface.knots_u())
+            && told_apart(surface.knots_v()))
+        .then(|| surface_patches(surface, frame))?,
     }
 }
 
