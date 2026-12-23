@@ -654,6 +654,7 @@ impl PreparedSolid<'_> {
                 origin,
                 direction,
                 elliptic_trim,
+                &self.faces,
             )?;
             if let Some(memo) = memo {
                 memo.record(prepared.fid, origin, direction, count);
@@ -695,6 +696,7 @@ impl PreparedSolid<'_> {
                 origin,
                 direction,
                 self.skeleton.elliptic_trim(prepared.fid),
+                &self.faces,
             )?;
         }
         Ok(crossings)
@@ -921,6 +923,7 @@ mod tests {
             origin,
             direction,
             super::super::boundary::EllipticTrim::Independent,
+            &[],
         )
         .unwrap_err();
         let oneshot_err =

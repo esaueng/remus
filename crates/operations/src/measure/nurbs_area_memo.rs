@@ -507,9 +507,10 @@ impl KeyWriter {
 /// edges, curves, trims, tolerances, vertex positions and pcurves), the
 /// authoritative loops and coedges with their periodic windings, and the
 /// wires' body classes and vertices' tolerances: every field of the face and
-/// the entities under it. Handles enter as first-occurrence ordinals. `None`
-/// when an entity is missing.
-pub fn face_content_words(topo: &Topology, face_id: FaceId) -> Option<Vec<u64>> {
+/// the entities under it. Handles enter as first-occurrence ordinals. A sphere
+/// face that does not lie left of its loops adds its [`sphere_side`] in the body
+/// with the faces `asked`. `None` when an entity is missing.
+pub fn face_content_words(topo: &Topology, face_id: FaceId, asked: &[FaceId]) -> Option<Vec<u64>> {
     let face = topo.face(face_id).ok()?;
     let mut writer = KeyWriter {
         words: 0,
@@ -570,7 +571,30 @@ pub fn face_content_words(topo: &Topology, face_id: FaceId) -> Option<Vec<u64>> 
             }
         }
     }
+    match sphere_side(topo, face_id, asked)? {
+        0 => {}
+        side => writer.word(side),
+    }
     writer.key
+}
+
+/// Which side of its stored loops a sphere face lies on in the body with the
+/// faces `asked` (empty where no body is meant): 0 for the left, and for every
+/// other face, 1 for the right, 2 where it is not known.
+///
+/// It is read off the shells that hold the face, so it is no part of the face's
+/// own content, and both its mesh and its ray crossings depend on it. `None`
+/// when an entity is missing.
+pub fn sphere_side(topo: &Topology, face_id: FaceId, asked: &[FaceId]) -> Option<u64> {
+    if !matches!(topo.face(face_id).ok()?.surface(), FaceSurface::Sphere(_)) {
+        return Some(0);
+    }
+    let left = remus_check::classify::shell_winds_left_in(topo, face_id, asked).ok()?;
+    Some(match left {
+        Some(true) => 0,
+        Some(false) => 1,
+        None => 2,
+    })
 }
 
 /// Count the complete key, then allocate and write it only when it fits.

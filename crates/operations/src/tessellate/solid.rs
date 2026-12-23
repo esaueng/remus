@@ -2918,6 +2918,7 @@ fn tessellate_faces_core(
                 },
                 &plan.edge_chains,
                 &plan.merged.positions,
+                all_faces,
             )
         {
             match session.try_replay(
@@ -2954,6 +2955,7 @@ fn tessellate_faces_core(
             allow_latitude_cap,
             allow_analytic_hemisphere,
             cylinder_strip,
+            all_faces,
             &plan.edge_chains,
             &mut plan.merged,
             &mut plan.point_to_global,
@@ -3713,7 +3715,8 @@ fn wall_patch_closed(
     }))
 }
 
-/// Tessellate a single face, reusing shared edge vertices from the global mesh.
+/// Tessellate a single face of the body with the faces `asked`, reusing shared
+/// edge vertices from the global mesh.
 ///
 /// Returns whether the face was a NURBS face meshed by the CDT in its own
 /// frame (`NurbsFrame`): the face mesh cache replays a translated copy of
@@ -3728,6 +3731,7 @@ pub(super) fn tessellate_face_with_shared_edges(
     allow_latitude_cap: bool,
     allow_analytic_hemisphere: bool,
     cylinder_strip: face_cache::CylinderStripPolicy,
+    asked: &[FaceId],
     edge_global_indices: &DetHashMap<usize, Vec<u32>>,
     merged: &mut TriangleMesh,
     point_to_global: &mut PointMergeMap,
@@ -4031,7 +4035,7 @@ pub(super) fn tessellate_face_with_shared_edges(
             || (matches!(face_data.surface(), FaceSurface::Sphere(_))
                 && tessellate_sphere_cap_shared(
                     topo,
-                    Some(face_id),
+                    Some((face_id, asked)),
                     face_data,
                     deflection,
                     angular_tol,
@@ -4414,6 +4418,7 @@ mod inner_tangent_runout_tests {
                         true,
                         false,
                         face_cache::CylinderStripPolicy::Ineligible,
+                        &faces,
                         &plan.edge_chains,
                         &mut plan.merged,
                         &mut plan.point_to_global,

@@ -124,13 +124,15 @@ pub(super) fn holds_a_pole(
 /// Whether a face's loops are stored with the face on their right: nothing
 /// fixes how a shell winds its wires, only that all its faces' run alike. Loops
 /// that claim to hold more than one region, or a lone one that claims more than
-/// a hemisphere, are read against the face's neighbours.
+/// a hemisphere, are read against the face's neighbours: those of the body
+/// with the faces `asked` where the shells that hold the face differ.
 pub(super) fn is_stored_turned(
     topo: &Topology,
     face: FaceId,
     sphere: &SphericalSurface,
     loops: &[Vec<u32>],
     positions: &[Point3],
+    asked: &[FaceId],
 ) -> bool {
     let doubtful = match loops {
         [] => false,
@@ -140,7 +142,7 @@ pub(super) fn is_stored_turned(
     };
     doubtful
         && matches!(
-            remus_check::classify::shell_winds_left(topo, face),
+            remus_check::classify::shell_winds_left_in(topo, face, asked),
             Ok(Some(false))
         )
 }

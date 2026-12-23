@@ -425,7 +425,13 @@ impl<'a> PreparedDistanceSolid<'a> {
         // the upper-bound witness for branch-and-bound.
         for &idx in &self.mandatory {
             let fid = self.faces[idx];
-            let result = match super::point_to_face_validated(self.topo, point, fid, self.options) {
+            let result = match super::point_to_face_validated(
+                self.topo,
+                point,
+                fid,
+                self.options,
+                &self.faces,
+            ) {
                 Ok(result) => result,
                 Err(err) => {
                     scratch.clear();
@@ -456,6 +462,7 @@ impl<'a> PreparedDistanceSolid<'a> {
                 point,
                 candidate.face,
                 self.options,
+                &self.faces,
             ) {
                 Ok(result) => result,
                 Err(err) => {

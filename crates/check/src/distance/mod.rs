@@ -201,7 +201,9 @@ fn point_to_solid_impl(
     // Mandatory side path: exhaustive, in face-index order, establishing the
     // upper-bound witness for branch-and-bound.
     for &fid in &mandatory {
-        if let Some((dist, closest)) = point_to_face(topo, point, fid)? {
+        if let Some((dist, closest)) =
+            point_to_face_validated(topo, point, fid, DistanceOptions::default(), &face_ids)?
+        {
             evaluated += 1;
             if dist < best_dist {
                 best_dist = dist;
@@ -232,7 +234,13 @@ fn point_to_solid_impl(
             stats.faces_skipped_by_bound += 1;
             continue;
         }
-        let result = match point_to_face(topo, point, item.face) {
+        let result = match point_to_face_validated(
+            topo,
+            point,
+            item.face,
+            DistanceOptions::default(),
+            &face_ids,
+        ) {
             Ok(result) => result,
             Err(error) => {
                 evaluated += 1;
@@ -330,14 +338,16 @@ pub fn point_to_face_with_options(
     options: DistanceOptions,
 ) -> Result<Option<(f64, Point3)>, CheckError> {
     options.validate()?;
-    point_to_face_validated(topo, point, face_id, options)
+    point_to_face_validated(topo, point, face_id, options, &[])
 }
 
+/// [`point_to_face_with_options`] on a face of the body with the faces `asked`.
 fn point_to_face_validated(
     topo: &Topology,
     point: Point3,
     face_id: FaceId,
     options: DistanceOptions,
+    asked: &[FaceId],
 ) -> Result<Option<(f64, Point3)>, CheckError> {
     let face = topo.face(face_id)?;
     let projection = match face.surface() {
@@ -391,14 +401,14 @@ fn point_to_face_validated(
                         .is_some()
                         && plane_point_in_face(topo, face_id, closest, plane.normal())?
                 } else {
-                    crate::classify::surface_point_in_face(topo, face_id, closest)?
+                    crate::classify::surface_point_in_face_of(topo, asked, face_id, closest)?
                 }
             }
             FaceSurface::Cylinder(_) | FaceSurface::Cone(_) | FaceSurface::Sphere(_) => {
-                crate::classify::surface_point_in_face(topo, face_id, closest)?
+                crate::classify::surface_point_in_face_of(topo, asked, face_id, closest)?
             }
             FaceSurface::Torus(_) => {
-                match crate::classify::surface_point_in_face(topo, face_id, closest) {
+                match crate::classify::surface_point_in_face_of(topo, asked, face_id, closest) {
                     Ok(inside) => inside,
                     Err(error) => {
                         // A foot on the trim cannot certify a carrier candidate.
@@ -555,8 +565,13 @@ pub fn solid_to_solid_with_face_probe(
                 continue;
             }
             face_probe();
-            if let Some((dist, closest)) = point_to_face(topo, pa, faces_b[idx])?
-                && dist < best_dist
+            if let Some((dist, closest)) = point_to_face_validated(
+                topo,
+                pa,
+                faces_b[idx],
+                DistanceOptions::default(),
+                &faces_b,
+            )? && dist < best_dist
             {
                 best_dist = dist;
                 best_a = pa;
@@ -578,8 +593,13 @@ pub fn solid_to_solid_with_face_probe(
                 continue;
             }
             face_probe();
-            if let Some((dist, closest)) = point_to_face(topo, pb, faces_a[idx])?
-                && dist < best_dist
+            if let Some((dist, closest)) = point_to_face_validated(
+                topo,
+                pb,
+                faces_a[idx],
+                DistanceOptions::default(),
+                &faces_a,
+            )? && dist < best_dist
             {
                 best_dist = dist;
                 best_b = pb;

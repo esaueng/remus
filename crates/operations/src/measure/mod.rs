@@ -40,12 +40,12 @@ pub use face_box_memo::{
     set_thread_face_box_memo_limits, thread_face_box_memo_stats,
 };
 pub use face_digest::{FaceDigest, face_content_digest};
-pub(crate) use nurbs_area_memo::face_content_words;
 pub use nurbs_area_memo::{
     DEFAULT_NURBS_AREA_MEMO_BYTE_BUDGET, DEFAULT_NURBS_AREA_MEMO_CAPACITY, NurbsAreaMemoStats,
     clear_thread_nurbs_area_memo, disable_thread_nurbs_area_memo, enable_thread_nurbs_area_memo,
     set_thread_nurbs_area_memo_limits, thread_nurbs_area_memo_stats,
 };
+pub(crate) use nurbs_area_memo::{face_content_words, sphere_side};
 pub use reuse::{
     DEFAULT_MEASUREMENT_REUSE_BYTES, DEFAULT_MEASUREMENT_REUSE_ENTRIES, MeasurementReuseStats,
     clear_measurement_reuse, enable_default_measurement_reuse, enable_measurement_reuse,

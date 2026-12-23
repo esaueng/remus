@@ -654,6 +654,7 @@ pub(super) fn face_key(
     request: MeshRequest,
     edge_chains: &DetHashMap<usize, Vec<u32>>,
     positions: &[Point3],
+    asked: &[FaceId],
 ) -> Result<(FaceKey, FaceBoundary), crate::OperationsError> {
     let face = topo.face(face_id)?;
     let mut b = KeyBuilder {
@@ -705,7 +706,7 @@ pub(super) fn face_key(
             loops.push(ring);
         }
         b.flag(super::sphere_region_patch::is_stored_turned(
-            topo, face_id, sphere, &loops, positions,
+            topo, face_id, sphere, &loops, positions, asked,
         ));
     }
 

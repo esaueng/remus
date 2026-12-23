@@ -11,7 +11,8 @@
 //! tolerance and vertex positions, and each edge use's pcurve), plus the
 //! authoritative loops and coedges with their periodic windings, each wire's
 //! body class and each vertex's tolerance: every field of the face and the
-//! entities under it. Handles enter only as first-occurrence ordinals, plus
+//! entities under it. A sphere face adds the side of its loops it lies on where
+//! its shells say that is not the left: the mesh depends on it. Handles enter only as first-occurrence ordinals, plus
 //! the relative arena order of the face's edges, which the face mesher reads.
 //! Reals enter by their bits, so there is no tolerance: any change to the
 //! face's content changes the digest. Repeating an edit from the same source repeats the digests of
@@ -50,9 +51,10 @@ impl FaceDigest {
 /// Returns an error when the face or an entity of its boundary is missing.
 pub fn face_content_digest(topo: &Topology, face: FaceId) -> Result<FaceDigest, OperationsError> {
     topo.face(face)?;
-    let words = face_content_words(topo, face).ok_or_else(|| OperationsError::InvalidInput {
-        reason: format!("face {} has missing boundary entities", face.index()),
-    })?;
+    let words =
+        face_content_words(topo, face, &[]).ok_or_else(|| OperationsError::InvalidInput {
+            reason: format!("face {} has missing boundary entities", face.index()),
+        })?;
     let mut fnv = DetHasher::new();
     // SplitMix64 over whole words, seeded apart from FNV-1a's byte stream.
     let mut mixed = 0x243f_6a88_85a3_08d3_u64 ^ u64::try_from(words.len()).unwrap_or(u64::MAX);

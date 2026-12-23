@@ -8423,7 +8423,7 @@ fn tessellate_sphere_holed_hemisphere_shared(
 #[allow(clippy::too_many_arguments)]
 fn tessellate_sphere_region_shared(
     topo: &Topology,
-    face_id: FaceId,
+    (face_id, asked): (FaceId, &[FaceId]),
     face: &remus_topology::face::Face,
     sphere: &remus_math::surfaces::SphericalSurface,
     deflection: f64,
@@ -8446,7 +8446,7 @@ fn tessellate_sphere_region_shared(
                 point_to_global,
             )?);
         }
-        if is_stored_turned(topo, face_id, sphere, &loops, &merged.positions) {
+        if is_stored_turned(topo, face_id, sphere, &loops, &merged.positions, asked) {
             for ring in &mut loops {
                 ring.reverse();
             }
@@ -8485,8 +8485,8 @@ fn tessellate_sphere_region_shared(
 /// A complete or clipped equator with qualified disjoint inner loops uses the
 /// bounded hemisphere chart above. Other inner-wire faces defer unchanged.
 ///
-/// `region` names the face when the general fill over its own loops may take
-/// it. A mesh whose rims are sampled apart from the solid's shared samples must
+/// `region` names the face, and the faces of the body it is meshed for, when the
+/// general fill over its own loops may take it. A mesh whose rims are sampled apart from the solid's shared samples must
 /// not come from that fill: it would close over a face the shared samples left
 /// open, with nothing to tell the caller.
 ///
@@ -8495,7 +8495,7 @@ fn tessellate_sphere_region_shared(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn tessellate_sphere_cap_shared(
     topo: &Topology,
-    region: Option<FaceId>,
+    region: Option<(FaceId, &[FaceId])>,
     face_data: &remus_topology::face::Face,
     deflection: f64,
     angular_tol: f64,
@@ -8620,7 +8620,9 @@ pub(super) fn tessellate_sphere_cap_shared(
     // hemisphere, whichever way the wire runs: a face on the other side goes
     // to the fillers that follow the wire first.
     let mut rings = [boundary.clone()];
-    if region.is_some_and(|face| is_stored_turned(topo, face, sphere, &rings, &merged.positions)) {
+    if region.is_some_and(|(face, asked)| {
+        is_stored_turned(topo, face, sphere, &rings, &merged.positions, asked)
+    }) {
         rings[0].reverse();
     }
     let ring = &rings[0];
@@ -8730,7 +8732,7 @@ pub(super) fn tessellate_trimmed_sphere_uvs(
 
     let web_ok = tessellate_sphere_cap_shared(
         topo,
-        allow_region.then_some(face_id),
+        allow_region.then_some((face_id, &[][..])),
         face_data,
         deflection,
         angular_tol,

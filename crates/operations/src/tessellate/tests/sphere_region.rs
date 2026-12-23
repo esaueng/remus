@@ -9,6 +9,7 @@ use std::f64::consts::{PI, TAU};
 
 use remus_math::curves::Circle3D;
 use remus_math::mat::Mat4;
+use remus_math::nurbs::surface::NurbsSurface;
 use remus_math::surfaces::SphericalSurface;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
@@ -983,6 +984,18 @@ struct Parting {
 /// One of the two parts of a cut unit ball, on wires of its own. `left` winds
 /// its shell the usual way, faces left of their loops.
 fn cut_part(topo: &mut Topology, cut: &Parting, first: bool, left: bool) -> (SolidId, FaceId) {
+    part_on(topo, cut, (first, left), None, Flat::Plane)
+}
+
+/// [`cut_part`] with its planes stored as `how`, and on the sphere face `round`
+/// of another body if one is given.
+fn part_on(
+    topo: &mut Topology,
+    cut: &Parting,
+    (first, left): (bool, bool),
+    round: Option<FaceId>,
+    how: Flat,
+) -> (SolidId, FaceId) {
     let mut wire = |uses: &[(EdgeId, bool)]| {
         let along = first == left;
         let mut uses: Vec<OrientedEdge> = uses
@@ -994,17 +1007,16 @@ fn cut_part(topo: &mut Topology, cut: &Parting, first: bool, left: bool) -> (Sol
         }
         topo.add_wire(Wire::new(uses, true).unwrap())
     };
-    let round = wire(&cut.sphere);
+    let own = wire(&cut.sphere);
     let flats: Vec<_> = cut.flats.iter().map(|flat| wire(&flat.0)).collect();
-    let sphere = SphericalSurface::new(ORIGIN, 1.0).unwrap();
-    let round = topo.add_face(Face::new(round, vec![], FaceSurface::Sphere(sphere)));
+    let round = round.unwrap_or_else(|| {
+        let sphere = SphericalSurface::new(ORIGIN, 1.0).unwrap();
+        topo.add_face(Face::new(own, vec![], FaceSurface::Sphere(sphere)))
+    });
     let mut faces = vec![round];
     let side = if first { 1.0 } else { -1.0 };
     for (wire, &(_, normal, d)) in flats.into_iter().zip(&cut.flats) {
-        let plane = FaceSurface::Plane {
-            normal: normal * side,
-            d: d * side,
-        };
+        let plane = how.surface(normal * side, d * side);
         faces.push(topo.add_face(Face::new(wire, vec![], plane)));
     }
     let shell = topo.add_shell(Shell::new(faces).unwrap());
@@ -1066,17 +1078,10 @@ fn another_body_on_the_same_edges_does_not_turn_a_face() {
     use remus_check::classify::{
         ClassifyOptions, PointClassification, classify_point, shell_winds_left,
     };
-    // The wedge's volume, slice by slice: a disc's segment past a chord.
-    let steps = 4000;
-    let width = (0.91_f64.sqrt() - 0.3) / f64::from(steps);
-    let wedge: f64 = (0..steps)
-        .map(|k| {
-            let x = (f64::from(k) + 0.5).mul_add(width, 0.3);
-            let r = (1.0 - x * x).sqrt();
-            width * (r * r * (0.3 / r).acos() - 0.3 * (r * r - 0.09).sqrt())
-        })
-        .sum();
-    for (k, small) in [PI * 0.25 * 2.5 / 3.0, wedge].into_iter().enumerate() {
+    for (k, small) in [PI * 0.25 * 2.5 / 3.0, wedge_volume()]
+        .into_iter()
+        .enumerate()
+    {
         for (small_first, small_left, large_left) in [
             (true, false, true),
             (false, false, true),
@@ -1144,6 +1149,437 @@ fn another_body_on_the_same_edges_does_not_turn_a_face() {
             }
         }
     }
+}
+
+/// The volume of the wedge with `x` and `z` over 0.3, slice by slice: a disc's
+/// segment past a chord.
+fn wedge_volume() -> f64 {
+    let steps = 4000;
+    let width = (0.91_f64.sqrt() - 0.3) / f64::from(steps);
+    (0..steps)
+        .map(|k| {
+            let x = (f64::from(k) + 0.5).mul_add(width, 0.3);
+            let r = (1.0 - x * x).sqrt();
+            width * (r * r * (0.3 / r).acos() - 0.3 * (r * r - 0.09).sqrt())
+        })
+        .sum()
+}
+
+/// How a face's plane is stored.
+#[derive(Clone, Copy, Debug)]
+enum Flat {
+    Plane,
+    /// A bilinear spline on a parallelogram: exactly a plane.
+    Bilinear,
+    /// A bilinear spline on a crooked quadrilateral: flat, but no affine map.
+    Crooked,
+}
+
+impl Flat {
+    /// The plane's surface over the unit ball, `u` across `v` along its normal.
+    fn surface(self, normal: Vec3, d: f64) -> FaceSurface {
+        let far = match self {
+            Self::Plane => return FaceSurface::Plane { normal, d },
+            Self::Bilinear => 2.0,
+            Self::Crooked => 2.5,
+        };
+        let across = Vec3::new(0.0, 1.0, 0.0);
+        let along = normal.cross(across);
+        let at = |u: f64, v: f64| ORIGIN + normal * d + across * u + along * v;
+        let poles = vec![
+            vec![at(-2.0, -2.0), at(-2.0, 2.0)],
+            vec![at(2.0, -2.0), at(far, far)],
+        ];
+        let knots = vec![0.0, 0.0, 1.0, 1.0];
+        let weights = vec![vec![1.0; 2]; 2];
+        let spline = NurbsSurface::new(1, 1, knots.clone(), knots, poles, weights).unwrap();
+        FaceSurface::Nurbs(spline)
+    }
+}
+
+/// A body of one sphere face with others on the wires of `flats`, their planes
+/// stored as `how`.
+fn restored(topo: &mut Topology, sphere: FaceId, flats: &[FaceId], how: Flat) -> SolidId {
+    let mut faces = vec![sphere];
+    for &flat in flats {
+        let data = topo.face(flat).unwrap().clone();
+        let &FaceSurface::Plane { normal, d } = data.surface() else {
+            panic!("not a plane");
+        };
+        let surface = how.surface(normal, d);
+        faces.push(topo.add_face(Face::new(data.outer_wire(), vec![], surface)));
+    }
+    let shell = topo.add_shell(Shell::new(faces).unwrap());
+    topo.add_solid(Solid::new(shell, vec![]))
+}
+
+/// The same sphere face again on its old wires, in no shell.
+fn face_again(topo: &mut Topology, face: FaceId) -> FaceId {
+    let copy = topo.face(face).unwrap().clone();
+    topo.add_face(Face::new(copy.outer_wire(), vec![], copy.surface().clone()))
+}
+
+/// Points of the unit ball, and whether they lie in the wedge.
+const BALL_POINTS: [(f64, f64, f64, bool); 4] = [
+    (0.62, 0.02, 0.66, true),
+    (0.05, 0.02, -0.9, false),
+    (-0.6, 0.11, 0.1, false),
+    (0.55, -0.3, -0.4, false),
+];
+
+/// Check a body that is the wedge, or the rest of the ball: its meshes, the
+/// points it holds by every classifier, its rays and its distances.
+fn assert_part(topo: &Topology, solid: SolidId, is_wedge: bool, what: &str) {
+    use crate::classify::classify_points;
+    use remus_check::classify::{
+        ClassificationCache, ClassifyOptions, PointClassification, PreparedSolid, classify_point,
+        solid_ray_distances, surface_point_in_face_of,
+    };
+    let wedge = wedge_volume();
+    let volume = if is_wedge {
+        wedge
+    } else {
+        4.0 * PI / 3.0 - wedge
+    };
+    for deflection in [0.05, 0.002] {
+        for mesh in [
+            tessellate_solid(topo, solid, deflection).unwrap(),
+            tessellate_solid_for_analysis(topo, solid, deflection, ANGULAR).unwrap(),
+        ] {
+            let found = volume_about(&mesh, ORIGIN);
+            assert!(
+                is_watertight(&mesh) && (found - volume).abs() < 4.0 * PI * deflection,
+                "{what}, {deflection}: volume {found}"
+            );
+        }
+    }
+    let options = ClassifyOptions::default();
+    let prepared = PreparedSolid::prepare(topo, solid).unwrap();
+    let mut cache = ClassificationCache::new();
+    let faces = solid_faces(topo, solid).unwrap();
+    let round = faces[0];
+    for (x, y, z, in_wedge) in BALL_POINTS {
+        let at = Point3::new(x, y, z);
+        let inside = in_wedge == is_wedge;
+        let expected = if inside {
+            PointClassification::Inside
+        } else {
+            PointClassification::Outside
+        };
+        let near = classify_points(topo, solid, &[at], 0.01, 1e-7).unwrap();
+        assert_eq!(
+            format!("{near:?}"),
+            format!("[{expected:?}]"),
+            "{what}, robust, at {at:?}"
+        );
+        for (how, found) in [
+            ("one shot", classify_point(topo, solid, at, &options)),
+            ("prepared", prepared.classify_point(at, &options)),
+            ("cached", cache.classify_point(topo, solid, at, &options)),
+        ] {
+            assert_eq!(found.unwrap(), expected, "{what}, {how}, at {at:?}");
+        }
+        // Straight out of the ball from there.
+        let out = at - ORIGIN;
+        let foot = ORIGIN + out.normalize().unwrap();
+        let on_wedge = foot.x() > 0.3 && foot.z() > 0.3;
+        assert_eq!(
+            surface_point_in_face_of(topo, &faces, round, foot).unwrap(),
+            on_wedge == is_wedge,
+            "{what}, on the sphere at {foot:?}"
+        );
+        if on_wedge == is_wedge {
+            let beyond = ORIGIN + out.normalize().unwrap() * 1.5;
+            let found = remus_check::distance::point_to_solid(topo, beyond, solid).unwrap();
+            assert!((found.distance - 0.5).abs() < 1e-9, "{what}: {found:?}");
+        }
+    }
+    // Up from inside the wedge: out through the sphere; into it from the rest.
+    let start = Point3::new(0.62, 0.02, 0.66);
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let hits = solid_ray_distances(topo, solid, &[(start, up)]);
+    // Rays do not read a crooked spline plane.
+    if let Ok(hits) = hits {
+        let height = 0.784_346_862;
+        let expected: &[f64] = if is_wedge { &[height - 0.66] } else { &[] };
+        assert_eq!(hits[0].len(), expected.len(), "{what}: {hits:?}");
+        for (found, expected) in hits[0].iter().zip(expected) {
+            assert!((found - expected).abs() < 1e-8, "{what}: {hits:?}");
+        }
+    }
+}
+
+/// A shell that says nothing of its winding, or says the same in splines, does
+/// not turn a face it shares with a body that tells.
+#[test]
+fn a_shell_that_says_nothing_does_not_turn_a_shared_face() {
+    use remus_check::classify::shell_winds_left;
+    for left in [false, true] {
+        for other in [
+            None,
+            Some(Flat::Plane),
+            Some(Flat::Bilinear),
+            Some(Flat::Crooked),
+        ] {
+            let mut topo = Topology::new();
+            let cut = cut_by_a_corner(&mut topo);
+            let (solid, round) = cut_part(&mut topo, &cut, true, left);
+            let flats = solid_faces(&topo, solid).unwrap()[1..].to_vec();
+            let what = format!("left {left}, beside {other:?}");
+            if let Some(how) = other {
+                let twin = restored(&mut topo, round, &flats, how);
+                assert_part(&topo, twin, true, &format!("{what}, the other"));
+            } else {
+                topo.add_shell(Shell::new(vec![round]).unwrap());
+            }
+            assert_eq!(
+                shell_winds_left(&topo, round).unwrap(),
+                Some(left),
+                "{what}"
+            );
+            assert_part(&topo, solid, true, &what);
+        }
+    }
+}
+
+/// Planes stored as splines tell the side as planes do, with the planes they
+/// were made from in the arena and without.
+#[test]
+fn spline_planes_tell_which_side_a_face_lies_on() {
+    use remus_check::classify::shell_winds_left;
+    for how in [Flat::Bilinear, Flat::Crooked] {
+        for (first, left) in [(true, false), (true, true), (false, false), (false, true)] {
+            for fresh in [false, true] {
+                let mut topo = Topology::new();
+                let cut = cut_by_a_corner(&mut topo);
+                let what = format!("{how:?}, {first} {left}, fresh {fresh}");
+                let solid = if fresh {
+                    part_on(&mut topo, &cut, (first, left), None, how).0
+                } else {
+                    let (old, round) = cut_part(&mut topo, &cut, first, left);
+                    let flats = solid_faces(&topo, old).unwrap()[1..].to_vec();
+                    let round = face_again(&mut topo, round);
+                    restored(&mut topo, round, &flats, how)
+                };
+                let round = solid_faces(&topo, solid).unwrap()[0];
+                assert_eq!(
+                    shell_winds_left(&topo, round).unwrap(),
+                    Some(left),
+                    "{what}"
+                );
+                // A lone loop with less than half the ball on its left is never
+                // doubted in a mesh.
+                if first || left {
+                    assert_part(&topo, solid, first, &what);
+                }
+            }
+        }
+    }
+}
+
+/// The two parts of a ball on the one sphere face, wound opposite ways: each
+/// is read as itself, and the face alone as neither.
+#[test]
+fn two_bodies_on_one_face_each_lie_on_their_own_side() {
+    use remus_check::classify::{shell_winds_left, shell_winds_left_in};
+    for how in [Flat::Plane, Flat::Bilinear, Flat::Crooked] {
+        for wedge_first in [true, false] {
+            let mut topo = Topology::new();
+            let cut = cut_by_a_corner(&mut topo);
+            // Wound right, the wedge has its sphere loop as the rest has it
+            // wound left.
+            let (one, round) = part_on(&mut topo, &cut, (wedge_first, !wedge_first), None, how);
+            let (other, same) = part_on(
+                &mut topo,
+                &cut,
+                (!wedge_first, wedge_first),
+                Some(round),
+                Flat::Plane,
+            );
+            assert_eq!(round, same);
+            assert_eq!(shell_winds_left(&topo, round).unwrap(), None);
+            for (solid, is_wedge) in [(one, wedge_first), (other, !wedge_first)] {
+                let faces = solid_faces(&topo, solid).unwrap();
+                assert_eq!(
+                    shell_winds_left_in(&topo, round, &faces).unwrap(),
+                    Some(!is_wedge)
+                );
+                assert_part(&topo, solid, is_wedge, &format!("{how:?}, {is_wedge}"));
+            }
+        }
+    }
+}
+
+/// A sphere face on the old wires of a body, in no shell or in one that says
+/// nothing, is read off the flat faces on its edges.
+#[test]
+fn a_face_of_no_shell_is_read_off_its_neighbours() {
+    use remus_check::classify::{PreparedFaceTrim, shell_winds_left, surface_point_in_face};
+    let at = |x: f64, y: f64, z: f64| ORIGIN + Vec3::new(x, y, z).normalize().unwrap();
+    for how in [Flat::Plane, Flat::Bilinear] {
+        for (left, sheet) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut topo = Topology::new();
+            let cut = cut_by_a_corner(&mut topo);
+            let (_, round) = part_on(&mut topo, &cut, (true, left), None, how);
+            let copy = face_again(&mut topo, round);
+            if sheet {
+                topo.add_shell(Shell::new(vec![copy]).unwrap());
+            }
+            assert_eq!(shell_winds_left(&topo, copy).unwrap(), Some(left));
+            let trim = PreparedFaceTrim::new(&topo, copy).unwrap();
+            for (point, inside) in [
+                (at(1.0, 0.0, 1.0), true),
+                (at(0.62, 0.02, 0.66), true),
+                (at(0.05, 0.02, -0.9), false),
+                (at(-0.6, 0.11, 0.1), false),
+            ] {
+                let found = surface_point_in_face(&topo, copy, point).unwrap();
+                assert_eq!(found, inside, "{how:?}, {left} {sheet}, {point:?}");
+                assert_eq!(trim.contains(point).unwrap(), inside);
+            }
+        }
+    }
+    // With nothing on its edges either: untold in no shell, on the left in one.
+    let mut topo = Topology::new();
+    let cut = cut_by_a_corner(&mut topo);
+    let uses = cut
+        .sphere
+        .iter()
+        .map(|&(e, f)| OrientedEdge::new(e, f))
+        .collect();
+    let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+    let sphere = SphericalSurface::new(ORIGIN, 1.0).unwrap();
+    let round = topo.add_face(Face::new(wire, vec![], FaceSurface::Sphere(sphere)));
+    assert_eq!(shell_winds_left(&topo, round).unwrap(), None);
+    topo.add_shell(Shell::new(vec![round]).unwrap());
+    assert_eq!(shell_winds_left(&topo, round).unwrap(), Some(true));
+}
+
+/// Remembered ray crossings of a sphere face belong to the side it lies on:
+/// the wedge's and the rest's are the same face, number for number.
+#[test]
+fn remembered_crossings_do_not_cross_over_to_the_other_side() {
+    use crate::measure::face_content_digest;
+    use crate::query::{
+        EdgeConcavity, disable_thread_crossing_memo, enable_thread_crossing_memo,
+        solid_edge_relations, solid_edge_relations_subset, thread_crossing_memo_stats,
+    };
+    /// Leaves no memo behind, whatever fails.
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            disable_thread_crossing_memo();
+        }
+    }
+    let _reset = Reset;
+    disable_thread_crossing_memo();
+    let (low, high) = (
+        Point3::new(0.44, -0.055, 0.46),
+        Point3::new(0.52, 0.035, 0.56),
+    );
+    // The wedge wound right, hollow in the middle.
+    let hollow = |topo: &mut Topology, how: Flat, round: Option<(FaceId, Vec<FaceId>)>| {
+        let solid = if let Some((round, flats)) = round {
+            let round = face_again(topo, round);
+            restored(topo, round, &flats, how)
+        } else {
+            let cut = cut_by_a_corner(topo);
+            part_on(topo, &cut, (true, false), None, how).0
+        };
+        let size = high - low;
+        let hole = make_box(topo, size.x(), size.y(), size.z()).unwrap();
+        transform_solid(topo, hole, &Mat4::translation(low.x(), low.y(), low.z())).unwrap();
+        for face in solid_faces(topo, hole).unwrap() {
+            topo.face_mut(face).unwrap().set_reversed(true);
+        }
+        let outer = topo.solid(solid).unwrap().outer_shell();
+        let inner = topo.solid(hole).unwrap().outer_shell();
+        topo.add_solid(Solid::new(outer, vec![inner]))
+    };
+    // The cavity's edge along `y` at its low `x` and `z`.
+    let front = |topo: &Topology, solid: SolidId| {
+        remus_topology::explorer::solid_edges(topo, solid)
+            .unwrap()
+            .into_iter()
+            .find(|&edge| {
+                let edge = topo.edge(edge).unwrap();
+                [edge.start(), edge.end()].iter().all(|&v| {
+                    let p = topo.vertex(v).unwrap().point();
+                    (p.x() - low.x()).abs() < 1e-9 && (p.z() - low.z()).abs() < 1e-9
+                })
+            })
+            .unwrap()
+    };
+    let concave = |topo: &Topology, solid: SolidId, what: &str| {
+        let edge = front(topo, solid);
+        let found = solid_edge_relations_subset(topo, solid, &[edge], Some(0.002)).unwrap();
+        assert_eq!(found[0].concavity, EdgeConcavity::Concave, "{what}");
+        let angle = found[0].dihedral_angle.unwrap();
+        assert!((angle + PI / 2.0).abs() < 1e-9, "{what}: {angle}");
+    };
+
+    let mut topo = Topology::new();
+    let solid = hollow(&mut topo, Flat::Plane, None);
+    let faces = solid_faces(&topo, solid).unwrap();
+    let spline = hollow(
+        &mut topo,
+        Flat::Bilinear,
+        Some((faces[0], faces[1..3].to_vec())),
+    );
+    concave(&topo, solid, "with no memo");
+    enable_thread_crossing_memo();
+    concave(&topo, spline, "the spline version");
+    concave(&topo, solid, "after the spline version");
+
+    // The rest of the ball, wound left, on a sphere face of the same content.
+    let mut rest = Topology::new();
+    let cut = cut_by_a_corner(&mut rest);
+    let (rest_solid, rest_round) = cut_part(&mut rest, &cut, false, true);
+    // The very edges and rays, by a cavity in the same place.
+    let hole = make_box(&mut rest, 0.08, 0.09, 0.1).unwrap();
+    transform_solid(
+        &mut rest,
+        hole,
+        &Mat4::translation(low.x(), low.y(), low.z()),
+    )
+    .unwrap();
+    let outer = rest.solid(rest_solid).unwrap().outer_shell();
+    let inner = rest.solid(hole).unwrap().outer_shell();
+    let both = rest.add_solid(Solid::new(outer, vec![inner]));
+    disable_thread_crossing_memo();
+    let fresh = solid_edge_relations(&rest, both, Some(0.002)).unwrap();
+    enable_thread_crossing_memo();
+    concave(&topo, solid, "with a memo of its own");
+    let own = thread_crossing_memo_stats().unwrap();
+    let warm = solid_edge_relations(&rest, both, Some(0.002)).unwrap();
+    assert!(thread_crossing_memo_stats().unwrap().misses > own.misses);
+    assert_eq!(format!("{warm:?}"), format!("{fresh:?}"));
+    concave(&topo, solid, "after the rest of the ball");
+    assert_ne!(
+        face_content_digest(&topo, faces[0]).unwrap(),
+        face_content_digest(&rest, rest_round).unwrap()
+    );
+}
+
+/// The key a volume is kept under follows the side another body's faces tell.
+#[test]
+fn a_volume_key_records_a_side_told_from_outside() {
+    use crate::measure::volume_memo::solid_content_key;
+    let mut topo = Topology::new();
+    let cut = cut_by_a_corner(&mut topo);
+    let uses = [&cut.sphere, &cut.flats[0].0].map(|uses| {
+        let uses = uses.iter().map(|&(e, f)| OrientedEdge::new(e, !f)).rev();
+        topo.add_wire(Wire::new(uses.collect(), true).unwrap())
+    });
+    let sphere = SphericalSurface::new(ORIGIN, 1.0).unwrap();
+    let round = topo.add_face(Face::new(uses[0], vec![], FaceSurface::Sphere(sphere)));
+    let shell = topo.add_shell(Shell::new(vec![round]).unwrap());
+    let solid = topo.add_solid(Solid::new(shell, vec![]));
+    let alone = solid_content_key(&topo, solid).unwrap();
+    assert!(solid_content_key(&topo, solid).unwrap() == alone);
+    let plane = Flat::Plane.surface(cut.flats[0].1, cut.flats[0].2);
+    topo.add_face(Face::new(uses[1], vec![], plane));
+    assert!(solid_content_key(&topo, solid).unwrap() != alone);
 }
 
 /// Loops that bound no region, a patch with no room to project from, and one

@@ -14,7 +14,9 @@
 //! A face's content enters as the words of [`face_content_words`]: its
 //! reversal, every field of its surface, and every field of the wires,
 //! edges, vertices, loops, coedges and pcurves under it, with handles as
-//! first-occurrence ordinals. That is a superset of what the crossing count
+//! first-occurrence ordinals, and for a sphere face the side of its loops it
+//! lies on in the solid asked about, which its shells tell and its own content
+//! does not. That is a superset of what the crossing count
 //! reads (surface, reversal, and the boundary in wire order; it orders
 //! nothing by handle value). Each distinct content is interned once, under
 //! its whole word list, to an id that is never reused; the count is stored
@@ -313,14 +315,14 @@ impl SolidCrossingMemo {
         }
         let faces = remus_topology::explorer::solid_faces(topo, solid).ok()?;
         let mut ids = DetHashMap::default();
-        for face in faces {
+        for &face in &faces {
             let Ok(data) = topo.face(face) else {
                 continue;
             };
             if matches!(data.surface(), FaceSurface::Plane { .. }) {
                 continue;
             }
-            let Some(words) = face_content_words(topo, face) else {
+            let Some(words) = face_content_words(topo, face, &faces) else {
                 continue;
             };
             let id = leaf
@@ -395,11 +397,12 @@ impl SharedPassCrossings {
     ) -> Result<(PassCrossingMemo, PassCrossingMemo), crate::OperationsError> {
         let words = |(topo, solid): (&Topology, SolidId)| -> Result<Vec<(FaceId, Vec<u64>)>, crate::OperationsError> {
             let mut out = Vec::new();
-            for face in remus_topology::explorer::solid_faces(topo, solid)? {
+            let faces = remus_topology::explorer::solid_faces(topo, solid)?;
+            for &face in &faces {
                 if matches!(topo.face(face)?.surface(), FaceSurface::Plane { .. }) {
                     continue;
                 }
-                if let Some(words) = face_content_words(topo, face) {
+                if let Some(words) = face_content_words(topo, face, &faces) {
                     out.push((face, words));
                 }
             }
