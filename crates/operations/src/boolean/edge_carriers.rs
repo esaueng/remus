@@ -15,6 +15,7 @@
 //! the same points, as far off a surface of the same kind.
 
 use std::cell::OnceCell;
+use std::f64::consts::{FRAC_PI_2, TAU};
 use std::mem::discriminant;
 
 use remus_math::aabb::Aabb3;
@@ -121,20 +122,31 @@ impl Stray {
     }
 
     /// Whether the edge, over its own stretch, comes within `reach` of
-    /// `point`. Of an arc that stays between `1023/1024` of that and the whole
-    /// of it away, it may say no.
+    /// `point`.
     fn comes_within(&self, reach: f64, point: Point3) -> bool {
-        let [from, to] = self.ends;
-        if self.ends.iter().any(|&end| (point - end).length() <= reach) {
+        let to_end = self.ends.map(|end| (point - end).length());
+        if to_end.iter().any(|&away| away <= reach) {
             return true;
         }
-        let (along, across) = match &self.curve {
-            EdgeCurve::Circle(c) => (c.radius(), c.radius()),
-            EdgeCurve::Ellipse(c) => (c.semi_major(), c.semi_minor()),
+        let (centre, (long, short), sizes) = match &self.curve {
+            EdgeCurve::Circle(c) => (
+                c.center(),
+                (c.u_axis(), c.v_axis()),
+                (c.radius(), c.radius()),
+            ),
+            EdgeCurve::Ellipse(c) => (
+                c.center(),
+                (c.u_axis(), c.v_axis()),
+                (c.semi_major(), c.semi_minor()),
+            ),
             EdgeCurve::Line
             | EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Hyperbola(_)
             | EdgeCurve::Parabola(_) => {
+                // From the nearer end: a step from one far off is rounded as
+                // that end's own coordinates are.
+                let near = usize::from(to_end[1] < to_end[0]);
+                let (from, to) = (self.ends[near], self.ends[1 - near]);
                 let run = to - from;
                 let share = (point - from).dot(run) / run.length_squared();
                 return share > 0.0
@@ -142,32 +154,19 @@ impl Stray {
                     && (point - (from + run * share)).length() <= reach;
             }
         };
-        // A flat ellipse can pass a point more than once, and turn beside it
-        // in less than `reach`: halve the stretch, and leave out each half
-        // that is too short to come near enough.
-        let mut stretches = vec![self.trim];
-        while let Some((low, high)) = stretches.pop() {
-            let middle = low.midpoint(high);
-            let away = (point - self.at(middle)).length();
-            if away <= reach {
-                return true;
-            }
-            let half = 0.5 * (high - low);
-            let (sine, cosine) = middle.sin_cos();
-            let fastest = (along * (sine.abs() + half).min(1.0))
-                .hypot(across * (cosine.abs() + half).min(1.0));
-            let covered = fastest * half;
-            if away - covered <= reach && covered > reach / 1024.0 && low < middle && middle < high
-            {
-                stretches.extend([(low, middle), (middle, high)]);
-            }
-        }
-        false
+        let from = point - centre;
+        let (low, high) = self.trim;
+        lows(sizes, (from.dot(long), from.dot(short)))
+            .into_iter()
+            .flatten()
+            .any(|angle| {
+                let angle = ((low - angle) / TAU).ceil().mul_add(TAU, angle);
+                angle <= high && (point - self.at(angle)).length() <= reach
+            })
     }
 
     fn at(&self, parameter: f64) -> Point3 {
-        self.curve
-            .evaluate_with_endpoints(parameter, self.ends[0], self.ends[1])
+        point_at(&self.curve, parameter, self.ends)
     }
 
     /// A box round the edge: round points of it, wider by what an arc can
@@ -185,6 +184,51 @@ impl Stray {
         let step = (high - low) / f64::from(SAMPLES);
         Aabb3::from_points((0..=SAMPLES).map(|i| self.at(step.mul_add(f64::from(i), low))))
             .expanded(radius * step * step / 8.0)
+    }
+}
+
+/// The angles where the distance from a point `(x, y)` to an ellipse about the
+/// origin, `a` long and `b` wide, has its lows: one in the point's own quadrant
+/// and, for a point within the ellipse's evolute, one across the long axis.
+/// Round any stretch without one of them it is least at an end.
+fn lows((a, b): (f64, f64), (x, y): (f64, f64)) -> [Option<f64>; 2] {
+    let (along, across, flat) = (a * x.abs(), b * y.abs(), (a - b) * (a + b));
+    // Between `from`, measured from the long axis, and the short one the
+    // distance falls and then grows; `side` is -1 across the long axis.
+    let low = |mut from: f64, side: f64| {
+        let mut to = FRAC_PI_2;
+        for _ in 0..60 {
+            let middle = from.midpoint(to);
+            let (sine, cosine) = middle.sin_cos();
+            let slope = along * sine - side * across * cosine - flat * sine * cosine;
+            if slope > 0.0 {
+                to = middle;
+            } else {
+                from = middle;
+            }
+        }
+        let (sine, cosine) = to.sin_cos();
+        sine.copysign(side * y).atan2(cosine.copysign(x))
+    };
+    let (root_along, root_across) = (along.cbrt(), across.cbrt());
+    let twice = root_along * root_along + root_across * root_across < flat.cbrt().powi(2);
+    [
+        Some(low(0.0, 1.0)),
+        twice.then(|| low(root_across.atan2(root_along), -1.0)),
+    ]
+}
+
+/// The point of an edge's curve at `parameter`. A line is read from the nearer
+/// of its `ends`: a step from one far off is rounded as that end's own
+/// coordinates are, and would miss the other.
+fn point_at(curve: &EdgeCurve, parameter: f64, ends: [Point3; 2]) -> Point3 {
+    let [start, end] = ends;
+    if !matches!(curve, EdgeCurve::Line) {
+        curve.evaluate_with_endpoints(parameter, start, end)
+    } else if parameter > 0.5 {
+        end - (end - start) * (1.0 - parameter)
+    } else {
+        start + (end - start) * parameter
     }
 }
 
@@ -240,10 +284,7 @@ fn stray(
         .max(start.tolerance())
         .max(end.tolerance());
     let allowed = limit + if allow_stated { stated } else { 0.0 };
-    let at = |t: f64| {
-        edge.curve()
-            .evaluate_with_endpoints(t, start.point(), end.point())
-    };
+    let at = |t: f64| point_at(edge.curve(), t, [start.point(), end.point()]);
     let points: Vec<Point3> = (0..=SAMPLES)
         .map(|i| at((trim.1 - trim.0).mul_add(f64::from(i) / f64::from(SAMPLES), trim.0)))
         .filter(|&point| {
@@ -310,13 +351,15 @@ mod tests {
 
     use std::cell::Cell;
 
-    use std::f64::consts::{PI, TAU};
+    use std::f64::consts::PI;
 
     use remus_math::curves::{Circle3D, Ellipse3D};
     use remus_math::mat::Mat4;
     use remus_math::surfaces::ToroidalSurface;
     use remus_math::vec::Vec3;
     use remus_topology::face::Face;
+    use remus_topology::shell::Shell;
+    use remus_topology::solid::Solid;
     use remus_topology::vertex::Vertex;
     use remus_topology::wire::{OrientedEdge, Wire};
 
@@ -481,6 +524,110 @@ mod tests {
                 let result = loose_prism(&mut topo, &ellipse(aside), &cuts);
                 let read = OperandEdges::new(&[operand], Tolerance::new()).admit(&topo, result);
                 assert_eq!(read, admitted, "{wide} {aside}");
+            }
+        }
+    }
+
+    /// A stray edge along `curve` with nothing but its place.
+    fn placed(curve: EdgeCurve, ends: [Point3; 2], trim: (f64, f64)) -> Stray {
+        Stray {
+            curve,
+            ends,
+            trim,
+            surface: FaceSurface::Plane {
+                normal: Vec3::new(0.0, 0.0, 1.0),
+                d: 0.0,
+            },
+            points: Vec::new(),
+            stated: 0.0,
+        }
+    }
+
+    /// The distance to an arc against the least of 20,001 points of it, from
+    /// points beside, within and over circles and ellipses down to a
+    /// thousandth as wide as long, for stretches that hold both lows, one or
+    /// neither.
+    #[test]
+    fn an_arc_is_as_far_as_its_nearest_point() {
+        const STEPS: u32 = 20_000;
+        let (centre, up) = (Point3::new(3.0, -2.0, 1.0), Vec3::new(0.6, 0.0, 0.8));
+        for wide in [2.0, 1.999, 1.5, 0.4, 0.002] {
+            let curve = Ellipse3D::new(centre, up, 2.0, wide).unwrap();
+            for (low, span) in [(0.0, TAU), (0.4, 2.0), (-2.0, 1.0), (4.0, 5.5), (12.0, 0.3)] {
+                let trim = (low, low + span);
+                let ends = [curve.evaluate(trim.0), curve.evaluate(trim.1)];
+                let edge = placed(EdgeCurve::Ellipse(curve.clone()), ends, trim);
+                for i in 0..60_u32 {
+                    let turn = 2.4 * f64::from(i);
+                    let out = 0.05 * f64::from(i % 50);
+                    let point = centre
+                        + curve.u_axis() * (out * turn.cos())
+                        + curve.v_axis() * (out * wide * turn.sin())
+                        + up * (0.1 * f64::from(i % 3));
+                    let step = span / f64::from(STEPS);
+                    let least = (0..=STEPS)
+                        .map(|k| curve.evaluate(step.mul_add(f64::from(k), low)))
+                        .map(|on| (point - on).length())
+                        .fold(f64::INFINITY, f64::min);
+                    let what = format!("{wide} {trim:?} {i}: {least}");
+                    assert!(edge.comes_within(least + 1e-12, point), "{what}");
+                    assert!(!edge.comes_within(least - 2.0 * step, point), "{what}");
+                }
+            }
+        }
+    }
+
+    /// Seen from its centre a rim is as far everywhere.
+    #[test]
+    fn a_rim_is_read_from_its_centre() {
+        let (origin, up) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        for trim in [(0.0, TAU), (2.0, 3.0)] {
+            let rim = Circle3D::new(origin, up, 1.1011e-6).unwrap();
+            let ends = [rim.evaluate(trim.0), rim.evaluate(trim.1)];
+            let edge = placed(EdgeCurve::Circle(rim), ends, trim);
+            assert!(!edge.comes_within(1.1e-6, origin));
+            assert!(edge.comes_within(1.1012e-6, origin));
+        }
+    }
+
+    /// A straight edge to a corner 2³⁴ off is read at its near end as that
+    /// lies, whichever way the edge is stored.
+    #[test]
+    fn a_long_line_is_read_alike_both_ways() {
+        let far = f64::from(1_u32 << 31) * 8.0;
+        let wedge = |topo: &mut Topology, tip: f64, turned: bool| {
+            let corners = [(tip, 0.0), (far, -1.0), (far, 1.0)]
+                .map(|(x, y)| topo.add_vertex(Vertex::new(Point3::new(x, y, 0.0), 1e-7)));
+            let uses = [0, 1, 2]
+                .map(|i| {
+                    let (from, to) = (corners[i], corners[(i + 1) % 3]);
+                    let (start, end) = if turned { (to, from) } else { (from, to) };
+                    let edge = topo.add_edge(Edge::new(start, end, EdgeCurve::Line));
+                    OrientedEdge::new(edge, !turned)
+                })
+                .to_vec();
+            let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+            // The plane stands 1e-5 under the tip alone.
+            let lean = Vec3::new(-1e-5 / far, 0.0, 1.0);
+            let surface = FaceSurface::Plane {
+                normal: lean,
+                d: -1e-5,
+            };
+            let face = topo.add_face(Face::new(wire, Vec::new(), surface));
+            let shell = topo.add_shell(Shell::new(vec![face]).unwrap());
+            topo.add_solid(Solid::new(shell, Vec::new()))
+        };
+        for (own, tip, admitted) in [
+            (-1.7e-6, -1.7e-6, true),
+            (9e-7, 5e-7, true),
+            (9e-7, -4e-7, false),
+        ] {
+            for ways in 0..4 {
+                let mut topo = Topology::new();
+                let operand = wedge(&mut topo, own, ways & 1 == 1);
+                let result = wedge(&mut topo, tip, ways & 2 == 2);
+                let read = OperandEdges::new(&[operand], Tolerance::new()).admit(&topo, result);
+                assert_eq!(read, admitted, "{own} {tip} {ways}");
             }
         }
     }
