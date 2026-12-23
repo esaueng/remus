@@ -10,7 +10,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::f64::consts::{FRAC_PI_2, TAU};
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, TAU};
 
 use remus_math::compact_sort::CompactSort;
 use remus_math::mat::Mat4;
@@ -29,7 +29,7 @@ use remus_operations::validate::validate_solid;
 use remus_topology::Topology;
 use remus_topology::builder::make_planar_face;
 use remus_topology::explorer::{solid_edges, solid_faces, solid_vertices};
-use remus_topology::face::FaceId;
+use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
 const UP: Vec3 = Vec3::new(0.0, 0.0, 1.0);
@@ -534,4 +534,104 @@ fn any_convex_prism_is_what_its_tapered_planes_enclose() {
         }
     }
     assert!(closed > 80 && refused < 200, "{closed} {refused}");
+}
+
+/// Drafts the wall facing nearly along -y that starts at the origin by -45
+/// degrees about `z = -0.2`, and holds a refusal to leave nothing behind.
+fn leaned(label: &str, topo: &mut Topology, body: SolidId, wall: FaceId) -> Option<SolidId> {
+    let before = (topo.num_faces(), topo.num_loops(), topo.num_coedges());
+    let hinge = at(0.0, 0.0, -0.2);
+    match draft(topo, body, &[wall], UP, hinge, -FRAC_PI_4) {
+        Ok(result) => Some(result),
+        Err(OperationsError::Unsupported { .. }) => {
+            let after = (topo.num_faces(), topo.num_loops(), topo.num_coedges());
+            assert_eq!(before, after, "{label}");
+            None
+        }
+        Err(e) => panic!("{label}: {e}"),
+    }
+}
+
+/// The two walls of a dent or a bulge along a block, first the one that looks
+/// more towards -x: the one at the origin where they bulge.
+fn front_walls(topo: &Topology, body: SolidId) -> [FaceId; 2] {
+    let mut front: Vec<(f64, FaceId)> = walls(topo, body)
+        .into_iter()
+        .filter(|&face| plane(topo, face).0.y() < -0.9)
+        .map(|face| (plane(topo, face).0.x(), face))
+        .collect();
+    front.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(front.len(), 2);
+    [front[0].1, front[1].1]
+}
+
+/// Two walls all but in one plane, and one of them leans in. Where they bulge,
+/// the body is what is inside both, and the other wall goes. Where they dent,
+/// however little, the material behind the other wall has to stay: no height
+/// of the body makes the dent small enough to be read as a bulge.
+#[test]
+fn a_dent_of_any_depth_is_not_read_as_a_bulge() {
+    for tall in [20.0, 1e3, 1e5] {
+        for bulge in [
+            1e-2, 1e-3, 1e-5, 4e-6, 1e-6, 3e-7, 1e-7, 1e-8, -1e-8, -1e-7, -3e-7, -1e-6, -4e-6,
+            -1e-5, -1e-3, -1e-2,
+        ] {
+            let label = format!("{tall} tall, bulge {bulge}");
+            let mut topo = Topology::new();
+            let outline = [
+                at(0.0, 0.0, 0.0),
+                at(0.5, -bulge, 0.0),
+                at(1.0, 0.0, 0.0),
+                at(1.0, 10.0, 0.0),
+                at(0.0, 10.0, 0.0),
+            ];
+            let body = prism(&mut topo, &outline, UP * tall);
+            let front = front_walls(&topo, body);
+            let first = front[usize::from(bulge < 0.0)];
+            let built = leaned(&label, &mut topo, body, first);
+            // The end of each wall is twice the bulge inside the other.
+            assert_eq!(built.is_some(), bulge >= 3e-7, "{label}");
+            let Some(result) = built else { continue };
+            // At x the wall is at `slant (z + 0.2) - 2 bulge x`, up to y = 10.
+            let slant = 1.0_f64.hypot(2.0 * bulge);
+            let deep = 10.0 - 0.2 * slant;
+            let volume =
+                (deep * deep + 2.0 * bulge * deep + 4.0 * bulge * bulge / 3.0) / (2.0 * slant);
+            holds(&label, &topo, result, volume);
+            assert_eq!(census(&topo, result), [5, 9, 6], "{label}");
+        }
+    }
+}
+
+/// Narrow walls whose planes lean from their corners by less than the
+/// tolerance: the planes bulge where the corners dent.
+#[test]
+fn planes_and_corners_have_to_agree_on_a_bulge() {
+    let wide = 1e-3;
+    let mut topo = Topology::new();
+    let outline = [
+        at(0.0, 0.0, 0.0),
+        at(wide, 0.0, 0.0),
+        at(2.0 * wide, -1e-8, 0.0),
+        at(2.0 * wide, 1.0, 0.0),
+        at(0.0, 1.0, 0.0),
+    ];
+    let body = prism(&mut topo, &outline, UP * 2.0);
+    // The dent turns the wall at the origin towards the other.
+    let [other, first] = front_walls(&topo, body);
+    for (face, lean) in [(first, -0.9e-4), (other, 0.9e-4)] {
+        let (_, on) = plane(&topo, face);
+        let outward = Vec3::new(lean, -1.0, 0.0).normalize().unwrap();
+        let inward = topo.face(face).unwrap().is_reversed();
+        let normal = if inward { -outward } else { outward };
+        let d = normal.dot(on - at(0.0, 0.0, 0.0));
+        let face = topo.face_mut(face).unwrap();
+        face.set_surface(FaceSurface::Plane { normal, d });
+    }
+    let built = leaned("leaning planes", &mut topo, body, first);
+    assert!(
+        built.is_none(),
+        "{:?}",
+        built.map(|b| solid_volume(&topo, b, 0.1))
+    );
 }

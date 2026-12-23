@@ -423,7 +423,7 @@ fn draft_sharp_inner(
     let (moved, specs) = match relocated {
         Ok(built) => built,
         Err(refusal) if may_vanish && curved.is_empty() => {
-            let closed = closing::specs(topo, &all_faces, &drafted, [&before, &planes], eps)?;
+            let closed = closing::specs(topo, &all_faces, &drafted, [&before, &planes])?;
             (BTreeMap::new(), closed.ok_or(refusal)?)
         }
         Err(refusal) => return Err(refusal),
@@ -437,10 +437,12 @@ fn draft_sharp_inner(
             evolution.add_modified(all_faces[source].index(), out.index());
         }
     }
-    for (source, face) in all_faces.iter().enumerate() {
-        if !sources.contains(&source) {
-            evolution.add_deleted(face.index());
-        }
+    let mut stays = vec![false; all_faces.len()];
+    for &source in &sources {
+        stays[source] = true;
+    }
+    for (face, _) in all_faces.iter().zip(&stays).filter(|(_, stays)| !**stays) {
+        evolution.add_deleted(face.index());
     }
     // The draft rebuilt the outer shell only. Each cavity was proven clear of
     // the material the taper removes, so it is carried as it is — before the
