@@ -16,6 +16,10 @@
 //! and one of them is drafted, the body keeps what is inside both of them if
 //! their edge is convex, and what is inside either if it is concave: a whole
 //! wedge apart, however slightly the edge turns.
+//!
+//! Everything is read from a corner of the body, so that the rounding of it
+//! follows the size of the body and not its place; only the corners found are
+//! put back in their place.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -25,22 +29,31 @@ use remus_topology::Topology;
 use remus_topology::edge::EdgeCurve;
 use remus_topology::face::{FaceId, FaceSurface};
 
-use super::{MIN_DRAFT_AXIS_SINE, Plane, faces_at_vertex, resolve_corner, wire_vertices};
+use super::{
+    MIN_DRAFT_AXIS_SINE, Plane, Taper, face_planes, faces_at_vertex, resolve_corner, tilt,
+    wire_vertices,
+};
 use crate::OperationsError;
 use crate::boolean::FaceSpec;
 
 /// Most faces read here: every pair of planes is cut by every other.
 const MAX_FACES: usize = 256;
 
-/// How far inside a plane every corner off its face has to be, in linear
-/// tolerances, for the edges of that face to be certain to be convex.
-///
-/// Corners within one tolerance of the carrier of a face `w` wide leave the
-/// plane through them turned from it by at most `2 / w` tolerances, and so for
-/// the face across an edge. A corner of the narrower one this far inside the
-/// other's carrier sets the carriers at more than both turns together, so the
-/// corners and the carriers read the edge alike.
+/// How far inside a plane every corner off its face has to be for the edges of
+/// that face to be certain to be convex: this many linear tolerances, and
+/// [`MARGIN`] times what the corners are off their own planes.
 const CLEAR: f64 = 4.0;
+
+/// How often the margin takes in the most that corners are off their planes.
+///
+/// Take an edge of two faces that reach `h` and `k` from it, with corners up to
+/// `r` off their carriers. The plane through the edge and the far corner of a
+/// face leaves its carrier by a turn of up to `2 r / h`, or `2 r / k`. That far
+/// corner is as far inside the other carrier as the carriers' angle takes it
+/// over `h`, but for up to `3 r`. So where it is more than `7 r` inside, with
+/// `h` the shorter reach, the angle is more than `4 r / h` and both turns
+/// together leave the edge convex: the corners and the carriers read it alike.
+const MARGIN: f64 = 7.0;
 
 /// An edge of the enclosed body: the faces it is on and its two ends.
 struct Edge {
@@ -48,30 +61,45 @@ struct Edge {
     ends: [Point3; 2],
 }
 
-/// The drafted faces and their neighbours after a taper from `before` to
-/// `after`, each with the position of its source face; a source face without
-/// one is gone. `None` where the body is not convex and planar, or a drafted
-/// face itself would vanish, or the tapered planes enclose nothing certain.
+/// The drafted faces and their neighbours after `taper`, each with the position
+/// of its source face; a source face without one is gone. `None` where the
+/// body is not convex and planar, with every corner within `eps` of the planes
+/// it is on, or a drafted face itself would vanish, or the tapered planes
+/// enclose nothing certain.
 pub(super) fn specs(
     topo: &Topology,
     all_faces: &[FaceId],
     drafted: &[bool],
-    [before, after]: [&[Option<Plane>]; 2],
+    taper: Taper,
+    eps: f64,
 ) -> Result<Option<Vec<(usize, FaceSpec)>>, OperationsError> {
-    let planar = |planes: &[Option<Plane>]| planes.iter().copied().collect::<Option<Vec<_>>>();
-    let (Some(old), Some(new)) = (planar(before), planar(after)) else {
+    let Some((place, old)) = planes_in_place(topo, all_faces)? else {
         return Ok(None);
     };
     let tol = Tolerance::new().linear;
-    let Some(corners) = convex_corners(topo, all_faces, &old, tol)? else {
+    let Some((corners, margin)) = convex_corners(topo, all_faces, place, &old, eps)? else {
         return Ok(None);
     };
+    let neutral_d = taper.neutral_d - crate::dot_normal_point(taper.pull, place);
+    let tilted = old.iter().zip(all_faces).zip(drafted);
+    let new: Vec<Plane> = tilted
+        .map(|((&plane, &face), &drafted)| {
+            if drafted {
+                tilt(plane, taper.pull, neutral_d, taper.tan_angle, face)
+            } else {
+                Ok(plane)
+            }
+        })
+        .collect::<Result<_, _>>()?;
+    let after: Vec<Option<Plane>> = new.iter().copied().map(Some).collect();
+    let zero = Point3::new(0.0, 0.0, 0.0);
+    let local = |corner: Point3| zero + (corner - place);
 
     // A plane that bounds nothing, or only a stretch no wider than the
     // tolerance, is dropped, and the others are read without it.
     let mut kept: Vec<usize> = (0..new.len()).collect();
     let edges = loop {
-        let Some(edges) = edges(&new, &kept, corners[0], tol) else {
+        let Some(edges) = edges(&new, &kept, tol) else {
             return Ok(None);
         };
         let sides = |face: usize| edges.iter().filter(|e| e.faces.contains(&face)).count();
@@ -84,6 +112,12 @@ pub(super) fn specs(
         }
         kept = stay;
     };
+    // Corners up to the margin apart may be one corner of the source, which
+    // planes that miss each other there part.
+    let short = |edge: &Edge| (edge.ends[1] - edge.ends[0]).length() <= margin;
+    if edges.iter().any(short) {
+        return Ok(None);
+    }
 
     // The corners: ends of edges at one place, solved from all planes there.
     let mut places: Vec<(Point3, BTreeSet<usize>)> = Vec::new();
@@ -100,17 +134,18 @@ pub(super) fn specs(
         }));
     }
     let mut points = Vec::with_capacity(places.len());
-    for (i, (place, faces)) in places.iter().enumerate() {
-        let solved = resolve_corner(faces, after, all_faces, i, tol, &mut Vec::new());
+    for (i, (end, faces)) in places.iter().enumerate() {
+        let solved = resolve_corner(faces, &after, all_faces, i, tol, &mut Vec::new());
         let Ok(point) = solved else { return Ok(None) };
         // A corner the taper leaves alone stays bit for bit where it was.
-        let kept = corners.iter().find(|c| (**c - point).length() <= tol);
-        let point = kept.copied().unwrap_or(point);
+        let kept = corners
+            .iter()
+            .find(|c| (local(**c) - point).length() <= tol);
         let inside = new.iter().all(|plane| plane.distance(point) <= tol);
-        if !inside || (point - *place).length() > 2.0 * tol {
+        if !inside || (point - *end).length() > 2.0 * tol {
             return Ok(None);
         }
-        points.push(point);
+        points.push(kept.copied().unwrap_or(place + (point - zero)));
     }
     if points.len() + kept.len() != edges.len() + 2 {
         return Ok(None);
@@ -175,19 +210,42 @@ fn spec(
     })
 }
 
+/// A corner of the body, and the planes of its faces about that corner; `None`
+/// where a face is not flat.
+fn planes_in_place(
+    topo: &Topology,
+    all_faces: &[FaceId],
+) -> Result<Option<(Point3, Vec<Plane>)>, OperationsError> {
+    let mut place = None;
+    let mut planes = Vec::with_capacity(all_faces.len());
+    for (&face, plane) in all_faces.iter().zip(face_planes(topo, all_faces)?) {
+        let wire = wire_vertices(topo, topo.face(face)?.outer_wire())?;
+        let (Some(Plane { normal, .. }), Some(&first)) = (plane, wire.first()) else {
+            return Ok(None);
+        };
+        let anchor = topo.vertex(first)?.point();
+        let place = *place.get_or_insert(anchor);
+        let d = normal.dot(anchor - place);
+        planes.push(Plane { normal, d });
+    }
+    Ok(place.map(|place| (place, planes)))
+}
+
 /// The corners of a body that is convex and bounded by whole planar faces
-/// with straight edges; `None` for any other.
+/// with straight edges, and the margin they are proven convex by; `None` for
+/// any other. `planes` are read about `place`.
 ///
-/// Convex means that every corner is on the planes of its own faces, to `tol`,
-/// and more than [`CLEAR`] times that inside every other. Two faces on one
-/// plane, and a corner on fewer than three faces, are boundaries the planes
-/// alone cannot give back.
+/// Convex means that every corner is on the planes of its own faces, to `eps`,
+/// and inside every other by more than the margin, [`CLEAR`] and [`MARGIN`].
+/// Two faces on one plane, and a corner on fewer than three faces, are
+/// boundaries the planes alone cannot give back.
 fn convex_corners(
     topo: &Topology,
     all_faces: &[FaceId],
+    place: Point3,
     planes: &[Plane],
-    tol: f64,
-) -> Result<Option<Vec<Point3>>, OperationsError> {
+    eps: f64,
+) -> Result<Option<(Vec<Point3>, f64)>, OperationsError> {
     if all_faces.len() > MAX_FACES {
         return Ok(None);
     }
@@ -210,31 +268,37 @@ fn convex_corners(
         }
     }
     let mut corners = Vec::new();
+    // The most a corner is off a plane it is on, and how far inside any other
+    // the least of them is.
+    let (mut off, mut inside) = (0.0_f64, f64::INFINITY);
     for (vertex, faces) in faces_at_vertex(topo, all_faces)? {
         let Some(vertex) = topo.vertex_id_from_index(vertex) else {
             return Ok(None);
         };
-        let point = topo.vertex(vertex)?.point();
-        let holds = |(i, plane): (usize, &Plane)| {
-            let over = plane.distance(point);
-            if faces.contains(&i) {
-                over.abs() <= tol
-            } else {
-                over < -CLEAR * tol
-            }
-        };
-        if faces.len() < 3 || !planes.iter().enumerate().all(holds) {
+        if faces.len() < 3 {
             return Ok(None);
+        }
+        let point = topo.vertex(vertex)?.point();
+        for (i, plane) in planes.iter().enumerate() {
+            let over = plane.normal.dot(point - place) - plane.d;
+            if faces.contains(&i) {
+                off = off.max(over.abs());
+            } else {
+                inside = inside.min(-over);
+            }
         }
         corners.push(point);
     }
-    Ok((!corners.is_empty()).then_some(corners))
+    let margin = (CLEAR * Tolerance::new().linear).max(MARGIN * off);
+    let proven = !corners.is_empty() && off <= eps && inside > margin;
+    Ok(proven.then_some((corners, margin)))
 }
 
-/// The edges longer than `tol` of what the planes `kept` enclose, read about
-/// `origin`; `None` where they leave it open.
-fn edges(planes: &[Plane], kept: &[usize], origin: Point3, tol: f64) -> Option<Vec<Edge>> {
-    let offset = |i: usize| -planes[i].distance(origin);
+/// The edges longer than `tol` of what the planes `kept` enclose; `None` where
+/// they leave it open.
+fn edges(planes: &[Plane], kept: &[usize], tol: f64) -> Option<Vec<Edge>> {
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let offset = |i: usize| planes[i].d;
     let mut edges = Vec::new();
     for (at, &i) in kept.iter().enumerate() {
         for &j in &kept[at + 1..] {
@@ -322,7 +386,7 @@ mod tests {
     /// Two walls 1e-3 wide with a dent of 1e-8 between them, each on a plane
     /// that leans about its middle until its corners are all but the tolerance
     /// off it. The planes bulge, and each has the end of the other wall inside
-    /// it by 2.8 tolerances: one tolerance would not tell.
+    /// it by three times as much: once or twice as much would not tell.
     #[test]
     fn leaning_planes_do_not_turn_a_dent_into_a_bulge() {
         let (wide, tol) = (1e-3, 1e-7);
@@ -340,17 +404,15 @@ mod tests {
             let up = Vec3::new(0.0, 0.0, 1.0);
             let body = crate::extrude::extrude(&mut topo, face, up, 2.0).unwrap();
             let faces = solid_faces(&topo, body).unwrap();
-            let planes: Option<Vec<_>> = super::super::face_planes(&topo, &faces)
-                .unwrap()
-                .into_iter()
-                .collect();
-            (topo, faces, planes.unwrap())
+            let (place, planes) = planes_in_place(&topo, &faces).unwrap().unwrap();
+            (topo, faces, place, planes)
         };
-        let read = |topo: &Topology, faces: &[FaceId], planes: &[Plane]| {
-            convex_corners(topo, faces, planes, tol).unwrap().is_some()
+        let read = |topo: &Topology, faces: &[FaceId], place, planes: &[Plane]| {
+            let read = convex_corners(topo, faces, place, planes, tol);
+            read.unwrap().is_some()
         };
 
-        let (topo, faces, mut planes) = build(1e-8);
+        let (topo, faces, place, mut planes) = build(1e-8);
         let mut leaned = 0;
         for plane in planes.iter_mut().filter(|plane| plane.normal.y() < -0.9) {
             // The wall at the origin leans to -x, and the other to +x.
@@ -361,15 +423,15 @@ mod tests {
                 (1.9e-4, Point3::new(1.5 * wide, -5e-9, 0.0))
             };
             let normal = Vec3::new(lean, -1.0, 0.0).normalize().unwrap();
-            let d = crate::dot_normal_point(normal, middle);
+            let d = normal.dot(middle - place);
             *plane = Plane { normal, d };
             leaned += 1;
         }
         assert_eq!(leaned, 2);
-        assert!(!read(&topo, &faces, &planes));
+        assert!(!read(&topo, &faces, place, &planes));
 
         // A bulge that is one by the corners and the planes alike.
-        let (topo, faces, planes) = build(-1e-6);
-        assert!(read(&topo, &faces, &planes));
+        let (topo, faces, place, planes) = build(-1e-6);
+        assert!(read(&topo, &faces, place, &planes));
     }
 }

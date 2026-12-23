@@ -114,7 +114,10 @@ fn holds(label: &str, topo: &Topology, body: SolidId, volume: f64) {
             let edge = topo.edge(use_.edge()).unwrap();
             let corner = topo.vertex(edge.start()).unwrap().point();
             let off = (corner - on).dot(normal).abs();
-            assert!(off < 1e-7, "{label}: a corner {off:e} off its face");
+            // Far from the origin its coordinates round to more than that.
+            let far = (corner - at(0.0, 0.0, 0.0)).length();
+            let slack = 1e-7 + 4.0 * f64::EPSILON * far;
+            assert!(off < slack, "{label}: a corner {off:e} off its face");
         }
     }
 }
@@ -552,6 +555,17 @@ fn leaned(label: &str, topo: &mut Topology, body: SolidId, wall: FaceId) -> Opti
     }
 }
 
+/// Turns the plane of a face about one of its corners, its normal by `lean`.
+fn lean_plane(topo: &mut Topology, face: FaceId, lean: Vec3) {
+    let (outward, on) = plane(topo, face);
+    let outward = (outward + lean).normalize().unwrap();
+    let inward = topo.face(face).unwrap().is_reversed();
+    let normal = if inward { -outward } else { outward };
+    let d = normal.dot(on - at(0.0, 0.0, 0.0));
+    let face = topo.face_mut(face).unwrap();
+    face.set_surface(FaceSurface::Plane { normal, d });
+}
+
 /// The two walls of a dent or a bulge along a block, first the one that looks
 /// more towards -x: the one at the origin where they bulge.
 fn front_walls(topo: &Topology, body: SolidId) -> [FaceId; 2] {
@@ -568,15 +582,19 @@ fn front_walls(topo: &Topology, body: SolidId) -> [FaceId; 2] {
 /// Two walls all but in one plane, and one of them leans in. Where they bulge,
 /// the body is what is inside both, and the other wall goes. Where they dent,
 /// however little, the material behind the other wall has to stay: no height
-/// of the body makes the dent small enough to be read as a bulge.
+/// of the body makes the dent small enough to be read as a bulge, and planes
+/// up to 1e-10 off square, so 1e-5 off their corners 1e5 up, make no dent one.
 #[test]
 fn a_dent_of_any_depth_is_not_read_as_a_bulge() {
-    for tall in [20.0, 1e3, 1e5] {
+    for (tall, lean) in [20.0, 1e3, 1e5]
+        .into_iter()
+        .flat_map(|tall| [(tall, 0.0), (tall, 1e-10), (tall, -1e-10)])
+    {
         for bulge in [
             1e-2, 1e-3, 1e-5, 4e-6, 1e-6, 3e-7, 1e-7, 1e-8, -1e-8, -1e-7, -3e-7, -1e-6, -4e-6,
             -1e-5, -1e-3, -1e-2,
         ] {
-            let label = format!("{tall} tall, bulge {bulge}");
+            let label = format!("{tall} tall, leaning {lean:e}, bulge {bulge}");
             let mut topo = Topology::new();
             let outline = [
                 at(0.0, 0.0, 0.0),
@@ -587,10 +605,15 @@ fn a_dent_of_any_depth_is_not_read_as_a_bulge() {
             ];
             let body = prism(&mut topo, &outline, UP * tall);
             let front = front_walls(&topo, body);
+            for wall in front {
+                lean_plane(&mut topo, wall, UP * lean);
+            }
             let first = front[usize::from(bulge < 0.0)];
             let built = leaned(&label, &mut topo, body, first);
-            // The end of each wall is twice the bulge inside the other.
-            assert_eq!(built.is_some(), bulge >= 3e-7, "{label}");
+            // The end of each wall is twice the bulge inside the other, and that
+            // has to be more than the planes are off their own corners.
+            let least = 4e-7_f64.max(7.0 * lean.abs() * tall);
+            assert_eq!(built.is_some(), 2.0 * bulge > least, "{label}");
             let Some(result) = built else { continue };
             // At x the wall is at `slant (z + 0.2) - 2 bulge x`, up to y = 10.
             let slant = 1.0_f64.hypot(2.0 * bulge);
@@ -620,13 +643,7 @@ fn planes_and_corners_have_to_agree_on_a_bulge() {
     // The dent turns the wall at the origin towards the other.
     let [other, first] = front_walls(&topo, body);
     for (face, lean) in [(first, -0.9e-4), (other, 0.9e-4)] {
-        let (_, on) = plane(&topo, face);
-        let outward = Vec3::new(lean, -1.0, 0.0).normalize().unwrap();
-        let inward = topo.face(face).unwrap().is_reversed();
-        let normal = if inward { -outward } else { outward };
-        let d = normal.dot(on - at(0.0, 0.0, 0.0));
-        let face = topo.face_mut(face).unwrap();
-        face.set_surface(FaceSurface::Plane { normal, d });
+        lean_plane(&mut topo, face, Vec3::new(lean, 0.0, 0.0));
     }
     let built = leaned("leaning planes", &mut topo, body, first);
     assert!(
@@ -634,4 +651,65 @@ fn planes_and_corners_have_to_agree_on_a_bulge() {
         "{:?}",
         built.map(|b| solid_volume(&topo, b, 0.1))
     );
+}
+
+/// A box 20,000 wide whose planes are off square by what ten digits of their
+/// normals leave: 2e-6 off its corners. Its walls are nowhere near one plane,
+/// so it is as surely convex as an exact one.
+#[test]
+fn planes_a_little_off_their_corners_still_close() {
+    let [w, d, h] = [20_000.0, 15_000.0, 25_000.0];
+    for (side, lean) in [
+        (UP, Vec3::new(1e-10, 0.0, 0.0)),
+        (UP, Vec3::new(-1e-10, 0.0, 0.0)),
+        (UP, Vec3::new(0.7e-10, -0.7e-10, 0.0)),
+        (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1e-10, 0.0)),
+        (Vec3::new(0.0, 1.0, 0.0), Vec3::new(1e-10, 0.0, 0.0)),
+        (Vec3::new(-1.0, 0.0, 0.0), Vec3::new(0.0, 1e-10, 0.0)),
+    ] {
+        let label = format!("{side:?} by {lean:?}");
+        let mut topo = Topology::new();
+        let body = make_box(&mut topo, w, d, h).unwrap();
+        let wall = facing(&topo, body, Vec3::new(-1.0, 0.0, 0.0));
+        let top = facing(&topo, body, UP);
+        let leaning = facing(&topo, body, side);
+        lean_plane(&mut topo, leaning, lean);
+        assert!(validate_solid(&topo, body).unwrap().is_valid(), "{label}");
+        let hinge = at(0.0, 0.0, 0.0);
+        let angle = -2.0_f64.atan();
+        let (wedge, evolution) = draft_with_evolution(&mut topo, body, &[wall], UP, hinge, angle)
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        holds(&label, &topo, wedge, d * w * (w / 2.0) / 2.0);
+        assert_eq!(census(&topo, wedge), [5, 9, 6], "{label}");
+        let deleted: Vec<_> = evolution.deleted.iter().copied().collect();
+        assert_eq!(deleted, [top.index()], "{label}");
+        assert_eq!(evolution.modified.len(), 5, "{label}");
+    }
+}
+
+/// A turned box as far out as its coordinates round to the tolerance: its
+/// corners are solved about one of them, so they are as good as at the origin.
+#[test]
+fn a_box_closes_as_well_far_from_the_origin() {
+    let [w, d, h] = [6_400.0, 8_600.0, 5_700.0];
+    for out in [0.0, 1e-3, 1.0 / 70.0, 0.04, 0.1, 1.0] {
+        for step in 0..40 {
+            let turn = f64::from(step);
+            let tilt = Mat4::rotation_x(turn.mul_add(0.023, 0.25))
+                * Mat4::rotation_y(turn.mul_add(-0.017, -0.3));
+            let place = Mat4::translation(7e8 * out, -5.04e8 * out, 3.57e8 * out) * tilt;
+            let label = format!("{out} of 7e8 out, turn {step}");
+            let origin = place.mul_point(at(0.0, 0.0, 0.0));
+            let turned = |v: Vec3| tilt.mul_point(at(v.x(), v.y(), v.z())) - at(0.0, 0.0, 0.0);
+            let mut topo = Topology::new();
+            let body = make_box(&mut topo, w, d, h).unwrap();
+            transform_solid(&mut topo, body, &place).unwrap();
+            let wall = facing(&topo, body, turned(Vec3::new(-1.0, 0.0, 0.0)));
+            let angle = -2.0_f64.atan();
+            let wedge = draft(&mut topo, body, &[wall], turned(UP), origin, angle)
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            holds(&label, &topo, wedge, d * w * (w / 2.0) / 2.0);
+            assert_eq!(census(&topo, wedge), [5, 9, 6], "{label}");
+        }
+    }
 }

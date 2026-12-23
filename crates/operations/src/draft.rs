@@ -368,8 +368,7 @@ fn draft_sharp_inner(
         drafted[pos] = true;
     }
 
-    let before = face_planes(topo, &all_faces)?;
-    let mut planes = before.clone();
+    let mut planes = face_planes(topo, &all_faces)?;
     // Each drafted face with its plane before and after the taper.
     let mut tilts: Vec<(FaceId, Plane, Plane)> = Vec::new();
 
@@ -423,7 +422,7 @@ fn draft_sharp_inner(
     let (moved, specs) = match relocated {
         Ok(built) => built,
         Err(refusal) if may_vanish && curved.is_empty() => {
-            let closed = closing::specs(topo, &all_faces, &drafted, [&before, &planes])?;
+            let closed = closing::specs(topo, &all_faces, &drafted, taper, eps)?;
             (BTreeMap::new(), closed.ok_or(refusal)?)
         }
         Err(refusal) => return Err(refusal),
