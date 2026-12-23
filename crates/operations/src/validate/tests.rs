@@ -2102,7 +2102,7 @@ fn surface_crossing_work_is_counted_and_bounded() {
             budget,
             &mut work,
             &mut |face, deflection, allowance| {
-                let mesh = face_triangles(topo, face, deflection, allowance)?;
+                let mesh = face_triangles(topo, None, face, deflection, allowance)?;
                 let side = usize::from(!faces[0].contains(&face));
                 let start = *first[side].get_or_insert(deflection);
                 // Each level meshes at a quarter of the last one's deflection.
@@ -3399,7 +3399,7 @@ fn coil_band_without_its_certified_grid_fails_closed() {
             [&boxes[0], &boxes[1]],
             SURFACE_CROSSING_BUDGET,
             &mut work,
-            &mut |face, deflection, allowance| face_triangles(t, face, deflection, allowance),
+            &mut |face, deflection, allowance| face_triangles(t, None, face, deflection, allowance),
         )
         .unwrap();
         (crossed, work.level)
@@ -3415,8 +3415,8 @@ fn coil_band_without_its_certified_grid_fails_closed() {
         assert_eq!(read(&t, &faces).0, crossing, "{gap}");
         let _forced = Forced;
         FORCE_DECLINE.set(true);
-        assert!(face_triangles(&t, band, 0.2, None).unwrap().is_none());
-        let other = crate::tessellate::tessellate_within_trim(&t, band, 0.2).unwrap();
+        assert!(face_triangles(&t, None, band, 0.2, None).unwrap().is_none());
+        let other = crate::tessellate::tessellate_within_trim(&t, None, band, 0.2).unwrap();
         assert!(!other.indices.is_empty());
         assert_eq!(read(&t, &faces), (true, 0), "{gap}");
     }

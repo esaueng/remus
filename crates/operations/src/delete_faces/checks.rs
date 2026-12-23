@@ -376,6 +376,7 @@ fn intrusion(topo: &Topology, solid: SolidId, margin: f64) -> Result<(), String>
         let (lo, hi) = bounds(&points);
         polylines.push((edge, points, lo, hi));
     }
+    let body = remus_check::classify::BodyShells::of_solid(solid);
     for &face in &faces {
         let data = topo.face(face).map_err(|e| read(&e))?;
         let own: BTreeSet<EdgeId> = remus_topology::explorer::face_edges(topo, face)
@@ -416,8 +417,9 @@ fn intrusion(topo: &Topology, solid: SolidId, margin: f64) -> Result<(), String>
                 if near_boundary(&boundary, crossing, margin) {
                     continue;
                 }
-                let inside = remus_check::classify::surface_point_in_face(topo, face, crossing)
-                    .map_err(|e| read(&e))?;
+                let inside =
+                    remus_check::classify::surface_point_in_face_of(topo, &body, face, crossing)
+                        .map_err(|e| read(&e))?;
                 if inside {
                     return Err(format!(
                         "edge {} passes through the interior of face {}",

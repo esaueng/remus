@@ -13,6 +13,13 @@
 //! maximum model speed, bounds contact uncertainty in ARC LENGTH. It must
 //! fit the caller's linear tolerance; the much larger weld never pays for it.
 //! A zero escape rate (including tangency) cannot authorize exclusion.
+//!
+//! Where the section ends on a vertex of the trimming, several native traces
+//! leave from there and none is a graph on both sides of it. [`leaves_clear`]
+//! then bounds the directions each of them takes, and the section's, and
+//! proves exclusion where the section's are apart from every trace's.
+
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use remus_math::context::OperationContext;
 use remus_math::nurbs::NurbsCurve;
@@ -232,26 +239,25 @@ fn at(boundary: &Boundary, t: f64) -> Point3 {
     }
 }
 
-/// The contact graph is the ONLY boundary in this neighborhood. All other
-/// native intervals need strict separation, not a sampled distance check.
+/// The patches, intervals of the boundaries they name, are the ONLY boundary
+/// in this neighborhood. All other native intervals need strict separation,
+/// not a sampled distance check.
 fn isolated(
     face: &TrimmedFace,
     c: &CylindricalSurface,
-    index: usize,
-    patch: (f64, f64),
+    patches: &[(usize, (f64, f64))],
     p: Point3,
     reach: f64,
 ) -> bool {
     let mut work = 0;
     for (i, boundary) in face.boundaries.iter().enumerate() {
-        let mut pending = if i == index {
-            vec![
-                (boundary.range.0, patch.0, 0),
-                (patch.1, boundary.range.1, 0),
-            ]
-        } else {
-            vec![(boundary.range.0, boundary.range.1, 0)]
-        };
+        let mut pending = vec![(boundary.range.0, boundary.range.1, 0)];
+        for &(_, patch) in patches.iter().filter(|(index, _)| *index == i) {
+            pending = pending
+                .into_iter()
+                .flat_map(|(a, b, _)| [(a, b.min(patch.0), 0), (a.max(patch.1), b, 0)])
+                .collect();
+        }
         while let Some((a, b, depth)) = pending.pop() {
             if a >= b {
                 continue;
@@ -396,13 +402,99 @@ pub(super) fn excludes(
                     if !uncertainty.is_finite() || uncertainty > tolerance {
                         continue;
                     }
-                    if isolated(face, c, index, patch, origin, reach) {
+                    if isolated(face, c, &[(index, patch)], origin, reach) {
                         return Some(true);
                     }
                 }
             }
         }
-        Some(false)
+        leaves_clear(face, c, (flow, start), (id, origin), (u, reach, tolerance))
     };
     result().unwrap_or(false)
+}
+
+/// The directions of a box of velocities: a middle one and how far the others
+/// lie from it at most. `None` where the box holds a standstill.
+fn directions(d: [Iv; 2]) -> Option<(f64, f64)> {
+    if d.iter().all(|x| x.0 <= 0. && x.1 >= 0.) {
+        return None;
+    }
+    let middle = f64::midpoint(d[1].0, d[1].1).atan2(f64::midpoint(d[0].0, d[0].1));
+    let apart = [(0, 0), (0, 1), (1, 0), (1, 1)]
+        .into_iter()
+        .map(|(i, j)| {
+            let [x, y] = [[d[0].0, d[0].1][i], [d[1].0, d[1].1][j]];
+            between(y.atan2(x), middle)
+        })
+        .fold(0., f64::max);
+    (middle.is_finite() && apart < 1.).then_some((middle, apart + 1e-12))
+}
+
+/// The angle between two directions, up to half a turn.
+fn between(a: f64, b: f64) -> f64 {
+    ((a - b + PI).rem_euclid(TAU) - PI).abs()
+}
+
+/// Whether a section that ends on a vertex of the trimming leaves it into the
+/// excluded side, `flow` the box of its velocities and `start` its end in the
+/// chart.
+///
+/// Every trace from the vertex keeps to the cone of its own directions until
+/// it is out of `reach`, and nothing else of the trimming comes in there. A
+/// cone the section keeps to, apart from all of those, then lies on one side,
+/// which one point of it tells. A section that ends beside the vertex may
+/// first cross a trace: no farther on than the distance between the two over
+/// the sine of the angle between the cones, which must fit the tolerance.
+fn leaves_clear(
+    face: &TrimmedFace,
+    c: &CylindricalSurface,
+    (flow, start): ([Iv; 2], [f64; 2]),
+    (id, origin): (VertexId, Point3),
+    (u, reach, tolerance): (f64, f64, f64),
+) -> Option<bool> {
+    let (toward, spread) = directions(flow)?;
+    let pad = 1e-13
+        * origin
+            .0
+            .iter()
+            .fold(c.radius().max(1.), |s, x| s.max(x.abs()));
+    let mut patches = Vec::new();
+    for (index, boundary) in face.boundaries.iter().enumerate() {
+        let (from, to) = boundary.range;
+        for contact in boundary.contacts.iter().filter(|p| p.vertex == id) {
+            let t = contact.parameter;
+            for (along, room) in [(1., to - t), (-1., t - from)] {
+                if room <= 0. {
+                    continue;
+                }
+                let base = chart(c, at(boundary, t), u);
+                let off = (start[0] - base[0]).hypot(start[1] - base[1]) + pad;
+                let patch = (0..24).find_map(|depth| {
+                    let t1 = (room * along).mul_add(0.5_f64.powi(depth), t);
+                    let patch = (t.min(t1), t.max(t1));
+                    let ends = (at(boundary, patch.0), at(boundary, patch.1));
+                    let (d, _) = chart_velocity(c, &boundary.curve, patch, ends)?;
+                    let (trace, wide) = directions(d.map(|x| x.mul(Iv::point(along))))?;
+                    // On along its middle direction all the way, so once out
+                    // of reach the patch does not come back.
+                    let end = chart(c, at(boundary, t1), u);
+                    let on =
+                        (end[0] - base[0]).mul_add(trace.cos(), (end[1] - base[1]) * trace.sin());
+                    let apart = between(trace, toward) - wide - spread;
+                    let crossed = 1.01 * off / (apart.min(FRAC_PI_2).sin() * spread.cos());
+                    (on > 2. * reach && apart > 0. && crossed <= tolerance).then_some(patch)
+                })?;
+                if !patches.contains(&(index, patch)) {
+                    patches.push((index, patch));
+                }
+            }
+        }
+    }
+    let base = [toward.cos(), toward.sin()].map(|x| x * reach * 0.5);
+    let witness = c.evaluate((start[0] + base[0]) / c.radius(), start[1] + base[1]);
+    Some(
+        !patches.is_empty()
+            && face.clearance(witness).is_some()
+            && isolated(face, c, &patches, origin, reach),
+    )
 }

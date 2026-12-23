@@ -35,10 +35,10 @@
 //! # What is cached and what is not
 //!
 //! The cache owns derived data only: face handles, conservative bounds, the
-//! shared BVH, and sampled trim polygons. Surface carriers (notably NURBS
-//! control nets) are never cloned: queries read them live through the passed
-//! [`remus_topology::Topology`], which is sound exactly because a hit proves
-//! the topology has not changed since preparation. No reference into topology
+//! shared BVH, sampled trim polygons, and the side of its loops each sphere
+//! face lies on. Surface carriers (notably NURBS control nets) are never cloned:
+//! queries read them live through the passed [`remus_topology::Topology`], which
+//! is sound exactly because a hit proves the topology has not changed since preparation. No reference into topology
 //! storage is retained across calls.
 //!
 //! Preparation is tolerance-independent: bounds and trims do not take a
@@ -84,6 +84,8 @@ struct CacheEntry {
     // Fixed after preparation. The two capacity words saved here pay for
     // the window slice, including on solids with no NURBS faces.
     faces: Box<[FaceId]>,
+    /// Tells which side of its loops each sphere face lies on.
+    body: super::BodyShells,
     bvh: Bvh,
     trims: Box<[Option<super::boundary::FaceTrimData>]>,
     planes: Box<[(usize, FaceCache)]>,
@@ -349,15 +351,21 @@ impl ClassificationCache {
         crate::perf::bump_classify_bvh_build();
         let skeleton = super::graze::BoundarySkeleton::build(topo, &faces)?;
 
+        // Told here, not at the first ray that asks: an entry must not grow once
+        // its size is taken.
+        let body = super::BodyShells::told(topo, solid, &faces);
+
         let retained_bytes =
             estimate_retained_bytes(&face_aabbs, &bvh, &trims, faces.len(), trims.len())
-                .saturating_add(skeleton.retained_bytes());
+                .saturating_add(skeleton.retained_bytes())
+                .saturating_add(body.heap_bytes());
         let mut entry = CacheEntry {
             lineage: identity.lineage,
             generation: identity.generation,
             solid_index: solid.index(),
             max_recovery: options.max_recovery_attempts,
             faces: faces.into_boxed_slice(),
+            body,
             bvh,
             trims: trims.into_boxed_slice(),
             planes: Box::default(),
@@ -562,6 +570,7 @@ impl ClassifySource for CachedSource<'_> {
                 point,
                 direction,
                 self.entry.skeleton.elliptic_trim(fid),
+                Some(&self.entry.body),
             )?;
         }
         Ok(crossings)
@@ -1286,6 +1295,138 @@ mod tests {
         assert_eq!(cached, oneshot(&topo, solid, &corpus, &options));
         assert_eq!(cache.stats().len, 0);
         assert_eq!(cache.stats().rebuilds, 0);
+    }
+
+    /// One shell of the unit ball's wedge past `0.3` along every axis and of
+    /// `boxes` unit cubes clear of it, or of the cubes alone.
+    fn wedge_and_cubes(boxes: u32, wedge: bool) -> (Topology, SolidId) {
+        use remus_math::curves::Circle3D;
+        use remus_math::surfaces::SphericalSurface;
+        use remus_topology::edge::{Edge, EdgeCurve};
+        use remus_topology::face::{Face, FaceSurface};
+        use remus_topology::shell::Shell;
+        use remus_topology::solid::Solid;
+        use remus_topology::vertex::Vertex;
+        use remus_topology::wire::{OrientedEdge, Wire};
+
+        let mut topo = Topology::new();
+        let mut faces = Vec::new();
+        for k in 0..boxes {
+            let cube = remus_topology::test_utils::make_unit_cube_manifold_at(
+                &mut topo,
+                2.0f64.mul_add(f64::from(k), 5.0),
+                0.0,
+                0.0,
+            );
+            faces.extend(remus_topology::explorer::solid_faces(&topo, cube).unwrap());
+        }
+        if wedge {
+            let axis = |k: usize| {
+                let mut at = [0.0; 3];
+                at[k % 3] = 1.0;
+                Vec3::new(at[0], at[1], at[2])
+            };
+            let origin = Point3::new(0.0, 0.0, 0.0);
+            let far = (1.0f64 - 2.0 * 0.09).sqrt();
+            let corner = topo.add_vertex(Vertex::new(Point3::new(0.3, 0.3, 0.3), 1e-7));
+            let ends: Vec<_> = (0..3)
+                .map(|k| {
+                    let at = origin + axis(k) * far + (axis(k + 1) + axis(k + 2)) * 0.3;
+                    topo.add_vertex(Vertex::new(at, 1e-7))
+                })
+                .collect();
+            let spokes: Vec<_> = ends
+                .iter()
+                .map(|&end| topo.add_edge(Edge::new(corner, end, EdgeCurve::Line)))
+                .collect();
+            // On the wall across axis `k`, from the next axis to the one after.
+            let arcs: Vec<_> = (0..3)
+                .map(|k| {
+                    let circle =
+                        Circle3D::new(origin + axis(k) * 0.3, axis(k), 0.91f64.sqrt()).unwrap();
+                    let (from, to) = (ends[(k + 1) % 3], ends[(k + 2) % 3]);
+                    let [start, end] =
+                        [from, to].map(|v| circle.project(topo.vertex(v).unwrap().point()));
+                    let turn = (end - start).rem_euclid(std::f64::consts::TAU);
+                    let mut edge = Edge::new(from, to, EdgeCurve::Circle(circle));
+                    edge.set_trim(Some((start, start + turn)));
+                    topo.add_edge(edge)
+                })
+                .collect();
+            for k in 0..3 {
+                let uses = vec![
+                    OrientedEdge::new(arcs[k], false),
+                    OrientedEdge::new(spokes[(k + 1) % 3], false),
+                    OrientedEdge::new(spokes[(k + 2) % 3], true),
+                ];
+                let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+                let wall = FaceSurface::Plane {
+                    normal: axis(k) * -1.0,
+                    d: -0.3,
+                };
+                faces.push(topo.add_face(Face::new(wire, vec![], wall)));
+            }
+            let uses = arcs.iter().map(|&a| OrientedEdge::new(a, true)).collect();
+            let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+            let ball = FaceSurface::Sphere(SphericalSurface::new(origin, 1.0).unwrap());
+            faces.push(topo.add_face(Face::new(wire, vec![], ball)));
+        }
+        let shell = topo.add_shell(Shell::new(faces).unwrap());
+        let solid = topo.add_solid(Solid::new(shell, vec![]));
+        (topo, solid)
+    }
+
+    /// An entry's size is taken when it is stored, so no query may add to what
+    /// it holds.
+    #[test]
+    fn an_entry_with_a_sphere_face_holds_what_it_reports_after_a_query() {
+        let options = ClassifyOptions::default();
+        for (wedge, sides) in [(true, 1), (false, 0)] {
+            let (topo, solid) = wedge_and_cubes(200, wedge);
+            let mut cache = ClassificationCache::with_capacity(4);
+            for (at, inside) in [
+                (Point3::new(0.52, 0.49, 0.57), wedge),
+                (Point3::new(0.6, 0.62, 0.61), false),
+                (Point3::new(0.2, 0.49, 0.57), false),
+                (Point3::new(9.4, 0.3, 0.6), true),
+            ] {
+                let expected = if inside {
+                    PointClassification::Inside
+                } else {
+                    PointClassification::Outside
+                };
+                let found = cache.classify_point(&topo, solid, at, &options).unwrap();
+                assert_eq!(found, expected, "{at:?}, {wedge}");
+                let one_shot = super::super::classify_point(&topo, solid, at, &options);
+                assert_eq!(one_shot.unwrap(), expected, "{at:?}, {wedge}");
+            }
+            assert_eq!(cache.entries.len(), 1);
+            let entry = &cache.entries[0];
+            let beside_body = {
+                let bounds: Vec<_> = entry
+                    .faces
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &face)| (k, crate::util::face_ray_bound(&topo, face).unwrap()))
+                    .collect();
+                estimate_retained_bytes(
+                    &bounds,
+                    &entry.bvh,
+                    &entry.trims,
+                    entry.faces.len(),
+                    entry.trims.len(),
+                ) + entry.skeleton.retained_bytes()
+            };
+            assert_eq!(
+                cache.retained_bytes(),
+                beside_body + entry.body.heap_bytes()
+            );
+            assert_eq!(
+                entry.body.heap_bytes(),
+                sides * size_of::<(FaceId, bool)>(),
+                "{wedge}"
+            );
+        }
     }
 
     #[test]

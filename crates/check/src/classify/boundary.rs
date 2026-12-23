@@ -1648,6 +1648,7 @@ pub use torus_discs::contact as torus_trim_contact;
 /// Unknown/overflowed arithmetic never decides a containment sign.
 mod sphere_arcs;
 mod sphere_stereo;
+pub use sphere_arcs::BodyShells;
 
 mod spherical_trim_math {
     use super::{Point3, Vec3};
@@ -2557,6 +2558,7 @@ fn count_sphere_arc_trim_crossings(
     cache: Option<&FaceCache>,
     hits: &[Point3],
     sphere: &remus_math::surfaces::SphericalSurface,
+    body: Option<&BodyShells>,
 ) -> Result<Option<u32>, CheckError> {
     if hits.is_empty() {
         return Ok(Some(0));
@@ -2566,11 +2568,11 @@ fn count_sphere_arc_trim_crossings(
         if let Some(trim) = cache.sphere_arc_trim.get() {
             trim
         } else {
-            let trim = sphere_arcs::SphereArcTrim::build(topo, face_id, sphere)?;
+            let trim = sphere_arcs::SphereArcTrim::build(topo, face_id, sphere, body)?;
             cache.sphere_arc_trim.get_or_init(|| trim)
         }
     } else {
-        owned = sphere_arcs::SphereArcTrim::build(topo, face_id, sphere)?;
+        owned = sphere_arcs::SphereArcTrim::build(topo, face_id, sphere, body)?;
         &owned
     };
     let Some(trim) = trim else {
@@ -2850,14 +2852,19 @@ pub fn count_face_ray_crossings(
         origin,
         direction,
         EllipticTrim::Independent,
+        None,
     )
 }
 
-/// Count a face's crossings with optional prepared trim data and cache.
+/// Count a face's crossings with optional prepared trim data and cache, in
+/// `body` where one is named: its shells alone then tell which side of its loops
+/// a sphere face lies on ([`BodyShells`]). A cache serves queries for one body
+/// only.
 ///
 /// # Errors
 ///
 /// Returns an error if topology lookups or intersection computations fail.
+#[allow(clippy::too_many_arguments)]
 pub fn count_face_ray_crossings_cached(
     topo: &Topology,
     face_id: FaceId,
@@ -2866,6 +2873,7 @@ pub fn count_face_ray_crossings_cached(
     origin: Point3,
     direction: Vec3,
     elliptic_trim: EllipticTrim,
+    body: Option<&BodyShells>,
 ) -> Result<u32, CheckError> {
     let face = topo.face(face_id)?;
     match face.surface() {
@@ -2912,7 +2920,7 @@ pub fn count_face_ray_crossings_cached(
         FaceSurface::Sphere(sph) => {
             let hits = ray_surface::ray_sphere(origin, direction, sph);
             count_quadric_crossings(origin, direction, &hits, |points| {
-                count_sphere_hits(topo, face_id, trim, cache, points, sph, false)
+                count_sphere_hits(topo, face_id, trim, cache, points, sph, false, body)
             })
         }
         FaceSurface::Torus(tor) => {
@@ -2946,6 +2954,7 @@ pub fn count_face_ray_crossings_cached(
 /// Beside a chord of its chart a ray abstains from the vote. A `lone` point
 /// has no other ray to ask, and keeps the polygon there and wherever no chart
 /// is known to read the face on its right side ([`SphereChart`]).
+#[allow(clippy::too_many_arguments)]
 fn count_sphere_hits(
     topo: &Topology,
     face_id: FaceId,
@@ -2954,6 +2963,7 @@ fn count_sphere_hits(
     points: &[Point3],
     sph: &remus_math::surfaces::SphericalSurface,
     lone: bool,
+    body: Option<&BodyShells>,
 ) -> Result<u32, CheckError> {
     if let Some(count) = count_sphere_cap_crossings_with_trim(topo, face_id, trim, points, sph)? {
         Ok(count)
@@ -2963,12 +2973,13 @@ fn count_sphere_hits(
         count_sphere_circle_patch_crossings(topo, face_id, cache, points, sph)?
     {
         Ok(count)
-    } else if let Some(count) = count_sphere_arc_trim_crossings(topo, face_id, cache, points, sph)?
+    } else if let Some(count) =
+        count_sphere_arc_trim_crossings(topo, face_id, cache, points, sph, body)?
     {
         Ok(count)
     } else {
         let charted = if lone {
-            match lone_sphere_chart(topo, face_id, trim, cache, sph)? {
+            match lone_sphere_chart(topo, face_id, trim, cache, sph, body)? {
                 SphereChart::Longitudes => {
                     count_sphere_chart_crossings(topo, face_id, trim, cache, points, sph)?
                 }
@@ -3019,6 +3030,7 @@ fn lone_sphere_chart(
     trim: Option<&FaceTrimData>,
     cache: Option<&FaceCache>,
     sphere: &remus_math::surfaces::SphericalSurface,
+    body: Option<&BodyShells>,
 ) -> Result<SphereChart, CheckError> {
     if let Some(chart) = cache.and_then(|cache| cache.sphere_lone_chart.get()) {
         return Ok(*chart);
@@ -3030,7 +3042,7 @@ fn lone_sphere_chart(
         owned = FaceTrimData::build(topo, face_id)?;
         &owned
     };
-    let chart = match sphere_arcs::shell_winds_left(topo, face_id)? {
+    let chart = match sphere_arcs::winds_left(topo, face_id, body)? {
         Some(left)
             if sphere_trim_reads_in_chart(trim, sphere)
                 && loop_turns_left_in_chart(&trim.outer, sphere) == Some(left) =>
@@ -3672,7 +3684,24 @@ pub fn surface_point_in_face(
     face_id: FaceId,
     point: Point3,
 ) -> Result<bool, CheckError> {
-    surface_point_in_face_with(topo, face_id, None, None, point)
+    surface_point_in_face_with(topo, face_id, None, None, point, None)
+}
+
+/// [`surface_point_in_face`] on a face of `body`.
+///
+/// Its shells alone tell which side of its loops a sphere face lies on, whatever
+/// other bodies hold it.
+///
+/// # Errors
+///
+/// As [`surface_point_in_face`].
+pub fn surface_point_in_face_of(
+    topo: &Topology,
+    body: &BodyShells,
+    face_id: FaceId,
+    point: Point3,
+) -> Result<bool, CheckError> {
+    surface_point_in_face_with(topo, face_id, None, None, point, Some(body))
 }
 
 /// [`surface_point_in_face`] for repeated queries against one face.
@@ -3680,12 +3709,14 @@ pub fn surface_point_in_face(
 /// The face's trim polygons, and the UV images and seed grids derived from
 /// them, are built once and shared by every query, so each query costs one
 /// projection and one containment test. Every answer is the one
-/// [`surface_point_in_face`] gives for the same point: both run the same
-/// tests over the same trim data, which its cache holds bit for bit.
+/// [`surface_point_in_face`] gives for the same point, or
+/// [`surface_point_in_face_of`] for a face of a body: both run the same tests
+/// over the same trim data, which its cache holds bit for bit.
 #[derive(Debug)]
 pub struct PreparedFaceTrim<'a> {
     topo: &'a Topology,
     face_id: FaceId,
+    body: Option<&'a BodyShells>,
     trim: FaceTrimData,
     cache: FaceCache,
 }
@@ -3697,9 +3728,31 @@ impl<'a> PreparedFaceTrim<'a> {
     ///
     /// Returns an error if a boundary entity or curve domain is invalid.
     pub fn new(topo: &'a Topology, face_id: FaceId) -> Result<Self, CheckError> {
+        Self::prepare(topo, None, face_id)
+    }
+
+    /// Read the trim of a face of `body`, as [`surface_point_in_face_of`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`].
+    pub fn of_body(
+        topo: &'a Topology,
+        body: &'a BodyShells,
+        face_id: FaceId,
+    ) -> Result<Self, CheckError> {
+        Self::prepare(topo, Some(body), face_id)
+    }
+
+    fn prepare(
+        topo: &'a Topology,
+        body: Option<&'a BodyShells>,
+        face_id: FaceId,
+    ) -> Result<Self, CheckError> {
         Ok(Self {
             topo,
             face_id,
+            body,
             trim: FaceTrimData::build(topo, face_id)?,
             cache: FaceCache::default(),
         })
@@ -3719,6 +3772,7 @@ impl<'a> PreparedFaceTrim<'a> {
             Some(&self.trim),
             Some(&self.cache),
             point,
+            self.body,
         )
     }
 }
@@ -3731,6 +3785,7 @@ fn surface_point_in_face_with(
     trim: Option<&FaceTrimData>,
     cache: Option<&FaceCache>,
     point: Point3,
+    body: Option<&BodyShells>,
 ) -> Result<bool, CheckError> {
     let hits = [point];
     let count = match topo.face(face_id)?.surface() {
@@ -3769,7 +3824,7 @@ fn surface_point_in_face_with(
             torus_pole(surface),
         )?,
         FaceSurface::Sphere(surface) => {
-            count_sphere_hits(topo, face_id, trim, cache, &hits, surface, true)?
+            count_sphere_hits(topo, face_id, trim, cache, &hits, surface, true, body)?
         }
         FaceSurface::Nurbs(surface) => {
             let (u, v) = surface.project_point(point);
@@ -3894,7 +3949,8 @@ mod torus_pole_tests {
             Some(true)
         );
         assert!(
-            super::surface_point_in_face_with(&topo, face, Some(&trim), Some(&cache), p).unwrap()
+            super::surface_point_in_face_with(&topo, face, Some(&trim), Some(&cache), p, None)
+                .unwrap()
         );
         assert!(crate::classify::face_surface_distance(&topo, face, p, 1e-7).unwrap() < 1e-7);
         // This point projects to the middle of the inner trim, but only
@@ -4178,6 +4234,7 @@ mod spherical_triangle_tests {
                             origin,
                             -q,
                             EllipticTrim::Independent,
+                            None,
                         )
                         .unwrap(),
                         expected

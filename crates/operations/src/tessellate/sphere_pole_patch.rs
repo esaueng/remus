@@ -24,9 +24,9 @@
 //! one.
 
 use remus_math::compact_sort::CompactSort;
-use remus_math::det_hash::DetHashMap;
+use remus_math::det_hash::{DetHashMap, DetHashSet};
 use remus_math::surfaces::SphericalSurface;
-use remus_math::vec::{Point2, Point3, Vec3};
+use remus_math::vec::{Point2, Point3, Vec2, Vec3};
 
 use super::PointMergeMap;
 use super::edge_sampling::segments_for_chord_deviation_a;
@@ -79,6 +79,11 @@ pub(super) fn fill_sphere_pole_winding_patch(
     let n = boundary.len();
     let radius = sphere.radius();
     if n < 3 || !radius.is_finite() || radius <= 0.0 {
+        return false;
+    }
+    // A loop that passes one vertex twice is not a simple polygon.
+    let mut seen: DetHashSet<u32> = DetHashSet::default();
+    if !boundary.iter().all(|&gid| seen.insert(gid)) {
         return false;
     }
     let center = sphere.center();
@@ -140,31 +145,12 @@ pub(super) fn fill_sphere_pole_winding_patch(
         return false;
     };
 
-    // Chart centred on the enclosed pole `pole`, projected from `-pole`.
-    // (c1, c2, pole) is right-handed, so a counter-clockwise chart triangle
-    // maps to a triangle wound along the outward normal.
-    let pole = axis * sign;
-    let c1 = e1;
-    let c2 = pole.cross(c1);
-    let to_chart = |d: Vec3| -> Option<Point2> {
-        let denominator = 1.0 + d.dot(pole);
-        if !denominator.is_finite() || denominator <= 1e-12 {
-            return None;
-        }
-        let point = Point2::new(d.dot(c1) / denominator, d.dot(c2) / denominator);
-        (point.x().is_finite() && point.y().is_finite()).then_some(point)
-    };
-    let from_chart = |p: Point2| -> Vec3 {
-        let radial_sq = p.x().mul_add(p.x(), p.y() * p.y());
-        let denominator = 1.0 + radial_sq;
-        c1 * (2.0 * p.x() / denominator)
-            + c2 * (2.0 * p.y() / denominator)
-            + pole * ((1.0 - radial_sq) / denominator)
-    };
+    // Chart centred on the enclosed pole, projected from the excluded one.
+    let chart = PoleChart::new(axis * sign, e1);
 
     let mut projected: Vec<Point2> = Vec::with_capacity(n);
     for &d in &directions {
-        let Some(point) = to_chart(d) else {
+        let Some(point) = chart.project(d) else {
             return false;
         };
         projected.push(point);
@@ -210,85 +196,203 @@ pub(super) fn fill_sphere_pole_winding_patch(
         return false;
     }
 
-    let mut cdt = remus_math::cdt::Cdt::with_capacity(
-        (
-            Point2::new(x_min - step, y_min - step),
-            Point2::new(x_max + step, y_max + step),
-        ),
-        n + n_x * n_y,
+    let bounds = (
+        Point2::new(x_min - step, y_min - step),
+        Point2::new(x_max + step, y_max + step),
     );
-    let Ok(boundary_ids) = cdt.insert_points_hilbert(&projected) else {
+    let interior = interior_grid_points(&projected, (x_min, y_min), step, n_x, n_y);
+    let shared = boundary
+        .iter()
+        .map(|&gid| ChartVertex::Shared(gid))
+        .collect();
+    let Some(mut mesh) = ChartMesh::new(&[(projected, shared)], bounds, interior.len()) else {
         return false;
     };
-    let max_boundary_id = boundary_ids.iter().copied().max().unwrap_or(2);
-    let mut cdt_to_global: Vec<Option<u32>> = vec![None; max_boundary_id + 1];
-    for (&cdt_id, &global_id) in boundary_ids.iter().zip(boundary) {
-        // Two boundary samples charting to one CDT vertex means the loop
-        // touches itself in the chart: not a simple polygon.
-        if cdt_to_global[cdt_id].replace(global_id).is_some() {
-            return false;
-        }
-    }
-    let boundary_pairs: Vec<(usize, usize)> = (0..n)
-        .map(|i| (boundary_ids[i], boundary_ids[(i + 1) % n]))
-        .collect();
-    for &(a, b) in &boundary_pairs {
-        if cdt.insert_constraint(a, b).is_err() {
-            return false;
-        }
-    }
-
-    let interior = interior_grid_points(&projected, (x_min, y_min), step, n_x, n_y);
-    if !interior.is_empty() {
-        let Ok(interior_ids) = cdt.insert_points_hilbert(&interior) else {
-            return false;
-        };
-        let max_id = interior_ids.iter().copied().max().unwrap_or(0);
-        if cdt_to_global.len() <= max_id {
-            cdt_to_global.resize(max_id + 1, None);
-        }
-    }
-    cdt.remove_exterior(&boundary_pairs);
-
-    // Collect triangles before interning anything, so a decline leaves the
-    // mesh untouched.
-    let cdt_vertices = cdt.vertices().to_vec();
-    let polygon: Vec<(f64, f64)> = projected.iter().map(|p| (p.x(), p.y())).collect();
-    let mut kept: Vec<[usize; 3]> = Vec::new();
-    for (a, b, c) in cdt.triangles() {
-        let (pa, pb, pc) = (cdt_vertices[a], cdt_vertices[b], cdt_vertices[c]);
-        let area =
-            (pb.x() - pa.x()).mul_add(pc.y() - pa.y(), -(pb.y() - pa.y()) * (pc.x() - pa.x()));
-        if !area.is_finite() || area.abs() < f64::MIN_POSITIVE {
-            continue;
-        }
-        // `remove_exterior` can keep an ear across a concave run of nearly
-        // cocircular constraints; the chart is bijective, so the centroid is
-        // an exact inside/outside guard.
-        let centroid = Point2::new(
-            (pa.x() + pb.x() + pc.x()) / 3.0,
-            (pa.y() + pb.y() + pc.y()) / 3.0,
-        );
-        if !super::nonplanar::point_in_polygon_2d(&polygon, centroid) {
-            continue;
-        }
-        // Counter-clockwise in the chart is outward on the sphere.
-        kept.push(if area > 0.0 { [a, b, c] } else { [a, c, b] });
-    }
-    if kept.is_empty() {
+    if mesh.add_interior(&interior).is_none() {
         return false;
     }
+    let triangles = mesh.triangles();
+    if triangles.is_empty() {
+        return false;
+    }
+    mesh.emit(&triangles, &chart, center, radius, merged, point_to_global);
+    true
+}
 
-    let mut global_ids: Vec<Option<u32>> = vec![None; cdt_vertices.len()];
-    let mut resolve =
-        |index: usize, merged: &mut TriangleMesh, point_to_global: &mut PointMergeMap| -> u32 {
-            if let Some(id) = cdt_to_global.get(index).copied().flatten() {
+/// Stereographic chart of the unit sphere centred on `pole`, projected from
+/// `-pole`. `(c1, c2, pole)` is right-handed, so a counter-clockwise chart
+/// triangle maps to a triangle wound along the outward normal.
+pub(super) struct PoleChart {
+    pole: Vec3,
+    c1: Vec3,
+    c2: Vec3,
+}
+
+impl PoleChart {
+    /// The chart about the unit vector `pole`, its first axis along the unit
+    /// vector `c1` square to it.
+    pub(super) fn new(pole: Vec3, c1: Vec3) -> Self {
+        Self {
+            pole,
+            c1,
+            c2: pole.cross(c1),
+        }
+    }
+
+    fn project(&self, d: Vec3) -> Option<Point2> {
+        self.project_over(d, 1.0 + d.dot(self.pole))
+    }
+
+    /// [`Self::project`] for a direction that may lie near the projection
+    /// point, where `1 + d . pole` loses its digits.
+    pub(super) fn project_near_infinity(&self, d: Vec3) -> Option<Point2> {
+        self.project_over(d, 0.5 * (d + self.pole).length_squared())
+    }
+
+    fn project_over(&self, d: Vec3, denominator: f64) -> Option<Point2> {
+        if !denominator.is_finite() || denominator <= 1e-12 {
+            return None;
+        }
+        let point = Point2::new(d.dot(self.c1) / denominator, d.dot(self.c2) / denominator);
+        (point.x().is_finite() && point.y().is_finite()).then_some(point)
+    }
+
+    /// The chart's image of the vector `t` tangent to the sphere at `d`, up to
+    /// a positive factor.
+    pub(super) fn push(&self, d: Vec3, t: Vec3) -> Vec2 {
+        // `1 + d . pole`, kept to its digits near the projection point.
+        let w = 0.5 * (d + self.pole).length_squared();
+        let along = t.dot(self.pole);
+        Vec2::new(
+            t.dot(self.c1).mul_add(w, -(d.dot(self.c1) * along)),
+            t.dot(self.c2).mul_add(w, -(d.dot(self.c2) * along)),
+        )
+    }
+
+    /// The unit direction a chart point stands for.
+    pub(super) fn direction(&self, p: Point2) -> Vec3 {
+        let radial_sq = p.x().mul_add(p.x(), p.y() * p.y());
+        let denominator = 1.0 + radial_sq;
+        self.c1 * (2.0 * p.x() / denominator)
+            + self.c2 * (2.0 * p.y() / denominator)
+            + self.pole * ((1.0 - radial_sq) / denominator)
+    }
+}
+
+/// What a vertex of a [`ChartMesh`] stands for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ChartVertex {
+    /// A face-local point of the sphere.
+    Interior,
+    /// A boundary sample, by its shared vertex id.
+    Shared(u32),
+    /// A point off the face that bends the boundary between two samples away
+    /// from it, taken out again before the triangles are used.
+    Tip,
+}
+
+/// A triangulation of the region of a chart left of every loop given to it.
+pub(super) struct ChartMesh {
+    cdt: remus_math::cdt::Cdt,
+    /// By CDT vertex id; vertices past the end are interior.
+    roles: Vec<ChartVertex>,
+    /// The loops' segments, as CDT vertex ids.
+    pub(super) boundary: Vec<(usize, usize)>,
+}
+
+impl ChartMesh {
+    /// Constrain every loop, given as its charted vertices and what each one
+    /// stands for, run with the region on its left. `bounds` hold every
+    /// point there will be, `room` of them besides the loops'.
+    ///
+    /// Returns `None` when two samples of different shared vertices chart to
+    /// one CDT vertex or a constraint cannot be recovered.
+    pub(super) fn new(
+        loops: &[(Vec<Point2>, Vec<ChartVertex>)],
+        bounds: (Point2, Point2),
+        room: usize,
+    ) -> Option<Self> {
+        let samples: usize = loops.iter().map(|(points, _)| points.len()).sum();
+        let mut mesh = Self {
+            cdt: remus_math::cdt::Cdt::with_capacity(bounds, samples + room),
+            roles: Vec::new(),
+            boundary: Vec::with_capacity(samples),
+        };
+        for (points, roles) in loops {
+            let ids = mesh.cdt.insert_points_hilbert(points).ok()?;
+            let max_id = ids.iter().copied().max().unwrap_or(2);
+            if mesh.roles.len() <= max_id {
+                mesh.roles.resize(max_id + 1, ChartVertex::Interior);
+            }
+            for (&id, &role) in ids.iter().zip(roles) {
+                // Two boundary samples charting to one CDT vertex are one
+                // shared vertex the boundary passes twice, or the loops touch
+                // in the chart only: not a region the shared vertices bound.
+                let before = std::mem::replace(&mut mesh.roles[id], role);
+                if before != ChartVertex::Interior && (before != role || role == ChartVertex::Tip) {
+                    return None;
+                }
+            }
+            let first = mesh.boundary.len();
+            mesh.boundary
+                .extend((0..ids.len()).map(|i| (ids[i], ids[(i + 1) % ids.len()])));
+            for &(a, b) in &mesh.boundary[first..] {
+                mesh.cdt.insert_constraint(a, b).ok()?;
+            }
+        }
+        Some(mesh)
+    }
+
+    pub(super) fn add_interior(&mut self, points: &[Point2]) -> Option<()> {
+        self.cdt.insert_points_hilbert(points).ok().map(|_| ())
+    }
+
+    pub(super) fn vertices(&self) -> &[Point2] {
+        self.cdt.vertices()
+    }
+
+    pub(super) fn role(&self, vertex: usize) -> ChartVertex {
+        self.roles
+            .get(vertex)
+            .copied()
+            .unwrap_or(ChartVertex::Interior)
+    }
+
+    /// The region's triangles, counter-clockwise in the chart, which is
+    /// outward on the sphere. Empty when the loops do not close one off.
+    pub(super) fn triangles(&self) -> Vec<[usize; 3]> {
+        let vertices = self.cdt.vertices();
+        let mut triangles = self.cdt.triangles_left_of(&self.boundary);
+        triangles.retain(|&[a, b, c]| {
+            let (pa, pb, pc) = (vertices[a], vertices[b], vertices[c]);
+            let area =
+                (pb.x() - pa.x()).mul_add(pc.y() - pa.y(), -(pb.y() - pa.y()) * (pc.x() - pa.x()));
+            area.is_finite() && area.abs() >= f64::MIN_POSITIVE
+        });
+        triangles
+    }
+
+    /// Append `triangles` to `merged`: boundary samples by their shared ids,
+    /// interior points as face-local vertices on the sphere.
+    pub(super) fn emit(
+        &self,
+        triangles: &[[usize; 3]],
+        chart: &PoleChart,
+        center: Point3,
+        radius: f64,
+        merged: &mut TriangleMesh,
+        point_to_global: &mut PointMergeMap,
+    ) {
+        let vertices = self.cdt.vertices();
+        let mut global_ids: Vec<Option<u32>> = vec![None; vertices.len()];
+        let mut resolve = |index: usize, merged: &mut TriangleMesh| -> u32 {
+            if let ChartVertex::Shared(id) = self.role(index) {
                 return id;
             }
             if let Some(id) = global_ids[index] {
                 return id;
             }
-            let normal = from_chart(cdt_vertices[index]);
+            let normal = chart.direction(vertices[index]);
             let point: Point3 = center + normal * radius;
             let key = point_merge_key(point, MERGE_GRID);
             let id = *point_to_global.entry(key).or_insert_with(|| {
@@ -301,16 +405,16 @@ pub(super) fn fill_sphere_pole_winding_patch(
             global_ids[index] = Some(id);
             id
         };
-    for [a, b, c] in kept {
-        let ga = resolve(a, merged, point_to_global);
-        let gb = resolve(b, merged, point_to_global);
-        let gc = resolve(c, merged, point_to_global);
-        if ga == gb || gb == gc || ga == gc {
-            continue;
+        for &[a, b, c] in triangles {
+            let ga = resolve(a, merged);
+            let gb = resolve(b, merged);
+            let gc = resolve(c, merged);
+            if ga == gb || gb == gc || ga == gc {
+                continue;
+            }
+            merged.indices.extend_from_slice(&[ga, gb, gc]);
         }
-        merged.indices.extend_from_slice(&[ga, gb, gc]);
     }
-    true
 }
 
 /// Interior grid points of the charted loop: strictly inside (even–odd

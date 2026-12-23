@@ -30,6 +30,7 @@ mod narrow_band;
 mod pool_fallback;
 mod shared_chord;
 mod sheared_chart;
+mod sphere_region;
 mod spliced_attempts;
 mod unrolled_band;
 
