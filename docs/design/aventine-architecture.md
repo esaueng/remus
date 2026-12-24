@@ -30,7 +30,7 @@ Remus on `main` when it is ready.
 | **From scratch** (2026-12-24). | The core is new code. [What may be reused](#what-may-be-reused) is short and listed. |
 | **Benchmark first** (2026-12-24). LupaBench is its own product and can test any kernel. | Kernel work starts when it is ready. It measures Aventine. It does not choose another kernel to build on. |
 | **Tolerance:** exact checks for flat geometry, bounded checks for curved geometry, and measured gaps with a cap. | [Tolerance](#tolerance), with the open number filled in. |
-| **Storage:** flat arrays, an undo log that records only what changed, and deleted slots that are reused behind a version number. | [Bodies, undo and memory](#bodies-undo-and-memory). |
+| **Storage:** flat arrays, coedges, an undo log that records only what changed, and deleted slots that are reused behind a version number. | [Bodies, undo and memory](#bodies-undo-and-memory). |
 | **A cut never becomes a mesh.** It succeeds exactly, or the part is unchanged. | Rules 1 and 6. |
 
 ## Ten rules
@@ -47,7 +47,7 @@ A result is correct only if all ten hold. The tests are written before the code.
 | 6 | **Nothing is lost in a split.** The pieces cover the old face once, with no overlap and no dropped cut. No piece is a mesh. | Add up the pieces. Trace every cut line to a use or a stated reason. |
 | 7 | **The right material is kept.** A face stays, once, only where the requested operation leaves material on one side and air on the other. | Test points placed by a method that does not use the kernel. Include a tool wholly inside the part, which must leave a cavity. Subtract the same tool twice in one operation, which must give the same part as once. |
 | 8 | **Measurements state their error.** One that steers modeling carries a bound. Two values whose error ranges overlap are not told apart. A point is inside, outside, on the boundary or undecided. A display mesh never decides. | Compare with closed formulas and with independent estimates. |
-| 9 | **Names never lie.** An old ID never points at something new. A reference finds one thing, several, nothing, or says it is unclear. | Edit, undo and branch at random with old IDs. Split a face evenly, then change a dimension under a fillet on one piece. |
+| 9 | **Names never lie.** An old ID never points at something new. A reference finds one thing, several, nothing, or says it is unclear. | Edit, undo, redo, branch, preview and restart at random with old IDs. Do it again with so few version numbers that they run out. Split a face evenly, then change a dimension under a fillet on one piece. |
 | 10 | **The same input gives the same answer.** Warm or cold, saved or fresh, browser or native. | Run each case all of these ways and compare. |
 
 "Exact" in this document means that a shape is a formula, or is proved to be
@@ -70,8 +70,10 @@ ZCAD
 
 - **Each layer uses only the ones below it.** A script enforces this, as it does
   for Remus today.
-- **The checker shares no decision code with the engine.** If both used the same
-  routine, one mistake would hide the other.
+- **The checker does not trust the engine.** Both use the same shapes, numbers and
+  exact checks, which have their own tests. The checker may not use the engine's
+  record of meetings or its answers about inside and outside. See
+  [checking](#checking-and-measurement).
 - **ZCAD only talks to the session.** No inner type reaches it.
 - **Gears, threads, wraps and sketch solving stay outside the core.**
 - **New crates are named `aventine-*`** and live beside the old ones until the
@@ -107,9 +109,13 @@ numbers. A curved check answers *apart*, *touching within a stated distance* or
 **The cap.** The recorded decision is the smaller of a quarter of the shortest
 nearby edge and a small fraction of the part's size. The fraction was left open.
 **Proposed: one part in 10,000 of the part's longest diagonal.** Of 1,179 imported
-parts, 98.6% stay within that cap before any repair. Today's limit in Remus, a flat
-1e-4 mm, passes 69%. Those files come from one exporter, so more need measuring.
+parts, 98.2% stay within that cap at every edge and corner that was measured, before
+any repair. Today's limit in Remus, a flat 1e-4 mm, passes 69%.
 
+- This is a first look, not proof. Gaps were sampled along each edge, some faces
+  could not be measured in about one part in ten, and all the files come from one
+  exporter. Stage 3 repeats it with proven bounds and more exporters before the
+  number is final.
 - A quarter is also where a short edge can start to collapse. Stage 1 tests whether
   it is safe. An eighth is the fallback, and costs few parts.
 - A cap alone does not protect a thin slot between two long edges. Rule 3 also
@@ -201,8 +207,16 @@ face moves. The new faces then go through the same engine as a cut.
 
 ### Checking and measurement
 
-- **Every result is checked before it is returned.** If the check fails, the
-  operation refuses.
+- **Every result is checked before it is returned.** If the check fails, or cannot
+  decide, the operation refuses.
+- **The check compares the result with both original bodies,** not only with itself.
+  A block that has lost its inner cavity is still a perfectly good block. So the
+  checker works out the material beside every face of the result, and beside every
+  original face that is missing from it. Each has to match what the operation asked
+  for.
+- **The checker is tested with planted mistakes:** a dropped cavity, a missing face,
+  a face turned the wrong way, and the same tool cut twice. It has to reject each
+  wrong result.
 - Volume, area, center and inertia return a value **and** an error bound.
 - The checker is not proof on its own. The tests also use independent points,
   closed formulas, and other programs that read STEP.
@@ -225,34 +239,49 @@ any neighbor whose edge points changed.
 
 ### Bodies, undo and memory
 
-- **An operation edits the body in place, inside a transaction.** The undo log
-  keeps the old value of each thing that changed. A failed operation is rolled
-  back. Undo replays the log backward.
+- **Bodies are flat arrays with coedges.** A coedge is one use of an edge by one
+  face, with its own trace on that face. A cylinder's seam is one edge used twice by
+  the same face, so it needs two. This is in place from stage 1.
+- **An operation prepares its changes privately.** Both input bodies stay readable
+  until the result has passed its check. Only then are the changes put in place, all
+  at once. A failed or cancelled operation is dropped, and so is a preview.
+- **The log records each change both ways,** including what was created and deleted,
+  so undo and redo both work. A change is as small as one outline added to a face.
+  Saving the face's whole list of outlines each time would store 159,600 old
+  entries over 400 holes in a plate, where the finished plate has 800.
 - **An edit costs what it touches.** Remus copies the whole part for each cut, so
   400 holes in a plate use 85,005 face IDs for 406 faces, and about 218 MB.
 - **Deleted slots are reused.** Each handle carries a version number, and slot and
   version share 32 bits. The split is chosen from measured counts.
-- **A slot is reused only when nothing can still refer to it:** no undo step,
-  saved state, history record or cache.
-- **Versions only go up.** Undo, a new branch of edits or a restart never winds one
-  back. A slot that runs out of versions is retired. If the slots run out, the
-  kernel refuses.
+- **A slot is reused only when nothing can still refer to it:** no undo or redo
+  step, saved state, history record or cache. A new edit after an undo ends the old
+  redo steps, and their handles stay dead.
+- **Versions and other counters are kept apart from undo and only go up.** Undo, a
+  new branch of edits or a restart never winds one back. A slot that runs out of
+  versions is retired. If the slots run out, the kernel refuses.
+- **An edit counts as done only once it is saved outside the worker,** with its
+  counters. Until then no handle from it is given out. If the worker stops before
+  that, the edit never happened. If it stops after, the edit is there on restart.
+- **Freed browser memory is not given back.** When a session passes a set size, the
+  worker restarts from that saved copy. It holds the bodies, undo and redo steps,
+  history, references and counters.
 - **Keeping the old body as well** is a request for a copy. ZCAD needs this for
-  feature inputs and previews. How often, and whether two bodies should then share
-  the parts they have in common, is measured in stage 2.
-- **Freed browser memory is not given back.** When a session passes a set size,
-  the worker restarts from a saved session. That holds the bodies, undo steps,
-  history, references and versions, and is kept outside the worker.
+  feature inputs. How often, and whether two bodies should then share the parts they
+  have in common, is measured in stage 2.
+
+**The memory test:** make 400 cuts with every undo step kept. Count all the bytes
+the session holds, with undo and history, and compare them with the finished part in
+a fresh kernel. Peak browser memory is reported beside it.
 
 **Wrong if:** an old handle ever finds new geometry, version checks slow the cut
-tests by more than 2%, or 400 cuts with every undo step kept use more than twice
-the memory of the finished part in a fresh kernel.
+tests by more than 2%, or the memory test comes out above twice.
 
 ### History and references
 
 Every operation returns what happened to **each face, edge and vertex**: kept,
 changed, split, merged, new or deleted. Pieces of a split are told apart. Only the
-operation knows this, so it cannot be added afterwards.
+operation knows this, so it cannot be added afterwards. Only what changed is
+listed, and anything not listed was kept.
 
 - A wrong reference is worse than none. When it is unclear, the kernel says so.
 - **How each shape is divided into faces is a public promise,** because saved
@@ -314,15 +343,21 @@ open kernel tried. Exact results only, native builds.
 
 | Reused | Why |
 | --- | --- |
-| Test parts, known answers and the list of past failures | They are what a new kernel usually lacks. |
+| Test parts, known answers and descriptions of past failures. Not the test code. | They are what a new kernel usually lacks. Some Remus tests contain copies of its old algorithms. |
 | `remus-sketch` | It does not depend on the old core. |
-| The reference model in [RFC 0003](rfc-0003-persistent-naming.md), as a design | Its rules fit this kernel. The code is new. |
+| The designs for coedges ([RFC 0002](rfc-0002-coedge-architecture.md)) and references ([RFC 0003](rfc-0003-persistent-naming.md)) | Their rules fit this kernel. The code is new. |
 | ZCAD's list of 229 kernel calls | It says what the kernel has to do. 22 of them are no longer needed. |
 
-- **Nothing else moves over by default.** Anything added to this list first gets an
-  origin check, with its source and license recorded.
+- **Everything on this list gets an origin check first,** with its source and
+  license recorded. Nothing else moves over by default.
 - **Published papers, file formats and textbooks are fine to use.** Source code of
   other kernels is not, even where its license would allow it.
+- **Whoever writes core code, a person or an AI agent, does not open the source of
+  another kernel or of the old Remus core for it.** Each pull request says what its
+  method is based on.
+- The rule for outside code in
+  [`CONTRIBUTING.md`](../../CONTRIBUTING.md#license-and-sign-off) still applies: it
+  needs its source, its license and the owner's own certification.
 - Gears, threads and wraps are rebuilt on the new core in stage 5, or moved after
   an origin check.
 
@@ -334,7 +369,7 @@ exists by then.
 | Stage | Work | Done when |
 | --- | --- | --- |
 | **0. Benchmark** | LupaBench, as its own project. | It catches wrong answers planted on purpose, gives the same verdict twice, and covers cuts, joins and STEP files. |
-| **1. Foundations** | Numbers, exact checks, simple shapes and splines, body storage, undo, the checker, measurement, basic meshing, saving, and the browser package. The rule tests. | Simple solids measure right within their stated error. Random edits, undos, restarts and old handles never give a wrong answer. |
+| **1. Foundations** | Numbers, exact checks, simple shapes and splines, body storage with coedges, undo and redo, the checker, measurement, basic meshing, saving, and the browser package. The rule tests. | Simple solids measure right within their stated error. Random edits, undos, redos, restarts and old handles never give a wrong answer. The checker rejects every planted mistake. |
 | **2. Joins and cuts on simple shapes** | The engine, for flat faces, cylinders, cones, spheres and tori, with full history. | The three hard shapes work. All ten rules pass. 20 cross-holes in a shaft take under 2 s, and the 400-hole plate under 1.2 s. The memory test passes. |
 | **Checkpoint** | Compare with the best open kernels on the same cases. | The owner decides to go on, change course or stop. |
 | **3. Real files** | STEP import and export, freeform faces, imported gaps. | At least 592 of the 640 files are read, and 170 of the 180 parts finish ten cuts, with no wrong solid. |
@@ -370,7 +405,7 @@ wrong. It is recorded, and the case goes on the work list.
 
 | Question | Recommendation |
 | --- | --- |
-| The size fraction in the tolerance cap | One part in 10,000 of the part's diagonal, checked on files from more exporters. |
+| The size fraction in the tolerance cap | One part in 10,000 of the part's diagonal. Final after stage 3 measures it with proven bounds, on files from more exporters. |
 | Do two live bodies share the parts they have in common? | Decide in stage 2, from what ZCAD's use really costs. |
 | One face or two for a ball, and where seams fall | Decide in stage 1, with a list of what each choice does to saved projects. |
 | Does 25 MB include the translators and their JavaScript? | Yes. |
