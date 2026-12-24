@@ -97,7 +97,7 @@ A result is correct only if all ten hold. The tests are written before the code.
 | 4 | **No missed meetings.** For each pair of faces, the kernel shows that they are apart, finds everywhere they meet, or says it cannot tell. If that could change the result, it refuses. | Plant tiny closed loops and touching points with known answers. Cut a thin cap off a large ball at half a degree. Cut the work limit short and expect "cannot tell". |
 | 5 | **Neighbors agree.** Two faces that share an edge use the same edge, including at seams and poles. | Turn the seam, move the part, and swap the two bodies in a union or a common part. The result must not change. |
 | 6 | **Nothing is lost in a split.** The pieces cover the old face once, with no overlap and no dropped cut. No piece is a mesh. | Add up the pieces. Trace every cut line to a use or a stated reason. |
-| 7 | **The right material is kept.** A face stays only where the requested operation leaves material on one side and air on the other. | Test points placed by a method that does not use the kernel. Include a tool wholly inside the part, which must leave a cavity. |
+| 7 | **The right material is kept.** A face stays, once, only where the requested operation leaves material on one side and air on the other. | Test points placed by a method that does not use the kernel. Include a tool wholly inside the part, which must leave a cavity. Subtract the same tool twice in one operation, which must give the same part as once. |
 | 8 | **Measurements state their error.** One that steers modeling carries a bound. Two values whose error ranges overlap are not told apart. A point is inside, outside, on the boundary or undecided. A display mesh never decides. | Compare with closed formulas and with independent estimates. |
 | 9 | **Names never lie.** An old ID never points at something new. A reference finds one thing, several, nothing, or says it is unclear. | Edit, undo and branch at random with old IDs. Split a face evenly, then change a dimension under a fillet on one piece. |
 | 10 | **The same input gives the same answer.** Warm or cold, saved or fresh, browser or native. | Run each case all of these ways and compare. |
@@ -145,9 +145,10 @@ numbers. A curved check answers *apart*, *touching within a stated distance* or
   above 1e-4 mm whose faces meet at 1° or more, 95% closed at every point checked.
   Below 1°, 23% did. The ends of the edges were not checked. What is left is
   stored on the edge and reported.
-- **A closed gap can hide a large move.** In that sample, four repairs moved an
-  edge more than 0.01 mm, and one below 1° moved it 2.1 mm. So the distance moved
-  from the original is limited too, including at the ends and corners.
+- **A closed gap can hide a large move.** Of the 2,334 sampled repairs that closed,
+  25 moved the edge more than 0.01 mm, and 21 of those were below 1°. The largest
+  move was 2.1 mm. So the distance moved from the original is limited too,
+  including at the ends and corners.
 - **Three amounts are kept apart, each with its own limit:** the gap in the file,
   the total distance moved by repairs, and the gap added by later operations.
   Every increase is reported.
@@ -167,7 +168,10 @@ The file and save formats refuse a gap above today's limit, so they change
 together with the cap.
 
 **Wrong if:** ten edits in a row on parts with real gaps ever merge two features,
-or change the volume by more than the stated tolerance.
+or leave a volume too far from the right one. The right volume after each edit is
+worked out without the kernel. How far is too far is set in mm³ before the test:
+the stated gaps times the areas of the faces that have them, plus the error of the
+measurement. It covers all ten edits together, not each one.
 
 ### Geometry
 
@@ -211,8 +215,9 @@ place where the bodies meet, in one shared record. Only then split faces.
    how the faces cross. Where nothing crosses, use a point that is proved to be
    inside or outside. Two answers that disagree stop the operation.
 7. **Keep a piece only where the operation leaves material on one side and air on
-   the other,** and turn it to face the air. Join the pieces by their shared edges,
-   then place the cavities.
+   the other,** and turn it to face the air. Where several pieces lie on top of each
+   other, keep exactly one and record the history of all of them. Join the pieces
+   by their shared edges, then place the cavities.
 8. **Tidy up.** Merge faces on the same surface, and keep their history.
 9. **Check, then publish** the body with its history, all at once.
 
