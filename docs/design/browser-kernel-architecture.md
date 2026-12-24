@@ -1,10 +1,12 @@
 # Browser kernel architecture
 
-Status: **design, not implemented**. Three decisions are made (2026-12-23) and
-listed under [Decided](#decided). Everything under [Open](#open), and every
-section marked *proposed*, is still undecided. This note changes no behavior,
-default, API or limit. Each stage needs its own roadmap rows, module tiers and
-pull requests before work starts.
+Status: **design, not implemented, and waiting for a benchmark**. No stage
+starts until LupaBench has chosen the kernel. See
+[decision 4](#4-the-benchmark-comes-first). Four decisions are made (three on
+2026-12-23, one on 2026-12-24) and listed under [Decided](#decided). Everything
+under [Open](#open), and every section marked *proposed*, is still undecided.
+This note changes no behavior, default, API or limit. Each stage needs its own
+roadmap rows, module tiers and pull requests before work starts.
 
 - Goal: the best and fastest solid modeling kernel for the browser, with the
   whole kernel under 25 MB.
@@ -80,14 +82,35 @@ or if any old handle ever resolves to new geometry.
   without `exact_only`, and `FallbackPolicy::AllowApproximate` for booleans.
   That is a public API change, so its pull request has to say so.
 
+### 4. The benchmark comes first
+
+Decided on 2026-12-24. LupaBench is developed before new kernel work starts,
+and it chooses between Remus and Springrep. The rule is in the kernel decision
+section of `docs/roadmap.md` in the LupaBench repository, which is private. This
+document has no rule of its own.
+
+- **Waits:** every stage below, including stage 1.
+- **Does not wait:** Remus fixes already in progress on 2026-12-24, such as
+  [#3009](https://github.com/esaueng/remus/pull/3009) and
+  [#3023](https://github.com/esaueng/remus/pull/3023).
+- **Ends:** when the kernel decision is made. If no kernel is good enough yet,
+  the owner picks which one to develop, and that ends the wait too. The later
+  benchmark phases do not hold these stages up.
+- **Why:** stage 4 is the largest stage and depends on which kernel wins. The
+  Remus fixes would not carry over to Springrep.
+
+The cost is that Remus is judged before these stages improve it. LupaBench notes
+which of its failures this plan already expects to fix, and gives no credit for
+them.
+
 ## Open
 
 | Question | Leaning | Waits for |
 | --- | --- | --- |
 | Does the 25 MB limit include the file translators? | Yes. That leaves about 2 MB. | Owner decision |
 | Store shapes in three kinds? See [Geometry](#geometry-proposed). | Yes, starting with intersection curves. | Owner decision |
-| Does stage 4a come before STEP import (stage 2)? | Yes, if the new core is built in Remus. | The real-part run below |
-| Build the new core in Remus, or start from Springrep? | None yet. | The real-part run below |
+| Does stage 4a come before STEP import (stage 2)? | None yet. Every LupaBench job starts with an import, which speaks for stage 2 first. | LupaBench results |
+| Build the new core in Remus, or start from Springrep? | None yet. | The LupaBench kernel decision |
 
 ## What the measurements say
 
@@ -168,8 +191,8 @@ time. The old code is deleted in the same release. No stage may turn a correct
 result into a wrong or refused one, except for removing the mesh fallback, or
 leave the kernel file larger than when it started.
 
-The numbering is not a commitment to the order. The order after the checkpoint
-is open.
+The numbering is not a commitment to the order. The order after the kernel
+decision is open. If Springrep is chosen, the stages have to be planned again.
 
 ### 1. Fix the known faults and lock in the tests
 
@@ -183,13 +206,7 @@ is open.
   1.7 s. Volume within one part in a million for 1 to 30 holes. The seam file
   reads as valid in an independent kernel. No boolean call returns a mesh, and
   every refused cut leaves its part as it was.
-- **Risk:** low. **Needs:** nothing.
-
-### Checkpoint: Remus or Springrep
-
-Decide once both kernels have run the same 72 cuts, ten-cut chains and STEP
-files. That run needs none of the stage 1 fixes. See
-[Remus or Springrep](#remus-or-springrep-open).
+- **Risk:** low. **Needs:** the [kernel decision](#4-the-benchmark-comes-first).
 
 ### 2. STEP import that can prove its result
 
@@ -205,7 +222,8 @@ files. That run needs none of the stage 1 fixes. See
   there.
 - **Pass:** after 400 cuts, memory stays under twice what the same part takes
   in a fresh kernel. A random test of old handles always gets a refusal.
-- **Risk:** an old handle pointing at new geometry. **Needs:** nothing.
+- **Risk:** an old handle pointing at new geometry. **Needs:** the kernel
+  decision.
 
 ### 4. New face splitter and solid builder
 
@@ -237,7 +255,7 @@ faces touched, not proven causes.
   the special cases, though that is tens of microseconds. They read
   intersection curves as stored today, so some of this changes if curve storage
   does.
-- **Needs:** stage 1 and the checkpoint. It does not need stages 2 or 3.
+- **Needs:** stage 1 and the kernel decision. It does not need stages 2 or 3.
 
 #### 4b. Freeform faces
 
@@ -356,8 +374,10 @@ from it is undecided.
   real browser.
 - **Project risk:** Springrep is young. Its public history starts on
   2026-11-17.
-- **Rule:** switch only if Springrep clearly completes more of the 72 cuts,
-  ten-cut chains and STEP files, with no more wrong answers.
+- **Rule:** LupaBench decides. See
+  [decision 4](#4-the-benchmark-comes-first). Its cut test repeats the 72 cuts
+  and the ten-cut chains on parts from more than one source, and does not count
+  a kernel's own report that a result is exact or valid.
 - **What carries over:** the tests from stage 1 and the layer decisions. The
   Remus fixes would not. Any code taken from Springrep needs its source and
   license named and the owner's certification, as
