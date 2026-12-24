@@ -85,9 +85,9 @@ or if any old handle ever resolves to new geometry.
 ### 4. The benchmark comes first
 
 Decided on 2026-12-24. LupaBench is developed before new kernel work starts,
-and it chooses between Remus and Springrep. The rule is in the kernel decision
-section of `docs/roadmap.md` in the LupaBench repository, which is private. This
-document has no rule of its own.
+and it chooses the kernel: Remus, Springrep or Open CASCADE. The rule is in the
+kernel decision section of `docs/roadmap.md` in the LupaBench repository, which
+is private. This document has no rule of its own.
 
 - **Waits:** every stage below, including stage 1.
 - **Does not wait:** Remus fixes already in progress on 2026-12-24, such as
@@ -192,7 +192,8 @@ result into a wrong or refused one, except for removing the mesh fallback, or
 leave the kernel file larger than when it started.
 
 The numbering is not a commitment to the order. The order after the kernel
-decision is open. If Springrep is chosen, the stages have to be planned again.
+decision is open. If Remus is not chosen, the stages have to be planned again or
+dropped.
 
 ### 1. Fix the known faults and lock in the tests
 
