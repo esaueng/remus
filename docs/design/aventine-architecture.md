@@ -211,12 +211,13 @@ face moves. The new faces then go through the same engine as a cut.
   decide, the operation refuses.
 - **The check compares the result with both original bodies,** not only with itself.
   A block that has lost its inner cavity is still a perfectly good block. So the
-  checker works out the material beside every face of the result, and beside every
-  original face that is missing from it. Each has to match what the operation asked
-  for.
+  checker works out the material on both sides of every region of every original and
+  result face, including missing parts of faces that survive. Each has to match what
+  the operation asked for.
 - **The checker is tested with planted mistakes:** a dropped cavity, a missing face,
-  a face turned the wrong way, and the same tool cut twice. It has to reject each
-  wrong result.
+  one of two separate pieces left out, a face turned the wrong way, and a repeated
+  tool that wrongly removes more material than a single cut. It has to reject each
+  one.
 - Volume, area, center and inertia return a value **and** an error bound.
 - The checker is not proof on its own. The tests also use independent points,
   closed formulas, and other programs that read STEP.
