@@ -110,7 +110,7 @@ them.
 | Does the 25 MB limit include the file translators? | Yes. That leaves about 2 MB. | Owner decision |
 | Store shapes in three kinds? See [Geometry](#geometry-proposed). | Yes, starting with intersection curves. | Owner decision |
 | Does stage 4a come before STEP import (stage 2)? | None yet. Every LupaBench job starts with an import, which speaks for stage 2 first. | LupaBench results |
-| Build the new core in Remus, or start from Springrep? | None yet. | The LupaBench kernel decision |
+| Which kernel does the new core build on: Remus, Springrep or Open CASCADE? | None yet. | The LupaBench kernel decision |
 
 ## What the measurements say
 
