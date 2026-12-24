@@ -114,8 +114,8 @@ independent C++ kernel compiled to WASM.
 - **Cross-holes:** about 85% of the cutting time is in
   `crates/algo/src/chart_trim.rs`, which proves the same hole edges again on
   every cut.
-- **Volume:** `volume()` reads 0.04% low after 5 cross-holes and 0.11% low after
-  20, with no warning
+- **Volume:** `volume()` reads 0.037% low after 5 cross-holes and 0.098% low
+  after 20, with no warning
   ([#3013](https://github.com/esaueng/remus/issues/3013)).
 - **Memory:** after 400 cuts in one plate, 1,478,086 of 1,485,368 slots held
   deleted geometry, and the kernel used 221 MB. After 200 cuts the store was
@@ -387,6 +387,8 @@ from it is undecided.
   real browser.
 - **Simple parts:** median of five runs, with the part resized slightly each
   time so caches could not answer.
+- **Cross-hole volume:** each hole has radius 2 mm and crosses a shaft of radius
+  10 mm at right angles, so it removes 250.064412 mm³ (by quadrature).
 - **Real parts:** 12 STEP fixtures from this repository, which favors Remus. Six
   cuts on each: two boxes, a half and three holes. Each cut ran once, through
   `booleanWithQuality`. On the filleted pipe tee the two kernels disagree on the
