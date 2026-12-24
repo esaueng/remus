@@ -1,89 +1,37 @@
 # Aventine kernel architecture
 
-Status: **proposed** (design only, no code). Aventine is the codename for the
-overhaul of this kernel. It is developed on `aventine/main` and is meant to
-replace Remus on `main` when it is ready.
+Status: **proposed** (design only, no code). Aventine is a new solid modeling
+kernel, written from scratch. It is developed on `aventine/main` and replaces
+Remus on `main` when it is ready.
 
-- **Goal:** the best solid modeling kernel for the browser. It gives right
+- **Goal:** the best solid modeling kernel that runs in a browser. It gives right
   answers on real parts, stays under 25 MB, and is Apache-2.0 throughout.
-- **Nothing here is built yet.** The benchmark chooses the kernel first. See
-  [Decisions already made](#decisions-already-made).
-- **Replaces** the note proposed in
-  [#3022](https://github.com/esaueng/remus/pull/3022). Its four decisions are
-  carried over. Where this document wants to change one, it says so.
-- **Baseline:** `main` at `0fe94c39f`, packages v2026.3.59, and Springrep 2.5.0.
+- **First user:** ZCAD.
+- **Builds on** the three decisions recorded on 2026-12-23 in
+  [#3022](https://github.com/esaueng/remus/pull/3022). That note planned a rework
+  of Remus. This one plans a new kernel, and is meant to replace it.
 
 ## Summary
 
-1. The kernel is split in two: a **core** that does geometry, and a **session**
-   around it that owns undo, history, references and the browser interface. ZCAD
-   only talks to the session, so the core can be chosen now and replaced later.
-2. [Ten rules](#ten-rules) say what a correct result is. Each has a test. They
-   hold for any core.
-3. **Recommendation: start the core from
-   [Springrep](https://github.com/springcraft-ai/springrep)**, if the benchmark
-   confirms it. On 180 imported parts it finished ten cuts in a row on 170. Remus
-   finished 19.
-4. Springrep does not meet all ten rules today. The
-   [gaps](#what-springrep-has-to-change) are listed, and closing them is the
-   first work after the decision.
+1. **The core is new.** No code is copied or translated from Remus's core or from
+   any other kernel.
+2. **One small engine** decides each question once. Joins, cuts, fillets, shells
+   and face moves all use it.
+3. **[Ten rules](#ten-rules)** say what a correct result is. Each has a test, and
+   the tests are written first.
+4. **The benchmark is developed first.** It then measures every stage.
+5. **The bar is the best open kernel, not Remus.** See
+   [the bar](#the-bar-to-beat).
 
 ## Decisions already made
 
-| Decision | Status here |
+| Decision | What it means here |
 | --- | --- |
-| The benchmark comes first. LupaBench chooses the kernel, and no new kernel stage starts before that. | Kept. This document adds no rule of its own. |
-| A cut never becomes a mesh. It succeeds exactly, or the part is unchanged. | Kept. It is part of rules 1 and 6. |
-| Tolerance: exact checks for flat geometry, bounded checks for curved geometry, and measured gaps with a cap. | Kept, with a [change to the cap](#tolerance). |
-| Storage: reuse deleted slots, with a version number in each handle. | [Change proposed](#bodies-undo-and-memory): share unchanged parts first. |
-
-## The evidence
-
-### Ten cuts in a row
-
-Run on 2026-12-24 on 180 imported STEP parts, 60 from each of three collections.
-Both kernels got the same ten cuts and were allowed exact results only.
-
-| | Springrep | Remus |
-| --- | ---: | ---: |
-| Parts with all ten cuts built | **170 of 180** | **19 of 180** |
-| Cuts built, of 1,800 | 1,790 | 1,098 |
-| The same cuts, each on the original part | 1,800 | 1,470 |
-| Wrong solids found | 0 | 0 |
-| Wrong volume readings of a right solid | 1 | 14 |
-| Same cut on the same body, median | 2.1 ms | 11.7 ms |
-| Largest memory use | 50 MiB | 127 MiB |
-
-- **The gap is not chance.** It is 84 percentage points (95% interval 78 to 89).
-  On no part did Remus build more cuts.
-- **The sample favors Remus.** It holds only parts that both kernels can read. Of
-  640 files, Springrep read 592 as one valid solid and Remus 349.
-- **Springrep's ten refusals** are all holes that exactly touch an earlier hole.
-- **Remus's 702 refusals** have many causes. The largest, 211, is a curved wall
-  that earlier cuts left in a state the next cut cannot use. The share of cuts
-  built falls from 82% at the first cut to 42% at the tenth.
-
-### Other results
-
-| Test | Springrep | Remus |
-| --- | --- | --- |
-| Import a STEP file and drill it, 640 files | 591 | 251 |
-| 1,651 core cases from the [conformance suite](https://github.com/springcraft-ai/brep-conformance) written by Springrep's makers | 100% | 73% |
-| [brep-bench](https://brepbench.org), started by another kernel's author, 705 public cases | 669 | Not entered |
-| The same suite's 528 secret values | 490 right, 35 refused, **3 wrong** | Not entered |
-| WASM size with the same features | 6.8 MB | 15.7 MB |
-| Plate with 400 holes, cut one at a time | 5.3 s | 0.6 s |
-
-### What this does not show
-
-- The ten-cut run was native, not in a browser. Its cuts were along the axes. It
-  had no unions, fillets, face moves or shared faces, and about 15% of the tools
-  missed the part.
-- A wrong solid that differs by less than about one part in 100,000 of the volume
-  could have been missed.
-- Either kernel may have been tuned on similar parts.
-- It was run by hand, so it informs this design. It does not replace the
-  benchmark.
+| **From scratch** (2026-12-24). | The core is new code. [What may be reused](#what-may-be-reused) is short and listed. |
+| **Benchmark first** (2026-12-24). LupaBench is its own product and can test any kernel. | Kernel work starts when it is ready. It measures Aventine. It does not choose another kernel to build on. |
+| **Tolerance:** exact checks for flat geometry, bounded checks for curved geometry, and measured gaps with a cap. | [Tolerance](#tolerance), with the open number filled in. |
+| **Storage:** flat arrays, an undo log that records only what changed, and deleted slots that are reused behind a version number. | [Bodies, undo and memory](#bodies-undo-and-memory). |
+| **A cut never becomes a mesh.** It succeeds exactly, or the part is unchanged. | Rules 1 and 6. |
 
 ## Ten rules
 
@@ -110,20 +58,24 @@ within a stated distance of its definition. It does not mean free of rounding.
 ```
 ZCAD
  └─ browser package      whole operations in, results and binary buffers out
-     ├─ session          bodies, undo, IDs, history, references, refusals
-     │   └─ core         geometry, intersections, booleans, fillets, edits,
-     │                   checks, measurement, meshing
-     ├─ sketch solver    remus-sketch, as it is
-     └─ translators      STEP, IGES, 3MF, GLB, in a separate file
+     ├─ session          undo, IDs, history, references, refusals
+     │   ├─ features     fillets, chamfers, shells, offsets, face edits
+     │   ├─ engine       intersect, split, decide, join
+     │   ├─ checker      proves or rejects a result, and measures it
+     │   ├─ mesher       triangles for display and export only
+     │   └─ foundations  numbers, exact checks, shapes, body storage
+     ├─ sketch solver    remus-sketch
+     └─ translators      STEP first, then IGES, 3MF and GLB, in a separate file
 ```
 
-- **The core is one kernel.** There is never a second kernel behind it that takes
-  over when the first refuses. Two kernels would mean two sets of tolerances,
-  histories and downloads.
-- **The session calls the core through one narrow interface:** run an operation,
-  describe a body, measure, mesh, save and load. No core type reaches ZCAD.
-- **Gears, threads, wraps and sketch solving stay outside the core.** They build
-  on it.
+- **Each layer uses only the ones below it.** A script enforces this, as it does
+  for Remus today.
+- **The checker shares no decision code with the engine.** If both used the same
+  routine, one mistake would hide the other.
+- **ZCAD only talks to the session.** No inner type reaches it.
+- **Gears, threads, wraps and sketch solving stay outside the core.**
+- **New crates are named `aventine-*`** and live beside the old ones until the
+  switch. None of them may depend on the old core.
 
 ## The core
 
@@ -133,13 +85,12 @@ The base distance is 1e-7 mm. Flat geometry uses exact checks on the stored
 numbers. A curved check answers *apart*, *touching within a stated distance* or
 *undecided*.
 
-- **Being close does not pass along a chain.** If A is near B and B is near C, A
-  and C can still be apart. Points are joined only as a group that has one
-  position, with every member inside its limit of that position.
-
 - **Undecided is not refused at once.** The kernel first refines, then uses what
   it already knows about the parts, then computes the intersection again. It
   refuses only if all three fail, and names the two entities.
+- **Being close does not pass along a chain.** If A is near B and B is near C, A
+  and C can still be apart. Points are joined only as a group that has one
+  position, with every member inside its limit of that position.
 - **Imported gaps are measured, not read from the file.** Most can be closed by
   computing the edge again from its two faces. Of 2,403 sampled edges with a gap
   above 1e-4 mm whose faces meet at 1° or more, 95% closed at every point checked.
@@ -153,19 +104,17 @@ numbers. A curved check answers *apart*, *touching within a stated distance* or
   the total distance moved by repairs, and the gap added by later operations.
   Every increase is reported.
 
-**Proposed change to the cap.** The recorded decision is a quarter of the
-shortest nearby edge and an unchosen fraction of the part's size. Use the smaller
-of **an eighth of the shortest adjoining edge and 0.01 mm**. A quarter is where a
-short edge can start to collapse, so an eighth leaves room. A fraction of the
-part's size would allow too much on large parts. Of the 1,179 parts, 0.76% have a
-gap above 0.01 mm before any repair, and 31% have one above today's limit of
-1e-4 mm. Those files come from one exporter, so more need measuring.
+**The cap.** The recorded decision is the smaller of a quarter of the shortest
+nearby edge and a small fraction of the part's size. The fraction was left open.
+**Proposed: one part in 10,000 of the part's longest diagonal.** Of 1,179 imported
+parts, 98.6% stay within that cap before any repair. Today's limit in Remus, a flat
+1e-4 mm, passes 69%. Those files come from one exporter, so more need measuring.
 
-A cap alone does not protect a thin slot between two long edges. Rule 3 also needs
-a clearance check: tolerance zones may meet only where the shapes really join.
-
-The file and save formats refuse a gap above today's limit, so they change
-together with the cap.
+- A quarter is also where a short edge can start to collapse. Stage 1 tests whether
+  it is safe. An eighth is the fallback, and costs few parts.
+- A cap alone does not protect a thin slot between two long edges. Rule 3 also
+  needs a clearance check: tolerance zones may meet only where the shapes really
+  join.
 
 **Wrong if:** ten edits in a row on parts with real gaps ever merge two features,
 or leave a volume too far from the right one. The right volume after each edit is
@@ -192,12 +141,14 @@ Four kinds of shape:
 - **Closed formulas** cover every pair of planes, cylinders, cones and spheres.
 - **STEP export** writes the spline and both traces, and loses the recipe.
 
-**Wrong if:** computing from the recipe makes ordinary cuts slower.
+**Wrong if:** computing from the recipe makes the ten-cut test slower than reading
+the stored spline.
 
 ### Intersections and booleans
 
-The main change from Remus today is the order. First find and freeze **every**
-place where the bodies meet, in one shared record. Only then split faces.
+First find and freeze **every** place where the bodies meet, in one shared record.
+Only then split faces. There is one engine, and every feature that joins, cuts or
+splits uses it.
 
 1. **Prepare.** Fix the inputs, the limits and how touching is treated.
 2. **Skip the pairs that are far apart.** A face that meets nothing needs no
@@ -219,7 +170,7 @@ place where the bodies meet, in one shared record. Only then split faces.
    other, keep exactly one and record the history of all of them. Join the pieces
    by their shared edges, then place the cavities.
 8. **Tidy up.** Merge faces on the same surface, and keep their history.
-9. **Check, then publish** the body with its history, all at once.
+9. **Check, then commit** the body with its history, all at once.
 
 - **A small angle calls for a more careful method. It never decides the answer.**
   A plane that meets a ball of radius 500 mm at half a degree cuts off a cap only
@@ -239,20 +190,22 @@ seams and poles.
 ### Fillets and direct edits
 
 These are different constructions that share one way to extend faces and trim them
-again: rolling-ball fillets, uneven chamfers, variable fillets, face moves and
-offsets. A constant-radius fillet stores its radius and the two faces it rolls on,
-so that it can be resized later.
+again: rolling-ball fillets, uneven chamfers, variable fillets, shells, offsets and
+face moves. The new faces then go through the same engine as a cut.
 
-This is where Remus is ahead of Springrep for ZCAD: resizing a fillet, moving a
-face through its rounds, and reading a hole or pocket on an imported part.
+- A constant-radius fillet stores its radius and the two faces it rolls on, so
+  that it can be resized or removed later.
+- ZCAD needs edits on finished parts: resize a fillet, move a face through its
+  rounds, and read a hole or pocket on an imported part. They are designed in from
+  the start, even though they are built later.
 
-### Measurement and checking
+### Checking and measurement
 
+- **Every result is checked before it is returned.** If the check fails, the
+  operation refuses.
 - Volume, area, center and inertia return a value **and** an error bound.
-- One routine answers whether a point is inside a body, and every operation uses
-  it.
-- The kernel's own check is not proof. The tests also use independent points,
-  closed formulas and other programs that read STEP.
+- The checker is not proof on its own. The tests also use independent points,
+  closed formulas, and other programs that read STEP.
 
 ### STEP import
 
@@ -260,8 +213,7 @@ Four separate steps: read the file, work out what it means, measure how accurate
 it is, then repair if allowed. Every repair is reported.
 
 A face with two outlines both marked "outer" is accepted only when exactly one
-reading makes sense. That one problem stops 147 of 640 files in Remus today, and
-a looser tolerance does not help it.
+reading makes sense. That one problem stops 147 of 640 test files in Remus.
 
 ### Meshing
 
@@ -273,48 +225,39 @@ any neighbor whose edge points changed.
 
 ### Bodies, undo and memory
 
-**Proposed change to the storage decision.** Make each body a value that never
-changes, and let versions share the faces and face outlines they have in common.
-Undo then keeps the old version, and a failed operation has nothing to put back.
-
-| | Today | Proposed |
-| --- | --- | --- |
-| One small cut | Copies the whole part | Adds only what changed |
-| Undo | Up to 33 saved states | Keep the earlier body |
-| Deleted parts | Stay in memory | Freed when no version uses them |
-| IDs seen by ZCAD | Numbers tied to a slot | 32-bit numbers, never used twice |
-
-- **Why the change:** cutting 400 holes in a plate leaves 85,005 face IDs for 406
-  faces, because each cut copies the part. Memory reaches about 218 MB. Reusing
-  slots treats the result of that. Sharing removes the cause.
-- **Sharing whole faces is not enough.** The two drilled faces of that plate carry
-  every hole's outline. With 33 undo steps kept, sharing only faces is estimated to
-  hold 12 times the finished part. Outlines have to be shared as well.
-- **Slot reuse is still allowed inside the kernel** as a second step, hidden
-  behind IDs that are never reused.
-- **An ID is never used twice, even after an undo or a restart.** The counter only
-  goes up. If the numbers run out, the kernel refuses.
+- **An operation edits the body in place, inside a transaction.** The undo log
+  keeps the old value of each thing that changed. A failed operation is rolled
+  back. Undo replays the log backward.
+- **An edit costs what it touches.** Remus copies the whole part for each cut, so
+  400 holes in a plate use 85,005 face IDs for 406 faces, and about 218 MB.
+- **Deleted slots are reused.** Each handle carries a version number, and slot and
+  version share 32 bits. The split is chosen from measured counts.
+- **A slot is reused only when nothing can still refer to it:** no undo step,
+  saved state, history record or cache.
+- **Versions only go up.** Undo, a new branch of edits or a restart never winds one
+  back. A slot that runs out of versions is retired. If the slots run out, the
+  kernel refuses.
+- **Keeping the old body as well** is a request for a copy. ZCAD needs this for
+  feature inputs and previews. How often, and whether two bodies should then share
+  the parts they have in common, is measured in stage 2.
 - **Freed browser memory is not given back.** When a session passes a set size,
-  the worker restarts from a saved session.
-- **A saved session is more than its bodies.** It holds every undo step, the
-  history, the references and the ID counter, and it is kept outside the worker
-  that can be stopped. Today's snapshots leave out the contents of undo steps.
+  the worker restarts from a saved session. That holds the bodies, undo steps,
+  history, references and versions, and is kept outside the worker.
 
-**Wrong if:** after 400 cuts with every undo step kept, memory is more than twice
-that of the finished part in a fresh kernel.
+**Wrong if:** an old handle ever finds new geometry, version checks slow the cut
+tests by more than 2%, or 400 cuts with every undo step kept use more than twice
+the memory of the finished part in a fresh kernel.
 
 ### History and references
 
 Every operation returns what happened to **each face, edge and vertex**: kept,
 changed, split, merged, new or deleted. Pieces of a split are told apart. Only the
-operation knows this, so it cannot be added afterwards. ZCAD runs some booleans
-twice today to recover it.
+operation knows this, so it cannot be added afterwards.
 
-- The model in [RFC 0003](rfc-0003-persistent-naming.md) is kept: a wrong
-  reference is worse than none.
-- **How each shape is divided into faces is a public promise.** Saved projects
-  depend on it. Remus makes a ball from two faces and Springrep from one. The new
-  layout is written down, and saved projects are converted once.
+- A wrong reference is worse than none. When it is unclear, the kernel says so.
+- **How each shape is divided into faces is a public promise,** because saved
+  projects depend on it. It is written down in stage 1. Remus makes a ball from two
+  faces, for example, so a different choice means converting saved projects.
 
 ### Refusals and cancelling
 
@@ -330,150 +273,120 @@ twice today to recover it.
 | Limit | Proposed |
 | --- | --- |
 | All kernel files together: core, translators and their JavaScript | Under 25,000,000 bytes |
+| The core file alone | About 10,000,000 bytes, with joins, cuts, fillets, face edits and display |
 | Any single file | Under 25 MiB, the hosting limit |
-| First download, compressed | No larger than today's kernel file (5.1 MB with Brotli) |
-| Threads and hand-written SIMD | None for now |
+| Threads and hand-written SIMD | None at first |
 | Calls | One per operation. One call describes a body, in place of many small questions. |
 
-Today's files total 23.4 MB, and the kernel file has grown by about 0.75 MB a week
-since early November. No limit lasts at that rate, so each new feature must state
-its cost and where the space comes from.
+Remus is at 23.4 MB and grew by about 0.75 MB a week. The cause was one special
+case after another. So a fix that adds a lot of code is treated as a sign that it
+is in the wrong place, and every pull request reports its size.
 
-Time to a first cut on a real phone and peak memory are measured at every stage.
-There is no real-phone figure for this kernel yet.
+The browser build exists from stage 1. Time to a first cut on a real phone, and
+peak memory, are measured at every stage.
 
-## Which core
+## The bar to beat
 
-| | For | Against |
-| --- | --- | --- |
-| **Springrep** (MIT or Apache-2.0) | Best results on real parts. Less than half the size. Bodies are already values. No dependencies, and no `unsafe` code. | Public for six weeks, with about two main developers. No browser layer, sketch solver or edge history. |
-| **Remus** | Browser layer, history, references, more formats, edits through rounds. Fast on simple plates. | Refuses 39% of cuts in a row. Four times the code. The face splitter, shell builder and STEP reader all need replacing. |
-| **Open CASCADE** (LGPL 2.1 with an exception) | Long history and a wide feature set. | An Apache-2.0 kernel cannot take in its code. Choosing it means ZCAD depends on it, and Aventine stops. |
-| **A new core from nothing** | Full control. | Repeats work that is already published under a usable license. The slowest route to a working kernel. |
+Measured on 2026-12-24 on 180 imported STEP parts from three collections, with the
+same ten cuts in a row on each part.
+[Springrep](https://github.com/springcraft-ai/springrep) 2.5.0 is the strongest
+open kernel tried. Exact results only, native builds.
 
-**Recommendation: Springrep, if the benchmark confirms it.** Remus's trouble is in
-the parts that would be replaced anyway. What it does well is mostly in the
-session, and that is kept.
+| | Springrep | Remus |
+| --- | ---: | ---: |
+| Parts with all ten cuts built | **170 of 180** | 19 of 180 |
+| Cuts built, of 1,800 | 1,790 | 1,098 |
+| Wrong solids found | 0 | 0 |
+| Same cut on the same body, median | 2.1 ms | 11.7 ms |
+| Files read as one valid solid, of 640 | 592 | 349 |
+| Plate with 400 holes, cut one at a time | 5.3 s | 0.6 s |
 
-[cad-kernel](https://crates.io/crates/cad-kernel) is the best fallback seen: the
-same license, and 678 of 705 on brep-bench. It has not been tried here.
+- **Why the Remus core is not carried over:** it refuses 39% of cuts in a row, and
+  each cut leaves the part harder to cut again. The share built falls from 82% at
+  the first cut to 42% at the tenth.
+- **Before the switch, Aventine has to match the better number in each row,** on
+  these parts and on parts it was never tuned on. The limits in the stages are
+  steps on the way.
+- **Other kernels are for comparing answers only.** Where two disagree, the right
+  answer is worked out without either.
 
-### What Springrep has to change
+## What may be reused
 
-Read from the 2.5.0 source. Rows without a source reference are test results.
+| Reused | Why |
+| --- | --- |
+| Test parts, known answers and the list of past failures | They are what a new kernel usually lacks. |
+| `remus-sketch` | It does not depend on the old core. |
+| The reference model in [RFC 0003](rfc-0003-persistent-naming.md), as a design | Its rules fit this kernel. The code is new. |
+| ZCAD's list of 229 kernel calls | It says what the kernel has to do. 22 of them are no longer needed. |
 
-| Rule | Today | Needed |
-| --- | --- | --- |
-| 1 | A failed or cancelled operation returns an error and leaves its inputs alone. Errors are sentences (`error.rs`). | Codes, entities and limits. |
-| 2, 3 | An intersection curve stores both surfaces and a spline. The spline is checked at three points in each span (`geom/intersection.rs`). | A bound over the whole span, and a record of which branch it is. |
-| 3 | Tolerances are sized for models up to 1,000 mm (`tol.rs`). | Tests at 10 m and far from the origin, then a stated limit. |
-| 4 | Harder pairs are traced from starting points, "which can miss a loop no seed lies on" (`boolean/ssi.rs`). | Proof that nothing was missed, or a refusal. |
-| 5 to 7 | No wrong solid in 1,790 cuts. Three wrong answers on brep-bench, and an open report of a [wrong area that passes its check](https://github.com/springcraft-ai/springrep/issues/935). | Fix each one, and add a check that does not share its code. |
-| 8 | Volume and area are plain numbers (`measure.rs`). | An error bound with each. |
-| 9 | Only faces have names, and the pieces of a split face share one (`topo/names.rs`). | History for faces, edges and vertices. |
-| 10 | Not tested here between browser and native. | Run the suite both ways. |
-
-Also: 400 holes one at a time take nine times as long as in Remus. Whether that is
-the copying or the geometry is not known, and it should be measured before the
-storage work.
-
-### What comes from Remus
-
-- **Kept:** the sketch solver, the reference model, the browser package and its
-  memory reports, the test parts, gears, threads and wraps.
-- **Moved onto the new bodies:** IGES, 3MF and the mesh formats, and edits through
-  rounds.
-- **Left behind:** the face splitters, the shell builder, the mesh fallback, the
-  older fillet code and the slot store.
-
-ZCAD uses 229 kernel calls. Springrep covers 86 of them, 81 need a small addition,
-40 need real work and 22 are not needed. The 40 are six jobs: the sketch solver,
-edits through rounds, gears and threads, file formats, boolean history, and wraps.
-
-### If the benchmark chooses Remus
-
-The ten rules, the session and the browser limits stay as written. The core work
-is then larger: the shared record of meetings, one face splitter, a new shell
-builder, one inside-or-outside routine, and a new STEP reader. The curved-wall
-refusal is the first target.
-
-### Using outside code
-
-- Start with an unmodified, pinned release as a dependency. Copy the source in only
-  when a needed change is not accepted upstream.
-- Copying it in needs its source and license named and the owner's certification,
-  as [`CONTRIBUTING.md`](../../CONTRIBUTING.md#license-and-sign-off) says.
-- **Everything that goes into Aventine gets an origin check,** including code that
-  comes from Remus. No component moves over without a recorded source and license.
+- **Nothing else moves over by default.** Anything added to this list first gets an
+  origin check, with its source and license recorded.
+- **Published papers, file formats and textbooks are fine to use.** Source code of
+  other kernels is not, even where its license would allow it.
+- Gears, threads and wraps are rebuilt on the new core in stage 5, or moved after
+  an origin check.
 
 ## Stages
 
-No stage starts before the kernel decision. Every limit below is a proposal.
+Every limit below is a proposal. All ten rules apply from stage 1 to whatever
+exists by then.
 
 | Stage | Work | Done when |
 | --- | --- | --- |
-| **0. Decide** | LupaBench. | A kernel is chosen, or none is good enough and the owner picks one to develop. The reason is written down. |
-| **1. One path, all the way through** | A thin session on the unmodified core, in a real browser. Import a STEP part, cut, fillet, move a face, change an early dimension, undo, cancel, export. Replay a few saved ZCAD projects with a changed dimension, and stop the worker in the middle of an edit. The tests for all ten rules. | The path works. Each rule passes, or its gap is written down with a plan. The three hard shapes work. It is known which saved references survive. |
-| **2. A core that meets the rules** | The changes listed above, with history for every face, edge and vertex, and IDs that are never reused. | All ten rules pass. No wrong answer is open. No earlier score has dropped. 20 cross-holes in a shaft take under 2 s. |
-| **3. The full session** | Shared faces and outlines, long undo, compact history, restart from a saved session. | The 400-cut memory test passes with every undo step kept. After a forced restart, undo and references still work, and old IDs are still refused. |
-| **4. Everything ZCAD needs** | The remaining calls, edits through rounds, formats, and conversion of saved projects. | ZCAD's own tests pass. Saved projects open, and every reference that is lost is reported. |
-| **5. Switch** | ZCAD offers both kernels, with Aventine off at first. Run the benchmark again. | Aventine is no worse on any group that ZCAD uses. Then `aventine/main` becomes `main`, and Remus moves to its own branch. |
+| **0. Benchmark** | LupaBench, as its own project. | It catches wrong answers planted on purpose, gives the same verdict twice, and covers cuts, joins and STEP files. |
+| **1. Foundations** | Numbers, exact checks, simple shapes and splines, body storage, undo, the checker, measurement, basic meshing, saving, and the browser package. The rule tests. | Simple solids measure right within their stated error. Random edits, undos, restarts and old handles never give a wrong answer. |
+| **2. Joins and cuts on simple shapes** | The engine, for flat faces, cylinders, cones, spheres and tori, with full history. | The three hard shapes work. All ten rules pass. 20 cross-holes in a shaft take under 2 s, and the 400-hole plate under 1.2 s. The memory test passes. |
+| **Checkpoint** | Compare with the best open kernels on the same cases. | The owner decides to go on, change course or stop. |
+| **3. Real files** | STEP import and export, freeform faces, imported gaps. | At least 592 of the 640 files are read, and 170 of the 180 parts finish ten cuts, with no wrong solid. |
+| **4. Fillets and edits** | Fillets, chamfers, shells, offsets, drafts, and edits on finished parts. | A fillet stays on its edge after an early dimension changes. No worse than Remus on any edit that ZCAD uses. |
+| **5. Everything ZCAD needs** | The other calls and formats, and conversion of saved projects. | ZCAD's tests pass. Saved projects open, and every lost reference is reported. |
+| **6. Switch** | ZCAD offers both kernels, with Aventine off at first. | The benchmark shows Aventine no worse on any group that ZCAD uses. Then `aventine/main` becomes `main`, and Remus moves to its own branch. |
 
-**One exception to the "no regressions" test:** a result that turns out to be wrong
-may become a refusal. It is recorded, and the lost case goes on the work list.
+A later stage may turn an earlier result into a refusal only when that result was
+wrong. It is recorded, and the case goes on the work list.
 
-### The branch
+### How the work is done
 
-- Pull requests target `aventine/main` and get the same checks as `main`.
-- `main` is merged into it regularly until stage 2. After that, only tests and
-  session fixes come across.
-- The merge queue, dependency scan and package publishing follow `main` only. They
-  are set up for Aventine before stage 5.
+- **Fix the engine, not the case.** Each failure is shrunk to its simplest form. The
+  fix has to help every case like it. No surface type gets its own special path.
+- **Old and new are never mixed.** Aventine does not fall back to Remus.
+- Pull requests target `aventine/main` and get the same checks as `main`. The merge
+  queue, dependency scan and package publishing are set up for it before stage 6.
+- `main` stays in use for ZCAD. It gets fixes for wrong answers, and new features go
+  to Aventine.
 
 ## Risks
 
 | Risk | What we do |
 | --- | --- |
-| Springrep's developers stop, or take it another way. | Pin a release. Keep the narrow interface. Its size, about a quarter of Remus, can be maintained here if needed. |
-| Its strong scores come from tuning to known tests. | LupaBench uses parts that no kernel's author has seen. |
-| Proving every curve and meeting costs too much time. | Prove each once and keep the proof with the edge. Measure on the ten-cut parts in stage 2. |
-| Saved projects lose references. | Convert them in stage 4, before any switch, and report every loss. |
-| Remus needs work while Aventine is built. | Fix wrong answers on `main`. Put new features on Aventine. |
+| The first 90% is quick and the rest is not. The rare cases, such as faces that almost touch, are most of the work. | Build the hard cases first. Stop at the checkpoint after stage 2 and look at the evidence. |
+| It takes longer than building on a kernel that already works. | Accepted, in return for full control and a design that fits. The checkpoint is where this is looked at again. |
+| It becomes a pile of special cases, as Remus did. | One engine, a size report on every change, and no path for a single surface type. |
+| It is tuned to its own tests. | The benchmark keeps parts hidden, and other people's kernels run on the same cases. |
+| Proving every curve and meeting costs too much time. | Prove each once and keep the proof with the edge. Measure from stage 2. |
+| Saved ZCAD projects lose references. | Fix the face layout in stage 1. Try a few saved projects in stage 4, before converting any. |
 
-## Decisions needed
-
-These are recommendations. Until the owner agrees, the recorded decisions stand.
+## Open questions
 
 | Question | Recommendation |
 | --- | --- |
-| Which core? | Springrep, if LupaBench confirms it. |
-| Can Open CASCADE be Aventine's core? | No, because of its license. Keep it in the benchmark for comparison. |
-| Change the gap cap to an eighth of the edge or 0.01 mm? | Yes, after measuring files from more exporters. |
-| Share unchanged faces between bodies, before reusing slots? | Yes. |
+| The size fraction in the tolerance cap | One part in 10,000 of the part's diagonal, checked on files from more exporters. |
+| Do two live bodies share the parts they have in common? | Decide in stage 2, from what ZCAD's use really costs. |
+| One face or two for a ball, and where seams fall | Decide in stage 1, with a list of what each choice does to saved projects. |
 | Does 25 MB include the translators and their JavaScript? | Yes. |
-| Do two wrong-result bugs on `main` wait for the benchmark? | No. Fix [#3012](https://github.com/esaueng/remus/issues/3012) and [#3013](https://github.com/esaueng/remus/issues/3013) now. ZCAD ships with both. In #3012 the solid itself is wrong, not only its export. In #3013 the wrong volume can reach ZCAD's check for overlapping bodies. |
 
 ## How this was measured
 
 - **Ten-cut parts:** drawn at random from the 344 files that both kernels read as
-  one valid solid with matching volume. Native builds with the same settings, one
-  core per case, 60 s limit. After a refusal, the run went on from the last good
-  body.
+  one valid solid with matching volume. The cuts were along the axes, with no
+  unions, fillets or shared faces, and about 15% of the tools missed the part.
 - **Checking the cuts:** about 1.2 million rays per cut through a mesh of the
   original part, with the tools subtracted by formula. This uses neither kernel's
-  booleans or volumes. The last body of 359 of the 360 runs matched. One Springrep
-  body could not be meshed.
-- **Wrong volume reading:** off by more than one part in a million of the part.
-- **Interval:** 20,000 resamples of the parts within each collection.
-- **Import and drill:** native, 2026-12-23. A success means valid results whose
-  volumes add up. In some, the drill removed almost nothing. Counting only parts
-  where it clearly removed material, the result is 479 against 193.
-- **Conformance suite:** a build of Remus one day older than the baseline.
-- **brep-bench:** counted from its public data on 2026-12-24, for Springrep 2.6.1.
-- **WASM size and the 400-hole time:** from the runs in
-  [#3022](https://github.com/esaueng/remus/pull/3022), in Node.
-- **400-hole plate:** the committed v2026.3.59 package in Node.
+  booleans or volumes. It could miss an error under about one part in 100,000 of
+  the volume. One Springrep body could not be meshed.
+- **400-hole plate:** the times are from the runs in
+  [#3022](https://github.com/esaueng/remus/pull/3022), in Node. The IDs and memory
+  are from the committed v2026.3.59 package.
 - **Gaps in STEP files:** 1,179 parts with 259,429 edges, one exporter.
-- **ZCAD's calls:** read from its source. Springrep's cover was judged by reading
-  its public functions, not by running them.
+- **ZCAD's calls:** read from its source.
 - The part collections are private. Only totals are given here.
