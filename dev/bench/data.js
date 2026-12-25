@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798122309586,
+  "lastUpdate": 1798208491800,
   "repoUrl": "https://github.com/esaueng/remus",
   "entries": {
     "Boolean perf": [
@@ -156327,6 +156327,304 @@ window.BENCHMARK_DATA = {
             "name": "blend_walker/plane_pair_steps",
             "value": 56639,
             "range": "± 242",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Peter",
+            "username": "petertoday",
+            "email": "171875562+petertoday@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "0fe94c39f907afdccdfa64fd9d9eba037901f723",
+          "message": "fix(io): read planar circles and ellipses at the edge's own speed (#3010)\n\n## Problem\n\nExporters trim a plane face along a circle or an ellipse with a rational\nquadratic spline. The STEP importer kept that spline as the pcurve,\nwhich has two faults:\n\n- **Speed.** The spline traces the conic at a speed of its own. At equal\nfractions of the use the 2D curve and the edge are different points, so\nno such use is SameParameter, and strict validation cannot certify the\nface.\n- **Wrong arc.** An untrimmed spline of the whole conic often starts and\nends on a vertex of the edge. That vertex is then at both ends of the\nspline, and an open arc could be bound to the *rest* of the conic\ninstead of the arc.\n\n## Change\n\nWhere the spline provably traces the edge's conic and covers the use,\nthe pcurve is now the conic itself (`Circle2D` or `Ellipse2D`) in the\nedge's own parameter. The proof is in the new module\n`crates/io/src/step/reader/planar_conic.rs`:\n\n- The edge's circle or ellipse lies in the plane to within the linear\ntolerance.\n- Every quadratic piece of the spline stays within the linear tolerance\nof the conic over its whole length. The bound comes from the quotients\nof the Bernstein coefficients of the piece's implicit quartic and of its\nsquared weight, not from samples.\n- The spline has no break inside, which STEP does not allow it to have,\nand its knots are in order. A trim the file declares has to be the use's\nown arc; an untrimmed spline has to contain it.\n- One linear tolerance covers all that may separate a vertex from the\nspline: how far the vertex lies from the conic, how far the spline\nstarts or ends from the use, how far it leaves the conic, and how much\nof it, in all, runs backwards.\n\nAny other spline is bound as before, and nothing that was refused is now\naccepted by a wider tolerance.\n\n## Evidence\n\n- Twenty new tests in `crates/io/tests/step_planar_conic_pcurves.rs`:\nwhole circles, arcs of circles and ellipses in every orientation, short,\nlong and across the conic's own zero, whole-conic splines whose seam is\na vertex of the arc, declared trims, and the splines that must stay as\nwritten (another curve through the same vertices, a trace or a single\npiece that turns back, also little by little, small gaps that only add\nup past the tolerance, a spline with a break or with knots out of order,\nvery large, small or uneven weights, an arc hinged out of the plane, a\nconic or a spline that misses its vertex).\n- 33 deliberate breakages of the new code, one at a time, are each\ncaught by these tests.\n- Two existing boolean tests on an imported tube\n(`regress_issue_1242_swept_tube_cut.rs`,\n`regress_issue_1833_crossing_sweeps_cut.rs`) excused the tube's caps as\nunproved. They no longer have to: the operands and every result now\nvalidate with no error at all, and the tests require it.\n- A test in `crates/io/tests/resize_blend_step.rs` expected every fillet\nresize on an imported plate to be refused, because the plate's faces\ntrim the fillets with such splines. All four fillets now grow, shrink\nand go away exactly. The test asks for that: clean validation without an\nexcuse, the analytic volume to the linear tolerance, the same after a\nwrite and a read, and an input that does not change.\n\n#3009, which certifies the remaining curve and surface pairs, follows\nthis change.\n\n## Review\n\n- Full review of the first commit by `gpt-6.2-sol` (high): stopped by\nthe model's cybersecurity safeguard before it reported. The unchanged\nbrief was run once more with `gpt-6.1-sol` (Daybreak Blue, medium),\nwhich reported two blocking findings. Both were reproduced and are fixed\nin the second commit, each with a test:\n1. Pieces that turn as far as the arc but leave a jump between them were\ntaken for the arc.\n2. The allowances for where the spline starts, how far it runs and how\nfar it leaves the conic added up, so a spline could end further from its\nvertices than the importer allows.\n- A hook inside a single piece, found while fixing these, is refused\ntoo.\n- Re-check of these fixes by `gpt-6.2-sol` (high): two further blocking\nfindings, both reproduced. Pieces that each go back a little over the\none before were added up to an arc longer than the spline runs, and a\ndeclared trim that ends on a break was held to its vertex only by the\npoint beyond the break.\n- Re-check of the fixes for those by `gpt-6.2-sol` (high): two more\nblocking and two minor findings, all about breaks inside a spline again,\nwhere each allowance left the next one open. STEP does not allow a\nspline to have such a break (an inner knot of a quadratic counts at most\ntwice), so the special handling is gone and a spline with a break is\nread as it is written, as on `main`. That settles all of them.\n- One re-check also saw a debug assertion fail in the spline projection\nfor knots whose spacing overflows. `main` does the same; it is not part\nof this change.\n- Re-check of that by `gpt-6.2-sol` (high): two blocking findings and\none minor one, all reproduced and fixed with tests. Knots that go down\nby a rounding took the pieces out of order, and an early start and a\nstretch run backwards were each held to the tolerance, not their sum;\nnor were several backward stretches with forward ones between them.\nWhile fixing these, the distance bound was made tighter.\n- Re-check of those fixes by `gpt-6.2-sol` (high): the three findings\nare fixed; two new blocking ones, both reproduced, for weights around\n1e154 and 1e-162, whose products overflow or lose their digits. The\nweights are now scaled before anything is computed, and a spline with a\nweight below a thousandth of its greatest stays as written.\n- Re-check of that by `gpt-6.2-sol` (high): stopped by the same\nsafeguard before it reported. The unchanged brief was run once more with\n`gpt-6.1-sol` (Daybreak Blue, medium): no findings, passed.\n\nHead `a79195945dad0e76380731598c915fd7b3365880`: every commit is signed\noff.\n\n## WASM module tier\n\nThe import code ships in the lazily loaded `remus-wasm-io` module.\n\nWASM-Size: exact circles and ellipses for the splines that trim plane\nfaces, in STEP import. Tier: lazy:io\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nSigned-off-by: petertoday <171875562+petertoday@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.6 <noreply@anthropic.com>",
+          "timestamp": "2026-12-23T19:57:46Z",
+          "url": "https://github.com/esaueng/remus/commit/0fe94c39f907afdccdfa64fd9d9eba037901f723"
+        },
+        "date": 1798208487946,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "boolean/cut_box_box",
+            "value": 1102992,
+            "range": "± 1965",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/fuse_box_box",
+            "value": 146132,
+            "range": "± 347",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/intersect_box_box",
+            "value": 22368,
+            "range": "± 105",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/torus_notch_cut",
+            "value": 10984420,
+            "range": "± 10814",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/torus_notch_fuse",
+            "value": 10966658,
+            "range": "± 10888",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/torus_notch_intersect",
+            "value": 10860360,
+            "range": "± 16948",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/cut_cylinder_through_box",
+            "value": 20828,
+            "range": "± 71",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/cross_drilled_cylinder",
+            "value": 9559223,
+            "range": "± 19729",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/perforated_cut_36",
+            "value": 42317714,
+            "range": "± 418231",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/basis/degree3",
+            "value": 29,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/basis_derivatives/degree3",
+            "value": 89,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/curve_evaluate/degree3",
+            "value": 66,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/curve_derivatives/degree3",
+            "value": 153,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/surface_evaluate/degree3",
+            "value": 168,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/surface_derivatives/degree3",
+            "value": 680,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/basis/degree9",
+            "value": 143,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/basis_derivatives/degree9",
+            "value": 296,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/curve_evaluate/degree9",
+            "value": 199,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/curve_derivatives/degree9",
+            "value": 389,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/surface_evaluate/degree9",
+            "value": 850,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/surface_derivatives/degree9",
+            "value": 2745,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "flamegraph_hot/analytic_cylinder_evaluate",
+            "value": 16,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "flamegraph_hot/analytic_cylinder_project_point",
+            "value": 31,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "flamegraph_hot/winding_number_64",
+            "value": 74,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "flamegraph_hot/point_in_polygon_64",
+            "value": 74,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "surface_projection/cached_grid/3",
+            "value": 18707,
+            "range": "± 185",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "surface_projection/cached_grid/9",
+            "value": 116987,
+            "range": "± 784",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_cached/bilinear_hit",
+            "value": 3377,
+            "range": "± 20",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_cached/rational_cylinder_secant",
+            "value": 11902,
+            "range": "± 28",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_cached/rational_cylinder_miss",
+            "value": 105,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_cached/quadratic_hit",
+            "value": 4477,
+            "range": "± 120",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/quadric_seed",
+            "value": 440825,
+            "range": "± 714",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/quadric_march",
+            "value": 2119803,
+            "range": "± 13371",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/nurbs_seed",
+            "value": 125729,
+            "range": "± 570",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/nurbs_march",
+            "value": 232110,
+            "range": "± 546",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/plane_torus_grid",
+            "value": 286712,
+            "range": "± 439",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "bezier_clip/cubic_pair",
+            "value": 46851,
+            "range": "± 115",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_completion/narrow_bump_flank",
+            "value": 27577,
+            "range": "± 119",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_completion/large_bicubic_hit",
+            "value": 17921,
+            "range": "± 47",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_completion/large_bicubic_miss",
+            "value": 108,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_completion/large_bicubic_grid_build",
+            "value": 152825,
+            "range": "± 1285",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cdt_insertion/1000",
+            "value": 497860,
+            "range": "± 46405",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cdt_insertion/10000",
+            "value": 6731112,
+            "range": "± 114167",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "gfa_phases/box_cylinder_cut",
+            "value": 826042,
+            "range": "± 7109",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "gfa_phases/overlapping_boxes_fuse",
+            "value": 944662,
+            "range": "± 3875",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "blend_walker/plane_pair_steps",
+            "value": 67913,
+            "range": "± 171",
             "unit": "ns/iter"
           }
         ]
