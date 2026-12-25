@@ -19,7 +19,7 @@ use crate::{MeshError, MeshOptions, SurfaceDefect};
 
 /// Relative disagreement with the exact volume that the surface with curved
 /// edges may have. Flat triangles are further off by design.
-const VOLUME_TOL: f64 = 0.01;
+pub(crate) const VOLUME_TOL: f64 = 0.01;
 
 /// How far a node may be from the exact surface of one of its faces, as a
 /// part of the element size there. Faces and edges of imported parts meet

@@ -523,6 +523,13 @@ fn the_solid_checks_catch_damage() {
     m.positions[0] = m.positions[0] + (m.positions[0] - Point3::new(0.0, 0.0, 7.0)) * 1e-6;
     assert_eq!(m.check(), Err(VolumeDefect::MovedBoundary));
 
+    let mut m = good();
+    m.surface.report.exact_volume *= 1.02;
+    assert!(matches!(
+        m.to_quadratic(),
+        Err(MeshError::BadVolume(VolumeDefect::Inexact { .. }))
+    ));
+
     let ten = good().to_quadratic().unwrap();
     assert!(ten.check().is_ok());
     // A middle node pushed far enough in to fold its element.

@@ -18,7 +18,7 @@ use remus_math::det_hash::{DetHashSet, DetLookupHashMap};
 use remus_math::vec::{Point3, Vec3};
 
 use crate::carrier::distance;
-use crate::surface::curved_cone_volume;
+use crate::surface::{VOLUME_TOL, curved_cone_volume};
 use crate::volume::SolidMesh;
 use crate::{MeshError, VolumeDefect};
 
@@ -70,7 +70,7 @@ impl SolidMesh<'_> {
     ///
     /// # Errors
     /// Refuses when the curved elements do not add up to the volume inside the
-    /// curved boundary.
+    /// curved boundary, or miss the exact volume of the solid.
     pub fn to_quadratic(&self) -> Result<QuadraticMesh, MeshError> {
         let exact = &self.surface.middles;
         let mut positions = self.positions.clone();
@@ -176,6 +176,13 @@ impl SolidMesh<'_> {
             report,
         };
         mesh.check().map_err(MeshError::BadVolume)?;
+        let (filled, exact) = (mesh.report.volume, self.surface.report.exact_volume);
+        if (filled - exact).abs() > VOLUME_TOL * exact.abs() {
+            return Err(MeshError::BadVolume(VolumeDefect::Inexact {
+                filled,
+                exact,
+            }));
+        }
         Ok(mesh)
     }
 }

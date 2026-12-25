@@ -114,6 +114,15 @@ pub enum VolumeDefect {
         /// Volume inside the surface.
         enclosed: f64,
     },
+    /// The curved elements miss the solid's volume, because too many of them
+    /// had to stay straight.
+    #[error("the curved elements fill {filled}, the exact solid {exact}")]
+    Inexact {
+        /// Sum of the elements.
+        filled: f64,
+        /// Exact volume.
+        exact: f64,
+    },
     /// The mesh falls apart into more pieces than the surface has.
     #[error("the mesh is in {count} pieces")]
     Pieces {
