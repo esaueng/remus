@@ -32,7 +32,6 @@ pub struct SurfaceFacts {
     /// Shells that enclose material (positive volume).
     pub bodies: usize,
     /// Size of the triangles around each vertex.
-    #[allow(dead_code)] // read by the inside-point stage
     pub size: Vec<f64>,
 }
 

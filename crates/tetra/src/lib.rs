@@ -47,6 +47,7 @@ mod insert;
 mod mesh;
 mod quality;
 mod recover;
+mod refine;
 mod suppress;
 mod surface;
 mod verify;
@@ -136,6 +137,17 @@ pub fn tetrahedralize(
     options: &TetraOptions,
 ) -> Result<TetMesh, TetraError> {
     let facts = surface.examine()?;
+    if options
+        .target_size
+        .is_some_and(|h| h.is_nan() || h <= 0.0 || h.is_infinite())
+    {
+        return Err(TetraError::InvalidOption {
+            name: "target_size",
+        });
+    }
+    if options.grading.is_nan() || options.grading <= 0.0 || options.grading > 1.0 {
+        return Err(TetraError::InvalidOption { name: "grading" });
+    }
     let mut report = TetraReport::default();
     let mut last = TetraError::EmptySurface;
     for attempt in 0..4 {
@@ -156,6 +168,8 @@ pub fn tetrahedralize(
                 break;
             }
         };
+        let mut mesh = mesh;
+        fill(&mut mesh, surface, &facts, options)?;
         return finish(surface, &facts, &mesh, report);
     }
     Err(last)
@@ -199,8 +213,25 @@ fn bounded_mesh(
     suppress::lift_all(&mut m, &helpers, &mut |m, held| {
         improve::Improver::new(m, given, held).run(m, 2);
     })?;
-    improve::Improver::new(&m, given, &[]).run(&mut m, 6);
     Ok(m)
+}
+
+/// Add inside points and improve the mesh.
+fn fill(
+    mesh: &mut mesh::Mesh,
+    surface: &TriangleSurface,
+    facts: &surface::SurfaceFacts,
+    options: &TetraOptions,
+) -> Result<(), TetraError> {
+    let given = surface.positions.len() as u32;
+    let target = options
+        .target_size
+        .unwrap_or_else(|| facts.size.iter().sum::<f64>() / facts.size.len().max(1) as f64);
+    improve::Improver::new(mesh, given, &[]).flips(mesh, 0.5);
+    let mut sizes = refine::Sizes::new(facts.size.clone(), target, options.grading);
+    refine::refine(mesh, &mut sizes, options.max_tets)?;
+    improve::Improver::new(mesh, given, &[]).run(mesh, 6);
+    Ok(())
 }
 
 /// Pack the mesh, verify it and add the figures.

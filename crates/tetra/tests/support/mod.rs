@@ -111,7 +111,7 @@ pub fn l_shape(a: f64, h: f64, n: usize, nh: usize) -> TriangleSurface {
 
 /// Subdivided icosahedron, projected on a sphere.
 pub fn add_sphere(b: &mut Builder, o: P, r: f64, levels: usize, inward: bool) {
-    let g = (1.0 + 5.0_f64.sqrt()) / 2.0;
+    let g = f64::midpoint(1.0, 5.0_f64.sqrt());
     let v: Vec<P> = [
         [-1.0, g, 0.0],
         [1.0, g, 0.0],
