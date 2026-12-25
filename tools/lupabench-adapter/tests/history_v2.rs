@@ -3,9 +3,10 @@
 //! its closed form, and the edges a selector names.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
-use remus_lupabench_adapter::protocol::{Body, EdgeSelector, Envelope, History, Response};
+use remus_lupabench_adapter::protocol::{Body, EdgeSelector, Envelope, History, Mesh, Response};
 use remus_lupabench_adapter::replay::{self, Refusal};
 use remus_lupabench_adapter::select::select;
 use remus_lupabench_adapter::{handle, handle_line};
@@ -180,6 +181,52 @@ fn a_full_turn_of_a_half_disc_is_a_ball() {
             to
         )]));
         assert_body(&body, 32.0 * PI / 3.0, [-2.0; 3], [2.0; 3]);
+    }
+}
+
+/// Mesh edges that are not run once each way, between corners told apart by
+/// where they are. A closed mesh has none.
+fn open_edges(mesh: &Mesh) -> usize {
+    let mut places = HashMap::new();
+    let corners: Vec<usize> = mesh
+        .positions
+        .chunks_exact(3)
+        .map(|p| {
+            let next = places.len();
+            let place = [p[0], p[1], p[2]].map(|c| (c * 1e7).round() as i64);
+            *places.entry(place).or_insert(next)
+        })
+        .collect();
+    let mut runs: HashMap<(usize, usize), i32> = HashMap::new();
+    for t in mesh.indices.chunks_exact(3) {
+        let [a, b, c] = [t[0], t[1], t[2]].map(|i| corners[i as usize]);
+        for (from, to) in [(a, b), (b, c), (c, a)] {
+            *runs.entry((from.min(to), from.max(to))).or_default() +=
+                if from < to { 1 } else { -1 };
+        }
+    }
+    runs.values().filter(|&&n| n != 0).count()
+}
+
+#[test]
+fn a_part_turn_of_a_profile_with_an_edge_on_the_axis_is_sound() {
+    // A bar and a cone, each sketched against the axis. The kernel's default
+    // layout keeps faces of no area there, which its validator refuses.
+    let bar = (rect(0.0, 0.0, 10.0, 8.0), 800.0 * PI);
+    let cone = (polygon(&[[0.0, 0.0], [6.0, 0.0], [0.0, 9.0]]), 108.0 * PI);
+    for (outline, full) in [bar, cone] {
+        for (from, to) in [(0.0, FRAC_PI_2), (-1.0, 0.0), (0.5, 0.5 + PI), (0.0, 5.0)] {
+            let part = body(&json!([revolve(
+                std::slice::from_ref(&outline),
+                "new",
+                from,
+                to
+            )]));
+            assert!(part.valid, "{from}..{to}: {:?}", part.invalid_reason);
+            let volume = full * (to - from) / TAU;
+            assert!(close(part.volume, volume), "{} for {volume}", part.volume);
+            assert_eq!(open_edges(&part.mesh.unwrap()), 0, "{from}..{to}");
+        }
     }
 }
 
