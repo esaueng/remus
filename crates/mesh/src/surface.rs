@@ -14,12 +14,17 @@ use crate::crossing::crossing_pairs;
 use crate::remesh::remesh;
 use crate::seed::{seed_solid, split_node};
 use crate::size::SizeField;
-use crate::work::{Kind, Work, shape};
+use crate::work::{Kind, Work, settle_point, shape};
 use crate::{MeshError, MeshOptions, SurfaceDefect};
 
 /// Relative disagreement with the exact volume that the surface with curved
 /// edges may have. Flat triangles are further off by design.
 const VOLUME_TOL: f64 = 0.01;
+
+/// How far a node may be from the exact surface of one of its faces, as a
+/// part of the element size there. Faces and edges of imported parts meet
+/// within a tolerance; an edge further away than this is not on its face.
+const OFF_SURFACE_TOL: f64 = 0.01;
 
 /// Mesh edges along one edge of the solid.
 #[derive(Debug, Clone)]
@@ -84,8 +89,13 @@ pub fn mesh_surface<'a>(
     options: &MeshOptions,
 ) -> Result<SurfaceMesh<'a>, MeshError> {
     options.validate()?;
-    let seed = seed_solid(topo, solid, 0.02 * options.max_size, 0.2)?;
-    let work = remesh(seed, options)?;
+    let seed = seed_solid(topo, solid, options.max_size)?;
+    let mut work = remesh(seed, options)?;
+    for v in 0..work.pos.len() {
+        if matches!(work.kind[v], Kind::Fixed | Kind::Curve { .. }) {
+            work.settle(v as u32);
+        }
+    }
     let exact = solid_volume(topo, solid, 0.002 * options.max_size)?;
     finish(solid_faces(topo, solid)?, work, exact)
 }
@@ -154,9 +164,14 @@ fn finish<'a>(
             let away = mesh.carriers[side.tag as usize]
                 .project(p, Some(side.uv))
                 .map_or(f64::INFINITY, |f| distance(f.point, p));
-            if away > mesh.report.off_surface {
-                mesh.report.off_surface = away;
+            if away > OFF_SURFACE_TOL * mesh.size.at(p) {
+                return Err(MeshError::BadSurface(SurfaceDefect::OffSurface {
+                    node: node as u32,
+                    face: side.tag,
+                    distance: away,
+                }));
             }
+            mesh.report.off_surface = mesh.report.off_surface.max(away);
         }
     }
     mesh.check().map_err(MeshError::BadSurface)?;
@@ -173,6 +188,12 @@ impl SurfaceMesh<'_> {
             for i in 1..curve.nodes.len() {
                 let (a, b) = (curve.nodes[i - 1], curve.nodes[i]);
                 let mid = curve.carrier.at(f64::midpoint(curve.s[i - 1], curve.s[i]));
+                let tags = curve.faces.map(|f| {
+                    let foot = self.carriers[f as usize].project(mid, None);
+                    (f, foot.map_or((0.0, 0.0), |f| f.uv))
+                });
+                let limit = 1e-3 * (curve.s[i] - curve.s[i - 1]);
+                let mid = settle_point(&self.carriers, &tags, mid, limit);
                 out.insert((a.min(b), a.max(b)), mid);
             }
         }

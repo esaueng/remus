@@ -141,6 +141,11 @@ impl<'a> Work<'a> {
             }
         }
         for v in 0..n {
+            if work.ring[v].is_empty() {
+                // Drawn together with a neighbour on a tiny edge.
+                work.kind[v] = Kind::Dead;
+                continue;
+            }
             let mut tags: SmallVec<[u32; 4]> = SmallVec::new();
             for &t in &work.ring[v] {
                 let tag = work.tags[t as usize];
@@ -163,7 +168,53 @@ impl<'a> Work<'a> {
             }
             work.size[v] = work.field.at(work.pos[v]);
         }
+        work.orient();
         Ok(work)
+    }
+
+    /// Make the exact normals point out of the solid, which is the side the
+    /// closed starting triangulation faces.
+    fn orient(&mut self) {
+        let mut facing = vec![0.0_f64; self.faces.len()];
+        for (tri, &tag) in self.tris.iter().zip(&self.tags) {
+            let [a, b, c] = tri.map(|v| self.pos[v as usize]);
+            let cross = (b - a).cross(c - a);
+            for v in tri {
+                for side in &self.sides[*v as usize] {
+                    if side.tag == tag {
+                        facing[tag as usize] += side.normal.map_or(0.0, |n| n.dot(cross));
+                    }
+                }
+            }
+        }
+        for (face, &f) in self.faces.iter_mut().zip(&facing) {
+            if f < 0.0 {
+                face.turn_over();
+            }
+        }
+        for sides in &mut self.sides {
+            for side in sides {
+                if facing[side.tag as usize] < 0.0 {
+                    side.normal = side.normal.map(|n| -n);
+                }
+            }
+        }
+    }
+
+    /// Move a node that lies on several faces onto all of their surfaces at
+    /// once, starting from the exact edge or vertex. Imported edges and
+    /// vertices are only within tolerance of their surfaces.
+    pub fn settle(&mut self, v: u32) {
+        let sides = self.sides[v as usize].clone();
+        let from = self.pos[v as usize];
+        let tags: SmallVec<[(u32, (f64, f64)); 4]> = sides.iter().map(|s| (s.tag, s.uv)).collect();
+        let p = settle_point(&self.faces, &tags, from, 1e-3 * self.size[v as usize]);
+        self.pos[v as usize] = p;
+        for i in 0..sides.len() {
+            if let Some((side, _)) = self.side(sides[i].tag, p, v) {
+                self.sides[v as usize][i] = side;
+            }
+        }
     }
 
     /// Number of triangles in the mesh.
@@ -744,6 +795,78 @@ impl<'a> Work<'a> {
         }
         0.0
     }
+}
+
+/// The point nearest to `from` that lies on all given faces, or `from` when
+/// there is none within `limit`.
+///
+/// Each step moves by the damped least-squares solution of `n_i . d = -e_i`
+/// for the distances `e_i` to the surfaces. Faces that touch without crossing
+/// share the error between them.
+#[must_use]
+pub fn settle_point(
+    faces: &[FaceCarrier<'_>],
+    tags: &[(u32, (f64, f64))],
+    from: Point3,
+    limit: f64,
+) -> Point3 {
+    let reach = |p: Point3| {
+        let mut worst = 0.0_f64;
+        let mut feet: SmallVec<[(Vec3, f64); 4]> = SmallVec::new();
+        for &(tag, uv) in tags {
+            let foot = faces[tag as usize].project(p, Some(uv))?;
+            let off = distance(p, foot.point);
+            worst = worst.max(off);
+            if let Some(n) = foot.normal {
+                feet.push((n, n.dot(p - foot.point)));
+            }
+        }
+        Some((worst, feet))
+    };
+    let Some((mut worst, mut feet)) = reach(from) else {
+        return from;
+    };
+    let mut p = from;
+    for _ in 0..8 {
+        if worst <= 1e-14 * (1.0 + limit) {
+            break;
+        }
+        let mut m = [[1e-9, 0.0, 0.0], [0.0, 1e-9, 0.0], [0.0, 0.0, 1e-9]];
+        let mut r = [0.0; 3];
+        for (n, e) in &feet {
+            for i in 0..3 {
+                for j in 0..3 {
+                    m[i][j] += n.0[i] * n.0[j];
+                }
+                r[i] -= n.0[i] * e;
+            }
+        }
+        let Some(step) = solve3(m, r) else {
+            break;
+        };
+        let next = p + step;
+        if distance(next, from) > limit {
+            break;
+        }
+        match reach(next) {
+            Some((w, f)) if w < worst => (p, worst, feet) = (next, w, f),
+            _ => break,
+        }
+    }
+    p
+}
+
+/// Solve a symmetric positive definite 3x3 system by cofactors.
+fn solve3(m: [[f64; 3]; 3], r: [f64; 3]) -> Option<Vec3> {
+    let row = |i: usize| Vec3::new(m[i][0], m[i][1], m[i][2]);
+    let (a, b, c) = (row(0), row(1), row(2));
+    let det = a.dot(b.cross(c));
+    if det.abs() < 1e-300 {
+        return None;
+    }
+    // Columns of the inverse are the cross products of the rows.
+    let x = b.cross(c) * r[0] + c.cross(a) * r[1] + a.cross(b) * r[2];
+    Some(x * (1.0 / det))
 }
 
 /// Index of the chain segment between two consecutive nodes.

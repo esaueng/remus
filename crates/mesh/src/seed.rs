@@ -47,7 +47,13 @@ pub struct Seed<'a> {
     pub chains: Vec<Chain>,
 }
 
-/// Triangulate `solid` and tie the triangulation to the exact topology.
+/// Edges of the solid no longer than this part of the element size are drawn
+/// together into one node. They are leftovers of trimming, far below what a
+/// mesh can carry, and an element on one would have no usable shape.
+const TINY_EDGE: f64 = 1e-5;
+
+/// Triangulate `solid` for elements of about `size` and tie the
+/// triangulation to the exact topology.
 ///
 /// # Errors
 /// Refuses a triangulation that is open or touches itself, and one whose
@@ -55,15 +61,14 @@ pub struct Seed<'a> {
 pub fn seed_solid(
     topo: &Topology,
     solid: SolidId,
-    deflection: f64,
-    angle: f64,
+    size: f64,
 ) -> Result<Seed<'_>, MeshError> {
     let face_ids = solid_faces(topo, solid)?;
     let faces = face_ids
         .iter()
         .map(|&f| FaceCarrier::new(topo, f))
         .collect::<Result<Vec<_>, _>>()?;
-    let (mesh, offsets) = tessellate_solid_grouped_with_tolerance(topo, solid, deflection, angle)?;
+    let (mesh, offsets) = tessellate_solid_grouped_with_tolerance(topo, solid, 0.02 * size, 0.2)?;
 
     // Keep only the nodes the triangles use, numbered by first use.
     let mut new_id = vec![u32::MAX; mesh.positions.len()];
@@ -153,14 +158,57 @@ pub fn seed_solid(
     }
 
     let chains = trace_chains(topo, &positions, &links, &mut fixed, &edges_of)?;
-    Ok(Seed {
+    let mut seed = Seed {
         faces,
         positions,
         triangles,
         tags,
         fixed,
         chains,
-    })
+    };
+    seed.contract(TINY_EDGE * size);
+    Ok(seed)
+}
+
+impl Seed<'_> {
+    /// Draw every edge of the solid up to `tiny` long together into one node,
+    /// where the surface stays a closed manifold.
+    fn contract(&mut self, tiny: f64) {
+        let mut c = 0;
+        while c < self.chains.len() {
+            let run = &self.chains[c];
+            let (keep, last) = (run.nodes[0], run.nodes[run.nodes.len() - 1]);
+            if run.carrier.length() > tiny || keep == last {
+                c += 1;
+                continue;
+            }
+            let dropped = run.nodes[1..].to_vec();
+            let map = |v: u32| if dropped.contains(&v) { keep } else { v };
+            let mut triangles = Vec::with_capacity(self.triangles.len());
+            let mut tags = Vec::with_capacity(self.tags.len());
+            for (t, &tag) in self.triangles.iter().zip(&self.tags) {
+                let t = t.map(map);
+                if t[0] != t[1] && t[1] != t[2] && t[0] != t[2] {
+                    triangles.push(t);
+                    tags.push(tag);
+                }
+            }
+            if edge_sides(&triangles).is_err()
+                || split_node(self.positions.len(), &triangles).is_some()
+            {
+                c += 1;
+                continue;
+            }
+            self.triangles = triangles;
+            self.tags = tags;
+            self.chains.remove(c);
+            for run in &mut self.chains {
+                for v in &mut run.nodes {
+                    *v = map(*v);
+                }
+            }
+        }
+    }
 }
 
 /// Map from directed edge to its triangle. Fails when an edge is not shared by

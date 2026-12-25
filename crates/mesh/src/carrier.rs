@@ -3,19 +3,15 @@
 
 use remus_math::curvature::torus_principal_curvatures;
 use remus_math::nurbs::curvature::surface_curvature;
-use remus_math::nurbs::projection::{project_point_to_surface, project_point_to_surface_seeded};
 use remus_math::nurbs::surface::NurbsSurface;
 use remus_math::surfaces::ConicalSurface;
+use remus_math::traits::ParametricSurface;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::face::{FaceId, FaceSurface};
 
 use crate::MeshError;
-
-/// Projection tolerance for NURBS surfaces, relative to the point's distance
-/// scale. Newton converges quadratically, so asking for more costs little.
-const PROJECT_TOL: f64 = 1e-11;
 
 /// The closest point of an exact surface.
 #[derive(Debug, Clone, Copy)]
@@ -30,10 +26,14 @@ pub struct Foot {
 }
 
 /// One exact face surface with its outward side.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct FaceCarrier<'a> {
     surface: &'a FaceSurface,
     reversed: bool,
+    /// Start points for closest-point searches on a NURBS surface.
+    grid: Vec<((f64, f64), Point3)>,
+    /// Typical length of `dS/du x dS/dv` on a NURBS surface.
+    stretch: f64,
 }
 
 impl<'a> FaceCarrier<'a> {
@@ -43,10 +43,23 @@ impl<'a> FaceCarrier<'a> {
     /// Returns an error for a face that is not in `topo`.
     pub fn new(topo: &'a Topology, face: FaceId) -> Result<Self, MeshError> {
         let face = topo.face(face)?;
+        let (grid, stretch) = match face.surface() {
+            FaceSurface::Nurbs(n) => start_grid(n),
+            _ => (Vec::new(), 0.0),
+        };
         Ok(Self {
             surface: face.surface(),
             reversed: face.is_reversed(),
+            grid,
+            stretch,
         })
+    }
+
+    /// Swap the outward side. The starting triangulation decides which side
+    /// is out: a surface's own normal can point either way, for example on
+    /// the lower nappe of a cone.
+    pub fn turn_over(&mut self) {
+        self.reversed = !self.reversed;
     }
 
     /// Whether the surface is a plane, where every mesh edge is exact.
@@ -77,7 +90,14 @@ impl<'a> FaceCarrier<'a> {
                 }
             }
             FaceSurface::Cone(cone) => cone_foot(cone, point)?,
-            FaceSurface::Nurbs(nurbs) => nurbs_foot(nurbs, point, seed)?,
+            FaceSurface::Nurbs(nurbs) => {
+                let hit = nurbs_foot(nurbs, &self.grid, point, seed)?;
+                Foot {
+                    uv: hit.uv,
+                    point: hit.at,
+                    normal: nurbs_normal(nurbs, hit.uv, self.stretch),
+                }
+            }
             FaceSurface::Cylinder(_) | FaceSurface::Sphere(_) | FaceSurface::Torus(_) => {
                 let (u, v) = self.surface.project_point(point)?;
                 Foot {
@@ -154,53 +174,199 @@ fn cone_foot(cone: &ConicalSurface, point: Point3) -> Option<Foot> {
     })
 }
 
-/// Closest point on a NURBS surface.
-fn nurbs_foot(nurbs: &NurbsSurface, point: Point3, seed: Option<(f64, f64)>) -> Option<Foot> {
-    let local = seed.and_then(|seed| {
-        project_point_to_surface_seeded(nurbs, point, PROJECT_TOL, seed)
-            .ok()
-            .filter(|p| p.distance.is_finite())
-    });
-    // A seeded search that ended far away may have stopped on the wrong part
-    // of the surface; the global search settles it.
-    let step = seed.map_or(0.0, |(u, v)| (nurbs.evaluate(u, v) - point).length());
-    let best = match local {
-        Some(hit) if hit.distance <= 0.5 * step + 1e-9 => hit,
-        other => {
-            let global = project_point_to_surface(nurbs, point, PROJECT_TOL).ok();
-            match (other, global) {
-                (Some(a), Some(b)) => {
-                    if a.distance <= b.distance {
-                        a
-                    } else {
-                        b
-                    }
-                }
-                (a, b) => a.or(b)?,
+/// Most start points per direction.
+const GRID_MAX: usize = 48;
+
+/// Points of a NURBS surface spread over its knot spans, and the mean length
+/// of its unnormalized normal.
+fn start_grid(nurbs: &NurbsSurface) -> (Vec<((f64, f64), Point3)>, f64) {
+    let marks = |knots: &[f64], (lo, hi): (f64, f64)| {
+        let mut spans: Vec<f64> = knots
+            .iter()
+            .copied()
+            .filter(|k| *k >= lo && *k <= hi)
+            .collect();
+        spans.dedup();
+        let count = spans.len().saturating_sub(1).max(1);
+        let per = (GRID_MAX / count).clamp(1, 4);
+        let per = if count == 1 { 8 } else { per };
+        let stride = count.div_ceil(GRID_MAX);
+        let mut out = Vec::new();
+        for i in (0..count).step_by(stride) {
+            let a = spans.get(i).copied().unwrap_or(lo);
+            let b = spans.get((i + stride).min(count)).copied().unwrap_or(hi);
+            for k in 0..per {
+                out.push((b - a).mul_add(k as f64 / per as f64, a));
             }
         }
+        out.push(hi);
+        out
     };
-    let (u, v) = (best.u, best.v);
-    Some(Foot {
-        uv: (u, v),
-        point: nurbs.evaluate(u, v),
-        normal: nurbs_normal(nurbs, u, v),
-    })
+    let us = marks(nurbs.knots_u(), nurbs.domain_u());
+    let vs = marks(nurbs.knots_v(), nurbs.domain_v());
+    let mut grid = Vec::with_capacity(us.len() * vs.len());
+    let mut sum = 0.0;
+    for &u in &us {
+        for &v in &vs {
+            let (p, su, sv) = nurbs.point_and_partials(u, v);
+            if p.0.iter().all(|c| c.is_finite()) {
+                grid.push(((u, v), p));
+                let stretch = su.cross(sv).length();
+                sum += if stretch.is_finite() { stretch } else { 0.0 };
+            }
+        }
+    }
+    let mean = sum / grid.len().max(1) as f64;
+    (grid, mean)
 }
 
-/// Normal of a NURBS surface, read a little inside a collapsed row where the
-/// surface still has a limit normal.
-fn nurbs_normal(nurbs: &NurbsSurface, u: f64, v: f64) -> Option<Vec3> {
-    if let Ok(n) = nurbs.normal(u, v) {
-        return Some(n);
+/// Closest point on a NURBS surface.
+///
+/// The returned point is always the surface at the returned parameters, so an
+/// unfinished search costs a small sideways shift and never leaves the
+/// surface.
+fn nurbs_foot(
+    nurbs: &NurbsSurface,
+    grid: &[((f64, f64), Point3)],
+    point: Point3,
+    seed: Option<(f64, f64)>,
+) -> Option<Descent> {
+    let mut best: Option<Descent> = None;
+    if let Some(start) = seed {
+        let from = distance(nurbs.evaluate(start.0, start.1), point);
+        let hit = descend(nurbs, point, start);
+        // From a neighbour, the point is far closer to the surface than to
+        // the neighbour. If not, the search stopped on a border or went to
+        // another part of the surface.
+        if hit.distance <= 0.3_f64.mul_add(from, 1e-12) {
+            best = Some(hit);
+        } else {
+            best = Some(hit);
+            keep_better(&mut best, search(nurbs, grid, point));
+        }
+    } else {
+        keep_better(&mut best, search(nurbs, grid, point));
     }
+    best
+}
+
+fn keep_better(best: &mut Option<Descent>, other: Option<Descent>) {
+    if let Some(o) = other {
+        if best.as_ref().is_none_or(|b| o.distance < b.distance) {
+            *best = Some(o);
+        }
+    }
+}
+
+/// Search from the closest start points.
+fn search(
+    nurbs: &NurbsSurface,
+    grid: &[((f64, f64), Point3)],
+    point: Point3,
+) -> Option<Descent> {
+    let mut near = [(f64::INFINITY, 0_usize); 3];
+    for (i, (_, p)) in grid.iter().enumerate() {
+        let d = (*p - point).length_squared();
+        if d < near[2].0 {
+            near[2] = (d, i);
+            if near[2].0 < near[1].0 {
+                near.swap(1, 2);
+            }
+            if near[1].0 < near[0].0 {
+                near.swap(0, 1);
+            }
+        }
+    }
+    let mut best = None;
+    for (d, i) in near {
+        if d.is_finite() {
+            keep_better(&mut best, Some(descend(nurbs, point, grid[i].0)));
+        }
+    }
+    best
+}
+
+/// Where a descent ended.
+struct Descent {
+    uv: (f64, f64),
+    at: Point3,
+    distance: f64,
+}
+
+/// Levenberg-Marquardt descent of the distance to `point`, held inside the
+/// parameter domain. The distance never increases, so it cannot fail.
+fn descend(nurbs: &NurbsSurface, point: Point3, start: (f64, f64)) -> Descent {
     let (u0, u1) = nurbs.domain_u();
     let (v0, v1) = nurbs.domain_v();
-    for step in [1e-6, 1e-4, 1e-3] {
-        let nu = ((u0 + u1) * 0.5 - u).mul_add(step, u);
-        let nv = ((v0 + v1) * 0.5 - v).mul_add(step, v);
-        if let Ok(n) = nurbs.normal(nu, nv) {
-            return Some(n);
+    let (mut u, mut v) = (start.0.clamp(u0, u1), start.1.clamp(v0, v1));
+    let (mut at, mut su, mut sv) = nurbs.point_and_partials(u, v);
+    let mut d2 = (at - point).length_squared();
+    let mut damp = 1e-6_f64;
+    for _ in 0..40 {
+        let r = point - at;
+        let (mut a, b, mut c) = (su.dot(su), su.dot(sv), sv.dot(sv));
+        let (mut gu, mut gv) = (su.dot(r), sv.dot(r));
+        let scale = a.max(c);
+        if scale <= 0.0 || !scale.is_finite() {
+            break;
+        }
+        a = damp.mul_add(a.max(scale * 1e-12), a);
+        c = damp.mul_add(c.max(scale * 1e-12), c);
+        let mut b = b;
+        // A coordinate pushed out of the domain stays on its border.
+        if (u <= u0 && gu < 0.0) || (u >= u1 && gu > 0.0) {
+            gu = 0.0;
+            b = 0.0;
+        }
+        if (v <= v0 && gv < 0.0) || (v >= v1 && gv > 0.0) {
+            gv = 0.0;
+            b = 0.0;
+        }
+        let det = a.mul_add(c, -(b * b));
+        if det <= 0.0 {
+            break;
+        }
+        let nu = c.mul_add(gu, -(b * gv)).mul_add(1.0 / det, u).clamp(u0, u1);
+        let nv = a.mul_add(gv, -(b * gu)).mul_add(1.0 / det, v).clamp(v0, v1);
+        let (p, pu, pv) = nurbs.point_and_partials(nu, nv);
+        let e2 = (p - point).length_squared();
+        let moved = (p - at).length_squared();
+        if e2 <= d2 {
+            let gain = d2 - e2;
+            (u, v, at, su, sv, d2) = (nu, nv, p, pu, pv, e2);
+            damp = (damp * 0.1).max(1e-12);
+            // Moving less than a part in 10^10 of the start distance, or not
+            // gaining, is as close as this needs to be.
+            if moved <= 1e-20 * (1.0 + d2) || gain <= 1e-14 * d2 {
+                break;
+            }
+        } else {
+            damp = (damp * 10.0).max(1e-3);
+            if damp > 1e6 {
+                break;
+            }
+        }
+    }
+    Descent {
+        uv: (u, v),
+        at,
+        distance: d2.sqrt(),
+    }
+}
+
+/// Normal of a NURBS surface. Where the surface is collapsed, a pole or a
+/// blend that runs out to nothing, the partials carry no direction: read the
+/// normal a little further inside.
+fn nurbs_normal(nurbs: &NurbsSurface, (u, v): (f64, f64), stretch: f64) -> Option<Vec3> {
+    let (u0, u1) = nurbs.domain_u();
+    let (v0, v1) = nurbs.domain_v();
+    for step in [0.0, 1e-3, 1e-2] {
+        let nu = (f64::midpoint(u0, u1) - u).mul_add(step, u);
+        let nv = (f64::midpoint(v0, v1) - v).mul_add(step, v);
+        let (_, su, sv) = nurbs.point_and_partials(nu, nv);
+        let n = su.cross(sv);
+        if n.length() > 1e-4 * stretch {
+            return n.normalize().ok();
         }
     }
     None

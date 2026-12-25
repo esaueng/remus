@@ -11,7 +11,7 @@
 use remus_math::compact_sort::CompactSort;
 
 use crate::carrier::EdgeCarrier;
-use crate::demand::{MAX_TURN, edge_demands, face_demands, strip_demands, wall_demands};
+use crate::demand::{FINEST, MAX_TURN, edge_demands, face_demands, strip_demands, wall_demands};
 use crate::seed::Seed;
 use crate::size::{SizeDemand, SizeField};
 use crate::work::{Kind, LONG, SHORT, Work};
@@ -76,8 +76,9 @@ fn short_edge_demands(
 ) {
     for chain in &work.chains {
         let length = chain.carrier.length();
-        let steps = least_steps(work, chain.nodes[0] == chain.nodes[chain.nodes.len() - 1], &chain.carrier);
-        let size = (length / steps as f64).max(0.1 * options.min_size);
+        let closed = chain.nodes[0] == chain.nodes[chain.nodes.len() - 1];
+        let steps = least_steps(closed, &chain.carrier);
+        let size = (length / steps as f64).max(FINEST * options.min_size);
         let mid = chain.carrier.at(0.5 * length);
         if size < field.at(mid) {
             for f in [0.0, 0.5, 1.0] {
@@ -92,7 +93,7 @@ fn short_edge_demands(
 }
 
 /// Fewest mesh edges that still follow an edge of the solid.
-fn least_steps(_work: &Work<'_>, closed: bool, carrier: &EdgeCarrier) -> usize {
+fn least_steps(closed: bool, carrier: &EdgeCarrier) -> usize {
     let bend = (carrier.turning() / MAX_TURN - 1e-6).ceil().max(1.0) as usize;
     if closed { bend.max(3) } else { bend }
 }
@@ -116,7 +117,7 @@ fn plan(work: &Work<'_>, c: usize, twin: bool) -> Vec<f64> {
         s = next;
         h = h1;
     }
-    let least = least_steps(work, closed, carrier).max(if twin { 2 } else { 1 });
+    let least = least_steps(closed, carrier).max(if twin { 2 } else { 1 });
     let steps = ((count - 0.1).ceil().max(1.0) as usize).max(least);
     let mut out = Vec::with_capacity(steps + 1);
     out.push(0.0);

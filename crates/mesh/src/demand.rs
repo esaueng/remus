@@ -14,6 +14,11 @@ use crate::work::{Kind, Work};
 /// the smallest size is. Beyond it a triangle no longer follows the surface.
 pub const MAX_TURN: f64 = 1.3;
 
+/// The smallest size anything may ask for, as a part of `min_size`. Short
+/// edges, tight bends and cone tips may go below `min_size`, but not without
+/// end.
+pub const FINEST: f64 = 0.1;
+
 /// Demands from the curvature of the solid's edges.
 #[must_use]
 pub fn edge_demands(carrier: &EdgeCarrier, options: &MeshOptions) -> Vec<SizeDemand> {
@@ -65,6 +70,7 @@ fn curvature_size(k: f64, options: &MeshOptions) -> f64 {
     (std::f64::consts::TAU / (options.elements_per_circle * k))
         .max(options.min_size)
         .min(MAX_TURN / k)
+        .max(FINEST * options.min_size)
 }
 
 /// Demands from the curvature of the faces, read at every node.
