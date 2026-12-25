@@ -58,12 +58,11 @@ impl Sizes {
         for v in self.at.len() as u32..mesh.pos.len() as u32 {
             mesh.star(v, &mut star);
             let known = self.at.len() as u32;
-            let around: Vec<u32> = star
+            let around = star
                 .iter()
                 .flat_map(|&t| mesh.tet(t))
-                .filter(|&w| w < known)
-                .collect();
-            let h = self.near(mesh, xyz(mesh.p(v)), around.into_iter());
+                .filter(|&w| w < known);
+            let h = self.near(mesh, xyz(mesh.p(v)), around);
             self.at.push(h);
         }
     }

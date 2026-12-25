@@ -451,3 +451,128 @@ fn block_corner() -> TriangleSurface {
     }
     b.surface
 }
+
+/// A star-shaped body with random radii between `low` and 1 over an
+/// icosphere: valid whatever the radii, with spikes and narrow valleys.
+pub fn spiky(levels: usize, low: f64, seed: u64) -> TriangleSurface {
+    let mut s = sphere(1.0, levels);
+    for (i, p) in s.positions.iter_mut().enumerate() {
+        let u = 0.5 + 0.5 * noise(seed.wrapping_mul(7_919) + i as u64);
+        let r = low + (1.0 - low) * u * u;
+        *p = Point3::new(r * p.x(), r * p.y(), r * p.z());
+    }
+    s
+}
+
+/// Scale the axes separately and move the result.
+pub fn stretched(mut s: TriangleSurface, by: P, to: P) -> TriangleSurface {
+    for p in &mut s.positions {
+        *p = Point3::new(
+            by[0] * p.x() + to[0],
+            by[1] * p.y() + to[1],
+            by[2] * p.z() + to[2],
+        );
+    }
+    s
+}
+
+/// Prism over a random star-shaped polygon with `n` corners. Caps are fans
+/// about corner chains found by ear clipping, so their triangles are long and
+/// thin; `layers` cuts the sides.
+pub fn star_prism(n: usize, low: f64, h: f64, layers: usize, seed: u64) -> TriangleSurface {
+    let ring: Vec<[f64; 2]> = (0..n)
+        .map(|i| {
+            let a = TAU * i as f64 / n as f64;
+            let u = 0.5 + 0.5 * noise(seed.wrapping_mul(104_729) + i as u64);
+            let r = low + (1.0 - low) * u;
+            [r * a.cos(), r * a.sin()]
+        })
+        .collect();
+    let mut b = Builder::default();
+    let at = |i: usize, k: usize| [ring[i % n][0], ring[i % n][1], h * k as f64 / layers as f64];
+    for i in 0..n {
+        for k in 0..layers {
+            b.tri(at(i, k), at(i + 1, k), at(i + 1, k + 1));
+            b.tri(at(i, k), at(i + 1, k + 1), at(i, k + 1));
+        }
+    }
+    for [i, j, k] in ears(&ring) {
+        b.tri(at(i, 0), at(k, 0), at(j, 0));
+        b.tri(at(i, layers), at(j, layers), at(k, layers));
+    }
+    b.surface
+}
+
+/// Ear clipping of a counter-clockwise polygon.
+fn ears(p: &[[f64; 2]]) -> Vec<[usize; 3]> {
+    let turn = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
+        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    };
+    let mut left: Vec<usize> = (0..p.len()).collect();
+    let mut out = Vec::new();
+    while left.len() > 3 {
+        let n = left.len();
+        let ear = (0..n)
+            .find(|&i| {
+                let [a, b, c] = [left[(i + n - 1) % n], left[i], left[(i + 1) % n]];
+                turn(p[a], p[b], p[c]) > 0.0
+                    && left.iter().all(|&v| {
+                        v == a
+                            || v == b
+                            || v == c
+                            || turn(p[a], p[b], p[v]) < 0.0
+                            || turn(p[b], p[c], p[v]) < 0.0
+                            || turn(p[c], p[a], p[v]) < 0.0
+                    })
+            })
+            .unwrap();
+        out.push([left[(ear + n - 1) % n], left[ear], left[(ear + 1) % n]]);
+        left.remove(ear);
+    }
+    out.push([left[0], left[1], left[2]]);
+    out
+}
+
+/// Random hard surfaces, all of them valid. Cycles through families.
+pub fn hard(seed: u64) -> (String, TriangleSurface) {
+    let u = |k: u64| 0.5 + 0.5 * noise(seed.wrapping_mul(31) + k);
+    let name = |f: &str| format!("{f}-{seed}");
+    match seed % 8 {
+        0 => (name("spiky-1"), spiky(1, 0.15, seed)),
+        1 => (name("spiky-2"), spiky(2, 0.3, seed)),
+        2 => (name("spiky-3"), spiky(3, 0.6, seed)),
+        3 => {
+            let n = 5 + (u(0) * 30.0) as usize;
+            let layers = 1 + (u(2) * 4.0) as usize;
+            (
+                name("star-prism"),
+                star_prism(n, 0.2, 0.05 + u(1), layers, seed),
+            )
+        }
+        4 => {
+            let s = spiky(2, 0.5, seed);
+            let by = [1.0, 10_f64.powf(-2.0 * u(0)), 10_f64.powf(-2.0 * u(1))];
+            (name("squashed"), stretched(s, by, [0.0; 3]))
+        }
+        5 => {
+            let by = [1.0, 0.03 + u(0), 0.03 + u(1)];
+            let s = stretched(torus(2.0, 0.6, 24, 9), by, [0.0; 3]);
+            (name("flat-torus"), shaken(turned(s), 0.004, seed))
+        }
+        6 => {
+            let n = 3 + (u(0) * 6.0) as usize;
+            let angle = u(1) * 0.8 * std::f64::consts::PI / n as f64;
+            let s = twisted_prism(n, angle, 0.05 + 2.0 * u(2));
+            (name("twisted"), turned(s))
+        }
+        _ => {
+            let s = star_prism(24, 0.4, 0.5, 2, seed);
+            let k = 10_f64.powf(6.0 * noise(seed));
+            let far = 1e4 * k * noise(seed + 5);
+            (
+                name("scaled"),
+                stretched(turned(s), [k; 3], [far, -far, 0.5 * far]),
+            )
+        }
+    }
+}

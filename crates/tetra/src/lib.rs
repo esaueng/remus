@@ -39,6 +39,7 @@
 //! ```
 
 mod carve;
+mod climb;
 mod error;
 mod flip;
 mod geom;
@@ -152,25 +153,24 @@ pub fn tetrahedralize(
     let mut last = TetraError::EmptySurface;
     for attempt in 0..4 {
         report.attempts = attempt + 1;
-        let mesh = match bounded_mesh(surface, options, attempt as u64, &mut report) {
-            Ok(m) => m,
+        match bounded_mesh(surface, options, attempt as u64, &mut report) {
+            Ok(mut mesh) => {
+                fill(&mut mesh, surface, &facts, options)?;
+                return finish(surface, &facts, &mesh, report);
+            }
             Err(e) => {
-                let retry = matches!(
-                    e,
+                last = e;
+                // Another insertion order leads to other flips and points.
+                if !matches!(
+                    last,
                     TetraError::EdgeNotRecovered { .. }
                         | TetraError::TriangleNotRecovered { .. }
                         | TetraError::HelperPointStuck { .. }
-                );
-                last = e;
-                if retry {
-                    continue;
+                ) {
+                    break;
                 }
-                break;
             }
-        };
-        let mut mesh = mesh;
-        fill(&mut mesh, surface, &facts, options)?;
-        return finish(surface, &facts, &mesh, report);
+        }
     }
     Err(last)
 }
@@ -200,20 +200,49 @@ fn bounded_mesh(
         seed,
         options.max_recovery_points,
     );
-    recovery.run()?;
+    let done = recovery.run().map_err(|e| confirm(e, surface));
     let (parts, helpers, stats) = (recovery.parts, recovery.helpers, recovery.stats);
     report.missing_edges = stats.missing_edges;
     report.missing_triangles = stats.missing_triangles;
-    report.recovery_points = stats.helpers;
+    report.recovery_points = stats.helpers + stats.inside;
+    done?;
     carve::carve(&mut m, &parts, outer)?;
     let given = surface.positions.len() as u32;
     if !helpers.is_empty() {
-        improve::Improver::new(&m, given, &helpers).run(&mut m, 2);
+        improve::Improver::new(&m, given, &helpers).relax(&mut m);
     }
     suppress::lift_all(&mut m, &helpers, &mut |m, held| {
         improve::Improver::new(m, given, held).run(m, 2);
     })?;
     Ok(m)
+}
+
+/// Recovery reports contacts of the surface as it is with the helper points,
+/// which are rounded. Unless the input itself has the contact, the triangle is
+/// one that could not be recovered.
+fn confirm(e: TetraError, surface: &TriangleSurface) -> TetraError {
+    let (triangle, real) = match e {
+        TetraError::SelfIntersection { first, second } => (
+            first,
+            first != second
+                && recover::triangles_meet(
+                    surface.corners(first as usize),
+                    surface.corners(second as usize),
+                ),
+        ),
+        TetraError::VertexOnTriangle { vertex, triangle } => (
+            triangle,
+            surface.positions.get(vertex as usize).is_some_and(|&p| {
+                recover::point_on_triangle(p, surface.corners(triangle as usize))
+            }),
+        ),
+        e => return e,
+    };
+    if real {
+        e
+    } else {
+        TetraError::TriangleNotRecovered { triangle }
+    }
 }
 
 /// Add inside points and improve the mesh.

@@ -36,7 +36,7 @@ pub struct SurfaceFacts {
 }
 
 impl TriangleSurface {
-    fn corners(&self, t: usize) -> [Point3; 3] {
+    pub(crate) fn corners(&self, t: usize) -> [Point3; 3] {
         self.triangles[t].map(|v| self.positions[v as usize])
     }
 
