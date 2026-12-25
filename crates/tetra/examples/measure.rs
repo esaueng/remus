@@ -87,6 +87,9 @@ fn run(name: &str, s: &TriangleSurface, size: Option<f64>) {
 /// Random hard surfaces: print the refusals and slow ones, then a summary.
 fn hard(seeds: std::ops::Range<u64>) {
     let (mut ok, mut bad, mut points, mut retried) = (0, 0, 0, 0);
+    // Per family: count, milliseconds, tets, lowest quality.
+    let mut families: std::collections::BTreeMap<String, (usize, f64, usize, f64)> =
+        std::collections::BTreeMap::new();
     for seed in seeds {
         let (name, s) = support::hard(seed);
         let start = Instant::now();
@@ -95,6 +98,14 @@ fn hard(seeds: std::ops::Range<u64>) {
         match result {
             Ok(m) => {
                 ok += 1;
+                let family = name.rsplit_once('-').unwrap().0.to_string();
+                let f = families.entry(family).or_insert((0, 0.0, 0, 1.0));
+                *f = (
+                    f.0 + 1,
+                    f.1 + ms,
+                    f.2 + m.tets.len(),
+                    f.3.min(m.report.quality.min),
+                );
                 points += m.report.recovery_points;
                 retried += usize::from(m.report.attempts > 1);
                 if ms > 1000.0 {
@@ -109,6 +120,9 @@ fn hard(seeds: std::ops::Range<u64>) {
                 );
             }
         }
+    }
+    for (f, (n, ms, tets, low)) in families {
+        println!("{f:<12} {n:>5} meshed {tets:>8} tets {ms:>8.0} ms, lowest SICN {low:.1e}");
     }
     println!(
         "{ok} meshed, {bad} refused, {points} recovery points, {retried} needed another attempt"

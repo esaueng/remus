@@ -102,6 +102,47 @@ fn segments_cross(a: Point3, b: Point3, p: Point3, q: Point3) -> bool {
     differ(o(a, b, p), o(a, b, q)) && differ(o(p, q, a), o(p, q, b))
 }
 
+/// Exact test of whether two triangles have more in common than shared
+/// corners and edges, which compare equal.
+pub fn triangles_meet(s: [Point3; 3], t: [Point3; 3]) -> bool {
+    let edges = |t: [Point3; 3]| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])];
+    let pierced = |s, t| {
+        edges(s)
+            .iter()
+            .any(|&(a, b)| segment_triangle(a, b, t) != Hit::None)
+    };
+    let holds = |s: [Point3; 3], t| s.iter().any(|&p| point_on_triangle(p, t));
+    pierced(s, t)
+        || pierced(t, s)
+        || holds(s, t)
+        || holds(t, s)
+        || edges(s)
+            .iter()
+            .any(|&(a, b)| edges(t).iter().any(|&(p, q)| segments_cross(a, b, p, q)))
+}
+
+/// Exact test of whether `p` lies on `t` without being a corner of it.
+pub fn point_on_triangle(p: Point3, t: [Point3; 3]) -> bool {
+    if t.contains(&p) || orient(t[0], t[1], t[2], p) != 0.0 {
+        return false;
+    }
+    let n = cross(sub(xyz(t[1]), xyz(t[0])), sub(xyz(t[2]), xyz(t[0]))).map(f64::abs);
+    let k = if n[0] >= n[1] && n[0] >= n[2] {
+        0
+    } else if n[1] >= n[2] {
+        1
+    } else {
+        2
+    };
+    let flat = |v: Point3| {
+        let v = xyz(v);
+        Point2::new(v[(k + 1) % 3], v[(k + 2) % 3])
+    };
+    let o = [0, 1, 2]
+        .map(|i| remus_math::predicates::orient2d(flat(t[i]), flat(t[(i + 1) % 3]), flat(p)));
+    o.iter().all(|&x| x >= 0.0) || o.iter().all(|&x| x <= 0.0)
+}
+
 /// Part of an input triangle.
 #[derive(Debug, Clone, Copy)]
 pub struct Part {
