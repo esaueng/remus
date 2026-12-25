@@ -15,6 +15,7 @@ set -euo pipefail
 #   L2   (sketch)     — no workspace deps
 #   L3   (operations) — depends on math, topology, algo, blend, heal, check, geometry, offset, sketch
 #   L3   (io)         — depends on math, topology, operations
+#   L3   (mesh)       — depends on math, topology, operations
 #   L4   (render)     — depends on math, topology, operations
 #   L4   (wasm)       — depends on all
 #   L4   (wasm-io)    — file-format translator module; depends on io, operations, topology, math
@@ -41,7 +42,7 @@ check_deps() {
   # Every workspace crate name must be listed here, or a dependency on it is
   # never checked. The remus-ops-* through remus-features names are the planned
   # RFC 0007 split of remus-operations; none exists yet.
-  for dep in remus remus-kernel remus-math remus-topology remus-algo remus-blend remus-heal remus-check remus-geometry remus-offset remus-sketch remus-operations remus-io remus-render \
+  for dep in remus remus-kernel remus-math remus-topology remus-algo remus-blend remus-heal remus-check remus-geometry remus-offset remus-sketch remus-operations remus-io remus-mesh remus-render \
     remus-ops-core remus-transform remus-tessellate remus-measure remus-construct remus-boolean remus-features; do
     if echo "$deps_section" | grep -Eq "^${dep}([[:space:]]*=|\.workspace[[:space:]]*=)"; then
       local is_allowed=false
@@ -77,6 +78,7 @@ check_deps "offset"     "remus-math" "remus-topology" "remus-geometry"
 check_deps "sketch"
 check_deps "operations" "remus-math" "remus-topology" "remus-algo" "remus-blend" "remus-heal" "remus-check" "remus-geometry" "remus-offset" "remus-sketch"
 check_deps "io"         "remus-math" "remus-topology" "remus-operations"
+check_deps "mesh"       "remus-math" "remus-topology" "remus-operations"
 check_deps "render"     "remus-math" "remus-topology" "remus-operations"
 check_deps "wasm"       "remus-math" "remus-topology" "remus-algo" "remus-blend" "remus-heal" "remus-check" "remus-geometry" "remus-offset" "remus-sketch" "remus-operations" "remus-io"
 check_deps "wasm-io"    "remus-math" "remus-topology" "remus-operations" "remus-io"

@@ -1,0 +1,34 @@
+[package]
+categories.workspace = true
+description = "Finite-element meshes from exact Remus B-Rep solids"
+edition.workspace = true
+include = [
+  "/src/**/*.rs",
+  "!/src/**/tests/**",
+  "!/src/**/tests.rs",
+  "!/src/**/*_tests.rs",
+  "/LICENSE-APACHE",
+  "/NOTICE",
+  "/README.md",
+]
+keywords.workspace = true
+license.workspace = true
+name = "remus-mesh"
+readme.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version = "2026.3.3"
+
+[dependencies]
+remus-math.workspace = true
+remus-operations.workspace = true
+remus-topology.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+remus-io.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

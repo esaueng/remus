@@ -66,6 +66,7 @@ L4: remus-wasm        → JS bindings (wasm-bindgen): the kernel module
 L4: remus-wasm-io     → JS bindings for the file-format translators (own module)
 L4: remus-render      → Offscreen GPU rendering (wgpu) to image + face-id buffer
 L3: remus-io          → STEP, 3MF, STL, IGES, OBJ, PLY, glTF import/export
+L3: remus-mesh        → Finite-element meshes on exact faces (prototype)
 L3: remus-operations  → Booleans, fillets, extrusions, tessellation
 L2: remus-algo        → GFA boolean engine, classification, intersection
 L2: remus-blend       → Walking-based fillet and chamfer engine
@@ -95,6 +96,7 @@ Enforced by `scripts/check-boundaries.sh` — run before pushing:
 | `sketch` | *(none — no workspace deps)* |
 | `operations` | `math`, `topology`, `algo`, `blend`, `heal`, `check`, `geometry`, `offset`, `sketch` |
 | `io` | `math`, `topology`, `operations` |
+| `mesh` | `math`, `topology`, `operations` |
 | `render` | `math`, `topology`, `operations` (L4 leaf — the script also rejects any crate that depends on `render`) |
 | `wasm` | all crates (`blend` only transitively, via `operations`) |
 | `wasm-io` | `math`, `topology`, `operations`, `io` |
@@ -113,6 +115,7 @@ The script checks `[dependencies]` in each `Cargo.toml`. A violation fails the R
 - `sketch/src/**` → only `std`, external crates
 - `operations/src/**` → `remus_math::*`, `remus_topology::*`, `remus_geometry::*`, `remus_algo::*`, `remus_blend::*`, `remus_heal::*`, `remus_check::*`, `remus_offset::*`, `remus_sketch::*`
 - `io/src/**` → `remus_math::*`, `remus_topology::*`, `remus_operations::*`
+- `mesh/src/**` → `remus_math::*`, `remus_topology::*`, `remus_operations::*`
 - `render/src/**` → `remus_math::*`, `remus_topology::*`, `remus_operations::*`
 - `wasm/src/**` → all `remus_*`
 - `wasm-io/src/**` → `remus_math::*`, `remus_topology::*`, `remus_operations::*`, `remus_io::*`

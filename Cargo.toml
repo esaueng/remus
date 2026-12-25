@@ -67,6 +67,7 @@ remus-geometry = {path = "crates/geometry", version = "=2026.3.3"}
 remus-heal = {path = "crates/heal", version = "=2026.3.3"}
 remus-io = {path = "crates/io", version = "=2026.3.3"}
 remus-math = {path = "crates/math", version = "=2026.3.3"}
+remus-mesh = {path = "crates/mesh", version = "=2026.3.3"}
 remus-offset = {path = "crates/offset", version = "=2026.3.3"}
 remus-operations = {path = "crates/operations", version = "=2026.3.3"}
 remus-sketch = {path = "crates/sketch", version = "=2026.3.3"}

@@ -2333,6 +2333,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "remus-mesh"
+version = "2026.3.3"
+dependencies = [
+ "remus-io",
+ "remus-math",
+ "remus-operations",
+ "remus-topology",
+ "serde_json",
+ "smallvec",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "remus-offset"
 version = "2026.3.3"
 dependencies = [

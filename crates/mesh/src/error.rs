@@ -1,0 +1,138 @@
+//! Typed refusals.
+
+use remus_math::vec::Point3;
+
+/// Why a mesh could not be made.
+///
+/// Every variant is a refusal: the mesher returns one of these instead of a
+/// mesh it could not verify.
+#[derive(Debug, thiserror::Error)]
+pub enum MeshError {
+    /// A sizing option is not usable.
+    #[error("mesh option {name} is {value}: {reason}")]
+    InvalidOption {
+        /// Option name.
+        name: &'static str,
+        /// The rejected value.
+        value: f64,
+        /// What the option needs to be.
+        reason: &'static str,
+    },
+
+    /// Remus could not triangulate the solid at all.
+    #[error("the starting triangulation failed: {0}")]
+    Tessellation(#[from] remus_operations::OperationsError),
+
+    /// A topology handle could not be read.
+    #[error(transparent)]
+    Topology(#[from] remus_topology::TopologyError),
+
+    /// The starting triangulation has free or overlapping edges, so the
+    /// boundary of the solid is not known.
+    #[error("the starting triangulation is not closed: {open_edges} unmatched edges")]
+    OpenBoundary {
+        /// Directed edges without exactly one opposite partner.
+        open_edges: usize,
+    },
+
+    /// Two sheets of the boundary touch at a point or along an edge.
+    #[error("the boundary touches itself at ({}, {}, {})", at.x(), at.y(), at.z())]
+    NonManifold {
+        /// One touching place.
+        at: Point3,
+    },
+
+    /// A mesh edge between two faces could not be matched to an exact edge.
+    #[error(
+        "no exact edge found between faces {} and {}: nearest is {distance:e} away",
+        faces[0],
+        faces[1]
+    )]
+    UnmatchedEdge {
+        /// The two face indices.
+        faces: [u32; 2],
+        /// Distance to the closest candidate, infinite without candidates.
+        distance: f64,
+    },
+
+    /// A point could not be placed on its exact surface.
+    #[error("face {face}: a point could not be placed on the exact surface")]
+    Projection {
+        /// The face index.
+        face: u32,
+    },
+
+    /// The size field asks for more triangles than the caller allows.
+    #[error("the requested sizes need more than {limit} triangles")]
+    TooManyTriangles {
+        /// The limit that was hit.
+        limit: usize,
+    },
+
+    /// The surface mesh failed its own checks.
+    #[error("the surface mesh is not usable: {0}")]
+    BadSurface(SurfaceDefect),
+}
+
+/// What is wrong with a surface mesh.
+#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
+pub enum SurfaceDefect {
+    /// An edge is not shared by exactly two opposite triangles.
+    #[error("{count} edges are not shared by exactly two triangles")]
+    OpenEdges {
+        /// How many directed edges have no unique partner.
+        count: usize,
+    },
+    /// The triangles around a node do not form one fan.
+    #[error("node {node} joins separate triangle fans")]
+    SplitNode {
+        /// The node index.
+        node: u32,
+    },
+    /// Triangles cross or overlap.
+    #[error("{count} pairs of triangles cross, first {} and {}", first[0], first[1])]
+    SelfIntersection {
+        /// Number of crossing pairs.
+        count: usize,
+        /// The first pair, in index order.
+        first: [u32; 2],
+    },
+    /// A triangle has no area or faces the wrong way.
+    #[error("triangle {triangle} on face {face} is flat or faces inward")]
+    Orientation {
+        /// The triangle index.
+        triangle: u32,
+        /// Its face index.
+        face: u32,
+    },
+    /// A node is away from the exact surface of a face it belongs to.
+    #[error("node {node} is {distance:e} away from face {face}")]
+    OffSurface {
+        /// The node index.
+        node: u32,
+        /// The face index.
+        face: u32,
+        /// How far away it is.
+        distance: f64,
+    },
+    /// The enclosed volume disagrees with the exact solid.
+    #[error("the curved surface encloses {enclosed}, the exact solid {exact}")]
+    Volume {
+        /// Volume enclosed by the surface with curved edges.
+        enclosed: f64,
+        /// Exact volume.
+        exact: f64,
+    },
+    /// A face of the solid has no triangles.
+    #[error("face {face} has no triangles")]
+    EmptyFace {
+        /// The face index.
+        face: u32,
+    },
+    /// Nodes that no triangle uses, or two nodes in one place.
+    #[error("{count} nodes are unused or duplicated")]
+    StrayNodes {
+        /// How many.
+        count: usize,
+    },
+}
