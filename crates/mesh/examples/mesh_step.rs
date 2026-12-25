@@ -43,7 +43,8 @@ fn run(path: &str, size: f64, only_surface: bool, dump: Option<&str>) -> Value {
         Err(e) => return refuse("surface", e.to_string()),
     };
     let surface_ms = start.elapsed().as_millis() as u64;
-    let r = &surface.report;
+    let r = surface.report;
+    let exact_volume = r.exact_volume;
     let mut shapes: Vec<f64> = surface
         .triangles
         .iter()
@@ -103,6 +104,19 @@ fn run(path: &str, size: f64, only_surface: bool, dump: Option<&str>) -> Value {
     out["minSICN"] = json!(round(q[0], 3));
     out["p1"] = json!(round(q[q.len() / 100], 3));
     out["median"] = json!(round(q[q.len() / 2], 3));
+    let start = Instant::now();
+    let ten = match solid.to_quadratic() {
+        Ok(ten) => ten,
+        Err(e) => return refuse("quadratic", e.to_string()),
+    };
+    let r = &ten.report;
+    out["quadraticMs"] = json!(start.elapsed().as_millis() as u64);
+    out["nodes10"] = json!(ten.positions.len());
+    out["curvedEdges"] = json!(r.curved_edges);
+    out["straightened"] = json!(r.straightened_edges);
+    out["straightenedBy"] = json!(r.straightened_by);
+    out["minJacobian"] = json!(round(r.min_jacobian, 3));
+    out["quadraticVolErr"] = json!((r.volume - exact_volume) / exact_volume);
     out
 }
 

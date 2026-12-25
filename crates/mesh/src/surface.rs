@@ -56,6 +56,9 @@ pub struct SurfaceMesh<'a> {
     pub tags: Vec<u32>,
     /// Nodes along the edges between faces.
     pub curves: Vec<CurveNodes>,
+    /// Middle node of every mesh edge, on the exact edge or face it belongs
+    /// to, keyed by the edge's nodes in ascending order.
+    pub middles: DetLookupHashMap<(u32, u32), Point3>,
     /// The size field the mesh was made for, usable inside the solid as well.
     pub size: SizeField,
     /// What the checks measured.
@@ -155,6 +158,7 @@ fn finish<'a>(
         triangles,
         tags,
         curves,
+        middles: DetLookupHashMap::default(),
         size: work.field,
         report: SurfaceReport {
             exact_volume: exact,
@@ -177,15 +181,13 @@ fn finish<'a>(
             mesh.report.off_surface = mesh.report.off_surface.max(away);
         }
     }
+    mesh.middles = mesh.middle_nodes();
     mesh.check().map_err(MeshError::BadSurface)?;
     Ok(mesh)
 }
 
 impl SurfaceMesh<'_> {
-    /// Middle node of every mesh edge, on the exact edge or face it belongs
-    /// to, keyed by the edge's nodes in ascending order.
-    #[must_use]
-    pub fn midside_nodes(&self) -> DetLookupHashMap<(u32, u32), Point3> {
+    fn middle_nodes(&self) -> DetLookupHashMap<(u32, u32), Point3> {
         let mut out = DetLookupHashMap::default();
         for curve in &self.curves {
             for i in 1..curve.nodes.len() {
@@ -305,7 +307,7 @@ impl SurfaceMesh<'_> {
                 a.dot(b.cross(c)) / 6.0
             })
             .sum();
-        let middles = self.midside_nodes();
+        let middles = &self.middles;
         self.report.curved_volume = self
             .triangles
             .iter()
