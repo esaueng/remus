@@ -1,15 +1,17 @@
 //! Mesh the single solid in each STEP file and print one JSON line per file.
 //!
 //! ```text
-//! mesh_step --size 5 [--dump DIR] part.step ...
+//! mesh_step --size 5 [--surface] [--dump DIR] part.step ...
 //! ```
 //!
+//! `--surface` stops after the surface mesh.
 //! `--dump` also writes the surface mesh as `DIR/<part>-<size>.json`.
 
 use std::process::ExitCode;
 use std::time::Instant;
 
-use remus_mesh::{MeshOptions, mesh_surface};
+use remus_mesh::volume::fill_surface;
+use remus_mesh::{MeshOptions, mesh_surface, sicn};
 use remus_topology::Topology;
 use serde_json::{Value, json};
 
@@ -18,7 +20,7 @@ fn round(x: f64, digits: i32) -> f64 {
     (x * f).round() / f
 }
 
-fn run(path: &str, size: f64, dump: Option<&str>) -> Value {
+fn run(path: &str, size: f64, only_surface: bool, dump: Option<&str>) -> Value {
     let name = path.rsplit('/').next().unwrap_or(path);
     let refuse = |stage: &str, why: String| json!({"name": name, "size": size, "err": format!("{stage}: {why}")});
     let text = match std::fs::read_to_string(path) {
@@ -68,7 +70,7 @@ fn run(path: &str, size: f64, dump: Option<&str>) -> Value {
             return refuse("dump", format!("{file}: {e}"));
         }
     }
-    json!({
+    let mut out = json!({
         "name": name,
         "size": size,
         "faces": surface.faces.len(),
@@ -83,17 +85,35 @@ fn run(path: &str, size: f64, dump: Option<&str>) -> Value {
         "shells": r.shells,
         "importMs": import_ms,
         "surfaceMs": surface_ms,
-    })
+    });
+    if only_surface {
+        return out;
+    }
+    let start = Instant::now();
+    let solid = match fill_surface(surface, &MeshOptions::new(size)) {
+        Ok(solid) => solid,
+        Err(e) => return refuse("volume", e.to_string()),
+    };
+    out["fillMs"] = json!(start.elapsed().as_millis() as u64);
+    let mut q: Vec<f64> = (0..solid.tets.len()).map(|t| sicn(solid.corners(t))).collect();
+    q.sort_by(f64::total_cmp);
+    out["tets"] = json!(q.len());
+    out["minSICN"] = json!(round(q[0], 3));
+    out["p1"] = json!(round(q[q.len() / 100], 3));
+    out["median"] = json!(round(q[q.len() / 2], 3));
+    out
 }
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let mut size = None;
     let mut dump = None;
+    let mut only_surface = false;
     let mut files = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--size" => size = args.next().and_then(|s| s.parse::<f64>().ok()),
+            "--surface" => only_surface = true,
             "--dump" => dump = args.next(),
             _ => files.push(arg),
         }
@@ -108,7 +128,7 @@ fn main() -> ExitCode {
     for file in &files {
         #[allow(clippy::print_stdout)]
         {
-            println!("{}", run(file, size, dump.as_deref()));
+            println!("{}", run(file, size, only_surface, dump.as_deref()));
         }
     }
     ExitCode::SUCCESS

@@ -2339,6 +2339,7 @@ dependencies = [
  "remus-io",
  "remus-math",
  "remus-operations",
+ "remus-tetra",
  "remus-topology",
  "serde_json",
  "smallvec",

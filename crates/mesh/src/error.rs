@@ -72,6 +72,54 @@ pub enum MeshError {
     /// The surface mesh failed its own checks.
     #[error("the surface mesh is not usable: {0}")]
     BadSurface(SurfaceDefect),
+
+    /// The inside could not be filled with tetrahedra.
+    #[error("the inside could not be filled: {0}")]
+    Fill(#[from] remus_tetra::TetraError),
+
+    /// The solid mesh failed its own checks.
+    #[error("the solid mesh is not usable: {0}")]
+    BadVolume(VolumeDefect),
+}
+
+/// What is wrong with a solid mesh.
+#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
+pub enum VolumeDefect {
+    /// A tetrahedron is flat or turned inside out.
+    #[error("tetrahedron {tet} is flat or turned")]
+    Orientation {
+        /// The tetrahedron index.
+        tet: u32,
+    },
+    /// The free faces of the tetrahedra are not the surface mesh.
+    #[error("{count} faces of tetrahedra do not match the surface")]
+    Boundary {
+        /// How many faces differ.
+        count: usize,
+    },
+    /// A surface node was moved.
+    #[error("the surface nodes were moved")]
+    MovedBoundary,
+    /// Nodes that no tetrahedron uses, or two nodes in one place.
+    #[error("{count} nodes are unused or duplicated")]
+    StrayNodes {
+        /// How many.
+        count: usize,
+    },
+    /// The tetrahedra do not add up to the volume inside the surface.
+    #[error("the tetrahedra fill {filled}, the surface encloses {enclosed}")]
+    Volume {
+        /// Sum of the tetrahedra.
+        filled: f64,
+        /// Volume inside the surface.
+        enclosed: f64,
+    },
+    /// The mesh falls apart into more pieces than the surface has.
+    #[error("the mesh is in {count} pieces")]
+    Pieces {
+        /// How many.
+        count: usize,
+    },
 }
 
 /// What is wrong with a surface mesh.
