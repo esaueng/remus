@@ -71,6 +71,7 @@ remus-mesh = {path = "crates/mesh", version = "=2026.3.3"}
 remus-offset = {path = "crates/offset", version = "=2026.3.3"}
 remus-operations = {path = "crates/operations", version = "=2026.3.3"}
 remus-sketch = {path = "crates/sketch", version = "=2026.3.3"}
+remus-tetra = {path = "crates/tetra", version = "=2026.3.3"}
 remus-topology = {path = "crates/topology", version = "=2026.3.3"}
 
 [workspace.lints.rust]

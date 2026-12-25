@@ -1,0 +1,33 @@
+[package]
+categories.workspace = true
+description = "Quality tetrahedral filling of closed triangle surfaces for Remus"
+edition.workspace = true
+include = [
+  "/src/**/*.rs",
+  "!/src/**/tests/**",
+  "!/src/**/tests.rs",
+  "!/src/**/*_tests.rs",
+  "!/src/**/*_fixtures.rs",
+  "/LICENSE-APACHE",
+  "/NOTICE",
+  "/README.md",
+]
+keywords.workspace = true
+license.workspace = true
+name = "remus-tetra"
+publish = false # Not part of the coordinated registry release yet.
+readme.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version = "2026.3.3"
+
+[dependencies]
+remus-math.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

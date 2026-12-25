@@ -76,6 +76,7 @@ L2: remus-offset      → Solid offset engine (global face-face intersection)
 L2: remus-sketch      → 2D parametric constraint solver (GCS)
 L1: remus-topology    → B-Rep data structures (arena-based)
 L1: remus-geometry    → Curve sampling, extrema, geometry conversion
+L1: remus-tetra       → Tetrahedral filling of closed triangle surfaces
 L0: remus-math        → Vectors, matrices, NURBS, predicates
 ```
 
@@ -88,6 +89,7 @@ Enforced by `scripts/check-boundaries.sh` — run before pushing:
 | `math` | *(none — no workspace deps)* |
 | `geometry` | `math` |
 | `topology` | `math` |
+| `tetra` | `math` |
 | `algo` | `math`, `topology` |
 | `blend` | `math`, `topology`, `geometry` |
 | `heal` | `math`, `topology`, `geometry` |
@@ -96,7 +98,7 @@ Enforced by `scripts/check-boundaries.sh` — run before pushing:
 | `sketch` | *(none — no workspace deps)* |
 | `operations` | `math`, `topology`, `algo`, `blend`, `heal`, `check`, `geometry`, `offset`, `sketch` |
 | `io` | `math`, `topology`, `operations` |
-| `mesh` | `math`, `topology`, `operations` |
+| `mesh` | `math`, `topology`, `operations`, `tetra` |
 | `render` | `math`, `topology`, `operations` (L4 leaf — the script also rejects any crate that depends on `render`) |
 | `wasm` | all crates (`blend` only transitively, via `operations`) |
 | `wasm-io` | `math`, `topology`, `operations`, `io` |
@@ -107,6 +109,7 @@ The script checks `[dependencies]` in each `Cargo.toml`. A violation fails the R
 - `math/src/**` → only `std`, external crates
 - `geometry/src/**` → `remus_math::*`
 - `topology/src/**` → `remus_math::*`
+- `tetra/src/**` → `remus_math::*`
 - `algo/src/**` → `remus_math::*`, `remus_topology::*`
 - `blend/src/**` → `remus_math::*`, `remus_topology::*`, `remus_geometry::*`
 - `heal/src/**` → `remus_math::*`, `remus_topology::*`, `remus_geometry::*`
@@ -115,7 +118,7 @@ The script checks `[dependencies]` in each `Cargo.toml`. A violation fails the R
 - `sketch/src/**` → only `std`, external crates
 - `operations/src/**` → `remus_math::*`, `remus_topology::*`, `remus_geometry::*`, `remus_algo::*`, `remus_blend::*`, `remus_heal::*`, `remus_check::*`, `remus_offset::*`, `remus_sketch::*`
 - `io/src/**` → `remus_math::*`, `remus_topology::*`, `remus_operations::*`
-- `mesh/src/**` → `remus_math::*`, `remus_topology::*`, `remus_operations::*`
+- `mesh/src/**` → `remus_math::*`, `remus_topology::*`, `remus_operations::*`, `remus_tetra::*`
 - `render/src/**` → `remus_math::*`, `remus_topology::*`, `remus_operations::*`
 - `wasm/src/**` → all `remus_*`
 - `wasm-io/src/**` → `remus_math::*`, `remus_topology::*`, `remus_operations::*`, `remus_io::*`
