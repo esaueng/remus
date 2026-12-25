@@ -39,6 +39,7 @@
 //! ```
 
 mod carve;
+mod climb;
 mod error;
 mod flip;
 mod geom;
@@ -152,25 +153,30 @@ pub fn tetrahedralize(
     let mut last = TetraError::EmptySurface;
     for attempt in 0..4 {
         report.attempts = attempt + 1;
-        let mesh = match bounded_mesh(surface, options, attempt as u64, &mut report) {
-            Ok(m) => m,
-            Err(e) => {
-                let retry = matches!(
-                    e,
-                    TetraError::EdgeNotRecovered { .. }
-                        | TetraError::TriangleNotRecovered { .. }
-                        | TetraError::HelperPointStuck { .. }
-                );
-                last = e;
-                if retry {
-                    continue;
-                }
-                break;
+        match bounded_mesh(surface, options, attempt as u64, &mut report) {
+            Ok(mut mesh) => {
+                fill(&mut mesh, surface, &facts, options)?;
+                return finish(surface, &facts, &mesh, report);
             }
-        };
-        let mut mesh = mesh;
-        fill(&mut mesh, surface, &facts, options)?;
-        return finish(surface, &facts, &mesh, report);
+            Err(e) => {
+                // Another insertion order leads to other flips and points. A
+                // contact found after points were cut into the surface may be
+                // one of rounded points only, so it gets another try too.
+                let retry = match e {
+                    TetraError::EdgeNotRecovered { .. }
+                    | TetraError::TriangleNotRecovered { .. }
+                    | TetraError::HelperPointStuck { .. } => true,
+                    TetraError::SelfIntersection { .. } | TetraError::VertexOnTriangle { .. } => {
+                        report.recovery_points > 0
+                    }
+                    _ => false,
+                };
+                last = e;
+                if !retry {
+                    break;
+                }
+            }
+        }
     }
     Err(last)
 }
@@ -200,11 +206,12 @@ fn bounded_mesh(
         seed,
         options.max_recovery_points,
     );
-    recovery.run()?;
+    let done = recovery.run();
     let (parts, helpers, stats) = (recovery.parts, recovery.helpers, recovery.stats);
     report.missing_edges = stats.missing_edges;
     report.missing_triangles = stats.missing_triangles;
-    report.recovery_points = stats.helpers;
+    report.recovery_points = stats.helpers + stats.inside;
+    done?;
     carve::carve(&mut m, &parts, outer)?;
     let given = surface.positions.len() as u32;
     if !helpers.is_empty() {
