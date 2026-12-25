@@ -514,6 +514,27 @@ fn edge_samples(topo: &Topology, edge: EdgeId, count: usize) -> Option<Vec<Point
 /// A stretch of one parameter: where it begins and where it ends.
 type Stretch = (f64, f64);
 
+/// Inner ends of the two endpoint knot spans, in fractions of the trimmed
+/// edge. Clip each search to one sampling step, even for a single-span curve.
+/// Fractions increase along the edge even when its trim runs backwards.
+fn spline_end_spans(topo: &Topology, id: EdgeId, step: f64) -> Option<[f64; 2]> {
+    let edge = topo.edge(id).ok()?;
+    let remus_topology::edge::EdgeCurve::NurbsCurve(curve) = edge.curve() else {
+        return None;
+    };
+    let (start, end) = edge.strict_domain().ok()?;
+    let mut first = step;
+    let mut last = 1.0 - step;
+    for &knot in curve.knots() {
+        let fraction = (knot - start) / (end - start);
+        if fraction > 0.0 && fraction < 1.0 {
+            first = first.min(fraction);
+            last = last.max(fraction);
+        }
+    }
+    Some([first, last])
+}
+
 /// The stretches of `u` and of `v` an analytic face's boundary runs through on
 /// its carrier: one for each edge, as far as [`TRIM_SAMPLES_PER_EDGE`] steps
 /// along it reach, and where it turns back within a step, as far as it goes.
@@ -544,6 +565,7 @@ fn trim_stretches(
             };
             let at = |frac: f64| <[f64; 2]>::from(project(point_at(frac)));
             let seen: [_; STEPS + 1] = std::array::from_fn(|i| at(along(i)));
+            let spans = spline_end_spans(topo, oe.edge(), step);
             // Share each endpoint probe between both parameters.
             let peeks: [[OnceCell<[f64; 2]>; 2]; 2] = Default::default();
             for (axis, closes) in [true, v_closes].into_iter().enumerate() {
@@ -574,6 +596,25 @@ fn trim_stretches(
                             run = (here, here);
                         }
                         run = (run.0.min(here), run.1.max(here));
+                    }
+                    // A short knot span can turn before any fixed probe or
+                    // even leave the three regular samples collinear. Search
+                    // it directly in both directions, including the knot.
+                    if let Some(ends) = spans
+                        && (i == 0 || i == STEPS)
+                    {
+                        let end = ends[usize::from(i != 0)];
+                        let at_end = along(i);
+                        let offset = |frac| ahead(seen[i], at(frac));
+                        let knot = here + offset(end);
+                        run = (run.0.min(knot), run.1.max(knot));
+                        for sign in [-1.0, 1.0] {
+                            let peak = furthest(at_end.min(end), at_end.max(end), &|frac| {
+                                sign * offset(frac)
+                            });
+                            let value = here + offset(peak);
+                            run = (run.0.min(value), run.1.max(value));
+                        }
                     }
                     // The parabola through three samples, and where it turns,
                     // in steps from the middle one, which is the next to an
