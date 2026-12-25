@@ -75,6 +75,7 @@ L2: remus-offset      → Solid offset engine (global face-face intersection)
 L2: remus-sketch      → 2D parametric constraint solver (GCS)
 L1: remus-topology    → B-Rep data structures (arena-based)
 L1: remus-geometry    → Curve sampling, extrema, geometry conversion
+L1: remus-tetra       → Tetrahedral filling of closed triangle surfaces
 L0: remus-math        → Vectors, matrices, NURBS, predicates
 ```
 
@@ -87,6 +88,7 @@ Enforced by `scripts/check-boundaries.sh` — run before pushing:
 | `math` | *(none — no workspace deps)* |
 | `geometry` | `math` |
 | `topology` | `math` |
+| `tetra` | `math` |
 | `algo` | `math`, `topology` |
 | `blend` | `math`, `topology`, `geometry` |
 | `heal` | `math`, `topology`, `geometry` |
@@ -105,6 +107,7 @@ The script checks `[dependencies]` in each `Cargo.toml`. A violation fails the R
 - `math/src/**` → only `std`, external crates
 - `geometry/src/**` → `remus_math::*`
 - `topology/src/**` → `remus_math::*`
+- `tetra/src/**` → `remus_math::*`
 - `algo/src/**` → `remus_math::*`, `remus_topology::*`
 - `blend/src/**` → `remus_math::*`, `remus_topology::*`, `remus_geometry::*`
 - `heal/src/**` → `remus_math::*`, `remus_topology::*`, `remus_geometry::*`

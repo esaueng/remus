@@ -7,6 +7,7 @@ set -euo pipefail
 #   L0   (math)       — no workspace deps
 #   L1   (geometry)   — depends on math only
 #   L1   (topology)   — depends on math only
+#   L1   (tetra)      — depends on math only
 #   L2   (algo)       — depends on math, topology, geometry
 #   L2   (blend)      — depends on math, topology, geometry
 #   L2   (heal)       — depends on math, topology, geometry
@@ -41,7 +42,7 @@ check_deps() {
   # Every workspace crate name must be listed here, or a dependency on it is
   # never checked. The remus-ops-* through remus-features names are the planned
   # RFC 0007 split of remus-operations; none exists yet.
-  for dep in remus remus-kernel remus-math remus-topology remus-algo remus-blend remus-heal remus-check remus-geometry remus-offset remus-sketch remus-operations remus-io remus-render \
+  for dep in remus remus-kernel remus-math remus-topology remus-algo remus-blend remus-heal remus-check remus-geometry remus-offset remus-sketch remus-tetra remus-operations remus-io remus-render \
     remus-ops-core remus-transform remus-tessellate remus-measure remus-construct remus-boolean remus-features; do
     if echo "$deps_section" | grep -Eq "^${dep}([[:space:]]*=|\.workspace[[:space:]]*=)"; then
       local is_allowed=false
@@ -69,6 +70,7 @@ fi
 check_deps "math"
 check_deps "topology"   "remus-math"
 check_deps "geometry"   "remus-math"
+check_deps "tetra"      "remus-math"
 check_deps "algo"       "remus-math" "remus-topology" "remus-geometry"
 check_deps "blend"      "remus-math" "remus-topology" "remus-geometry"
 check_deps "heal"       "remus-math" "remus-topology" "remus-geometry"
