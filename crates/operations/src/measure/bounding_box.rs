@@ -373,7 +373,7 @@ const TRIM_SAMPLES_PER_EDGE: usize = 16;
 const TRIM_TURN_TOL: f64 = 1e-9;
 
 /// How far into its first and last step an edge is looked at, as a share of
-/// the step, to see which way it leaves its end.
+/// the step. A second probe closer to the end catches a turn before the first.
 const TRIM_END_PEEK: f64 = 1.0 / 64.0;
 
 /// The least angle that counts as a gap in a face's boundary: closing a smaller
@@ -544,8 +544,8 @@ fn trim_stretches(
             };
             let at = |frac: f64| <[f64; 2]>::from(project(point_at(frac)));
             let seen: [_; STEPS + 1] = std::array::from_fn(|i| at(along(i)));
-            // Just inside each end, read once for both parameters.
-            let peeks: [OnceCell<[f64; 2]>; 2] = Default::default();
+            // Share each endpoint probe between both parameters.
+            let peeks: [[OnceCell<[f64; 2]>; 2]; 2] = Default::default();
             for (axis, closes) in [true, v_closes].into_iter().enumerate() {
                 let ahead = |from: [f64; 2], to: [f64; 2]| {
                     let d = to[axis] - from[axis];
@@ -600,13 +600,22 @@ fn trim_stretches(
                         } else {
                             (-step, -steps[STEPS - 1], &peeks[1])
                         };
-                        let peek = peek.get_or_init(|| at(inward.mul_add(TRIM_END_PEEK, along(i))));
-                        let leaves = ahead(seen[i], *peek);
-                        if leaves.abs() <= TRIM_TURN_TOL * TRIM_END_PEEK || leaves * goes >= 0.0 {
+                        // A shallow peak can lie between the end and the first
+                        // probe even when both samples appear to fall away.
+                        let turn_at_end = [TRIM_END_PEEK, TRIM_END_PEEK.powi(3)]
+                            .into_iter()
+                            .zip(peek)
+                            .any(|(offset, sample)| {
+                                let value =
+                                    sample.get_or_init(|| at(inward.mul_add(offset, along(i))));
+                                let leaves = ahead(seen[i], *value);
+                                leaves.abs() > TRIM_TURN_TOL * offset && leaves * goes < 0.0
+                            });
+                        if !turn_at_end {
                             continue;
                         }
                         let next = along(i) + inward;
-                        (next.min(along(i)), next.max(along(i)), leaves.signum())
+                        (next.min(along(i)), next.max(along(i)), -goes.signum())
                     };
                     let far = furthest(from, to, &|frac| way * ahead(seen[i], at(frac)));
                     let far = here + ahead(seen[i], at(far));

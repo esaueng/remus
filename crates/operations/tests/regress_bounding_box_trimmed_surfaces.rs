@@ -907,70 +907,72 @@ fn wound_the_other_way(topo: &mut Topology, solid: SolidId) -> SolidId {
 fn a_slanted_spline_rim_is_bounded_by_its_highest_point() {
     let (r, rise) = (10.0_f64, 0.3_f64);
     let breaks = [0.0, 0.06, 0.13, 0.4, 0.7, 1.0];
-    let angles = [-0.1, 0.34, 0.5, 2.2, 4.2, TAU - 0.1];
-    for (turn, along) in (0..8).flat_map(|turn| [(turn, true), (turn, false)]) {
-        let place = Mat4::rotation_z(f64::from(turn) * 0.7);
-        // The rim, one rational quadratic arc to a span, either way round.
-        let on = |angle: f64, reach: f64| {
-            let (x, y) = (reach * angle.cos(), reach * angle.sin());
-            place.mul_point(Point3::new(x, y, rise.mul_add(x, 5.0)))
-        };
-        let (mut poles, mut weights) = (vec![on(angles[0], r)], vec![1.0]);
-        for pair in angles.windows(2) {
-            let half = 0.5 * (pair[1] - pair[0]);
-            poles.extend([on(pair[0] + half, r / half.cos()), on(pair[1], r)]);
-            weights.extend([half.cos(), 1.0]);
-        }
-        let mut knots = vec![0.0];
-        knots.extend(breaks.iter().flat_map(|&at| [at, at]));
-        knots.push(1.0);
-        if !along {
-            poles.reverse();
-            weights.reverse();
-            knots.reverse();
-            for knot in &mut knots {
-                *knot = 1.0 - *knot;
+    for start in [-0.1, -0.002, -0.0002] {
+        let angles = [start, 0.34, 0.5, 2.2, 4.2, TAU + start];
+        for (turn, along) in (0..8).flat_map(|turn| [(turn, true), (turn, false)]) {
+            let place = Mat4::rotation_z(f64::from(turn) * 0.7);
+            // The rim, one rational quadratic arc to a span, either way round.
+            let on = |angle: f64, reach: f64| {
+                let (x, y) = (reach * angle.cos(), reach * angle.sin());
+                place.mul_point(Point3::new(x, y, rise.mul_add(x, 5.0)))
+            };
+            let (mut poles, mut weights) = (vec![on(angles[0], r)], vec![1.0]);
+            for pair in angles.windows(2) {
+                let half = 0.5 * (pair[1] - pair[0]);
+                poles.extend([on(pair[0] + half, r / half.cos()), on(pair[1], r)]);
+                weights.extend([half.cos(), 1.0]);
             }
+            let mut knots = vec![0.0];
+            knots.extend(breaks.iter().flat_map(|&at| [at, at]));
+            knots.push(1.0);
+            if !along {
+                poles.reverse();
+                weights.reverse();
+                knots.reverse();
+                for knot in &mut knots {
+                    *knot = 1.0 - *knot;
+                }
+            }
+            let rim = NurbsCurve::new(2, knots, poles.clone(), weights).unwrap();
+            let mut topo = Topology::new();
+            let low = |p: Point3| Point3::new(p.x(), p.y(), 0.0);
+            let top = topo.add_vertex(Vertex::new(poles[0], TOL));
+            let foot = topo.add_vertex(Vertex::new(low(poles[0]), TOL));
+            let (origin, up) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+            let ring = Circle3D::new(origin, up, r).unwrap();
+            let begin = ring.project(low(poles[0]));
+            let mut base = Edge::new(foot, foot, EdgeCurve::Circle(ring));
+            base.set_trim(Some((begin, begin + TAU)));
+            let mut rim = Edge::new(top, top, EdgeCurve::NurbsCurve(rim));
+            rim.set_trim(Some((0.0, 1.0)));
+            let [base, rim, seam] =
+                [base, rim, Edge::new(foot, top, EdgeCurve::Line)].map(|edge| topo.add_edge(edge));
+            let slant = place.mul_point(Point3::new(-rise, 0.0, 1.0)) - origin;
+            let slant = slant.normalize().unwrap();
+            let wall = CylindricalSurface::new(origin, up, r).unwrap();
+            let level = |normal: Vec3, at: Point3| FaceSurface::Plane {
+                normal,
+                d: normal.dot(at - origin),
+            };
+            let faces = [
+                (vec![(base, false)], level(-up, origin)),
+                (vec![(rim, along)], level(slant, poles[0])),
+                (
+                    vec![(base, true), (seam, true), (rim, !along), (seam, false)],
+                    FaceSurface::Cylinder(wall),
+                ),
+            ]
+            .map(|(uses, surface)| {
+                let uses = uses.into_iter().map(|(e, f)| OrientedEdge::new(e, f));
+                let wire = topo.add_wire(Wire::new(uses.collect(), true).unwrap());
+                topo.add_face(Face::new(wire, vec![], surface))
+            });
+            let shell = topo.add_shell(Shell::new(faces.to_vec()).unwrap());
+            let solid = topo.add_solid(Solid::new(shell, vec![]));
+            assert_box(&topo, solid, [-r, -r, 0.0], [r, r, r.mul_add(rise, 5.0)]);
+            let other = wound_the_other_way(&mut topo, solid);
+            assert_box(&topo, other, [-r, -r, 0.0], [r, r, r.mul_add(rise, 5.0)]);
         }
-        let rim = NurbsCurve::new(2, knots, poles.clone(), weights).unwrap();
-        let mut topo = Topology::new();
-        let low = |p: Point3| Point3::new(p.x(), p.y(), 0.0);
-        let top = topo.add_vertex(Vertex::new(poles[0], TOL));
-        let foot = topo.add_vertex(Vertex::new(low(poles[0]), TOL));
-        let (origin, up) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
-        let ring = Circle3D::new(origin, up, r).unwrap();
-        let begin = ring.project(low(poles[0]));
-        let mut base = Edge::new(foot, foot, EdgeCurve::Circle(ring));
-        base.set_trim(Some((begin, begin + TAU)));
-        let mut rim = Edge::new(top, top, EdgeCurve::NurbsCurve(rim));
-        rim.set_trim(Some((0.0, 1.0)));
-        let [base, rim, seam] =
-            [base, rim, Edge::new(foot, top, EdgeCurve::Line)].map(|edge| topo.add_edge(edge));
-        let slant = place.mul_point(Point3::new(-rise, 0.0, 1.0)) - origin;
-        let slant = slant.normalize().unwrap();
-        let wall = CylindricalSurface::new(origin, up, r).unwrap();
-        let level = |normal: Vec3, at: Point3| FaceSurface::Plane {
-            normal,
-            d: normal.dot(at - origin),
-        };
-        let faces = [
-            (vec![(base, false)], level(-up, origin)),
-            (vec![(rim, along)], level(slant, poles[0])),
-            (
-                vec![(base, true), (seam, true), (rim, !along), (seam, false)],
-                FaceSurface::Cylinder(wall),
-            ),
-        ]
-        .map(|(uses, surface)| {
-            let uses = uses.into_iter().map(|(e, f)| OrientedEdge::new(e, f));
-            let wire = topo.add_wire(Wire::new(uses.collect(), true).unwrap());
-            topo.add_face(Face::new(wire, vec![], surface))
-        });
-        let shell = topo.add_shell(Shell::new(faces.to_vec()).unwrap());
-        let solid = topo.add_solid(Solid::new(shell, vec![]));
-        assert_box(&topo, solid, [-r, -r, 0.0], [r, r, r.mul_add(rise, 5.0)]);
-        let other = wound_the_other_way(&mut topo, solid);
-        assert_box(&topo, other, [-r, -r, 0.0], [r, r, r.mul_add(rise, 5.0)]);
     }
 }
 
