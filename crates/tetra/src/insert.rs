@@ -133,6 +133,17 @@ impl Cavity {
         fixed: &dyn Fn(u32, u32) -> bool,
     ) -> Result<(), Reject> {
         let set = self.collect_core(mesh, p, seed)?;
+        self.spread(mesh, p, set, fixed)
+    }
+
+    /// Grow the cavity from its core.
+    fn spread(
+        &mut self,
+        mesh: &mut Mesh,
+        p: Point3,
+        set: u32,
+        fixed: &dyn Fn(u32, u32) -> bool,
+    ) -> Result<(), Reject> {
         let mut i = 0;
         while i < self.tets.len() {
             let t = self.tets[i];
@@ -300,6 +311,32 @@ pub fn insert_point(
 ) -> Result<u32, Reject> {
     let seed = locate(mesh, p, hint, rng)?;
     cavity.grow(mesh, p, seed, fixed)?;
+    let v = mesh.add_vertex(p);
+    if cavity.fill(mesh, v) {
+        Ok(v)
+    } else {
+        mesh.pop_vertex();
+        Err(Reject::Cavity)
+    }
+}
+
+/// Add `p`, which lies on what the tets of `core` share up to rounding, and
+/// replace at least these tets, so that what they share is gone.
+pub fn insert_into(
+    mesh: &mut Mesh,
+    cavity: &mut Cavity,
+    p: Point3,
+    core: &[u32],
+    fixed: &dyn Fn(u32, u32) -> bool,
+) -> Result<u32, Reject> {
+    let set = mesh.new_set();
+    for &t in core {
+        mesh.put(t, set);
+    }
+    cavity.tets.clear();
+    cavity.tets.extend_from_slice(core);
+    cavity.core = core.len();
+    cavity.spread(mesh, p, set, fixed)?;
     let v = mesh.add_vertex(p);
     if cavity.fill(mesh, v) {
         Ok(v)

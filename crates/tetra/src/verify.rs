@@ -168,3 +168,158 @@ fn find(group: &mut [u32], mut i: u32) -> u32 {
     }
     i
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    /// An octahedron about a centre node: eight tets, one inside node.
+    fn octahedron() -> (TriangleSurface, Vec<Point3>, Vec<[u32; 4]>) {
+        let positions: Vec<Point3> = [
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+        ]
+        .map(crate::geom::point)
+        .to_vec();
+        let mut triangles = Vec::new();
+        for i in 0..4 {
+            let j = (i + 1) % 4;
+            triangles.extend([[i, j, 4], [j, i, 5]]);
+        }
+        let mut nodes = positions.clone();
+        nodes.push(Point3::new(0.1, 0.0, 0.0));
+        let tets = triangles.iter().map(|&[a, b, c]| [a, c, b, 6]).collect();
+        let tags = vec![0; triangles.len()];
+        let surface = TriangleSurface {
+            positions,
+            triangles,
+            tags,
+        };
+        (surface, nodes, tets)
+    }
+
+    /// The check that fails after a change to a good mesh.
+    fn broken(
+        change: impl FnOnce(
+            &mut TriangleSurface,
+            &mut SurfaceFacts,
+            &mut Vec<Point3>,
+            &mut Vec<[u32; 4]>,
+        ),
+    ) -> &'static str {
+        let (mut surface, mut nodes, mut tets) = octahedron();
+        let mut facts = surface.examine().unwrap();
+        let volume = verify(&surface, &facts, &nodes, &tets).unwrap();
+        assert!((volume - 4.0 / 3.0).abs() < 1e-14);
+        change(&mut surface, &mut facts, &mut nodes, &mut tets);
+        match verify(&surface, &facts, &nodes, &tets) {
+            Err(TetraError::Verification { check }) => check,
+            other => unreachable!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_inverted_or_flat_tet_fails() {
+        assert_eq!(
+            broken(|_, _, _, tets| tets[3].swap(0, 1)),
+            "positive orientation"
+        );
+        // The inside node on, and then beyond, a boundary triangle.
+        assert_eq!(
+            broken(|_, _, nodes, _| nodes[6] = Point3::new(0.5, 0.25, 0.25)),
+            "positive orientation"
+        );
+        assert_eq!(
+            broken(|_, _, nodes, _| nodes[6] = Point3::new(0.6, 0.3, 0.3)),
+            "positive orientation"
+        );
+    }
+
+    #[test]
+    fn a_changed_boundary_fails() {
+        assert_eq!(
+            broken(|surface, _, _, _| surface.triangles[2].swap(0, 1)),
+            "outer faces are the input triangles"
+        );
+        assert_eq!(
+            broken(|surface, _, _, _| {
+                surface.triangles.pop();
+            }),
+            "outer faces are the input triangles"
+        );
+        assert_eq!(
+            broken(|_, _, _, tets| {
+                tets.pop();
+            }),
+            "outer faces are the input triangles"
+        );
+        // One triangle more than the mesh has, last in order.
+        assert_eq!(
+            broken(|surface, _, _, _| surface.triangles.push([3, 4, 5])),
+            "outer faces are the input triangles"
+        );
+        assert_eq!(
+            broken(|surface, _, _, _| surface.positions[2] = Point3::new(-1.0, 1e-12, 0.0)),
+            "input positions unchanged"
+        );
+    }
+
+    #[test]
+    fn a_doubled_tet_fails() {
+        let check = broken(|_, _, _, tets| tets.push(tets[0]));
+        assert_eq!(check, "inner faces join opposite sides");
+        let check = broken(|_, _, _, tets| tets.extend([tets[0], tets[0]]));
+        assert_eq!(check, "a face joins at most two tets");
+        // A second tet beside the inside of a boundary triangle.
+        let check = broken(|_, _, nodes, tets| {
+            nodes.push(Point3::new(0.0, 0.1, 0.0));
+            let [a, b, c, _] = tets[0];
+            tets.push([a, b, c, 7]);
+        });
+        assert_eq!(check, "inner faces join opposite sides");
+    }
+
+    #[test]
+    fn a_wrong_volume_fails() {
+        assert_eq!(
+            broken(|_, facts, _, _| facts.volume *= 1.0 + 1e-7),
+            "volume of the tets equals the enclosed volume"
+        );
+    }
+
+    #[test]
+    fn wrong_nodes_fail() {
+        assert_eq!(
+            broken(|_, _, nodes, _| nodes.push(Point3::new(0.0, 0.0, 0.0))),
+            "no unused node"
+        );
+        assert_eq!(
+            broken(|_, _, nodes, tets| {
+                nodes.push(nodes[6]);
+                tets[0][3] = 7;
+            }),
+            "no duplicate node"
+        );
+        assert_eq!(
+            broken(|_, _, _, tets| tets[0][3] = 9),
+            "node index in range"
+        );
+        assert_eq!(
+            broken(|_, _, nodes, _| nodes[6] = Point3::new(f64::NAN, 0.0, 0.0)),
+            "finite nodes"
+        );
+    }
+
+    #[test]
+    fn a_wrong_number_of_pieces_fails() {
+        assert_eq!(
+            broken(|_, facts, _, _| facts.bodies = 2),
+            "one connected piece per body"
+        );
+    }
+}

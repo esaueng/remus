@@ -268,15 +268,6 @@ Quick reference — find the right file for any task:
 | Conservative finite-domain bounds with explicit confidence | `bounds/` (mod, curve, surface) |
 | Error types | `error.rs` |
 
-### L1: tetra (`crates/tetra/src/`)
-| Task | File(s) |
-|------|---------|
-| Fill a closed triangle surface with tetrahedra: entry point, options, report, stages | `lib.rs`, `error.rs`, `surface.rs` |
-| Delaunay mesh of the surface points, the editable mesh and its geometry | `insert.rs`, `mesh.rs`, `geom.rs` |
-| Recover surface edges and triangles, remove the outside, move helper points inside | `recover.rs`, `carve.rs`, `suppress.rs` |
-| Inside points, flips, smoothing and quality | `refine.rs`, `flip.rs`, `improve.rs`, `climb.rs`, `quality.rs` |
-| Final verification | `verify.rs` |
-
 ### L1: topology (`crates/topology/src/`)
 | Task | File(s) |
 |------|---------|
@@ -307,6 +298,31 @@ Quick reference — find the right file for any task:
 | One boundary walk for a face whose wires touch its outer wire: a torus band's touching cycles (seam slits, period-winding boundaries) spliced at the first visit of the shared vertex; on a cylinder only a unified boss wall's seam slit (one ruling both ways) and full-turn ring (a monotone chain of coaxial arcs compared over the whole cycle, optionally reached along a ruling), recognised from structure alone, only on a wall whose stored outer wire winds once round the axis (a partial wall has no periodic seam) and only in the exact boss-wall layout (the cycles connected to the outer wire through shared vertices are at most one slit and at most one ring, and all of them join; read from the set of cycles, never their order), joined at a vertex the walk passes once and kept only if the joined walk turns zero times round the axis, turns counted exactly over rational Bézier spans (unproven: no splice); every other touching cycle stays a hole | `touching_cycles.rs`, `touching_cycles/tests.rs` |
 | Exact whole-topology images for session snapshots: every arena slot verbatim (retired tombstones, liveness), pcurve index, attributes, the whole journal with its recorded ticks; borrowed `image_view`, owned `to_image`, structurally validating `from_image` with a fresh cache lineage | `image.rs` |
 | Image round trip, next-handle and journal-continuity parity, structural refusals (tests) | `image/tests.rs` |
+
+### L1: tetra (`crates/tetra/src/`)
+| Task | File(s) |
+|------|---------|
+| Fill a closed triangle surface with tets (`tetrahedralize`): options, report, the order of the stages, further attempts | `lib.rs` |
+| Input checks (closed, manifold, no repeated positions, shells face outwards) and the size wanted at each vertex | `surface.rs` |
+| Refusals, each naming the triangle, edge, vertex or option at fault | `error.rs` |
+| Tet storage with face adjacency, changed only by replacing one set of tets with another that fills the same space | `mesh.rs` |
+| The orientation convention, vector helpers, seeded random numbers | `geom.rs` |
+| Exact segment-triangle and triangle-triangle contact | `exact.rs` |
+| Delaunay insertion by cavities, and insertion of a point in place of given tets | `insert.rs` |
+| 2-3 flip and edge removal by the best triangulation of the ring | `flip.rs` |
+| Boundary recovery: missing edges by flips, then helper points on them | `recover.rs` |
+| Boundary recovery: missing triangles, found in whatever way the mesh divides them | `facet.rs` |
+| Boundary recovery: flips that need a new vertex beside the surface | `turn.rs` |
+| Remove the tets outside the surface | `carve.rs` |
+| Move helper points off the surface into the material, so each input triangle is whole again | `suppress.rs` |
+| Inside points from the surface inwards, sizes graded to the target | `refine.rs` |
+| Element quality (SICN) and its summary | `quality.rs` |
+| Raise the worst quality: flips, smoothing, insertion, removal of points | `improve.rs` |
+| Best place for a vertex among fixed faces | `climb.rs` |
+| Checks of the finished arrays: orientation, boundary, volume, nodes, pieces | `verify.rs` |
+| One surface through the stages, with a look at the mesh after each (tests) | `stage_tests.rs` |
+| Shapes, random hard surfaces, properties and refusals through the public API, with an independent checker (tests) | `tetra/tests/meshes.rs`, `tetra/tests/support/mod.rs`, `tetra/tests/support/check.rs` |
+| Tets, quality and time per input, for surfaces from files too | `tetra/examples/measure.rs` |
 
 ### L2: algo (`crates/algo/src/`)
 | Task | File(s) |

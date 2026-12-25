@@ -10,11 +10,14 @@
 //! The stages, each in its own module with the papers it follows:
 //!
 //! 1. a Delaunay mesh of the surface points (`insert`);
-//! 2. recovery of missing surface edges and triangles by flips, then by
-//!    helper points (`recover`), removal of the outside (`carve`), and moving
-//!    the helper points off the surface into the material (`suppress`);
-//! 3. inside points at the wanted spacing (`refine`, `size`);
-//! 4. flips and smoothing for quality (`improve`);
+//! 2. recovery of missing surface edges (`recover`) and triangles (`facet`)
+//!    by flips, also with new points beside the surface (`turn`), and by
+//!    helper points on the surface as the last resort; removal of the outside
+//!    (`carve`); moving the helper points into the material (`suppress`);
+//! 3. inside points at the wanted spacing, from the surface inwards
+//!    (`refine`);
+//! 4. flips, smoothing and removal of points for quality (`improve`,
+//!    `climb`);
 //! 5. verification of the finished arrays (`verify`).
 //!
 //! ```
@@ -41,6 +44,8 @@
 mod carve;
 mod climb;
 mod error;
+mod exact;
+mod facet;
 mod flip;
 mod geom;
 mod improve;
@@ -49,8 +54,11 @@ mod mesh;
 mod quality;
 mod recover;
 mod refine;
+#[cfg(test)]
+mod stage_tests;
 mod suppress;
 mod surface;
+mod turn;
 mod verify;
 
 use remus_math::vec::Point3;
@@ -225,16 +233,17 @@ fn confirm(e: TetraError, surface: &TriangleSurface) -> TetraError {
         TetraError::SelfIntersection { first, second } => (
             first,
             first != second
-                && recover::triangles_meet(
+                && exact::triangles_meet(
                     surface.corners(first as usize),
                     surface.corners(second as usize),
                 ),
         ),
         TetraError::VertexOnTriangle { vertex, triangle } => (
             triangle,
-            surface.positions.get(vertex as usize).is_some_and(|&p| {
-                recover::point_on_triangle(p, surface.corners(triangle as usize))
-            }),
+            surface
+                .positions
+                .get(vertex as usize)
+                .is_some_and(|&p| exact::point_on_triangle(p, surface.corners(triangle as usize))),
         ),
         e => return e,
     };

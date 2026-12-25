@@ -1,6 +1,8 @@
 //! Closed test surfaces, generated.
 #![allow(dead_code, missing_docs, clippy::unwrap_used)]
 
+pub mod check;
+
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 
