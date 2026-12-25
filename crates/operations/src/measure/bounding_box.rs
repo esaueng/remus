@@ -1,20 +1,25 @@
 // Modified for Remus by Esau Engineering. See NOTICE for attribution.
 //! Bounding box computation for B-rep solids.
 
+use std::cell::OnceCell;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
+use remus_check::classify::BodyShells;
 use remus_math::aabb::Aabb3;
+use remus_math::compact_sort::CompactSort;
 use remus_math::nurbs::knot_ops::{surface_knot_insert_u, surface_knot_insert_v};
 use remus_math::nurbs::projection::{project_point_to_surface, project_point_to_surface_seeded};
 use remus_math::nurbs::surface::NurbsSurface;
 use remus_math::surfaces::{SphericalSurface, ToroidalSurface};
 use remus_math::vec::{Point3, Vec3};
+use remus_topology::edge::EdgeId;
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::shell::ShellId;
 use remus_topology::solid::SolidId;
+use remus_topology::wire::{OrientedEdge, Wire};
 use remus_topology::{BodyClass, BodyId, Topology};
 
-use super::helpers::{collect_solid_vertex_points, compute_angular_range};
+use super::helpers::collect_solid_vertex_points;
 
 /// The box of a solid's vertices alone: the base [`solid_bounding_box`]
 /// grows, so it always lies inside that box. `None` when the solid has no
@@ -54,9 +59,10 @@ pub fn solid_bounding_box(
     let solid_data = topo.solid(solid)?;
     let shell = topo.shell(solid_data.outer_shell())?;
     crate::preflight_face_edge_domains(topo, shell.faces(), "solid bounding-box sampling")?;
+    let body = BodyShells::of_solid(solid);
     for &fid in shell.faces() {
         if let Ok(face) = topo.face(fid) {
-            expand_aabb_for_face(topo, &mut aabb, fid, face.surface());
+            expand_aabb_for_face(topo, &mut aabb, &body, fid, face.surface());
         }
     }
 
@@ -70,13 +76,25 @@ pub fn conservative_solid_bounding_box(
     topo: &Topology,
     solid: SolidId,
 ) -> Result<Aabb3, crate::OperationsError> {
-    conservative_face_set_bounding_box(topo, &remus_topology::explorer::solid_faces(topo, solid)?)
+    conservative_bounding_box(
+        topo,
+        &remus_topology::explorer::solid_faces(topo, solid)?,
+        &BodyShells::of_solid(solid),
+    )
 }
 
 /// Conservative carrier/boundary bounds for a connected face component.
 pub fn conservative_face_set_bounding_box(
     topo: &Topology,
     faces: &[FaceId],
+) -> Result<Aabb3, crate::OperationsError> {
+    conservative_bounding_box(topo, faces, &BodyShells::of_faces(faces))
+}
+
+fn conservative_bounding_box(
+    topo: &Topology,
+    faces: &[FaceId],
+    body: &BodyShells,
 ) -> Result<Aabb3, crate::OperationsError> {
     let mut bounds = face_set_vertex_bounding_box(topo, faces)?;
     for &face_id in faces {
@@ -86,7 +104,7 @@ pub fn conservative_face_set_bounding_box(
                 remus_geometry::bounds::surface::nurbs_surface_bounds(surface, None, None).aabb(),
             );
         } else {
-            expand_aabb_for_face(topo, &mut bounds, face_id, face.surface());
+            expand_aabb_for_face(topo, &mut bounds, body, face_id, face.surface());
         }
         for wire_id in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied())
         {
@@ -148,8 +166,9 @@ pub fn face_set_bounding_box(
 ) -> Result<Aabb3, crate::OperationsError> {
     // Any new input this box reads must also join `face_box_memo`'s key.
     let mut aabb = face_set_vertex_bounding_box(topo, faces)?;
+    let body = BodyShells::of_faces(faces);
     for &fid in faces {
-        expand_aabb_for_face(topo, &mut aabb, fid, topo.face(fid)?.surface());
+        expand_aabb_for_face(topo, &mut aabb, &body, fid, topo.face(fid)?.surface());
     }
     Ok(aabb)
 }
@@ -215,6 +234,7 @@ fn aabb_include(aabb: &mut Aabb3, p: Point3) {
 fn expand_aabb_for_face(
     topo: &Topology,
     aabb: &mut Aabb3,
+    body: &BodyShells,
     face_id: remus_topology::face::FaceId,
     surface: &FaceSurface,
 ) {
@@ -243,7 +263,7 @@ fn expand_aabb_for_face(
                 [s.x_axis(), s.y_axis(), s.z_axis()],
                 0.0,
                 s.radius(),
-                sphere_patch_domain(topo, face_id, s),
+                sphere_patch_domain(topo, body, face_id, s),
             );
             aabb_include(aabb, lo);
             aabb_include(aabb, hi);
@@ -254,7 +274,7 @@ fn expand_aabb_for_face(
                 [t.x_axis(), t.y_axis(), t.z_axis()],
                 t.major_radius(),
                 t.minor_radius(),
-                torus_patch_domain(topo, face_id, t),
+                torus_patch_domain(topo, body, face_id, t),
             );
             aabb_include(aabb, lo);
             aabb_include(aabb, hi);
@@ -342,11 +362,28 @@ fn nurbs_patch_hull(nurbs: &NurbsSurface, domain: PatchDomain) -> Aabb3 {
     remus_geometry::bounds::surface::nurbs_surface_bounds(nurbs, None, None).aabb()
 }
 
-/// Samples taken along each boundary edge when recovering a face's trimmed
-/// parameter region. 16 keeps consecutive parameter samples on a quarter-turn
-/// arc under 6° apart, comfortably below the gap that
-/// [`compute_angular_range`] reads as "the face stops here".
+/// Steps taken along each boundary edge when recovering a face's trimmed
+/// parameter region. Sixteen keep a step round a whole rim well under the half
+/// turn past which the short way round is the wrong one.
 const TRIM_SAMPLES_PER_EDGE: usize = 16;
+
+/// How far a parameter must bend over three samples for its turn between them
+/// to be looked for: below this it runs straight up to rounding, and stopping
+/// at a sample loses less than an eighth of it.
+const TRIM_TURN_TOL: f64 = 1e-9;
+
+/// How far into its first and last step an edge is looked at, as a share of
+/// the step. A second probe closer to the end catches a turn before the first.
+const TRIM_END_PEEK: f64 = 1.0 / 64.0;
+
+/// The least angle that counts as a gap in a face's boundary: closing a smaller
+/// one widens a box by a billionth of the radius at most.
+const ARC_GAP_MIN: f64 = 1e-6;
+
+/// The angle within which a boundary stays at one: a seam's own, to rounding.
+/// A wider arc is one, however thin: on a radius of a kilometre in millimetres
+/// it is a tenth of one across.
+const ONE_ANGLE: f64 = 1e-7;
 
 /// Samples per boundary edge when recovering a NURBS face's region. Lower than
 /// [`TRIM_SAMPLES_PER_EDGE`] because a NURBS surface has no closed-form
@@ -432,7 +469,7 @@ struct PatchDomain {
 }
 
 /// Sample every boundary edge of a face — outer wire and inner wires — at
-/// [`TRIM_SAMPLES_PER_EDGE`] intervals, endpoints included.
+/// `per_edge` intervals, endpoints included.
 fn face_boundary_samples(topo: &Topology, face_id: FaceId, per_edge: usize) -> Vec<Point3> {
     let mut pts = Vec::new();
     let Ok(face) = topo.face(face_id) else {
@@ -443,25 +480,372 @@ fn face_boundary_samples(topo: &Topology, face_id: FaceId, per_edge: usize) -> V
             continue;
         };
         for oe in wire.edges() {
-            let Ok(edge) = topo.edge(oe.edge()) else {
-                continue;
-            };
-            let (Ok(sv), Ok(ev)) = (topo.vertex(edge.start()), topo.vertex(edge.end())) else {
-                continue;
-            };
-            let (p_start, p_end) = (sv.point(), ev.point());
-            let Ok((t0, t1)) = edge.strict_domain() else {
-                continue;
-            };
-            for i in 0..=per_edge {
-                #[allow(clippy::cast_precision_loss)]
-                let frac = (i as f64) / (per_edge as f64);
-                let t = (t1 - t0).mul_add(frac, t0);
-                pts.push(edge.curve().evaluate_with_endpoints(t, p_start, p_end));
-            }
+            pts.extend(
+                edge_samples(topo, oe.edge(), per_edge)
+                    .into_iter()
+                    .flatten(),
+            );
         }
     }
     pts
+}
+
+/// The point a fraction of the way along an edge's parameter; `None` for an
+/// edge that cannot be read.
+fn edge_reader(topo: &Topology, edge: EdgeId) -> Option<impl Fn(f64) -> Point3> {
+    let edge = topo.edge(edge).ok()?;
+    let p_start = topo.vertex(edge.start()).ok()?.point();
+    let p_end = topo.vertex(edge.end()).ok()?.point();
+    let (t0, t1) = edge.strict_domain().ok()?;
+    Some(move |frac: f64| {
+        let t = (t1 - t0).mul_add(frac, t0);
+        edge.curve().evaluate_with_endpoints(t, p_start, p_end)
+    })
+}
+
+/// Points of an edge at `count` even steps of its parameter, both ends
+/// included; `None` for an edge that cannot be read.
+fn edge_samples(topo: &Topology, edge: EdgeId, count: usize) -> Option<Vec<Point3>> {
+    let at = edge_reader(topo, edge)?;
+    #[allow(clippy::cast_precision_loss)]
+    Some((0..=count).map(|i| at(i as f64 / count as f64)).collect())
+}
+
+/// A stretch of one parameter: where it begins and where it ends.
+type Stretch = (f64, f64);
+
+/// Inner ends of the two endpoint knot spans, in fractions of the trimmed
+/// edge. Clip each search to one sampling step, even for a single-span curve.
+/// Fractions increase along the edge even when its trim runs backwards.
+fn spline_end_spans(topo: &Topology, id: EdgeId, step: f64) -> Option<[f64; 2]> {
+    let edge = topo.edge(id).ok()?;
+    let remus_topology::edge::EdgeCurve::NurbsCurve(curve) = edge.curve() else {
+        return None;
+    };
+    let (start, end) = edge.strict_domain().ok()?;
+    let mut first = step;
+    let mut last = 1.0 - step;
+    for &knot in curve.knots() {
+        let fraction = (knot - start) / (end - start);
+        if fraction > 0.0 && fraction < 1.0 {
+            first = first.min(fraction);
+            last = last.max(fraction);
+        }
+    }
+    Some([first, last])
+}
+
+/// The stretches of `u` and of `v` an analytic face's boundary runs through on
+/// its carrier: one for each edge, as far as [`TRIM_SAMPLES_PER_EDGE`] steps
+/// along it reach, and where it turns back within a step, as far as it goes.
+/// An opening longer than wide turns at its ends within one step, and samples
+/// alone stop short of it.
+///
+/// `u` closes after a turn on every carrier; `v_closes` says the same of `v`.
+/// A step along a parameter that closes goes the short way round. A sample
+/// without a value (`NaN`: a longitude at a pole) parts its edge's stretch.
+fn trim_stretches(
+    topo: &Topology,
+    face_id: FaceId,
+    v_closes: bool,
+    project: &dyn Fn(Point3) -> (f64, f64),
+) -> [Vec<Stretch>; 2] {
+    const STEPS: usize = TRIM_SAMPLES_PER_EDGE;
+    let mut stretches = [Vec::new(), Vec::new()];
+    let Ok(face) = topo.face(face_id) else {
+        return stretches;
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let along = |i: usize| i as f64 / STEPS as f64;
+    let step = along(1);
+    for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+        for oe in topo.wire(wire).map_or(&[][..], Wire::edges) {
+            let Some(point_at) = edge_reader(topo, oe.edge()) else {
+                continue;
+            };
+            let at = |frac: f64| <[f64; 2]>::from(project(point_at(frac)));
+            let seen: [_; STEPS + 1] = std::array::from_fn(|i| at(along(i)));
+            let spans = spline_end_spans(topo, oe.edge(), step);
+            // Share each endpoint probe between both parameters.
+            let peeks: [[OnceCell<[f64; 2]>; 2]; 2] = Default::default();
+            for (axis, closes) in [true, v_closes].into_iter().enumerate() {
+                let ahead = |from: [f64; 2], to: [f64; 2]| {
+                    let d = to[axis] - from[axis];
+                    if closes && d.abs() > PI {
+                        d - TAU.copysign(d)
+                    } else {
+                        d
+                    }
+                };
+                let steps: [f64; STEPS] = std::array::from_fn(|i| ahead(seen[i], seen[i + 1]));
+                // Where the edge is at a sample, and how far it has been.
+                let mut here = seen[0][axis];
+                let mut run = (here, here);
+                for i in 0..=STEPS {
+                    if i > 0 {
+                        here = if closes {
+                            here + steps[i - 1]
+                        } else {
+                            seen[i][axis]
+                        };
+                        if here.is_nan() {
+                            if !run.0.is_nan() {
+                                stretches[axis].push(run);
+                            }
+                            here = seen[i][axis];
+                            run = (here, here);
+                        }
+                        run = (run.0.min(here), run.1.max(here));
+                    }
+                    // A short knot span can turn before any fixed probe or
+                    // even leave the three regular samples collinear. Search
+                    // it directly in both directions, including the knot.
+                    if let Some(ends) = spans
+                        && (i == 0 || i == STEPS)
+                    {
+                        let end = ends[usize::from(i != 0)];
+                        let at_end = along(i);
+                        let offset = |frac| ahead(seen[i], at(frac));
+                        let knot = here + offset(end);
+                        run = (run.0.min(knot), run.1.max(knot));
+                        for sign in [-1.0, 1.0] {
+                            let peak = furthest(at_end.min(end), at_end.max(end), &|frac| {
+                                sign * offset(frac)
+                            });
+                            let value = here + offset(peak);
+                            run = (run.0.min(value), run.1.max(value));
+                        }
+                    }
+                    // The parabola through three samples, and where it turns,
+                    // in steps from the middle one, which is the next to an
+                    // edge's own end.
+                    let middle = i.clamp(1, STEPS - 1);
+                    let bend = steps[middle] - steps[middle - 1];
+                    if bend.is_nan() || bend.abs() <= TRIM_TURN_TOL {
+                        continue;
+                    }
+                    let turn = -0.5 * (steps[middle] + steps[middle - 1]) / bend;
+                    let (from, to, way) = if i == middle {
+                        if turn.abs() > 0.75 {
+                            continue;
+                        }
+                        (along(i - 1), along(i + 1), -bend.signum())
+                    } else {
+                        // Beyond an end is no sample to show a turn beside it,
+                        // as where a closed rim begins short of its furthest
+                        // point. The edge then leaves its end the other way
+                        // than its first step goes. The parabola does not tell:
+                        // a spline may run at another pace in each step.
+                        let (inward, goes, peek) = if i == 0 {
+                            (step, steps[0], &peeks[0])
+                        } else {
+                            (-step, -steps[STEPS - 1], &peeks[1])
+                        };
+                        // A shallow peak can lie between the end and the first
+                        // probe even when both samples appear to fall away.
+                        let turn_at_end = [TRIM_END_PEEK, TRIM_END_PEEK.powi(3)]
+                            .into_iter()
+                            .zip(peek)
+                            .any(|(offset, sample)| {
+                                let value =
+                                    sample.get_or_init(|| at(inward.mul_add(offset, along(i))));
+                                let leaves = ahead(seen[i], *value);
+                                leaves.abs() > TRIM_TURN_TOL * offset && leaves * goes < 0.0
+                            });
+                        if !turn_at_end {
+                            continue;
+                        }
+                        let next = along(i) + inward;
+                        (next.min(along(i)), next.max(along(i)), -goes.signum())
+                    };
+                    let far = furthest(from, to, &|frac| way * ahead(seen[i], at(frac)));
+                    let far = here + ahead(seen[i], at(far));
+                    run = (run.0.min(far), run.1.max(far));
+                }
+                if !run.0.is_nan() {
+                    stretches[axis].push(run);
+                }
+            }
+        }
+    }
+    stretches
+}
+
+/// The least and the greatest value of some stretches; `None` without any.
+fn extent(stretches: &[Stretch]) -> Option<Stretch> {
+    (!stretches.is_empty()).then(|| {
+        stretches
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &(a, b)| {
+                (lo.min(a).min(b), hi.max(a).max(b))
+            })
+    })
+}
+
+/// The part of a turn some stretches run through, read as one arc: all but the
+/// widest gap they leave. The full turn when they leave none, and when they
+/// stay at one angle, which bounds nothing.
+///
+/// A gap between two samples of one edge is none: a rim sampled every
+/// sixteenth of a turn goes round however densely other edges are sampled.
+fn arc_covered(stretches: &[Stretch]) -> Stretch {
+    let mut arcs: Vec<_> = stretches
+        .iter()
+        .map(|&(a, b)| {
+            let from = a.rem_euclid(TAU);
+            (from, from + (b - a))
+        })
+        .collect();
+    arcs.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
+    // How far the arcs have reached, begun a turn back.
+    let mut reached = arcs.iter().map(|arc| arc.1).fold(0.0, f64::max) - TAU;
+    let (mut start, mut gap) = (0.0, 0.0);
+    for (from, to) in arcs {
+        if from - reached > gap {
+            (start, gap) = (from, from - reached);
+        }
+        reached = reached.max(to);
+    }
+    if gap > ARC_GAP_MIN && TAU - gap > ONE_ANGLE {
+        (start, start + TAU - gap)
+    } else {
+        (0.0, TAU)
+    }
+}
+
+/// [`arc_covered`] on a carrier closed on itself, a ball or a ring, for a face
+/// whose side of its boundary is not known.
+///
+/// Beside a gap in the boundary of a cylinder or a cone there is no face, or
+/// it would run on for ever. Here the gap may be all face, where the boundary
+/// goes round what is cut out of it, and which way a loop runs tells nothing
+/// where its shell does not say how it winds its loops. A gap no wider than a
+/// few steps of the boundary counts for none, then. `angle` reads the
+/// parameter off a point.
+fn arc_covered_closed(
+    topo: &Topology,
+    face_id: FaceId,
+    stretches: &[Stretch],
+    angle: &dyn Fn(Point3) -> f64,
+) -> Stretch {
+    let arc = arc_covered(stretches);
+    let gap = TAU - (arc.1 - arc.0);
+    if gap <= ARC_GAP_MIN || gap >= TAU / 3.0 {
+        return arc;
+    }
+    let mut angles: Vec<_> = face_boundary_samples(topo, face_id, TRIM_SAMPLES_PER_EDGE)
+        .into_iter()
+        .map(angle)
+        .filter(|angle| !angle.is_nan())
+        .collect();
+    angles.compact_sort_by(f64::total_cmp);
+    angles.dedup_by(|a, b| (*a - *b).abs() < ONE_ANGLE);
+    #[allow(clippy::cast_precision_loss)]
+    if gap * (angles.len() as f64) < 2.5 * TAU {
+        (0.0, TAU)
+    } else {
+        arc
+    }
+}
+
+/// Whether a wire of a face on a ball or a ring goes round the face in its
+/// `(u, v)` chart; `false` where it goes round what is cut out of the rest of
+/// the carrier. The face is on the wire's `left`, or on its right.
+///
+/// `height` is what a step along `u` counts for at `v`: the area it adds is the
+/// carrier's, or its sign at least. `None` where the wire closes only after a
+/// turn, where an edge cannot be read or two samples lie too far apart to tell
+/// which way round is short, as beside a pole, and where the area is too small
+/// to tell its sign.
+fn goes_round_the_face(
+    topo: &Topology,
+    wire: &Wire,
+    left: bool,
+    v_closes: bool,
+    height: fn(f64) -> f64,
+    project: &dyn Fn(Point3) -> (f64, f64),
+) -> Option<bool> {
+    // A sliver may be thinner than its rims bow between two samples.
+    [1, 4, 16].into_iter().find_map(|finer| {
+        let count = TRIM_SAMPLES_PER_EDGE * finer;
+        loop_area(topo, wire, count, v_closes, height, project).map(|area| (area > 0.0) == left)
+    })
+}
+
+/// The area on the left of a wire that closes in the chart without a turn, by
+/// `count` steps of each edge; `None` where half as many give another one.
+fn loop_area(
+    topo: &Topology,
+    wire: &Wire,
+    count: usize,
+    v_closes: bool,
+    height: fn(f64) -> f64,
+    project: &dyn Fn(Point3) -> (f64, f64),
+) -> Option<f64> {
+    // The short way round, where it is plain which one that is.
+    let ahead = |closes: bool, from: f64, to: f64| {
+        if closes {
+            let step = (to - from + PI).rem_euclid(TAU) - PI;
+            (step.abs() <= FRAC_PI_2).then_some(step)
+        } else {
+            Some(to - from)
+        }
+    };
+    let below = |path: &[(f64, f64)], every: usize| -> f64 {
+        path.iter()
+            .step_by(every)
+            .zip(path.iter().skip(every).step_by(every))
+            .map(|(a, b)| (b.0 - a.0) * f64::midpoint(height(a.1), height(b.1)))
+            .sum()
+    };
+    let mut first = None;
+    // Where the wire is as the samples read, and as it runs on without a jump.
+    let (mut read, mut here) = ((0.0, 0.0), (0.0, 0.0));
+    let (mut area, mut coarse) = (0.0, 0.0);
+    for oe in wire.edges() {
+        let mut points = edge_samples(topo, oe.edge(), count)?;
+        if !oe.is_forward() {
+            points.reverse();
+        }
+        let mut path = Vec::with_capacity(points.len());
+        for at in points.into_iter().map(project) {
+            if first.is_none() {
+                (first, here) = (Some(at), at);
+            } else {
+                here.0 += ahead(true, read.0, at.0)?;
+                here.1 += ahead(v_closes, read.1, at.1)?;
+            }
+            read = at;
+            path.push(here);
+        }
+        area -= below(&path, 1);
+        coarse -= below(&path, 2);
+    }
+    let first = first?;
+    let turned = [here.0 - first.0, here.1 - first.1];
+    let closes = turned.iter().all(|turn| turn.abs() < PI);
+    (closes && (area - coarse).abs() < 0.5 * area.abs()).then_some(area)
+}
+
+/// Where `f` is largest between `lo` and `hi`, by golden section. Twenty
+/// steps leave a ten-thousandth of the way, and a value at a smooth maximum
+/// closer by the square of that.
+fn furthest(mut lo: f64, mut hi: f64, f: &dyn Fn(f64) -> f64) -> f64 {
+    const KEEP: f64 = 0.618_033_988_749_894_9;
+    let (mut a, mut b) = (hi - KEEP * (hi - lo), lo + KEEP * (hi - lo));
+    let (mut fa, mut fb) = (f(a), f(b));
+    for _ in 0..20 {
+        if fa < fb {
+            (lo, a, fa) = (a, b, fb);
+            b = lo + KEEP * (hi - lo);
+            fb = f(b);
+        } else {
+            (hi, b, fb) = (b, a, fa);
+            a = hi - KEEP * (hi - lo);
+            fa = f(a);
+        }
+    }
+    0.5 * (lo + hi)
 }
 
 /// Total edges across a face's outer and inner wires.
@@ -494,33 +878,50 @@ fn nurbs_trim_samples_per_edge(edge_count: usize) -> Option<usize> {
 ///
 /// Both torus directions are periodic and free of degeneracies, so a face is
 /// bounded in a direction exactly when its boundary leaves a gap there —
-/// which is what [`compute_angular_range`] tests, returning the full period
+/// which is what [`arc_covered`] tests, returning the full period
 /// when it finds none.
-fn torus_patch_domain(topo: &Topology, face_id: FaceId, t: &ToroidalSurface) -> PatchDomain {
+fn torus_patch_domain(
+    topo: &Topology,
+    body: &BodyShells,
+    face_id: FaceId,
+    t: &ToroidalSurface,
+) -> PatchDomain {
     // Inner wires bound holes, not the occupied patch. Their angular samples
     // can therefore describe the complement of the face and must never be
     // used to shrink a conservative box. Until domain recovery can classify
     // periodic complements, retain the full analytic extent for holed faces.
-    if topo
-        .face(face_id)
-        .is_ok_and(|face| !face.inner_wires().is_empty())
-    {
-        return PatchDomain {
-            u: (0.0, TAU),
-            v: (0.0, TAU),
-        };
+    let whole = PatchDomain {
+        u: (0.0, TAU),
+        v: (0.0, TAU),
+    };
+    let Ok(face) = topo.face(face_id) else {
+        return whole;
+    };
+    if !face.inner_wires().is_empty() {
+        return whole;
     }
-    let pts = face_boundary_samples(topo, face_id, TRIM_SAMPLES_PER_EDGE);
-    let mut us = Vec::with_capacity(pts.len());
-    let mut vs = Vec::with_capacity(pts.len());
-    for p in &pts {
-        let (u, v) = t.project_point(*p);
-        us.push(u);
-        vs.push(v);
+    let project = |p| t.project_point(p);
+    let [us, vs] = trim_stretches(topo, face_id, true, &project);
+    let (u, v) = (arc_covered(&us), arc_covered(&vs));
+    if [u, v].iter().all(|arc| arc.1 - arc.0 >= TAU) {
+        return whole;
     }
-    PatchDomain {
-        u: compute_angular_range(&mut us),
-        v: compute_angular_range(&mut vs),
+    // Beside a gap lies no boundary, so all of it is in the face or none.
+    let round_the_face = topo.wire(face.outer_wire()).ok().and_then(|wire| {
+        // A band closed by its seam lies on both sides of that.
+        if uses_an_edge_twice(wire) {
+            return Some(true);
+        }
+        let left = body.told_left(topo, face_id).ok()??;
+        goes_round_the_face(topo, wire, left, true, |v| v, &project)
+    });
+    match round_the_face {
+        Some(true) => PatchDomain { u, v },
+        Some(false) => whole,
+        None => PatchDomain {
+            u: arc_covered_closed(topo, face_id, &us, &|p| project(p).0),
+            v: arc_covered_closed(topo, face_id, &vs, &|p| project(p).1),
+        },
     }
 }
 
@@ -531,7 +932,12 @@ fn torus_patch_domain(topo: &Topology, face_id: FaceId, t: &ToroidalSurface) -> 
 /// collapses to that circle while the face runs on to the pole. Check
 /// pole ownership before using a bounded longitude range, since a gap in
 /// the rim samples need not be a gap in the face.
-fn sphere_patch_domain(topo: &Topology, face_id: FaceId, s: &SphericalSurface) -> PatchDomain {
+fn sphere_patch_domain(
+    topo: &Topology,
+    body: &BodyShells,
+    face_id: FaceId,
+    s: &SphericalSurface,
+) -> PatchDomain {
     // As for a torus, an inner loop encloses excluded geometry. Falling back
     // to the whole surface is conservative and prevents a hole near one side
     // of the sphere from hiding the occupied face on the opposite side.
@@ -545,63 +951,106 @@ fn sphere_patch_domain(topo: &Topology, face_id: FaceId, s: &SphericalSurface) -
     if !face.inner_wires().is_empty() {
         return whole;
     }
-    let pts = face_boundary_samples(topo, face_id, TRIM_SAMPLES_PER_EDGE);
-    let mut us = Vec::with_capacity(pts.len());
-    let mut vs = Vec::with_capacity(pts.len());
-    for p in &pts {
-        let (u, v) = s.project_point(*p);
-        us.push(u);
-        vs.push(v);
+    let project = |p| {
+        let (u, v) = s.project_point(p);
+        // At a pole the longitude is whatever rounding makes it.
+        let at_pole = FRAC_PI_2 - v.abs() < 1e-7;
+        (if at_pole { f64::NAN } else { u }, v)
+    };
+    let [us, vs] = trim_stretches(topo, face_id, false, &project);
+    let mut u = arc_covered(&us);
+    let mut left = true;
+    if u.1 - u.0 < TAU - 1e-12 {
+        if let Ok(Some(told)) = body.told_left(topo, face_id) {
+            left = told;
+        } else {
+            // Other bodies of the shell that wind the other way are no proof
+            // that this one does, but leave its side open.
+            if !matches!(body.winds_left(topo, face_id), Ok(true)) {
+                return whole;
+            }
+            u = arc_covered_closed(topo, face_id, &us, &|p| project(p).0);
+        }
     }
-    let u = compute_angular_range(&mut us);
     if u.1 - u.0 >= TAU - 1e-12 {
         return whole;
     }
     // A sphere union can leave almost the whole equator as one arc and
     // divide a tiny section among several more. The largest sample gap
     // then lies on the equator. If the circular trim separates the poles,
-    // every meridian crosses it, whatever the sampling density. Either
-    // shell sense gives the same test (reversing it swaps both answers).
+    // every meridian crosses it, whatever the sampling density.
     let pole = s.z_axis() * s.radius();
     if let Ok(wire) = topo.wire(face.outer_wire())
         && remus_topology::validation::validate_wire_closed(wire, topo).is_ok()
-        && let Ok(Some(trim)) = remus_topology::sphere_trim::SphereTrim::build(topo, face, s, true)
     {
-        // A great-circle walk may miss a small rim in every direction.
-        // A single cap has a direct half-space test in that case too.
-        if cap_includes_pole(topo, wire, s)
-            || matches!(
-                (
-                    trim.contains(s.center() + pole),
-                    trim.contains(s.center() - pole)
-                ),
-                (Some(true), Some(false)) | (Some(false), Some(true))
-            )
+        let holds_pole = if let Ok(Some(trim)) =
+            remus_topology::sphere_trim::SphereTrim::build(topo, face, s, left)
         {
+            // A great-circle walk may miss a small rim in every direction.
+            // A single cap has a direct half-space test in that case too.
+            cap_includes_pole(topo, wire, s, left)
+                || match (
+                    trim.contains(s.center() + pole),
+                    trim.contains(s.center() - pole),
+                ) {
+                    // Both, where what is left of a merged ball has something
+                    // out of its side. A small patch of a shell that winds the
+                    // other way, and does not tell, reads the same and gets the
+                    // whole ball.
+                    (Some(true), _) | (_, Some(true)) => true,
+                    // With a pole on the boundary, meridians bound the slice
+                    // between them and the rest of the ball alike. One down
+                    // the gap crosses no boundary: all of it is in the face,
+                    // or none. Every walk from a point passes the one opposite
+                    // to it, which may be undecided, so more than one is asked.
+                    // None is decided where every walk misses a small rim.
+                    (None, None) => {
+                        let gap = f64::midpoint(u.1, u.0 + TAU);
+                        [0.0, 0.4, -0.7]
+                            .into_iter()
+                            .find_map(|v| trim.contains(s.evaluate(gap, v)))
+                            .unwrap_or_else(|| !clear_of_poles(topo, wire, s, left))
+                    }
+                    (Some(false), _) | (_, Some(false)) => false,
+                }
+        } else {
+            // An edge that is no circle on the sphere: a drill's rim across
+            // the equator leaves a gap in the longitudes of its samples too.
+            !clear_of_poles(topo, wire, s, left)
+        };
+        if holds_pole {
             return whole;
         }
     }
-    let v = if vs.is_empty() {
-        (-FRAC_PI_2, FRAC_PI_2)
-    } else {
-        (
-            vs.iter().copied().fold(f64::INFINITY, f64::min),
-            vs.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-        )
-    };
-    PatchDomain { u, v }
+    PatchDomain {
+        u,
+        v: extent(&vs).unwrap_or(whole.v),
+    }
+}
+
+/// Whether a sphere face lies clear of both poles: its boundary comes round to
+/// the longitude it left without a turn about them, and runs so that the face,
+/// on its `left` or its right, is the side without them. `false` also where
+/// that is not told.
+///
+/// The other side is what merging the halves of a ball leaves of it where
+/// something joins its side: all of the ball but the inside of one loop.
+fn clear_of_poles(topo: &Topology, wire: &Wire, s: &SphericalSurface, left: bool) -> bool {
+    goes_round_the_face(topo, wire, left, false, f64::sin, &|p| s.project_point(p)) == Some(true)
+}
+
+/// Whether a wire runs along one of its edges twice, as along a seam.
+fn uses_an_edge_twice(wire: &Wire) -> bool {
+    let mut edges: Vec<_> = wire.edges().iter().map(OrientedEdge::edge).collect();
+    edges.compact_sort_unstable();
+    edges.windows(2).any(|pair| pair[0] == pair[1])
 }
 
 // On a single circular rim the stored walk selects the cap to its
-// left, as in the sphere-cap classifier. The larger cap can contain
-// *both* poles while its boundary covers only a small longitude range.
-// Do not infer the side of a multi-circle patch from this convention:
-// some analytic corner builders use the opposite shell winding.
-fn cap_includes_pole(
-    topo: &Topology,
-    wire: &remus_topology::wire::Wire,
-    sphere: &SphericalSurface,
-) -> bool {
+// left, or to its right in a shell wound that way. The larger cap can
+// contain *both* poles while its boundary covers only a small longitude
+// range.
+fn cap_includes_pole(topo: &Topology, wire: &Wire, sphere: &SphericalSurface, left: bool) -> bool {
     use remus_topology::edge::EdgeCurve;
 
     // Match the cap classifier's plane test. Neighbouring arcs on that
@@ -619,7 +1068,7 @@ fn cap_includes_pole(
         let Ok((a, b)) = edge.strict_domain() else {
             return false;
         };
-        let inward = if (b > a) == oe.is_forward() {
+        let inward = if ((b > a) == oe.is_forward()) == left {
             circle.normal()
         } else {
             -circle.normal()
@@ -1040,36 +1489,22 @@ fn sample_face_wire_midpoints(
 }
 
 /// The angular span and axial range a cylindrical or conical face occupies,
-/// from samples of its boundary: `u` as [`compute_angular_range`] recovers it
-/// (the full period whenever the boundary does not bound it), `v` the sampled
-/// extremes.
+/// from its boundary: `u` as [`arc_covered`] reads it (the full period whenever
+/// the boundary does not bound it), `v` from end to end.
 ///
 /// A face with an inner loop keeps the full period, as for the torus: those
 /// samples bound holes, and could describe the complement of the face.
 fn ruled_patch_domain(
     topo: &Topology,
     face_id: FaceId,
-    project: impl Fn(Point3) -> (f64, f64),
+    project: &dyn Fn(Point3) -> (f64, f64),
 ) -> Option<PatchDomain> {
     let holed = topo
         .face(face_id)
         .is_ok_and(|face| !face.inner_wires().is_empty());
-    let pts = face_boundary_samples(topo, face_id, TRIM_SAMPLES_PER_EDGE);
-    if pts.is_empty() {
-        return None;
-    }
-    let mut us = Vec::with_capacity(pts.len());
-    let mut v = (f64::INFINITY, f64::NEG_INFINITY);
-    for p in &pts {
-        let (pu, pv) = project(*p);
-        us.push(pu);
-        v = (v.0.min(pv), v.1.max(pv));
-    }
-    let u = if holed {
-        (0.0, TAU)
-    } else {
-        compute_angular_range(&mut us)
-    };
+    let [us, vs] = trim_stretches(topo, face_id, false, project);
+    let v = extent(&vs)?;
+    let u = if holed { (0.0, TAU) } else { arc_covered(&us) };
     Some(PatchDomain { u, v })
 }
 
@@ -1084,7 +1519,7 @@ fn expand_cylinder_patch(
     face_id: FaceId,
     cyl: &remus_math::surfaces::CylindricalSurface,
 ) {
-    let Some(domain) = ruled_patch_domain(topo, face_id, |p| cyl.project_point(p)) else {
+    let Some(domain) = ruled_patch_domain(topo, face_id, &|p| cyl.project_point(p)) else {
         return;
     };
     let frame = [cyl.x_axis(), cyl.y_axis(), cyl.axis()];
@@ -1125,7 +1560,12 @@ fn expand_cone_patch(
     if remus_check::util::cone_face_may_hold_apex(topo, face_id).unwrap_or(true) {
         aabb_include(aabb, cone.apex());
     }
-    let Some(mut domain) = ruled_patch_domain(topo, face_id, |p| cone.project_point(p)) else {
+    let Some(mut domain) = ruled_patch_domain(topo, face_id, &|p| {
+        let (u, v) = cone.project_point(p);
+        // At the apex the angle is whatever rounding makes it.
+        let at_apex = v.abs() < 1e-7;
+        (if at_apex { f64::NAN } else { u }, v)
+    }) else {
         return;
     };
     // Below the apex `project_point` answers a point's own longitude, half a
@@ -1135,7 +1575,7 @@ fn expand_cone_patch(
     let mut cone = cone;
     if domain.v.1 <= 0.0 {
         flipped = cone.with_reversed_axis();
-        let Some(upper) = ruled_patch_domain(topo, face_id, |p| flipped.project_point(p)) else {
+        let Some(upper) = ruled_patch_domain(topo, face_id, &|p| flipped.project_point(p)) else {
             return;
         };
         domain = upper;

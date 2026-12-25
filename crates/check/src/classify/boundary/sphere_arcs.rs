@@ -11,7 +11,7 @@
 //! results, the right for some analytic shortcuts (the box-sphere octant),
 //! since no rule fixes a winding. A consistently oriented shell has one side
 //! throughout, so the side is measured exactly on a planar face of the same
-//! shell sharing an edge, where the loop's Newell normal against the plane
+//! shell sharing an edge, where the loop's vector area against the plane
 //! normal gives it. With no planar neighbour any planar face of the same shell
 //! tells it, and in a shell with none (a cluster of balls) its corners do: read
 //! on the wrong side, two faces run on through each other past the end of an
@@ -60,6 +60,7 @@ use remus_topology::Topology;
 use remus_topology::adjacency::AdjacencyIndex;
 use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::face::{Face, FaceId, FaceSurface};
+use remus_topology::loop_area::loop_area;
 use remus_topology::solid::SolidId;
 use remus_topology::sphere_trim::SphereTrim;
 use remus_topology::vertex::Vertex;
@@ -493,7 +494,7 @@ impl Flats {
     /// loops; `None` where they say nothing.
     ///
     /// Read off the first planar face on one of `edges`: its stored loop's
-    /// Newell normal points along its stored plane normal exactly when an outer
+    /// vector area points along its stored plane normal exactly when an outer
     /// loop winds the face on its left (an inner loop the other way). The stored
     /// normal, not the effective one: a reversed plane traverses its loop the
     /// other way too (see the module documentation). With no such face, read off
@@ -765,7 +766,7 @@ fn spline_normal(spline: &NurbsSurface, corner: &Vertex) -> Option<Vec3> {
 }
 
 /// Whether a planar face lies left of one of its loops looking down its
-/// stored `normal`; `None` for a loop with no extent.
+/// stored `normal`; `None` for a loop that encloses nothing but tolerance.
 fn planar_loop_side(
     topo: &Topology,
     wire: WireId,
@@ -773,7 +774,11 @@ fn planar_loop_side(
     normal: Vec3,
 ) -> Result<Option<bool>, CheckError> {
     crate::perf::add_shell_side_steps(topo.wire(wire)?.edges().len());
+    if let Some(area) = loop_area(topo, wire)? {
+        return Ok(area.turns_left_about(normal).map(|left| left == outer));
+    }
     let along = crate::util::polygon_normal(&crate::util::wire_polygon(topo, wire)?).dot(normal);
-    // A degenerate loop's Newell normal is a placeholder.
+    // An edge does not state its part of its curve: read off samples. A
+    // degenerate loop's Newell normal is a placeholder.
     Ok((along.abs() >= 0.5).then_some((along > 0.0) == outer))
 }

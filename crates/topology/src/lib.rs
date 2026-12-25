@@ -27,6 +27,8 @@ pub mod explorer;
 pub mod face;
 pub mod face_loop;
 pub mod journal;
+#[doc(hidden)]
+pub mod loop_area;
 pub mod naming;
 
 pub mod pcurve;
