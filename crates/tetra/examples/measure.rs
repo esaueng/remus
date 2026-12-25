@@ -141,6 +141,7 @@ fn main() {
         files.compact_sort_by(Ord::cmp);
         for f in files {
             let (s, size) = read(&f);
+            let size = size.filter(|&h| h > 0.0);
             run(&f.file_stem().unwrap().to_string_lossy(), &s, size);
         }
         return;

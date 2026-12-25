@@ -41,6 +41,8 @@
 mod carve;
 mod climb;
 mod error;
+mod exact;
+mod facet;
 mod flip;
 mod geom;
 mod improve;
@@ -51,6 +53,7 @@ mod recover;
 mod refine;
 mod suppress;
 mod surface;
+mod turn;
 mod verify;
 
 use remus_math::vec::Point3;
@@ -225,16 +228,17 @@ fn confirm(e: TetraError, surface: &TriangleSurface) -> TetraError {
         TetraError::SelfIntersection { first, second } => (
             first,
             first != second
-                && recover::triangles_meet(
+                && exact::triangles_meet(
                     surface.corners(first as usize),
                     surface.corners(second as usize),
                 ),
         ),
         TetraError::VertexOnTriangle { vertex, triangle } => (
             triangle,
-            surface.positions.get(vertex as usize).is_some_and(|&p| {
-                recover::point_on_triangle(p, surface.corners(triangle as usize))
-            }),
+            surface
+                .positions
+                .get(vertex as usize)
+                .is_some_and(|&p| exact::point_on_triangle(p, surface.corners(triangle as usize))),
         ),
         e => return e,
     };
