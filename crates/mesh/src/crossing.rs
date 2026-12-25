@@ -212,5 +212,9 @@ mod tests {
         .collect();
         let t = [[6, 7, 8], [0, 1, 2], [3, 4, 5]];
         assert_eq!(crossing_pairs(&p, &t, 10), vec![[1, 2]]);
+        let more = [t[0], t[1], t[2], t[2], t[2]];
+        let found = crossing_pairs(&p, &more, 10);
+        assert_eq!(found.len(), 6);
+        assert_eq!(crossing_pairs(&p, &more, 4), found[..4]);
     }
 }

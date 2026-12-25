@@ -978,6 +978,7 @@ fn penalty(q: f64) -> f64 {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    use remus_math::compact_sort::CompactSort;
     use remus_math::det_hash::DetHashMap;
     use remus_math::mat::Mat4;
     use remus_operations::boolean::{BooleanOp, boolean};
@@ -1053,6 +1054,34 @@ mod tests {
         }
     }
 
+    /// Merges whose ends have a third neighbour in common would pinch the
+    /// mesh. Checks that all are refused and returns how many there are.
+    fn count_pinching(work: &Work<'_>) -> usize {
+        let near = |v: u32| {
+            let mut all: Vec<u32> = work
+                .ring(v)
+                .iter()
+                .flat_map(|&t| work.tris[t as usize])
+                .filter(|&x| x != v)
+                .collect();
+            all.compact_sort_unstable();
+            all.dedup();
+            all
+        };
+        let mut count = 0;
+        for (a, b) in work.edges() {
+            let other = near(b);
+            let common = near(a).iter().filter(|v| other.contains(v)).count();
+            for (v, w) in [(a, b), (b, a)] {
+                if common > 2 && work.may_merge(v, w) {
+                    count += 1;
+                    assert_eq!(work.merge_quality(v, w, f64::INFINITY), None);
+                }
+            }
+        }
+        count
+    }
+
     #[test]
     fn every_operation_keeps_a_closed_mesh_on_the_geometry() {
         let mut topo = Topology::new();
@@ -1068,6 +1097,7 @@ mod tests {
             (state >> 33) as usize % n
         };
         let mut counts = [0_usize; 5];
+        let mut pinching = 0;
         for step in 0..3000 {
             let t = pick(work.tris.len());
             if !work.is_live(t) {
@@ -1098,10 +1128,12 @@ mod tests {
             counts[op] += usize::from(done);
             if step % 100 == 0 {
                 verify(&work);
+                pinching += count_pinching(&work);
             }
         }
         verify(&work);
         assert!(counts.iter().all(|&c| c > 10), "{counts:?}");
+        assert!(pinching > 0);
     }
 
     #[test]
