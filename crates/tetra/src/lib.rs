@@ -10,11 +10,14 @@
 //! The stages, each in its own module with the papers it follows:
 //!
 //! 1. a Delaunay mesh of the surface points (`insert`);
-//! 2. recovery of missing surface edges and triangles by flips, then by
-//!    helper points (`recover`), removal of the outside (`carve`), and moving
-//!    the helper points off the surface into the material (`suppress`);
-//! 3. inside points at the wanted spacing (`refine`, `size`);
-//! 4. flips and smoothing for quality (`improve`);
+//! 2. recovery of missing surface edges (`recover`) and triangles (`facet`)
+//!    by flips, also with new points beside the surface (`turn`), and by
+//!    helper points on the surface as the last resort; removal of the outside
+//!    (`carve`); moving the helper points into the material (`suppress`);
+//! 3. inside points at the wanted spacing, from the surface inwards
+//!    (`refine`);
+//! 4. flips, smoothing and removal of points for quality (`improve`,
+//!    `climb`);
 //! 5. verification of the finished arrays (`verify`).
 //!
 //! ```
@@ -51,6 +54,8 @@ mod mesh;
 mod quality;
 mod recover;
 mod refine;
+#[cfg(test)]
+mod stage_tests;
 mod suppress;
 mod surface;
 mod turn;

@@ -52,6 +52,8 @@ impl Recovery<'_> {
     /// mesh divides a triangle does not matter, so nothing asks for certain
     /// diagonals.
     pub fn recover_facets(&mut self) -> Result<(), TetraError> {
+        let helpers = self.helpers.clone();
+        self.clear_skips(&helpers)?;
         // Input triangles with helper points on their sides.
         let mut next: DetHashMap<(u32, u32), u32> = DetHashMap::default();
         for (&(p, q), &orig) in &self.sides {
@@ -101,8 +103,14 @@ impl Recovery<'_> {
             }
         }
         for mut facet in missing {
+            let mut round = 0;
             while !self.facet_by_flips(&facet, true)? && !self.facet_by_edges(&facet) {
-                if facet.inner.len() == CUTS {
+                round += 1;
+                // Every other round, so that a cut always follows.
+                if round % 2 == 1 && self.clear_skips(&facet.rim)? {
+                    continue;
+                }
+                if round > CUTS {
                     return Err(TetraError::TriangleNotRecovered {
                         triangle: facet.orig,
                     });
@@ -123,9 +131,13 @@ impl Recovery<'_> {
         let mut found = false;
         for (p, q) in facet.inner_edges() {
             // An error is about an edge nobody asked for.
-            while matches!(self.edge_by_flips(p, q, TRIALS), Ok(false))
-                && matches!(self.assisted_flip(p, q), Ok(true))
-            {}
+            for _ in 0..TRIALS {
+                if !matches!(self.edge_by_flips(p, q, TRIALS), Ok(false))
+                    || !matches!(self.assisted_flip(p, q), Ok(true))
+                {
+                    break;
+                }
+            }
             held.push(pair(p, q));
             found = matches!(self.facet_by_flips(facet, true), Ok(true));
             if found {

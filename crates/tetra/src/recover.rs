@@ -32,7 +32,7 @@ use remus_math::vec::Point3;
 use crate::error::TetraError;
 use crate::exact::{Hit, segment_triangle, segments_cross};
 use crate::flip::{Polygon, Worth, flip23, removable, ring_tets};
-use crate::geom::{Rng, axpy, cross, dot, norm2, point, sub, volume6, xyz};
+use crate::geom::{Rng, add, axpy, cross, dot, norm2, point, scale, sub, volume6, xyz};
 use crate::insert::{Cavity, Reject, insert_into, insert_point};
 use crate::mesh::{EDGE, Mesh, NONE, Ring, code_tet, pair, triple};
 use crate::quality::tet_sicn;
@@ -72,6 +72,8 @@ pub struct Recovery<'a> {
     pub sides: DetHashMap<(u32, u32), u32>,
     /// The input edge a helper point lies on.
     pub chain: DetHashMap<u32, (u32, u32)>,
+    /// Input edges with helper points on them.
+    cut: DetHashSet<(u32, u32)>,
     /// Surface edges that are in the mesh and must stay.
     pub locked: DetHashSet<(u32, u32)>,
     /// Points added on the surface, in order.
@@ -87,8 +89,9 @@ pub struct Recovery<'a> {
 /// Neutral flips tried around one missing entity before a helper point.
 pub const TRIALS: usize = 60;
 
-/// Helper points on one input edge or triangle before the attempt ends. Far
-/// more than any sensible surface needs; rounding is in charge by then.
+/// Helper points on one input edge or triangle before the attempt ends, and
+/// flips with new points before they are used. Far more than any sensible
+/// surface needs; rounding is in charge by then.
 pub const CUTS: usize = 200;
 
 impl<'a> Recovery<'a> {
@@ -105,6 +108,7 @@ impl<'a> Recovery<'a> {
             parts: Vec::with_capacity(triangles.len()),
             sides,
             chain: DetHashMap::default(),
+            cut: DetHashSet::default(),
             locked: DetHashSet::default(),
             helpers: Vec::new(),
             stats: RecoveryStats::default(),
@@ -120,6 +124,73 @@ impl<'a> Recovery<'a> {
     pub fn owner(&self, a: u32, b: u32) -> u32 {
         let known = self.sides.get(&(a, b)).or_else(|| self.sides.get(&(b, a)));
         known.copied().unwrap_or(0)
+    }
+
+    /// Mesh edge `(p, q)` runs along an input edge past a helper point on it,
+    /// at a distance set by rounding alone. No triangulation of the triangles
+    /// there can have such an edge.
+    pub fn skips(&self, p: u32, q: u32) -> bool {
+        let whole = match (self.chain.get(&p), self.chain.get(&q)) {
+            (None, None) => return self.cut.contains(&pair(p, q)),
+            (Some(&e), Some(&f)) if e == f => e,
+            (Some(&e), None) if e.0 == q || e.1 == q => e,
+            (None, Some(&e)) if e.0 == p || e.1 == p => e,
+            _ => return false,
+        };
+        whole.0 != whole.1 && !self.sides.contains_key(&(p, q))
+    }
+
+    /// Remove the edges at `helpers` that skip a helper point. Returns whether
+    /// one is gone.
+    pub fn clear_skips(&mut self, helpers: &[u32]) -> Result<bool, TetraError> {
+        let mut any = false;
+        let mut star = Vec::new();
+        let mut ring = Ring::default();
+        for &p in helpers {
+            let Some(whole) = self.chain.get(&p) else {
+                continue;
+            };
+            self.mesh.star(p, &mut star);
+            let mut ends: Vec<(u32, u32)> = vec![*whole];
+            for &t in &star {
+                for q in self.mesh.tet(t) {
+                    if q != p && !ends.contains(&(p, q)) && self.skips(p, q) {
+                        ends.push((p, q));
+                    }
+                }
+            }
+            for (p, q) in ends {
+                let t = self.mesh.edge_tet(p, q);
+                if t == NONE {
+                    continue;
+                }
+                if self.remove_edge(t, p, q, false, &|_, _, _, _| 0) {
+                    any = true;
+                    continue;
+                }
+                // A point beside the edge takes its place.
+                self.mesh.ring(t, p, q, &mut ring);
+                let at = |v: u32| xyz(self.mesh.p(v));
+                let m = scale(add(at(p), at(q)), 0.5);
+                let r = &ring.verts;
+                let sides = (0..r.len()).map(|i| {
+                    let w = add(at(r[i]), at(r[(i + 1) % r.len()]));
+                    sub(scale(w, 0.5), m)
+                });
+                let places: Vec<Point3> = sides
+                    .flat_map(|d| [0.5, 0.2, 0.05].map(|s| point(axpy(m, s, d))))
+                    .collect();
+                for x in places {
+                    if self.insert_across(x, &ring.tets).is_ok() {
+                        any = true;
+                        self.stats.inside += 1;
+                        self.within_limit()?;
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(any)
     }
 
     /// The input edge that side `(a, b)` is part of.
@@ -177,21 +248,24 @@ impl<'a> Recovery<'a> {
         // Then one edge at a time, with points inside where flips are stuck
         // and a cut of the edge itself as the last resort.
         missing.reverse();
-        let mut cuts: DetHashMap<(u32, u32), usize> = DetHashMap::default();
+        // Assisted flips and cuts so far, by input edge.
+        let mut tries: DetHashMap<(u32, u32), (usize, usize)> = DetHashMap::default();
         while let Some((a, b)) = missing.pop() {
+            let whole = self.input_edge(a, b);
             while !self.edge_by_flips(a, b, TRIALS)? {
-                if !self.assisted_flip(a, b)? {
-                    let x = self.cut_edge(a, b)?;
-                    let whole = self.input_edge(a, b);
-                    self.chain.insert(x, whole);
-                    let count = cuts.entry(whole).or_insert(0);
-                    *count += 1;
-                    if *count > CUTS {
+                let (flips, cuts) = tries.entry(whole).or_default();
+                *flips += 1;
+                if *flips > CUTS || !self.assisted_flip(a, b)? {
+                    *cuts += 1;
+                    if *cuts > CUTS {
                         return Err(TetraError::EdgeNotRecovered {
                             triangle: self.owner(a, b),
-                            edge: [whole.0, whole.1],
+                            edge: whole.into(),
                         });
                     }
+                    let x = self.cut_edge(a, b)?;
+                    self.chain.insert(x, whole);
+                    self.cut.insert(pair(whole.0, whole.1));
                     for (p, q) in [(a, b), (b, a)] {
                         if let Some(orig) = self.sides.remove(&(p, q)) {
                             self.sides.insert((p, x), orig);
@@ -243,6 +317,8 @@ impl<'a> Recovery<'a> {
                     Crossing::Edge(u, v) => tets.push(self.mesh.edge_tet(u, v)),
                 }
             }
+            // Every round looks at every crossing again.
+            trials += crossings.len() / 20;
             loop {
                 trials += 1;
                 if trials > limit {
@@ -364,6 +440,9 @@ impl<'a> Recovery<'a> {
             return false;
         }
         let [x, y, z] = self.mesh.face(t, f);
+        if self.skips(d, e) {
+            return false;
+        }
         let before = count(self.mesh, Some(x), y, z);
         let after = count(self.mesh, None, d, e)
             + [x, y, z]
@@ -391,12 +470,17 @@ impl<'a> Recovery<'a> {
         }
         let r = &ring.verts;
         let mesh = &*self.mesh;
-        let before =
-            count(mesh, None, u, v) + r.iter().map(|&x| count(mesh, Some(x), u, v)).sum::<u32>();
+        let mut polygon = std::mem::take(&mut self.polygon);
+        // An edge that skips a helper point has to go, whatever else.
+        let skip = |p, q| 1000 * u32::from(self.skips(p, q));
+        let before = skip(u, v)
+            + count(mesh, None, u, v)
+            + r.iter().map(|&x| count(mesh, Some(x), u, v)).sum::<u32>();
         if before == 0 && !neutral {
+            self.polygon = polygon;
             return false;
         }
-        let worth = self.polygon.solve(
+        let worth = polygon.solve(
             r.len(),
             |i, k, j| {
                 let up = [r[i], r[k], r[j], v];
@@ -410,11 +494,13 @@ impl<'a> Recovery<'a> {
                 })
             },
             |i, j| {
-                count(mesh, None, r[i], r[j])
+                skip(r[i], r[j])
+                    + count(mesh, None, r[i], r[j])
                     + count(mesh, Some(u), r[i], r[j])
                     + count(mesh, Some(v), r[i], r[j])
             },
         );
+        self.polygon = polygon;
         let Some(worth) = worth else { return false };
         if worth.count > before || (worth.count == before && !neutral) {
             return false;

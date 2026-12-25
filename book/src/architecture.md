@@ -16,7 +16,7 @@ invariant, not a convention: preserving it is a constraint on every change.
 ├──────────────────────────────────────────────────────┤
 │  L2: algo  blend  check  heal  offset  sketch        │  Engines
 ├──────────────────────────────────────────────────────┤
-│  L1: remus-topology      remus-geometry          │  B-Rep structures
+│  L1: remus-topology      remus-geometry  tetra   │  B-Rep structures
 ├──────────────────────────────────────────────────────┤
 │  L0: remus-math                                    │  Vectors, NURBS, predicates
 └──────────────────────────────────────────────────────┘
@@ -29,6 +29,7 @@ invariant, not a convention: preserving it is a constraint on every change.
 | `remus-math` | L0 | External crates only |
 | `remus-geometry` | L1 | `remus-math` |
 | `remus-topology` | L1 | `remus-math` |
+| `remus-tetra` | L1 | `remus-math` |
 | `remus-algo` | L2 | `math`, `topology` |
 | `remus-blend` | L2 | `math`, `topology` |
 | `remus-check` | L2 | `math`, `topology`, `geometry` |

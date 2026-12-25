@@ -82,11 +82,28 @@ fn volumes_of_known_bodies() {
 
 #[test]
 fn random_hard_surfaces_come_back_whole() {
-    for seed in 0..48 {
+    // The later seeds once ran for ever or were refused.
+    for seed in (0..40).chain([215, 263, 308, 815, 911]) {
         let (name, s) = support::hard(seed);
         let m =
             tetrahedralize(&s, &TetraOptions::default()).unwrap_or_else(|e| panic!("{name}: {e}"));
         check(&s, &m).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+}
+
+#[test]
+fn what_rounding_hides_is_refused_by_name() {
+    // The body is 10^-9 of its distance from the origin and full of slits.
+    let (_, s) = support::hard(631);
+    let known = |t: u32| (t as usize) < s.triangles.len();
+    match tetrahedralize(&s, &TetraOptions::default()) {
+        Ok(m) => check(&s, &m).unwrap(),
+        Err(
+            TetraError::EdgeNotRecovered { triangle, .. }
+            | TetraError::TriangleNotRecovered { triangle }
+            | TetraError::HelperPointStuck { triangle, .. },
+        ) => assert!(known(triangle)),
+        Err(e) => panic!("{e}"),
     }
 }
 

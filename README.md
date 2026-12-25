@@ -312,6 +312,7 @@ and CI enforces the boundaries with `scripts/check-boundaries.sh`.
 | L0    | `remus-math`       | Points, vectors, matrices, NURBS curves and surfaces, geometric predicates, CDT, convex hull, operation context, diagnostics |
 | L1    | `remus-geometry`   | Curve sampling (uniform, deflection, arc-length, curvature), extrema, analytic-to-NURBS conversion  |
 | L1    | `remus-topology`   | Arena-allocated B-Rep: vertex, edge, coedge, loop, wire, face, shell, solid, with an edge-to-face adjacency index |
+| L1    | `remus-tetra`      | Tetrahedral filling of closed triangle surfaces for finite-element analysis. Not released yet        |
 | L2    | `remus-algo`       | General Fuse boolean engine: pave filler, face classification, solid assembly                       |
 | L2    | `remus-blend`      | Walking-based fillet and chamfer with constant, variable, and custom radius laws                    |
 | L2    | `remus-heal`       | Shape healing: analysis, fixing, upgrading, sewing, tolerance management, configurable pipeline     |

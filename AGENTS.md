@@ -296,6 +296,30 @@ Quick reference — find the right file for any task:
 | Exact whole-topology images for session snapshots: every arena slot verbatim (retired tombstones, liveness), pcurve index, attributes, the whole journal with its recorded ticks; borrowed `image_view`, owned `to_image`, structurally validating `from_image` with a fresh cache lineage | `image.rs` |
 | Image round trip, next-handle and journal-continuity parity, structural refusals (tests) | `image/tests.rs` |
 
+### L1: tetra (`crates/tetra/src/`)
+| Task | File(s) |
+|------|---------|
+| Fill a closed triangle surface with tets (`tetrahedralize`): options, report, the order of the stages, further attempts | `lib.rs` |
+| Input checks (closed, manifold, no repeated positions, shells face outwards) and the size wanted at each vertex | `surface.rs` |
+| Refusals, each naming the triangle, edge, vertex or option at fault | `error.rs` |
+| Tet storage with face adjacency, changed only by replacing one set of tets with another that fills the same space | `mesh.rs` |
+| The orientation convention, vector helpers, seeded random numbers | `geom.rs` |
+| Exact segment-triangle and triangle-triangle contact | `exact.rs` |
+| Delaunay insertion by cavities, and insertion of a point in place of given tets | `insert.rs` |
+| 2-3 flip and edge removal by the best triangulation of the ring | `flip.rs` |
+| Boundary recovery: missing edges by flips, then helper points on them | `recover.rs` |
+| Boundary recovery: missing triangles, found in whatever way the mesh divides them | `facet.rs` |
+| Boundary recovery: flips that need a new vertex beside the surface | `turn.rs` |
+| Remove the tets outside the surface | `carve.rs` |
+| Move helper points off the surface into the material, so each input triangle is whole again | `suppress.rs` |
+| Inside points from the surface inwards, sizes graded to the target | `refine.rs` |
+| Element quality (SICN) and its summary | `quality.rs` |
+| Raise the worst quality: flips, smoothing, insertion, removal of points | `improve.rs` |
+| Best place for a vertex among fixed faces | `climb.rs` |
+| Checks of the finished arrays: orientation, boundary, volume, nodes, pieces | `verify.rs` |
+| Shapes, random hard surfaces, properties and refusals through the public API, with an independent checker (tests) | `tetra/tests/meshes.rs`, `tetra/tests/support/mod.rs`, `tetra/tests/support/check.rs` |
+| Tets, quality and time per input, for surfaces from files too | `tetra/examples/measure.rs` |
+
 ### L2: algo (`crates/algo/src/`)
 | Task | File(s) |
 |------|---------|
