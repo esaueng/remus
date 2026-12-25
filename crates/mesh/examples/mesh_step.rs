@@ -10,6 +10,7 @@
 use std::process::ExitCode;
 use std::time::Instant;
 
+use remus_math::compact_sort::CompactSort;
 use remus_mesh::volume::fill_surface;
 use remus_mesh::{MeshOptions, mesh_surface, sicn};
 use remus_topology::Topology;
@@ -53,7 +54,7 @@ fn run(path: &str, size: f64, only_surface: bool, dump: Option<&str>) -> Value {
             remus_mesh::work::shape(a, b, c)
         })
         .collect();
-    shapes.sort_by(f64::total_cmp);
+    shapes.compact_sort_by(f64::total_cmp);
     if let Some(dir) = dump {
         let stem = name.strip_suffix(".step").unwrap_or(name);
         let body = json!({
@@ -99,7 +100,7 @@ fn run(path: &str, size: f64, only_surface: bool, dump: Option<&str>) -> Value {
     let mut q: Vec<f64> = (0..solid.tets.len())
         .map(|t| sicn(solid.corners(t)))
         .collect();
-    q.sort_by(f64::total_cmp);
+    q.compact_sort_by(f64::total_cmp);
     out["tets"] = json!(q.len());
     out["minSICN"] = json!(round(q[0], 3));
     out["p1"] = json!(round(q[q.len() / 100], 3));

@@ -8,7 +8,7 @@ use remus_topology::Topology;
 use remus_topology::solid::SolidId;
 
 use crate::carrier::distance;
-use crate::surface::{SurfaceMesh, mesh_surface};
+use crate::surface::{SurfaceMesh, mesh_surface, root};
 use crate::{MeshError, MeshOptions, VolumeDefect};
 
 /// A checked mesh of four-node tetrahedra.
@@ -186,14 +186,6 @@ impl SolidMesh<'_> {
         }
         Ok(())
     }
-}
-
-fn root(parent: &mut [u32], mut v: u32) -> u32 {
-    while parent[v as usize] != v {
-        parent[v as usize] = parent[parent[v as usize] as usize];
-        v = parent[v as usize];
-    }
-    v
 }
 
 /// Rotate a triangle so that its lowest node comes first.

@@ -89,12 +89,38 @@ pub fn seed_solid(topo: &Topology, solid: SolidId, size: f64) -> Result<Seed<'_>
         }
     }
 
-    let sides = edge_sides(&triangles)?;
+    // Edges of the solid by the pair of faces they separate.
+    let mut edges_of: DetLookupHashMap<[u32; 2], Vec<EdgeId>> = DetLookupHashMap::default();
+    let mut owner: DetLookupHashMap<EdgeId, Vec<u32>> = DetLookupHashMap::default();
+    let mut ends = Vec::new();
+    for (i, &face) in face_ids.iter().enumerate() {
+        for edge in face_edges(topo, face)? {
+            let owners = owner.entry(edge).or_default();
+            for &j in owners.iter() {
+                if j != i as u32 {
+                    let pair = [j, i as u32];
+                    let list = edges_of.entry(pair).or_default();
+                    if !list.contains(&edge) {
+                        list.push(edge);
+                        let edge = topo.edge(edge)?;
+                        for v in [edge.start(), edge.end()] {
+                            ends.push((pair, topo.vertex(v)?.point()));
+                        }
+                    }
+                }
+            }
+            owners.push(i as u32);
+        }
+    }
+
+    edge_sides(&triangles)?;
     if let Some(node) = split_node(positions.len(), &triangles) {
         return Err(MeshError::NonManifold {
             at: positions[node as usize],
         });
     }
+    place_vertices(&ends, &mut positions, &mut triangles, &mut tags)?;
+    let sides = edge_sides(&triangles)?;
 
     // Edges between two faces, as an adjacency over nodes.
     let mut links: DetLookupHashMap<u32, Vec<(u32, [u32; 2])>> = DetLookupHashMap::default();
@@ -129,27 +155,10 @@ pub fn seed_solid(topo: &Topology, solid: SolidId, size: f64) -> Result<Seed<'_>
         }
     }
     for node in 0..positions.len() as u32 {
-        if let Some(l) = links.get(&node) {
-            if l.len() != 2 || l[0].1 != l[1].1 {
-                fixed[node as usize] = true;
-            }
-        }
-    }
-
-    let mut edges_of: DetLookupHashMap<[u32; 2], Vec<EdgeId>> = DetLookupHashMap::default();
-    let mut owner: DetLookupHashMap<EdgeId, Vec<u32>> = DetLookupHashMap::default();
-    for (i, &face) in face_ids.iter().enumerate() {
-        for edge in face_edges(topo, face)? {
-            let owners = owner.entry(edge).or_default();
-            for &j in owners.iter() {
-                if j != i as u32 {
-                    let list = edges_of.entry([j, i as u32]).or_default();
-                    if !list.contains(&edge) {
-                        list.push(edge);
-                    }
-                }
-            }
-            owners.push(i as u32);
+        if let Some(l) = links.get(&node)
+            && (l.len() != 2 || l[0].1 != l[1].1)
+        {
+            fixed[node as usize] = true;
         }
     }
 
@@ -233,6 +242,7 @@ fn edge_sides(triangles: &[[u32; 3]]) -> Result<DetLookupHashMap<(u32, u32), u32
 }
 
 /// The first node whose triangles do not form a single fan.
+#[must_use]
 pub fn split_node(nodes: usize, triangles: &[[u32; 3]]) -> Option<u32> {
     let mut degree = vec![0_u32; nodes];
     let mut next: DetLookupHashMap<(u32, u32), u32> = DetLookupHashMap::default();
@@ -335,6 +345,82 @@ impl NearestNode {
     }
 }
 
+/// Give every vertex between two faces a node.
+///
+/// Remus samples a circle that several edges of the solid share as one curve,
+/// and then the vertices between those edges may have none. The nearest node
+/// of the curve moves there, or the curve gets a new one.
+fn place_vertices(
+    ends: &[([u32; 2], Point3)],
+    positions: &mut Vec<Point3>,
+    triangles: &mut Vec<[u32; 3]>,
+    tags: &mut Vec<u32>,
+) -> Result<(), MeshError> {
+    let nearest = NearestNode::new(positions);
+    let mut held = vec![false; positions.len()];
+    let mut missing = Vec::new();
+    for &(pair, p) in ends {
+        match nearest.find(positions, p) {
+            Some(node) => held[node as usize] = true,
+            None => missing.push((pair, p)),
+        }
+    }
+    let mut done: Vec<Point3> = Vec::new();
+    for (pair, p) in missing {
+        if done.iter().any(|q| distance(*q, p) <= nearest.cell) {
+            continue;
+        }
+        done.push(p);
+        // The closest edge between the two faces, with the triangle on it
+        // that belongs to the first.
+        let sides = edge_sides(triangles)?;
+        let mut best: Option<(f64, f64, [u32; 2], [u32; 2])> = None;
+        for (t, tri) in triangles.iter().enumerate() {
+            if tags[t] != pair[0] {
+                continue;
+            }
+            for k in 0..3 {
+                let (a, b) = (tri[k], tri[(k + 1) % 3]);
+                let Some(&other) = sides.get(&(b, a)) else {
+                    continue;
+                };
+                if tags[other as usize] != pair[1] {
+                    continue;
+                }
+                let (from, to) = (positions[a as usize], positions[b as usize]);
+                let along = to - from;
+                let f = ((p - from).dot(along) / along.dot(along)).clamp(0.0, 1.0);
+                let d = distance(from + along * f, p);
+                if best.is_none_or(|b| d < b.0) {
+                    best = Some((d, f, [a, b], [t as u32, other]));
+                }
+            }
+        }
+        let Some((_, f, [a, b], [t1, t2])) = best else {
+            // No mesh edge between these faces at all; matching the chains to
+            // the edges reports it.
+            continue;
+        };
+        let near = if f < 0.5 { a } else { b };
+        if !held[near as usize] {
+            positions[near as usize] = p;
+            held[near as usize] = true;
+            continue;
+        }
+        let m = positions.len() as u32;
+        positions.push(p);
+        held.push(true);
+        for t in [t1, t2] {
+            let old = triangles[t as usize];
+            let half = |from: u32| old.map(|v| if v == from { m } else { v });
+            triangles[t as usize] = half(a);
+            triangles.push(half(b));
+            tags.push(tags[t as usize]);
+        }
+    }
+    Ok(())
+}
+
 /// Follow the edges between faces from fixed node to fixed node.
 fn trace_chains(
     topo: &Topology,
@@ -404,8 +490,8 @@ fn match_edge(
     let run: f64 = points.windows(2).map(|w| distance(w[0], w[1])).sum();
     let mut best: Option<(f64, EdgeId)> = None;
     for &edge in edges_of.get(&faces).map_or(&[][..], Vec::as_slice) {
-        if !carriers.contains_key(&edge) {
-            carriers.insert(edge, EdgeCarrier::new(topo, edge)?);
+        if let std::collections::hash_map::Entry::Vacant(e) = carriers.entry(edge) {
+            e.insert(EdgeCarrier::new(topo, edge)?);
         }
         let Some(carrier) = carriers.get(&edge) else {
             continue;
@@ -418,7 +504,7 @@ fn match_edge(
             cost = cost.max(carrier.locate(*p).1);
         }
         let middle = points[0] + (points[1] - points[0]) * 0.5;
-        cost = carrier.locate(middle).1 * 0.1 + cost;
+        cost += carrier.locate(middle).1 * 0.1;
         if best.is_none_or(|b| cost < b.0) {
             best = Some((cost, edge));
         }
@@ -468,4 +554,82 @@ fn match_edge(
         nodes,
         s,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use remus_operations::primitives::{make_box, make_cylinder, make_sphere};
+
+    use super::*;
+
+    #[test]
+    fn chains_follow_the_edges_of_the_solid() {
+        let mut topo = Topology::new();
+        let solid = make_cylinder(&mut topo, 5.0, 9.0).unwrap();
+        let seed = seed_solid(&topo, solid, 2.0).unwrap();
+        // The seam is an edge of one face only and not a chain.
+        assert_eq!(seed.chains.len(), 2);
+        for run in &seed.chains {
+            assert_eq!(run.nodes.first(), run.nodes.last());
+            assert!((run.carrier.length() - 10.0 * std::f64::consts::PI).abs() < 1e-2);
+            for (&v, &s) in run.nodes.iter().zip(&run.s) {
+                let p = seed.positions[v as usize];
+                assert!(distance(run.carrier.at(s), p) < 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn vertices_without_a_node_get_one() {
+        // The sphere's equator has 16 vertices and is sampled as one circle.
+        let mut topo = Topology::new();
+        for segments in [16, 90] {
+            let solid = make_sphere(&mut topo, 8.0, segments).unwrap();
+            let seed = seed_solid(&topo, solid, 4.0).unwrap();
+            assert_eq!(seed.chains.len(), segments);
+            assert_eq!(seed.fixed.iter().filter(|f| **f).count(), segments);
+            assert!(edge_sides(&seed.triangles).is_ok());
+            assert_eq!(split_node(seed.positions.len(), &seed.triangles), None);
+        }
+    }
+
+    #[test]
+    fn tiny_edges_are_drawn_together() {
+        let mut topo = Topology::new();
+        let solid = make_box(&mut topo, 8.0, 5.0, 1e-3).unwrap();
+        let mut seed = seed_solid(&topo, solid, 2.0).unwrap();
+        let count = |seed: &Seed<'_>| {
+            let mut seen = DetLookupHashSet::default();
+            seed.triangles
+                .iter()
+                .flatten()
+                .filter(|v| seen.insert(**v))
+                .count()
+        };
+        assert_eq!((seed.chains.len(), count(&seed)), (12, 8));
+        // Three of the four upright edges go; the last would flatten the box.
+        seed.contract(2e-3);
+        assert!(seed.chains.len() < 12);
+        assert_eq!(count(&seed), seed.chains.len() - 4);
+        assert!(edge_sides(&seed.triangles).is_ok());
+        assert_eq!(seed.triangles.len(), seed.tags.len());
+    }
+
+    #[test]
+    fn open_and_pinched_triangulations_are_found() {
+        let tet = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
+        assert!(edge_sides(&tet).is_ok());
+        assert_eq!(split_node(4, &tet), None);
+        assert!(matches!(
+            edge_sides(&tet[..3]),
+            Err(MeshError::OpenBoundary { open_edges: 3 })
+        ));
+        // Two tetrahedra that share node 3 only.
+        let mut two = tet.to_vec();
+        two.extend(tet.map(|t| t.map(|v| if v == 3 { 3 } else { v + 4 })));
+        assert!(edge_sides(&two).is_ok());
+        assert_eq!(split_node(7, &two), Some(3));
+    }
 }

@@ -80,13 +80,14 @@ impl MeshOptions {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
+
+    type Break = fn(&mut MeshOptions);
 
     #[test]
     fn defaults_are_valid_and_each_bad_field_is_named() {
         MeshOptions::new(5.0).validate().unwrap();
-        type Break = fn(&mut MeshOptions);
         let cases: [(&str, Break); 6] = [
             ("max_size", |o| o.max_size = 0.0),
             ("min_size", |o| o.min_size = 6.0),

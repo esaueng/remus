@@ -116,6 +116,8 @@ pub fn triangle_box(p: [Point3; 3]) -> Aabb3 {
 
 #[cfg(test)]
 mod tests {
+    use remus_math::compact_sort::CompactSort;
+
     use super::*;
 
     #[test]
@@ -140,7 +142,7 @@ mod tests {
         for test in boxes.iter().step_by(7) {
             let mut found = Vec::new();
             tree.visit(*test, |i| found.push(i));
-            found.sort_unstable();
+            found.compact_sort_unstable();
             let all: Vec<u32> = (0..400)
                 .filter(|&i| boxes[i as usize].intersects(*test))
                 .collect();

@@ -14,7 +14,7 @@ use crate::crossing::crossing_pairs;
 use crate::remesh::remesh;
 use crate::seed::{seed_solid, split_node};
 use crate::size::SizeField;
-use crate::work::{Kind, Work, settle_point, shape};
+use crate::work::{Kind, Sides, Work, settle_point, shape};
 use crate::{MeshError, MeshOptions, SurfaceDefect};
 
 /// Relative disagreement with the exact volume that the surface with curved
@@ -50,6 +50,8 @@ pub struct SurfaceMesh<'a> {
     pub carriers: Vec<FaceCarrier<'a>>,
     /// Node positions.
     pub positions: Vec<Point3>,
+    /// The faces each node lies on, with its parameters and normal there.
+    pub sides: Vec<Sides>,
     /// Triangles, counter-clockwise seen from outside.
     pub triangles: Vec<[u32; 3]>,
     /// Face index per triangle.
@@ -104,11 +106,7 @@ pub fn mesh_surface<'a>(
 }
 
 /// Compact the edited mesh and check it.
-fn finish<'a>(
-    faces: Vec<FaceId>,
-    work: Work<'a>,
-    exact: f64,
-) -> Result<SurfaceMesh<'a>, MeshError> {
+fn finish(faces: Vec<FaceId>, work: Work<'_>, exact: f64) -> Result<SurfaceMesh<'_>, MeshError> {
     let mut new_id = vec![u32::MAX; work.pos.len()];
     let mut positions = Vec::new();
     let mut sides = Vec::new();
@@ -155,6 +153,7 @@ fn finish<'a>(
         faces,
         carriers: work.faces,
         positions,
+        sides,
         triangles,
         tags,
         curves,
@@ -165,22 +164,6 @@ fn finish<'a>(
             ..SurfaceReport::default()
         },
     };
-    for (node, sides) in sides.iter().enumerate() {
-        let p = mesh.positions[node];
-        for side in sides {
-            let away = mesh.carriers[side.tag as usize]
-                .project(p, Some(side.uv))
-                .map_or(f64::INFINITY, |f| distance(f.point, p));
-            if away > OFF_SURFACE_TOL * mesh.size.at(p) {
-                return Err(MeshError::BadSurface(SurfaceDefect::OffSurface {
-                    node: node as u32,
-                    face: side.tag,
-                    distance: away,
-                }));
-            }
-            mesh.report.off_surface = mesh.report.off_surface.max(away);
-        }
-    }
     mesh.middles = mesh.middle_nodes();
     mesh.check().map_err(MeshError::BadSurface)?;
     Ok(mesh)
@@ -272,15 +255,41 @@ impl SurfaceMesh<'_> {
             return Err(SurfaceDefect::EmptyFace { face: face as u32 });
         }
 
+        self.report.off_surface = 0.0;
+        for (node, (&p, sides)) in self.positions.iter().zip(&self.sides).enumerate() {
+            for side in sides {
+                let away = self.carriers[side.tag as usize]
+                    .project(p, Some(side.uv))
+                    .map_or(f64::INFINITY, |f| distance(f.point, p));
+                if away > OFF_SURFACE_TOL * self.size.at(p) {
+                    return Err(SurfaceDefect::OffSurface {
+                        node: node as u32,
+                        face: side.tag,
+                        distance: away,
+                    });
+                }
+                self.report.off_surface = self.report.off_surface.max(away);
+            }
+        }
+        // Every triangle's corners must list its face, or the loop above
+        // would not have seen them.
         self.report.min_shape = f64::INFINITY;
         for (i, (t, &tag)) in self.triangles.iter().zip(&self.tags).enumerate() {
+            let on = t.map(|v| self.sides[v as usize].iter().find(|s| s.tag == tag));
+            if let Some(k) = on.iter().position(Option::is_none) {
+                return Err(SurfaceDefect::OffSurface {
+                    node: t[k],
+                    face: tag,
+                    distance: f64::INFINITY,
+                });
+            }
             let [a, b, c] = t.map(|v| self.positions[v as usize]);
             let q = shape(a, b, c);
             self.report.min_shape = self.report.min_shape.min(q);
             let normal = (b - a).cross(c - a);
             let middle = a + ((b - a) + (c - a)) * (1.0 / 3.0);
             let exact = self.carriers[tag as usize]
-                .project(middle, None)
+                .project(middle, on[0].map(|s| s.uv))
                 .and_then(|f| f.normal);
             if q <= 0.0 || exact.is_some_and(|n| normal.dot(n) <= 0.0) {
                 return Err(SurfaceDefect::Orientation {
@@ -332,13 +341,6 @@ impl SurfaceMesh<'_> {
 
     fn count_shells(&self) -> usize {
         let mut parent: Vec<u32> = (0..self.positions.len() as u32).collect();
-        fn root(parent: &mut [u32], mut v: u32) -> u32 {
-            while parent[v as usize] != v {
-                parent[v as usize] = parent[parent[v as usize] as usize];
-                v = parent[v as usize];
-            }
-            v
-        }
         for t in &self.triangles {
             for k in 1..3 {
                 let (a, b) = (root(&mut parent, t[0]), root(&mut parent, t[k]));
@@ -349,6 +351,15 @@ impl SurfaceMesh<'_> {
             .filter(|&v| parent[v] as usize == v)
             .count()
     }
+}
+
+/// Representative of `v` in a union-find forest.
+pub(crate) fn root(parent: &mut [u32], mut v: u32) -> u32 {
+    while parent[v as usize] != v {
+        parent[v as usize] = parent[parent[v as usize] as usize];
+        v = parent[v as usize];
+    }
+    v
 }
 
 /// Signed volume between the origin and a six-node triangle: corners `p`,

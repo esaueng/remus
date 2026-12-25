@@ -382,10 +382,10 @@ mod tests {
             let mut sum = Vec3::new(0.0, 0.0, 0.0);
             let origin = Point3::new(0.0, 0.0, 0.0);
             for a in 0..4 {
-                sum = sum + (p[a] - origin) * (l[a] * (2.0 * l[a] - 1.0));
+                sum += (p[a] - origin) * (l[a] * (2.0 * l[a] - 1.0));
             }
             for (i, [a, b]) in TET_EDGES.into_iter().enumerate() {
-                sum = sum + (p[4 + i] - origin) * (4.0 * l[a] * l[b]);
+                sum += (p[4 + i] - origin) * (4.0 * l[a] * l[b]);
             }
             sum
         };

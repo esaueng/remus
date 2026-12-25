@@ -89,7 +89,7 @@ impl<'a> FaceCarrier<'a> {
                     normal: Some(unit),
                 }
             }
-            FaceSurface::Cone(cone) => cone_foot(cone, point)?,
+            FaceSurface::Cone(cone) => cone_foot(cone, point),
             FaceSurface::Nurbs(nurbs) => {
                 let hit = nurbs_foot(nurbs, &self.grid, point, seed)?;
                 Foot {
@@ -129,7 +129,7 @@ impl<'a> FaceCarrier<'a> {
             FaceSurface::Cone(c) => c.half_angle().tan() / v.abs().max(f64::MIN_POSITIVE),
             FaceSurface::Torus(t) => {
                 torus_principal_curvatures(t.major_radius(), t.minor_radius(), v)
-                    .map_or(1.0 / t.minor_radius(), |p| p.k1.abs().max(p.k2.abs()))
+                    .map_or_else(|_| 1.0 / t.minor_radius(), |p| p.k1.abs().max(p.k2.abs()))
             }
             FaceSurface::Nurbs(n) => {
                 surface_curvature(n, u, v).map_or(0.0, |c| c.k1.abs().max(c.k2.abs()))
@@ -143,7 +143,7 @@ impl<'a> FaceCarrier<'a> {
 ///
 /// `ConicalSurface::project_point` keeps the height instead, which is not the
 /// closest point and loses all accuracy on a nearly flat cone.
-fn cone_foot(cone: &ConicalSurface, point: Point3) -> Option<Foot> {
+fn cone_foot(cone: &ConicalSurface, point: Point3) -> Foot {
     let to = point - cone.apex();
     let height = cone.axis().dot(to);
     let x = cone.x_axis().dot(to);
@@ -167,19 +167,22 @@ fn cone_foot(cone: &ConicalSurface, point: Point3) -> Option<Foot> {
         (angle, 0.0)
     };
     let scale = to.length().max(1e-300);
-    Some(Foot {
+    Foot {
         uv: (u, v),
         point: cone.evaluate(u, v),
         normal: (v.abs() > 1e-9 * scale && v.abs() > 1e-9).then(|| cone.normal(u, v)),
-    })
+    }
 }
+
+/// Parameters and the surface point there.
+type GridPoint = ((f64, f64), Point3);
 
 /// Most start points per direction.
 const GRID_MAX: usize = 48;
 
 /// Points of a NURBS surface spread over its knot spans, and the mean length
 /// of its unnormalized normal.
-fn start_grid(nurbs: &NurbsSurface) -> (Vec<((f64, f64), Point3)>, f64) {
+fn start_grid(nurbs: &NurbsSurface) -> (Vec<GridPoint>, f64) {
     let marks = |knots: &[f64], (lo, hi): (f64, f64)| {
         let mut spans: Vec<f64> = knots
             .iter()
@@ -227,7 +230,7 @@ fn start_grid(nurbs: &NurbsSurface) -> (Vec<((f64, f64), Point3)>, f64) {
 /// surface.
 fn nurbs_foot(
     nurbs: &NurbsSurface,
-    grid: &[((f64, f64), Point3)],
+    grid: &[GridPoint],
     point: Point3,
     seed: Option<(f64, f64)>,
 ) -> Option<Descent> {
@@ -238,28 +241,26 @@ fn nurbs_foot(
         // From a neighbour, the point is far closer to the surface than to
         // the neighbour. If not, the search stopped on a border or went to
         // another part of the surface.
-        if hit.distance <= (0.3_f64 * from + 1e-12) {
-            best = Some(hit);
-        } else {
-            best = Some(hit);
-            keep_better(&mut best, search(nurbs, grid, point));
+        let near = hit.distance <= 0.3 * from + 1e-12;
+        best = Some(hit);
+        if near {
+            return best;
         }
-    } else {
-        keep_better(&mut best, search(nurbs, grid, point));
     }
+    keep_better(&mut best, search(nurbs, grid, point));
     best
 }
 
 fn keep_better(best: &mut Option<Descent>, other: Option<Descent>) {
-    if let Some(o) = other {
-        if best.as_ref().is_none_or(|b| o.distance < b.distance) {
-            *best = Some(o);
-        }
+    if let Some(o) = other
+        && best.as_ref().is_none_or(|b| o.distance < b.distance)
+    {
+        *best = Some(o);
     }
 }
 
 /// Search from the closest start points.
-fn search(nurbs: &NurbsSurface, grid: &[((f64, f64), Point3)], point: Point3) -> Option<Descent> {
+fn search(nurbs: &NurbsSurface, grid: &[GridPoint], point: Point3) -> Option<Descent> {
     let mut near = [(f64::INFINITY, 0_usize); 3];
     for (i, (_, p)) in grid.iter().enumerate() {
         let d = (*p - point).length_squared();
@@ -308,16 +309,16 @@ fn descend(nurbs: &NurbsSurface, point: Point3, start: (f64, f64)) -> Descent {
         }
         a = damp * a.max(scale * 1e-12) + a;
         c = damp * c.max(scale * 1e-12) + c;
-        let mut b = b;
         // A coordinate pushed out of the domain stays on its border.
-        if (u <= u0 && gu < 0.0) || (u >= u1 && gu > 0.0) {
+        let hold_u = (u <= u0 && gu < 0.0) || (u >= u1 && gu > 0.0);
+        let hold_v = (v <= v0 && gv < 0.0) || (v >= v1 && gv > 0.0);
+        if hold_u {
             gu = 0.0;
-            b = 0.0;
         }
-        if (v <= v0 && gv < 0.0) || (v >= v1 && gv > 0.0) {
+        if hold_v {
             gv = 0.0;
-            b = 0.0;
         }
+        let b = if hold_u || hold_v { 0.0 } else { b };
         let det = a * c - b * b;
         if det <= 0.0 {
             break;

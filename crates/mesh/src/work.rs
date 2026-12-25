@@ -363,7 +363,7 @@ impl<'a> Work<'a> {
     /// Signed quality of a triangle on face `tag`: its shape, reduced where it
     /// leans away from the exact normals at its corners and negative where it
     /// faces the wrong way.
-    fn quality_at(&self, points: [Point3; 3], sides: [&Sides; 3], tag: u32) -> f64 {
+    fn quality_at(points: [Point3; 3], sides: [&Sides; 3], tag: u32) -> f64 {
         let [a, b, c] = points;
         let (u, v, w) = (b - a, c - a, c - b);
         let sum = u.dot(u) + v.dot(v) + w.dot(w);
@@ -374,10 +374,10 @@ impl<'a> Work<'a> {
         }
         let mut lean = 1.0_f64;
         for side in sides.iter().flat_map(|s| s.iter()) {
-            if side.tag == tag {
-                if let Some(n) = side.normal {
-                    lean = lean.min(cross.dot(n) / area2);
-                }
+            if side.tag == tag
+                && let Some(n) = side.normal
+            {
+                lean = lean.min(cross.dot(n) / area2);
             }
         }
         // Full marks up to 45 degrees off, none at 78.
@@ -388,7 +388,7 @@ impl<'a> Work<'a> {
     /// Signed quality of three nodes as a triangle on face `tag`.
     #[must_use]
     pub fn quality_of(&self, [a, b, c]: [u32; 3], tag: u32) -> f64 {
-        self.quality_at(
+        Self::quality_at(
             [a, b, c].map(|v| self.pos[v as usize]),
             [
                 &self.sides[a as usize],
@@ -540,7 +540,7 @@ impl<'a> Work<'a> {
                     &self.sides[v as usize]
                 }
             };
-            self.quality_at([at(x), at(y), at(z)], [on(x), on(y), on(z)], tag)
+            Self::quality_at([at(x), at(y), at(z)], [on(x), on(y), on(z)], tag)
         };
         let m = u32::MAX;
         let new = q(a, m, c, g1)
@@ -646,10 +646,12 @@ impl<'a> Work<'a> {
                 }
             }
             let longest = LONG.max(reach * 1.02);
-            if let Some(q) = self.merge_quality(v, w, longest) {
-                if q > 0.0 && q >= old.min(floor) && best.is_none_or(|b| q > b.0) {
-                    best = Some((q, v, w));
-                }
+            if let Some(q) = self.merge_quality(v, w, longest)
+                && q > 0.0
+                && q >= old.min(floor)
+                && best.is_none_or(|b| q > b.0)
+            {
+                best = Some((q, v, w));
             }
         }
         let Some((_, v, w)) = best else {
@@ -676,11 +678,12 @@ impl<'a> Work<'a> {
     pub fn improve_by_merge(&mut self, a: u32, b: u32) -> bool {
         for (v, w) in [(a, b), (b, a)] {
             let old = self.ring_quality(v);
-            if let Some(q) = self.merge_quality(v, w, 1.6) {
-                if q > old * 1.05 && q > 0.0 {
-                    self.merge(v, w);
-                    return true;
-                }
+            if let Some(q) = self.merge_quality(v, w, 1.6)
+                && q > old * 1.05
+                && q > 0.0
+            {
+                self.merge(v, w);
+                return true;
             }
         }
         false
@@ -757,7 +760,7 @@ impl<'a> Work<'a> {
                         &self.sides[x as usize]
                     }
                 };
-                penalty(self.quality_at(
+                penalty(Self::quality_at(
                     points,
                     [on(tri[0]), on(tri[1]), on(tri[2])],
                     self.tags[t as usize],
@@ -783,10 +786,10 @@ impl<'a> Work<'a> {
             );
             let ab = b - a;
             let mut normal = ab.cross(at - a);
-            if let Some(n) = side.normal {
-                if normal.dot(n) <= 0.0 {
-                    normal = n;
-                }
+            if let Some(n) = side.normal
+                && normal.dot(n) <= 0.0
+            {
+                normal = n;
             }
             // Tip of the equilateral triangle on the opposite edge.
             let Ok(up) = normal.cross(ab).normalize() else {
@@ -847,7 +850,7 @@ impl<'a> Work<'a> {
                             &self.sides[x as usize]
                         }
                     };
-                    self.quality_at(
+                    Self::quality_at(
                         points,
                         [on(tri[0]), on(tri[1]), on(tri[2])],
                         self.tags[t as usize],
@@ -968,5 +971,195 @@ fn penalty(q: f64) -> f64 {
         1.0 / q
     } else {
         (EDGE - q) * 1e6 + 1.0 / EDGE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use remus_math::det_hash::DetHashMap;
+    use remus_math::mat::Mat4;
+    use remus_operations::boolean::{BooleanOp, boolean};
+    use remus_operations::primitives::{make_box, make_cylinder};
+    use remus_operations::transform::transform_solid;
+    use remus_topology::Topology;
+    use remus_topology::solid::SolidId;
+
+    use super::*;
+    use crate::seed::{seed_solid, split_node};
+
+    fn bored_plate(topo: &mut Topology) -> SolidId {
+        let plate = make_box(topo, 20.0, 16.0, 4.0).unwrap();
+        let tool = make_cylinder(topo, 4.0, 8.0).unwrap();
+        transform_solid(topo, tool, &Mat4::translation(9.0, 8.0, -2.0)).unwrap();
+        boolean(topo, BooleanOp::Cut, plate, tool).unwrap()
+    }
+
+    fn start(topo: &Topology, solid: SolidId, size: f64) -> Work<'_> {
+        let seed = seed_solid(topo, solid, size).unwrap();
+        Work::new(seed, SizeField::new(size, 0.3, Vec::new())).unwrap()
+    }
+
+    /// Everything an operation must keep: a closed manifold of genus one,
+    /// tags that change only across the solid's edges, nodes on their faces
+    /// and curves, and up-to-date bookkeeping.
+    fn verify(work: &Work<'_>) {
+        let live: Vec<usize> = (0..work.tris.len()).filter(|&t| work.is_live(t)).collect();
+        assert_eq!(live.len(), work.live());
+        let tris: Vec<[u32; 3]> = live.iter().map(|&t| work.tris[t]).collect();
+        let mut face_of: DetHashMap<(u32, u32), u32> = DetHashMap::default();
+        for &t in &live {
+            let tri = work.tris[t];
+            for k in 0..3 {
+                assert!(
+                    face_of
+                        .insert((tri[k], tri[(k + 1) % 3]), work.tags[t])
+                        .is_none()
+                );
+                assert!(work.ring(tri[k]).contains(&(t as u32)));
+            }
+            let known = work.quality(t as u32);
+            let fresh = work.quality_of(tri, work.tags[t]);
+            assert!((known - fresh).abs() < 1e-12, "stale quality");
+        }
+        for (&(a, b), &f) in &face_of {
+            let g = face_of[&(b, a)];
+            assert_eq!(f != g, work.chain_of(a, b).is_some());
+        }
+        assert_eq!(split_node(work.pos.len(), &tris), None);
+        let nodes = work.kind.iter().filter(|k| **k != Kind::Dead).count();
+        assert_eq!(
+            nodes as i64 - face_of.len() as i64 / 2 + tris.len() as i64,
+            0
+        );
+        for (v, kind) in work.kind.iter().enumerate() {
+            assert_eq!(*kind == Kind::Dead, work.ring(v as u32).is_empty());
+            for side in &work.sides[v] {
+                if *kind != Kind::Dead {
+                    let foot = work.faces[side.tag as usize].project(work.pos[v], None);
+                    assert!(distance(foot.unwrap().point, work.pos[v]) < 1e-9);
+                }
+            }
+        }
+        for (c, run) in work.chains.iter().enumerate() {
+            for (i, (&v, &s)) in run.nodes.iter().zip(&run.s).enumerate() {
+                assert!(i == 0 || run.s[i - 1] < s);
+                assert!(distance(run.carrier.at(s), work.pos[v as usize]) < 1e-9);
+                if let Kind::Curve { chain, s: own } = work.kind[v as usize] {
+                    assert_eq!((chain, own), (c as u32, s));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_operation_keeps_a_closed_mesh_on_the_geometry() {
+        let mut topo = Topology::new();
+        let solid = bored_plate(&mut topo);
+        let mut work = start(&topo, solid, 4.0);
+        verify(&work);
+        // A fixed pseudo-random walk over all operations.
+        let mut state = 7_u64;
+        let mut pick = |n: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as usize % n
+        };
+        let mut counts = [0_usize; 5];
+        for step in 0..3000 {
+            let t = pick(work.tris.len());
+            if !work.is_live(t) {
+                continue;
+            }
+            let k = pick(3);
+            let (a, b) = (work.tris[t][k], work.tris[t][(k + 1) % 3]);
+            // Grow first, shrink later.
+            let op = if step < 1500 { pick(4) } else { 1 + pick(4) };
+            let done = match op {
+                0 => work.split(a, b).is_some(),
+                1 => work.flip(a, b),
+                2 => {
+                    let v = a as usize;
+                    work.kind[v] == Kind::Face && work.smooth_face(a) > 0.0
+                }
+                3 => {
+                    let c = pick(work.chains.len());
+                    let n = work.chains[c].nodes.len();
+                    n > 2 && {
+                        let i = 1 + pick(n - 2);
+                        let goal = 0.5 * (work.chains[c].s[i - 1] + work.chains[c].s[i + 1]);
+                        work.slide(c as u32, i, goal) > 0.0
+                    }
+                }
+                _ => work.collapse(a, b, 0.1),
+            };
+            counts[op] += usize::from(done);
+            if step % 100 == 0 {
+                verify(&work);
+            }
+        }
+        verify(&work);
+        assert!(counts.iter().all(|&c| c > 10), "{counts:?}");
+    }
+
+    #[test]
+    fn a_flip_across_an_edge_of_the_solid_is_refused() {
+        let mut topo = Topology::new();
+        let solid = bored_plate(&mut topo);
+        let mut work = start(&topo, solid, 4.0);
+        let edges: Vec<_> = work
+            .edges()
+            .into_iter()
+            .filter(|&(a, b)| work.chain_of(a, b).is_some())
+            .collect();
+        assert!(edges.len() > 12);
+        for (a, b) in edges {
+            assert!(!work.flip(a, b));
+        }
+    }
+
+    #[test]
+    fn corners_never_move_or_merge() {
+        let mut topo = Topology::new();
+        let solid = make_box(&mut topo, 5.0, 4.0, 3.0).unwrap();
+        let mut work = start(&topo, solid, 10.0);
+        for (a, b) in work.edges() {
+            assert!(!work.collapse(a, b, 0.0));
+        }
+        assert_eq!(work.kind.iter().filter(|k| **k == Kind::Fixed).count(), 8);
+        assert_eq!(work.live(), 12);
+    }
+
+    #[test]
+    fn turned_triangles_have_negative_quality() {
+        let mut topo = Topology::new();
+        let solid = make_box(&mut topo, 5.0, 4.0, 3.0).unwrap();
+        let work = start(&topo, solid, 10.0);
+        for (tri, &tag) in work.tris.iter().zip(&work.tags) {
+            assert!(work.quality_of(*tri, tag) > 0.5);
+            assert!(work.quality_of([tri[1], tri[0], tri[2]], tag) < 0.0);
+        }
+    }
+
+    #[test]
+    fn settling_finds_the_point_on_all_faces() {
+        let mut topo = Topology::new();
+        let solid = bored_plate(&mut topo);
+        let work = start(&topo, solid, 4.0);
+        let v = work
+            .kind
+            .iter()
+            .position(|k| matches!(k, Kind::Curve { .. }))
+            .unwrap();
+        let tags: Vec<_> = work.sides[v].iter().map(|s| (s.tag, s.uv)).collect();
+        let off = work.pos[v] + Vec3::new(1e-4, -2e-4, 1.5e-4);
+        let back = settle_point(&work.faces, &tags, off, 1e-2);
+        for (tag, uv) in tags {
+            let foot = work.faces[tag as usize].project(back, Some(uv)).unwrap();
+            assert!(distance(foot.point, back) < 1e-12);
+        }
+        assert!(distance(back, work.pos[v]) < 3e-4);
     }
 }

@@ -99,6 +99,7 @@ fn least_steps(closed: bool, carrier: &EdgeCarrier) -> usize {
 }
 
 /// Planned arc lengths of the nodes on one chain.
+#[allow(clippy::while_float)] // Both sides grow to a known end.
 fn plan(work: &Work<'_>, c: usize, twin: bool) -> Vec<f64> {
     let chain = &work.chains[c];
     let carrier = &chain.carrier;

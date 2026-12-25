@@ -21,6 +21,7 @@ pub const FINEST: f64 = 0.1;
 
 /// Demands from the curvature of the solid's edges.
 #[must_use]
+#[allow(clippy::while_float)] // Both sides grow to a known end.
 pub fn edge_demands(carrier: &EdgeCarrier, options: &MeshOptions) -> Vec<SizeDemand> {
     let samples = carrier.curvatures();
     let length = carrier.length();
@@ -31,27 +32,33 @@ pub fn edge_demands(carrier: &EdgeCarrier, options: &MeshOptions) -> Vec<SizeDem
     // Average the turning over a window, so that the small kinks of a fitted
     // curve do not read as tight bends.
     let half = 0.5 * options.min_size.max(length / 64.0);
-    let turn = |i: usize| {
+    // Turning at a sample, and the length it stands for.
+    let cell = |i: usize| {
         let before = if i > 0 { samples[i - 1].0 } else { 0.0 };
         let after = samples.get(i + 1).map_or(length, |s| s.0);
-        samples[i].2 * 0.5 * (after - before)
+        let part = 0.5 * (after - before);
+        (samples[i].2 * part, part)
     };
-    let (mut lo, mut hi, mut sum) = (0_usize, 0_usize, 0.0_f64);
+    let (mut lo, mut hi) = (0_usize, 0_usize);
+    let (mut turned, mut covered) = (0.0_f64, 0.0_f64);
     let mut last = f64::NEG_INFINITY;
     for (i, &(s, at, _)) in samples.iter().enumerate() {
         while hi < samples.len() && samples[hi].0 <= s + half {
-            sum += turn(hi);
+            let (turn, part) = cell(hi);
+            turned += turn;
+            covered += part;
             hi += 1;
         }
         while samples[lo].0 < s - half {
-            sum -= turn(lo);
+            let (turn, part) = cell(lo);
+            turned -= turn;
+            covered -= part;
             lo += 1;
         }
-        let window = (s + half).min(length) - (s - half).max(0.0);
-        let k = sum.max(0.0) / window;
-        if k <= 0.0 {
+        if turned <= 0.0 || covered <= 0.0 {
             continue;
         }
+        let k = turned / covered;
         let size = curvature_size(k, options);
         if size < options.max_size && (s - last >= 0.5 * size || i + 1 == samples.len()) {
             last = s;
@@ -177,10 +184,10 @@ pub fn wall_demands(work: &Work<'_>, options: &MeshOptions, out: &mut Vec<SizeDe
             if facing < limit {
                 return;
             }
-            if let Some(d) = ray_hit(at, into, p, q, r) {
-                if d > 0.0 {
-                    nearest = nearest.min(d);
-                }
+            if let Some(d) = ray_hit(at, into, p, q, r)
+                && d > 0.0
+            {
+                nearest = nearest.min(d);
             }
         });
         if nearest < reach {
@@ -248,5 +255,96 @@ pub fn strip_demands(work: &Work<'_>, options: &MeshOptions, out: &mut Vec<SizeD
                 reach: 0.5 * size.max(width),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::f64::consts::PI;
+
+    use remus_operations::primitives::{make_box, make_cylinder};
+    use remus_topology::Topology;
+
+    use super::*;
+    use crate::seed::seed_solid;
+    use crate::size::SizeField;
+
+    #[test]
+    fn a_circle_asks_for_its_elements() {
+        let mut topo = Topology::new();
+        let solid = make_cylinder(&mut topo, 3.0, 40.0).unwrap();
+        let options = MeshOptions::new(8.0);
+        let seed = seed_solid(&topo, solid, 8.0).unwrap();
+        let wanted = 2.0 * PI * 3.0 / 12.0;
+        for run in &seed.chains {
+            let demands = edge_demands(&run.carrier, &options);
+            assert!(demands.len() > 10);
+            for d in demands {
+                assert!((d.size / wanted - 1.0).abs() < 0.01, "{}", d.size);
+            }
+        }
+        let field = SizeField::new(8.0, 0.3, Vec::new());
+        let work = Work::new(seed, field).unwrap();
+        let mut out = Vec::new();
+        face_demands(&work, &options, &mut out);
+        assert!(out.iter().all(|d| (d.size / wanted - 1.0).abs() < 1e-9));
+        // Every node is on the round face.
+        assert_eq!(out.len(), work.pos.len());
+    }
+
+    #[test]
+    fn walls_ask_for_a_multiple_of_their_thickness() {
+        let mut topo = Topology::new();
+        for (height, found) in [(2.0, true), (5.0, true), (9.0, false)] {
+            let solid = make_box(&mut topo, 60.0, 50.0, height).unwrap();
+            let seed = seed_solid(&topo, solid, 10.0).unwrap();
+            let field = SizeField::new(10.0, 0.3, Vec::new());
+            let work = Work::new(seed, field).unwrap();
+            let mut out = Vec::new();
+            wall_demands(&work, &MeshOptions::new(10.0), &mut out);
+            assert_eq!(!out.is_empty(), found, "{height}");
+            assert!(out.iter().all(|d| (d.size - 1.5 * height).abs() < 1e-9));
+        }
+    }
+
+    #[test]
+    fn strips_ask_for_a_multiple_of_their_width() {
+        let mut topo = Topology::new();
+        let solid = make_box(&mut topo, 60.0, 3.0, 50.0).unwrap();
+        let seed = seed_solid(&topo, solid, 10.0).unwrap();
+        let mut work = Work::new(seed, SizeField::new(10.0, 0.3, Vec::new())).unwrap();
+        // Nodes along the strips, so that edges run straight across.
+        for _ in 0..3 {
+            for (a, b) in work.edges() {
+                if work.chain_of(a, b).is_some() && work.metric(a, b) > 1.0 {
+                    work.split(a, b).unwrap();
+                }
+            }
+            for (a, b) in work.edges() {
+                work.flip(a, b);
+            }
+        }
+        let mut out = Vec::new();
+        strip_demands(&work, &MeshOptions::new(10.0), &mut out);
+        let least = out.iter().map(|d| d.size).fold(f64::INFINITY, f64::min);
+        assert!((4.5..7.0).contains(&least), "{least}");
+    }
+
+    #[test]
+    fn rays_hit_what_is_in_front() {
+        let tri = [
+            Point3::new(0.0, 0.0, 5.0),
+            Point3::new(4.0, 0.0, 5.0),
+            Point3::new(0.0, 4.0, 5.0),
+        ];
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let hit =
+            |x: f64, y: f64, d: Vec3| ray_hit(Point3::new(x, y, 2.0), d, tri[0], tri[1], tri[2]);
+        assert_eq!(hit(1.0, 1.0, up), Some(3.0));
+        assert_eq!(hit(1.0, 1.0, -up), Some(-3.0));
+        assert_eq!(hit(3.0, 3.0, up), None);
+        assert_eq!(hit(1.0, 1.0, Vec3::new(1.0, 0.0, 0.0)), None);
     }
 }
