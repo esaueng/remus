@@ -258,6 +258,11 @@ mod tests {
             }),
             "outer faces are the input triangles"
         );
+        // One triangle more than the mesh has, last in order.
+        assert_eq!(
+            broken(|surface, _, _, _| surface.triangles.push([3, 4, 5])),
+            "outer faces are the input triangles"
+        );
         assert_eq!(
             broken(|surface, _, _, _| surface.positions[2] = Point3::new(-1.0, 1e-12, 0.0)),
             "input positions unchanged"
