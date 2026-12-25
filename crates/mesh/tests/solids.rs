@@ -36,7 +36,7 @@ struct Case {
     solid: SolidId,
     volume: f64,
     /// Vertices - edges + triangles over the whole boundary.
-    euler: i64,
+    euler: usize,
     size: f64,
     off: Off,
 }
@@ -51,7 +51,7 @@ fn off_box(p: Point3, s: [f64; 3]) -> f64 {
 fn case(
     name: &'static str,
     volume: f64,
-    euler: i64,
+    euler: usize,
     size: f64,
     build: impl FnOnce(&mut Topology) -> SolidId,
     off: Off,
@@ -192,7 +192,7 @@ fn det(p: [Point3; 4]) -> f64 {
 
 /// Edges shared by two triangles running opposite ways, one fan per node,
 /// and the Euler characteristic.
-fn assert_closed(name: &str, nodes: usize, triangles: &[[u32; 3]], euler: i64) {
+fn assert_closed(name: &str, nodes: usize, triangles: &[[u32; 3]], euler: usize) {
     let mut next: HashMap<(u32, u32), u32> = HashMap::new();
     let mut degree = vec![0; nodes];
     for t in triangles {
@@ -205,7 +205,7 @@ fn assert_closed(name: &str, nodes: usize, triangles: &[[u32; 3]], euler: i64) {
     for &(a, b) in next.keys() {
         assert!(next.contains_key(&(b, a)), "{name}: open edge {a} {b}");
     }
-    for (&(v, start), _) in &next {
+    for &(v, start) in next.keys() {
         let (mut at, mut steps) = (next[&(v, start)], 1);
         while at != start {
             at = next[&(v, at)];
@@ -213,12 +213,7 @@ fn assert_closed(name: &str, nodes: usize, triangles: &[[u32; 3]], euler: i64) {
         }
         assert_eq!(steps, degree[v as usize], "{name}: node {v} is pinched");
     }
-    let edges = next.len() as i64 / 2;
-    assert_eq!(
-        nodes as i64 - edges + triangles.len() as i64,
-        euler,
-        "{name}"
-    );
+    assert_eq!(nodes + triangles.len(), next.len() / 2 + euler, "{name}");
 }
 
 fn check_surface(c: &Case, m: &SurfaceMesh<'_>) {
@@ -537,7 +532,7 @@ fn the_solid_checks_catch_damage() {
     bad.positions[m as usize] = p + (q - p) * 0.1;
     assert!(matches!(bad.check(), Err(VolumeDefect::Orientation { .. })));
     // One edge with two different middle nodes leaves a crack.
-    let mut bad = ten.clone();
+    let mut bad = ten;
     let m = bad.tets[0][4];
     let twin = bad.positions.len() as u32;
     bad.positions.push(bad.positions[m as usize]);

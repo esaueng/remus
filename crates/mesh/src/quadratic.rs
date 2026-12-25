@@ -403,13 +403,17 @@ mod tests {
     fn middle_nodes_follow_the_common_order() {
         // The order VTK and the solvers use: 01, 12, 20, 03, 13, 23.
         let p = unit();
-        let middle = |i: usize| p[4 + i].0;
-        assert_eq!(middle(0), [0.5, 0.0, 0.0]);
-        assert_eq!(middle(1), [0.5, 0.5, 0.0]);
-        assert_eq!(middle(2), [0.0, 0.5, 0.0]);
-        assert_eq!(middle(3), [0.0, 0.0, 0.5]);
-        assert_eq!(middle(4), [0.5, 0.0, 0.5]);
-        assert_eq!(middle(5), [0.0, 0.5, 0.5]);
+        let wanted = [
+            [0.5, 0.0, 0.0],
+            [0.5, 0.5, 0.0],
+            [0.0, 0.5, 0.0],
+            [0.0, 0.0, 0.5],
+            [0.5, 0.0, 0.5],
+            [0.0, 0.5, 0.5],
+        ];
+        for (at, [x, y, z]) in p[4..].iter().zip(wanted) {
+            assert!(distance(*at, Point3::new(x, y, z)) < 1e-15);
+        }
     }
 
     #[test]

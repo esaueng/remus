@@ -1,4 +1,53 @@
-//! Finite-element meshes from exact Remus B-Rep solids.
+//! # remus-mesh
+//!
+//! Finite-element meshes from exact Remus solids: a sized triangle mesh of the
+//! boundary with every node on the exact faces and edges, filled with
+//! tetrahedra of four or ten nodes. A prototype for single solids.
+//!
+//! [`mesh_solid`] either returns a mesh that passed every check or a
+//! [`MeshError`]; it never returns a doubtful mesh. The result depends only
+//! on the input.
+//!
+//! ## Stages
+//!
+//! 1. `seed`: Remus's own watertight triangulation, tagged by face, with every
+//!    run of triangle edges between two faces tied to its exact edge.
+//! 2. `demand` and `size`: how small the elements must be, from the curvature
+//!    of edges and faces, thin walls, narrow strips and short edges, spread
+//!    out as a field with limited growth.
+//! 3. `remesh` and `work`: local operations turn the triangulation into one of
+//!    the wanted size. Edges of the solid are divided first; then face edges
+//!    are split, merged, swapped and smoothed, with every new position
+//!    projected onto the exact surface (`carrier`).
+//! 4. `surface`: checks. Closed, manifold, no crossing triangles (`crossing`),
+//!    oriented like the exact faces, on the surface, right volume.
+//! 5. `volume`: `remus-tetra` fills the surface without touching it; the
+//!    result is checked again here.
+//! 6. `quadratic`: middle nodes on the exact surface, with a proof for every
+//!    element that it does not fold.
+//!
+//! Working on the triangulation instead of in the parameter plane of each face
+//! means that seams, poles, periodic faces and trimming curves need no special
+//! treatment: the kernel has already solved them, and neighbouring faces share
+//! their nodes from the start.
+//!
+//! The methods come from the papers named in each module. No code of another
+//! mesher was used.
+//!
+//! ```
+//! use remus_mesh::{MeshOptions, mesh_solid};
+//! use remus_operations::primitives::make_cylinder;
+//! use remus_topology::Topology;
+//!
+//! let mut topo = Topology::new();
+//! let solid = make_cylinder(&mut topo, 5.0, 20.0)?;
+//! let mesh = mesh_solid(&topo, solid, &MeshOptions::new(4.0))?;
+//! let quadratic = mesh.to_quadratic()?;
+//! assert_eq!(quadratic.tets.len(), mesh.tets.len());
+//! assert_eq!(quadratic.tags.len(), mesh.surface.triangles.len());
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+
 pub mod carrier;
 pub mod crossing;
 pub mod demand;
@@ -12,6 +61,7 @@ pub mod surface;
 pub mod tree;
 pub mod volume;
 pub mod work;
+
 pub use error::*;
 pub use options::MeshOptions;
 pub use quadratic::{QuadraticMesh, QuadraticReport};

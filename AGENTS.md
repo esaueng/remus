@@ -1239,6 +1239,20 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | Balls with one to forty-eight bites taken out, hand-built with closed-form (Gauss-Bonnet) areas and volumes, a pole in a bite, in the material, beside and on a loop, at three scales, far out, reversed and at three deflections: closed, outward meshes of their area, within the deflection of the sphere, in the solid and alone, and open without the fill; necks of 1e-2 to 1e-5 rad, twelve bites and random dozens packed to a hair, bands narrower than a facet, shells that wind their wires the other way, two bodies on the same edges wound either way in either order, a sphere face shared with a sheet, a twin of spline planes or the rest of the ball (each body meshed, classified and measured as itself, and the outline of a wedge that shares its sphere face with the rest of the ball), and remembered ray crossings that follow the side; every reading of every one of these bodies and of two balls (meshes, volume and its key, area, sides, classification, rays, distances, outlines, normals, sections, splits) the same bit for bit beside another body on one of its faces or only on its edges; lone sphere faces read off a plane on their edges, with recorded memberships and meshes; the digest of a sphere face and the readings of its body cost the same after an edit of another body among 10 boxes and among 1,000; many hemispheres on one plane, and many pieces of balls along one outline, told in one pass over the plane's loops; holes told from the face in one pass; a cube hollowed by a ball merged into one face with six holes; holed halves of a ball that never reach the fill; loops that bound no region or pass the work limit decline and roll back (tests) | `tessellate/tests/sphere_region.rs` |
 | Pure-topology test assertions (Euler characteristic, manifoldness, point distance, volume conservation); `test-utils` feature for downstream tests | `test_utils.rs` |
 
+### L3: mesh (`crates/mesh/src/`)
+| Task | File(s) |
+|------|---------|
+| Finite-element mesh of a solid: entry points, stages and what is promised (`mesh_solid`, `mesh_surface`) | `lib.rs`, `options.rs`, `error.rs` |
+| Closest point, normal and curvature on every kind of face; arc length on edges | `carrier.rs` |
+| Kernel triangulation as the starting point, face tags, chains tied to exact edges, tiny edges, vertices without a node | `seed.rs` |
+| Element size: demands of curvature, thin walls, strips and short edges, and the field with limited growth | `demand.rs`, `size.rs` |
+| Split, merge, swap, smooth and slide on exact geometry; the remeshing loop | `work.rs`, `remesh.rs` |
+| Surface checks: closed, manifold, crossings by exact predicates, orientation, distance from the surface, volume with curved triangles | `surface.rs`, `crossing.rs`, `tree.rs` |
+| Filling through `remus-tetra`, independent checks of the tetrahedra, SICN | `volume.rs` |
+| Ten-node tetrahedra: middle nodes on the exact surface, Jacobian bound, straightening | `quadratic.rs` |
+| Meshes of built solids checked with separate code, damage the checks must catch, determinism (tests) | `tests/solids.rs` |
+| Mesh STEP files and print measurements as JSON | `examples/mesh_step.rs` |
+
 ### L3: io (`crates/io/src/`)
 | Task | File(s) |
 |------|---------|

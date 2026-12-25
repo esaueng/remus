@@ -1030,10 +1030,8 @@ mod tests {
         }
         assert_eq!(split_node(work.pos.len(), &tris), None);
         let nodes = work.kind.iter().filter(|k| **k != Kind::Dead).count();
-        assert_eq!(
-            nodes as i64 - face_of.len() as i64 / 2 + tris.len() as i64,
-            0
-        );
+        // Genus one.
+        assert_eq!(nodes + tris.len(), face_of.len() / 2);
         for (v, kind) in work.kind.iter().enumerate() {
             assert_eq!(*kind == Kind::Dead, work.ring(v as u32).is_empty());
             for side in &work.sides[v] {
