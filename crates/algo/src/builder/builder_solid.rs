@@ -3951,7 +3951,9 @@ fn shell_bounds(topo: &Topology, faces: &[FaceId]) -> Result<([f64; 3], [f64; 3]
 
 /// A point that lies where a closed shell lies: inside another shell
 /// wholly or not at all, since the shells of one result do not meet. For a
-/// whole torus, the middle of its tube; otherwise the first vertex of its
+/// whole torus, a point of its tube away from the circles it is widest and
+/// highest on, where it may touch another (its middle is not on the shell: a
+/// ring in the ring's own void holds it); otherwise the first vertex of its
 /// first face.
 fn shell_probe(topo: &Topology, shell: &[FaceId]) -> Result<Point3, AlgoError> {
     let first = *shell
@@ -3961,7 +3963,7 @@ fn shell_probe(topo: &Topology, shell: &[FaceId]) -> Result<Point3, AlgoError> {
     if let ([_], FaceSurface::Torus(torus)) = (shell, face.surface())
         && super::fill_images_faces::closed_torus_face(topo, first)?
     {
-        return Ok(torus.center() + torus.x_axis() * torus.major_radius());
+        return Ok(torus.evaluate(0.7, 0.6));
     }
     let wire = topo.wire(face.outer_wire())?;
     let edge = wire
@@ -4640,10 +4642,6 @@ fn assemble_regions(
         }
     }
 
-    let region_bounds = region_faces
-        .iter()
-        .map(|faces| shell_bounds(topo, faces))
-        .collect::<Result<Vec<_>, _>>()?;
     // Each region as a solid of its outer shell alone, so a cavity can be
     // placed by what contains it; its cavities are added once placed.
     let mut region_solids = Vec::with_capacity(region_faces.len());
@@ -4653,6 +4651,18 @@ fn assemble_regions(
         let outer = topo.add_shell(outer_shell);
         region_solids.push(topo.add_solid(Solid::new(outer, Vec::new())));
     }
+    // A region's box has to hold all of it, or a cavity in it is never read
+    // against it: a ball reaches past every vertex it has.
+    let region_bounds = region_solids
+        .iter()
+        .zip(&region_faces)
+        .map(|(&solid, faces)| {
+            crate::classifier::compute_solid_bbox(topo, solid).map_or_else(
+                |_| shell_bounds(topo, faces),
+                |bounds| Ok((bounds.min.0, bounds.max.0)),
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let mut assigned_holes: Vec<Vec<Vec<FaceId>>> = vec![Vec::new(); region_faces.len()];
 
     // Genuine hole shells (negative signed volume) become inner shells. Same

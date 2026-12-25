@@ -183,26 +183,21 @@ fn assert_volume(topo: &Topology, solid: SolidId, reference: f64, what: &str) ->
     converged
 }
 
-/// Imported planar caps carry pcurves whose SameParameter proof is unavailable;
-/// no other validation error may appear.
-fn assert_valid_but_for_inherited_caps(topo: &Topology, solid: SolidId, what: &str) {
+/// The strict validator certifies the result, the caps it keeps from its
+/// imported operands included.
+fn assert_strict_valid(topo: &Topology, solid: SolidId, what: &str) {
     let report = remus_check::validate::validate_solid(
         topo,
         solid,
         &remus_check::validate::ValidateOptions::default(),
     )
     .unwrap();
-    for issue in &report.issues {
-        if issue.severity == remus_check::validate::Severity::Error {
-            assert!(
-                matches!(
-                    issue.check,
-                    remus_check::validate::CheckId::EdgeSameParameter
-                ) && issue.description.contains("plane surface / circle edge"),
-                "{what}: {issue:?}"
-            );
-        }
-    }
+    let errors: Vec<_> = report
+        .issues
+        .iter()
+        .filter(|issue| issue.severity == remus_check::validate::Severity::Error)
+        .collect();
+    assert!(errors.is_empty(), "{what}: {errors:?}");
 }
 
 fn build_revolved_tube(
@@ -323,7 +318,7 @@ fn cut_is_exact_watertight_and_matches_reference_through_every_entry_point() {
         assert_eq!(drops.uncertified_rescues(), 0, "{name}: uncertified rescue");
 
         assert_exact_brep(&topo, result, faces, name);
-        assert_valid_but_for_inherited_caps(&topo, result, name);
+        assert_strict_valid(&topo, result, name);
         for d in [0.1, 0.01, 0.002] {
             assert_watertight_mesh(&topo, result, d, name);
         }
@@ -365,7 +360,7 @@ fn reverse_cut_intersect_and_fuse_are_exact_in_both_orders() {
         let result = boolean(&mut topo, BooleanOp::Cut, tool, target)
             .unwrap_or_else(|e| panic!("reverse cut refused: {e:?}"));
         assert_eq!(drops.dropped(), 0, "reverse cut dropped section chain");
-        assert_valid_but_for_inherited_caps(&topo, result, "reverse cut");
+        assert_strict_valid(&topo, result, "reverse cut");
         for d in [0.1, 0.01, 0.002] {
             assert_watertight_mesh(&topo, result, d, "reverse cut");
         }
@@ -392,7 +387,7 @@ fn reverse_cut_intersect_and_fuse_are_exact_in_both_orders() {
                 boolean(&mut topo, op, a, b).unwrap_or_else(|e| panic!("{what}: refused: {e:?}"));
             assert_eq!(drops.dropped(), 0, "{what}: dropped section chain");
             assert_exact_brep(&topo, result, expected_faces, &what);
-            assert_valid_but_for_inherited_caps(&topo, result, &what);
+            assert_strict_valid(&topo, result, &what);
             for d in [0.1, 0.01, 0.002] {
                 assert_watertight_mesh(&topo, result, d, &what);
             }

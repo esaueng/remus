@@ -1064,6 +1064,27 @@ pub fn boundary_face_area(topo: &Topology, face_id: FaceId) -> Result<Option<f64
     boundary_area::analytic_face_area(topo, face_id)
 }
 
+/// The exact area of the ball on the left of a sphere face's only loop, looking
+/// down the sphere's outward normal.
+///
+/// `None` for any other face and where the reduction does not qualify.
+/// [`analytic_face_area`] reads one such loop with nothing to tell which side
+/// of it the face lies on; a caller that knows the side reads it off this, or
+/// off the rest of the ball.
+///
+/// # Errors
+///
+/// Returns the topology errors of the reduction.
+pub fn ball_area_left_of_loop(topo: &Topology, face_id: FaceId) -> Result<Option<f64>, CheckError> {
+    boundary_area::ball_area_left_of_loop(topo, face_id)
+}
+
+/// Whether a face of a cylinder or a cone lies left of its stored loops looking
+/// down its surface's normal; `None` where that is not clear.
+pub(crate) fn wall_lies_left(topo: &Topology, face_id: FaceId) -> Result<Option<bool>, CheckError> {
+    boundary_area::wall_lies_left(topo, face_id)
+}
+
 /// Integrate a face with the validated numerical controls in [`PropertiesOptions`].
 ///
 /// See that type for the supported adaptive domain and the distinction between

@@ -44,6 +44,7 @@ pub(super) mod facets;
 mod generator_record;
 mod null_step;
 mod outer_bound;
+mod planar_conic;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod sew;
 #[path = "reader/structure.rs"]
@@ -9231,6 +9232,25 @@ impl<'a> StepBuilder<'a> {
                 pcurve_ref,
             )
         };
+        // A spline that traces a plane's circle or ellipse is that conic, and
+        // only the edge says at what speed and on which arc.
+        if let (FaceSurface::Plane { normal, d }, Curve2D::Nurbs(spline), None) =
+            (surface, &curve, declared_anchors)
+            && let Some(exact) = planar_conic::exact_use(
+                &Self::plane_frame(*normal, *d)?,
+                edge,
+                coedge.is_forward(),
+                spline,
+                declared_range,
+                principal,
+            )
+            && let Ok(winding) = winding_of((
+                exact.evaluate(exact.t_start()),
+                exact.evaluate(exact.t_end()),
+            ))
+        {
+            return Ok((exact, winding));
+        }
         // How a closed edge's use winds round the surface's periodic axes,
         // which its pcurve's trace must repeat.
         let periodic = periodic_axes(surface);
@@ -9435,18 +9455,22 @@ impl<'a> StepBuilder<'a> {
         Ok((pcurve, winding))
     }
 
+    /// The frame a plane's pcurves are stated in.
+    fn plane_frame(normal: Vec3, d: f64) -> Result<Frame3, IoError> {
+        let origin = super::plane_chart_origin(normal, d).ok_or_else(|| IoError::ParseError {
+            reason: "STEP plane has no finite canonical chart origin".into(),
+        })?;
+        Frame3::from_normal_and_ref(origin, normal, step_plane_ref_direction(normal)).map_err(
+            |error| IoError::ParseError {
+                reason: format!("could not build canonical STEP plane frame: {error}"),
+            },
+        )
+    }
+
     fn surface_uv(surface: &FaceSurface, point: Point3) -> Result<Point2, IoError> {
         match surface {
             FaceSurface::Plane { normal, d } => {
-                let origin =
-                    super::plane_chart_origin(*normal, *d).ok_or_else(|| IoError::ParseError {
-                        reason: "STEP plane has no finite canonical chart origin".into(),
-                    })?;
-                let frame =
-                    Frame3::from_normal_and_ref(origin, *normal, step_plane_ref_direction(*normal))
-                        .map_err(|error| IoError::ParseError {
-                            reason: format!("could not build canonical STEP plane frame: {error}"),
-                        })?;
+                let frame = Self::plane_frame(*normal, *d)?;
                 let offset = point - frame.origin;
                 Ok(Point2::new(offset.dot(frame.x), offset.dot(frame.y)))
             }

@@ -260,7 +260,7 @@ fn sharp_construction_refuses_the_rounded_box_and_names_its_bands() {
         &selected,
         Taper {
             pull: pull(),
-            neutral_d: 0.0,
+            neutral_point: Point3::new(0.0, 0.0, 0.0),
             tan_angle: angle().tan(),
         },
     ) else {
