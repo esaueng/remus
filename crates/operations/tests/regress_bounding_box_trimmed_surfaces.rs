@@ -953,12 +953,13 @@ fn a_slanted_spline_rim_is_bounded_by_its_highest_point() {
             rim.set_trim(Some((0.0, 1.0)));
             let [base, rim, seam] =
                 [base, rim, Edge::new(foot, top, EdgeCurve::Line)].map(|edge| topo.add_edge(edge));
-            let slant = place.mul_point(Point3::new(-rise, 0.0, 1.0)) - origin;
+            let world = Point3::new(0.0, 0.0, 0.0);
+            let slant = place.mul_point(Point3::new(-rise, 0.0, 1.0)) - world;
             let slant = slant.normalize().unwrap();
             let wall = CylindricalSurface::new(origin, up, r).unwrap();
             let level = |normal: Vec3, at: Point3| FaceSurface::Plane {
                 normal,
-                d: normal.dot(at - origin),
+                d: normal.dot(at - world),
             };
             let faces = [
                 (vec![(base, false)], level(-up, origin)),
