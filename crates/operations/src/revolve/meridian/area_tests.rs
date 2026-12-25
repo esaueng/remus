@@ -253,3 +253,26 @@ fn a_spline_is_straight_only_along_its_whole_chord() {
     let pulled = [[1.0, 2.0], [5.4, 6.4], [4.6, 5.6], [5.0, 6.0]];
     assert!(spline(&pulled, &[1.0; 4], whole));
 }
+
+#[test]
+fn a_short_leg_outside_the_edge_tolerance_is_kept_in_both_directions() {
+    let mut topo = Topology::new();
+    let start = Point3::new(2.0, 0.0, 0.0);
+    let corner = Point3::new(2.0, 0.0, 5e-8);
+    let end = Point3::new(4.0, 0.0, 5e-8);
+    let curve = NurbsCurve::new(
+        1,
+        vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        vec![start, corner, end],
+        vec![1.0; 3],
+    )
+    .unwrap();
+    let [a, b] = [start, end].map(|point| topo.add_vertex(Vertex::new(point, 1e-10)));
+    let edge = Edge::with_tolerance(a, b, EdgeCurve::NurbsCurve(curve), Some(1e-10));
+    for range in [(0.0, 1.0), (1.0, 0.0)] {
+        let pieces = super::forms(&edge, range, 1).unwrap();
+        assert_eq!(pieces.len(), 2);
+        let first = &pieces[0].2;
+        assert!((first.evaluate(first.domain().1) - corner).length() < 1e-10);
+    }
+}

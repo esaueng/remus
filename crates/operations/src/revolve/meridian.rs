@@ -94,7 +94,7 @@ pub(super) fn pieces(
         1
     };
 
-    let cuts = forms(edge.curve(), (a, b), least)?;
+    let cuts = forms(edge, (a, b), least)?;
     let count = cuts.len();
     let mut from = start;
     let mut out = Vec::with_capacity(count);
@@ -146,7 +146,8 @@ type Form = (EdgeCurve, (f64, f64), NurbsCurve);
 /// `curve` from `a` to `b`, either way round, cut into at least `least` pieces
 /// a patch can end on: arcs of at most a quarter turn, and splines at their
 /// kinks.
-fn forms(curve: &EdgeCurve, (a, b): (f64, f64), least: u32) -> Result<Vec<Form>, OperationsError> {
+fn forms(edge: &Edge, (a, b): (f64, f64), least: u32) -> Result<Vec<Form>, OperationsError> {
+    let curve = edge.curve();
     let mut cuts: Vec<Form> = Vec::new();
     let whole = |c: NurbsCurve| {
         let domain = c.domain();
@@ -179,7 +180,7 @@ fn forms(curve: &EdgeCurve, (a, b): (f64, f64), least: u32) -> Result<Vec<Form>,
             }
         }
         EdgeCurve::NurbsCurve(curve) => {
-            let mut smooth = smooth_pieces(curve, a.min(b), a.max(b))?;
+            let mut smooth = smooth_pieces(curve, a.min(b), a.max(b), edge.tolerance())?;
             if smooth.len() == 1 && least > 1 {
                 smooth = halves(&smooth[0])?.to_vec();
             }
@@ -432,7 +433,7 @@ fn swept(
     let end = topo.vertex(edge.end())?.point();
     let poles = [start, end].map(|p| radial_axial(p, origin, axis).0 < lin);
     let range = crate::authoritative_edge_domain(edge, "revolve meridian")?;
-    let cuts = forms(edge.curve(), range, 1)?;
+    let cuts = forms(edge, range, 1)?;
     let count = cuts.len();
     let mut run = Vec::with_capacity(count);
     for (i, (curve, _, form)) in cuts.into_iter().enumerate() {
@@ -533,11 +534,17 @@ fn lies(pieces: &[NurbsCurve], within: impl Fn(&Point3) -> bool) -> Result<bool,
 /// knots a rounding apart turn a corner too. It is also cut either side of a
 /// span that takes next to none of the parameter, for its piece to have a
 /// whole range of its own. A piece is left out while it and
-/// those left out before it are no longer than the tolerance together: the
+/// those left out before it fit the tighter of edge and linear tolerances: the
 /// next one starts at its end.
-fn smooth_pieces(curve: &NurbsCurve, a: f64, b: f64) -> Result<Vec<NurbsCurve>, OperationsError> {
+fn smooth_pieces(
+    curve: &NurbsCurve,
+    a: f64,
+    b: f64,
+    tolerance: Option<f64>,
+) -> Result<Vec<NurbsCurve>, OperationsError> {
     curve.validate()?;
     let lin = Tolerance::new().linear;
+    let lin = tolerance.map_or(lin, |stated| stated.min(lin));
     let p = curve.degree();
     let inside: Vec<f64> = curve
         .knots()
