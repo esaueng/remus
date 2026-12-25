@@ -2,12 +2,12 @@
 //! narrow strips of a face, and short edges of the solid.
 
 use remus_math::aabb::Aabb3;
-use remus_math::bvh::Bvh;
 use remus_math::vec::{Point3, Vec3};
 
 use crate::MeshOptions;
 use crate::carrier::{EdgeCarrier, distance};
 use crate::size::SizeDemand;
+use crate::tree::{BoxTree, triangle_box};
 use crate::work::{Kind, Work};
 
 /// Sharpest turn a mesh may make across one element, in radians, whatever
@@ -143,13 +143,8 @@ pub fn wall_demands(work: &Work<'_>, options: &MeshOptions, out: &mut Vec<SizeDe
     }
     let live: Vec<usize> = (0..work.tris.len()).filter(|&t| work.is_live(t)).collect();
     let corners = |t: usize| work.tris[t].map(|v| work.pos[v as usize]);
-    let boxes: Vec<(usize, Aabb3)> = live
-        .iter()
-        .map(|&t| (t, Aabb3::from_points(corners(t))))
-        .collect();
-    let bvh = Bvh::build(&boxes);
+    let tree = BoxTree::new(live.iter().map(|&t| triangle_box(corners(t))).collect());
     let reach = options.max_size / options.thickness_factor;
-    let mut hits = Vec::new();
     for &t in &live {
         let [a, b, c] = corners(t);
         let Ok(normal) = (b - a).cross(c - a).normalize() else {
@@ -159,15 +154,16 @@ pub fn wall_demands(work: &Work<'_>, options: &MeshOptions, out: &mut Vec<SizeDe
         let into = -normal;
         // Only the part of the ray that could matter.
         let span = Aabb3::from_points([at, at + into * reach]);
-        bvh.query_overlap_into(&span, &mut hits);
         let mut nearest = f64::INFINITY;
-        for &h in &hits {
-            if h == t || shares_edge(work, t, h) {
-                continue;
-            }
+        tree.visit(span, |i| {
+            let h = live[i as usize];
             let [p, q, r] = corners(h);
-            let Ok(other) = (q - p).cross(r - p).normalize() else {
-                continue;
+            let other = (q - p).cross(r - p);
+            if h == t || other.dot(into) <= 0.0 || shares_edge(work, t, h) {
+                return;
+            }
+            let Ok(other) = other.normalize() else {
+                return;
             };
             // The far sheet faces the other way, within 25 degrees; sheets
             // that meet at an edge are a wedge, not a wall, unless nearly
@@ -179,14 +175,14 @@ pub fn wall_demands(work: &Work<'_>, options: &MeshOptions, out: &mut Vec<SizeDe
                 0.9
             };
             if facing < limit {
-                continue;
+                return;
             }
             if let Some(d) = ray_hit(at, into, p, q, r) {
                 if d > 0.0 {
                     nearest = nearest.min(d);
                 }
             }
-        }
+        });
         if nearest < reach {
             let size = (nearest * options.thickness_factor).max(options.min_size);
             let radius = distance(at, a).max(distance(at, b)).max(distance(at, c));

@@ -233,7 +233,11 @@ mod tests {
             Point3::new(0.0, 1.0, 0.0),
             Point3::new(0.0, 0.0, 1.0),
         ];
-        assert!((sicn(corner) - 3.0 / 13.5_f64.sqrt()).abs() < 1e-14, "{}", sicn(corner));
+        assert!(
+            (sicn(corner) - 3.0 / 13.5_f64.sqrt()).abs() < 1e-14,
+            "{}",
+            sicn(corner)
+        );
         let flat = [
             Point3::new(0.0, 0.0, 0.0),
             Point3::new(1.0, 0.0, 0.0),

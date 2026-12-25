@@ -150,11 +150,11 @@ fn cone_foot(cone: &ConicalSurface, point: Point3) -> Option<Foot> {
     let y = cone.y_axis().dot(to);
     let radius = x.hypot(y);
     let (sin, cos) = cone.half_angle().sin_cos();
-    let near = radius.mul_add(cos, height * sin);
-    let far = height.mul_add(sin, -radius * cos);
+    let near = radius * cos + height * sin;
+    let far = height * sin - radius * cos;
     // Distance from each nappe's generator line in the meridian half-plane.
-    let near_off = radius.mul_add(-sin, height * cos).abs();
-    let far_off = radius.mul_add(sin, height * cos).abs();
+    let near_off = (radius * -sin + height * cos).abs();
+    let far_off = (radius * sin + height * cos).abs();
     let angle = y.atan2(x).rem_euclid(std::f64::consts::TAU);
     let (u, v) = if near > 0.0 && (far >= 0.0 || near_off <= far_off) {
         (angle, near)
@@ -196,7 +196,7 @@ fn start_grid(nurbs: &NurbsSurface) -> (Vec<((f64, f64), Point3)>, f64) {
             let a = spans.get(i).copied().unwrap_or(lo);
             let b = spans.get((i + stride).min(count)).copied().unwrap_or(hi);
             for k in 0..per {
-                out.push((b - a).mul_add(k as f64 / per as f64, a));
+                out.push((b - a) * k as f64 / per as f64 + a);
             }
         }
         out.push(hi);
@@ -238,7 +238,7 @@ fn nurbs_foot(
         // From a neighbour, the point is far closer to the surface than to
         // the neighbour. If not, the search stopped on a border or went to
         // another part of the surface.
-        if hit.distance <= 0.3_f64.mul_add(from, 1e-12) {
+        if hit.distance <= (0.3_f64 * from + 1e-12) {
             best = Some(hit);
         } else {
             best = Some(hit);
@@ -259,11 +259,7 @@ fn keep_better(best: &mut Option<Descent>, other: Option<Descent>) {
 }
 
 /// Search from the closest start points.
-fn search(
-    nurbs: &NurbsSurface,
-    grid: &[((f64, f64), Point3)],
-    point: Point3,
-) -> Option<Descent> {
+fn search(nurbs: &NurbsSurface, grid: &[((f64, f64), Point3)], point: Point3) -> Option<Descent> {
     let mut near = [(f64::INFINITY, 0_usize); 3];
     for (i, (_, p)) in grid.iter().enumerate() {
         let d = (*p - point).length_squared();
@@ -310,8 +306,8 @@ fn descend(nurbs: &NurbsSurface, point: Point3, start: (f64, f64)) -> Descent {
         if scale <= 0.0 || !scale.is_finite() {
             break;
         }
-        a = damp.mul_add(a.max(scale * 1e-12), a);
-        c = damp.mul_add(c.max(scale * 1e-12), c);
+        a = damp * a.max(scale * 1e-12) + a;
+        c = damp * c.max(scale * 1e-12) + c;
         let mut b = b;
         // A coordinate pushed out of the domain stays on its border.
         if (u <= u0 && gu < 0.0) || (u >= u1 && gu > 0.0) {
@@ -322,12 +318,12 @@ fn descend(nurbs: &NurbsSurface, point: Point3, start: (f64, f64)) -> Descent {
             gv = 0.0;
             b = 0.0;
         }
-        let det = a.mul_add(c, -(b * b));
+        let det = a * c - b * b;
         if det <= 0.0 {
             break;
         }
-        let nu = c.mul_add(gu, -(b * gv)).mul_add(1.0 / det, u).clamp(u0, u1);
-        let nv = a.mul_add(gv, -(b * gu)).mul_add(1.0 / det, v).clamp(v0, v1);
+        let nu = ((c * gu - b * gv) / det + u).clamp(u0, u1);
+        let nv = ((a * gv - b * gu) / det + v).clamp(v0, v1);
         let (p, pu, pv) = nurbs.point_and_partials(nu, nv);
         let e2 = (p - point).length_squared();
         let moved = (p - at).length_squared();
@@ -361,8 +357,8 @@ fn nurbs_normal(nurbs: &NurbsSurface, (u, v): (f64, f64), stretch: f64) -> Optio
     let (u0, u1) = nurbs.domain_u();
     let (v0, v1) = nurbs.domain_v();
     for step in [0.0, 1e-3, 1e-2] {
-        let nu = (f64::midpoint(u0, u1) - u).mul_add(step, u);
-        let nv = (f64::midpoint(v0, v1) - v).mul_add(step, v);
+        let nu = (f64::midpoint(u0, u1) - u) * step + u;
+        let nv = (f64::midpoint(v0, v1) - v) * step + v;
         let (_, su, sv) = nurbs.point_and_partials(nu, nv);
         let n = su.cross(sv);
         if n.length() > 1e-4 * stretch {
@@ -409,7 +405,7 @@ impl EdgeCarrier {
         let mut lengths = Vec::with_capacity(n + 1);
         let mut total = 0.0;
         for i in 0..=n {
-            let t = (t1 - t0).mul_add(i as f64 / n as f64, t0);
+            let t = (t1 - t0) * i as f64 / n as f64 + t0;
             let p = curve.evaluate_with_endpoints(t, start, end);
             if let Some(&last) = points.last() {
                 total += distance(last, p);
@@ -453,7 +449,7 @@ impl EdgeCarrier {
         } else {
             0.0
         };
-        (self.params[i] - self.params[i - 1]).mul_add(f, self.params[i - 1])
+        (self.params[i] - self.params[i - 1]) * f + self.params[i - 1]
     }
 
     /// Arc length of the closest point to `p`, and its distance.
@@ -475,27 +471,27 @@ impl EdgeCarrier {
             }
         }
         let (_, i, f) = best;
-        let guess = (self.lengths[i] - self.lengths[i - 1]).mul_add(f, self.lengths[i - 1]);
+        let guess = (self.lengths[i] - self.lengths[i - 1]) * f + self.lengths[i - 1];
         // Golden-section search over the neighbouring samples: the distance
         // to a smooth curve has one minimum there.
         let mut lo = self.lengths[i.saturating_sub(2)];
         let mut hi = self.lengths[(i + 1).min(self.lengths.len() - 1)];
         let ratio = 0.618_033_988_749_894_9_f64;
-        let mut m1 = (hi - lo).mul_add(-ratio, hi);
-        let mut m2 = (hi - lo).mul_add(ratio, lo);
+        let mut m1 = (hi - lo) * -ratio + hi;
+        let mut m2 = (hi - lo) * ratio + lo;
         let (mut d1, mut d2) = (distance(self.at(m1), p), distance(self.at(m2), p));
         for _ in 0..48 {
             if d1 <= d2 {
                 hi = m2;
                 m2 = m1;
                 d2 = d1;
-                m1 = (hi - lo).mul_add(-ratio, hi);
+                m1 = (hi - lo) * -ratio + hi;
                 d1 = distance(self.at(m1), p);
             } else {
                 lo = m1;
                 m1 = m2;
                 d1 = d2;
-                m2 = (hi - lo).mul_add(ratio, lo);
+                m2 = (hi - lo) * ratio + lo;
                 d2 = distance(self.at(m2), p);
             }
         }

@@ -58,11 +58,7 @@ const TINY_EDGE: f64 = 1e-5;
 /// # Errors
 /// Refuses a triangulation that is open or touches itself, and one whose
 /// edges between faces do not lie on the solid's edges.
-pub fn seed_solid(
-    topo: &Topology,
-    solid: SolidId,
-    size: f64,
-) -> Result<Seed<'_>, MeshError> {
+pub fn seed_solid(topo: &Topology, solid: SolidId, size: f64) -> Result<Seed<'_>, MeshError> {
     let face_ids = solid_faces(topo, solid)?;
     let faces = face_ids
         .iter()
@@ -218,10 +214,7 @@ fn edge_sides(triangles: &[[u32; 3]]) -> Result<DetLookupHashMap<(u32, u32), u32
     let mut bad = 0;
     for (t, tri) in triangles.iter().enumerate() {
         for k in 0..3 {
-            if sides
-                .insert((tri[k], tri[(k + 1) % 3]), t as u32)
-                .is_some()
-            {
+            if sides.insert((tri[k], tri[(k + 1) % 3]), t as u32).is_some() {
                 bad += 1;
             }
         }
@@ -425,7 +418,7 @@ fn match_edge(
             cost = cost.max(carrier.locate(*p).1);
         }
         let middle = points[0] + (points[1] - points[0]) * 0.5;
-        cost = carrier.locate(middle).1.mul_add(0.1, cost);
+        cost = carrier.locate(middle).1 * 0.1 + cost;
         if best.is_none_or(|b| cost < b.0) {
             best = Some((cost, edge));
         }

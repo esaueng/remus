@@ -95,7 +95,9 @@ fn run(path: &str, size: f64, only_surface: bool, dump: Option<&str>) -> Value {
         Err(e) => return refuse("volume", e.to_string()),
     };
     out["fillMs"] = json!(start.elapsed().as_millis() as u64);
-    let mut q: Vec<f64> = (0..solid.tets.len()).map(|t| sicn(solid.corners(t))).collect();
+    let mut q: Vec<f64> = (0..solid.tets.len())
+        .map(|t| sicn(solid.corners(t)))
+        .collect();
     q.sort_by(f64::total_cmp);
     out["tets"] = json!(q.len());
     out["minSICN"] = json!(round(q[0], 3));

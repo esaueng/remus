@@ -140,7 +140,7 @@ impl SizeField {
                 let range = node.first as usize..(node.first + node.count) as usize;
                 for d in &self.demands[range] {
                     let away = (distance(d.at, p) - d.reach).max(0.0);
-                    best = best.min(self.growth.mul_add(away, d.size));
+                    best = best.min(self.growth * away + d.size);
                 }
             } else {
                 let left = stack[top] + 1;
@@ -172,7 +172,7 @@ impl SizeField {
                 .max(0.0);
             d2 += gap * gap;
         }
-        self.growth.mul_add(d2.sqrt(), node.floor)
+        self.growth * d2.sqrt() + node.floor
     }
 }
 

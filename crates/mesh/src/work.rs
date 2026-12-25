@@ -17,6 +17,10 @@ pub const LONG: f64 = std::f64::consts::SQRT_2;
 /// A metric length below this loses a node.
 pub const SHORT: f64 = std::f64::consts::FRAC_1_SQRT_2;
 
+/// A move smaller than this part of the wanted size does not make the
+/// neighbours worth smoothing again.
+const SETTLED: f64 = 0.004;
+
 /// What a node is allowed to do.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Kind {
@@ -77,6 +81,13 @@ pub struct Work<'a> {
     /// The size field in force.
     pub field: SizeField,
     live: usize,
+    /// Quality per triangle, `NAN` when it has to be measured again.
+    known: Vec<f64>,
+    /// Triangles changed since the last swaps, and whether each is listed.
+    changed: Vec<u32>,
+    listed: Vec<bool>,
+    /// Nodes whose surroundings changed since they were last smoothed.
+    restless: Vec<bool>,
 }
 
 const fn key(a: u32, b: u32) -> (u32, u32) {
@@ -103,6 +114,7 @@ impl<'a> Work<'a> {
     /// Returns the face for which projection failed.
     pub fn new(seed: Seed<'a>, field: SizeField) -> Result<Self, u32> {
         let n = seed.positions.len();
+        let triangles = seed.triangles.len();
         let mut work = Self {
             faces: seed.faces,
             chains: seed.chains,
@@ -116,6 +128,10 @@ impl<'a> Work<'a> {
             ring: vec![SmallVec::new(); n],
             features: DetLookupHashMap::default(),
             field,
+            known: vec![f64::NAN; triangles],
+            changed: (0..triangles as u32).collect(),
+            listed: vec![true; triangles],
+            restless: vec![true; n],
         };
         for (t, tri) in work.tris.iter().enumerate() {
             for &v in tri {
@@ -215,6 +231,7 @@ impl<'a> Work<'a> {
                 self.sides[v as usize][i] = side;
             }
         }
+        self.moved(v, false);
     }
 
     /// Number of triangles in the mesh.
@@ -248,6 +265,9 @@ impl<'a> Work<'a> {
     /// The chain an edge lies on, when it separates two faces.
     #[must_use]
     pub fn chain_of(&self, a: u32, b: u32) -> Option<u32> {
+        if self.kind[a as usize] == Kind::Face || self.kind[b as usize] == Kind::Face {
+            return None;
+        }
         self.features.get(&key(a, b)).copied()
     }
 
@@ -282,10 +302,8 @@ impl<'a> Work<'a> {
     /// meeting edges does not.
     #[must_use]
     pub fn spans_strip(&self, a: u32, b: u32) -> bool {
-        let (
-            Kind::Curve { chain: c, .. },
-            Kind::Curve { chain: d, .. },
-        ) = (self.kind[a as usize], self.kind[b as usize])
+        let (Kind::Curve { chain: c, .. }, Kind::Curve { chain: d, .. }) =
+            (self.kind[a as usize], self.kind[b as usize])
         else {
             return false;
         };
@@ -384,7 +402,60 @@ impl<'a> Work<'a> {
     /// Signed quality of triangle `t`.
     #[must_use]
     pub fn quality(&self, t: u32) -> f64 {
-        self.quality_of(self.tris[t as usize], self.tags[t as usize])
+        let known = self.known[t as usize];
+        if known.is_nan() {
+            self.quality_of(self.tris[t as usize], self.tags[t as usize])
+        } else {
+            known
+        }
+    }
+
+    /// Note that a triangle has a new shape.
+    fn touch(&mut self, t: u32) {
+        let i = t as usize;
+        self.known[i] = self.quality_of(self.tris[i], self.tags[i]);
+        if !std::mem::replace(&mut self.listed[i], true) {
+            self.changed.push(t);
+        }
+        for v in self.tris[i] {
+            self.restless[v as usize] = true;
+        }
+    }
+
+    /// Measure the triangles around a moved node again. `stir` also makes its
+    /// neighbours worth smoothing again.
+    fn moved(&mut self, v: u32, stir: bool) {
+        for i in 0..self.ring[v as usize].len() {
+            let t = self.ring[v as usize][i];
+            if stir {
+                self.touch(t);
+            } else {
+                let i = t as usize;
+                self.known[i] = self.quality_of(self.tris[i], self.tags[i]);
+            }
+        }
+    }
+
+    /// The edges of all triangles changed since the last call.
+    pub fn take_changed(&mut self) -> Vec<(u32, u32)> {
+        let changed = std::mem::take(&mut self.changed);
+        let mut out = Vec::with_capacity(changed.len() * 3);
+        for t in changed {
+            self.listed[t as usize] = false;
+            let tri = self.tris[t as usize];
+            if tri != DEAD {
+                for k in 0..3 {
+                    out.push((tri[k], tri[(k + 1) % 3]));
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether the surroundings of a node changed since it was last smoothed.
+    /// Clears the mark.
+    pub fn take_restless(&mut self, v: usize) -> bool {
+        std::mem::replace(&mut self.restless[v], false)
     }
 
     fn add_node(&mut self, pos: Point3, kind: Kind, sides: Sides) -> u32 {
@@ -394,6 +465,7 @@ impl<'a> Work<'a> {
         self.sides.push(sides);
         self.size.push(self.field.at(pos));
         self.ring.push(SmallVec::new());
+        self.restless.push(true);
         v
     }
 
@@ -413,6 +485,7 @@ impl<'a> Work<'a> {
             for v in tri {
                 self.ring[v as usize].push(t);
             }
+            self.touch(t);
         }
     }
 
@@ -420,6 +493,8 @@ impl<'a> Work<'a> {
         let t = self.tris.len() as u32;
         self.tris.push(DEAD);
         self.tags.push(tag);
+        self.known.push(f64::NAN);
+        self.listed.push(false);
         self.set_tri(t, tri);
         self.live += 1;
     }
@@ -442,8 +517,7 @@ impl<'a> Work<'a> {
             }
             (pos, Kind::Curve { chain, s }, sides, Some((chain, i, s)))
         } else {
-            let mid = self.pos[a as usize]
-                + (self.pos[b as usize] - self.pos[a as usize]) * 0.5;
+            let mid = self.pos[a as usize] + (self.pos[b as usize] - self.pos[a as usize]) * 0.5;
             let (side, pos) = self.side(g1, mid, a)?;
             let mut sides = Sides::new();
             sides.push(side);
@@ -452,7 +526,13 @@ impl<'a> Work<'a> {
         let old = self.quality(t1).min(self.quality(t2));
         let q = |x: u32, y: u32, z: u32, tag: u32| {
             // `u32::MAX` stands for the node that does not exist yet.
-            let at = |v: u32| if v == u32::MAX { pos } else { self.pos[v as usize] };
+            let at = |v: u32| {
+                if v == u32::MAX {
+                    pos
+                } else {
+                    self.pos[v as usize]
+                }
+            };
             let on = |v: u32| {
                 if v == u32::MAX {
                     &sides
@@ -507,9 +587,7 @@ impl<'a> Work<'a> {
     fn may_merge(&self, v: u32, w: u32) -> bool {
         match self.kind[v as usize] {
             Kind::Face => true,
-            Kind::Curve { chain, .. } => {
-                self.chain_of(v, w) == Some(chain)
-            }
+            Kind::Curve { chain, .. } => self.chain_of(v, w) == Some(chain),
             Kind::Fixed | Kind::Dead => false,
         }
     }
@@ -657,7 +735,7 @@ impl<'a> Work<'a> {
         let old = self.quality(t1).min(self.quality(t2));
         let (n1, n2) = ([a, d, c], [d, b, c]);
         let new = self.quality_of(n1, tag).min(self.quality_of(n2, tag));
-        if new <= old.mul_add(1.0 + 1e-3, 1e-6) {
+        if new <= (old * (1.0 + 1e-3) + 1e-6) {
             return false;
         }
         self.set_tri(t1, n1);
@@ -723,7 +801,10 @@ impl<'a> Work<'a> {
             return 0.0;
         }
         let step = sum * (1.0 / total);
-        let before = self.energy(v, at, &self.sides[v as usize]);
+        let before: f64 = self.ring[v as usize]
+            .iter()
+            .map(|&t| penalty(self.quality(t)))
+            .sum();
         for f in [1.0, 0.5, 0.2] {
             let Some((new, p)) = self.side(side.tag, at + step * f, v) else {
                 continue;
@@ -733,7 +814,9 @@ impl<'a> Work<'a> {
             if self.energy(v, p, &sides) < before * (1.0 - 1e-6) {
                 self.pos[v as usize] = p;
                 self.sides[v as usize] = sides;
-                return distance(p, at) / self.size[v as usize];
+                let step = distance(p, at) / self.size[v as usize];
+                self.moved(v, step > SETTLED);
+                return step;
             }
         }
         0.0
@@ -772,9 +855,9 @@ impl<'a> Work<'a> {
                 })
                 .fold(f64::INFINITY, f64::min)
         };
-        let old = worst(&self.sides[v as usize], at);
+        let old = self.ring_quality(v);
         for f in [1.0, 0.5, 0.25] {
-            let next = (goal - s).mul_add(f, s);
+            let next = (goal - s) * f + s;
             let p = run.carrier.at(next);
             let mut sides = Sides::new();
             for side in &self.sides[v as usize] {
@@ -790,6 +873,7 @@ impl<'a> Work<'a> {
                 self.sides[v as usize] = sides;
                 self.kind[v as usize] = Kind::Curve { chain, s: next };
                 self.chains[chain as usize].s[i] = next;
+                self.moved(v, true);
                 return distance(p, at) / self.size[v as usize];
             }
         }
@@ -883,6 +967,6 @@ fn penalty(q: f64) -> f64 {
     if q > EDGE {
         1.0 / q
     } else {
-        (EDGE - q).mul_add(1e6, 1.0 / EDGE)
+        (EDGE - q) * 1e6 + 1.0 / EDGE
     }
 }

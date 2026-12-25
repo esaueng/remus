@@ -5,10 +5,11 @@
 //! geometric predicates", 1997), so the answer is right for the coordinates
 //! as stored. Touching counts as crossing, except at shared nodes and edges.
 
-use remus_math::aabb::Aabb3;
-use remus_math::bvh::Bvh;
+use remus_math::compact_sort::CompactSort;
 use remus_math::filtered::{filtered_orient2d, filtered_orient3d};
 use remus_math::vec::{Point2, Point3};
+
+use crate::tree::{BoxTree, triangle_box};
 
 fn sign(x: f64) -> i32 {
     i32::from(x > 0.0) - i32::from(x < 0.0)
@@ -16,35 +17,27 @@ fn sign(x: f64) -> i32 {
 
 /// All pairs of triangles that cross, in index order, at most `limit`.
 #[must_use]
-pub fn crossing_pairs(
-    positions: &[Point3],
-    triangles: &[[u32; 3]],
-    limit: usize,
-) -> Vec<[u32; 2]> {
-    let boxes: Vec<(usize, Aabb3)> = triangles
+pub fn crossing_pairs(positions: &[Point3], triangles: &[[u32; 3]], limit: usize) -> Vec<[u32; 2]> {
+    let boxes: Vec<_> = triangles
         .iter()
-        .enumerate()
-        .map(|(i, t)| {
-            (
-                i,
-                Aabb3::from_points(t.map(|v| positions[v as usize])),
-            )
-        })
+        .map(|t| triangle_box(t.map(|v| positions[v as usize])))
         .collect();
-    let bvh = Bvh::build(&boxes);
+    let tree = BoxTree::new(boxes.clone());
     let mut out = Vec::new();
-    let mut hits = Vec::new();
-    for (i, bounds) in &boxes {
-        bvh.query_overlap_into(bounds, &mut hits);
-        hits.retain(|j| j > i);
+    let mut hits: Vec<u32> = Vec::new();
+    for (i, bounds) in boxes.into_iter().enumerate() {
+        hits.clear();
+        tree.visit(bounds, |j| {
+            if j as usize > i && cross(positions, triangles[i], triangles[j as usize]) {
+                hits.push(j);
+            }
+        });
         // Unique keys, so the order is fully determined.
-        remus_math::compact_sort::CompactSort::compact_sort_unstable(&mut hits[..]);
+        hits.compact_sort_unstable();
         for &j in &hits {
-            if cross(positions, triangles[*i], triangles[j]) {
-                out.push([*i as u32, j as u32]);
-                if out.len() >= limit {
-                    return out;
-                }
+            out.push([i as u32, j]);
+            if out.len() >= limit {
+                return out;
             }
         }
     }

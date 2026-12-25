@@ -128,8 +128,12 @@ fn plan(work: &Work<'_>, c: usize, twin: bool) -> Vec<f64> {
             i += 1;
         }
         let ((s0, c0), (s1, c1)) = (table[i - 1], table[i]);
-        let f = if c1 > c0 { (goal - c0) / (c1 - c0) } else { 0.5 };
-        out.push((s1 - s0).mul_add(f.clamp(0.0, 1.0), s0));
+        let f = if c1 > c0 {
+            (goal - c0) / (c1 - c0)
+        } else {
+            0.5
+        };
+        out.push((s1 - s0) * f.clamp(0.0, 1.0) + s0);
     }
     out.push(length);
     out
@@ -243,7 +247,7 @@ fn slide_chain(work: &mut Work<'_>, c: usize, plan: &[f64]) {
             // Not yet the planned number: spread them evenly over the plan.
             let r = i as f64 * steps / (n - 1) as f64;
             let k = (r.floor() as usize).min(plan.len() - 2);
-            (plan[k + 1] - plan[k]).mul_add(r - k as f64, plan[k])
+            (plan[k + 1] - plan[k]) * (r - k as f64) + plan[k]
         };
         work.slide(c as u32, i, goal);
     }
@@ -261,11 +265,7 @@ fn split_long(work: &mut Work<'_>, options: &MeshOptions) -> Result<(), MeshErro
         if long.is_empty() {
             break;
         }
-        long.compact_sort_by(|a, b| {
-            b.0.total_cmp(&a.0)
-                .then(a.1.cmp(&b.1))
-                .then(a.2.cmp(&b.2))
-        });
+        long.compact_sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
         // Splitting only the longest part of the list keeps neighbouring
         // edges from being split for the same reason twice.
         let bar = long[0].0 * 0.6;
@@ -300,11 +300,7 @@ fn merge_short(work: &mut Work<'_>) {
             .map(|(a, b)| (work.metric(a, b), a, b))
             .filter(|e| e.0 < SHORT)
             .collect();
-        short.compact_sort_by(|a, b| {
-            a.0.total_cmp(&b.0)
-                .then(a.1.cmp(&b.1))
-                .then(a.2.cmp(&b.2))
-        });
+        short.compact_sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
         let mut done = 0;
         for &(_, a, b) in &short {
             if work.kind[a as usize] != Kind::Dead
@@ -324,9 +320,10 @@ fn merge_short(work: &mut Work<'_>) {
 /// Swap diagonals until none improves. Returns how many were swapped.
 fn flips(work: &mut Work<'_>) -> usize {
     let mut total = 0;
-    for _ in 0..12 {
+    for _ in 0..30 {
+        let edges = work.take_changed();
         let mut done = 0;
-        for (a, b) in work.edges() {
+        for (a, b) in edges {
             if work.chain_of(a, b).is_none() && work.flip(a, b) {
                 done += 1;
             }
@@ -342,7 +339,7 @@ fn flips(work: &mut Work<'_>) -> usize {
 fn smooth(work: &mut Work<'_>) -> f64 {
     let mut moved = 0.0_f64;
     for v in 0..work.pos.len() {
-        if work.kind[v] == Kind::Face {
+        if work.kind[v] == Kind::Face && work.take_restless(v) {
             moved = moved.max(work.smooth_face(v as u32));
         }
     }

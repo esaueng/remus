@@ -131,9 +131,12 @@ fn finish<'a>(
         triangles.push(tri);
         tags.push(work.tags[t as usize]);
     }
-    debug_assert!(work.kind.iter().zip(&new_id).all(|(k, &i)| {
-        (*k == Kind::Dead) == (i == u32::MAX)
-    }));
+    debug_assert!(
+        work.kind
+            .iter()
+            .zip(&new_id)
+            .all(|(k, &i)| { (*k == Kind::Dead) == (i == u32::MAX) })
+    );
     let curves = work
         .chains
         .into_iter()
@@ -204,7 +207,10 @@ impl SurfaceMesh<'_> {
                 if out.contains_key(&key) {
                     continue;
                 }
-                let (p, q) = (self.positions[key.0 as usize], self.positions[key.1 as usize]);
+                let (p, q) = (
+                    self.positions[key.0 as usize],
+                    self.positions[key.1 as usize],
+                );
                 let mid = p + (q - p) * 0.5;
                 let carrier = &self.carriers[tag as usize];
                 let on = if carrier.is_planar() {
@@ -337,7 +343,9 @@ impl SurfaceMesh<'_> {
                 parent[a.max(b) as usize] = a.min(b);
             }
         }
-        (0..parent.len()).filter(|&v| parent[v] as usize == v).count()
+        (0..parent.len())
+            .filter(|&v| parent[v] as usize == v)
+            .count()
     }
 }
 
@@ -354,7 +362,7 @@ pub fn curved_cone_volume(p: [Vec3; 3], m: [Vec3; 3]) -> f64 {
     ];
     let mut sum = 0.0;
     for (a, w) in RULE {
-        let b = 2.0_f64.mul_add(-a, 1.0);
+        let b = 2.0_f64 * -a + 1.0;
         for [l0, l1, l2] in [[b, a, a], [a, b, a], [a, a, b]] {
             let shape = [
                 l0 * (2.0 * l0 - 1.0),
