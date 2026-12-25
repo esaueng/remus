@@ -45,7 +45,11 @@ impl<'a> FaceCarrier<'a> {
         let face = topo.face(face)?;
         let (grid, stretch) = match face.surface() {
             FaceSurface::Nurbs(n) => start_grid(n),
-            _ => (Vec::new(), 0.0),
+            FaceSurface::Plane { .. }
+            | FaceSurface::Cylinder(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_) => (Vec::new(), 0.0),
         };
         Ok(Self {
             surface: face.surface(),
@@ -399,7 +403,10 @@ impl EdgeCarrier {
         let n = match &curve {
             EdgeCurve::Line => 1,
             EdgeCurve::NurbsCurve(c) => EDGE_SAMPLES.max(c.control_points().len() * 8),
-            _ => EDGE_SAMPLES,
+            EdgeCurve::Circle(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => EDGE_SAMPLES,
         };
         let mut params = Vec::with_capacity(n + 1);
         let mut points = Vec::with_capacity(n + 1);

@@ -268,6 +268,15 @@ Quick reference — find the right file for any task:
 | Conservative finite-domain bounds with explicit confidence | `bounds/` (mod, curve, surface) |
 | Error types | `error.rs` |
 
+### L1: tetra (`crates/tetra/src/`)
+| Task | File(s) |
+|------|---------|
+| Fill a closed triangle surface with tetrahedra: entry point, options, report, stages | `lib.rs`, `error.rs`, `surface.rs` |
+| Delaunay mesh of the surface points, the editable mesh and its geometry | `insert.rs`, `mesh.rs`, `geom.rs` |
+| Recover surface edges and triangles, remove the outside, move helper points inside | `recover.rs`, `carve.rs`, `suppress.rs` |
+| Inside points, flips, smoothing and quality | `refine.rs`, `flip.rs`, `improve.rs`, `climb.rs`, `quality.rs` |
+| Final verification | `verify.rs` |
+
 ### L1: topology (`crates/topology/src/`)
 | Task | File(s) |
 |------|---------|
