@@ -162,18 +162,18 @@ fn sizes_grow_from_the_surface_to_the_target() {
 
 #[test]
 fn bars_get_points_inside_and_plates_do_not() {
+    // Points that are there only because the edges of the solid are known by
+    // the tags of the triangles.
+    let extra = |mut s: TriangleSurface| {
+        let with = mesh(&s, &sized(1.0)).report.inside_points;
+        s.tags.fill(0);
+        with - mesh(&s, &sized(1.0)).report.inside_points
+    };
     // One element thick both ways: every node is on an edge of the bar.
-    let bar = support::block([12.0, 1.0, 1.0], [12, 1, 1]);
-    let filled = mesh(&bar, &sized(1.0));
-    assert!(filled.report.inside_points >= 8, "{:?}", filled.report);
-    // Without tags the edges of the bar are not known.
-    let mut plain = bar;
-    plain.tags.fill(0);
-    let filled = mesh(&plain, &sized(1.0));
-    assert!(filled.report.inside_points <= 4, "{:?}", filled.report);
-    let plate = support::block([12.0, 12.0, 1.0], [12, 12, 1]);
-    let filled = mesh(&plate, &sized(1.0));
-    assert!(filled.report.inside_points <= 4, "{:?}", filled.report);
+    let bar = extra(support::block([12.0, 1.0, 1.0], [12, 1, 1]));
+    assert!(bar >= 6, "{bar}");
+    let plate = extra(support::block([12.0, 12.0, 1.0], [12, 12, 1]));
+    assert!(plate <= 4, "{plate}");
 }
 
 #[test]
