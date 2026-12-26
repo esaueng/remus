@@ -275,18 +275,27 @@ pub(super) fn tessellate_band_face_local(
     // Sample each rim's edges locally, dedup by quantized position, sort by
     // angle around the axis.
     let mut rims: Vec<Vec<Point3>> = Vec::with_capacity(2);
+    let mut turns_back = false;
     for cycle in &cycles {
         let mut pts: Vec<Point3> = Vec::new();
         let mut keys: std::collections::HashSet<(i64, i64, i64)> = std::collections::HashSet::new();
+        let mut travel = 0.0_f64;
         for &ci in cycle {
             let edge = topo.edge(curved[ci].0)?;
-            for p in sample_edge(topo, edge, deflection, angular_tol, false)? {
+            let samples = sample_edge(topo, edge, deflection, angular_tol, false)?;
+            travel += samples
+                .windows(2)
+                .map(|step| wrap_pi(project(step[1]).0 - project(step[0]).0).abs())
+                .sum::<f64>();
+            for p in samples {
                 let k = point_merge_key(p, MERGE_GRID);
                 if keys.insert(k) {
                     pts.push(p);
                 }
             }
         }
+        // One turn round, however it is cut into edges, unless it turns back.
+        turns_back |= travel > TAU + 1e-6;
         if pts.len() < 3 {
             return Ok(None);
         }
@@ -336,6 +345,32 @@ pub(super) fn tessellate_band_face_local(
     let unwrap = |a: f64| (a - base).rem_euclid(TAU);
     let a0: Vec<f64> = ring0.iter().map(|&i| unwrap(ang(i))).collect();
     let a1: Vec<f64> = ring1.iter().map(|&i| unwrap(ang(i))).collect();
+
+    // The order of angles is not a rim's own where it turns back; such a rim
+    // keeps the sweep below.
+    if !turns_back {
+        #[allow(clippy::cast_possible_truncation)]
+        let ring = |ids: &[usize]| -> LatRing { ids.iter().map(|&i| (ang(i), i as u32)).collect() };
+        let join = join_rims(&ring(&ring0), &ring(&ring1), |[a, b, c]| {
+            let [pa, pb, pc] = [a, b, c].map(|id| positions[id as usize]);
+            let [u, v] = uvs[a as usize];
+            Facing::of([pa, pb, pc], surf_normal(u, v))
+        });
+        if let RimJoin::Reordered {
+            triangles,
+            folded: false,
+        } = join
+        {
+            return Ok(Some(super::TriangleMeshUV {
+                mesh: TriangleMesh {
+                    positions,
+                    normals,
+                    indices: triangles.into_iter().flatten().collect(),
+                },
+                uvs,
+            }));
+        }
+    }
 
     let mut indices: Vec<u32> = Vec::with_capacity((n + m) * 3);
     let mut emit = |a: usize, b: usize, c: usize| {
@@ -413,8 +448,9 @@ pub(super) enum BandOutcome {
     /// The face is not a band this mesher reads.
     Declined,
     /// A wavy rim stands still in angle over some step (see
-    /// [`WAVY_RIM_STALL_SLOPE`]); nothing was emitted. The sweep can still be
-    /// run with [`StalledRims::Sweep`].
+    /// [`WAVY_RIM_STALL_SLOPE`]), or the two rims' samples were not joined
+    /// without a fold; nothing was emitted. The sweep can still be run with
+    /// [`StalledRims::Sweep`].
     Stalled,
 }
 
@@ -455,8 +491,8 @@ pub(super) enum StalledRims {
 /// Returns [`BandOutcome::Meshed`] when the band was handled here,
 /// [`BandOutcome::Declined`] when it is not a simple band (the caller then
 /// falls back to the snap or CDT path), and [`BandOutcome::Stalled`] when a
-/// wavy rim stands still in angle over some step and `stalled` is
-/// [`StalledRims::Decline`].
+/// wavy rim stands still in angle over some step, or the join would still
+/// fold, and `stalled` is [`StalledRims::Decline`].
 #[allow(clippy::too_many_lines)]
 pub(super) fn revolution_band_shared(
     topo: &Topology,
@@ -840,7 +876,30 @@ pub(super) fn revolution_band_shared(
     };
     let lo = with_angles(&rims[0], merged);
     let hi = with_angles(&rims[1], merged);
-    stitch_rings(merged, &lo, &hi, &emit);
+
+    let join = join_rims(&lo, &hi, |[a, b, c]| {
+        let [pa, pb, pc] = [a, b, c].map(|id| merged.positions[id as usize]);
+        let (u, v) = project(pa);
+        Facing::of([pa, pb, pc], surf_normal(u, v))
+    });
+    match join {
+        RimJoin::ByAngle(triangles) => {
+            for [a, b, c] in triangles {
+                emit(merged, a, b, c);
+            }
+        }
+        // Level rims fold only where two samples share an angle, as at a
+        // joint whose arcs do not share their end; they keep the sweep.
+        RimJoin::Reordered { folded: true, .. } if !has_wavy => {
+            stitch_rings(merged, &lo, &hi, &emit);
+        }
+        RimJoin::Reordered { folded: true, .. } if stalled == StalledRims::Decline => {
+            return Ok(BandOutcome::Stalled);
+        }
+        RimJoin::Reordered { triangles, .. } => {
+            merged.indices.extend(triangles.into_iter().flatten());
+        }
+    }
 
     Ok(BandOutcome::Meshed)
 }
@@ -2613,32 +2672,220 @@ fn stitch_rings(
     hi: &LatRing,
     emit: &impl Fn(&mut TriangleMesh, u32, u32, u32),
 ) {
+    stitch_ring_triangles(lo, hi, |[a, b, c]| emit(merged, a, b, c));
+}
+
+/// How a triangle lies against the wall it is on.
+struct Facing {
+    /// Twice its area as seen from outside the wall, negative where it faces
+    /// in.
+    out: f64,
+    /// Whether that is its own doing, and not the rounding of three corners in
+    /// line or of a triangle seen edge on, as between samples of a level arc.
+    plain: bool,
+}
+
+impl Facing {
+    fn of([a, b, c]: [Point3; 3], normal: Vec3) -> Self {
+        let cross = (b - a).cross(c - a);
+        let (out, size) = (cross.dot(normal), cross.length());
+        let longest = [b - a, c - b, a - c]
+            .iter()
+            .map(|side| side.dot(*side))
+            .fold(0.0, f64::max);
+        Self {
+            out,
+            plain: out.abs() > 1e-3 * size && size > 1e-9 * longest,
+        }
+    }
+}
+
+/// The triangles that join a band's two rims (see [`join_rims`]).
+enum RimJoin {
+    /// Joined in the order of the samples' angles: every triangle, its corners
+    /// in the join's order, faces out alike, or in alike.
+    ByAngle(Vec<[u32; 3]>),
+    /// Joined by [`join_without_folds`]; every triangle wound for the band to
+    /// face out.
+    Reordered {
+        triangles: Vec<[u32; 3]>,
+        /// Whether some triangle lies folded all the same.
+        folded: bool,
+    },
+}
+
+/// Join the two rims of a cylinder or cone band by [`stitch_rings`]'s order,
+/// or, where that folds, by [`join_without_folds`]. Either way the join has as
+/// many triangles as the rims have samples.
+///
+/// A rim that climbs the wall nearly along a ruling (a hole's rim beside its
+/// widest point) has the wall on one side of its step only, and the other
+/// rim's sample next in angle may stand on the other: the triangle between
+/// them lies folded over its neighbours. Turned over by itself to face out, it
+/// would run its sides the same way as the three beside it.
+///
+/// `facing` says how far a triangle, its corners in the order given, faces out
+/// of the wall.
+fn join_rims(lo: &LatRing, hi: &LatRing, facing: impl Fn([u32; 3]) -> Facing) -> RimJoin {
+    // The join orders the corners of all its triangles alike, so all of them
+    // face out or, with the rims the other way up, all of them in.
+    let mut triangles = Vec::with_capacity(lo.len() + hi.len());
+    stitch_ring_triangles(lo, hi, |tri| triangles.push(tri));
+    let out: Vec<f64> = triangles.iter().map(|&tri| facing(tri).out).collect();
+    let side = out.iter().sum::<f64>().signum();
+    if out.iter().all(|out| out * side >= 0.0) {
+        return RimJoin::ByAngle(triangles);
+    }
+    let facing = |tri| {
+        let Facing { out, plain } = facing(tri);
+        Facing {
+            out: out * side,
+            plain,
+        }
+    };
+    let mut triangles = join_without_folds(lo, hi, facing);
+    let folded = triangles.iter().any(|&tri| facing(tri).out < 0.0);
+    if side < 0.0 {
+        for tri in &mut triangles {
+            tri.swap(1, 2);
+        }
+    }
+    RimJoin::Reordered { triangles, folded }
+}
+
+/// A rim's sample: which rim of the two, and its vertex.
+type RimSample = (usize, u32);
+
+/// The triangles that join two rims as [`stitch_rings`] does, but for the
+/// steps where that folds (`facing` below zero).
+///
+/// The strip between two rims in the order of their samples' angles is a
+/// polygon no upright line crosses twice, and one pass over the samples in
+/// that order, keeping the run no triangle has yet cut off, fills it with
+/// triangles between its own corners. A step that folds is left open: the
+/// next samples of its rim close it from their side where they can (a tab is
+/// filled along its foot), and else the other rim's next sample does. So no
+/// triangle reaches further round than one step of either rim, and every
+/// sample is taken up and cut off once, however long the rims climb.
+fn join_without_folds(
+    lo: &LatRing,
+    hi: &LatRing,
+    facing: impl Fn([u32; 3]) -> Facing,
+) -> Vec<[u32; 3]> {
+    let mut triangles = Vec::with_capacity(lo.len() + hi.len());
+    if lo.len() < 2 || hi.len() < 2 {
+        return triangles;
+    }
+    // Cut the strip open between two samples, one of either rim, with none
+    // between them in angle: that cut crosses neither rim.
+    let ahead = |from: f64, to: f64| (to - from).rem_euclid(TAU);
+    let (mut upper, mut gap) = (0, f64::INFINITY);
+    for (k, sample) in hi.iter().enumerate() {
+        let step = ahead(lo[0].0, sample.0);
+        if step < gap {
+            (upper, gap) = (k, step);
+        }
+    }
+    let (mut lower, mut gap) = (0, f64::INFINITY);
+    for (k, sample) in lo.iter().enumerate() {
+        let step = ahead(sample.0, hi[upper].0);
+        if step <= gap {
+            (lower, gap) = (k, step);
+        }
+    }
+    let from = |ring: &LatRing, first: usize| -> LatRing {
+        let ring: LatRing = [&ring[first..], &ring[..first]].concat();
+        // Once round, the first sample again at the end.
+        let ids = ring.iter().chain(ring.first()).map(|&(_, id)| id);
+        unwrapped_longitudes(&ring).into_iter().zip(ids).collect()
+    };
+    let rims = [from(lo, lower), from(hi, upper)];
+    // The whole turns between the two rims' readings of the cut.
+    let turns = ((rims[0][0].0 + gap - rims[1][0].0) / TAU).round() * TAU;
+
+    // The triangle of two samples and a later one, wound as the sweep winds
+    // it.
+    let wound = |a: RimSample, b: RimSample, last: RimSample| match (a.0, b.0) {
+        (0, 0) => [a.1, b.1, last.1],
+        (0, _) => [a.1, last.1, b.1],
+        (_, 0) => [b.1, last.1, a.1],
+        _ => [last.1, b.1, a.1],
+    };
+    // The run not yet cut off: a sample of the one rim, then samples of the
+    // other.
+    let mut open: Vec<RimSample> = vec![(0, rims[0][0].1), (1, rims[1][0].1)];
+    let mut take = |last: RimSample| {
+        let top = open[open.len() - 1];
+        if top.0 != last.0 {
+            triangles.extend(open.windows(2).map(|run| wound(run[0], run[1], last)));
+            open.clear();
+            open.extend([top, last]);
+            return;
+        }
+        while let [.., a, b] = open[..] {
+            let tri = wound(a, b, last);
+            let Facing { out, plain } = facing(tri);
+            // Three samples of one rim in line have no wall between them.
+            if out < 0.0 || (a.0 == b.0 && !plain) {
+                break;
+            }
+            triangles.push(tri);
+            open.pop();
+        }
+        open.push(last);
+    };
+    let (mut i, mut j) = (1, 1);
+    while i < lo.len() || j < hi.len() {
+        let next = |at: usize, ring: &LatRing| {
+            if at < ring.len() - 1 {
+                ring[at].0
+            } else {
+                f64::INFINITY
+            }
+        };
+        if stitch_advances_lower(next(i, &rims[0]), next(j, &rims[1]) + turns) {
+            take((0, rims[0][i].1));
+            i += 1;
+        } else {
+            take((1, rims[1][j].1));
+            j += 1;
+        }
+    }
+    // The far side of the cut.
+    take((0, rims[0][lo.len()].1));
+    take((1, rims[1][hi.len()].1));
+    triangles
+}
+
+/// The longitude reached after `k` forward steps round a ring, `k = 0..=len`,
+/// unwrapped to increase strictly. Step 0 is the ring's first longitude; step
+/// `len` returns to it plus one full turn.
+fn unwrapped_longitudes(ring: &LatRing) -> Vec<f64> {
+    let mut acc = Vec::with_capacity(ring.len() + 1);
+    let mut prev = ring[0].0;
+    acc.push(prev);
+    for k in 1..=ring.len() {
+        let raw = ring[k % ring.len()].0;
+        // Forward gap to the next vertex, in (0, 2π]: a full turn on the
+        // wrap-around step (k == len), the spacing otherwise.
+        let mut gap = (raw - prev).rem_euclid(std::f64::consts::TAU);
+        if gap <= 0.0 {
+            gap = std::f64::consts::TAU;
+        }
+        prev += gap;
+        acc.push(prev);
+    }
+    acc
+}
+
+/// The triangles of [`stitch_rings`], in order.
+fn stitch_ring_triangles(lo: &LatRing, hi: &LatRing, mut emit: impl FnMut([u32; 3])) {
     if lo.len() < 2 || hi.len() < 2 {
         return;
     }
     let (nl, nh) = (lo.len(), hi.len());
-    // Precompute the unwrapped (strictly increasing) longitude reached after
-    // `k` forward steps on each ring, k = 0..=len. Step 0 is the ring's first
-    // longitude; step len returns to it plus one full turn.
-    let unwrap_ring = |ring: &LatRing| -> Vec<f64> {
-        let mut acc = Vec::with_capacity(ring.len() + 1);
-        let mut prev = ring[0].0;
-        acc.push(prev);
-        for k in 1..=ring.len() {
-            let raw = ring[k % ring.len()].0;
-            // Forward gap to the next vertex, in (0, 2π]: a full turn on the
-            // wrap-around step (k == len), the spacing otherwise.
-            let mut gap = (raw - prev).rem_euclid(std::f64::consts::TAU);
-            if gap <= 0.0 {
-                gap = std::f64::consts::TAU;
-            }
-            prev += gap;
-            acc.push(prev);
-        }
-        acc
-    };
-    let lo_ang = unwrap_ring(lo);
-    let hi_ang = unwrap_ring(hi);
+    let lo_ang = unwrapped_longitudes(lo);
+    let hi_ang = unwrapped_longitudes(hi);
 
     // Each ring is advanced exactly once around (nl + nh advances total). Once a
     // ring has completed its revolution (`i == nl` / `j == nh`) it must not
@@ -2652,12 +2899,10 @@ fn stitch_rings(
         // Advance whichever ring's next vertex comes first in longitude; the new
         // triangle's apex stays on the ring that did not advance.
         if stitch_advances_lower(lo_next, hi_next) {
-            let li_next = lo[(i + 1) % nl].1;
-            emit(merged, li, li_next, hj);
+            emit([li, lo[(i + 1) % nl].1, hj]);
             i += 1;
         } else {
-            let hj_next = hi[(j + 1) % nh].1;
-            emit(merged, li, hj_next, hj);
+            emit([li, hi[(j + 1) % nh].1, hj]);
             j += 1;
         }
     }
@@ -3673,6 +3918,10 @@ mod frame_storage_oracle_tests;
 #[cfg(test)]
 #[path = "nonplanar/stitch_tie_tests.rs"]
 mod stitch_tie_tests;
+
+#[cfg(test)]
+#[path = "nonplanar/steep_rim_tests.rs"]
+mod steep_rim_tests;
 
 thread_local! {
     /// Set while [`with_spliced_cylinder_walks`] runs its attempt.
