@@ -6,6 +6,7 @@ use remus_math::compact_sort::CompactSort;
 use remus_math::det_hash::{DetHashMap as HashMap, DetHashSet as HashSet};
 
 use remus_blend::BlendFaceOrigins;
+use remus_blend::end_walls::{EndLeg, wall_cuts_flat_end};
 use remus_math::nurbs::fitting::interpolate_with_params;
 use remus_math::nurbs::surface::NurbsSurface;
 use remus_math::surfaces::CylindricalSurface;
@@ -4173,6 +4174,23 @@ pub fn fillet_rolling_ball_with_origins(
                     )? {
                         fillet_contact_map.insert((vi, edge_id.index(), f1.index()), r1);
                         fillet_contact_map.insert((vi, edge_id.index(), f2.index()), r2);
+                        continue;
+                    }
+                    // Left on the vertex's section, the stripe's end would be
+                    // drawn into a side face whose plane it leaves, or closed
+                    // by a flat stub short of (or past) that face. A plane
+                    // along the edge ends nothing: a support that runs on.
+                    let reach =
+                        topo.vertex(edge.end())?.point() - topo.vertex(edge.start())?.point();
+                    if plane.0.dot(reach).abs() > 1e-6 * reach.length() {
+                        return Err(crate::OperationsError::Unsupported {
+                            operation: "fillet",
+                            reason: format!(
+                                "the round along edge {} meets the oblique face at its end past \
+                                 vertex {vi}",
+                                edge_id.index()
+                            ),
+                        });
                     }
                     continue;
                 }
@@ -4325,6 +4343,52 @@ pub fn fillet_rolling_ball_with_origins(
                         || (ca - cb).length() < tol.linear
                     {
                         continue;
+                    }
+                    // Only a neighbour the arc runs into smoothly leaves its
+                    // end open. A wall across it cuts the round, which the
+                    // facet would stop square, short of that wall or past it.
+                    let along = sample_edge_tangent(
+                        edge.curve(),
+                        topo.vertex(edge.start())?.point(),
+                        topo.vertex(edge.end())?.point(),
+                        if edge.start() == vid { 0.0 } else { 1.0 },
+                    )
+                    .normalize()?;
+                    // Beside the arc each support leaves the corner along one
+                    // more edge, which the facet's leg to its contact follows.
+                    let leg = |support: FaceId, contact: Point3| {
+                        let face = topo.face(support)?;
+                        let mut at_corner = Vec::new();
+                        for &wire in std::iter::once(&face.outer_wire()).chain(face.inner_wires()) {
+                            for oe in topo.wire(wire)?.edges() {
+                                let e = topo.edge(oe.edge())?;
+                                if oe.edge() != edge_id && (e.start() == vid || e.end() == vid) {
+                                    at_corner.push(oe.edge());
+                                }
+                            }
+                        }
+                        let along_edge = match at_corner[..] {
+                            [only] => Some(only),
+                            _ => None,
+                        };
+                        Ok::<_, crate::OperationsError>(EndLeg::straight(
+                            topo, along_edge, vid, contact,
+                        )?)
+                    };
+                    let legs = [leg(fa, ca)?, leg(fb, cb)?];
+                    for &across in vertex_faces.get(&vi).into_iter().flatten() {
+                        if across == fa || across == fb {
+                            continue;
+                        }
+                        if wall_cuts_flat_end(topo, across, vid, along, &legs)? {
+                            return Err(crate::OperationsError::Unsupported {
+                                operation: "fillet",
+                                reason: format!(
+                                    "the round along edge {} runs into the oblique face at vertex {vi}",
+                                    edge_id.index()
+                                ),
+                            });
+                        }
                     }
                     map.insert(vi, (c, ca, fa.index(), cb, fb.index()));
                 }

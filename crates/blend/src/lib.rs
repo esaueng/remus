@@ -23,6 +23,7 @@ mod chamfer_floor_chain;
 mod chamfer_spline_rim;
 pub(crate) mod closed_walk;
 pub(crate) mod corner;
+pub mod end_walls;
 pub(crate) mod equal_radius_boss_corner;
 pub mod face_face;
 pub mod fillet_builder;

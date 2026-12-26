@@ -428,7 +428,9 @@ pub struct BlendFaceInfo {
 /// sides: two straight edges) or two (a concave notch whose contact splits
 /// the corner edge: three straight edges). Every replaced edge must be
 /// straight; anything else (an already-notched arc, a curved wall) is left
-/// alone. Returns whether a replacement happened.
+/// alone, and so is a face whose surface the arc leaves: the band ends on its
+/// own square section there, which a wall across it at another angle does not
+/// carry. Returns whether a replacement happened.
 pub fn notch_face_corner_with_arc(
     topo: &mut Topology,
     face_id: FaceId,
@@ -500,7 +502,7 @@ pub fn notch_face_corner_with_arc(
                 let (a, b) = (edge.start(), edge.end());
                 (a == va && b == vb) || (a == vb && b == va)
             });
-            if duplicates_survivor {
+            if duplicates_survivor || !surface_carries(topo, face_id, arc_eid)? {
                 continue;
             }
             let mut new_oes: Vec<OrientedEdge> = Vec::with_capacity(n - len + 1);
@@ -531,6 +533,33 @@ pub fn notch_face_corner_with_arc(
         }
     }
     Ok(None)
+}
+
+/// Whether every sample of `edge` lies on `face`'s surface, within ten times
+/// the linear tolerance: a walked band stops a few tolerances short of the
+/// wall that ends it.
+fn surface_carries(topo: &Topology, face: FaceId, edge: EdgeId) -> Result<bool, BlendError> {
+    const SAMPLES: u32 = 8;
+    let band = 10.0 * remus_math::tolerance::Tolerance::new().linear;
+    let surface = topo.face(face)?.surface();
+    let e = topo.edge(edge)?;
+    let (start, end) = (
+        topo.vertex(e.start())?.point(),
+        topo.vertex(e.end())?.point(),
+    );
+    let (t0, t1) = e.strict_domain().map_err(crate::edge_domain_input)?;
+    Ok((0..=SAMPLES).all(|i| {
+        let t = t0 + (t1 - t0) * f64::from(i) / f64::from(SAMPLES);
+        let p = e.curve().evaluate_with_endpoints(t, start, end);
+        if let FaceSurface::Plane { normal, d } = surface {
+            let off = normal.dot(p - Point3::new(0.0, 0.0, 0.0)) - d;
+            return off.abs() <= band * normal.length();
+        }
+        surface
+            .project_point(p)
+            .and_then(|(u, v)| surface.evaluate(u, v))
+            .is_some_and(|foot| (foot - p).length() <= band)
+    }))
 }
 
 /// Adapter that provides [`ParametricSurface`] for a `FaceSurface::Plane`.
