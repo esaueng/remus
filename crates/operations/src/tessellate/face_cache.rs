@@ -262,15 +262,17 @@ pub(super) struct MeshRequest {
     pub(super) wall_fill: WallFill,
 }
 
-/// How a trimmed cylinder wall is filled with triangles.
+/// How a trimmed cylinder wall, or a spline wall between two level rims, is
+/// filled with triangles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WallFill {
     /// Rows of points as dense as the columns where the trim crosses the
-    /// rulings: near-square triangles, often well inside the
-    /// deflection.
+    /// rulings and on every spline wall: near-square triangles, often well
+    /// inside the deflection.
     Even,
-    /// Laid out by the rulings (`ruled_wall`): far fewer triangles, long and
-    /// thin, that use the deflection up. For display only.
+    /// Laid out by the rulings (`ruled_wall`), and on a spline wall in as few
+    /// rows as it needs (`rows_between_level_rims`): far fewer triangles, long
+    /// and thin, that use the deflection up. For display only.
     SparseDisplay,
 }
 

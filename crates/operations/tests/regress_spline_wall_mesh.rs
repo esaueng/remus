@@ -1,8 +1,9 @@
 //! Display meshes of walls other systems write as splines.
 //!
-//! - A round wall whose carrier is a spline got a row of points along its
+//! - A round wall whose carrier is a spline has a row of points along its
 //!   straight direction for every step around it: 68 000 triangles on the
-//!   shank of a bolt that a few hundred describe.
+//!   shank of a bolt that a few hundred describe. The default mesh keeps them,
+//!   since it is measured too; the sparse display mesh does not.
 //! - A quarter of a ball between two meridians, one of them a spline that
 //!   stands a few hundredths of a micrometre off it, was charted through both
 //!   poles of its own axis: 344 open edges, and 60 % of the ball's quarter.
@@ -18,7 +19,10 @@ use remus_math::nurbs::fitting::interpolate;
 use remus_math::surfaces::SphericalSurface;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::extrude::extrude;
-use remus_operations::tessellate::{TriangleMesh, edge_census, tessellate_solid_with_tolerance};
+use remus_operations::tessellate::{
+    TriangleMesh, edge_census, tessellate_solid_grouped_sparse_display,
+    tessellate_solid_grouped_with_tolerance, tessellate_solid_with_tolerance,
+};
 use remus_topology::Topology;
 use remus_topology::edge::{Edge, EdgeCurve};
 use remus_topology::face::{Face, FaceSurface};
@@ -101,8 +105,18 @@ fn a_shank_of_two_spline_halves_takes_triangles_for_its_curvature_only() {
     ));
     let shank = extrude(&mut topo, profile, up, height).unwrap();
 
-    for (deflection, most) in [(0.01, 3000), (0.0025, 4500)] {
-        let mesh = tessellate_solid_with_tolerance(&topo, shank, deflection, 0.12).unwrap();
+    let default = |deflection: f64| {
+        tessellate_solid_grouped_with_tolerance(&topo, shank, deflection, 0.12).unwrap()
+    };
+    let sparse = |deflection: f64| {
+        tessellate_solid_grouped_sparse_display(&topo, shank, deflection, 0.12).unwrap()
+    };
+    for (deflection, (mesh, _), most) in [
+        (0.01, sparse(0.01), 3000),
+        (0.0025, sparse(0.0025), 4500),
+        (0.01, default(0.01), usize::MAX),
+        (0.0025, default(0.0025), usize::MAX),
+    ] {
         assert_closed(&mesh, "shank");
         let off = farthest(&mesh, |p| {
             // The ends are flat: only the wall's own points count.

@@ -3814,7 +3814,7 @@ pub(super) fn tessellate_nonplanar_cdt_filled(
 ) -> Result<(), crate::OperationsError> {
     let first = match wall_fill {
         WallFill::Even => WallLayout::Usual,
-        WallFill::SparseDisplay => WallLayout::ByTrim,
+        WallFill::SparseDisplay => WallLayout::Sparse,
     };
     // Whether a wall is better laid out by its rulings shows on its triangles
     // (see `ruled_wall`).
@@ -3838,21 +3838,22 @@ pub(super) fn tessellate_nonplanar_cdt_filled(
     Ok(())
 }
 
-/// How [`tessellate_nonplanar_cdt_in`] lays out a cylinder wall.
+/// How [`tessellate_nonplanar_cdt_in`] lays out a wall.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WallLayout {
     /// In the usual box, filled as its trim asks.
     Usual,
-    /// By its rulings where its trim would fill the usual box with rows of
-    /// points, and in the usual box otherwise.
-    ByTrim,
-    /// By its rulings, whatever its trim.
+    /// A cylinder wall by its rulings where its trim would fill the usual box
+    /// with rows of points, and in the usual box otherwise. A spline wall
+    /// between two level rims with the rows it needs along them.
+    Sparse,
+    /// A cylinder wall by its rulings, whatever its trim.
     Ruled,
 }
 
 /// [`tessellate_nonplanar_cdt`] in one `layout`. `Ok(false)` emits nothing:
-/// the usual box left the wall triangles that span more than the deflection
-/// allows, and it is to be laid out by its rulings.
+/// the usual box left a cylinder wall triangles that span more than the
+/// deflection allows, and it is to be laid out by its rulings.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn tessellate_nonplanar_cdt_in(
     topo: &Topology,
@@ -4622,7 +4623,7 @@ fn tessellate_nonplanar_cdt_in(
         FaceSurface::Cylinder(cylinder)
             if hole_uvs.is_empty()
                 && (layout == WallLayout::Ruled
-                    || layout == WallLayout::ByTrim
+                    || layout == WallLayout::Sparse
                         && (has_ellipse_edge(topo, outer_edges)
                             || nurbs_trim_climbs(
                                 topo,
@@ -4888,7 +4889,8 @@ fn tessellate_nonplanar_cdt_in(
         } else {
             let (n_u, n_v) =
                 interior_grid_resolution(chart_surface, du, dv, deflection, angular_tol);
-            // Triangles join a rim's chords to the first row beside it. Where
+            // For a sparse display a wall between two level rims takes few rows.
+            // Its triangles join a rim's chords to the first row beside it. Where
             // the chords leave the surface (a straight edge across a rounded
             // end) long rows would carry that half way over the face. A few
             // times the deflection leaves room for a spline rim's sampling.
@@ -4904,18 +4906,19 @@ fn tessellate_nonplanar_cdt_in(
                     })
                 })
             };
-            let (n_u, n_v) = if hole_uvs.is_empty() && rims_on_face() {
-                rows_between_level_rims(
-                    chart_surface,
-                    &boundary_uv,
-                    ((u_min, u_max), (v_min, v_max)),
-                    (n_u, n_v),
-                    deflection,
-                    angular_tol,
-                )
-            } else {
-                (n_u, n_v)
-            };
+            let (n_u, n_v) =
+                if layout == WallLayout::Sparse && hole_uvs.is_empty() && rims_on_face() {
+                    rows_between_level_rims(
+                        chart_surface,
+                        &boundary_uv,
+                        ((u_min, u_max), (v_min, v_max)),
+                        (n_u, n_v),
+                        deflection,
+                        angular_tol,
+                    )
+                } else {
+                    (n_u, n_v)
+                };
             let n_v = interior_rows_for_boundary(
                 face_data.surface(),
                 &boundary_uv,

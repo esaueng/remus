@@ -885,12 +885,14 @@ pub fn tessellate_solid_grouped_with_tolerance(
 ///
 /// As [`tessellate_solid_grouped_with_tolerance`], but a cylinder wall whose
 /// trim crosses its rulings (cut by another cylinder or a slant plane, or with
-/// a stepped rim) is laid out along them. That takes a tenth to a hundredth of
-/// the triangles the default gives such a wall. Every other face is meshed as
-/// by default.
+/// a stepped rim) is laid out along them, and a spline wall straight between
+/// two level rims takes only the rows its twist and its rims' samples need.
+/// That takes a tenth to a hundredth of the triangles the default gives such a
+/// wall. Every other face is meshed as by default.
 ///
-/// The mesh is closed, each face keeps its orientation, and these walls stay
-/// within `deflection`. They pay for the smaller count, though:
+/// The mesh is closed and each face keeps its orientation. These cylinder walls
+/// stay within `deflection`, and the spline walls as near to it as by default.
+/// They pay for the smaller count, though:
 ///
 /// * their triangles are long and thin, most with an angle of a degree or two;
 /// * they use the whole deflection where the default stays far inside it, so
