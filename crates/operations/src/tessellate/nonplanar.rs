@@ -3768,7 +3768,7 @@ pub(super) fn with_spliced_cylinder_walks<T>(
 /// Projects shared edge points into (u,v) parameter space, generates interior
 /// sample points, then runs Constrained Delaunay Triangulation. Boundary
 /// vertices use their pre-existing global IDs (watertight by construction).
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn tessellate_nonplanar_cdt(
     topo: &Topology,
     face_id: FaceId,
@@ -3781,6 +3781,54 @@ pub(super) fn tessellate_nonplanar_cdt(
     merged: &mut TriangleMesh,
     point_to_global: &mut PointMergeMap,
 ) -> Result<(), crate::OperationsError> {
+    // Whether a wall is better laid out by its rulings shows on its triangles
+    // (see `ruled_wall`).
+    for layout in [WallLayout::Usual, WallLayout::Ruled] {
+        if tessellate_nonplanar_cdt_in(
+            topo,
+            face_id,
+            face_data,
+            deflection,
+            angular_tol,
+            circle_floor,
+            allow_cylinder_strip,
+            layout,
+            edge_global_indices,
+            merged,
+            point_to_global,
+        )? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// How [`tessellate_nonplanar_cdt_in`] lays out a cylinder wall.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WallLayout {
+    /// In the usual box, filled as its trim asks.
+    Usual,
+    /// By its rulings.
+    Ruled,
+}
+
+/// [`tessellate_nonplanar_cdt`] in one `layout`. `Ok(false)` emits nothing:
+/// the usual box left the wall triangles that span more than the deflection
+/// allows, and it is to be laid out by its rulings.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn tessellate_nonplanar_cdt_in(
+    topo: &Topology,
+    face_id: FaceId,
+    face_data: &remus_topology::face::Face,
+    deflection: f64,
+    angular_tol: f64,
+    circle_floor: bool,
+    allow_cylinder_strip: bool,
+    layout: WallLayout,
+    edge_global_indices: &DetHashMap<usize, Vec<u32>>,
+    merged: &mut TriangleMesh,
+    point_to_global: &mut PointMergeMap,
+) -> Result<bool, crate::OperationsError> {
     use remus_math::cdt::Cdt;
     use remus_math::vec::Point2;
     use remus_topology::edge::EdgeId;
@@ -4435,7 +4483,7 @@ pub(super) fn tessellate_nonplanar_cdt(
         )
     {
         merged.indices.extend(triangles);
-        return Ok(());
+        return Ok(true);
     }
     let du = u_max - u_min;
     let dv = v_max - v_min;
@@ -4450,7 +4498,7 @@ pub(super) fn tessellate_nonplanar_cdt(
     // the face exactly as it does at the origin.
     let negligible = |short: f64, long: f64| short <= 1e-9 * long.max(1e-12);
     if negligible(dv, du) || negligible(du, dv) {
-        return Ok(());
+        return Ok(true);
     }
 
     // Triangulate in a SQUARE parameter box, not the raw (u, v) one.
@@ -4528,7 +4576,22 @@ pub(super) fn tessellate_nonplanar_cdt(
         | FaceSurface::Sphere(_)
         | FaceSurface::Torus(_) => None,
     };
-    let v_scale = if let Some(radius) = unrolled_radius {
+    // A cylinder wall the usual box left badly supported is laid out by its own
+    // rule (see `ruled_wall`).
+    let ruled_wall = match chart_surface {
+        FaceSurface::Cylinder(cylinder) if layout == WallLayout::Ruled && hole_uvs.is_empty() => {
+            ruled_wall::RuledWall::plan(cylinder, &boundary_uv, (du, dv), deflection, angular_tol)
+        }
+        FaceSurface::Cylinder(_)
+        | FaceSurface::Plane { .. }
+        | FaceSurface::Nurbs(_)
+        | FaceSurface::Cone(_)
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_) => None,
+    };
+    let v_scale = if let Some(wall) = ruled_wall {
+        wall.v_scale
+    } else if let Some(radius) = unrolled_radius {
         1.0 / radius
     } else if du > 1e-15 && dv > 1e-15 {
         // A NURBS chart triangulates in surface lengths along each axis
@@ -4555,6 +4618,21 @@ pub(super) fn tessellate_nonplanar_cdt(
     } else {
         1.0
     };
+    // In the usual box no triangle of a cylinder wall may span more than the
+    // deflection allows either: a run that stops part of
+    // the way up it, a notch or a lens, is no reason for rows of its own and
+    // can leave the triangles beside it unsupported.
+    let watched_wall = ruled_wall.or_else(|| match chart_surface {
+        FaceSurface::Cylinder(cylinder) if hole_uvs.is_empty() && sheared.is_none() => {
+            ruled_wall::RuledWall::watching(cylinder.radius(), v_scale, deflection)
+        }
+        FaceSurface::Cylinder(_)
+        | FaceSurface::Plane { .. }
+        | FaceSurface::Nurbs(_)
+        | FaceSurface::Cone(_)
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_) => None,
+    });
     let to_cdt = |u: f64, v: f64| {
         sheared.map_or_else(
             || Point2::new(u, v * v_scale),
@@ -4714,6 +4792,9 @@ pub(super) fn tessellate_nonplanar_cdt(
     // A cone face's interior points and their samples, kept for its fold
     // repair (B289, see `cone_fold_repair`); moved, never copied.
     let mut cone_interior: Option<ConeInterior> = None;
+    // A ruled wall's interior points, their samples and the merge cells
+    // taken, for the points its triangles still ask for.
+    let mut wall_interior: Option<(ConeInterior, MergeCells)> = None;
 
     if du > 1e-15 && dv > 1e-15 {
         let sheared_grid = sheared.map(|(chart, surface)| {
@@ -4730,6 +4811,9 @@ pub(super) fn tessellate_nonplanar_cdt(
         });
         let (n_u, n_v) = if let Some((_, grid)) = sheared_grid {
             (grid.n_s, grid.n_v)
+        } else if ruled_wall.is_some() {
+            // Its own rows are laid below, clear of the boundary.
+            (1, 1)
         } else {
             let (n_u, n_v) =
                 interior_grid_resolution(chart_surface, du, dv, deflection, angular_tol);
@@ -4802,10 +4886,7 @@ pub(super) fn tessellate_nonplanar_cdt(
             }
             prepared_boundary.is_on_boundary(point)
         };
-        let has_ellipse_wire = outer_edges.iter().any(|oriented| {
-            topo.edge(oriented.edge())
-                .is_ok_and(|edge| matches!(edge.curve(), EdgeCurve::Ellipse(_)))
-        });
+        let has_ellipse_wire = ruled_wall.is_none() && has_ellipse_edge(topo, outer_edges);
         // Containment of the whole grid, one row of constant v at a time
         // (see `polygon_row_contains`): the same answers as testing every
         // grid point against every boundary segment, without the
@@ -4854,10 +4935,12 @@ pub(super) fn tessellate_nonplanar_cdt(
         // no band between two levels ever triangulates unsupported. Plain
         // two-level walls return `None` there, keeping their row count
         // unchanged.
-        if matches!(
-            face_data.surface(),
-            FaceSurface::Cylinder(_) | FaceSurface::Cone(_)
-        ) && chart_wires.holes.is_empty()
+        if ruled_wall.is_none()
+            && matches!(
+                face_data.surface(),
+                FaceSurface::Cylinder(_) | FaceSurface::Cone(_)
+            )
+            && chart_wires.holes.is_empty()
             && let Some(extra) = stepped_rim_interior_points(
                 topo,
                 face_data,
@@ -4888,31 +4971,12 @@ pub(super) fn tessellate_nonplanar_cdt(
         // at the extremes. Blend acceptance no longer leans on this mesh
         // (B71's analytic material oracle), so opening the gate cannot flip a
         // wrong-side verdict.
-        let has_nurbs_revolved_wire = matches!(
-            face_data.surface(),
-            FaceSurface::Cylinder(_) | FaceSurface::Cone(_)
-        ) && outer_edges.iter().any(|oriented| {
-            topo.edge(oriented.edge()).is_ok_and(|edge| {
-                if !matches!(edge.curve(), EdgeCurve::NurbsCurve(_)) {
-                    return false;
-                }
-                let mut span = (
-                    f64::INFINITY,
-                    f64::NEG_INFINITY,
-                    f64::INFINITY,
-                    f64::NEG_INFINITY,
-                );
-                for (&(u, v), sample) in boundary_uv.iter().zip(&boundary_3d) {
-                    if sample.2 == oriented.edge() {
-                        span.0 = span.0.min(u);
-                        span.1 = span.1.max(u);
-                        span.2 = span.2.min(v);
-                        span.3 = span.3.max(v);
-                    }
-                }
-                span.1 - span.0 > 1e-9 * du && span.3 - span.2 > 1e-9 * dv
-            })
-        });
+        let has_nurbs_revolved_wire = ruled_wall.is_none()
+            && matches!(
+                face_data.surface(),
+                FaceSurface::Cylinder(_) | FaceSurface::Cone(_)
+            )
+            && nurbs_trim_climbs(topo, outer_edges, &boundary_uv, &boundary_3d, du, dv);
         if has_ellipse_wire || has_nurbs_revolved_wire {
             // A curved trim can bend through both parameter directions even on
             // a cylinder/cone with straight rulings. Two axial grid rows leave
@@ -5069,6 +5133,30 @@ pub(super) fn tessellate_nonplanar_cdt(
             }
         }
 
+        if let Some(wall) = ruled_wall {
+            let columns: Vec<f64> = (1..wall.columns)
+                .map(|column| u_min + du * (column as f64 / wall.columns as f64))
+                .collect();
+            interior_pts = dense_trim_band_points(
+                wall.rows,
+                MAX_INTERIOR_POLYGON_TESTS,
+                MAX_INTERIOR_GRID_POINTS,
+                |row, scan, kept| {
+                    let v = v_min + dv * (row as f64 / wall.rows as f64);
+                    let row: Vec<(f64, Point2)> =
+                        columns.iter().map(|&u| (u, to_cdt(u, v))).collect();
+                    scan.classify(
+                        boundary_uv_ref,
+                        &boundary_pts,
+                        v,
+                        &row,
+                        wall.clearance,
+                        kept,
+                    )
+                },
+            );
+        }
+
         if interior_pts.len() > MAX_INTERIOR_GRID_POINTS {
             return Err(crate::OperationsError::InvalidInput {
                 reason: format!(
@@ -5109,8 +5197,14 @@ pub(super) fn tessellate_nonplanar_cdt(
                 &mut interior_samples,
             )?;
             if matches!(face_data.surface(), FaceSurface::Cone(_)) {
-                cone_interior = Some((interior_pts, kept_samples));
+                cone_interior = Some((
+                    std::mem::take(&mut interior_pts),
+                    std::mem::take(&mut kept_samples),
+                ));
             }
+        }
+        if watched_wall.is_some() {
+            wall_interior = Some(((interior_pts, kept_samples), taken));
         }
     }
 
@@ -5120,6 +5214,74 @@ pub(super) fn tessellate_nonplanar_cdt(
     cdt.remove_exterior(&boundary_pairs);
 
     let mut triangles = cdt.triangles();
+
+    if let (Some(wall), Some(((mut points, mut samples), mut taken))) =
+        (watched_wall, wall_interior)
+    {
+        let mut on_walk = vec![None; cdt.vertices().len()];
+        for (index, &id) in boundary_cdt_ids.iter().enumerate() {
+            // The walk arrives at a sample along the edge that sample is
+            // stored with; the first closes the walk along the last one's.
+            let arrives = boundary_3d[if index == 0 { n_boundary - 1 } else { index }].2;
+            let curved = !matches!(topo.edge(arrives)?.curve(), EdgeCurve::Line);
+            if let Some(slot) = on_walk.get_mut(id) {
+                *slot = Some((index, curved));
+            }
+        }
+        let area: f64 = (0..n_boundary)
+            .map(|i| {
+                let (a, b) = (boundary_pts[i], boundary_pts[(i + 1) % n_boundary]);
+                a.x() * b.y() - b.x() * a.y()
+            })
+            .sum();
+        for _ in 0..ruled_wall::MAX_ROUNDS {
+            let mut wanted = Vec::new();
+            for &(i0, i1, i2) in triangles
+                .iter()
+                .filter(|t| t.0 >= 3 && t.1 >= 3 && t.2 >= 3)
+            {
+                let corners = [i0, i1, i2].map(|id| ruled_wall::Corner {
+                    point: cdt.vertices()[id],
+                    boundary: on_walk.get(id).copied().flatten(),
+                });
+                wall.supports(corners, n_boundary, area > 0.0, &mut wanted);
+            }
+            if layout == WallLayout::Usual && !wall.laid_out && !wanted.is_empty() {
+                return Ok(false);
+            }
+            let before = points.len();
+            for point in wanted {
+                let (u, v) = from_cdt(point);
+                if points.len() >= MAX_INTERIOR_GRID_POINTS
+                    || !wall.is_clear(point, &boundary_pts)
+                    || !point_in_polygon_2d(&boundary_uv, Point2::new(u, v))
+                {
+                    continue;
+                }
+                let sample = interior_point_3d(point);
+                if taken.insert(point_merge_key(sample.0, MERGE_GRID)) {
+                    points.push(point);
+                    samples.push(sample);
+                }
+            }
+            if points.len() == before {
+                break;
+            }
+            // A rebuild that fails leaves the face the mesh it has.
+            let Ok((mut next, mut next_ids, ..)) = build_constrained() else {
+                break;
+            };
+            let mut next_reuse = Vec::new();
+            if insert_interior_samples(&mut next, &points, &samples, &mut next_ids, &mut next_reuse)
+                .is_err()
+            {
+                break;
+            }
+            next.remove_exterior(&boundary_pairs);
+            triangles = next.triangles();
+            (cdt, cdt_to_global, interior_samples) = (next, next_ids, next_reuse);
+        }
+    }
 
     // B289: the `(u, v)` chart of a cone is no development, so a chart chord's
     // image runs beside its 3D chord and an interior point the CDT joins to
@@ -5387,7 +5549,7 @@ pub(super) fn tessellate_nonplanar_cdt(
         merged.indices.extend_from_slice(&triangle);
     }
 
-    Ok(())
+    Ok(true)
 }
 
 /// Whether two corners of a triangle are one mesh vertex.
@@ -5439,6 +5601,9 @@ fn take_sector_apex(
 
 /// A cone face's interior CDT points and their surface samples (B289).
 type ConeInterior = (Vec<remus_math::vec::Point2>, Vec<(Point3, Vec3)>);
+
+/// Cells of the merge grid that hold a point (see [`point_merge_key`]).
+type MergeCells = DetHashSet<(i64, i64, i64)>;
 
 /// The constrained CDT of a face before its interior points: the CDT, its
 /// id-to-mesh map, and the outer and hole boundary ids and hole pairs.
@@ -5826,33 +5991,14 @@ fn eval_surface_point(surface: &FaceSurface, u: f64, v: f64) -> Point3 {
     surface.evaluate(u, v).unwrap_or(Point3::new(0.0, 0.0, 0.0))
 }
 
-/// Interior `(u, v)` samples supporting the bands around a rim step on a
-/// cylinder/cone wall.
-///
-/// `outer` is the outer boundary walk the chart triangulates: the stored
-/// outer wire, or with touching cycles spliced in (a unified wall's upper
-/// ring carries the top level, see `remus_topology::touching_cycles`).
-///
-/// Returns `None` when the face is not a stepped-rim wall (fewer than three
-/// distinct axial rim-circle levels on the outer walk), so plain two-level
-/// walls keep exactly their existing mid-v row. Otherwise returns samples on
-/// full-width subdivision rows between consecutive rim levels — each band no
-/// taller than the base grid's u-column spacing — plus, under every boundary
-/// sample, the samples where its two neighboring grid columns meet those
-/// rows, so no step corner can fan across the arc. All samples stay strictly
-/// inside the face's own parameter box, so they never touch the boundary
-/// itself (the caller's `on_boundary` filter then keeps shared-edge
-/// watertightness unchanged).
-fn stepped_rim_interior_points(
+/// The distinct axial levels of the outer walk of a cylinder or cone wall
+/// whose rim is stepped: `None` with fewer than three, or for any other
+/// carrier.
+fn stepped_rim_levels(
     topo: &Topology,
     face_data: &remus_topology::face::Face,
     outer: &[remus_topology::wire::OrientedEdge],
-    uv_range: (f64, f64, f64, f64),
-    boundary_uv: &[(f64, f64)],
-    n_u: usize,
-) -> Result<Option<Vec<(f64, f64)>>, crate::OperationsError> {
-    let (u_min, u_max, v_min, v_max) = uv_range;
-    let du = u_max - u_min;
+) -> Option<Vec<f64>> {
     let tolerance = remus_math::tolerance::Tolerance::default().linear;
     let level_of = |point: Point3| -> Option<f64> {
         match face_data.surface() {
@@ -5886,35 +6032,59 @@ fn stepped_rim_interior_points(
     });
     let mut levels = Vec::<f64>::new();
     for oriented in outer {
-        let Ok(edge) = topo.edge(oriented.edge()) else {
-            return Ok(None);
-        };
+        let edge = topo.edge(oriented.edge()).ok()?;
         if rim_and_axial_only {
             for vertex in [edge.start(), edge.end()] {
-                let Ok(vertex) = topo.vertex(vertex) else {
-                    return Ok(None);
-                };
-                let Some(level) = level_of(vertex.point()) else {
-                    return Ok(None);
-                };
-                levels.push(level);
+                levels.push(level_of(topo.vertex(vertex).ok()?.point())?);
             }
         } else if let EdgeCurve::Circle(circle) = edge.curve() {
-            let Some(level) = level_of(circle.center()) else {
-                return Ok(None);
-            };
-            levels.push(level);
+            levels.push(level_of(circle.center())?);
         }
     }
     levels.compact_sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     levels.dedup_by(|a, b| (*a - *b).abs() <= tolerance);
     if levels.len() < 3 {
-        return Ok(None);
+        return None;
     }
     let span = levels[levels.len() - 1] - levels[0];
     if !span.is_finite() || span <= tolerance {
-        return Ok(None);
+        return None;
     }
+    Some(levels)
+}
+
+/// Interior `(u, v)` samples supporting the bands around a rim step on a
+/// cylinder/cone wall.
+///
+/// `outer` is the outer boundary walk the chart triangulates: the stored
+/// outer wire, or with touching cycles spliced in (a unified wall's upper
+/// ring carries the top level, see `remus_topology::touching_cycles`).
+///
+/// Returns `None` when the face is not a stepped-rim wall (fewer than three
+/// distinct axial rim-circle levels on the outer walk), so plain two-level
+/// walls keep exactly their existing mid-v row. Otherwise returns samples on
+/// full-width subdivision rows between consecutive rim levels — each band no
+/// taller than the base grid's u-column spacing — plus, under every boundary
+/// sample, the samples where its two neighboring grid columns meet those
+/// rows, so no step corner can fan across the arc. All samples stay strictly
+/// inside the face's own parameter box, so they never touch the boundary
+/// itself (the caller's `on_boundary` filter then keeps shared-edge
+/// watertightness unchanged).
+fn stepped_rim_interior_points(
+    topo: &Topology,
+    face_data: &remus_topology::face::Face,
+    outer: &[remus_topology::wire::OrientedEdge],
+    uv_range: (f64, f64, f64, f64),
+    boundary_uv: &[(f64, f64)],
+    n_u: usize,
+) -> Result<Option<Vec<(f64, f64)>>, crate::OperationsError> {
+    let (u_min, u_max, v_min, v_max) = uv_range;
+    let du = u_max - u_min;
+    let tolerance = remus_math::tolerance::Tolerance::default().linear;
+    let Some(levels) = stepped_rim_levels(topo, face_data, outer) else {
+        return Ok(None);
+    };
+    let span = levels[levels.len() - 1] - levels[0];
     // Subdivide every inter-level band to the base grid's u density: no band
     // may be taller than one u-column spacing, so no triangle spanning a
     // band can be longer across the arc than it is tall.
@@ -6209,11 +6379,9 @@ fn unrolled_samples_stay_apart(rings: &[&[(f64, f64)]], radius: f64) -> bool {
     true
 }
 
-/// Whether a cylinder face's outer wire has a NURBS edge whose
-/// samples move through both `u` and `v`: a trim that climbs across the
-/// rulings rather than following a rim or a seam (`has_nurbs_revolved_wire`
-/// in `tessellate_nonplanar_cdt`), and no ellipse edge, whose seeding reads
-/// the raw parameter box.
+/// Whether a cylinder face's outer wire has a NURBS edge that climbs across
+/// the rulings ([`nurbs_trim_climbs`]), and no ellipse edge, whose seeding
+/// reads the raw parameter box.
 fn climbing_nurbs_trim(
     topo: &Topology,
     outer_edges: &[remus_topology::wire::OrientedEdge],
@@ -6222,20 +6390,33 @@ fn climbing_nurbs_trim(
     du: f64,
     dv: f64,
 ) -> bool {
-    let is = |oriented: &remus_topology::wire::OrientedEdge, ellipse: bool| {
-        topo.edge(oriented.edge()).is_ok_and(|edge| {
-            if ellipse {
-                matches!(edge.curve(), EdgeCurve::Ellipse(_))
-            } else {
-                matches!(edge.curve(), EdgeCurve::NurbsCurve(_))
-            }
-        })
-    };
-    if outer_edges.iter().any(|oriented| is(oriented, true)) {
-        return false;
-    }
+    !has_ellipse_edge(topo, outer_edges)
+        && nurbs_trim_climbs(topo, outer_edges, boundary_uv, boundary_3d, du, dv)
+}
+
+fn has_ellipse_edge(topo: &Topology, edges: &[remus_topology::wire::OrientedEdge]) -> bool {
+    edges.iter().any(|oriented| {
+        topo.edge(oriented.edge())
+            .is_ok_and(|edge| matches!(edge.curve(), EdgeCurve::Ellipse(_)))
+    })
+}
+
+/// Whether a wire has a NURBS edge whose samples move through both `u` and
+/// `v`: a trim that climbs across the rulings rather than following a rim or
+/// a seam.
+fn nurbs_trim_climbs(
+    topo: &Topology,
+    outer_edges: &[remus_topology::wire::OrientedEdge],
+    boundary_uv: &[(f64, f64)],
+    boundary_3d: &[(Point3, u32, remus_topology::edge::EdgeId, bool)],
+    du: f64,
+    dv: f64,
+) -> bool {
     outer_edges.iter().any(|oriented| {
-        if !is(oriented, false) {
+        if !topo
+            .edge(oriented.edge())
+            .is_ok_and(|edge| matches!(edge.curve(), EdgeCurve::NurbsCurve(_)))
+        {
             return false;
         }
         let mut span = (
@@ -7344,6 +7525,7 @@ mod collapsed_boundary;
 pub(super) mod cone_fold_repair;
 mod cylinder_strip;
 mod narrow_band;
+mod ruled_wall;
 mod sheared_chart;
 mod torus_folded_band;
 
