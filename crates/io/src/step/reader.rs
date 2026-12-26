@@ -15521,8 +15521,14 @@ fn lift_onto_line(
                 return None;
             }
             let from = line.project(start);
+            // Lifts lie whole turns apart, so any part of a turn tells the
+            // start's own lift from the next. The direction's length and the
+            // height in `tolerance` are in model units: weighed against a
+            // turn they lost the end on a cylinder a few metres in size.
             ends.into_iter()
-                .filter(|candidate| (line.project(*candidate) - from) * sense > tolerance)
+                .filter(|candidate| {
+                    (line.project(*candidate) - from) * sense.signum() > tolerance.min(1.0)
+                })
                 .min_by(|a, b| {
                     (line.project(*a) - from)
                         .abs()
