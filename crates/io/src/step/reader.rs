@@ -49,6 +49,7 @@ mod outer_bound;
 mod planar_conic;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod sew;
+mod shared_uncertainty;
 mod solid_audit;
 #[path = "reader/structure.rs"]
 pub mod structure;
@@ -16668,7 +16669,7 @@ fn representation_model_tolerances(
     // same-context representations joined by an explicit shape relationship.
     // Context identity alone is not connectivity: another representation can
     // reuse that context while participating in an unrelated occurrence.
-    let mut related_representations: HashMap<u64, Vec<u64>> = HashMap::new();
+    let mut related_representations: Vec<(u64, u64)> = Vec::new();
     for entity in entities.values() {
         let relationship_attrs = if entity.kind.as_str() == "SHAPE_REPRESENTATION_RELATIONSHIP" {
             Some(entity.attrs_str())
@@ -16704,14 +16705,7 @@ fn representation_model_tolerances(
             continue;
         };
         if representation_contexts[&first] == representation_contexts[&second] {
-            related_representations
-                .entry(first)
-                .or_default()
-                .push(second);
-            related_representations
-                .entry(second)
-                .or_default()
-                .push(first);
+            related_representations.push((first, second));
         }
     }
     // The same body listed again by a representation of the same context
@@ -16726,18 +16720,11 @@ fn representation_model_tolerances(
                 .entry((body_ref, context))
                 .or_insert(representation_ref);
             if owner != representation_ref {
-                related_representations
-                    .entry(owner)
-                    .or_default()
-                    .push(representation_ref);
-                related_representations
-                    .entry(representation_ref)
-                    .or_default()
-                    .push(owner);
+                related_representations.push((owner, representation_ref));
             }
         }
     }
-    let mut occurrence_parent: HashMap<u64, Vec<u64>> = HashMap::new();
+    let mut occurrence_parent: Vec<(u64, u64)> = Vec::new();
     for entity in entities.values().filter(|entity| entity.is_complex()) {
         let Some(transform_attrs) = find_exact_composite_component(
             &entity.attrs,
@@ -16869,39 +16856,16 @@ fn representation_model_tolerances(
                 ),
             });
         }
-        occurrence_parent
-            .entry(component_rep)
-            .or_default()
-            .push(assembly_rep);
+        occurrence_parent.push((component_rep, assembly_rep));
     }
+    let reached = shared_uncertainty::reached_uncertainties(
+        &representation_tolerances,
+        &related_representations,
+        &occurrence_parent,
+    );
     let mut result = HashMap::new();
     for (&representation_ref, owned_bodies) in &representation_bodies {
-        if owned_bodies.is_empty() {
-            continue;
-        }
-        let mut component = vec![representation_ref];
-        let mut visited = HashSet::new();
-        let mut tolerance = Tolerance::new().linear;
-        while let Some(current) = component.pop() {
-            if !visited.insert(current) {
-                continue;
-            }
-            tolerance = tolerance.max(representation_tolerances[&current]);
-            component.extend(
-                related_representations
-                    .get(&current)
-                    .into_iter()
-                    .flatten()
-                    .copied(),
-            );
-            component.extend(
-                occurrence_parent
-                    .get(&current)
-                    .into_iter()
-                    .flatten()
-                    .copied(),
-            );
-        }
+        let tolerance = reached[&representation_ref];
         for body_ref in owned_bodies {
             match result.get(body_ref).copied() {
                 None => {
