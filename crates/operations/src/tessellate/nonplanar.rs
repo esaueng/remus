@@ -13,6 +13,7 @@ use std::f64::consts::TAU;
 
 use super::PointMergeMap;
 use super::edge_sampling::{sample_edge, segments_for_chord_deviation_a};
+use super::face_cache::WallFill;
 use super::rim_chain::collect_full_turn_rim_cycles;
 use super::sphere_region_patch::{
     bounds_wide_side, fill_sphere_region_patch, holds_a_pole, is_stored_turned,
@@ -3781,9 +3782,43 @@ pub(super) fn tessellate_nonplanar_cdt(
     merged: &mut TriangleMesh,
     point_to_global: &mut PointMergeMap,
 ) -> Result<(), crate::OperationsError> {
+    tessellate_nonplanar_cdt_filled(
+        topo,
+        face_id,
+        face_data,
+        deflection,
+        angular_tol,
+        circle_floor,
+        allow_cylinder_strip,
+        WallFill::Even,
+        edge_global_indices,
+        merged,
+        point_to_global,
+    )
+}
+
+/// [`tessellate_nonplanar_cdt`] with a cylinder wall filled as `wall_fill` says.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn tessellate_nonplanar_cdt_filled(
+    topo: &Topology,
+    face_id: FaceId,
+    face_data: &remus_topology::face::Face,
+    deflection: f64,
+    angular_tol: f64,
+    circle_floor: bool,
+    allow_cylinder_strip: bool,
+    wall_fill: WallFill,
+    edge_global_indices: &DetHashMap<usize, Vec<u32>>,
+    merged: &mut TriangleMesh,
+    point_to_global: &mut PointMergeMap,
+) -> Result<(), crate::OperationsError> {
+    let first = match wall_fill {
+        WallFill::Even => WallLayout::Usual,
+        WallFill::SparseDisplay => WallLayout::ByTrim,
+    };
     // Whether a wall is better laid out by its rulings shows on its triangles
     // (see `ruled_wall`).
-    for layout in [WallLayout::Usual, WallLayout::Ruled] {
+    for layout in [first, WallLayout::Ruled] {
         if tessellate_nonplanar_cdt_in(
             topo,
             face_id,
@@ -3808,7 +3843,10 @@ pub(super) fn tessellate_nonplanar_cdt(
 enum WallLayout {
     /// In the usual box, filled as its trim asks.
     Usual,
-    /// By its rulings.
+    /// By its rulings where its trim would fill the usual box with rows of
+    /// points, and in the usual box otherwise.
+    ByTrim,
+    /// By its rulings, whatever its trim.
     Ruled,
 }
 
@@ -4577,9 +4615,42 @@ fn tessellate_nonplanar_cdt_in(
         | FaceSurface::Torus(_) => None,
     };
     // A cylinder wall the usual box left badly supported is laid out by its own
-    // rule (see `ruled_wall`).
+    // rule (see `ruled_wall`). So is, for a sparse display, one the box would
+    // fill with rows of interior points as dense as its columns because its
+    // trim crosses the rulings or steps along them.
     let ruled_wall = match chart_surface {
-        FaceSurface::Cylinder(cylinder) if layout == WallLayout::Ruled && hole_uvs.is_empty() => {
+        FaceSurface::Cylinder(cylinder)
+            if hole_uvs.is_empty()
+                && (layout == WallLayout::Ruled
+                    || layout == WallLayout::ByTrim
+                        && (has_ellipse_edge(topo, outer_edges)
+                            || nurbs_trim_climbs(
+                                topo,
+                                outer_edges,
+                                &boundary_uv,
+                                &boundary_3d,
+                                du,
+                                dv,
+                            )
+                            || stepped_rim_levels(topo, face_data, outer_edges).is_some()
+                            || {
+                                let (n_u, n_v) = interior_grid_resolution(
+                                    chart_surface,
+                                    du,
+                                    dv,
+                                    deflection,
+                                    angular_tol,
+                                );
+                                interior_rows_for_boundary(
+                                    chart_surface,
+                                    &boundary_uv,
+                                    (v_min, v_max),
+                                    du,
+                                    n_u,
+                                    n_v,
+                                ) > n_v
+                            })) =>
+        {
             ruled_wall::RuledWall::plan(cylinder, &boundary_uv, (du, dv), deflection, angular_tol)
         }
         FaceSurface::Cylinder(_)
@@ -5246,7 +5317,7 @@ fn tessellate_nonplanar_cdt_in(
                 });
                 wall.supports(corners, n_boundary, area > 0.0, &mut wanted);
             }
-            if layout == WallLayout::Usual && !wall.laid_out && !wanted.is_empty() {
+            if layout != WallLayout::Ruled && !wall.laid_out && !wanted.is_empty() {
                 return Ok(false);
             }
             let before = points.len();

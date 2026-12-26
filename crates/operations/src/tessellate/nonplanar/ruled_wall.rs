@@ -18,7 +18,9 @@
 //! given a point, round by round ([`RuledWall::supports`]).
 //!
 //! `tessellate_nonplanar_cdt` takes this layout where the usual box leaves a
-//! triangle spanning more than the deflection allows.
+//! triangle spanning more than the deflection allows. A sparse display
+//! (`WallFill::SparseDisplay`) takes it for every wall whose trim would fill
+//! the usual box with rows of points.
 
 use remus_math::surfaces::CylindricalSurface;
 use remus_math::vec::Point2;
