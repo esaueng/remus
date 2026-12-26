@@ -4,6 +4,9 @@
 //!   straight direction for every step around it: 68 000 triangles on the
 //!   shank of a bolt that a few hundred describe. The default mesh keeps them,
 //!   since it is measured too; the sparse display mesh does not.
+//! - A wall from an arc to its own chord needs those rows: the straight rim
+//!   has two samples, and each fans over half the wall. With a few rows only,
+//!   the sparse mesh's fans stood up to 14 times the deflection off it.
 //! - A quarter of a ball between two meridians, one of them a spline that
 //!   stands a few hundredths of a micrometre off it, was charted through both
 //!   poles of its own axis: 344 open edges, and 60 % of the ball's quarter.
@@ -16,6 +19,8 @@ use std::f64::consts::PI;
 use remus_math::curves::Circle3D;
 use remus_math::nurbs::NurbsCurve;
 use remus_math::nurbs::fitting::interpolate;
+use remus_math::nurbs::projection::project_point_to_surface;
+use remus_math::nurbs::surface::NurbsSurface;
 use remus_math::surfaces::SphericalSurface;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::extrude::extrude;
@@ -27,7 +32,7 @@ use remus_topology::Topology;
 use remus_topology::edge::{Edge, EdgeCurve};
 use remus_topology::face::{Face, FaceSurface};
 use remus_topology::shell::Shell;
-use remus_topology::solid::Solid;
+use remus_topology::solid::{Solid, SolidId};
 use remus_topology::vertex::Vertex;
 use remus_topology::wire::{OrientedEdge, Wire};
 
@@ -137,6 +142,102 @@ fn a_shank_of_two_spline_halves_takes_triangles_for_its_curvature_only() {
         );
         let triangles = mesh.indices.len() / 3;
         assert!(triangles <= most, "{deflection}: {triangles} triangles");
+    }
+}
+
+/// A wall ruled from a quarter arc of radius `r` up to its chord `h` above it,
+/// closed by the plane through the chord and the arc's own segment. The wall is
+/// the first face.
+fn arc_to_chord(r: f64, h: f64) -> (Topology, SolidId, NurbsSurface) {
+    let mut topo = Topology::new();
+    let q = std::f64::consts::FRAC_1_SQRT_2;
+    let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let arc = [(q, -q), (2.0 * q, 0.0), (q, q)].map(|(x, y)| Point3::new(r * x, r * y, 0.0));
+    let chord = [-q, 0.0, q].map(|y| Point3::new(r * q, r * y, h));
+    let weights = [1.0, q, 1.0];
+    let wall = NurbsSurface::new(
+        2,
+        1,
+        knots.clone(),
+        vec![0.0, 0.0, 1.0, 1.0],
+        arc.iter().zip(&chord).map(|(&a, &b)| vec![a, b]).collect(),
+        weights.map(|w| vec![w; 2]).to_vec(),
+    )
+    .unwrap();
+    let [a, b, c, d] =
+        [arc[0], arc[2], chord[0], chord[2]].map(|p| topo.add_vertex(Vertex::new(p, 1e-7)));
+    let curve = NurbsCurve::new(2, knots, arc.to_vec(), weights.to_vec()).unwrap();
+    let mut rim = Edge::new(a, b, EdgeCurve::NurbsCurve(curve));
+    rim.set_trim(Some((0.0, 1.0)));
+    let rim = topo.add_edge(rim);
+    let [low, high, left, right] = [(a, b), (c, d), (a, c), (b, d)]
+        .map(|(from, to)| topo.add_edge(Edge::new(from, to, EdgeCurve::Line)));
+    let mut face = |edges: &[(remus_topology::edge::EdgeId, bool)], surface: FaceSurface| {
+        let edges = edges
+            .iter()
+            .map(|&(edge, forward)| OrientedEdge::new(edge, forward));
+        let wire = topo.add_wire(Wire::new(edges.collect(), true).unwrap());
+        topo.add_face(Face::new(wire, vec![], surface))
+    };
+    let back = FaceSurface::Plane {
+        normal: Vec3::new(-1.0, 0.0, 0.0),
+        d: -r * q,
+    };
+    let bottom = FaceSurface::Plane {
+        normal: Vec3::new(0.0, 0.0, -1.0),
+        d: 0.0,
+    };
+    let faces = vec![
+        face(
+            &[(rim, true), (right, true), (high, false), (left, false)],
+            FaceSurface::Nurbs(wall.clone()),
+        ),
+        face(
+            &[(low, false), (left, true), (high, true), (right, false)],
+            back,
+        ),
+        face(&[(rim, false), (low, true)], bottom),
+    ];
+    let shell = topo.add_shell(Shell::new(faces).unwrap());
+    let solid = topo.add_solid(Solid::new(shell, vec![]));
+    (topo, solid, wall)
+}
+
+/// A square-to-round piece. Its section at any height is the arc's segment
+/// shrunk towards the chord in proportion, so it holds half the prism of it.
+///
+/// A few rows more or less change how far the fans at the straight rim lie off
+/// the wall, not that they do: with a row for every column that is up to six
+/// times the deflection. No mesh may have it worse.
+#[test]
+fn a_wall_from_an_arc_to_its_chord_keeps_the_rows_its_straight_rim_needs() {
+    for (r, h, deflection) in [(50.0, 80.0, 0.02), (50.0, 80.0, 0.01), (20.0, 100.0, 0.01)] {
+        let (topo, solid, wall) = arc_to_chord(r, h);
+        let expected = 0.5 * h * r * r * (0.25 * PI - 0.5);
+        for sparse in [false, true] {
+            let what = format!("r {r}, h {h}, {deflection}, sparse {sparse}");
+            let mesher = if sparse {
+                tessellate_solid_grouped_sparse_display
+            } else {
+                tessellate_solid_grouped_with_tolerance
+            };
+            let (mesh, offsets) = mesher(&topo, solid, deflection, 0.12).unwrap();
+            assert_closed(&mesh, &what);
+            let only_wall = TriangleMesh {
+                indices: mesh.indices[..offsets[1] as usize].to_vec(),
+                ..mesh.clone()
+            };
+            let off = farthest(&only_wall, |p| {
+                let foot = project_point_to_surface(&wall, p, 1e-9).unwrap();
+                (foot.point - p).length()
+            });
+            assert!(off <= 6.0 * deflection, "{what}: {off} off the wall");
+            let got = volume(&mesh);
+            assert!(
+                (got - expected).abs() <= 3e-4 * expected,
+                "{what}: volume {got} for {expected}"
+            );
+        }
     }
 }
 

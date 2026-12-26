@@ -6870,6 +6870,10 @@ fn isotropic_rows(len: f64, other_n: Option<usize>, other_len: f64) -> usize {
 /// fewer the volume the mesh encloses falls short by the rims' whole sag.
 const LEVEL_RIM_ROWS: usize = 8;
 
+/// Share by which fewer rows may leave a triangle beside a rim farther off the
+/// surface than all of them, where that is past the deflection already.
+const RIM_SLACK: f64 = 1e-2;
+
 /// The grid `(n_u, n_v)` of a NURBS face with the rows along its straight
 /// direction cut down to what its twist needs, where the boundary's samples
 /// all lie on the two rims at that direction's ends.
@@ -6881,6 +6885,9 @@ const LEVEL_RIM_ROWS: usize = 8;
 /// more changes nothing the surface shows. Only a surface that twists between
 /// its straight lines (a screw flank) leaves the flat triangles across them,
 /// by its middle's distance from their diagonals, which halves with the rows.
+///
+/// At a rim the triangles join its own samples instead. A rim with few of them
+/// (a chord across from an arc) gets the rows that hold its fans.
 pub(super) fn rows_between_level_rims(
     surface: &FaceSurface,
     boundary_uv: &[(f64, f64)],
@@ -6916,7 +6923,7 @@ pub(super) fn rows_between_level_rims(
         let along = if along_u { u } else { v };
         along > from + level && along < to - level
     };
-    if rows <= LEVEL_RIM_ROWS || boundary_uv.iter().any(between) {
+    if rows <= LEVEL_RIM_ROWS || columns < 2 || boundary_uv.iter().any(between) {
         return (n_u, n_v);
     }
     let at = |along: f64, across: f64| {
@@ -6928,9 +6935,17 @@ pub(super) fn rows_between_level_rims(
             (across, along)
         }
     };
-    let point = |along: f64, across: f64| {
-        let (u, v) = at(along, across);
-        s.evaluate(u, v)
+    // How far the point `part` of the way along a straight side between two
+    // places lies off the surface at that place.
+    let off = |ends: [(f64, f64); 2], part: f64| -> Option<f64> {
+        let [p, q] = ends.map(|(along, across)| {
+            let (u, v) = at(along, across);
+            s.evaluate(u, v)
+        });
+        let [(a, near), (b, far)] = ends;
+        let (u, v) = at((b - a).mul_add(part, a), (far - near).mul_add(part, near));
+        let normal = s.normal(u, v).ok()?;
+        Some((s.evaluate(u, v) - (p + (q - p) * part)).dot(normal).abs())
     };
     #[allow(clippy::cast_precision_loss)]
     let flat_enough = |rows: usize| {
@@ -6939,22 +6954,67 @@ pub(super) fn rows_between_level_rims(
             let (a, b) = (i as f64 * high, (i + 1) as f64 * high);
             (0..columns).all(|j| {
                 let (l, r) = (j as f64 * wide, (j + 1) as f64 * wide);
-                let (along, across) = (f64::midpoint(a, b), f64::midpoint(l, r));
-                let (u, v) = at(along, across);
-                let Ok(normal) = s.normal(u, v) else {
-                    return false;
-                };
-                let middle = s.evaluate(u, v);
                 [(l, r), (r, l)].into_iter().all(|(near, far)| {
-                    let (p, q) = (point(a, near), point(b, far));
-                    let diagonal = p + (q - p) * 0.5;
-                    (middle - diagonal).dot(normal).abs() <= deflection
+                    off([(a, near), (b, far)], 0.5).is_some_and(|off| off <= deflection)
                 })
             })
         })
     };
+    // Beside a rim the triangles join its own samples, however few, to the
+    // columns of the first row: a straight rim across from an arc has two, and
+    // each fans over half the columns.
+    let rims = [0.0, 1.0].map(|rim| {
+        let mut samples: Vec<f64> = boundary_uv
+            .iter()
+            .map(|&(u, v)| if along_u { (u, v) } else { (v, u) })
+            .filter(|&(along, _)| (along - from > level) == (rim > 0.5))
+            .map(|(_, across)| (across - left) / (right - left))
+            .collect();
+        samples.compact_sort_by(f64::total_cmp);
+        (rim, samples)
+    });
+    let beside_rims = |rows: usize| -> Option<Vec<f64>> {
+        let mut spans = Vec::new();
+        for (rim, samples) in &rims {
+            #[allow(clippy::cast_precision_loss)]
+            let row = (rim - 1.0 / rows as f64).abs();
+            let mut reached = 1;
+            for (i, &sample) in samples.iter().enumerate() {
+                // Delaunay gives a rim's chord the column next to its middle,
+                // and a sample the columns between those of its two chords.
+                #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+                #[allow(clippy::cast_sign_loss)]
+                let last = samples.get(i + 1).map_or(columns - 1, |next| {
+                    ((f64::midpoint(sample, *next) * columns as f64).round() as usize)
+                        .clamp(reached, columns - 1)
+                });
+                let mut farthest = 0.0_f64;
+                for column in reached..=last {
+                    #[allow(clippy::cast_precision_loss)]
+                    let ends = [(*rim, sample), (row, column as f64 / columns as f64)];
+                    for part in [0.25, 0.5, 0.75] {
+                        farthest = farthest.max(off(ends, part)?);
+                    }
+                }
+                spans.push(farthest);
+                reached = last;
+            }
+        }
+        Some(spans)
+    };
+    let Some(at_most) = beside_rims(rows) else {
+        return (n_u, n_v);
+    };
+    let no_worse_beside_rims = |rows: usize| {
+        beside_rims(rows).is_some_and(|spans| {
+            spans
+                .iter()
+                .zip(&at_most)
+                .all(|(&off, &full)| off <= deflection.max(full * (1.0 + RIM_SLACK)))
+        })
+    };
     let mut needed = LEVEL_RIM_ROWS;
-    while needed < rows && !flat_enough(needed) {
+    while needed < rows && !(no_worse_beside_rims(needed) && flat_enough(needed)) {
         needed *= 2;
     }
     let needed = needed.min(rows);

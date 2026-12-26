@@ -1,6 +1,6 @@
-//! Rows along the straight direction of a spline wall between two rims (see
-//! `rows_between_level_rims`), and chart points read off a pcurve that runs on
-//! past the carrier.
+//! Rows along the straight direction of a spline wall between two rims in the
+//! sparse display mesh (see `rows_between_level_rims`), and chart points read
+//! off a pcurve that runs on past the carrier.
 
 use remus_math::curves2d::{Curve2D, Line2D};
 use remus_math::nurbs::surface::NurbsSurface;
@@ -13,10 +13,15 @@ use super::super::nonplanar::{project_via_pcurve, rows_between_level_rims};
 /// A wall ruled between a quarter circle of radius 5 at the bottom and the
 /// same turned by `twist` 40 above it; `u` runs around, `v` along.
 fn wall(twist: f64) -> NurbsSurface {
+    wall_up_to([(1.0, 0.0), (1.0, 1.0), (0.0, 1.0)], twist)
+}
+
+/// The same up to the curve with the poles `top`, before it is turned.
+fn wall_up_to(top: [(f64, f64); 3], twist: f64) -> NurbsSurface {
     let half = std::f64::consts::FRAC_1_SQRT_2;
-    let row = |(x, y): (f64, f64)| {
-        [(0.0, 0.0), (twist, 40.0)]
-            .map(|(turn, z): (f64, f64)| {
+    let row = |(bottom, top): ((f64, f64), (f64, f64))| {
+        [(bottom, 0.0, 0.0), (top, twist, 40.0)]
+            .map(|((x, y), turn, z): ((f64, f64), f64, f64)| {
                 let (s, c) = turn.sin_cos();
                 Point3::new(5.0 * (x * c - y * s), 5.0 * (x * s + y * c), z)
             })
@@ -27,7 +32,11 @@ fn wall(twist: f64) -> NurbsSurface {
         1,
         vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
         vec![0.0, 0.0, 1.0, 1.0],
-        [(1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map(row).to_vec(),
+        [(1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+            .into_iter()
+            .zip(top)
+            .map(row)
+            .collect(),
         [1.0, half, 1.0].map(|w| vec![w; 2]).to_vec(),
     )
     .unwrap()
@@ -54,6 +63,22 @@ fn a_straight_wall_between_its_rims_takes_few_rows_and_a_twisted_one_more() {
     // A boundary that comes part of the way along keeps every row.
     let notched = [(0.0, 0.0), (1.0, 0.0), (1.0, 0.6), (0.4, 0.6), (0.0, 1.0)];
     assert_eq!(rows(&wall(0.0), &notched), (40, 200));
+}
+
+/// The chord across from an arc is sampled at its ends alone, and each end is
+/// joined to half the columns of the first row: eight rows leave those fans
+/// past the deflection. Sampled as closely as the arc it needs no more.
+#[test]
+fn a_rim_with_few_samples_gets_the_rows_that_hold_its_fans() {
+    let to_chord = wall_up_to([(1.0, 0.0), (0.5, 0.5), (0.0, 1.0)], 0.0);
+    let arc = (0..=40).map(|i| (f64::from(i) / 40.0, 0.0));
+    let ends: Vec<_> = arc.clone().chain([(1.0, 1.0), (0.0, 1.0)]).collect();
+    assert_eq!(rows(&to_chord, &ends), (40, 32));
+    let close: Vec<_> = arc
+        .clone()
+        .chain(arc.map(|(across, _)| (1.0 - across, 1.0)))
+        .collect();
+    assert_eq!(rows(&to_chord, &close), (40, 8));
 }
 
 #[test]
