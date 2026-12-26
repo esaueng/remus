@@ -133,6 +133,12 @@ fn quasi_uniform_splines_read_with_the_knots_their_name_implies() {
     });
     assert_eq!(read(&simple), expected);
 
+    // Some exporters leave the name out.
+    let nameless = respell(&stated, |kind, attrs| {
+        format!("QUASI_UNIFORM_{kind}($,{})", unnamed(attrs))
+    });
+    assert_eq!(read(&nameless), expected);
+
     let complex = respell(&stated, |kind, attrs| {
         format!(
             "(BOUNDED_{kind}() B_SPLINE_{kind} ({}) GEOMETRIC_REPRESENTATION_ITEM() \

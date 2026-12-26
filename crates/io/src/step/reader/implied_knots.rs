@@ -114,7 +114,7 @@ fn knot_attributes(rule: KnotRule, inherited: &str, surface: bool) -> Option<Str
     let mut degrees = tokens
         .iter()
         .filter(|token| !token.starts_with('\'') && !token.starts_with('.'))
-        .map_while(|token| token.parse::<usize>().ok());
+        .filter_map(|token| token.parse::<usize>().ok());
     let points = groups.first()?;
     let (mut multiplicities, mut knots) = (String::new(), String::new());
     let counts = control_point_counts(points, surface)?;
@@ -233,6 +233,11 @@ mod tests {
             )
             .as_deref(),
             Some("(2,2),(3,1,3),(0.,1.),(0.,1.,2.),.UNSPECIFIED.")
+        );
+        // A name left out is no degree.
+        assert_eq!(
+            knot_attributes(KnotRule::Bezier, "$,2,(#1,#2,#3),.U.,.F.,.F.", false).as_deref(),
+            Some("(3,3),(0.,1.),.UNSPECIFIED.")
         );
         // Rows of unequal length are no grid.
         assert_eq!(
