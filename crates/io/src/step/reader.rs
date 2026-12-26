@@ -10175,9 +10175,13 @@ impl<'a> StepBuilder<'a> {
 
         // A curve that misses its vertices by more than an edge may absorb is
         // refused as written; within the uncertainty the file declares it is
-        // moved onto them instead, and that is disclosed.
+        // moved onto them instead, and that is disclosed. Only once the
+        // vertices stand where their edges' carriers meet: a vertex off its
+        // corner is the one to move, not a curve that is right.
         let mut closed = match &curve {
-            EdgeCurve::NurbsCurve(nurbs) if declared_curve_trim.is_none() => {
+            EdgeCurve::NurbsCurve(nurbs)
+                if self.placing_vertices_on_carriers && declared_curve_trim.is_none() =>
+            {
                 edge_closure::close_onto_vertices(
                     nurbs,
                     self.topo.vertex(start_vp)?.point(),
@@ -12042,11 +12046,12 @@ impl<'a> StepBuilder<'a> {
 
     /// Build one solid; if it is refused as malformed, roll the attempt back
     /// and build it once more with every vertex placed on the corner where
-    /// its edges' carriers meet (see [`Self::carrier_corner`]).
+    /// its edges' carriers meet (see [`Self::carrier_corner`]), and spline
+    /// edges that still miss theirs closed onto them (see [`edge_closure`]).
     ///
     /// A solid that builds pays nothing. A refused one pays one rebuild, and
-    /// when that rebuild moves no vertex the original refusal is returned
-    /// unchanged. Budgets are not refunded: both attempts draw on the one
+    /// when that is refused too and moved no vertex the original refusal is
+    /// returned unchanged. Budgets are not refunded: both attempts draw on the one
     /// import budget, so a hostile file gets no extra work from the retry.
     /// Only the uses of its edges are counted anew: that the reader builds
     /// the solid twice does not make its bounds repeated ones.
