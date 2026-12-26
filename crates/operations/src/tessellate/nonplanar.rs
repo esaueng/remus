@@ -4733,6 +4733,34 @@ pub(super) fn tessellate_nonplanar_cdt(
         } else {
             let (n_u, n_v) =
                 interior_grid_resolution(chart_surface, du, dv, deflection, angular_tol);
+            // Triangles join a rim's chords to the first row beside it. Where
+            // the chords leave the surface (a straight edge across a rounded
+            // end) long rows would carry that half way over the face. A few
+            // times the deflection leaves room for a spline rim's sampling.
+            let rims_on_face = || {
+                nurbs_frame.as_ref().is_some_and(|frame| {
+                    (0..n_boundary).all(|i| {
+                        let next = (i + 1) % n_boundary;
+                        let (a, b) = (boundary_3d[i].0, boundary_3d[next].0);
+                        let (at, to) = (boundary_uv[i], boundary_uv[next]);
+                        let middle = (f64::midpoint(at.0, to.0), f64::midpoint(at.1, to.1));
+                        frame.residual(a, at) <= deflection
+                            && frame.residual(a + (b - a) * 0.5, middle) <= 4.0 * deflection
+                    })
+                })
+            };
+            let (n_u, n_v) = if hole_uvs.is_empty() && rims_on_face() {
+                rows_between_level_rims(
+                    chart_surface,
+                    &boundary_uv,
+                    ((u_min, u_max), (v_min, v_max)),
+                    (n_u, n_v),
+                    deflection,
+                    angular_tol,
+                )
+            } else {
+                (n_u, n_v)
+            };
             let n_v = interior_rows_for_boundary(
                 face_data.surface(),
                 &boundary_uv,
@@ -6580,6 +6608,106 @@ fn isotropic_rows(len: f64, other_n: Option<usize>, other_len: f64) -> usize {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let rows = (len / spacing).ceil().max(2.0) as usize;
     rows.min(ISOTROPIC_ROWS_MAX)
+}
+
+/// Rows [`rows_between_level_rims`] keeps where the surface needs none. Their
+/// points stand on the surface, where the rims' chords cut inside it: with
+/// fewer the volume the mesh encloses falls short by the rims' whole sag.
+const LEVEL_RIM_ROWS: usize = 8;
+
+/// The grid `(n_u, n_v)` of a NURBS face with the rows along its straight
+/// direction cut down to what its twist needs, where the boundary's samples
+/// all lie on the two rims at that direction's ends.
+///
+/// [`isotropic_rows`] matches the rows to the columns, so their number grows
+/// with the square of the columns: 65 000 triangles on the shank of a bolt
+/// that 300 describe. Between two such rims the triangulation joins samples
+/// at like places along them, as it does on a cylinder's own wall, and a row
+/// more changes nothing the surface shows. Only a surface that twists between
+/// its straight lines (a screw flank) leaves the flat triangles across them,
+/// by its middle's distance from their diagonals, which halves with the rows.
+pub(super) fn rows_between_level_rims(
+    surface: &FaceSurface,
+    boundary_uv: &[(f64, f64)],
+    (u_range, v_range): ((f64, f64), (f64, f64)),
+    (n_u, n_v): (usize, usize),
+    deflection: f64,
+    angular_tol: f64,
+) -> (usize, usize) {
+    let FaceSurface::Nurbs(s) = surface else {
+        return (n_u, n_v);
+    };
+    let straight = |along_u: bool| {
+        let (turn, len) = nurbs_axis_bending(s, along_u);
+        let closed = if along_u {
+            s.is_periodic_u()
+        } else {
+            s.is_periodic_v()
+        };
+        !closed && nurbs_open_axis_segments(turn, len, deflection, angular_tol).is_none()
+    };
+    let along_u = match (straight(true), straight(false)) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => return (n_u, n_v),
+    };
+    let (rows, columns, (from, to), (left, right)) = if along_u {
+        (n_u, n_v, u_range, v_range)
+    } else {
+        (n_v, n_u, v_range, u_range)
+    };
+    let level = 1e-6 * (to - from);
+    let between = |&(u, v): &(f64, f64)| {
+        let along = if along_u { u } else { v };
+        along > from + level && along < to - level
+    };
+    if rows <= LEVEL_RIM_ROWS || boundary_uv.iter().any(between) {
+        return (n_u, n_v);
+    }
+    let at = |along: f64, across: f64| {
+        let along = (to - from).mul_add(along, from);
+        let across = (right - left).mul_add(across, left);
+        if along_u {
+            (along, across)
+        } else {
+            (across, along)
+        }
+    };
+    let point = |along: f64, across: f64| {
+        let (u, v) = at(along, across);
+        s.evaluate(u, v)
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let flat_enough = |rows: usize| {
+        let (high, wide) = (1.0 / rows as f64, 1.0 / columns as f64);
+        (0..rows).all(|i| {
+            let (a, b) = (i as f64 * high, (i + 1) as f64 * high);
+            (0..columns).all(|j| {
+                let (l, r) = (j as f64 * wide, (j + 1) as f64 * wide);
+                let (along, across) = (f64::midpoint(a, b), f64::midpoint(l, r));
+                let (u, v) = at(along, across);
+                let Ok(normal) = s.normal(u, v) else {
+                    return false;
+                };
+                let middle = s.evaluate(u, v);
+                [(l, r), (r, l)].into_iter().all(|(near, far)| {
+                    let (p, q) = (point(a, near), point(b, far));
+                    let diagonal = p + (q - p) * 0.5;
+                    (middle - diagonal).dot(normal).abs() <= deflection
+                })
+            })
+        })
+    };
+    let mut needed = LEVEL_RIM_ROWS;
+    while needed < rows && !flat_enough(needed) {
+        needed *= 2;
+    }
+    let needed = needed.min(rows);
+    if along_u {
+        (needed, n_v)
+    } else {
+        (n_u, needed)
+    }
 }
 
 /// Estimate a curvature radius for a NURBS surface from its control net: the

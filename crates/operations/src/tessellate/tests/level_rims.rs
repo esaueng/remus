@@ -1,4 +1,6 @@
-//! Chart points read off a pcurve that runs on past its spline carrier.
+//! Rows along the straight direction of a spline wall between two rims (see
+//! `rows_between_level_rims`), and chart points read off a pcurve that runs on
+//! past the carrier.
 
 use remus_math::curves2d::{Curve2D, Line2D};
 use remus_math::nurbs::surface::NurbsSurface;
@@ -6,7 +8,7 @@ use remus_math::vec::{Point2, Point3, Vec2};
 use remus_topology::face::FaceSurface;
 use remus_topology::pcurve::PCurve;
 
-use super::super::nonplanar::project_via_pcurve;
+use super::super::nonplanar::{project_via_pcurve, rows_between_level_rims};
 
 /// A wall ruled between a quarter circle of radius 5 at the bottom and the
 /// same turned by `twist` 40 above it; `u` runs around, `v` along.
@@ -29,6 +31,29 @@ fn wall(twist: f64) -> NurbsSurface {
         [1.0, half, 1.0].map(|w| vec![w; 2]).to_vec(),
     )
     .unwrap()
+}
+
+fn rows(surface: &NurbsSurface, boundary: &[(f64, f64)]) -> (usize, usize) {
+    rows_between_level_rims(
+        &FaceSurface::Nurbs(surface.clone()),
+        boundary,
+        ((0.0, 1.0), (0.0, 1.0)),
+        (40, 200),
+        0.01,
+        0.12,
+    )
+}
+
+#[test]
+fn a_straight_wall_between_its_rims_takes_few_rows_and_a_twisted_one_more() {
+    let rims = [(0.0, 0.0), (0.5, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+    assert_eq!(rows(&wall(0.0), &rims), (40, 8));
+    let (around, along) = rows(&wall(2.0), &rims);
+    assert_eq!(around, 40);
+    assert!((9..=200).contains(&along), "{along} rows on a twisted wall");
+    // A boundary that comes part of the way along keeps every row.
+    let notched = [(0.0, 0.0), (1.0, 0.0), (1.0, 0.6), (0.4, 0.6), (0.0, 1.0)];
+    assert_eq!(rows(&wall(0.0), &notched), (40, 200));
 }
 
 #[test]

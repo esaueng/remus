@@ -1,5 +1,8 @@
 //! Display meshes of walls other systems write as splines.
 //!
+//! - A round wall whose carrier is a spline got a row of points along its
+//!   straight direction for every step around it: 68 000 triangles on the
+//!   shank of a bolt that a few hundred describe.
 //! - A quarter of a ball between two meridians, one of them a spline that
 //!   stands a few hundredths of a micrometre off it, was charted through both
 //!   poles of its own axis: 344 open edges, and 60 % of the ball's quarter.
@@ -14,6 +17,7 @@ use remus_math::nurbs::NurbsCurve;
 use remus_math::nurbs::fitting::interpolate;
 use remus_math::surfaces::SphericalSurface;
 use remus_math::vec::{Point3, Vec3};
+use remus_operations::extrude::extrude;
 use remus_operations::tessellate::{TriangleMesh, edge_census, tessellate_solid_with_tolerance};
 use remus_topology::Topology;
 use remus_topology::edge::{Edge, EdgeCurve};
@@ -41,6 +45,82 @@ fn assert_closed(mesh: &TriangleMesh, what: &str) {
         (0, 0),
         "{what}: {census:?}"
     );
+}
+
+/// The farthest a side's middle or a triangle's centre lies off `distance`.
+fn farthest(mesh: &TriangleMesh, off: impl Fn(Point3) -> f64) -> f64 {
+    mesh.indices
+        .chunks_exact(3)
+        .flat_map(|t| {
+            let [a, b, c] = [t[0], t[1], t[2]].map(|v| mesh.positions[v as usize]);
+            [
+                a + (b - a) * 0.5,
+                b + (c - b) * 0.5,
+                c + (a - c) * 0.5,
+                a + ((b - a) + (c - a)) * (1.0 / 3.0),
+            ]
+        })
+        .map(off)
+        .fold(0.0, f64::max)
+}
+
+/// A shank of radius 5 and height 80 in two halves, each half circle one
+/// rational cubic.
+#[test]
+fn a_shank_of_two_spline_halves_takes_triangles_for_its_curvature_only() {
+    let (r, height) = (5.0, 80.0);
+    let mut topo = Topology::new();
+    let ends = [r, -r].map(|x| topo.add_vertex(Vertex::new(Point3::new(x, 0.0, 0.0), 1e-7)));
+    let halves = [(0, 1, 1.0), (1, 0, -1.0)].map(|(from, to, side)| {
+        let poles = [
+            (side * r, 0.0),
+            (side * r, side * 2.0 * r),
+            (-side * r, side * 2.0 * r),
+            (-side * r, 0.0),
+        ]
+        .map(|(x, y)| Point3::new(x, y, 0.0));
+        let third = 1.0 / 3.0;
+        let curve = NurbsCurve::new(
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            poles.to_vec(),
+            vec![1.0, third, third, 1.0],
+        )
+        .unwrap();
+        let mut edge = Edge::new(ends[from], ends[to], EdgeCurve::NurbsCurve(curve));
+        edge.set_trim(Some((0.0, 1.0)));
+        OrientedEdge::new(topo.add_edge(edge), true)
+    });
+    let wire = topo.add_wire(Wire::new(halves.to_vec(), true).unwrap());
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let profile = topo.add_face(Face::new(
+        wire,
+        vec![],
+        FaceSurface::Plane { normal: up, d: 0.0 },
+    ));
+    let shank = extrude(&mut topo, profile, up, height).unwrap();
+
+    for (deflection, most) in [(0.01, 1200), (0.0025, 2400)] {
+        let mesh = tessellate_solid_with_tolerance(&topo, shank, deflection, 0.12).unwrap();
+        assert_closed(&mesh, "shank");
+        let off = farthest(&mesh, |p| {
+            // The ends are flat: only the wall's own points count.
+            if p.z() < 1e-9 || p.z() > height - 1e-9 {
+                0.0
+            } else {
+                r - p.x().hypot(p.y())
+            }
+        });
+        assert!(off <= 1.01 * deflection, "{deflection}: {off} off the wall");
+        let expected = PI * r * r * height;
+        let got = volume(&mesh);
+        assert!(
+            (got - expected).abs() <= deflection * 2.0 * PI * r * height,
+            "{deflection}: volume {got} for {expected}"
+        );
+        let triangles = mesh.indices.len() / 3;
+        assert!(triangles <= most, "{deflection}: {triangles} triangles");
+    }
 }
 
 /// A quarter ball of radius 60 between two half discs that share its axis. The
