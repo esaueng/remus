@@ -166,7 +166,9 @@ fn implied_knots(rule: KnotRule, degree: usize, points: usize) -> Option<(i64, V
         KnotRule::QuasiUniform => Some((0, clamped(degree, spans, 1))),
         KnotRule::Bezier => {
             let shared = points - 1;
-            (shared % degree == 0).then(|| (0, clamped(degree, shared / degree, degree)))
+            shared
+                .is_multiple_of(degree)
+                .then(|| (0, clamped(degree, shared / degree, degree)))
         }
     }
 }
