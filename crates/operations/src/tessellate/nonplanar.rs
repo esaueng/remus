@@ -8629,8 +8629,12 @@ pub(super) fn tessellate_sphere_cap_shared(
     let ring = &rings[0];
     let wide = region.is_some() && bounds_wide_side(sphere, ring, &merged.positions);
     // The same for a face that holds both poles, or meets one.
-    let holds_pole =
-        region.is_some() && holds_a_pole(sphere, ring, &merged.positions).unwrap_or(wide);
+    let pole = region.map(|_| holds_a_pole(sphere, ring, &merged.positions));
+    let holds_pole = pole.is_some_and(|held| held.unwrap_or(wide));
+    // A loop through a pole is no loop of the chart either: a wedge between
+    // two meridians has both poles for corners, and the chart cannot tell on
+    // which side of it either lies.
+    let meets_pole = pole == Some(None);
     let past_a_cap = wide
         && sphere_cap_rim(
             sphere.center(),
@@ -8688,7 +8692,7 @@ pub(super) fn tessellate_sphere_cap_shared(
             None => false,
         }
         || fill_pole(merged, point_to_global)
-        || (!wide && holds_pole && fill_region(merged, point_to_global))
+        || (!wide && (holds_pole || meets_pole) && fill_region(merged, point_to_global))
     {
         Ok(true)
     } else {

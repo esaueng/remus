@@ -431,7 +431,7 @@ impl Region<'_> {
                     let (a, b) = (t[i], t[(i + 1) % 3]);
                     let (pa, pb) = (corners[i], corners[(i + 1) % 3]);
                     if boundary.contains(&(a, b)) {
-                        let sag = radius - ((pa + pb) * 0.5).length();
+                        let sag = radius - nearest_on_chord(pa, pb);
                         allowed = allowed.max(sag * (1.0 + 1e-9));
                     } else {
                         let length = (pb - pa).length_squared();
@@ -628,17 +628,21 @@ fn nearest_to_origin([a, b, c]: [Vec3; 3]) -> f64 {
     }
     [(a, b), (b, c), (c, a)]
         .into_iter()
-        .map(|(p, q)| {
-            let along = q - p;
-            let length_sq = along.length_squared();
-            let t = if length_sq > 0.0 {
-                (-p.dot(along) / length_sq).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            (p + along * t).length()
-        })
+        .map(|(p, q)| nearest_on_chord(p, q))
         .fold(f64::INFINITY, f64::min)
+}
+
+/// Distance of the origin from the chord between two points. Its middle where
+/// both are as far off, and lower where an edge's fit leaves one farther.
+fn nearest_on_chord(p: Vec3, q: Vec3) -> f64 {
+    let along = q - p;
+    let length_sq = along.length_squared();
+    let t = if length_sq > 0.0 {
+        (-p.dot(along) / length_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (p + along * t).length()
 }
 
 /// The chart projected from the unit direction `from`.
