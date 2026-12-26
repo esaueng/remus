@@ -321,6 +321,12 @@ impl BodyShells {
         Ok(*flats.walls.get_or_init(|| found))
     }
 
+    /// Whether the faces are those of a solid, not a sheet or loose faces.
+    #[must_use]
+    pub const fn is_solid(&self) -> bool {
+        matches!(self.of, Body::Solid(_) | Body::Told(..))
+    }
+
     fn shells(&self, topo: &Topology) -> Result<&Shells, CheckError> {
         if let Some(shells) = self.shells.get() {
             return Ok(shells);

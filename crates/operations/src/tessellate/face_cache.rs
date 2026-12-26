@@ -712,6 +712,16 @@ pub(super) fn face_key(
         ));
     }
 
+    if let (FaceSurface::Torus(_), Some(body)) = (face.surface(), body) {
+        let told = body.told_left(topo, face_id)?;
+        b.flag(told.is_some());
+        b.flag(match told {
+            Some(left) => left,
+            None => body.winds_left(topo, face_id)?,
+        });
+        b.flag(body.is_solid());
+    }
+
     let wires: Vec<_> = std::iter::once(face.outer_wire())
         .chain(face.inner_wires().iter().copied())
         .collect();

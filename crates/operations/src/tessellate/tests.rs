@@ -32,6 +32,7 @@ mod shared_chord;
 mod sheared_chart;
 mod sphere_region;
 mod spliced_attempts;
+mod torus_region;
 mod unrolled_band;
 
 #[test]
