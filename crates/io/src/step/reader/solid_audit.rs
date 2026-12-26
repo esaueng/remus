@@ -30,7 +30,7 @@ use remus_math::nurbs::projection::{project_point_to_surface, project_point_to_s
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::Point3;
 use remus_operations::face_sense::inward_faces;
-use remus_topology::edge::{EdgeCurve, EdgeId};
+use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
 use remus_topology::explorer::solid_faces;
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
@@ -220,7 +220,7 @@ impl StepBuilder<'_> {
                     let edge = self.topo.edge(edge_id)?;
                     let start = self.topo.vertex(edge.start())?.point();
                     let end = self.topo.vertex(edge.end())?.point();
-                    let (first, last) = edge.domain_with_endpoints(start, end);
+                    let (first, last) = stored_range(edge)?;
                     let mut worst: Option<(f64, Point3)> = None;
                     for fraction in GAP_FRACTIONS {
                         let point = edge.curve().evaluate_with_endpoints(
@@ -275,7 +275,7 @@ impl StepBuilder<'_> {
             let edge = self.topo.edge(edge_id)?;
             let start = self.topo.vertex(edge.start())?;
             let end = self.topo.vertex(edge.end())?;
-            let (first, last) = edge.domain_with_endpoints(start.point(), end.point());
+            let (first, last) = stored_range(edge)?;
             spans.push(Span {
                 edge: edge_id,
                 ends: [start.point(), end.point()],
@@ -346,4 +346,12 @@ impl StepBuilder<'_> {
         }
         Ok(edges)
     }
+}
+
+/// The parameter range `edge` was built with. The reader stores one on every
+/// edge it builds, so there is none to reconstruct here.
+fn stored_range(edge: &Edge) -> Result<(f64, f64), IoError> {
+    edge.strict_domain().map_err(|error| IoError::ParseError {
+        reason: format!("edge without a parameter range: {error}"),
+    })
 }
