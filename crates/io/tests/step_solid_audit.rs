@@ -1,5 +1,6 @@
-//! STEP solids whose faces contradict each other: a face missing from the
-//! shell, and faces whose `same_sense` points their normal into the material.
+//! STEP solids that contradict themselves: a face missing from the shell,
+//! faces whose `same_sense` points their normal into the material, and edges
+//! that leave the surface of a face they bound.
 //!
 //! Each import succeeded and said nothing, while the body measured wrong: a
 //! 60 x 40 x 20 mm block with a bore and one side face turned read 30 492 mm^3
@@ -363,12 +364,13 @@ fn unshared_edges_close_a_shell_only_where_they_coincide() {
     );
 }
 
-/// Every STEP file of the fixture corpus that reads, foreign and own. The
-/// loops of some (`lipfuse_lip`, `oring_nested_holes`) contradict their
-/// neighbours', which validation reports, but every normal is right and so
-/// is the volume.
+/// Every STEP file of the fixture corpus that reads, foreign and own: the
+/// bowed band below is the one real contradiction in it. The loops of some
+/// (`lipfuse_lip`, `oring_nested_holes`) contradict their neighbours', which
+/// validation reports, but every normal is right and so is the volume; and
+/// `iso_cone_lower_nappe` bounds a cone below its apex.
 #[test]
-fn the_corpus_holds_no_open_shell_or_inward_face() {
+fn the_corpus_holds_one_contradiction() {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
     let mut read_files = std::collections::BTreeSet::new();
     let mut reported = Vec::new();
@@ -389,6 +391,7 @@ fn the_corpus_holds_no_open_shell_or_inward_face() {
                     diagnostic,
                     StepImportDiagnostic::ShellNotClosed { .. }
                         | StepImportDiagnostic::FaceNormalsInward { .. }
+                        | StepImportDiagnostic::EdgesOffFaces { .. }
                 )
             };
             if result.diagnostics().iter().any(|d| audited(&d)) {
@@ -405,5 +408,99 @@ fn the_corpus_holds_no_open_shell_or_inward_face() {
     ] {
         assert!(read_files.contains(name), "{name}");
     }
-    assert_eq!(reported, Vec::<String>::new());
+    assert_eq!(reported, ["openzcad_e_nurbs_fillet_plate.step"]);
+}
+
+/// The one `EdgesOffFaces` diagnostic: (face, edge uses, gap).
+fn off_faces(read: &Read) -> (u64, usize, f64) {
+    let [
+        diagnostic @ StepImportDiagnostic::EdgesOffFaces {
+            face_entity,
+            edge_curve_entity,
+            gap_mm,
+            edge_count,
+            ..
+        },
+    ] = read.diagnostics.as_slice()
+    else {
+        panic!("one gap report expected, got {:?}", read.diagnostics);
+    };
+    assert_eq!(diagnostic.diagnostic().code(), "step_edges_off_faces");
+    assert_ne!(*edge_curve_entity, 0);
+    (*face_entity, *edge_count, *gap_mm)
+}
+
+/// `file` without its `PCURVE`s: every edge keeps its 3-D curve alone, as
+/// exporters write that emit none.
+fn without_pcurves(file: &str) -> String {
+    let mut curves = std::collections::HashMap::new();
+    for kind in ["SURFACE_CURVE", "SEAM_CURVE", "INTERSECTION_CURVE"] {
+        if !file.contains(&format!("{kind}(")) {
+            continue;
+        }
+        for (id, range) in statements(file, kind) {
+            let curve = file[range].split('#').nth(2).unwrap();
+            let curve: String = curve.chars().take_while(char::is_ascii_digit).collect();
+            curves.insert(format!("#{id}"), format!("#{curve}"));
+        }
+    }
+    let mut out = file.to_owned();
+    let mut edges = statements(file, "EDGE_CURVE");
+    edges.reverse();
+    for (_, range) in edges {
+        let statement = &file[range.clone()];
+        let edited: Vec<String> = statement
+            .split(',')
+            .map(|slot| {
+                curves
+                    .get(slot.trim())
+                    .cloned()
+                    .unwrap_or_else(|| slot.to_owned())
+            })
+            .collect();
+        out.replace_range(range, &edited.join(","));
+    }
+    out
+}
+
+/// The bore wall's cylinder written 0.5 mm larger than the circles that
+/// bound it.
+#[test]
+fn a_surface_off_the_edges_that_bound_it_is_reported() {
+    let file = without_pcurves(&bored_block());
+    assert_eq!(read(&file).diagnostics, []);
+
+    let [(cylinder, range)] = &statements(&file, "CYLINDRICAL_SURFACE")[..] else {
+        panic!("one cylinder expected");
+    };
+    let mut wide = file.clone();
+    let statement = file[range.clone()].rsplit_once(',').unwrap().0;
+    wide.replace_range(range.clone(), &format!("{statement},6.5);\n"));
+    let (face, edges, gap) = off_faces(&read(&wide));
+    assert_eq!(
+        face,
+        faces_on(&file, "CYLINDRICAL_SURFACE")[0].0,
+        "{cylinder}"
+    );
+    assert!((gap - 0.5).abs() < 1e-9, "{gap}");
+    // Both rims and both uses of the seam between them.
+    assert!((2..=4).contains(&edges), "{edges}");
+
+    // Within the uncertainty the file declares, nothing is reported.
+    let (before, after) = wide
+        .split_once("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(")
+        .unwrap();
+    let (_, after) = after.split_once(')').unwrap();
+    let loose = format!("{before}UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.0){after}");
+    assert_eq!(read(&loose).diagnostics, []);
+}
+
+/// The caps of this foreign part are straight between points of a B-spline
+/// band that bows 1.06 mm past the chord: the band and the caps do not meet,
+/// and the part's volume is 9 500 or 9 540 mm^3 depending on which is read.
+#[test]
+fn chords_across_a_bowed_band_are_reported() {
+    let file = include_str!("data/openzcad_e_nurbs_fillet_plate.step");
+    let (_, _, gap) = off_faces(&read(file));
+    assert!((gap - 1.060_660_171_779_821_2).abs() < 1e-9, "{gap}");
 }

@@ -838,6 +838,24 @@ pub enum StepImportDiagnostic {
         /// STEP `PCURVE` entity number.
         pcurve_entity: u64,
     },
+    /// Edges of a solid do not lie on the surface of a face they bound, by
+    /// more than the file declares and 1e-3 mm. The solid was imported as
+    /// written, but its faces do not meet where its edges say they do, so
+    /// its measurements are no better than the gap.
+    EdgesOffFaces {
+        /// STEP `MANIFOLD_SOLID_BREP` or `BREP_WITH_VOIDS` entity number.
+        solid_entity: u64,
+        /// The `ADVANCED_FACE` with the widest gap.
+        face_entity: u64,
+        /// The `EDGE_CURVE` that leaves its surface (`0` for an edge the
+        /// reader synthesized).
+        edge_curve_entity: u64,
+        /// The widest gap measured, in millimetres: at the edge's quarter
+        /// points, by projection.
+        gap_mm: f64,
+        /// Edge uses off their face.
+        edge_count: usize,
+    },
     /// The shell of a solid is not closed: some of its edges bound a single
     /// face, and no other edge lies on them. A face is missing, or two that
     /// should meet do not. The solid was imported as written, but it encloses
@@ -940,6 +958,9 @@ impl StepImportDiagnostic {
                 edge_curve_entity, ..
             }
             | Self::LegacyConePcurve {
+                edge_curve_entity, ..
+            }
+            | Self::EdgesOffFaces {
                 edge_curve_entity, ..
             }
             | Self::ShellNotClosed {
@@ -1126,6 +1147,29 @@ impl remus_math::diagnostic::ToDiagnostic for StepImportDiagnostic {
             )
             .with_detail("solidIndex", *solid_index)
             .with_detail("reason", reason.as_str()),
+            Self::EdgesOffFaces {
+                solid_entity,
+                face_entity,
+                edge_curve_entity,
+                gap_mm,
+                edge_count,
+            } => {
+                let entity = |id: &u64| usize::try_from(*id).unwrap_or(usize::MAX);
+                Diagnostic::new(
+                    FailureCategory::ToleranceViolation,
+                    "step_edges_off_faces",
+                    format!(
+                        "solid #{solid_entity}: {edge_count} edges leave the surface of a face \
+                         they bound, the furthest EDGE_CURVE #{edge_curve_entity} by {gap_mm:.3e} \
+                         mm off ADVANCED_FACE #{face_entity}; it was imported as written"
+                    ),
+                )
+                .with_detail("solidEntity", entity(solid_entity))
+                .with_detail("faceEntity", entity(face_entity))
+                .with_detail("edgeCurveEntity", entity(edge_curve_entity))
+                .with_detail("gapMm", *gap_mm)
+                .with_detail("edgeCount", *edge_count)
+            }
             Self::ShellNotClosed {
                 solid_entity,
                 edge_curve_entity,

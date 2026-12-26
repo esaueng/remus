@@ -1,9 +1,13 @@
 //! What a solid just built says against itself.
 //!
-//! The reader builds each face as the file states it. Two contradictions
-//! between faces survive that and change what the body measures, though
-//! every face on its own is well formed:
+//! The reader builds each face as the file states it. Three contradictions
+//! survive that and change what the body measures:
 //!
+//! - an edge does not lie on the surface of a face it bounds. The face is
+//!   then not the region its boundary encloses, two faces meeting there
+//!   leave a gap or overlap, and different ways to measure the body give
+//!   different answers. A trimmed surface's `PCURVE`s are held to their
+//!   edges only at the ends, and an edge without one was held to nothing;
 //! - the shell of a solid is not closed: a face is missing, or two faces
 //!   that should meet do not. The body encloses nothing, and its volume
 //!   depends on where it stands;
@@ -14,12 +18,16 @@
 //!   face with the wrong sign. The same check finds a shell written inside
 //!   out as a whole and a void wound outward.
 //!
-//! Both are reported ([`StepImportDiagnostic::ShellNotClosed`],
-//! [`StepImportDiagnostic::FaceNormalsInward`]) and neither is repaired: the
+//! Each is reported ([`StepImportDiagnostic::EdgesOffFaces`],
+//! [`StepImportDiagnostic::ShellNotClosed`],
+//! [`StepImportDiagnostic::FaceNormalsInward`]) and none is repaired: the
 //! solid imports exactly as before.
 
 use std::collections::{HashMap, HashSet};
 
+use remus_math::nurbs::NurbsSurface;
+use remus_math::nurbs::projection::{project_point_to_surface, project_point_to_surface_seeded};
+use remus_math::tolerance::Tolerance;
 use remus_math::vec::Point3;
 use remus_operations::face_sense::inward_faces;
 use remus_topology::edge::{EdgeCurve, EdgeId};
@@ -34,9 +42,91 @@ use super::{IoError, StepBuilder, StepImportDiagnostic};
 /// hostile file can spend there; a larger body is imported unaudited.
 const MAX_AUDIT_WORK: usize = 1 << 21;
 
+/// Gap between an edge and its face's surface below which nothing is
+/// reported, in millimetres, unless the file declares a coarser uncertainty.
+/// Files routinely carry gaps of a micrometre; those of the reported size
+/// move a volume or a mesh.
+const REPORTED_GAP_MM: f64 = 1e-3;
+
+/// Points of an edge measured against a surface, ends left out: they are the
+/// vertices, which other checks hold.
+const GAP_FRACTIONS: [f64; 3] = [0.25, 0.5, 0.75];
+
+/// Gaps on B-spline surfaces confirmed by a dense search per body. A gap a
+/// single projection finds past this many is not reported.
+const MAX_CONFIRMED_GAPS: usize = 64;
+
+/// The widest gap between an edge and a face it bounds.
+#[derive(Debug, Clone, Copy)]
+struct Gap {
+    face: FaceId,
+    edge: EdgeId,
+    distance: f64,
+}
+
+/// Distance from `point` to the whole carrier of a face; `None` where it
+/// cannot be measured. On a B-spline surface it is what one projection found,
+/// so never less than the true distance.
+fn carrier_distance(surface: &FaceSurface, point: Point3) -> Option<f64> {
+    let distance = match surface {
+        FaceSurface::Plane { normal, d } => {
+            let offset = (point - Point3::new(0.0, 0.0, 0.0)).dot(*normal) - d;
+            offset.abs() / normal.length()
+        }
+        FaceSurface::Cone(cone) => {
+            // To the two generators in the point's own meridian plane: the
+            // foot by axial height is not the nearest point of a cone, and
+            // the lower nappe lies half a turn round from its azimuth.
+            let (u, _) = cone.project_point(point);
+            let apex = cone.apex();
+            let arm = point - apex;
+            let to_generator = |u: f64| {
+                let generator = (cone.evaluate(u, 1.0) - apex).normalize().ok()?;
+                Some((arm - generator * arm.dot(generator)).length())
+            };
+            to_generator(u)?.min(to_generator(u + std::f64::consts::PI)?)
+        }
+        FaceSurface::Cylinder(_) | FaceSurface::Sphere(_) | FaceSurface::Torus(_) => {
+            let (u, v) = surface.project_point(point)?;
+            (surface.evaluate(u, v)? - point).length()
+        }
+        FaceSurface::Nurbs(surface) => {
+            project_point_to_surface(surface, point, Tolerance::new().linear)
+                .ok()?
+                .distance
+        }
+    };
+    distance.is_finite().then_some(distance)
+}
+
+/// The distance from `point` to a B-spline surface by projection from the
+/// nearest nodes of a dense grid, no more than `found`.
+fn searched_distance(surface: &NurbsSurface, point: Point3, found: f64) -> f64 {
+    const NODES: u32 = 48;
+    const STARTS: usize = 12;
+    let ((u0, u1), (v0, v1)) = (surface.domain_u(), surface.domain_v());
+    let mut nodes = Vec::new();
+    for i in 0..=NODES {
+        for j in 0..=NODES {
+            let u = (u1 - u0).mul_add(f64::from(i) / f64::from(NODES), u0);
+            let v = (v1 - v0).mul_add(f64::from(j) / f64::from(NODES), v0);
+            nodes.push(((surface.evaluate(u, v) - point).length(), (u, v)));
+        }
+    }
+    nodes.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut best = found.min(nodes.first().map_or(found, |node| node.0));
+    for &(_, seed) in nodes.iter().take(STARTS) {
+        let foot = project_point_to_surface_seeded(surface, point, Tolerance::new().linear, seed);
+        if let Ok(foot) = foot {
+            best = best.min(foot.distance);
+        }
+    }
+    best
+}
+
 impl StepBuilder<'_> {
-    /// Report an open shell or inward face normals of the solid just built
-    /// from `brep_id`.
+    /// Report edges off their faces' surfaces, an open shell or inward face
+    /// normals of the solid just built from `brep_id`.
     pub(super) fn audit_solid(&mut self, brep_id: u64, solid_id: SolidId) -> Result<(), IoError> {
         let faces = solid_faces(self.topo, solid_id)?;
         let mut uses: HashMap<EdgeId, usize> = HashMap::new();
@@ -59,6 +149,20 @@ impl StepBuilder<'_> {
         }
         if work > MAX_AUDIT_WORK {
             return Ok(());
+        }
+        let gaps = self.edges_off_faces(&faces)?;
+        if let Some(worst) = gaps.iter().max_by(|a, b| a.distance.total_cmp(&b.distance)) {
+            self.diagnostics.push(StepImportDiagnostic::EdgesOffFaces {
+                solid_entity: brep_id,
+                face_entity: self
+                    .built_faces
+                    .iter()
+                    .find(|(_, face)| *face == worst.face)
+                    .map_or(0, |&(entity, _)| entity),
+                edge_curve_entity: self.lowest_edge_curve(&[worst.edge]),
+                gap_mm: worst.distance,
+                edge_count: gaps.len(),
+            });
         }
         let free: Vec<EdgeId> = uses
             .iter()
@@ -96,6 +200,59 @@ impl StepBuilder<'_> {
                 });
         }
         Ok(())
+    }
+
+    /// Every edge use whose edge leaves its face's surface by more than the
+    /// file declares and [`REPORTED_GAP_MM`].
+    fn edges_off_faces(&self, faces: &[FaceId]) -> Result<Vec<Gap>, IoError> {
+        let allowed = self.model_tolerance_cap.max(REPORTED_GAP_MM);
+        let mut gaps = Vec::new();
+        let mut searches = 0;
+        for &face_id in faces {
+            let face = self.topo.face(face_id)?;
+            for &loop_id in face.boundary_loops() {
+                for &coedge_id in self.topo.face_loop(loop_id)?.coedges() {
+                    let edge_id = self.topo.coedge(coedge_id)?.edge();
+                    let edge = self.topo.edge(edge_id)?;
+                    let start = self.topo.vertex(edge.start())?.point();
+                    let end = self.topo.vertex(edge.end())?.point();
+                    let (first, last) = edge.domain_with_endpoints(start, end);
+                    let mut worst: Option<(f64, Point3)> = None;
+                    for fraction in GAP_FRACTIONS {
+                        let point = edge.curve().evaluate_with_endpoints(
+                            (last - first).mul_add(fraction, first),
+                            start,
+                            end,
+                        );
+                        if let Some(distance) = carrier_distance(face.surface(), point)
+                            && distance > allowed.max(edge.effective_tolerance(0.0))
+                            && worst.is_none_or(|(most, _)| distance > most)
+                        {
+                            worst = Some((distance, point));
+                        }
+                    }
+                    let Some((mut distance, point)) = worst else {
+                        continue;
+                    };
+                    if let FaceSurface::Nurbs(surface) = face.surface() {
+                        if searches == MAX_CONFIRMED_GAPS {
+                            continue;
+                        }
+                        searches += 1;
+                        distance = searched_distance(surface, point, distance);
+                        if distance <= allowed.max(edge.effective_tolerance(0.0)) {
+                            continue;
+                        }
+                    }
+                    gaps.push(Gap {
+                        face: face_id,
+                        edge: edge_id,
+                        distance,
+                    });
+                }
+            }
+        }
+        Ok(gaps)
     }
 
     /// The edges of `free` that no other edge of `free` lies on: same ends
