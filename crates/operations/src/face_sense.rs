@@ -16,12 +16,13 @@
 //! test per face and a few rays per body, not an integral over the surface.
 //! Nothing here moves or repairs anything.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
 use remus_check::classify::{
     ClassifyOptions, PointClassification, PreparedFaceTrim, PreparedSolid,
 };
 use remus_math::compact_sort::CompactSort;
+use remus_math::det_hash::DetHashMap;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::EdgeId;
@@ -76,7 +77,10 @@ pub fn face_loop_sense(topo: &Topology, face_id: FaceId) -> Result<LoopSense, Op
         // Both sides of a loop on a sphere are bounded, so the loops choose
         // the region and can contradict nothing.
         FaceSurface::Sphere(_) => Ok(LoopSense::Undecided),
-        _ => curved_loop_sense(topo, face_id),
+        FaceSurface::Nurbs(_)
+        | FaceSurface::Cylinder(_)
+        | FaceSurface::Cone(_)
+        | FaceSurface::Torus(_) => curved_loop_sense(topo, face_id),
     }
 }
 
@@ -128,7 +132,7 @@ fn turning(polygon: &[Point3], normal: Vec3) -> (f64, f64) {
 
 fn curved_loop_sense(topo: &Topology, face_id: FaceId) -> Result<LoopSense, OperationsError> {
     let uses = face_edge_uses(topo, face_id)?;
-    let mut counts: HashMap<EdgeId, usize> = HashMap::new();
+    let mut counts: DetHashMap<EdgeId, usize> = DetHashMap::default();
     for &(edge, _) in &uses {
         *counts.entry(edge).or_default() += 1;
     }
@@ -303,7 +307,7 @@ pub fn inward_faces(topo: &Topology, solid: SolidId) -> Result<InwardFaces, Oper
     let mut senses = Vec::with_capacity(faces.len());
     // Each edge's uses by the faces: the face's index, and the direction the
     // face's NORMAL asks of the edge, whatever its loops say.
-    let mut edge_uses: HashMap<EdgeId, Vec<(usize, bool)>> = HashMap::new();
+    let mut edge_uses: DetHashMap<EdgeId, Vec<(usize, bool)>> = DetHashMap::default();
     for (index, &face_id) in faces.iter().enumerate() {
         let sense = face_loop_sense(topo, face_id)?;
         let turned = topo.face(face_id)?.is_reversed() != (sense == LoopSense::Contradicts);

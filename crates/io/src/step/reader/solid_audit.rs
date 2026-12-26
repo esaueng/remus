@@ -142,7 +142,11 @@ impl StepBuilder<'_> {
                     *uses.entry(edge).or_default() += 1;
                     work = work.saturating_add(match self.topo.edge(edge)?.curve() {
                         EdgeCurve::NurbsCurve(curve) => curve.control_points().len(),
-                        _ => 1,
+                        EdgeCurve::Line
+                        | EdgeCurve::Circle(_)
+                        | EdgeCurve::Ellipse(_)
+                        | EdgeCurve::Hyperbola(_)
+                        | EdgeCurve::Parabola(_) => 1,
                     });
                 }
             }

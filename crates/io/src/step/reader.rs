@@ -10185,7 +10185,12 @@ impl<'a> StepBuilder<'a> {
                     self.model_tolerance_cap,
                 )
             }
-            _ => None,
+            EdgeCurve::Line
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Circle(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => None,
         };
         let edge = match self.import_edge_with_authority(
             ec_ref,
