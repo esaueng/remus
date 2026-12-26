@@ -33,6 +33,7 @@
 mod bound_budget;
 #[path = "reader/derived_pcurve.rs"]
 mod derived_pcurve;
+mod edge_closure;
 mod extrusion_extent;
 use super::pcurve_chart::{
     AffineTrace, ConicArcs, ConicTurns, PcurveTransform, affine_pcurve_line,
@@ -775,6 +776,23 @@ pub enum StepImportDiagnostic {
         /// the furthest a vertex may move.
         declared_uncertainty_mm: f64,
     },
+    /// The ends of an edge's B-spline curve missed its vertices by more than
+    /// an edge may absorb, but by no more than the representation context's
+    /// declared uncertainty; the curve was moved onto the vertices. Its
+    /// control points take up the two misses in proportion to where they act
+    /// along the curve, so no point of it moved further than the larger.
+    EdgeCurveClosedOntoVertices {
+        /// STEP `EDGE_CURVE` entity number.
+        edge_curve_entity: u64,
+        /// How far the curve moved at the edge's start vertex, in
+        /// millimetres.
+        start_moved_mm: f64,
+        /// How far the curve moved at the edge's end vertex, in millimetres.
+        end_moved_mm: f64,
+        /// Uncertainty the representation context declares, in millimetres:
+        /// the furthest an end may move.
+        declared_uncertainty_mm: f64,
+    },
     /// A planar face's `FACE_OUTER_BOUND` lies inside another of its bounds,
     /// which is certified to contain every bound of the face (exact parity
     /// probes on certified enclosures, the loops certified disjoint); that
@@ -978,6 +996,9 @@ impl StepImportDiagnostic {
             | Self::VertexMovedToCarrierCorner {
                 edge_curve_entity, ..
             }
+            | Self::EdgeCurveClosedOntoVertices {
+                edge_curve_entity, ..
+            }
             | Self::OuterBoundRetagged {
                 edge_curve_entity, ..
             }
@@ -1032,6 +1053,28 @@ impl remus_math::diagnostic::ToDiagnostic for StepImportDiagnostic {
             .with_detail("endpointResidualMm", *endpoint_residual_mm)
             .with_detail("storedEdgeToleranceMm", *stored_edge_tolerance_mm)
             .with_detail("recoveryToleranceCapMm", *recovery_tolerance_cap_mm),
+            Self::EdgeCurveClosedOntoVertices {
+                edge_curve_entity,
+                start_moved_mm,
+                end_moved_mm,
+                declared_uncertainty_mm,
+            } => Diagnostic::new(
+                FailureCategory::ToleranceViolation,
+                "step_edge_curve_closed_onto_vertices",
+                format!(
+                    "the B-spline of EDGE_CURVE #{edge_curve_entity} missed its start vertex by \
+                     {start_moved_mm:.3e} mm and its end vertex by {end_moved_mm:.3e} mm and was \
+                     moved onto them, within the declared uncertainty \
+                     {declared_uncertainty_mm:.3e} mm"
+                ),
+            )
+            .with_detail(
+                "edgeCurveEntity",
+                usize::try_from(*edge_curve_entity).unwrap_or(usize::MAX),
+            )
+            .with_detail("startMovedMm", *start_moved_mm)
+            .with_detail("endMovedMm", *end_moved_mm)
+            .with_detail("declaredUncertaintyMm", *declared_uncertainty_mm),
             Self::VertexMovedToCarrierCorner {
                 vertex_point_entity,
                 edge_curve_entity,
@@ -10130,8 +10173,50 @@ impl<'a> StepBuilder<'a> {
             canonicalize_sense(curve)
         };
 
-        let edge =
-            self.import_edge_with_authority(ec_ref, start_vp, end_vp, curve, declared_curve_trim)?;
+        // A curve that misses its vertices by more than an edge may absorb is
+        // refused as written; within the uncertainty the file declares it is
+        // moved onto them instead, and that is disclosed.
+        let mut closed = match &curve {
+            EdgeCurve::NurbsCurve(nurbs) if declared_curve_trim.is_none() => {
+                edge_closure::close_onto_vertices(
+                    nurbs,
+                    self.topo.vertex(start_vp)?.point(),
+                    self.topo.vertex(end_vp)?.point(),
+                    self.model_tolerance_cap,
+                )
+            }
+            _ => None,
+        };
+        let edge = match self.import_edge_with_authority(
+            ec_ref,
+            start_vp,
+            end_vp,
+            curve,
+            declared_curve_trim,
+        ) {
+            Ok(edge) => edge,
+            Err(refusal @ IoError::ParseError { .. }) => {
+                let Some(closed) = closed.take() else {
+                    return Err(refusal);
+                };
+                let edge = self.import_edge_with_authority(
+                    ec_ref,
+                    start_vp,
+                    end_vp,
+                    EdgeCurve::NurbsCurve(closed.curve),
+                    None,
+                )?;
+                self.diagnostics
+                    .push(StepImportDiagnostic::EdgeCurveClosedOntoVertices {
+                        edge_curve_entity: ec_ref,
+                        start_moved_mm: closed.start_moved_mm,
+                        end_moved_mm: closed.end_moved_mm,
+                        declared_uncertainty_mm: self.model_tolerance_cap,
+                    });
+                edge
+            }
+            Err(error) => return Err(error),
+        };
         self.reserve_entities(1)?;
         let edge_id = self.topo.add_edge(edge);
 
