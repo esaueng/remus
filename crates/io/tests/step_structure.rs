@@ -546,6 +546,59 @@ fn mapped_body_geometry_is_placed_and_nested_maps_compose() {
     assert_ne!(result.solids[1], result.solids[2]);
 }
 
+/// Solids come in the order their representation lists them, whatever their
+/// entity numbers, and so do the bodies of its mapped items: a caller that
+/// numbers the bodies of a file has nothing else to go by.
+#[test]
+fn solids_follow_the_order_their_representation_lists_them() {
+    let ball = 4.0 / 3.0 * PI * 64.0;
+    let volumes = |text: &str| -> Vec<f64> {
+        let mut topo = Topology::new();
+        let result = step::read_step_structure(text, &mut topo).unwrap();
+        let solids = result.solids.iter();
+        solids.map(|&s| volume_and_centre(&topo, s).0).collect()
+    };
+    let listing = |items: &str| {
+        replace_entity(
+            PART,
+            10,
+            &format!("#10 = SHAPE_REPRESENTATION('',({items}),#357);"),
+        )
+    };
+    for (items, expected) in [
+        ("#11,#15,#345", [1000.0, ball]),
+        ("#11,#345,#15", [ball, 1000.0]),
+        // Listed again, a solid is still one body, where it came first.
+        ("#345,#15,#345", [ball, 1000.0]),
+    ] {
+        let read = volumes(&listing(items));
+        assert_eq!(read.len(), 2, "{items}");
+        for (actual, expected) in read.into_iter().zip(expected) {
+            assert_near(actual, expected, items);
+        }
+    }
+
+    // The fixture with mapped balls, its block between them.
+    let text = part_with_mapped_ball();
+    let swapped = replace_entity(
+        &text,
+        10,
+        "#10 = SHAPE_REPRESENTATION('',(#11,#9204,#15,#9203),#357);",
+    );
+    let centres = |text: &str| -> Vec<[f64; 3]> {
+        let mut topo = Topology::new();
+        let result = step::read_step_structure(text, &mut topo).unwrap();
+        let solids = result.solids.iter();
+        solids.map(|&s| volume_and_centre(&topo, s).1).collect()
+    };
+    let (listed, turned) = (centres(&text), centres(&swapped));
+    for (one, other) in [(0, 1), (1, 2), (2, 0)] {
+        for axis in 0..3 {
+            assert_near(turned[other][axis], listed[one][axis], "ball centroid");
+        }
+    }
+}
+
 #[test]
 fn self_mapping_body_geometry_refuses_with_a_limit() {
     // `#9200` maps itself: expansion never ends without the depth limit.

@@ -57,7 +57,14 @@
 //! trim began reading theirs: the holder has four, each with one spline up to
 //! 4.9e-4 off its torus, and they now meet an independent reading of their
 //! stored curves to 4e-10 (checked below). Every other face's term is
-//! unchanged. The probe sits 1.7e-7 below the converged 50 245.236 12.
+//! unchanged. It was re-recorded again (50 245.227 810 617 88 before, 5.7e-4
+//! higher) when NURBS faces whose carrier shrinks to a point at an end of `u`
+//! began reading that point as a pole, as at an end of `v`: the holder has
+//! two such corner blends, and they had read 2.5e-3 and 1.1e-2 off an
+//! independent reading of their stored curves that they now meet to 1.5e-4
+//! and 1.6e-3 (checked below; the curves lie up to 3.2e-4 off the carriers,
+//! so no reading meets it more closely than that). Every other face's term is
+//! unchanged. The probe sits 1.5e-7 below the converged 50 245.236 12.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -84,7 +91,7 @@ const FIXTURES: [(&str, &str, usize, f64); 4] = [
         "hammer holder",
         include_str!("data/shapr3d_hammer_holder.step"),
         160,
-        50_245.227_810_617_88,
+        50_245.228_378_905_12,
     ),
     (
         "bored plate",
@@ -239,6 +246,132 @@ fn fitted_torus_faces(topo: &Topology, solid: SolidId) -> Vec<(f64, f64)> {
     out
 }
 
+/// The NURBS faces of `solid` whose carrier shrinks to a point at an end of
+/// `u` and at no end of `v`, each with the term the probe sums about the
+/// origin and the same term from the stored curves alone: Green's theorem in
+/// the carrier's parameters, columns summed from the pole by Gauss points in
+/// every knot span and the loop by the trapezoidal rule over dense points at
+/// their feet, extrapolated. A point on the pole ends an empty column, so
+/// which `v` it is given does not matter.
+fn u_pole_nurbs_faces(topo: &Topology, solid: SolidId) -> Vec<(f64, f64)> {
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let mut out = Vec::new();
+    for id in solid_faces(topo, solid).expect("faces") {
+        let face = topo.face(id).unwrap();
+        let FaceSurface::Nurbs(s) = face.surface() else {
+            continue;
+        };
+        let net = s.control_points();
+        let point = |row: Vec<Point3>| row.iter().all(|&p| (p - row[0]).length() < 1e-7);
+        let last = net[0].len() - 1;
+        let at_v = [0, last].map(|j| point(net.iter().map(|row| row[j]).collect()));
+        let at_u = [0, net.len() - 1].map(|i| point(net[i].clone()));
+        let (low, high) = s.domain_u();
+        let (pole, tip) = match (at_u, at_v) {
+            ([true, false], [false, false]) => (low, net[0][0]),
+            ([false, true], [false, false]) => (high, net[net.len() - 1][0]),
+            _ => continue,
+        };
+        assert!(face.inner_wires().is_empty(), "one loop each on this body");
+        let term = integrate_face_volume_about_memoized(topo, id, 5, origin).unwrap();
+        let mut stops = s.knots_u().to_vec();
+        stops.dedup();
+        let column = |u: f64, v: f64| -> f64 {
+            let inside = |k: &f64| *k > pole.min(u) && *k < pole.max(u);
+            let mut ends = vec![pole.min(u)];
+            ends.extend(stops.iter().copied().filter(inside));
+            ends.push(pole.max(u));
+            let sum: f64 = ends
+                .windows(2)
+                .map(|span| {
+                    let (middle, half) =
+                        (f64::midpoint(span[0], span[1]), 0.5 * (span[1] - span[0]));
+                    remus_math::quadrature::gauss_legendre_points(8)
+                        .iter()
+                        .map(|q| {
+                            let d = s.derivatives(half.mul_add(q.x, middle), v, 1);
+                            q.w * half * d[0][0].dot(d[1][0].cross(d[0][1])) / 3.0
+                        })
+                        .sum::<f64>()
+                })
+                .sum();
+            if u >= pole { sum } else { -sum }
+        };
+        let (left, right) = s.domain_v();
+        let foot = |at: Point3, from: Option<(f64, f64)>| {
+            let away = |(u, v): (f64, f64)| (s.evaluate(u, v) - at).length();
+            let (mut u, mut v) = from.unwrap_or_else(|| {
+                (0..=60)
+                    .flat_map(|i| (0..=60).map(move |j| (i, j)))
+                    .map(|(i, j)| {
+                        (
+                            low + (high - low) * f64::from(i) / 60.0,
+                            left + (right - left) * f64::from(j) / 60.0,
+                        )
+                    })
+                    .min_by(|a, b| away(*a).total_cmp(&away(*b)))
+                    .unwrap()
+            });
+            for _ in 0..50 {
+                let d = s.derivatives(u, v, 1);
+                let miss = (at - origin) - d[0][0];
+                let (a, b) = (d[1][0], d[0][1]);
+                let damping = 1e-12 * (a.dot(a) + b.dot(b));
+                let (aa, ab, bb) = (a.dot(a) + damping, a.dot(b), b.dot(b) + damping);
+                let det = aa * bb - ab * ab;
+                let (x, y) = (a.dot(miss), b.dot(miss));
+                u = (u + (bb * x - ab * y) / det).clamp(low, high);
+                v = (v + (aa * y - ab * x) / det).clamp(left, right);
+            }
+            assert!(away((u, v)) < 1e-3, "a stored curve leaves its face");
+            (u, v)
+        };
+        let read = |count: u32| {
+            let mut points: Vec<(f64, f64)> = Vec::new();
+            for oe in topo.wire(face.outer_wire()).unwrap().edges() {
+                let edge = topo.edge(oe.edge()).unwrap();
+                let [p, q] = [edge.start(), edge.end()].map(|v| topo.vertex(v).unwrap().point());
+                let (a, b) = edge.strict_domain().unwrap();
+                let mut feet: Vec<Option<(f64, f64)>> = Vec::new();
+                for i in 0..=count {
+                    let i = if oe.is_forward() { i } else { count - i };
+                    let t = a + (b - a) * f64::from(i) / f64::from(count);
+                    let at = edge.curve().evaluate_with_endpoints(t, p, q);
+                    let before = feet.last().copied().flatten();
+                    feet.push(((at - tip).length() > 1e-6).then(|| foot(at, before)));
+                }
+                for i in 0..feet.len() {
+                    let beside = [i.checked_sub(1), Some(i + 1)];
+                    let next = || {
+                        beside
+                            .into_iter()
+                            .flatten()
+                            .find_map(|j| feet.get(j).copied().flatten())
+                    };
+                    points.push(feet[i].unwrap_or_else(|| (pole, next().unwrap().1)));
+                }
+            }
+            let next = points.iter().cycle().skip(1);
+            let (area, volume) =
+                points
+                    .iter()
+                    .zip(next)
+                    .fold((0.0, 0.0), |(area, volume), (&(u, v), &(to, up))| {
+                        (
+                            area + (up - v) * 0.5 * (u + to),
+                            volume + (up - v) * 0.5 * (column(u, v) + column(to, up)),
+                        )
+                    });
+            volume * f64::signum(area)
+        };
+        let (coarse, fine) = (read(512), read(1024));
+        let volume = fine + (fine - coarse) / 3.0;
+        let sign = if face.is_reversed() { -1.0 } else { 1.0 };
+        out.push((term.volume, sign * volume));
+    }
+    out
+}
+
 struct CacheOff;
 
 impl Drop for CacheOff {
@@ -340,6 +473,20 @@ fn b28_probes_are_identical_with_the_face_cache() {
         assert_eq!(
             tori.len(),
             usize::from(label == "hammer holder") * 4,
+            "{label}"
+        );
+
+        // Its two corner blends that run out to a point.
+        let poles = u_pole_nurbs_faces(&topo, solid);
+        for (kernel, oracle) in &poles {
+            assert!(
+                (kernel - oracle).abs() <= 2e-3,
+                "{label}: {kernel} vs oracle {oracle}"
+            );
+        }
+        assert_eq!(
+            poles.len(),
+            usize::from(label == "hammer holder") * 2,
             "{label}"
         );
 

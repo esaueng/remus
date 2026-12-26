@@ -1877,6 +1877,18 @@ fn integrate_face_impl(
                     )
                 );
             }
+            // The trimmed rule reads poles at the ends of `v`. A carrier with
+            // one at an end of `u` is the same surface with its parameters
+            // exchanged, its normal the other way round.
+            let exchanged = (!rule.ruled_guard)
+                .then(|| exchanged_for_u_poles(s))
+                .flatten();
+            let (s, sign) = exchanged.as_ref().map_or((s, sign), |t| (t, -sign));
+            let rule = IntegrationRule {
+                knots: Some((s.knots_u(), s.knots_v())),
+                ..rule
+            };
+            let full = (s.domain_u(), s.domain_v());
             let closed = closed_carrier(topo, face, s)?;
             let projector = match &closed {
                 Some(closed) => NurbsTrimProjector::audited(s, closed.stated),
@@ -1978,12 +1990,66 @@ fn integrate_face_impl(
     }
 }
 
+/// Most a net's poles lie apart to count as one point: the linear tolerance
+/// plus the rounding of the net's coordinates.
+fn pole_reach(net: &[Vec<Point3>]) -> f64 {
+    let size = net
+        .iter()
+        .flatten()
+        .flat_map(|p| p.0)
+        .fold(0.0_f64, |m, c| m.max(c.abs()));
+    remus_math::tolerance::Tolerance::new().linear + 64.0 * f64::EPSILON * size
+}
+
+/// `s` with `u` and `v` exchanged, where an end of `u` is one point and no end
+/// of `v` is (see [`NurbsPoles`], which reads poles at the ends of `v` only).
+/// `None` for every other carrier, and for one closed in either direction.
+fn exchanged_for_u_poles(s: &NurbsSurface) -> Option<NurbsSurface> {
+    if s.is_periodic_u() || s.is_periodic_v() {
+        return None;
+    }
+    let net = s.control_points();
+    let (first, last) = (net.first()?, net.last()?);
+    let reach = pole_reach(net);
+    let one_point = |mut row: Box<dyn Iterator<Item = Point3> + '_>| {
+        row.next()
+            .is_some_and(|pole| row.all(|q| (q - pole).length() <= reach))
+    };
+    let columns = first.len();
+    let column = |j: usize| net.iter().filter_map(move |row| row.get(j).copied());
+    let along_v =
+        one_point(Box::new(first.iter().copied())) || one_point(Box::new(last.iter().copied()));
+    let along_u =
+        one_point(Box::new(column(0))) || one_point(Box::new(column(columns.saturating_sub(1))));
+    if !along_v || along_u {
+        return None;
+    }
+    let weights = s.weights();
+    NurbsSurface::new(
+        s.degree_v(),
+        s.degree_u(),
+        s.knots_v().to_vec(),
+        s.knots_u().to_vec(),
+        (0..columns).map(|j| column(j).collect()).collect(),
+        (0..columns)
+            .map(|j| {
+                weights
+                    .iter()
+                    .filter_map(|row| row.get(j).copied())
+                    .collect()
+            })
+            .collect(),
+    )
+    .ok()
+}
+
 /// The poles of a NURBS carrier, and which trim points are read on one.
 ///
 /// Scope: a pole here is an end of `v` whose whole row of the net is one
 /// point (a surface of revolution's ends on its axis), on a carrier whose
 /// `u` is not periodic. A periodic `u` keeps its own seam handling, and a
-/// collapsed end of `u` is not read as a pole.
+/// carrier with a collapsed end of `u` is read with its parameters exchanged
+/// ([`exchanged_for_u_poles`]).
 struct NurbsPoles {
     /// Each pole, with its `v`.
     poles: Vec<(Point3, f64)>,
@@ -2013,12 +2079,7 @@ impl NurbsPoles {
     /// other corner or sample near either pole.
     fn new(topo: &Topology, face: &Face, s: &NurbsSurface) -> Result<Self, CheckError> {
         let net = s.control_points();
-        let size = net
-            .iter()
-            .flatten()
-            .flat_map(|p| p.0)
-            .fold(0.0_f64, |m, c| m.max(c.abs()));
-        let tight = remus_math::tolerance::Tolerance::new().linear + 64.0 * f64::EPSILON * size;
+        let tight = pole_reach(net);
         let (v0, v1) = s.domain_v();
         let poles: Vec<(Point3, f64)> = match (net.first(), s.is_periodic_u()) {
             (Some(row), false) => [(0, v0), (row.len().saturating_sub(1), v1)]

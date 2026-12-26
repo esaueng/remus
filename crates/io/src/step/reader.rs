@@ -33,6 +33,7 @@
 mod bound_budget;
 #[path = "reader/derived_pcurve.rs"]
 mod derived_pcurve;
+mod edge_closure;
 mod extrusion_extent;
 use super::pcurve_chart::{
     AffineTrace, ConicArcs, ConicTurns, PcurveTransform, affine_pcurve_line,
@@ -42,11 +43,13 @@ use super::pcurve_chart::{
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod facets;
 mod generator_record;
+mod implied_knots;
 mod null_step;
 mod outer_bound;
 mod planar_conic;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod sew;
+mod solid_audit;
 #[path = "reader/structure.rs"]
 pub mod structure;
 
@@ -773,6 +776,23 @@ pub enum StepImportDiagnostic {
         /// the furthest a vertex may move.
         declared_uncertainty_mm: f64,
     },
+    /// The ends of an edge's B-spline curve missed its vertices by more than
+    /// an edge may absorb, but by no more than the representation context's
+    /// declared uncertainty; the curve was moved onto the vertices. Its
+    /// control points take up the two misses in proportion to where they act
+    /// along the curve, so no point of it moved further than the larger.
+    EdgeCurveClosedOntoVertices {
+        /// STEP `EDGE_CURVE` entity number.
+        edge_curve_entity: u64,
+        /// How far the curve moved at the edge's start vertex, in
+        /// millimetres.
+        start_moved_mm: f64,
+        /// How far the curve moved at the edge's end vertex, in millimetres.
+        end_moved_mm: f64,
+        /// Uncertainty the representation context declares, in millimetres:
+        /// the furthest an end may move.
+        declared_uncertainty_mm: f64,
+    },
     /// A planar face's `FACE_OUTER_BOUND` lies inside another of its bounds,
     /// which is certified to contain every bound of the face (exact parity
     /// probes on certified enclosures, the loops certified disjoint); that
@@ -837,6 +857,81 @@ pub enum StepImportDiagnostic {
         /// STEP `PCURVE` entity number.
         pcurve_entity: u64,
     },
+    /// Edges of a solid do not lie on the surface of a face they bound, by
+    /// more than the file declares and 1e-3 mm. The solid was imported as
+    /// written, but its faces do not meet where its edges say they do, so
+    /// its measurements are no better than the gap.
+    EdgesOffFaces {
+        /// STEP `MANIFOLD_SOLID_BREP` or `BREP_WITH_VOIDS` entity number.
+        solid_entity: u64,
+        /// The `ADVANCED_FACE` with the widest gap.
+        face_entity: u64,
+        /// The `EDGE_CURVE` that leaves its surface (`0` for an edge the
+        /// reader synthesized).
+        edge_curve_entity: u64,
+        /// The widest gap measured, in millimetres: at the edge's quarter
+        /// points, by projection.
+        gap_mm: f64,
+        /// Edge uses off their face.
+        edge_count: usize,
+    },
+    /// The shell of a solid is not closed: some of its edges bound a single
+    /// face, and no other edge lies on them. A face is missing, or two that
+    /// should meet do not. The solid was imported as written, but it encloses
+    /// nothing, so its volume and mass properties mean nothing.
+    ShellNotClosed {
+        /// STEP `MANIFOLD_SOLID_BREP` or `BREP_WITH_VOIDS` entity number.
+        solid_entity: u64,
+        /// The lowest-numbered `EDGE_CURVE` left open (`0` when the open
+        /// edges were all synthesized by the reader).
+        edge_curve_entity: u64,
+        /// Edges left open.
+        open_edge_count: usize,
+    },
+    /// Faces of a solid have their normal pointing into its material: an
+    /// `ADVANCED_FACE.same_sense` contradicts the shape, a whole shell is
+    /// written inside out, or a void is wound outward. The solid was imported
+    /// as written, so its volume counts those faces with the wrong sign.
+    FaceNormalsInward {
+        /// STEP `MANIFOLD_SOLID_BREP` or `BREP_WITH_VOIDS` entity number.
+        solid_entity: u64,
+        /// The lowest-numbered `ADVANCED_FACE` that points inward.
+        face_entity: u64,
+        /// An `EDGE_CURVE` bounding that face (`0` when the reader
+        /// synthesized its whole boundary).
+        edge_curve_entity: u64,
+        /// Faces that point inward.
+        inward_face_count: usize,
+        /// Faces the solid has.
+        face_count: usize,
+    },
+    /// The file's product structure moves a solid from where it is defined, or
+    /// uses one more than once, and this import (a flat one) builds each
+    /// solid once where it is defined. The bodies are right one by one; their
+    /// positions and number are not the assembly's. Never reported by
+    /// [`read_step_structure`](structure::read_step_structure), which places
+    /// every occurrence.
+    OccurrencesNotPlaced {
+        /// Solids the import built.
+        solid_count: usize,
+        /// Placed solids the file's structure describes.
+        occurrence_count: usize,
+        /// Of those, how many are moved from where they are defined.
+        moved_occurrence_count: usize,
+        /// Solids the structure uses more than once.
+        repeated_solid_count: usize,
+    },
+    /// Shape representations of the file list exact bodies this import does
+    /// not build, so what it returned is not the whole file. Reported once
+    /// per kind of body.
+    BodiesNotRead {
+        /// The STEP entity type.
+        body_type: &'static str,
+        /// The lowest-numbered such body.
+        body_entity: u64,
+        /// How many the file lists.
+        body_count: usize,
+    },
     /// The file carries no exact body root the import reads
     /// (`MANIFOLD_SOLID_BREP`, `BREP_WITH_VOIDS`, or for a body-aware import
     /// `SHELL_BASED_SURFACE_MODEL`), only tessellated bodies
@@ -891,12 +986,17 @@ impl StepImportDiagnostic {
     pub const fn edge_curve_entity(&self) -> u64 {
         match self {
             Self::TessellatedBodiesOnly { .. }
+            | Self::OccurrencesNotPlaced { .. }
+            | Self::BodiesNotRead { .. }
             | Self::ElementaryNormalized { .. }
             | Self::ElementaryNormalizationRefused { .. } => 0,
             Self::UntrimmedNurbsDomainRecovered {
                 edge_curve_entity, ..
             }
             | Self::VertexMovedToCarrierCorner {
+                edge_curve_entity, ..
+            }
+            | Self::EdgeCurveClosedOntoVertices {
                 edge_curve_entity, ..
             }
             | Self::OuterBoundRetagged {
@@ -909,6 +1009,15 @@ impl StepImportDiagnostic {
                 edge_curve_entity, ..
             }
             | Self::LegacyConePcurve {
+                edge_curve_entity, ..
+            }
+            | Self::EdgesOffFaces {
+                edge_curve_entity, ..
+            }
+            | Self::ShellNotClosed {
+                edge_curve_entity, ..
+            }
+            | Self::FaceNormalsInward {
                 edge_curve_entity, ..
             } => *edge_curve_entity,
         }
@@ -944,6 +1053,28 @@ impl remus_math::diagnostic::ToDiagnostic for StepImportDiagnostic {
             .with_detail("endpointResidualMm", *endpoint_residual_mm)
             .with_detail("storedEdgeToleranceMm", *stored_edge_tolerance_mm)
             .with_detail("recoveryToleranceCapMm", *recovery_tolerance_cap_mm),
+            Self::EdgeCurveClosedOntoVertices {
+                edge_curve_entity,
+                start_moved_mm,
+                end_moved_mm,
+                declared_uncertainty_mm,
+            } => Diagnostic::new(
+                FailureCategory::ToleranceViolation,
+                "step_edge_curve_closed_onto_vertices",
+                format!(
+                    "the B-spline of EDGE_CURVE #{edge_curve_entity} missed its start vertex by \
+                     {start_moved_mm:.3e} mm and its end vertex by {end_moved_mm:.3e} mm and was \
+                     moved onto them, within the declared uncertainty \
+                     {declared_uncertainty_mm:.3e} mm"
+                ),
+            )
+            .with_detail(
+                "edgeCurveEntity",
+                usize::try_from(*edge_curve_entity).unwrap_or(usize::MAX),
+            )
+            .with_detail("startMovedMm", *start_moved_mm)
+            .with_detail("endMovedMm", *end_moved_mm)
+            .with_detail("declaredUncertaintyMm", *declared_uncertainty_mm),
             Self::VertexMovedToCarrierCorner {
                 vertex_point_entity,
                 edge_curve_entity,
@@ -1089,6 +1220,107 @@ impl remus_math::diagnostic::ToDiagnostic for StepImportDiagnostic {
             )
             .with_detail("solidIndex", *solid_index)
             .with_detail("reason", reason.as_str()),
+            Self::EdgesOffFaces {
+                solid_entity,
+                face_entity,
+                edge_curve_entity,
+                gap_mm,
+                edge_count,
+            } => {
+                let entity = |id: &u64| usize::try_from(*id).unwrap_or(usize::MAX);
+                Diagnostic::new(
+                    FailureCategory::ToleranceViolation,
+                    "step_edges_off_faces",
+                    format!(
+                        "solid #{solid_entity}: {edge_count} edges leave the surface of a face \
+                         they bound, the furthest EDGE_CURVE #{edge_curve_entity} by {gap_mm:.3e} \
+                         mm off ADVANCED_FACE #{face_entity}; it was imported as written"
+                    ),
+                )
+                .with_detail("solidEntity", entity(solid_entity))
+                .with_detail("faceEntity", entity(face_entity))
+                .with_detail("edgeCurveEntity", entity(edge_curve_entity))
+                .with_detail("gapMm", *gap_mm)
+                .with_detail("edgeCount", *edge_count)
+            }
+            Self::ShellNotClosed {
+                solid_entity,
+                edge_curve_entity,
+                open_edge_count,
+            } => {
+                let entity = |id: &u64| usize::try_from(*id).unwrap_or(usize::MAX);
+                Diagnostic::new(
+                    FailureCategory::InvalidTopology,
+                    "step_shell_not_closed",
+                    format!(
+                        "solid #{solid_entity} is not closed: {open_edge_count} edges (the first \
+                         EDGE_CURVE #{edge_curve_entity}) bound one face only; it was imported as \
+                         written and its volume means nothing"
+                    ),
+                )
+                .with_detail("solidEntity", entity(solid_entity))
+                .with_detail("edgeCurveEntity", entity(edge_curve_entity))
+                .with_detail("openEdgeCount", *open_edge_count)
+            }
+            Self::FaceNormalsInward {
+                solid_entity,
+                face_entity,
+                edge_curve_entity,
+                inward_face_count,
+                face_count,
+            } => {
+                let entity = |id: &u64| usize::try_from(*id).unwrap_or(usize::MAX);
+                Diagnostic::new(
+                    FailureCategory::InvalidTopology,
+                    "step_face_normals_inward",
+                    format!(
+                        "solid #{solid_entity}: {inward_face_count} of {face_count} faces (the \
+                         first ADVANCED_FACE #{face_entity}) point into the material; they were \
+                         imported as written and count against the volume"
+                    ),
+                )
+                .with_detail("solidEntity", entity(solid_entity))
+                .with_detail("faceEntity", entity(face_entity))
+                .with_detail("edgeCurveEntity", entity(edge_curve_entity))
+                .with_detail("inwardFaceCount", *inward_face_count)
+                .with_detail("faceCount", *face_count)
+            }
+            Self::OccurrencesNotPlaced {
+                solid_count,
+                occurrence_count,
+                moved_occurrence_count,
+                repeated_solid_count,
+            } => Diagnostic::new(
+                FailureCategory::Unsupported,
+                "step_occurrences_not_placed",
+                format!(
+                    "the file's assembly places {occurrence_count} solids, \
+                     {moved_occurrence_count} of them moved from where they are defined; this \
+                     import built each of its {solid_count} solids once, where it is defined"
+                ),
+            )
+            .with_detail("solidCount", *solid_count)
+            .with_detail("occurrenceCount", *occurrence_count)
+            .with_detail("movedOccurrenceCount", *moved_occurrence_count)
+            .with_detail("repeatedSolidCount", *repeated_solid_count),
+            Self::BodiesNotRead {
+                body_type,
+                body_entity,
+                body_count,
+            } => Diagnostic::new(
+                FailureCategory::Unsupported,
+                "step_bodies_not_read",
+                format!(
+                    "the file lists {body_count} {body_type} bodies (the first #{body_entity}), \
+                     which this import does not read"
+                ),
+            )
+            .with_detail("bodyType", *body_type)
+            .with_detail(
+                "bodyEntity",
+                usize::try_from(*body_entity).unwrap_or(usize::MAX),
+            )
+            .with_detail("bodyCount", *body_count),
             Self::TessellatedBodiesOnly {
                 tessellated_entity,
                 tessellated_body_count,
@@ -1318,12 +1550,13 @@ fn read_step_impl_with_path(
     } else {
         tessellated_bodies_only(&entities)
     };
+    let unread = structure::unread_bodies(&entities, include_sheets);
     let Some(units) = resolve_unit_scale(&entities, has_geometry)? else {
         return Ok((
             StepReadResult {
                 solids: Vec::new(),
                 sheets: Vec::new(),
-                diagnostics: tessellated_only.into_iter().collect(),
+                diagnostics: tessellated_only.into_iter().chain(unread).collect(),
                 validation: Vec::new(),
             },
             AppendPath::AppendOnly,
@@ -1352,8 +1585,11 @@ fn read_step_impl_with_path(
             } else {
                 Vec::new()
             };
+            let unplaced = structure::unplaced_occurrences(&builder, &solids, limits);
             let mut diagnostics = builder.diagnostics;
+            diagnostics.extend(unplaced);
             diagnostics.extend(tessellated_only.clone());
+            diagnostics.extend(unread.iter().cloned());
             (solids, sheets, diagnostics)
         };
         for &(_, solid_id) in &built_solids {
@@ -1968,6 +2204,7 @@ fn parse_step_entities(
     )?;
 
     if found_endsec {
+        implied_knots::state_implied_knots(&mut entities);
         Ok(entities)
     } else if found_data {
         Err(IoError::ParseError {
@@ -4106,6 +4343,8 @@ struct StepBuilder<'a> {
     /// Each change to `face_origins`, so a rolled-back attempt at a solid
     /// can be undone exactly.
     face_origin_log: Vec<FaceOriginChange>,
+    /// Each `ADVANCED_FACE` of the solid being built and the face it became.
+    built_faces: Vec<(u64, remus_topology::face::FaceId)>,
     /// Vertices the corner placement moved so far.
     vertices_placed: usize,
     /// Every cone face closed at its apex so far; a solid that gains one is
@@ -4232,6 +4471,7 @@ impl<'a> StepBuilder<'a> {
             diagnostics: Vec::new(),
             face_origins: None,
             face_origin_log: Vec::new(),
+            built_faces: Vec::new(),
             vertices_placed: 0,
             apex_closures: Vec::new(),
             placing_vertices_on_carriers: false,
@@ -4358,6 +4598,7 @@ impl<'a> StepBuilder<'a> {
             self.repaired_circles.clear();
             self.bound_budget.begin_root();
             let solid_id = self.build_solid_placing_vertices(brep_id)?;
+            self.audit_solid(brep_id, solid_id)?;
             solid_ids.push((brep_id, solid_id));
         }
         Ok(solid_ids)
@@ -4488,6 +4729,7 @@ impl<'a> StepBuilder<'a> {
         // allocate geometry. A whole-sphere constructor reserves its complete
         // boundary at once and must refuse an undersized budget atomically.
         self.reserve_entities(1)?;
+        self.built_faces.clear();
         let apex_closures = self.apex_closures.len();
         let shell_id = self.build_shell(shell_ref, false)?;
 
@@ -4632,6 +4874,8 @@ impl<'a> StepBuilder<'a> {
         if let Some(hemispheres) = whole_sphere {
             for &face_id in &hemispheres {
                 edge_uses.add_face(self.topo, shell_ref, face_id)?;
+                self.built_faces
+                    .extend(face_refs.first().map(|&face_ref| (face_ref, face_id)));
             }
             if let (Some(origins), [face_ref]) = (self.face_origins.as_mut(), face_refs.as_slice())
             {
@@ -4651,6 +4895,7 @@ impl<'a> StepBuilder<'a> {
                     self.face_origin_log
                         .push(FaceOriginChange::Pushed(face_ref));
                 }
+                self.built_faces.push((face_ref, face_id));
                 face_ids.push(face_id);
             }
         }
@@ -9928,8 +10173,59 @@ impl<'a> StepBuilder<'a> {
             canonicalize_sense(curve)
         };
 
-        let edge =
-            self.import_edge_with_authority(ec_ref, start_vp, end_vp, curve, declared_curve_trim)?;
+        // A curve that misses its vertices by more than an edge may absorb is
+        // refused as written; within the uncertainty the file declares it is
+        // moved onto them instead, and that is disclosed. Only once the
+        // vertices stand where their edges' carriers meet: a vertex off its
+        // corner is the one to move, not a curve that is right.
+        let mut closed = match &curve {
+            EdgeCurve::NurbsCurve(nurbs)
+                if self.placing_vertices_on_carriers && declared_curve_trim.is_none() =>
+            {
+                edge_closure::close_onto_vertices(
+                    nurbs,
+                    self.topo.vertex(start_vp)?.point(),
+                    self.topo.vertex(end_vp)?.point(),
+                    self.model_tolerance_cap,
+                )
+            }
+            EdgeCurve::Line
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Circle(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => None,
+        };
+        let edge = match self.import_edge_with_authority(
+            ec_ref,
+            start_vp,
+            end_vp,
+            curve,
+            declared_curve_trim,
+        ) {
+            Ok(edge) => edge,
+            Err(refusal @ IoError::ParseError { .. }) => {
+                let Some(closed) = closed.take() else {
+                    return Err(refusal);
+                };
+                let edge = self.import_edge_with_authority(
+                    ec_ref,
+                    start_vp,
+                    end_vp,
+                    EdgeCurve::NurbsCurve(closed.curve),
+                    None,
+                )?;
+                self.diagnostics
+                    .push(StepImportDiagnostic::EdgeCurveClosedOntoVertices {
+                        edge_curve_entity: ec_ref,
+                        start_moved_mm: closed.start_moved_mm,
+                        end_moved_mm: closed.end_moved_mm,
+                        declared_uncertainty_mm: self.model_tolerance_cap,
+                    });
+                edge
+            }
+            Err(error) => return Err(error),
+        };
         self.reserve_entities(1)?;
         let edge_id = self.topo.add_edge(edge);
 
@@ -11750,11 +12046,12 @@ impl<'a> StepBuilder<'a> {
 
     /// Build one solid; if it is refused as malformed, roll the attempt back
     /// and build it once more with every vertex placed on the corner where
-    /// its edges' carriers meet (see [`Self::carrier_corner`]).
+    /// its edges' carriers meet (see [`Self::carrier_corner`]), and spline
+    /// edges that still miss theirs closed onto them (see [`edge_closure`]).
     ///
     /// A solid that builds pays nothing. A refused one pays one rebuild, and
-    /// when that rebuild moves no vertex the original refusal is returned
-    /// unchanged. Budgets are not refunded: both attempts draw on the one
+    /// when that is refused too and moved no vertex the original refusal is
+    /// returned unchanged. Budgets are not refunded: both attempts draw on the one
     /// import budget, so a hostile file gets no extra work from the retry.
     /// Only the uses of its edges are counted anew: that the reader builds
     /// the solid twice does not make its bounds repeated ones.
@@ -11832,8 +12129,12 @@ impl<'a> StepBuilder<'a> {
     /// edge itself keeps only its ends) find the point nearest all of them,
     /// and it is taken only when every carrier passes within the recovery
     /// cap of it and it lies within the context's declared uncertainty of
-    /// the stored point. Each move is disclosed. Otherwise the stored point
-    /// is kept and the edge refuses as before; stored tolerances never grow.
+    /// the stored point. A miss within the recovery cap is placed too, on a
+    /// corner exact to the linear tolerance: an edge on a line or with a
+    /// `PCURVE` absorbs nothing past that tolerance, so a file that missed by
+    /// 1e-5 mm was refused where one that missed by 1e-3 mm was placed. Each
+    /// move is disclosed. Otherwise the stored point is kept and the edge
+    /// refuses as before; stored tolerances never grow.
     fn carrier_corner(&mut self, vp_ref: u64, stored: Point3) -> Point3 {
         let incident = match self
             .vertex_incidence
@@ -11872,7 +12173,8 @@ impl<'a> StepBuilder<'a> {
         let Some((stored_residual, worst_edge)) = farthest(stored) else {
             return stored;
         };
-        if stored_residual <= recovery_cap {
+        let linear = Tolerance::new().linear;
+        if stored_residual <= linear {
             return stored;
         }
         let mut corner = stored;
@@ -11895,7 +12197,14 @@ impl<'a> StepBuilder<'a> {
             return stored;
         };
         let moved = (corner - stored).length();
-        if !(corner_residual <= recovery_cap && moved <= self.model_tolerance_cap) {
+        // A miss an edge could absorb is moved only onto an exact corner:
+        // where the carriers do not quite meet, the stored point is as good.
+        let corner_cap = if stored_residual <= recovery_cap {
+            linear
+        } else {
+            recovery_cap
+        };
+        if !(corner_residual <= corner_cap && moved <= self.model_tolerance_cap) {
             return stored;
         }
         self.vertices_placed += 1;
@@ -15309,8 +15618,14 @@ fn lift_onto_line(
                 return None;
             }
             let from = line.project(start);
+            // Lifts lie whole turns apart, so any part of a turn tells the
+            // start's own lift from the next. The direction's length and the
+            // height in `tolerance` are in model units: weighed against a
+            // turn they lost the end on a cylinder a few metres in size.
             ends.into_iter()
-                .filter(|candidate| (line.project(*candidate) - from) * sense > tolerance)
+                .filter(|candidate| {
+                    (line.project(*candidate) - from) * sense.signum() > tolerance.min(1.0)
+                })
                 .min_by(|a, b| {
                     (line.project(*a) - from)
                         .abs()
@@ -16399,6 +16714,29 @@ fn representation_model_tolerances(
                 .push(first);
         }
     }
+    // The same body listed again by a representation of the same context
+    // (Pro/ENGINEER repeats every part's solid in a plain SHAPE_REPRESENTATION)
+    // is that connection too: it is one body with one uncertainty, whichever
+    // of its representations the assembly places.
+    let mut body_owner: HashMap<(u64, u64), u64> = HashMap::new();
+    for (&representation_ref, owned_bodies) in &representation_bodies {
+        let context = representation_contexts[&representation_ref];
+        for &body_ref in owned_bodies {
+            let owner = *body_owner
+                .entry((body_ref, context))
+                .or_insert(representation_ref);
+            if owner != representation_ref {
+                related_representations
+                    .entry(owner)
+                    .or_default()
+                    .push(representation_ref);
+                related_representations
+                    .entry(representation_ref)
+                    .or_default()
+                    .push(owner);
+            }
+        }
+    }
     let mut occurrence_parent: HashMap<u64, Vec<u64>> = HashMap::new();
     for entity in entities.values().filter(|entity| entity.is_complex()) {
         let Some(transform_attrs) = find_exact_composite_component(
@@ -17449,7 +17787,8 @@ fn required_typed_measure_attribute(
             reason: format!("{entity_type} #{entity_ref} has a malformed {label}"),
         });
     };
-    let measure_type = &raw[..open];
+    // Part 21 allows blanks between a type's keyword and its parenthesis.
+    let measure_type = raw[..open].trim_end();
     let measure_type_is_valid = measure_type
         .get(measure_type.len().saturating_sub("_MEASURE".len())..)
         .is_some_and(|suffix| suffix.eq_ignore_ascii_case("_MEASURE"))
@@ -22108,6 +22447,45 @@ mod tests {
         let builder =
             StepBuilder::new(&mut topo, &entities, units, ImportLimits::default()).unwrap();
         assert!((builder.brep_tolerance_caps[&40] - 1e-5).abs() < 1e-15);
+    }
+
+    /// Pro/ENGINEER lists every part's solid again in a plain representation
+    /// of the same context, one the assembly does not place.
+    #[test]
+    fn a_body_listed_twice_in_one_context_has_one_uncertainty() {
+        let input = occurrence_membership_fixture("#15,#48", "#40,#15", "#48").replace(
+            "ENDSEC;\nEND",
+            "#43=SHAPE_REPRESENTATION('',(#40),#51);\nENDSEC;\nEND",
+        );
+        assert!(input.contains("#43="), "{input}");
+        let entities = parse_step_entities(&input, ImportLimits::default()).unwrap();
+        let units = required_unit_scale(&entities).unwrap();
+        let mut topo = Topology::new();
+        let builder =
+            StepBuilder::new(&mut topo, &entities, units, ImportLimits::default()).unwrap();
+        assert!((builder.brep_tolerance_caps[&40] - 1e-5).abs() < 1e-15);
+
+        // Listed in another context, it is assigned two uncertainties.
+        let conflicting = input.replace("(#40),#51)", "(#40),#56)").replace(
+            "#43=",
+            "#55=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-06),\
+                 #9001,'distance','another');\n\
+                 #56=(GEOMETRIC_REPRESENTATION_CONTEXT(3)\
+                 GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#55))\
+                 REPRESENTATION_CONTEXT('','another'));\n#43=",
+        );
+        let entities = parse_step_entities(&conflicting, ImportLimits::default()).unwrap();
+        let units = required_unit_scale(&entities).unwrap();
+        let mut topo = Topology::new();
+        let error = StepBuilder::new(&mut topo, &entities, units, ImportLimits::default())
+            .err()
+            .expect("two contexts, two uncertainties");
+        assert!(
+            error
+                .to_string()
+                .contains("conflicting representation-context uncertainties"),
+            "{error}"
+        );
     }
 
     fn occurrence_membership_fixture(
@@ -26963,6 +27341,30 @@ REPRESENTATION_CONTEXT('Context3D','3D Context with UNIT and UNCERTAINTY') );\n"
         let entities = parse_step_entities(&step_data_30, ImportLimits::default()).unwrap();
         let scale = required_unit_scale(&entities).unwrap();
         assert!((scale.length - 25.4).abs() < 1e-12, "{scale:?}");
+    }
+
+    #[test]
+    fn blanks_may_separate_a_typed_measure_from_its_value() {
+        for measure in ["LENGTH_MEASURE (25.4)", "LENGTH_MEASURE\n  ( 25.4 )"] {
+            let body = format!(
+                "#1=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));\n\
+                 #2=LENGTH_MEASURE_WITH_UNIT({measure},#1);\n\
+                 #3=(CONVERSION_BASED_UNIT('INCH',#2) LENGTH_UNIT() NAMED_UNIT(#1));\n\
+                 #4=GLOBAL_UNIT_ASSIGNED_CONTEXT((#3));"
+            );
+            let step = step_file(&body);
+            let entities = parse_step_entities(&step, ImportLimits::default()).unwrap();
+            let scale = required_unit_scale(&entities).unwrap();
+            assert!((scale.length - 25.4).abs() < 1e-12, "{measure}: {scale:?}");
+        }
+        // A blank inside the keyword still names no type.
+        let body = "#1=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));\n\
+                    #2=LENGTH_MEASURE_WITH_UNIT(LENGTH _MEASURE(25.4),#1);\n\
+                    #3=(CONVERSION_BASED_UNIT('INCH',#2) LENGTH_UNIT() NAMED_UNIT(#1));\n\
+                    #4=GLOBAL_UNIT_ASSIGNED_CONTEXT((#3));";
+        let step = step_file(body);
+        let entities = parse_step_entities(&step, ImportLimits::default()).unwrap();
+        assert!(required_unit_scale(&entities).is_err());
     }
 
     #[test]
