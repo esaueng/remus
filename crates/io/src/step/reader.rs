@@ -15497,7 +15497,8 @@ fn use_start_uv_direction(
 /// one lift of the end does. When it runs along one (an isoparametric arc,
 /// whose periodic coordinate is monotone and sweeps less than a turn on an
 /// open edge), the end is the first on-line lift in the direction the use
-/// leaves its start (`leaving`, from the edge's analytic tangent).
+/// leaves its start (`leaving`, from the edge's analytic tangent), or the
+/// next where `trace` runs on for a turn past that one.
 ///
 /// Everything else falls back to `trace` (principal UVs of an open edge's
 /// interior samples, in use order): the start is lifted next to the curve's
@@ -15540,6 +15541,15 @@ fn lift_pcurve_endpoint_branches(
             axis(value.y(), target.y(), periodic.1),
         )
     };
+    // Each sample lifted next to the one before it, from `start` on: where
+    // the end then belongs.
+    let anchor = |start: Point2| {
+        trace.map(|trace| {
+            trace
+                .iter()
+                .fold(start, |previous, &sample| lift(sample, previous))
+        })
+    };
     if let Curve2D::Line(line) = curve
         && let Some(lifted) = lift_onto_line(
             line,
@@ -15547,31 +15557,29 @@ fn lift_pcurve_endpoint_branches(
             periodic,
             leaving,
             lift(start, reference),
+            |start| anchor(start).map(|anchor| lift(end, anchor)),
         )
     {
         return lifted;
     }
     let start = lift(start, reference);
-    let anchor = trace.map_or(reference, |trace| {
-        trace
-            .iter()
-            .fold(start, |previous, &sample| lift(sample, previous))
-    });
-    (start, lift(end, anchor))
+    (start, lift(end, anchor(start).unwrap_or(reference)))
 }
 
 /// [`lift_pcurve_endpoint_branches`] for a LINE pcurve: the lifts of both
 /// ends that lie on the line, the end chosen by `leaving` when the line runs
-/// along a periodic axis. `None` when an end has no on-line lift, or the
-/// choice needs `leaving` and it is unknown or tangent to the axis.
+/// along a periodic axis. `traced` is where the edge's trace puts the end,
+/// given the start. `None` when an end has no on-line lift, or the choice
+/// needs `leaving` and it is unknown or tangent to the axis.
 fn lift_onto_line(
     line: &Line2D,
     (start, end): (Point2, Point2),
     periodic: (bool, bool),
     leaving: Option<Vec2>,
     near_reference: Point2,
+    traced: impl Fn(Point2) -> Option<Point2>,
 ) -> Option<(Point2, Point2)> {
-    use std::f64::consts::TAU;
+    use std::f64::consts::{PI, TAU};
     /// Whole periods tried on each periodic axis, either side of the
     /// principal lift and of the start nearest the reference: a use that
     /// leaves a start two turns out ends a turn further still.
@@ -15619,13 +15627,16 @@ fn lift_onto_line(
                 return None;
             }
             let from = line.project(start);
-            // Lifts lie whole turns apart, so any part of a turn tells the
-            // start's own lift from the next. The direction's length and the
-            // height in `tolerance` are in model units: weighed against a
-            // turn they lost the end on a cylinder a few metres in size.
+            let advance = |point: Point2| (line.project(point) - from) * sense.signum();
+            // The start's own lift is no end. On a closed edge it has the
+            // start's very coordinates. An open edge may be a short arc, or
+            // a turn whose vertices all but meet: its trace tells which, and
+            // needs to be right only to half a turn.
+            let traced = traced(start).map(advance);
             ends.into_iter()
-                .filter(|candidate| {
-                    (line.project(*candidate) - from) * sense.signum() > tolerance.min(1.0)
+                .filter(|&candidate| {
+                    let advance = advance(candidate);
+                    advance > 0.0 && traced.is_none_or(|traced| traced - advance < PI)
                 })
                 .min_by(|a, b| {
                     (line.project(*a) - from)
@@ -18759,6 +18770,48 @@ mod tests {
             None,
         );
         assert!((end.x() - (TAU + 1.0)).abs() < 1e-12, "{end:?}");
+    }
+
+    /// Ends that all but meet bound a short arc or a whole turn: the edge's
+    /// trace tells which, at any height. Ends that meet bound a turn.
+    #[test]
+    fn line_pcurve_ends_that_all_but_meet_follow_the_trace() {
+        use std::f64::consts::TAU;
+        const HEIGHT: f64 = 16_000.0;
+        const GAP: f64 = 1e-6;
+        let surface = FaceSurface::Cylinder(
+            remus_math::surfaces::CylindricalSurface::new(
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+                8000.0,
+            )
+            .unwrap(),
+        );
+        let along_u =
+            Curve2D::Line(Line2D::new(Point2::new(0.0, HEIGHT), Vec2::new(1.0, 0.0)).unwrap());
+        let at = |u: f64| Point2::new(u, HEIGHT);
+        let samples = |sweep: f64| -> Vec<Point2> {
+            (1..16)
+                .map(|k| at((1.0 + sweep * f64::from(k) / 16.0).rem_euclid(TAU)))
+                .collect()
+        };
+        for sense in [1.0, -1.0] {
+            for (gap, sweep) in [(GAP, GAP), (GAP, TAU + GAP), (-GAP, TAU - GAP), (0.0, TAU)] {
+                let trace = samples(sense * sweep);
+                let (start, end) = lift_pcurve_endpoint_branches(
+                    &surface,
+                    &along_u,
+                    (at(1.0), at(1.0 + sense * gap)),
+                    (gap != 0.0).then_some(trace.as_slice()),
+                    Some(Vec2::new(sense, 0.0)),
+                );
+                let swept = end.x() - start.x();
+                assert!(
+                    (swept - sense * sweep).abs() < 1e-12,
+                    "{swept} for {sense} * {sweep}"
+                );
+            }
+        }
     }
 
     /// The leaving direction comes from the edge's analytic tangent: a
