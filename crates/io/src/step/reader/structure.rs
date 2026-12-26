@@ -152,12 +152,13 @@ pub fn read_step_structure_with_limits(
     } else {
         tessellated_bodies_only(&entities)
     };
+    let unread = unread_bodies(&entities, false);
     let Some(units) = resolve_unit_scale(&entities, has_geometry)? else {
         return Ok(StepStructureReadResult {
             solids: Vec::new(),
             solid_nodes: Vec::new(),
             nodes: Vec::new(),
-            diagnostics: tessellated_only.into_iter().collect(),
+            diagnostics: tessellated_only.into_iter().chain(unread).collect(),
             presentation: StepPresentationSummary::default(),
         });
     };
@@ -171,6 +172,7 @@ pub fn read_step_structure_with_limits(
         let face_origins = builder.face_origins.take().unwrap_or_default();
         let mut diagnostics = std::mem::take(&mut builder.diagnostics);
         diagnostics.extend(tessellated_only.clone());
+        diagnostics.extend(unread.iter().cloned());
         drop(builder);
         for &(_, solid) in &definitions {
             merge_split_rim_arcs(topo, solid, Tolerance::new())?;
@@ -987,6 +989,122 @@ impl ProductGraph {
         }
         Ok(Expansion { nodes, instances })
     }
+}
+
+/// Largest entry-wise difference from the identity of a placement that moves
+/// nothing: rounding in a frame's directions, and in a frame product of
+/// ordinary model size.
+const UNMOVED: f64 = 1e-9;
+
+/// What a flat reader, which builds each solid once where it is defined,
+/// leaves out of the file's product structure: `None` when every solid
+/// occurs once and unmoved, so nothing.
+///
+/// A structure this reader would refuse is not judged: it says nothing a
+/// flat import could be compared with.
+pub(super) fn unplaced_occurrences(
+    builder: &StepBuilder<'_>,
+    definitions: &[(u64, SolidId)],
+    limits: ImportLimits,
+) -> Option<StepImportDiagnostic> {
+    let entities = builder.entities;
+    if definitions.is_empty()
+        || !entities.values().any(|entity| {
+            is_type(entity, "NEXT_ASSEMBLY_USAGE_OCCURRENCE") || is_type(entity, "MAPPED_ITEM")
+        })
+    {
+        return None;
+    }
+    let graph = ProductGraph::read(entities).ok()?;
+    let placements = graph.placements(builder, limits).ok()?;
+    let definitions: BTreeMap<u64, SolidId> = definitions.iter().copied().collect();
+    let instances = graph
+        .expand(&definitions, &placements, limits)
+        .ok()?
+        .instances;
+    let moved = instances
+        .iter()
+        .filter(|instance| {
+            let identity = Mat4::identity();
+            let entries = instance.world.0.iter().flatten();
+            !entries
+                .zip(identity.0.iter().flatten())
+                .all(|(a, b)| (a - b).abs() <= UNMOVED)
+        })
+        .count();
+    if moved == 0 && instances.len() == definitions.len() {
+        return None;
+    }
+    let mut occurrences: BTreeMap<u64, usize> = BTreeMap::new();
+    for instance in &instances {
+        *occurrences.entry(instance.brep).or_default() += 1;
+    }
+    Some(StepImportDiagnostic::OccurrencesNotPlaced {
+        solid_count: definitions.len(),
+        occurrence_count: instances.len(),
+        moved_occurrence_count: moved,
+        repeated_solid_count: occurrences.values().filter(|&&count| count > 1).count(),
+    })
+}
+
+/// Exact body kinds of ISO 10303-42 that a shape representation can list and
+/// that no reader here builds.
+const UNREAD_BODY_KINDS: [&str; 10] = [
+    "FACETED_BREP",
+    "FACETED_BREP_AND_BREP_WITH_VOIDS",
+    "FACE_BASED_SURFACE_MODEL",
+    "CSG_SOLID",
+    "SWEPT_AREA_SOLID",
+    "EXTRUDED_AREA_SOLID",
+    "REVOLVED_AREA_SOLID",
+    "SWEPT_FACE_SOLID",
+    "EXTRUDED_FACE_SOLID",
+    "REVOLVED_FACE_SOLID",
+];
+
+/// The exact bodies a shape representation lists and this import does not
+/// build, one report per kind: the kinds no reader builds, and surface
+/// models where the caller asked for solids alone.
+pub(super) fn unread_bodies(
+    entities: &HashMap<u64, StepEntity<'_>>,
+    include_sheets: bool,
+) -> Vec<StepImportDiagnostic> {
+    const SHEET: &str = "SHELL_BASED_SURFACE_MODEL";
+    let kind_of = |entity: &StepEntity<'_>| {
+        UNREAD_BODY_KINDS
+            .into_iter()
+            .chain((!include_sheets).then_some(SHEET))
+            .find(|kind| is_type(entity, kind))
+    };
+    // Most files hold none; only then are representations read.
+    let candidates: BTreeMap<u64, &'static str> = entities
+        .iter()
+        .filter_map(|(&id, entity)| kind_of(entity).map(|kind| (id, kind)))
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let listed: BTreeSet<u64> = entities
+        .values()
+        .filter_map(representation_items)
+        .flatten()
+        .flatten()
+        .filter(|item| candidates.contains_key(item))
+        .collect();
+    let mut found: BTreeMap<&'static str, (u64, usize)> = BTreeMap::new();
+    for id in listed {
+        found.entry(candidates[&id]).or_insert((id, 0)).1 += 1;
+    }
+    found
+        .into_iter()
+        .map(
+            |(body_type, (body_entity, body_count))| StepImportDiagnostic::BodiesNotRead {
+                body_type,
+                body_entity,
+                body_count,
+            },
+        )
+        .collect()
 }
 
 /// Whether this reader lists the items of `entity`: a simple instance of any

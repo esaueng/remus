@@ -886,6 +886,33 @@ pub enum StepImportDiagnostic {
         /// Faces the solid has.
         face_count: usize,
     },
+    /// The file's product structure moves a solid from where it is defined, or
+    /// uses one more than once, and this import (a flat one) builds each
+    /// solid once where it is defined. The bodies are right one by one; their
+    /// positions and number are not the assembly's. Never reported by
+    /// [`read_step_structure`](structure::read_step_structure), which places
+    /// every occurrence.
+    OccurrencesNotPlaced {
+        /// Solids the import built.
+        solid_count: usize,
+        /// Placed solids the file's structure describes.
+        occurrence_count: usize,
+        /// Of those, how many are moved from where they are defined.
+        moved_occurrence_count: usize,
+        /// Solids the structure uses more than once.
+        repeated_solid_count: usize,
+    },
+    /// Shape representations of the file list exact bodies this import does
+    /// not build, so what it returned is not the whole file. Reported once
+    /// per kind of body.
+    BodiesNotRead {
+        /// The STEP entity type.
+        body_type: &'static str,
+        /// The lowest-numbered such body.
+        body_entity: u64,
+        /// How many the file lists.
+        body_count: usize,
+    },
     /// The file carries no exact body root the import reads
     /// (`MANIFOLD_SOLID_BREP`, `BREP_WITH_VOIDS`, or for a body-aware import
     /// `SHELL_BASED_SURFACE_MODEL`), only tessellated bodies
@@ -940,6 +967,8 @@ impl StepImportDiagnostic {
     pub const fn edge_curve_entity(&self) -> u64 {
         match self {
             Self::TessellatedBodiesOnly { .. }
+            | Self::OccurrencesNotPlaced { .. }
+            | Self::BodiesNotRead { .. }
             | Self::ElementaryNormalized { .. }
             | Self::ElementaryNormalizationRefused { .. } => 0,
             Self::UntrimmedNurbsDomainRecovered {
@@ -1212,6 +1241,42 @@ impl remus_math::diagnostic::ToDiagnostic for StepImportDiagnostic {
                 .with_detail("inwardFaceCount", *inward_face_count)
                 .with_detail("faceCount", *face_count)
             }
+            Self::OccurrencesNotPlaced {
+                solid_count,
+                occurrence_count,
+                moved_occurrence_count,
+                repeated_solid_count,
+            } => Diagnostic::new(
+                FailureCategory::Unsupported,
+                "step_occurrences_not_placed",
+                format!(
+                    "the file's assembly places {occurrence_count} solids, \
+                     {moved_occurrence_count} of them moved from where they are defined; this \
+                     import built each of its {solid_count} solids once, where it is defined"
+                ),
+            )
+            .with_detail("solidCount", *solid_count)
+            .with_detail("occurrenceCount", *occurrence_count)
+            .with_detail("movedOccurrenceCount", *moved_occurrence_count)
+            .with_detail("repeatedSolidCount", *repeated_solid_count),
+            Self::BodiesNotRead {
+                body_type,
+                body_entity,
+                body_count,
+            } => Diagnostic::new(
+                FailureCategory::Unsupported,
+                "step_bodies_not_read",
+                format!(
+                    "the file lists {body_count} {body_type} bodies (the first #{body_entity}), \
+                     which this import does not read"
+                ),
+            )
+            .with_detail("bodyType", *body_type)
+            .with_detail(
+                "bodyEntity",
+                usize::try_from(*body_entity).unwrap_or(usize::MAX),
+            )
+            .with_detail("bodyCount", *body_count),
             Self::TessellatedBodiesOnly {
                 tessellated_entity,
                 tessellated_body_count,
@@ -1441,12 +1506,13 @@ fn read_step_impl_with_path(
     } else {
         tessellated_bodies_only(&entities)
     };
+    let unread = structure::unread_bodies(&entities, include_sheets);
     let Some(units) = resolve_unit_scale(&entities, has_geometry)? else {
         return Ok((
             StepReadResult {
                 solids: Vec::new(),
                 sheets: Vec::new(),
-                diagnostics: tessellated_only.into_iter().collect(),
+                diagnostics: tessellated_only.into_iter().chain(unread).collect(),
                 validation: Vec::new(),
             },
             AppendPath::AppendOnly,
@@ -1475,8 +1541,11 @@ fn read_step_impl_with_path(
             } else {
                 Vec::new()
             };
+            let unplaced = structure::unplaced_occurrences(&builder, &solids, limits);
             let mut diagnostics = builder.diagnostics;
+            diagnostics.extend(unplaced);
             diagnostics.extend(tessellated_only.clone());
+            diagnostics.extend(unread.iter().cloned());
             (solids, sheets, diagnostics)
         };
         for &(_, solid_id) in &built_solids {

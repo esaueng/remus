@@ -1252,6 +1252,7 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | STEP read/write | `step/reader.rs`, `step/writer.rs` |
 | Remove redundant straight STEP edges in planar loops and report each repair | `step/reader/null_step.rs`, `crates/io/tests/step_null_straight_edge.rs` |
 | Report a STEP solid whose shell is open (`step_shell_not_closed`), whose face normals point into its material (`step_face_normals_inward`) or whose edges leave a face they bound (`step_edges_off_faces`); nothing is repaired | `step/reader/solid_audit.rs`, `io/tests/step_solid_audit.rs` |
+| Name what an import leaves out: placements and repeats a flat reader does not apply (`step_occurrences_not_placed`), bodies of kinds it does not build (`step_bodies_not_read`) | `step/reader/structure.rs`, `io/tests/step_import_completeness.rs` |
 | Explicit native AP242 source-facet solids, representation ownership, triangle expansion and shell qualification | `step/reader/facets.rs`, `step/reader/facets/` (representation, decode, qualify), `io/tests/step_source_facets.rs` |
 | Sew loose planar STEP faces into a validated closed solid with a caller-supplied tolerance (native) | `step/reader/sew.rs`, `step/reader/sew/weld.rs`, `io/tests/sew_step.rs` |
 | Editable STEP import (`read_step_structure_for_editing`, `StepEditOptions`): the structure import with every solid normalized to elementary carriers by default, each solid all or nothing, reported as `step_elementary_normalized` / `step_elementary_normalization_refused` | `step/normalize.rs` |
