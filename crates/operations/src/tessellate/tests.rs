@@ -23,6 +23,7 @@ mod circle_contacts;
 mod coil_chart;
 mod cone_chord_fold;
 mod face_cache;
+mod level_rims;
 mod mesh_oracles;
 pub(super) mod mesh_passes;
 mod mutation_oracles;

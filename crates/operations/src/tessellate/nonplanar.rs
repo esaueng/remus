@@ -5715,7 +5715,7 @@ fn chart_uv(
 }
 
 /// Try to find (u,v) coordinates for a 3D point using a PCurve.
-fn project_via_pcurve(
+pub(super) fn project_via_pcurve(
     pcurve: &remus_topology::pcurve::PCurve,
     pt: Point3,
     surface: &FaceSurface,
@@ -5760,7 +5760,27 @@ fn project_via_pcurve(
     let p_final = eval_surface_point(surface, uv.x(), uv.y());
 
     if (p_final - pt).length() < remus_math::tolerance::Tolerance::default().linear {
-        Some((uv.x(), uv.y()))
+        // Past an open side of its domain a NURBS surface evaluates to the
+        // point on that side, so along a pcurve that runs on past it the
+        // point at the side is found anywhere beyond. Taken as found, the
+        // chart stuck out over the side, and the interior points laid out
+        // there all landed on the edge along it.
+        Some(match surface {
+            FaceSurface::Nurbs(s) => {
+                let held = |x: f64, (lo, hi): (f64, f64), closed: bool| {
+                    if closed { x } else { x.max(lo).min(hi) }
+                };
+                (
+                    held(uv.x(), s.domain_u(), s.is_periodic_u()),
+                    held(uv.y(), s.domain_v(), s.is_periodic_v()),
+                )
+            }
+            FaceSurface::Plane { .. }
+            | FaceSurface::Cylinder(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_) => (uv.x(), uv.y()),
+        })
     } else {
         None
     }
