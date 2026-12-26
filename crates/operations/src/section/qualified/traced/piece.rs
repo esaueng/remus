@@ -1,10 +1,12 @@
 //! The pieces a traced section is made of: straight lines, conic arcs as
-//! rational quadratics, and monotone arcs of a torus section. Each knows the
-//! area between itself and its chord, and its own chord approximation.
+//! rational quadratics, monotone arcs of a torus section, and Bézier arcs of
+//! a spline wall's section. Each knows the area between itself and its chord,
+//! and its own chord approximation.
 
 use std::f64::consts::FRAC_PI_2;
 
 use remus_math::chord::MAX_CHORD_SEGMENTS;
+use remus_math::quadrature::{GaussPoint, gauss_legendre_points};
 
 use super::super::analytic::half_torus::{Arc, Chart};
 use super::super::{Point3, Result, Vec3, unsupported};
@@ -31,7 +33,18 @@ pub(super) enum Seg<'a> {
         arc: Arc,
         turned: bool,
     },
+    /// One Bézier arc: its control points and positive weights.
+    Spline(Vec<Control>),
 }
+
+/// A control point and its weight.
+pub(super) type Control = (Point3, f64);
+
+/// Points of a Bézier arc read to charge its drift, and to measure it.
+const STEPS: u32 = 16;
+
+/// The largest number of halvings of a rational arc whose area is summed.
+const MAX_HALVINGS: u8 = 40;
 
 impl Seg<'_> {
     pub fn start(&self) -> Point3 {
@@ -39,6 +52,7 @@ impl Seg<'_> {
             Self::Line(a, _) => *a,
             Self::Conic(c) => c.a,
             Self::Torus { arc, turned, .. } => (if *turned { &arc.b } else { &arc.a }).point,
+            Self::Spline(net) => net[0].0,
         }
     }
 
@@ -47,6 +61,7 @@ impl Seg<'_> {
             Self::Line(_, b) => *b,
             Self::Conic(c) => c.b,
             Self::Torus { arc, turned, .. } => (if *turned { &arc.a } else { &arc.b }).point,
+            Self::Spline(net) => net[net.len() - 1].0,
         }
     }
 
@@ -56,13 +71,13 @@ impl Seg<'_> {
             Self::Line(a, b) => *a + (*b - *a) * 0.5,
             Self::Conic(c) => c.shoulder(),
             Self::Torus { chart, arc, .. } => chart.at(arc.a.v.midpoint(arc.b.v), arc.sign),
+            Self::Spline(net) => place(net, 0.5).0,
         }
     }
 
     /// Points along a curved stretch, its ends included, and the middle of a
     /// straight one, along which its face does not turn.
     pub fn spread(&self) -> Vec<Point3> {
-        const STEPS: u32 = 16;
         let inner = (1..STEPS).map(|i| f64::from(i) / f64::from(STEPS));
         let mut points = vec![self.start()];
         match self {
@@ -79,6 +94,7 @@ impl Seg<'_> {
                     chart.at(v, arc.sign)
                 }));
             }
+            Self::Spline(net) => points.extend(inner.map(|t| place(net, t).0)),
         }
         points.push(self.end());
         points
@@ -93,6 +109,10 @@ impl Seg<'_> {
                 arc,
                 turned: !turned,
             },
+            Self::Spline(mut net) => {
+                net.reverse();
+                Self::Spline(net)
+            }
         }
     }
 
@@ -110,6 +130,7 @@ impl Seg<'_> {
                 let (value, spread) = chart.chord_area(arc)?;
                 Ok((if *turned { -value } else { value }, spread))
             }
+            Self::Spline(net) => spline_bulge(net, n),
         }
     }
 
@@ -128,6 +149,7 @@ impl Seg<'_> {
                     chart.subdivide(arc, points, arc.b.point, tolerance, 0)?;
                 }
             }
+            Self::Spline(net) => spline_chords(net, tolerance, points, 0)?,
         }
         if points.len() > MAX_CHORD_SEGMENTS {
             return Err(unsupported("section deflection exceeds chord budget"));
@@ -141,8 +163,121 @@ impl Seg<'_> {
             Self::Line(a, b) => (*b - *a).length(),
             Self::Conic(c) => (c.mid - c.a).length() + (c.b - c.mid).length(),
             Self::Torus { chart, .. } => chart.extent(),
+            Self::Spline(net) => net.windows(2).map(|w| (w[1].0 - w[0].0).length()).sum(),
         }
     }
+}
+
+/// The two controls between which a de Casteljau step at `s` lies.
+fn blend(&(p, v): &Control, &(q, w): &Control, s: f64) -> Control {
+    let weight = v + (w - v) * s;
+    (p + (q - p) * (s * w / weight), weight)
+}
+
+/// The point of a Bézier arc at `s`, and its derivative there.
+fn place(net: &[Control], s: f64) -> (Point3, Vec3) {
+    let mut row = net.to_vec();
+    let n = row.len() - 1;
+    for k in (2..=n).rev() {
+        for j in 0..k {
+            row[j] = blend(&row[j], &row[j + 1], s);
+        }
+    }
+    let ((p, v), (q, w)) = (row[0], row[n.min(1)]);
+    let (at, weight) = blend(&row[0], &row[n.min(1)], s);
+    #[allow(clippy::cast_precision_loss)]
+    let speed = n as f64 * (v * w / (weight * weight));
+    (at, (q - p) * speed)
+}
+
+/// The two halves of a Bézier arc either side of `s`.
+pub(super) fn split(net: &[Control], s: f64) -> (Vec<Control>, Vec<Control>) {
+    let n = net.len() - 1;
+    let mut row = net.to_vec();
+    let (mut low, mut high) = (vec![net[0]], vec![net[n]]);
+    for k in (1..=n).rev() {
+        for j in 0..k {
+            row[j] = blend(&row[j], &row[j + 1], s);
+        }
+        low.push(row[0]);
+        high.push(row[k - 1]);
+    }
+    high.reverse();
+    (low, high)
+}
+
+/// `½∫(S − a) × dS · n`, the area a Bézier arc from `a` leaves its chord by.
+/// A rule of as many points as the degree is exact on a polynomial arc. A
+/// rational one is halved until the rule no longer changes. All of it is read
+/// from `a`: far from the origin the halves would only ever differ by rounding.
+fn spline_bulge(net: &[Control], n: Vec3) -> Result<(f64, f64)> {
+    let a = Point3::new(0., 0., 0.);
+    let net: Vec<Control> = net.iter().map(|&(p, w)| (a + (p - net[0].0), w)).collect();
+    let sum = |net: &[Control], rule: &[GaussPoint]| -> f64 {
+        rule.iter()
+            .map(|g| {
+                let (p, d) = place(net, 0.5 * (1. + g.x));
+                0.25 * g.w * (p - a).cross(d).dot(n)
+            })
+            .sum()
+    };
+    let degree = net.len() - 1;
+    if net.iter().all(|c| c.1.to_bits() == net[0].1.to_bits()) {
+        return Ok((sum(&net, gauss_legendre_points(degree)), 0.));
+    }
+    let rule = gauss_legendre_points(degree + 6);
+    let length: f64 = net.windows(2).map(|w| (w[1].0 - w[0].0).length()).sum();
+    let (mut total, mut off) = (0., 0.);
+    let whole = sum(&net, rule);
+    let mut stack = vec![(net, whole, 0)];
+    while let Some((net, whole, depth)) = stack.pop() {
+        let (low, high) = split(&net, 0.5);
+        let halves = [sum(&low, rule), sum(&high, rule)];
+        let value = halves[0] + halves[1];
+        let gap = (value - whole).abs();
+        if gap <= 1e-13 * length * length {
+            total += value;
+            off += gap;
+            continue;
+        }
+        if gap.is_nan() || depth == MAX_HALVINGS {
+            return Err(unsupported("unresolved section area"));
+        }
+        stack.push((high, halves[1], depth + 1));
+        stack.push((low, halves[0], depth + 1));
+    }
+    Ok((total, off))
+}
+
+/// Halve a Bézier arc until its control net, and so the arc, is within
+/// `tolerance` of its chord.
+fn spline_chords(
+    net: &[Control],
+    tolerance: f64,
+    points: &mut Vec<Point3>,
+    depth: u8,
+) -> Result<()> {
+    if points.len() > MAX_CHORD_SEGMENTS || depth > 60 {
+        return Err(unsupported("section deflection exceeds chord budget"));
+    }
+    let (a, b) = (net[0].0, net[net.len() - 1].0);
+    let chord = b - a;
+    let square = chord.dot(chord);
+    let near = net.iter().all(|&(p, _)| {
+        let along = if square > 0. {
+            ((p - a).dot(chord) / square).clamp(0., 1.)
+        } else {
+            0.
+        };
+        (p - (a + chord * along)).length() <= tolerance
+    });
+    if near {
+        points.push(b);
+        return Ok(());
+    }
+    let (low, high) = split(net, 0.5);
+    spline_chords(&low, tolerance, points, depth + 1)?;
+    spline_chords(&high, tolerance, points, depth + 1)
 }
 
 impl Conic {
