@@ -175,8 +175,9 @@ pub fn point_to_face(
 /// Compute the minimum distance to an authoritative edge interval, including
 /// its sewn vertices.
 ///
-/// Native queries additionally support trimmed ellipses
-/// and continuous positive-weight NURBS through degree twelve. These return
+/// Native queries additionally support trimmed ellipses, parabolas and
+/// hyperbolas and continuous positive-weight NURBS through degree twelve.
+/// These return
 /// a rounded witness within the model linear tolerance of the global minimum.
 /// The returned distance is not a lower bound for clearance decisions.
 ///
@@ -189,6 +190,7 @@ pub fn point_to_edge(
 ) -> Result<DistanceResult, crate::OperationsError> {
     #[cfg(not(target_arch = "wasm32"))]
     {
+        use remus_check::distance::edge_extrema;
         use remus_topology::edge::EdgeCurve;
         let edge = topo.edge(edge_id)?;
         if let EdgeCurve::NurbsCurve(c) = edge.curve() {
@@ -197,7 +199,10 @@ pub fn point_to_edge(
         }
         if matches!(
             edge.curve(),
-            EdgeCurve::Ellipse(_) | EdgeCurve::NurbsCurve(_)
+            EdgeCurve::Ellipse(_)
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::Hyperbola(_)
+                | EdgeCurve::NurbsCurve(_)
         ) {
             // Retain the analytic answer for an affine line in spline form.
             if let Ok((distance, point_b)) =
@@ -231,537 +236,6 @@ pub fn point_to_edge(
     })
 }
 
-// Tier: native. Work in homogeneous coordinates relative to the query, so
-// large translations do not enter every step of the subdivision.
-#[cfg(not(target_arch = "wasm32"))]
-mod edge_extrema {
-    #![allow(
-        clippy::many_single_char_names,
-        clippy::similar_names,
-        clippy::suboptimal_flops
-    )]
-    use remus_math::curves::Ellipse3D;
-    use remus_math::nurbs::curve::NurbsCurve;
-    use remus_math::tolerance::Tolerance;
-
-    use super::Point3;
-    use remus_check::CheckError;
-    use remus_topology::edge::EdgeCurve;
-
-    fn unresolved() -> CheckError {
-        CheckError::DistanceFailed("could not bound the trimmed edge minimum".into())
-    }
-
-    const MAX_DEGREE: usize = 12;
-
-    pub(super) fn validate(curve: &NurbsCurve) -> Result<(), CheckError> {
-        let p = curve.degree();
-        let n = curve.control_points().len();
-        let k = curve.knots();
-        if !(1..=MAX_DEGREE).contains(&p)
-            || n <= p
-            || n.checked_add(p + 1) != Some(k.len())
-            || k.iter().any(|x| !x.is_finite())
-            || k.windows(2).any(|w| w[0] > w[1])
-            || k[p] >= k[n]
-            // No disconnected pieces: a left limit at a discontinuity need
-            // not be an attained point. C0 joins (multiplicity p) are fine.
-            || k.windows(p + 1).any(|w| w[0] > k[p] && w[0] < k[n] && w[0] >= w[p])
-            || curve.weights().len() != n
-            || curve.weights().iter().any(|w| !w.is_finite() || *w <= 0.0)
-            || curve.control_points().iter().any(|q| !finite(*q))
-        {
-            return Err(unresolved());
-        }
-        Ok(())
-    }
-
-    fn finite(q: Point3) -> bool {
-        q.0.iter().all(|x| x.is_finite())
-    }
-
-    // Outward rounding at each operation, including span extraction. A
-    // failed operation poisons its descendants, never a NaN silently elided
-    // by a min/max reduction.
-    #[derive(Clone, Copy)]
-    struct I(f64, f64);
-
-    impl I {
-        const fn exact(x: f64) -> Self {
-            Self(x, x)
-        }
-
-        fn valid(self) -> bool {
-            self.0.is_finite() && self.1.is_finite() && self.0 <= self.1
-        }
-
-        fn mid(self) -> f64 {
-            self.0.midpoint(self.1)
-        }
-
-        fn reciprocal(self) -> Self {
-            if self.0 > 0.0 && self.valid() {
-                Self((1.0 / self.1).next_down(), (1.0 / self.0).next_up())
-            } else {
-                Self::exact(f64::NAN)
-            }
-        }
-    }
-
-    impl std::ops::Add for I {
-        type Output = Self;
-        fn add(self, rhs: Self) -> Self {
-            Self((self.0 + rhs.0).next_down(), (self.1 + rhs.1).next_up())
-        }
-    }
-
-    impl std::ops::Sub for I {
-        type Output = Self;
-        fn sub(self, rhs: Self) -> Self {
-            Self((self.0 - rhs.1).next_down(), (self.1 - rhs.0).next_up())
-        }
-    }
-
-    impl std::ops::Mul for I {
-        type Output = Self;
-        fn mul(self, rhs: Self) -> Self {
-            if !self.valid() || !rhs.valid() {
-                return Self::exact(f64::NAN);
-            }
-            let a = self.0 * rhs.0;
-            let b = self.0 * rhs.1;
-            let c = self.1 * rhs.0;
-            let d = self.1 * rhs.1;
-            Self(
-                a.min(b).min(c).min(d).next_down(),
-                a.max(b).max(c).max(d).next_up(),
-            )
-        }
-    }
-
-    type Control = [I; 4];
-    const ONE: I = I::exact(1.0);
-    const HALF: I = I::exact(0.5);
-
-    fn blend(a: Control, b: Control, s: I, t: I) -> Control {
-        std::array::from_fn(|i| s * a[i] + t * b[i])
-    }
-
-    // The j-th Bezier control is the B-spline blossom evaluated at p-j
-    // copies of lo and j copies of hi. Both may lie strictly inside a span.
-    fn extract(curve: &NurbsCurve, query: Point3, span: usize, lo: f64, hi: f64) -> Vec<Control> {
-        let p = curve.degree();
-        let k = curve.knots();
-        let mut work = [[ONE; 4]; MAX_DEGREE + 1];
-        // Direct division also handles a common subnormal weight scale.
-        let scale = curve.weights()[span - p..=span]
-            .iter()
-            .copied()
-            .fold(0.0, f64::max);
-        for (j, h) in work[..=p].iter_mut().enumerate() {
-            let i = span - p + j;
-            let ratio = curve.weights()[i] / scale;
-            let w = I(ratio.next_down(), ratio.next_up());
-            for d in 0..3 {
-                h[d] = (I::exact(curve.control_points()[i].0[d]) - I::exact(query.0[d])) * w;
-            }
-            h[3] = w;
-        }
-        (0..=p)
-            .map(|j| {
-                let mut row = work;
-                for r in 1..=p {
-                    let t = if r <= p - j { lo } else { hi };
-                    for i in (r..=p).rev() {
-                        let a = k[span - p + i];
-                        let b = k[span + i + 1 - r];
-                        let inv = (I::exact(b) - I::exact(a)).reciprocal();
-                        let s = (I::exact(b) - I::exact(t)) * inv;
-                        let u = (I::exact(t) - I::exact(a)) * inv;
-                        row[i] = blend(row[i - 1], row[i], s, u);
-                    }
-                }
-                row[p]
-            })
-            .collect()
-    }
-
-    // Bound sin and cos without assuming any particular libm error. The
-    // nearest binary64 pi/2 rounds down. With |x| <= 1 the Taylor remainders
-    // through degrees 21 and 20 are both smaller than 1/21! < 1e-19.
-    fn trig(angle: I) -> Result<(I, I), CheckError> {
-        use std::f64::consts::FRAC_PI_2;
-        let n = (angle.mid() / FRAC_PI_2).round();
-        let x = angle - I::exact(n) * I(FRAC_PI_2, FRAC_PI_2.next_up());
-        if !x.valid() || x.0 < -1.0 || x.1 > 1.0 || n.abs() > 1e12 {
-            return Err(unresolved());
-        }
-        let xx = x * x;
-        let (mut c, mut s) = (ONE, ONE);
-        for j in (1..=10).rev() {
-            let k = f64::from(2 * j);
-            c = ONE - xx * c * I::exact(k * (k - 1.0)).reciprocal();
-            s = ONE - xx * s * I::exact(k * (k + 1.0)).reciprocal();
-        }
-        let error = I(-1e-19, 1e-19);
-        let (c, s) = (c + error, x * s + error);
-        let neg = |a: I| I(-a.1, -a.0);
-        Ok(match (n as i64).rem_euclid(4) {
-            0 => (c, s),
-            1 => (neg(s), c),
-            2 => (neg(c), neg(s)),
-            _ => (s, neg(c)),
-        })
-    }
-
-    // The middle control is the tangent intersection with weight cos(delta/2).
-    // Homogeneous form avoids dividing by that weight. An affine image of
-    // the unit arc handles even non-orthogonal stored axes.
-    fn arc(e: &Ellipse3D, query: Point3, lo: I, hi: I) -> Result<Vec<Control>, CheckError> {
-        let w = trig((hi - lo) * HALF)?.0;
-        let control = |t, weight| {
-            let (c, s) = trig(t)?;
-            let mut h = [weight; 4];
-            for i in 0..3 {
-                h[i] = (I::exact(e.center().0[i]) - I::exact(query.0[i])) * weight
-                    + I::exact(e.u_axis().0[i]) * I::exact(e.semi_major()) * c
-                    + I::exact(e.v_axis().0[i]) * I::exact(e.semi_minor()) * s;
-            }
-            Ok::<_, CheckError>(h)
-        };
-        Ok(vec![
-            control(lo, ONE)?,
-            control((lo + hi) * HALF, w)?,
-            control(hi, ONE)?,
-        ])
-    }
-
-    // For homogeneous H=(X,w), distance squared is (X.X)/(w*w).
-    // Group Bernstein products by total index i+j. The common degree-2p
-    // binomial cancels in each ratio, and positive denominator coefficients
-    // make the function a convex combination of those ratios. Grouping also
-    // resolves constant-distance arcs without subdividing the whole circle.
-    fn lower(net: &[Control]) -> Result<f64, CheckError> {
-        let p = net.len() - 1;
-        let mut bin = [1_u32; MAX_DEGREE + 1];
-        for i in 1..=p {
-            bin[i] = bin[i - 1] * (p + 1 - i) as u32 / i as u32;
-        }
-        let mut bound = f64::INFINITY;
-        for k in 0..=2 * p {
-            let mut num = I::exact(0.0);
-            let mut den = I::exact(0.0);
-            for i in k.saturating_sub(p)..=k.min(p) {
-                let j = k - i;
-                let (a, b) = (net[i], net[j]);
-                let scale = I::exact(f64::from(bin[i] * bin[j]));
-                num = num + scale * (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]);
-                den = den + scale * a[3] * b[3];
-            }
-            if !num.valid() || !den.valid() || den.0 <= 0.0 {
-                return Err(unresolved());
-            }
-            bound = bound.min((num.0.max(0.0) / den.1).next_down());
-        }
-        Ok(bound.max(0.0).sqrt().next_down().max(0.0))
-    }
-
-    // Bisect an apparent stationary point to improve the *position* even
-    // when the distance bound is already sharp. This is only a proposal:
-    // use the original span for the derivative (short subarcs lose digits),
-    // and re-evaluate the proposed witness with intervals.
-    fn polish(net: &[Control], mut a: f64, mut b: f64) -> Option<Control> {
-        let p = net.len() - 1;
-        let slope = |t: f64| {
-            let mut row = [[0.0; 4]; MAX_DEGREE + 1];
-            for (r, h) in row.iter_mut().zip(net) {
-                *r = h.map(I::mid);
-            }
-            for n in (2..=p).rev() {
-                for i in 0..n {
-                    for d in 0..4 {
-                        row[i][d] = (1.0 - t) * row[i][d] + t * row[i + 1][d];
-                    }
-                }
-            }
-            let (l, r) = (row[0], row[1]);
-            (0..3)
-                .map(|d| ((1.0 - t) * l[d] + t * r[d]) * (r[d] * l[3] - l[d] * r[3]))
-                .sum::<f64>()
-        };
-        if slope(a) >= 0.0 || slope(b) <= 0.0 {
-            return None;
-        }
-        for _ in 0..54 {
-            let mid = a.midpoint(b);
-            if slope(mid) < 0.0 {
-                a = mid;
-            } else {
-                b = mid;
-            }
-        }
-        let t = I::exact(a.midpoint(b));
-        let mut row = net.to_vec();
-        for n in (1..=p).rev() {
-            for i in 0..n {
-                row[i] = blend(row[i], row[i + 1], ONE - t, t);
-            }
-        }
-        Some(row[0])
-    }
-
-    struct Search {
-        query: Point3,
-        best: (f64, Point3),
-        upper: f64,
-        floor: f64,
-        remaining: usize,
-    }
-
-    impl Search {
-        // Certify both the distance to an attained point and its separation
-        // from the rounded witness we will return. Never use the rounded
-        // coordinates themselves as proof of a point on the edge.
-        fn consider(&mut self, h: Control, vertex: Option<Point3>) -> Result<(), CheckError> {
-            let inv = h[3].reciprocal();
-            let mut witness = vertex.unwrap_or(self.query);
-            let mut sq = I::exact(0.0);
-            let mut error = I::exact(0.0);
-            for i in 0..3 {
-                let offset = h[i] * inv;
-                if vertex.is_none() {
-                    witness.0[i] += offset.mid();
-                }
-                let diff = I::exact(witness.0[i]) - I::exact(self.query.0[i]) - offset;
-                error = error + diff * diff;
-                sq = sq + offset * offset;
-            }
-            if !sq.valid() || !error.valid() {
-                return Err(unresolved());
-            }
-            if vertex.is_some() {
-                self.floor = self.floor.min(sq.0.max(0.0).sqrt().next_down());
-            }
-            let distance = (witness - self.query).length();
-            let upper = sq.1.sqrt().next_up().max(distance);
-            if distance.is_finite()
-                && error.1.sqrt().next_up() <= Tolerance::new().linear
-                && distance <= self.best.0
-                && upper.is_finite()
-            {
-                self.best = (distance, witness);
-                self.upper = upper;
-            }
-            Ok(())
-        }
-
-        fn span(&mut self, net: Vec<Control>) -> Result<(), CheckError> {
-            let p = net.len() - 1;
-            if net.iter().any(|h| !h[3].valid() || h[3].0 <= 0.0) {
-                return Err(unresolved());
-            }
-            self.consider(net[0], None)?;
-            self.consider(net[p], None)?;
-            let mut stack = vec![(lower(&net)?, 0.0_f64, 1.0_f64, net.clone())];
-            while let Some((bound, a, b, mut left)) = stack.pop() {
-                self.remaining = self.remaining.checked_sub(1).ok_or_else(unresolved)?;
-                // Usually resolve to tight precision. Allow wider rounding
-                // intervals at scale, still subject to the final absolute gate.
-                let target = (2.0 * (self.upper - self.best.0))
-                    .max(Tolerance::tight().linear * 0.25)
-                    .min(Tolerance::new().linear * 0.5);
-                if (self.upper - bound).next_up() <= target {
-                    self.floor = self.floor.min(bound);
-                    if bound <= self.upper
-                        && let Some(h) = polish(&net, a, b)
-                    {
-                        self.consider(h, None)?;
-                    }
-                    continue;
-                }
-                let mid = a.midpoint(b);
-                if mid <= a || mid >= b || b - a <= f64::EPSILON {
-                    return Err(unresolved());
-                }
-                // de Casteljau subdivision covers both closed halves exactly.
-                let mut right = vec![left[p]; p + 1];
-                for r in 1..=p {
-                    for i in (r..=p).rev() {
-                        left[i] = blend(left[i - 1], left[i], HALF, HALF);
-                    }
-                    right[p - r] = left[p];
-                }
-                self.consider(left[p], None)?;
-                let l = (lower(&left)?, a, mid, left);
-                let r = (lower(&right)?, mid, b, right);
-                if l.0 <= r.0 {
-                    stack.extend([r, l]);
-                } else {
-                    stack.extend([l, r]);
-                }
-            }
-            Ok(())
-        }
-    }
-
-    pub(super) fn minimum(
-        curve: &EdgeCurve,
-        query: Point3,
-        lo: f64,
-        hi: f64,
-        vertices: [Point3; 2],
-    ) -> Result<(f64, Point3), CheckError> {
-        if !finite(query) || !vertices.into_iter().all(finite) {
-            return Err(unresolved());
-        }
-        let mut search = Search {
-            query,
-            best: (f64::INFINITY, query),
-            upper: f64::INFINITY,
-            floor: f64::INFINITY,
-            remaining: 65_536,
-        };
-        for vertex in vertices {
-            let mut h = [ONE; 4];
-            for i in 0..3 {
-                h[i] = I::exact(vertex.0[i]) - I::exact(query.0[i]);
-            }
-            search.consider(h, Some(vertex))?;
-        }
-        match curve {
-            EdgeCurve::NurbsCurve(c) => {
-                for span in c.degree()..c.control_points().len() {
-                    let a = lo.max(c.knots()[span]);
-                    let b = hi.min(c.knots()[span + 1]);
-                    if a < b {
-                        search.span(extract(c, query, span, a, b))?;
-                    }
-                }
-            }
-            EdgeCurve::Ellipse(e) => {
-                // strict_domain limits the total angle to one turn.
-                let mut a = I::exact(lo);
-                for i in 1..=4 {
-                    let t = I::exact(f64::from(i) * 0.25);
-                    let b = (ONE - t) * I::exact(lo) + t * I::exact(hi);
-                    search.span(arc(e, query, a, b)?)?;
-                    a = b;
-                }
-            }
-            EdgeCurve::Line
-            | EdgeCurve::Circle(_)
-            | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => return Err(unresolved()),
-        }
-        // Every leaf and each sewn vertex contributed a lower bound. Check
-        // the final witness against all of them, including earlier prunings.
-        if search.upper.is_finite()
-            && search.floor.is_finite()
-            && (search.upper - search.floor.min(search.best.0)).next_up() <= Tolerance::new().linear
-        {
-            Ok(search.best)
-        } else {
-            Err(unresolved())
-        }
-    }
-
-    /// Whether some point of the curve over `[lo, hi]` lies within `band`
-    /// of `query`, settled by the same certified Bernstein nets as
-    /// [`minimum`] but without locating the minimum: `Some(true)` from a
-    /// piece's end (an attained point) whose certified distance is within
-    /// `band`, `Some(false)` once every piece's certified lower bound
-    /// clears it, and `None` when neither is settled within `budget` pieces,
-    /// the carrier has no such net here, or no piece covers `[lo, hi]`
-    /// (empty, or outside the knot domain).
-    pub(super) fn within(
-        curve: &EdgeCurve,
-        query: Point3,
-        lo: f64,
-        hi: f64,
-        band: f64,
-        mut budget: usize,
-    ) -> Result<Option<bool>, CheckError> {
-        if !finite(query) || !band.is_finite() || band < 0.0 {
-            return Err(unresolved());
-        }
-        // An empty interval holds no piece to read: nothing is settled.
-        if lo.is_nan() || hi.is_nan() || lo >= hi {
-            return Ok(None);
-        }
-        let mut stack: Vec<Vec<Control>> = Vec::new();
-        match curve {
-            EdgeCurve::NurbsCurve(c) => {
-                for span in c.degree()..c.control_points().len() {
-                    let a = lo.max(c.knots()[span]);
-                    let b = hi.min(c.knots()[span + 1]);
-                    if a < b {
-                        stack.push(extract(c, query, span, a, b));
-                    }
-                }
-            }
-            EdgeCurve::Ellipse(e) => {
-                let mut a = I::exact(lo);
-                for i in 1..=4 {
-                    let t = I::exact(f64::from(i) * 0.25);
-                    let b = (ONE - t) * I::exact(lo) + t * I::exact(hi);
-                    stack.push(arc(e, query, a, b)?);
-                    a = b;
-                }
-            }
-            EdgeCurve::Line
-            | EdgeCurve::Circle(_)
-            | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => return Ok(None),
-        }
-        // A trim no knot span covers (outside the curve's domain) reads no
-        // curve at all; "no piece near" would be no proof.
-        if stack.is_empty() {
-            return Ok(None);
-        }
-        // The certified upper distance of an attained point, a homogeneous
-        // control at a piece's end.
-        let reach = |h: Control| {
-            let inv = h[3].reciprocal();
-            let mut sq = I::exact(0.0);
-            for x in &h[..3] {
-                let offset = *x * inv;
-                sq = sq + offset * offset;
-            }
-            if sq.valid() {
-                sq.1.sqrt().next_up()
-            } else {
-                f64::INFINITY
-            }
-        };
-        while let Some(mut left) = stack.pop() {
-            let Some(rest) = budget.checked_sub(1) else {
-                return Ok(None);
-            };
-            budget = rest;
-            let p = left.len() - 1;
-            if left.iter().any(|h| !h[3].valid() || h[3].0 <= 0.0) {
-                return Err(unresolved());
-            }
-            if reach(left[0]) <= band || reach(left[p]) <= band {
-                return Ok(Some(true));
-            }
-            if lower(&left)? > band {
-                continue;
-            }
-            // de Casteljau subdivision covers both closed halves exactly.
-            let mut right = vec![left[p]; p + 1];
-            for r in 1..=p {
-                for i in (r..=p).rev() {
-                    left[i] = blend(left[i - 1], left[i], HALF, HALF);
-                }
-                right[p - r] = left[p];
-            }
-            stack.extend([right, left]);
-        }
-        Ok(Some(false))
-    }
-}
-
 /// Whether `point` lies within `band` of an edge's curve over its
 /// authoritative interval, decided without locating the nearest point:
 /// `Some(true)` from a point of the curve certified within the band,
@@ -786,6 +260,7 @@ pub fn point_within_edge(
     let edge = topo.edge(edge_id)?;
     #[cfg(not(target_arch = "wasm32"))]
     {
+        use remus_check::distance::edge_extrema;
         use remus_topology::edge::EdgeCurve;
         match edge.curve() {
             EdgeCurve::NurbsCurve(c) if edge_extrema::validate(c).is_err() => return Ok(None),
@@ -815,6 +290,7 @@ pub fn point_within_edge(
 mod edge_minimum {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::{Point3, Topology, Vec3};
+    use remus_check::distance::edge_extrema;
     use remus_math::nurbs::curve::NurbsCurve;
     use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
     use remus_topology::vertex::Vertex;
@@ -1138,12 +614,11 @@ mod edge_minimum {
         let arc = topo.edge(id).unwrap().curve();
         for (lo, hi) in [(0.5, 0.5), (2.0, 3.0), (-3.0, -2.0), (0.7, 0.3)] {
             for q in [on, Point3::new(5.0, 5.0, 0.0)] {
-                let read = super::edge_extrema::within(arc, q, lo, hi, band, 4096);
+                let read = edge_extrema::within(arc, q, lo, hi, band, 4096);
                 assert_eq!(read.unwrap(), None, "[{lo}, {hi}] at {q:?}");
             }
         }
-        let read =
-            super::edge_extrema::within(&EdgeCurve::Ellipse(e), center, 1.0, 1.0, band, 4096);
+        let read = edge_extrema::within(&EdgeCurve::Ellipse(e), center, 1.0, 1.0, band, 4096);
         assert_eq!(read.unwrap(), None);
         // Lines and circles are not read here.
         let mut topo = Topology::new();
@@ -1256,7 +731,7 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines, clippy::float_cmp)] // Exact witness parity across public entrypoints.
     fn bounded_narrow_failure_needs_a_strict_final_witness_gap_in_every_path() {
-        use remus_math::curves::Ellipse3D;
+        use remus_math::nurbs::NurbsCurve;
         use remus_topology::builder::{make_face_from_wire, make_polygon_wire};
         use remus_topology::edge::{Edge, EdgeCurve};
         use remus_topology::face::Face;
@@ -1280,12 +755,25 @@ mod tests {
                 .unwrap();
                 let near = make_face_from_wire(&mut topo, near_wire).unwrap();
                 let x = if far { 100.0 } else { 0.0 };
-                let ellipse =
-                    Ellipse3D::new(Point3::new(x, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 2.0, 1.0)
-                        .unwrap();
-                let vertex = topo.add_vertex(Vertex::new(ellipse.evaluate(0.0), 1e-7));
-                let mut edge = Edge::new(vertex, vertex, EdgeCurve::Ellipse(ellipse));
-                edge.set_trim(Some((0.0, std::f64::consts::TAU)));
+                // A rim that leaves the plane of its face has no trim to read.
+                let poles = [
+                    (2.0, 0.0, 0.0),
+                    (2.0, 2.0, 0.0),
+                    (-2.0, 2.0, 0.1),
+                    (-2.0, -2.0, 0.0),
+                    (2.0, -2.0, 0.0),
+                    (2.0, 0.0, 0.0),
+                ];
+                let rim = NurbsCurve::new(
+                    2,
+                    vec![0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 4.0],
+                    poles.map(|(u, v, w)| Point3::new(x + u, v, w)).to_vec(),
+                    vec![1.0; 6],
+                )
+                .unwrap();
+                let vertex = topo.add_vertex(Vertex::new(rim.evaluate(0.0), 1e-7));
+                let mut edge = Edge::new(vertex, vertex, EdgeCurve::NurbsCurve(rim));
+                edge.set_trim(Some((0.0, 4.0)));
                 let edge = topo.add_edge(edge);
                 let wire =
                     topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, true)], true).unwrap());

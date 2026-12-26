@@ -1,4 +1,4 @@
-//! Exact planar trim membership for lines, circular arcs and complete ellipses.
+//! Exact planar trim membership.
 //!
 //! A [`PlanarTrim`] reads a planar face's wires once; [`PlanarTrim::contains`]
 //! then decides a point by casting an in-plane ray and counting its algebraic
@@ -6,17 +6,30 @@
 //! circle itself rather than as its chords. The ray's frame depends only on
 //! the plane normal, so each circle's phase is computed once at build.
 //! A complete ellipse uses its normalized coordinates in the ray plane.
+//! Natively a loop with any other curve (an elliptic arc, a parabola, a
+//! hyperbola or a spline) is read whole by [`planar_spans`](super::planar_spans);
+//! in the browser it is refused.
 //! Point-to-face distance builds one per query; the point classifier caches
 //! one per prepared face.
 
+use std::borrow::Cow;
+
+#[cfg(not(target_arch = "wasm32"))]
+use remus_geometry::convert::certified_plane::certify_affine_nurbs_plane;
 use remus_math::curves::{Circle3D, Ellipse3D};
+#[cfg(not(target_arch = "wasm32"))]
+use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::EdgeCurve;
 use remus_topology::face::FaceId;
+#[cfg(not(target_arch = "wasm32"))]
+use remus_topology::face::FaceSurface;
 use remus_topology::wire::{OrientedEdge, WireId};
 
 use super::edge;
+#[cfg(not(target_arch = "wasm32"))]
+use super::planar_spans::{self, Side, SpanLoop};
 use crate::CheckError;
 
 /// An error a loop raises only once a query reaches it, so a point decided by
@@ -24,14 +37,14 @@ use crate::CheckError;
 #[derive(Debug, Clone)]
 enum Deferred {
     Validation(String),
-    Distance(&'static str),
+    Distance(Cow<'static, str>),
 }
 
 impl Deferred {
     fn error(&self) -> CheckError {
         match self {
             Self::Validation(message) => CheckError::ValidationFailed(message.clone()),
-            Self::Distance(message) => CheckError::DistanceFailed((*message).into()),
+            Self::Distance(message) => CheckError::DistanceFailed(message.to_string()),
         }
     }
 }
@@ -77,7 +90,21 @@ enum TrimLoop {
     Circle(TrimCircle),
     Ellipse(Ellipse3D),
     Edges(Vec<TrimEdge>),
+    /// A loop of any curves, one of them neither straight nor circular.
+    #[cfg(not(target_arch = "wasm32"))]
+    Spans(SpanLoop),
     Refused(Deferred),
+}
+
+impl TrimLoop {
+    /// Whether only a native build reads the loop.
+    const fn is_spans(&self) -> bool {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Spans(_) => true,
+            Self::Circle(_) | Self::Ellipse(_) | Self::Edges(_) | Self::Refused(_) => false,
+        }
+    }
 }
 
 /// The outer loop and holes of one planar face, seen from one plane normal.
@@ -92,6 +119,20 @@ pub struct PlanarTrim {
 }
 
 impl PlanarTrim {
+    /// Whether some loop is read exactly on a curve that the wall beside it
+    /// may only have sampled.
+    pub(crate) fn has_exact_conic_or_spline(&self) -> bool {
+        std::iter::once(&self.outer)
+            .chain(&self.holes)
+            .any(|boundary| match boundary {
+                TrimLoop::Ellipse(_) => true,
+                #[cfg(not(target_arch = "wasm32"))]
+                TrimLoop::Spans(_) => true,
+                TrimLoop::Circle(_) | TrimLoop::Edges(_) | TrimLoop::Refused(_) => false,
+            })
+    }
+
+    #[cfg(test)]
     pub(crate) fn has_complete_ellipse(&self) -> bool {
         std::iter::once(&self.outer)
             .chain(&self.holes)
@@ -118,6 +159,8 @@ impl PlanarTrim {
                                 TrimEdge::Refused(_) => false,
                             })
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    TrimLoop::Spans(_) => false,
                     TrimLoop::Refused(_) => false,
                 })
     }
@@ -160,11 +203,11 @@ impl PlanarTrim {
         Ok(Self {
             normal,
             axes,
-            outer: build_loop(topo, face.outer_wire(), y)?,
+            outer: build_loop(topo, face_id, face.outer_wire(), normal, y)?,
             holes: face
                 .inner_wires()
                 .iter()
-                .map(|&hole| build_loop(topo, hole, y))
+                .map(|&hole| build_loop(topo, face_id, hole, normal, y))
                 .collect::<Result<_, _>>()?,
         })
     }
@@ -188,11 +231,11 @@ impl PlanarTrim {
             let other = Self {
                 normal: self.normal,
                 axes: Some((u, v)),
-                outer: build_loop(topo, face.outer_wire(), v)?,
+                outer: build_loop(topo, face_id, face.outer_wire(), self.normal, v)?,
                 holes: face
                     .inner_wires()
                     .iter()
-                    .map(|&hole| build_loop(topo, hole, v))
+                    .map(|&hole| build_loop(topo, face_id, hole, self.normal, v))
                     .collect::<Result<_, _>>()?,
             };
             other.contains_cylinder_cap(point)
@@ -213,34 +256,127 @@ impl PlanarTrim {
     /// Refuses degenerate normals, unsupported trims, invalid edge
     /// domains, and ray events it cannot resolve exactly.
     pub fn contains(&self, point: Point3) -> Result<bool, CheckError> {
-        self.contains_with_arc_qualification(point, false)
+        self.contains_with_arc_qualification(point, false, &mut false)
     }
 
     pub(crate) fn contains_cylinder_cap(&self, point: Point3) -> Result<bool, CheckError> {
-        self.contains_with_arc_qualification(point, true)
+        self.contains_with_arc_qualification(point, true, &mut false)
+    }
+
+    /// [`Self::contains`], and whether it had to ask a loop that only a native
+    /// build reads.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn contains_by(&self, point: Point3) -> Result<(bool, bool), CheckError> {
+        let mut spans = false;
+        let inside = self.contains_with_arc_qualification(point, false, &mut spans)?;
+        Ok((inside, spans))
+    }
+
+    /// Whether some loop it reads has an elliptic, parabolic or hyperbolic edge.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn has_conic(&self) -> bool {
+        std::iter::once(&self.outer)
+            .chain(&self.holes)
+            .any(|boundary| match boundary {
+                TrimLoop::Ellipse(_) => true,
+                TrimLoop::Spans(spans) => spans.has_conic(),
+                TrimLoop::Circle(_) | TrimLoop::Edges(_) | TrimLoop::Refused(_) => false,
+            })
+    }
+
+    /// Whether every loop with a curve other than a line or a circle keeps to
+    /// the plane within the linear tolerance. A foot inside such a trim is
+    /// nearer than those curves.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a loop that leaves the plane by more than its edges' tolerance.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn keeps_to_plane(
+        &self,
+        topo: &Topology,
+        face_id: FaceId,
+    ) -> Result<bool, CheckError> {
+        let face = topo.face(face_id)?;
+        let wires = std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied());
+        let mut flat = true;
+        for (boundary, wire) in std::iter::once(&self.outer).chain(&self.holes).zip(wires) {
+            flat &= match boundary {
+                TrimLoop::Circle(_) | TrimLoop::Edges(_) => true,
+                TrimLoop::Spans(spans) => spans.is_flat(),
+                // Membership reads a whole ellipse in the plane's coordinates
+                // only, wherever it is.
+                TrimLoop::Ellipse(_) => match span_loop(topo, face_id, wire, self.normal)? {
+                    TrimLoop::Spans(spans) => spans.is_flat(),
+                    TrimLoop::Refused(refusal) => return Err(refusal.error()),
+                    TrimLoop::Circle(_) | TrimLoop::Ellipse(_) | TrimLoop::Edges(_) => false,
+                },
+                TrimLoop::Refused(refusal) => return Err(refusal.error()),
+            };
+        }
+        Ok(flat)
     }
 
     fn contains_with_arc_qualification(
         &self,
         point: Point3,
         qualify_arcs: bool,
+        spans: &mut bool,
     ) -> Result<bool, CheckError> {
         let Some((x, y)) = self.axes else {
             remus_math::frame::Frame3::from_normal(point, self.normal)?;
             return Err(CheckError::DistanceFailed("degenerate plane normal".into()));
         };
-        if !loop_contains(&self.outer, point, x, y, qualify_arcs)? {
+        // A point on a loop's own curve is on the face, whichever side of it
+        // the material is.
+        let mut judge = |boundary: &TrimLoop| {
+            *spans |= boundary.is_spans();
+            self.loop_contains(boundary, point, x, y, qualify_arcs)
+        };
+        let Some(inside) = judge(&self.outer)? else {
+            return Ok(true);
+        };
+        if !inside {
             return Ok(false);
         }
         let mut in_holes = 0usize;
         for hole in &self.holes {
-            in_holes += usize::from(loop_contains(hole, point, x, y, qualify_arcs)?);
+            let Some(inside) = judge(hole)? else {
+                return Ok(true);
+            };
+            in_holes += usize::from(inside);
         }
         Ok(in_holes.is_multiple_of(2))
     }
+
+    /// Whether `point` is within one loop; `None` on the curve of a loop that
+    /// knows its own boundary.
+    #[cfg_attr(target_arch = "wasm32", allow(clippy::unused_self))]
+    fn loop_contains(
+        &self,
+        boundary: &TrimLoop,
+        point: Point3,
+        x: Vec3,
+        y: Vec3,
+        qualify_arcs: bool,
+    ) -> Result<Option<bool>, CheckError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let TrimLoop::Spans(spans) = boundary {
+            planar_spans::placed(point)?;
+            let axes = planar_spans::kept_axes(self.normal);
+            let scale = axes.map(|i| point.0[i].abs());
+            let rounding = planar_spans::rounding(scale[0].max(scale[1]));
+            return match spans.side(point, axes, rounding) {
+                Ok(Side::Boundary) => Ok(None),
+                Ok(Side::Inside(inside)) => Ok(Some(inside)),
+                Err(error) => Err(as_distance(error)),
+            };
+        }
+        loop_contains(boundary, point, x, y, qualify_arcs).map(Some)
+    }
 }
 
-/// Exact planar trim membership for lines, circular arcs and complete ellipses.
+/// Exact planar trim membership, as [`PlanarTrim`] reads the face.
 ///
 /// # Errors
 ///
@@ -254,7 +390,83 @@ pub fn plane_point_in_face(
     PlanarTrim::build(topo, face_id, normal)?.contains(point)
 }
 
-fn build_loop(topo: &Topology, wire_id: WireId, y: Vec3) -> Result<TrimLoop, CheckError> {
+/// The plane of a face as a unit normal and an offset, both the carrier's own:
+/// a rim may be sewn off its plane, so no vertex tells where that is.
+#[cfg(not(target_arch = "wasm32"))]
+fn plane_of(topo: &Topology, face_id: FaceId, normal: Vec3) -> Result<(Vec3, f64), CheckError> {
+    let unit = normal.normalize()?;
+    let face = topo.face(face_id)?;
+    let (own, offset) = match face.surface() {
+        FaceSurface::Plane { normal: own, d } => {
+            if own.0.map(f64::to_bits) == normal.0.map(f64::to_bits) {
+                return Ok((unit, d / normal.length()));
+            }
+            (own.normalize()?, d / own.length())
+        }
+        FaceSurface::Nurbs(surface) => {
+            let plane = certify_affine_nurbs_plane(surface, Tolerance::new().linear)
+                .ok_or_else(no_plane)?;
+            (plane.normal(), plane.offset())
+        }
+        FaceSurface::Cylinder(_)
+        | FaceSurface::Cone(_)
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_) => return Err(no_plane()),
+    };
+    // The caller's normal may be the carrier's turned over or rescaled: its
+    // offset is that of a point of the carrier, the one nearest the rim.
+    let first = topo.wire(face.outer_wire())?.edges().first().copied();
+    let Some(first) = first else {
+        return Err(CheckError::DistanceFailed("empty planar trim".into()));
+    };
+    let p = topo.vertex(topo.edge(first.edge())?.start())?.point() - Point3::new(0.0, 0.0, 0.0);
+    Ok((unit, unit.dot(p - own * (own.dot(p) - offset))))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn no_plane() -> CheckError {
+    CheckError::DistanceFailed("planar trim of a carrier that is no plane".into())
+}
+
+/// The span reader's refusals, as this module's.
+#[cfg(not(target_arch = "wasm32"))]
+fn as_distance(error: CheckError) -> CheckError {
+    match error {
+        CheckError::ClassificationFailed(message) => CheckError::DistanceFailed(message),
+        other => other,
+    }
+}
+
+/// A loop holding a curve the ray events cannot read, or its refusal.
+#[cfg(not(target_arch = "wasm32"))]
+fn span_loop(
+    topo: &Topology,
+    face_id: FaceId,
+    wire_id: WireId,
+    normal: Vec3,
+) -> Result<TrimLoop, CheckError> {
+    let read = plane_of(topo, face_id, normal)
+        .and_then(|(unit, offset)| SpanLoop::read(topo, wire_id, unit, offset));
+    match read.map_err(as_distance) {
+        Ok(spans) => Ok(TrimLoop::Spans(spans)),
+        Err(CheckError::ValidationFailed(message)) => {
+            Ok(TrimLoop::Refused(Deferred::Validation(message)))
+        }
+        Err(CheckError::DistanceFailed(message)) => {
+            Ok(TrimLoop::Refused(Deferred::Distance(message.into())))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+fn build_loop(
+    topo: &Topology,
+    face_id: FaceId,
+    wire_id: WireId,
+    normal: Vec3,
+    y: Vec3,
+) -> Result<TrimLoop, CheckError> {
     let wire = topo.wire(wire_id)?;
     if wire.is_closed() {
         match complete_conic_cycle(topo, wire.edges().iter().copied(), false) {
@@ -297,10 +509,16 @@ fn build_loop(topo: &Topology, wire_id: WireId, y: Vec3) -> Result<TrimLoop, Che
             | EdgeCurve::Hyperbola(_)
             | EdgeCurve::Parabola(_)
             | EdgeCurve::NurbsCurve(_) => {
-                edges.push(TrimEdge::Refused(Deferred::Distance(
-                    "certified planar trim membership requires lines, circles or a complete ellipse",
-                )));
-                break;
+                #[cfg(not(target_arch = "wasm32"))]
+                return span_loop(topo, face_id, wire_id, normal);
+                #[cfg(target_arch = "wasm32")]
+                {
+                    edges.push(TrimEdge::Refused(Deferred::Distance(
+                        "certified planar trim membership requires lines, circles or a complete ellipse"
+                            .into(),
+                    )));
+                    break;
+                }
             }
         }
     }
@@ -480,6 +698,13 @@ fn loop_contains(
             return Ok(crossings % 2 != 0);
         }
         TrimLoop::Ellipse(ellipse) => return ellipse_contains(ellipse, point, x, y),
+        // Its own reader answers before this one is asked.
+        #[cfg(not(target_arch = "wasm32"))]
+        TrimLoop::Spans(_) => {
+            return Err(CheckError::DistanceFailed(
+                "a curved planar trim has no ray events".into(),
+            ));
+        }
         TrimLoop::Edges(edges) => edges,
     };
     let mut crossings = 0;

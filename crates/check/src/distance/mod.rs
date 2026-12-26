@@ -9,10 +9,17 @@
 
 pub(crate) mod analytic;
 pub(crate) mod edge;
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub mod edge_extrema;
 pub mod face_bounds;
 pub mod maximum;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod planar_spans;
 pub(crate) mod plane_trim;
 pub mod prepared;
+#[cfg(test)]
+mod rim_tests;
 
 #[doc(hidden)]
 pub use analytic::{complete_sphere, complete_sphere_shell};
@@ -306,11 +313,14 @@ pub fn point_to_solid_batch(
 ///
 /// Uses default numerical options ([`DistanceOptions::default`]).
 /// General NURBS carriers use a local Newton projection; NURBS trims use local
-/// numerical boundary estimates even on analytic faces. These are not global
+/// numerical boundary estimates on curved analytic faces. These are not global
 /// extremum certificates. Planar line/circle trims use
-/// analytic membership and boundary extrema. Complete circular rims, including
-/// certified contiguous split rims, are independent of their parameter seam.
-/// Unresolved partial-arc endpoint events return a typed failure.
+/// analytic membership and boundary extrema. Natively every other planar trim
+/// (elliptic arcs, parabolas, hyperbolas and splines) is certified against its
+/// whole curve, to within the linear tolerance; the browser refuses them.
+/// Complete circular rims, including certified contiguous split rims, are
+/// independent of their parameter seam. Unresolved partial-arc endpoint events
+/// return a typed failure.
 ///
 /// # Errors
 ///
@@ -418,11 +428,13 @@ fn point_to_face_validated(
             }
         }
     };
+    // How a flat face's rim is measured.
+    let mut rim = Rim::Stored;
     let mut best = if let Some((distance, closest)) = projection {
         let mut contact = None;
         let inside = match face.surface() {
             FaceSurface::Plane { normal, .. } => {
-                plane_point_in_face(topo, face_id, closest, *normal)?
+                foot_in_plane(topo, face_id, [point, closest], *normal, true, &mut rim)?
             }
             FaceSurface::Nurbs(surface) => {
                 if let Some(plane) =
@@ -431,10 +443,11 @@ fn point_to_face_validated(
                         options.projection_tolerance,
                     )
                 {
-                    plane
+                    let on_patch = plane
                         .parameters(closest, options.projection_tolerance)
-                        .is_some()
-                        && plane_point_in_face(topo, face_id, closest, plane.normal())?
+                        .is_some();
+                    let feet = [point, closest];
+                    foot_in_plane(topo, face_id, feet, plane.normal(), on_patch, &mut rim)?
                 } else {
                     point_in_trim(topo, body, face_id, closest)?
                 }
@@ -481,15 +494,25 @@ fn point_to_face_validated(
     // curves are part of the boundary. Include them even for a valid carrier
     // projection: imported sewn curves may differ from their carrier.
     let local_estimate = matches!(face.surface(), FaceSurface::Nurbs(_));
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(rim, Rim::Proven | Rim::Sought) {
+        best = nearest_on_rim(topo, point, face_id, rim == Rim::Sought, best)?;
+        if let Some((distance, closest)) = best {
+            ensure_distance_witness(distance, point, closest)?;
+        }
+        return Ok(best);
+    }
     for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
         for oriented in topo.wire(wid)?.edges() {
-            // An analytic carrier can have a sewn NURBS trim. Its local curve
-            // estimate must compete with the carrier projection, just as it
-            // does on a freeform face; the stored endpoints remain candidates.
-            let nurbs_trim = matches!(
-                topo.edge(oriented.edge())?.curve(),
-                remus_topology::edge::EdgeCurve::NurbsCurve(_)
-            );
+            let curve = topo.edge(oriented.edge())?.curve();
+            if rim == Rim::Beyond && !edge::has_closed_minimum(curve) {
+                continue;
+            }
+            // A curved analytic carrier can have a sewn NURBS trim. Its local
+            // curve estimate must compete with the carrier projection, just as
+            // it does on a freeform face; the stored endpoints remain
+            // candidates.
+            let nurbs_trim = matches!(curve, remus_topology::edge::EdgeCurve::NurbsCurve(_));
             let candidate = if local_estimate || nurbs_trim {
                 edge::point_to_edge_estimate(topo, point, oriented.edge())?
             } else {
@@ -503,6 +526,164 @@ fn point_to_face_validated(
     if let Some((distance, closest)) = best {
         ensure_distance_witness(distance, point, closest)?;
     }
+    Ok(best)
+}
+
+/// The nearest of `best` and the rim of a flat face, each edge without a
+/// closed form by its proven minimum. With `estimate`, an edge the proof
+/// declines is measured by its local estimate.
+///
+/// A proof is costly, so the edges go nearest box first, and one whose box is
+/// farther than the best so far is left out. Of equally near edges the first
+/// one of the wires is kept, as if every edge had been measured in turn.
+#[cfg(not(target_arch = "wasm32"))]
+fn nearest_on_rim(
+    topo: &Topology,
+    point: Point3,
+    face_id: FaceId,
+    estimate: bool,
+    best: Option<(f64, Point3)>,
+) -> Result<Option<(f64, Point3)>, CheckError> {
+    let face = topo.face(face_id)?;
+    let mut nearest = best.map_or(f64::INFINITY, |(distance, _)| distance);
+    let mut best = best.map(|found| (0, found));
+    let mut keep = |order: usize, candidate: (f64, Point3)| {
+        if best.is_none_or(|(first, (distance, _))| {
+            candidate.0 < distance || candidate.0.to_bits() == distance.to_bits() && order < first
+        }) {
+            best = Some((order, candidate));
+        }
+        best.map_or(f64::INFINITY, |(_, (distance, _))| distance)
+    };
+    let mut open = Vec::new();
+    let mut order = 0;
+    for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+        for oriented in topo.wire(wid)?.edges() {
+            order += 1;
+            let id = oriented.edge();
+            if edge::has_closed_minimum(topo.edge(id)?.curve()) {
+                nearest = keep(order, edge::point_to_edge(topo, point, id)?);
+            } else {
+                open.push((edge::edge_lower_bound(topo, point, id)?, order, id));
+            }
+        }
+    }
+    open.compact_sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (bound, order, id) in open {
+        if bound > nearest {
+            break;
+        }
+        let candidate = match proven_edge(topo, point, id) {
+            Err(CheckError::DistanceFailed(_)) if estimate => {
+                edge::point_to_edge_estimate(topo, point, id)?
+            }
+            proven => proven?,
+        };
+        nearest = keep(order, candidate);
+    }
+    Ok(best.map(|(_, found)| found))
+}
+
+/// How the curves of a face's rim compete with the foot on its carrier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rim {
+    /// By closed forms, or an estimate where the edge has none.
+    Stored,
+    /// By proven minima.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    Proven,
+    /// By proven minima, or as `Stored` where an edge has none.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    Sought,
+    /// Not at all: the foot is on the flat face, and they are on its plane.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    Beyond,
+}
+
+/// Whether the foot of a point on a face's plane is on the face, and how its
+/// rim is to be measured. A foot off a spline carrier's own patch is not.
+/// `rim` stays as it is where every edge has a closed form.
+#[cfg(not(target_arch = "wasm32"))]
+fn foot_in_plane(
+    topo: &Topology,
+    face_id: FaceId,
+    [point, foot]: [Point3; 2],
+    normal: Vec3,
+    on_patch: bool,
+    rim: &mut Rim,
+) -> Result<bool, CheckError> {
+    let trim = if on_patch {
+        Some(PlanarTrim::build(topo, face_id, normal)?)
+    } else {
+        None
+    };
+    let (inside, spans) = match &trim {
+        Some(trim) => trim.contains_by(foot)?,
+        None => (false, false),
+    };
+    if closed_rim(topo, face_id)? {
+        return Ok(inside);
+    }
+    // Only a native build reads such a loop, and a conic on a stored plane has
+    // neither closed form nor estimate: these are proven or refused.
+    let stored = matches!(topo.face(face_id)?.surface(), FaceSurface::Plane { .. });
+    let conic = stored && trim.as_ref().is_some_and(PlanarTrim::has_conic);
+    if spans || conic {
+        planar_spans::placed(point)?;
+        planar_spans::placed(foot)?;
+        let flat = match &trim {
+            Some(trim) => trim.keeps_to_plane(topo, face_id)?,
+            None => false,
+        };
+        *rim = if inside && flat {
+            Rim::Beyond
+        } else {
+            Rim::Proven
+        };
+    } else if planar_spans::placed(point).is_ok() && planar_spans::placed(foot).is_ok() {
+        // A rim that leaves the plane by more than its tolerance is no reason
+        // to skip it.
+        let flat =
+            inside && trim.is_some_and(|trim| trim.keeps_to_plane(topo, face_id).unwrap_or(false));
+        *rim = if flat { Rim::Beyond } else { Rim::Sought };
+    }
+    Ok(inside)
+}
+
+/// Whether every edge of the face has a closed minimum.
+#[cfg(not(target_arch = "wasm32"))]
+fn closed_rim(topo: &Topology, face_id: FaceId) -> Result<bool, CheckError> {
+    let face = topo.face(face_id)?;
+    for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+        for oriented in topo.wire(wire)?.edges() {
+            if !edge::has_closed_minimum(topo.edge(oriented.edge())?.curve()) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn foot_in_plane(
+    topo: &Topology,
+    face_id: FaceId,
+    [_, foot]: [Point3; 2],
+    normal: Vec3,
+    on_patch: bool,
+    _: &mut Rim,
+) -> Result<bool, CheckError> {
+    Ok(on_patch && plane_point_in_face(topo, face_id, foot, normal)?)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn proven_edge(
+    topo: &Topology,
+    point: Point3,
+    edge: remus_topology::edge::EdgeId,
+) -> Result<(f64, Point3), CheckError> {
+    let best = edge::point_to_planar_edge(topo, point, edge)?;
+    planar_spans::placed(best.1)?;
     Ok(best)
 }
 
@@ -1192,7 +1373,8 @@ mod tests {
             );
         }
         // Even a gap smaller than the vertex tolerance leaves the ellipse
-        // unproved; it must not be accepted as a complete traversal.
+        // unproved; it must not be accepted as a complete traversal. Its two
+        // arcs, which meet at their vertices, are read one by one.
         topo.edge_mut(second)
             .unwrap()
             .set_trim(Some((TAU - 1e-10, PI)));
@@ -1215,10 +1397,11 @@ mod tests {
             },
         ));
         let trim = plane_trim::PlanarTrim::build(&topo, face, normal).unwrap();
-        assert!(matches!(
-            trim.contains(center),
-            Err(CheckError::DistanceFailed(_))
-        ));
+        assert!(!trim.has_complete_ellipse());
+        let radius = ellipse.evaluate(0.4) - center;
+        assert!(trim.contains(center).unwrap());
+        assert!(trim.contains(center + radius * (1.0 - 1e-6)).unwrap());
+        assert!(!trim.contains(center + radius * (1.0 + 1e-6)).unwrap());
     }
 
     #[test]

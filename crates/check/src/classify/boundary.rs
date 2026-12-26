@@ -1639,7 +1639,7 @@ fn count_sphere_cap_crossings_with_trim(
 pub mod bezier_trim;
 mod cylinder_cap_band;
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) mod ray_distances;
+pub mod ray_distances;
 mod torus_discs;
 pub(super) use cylinder_cap_band::{EllipticTrim, elliptic_trim_modes};
 pub(super) use torus_discs::check_sampling as check_torus_sampling;
@@ -3217,8 +3217,8 @@ fn exact_plane_trim_for(
     }
 }
 
-/// Exact trim membership of plane hits for lines, circular arcs and
-/// complete ellipses. Chorded polygons stop short of a conic rim by
+/// Exact trim membership of plane hits for the loops [`PlanarTrim`] reads.
+/// Chorded polygons stop short of a conic rim by
 /// their sagitta, so a ray in that band can miss the cap while
 /// crossing the exact wall.
 ///
@@ -3249,7 +3249,7 @@ fn exact_plane_trim(
     let Some(trim) = trim else {
         return Ok(None);
     };
-    if elliptic_trim == EllipticTrim::Sampled && trim.has_complete_ellipse() {
+    if elliptic_trim == EllipticTrim::Sampled && trim.has_exact_conic_or_spline() {
         return Ok(None);
     }
     if elliptic_trim == EllipticTrim::PairedCap {
