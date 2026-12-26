@@ -12,7 +12,13 @@
 //!
 //! An element that would fold gets straight edges again, one at a time and
 //! only as many as it takes. Those middle nodes leave the exact surface, and
-//! [`QuadraticReport`] says how many there are and how far they are off.
+//! stresses near them lose accuracy. [`mesh_quadratic`] first tries smaller
+//! elements there; [`QuadraticMesh::straightened`] lists the edges that
+//! remain, with their place, face and distance. They always remain where two
+//! faces touch at an angle of zero: no element between them can have both of
+//! its sides curved.
+//!
+//! [`mesh_quadratic`]: crate::mesh_quadratic
 
 use remus_math::det_hash::{DetHashSet, DetLookupHashMap};
 use remus_math::vec::{Point3, Vec3};
@@ -44,8 +50,26 @@ pub struct QuadraticMesh {
     pub triangles: Vec<[u32; 6]>,
     /// Face index per boundary triangle.
     pub tags: Vec<u32>,
+    /// Boundary edges that had to stay straight to keep an element from
+    /// folding.
+    pub straightened: Vec<Straightened>,
     /// What the checks measured.
     pub report: QuadraticReport,
+}
+
+/// A boundary edge with its middle node on the straight line instead of the
+/// exact surface.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Straightened {
+    /// The faces on both sides, as indices like [`QuadraticMesh::tags`];
+    /// twice the same inside a face.
+    pub faces: [u32; 2],
+    /// Where the middle node would be on the exact surface.
+    pub at: Point3,
+    /// Distance from there to where it is.
+    pub by: f64,
+    /// Length of the edge.
+    pub length: f64,
 }
 
 /// Measurements taken while curving the elements.
@@ -72,11 +96,19 @@ impl SolidMesh<'_> {
     /// Refuses when the curved elements do not add up to the volume inside the
     /// curved boundary, or miss the exact volume of the solid.
     pub fn to_quadratic(&self) -> Result<QuadraticMesh, MeshError> {
+        let mesh = self.curve()?;
+        mesh.check_exact(self.surface.report.exact_volume)?;
+        Ok(mesh)
+    }
+
+    /// [`Self::to_quadratic`] without the comparison to the exact volume.
+    pub(crate) fn curve(&self) -> Result<QuadraticMesh, MeshError> {
         let exact = &self.surface.middles;
         let mut positions = self.positions.clone();
         let mut middle: DetLookupHashMap<(u32, u32), u32> = DetLookupHashMap::default();
         // Per middle node: where the straight edge has it.
         let mut straight: Vec<Point3> = Vec::new();
+        let mut ends: Vec<(u32, u32)> = Vec::new();
         let first = positions.len();
         let mut tets = Vec::with_capacity(self.tets.len());
         for t in &self.tets {
@@ -88,6 +120,7 @@ impl SolidMesh<'_> {
                     let (p, q) = (positions[key.0 as usize], positions[key.1 as usize]);
                     let half = p + (q - p) * 0.5;
                     straight.push(half);
+                    ends.push(key);
                     positions.push(exact.get(&key).copied().unwrap_or(half));
                     (positions.len() - 1) as u32
                 });
@@ -116,6 +149,8 @@ impl SolidMesh<'_> {
         }
         report.curved_edges = around.len();
         let mut bound = vec![1.0_f64; tets.len()];
+        let mut straightened: Vec<Straightened> = Vec::new();
+        let mut moved: DetLookupHashMap<(u32, u32), usize> = DetLookupHashMap::default();
         while let Some(i) = queue.pop() {
             let t = tets[i as usize];
             let mut p = t.map(|v| positions[v as usize]);
@@ -139,15 +174,35 @@ impl SolidMesh<'_> {
             // Without a curved edge the element is as good as its corners.
             let Some((_, v)) = best else { continue };
             let to = straight[v as usize - first];
-            report.straightened_edges += 1;
-            report.straightened_by = report
-                .straightened_by
-                .max(distance(positions[v as usize], to));
+            let (a, b) = ends[v as usize - first];
+            straightened.push(Straightened {
+                faces: [u32::MAX; 2],
+                at: positions[v as usize],
+                by: distance(positions[v as usize], to),
+                length: distance(positions[a as usize], positions[b as usize]),
+            });
+            moved.insert((a, b), straightened.len() - 1);
             positions[v as usize] = to;
             if let Some(near) = around.get(&v) {
                 queue.extend(near);
             }
         }
+        // The first triangle on an edge gives the first face, the other one
+        // the second.
+        for (t, &tag) in self.surface.triangles.iter().zip(&self.surface.tags) {
+            if moved.is_empty() {
+                break;
+            }
+            for k in 0..3 {
+                let (a, b) = (t[k], t[(k + 1) % 3]);
+                if let Some(&i) = moved.get(&(a.min(b), a.max(b))) {
+                    let faces = &mut straightened[i].faces;
+                    faces[usize::from(faces[0] != u32::MAX)] = tag;
+                }
+            }
+        }
+        report.straightened_edges = straightened.len();
+        report.straightened_by = straightened.iter().map(|s| s.by).fold(0.0, f64::max);
         report.min_jacobian = bound.iter().copied().fold(1.0, f64::min);
         report.volume = tets
             .iter()
@@ -173,21 +228,28 @@ impl SolidMesh<'_> {
             tets,
             triangles,
             tags: self.surface.tags.clone(),
+            straightened,
             report,
         };
         mesh.check().map_err(MeshError::BadVolume)?;
-        let (filled, exact) = (mesh.report.volume, self.surface.report.exact_volume);
+        Ok(mesh)
+    }
+}
+
+impl QuadraticMesh {
+    /// Refuse a mesh that misses the exact volume of the solid, because too
+    /// many edges had to stay straight.
+    pub(crate) fn check_exact(&self, exact: f64) -> Result<(), MeshError> {
+        let filled = self.report.volume;
         if (filled - exact).abs() > VOLUME_TOL * exact.abs() {
             return Err(MeshError::BadVolume(VolumeDefect::Inexact {
                 filled,
                 exact,
             }));
         }
-        Ok(mesh)
+        Ok(())
     }
-}
 
-impl QuadraticMesh {
     /// Check the mesh without trusting how it was made: no element folds, no
     /// middle node is missing or shared by two edges, and the elements add up
     /// to the volume inside the curved boundary triangles.

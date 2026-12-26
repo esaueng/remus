@@ -4,11 +4,10 @@ use remus_math::det_hash::DetHashSet;
 use remus_math::predicates::orient3d;
 use remus_math::vec::{Point3, Vec3};
 use remus_tetra::{TetraOptions, TetraReport, TriangleSurface, tetrahedralize};
-use remus_topology::Topology;
-use remus_topology::solid::SolidId;
 
+use crate::attempt::Coarsening;
 use crate::carrier::distance;
-use crate::surface::{SurfaceMesh, mesh_surface, root};
+use crate::surface::{SurfaceMesh, root};
 use crate::{MeshError, MeshOptions, VolumeDefect};
 
 /// A checked mesh of four-node tetrahedra.
@@ -22,25 +21,15 @@ pub struct SolidMesh<'a> {
     pub tets: Vec<[u32; 4]>,
     /// What filling the solid took.
     pub fill: TetraReport,
-}
-
-/// Mesh `solid` with tetrahedra.
-///
-/// # Errors
-/// Refuses instead of returning a mesh that fails a check: see [`MeshError`].
-pub fn mesh_solid<'a>(
-    topo: &'a Topology,
-    solid: SolidId,
-    options: &MeshOptions,
-) -> Result<SolidMesh<'a>, MeshError> {
-    let surface = mesh_surface(topo, solid, options)?;
-    fill_surface(surface, options)
+    /// Set when the sizes were enlarged to stay within the node limit.
+    pub coarsened: Option<Coarsening>,
 }
 
 /// Fill a surface mesh with tetrahedra.
 ///
 /// # Errors
-/// Refuses when the inside cannot be filled or the result fails a check.
+/// Refuses when the inside cannot be filled, the result fails a check, or it
+/// certainly has more nodes than the options allow.
 pub fn fill_surface<'a>(
     surface: SurfaceMesh<'a>,
     options: &MeshOptions,
@@ -50,19 +39,22 @@ pub fn fill_surface<'a>(
         triangles: surface.triangles.clone(),
         tags: surface.tags.clone(),
     };
-    let filled = tetrahedralize(
-        &input,
-        &TetraOptions {
-            target_size: Some(options.max_size),
-            grading: options.growth.min(1.0),
-            ..TetraOptions::default()
-        },
-    )?;
+    let mut wanted = TetraOptions {
+        target_size: Some(options.max_size),
+        grading: options.growth.min(1.0),
+        ..TetraOptions::default()
+    };
+    if let Some(nodes) = options.max_nodes {
+        // Ten-node elements always have more nodes than elements.
+        wanted.max_tets = wanted.max_tets.min(nodes);
+    }
+    let filled = tetrahedralize(&input, &wanted)?;
     let mesh = SolidMesh {
         surface,
         positions: filled.positions,
         tets: filled.tets,
         fill: filled.report,
+        coarsened: None,
     };
     mesh.check().map_err(MeshError::BadVolume)?;
     Ok(mesh)
@@ -99,6 +91,18 @@ impl SolidMesh<'_> {
     #[must_use]
     pub fn corners(&self, t: usize) -> [Point3; 4] {
         self.tets[t].map(|v| self.positions[v as usize])
+    }
+
+    /// Number of nodes of the ten-node mesh with these elements.
+    ///
+    /// One node per corner and edge. The edges follow from the Euler
+    /// characteristic, which is half that of the boundary for any solid.
+    #[must_use]
+    pub fn ten_node_count(&self) -> usize {
+        let (nodes, outer) = (self.positions.len(), self.surface.positions.len());
+        let four_edges =
+            4 * (nodes + self.tets.len()) + 3 * self.surface.triangles.len() - 2 * outer;
+        nodes + four_edges / 4
     }
 
     /// Check the mesh without trusting how it was made.
@@ -178,10 +182,8 @@ impl SolidMesh<'_> {
                 enclosed,
             });
         }
-        // A void joins two shells of the surface into one piece of material,
-        // so there may be fewer pieces than shells but never more.
         let pieces = (0..nodes).filter(|&v| parent[v] as usize == v).count();
-        if pieces > self.surface.report.shells {
+        if pieces != self.surface.report.lumps {
             return Err(VolumeDefect::Pieces { count: pieces });
         }
         Ok(())

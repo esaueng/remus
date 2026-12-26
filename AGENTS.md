@@ -1273,6 +1273,7 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | Element size: demands of curvature, thin walls, strips and short edges, and the field with limited growth | `demand.rs`, `size.rs` |
 | Split, merge, swap, smooth and slide on exact geometry; the remeshing loop | `work.rs`, `remesh.rs` |
 | Surface checks: closed, manifold, crossings by exact predicates, orientation, distance from the surface, volume with curved triangles | `surface.rs`, `crossing.rs`, `tree.rs` |
+| Entry points `mesh_solid` and `mesh_quadratic`: the node limit, refinement around elements that would fold | `attempt.rs` |
 | Filling through `remus-tetra`, independent checks of the tetrahedra, SICN | `volume.rs` |
 | Ten-node tetrahedra: middle nodes on the exact surface, Jacobian bound, straightening | `quadratic.rs` |
 | Meshes of built solids checked with separate code, damage the checks must catch, determinism (tests) | `tests/solids.rs` |

@@ -25,6 +25,13 @@
 //!    result is checked again here.
 //! 6. `quadratic`: middle nodes on the exact surface, with a proof for every
 //!    element that it does not fold.
+//! 7. `attempt`: the stages again with larger elements where the mesh has more
+//!    nodes than the caller allows, or with smaller ones around elements that
+//!    would fold. The result says what was changed.
+//!
+//! A solid of several separate lumps is refused unless
+//! [`MeshOptions::separate_lumps`] is set: a support on one of them does not
+//! hold the others.
 //!
 //! Working on the triangulation instead of in the parameter plane of each face
 //! means that seams, poles, periodic faces and trimming curves need no special
@@ -48,6 +55,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+pub mod attempt;
 pub mod carrier;
 pub mod crossing;
 pub mod demand;
@@ -62,8 +70,9 @@ pub mod tree;
 pub mod volume;
 pub mod work;
 
+pub use attempt::{Coarsening, mesh_quadratic, mesh_solid};
 pub use error::*;
 pub use options::MeshOptions;
-pub use quadratic::{QuadraticMesh, QuadraticReport};
+pub use quadratic::{QuadraticMesh, QuadraticReport, Straightened};
 pub use surface::{SurfaceMesh, SurfaceReport, mesh_surface};
-pub use volume::{SolidMesh, mesh_solid, sicn};
+pub use volume::{SolidMesh, sicn};

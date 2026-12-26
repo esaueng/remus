@@ -16,8 +16,8 @@ use remus_math::mat::Mat4;
 use remus_math::vec::Point3;
 use remus_mesh::quadratic::TET_EDGES;
 use remus_mesh::{
-    MeshError, MeshOptions, SolidMesh, SurfaceDefect, SurfaceMesh, VolumeDefect, mesh_solid,
-    mesh_surface, sicn,
+    MeshError, MeshOptions, SolidMesh, SurfaceDefect, SurfaceMesh, VolumeDefect, mesh_quadratic,
+    mesh_solid, mesh_surface, sicn,
 };
 use remus_operations::blend_ops::fillet_v2;
 use remus_operations::boolean::{BooleanOp, boolean};
@@ -350,6 +350,7 @@ fn solids_are_filled_up_to_the_same_boundary() {
             .flat_map(|t| TET_EDGES.map(|[a, b]| (t[a].min(t[b]), t[a].max(t[b]))))
             .collect();
         assert_eq!(ten.positions.len(), m.positions.len() + edges.len());
+        assert_eq!(ten.positions.len(), m.ten_node_count(), "{}", c.name);
         // Curving the elements buys back the volume the flat ones miss.
         let error = |v: f64| (v / c.volume - 1.0).abs();
         assert!(error(ten.report.volume) < 2e-3, "{}", c.name);
@@ -545,4 +546,125 @@ fn the_solid_checks_catch_damage() {
     bad.positions.push(bad.positions[m as usize]);
     bad.tets[0][4] = twin;
     assert!(matches!(bad.check(), Err(VolumeDefect::StrayNodes { .. })));
+}
+
+/// `a` with a box of sides `size` at `at` cut away.
+fn cut_box(topo: &mut Topology, a: SolidId, size: [f64; 3], at: [f64; 3]) -> SolidId {
+    let tool = make_box(topo, size[0], size[1], size[2]).unwrap();
+    transform_solid(topo, tool, &Mat4::translation(at[0], at[1], at[2])).unwrap();
+    boolean(topo, BooleanOp::Cut, a, tool).unwrap()
+}
+
+/// What the strip rule is for: the ledge is 0.8 wide on a block 20 thick, so
+/// no wall and no curvature asks for small elements there.
+#[test]
+fn ledges_get_no_long_thin_triangles() {
+    let mut topo = Topology::new();
+    let block = make_box(&mut topo, 40.0, 40.0, 20.0).unwrap();
+    let solid = cut_box(&mut topo, block, [50.0, 50.0, 30.0], [20.0, -5.0, 19.2]);
+    let worst = |factor: f64| {
+        let mut options = MeshOptions::new(10.0);
+        options.strip_factor = factor;
+        let m = mesh_solid(&topo, solid, &options).unwrap();
+        let tet = (0..m.tets.len()).map(|t| sicn(m.corners(t)));
+        (m.surface.report.min_shape, tet.fold(1.0, f64::min))
+    };
+    let (with, without) = (worst(MeshOptions::new(10.0).strip_factor), worst(0.0));
+    assert!(with.0 > 0.45 && with.1 > 0.3, "{with:?}");
+    assert!(without.0 < 0.2 && without.1 < 0.25, "{without:?}");
+}
+
+#[test]
+fn separate_lumps_are_refused_unless_they_are_wanted() {
+    let mut topo = Topology::new();
+    let bar = make_box(&mut topo, 30.0, 6.0, 6.0).unwrap();
+    let halves = cut_box(&mut topo, bar, [4.0, 10.0, 10.0], [12.0, -2.0, -2.0]);
+    let mut options = MeshOptions::new(3.0);
+    let refusal = mesh_solid(&topo, halves, &options).unwrap_err();
+    assert!(matches!(refusal, MeshError::SeparateLumps { count: 2 }));
+    assert!(refusal.to_string().contains("2 separate lumps"));
+    options.separate_lumps = true;
+    let m = mesh_solid(&topo, halves, &options).unwrap();
+    assert_eq!((m.surface.report.lumps, m.surface.report.shells), (2, 2));
+    assert_eq!(
+        m.to_quadratic().unwrap().positions.len(),
+        m.ten_node_count()
+    );
+    // A void is a second closed surface, but no second lump.
+    let c = case_named("block with a void");
+    let m = mesh_solid(&c.topo, c.solid, &MeshOptions::new(c.size)).unwrap();
+    assert_eq!((m.surface.report.lumps, m.surface.report.shells), (1, 2));
+}
+
+#[test]
+fn a_node_limit_coarsens_the_mesh_and_says_so() {
+    let c = case_named("bored plate");
+    let mut options = MeshOptions::new(2.0);
+    let free = mesh_solid(&c.topo, c.solid, &options).unwrap();
+    assert_eq!(free.coarsened, None);
+    let needed = free.ten_node_count();
+
+    options.max_nodes = Some(needed);
+    let same = mesh_solid(&c.topo, c.solid, &options).unwrap();
+    assert_eq!(same.coarsened, None);
+    assert_eq!(same.tets, free.tets);
+
+    // One node too few, a third, and so few that the first mesh is given up.
+    for limit in [needed - 1, needed / 3, needed / 12] {
+        options.max_nodes = Some(limit);
+        let (mesh, ten) = mesh_quadratic(&c.topo, c.solid, &options).unwrap();
+        check_tets(&c, &mesh);
+        let count = ten.positions.len();
+        assert!(count <= limit && count * 2 > limit, "{count} of {limit}");
+        let how = mesh.coarsened.unwrap();
+        assert!(how.factor > 1.0);
+        assert_eq!((how.max_nodes, how.requested_size), (limit, 2.0));
+        assert!((how.used_size - 2.0 * how.factor).abs() < 1e-12);
+        if let Some(n) = how.needed_nodes {
+            assert_eq!(n, needed);
+        }
+        assert_eq!(how.needed_nodes.is_some(), limit * 2 > needed, "{limit}");
+    }
+
+    options.max_nodes = Some(40);
+    let refusal = mesh_solid(&c.topo, c.solid, &options).unwrap_err();
+    assert!(
+        matches!(refusal, MeshError::TooManyNodes { limit: 40 }),
+        "{refusal}"
+    );
+}
+
+#[test]
+fn elements_that_would_fold_are_refined_and_the_rest_is_listed() {
+    // A bore 0.3 from the side of a block, far coarser than its wall.
+    let mut topo = Topology::new();
+    let block = make_box(&mut topo, 40.0, 30.0, 20.0).unwrap();
+    let bore = make_cylinder(&mut topo, 5.0, 60.0).unwrap();
+    transform_solid(&mut topo, bore, &Mat4::translation(20.0, 5.3, -5.0)).unwrap();
+    let solid = boolean(&mut topo, BooleanOp::Cut, block, bore).unwrap();
+    let mut options = MeshOptions::new(12.0);
+    options.min_size = 10.8;
+    options.elements_per_circle = 3.0;
+    options.thickness_factor = 0.0;
+    options.strip_factor = 0.0;
+    let coarse = mesh_solid(&topo, solid, &options).unwrap();
+    let plain = coarse.to_quadratic().unwrap();
+    let (_, finer) = mesh_quadratic(&topo, solid, &options).unwrap();
+    assert!(plain.straightened.len() > 8, "{:?}", plain.straightened);
+    assert!(finer.straightened.len() * 3 < plain.straightened.len());
+    assert!(finer.report.straightened_by < plain.report.straightened_by);
+    let off = |p: Point3| ((p.x() - 20.0).hypot(p.y() - 5.3) - 5.0).abs();
+    for s in &plain.straightened {
+        // On the bore, by its name and its place, and off it by what it says.
+        assert!(off(s.at) < 1e-9);
+        for &face in &s.faces {
+            assert!((face as usize) < coarse.surface.faces.len());
+        }
+        let on_bore = |f: u32| !coarse.surface.carriers[f as usize].is_planar();
+        assert!(s.faces.iter().any(|&f| on_bore(f)), "{s:?}");
+        let near = |p: &Point3| ((*p - s.at).length() - s.by).abs() < 1e-9;
+        assert!(plain.positions.iter().any(near), "{s:?}");
+        // The sagitta of an arc of radius 5 over a chord that is no longer.
+        assert!(s.by <= 5.0 - (25.0 - 0.25 * s.length * s.length).sqrt() + 1e-9);
+    }
 }

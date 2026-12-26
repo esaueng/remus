@@ -42,6 +42,17 @@ pub enum MeshError {
         at: Point3,
     },
 
+    /// The solid is several separate lumps of material. A load on one of them
+    /// does not reach the others, so an analysis must hold each by itself.
+    #[error(
+        "the solid is {count} separate lumps of material that do not touch; \
+         mesh them as solids of their own, or allow separate lumps"
+    )]
+    SeparateLumps {
+        /// How many lumps.
+        count: usize,
+    },
+
     /// A mesh edge between two faces could not be matched to an exact edge.
     #[error(
         "no exact edge found between faces {} and {}: nearest is {distance:e} away",
@@ -66,6 +77,14 @@ pub enum MeshError {
     #[error("the requested sizes need more than {limit} triangles")]
     TooManyTriangles {
         /// The limit that was hit.
+        limit: usize,
+    },
+
+    /// The mesh stays above the caller's node limit however large the elements
+    /// are made, because small features of the solid need small elements.
+    #[error("the solid needs more than {limit} nodes at any usable element size")]
+    TooManyNodes {
+        /// The limit.
         limit: usize,
     },
 
@@ -123,7 +142,7 @@ pub enum VolumeDefect {
         /// Exact volume.
         exact: f64,
     },
-    /// The mesh falls apart into more pieces than the surface has.
+    /// The mesh is not in as many pieces as the solid has lumps.
     #[error("the mesh is in {count} pieces")]
     Pieces {
         /// How many.

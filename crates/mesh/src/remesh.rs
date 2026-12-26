@@ -23,13 +23,18 @@ const ROUNDS: usize = 4;
 /// Quality a merge may leave behind when it was better before.
 const MERGE_FLOOR: f64 = 0.4;
 
-/// Turn a starting triangulation into a sized surface mesh.
+/// Turn a starting triangulation into a sized surface mesh. `extra` demands
+/// hold besides those the solid makes.
 ///
 /// # Errors
 /// Refuses when a node cannot be placed on its surface or the sizes ask for
 /// too many triangles.
-pub fn remesh<'a>(seed: Seed<'a>, options: &MeshOptions) -> Result<Work<'a>, MeshError> {
-    let mut fixed_demands = Vec::new();
+pub fn remesh<'a>(
+    seed: Seed<'a>,
+    options: &MeshOptions,
+    extra: &[SizeDemand],
+) -> Result<Work<'a>, MeshError> {
+    let mut fixed_demands = extra.to_vec();
     for chain in &seed.chains {
         fixed_demands.extend(edge_demands(&chain.carrier, options));
     }

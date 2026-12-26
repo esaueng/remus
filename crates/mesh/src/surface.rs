@@ -13,7 +13,7 @@ use crate::carrier::{EdgeCarrier, FaceCarrier, distance};
 use crate::crossing::crossing_pairs;
 use crate::remesh::remesh;
 use crate::seed::{seed_solid, split_node};
-use crate::size::SizeField;
+use crate::size::{SizeDemand, SizeField};
 use crate::work::{Kind, Sides, Work, settle_point, shape};
 use crate::{MeshError, MeshOptions, SurfaceDefect};
 
@@ -80,8 +80,11 @@ pub struct SurfaceReport {
     pub off_surface: f64,
     /// Worst triangle shape, 1 for equilateral.
     pub min_shape: f64,
-    /// Number of separate closed surfaces: one plus the number of voids.
+    /// Number of separate closed surfaces: one per lump and one per void.
     pub shells: usize,
+    /// Separate pieces of material. More than one only when the options allow
+    /// it.
+    pub lumps: usize,
 }
 
 /// Mesh the boundary of `solid`.
@@ -93,9 +96,23 @@ pub fn mesh_surface<'a>(
     solid: SolidId,
     options: &MeshOptions,
 ) -> Result<SurfaceMesh<'a>, MeshError> {
+    mesh_surface_with(topo, solid, options, &[])
+}
+
+/// [`mesh_surface`] with further size demands.
+pub(crate) fn mesh_surface_with<'a>(
+    topo: &'a Topology,
+    solid: SolidId,
+    options: &MeshOptions,
+    extra: &[SizeDemand],
+) -> Result<SurfaceMesh<'a>, MeshError> {
     options.validate()?;
     let seed = seed_solid(topo, solid, options.max_size)?;
-    let mut work = remesh(seed, options)?;
+    let lumps = count_lumps(&shell_volumes(&seed.positions, &seed.triangles));
+    if lumps > 1 && !options.separate_lumps {
+        return Err(MeshError::SeparateLumps { count: lumps });
+    }
+    let mut work = remesh(seed, options, extra)?;
     for v in 0..work.pos.len() {
         if matches!(work.kind[v], Kind::Fixed | Kind::Curve { .. }) {
             work.settle(v as u32);
@@ -306,7 +323,9 @@ impl SurfaceMesh<'_> {
             });
         }
 
-        self.report.shells = self.count_shells();
+        let shells = shell_volumes(&self.positions, &self.triangles);
+        self.report.shells = shells.len();
+        self.report.lumps = count_lumps(&shells);
         let origin = self.positions[0];
         self.report.flat_volume = self
             .triangles
@@ -338,19 +357,33 @@ impl SurfaceMesh<'_> {
         }
         Ok(())
     }
+}
 
-    fn count_shells(&self) -> usize {
-        let mut parent: Vec<u32> = (0..self.positions.len() as u32).collect();
-        for t in &self.triangles {
-            for k in 1..3 {
-                let (a, b) = (root(&mut parent, t[0]), root(&mut parent, t[k]));
-                parent[a.max(b) as usize] = a.min(b);
-            }
+fn count_lumps(shells: &[f64]) -> usize {
+    shells.iter().filter(|v| **v > 0.0).count()
+}
+
+/// Signed volume of every separate closed surface, in the order of their
+/// first nodes: positive around a lump of material, negative around a void.
+fn shell_volumes(positions: &[Point3], triangles: &[[u32; 3]]) -> Vec<f64> {
+    let mut parent: Vec<u32> = (0..positions.len() as u32).collect();
+    for t in triangles {
+        for k in 1..3 {
+            let (a, b) = (root(&mut parent, t[0]), root(&mut parent, t[k]));
+            parent[a.max(b) as usize] = a.min(b);
         }
-        (0..parent.len())
-            .filter(|&v| parent[v] as usize == v)
-            .count()
     }
+    let mut volume = vec![0.0; positions.len()];
+    for t in triangles {
+        // From a point of the shell itself, to lose as few digits as possible.
+        let shell = root(&mut parent, t[0]) as usize;
+        let [a, b, c] = t.map(|v| positions[v as usize] - positions[shell]);
+        volume[shell] += a.dot(b.cross(c)) / 6.0;
+    }
+    (0..positions.len())
+        .filter(|&v| parent[v] as usize == v)
+        .map(|v| volume[v])
+        .collect()
 }
 
 /// Representative of `v` in a union-find forest.

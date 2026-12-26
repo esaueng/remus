@@ -12,7 +12,7 @@ use crate::work::{Kind, Work};
 
 /// Sharpest turn a mesh may make across one element, in radians, whatever
 /// the smallest size is. Beyond it a triangle no longer follows the surface.
-pub const MAX_TURN: f64 = 1.3;
+pub const MAX_TURN: f64 = 0.8;
 
 /// The smallest size anything may ask for, as a part of `min_size`. Short
 /// edges, tight bends and cone tips may go below `min_size`, but not without
@@ -237,6 +237,12 @@ fn ray_hit(from: Point3, dir: Vec3, a: Point3, b: Point3, c: Point3) -> Option<f
 
 /// Demands from narrow strips: mesh edges that cross a face from one of its
 /// edges to another one that does not meet the first.
+///
+/// Without them a strip between two long edges keeps triangles as long as the
+/// size allows and as thin as the strip, on ledges, rims and the walls of
+/// slots, where walls and curvature ask for nothing. They leave alone a crack
+/// so narrow that elements of a tenth of `min_size` would still be stretched
+/// further than `strip_factor`: no size the caller could want helps there.
 pub fn strip_demands(work: &Work<'_>, options: &MeshOptions, out: &mut Vec<SizeDemand>) {
     if options.strip_factor <= 0.0 {
         return;
@@ -247,8 +253,9 @@ pub fn strip_demands(work: &Work<'_>, options: &MeshOptions, out: &mut Vec<SizeD
         }
         let (p, q) = (work.pos[a as usize], work.pos[b as usize]);
         let width = distance(p, q);
-        let size = (width * options.strip_factor).max(options.min_size);
-        if size < options.max_size {
+        let wanted = width * options.strip_factor;
+        let size = wanted.max(options.min_size);
+        if wanted >= FINEST * options.min_size && size < options.max_size {
             out.push(SizeDemand {
                 at: p + (q - p) * 0.5,
                 size,
@@ -275,7 +282,8 @@ mod tests {
     fn a_circle_asks_for_its_elements() {
         let mut topo = Topology::new();
         let solid = make_cylinder(&mut topo, 3.0, 40.0).unwrap();
-        let options = MeshOptions::new(8.0);
+        let mut options = MeshOptions::new(8.0);
+        options.min_size = 0.5;
         let seed = seed_solid(&topo, solid, 8.0).unwrap();
         let wanted = 2.0 * PI * 3.0 / 12.0;
         for run in &seed.chains {
@@ -297,7 +305,7 @@ mod tests {
     #[test]
     fn walls_ask_for_a_multiple_of_their_thickness() {
         let mut topo = Topology::new();
-        for (height, found) in [(2.0, true), (5.0, true), (9.0, false)] {
+        for (height, found) in [(1.0, true), (3.0, true), (3.5, false)] {
             let solid = make_box(&mut topo, 60.0, 50.0, height).unwrap();
             let seed = seed_solid(&topo, solid, 10.0).unwrap();
             let field = SizeField::new(10.0, 0.3, Vec::new());
@@ -305,14 +313,14 @@ mod tests {
             let mut out = Vec::new();
             wall_demands(&work, &MeshOptions::new(10.0), &mut out);
             assert_eq!(!out.is_empty(), found, "{height}");
-            assert!(out.iter().all(|d| (d.size - 1.5 * height).abs() < 1e-9));
+            assert!(out.iter().all(|d| (d.size - 3.0 * height).abs() < 1e-9));
         }
     }
 
-    #[test]
-    fn strips_ask_for_a_multiple_of_their_width() {
+    /// The smallest demand of a box `width` thick, meshed coarsely.
+    fn least_strip_demand(width: f64) -> f64 {
         let mut topo = Topology::new();
-        let solid = make_box(&mut topo, 60.0, 3.0, 50.0).unwrap();
+        let solid = make_box(&mut topo, 60.0, width, 50.0).unwrap();
         let seed = seed_solid(&topo, solid, 10.0).unwrap();
         let mut work = Work::new(seed, SizeField::new(10.0, 0.3, Vec::new())).unwrap();
         // Nodes along the strips, so that edges run straight across.
@@ -328,8 +336,17 @@ mod tests {
         }
         let mut out = Vec::new();
         strip_demands(&work, &MeshOptions::new(10.0), &mut out);
-        let least = out.iter().map(|d| d.size).fold(f64::INFINITY, f64::min);
+        out.iter().map(|d| d.size).fold(f64::INFINITY, f64::min)
+    }
+
+    #[test]
+    fn strips_ask_for_a_multiple_of_their_width_and_cracks_for_nothing() {
+        let least = least_strip_demand(1.5);
         assert!((4.5..7.0).contains(&least), "{least}");
+        // `min_size` is 2, so a tenth of it is three times 0.067.
+        let floor = least_strip_demand(0.1);
+        assert!((floor - 2.0).abs() < 1e-12, "{floor}");
+        assert!(least_strip_demand(0.001).is_infinite());
     }
 
     #[test]
