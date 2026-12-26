@@ -47,6 +47,7 @@ mod outer_bound;
 mod planar_conic;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod sew;
+mod solid_audit;
 #[path = "reader/structure.rs"]
 pub mod structure;
 
@@ -837,6 +838,36 @@ pub enum StepImportDiagnostic {
         /// STEP `PCURVE` entity number.
         pcurve_entity: u64,
     },
+    /// The shell of a solid is not closed: some of its edges bound a single
+    /// face, and no other edge lies on them. A face is missing, or two that
+    /// should meet do not. The solid was imported as written, but it encloses
+    /// nothing, so its volume and mass properties mean nothing.
+    ShellNotClosed {
+        /// STEP `MANIFOLD_SOLID_BREP` or `BREP_WITH_VOIDS` entity number.
+        solid_entity: u64,
+        /// The lowest-numbered `EDGE_CURVE` left open (`0` when the open
+        /// edges were all synthesized by the reader).
+        edge_curve_entity: u64,
+        /// Edges left open.
+        open_edge_count: usize,
+    },
+    /// Faces of a solid have their normal pointing into its material: an
+    /// `ADVANCED_FACE.same_sense` contradicts the shape, a whole shell is
+    /// written inside out, or a void is wound outward. The solid was imported
+    /// as written, so its volume counts those faces with the wrong sign.
+    FaceNormalsInward {
+        /// STEP `MANIFOLD_SOLID_BREP` or `BREP_WITH_VOIDS` entity number.
+        solid_entity: u64,
+        /// The lowest-numbered `ADVANCED_FACE` that points inward.
+        face_entity: u64,
+        /// An `EDGE_CURVE` bounding that face (`0` when the reader
+        /// synthesized its whole boundary).
+        edge_curve_entity: u64,
+        /// Faces that point inward.
+        inward_face_count: usize,
+        /// Faces the solid has.
+        face_count: usize,
+    },
     /// The file carries no exact body root the import reads
     /// (`MANIFOLD_SOLID_BREP`, `BREP_WITH_VOIDS`, or for a body-aware import
     /// `SHELL_BASED_SURFACE_MODEL`), only tessellated bodies
@@ -909,6 +940,12 @@ impl StepImportDiagnostic {
                 edge_curve_entity, ..
             }
             | Self::LegacyConePcurve {
+                edge_curve_entity, ..
+            }
+            | Self::ShellNotClosed {
+                edge_curve_entity, ..
+            }
+            | Self::FaceNormalsInward {
                 edge_curve_entity, ..
             } => *edge_curve_entity,
         }
@@ -1089,6 +1126,48 @@ impl remus_math::diagnostic::ToDiagnostic for StepImportDiagnostic {
             )
             .with_detail("solidIndex", *solid_index)
             .with_detail("reason", reason.as_str()),
+            Self::ShellNotClosed {
+                solid_entity,
+                edge_curve_entity,
+                open_edge_count,
+            } => {
+                let entity = |id: &u64| usize::try_from(*id).unwrap_or(usize::MAX);
+                Diagnostic::new(
+                    FailureCategory::InvalidTopology,
+                    "step_shell_not_closed",
+                    format!(
+                        "solid #{solid_entity} is not closed: {open_edge_count} edges (the first \
+                         EDGE_CURVE #{edge_curve_entity}) bound one face only; it was imported as \
+                         written and its volume means nothing"
+                    ),
+                )
+                .with_detail("solidEntity", entity(solid_entity))
+                .with_detail("edgeCurveEntity", entity(edge_curve_entity))
+                .with_detail("openEdgeCount", *open_edge_count)
+            }
+            Self::FaceNormalsInward {
+                solid_entity,
+                face_entity,
+                edge_curve_entity,
+                inward_face_count,
+                face_count,
+            } => {
+                let entity = |id: &u64| usize::try_from(*id).unwrap_or(usize::MAX);
+                Diagnostic::new(
+                    FailureCategory::InvalidTopology,
+                    "step_face_normals_inward",
+                    format!(
+                        "solid #{solid_entity}: {inward_face_count} of {face_count} faces (the \
+                         first ADVANCED_FACE #{face_entity}) point into the material; they were \
+                         imported as written and count against the volume"
+                    ),
+                )
+                .with_detail("solidEntity", entity(solid_entity))
+                .with_detail("faceEntity", entity(face_entity))
+                .with_detail("edgeCurveEntity", entity(edge_curve_entity))
+                .with_detail("inwardFaceCount", *inward_face_count)
+                .with_detail("faceCount", *face_count)
+            }
             Self::TessellatedBodiesOnly {
                 tessellated_entity,
                 tessellated_body_count,
@@ -4106,6 +4185,8 @@ struct StepBuilder<'a> {
     /// Each change to `face_origins`, so a rolled-back attempt at a solid
     /// can be undone exactly.
     face_origin_log: Vec<FaceOriginChange>,
+    /// Each `ADVANCED_FACE` of the solid being built and the face it became.
+    built_faces: Vec<(u64, remus_topology::face::FaceId)>,
     /// Vertices the corner placement moved so far.
     vertices_placed: usize,
     /// Every cone face closed at its apex so far; a solid that gains one is
@@ -4232,6 +4313,7 @@ impl<'a> StepBuilder<'a> {
             diagnostics: Vec::new(),
             face_origins: None,
             face_origin_log: Vec::new(),
+            built_faces: Vec::new(),
             vertices_placed: 0,
             apex_closures: Vec::new(),
             placing_vertices_on_carriers: false,
@@ -4358,6 +4440,7 @@ impl<'a> StepBuilder<'a> {
             self.repaired_circles.clear();
             self.bound_budget.begin_root();
             let solid_id = self.build_solid_placing_vertices(brep_id)?;
+            self.audit_solid(brep_id, solid_id)?;
             solid_ids.push((brep_id, solid_id));
         }
         Ok(solid_ids)
@@ -4488,6 +4571,7 @@ impl<'a> StepBuilder<'a> {
         // allocate geometry. A whole-sphere constructor reserves its complete
         // boundary at once and must refuse an undersized budget atomically.
         self.reserve_entities(1)?;
+        self.built_faces.clear();
         let apex_closures = self.apex_closures.len();
         let shell_id = self.build_shell(shell_ref, false)?;
 
@@ -4632,6 +4716,8 @@ impl<'a> StepBuilder<'a> {
         if let Some(hemispheres) = whole_sphere {
             for &face_id in &hemispheres {
                 edge_uses.add_face(self.topo, shell_ref, face_id)?;
+                self.built_faces
+                    .extend(face_refs.first().map(|&face_ref| (face_ref, face_id)));
             }
             if let (Some(origins), [face_ref]) = (self.face_origins.as_mut(), face_refs.as_slice())
             {
@@ -4651,6 +4737,7 @@ impl<'a> StepBuilder<'a> {
                     self.face_origin_log
                         .push(FaceOriginChange::Pushed(face_ref));
                 }
+                self.built_faces.push((face_ref, face_id));
                 face_ids.push(face_id);
             }
         }

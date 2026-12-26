@@ -1062,6 +1062,7 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | Spatial index of the shared vertex pool for the boundary plan's circle contact refinement (PERF-D07) | `tessellate/pool_index.rs` |
 | Differential oracle for the circle contact candidates: the 27-key neighbour expansion kept verbatim against the merged z-run lookup (tests) | `tessellate/pool_index/oracle_tests.rs` |
 | Cost-model full-scan fallback of the circle contact index: decision boundary and fallback-on/off mesh identity (tests) | `tessellate/tests/pool_fallback.rs` |
+| Face normals against their loops and against the material: which faces of a closed solid point inward, from one trim test per face and a few rays per body | `face_sense.rs`, `operations/tests/face_sense.rs` |
 | Point classification (in/on/out solid). The public robust classifier uses ray casting within twice the deflection of the mesh but within reach of the ray-origin cutoff it uses the sides of nearby trimmed analytic faces when they agree and retains winding for uncertain projections. Internal batch queries retain their winding thresholds. | `classify.rs` |
 | Operation-local reuse of identical robust-classification meshes | `classify/mesh_memo.rs` |
 | Bounded solid-angle intervals and triangle proximity queries on the winding tree, checked against full mesh scans | `classify/winding_tree.rs` |
@@ -1250,6 +1251,7 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | Saved-shape analytic line/circle and plane/cylinder carriers, rigid location words, bounded placed occurrences, circular caps and cylindrical seam bands | `brep/reader/carriers.rs`, `brep/reader/locations.rs`, `brep/reader/placed.rs`, `brep/reader/curved.rs` |
 | STEP read/write | `step/reader.rs`, `step/writer.rs` |
 | Remove redundant straight STEP edges in planar loops and report each repair | `step/reader/null_step.rs`, `crates/io/tests/step_null_straight_edge.rs` |
+| Report a STEP solid whose shell is open (`step_shell_not_closed`) or whose face normals point into its material (`step_face_normals_inward`); nothing is repaired | `step/reader/solid_audit.rs`, `io/tests/step_solid_audit.rs` |
 | Explicit native AP242 source-facet solids, representation ownership, triangle expansion and shell qualification | `step/reader/facets.rs`, `step/reader/facets/` (representation, decode, qualify), `io/tests/step_source_facets.rs` |
 | Sew loose planar STEP faces into a validated closed solid with a caller-supplied tolerance (native) | `step/reader/sew.rs`, `step/reader/sew/weld.rs`, `io/tests/sew_step.rs` |
 | Editable STEP import (`read_step_structure_for_editing`, `StepEditOptions`): the structure import with every solid normalized to elementary carriers by default, each solid all or nothing, reported as `step_elementary_normalized` / `step_elementary_normalization_refused` | `step/normalize.rs` |
