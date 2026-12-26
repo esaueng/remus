@@ -1250,6 +1250,7 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | FreeCAD saved-shape ASCII BREP read and bounded planar loop classification | `brep/mod.rs`, `brep/reader.rs`, `brep/planar.rs` |
 | Saved-shape analytic line/circle and plane/cylinder carriers, rigid location words, bounded placed occurrences, circular caps and cylindrical seam bands | `brep/reader/carriers.rs`, `brep/reader/locations.rs`, `brep/reader/placed.rs`, `brep/reader/curved.rs` |
 | STEP read/write | `step/reader.rs`, `step/writer.rs` |
+| B-splines whose knots their entity name implies (`UNIFORM_*`, `QUASI_UNIFORM_*`, `BEZIER_*` curves and surfaces), rewritten as `*_WITH_KNOTS` when the file is parsed | `step/reader/implied_knots.rs`, `io/tests/step_spline_dialects.rs` |
 | Remove redundant straight STEP edges in planar loops and report each repair | `step/reader/null_step.rs`, `crates/io/tests/step_null_straight_edge.rs` |
 | Report a STEP solid whose shell is open (`step_shell_not_closed`), whose face normals point into its material (`step_face_normals_inward`) or whose edges leave a face they bound (`step_edges_off_faces`); nothing is repaired | `step/reader/solid_audit.rs`, `io/tests/step_solid_audit.rs` |
 | Name what an import leaves out: placements and repeats a flat reader does not apply (`step_occurrences_not_placed`), bodies of kinds it does not build (`step_bodies_not_read`) | `step/reader/structure.rs`, `io/tests/step_import_completeness.rs` |

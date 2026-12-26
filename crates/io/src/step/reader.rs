@@ -42,6 +42,7 @@ use super::pcurve_chart::{
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod facets;
 mod generator_record;
+mod implied_knots;
 mod null_step;
 mod outer_bound;
 mod planar_conic;
@@ -2160,6 +2161,7 @@ fn parse_step_entities(
     )?;
 
     if found_endsec {
+        implied_knots::state_implied_knots(&mut entities);
         Ok(entities)
     } else if found_data {
         Err(IoError::ParseError {
