@@ -38,6 +38,21 @@
 //! treatment: the kernel has already solved them, and neighbouring faces share
 //! their nodes from the start.
 //!
+//! ## Measured
+//!
+//! On the 72 test parts of one lump that mesh at sizes 5 and 12, with the
+//! default options: the volume of the ten-node mesh is at most 0.4 percent off
+//! (a small cone on a hemisphere at size 12; a coarse torus 0.31 percent
+//! before the defaults changed), and the check refuses more than 1 percent.
+//!
+//! Compared with meshes of the same requested size that `OpenFEA` makes with
+//! Gmsh in production, 27 parts at both sizes: the median is 1.24 times as
+//! many elements, and the worst element is better (SICN) in 50 of 54. The
+//! exceptions are a slot 0.01 wide, whose narrow faces the other meshes leave
+//! out, a thin shell, and a part they reduce to eleven elements. An earlier
+//! comparison, better in all 28 cases, was with other settings of Gmsh than
+//! the ones in production.
+//!
 //! The methods come from the papers named in each module. No code of another
 //! mesher was used.
 //!

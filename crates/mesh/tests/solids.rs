@@ -362,9 +362,17 @@ fn solids_are_filled_up_to_the_same_boundary() {
 #[test]
 fn round_edges_get_the_elements_per_circle_and_flat_faces_the_size() {
     let c = case_named("bored plate");
-    for (per_circle, max) in [(12.0, 5.0), (24.0, 5.0), (12.0, 2.0)] {
+    // The last case asks for a minimum size far too large for the bore, which
+    // still gets eight elements around it.
+    for (per_circle, max, min) in [
+        (12.0, 5.0, 1.0),
+        (24.0, 5.0, 1.0),
+        (12.0, 2.0, 1.0),
+        (8.0, 20.0, 20.0),
+    ] {
         let mut options = MeshOptions::new(max);
         options.elements_per_circle = per_circle;
+        options.min_size = min;
         let m = mesh_surface(&c.topo, c.solid, &options).unwrap();
         let rim = m
             .positions
@@ -592,8 +600,10 @@ fn separate_lumps_are_refused_unless_they_are_wanted() {
     );
     // A void is a second closed surface, but no second lump.
     let c = case_named("block with a void");
-    let m = mesh_solid(&c.topo, c.solid, &MeshOptions::new(c.size)).unwrap();
+    let mut m = mesh_solid(&c.topo, c.solid, &MeshOptions::new(c.size)).unwrap();
     assert_eq!((m.surface.report.lumps, m.surface.report.shells), (1, 2));
+    m.surface.report.lumps = 2;
+    assert_eq!(m.check(), Err(VolumeDefect::Pieces { count: 1 }));
 }
 
 #[test]
