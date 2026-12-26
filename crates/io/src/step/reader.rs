@@ -17690,7 +17690,8 @@ fn required_typed_measure_attribute(
             reason: format!("{entity_type} #{entity_ref} has a malformed {label}"),
         });
     };
-    let measure_type = &raw[..open];
+    // Part 21 allows blanks between a type's keyword and its parenthesis.
+    let measure_type = raw[..open].trim_end();
     let measure_type_is_valid = measure_type
         .get(measure_type.len().saturating_sub("_MEASURE".len())..)
         .is_some_and(|suffix| suffix.eq_ignore_ascii_case("_MEASURE"))
@@ -27243,6 +27244,30 @@ REPRESENTATION_CONTEXT('Context3D','3D Context with UNIT and UNCERTAINTY') );\n"
         let entities = parse_step_entities(&step_data_30, ImportLimits::default()).unwrap();
         let scale = required_unit_scale(&entities).unwrap();
         assert!((scale.length - 25.4).abs() < 1e-12, "{scale:?}");
+    }
+
+    #[test]
+    fn blanks_may_separate_a_typed_measure_from_its_value() {
+        for measure in ["LENGTH_MEASURE (25.4)", "LENGTH_MEASURE\n  ( 25.4 )"] {
+            let body = format!(
+                "#1=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));\n\
+                 #2=LENGTH_MEASURE_WITH_UNIT({measure},#1);\n\
+                 #3=(CONVERSION_BASED_UNIT('INCH',#2) LENGTH_UNIT() NAMED_UNIT(#1));\n\
+                 #4=GLOBAL_UNIT_ASSIGNED_CONTEXT((#3));"
+            );
+            let step = step_file(&body);
+            let entities = parse_step_entities(&step, ImportLimits::default()).unwrap();
+            let scale = required_unit_scale(&entities).unwrap();
+            assert!((scale.length - 25.4).abs() < 1e-12, "{measure}: {scale:?}");
+        }
+        // A blank inside the keyword still names no type.
+        let body = "#1=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));\n\
+                    #2=LENGTH_MEASURE_WITH_UNIT(LENGTH _MEASURE(25.4),#1);\n\
+                    #3=(CONVERSION_BASED_UNIT('INCH',#2) LENGTH_UNIT() NAMED_UNIT(#1));\n\
+                    #4=GLOBAL_UNIT_ASSIGNED_CONTEXT((#3));";
+        let step = step_file(body);
+        let entities = parse_step_entities(&step, ImportLimits::default()).unwrap();
+        assert!(required_unit_scale(&entities).is_err());
     }
 
     #[test]
