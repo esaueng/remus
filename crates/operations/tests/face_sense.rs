@@ -7,9 +7,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use remus_math::mat::Mat4;
+use remus_operations::blend_ops::fillet_v2;
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::face_sense::{InwardFaces, LoopSense, face_loop_sense, inward_faces};
-use remus_operations::fillet::fillet_rolling_ball;
 use remus_operations::primitives::{make_box, make_cone, make_cylinder, make_sphere, make_torus};
 use remus_operations::shell_op::shell;
 use remus_operations::transform::transform_solid;
@@ -55,7 +55,7 @@ fn kernel_bodies_agree_with_themselves() {
             (a.z() - b.z()).abs() > 1.0
         })
         .collect();
-    let rounded = fillet_rolling_ball(&mut topo, cube, &edges, 2.0).unwrap();
+    let rounded = fillet_v2(&mut topo, cube, &edges, 2.0).unwrap().solid;
     for (name, solid) in [
         ("bored block", bored),
         ("cone", cone),

@@ -64,18 +64,19 @@ fn farthest(mesh: &TriangleMesh, off: impl Fn(Point3) -> f64) -> f64 {
         .fold(0.0, f64::max)
 }
 
-/// A shank of radius 5 and height 80 in two halves, each half circle one
-/// rational cubic.
+/// An elliptic shank of half axes 5 and 3 and height 80 in two halves, each
+/// half ellipse one rational cubic. (A round one is recognized as a cylinder
+/// and does not reach the mesher of spline walls.)
 #[test]
 fn a_shank_of_two_spline_halves_takes_triangles_for_its_curvature_only() {
-    let (r, height) = (5.0, 80.0);
+    let (r, b, height) = (5.0, 3.0, 80.0);
     let mut topo = Topology::new();
     let ends = [r, -r].map(|x| topo.add_vertex(Vertex::new(Point3::new(x, 0.0, 0.0), 1e-7)));
     let halves = [(0, 1, 1.0), (1, 0, -1.0)].map(|(from, to, side)| {
         let poles = [
             (side * r, 0.0),
-            (side * r, side * 2.0 * r),
-            (-side * r, side * 2.0 * r),
+            (side * r, side * 2.0 * b),
+            (-side * r, side * 2.0 * b),
             (-side * r, 0.0),
         ]
         .map(|(x, y)| Point3::new(x, y, 0.0));
@@ -100,7 +101,7 @@ fn a_shank_of_two_spline_halves_takes_triangles_for_its_curvature_only() {
     ));
     let shank = extrude(&mut topo, profile, up, height).unwrap();
 
-    for (deflection, most) in [(0.01, 1200), (0.0025, 2400)] {
+    for (deflection, most) in [(0.01, 3000), (0.0025, 4500)] {
         let mesh = tessellate_solid_with_tolerance(&topo, shank, deflection, 0.12).unwrap();
         assert_closed(&mesh, "shank");
         let off = farthest(&mesh, |p| {
@@ -108,11 +109,13 @@ fn a_shank_of_two_spline_halves_takes_triangles_for_its_curvature_only() {
             if p.z() < 1e-9 || p.z() > height - 1e-9 {
                 0.0
             } else {
-                r - p.x().hypot(p.y())
+                // To first order; the points lie within a hundredth of it.
+                let (x, y) = (p.x() / r, p.y() / b);
+                (1.0 - x.hypot(y)) * x.hypot(y) / (x / r).hypot(y / b)
             }
         });
         assert!(off <= 1.01 * deflection, "{deflection}: {off} off the wall");
-        let expected = PI * r * r * height;
+        let expected = PI * r * b * height;
         let got = volume(&mesh);
         assert!(
             (got - expected).abs() <= deflection * 2.0 * PI * r * height,
