@@ -11,7 +11,7 @@
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 use std::fmt::Write as _;
 
-use remus_io::step::{read_step, write_step};
+use remus_io::step::{StepImportDiagnostic, read_step, read_step_with_report, write_step};
 use remus_math::curves2d::Curve2D;
 use remus_math::frame::Frame3;
 use remus_math::vec::Point3;
@@ -799,9 +799,11 @@ fn an_arc_that_leaves_the_plane_keeps_its_spline() {
     }
 }
 
-/// Restating the pcurve does not excuse a conic that misses its vertex.
+/// Restating the pcurve does not excuse a conic that misses its vertex: past
+/// the uncertainty the file declares it is refused, and within it the vertex
+/// moves onto the conic, which is disclosed.
 #[test]
-fn a_conic_that_misses_its_vertex_is_refused_as_before() {
+fn a_conic_that_misses_its_vertex_is_refused_or_disclosed() {
     for sheet in sheets() {
         let (from, sweep) = sheet.arc;
         let step = sheet.step(&sheet.spline(from, sweep, 1.0));
@@ -809,11 +811,27 @@ fn a_conic_that_misses_its_vertex_is_refused_as_before() {
         let (off_x, off_y) = sheet.at(from, 1.0 + 1e-6);
         let vertex = |x: f64, y: f64| format!("#40 = CARTESIAN_POINT('',({x:?},{y:?},3.));");
         assert!(step.contains(&vertex(x, y)) && step.contains("LENGTH_MEASURE(1.E-7)"));
-        // A context coarse enough for the edge itself to be read.
-        let off = step
-            .replace(&vertex(x, y), &vertex(off_x, off_y))
-            .replace("LENGTH_MEASURE(1.E-7)", "LENGTH_MEASURE(1.E-4)");
+        let off = step.replace(&vertex(x, y), &vertex(off_x, off_y));
         let refused = read_step(&off, &mut Topology::new()).unwrap_err();
-        assert!(refused.to_string().contains("PCURVE #46"), "{refused}");
+        assert!(
+            refused.to_string().contains("misses its carrier"),
+            "{refused}"
+        );
+
+        let coarse = off.replace("LENGTH_MEASURE(1.E-7)", "LENGTH_MEASURE(1.E-4)");
+        let mut topo = Topology::new();
+        let result = read_step_with_report(&coarse, &mut topo).unwrap();
+        let moves: Vec<f64> = result
+            .diagnostics()
+            .iter()
+            .filter_map(|diagnostic| match diagnostic {
+                StepImportDiagnostic::VertexMovedToCarrierCorner { moved_mm, .. } => {
+                    Some(*moved_mm)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(moves.len(), 1, "{:?}", result.diagnostics());
+        assert!((1e-7..1e-4).contains(&moves[0]), "{moves:?}");
     }
 }

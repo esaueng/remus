@@ -12032,8 +12032,12 @@ impl<'a> StepBuilder<'a> {
     /// edge itself keeps only its ends) find the point nearest all of them,
     /// and it is taken only when every carrier passes within the recovery
     /// cap of it and it lies within the context's declared uncertainty of
-    /// the stored point. Each move is disclosed. Otherwise the stored point
-    /// is kept and the edge refuses as before; stored tolerances never grow.
+    /// the stored point. A miss within the recovery cap is placed too, on a
+    /// corner exact to the linear tolerance: an edge on a line or with a
+    /// `PCURVE` absorbs nothing past that tolerance, so a file that missed by
+    /// 1e-5 mm was refused where one that missed by 1e-3 mm was placed. Each
+    /// move is disclosed. Otherwise the stored point is kept and the edge
+    /// refuses as before; stored tolerances never grow.
     fn carrier_corner(&mut self, vp_ref: u64, stored: Point3) -> Point3 {
         let incident = match self
             .vertex_incidence
@@ -12072,7 +12076,8 @@ impl<'a> StepBuilder<'a> {
         let Some((stored_residual, worst_edge)) = farthest(stored) else {
             return stored;
         };
-        if stored_residual <= recovery_cap {
+        let linear = Tolerance::new().linear;
+        if stored_residual <= linear {
             return stored;
         }
         let mut corner = stored;
@@ -12095,7 +12100,14 @@ impl<'a> StepBuilder<'a> {
             return stored;
         };
         let moved = (corner - stored).length();
-        if !(corner_residual <= recovery_cap && moved <= self.model_tolerance_cap) {
+        // A miss an edge could absorb is moved only onto an exact corner:
+        // where the carriers do not quite meet, the stored point is as good.
+        let corner_cap = if stored_residual <= recovery_cap {
+            linear
+        } else {
+            recovery_cap
+        };
+        if !(corner_residual <= corner_cap && moved <= self.model_tolerance_cap) {
             return stored;
         }
         self.vertices_placed += 1;
