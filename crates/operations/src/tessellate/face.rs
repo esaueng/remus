@@ -37,6 +37,23 @@ const SPHERE_DIAG_LEGACY: f64 = 0.7;
 /// Fine display requests use the analytic grid; coarse requests retain the
 /// existing cap mesher rather than relaxing its geometric oracle.
 pub(super) fn sphere_display_grid_is_fine(radius: f64, deflection: f64, angular_tol: f64) -> bool {
+    let (du, dv) = sphere_display_grid_steps(radius, deflection, angular_tol);
+    du * du / 6.0 + dv * dv / 4.0 < 0.02
+}
+
+/// Whether the analytic grid's closest vertices, on its first ring about a
+/// pole, stay apart when the mesh merges vertices by position.
+pub(super) fn sphere_display_grid_stays_apart(
+    radius: f64,
+    deflection: f64,
+    angular_tol: f64,
+) -> bool {
+    let (du, dv) = sphere_display_grid_steps(radius, deflection, angular_tol);
+    2.0 * radius * dv.sin() * (0.5 * du).sin() > 2.0 * super::MERGE_GRID
+}
+
+/// Longitude and latitude steps of a hemisphere's analytic display grid.
+fn sphere_display_grid_steps(radius: f64, deflection: f64, angular_tol: f64) -> (f64, f64) {
     let count = |span| {
         segments_for_chord_deviation_a(
             radius,
@@ -46,9 +63,10 @@ pub(super) fn sphere_display_grid_is_fine(radius: f64, deflection: f64, angular_
             false,
         )
     };
-    let du = std::f64::consts::TAU / count(std::f64::consts::TAU) as f64;
-    let dv = std::f64::consts::FRAC_PI_2 / count(std::f64::consts::FRAC_PI_2) as f64;
-    du * du / 6.0 + dv * dv / 4.0 < 0.02
+    (
+        std::f64::consts::TAU / count(std::f64::consts::TAU) as f64,
+        std::f64::consts::FRAC_PI_2 / count(std::f64::consts::FRAC_PI_2) as f64,
+    )
 }
 
 /// Does this cylindrical face's outer boundary need the CDT tessellator rather

@@ -7070,6 +7070,65 @@ pub(super) fn analytic_sphere_equator_direction(
     Ok(((turn.abs() - std::f64::consts::TAU).abs() <= 1e-10).then_some(turn.signum()))
 }
 
+/// Whether a face's only wire runs once round the equator of its carrier's own
+/// chart in straight edges between points of it, as offsetting a ball leaves
+/// its halves and older STEP exports store them.
+///
+/// The edges miss the equator they stand for, so this says nothing of what
+/// lies across them: only another half of the same ball may be meshed along
+/// the equator instead. The analytic sweep reads the hemisphere off the order
+/// of the edges' stored starts, so they must be stored one way round, and its
+/// turn off the corners, which it must read as the full one.
+pub(super) fn has_straight_sphere_equator(
+    topo: &Topology,
+    face: &remus_topology::face::Face,
+) -> Result<bool, crate::OperationsError> {
+    use std::f64::consts::TAU;
+
+    let FaceSurface::Sphere(sphere) = face.surface() else {
+        return Ok(false);
+    };
+    let edges = topo.wire(face.outer_wire())?.edges();
+    if !face.inner_wires().is_empty() || edges.len() < 3 {
+        return Ok(false);
+    }
+    let tol = remus_math::tolerance::Tolerance::new().linear;
+    let forward = edges[0].is_forward();
+    let mut ends = Vec::with_capacity(edges.len());
+    let mut corners = Vec::with_capacity(edges.len());
+    for oriented in edges {
+        let edge = topo.edge(oriented.edge())?;
+        if !matches!(edge.curve(), EdgeCurve::Line) || oriented.is_forward() != forward {
+            return Ok(false);
+        }
+        let (start, end) = if forward {
+            (edge.start(), edge.end())
+        } else {
+            (edge.end(), edge.start())
+        };
+        let corner = topo.vertex(start)?.point() - sphere.center();
+        if corner.dot(sphere.z_axis()).abs() > tol
+            || (corner.length() - sphere.radius()).abs() > tol
+        {
+            return Ok(false);
+        }
+        ends.push((start, end));
+        corners.push(corner);
+    }
+    let mut turn = 0.0;
+    for i in 0..corners.len() {
+        let next = (i + 1) % corners.len();
+        let (a, b) = (corners[i], corners[next]);
+        let step = a.cross(b).dot(sphere.z_axis()).atan2(a.dot(b));
+        if ends[i].1 != ends[next].0 || step == 0.0 || step * turn < 0.0 {
+            return Ok(false);
+        }
+        turn += step;
+    }
+    let (from, to) = super::nurbs::compute_angular_range(topo, face, |p| sphere.project_point(p))?;
+    Ok((turn.abs() - TAU).abs() <= 1e-9 && to - from >= TAU - 1e-9)
+}
+
 /// The new chart selection is confined to native great-circle partitions.
 /// This checks the complete conic support, its authoritative span and the
 /// exact vertex-ID chain; sampled NURBS or general curved loops keep their

@@ -35,7 +35,11 @@
 //! in the wire's direction and every other edge once each way, all face
 //! outward, cover the solid angle the loops themselves bound, and stay within
 //! the deflection of the sphere, or no farther from it than their own boundary
-//! segments, whose samples are not the face's to add to.
+//! segments, whose samples are not the face's to add to. Beside a segment that
+//! sags well past the deflection (a straight edge between two points of the
+//! sphere) the triangles come back to it step by step ([`allowances`]).
+
+use std::collections::VecDeque;
 
 use remus_math::compact_sort::CompactSort;
 use remus_math::det_hash::{DetHashMap, DetHashSet};
@@ -73,6 +77,16 @@ const CANDIDATE_WORK: usize = 400_000;
 
 /// Most passes of [`refine`].
 const MAX_REFINEMENTS: usize = 10;
+
+/// How far a triangle may sag beside one that a coarse boundary segment holds
+/// off the sphere, as a share of what that one may.
+///
+/// The segment's triangle has a side at least half as long as the segment,
+/// which sags a quarter as far, and the triangle across that side sags at
+/// least as far as the side does, so a share of a quarter is the least that
+/// can be met. Refinement splits sides at their middles, not where that would
+/// be, and settles at 0.57 to 0.65 beside rims of three to five segments.
+const EASING: f64 = 0.75;
 
 /// Most triangles round a tip: a bent segment sees only what lies beside it.
 const MAX_FAN: usize = 160;
@@ -372,9 +386,8 @@ impl Region<'_> {
     }
 
     /// The region's triangles, its tips taken out, with points added on the
-    /// longest side inside the face of every triangle that sags past the
-    /// deflection. `None` when some still does, by more than its own boundary
-    /// segments do.
+    /// longest side inside the face of every triangle that sags farther than
+    /// its share of [`allowances`]. `None` when some still does.
     fn refine(
         &self,
         chart: &PoleChart,
@@ -407,6 +420,8 @@ impl Region<'_> {
         }
         within += 1e-12 * radius;
         for _ in 0..MAX_REFINEMENTS {
+            #[cfg(test)]
+            test_hooks::pass();
             for v in points.len()..mesh.vertices().len() {
                 points.push(match mesh.role(v) {
                     ChartVertex::Shared(gid) => positions[gid as usize],
@@ -420,28 +435,20 @@ impl Region<'_> {
                 return None;
             }
             let mut split: DetHashSet<(usize, usize)> = DetHashSet::default();
-            for t in &triangles {
-                let corners = t.map(|v| points[v] - center);
-                if radius - nearest_to_origin(corners) <= within {
+            let mut allowed: Option<Vec<f64>> = None;
+            for (i, &t) in triangles.iter().enumerate() {
+                let sag = radius - nearest_to_origin(t.map(|v| points[v] - center));
+                if sag <= within {
                     continue;
                 }
-                let mut allowed = within;
-                let mut longest: Option<(f64, (usize, usize))> = None;
-                for i in 0..3 {
-                    let (a, b) = (t[i], t[(i + 1) % 3]);
-                    let (pa, pb) = (corners[i], corners[(i + 1) % 3]);
-                    if boundary.contains(&(a, b)) {
-                        let sag = radius - ((pa + pb) * 0.5).length();
-                        allowed = allowed.max(sag * (1.0 + 1e-9));
-                    } else {
-                        let length = (pb - pa).length_squared();
-                        if longest.is_none_or(|(most, _)| length > most) {
-                            longest = Some((length, (a.min(b), a.max(b))));
-                        }
-                    }
-                }
-                if radius - nearest_to_origin(corners) > allowed {
-                    split.insert(longest?.1);
+                let allowed = allowed.get_or_insert_with(|| {
+                    allowances(&triangles, &boundary, within, |a, b| {
+                        let middle = (points[a] - center + (points[b] - center)) * 0.5;
+                        radius - middle.length()
+                    })
+                });
+                if sag > allowed[i] {
+                    split.insert(longest_inside(t, &boundary, &points)?);
                 }
             }
             if split.is_empty() {
@@ -465,6 +472,74 @@ impl Region<'_> {
         }
         None
     }
+}
+
+/// How far each triangle may sag: `within`, or as far as the boundary segments
+/// it stands on do by `sag_of`, or [`EASING`] times what a triangle beside it
+/// may.
+///
+/// Holding the triangles beside a coarse segment's own to `within` would never
+/// end: splitting their sides only makes new ones that sag as far.
+fn allowances(
+    triangles: &[[usize; 3]],
+    boundary: &DetHashSet<(usize, usize)>,
+    within: f64,
+    sag_of: impl Fn(usize, usize) -> f64,
+) -> Vec<f64> {
+    let mut allowed = vec![within; triangles.len()];
+    let mut coarse: VecDeque<usize> = VecDeque::new();
+    for (i, &t) in triangles.iter().enumerate() {
+        for (a, b) in sides(t).filter(|side| boundary.contains(side)) {
+            allowed[i] = allowed[i].max(sag_of(a, b) * (1.0 + 1e-9));
+        }
+        if EASING * allowed[i] > within {
+            coarse.push_back(i);
+        }
+    }
+    if coarse.is_empty() {
+        return allowed;
+    }
+    let holder: DetHashMap<(usize, usize), usize> = triangles
+        .iter()
+        .enumerate()
+        .flat_map(|(i, &t)| sides(t).map(move |side| (side, i)))
+        .collect();
+    while let Some(i) = coarse.pop_front() {
+        let eased = EASING * allowed[i];
+        if eased <= within {
+            continue;
+        }
+        for (a, b) in sides(triangles[i]) {
+            if let Some(&beside) = holder.get(&(b, a))
+                && allowed[beside] < eased
+            {
+                allowed[beside] = eased;
+                coarse.push_back(beside);
+            }
+        }
+    }
+    allowed
+}
+
+/// The longest side of a triangle that is no boundary segment, its ends in
+/// ascending order.
+fn longest_inside(
+    t: [usize; 3],
+    boundary: &DetHashSet<(usize, usize)>,
+    points: &[Point3],
+) -> Option<(usize, usize)> {
+    let mut longest: Option<(f64, (usize, usize))> = None;
+    for (a, b) in sides(t).filter(|side| !boundary.contains(side)) {
+        let length = (points[b] - points[a]).length_squared();
+        if longest.is_none_or(|(most, _)| length > most) {
+            longest = Some((length, (a.min(b), a.max(b))));
+        }
+    }
+    Some(longest?.1)
+}
+
+fn sides([a, b, c]: [usize; 3]) -> impl Iterator<Item = (usize, usize)> {
+    [(a, b), (b, c), (c, a)].into_iter()
 }
 
 /// A loop as the chart's triangulation takes it: its samples, and where `bent`
@@ -1115,6 +1190,7 @@ pub(super) mod test_hooks {
         static OFF: Cell<bool> = const { Cell::new(false) };
         static REACHED: Cell<usize> = const { Cell::new(0) };
         static SPENT: Cell<usize> = const { Cell::new(0) };
+        static PASSES: Cell<usize> = const { Cell::new(0) };
     }
 
     /// Count tests of a point against boundary segments.
@@ -1127,6 +1203,17 @@ pub(super) mod test_hooks {
         let before = SPENT.get();
         let result = f();
         (result, SPENT.get() - before)
+    }
+
+    pub(super) fn pass() {
+        PASSES.set(PASSES.get() + 1);
+    }
+
+    /// Run `f` and count the passes of refinement it took.
+    pub(in crate::tessellate) fn refining<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        let before = PASSES.get();
+        let result = f();
+        (result, PASSES.get() - before)
     }
 
     pub(super) fn enter() -> bool {

@@ -377,14 +377,17 @@ fn is_analytic_sphere(
     }
     let a = topo.face(faces[0])?;
     let b = topo.face(faces[1])?;
-    if super::nonplanar::analytic_sphere_equator_direction(topo, a)?.is_none()
-        || super::nonplanar::analytic_sphere_equator_direction(topo, b)?.is_none()
-    {
-        return Ok(false);
-    }
     let (FaceSurface::Sphere(sa), FaceSurface::Sphere(sb)) = (a.surface(), b.surface()) else {
         return Ok(false);
     };
+    for face in [a, b] {
+        if super::nonplanar::analytic_sphere_equator_direction(topo, face)?.is_none()
+            && !(super::face::sphere_display_grid_stays_apart(sa.radius(), deflection, angular_tol)
+                && super::nonplanar::has_straight_sphere_equator(topo, face)?)
+        {
+            return Ok(false);
+        }
+    }
     if !super::face::sphere_display_grid_is_fine(sa.radius(), deflection, angular_tol) {
         return Ok(false);
     }
