@@ -16617,6 +16617,29 @@ fn representation_model_tolerances(
                 .push(first);
         }
     }
+    // The same body listed again by a representation of the same context
+    // (Pro/ENGINEER repeats every part's solid in a plain SHAPE_REPRESENTATION)
+    // is that connection too: it is one body with one uncertainty, whichever
+    // of its representations the assembly places.
+    let mut body_owner: HashMap<(u64, u64), u64> = HashMap::new();
+    for (&representation_ref, owned_bodies) in &representation_bodies {
+        let context = representation_contexts[&representation_ref];
+        for &body_ref in owned_bodies {
+            let owner = *body_owner
+                .entry((body_ref, context))
+                .or_insert(representation_ref);
+            if owner != representation_ref {
+                related_representations
+                    .entry(owner)
+                    .or_default()
+                    .push(representation_ref);
+                related_representations
+                    .entry(representation_ref)
+                    .or_default()
+                    .push(owner);
+            }
+        }
+    }
     let mut occurrence_parent: HashMap<u64, Vec<u64>> = HashMap::new();
     for entity in entities.values().filter(|entity| entity.is_complex()) {
         let Some(transform_attrs) = find_exact_composite_component(
@@ -22326,6 +22349,45 @@ mod tests {
         let builder =
             StepBuilder::new(&mut topo, &entities, units, ImportLimits::default()).unwrap();
         assert!((builder.brep_tolerance_caps[&40] - 1e-5).abs() < 1e-15);
+    }
+
+    /// Pro/ENGINEER lists every part's solid again in a plain representation
+    /// of the same context, one the assembly does not place.
+    #[test]
+    fn a_body_listed_twice_in_one_context_has_one_uncertainty() {
+        let input = occurrence_membership_fixture("#15,#48", "#40,#15", "#48").replace(
+            "ENDSEC;\nEND",
+            "#43=SHAPE_REPRESENTATION('',(#40),#51);\nENDSEC;\nEND",
+        );
+        assert!(input.contains("#43="), "{input}");
+        let entities = parse_step_entities(&input, ImportLimits::default()).unwrap();
+        let units = required_unit_scale(&entities).unwrap();
+        let mut topo = Topology::new();
+        let builder =
+            StepBuilder::new(&mut topo, &entities, units, ImportLimits::default()).unwrap();
+        assert!((builder.brep_tolerance_caps[&40] - 1e-5).abs() < 1e-15);
+
+        // Listed in another context, it is assigned two uncertainties.
+        let conflicting = input.replace("(#40),#51)", "(#40),#56)").replace(
+            "#43=",
+            "#55=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-06),\
+                 #9001,'distance','another');\n\
+                 #56=(GEOMETRIC_REPRESENTATION_CONTEXT(3)\
+                 GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#55))\
+                 REPRESENTATION_CONTEXT('','another'));\n#43=",
+        );
+        let entities = parse_step_entities(&conflicting, ImportLimits::default()).unwrap();
+        let units = required_unit_scale(&entities).unwrap();
+        let mut topo = Topology::new();
+        let error = StepBuilder::new(&mut topo, &entities, units, ImportLimits::default())
+            .err()
+            .expect("two contexts, two uncertainties");
+        assert!(
+            error
+                .to_string()
+                .contains("conflicting representation-context uncertainties"),
+            "{error}"
+        );
     }
 
     fn occurrence_membership_fixture(
