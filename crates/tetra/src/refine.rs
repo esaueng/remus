@@ -12,13 +12,23 @@
 //! target with a bounded slope: at a new point it is the value nearest the
 //! target that differs from no neighbour by more than `grading` times the
 //! distance to it.
+//!
+//! That leaves slender parts with a single layer of tets, all of whose corners
+//! are on the surface. Across a wall this is what is wanted. Across a bar,
+//! thin both ways, it leaves too little freedom inside, so there a second pass
+//! puts points in the middle of the edges that join two edges of the solid
+//! straight through the material.
 
 use std::collections::VecDeque;
+
+use remus_math::compact_sort::CompactSort;
+use remus_math::det_hash::DetHashSet;
 
 use crate::error::TetraError;
 use crate::geom::{Rng, V3, add, axpy, cross, dot, norm, norm2, point, scale, sub, unit, xyz};
 use crate::insert::{Cavity, free_edges, locate};
 use crate::mesh::{Mesh, NONE, code_tet};
+use crate::surface::TriangleSurface;
 
 /// Wanted edge length around vertices.
 pub struct Sizes {
@@ -104,6 +114,9 @@ const CLOSE: f64 = 0.70;
 /// Closest a new point may come to a surface triangle.
 const LOW: f64 = 0.42;
 
+/// `CLOSE` and `LOW` are this much smaller for a point in the middle of a bar.
+const SLENDER: f64 = 0.3;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     /// Not looked at yet, or waiting for a finished neighbour.
@@ -120,6 +133,8 @@ struct Refiner<'a> {
     cavity: Cavity,
     rng: Rng,
     max_tets: usize,
+    /// Factor on `CLOSE` and `LOW`.
+    room: f64,
 }
 
 /// Add inside points until the tets have the wanted size.
@@ -127,7 +142,12 @@ struct Refiner<'a> {
 /// # Errors
 ///
 /// [`TetraError::WorkLimit`] when more than `max_tets` tets are needed.
-pub fn refine(mesh: &mut Mesh, sizes: &mut Sizes, max_tets: usize) -> Result<(), TetraError> {
+pub fn refine(
+    mesh: &mut Mesh,
+    sizes: &mut Sizes,
+    surface: &TriangleSurface,
+    max_tets: usize,
+) -> Result<(), TetraError> {
     sizes.complete(mesh);
     let mut r = Refiner {
         state: vec![State::Open; mesh.slots()],
@@ -137,8 +157,10 @@ pub fn refine(mesh: &mut Mesh, sizes: &mut Sizes, max_tets: usize) -> Result<(),
         cavity: Cavity::default(),
         rng: Rng::new(0xF111),
         max_tets,
+        room: 1.0,
     };
-    r.fill()
+    r.fill()?;
+    r.split_bars(surface)
 }
 
 impl Refiner<'_> {
@@ -163,6 +185,49 @@ impl Refiner<'_> {
                 self.finish(t);
             }
         }
+        Ok(())
+    }
+
+    /// Put points in the middle of the mesh edges that run through the
+    /// material from one edge of the solid to another that shares no face
+    /// with it, the longest first.
+    fn split_bars(&mut self, surface: &TriangleSurface) -> Result<(), TetraError> {
+        let mut tags: Vec<Vec<u32>> = vec![Vec::new(); surface.positions.len()];
+        for (t, tag) in surface.triangles.iter().zip(&surface.tags) {
+            for &v in t {
+                let own = &mut tags[v as usize];
+                if !own.contains(tag) {
+                    own.push(*tag);
+                }
+            }
+        }
+        let crosses = |a: u32, b: u32| {
+            let (Some(a), Some(b)) = (tags.get(a as usize), tags.get(b as usize)) else {
+                return false;
+            };
+            a.len() > 1 && b.len() > 1 && !a.iter().any(|t| b.contains(t))
+        };
+        let mut seen: DetHashSet<(u32, u32)> = DetHashSet::default();
+        let mut list: Vec<(f64, u32, u32)> = Vec::new();
+        for t in self.mesh.live_tets() {
+            let v = self.mesh.tet(t);
+            for i in 0..4 {
+                for j in i + 1..4 {
+                    let (a, b) = (v[i].min(v[j]), v[i].max(v[j]));
+                    if crosses(a, b) && seen.insert((a, b)) {
+                        let gap = sub(xyz(self.mesh.p(a)), xyz(self.mesh.p(b)));
+                        list.push((norm2(gap), a, b));
+                    }
+                }
+            }
+        }
+        list.compact_sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        self.room = SLENDER;
+        for (_, a, b) in list {
+            let middle = scale(add(xyz(self.mesh.p(a)), xyz(self.mesh.p(b))), 0.5);
+            self.insert(middle, self.mesh.vertex_tet(a))?;
+        }
+        self.room = 1.0;
         Ok(())
     }
 
@@ -225,7 +290,7 @@ impl Refiner<'_> {
         let h = self
             .sizes
             .near(self.mesh, x, self.cavity.faces.iter().flatten().copied());
-        let near = (CLOSE * h).powi(2);
+        let near = (CLOSE * self.room * h).powi(2);
         for f in &self.cavity.faces {
             let q = f.map(|v| xyz(self.mesh.p(v)));
             if q.iter().any(|&v| norm2(sub(v, x)) < near) {
@@ -237,7 +302,7 @@ impl Refiner<'_> {
                 if self.mesh.adj(t, f) == NONE {
                     let q = self.mesh.face(t, f).map(|v| xyz(self.mesh.p(v)));
                     let n = unit(cross(sub(q[1], q[0]), sub(q[2], q[0])));
-                    if dot(sub(x, q[0]), n) < LOW * h {
+                    if dot(sub(x, q[0]), n) < LOW * self.room * h {
                         return Ok(false);
                     }
                 }

@@ -267,7 +267,7 @@ fn fill(
         .unwrap_or_else(|| facts.size.iter().sum::<f64>() / facts.size.len().max(1) as f64);
     improve::Improver::new(mesh, given, &[]).flips(mesh, 0.5);
     let mut sizes = refine::Sizes::new(facts.size.clone(), target, options.grading);
-    refine::refine(mesh, &mut sizes, options.max_tets)?;
+    refine::refine(mesh, &mut sizes, surface, options.max_tets)?;
     improve::Improver::new(mesh, given, &[]).run(mesh, 6);
     Ok(())
 }
