@@ -152,7 +152,7 @@ fn a_quarter_ball_between_its_poles_is_closed() {
         let domain = spline.domain();
         let mut second = Edge::new(south, north, EdgeCurve::NurbsCurve(spline));
         second.set_trim(Some(domain));
-        second.set_tolerance(Some(1e-4));
+        second.set_tolerance(Some(1e-4)).unwrap();
         let second = topo.add_edge(second);
         let axis = topo.add_edge(Edge::new(south, north, EdgeCurve::Line));
         let mut face = |edges: [(remus_topology::edge::EdgeId, bool); 2], surface: FaceSurface| {
