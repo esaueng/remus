@@ -173,9 +173,12 @@ Loop/Coedge record for connected and synchronized boundaries, exactly-one
 ownership, resolvable compatibility indexing, and complete seam branches.
 The gate runs over the exact boolean seam fixture, arena-v3 round-trip and
 rollback tests, the external 48-pcurve STEP corpus, and a WASM-visible boolean
-path. General imported plane/conic SameParameter combinations remain typed
-`same_parameter_proof_unavailable`; corpus retention is not promoted into a
-false geometric proof. The unsafe direct Face wire mutators are deprecated.
+path. Every curve/surface pair has a whole-interval SameParameter
+certificate since: the pairs without a closed form are enclosed piece by piece
+in outward-rounded arithmetic. `same_parameter_proof_unavailable` is left for
+coordinates or parameters too coarse for the tolerance, unusable weights and
+an exhausted piece budget; corpus retention is not promoted into a false
+geometric proof. The unsafe direct Face wire mutators are deprecated.
 The read-only wire facade is retained because its separately specified
 consumer/release deletion gate is not met; removing it here would be a public
 API break, not Issue 2.0 completion.
