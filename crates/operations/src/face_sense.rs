@@ -14,9 +14,9 @@
 //! just behind one face of each group so related is classified against the
 //! body by ray parity, which reads no orientation at all. It costs one trim
 //! test per face and a few rays per group, not an integral over the surface.
-//! A body of very many groups is placed until [`ProbeBudget`] is spent, and
-//! the rest of its faces are left undecided. Nothing here moves or repairs
-//! anything.
+//! A body of very many groups is placed until the work one body may cost is
+//! spent, and the rest of its faces are left undecided. Nothing here moves or
+//! repairs anything.
 
 use std::collections::VecDeque;
 
