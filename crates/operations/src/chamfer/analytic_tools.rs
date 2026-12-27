@@ -1570,9 +1570,23 @@ fn make_tool(
                     + axis.cross(v) * angle.sin()
                     + axis * axis.dot(v) * (1.0 - angle.cos())
             };
+            // The third corner lies in the air behind the rim, where any
+            // point of its line leaves the rim inside the triangle. One that
+            // would reach the axis stops halfway to it, as a profile past its
+            // axis sweeps through itself. A whole rim keeps that refusal: its
+            // band is rebuilt where it fits, and a setback that did not fit
+            // must not be cut instead.
+            let behind = frames.into1 * distances[0] + frames.into2 * distances[1];
+            let inward = behind.dot(middle - circle.center()) / circle.radius();
+            let whole = data.start() == data.end();
+            let behind = if whole || inward < circle.radius() - Tolerance::new().linear {
+                behind
+            } else {
+                behind * (circle.radius() / (2.0 * inward))
+            };
             let turned = Sweep {
                 edge: rotate(middle),
-                behind: rotate(middle - frames.into1 * distances[0] - frames.into2 * distances[1]),
+                behind: rotate(middle - behind),
                 contacts: contact.map(rotate),
                 path: Path::Turn(circle.center(), axis, hi - lo),
             };

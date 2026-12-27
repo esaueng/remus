@@ -653,6 +653,56 @@ fn a_sector_up_to_a_pole_across_the_seam_measures_its_closed_form() {
     }
 }
 
+/// The same sectors on a carrier that goes half way round only, so that
+/// nothing about it is closed. Where the pole ends `u` instead of `v` it was
+/// not read as one: the outline ran straight past it, and a hemispherical
+/// shell of such faces came out 1.3 % too heavy. The exchange turns the
+/// carrier's normal, and with it the volume's sign.
+#[test]
+fn a_sector_up_to_a_pole_at_either_end_of_an_open_carrier() {
+    let whole = dome();
+    let half = NurbsSurface::new(
+        2,
+        2,
+        whole.knots_u().to_vec(),
+        vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0],
+        whole
+            .control_points()
+            .iter()
+            .map(|row| row[..5].to_vec())
+            .collect(),
+        whole
+            .weights()
+            .iter()
+            .map(|row| row[..5].to_vec())
+            .collect(),
+    )
+    .unwrap();
+    let mut signs = [Vec::new(), Vec::new()];
+    for transpose in [false, true] {
+        let surface = restated(&half, 1.0, transpose);
+        for (from, to) in [(0.0, 0.5 * TAU), (0.4, 2.9), (0.0, 1.0)] {
+            for low in [0.0, 0.2, 1.2] {
+                for reversed in [false, true] {
+                    let mut corners = vec![(from, low), (to, low), (to, 0.25 * TAU)];
+                    if reversed {
+                        corners.reverse();
+                    }
+                    let (topo, face) = dome_face(&surface, &corners, &|_| None);
+                    let area = RADIUS * RADIUS * (to - from) * (1.0 - f64::sin(low));
+                    let what = format!(
+                        "{from} to {to} from {low}, transposed {transpose}, reversed {reversed}"
+                    );
+                    holds(&topo, face, area, area * RADIUS / 3.0, &what);
+                    let volume = integrate_face(&topo, face, 5).unwrap().volume;
+                    signs[usize::from(transpose)].push(volume.signum());
+                }
+            }
+        }
+    }
+    assert!(signs[0].iter().zip(&signs[1]).all(|(a, b)| *a == -*b));
+}
+
 /// Sectors that stop short of the pole keep their upper rim, however near it
 /// runs and whatever a vertex of the boundary states.
 #[test]

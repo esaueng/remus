@@ -1221,31 +1221,33 @@ mod tests {
         }
     }
 
+    /// Every face, edge and vertex of the hollow result comes from one operand,
+    /// and the cavity stays its own shell.
     #[test]
-    fn sphere_inside_cylinder_entity_history_refusals_leave_operands_and_journal_unchanged() {
+    fn sphere_inside_cylinder_entity_histories_keep_the_cavity() {
         for op in ["cutWithEntityEvolution", "cutJournaled"] {
             let mut kernel = RemusKernel::new();
             let cylinder = kernel.make_cylinder_solid(10.0, 20.0).unwrap();
             let sphere = kernel.make_sphere_solid(8.0, 32).unwrap();
-            kernel
-                .transform_solid_binding(
-                    sphere,
-                    vec![
-                        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 10.0, 0.0, 0.0, 0.0,
-                        1.0,
-                    ],
-                )
-                .unwrap();
-            let before = kernel.serialize_solids(&[cylinder, sphere]).unwrap();
-            let journal_before = kernel.journal_summary();
-            let counts_before = (
-                kernel.topo().num_solids(),
-                kernel.topo().num_shells(),
-                kernel.topo().num_faces(),
-                kernel.topo().num_wires(),
-                kernel.topo().num_edges(),
-                kernel.topo().num_vertices(),
-            );
+            let mut up_ten = remus_math::mat::Mat4::identity();
+            up_ten.0[2][3] = 10.0;
+            let matrix = up_ten.0.concat();
+            kernel.transform_solid_binding(sphere, matrix).unwrap();
+            // The operands' document without the journal, which one of the two
+            // operations adds to.
+            let operands = |kernel: &RemusKernel| {
+                let bytes = kernel.serialize_solids(&[cylinder, sphere]).unwrap();
+                let mut document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                document.as_object_mut().unwrap().remove("journal");
+                document
+            };
+            let before = operands(&kernel);
+            let journaled = |kernel: &RemusKernel| kernel.topo().journal().entries().len();
+            let journal_before = journaled(&kernel);
+            let sources: Vec<u32> = [cylinder, sphere]
+                .into_iter()
+                .flat_map(|solid| kernel.get_solid_faces(solid).unwrap())
+                .collect();
             let response: serde_json::Value = serde_json::from_str(
                 &kernel.execute_batch_v2(
                     &serde_json::json!([{"op":op,"args":{"solidA":cylinder,"solidB":sphere}}])
@@ -1253,23 +1255,45 @@ mod tests {
                 ),
             )
             .unwrap();
-            assert!(response[0]["error"].is_object(), "{response}");
-            assert_eq!(
-                kernel.serialize_solids(&[cylinder, sphere]).unwrap(),
-                before
+            let output = &response[0]["ok"];
+            assert!(output["solid"].is_u64(), "{response}");
+            let result = u32::try_from(output["solid"].as_u64().unwrap()).unwrap();
+            assert_eq!(kernel.get_solid_faces(result).unwrap().len(), 5);
+            let id = kernel.resolve_solid(result).unwrap();
+            assert_eq!(kernel.topo().solid(id).unwrap().inner_shells().len(), 1);
+            let report = remus_operations::validate::validate_solid(kernel.topo(), id).unwrap();
+            assert!(report.is_valid(), "{op}: {:?}", report.issues);
+            let volume = remus_operations::measure::mass_properties(kernel.topo(), id)
+                .unwrap()
+                .mass;
+            let expected = std::f64::consts::PI * (2000.0 - 4.0 * 512.0 / 3.0);
+            assert!(
+                (volume - expected).abs() < expected * 1e-8,
+                "{op}: {volume} vs {expected}"
             );
-            assert_eq!(kernel.journal_summary(), journal_before);
-            assert_eq!(
-                (
-                    kernel.topo().num_solids(),
-                    kernel.topo().num_shells(),
-                    kernel.topo().num_faces(),
-                    kernel.topo().num_wires(),
-                    kernel.topo().num_edges(),
-                    kernel.topo().num_vertices()
-                ),
-                counts_before
-            );
+            if op == "cutWithEntityEvolution" {
+                assert_eq!(journaled(&kernel), journal_before);
+                let evolution = &output["evolution"];
+                let faces = evolution["faces"].as_array().unwrap();
+                assert_eq!(faces.len(), sources.len(), "{evolution}");
+                for &source in &sources {
+                    assert!(
+                        faces.iter().any(|face| face["source"] == source),
+                        "{source}: {evolution}"
+                    );
+                }
+                for kind in ["edges", "vertices"] {
+                    let entities = evolution[kind].as_array().unwrap();
+                    assert!(!entities.is_empty());
+                    assert!(
+                        entities.iter().all(|entity| entity["event"] == "preserved"),
+                        "{evolution}"
+                    );
+                }
+            } else {
+                assert_eq!(journaled(&kernel), journal_before + 1);
+            }
+            assert_eq!(operands(&kernel), before);
         }
     }
 

@@ -1530,10 +1530,10 @@ export const runDraftHistoryRegression = ({ RemusKernel, RemusIo }) => {
   const kinds = [['face','getSolidFaces'], ['edge','getSolidEdges'], ['vertex','getSolidVertices']];
   const wall = (kernel, solid) => Array.from(kernel.getSolidFaces(solid)).find(face =>
     kernel.getSurfaceType(face) === 'plane' && kernel.getFaceNormal(face)[0] > 0.9);
-  const edit = (kernel, solid, angleDegrees, batch) => {
+  const edit = (kernel, solid, angleDegrees, batch, neutral=0) => {
     const faces = [wall(kernel, solid)];
-    if (!batch) return JSON.parse(kernel.draftJournaled(solid, Uint32Array.from(faces), Float64Array.of(0,0,1), Float64Array.of(0,0,0), angleDegrees));
-    const [result] = JSON.parse(kernel.executeBatchV2(JSON.stringify([{op:'draftJournaled', args:{solid,faces,pullDirection:[0,0,1],neutralPoint:[0,0,0],angleDegrees}}])));
+    if (!batch) return JSON.parse(kernel.draftJournaled(solid, Uint32Array.from(faces), Float64Array.of(0,0,1), Float64Array.of(0,0,neutral), angleDegrees));
+    const [result] = JSON.parse(kernel.executeBatchV2(JSON.stringify([{op:'draftJournaled', args:{solid,faces,pullDirection:[0,0,1],neutralPoint:[0,0,neutral],angleDegrees}}])));
     assert.equal(result.error, undefined, JSON.stringify(result));
     return result.ok;
   };
@@ -1607,8 +1607,9 @@ export const runDraftHistoryRegression = ({ RemusKernel, RemusIo }) => {
       } finally { roundTrip.free(); }
       const before=Uint8Array.from(kernel.serializeSolids(Uint32Array.of(second.solid)));
       const journal=kernel.journalSummary();
-      for(const angle of [0,-80]) {
-        assert.throws(()=>edit(kernel,second.solid,angle,batch));
+      // From 20 below the base the steep wall is past all of the body there.
+      for(const [angle,neutral] of [[0,0],[-80,-20*scale]]) {
+        assert.throws(()=>edit(kernel,second.solid,angle,batch,neutral));
         assert.equal(kernel.journalSummary(),journal);
         assert.deepEqual(kernel.serializeSolids(Uint32Array.of(second.solid)),before);
         checkRefs(kernel,second.solid,refs);

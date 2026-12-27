@@ -700,8 +700,12 @@ does not itself promote or demote anything.
   each drafted face's new plane, or wholly beyond its old one) is carried
   through as its own shell (#2031; `qualify_draft.rs`,
   `regress_sealed_cavity_shells.rs`).
+- Bounded cell: walls of a convex, all-planar body that meet before they reach
+  the face they carry close along a ridge, at an apex or on an undrafted wall,
+  and that face is recorded deleted (`draft_past_meeting_walls.rs`).
 - Unsupported-typed cells (both-sides tested): zero angle, non-planar target,
-  drafted face carrying a hole rim, a cavity not proven clear of the taper,
+  a face vanishing from a body that is not convex and planar, a drafted face
+  that would itself vanish, drafted face carrying a hole rim, a cavity not proven clear of the taper,
   foreign face, parting-plane target, moved inner wires, curved re-trim
   neighbours that are not recognized blends.
 

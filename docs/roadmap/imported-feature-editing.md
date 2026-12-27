@@ -114,7 +114,7 @@ import.
 | `shapr3d_hammer_holder.step` | 160 | 115 seeds refused. 77 meet a freeform face outside the circular-section family; 38 meet a tangent edge that is neither a rolling contact nor a continuation. None of its 42 NURBS faces is an elementary surface at `1e-6` (21 of degree (2, 1), 13 of degree (3, 1), 8 of degree (3, 3)). |
 | `multicavity_cavity_{0,1}`, `scoop_cavity_{0,1}` | 9 each | 14 NURBS faces that are exact planes, degree (1, 3), refused as freeform. |
 | `openzcad_e_nurbs_fillet_plate.step` | 10 | 4 NURBS fillets, degree (2, 1), unproven. |
-| `openzcad_e_analytic_fillet_plate.step` | 10 | 4 cylinder fillets recognized in 4 groups, none removable (reason not yet read). |
+| `openzcad_e_analytic_fillet_plate.step` | 10 | 4 cylinder fillets recognized in 4 groups. None was removable while the arcs on the plate's faces were read as splines; each now resizes and unfillets exactly (`resize_blend_step.rs`). |
 | `oring_nested_holes.step` | 47 | 8 fillets recognized, none removable: "the band rolls on 4 non-blend supports". |
 | `lipfuse_*_lip.step` | 49 each | 37 seeds without a sharp form: 21 corners where no band ends, 16 supports with no closed-form carrier (cones). |
 | `complex_rational_half_cylinder.step` | 4 | An exact rational half cylinder that `recognize_surface` does not read as a cylinder at `1e-6`. |

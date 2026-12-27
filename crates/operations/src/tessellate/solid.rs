@@ -24,9 +24,10 @@ use super::mesh_ops::fill_sub_deflection_triangular_gaps;
 use super::nonplanar::{
     BandOutcome, StalledRims, revolution_band_shared, tessellate_cone_apex_fan_shared,
     tessellate_converted_wall_band_shared, tessellate_latitude_band_shared,
-    tessellate_narrow_ruled_band_shared, tessellate_nonplanar_cdt, tessellate_nonplanar_snap,
-    tessellate_nurbs_blend_band_shared, tessellate_nurbs_pole_cap_shared,
-    tessellate_sphere_cap_shared, tessellate_torus_notch_band, tessellate_torus_two_rim_band,
+    tessellate_narrow_ruled_band_shared, tessellate_nonplanar_cdt_filled,
+    tessellate_nonplanar_snap, tessellate_nurbs_blend_band_shared,
+    tessellate_nurbs_pole_cap_shared, tessellate_sphere_cap_shared, tessellate_torus_notch_band,
+    tessellate_torus_two_rim_band,
 };
 use super::nurbs::{compute_angular_range, compute_v_param_range};
 use super::planar::{
@@ -880,6 +881,46 @@ pub fn tessellate_solid_grouped_with_tolerance(
         deflection,
         angular_tol,
         MeshBoundaryMode::ClosedSolid,
+    )
+}
+
+/// Face-grouped mesh with fewer triangles, **for display only**.
+///
+/// As [`tessellate_solid_grouped_with_tolerance`], but a cylinder wall whose
+/// trim crosses its rulings (cut by another cylinder or a slant plane, or with
+/// a stepped rim) is laid out along them, and a spline wall straight between
+/// two level rims takes only the rows its twist and its rims' samples need.
+/// That takes a tenth to a hundredth of the triangles the default gives such a
+/// wall. Every other face is meshed as by default.
+///
+/// The mesh is closed and each face keeps its orientation. These cylinder walls
+/// stay within `deflection`, and the spline walls as near to it as by default.
+/// They pay for the smaller count, though:
+///
+/// * their triangles are long and thin, most with an angle of a degree or two;
+/// * they use the whole deflection where the default stays far inside it, so
+///   areas and volumes summed over the mesh are several times farther off, and
+///   flat triangle normals too (vertex normals are the surface's own).
+///
+/// Do not measure, classify, simulate or export with it. Those take
+/// [`tessellate_solid_for_analysis`] or
+/// [`tessellate_solid_grouped_with_tolerance`].
+///
+/// # Errors
+///
+/// Returns an error if topology lookup or face tessellation fails.
+pub fn tessellate_solid_grouped_sparse_display(
+    topo: &Topology,
+    solid: SolidId,
+    deflection: f64,
+    angular_tol: f64,
+) -> Result<(TriangleMesh, Vec<u32>), crate::OperationsError> {
+    grouped_mesh(
+        topo,
+        solid,
+        deflection,
+        angular_tol,
+        MeshBoundaryMode::ClosedSparseDisplay,
     )
 }
 
@@ -2451,6 +2492,7 @@ fn cylinder_strip_eligible(topo: &Topology, id: FaceId) -> bool {
 enum MeshBoundaryMode {
     ClosedSolid,
     ClosedDisplayPositions,
+    ClosedSparseDisplay,
     OpenSheet,
     ClosedMeasurement,
     OpenMeasurement,
@@ -2885,6 +2927,14 @@ fn tessellate_faces_core(
     // cap or a trimmed neighbour still needs every shared rim sample.
     let allow_analytic_hemisphere =
         !circle_floor && is_analytic_sphere(topo, all_faces, deflection, angular_tol)?;
+    let wall_fill = match boundary_mode {
+        MeshBoundaryMode::ClosedSparseDisplay => face_cache::WallFill::SparseDisplay,
+        MeshBoundaryMode::ClosedSolid
+        | MeshBoundaryMode::ClosedDisplayPositions
+        | MeshBoundaryMode::OpenSheet
+        | MeshBoundaryMode::ClosedMeasurement
+        | MeshBoundaryMode::OpenMeasurement => face_cache::WallFill::Even,
+    };
     let mut cache_session = face_cache::Session::begin(retention);
     // Vertices below `pool_len` are the shared boundary pool (and planar
     // Steiner points); each curved face's own vertices follow.
@@ -2925,6 +2975,7 @@ fn tessellate_faces_core(
                     allow_latitude_cap,
                     allow_analytic_hemisphere,
                     cylinder_strip,
+                    wall_fill,
                 },
                 &plan.edge_chains,
                 &plan.merged.positions,
@@ -2965,6 +3016,7 @@ fn tessellate_faces_core(
             allow_latitude_cap,
             allow_analytic_hemisphere,
             cylinder_strip,
+            wall_fill,
             body,
             &plan.edge_chains,
             &mut plan.merged,
@@ -3144,6 +3196,7 @@ fn tessellate_faces_core(
     let closed = matches!(
         boundary_mode,
         MeshBoundaryMode::ClosedSolid
+            | MeshBoundaryMode::ClosedSparseDisplay
             | MeshBoundaryMode::ClosedMeasurement
             | MeshBoundaryMode::ClosedDisplayPositions
     );
@@ -3329,6 +3382,7 @@ fn tessellate_revolved_wall_shared(
     angular_tol: f64,
     circle_floor: bool,
     allow_cylinder_strip: bool,
+    wall_fill: face_cache::WallFill,
     edge_global_indices: &DetHashMap<usize, Vec<u32>>,
     merged: &mut TriangleMesh,
     point_to_global: &mut PointMergeMap,
@@ -3339,7 +3393,7 @@ fn tessellate_revolved_wall_shared(
         let idx_save = merged.indices.len();
         let map_save = point_to_global.clone();
         let attempt = super::nonplanar::with_spliced_cylinder_walks(|| {
-            tessellate_nonplanar_cdt(
+            tessellate_nonplanar_cdt_filled(
                 topo,
                 face_id,
                 face_data,
@@ -3347,6 +3401,7 @@ fn tessellate_revolved_wall_shared(
                 angular_tol,
                 circle_floor,
                 allow_cylinder_strip,
+                wall_fill,
                 edge_global_indices,
                 merged,
                 point_to_global,
@@ -3368,6 +3423,7 @@ fn tessellate_revolved_wall_shared(
         angular_tol,
         circle_floor,
         allow_cylinder_strip,
+        wall_fill,
         edge_global_indices,
         merged,
         point_to_global,
@@ -3386,6 +3442,7 @@ fn tessellate_revolved_wall_stored(
     angular_tol: f64,
     circle_floor: bool,
     allow_cylinder_strip: bool,
+    wall_fill: face_cache::WallFill,
     edge_global_indices: &DetHashMap<usize, Vec<u32>>,
     merged: &mut TriangleMesh,
     point_to_global: &mut PointMergeMap,
@@ -3458,6 +3515,7 @@ fn tessellate_revolved_wall_stored(
             angular_tol,
             circle_floor,
             allow_cylinder_strip,
+            wall_fill,
             is_standard_rect,
             edge_global_indices,
             merged,
@@ -3481,6 +3539,7 @@ fn tessellate_revolved_wall_stored(
         angular_tol,
         circle_floor,
         allow_cylinder_strip,
+        wall_fill,
         is_standard_rect,
         edge_global_indices,
         merged,
@@ -3519,6 +3578,7 @@ fn tessellate_revolved_wall_stored(
         angular_tol,
         circle_floor,
         allow_cylinder_strip,
+        wall_fill,
         is_standard_rect,
         edge_global_indices,
         merged,
@@ -3538,6 +3598,7 @@ fn revolved_wall_fallback(
     angular_tol: f64,
     circle_floor: bool,
     allow_cylinder_strip: bool,
+    wall_fill: face_cache::WallFill,
     is_standard_rect: bool,
     edge_global_indices: &DetHashMap<usize, Vec<u32>>,
     merged: &mut TriangleMesh,
@@ -3558,7 +3619,7 @@ fn revolved_wall_fallback(
             let pos_save = merged.positions.len();
             let nrm_save = merged.normals.len();
             let idx_save = merged.indices.len();
-            let cdt_ok = tessellate_nonplanar_cdt(
+            let cdt_ok = tessellate_nonplanar_cdt_filled(
                 topo,
                 face_id,
                 face_data,
@@ -3566,6 +3627,7 @@ fn revolved_wall_fallback(
                 angular_tol,
                 circle_floor,
                 allow_cylinder_strip,
+                wall_fill,
                 edge_global_indices,
                 merged,
                 point_to_global,
@@ -3599,7 +3661,7 @@ fn revolved_wall_fallback(
         let pos_save = merged.positions.len();
         let nrm_save = merged.normals.len();
         let idx_save = merged.indices.len();
-        let cdt_ok = tessellate_nonplanar_cdt(
+        let cdt_ok = tessellate_nonplanar_cdt_filled(
             topo,
             face_id,
             face_data,
@@ -3607,6 +3669,7 @@ fn revolved_wall_fallback(
             angular_tol,
             circle_floor,
             allow_cylinder_strip,
+            wall_fill,
             edge_global_indices,
             merged,
             point_to_global,
@@ -3741,6 +3804,7 @@ pub(super) fn tessellate_face_with_shared_edges(
     allow_latitude_cap: bool,
     allow_analytic_hemisphere: bool,
     cylinder_strip: face_cache::CylinderStripPolicy,
+    wall_fill: face_cache::WallFill,
     body: Option<&BodyShells>,
     edge_global_indices: &DetHashMap<usize, Vec<u32>>,
     merged: &mut TriangleMesh,
@@ -3932,7 +3996,7 @@ pub(super) fn tessellate_face_with_shared_edges(
             let pos_save = merged.positions.len();
             let nrm_save = merged.normals.len();
             let idx_save = merged.indices.len();
-            let cdt_ok = tessellate_nonplanar_cdt(
+            let cdt_ok = tessellate_nonplanar_cdt_filled(
                 topo,
                 face_id,
                 face_data,
@@ -3940,6 +4004,7 @@ pub(super) fn tessellate_face_with_shared_edges(
                 angular_tol,
                 circle_floor,
                 allow_cylinder_strip,
+                wall_fill,
                 edge_global_indices,
                 merged,
                 point_to_global,
@@ -3982,6 +4047,7 @@ pub(super) fn tessellate_face_with_shared_edges(
             angular_tol,
             circle_floor,
             allow_cylinder_strip,
+            wall_fill,
             edge_global_indices,
             merged,
             point_to_global,
@@ -4062,7 +4128,7 @@ pub(super) fn tessellate_face_with_shared_edges(
             let idx_save = merged.indices.len();
             let ptg_count_save = point_to_global.len();
 
-            let cdt_ok = tessellate_nonplanar_cdt(
+            let cdt_ok = tessellate_nonplanar_cdt_filled(
                 topo,
                 face_id,
                 face_data,
@@ -4070,6 +4136,7 @@ pub(super) fn tessellate_face_with_shared_edges(
                 angular_tol,
                 circle_floor,
                 allow_cylinder_strip,
+                wall_fill,
                 edge_global_indices,
                 merged,
                 point_to_global,
@@ -4431,6 +4498,7 @@ mod inner_tangent_runout_tests {
                         true,
                         false,
                         face_cache::CylinderStripPolicy::Ineligible,
+                        face_cache::WallFill::Even,
                         Some(&BodyShells::of_faces(&faces)),
                         &plan.edge_chains,
                         &mut plan.merged,

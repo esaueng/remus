@@ -279,11 +279,6 @@ const MAIN_COUNTS: [[Option<(usize, usize, usize)>; 5]; 8] = [
     ],
 ];
 
-// Mixed ellipse and spline walls are still construction compatibility
-// checks only. Their measured volumes disagree with Pappus on main.
-const MAIN_ELLIPSE_MASS: f64 = 4_181.250_595_000_443;
-const MAIN_SPLINE_MASS: f64 = 9_761.538_999_444_214;
-
 fn verify_family(family: usize, sweeps: std::ops::Range<usize>) {
     for sweep in sweeps {
         let mut t = Topology::new();
@@ -311,7 +306,8 @@ fn verify_family(family: usize, sweeps: std::ops::Range<usize>) {
         let counts = solid_entity_counts(&t, solid).unwrap();
         // Complete circular holes now have one toroidal wall and one seam
         // each, like the single-edge walls of the straight extrusions.
-        let meridians = sweep == 4 && matches!(family, 1 | 2 | 5..=7);
+        // Every curved edge of the outline sweeps its own band, never its chord.
+        let meridians = sweep == 4 && family != 0;
         let expected_counts = if meridians {
             MAIN_COUNTS[family][0]
         } else {
@@ -343,10 +339,6 @@ fn verify_family(family: usize, sweeps: std::ops::Range<usize>) {
                     .issues
                     .is_empty()
             );
-        } else if sweep == 4 && family == 3 {
-            assert!((volume - MAIN_ELLIPSE_MASS).abs() < 1e-7);
-        } else if sweep == 4 && family == 4 {
-            assert!((volume - MAIN_SPLINE_MASS).abs() < 1e-7);
         } else {
             assert!(
                 (volume - area * factor).abs() < 1e-8 * area,

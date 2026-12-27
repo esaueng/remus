@@ -4,7 +4,8 @@
 //! Revolve rotates a planar face around an arbitrary axis to produce cylinders,
 //! cones, torus-like shapes, and other bodies of revolution. The swept side
 //! surfaces are represented as rational NURBS (degree-2 in the circular
-//! direction), which exactly represent circular arcs.
+//! direction), which exactly represent circular arcs. A curved profile edge
+//! sweeps its own curve, never the chord between its ends.
 
 use std::f64::consts::{FRAC_PI_2, PI};
 
@@ -22,58 +23,18 @@ use remus_topology::wire::{OrientedEdge, Wire};
 
 use crate::dot_normal_point;
 
+mod meridian;
 mod polar;
 
 /// Minimum radial distance threshold for non-degenerate arcs.
 const MIN_RADIAL_LEN: f64 = 1e-12;
 
-/// A partial-revolve profile boundary is treated as planar when its deviation
-/// from the best-fit plane is below this fraction of the boundary's size.
-const PLANARITY_REL_TOL: f64 = 1e-6;
 /// Linear classification threshold for analytic revolution bands, in mm.
 const ANALYTIC_BAND_TOL_MM: f64 = 1e-9;
 /// Dimensionless dot-product threshold for axis-in-plane checks.
 const AXIS_IN_PLANE_DOT_TOL: f64 = 1e-9;
 /// Scale-relative threshold for rejecting zero-area profile polygons.
 const DEGENERATE_PROFILE_AREA_REL_TOL: f64 = 1e-9;
-
-/// Reject cap wires whose trimmed curve geometry leaves the proposed plane.
-///
-/// Checking vertices alone is insufficient: a spline or conic can have both
-/// endpoints on a plane while bowing away from it. Sampling every trimmed edge
-/// also covers inner wires, which become holes in both partial-revolve caps.
-fn validate_cap_wires_planar(
-    topo: &Topology,
-    wire_ids: impl IntoIterator<Item = remus_topology::wire::WireId>,
-    plane_point: Point3,
-    normal: Vec3,
-    tolerance: f64,
-) -> Result<(), crate::OperationsError> {
-    const CURVE_INTERVALS: usize = 32;
-
-    for wire_id in wire_ids {
-        for oriented in topo.wire(wire_id)?.edges() {
-            let edge = topo.edge(oriented.edge())?;
-            let start = topo.vertex(edge.start())?.point();
-            let end = topo.vertex(edge.end())?.point();
-            let (t0, t1) =
-                crate::authoritative_edge_domain(edge, "revolve cap-planarity validation")?;
-            for index in 0..=CURVE_INTERVALS {
-                #[allow(clippy::cast_precision_loss)]
-                let fraction = index as f64 / CURVE_INTERVALS as f64;
-                let point =
-                    edge.curve()
-                        .evaluate_with_endpoints(t0 + (t1 - t0) * fraction, start, end);
-                if (point - plane_point).dot(normal).abs() > tolerance {
-                    return Err(crate::OperationsError::InvalidInput {
-                        reason: "partial revolve cap boundary is not planar".into(),
-                    });
-                }
-            }
-        }
-    }
-    Ok(())
-}
 
 /// Rotate a point around an axis (origin + unit direction) by angle θ.
 ///
@@ -474,7 +435,7 @@ fn holds_sphere_meridian(
                 if matches!(
                     polar_cap_reading(c, sp, ep, axis_origin, axis, direction, lin),
                     Some(CapReading::Certified | CapReading::Unresolved)
-                ) || torus_meridian(edge, true, axis_origin, axis, direction)
+                ) || torus_meridian(topo, edge, true, axis_origin, axis, direction)
                     .is_some_and(|arc| arc.sphere.is_some())
                     || sphere_meridian_reading(edge, c, axis_origin, axis, direction)
                         == Some(CapReading::Unresolved)
@@ -535,6 +496,72 @@ fn meets_axis_on_one_side(
     Ok(meets)
 }
 
+/// The point of the axis everything about it is read from: `origin` itself
+/// near the profile, and otherwise a point beside the profile, as a remote
+/// one sets the rounding of every distance from the axis and the threshold of
+/// the profile's area.
+///
+/// The centre of a profile arc on the axis is such a point: exactly on it, or
+/// of a sphere's meridian certified against `origin` as given, whose rounding
+/// that certificate allows for ([`sphere_meridian_reading`]). Any other is
+/// `origin` stepped along the given direction, rounded once in each
+/// coordinate; a sphere's meridian unresolved against `origin` and not
+/// certified there keeps `origin`, and so its refusal.
+fn axis_origin_at_profile(
+    topo: &Topology,
+    face: FaceId,
+    origin: Point3,
+    direction: Vec3,
+) -> Result<Point3, crate::OperationsError> {
+    let axis = direction.normalize()?;
+    let data = topo.face(face)?;
+    let mut points = Vec::new();
+    let mut arcs = Vec::new();
+    for wire in std::iter::once(data.outer_wire()).chain(data.inner_wires().iter().copied()) {
+        for oe in topo.wire(wire)?.edges() {
+            let edge = topo.edge(oe.edge())?;
+            points.push(topo.vertex(edge.start())?.point());
+            if let EdgeCurve::Circle(circle) = edge.curve() {
+                points.push(circle.center());
+                arcs.push((edge, circle));
+            }
+        }
+    }
+    let Some(&at) = points.first() else {
+        return Ok(origin);
+    };
+    let run = (at - origin).dot(direction) / direction.length_squared();
+    let stepped = Point3::new(
+        direction.x().mul_add(run, origin.x()),
+        direction.y().mul_add(run, origin.y()),
+        direction.z().mul_add(run, origin.z()),
+    );
+    let reach = points
+        .iter()
+        .map(|&p| (p - stepped).length())
+        .fold(0.0, f64::max);
+    if (stepped - origin).length() <= 16.0 * reach {
+        return Ok(origin);
+    }
+    let mut center = None;
+    for (edge, circle) in arcs {
+        let c = circle.center();
+        let reading = |at| sphere_meridian_reading(edge, circle, at, axis, direction);
+        let given = reading(origin);
+        if given == Some(CapReading::Unresolved) && reading(stepped) != Some(CapReading::Certified)
+        {
+            return Ok(origin);
+        }
+        if center.is_none()
+            && (given == Some(CapReading::Certified)
+                || remus_math::analytic_intersection::certified_on_axis(c, origin, direction))
+        {
+            center = Some(c);
+        }
+    }
+    Ok(center.unwrap_or(stepped))
+}
+
 /// The refusal to sweep a spherical meridian's chord.
 fn sphere_meridian_refusal() -> crate::OperationsError {
     crate::OperationsError::Unsupported {
@@ -552,9 +579,11 @@ fn radial_axial(p: Point3, axis_origin: Point3, axis: Vec3) -> (f64, f64) {
 }
 
 /// A trimmed circle in a plane containing the sweep axis, clear of that
-/// axis. Its rotated copies are the exact meridians of a ring torus, or,
-/// with `sphere` set to the sphere's centre, of that sphere
-/// ([`sphere_meridian`]).
+/// axis. Its rotated copies are the exact meridians of a ring torus, or of a
+/// spindle torus when the circle reaches the axis but the arc stays on its
+/// centre's side, or, with `sphere` set to the sphere's centre, of that
+/// sphere ([`sphere_meridian`]). An arc that ends beside its vertex on the axis
+/// is none of these: a torus round it would not close there.
 struct TorusMeridian<'a> {
     circle: &'a remus_math::curves::Circle3D,
     range: (f64, f64),
@@ -562,13 +591,14 @@ struct TorusMeridian<'a> {
     sphere: Option<Point3>,
 }
 
-fn torus_meridian(
-    edge: &Edge,
+fn torus_meridian<'a>(
+    topo: &Topology,
+    edge: &'a Edge,
     forward: bool,
     origin: Point3,
     axis: Vec3,
     direction: Vec3,
-) -> Option<TorusMeridian<'_>> {
+) -> Option<TorusMeridian<'a>> {
     let EdgeCurve::Circle(circle) = edge.curve() else {
         return None;
     };
@@ -576,10 +606,17 @@ fn torus_meridian(
     let radial = offset - axis * offset.dot(axis);
     let normal = circle.u_axis().cross(circle.v_axis());
     if radial.length() <= circle.radius() + ANALYTIC_BAND_TOL_MM {
-        return sphere_meridian(edge, circle, forward, origin, axis, direction);
+        let sphere = sphere_meridian_reading(edge, circle, origin, axis, direction);
+        if !matches!(sphere, None | Some(CapReading::Off)) {
+            return sphere_meridian(edge, circle, forward, origin, axis, direction);
+        }
+        if !meridian::on_centre_side(circle, edge.strict_domain().ok()?, radial) {
+            return None;
+        }
     }
     if normal.dot(axis).abs() > AXIS_IN_PLANE_DOT_TOL
         || normal.dot(radial).abs() > ANALYTIC_BAND_TOL_MM
+        || meridian::leaves_its_pole(topo, edge, circle, origin, axis)?
     {
         return None;
     }
@@ -714,10 +751,9 @@ fn sphere_meridian_reading(
 /// and no reversed wire lists the wall's corners in the order saved references
 /// were made with.
 ///
-/// A general spline profile edge, a spindle/self-intersecting torus arc (arc
-/// radius ≥ its centre's axis distance), and degenerate on-axis bands keep the
-/// NURBS band. The analytic full-turn path handles spherical meridians
-/// before this segmented fallback.
+/// Every other curved edge sweeps its own patch ([`meridian::Piece`]) and is
+/// not read here; degenerate on-axis bands keep the NURBS band. The analytic
+/// full-turn path handles spherical meridians before this segmented fallback.
 #[allow(clippy::too_many_arguments)]
 fn revolution_band_surface(
     profile_curve: &EdgeCurve,
@@ -927,9 +963,10 @@ fn revolution_torus_band(
     let axial = axis * to_center.dot(axis);
     let radial = to_center - axial;
     let major = radial.length();
-    // Centre on the axis → sphere band (a different surface type); spindle /
-    // horn torus (major ≤ minor) self-intersects. Both keep the NURBS band.
-    if major <= arc_radius + tol {
+    // Centre on the axis → sphere band (a different surface type); a spindle /
+    // horn torus (major ≤ minor) self-intersects. Only an arc read as a
+    // meridian is known to stay clear of where it does.
+    if major <= arc_radius + tol && meridian.is_none() {
         return Ok(None);
     }
     let torus_center = axis_origin + axial;
@@ -973,7 +1010,28 @@ struct WireRevolveData {
     /// every ring, used as stored.
     on_axis: Vec<bool>,
     input_oriented: Vec<OrientedEdge>,
+    /// The meridian piece edge `i` was cut to, where it sweeps patches.
+    pieces: Vec<Option<meridian::Piece>>,
     n: usize,
+}
+
+impl WireRevolveData {
+    /// Whether edge `i` of ring `ring` is stored the way its wire runs. The
+    /// profile's own edges, one along the axis among them, and the pieces of
+    /// curved meridians keep their stored direction.
+    fn runs_forward(&self, ring: usize, i: usize) -> bool {
+        let kept = ring == 0 || self.on_axis[i] || self.pieces[i].is_some();
+        !kept || self.input_oriented[i].is_forward()
+    }
+
+    /// The edges of ring `ring`, in the wire's order and direction.
+    fn ring(&self, ring: usize) -> Vec<OrientedEdge> {
+        self.ring_edges[ring]
+            .iter()
+            .enumerate()
+            .map(|(i, &edge)| OrientedEdge::new(edge, self.runs_forward(ring, i)))
+            .collect()
+    }
 }
 
 /// Fast exact path for revolving a single circular profile a full turn: the
@@ -1170,6 +1228,27 @@ fn classify_profile_edge_in_frame(
     }
 }
 
+/// The torus band of an arc whose circle reaches the axis while the arc stays
+/// on its centre's side of it.
+fn spindle_band(
+    topo: &Topology,
+    edge: &Edge,
+    origin: Point3,
+    axis: Vec3,
+    direction: Vec3,
+) -> Option<RevEdge> {
+    let arc = torus_meridian(topo, edge, true, origin, axis, direction)?;
+    if arc.sphere.is_some() || edge.is_closed() {
+        return None;
+    }
+    let center = arc.circle.center();
+    Some(RevEdge::Torus {
+        center,
+        major: radial_axial(center, origin, axis).0,
+        minor: arc.circle.radius(),
+    })
+}
+
 /// Fast exact path: a FULL revolution of a fully-analytic planar profile (every
 /// edge a line or circular arc) built as ONE periodic face per profile edge —
 /// matching `make_cylinder`/`make_cone`/`make_torus` — instead of the segmented
@@ -1230,6 +1309,7 @@ pub fn supports_analytic_full_revolution(
     if Tolerance::new().approx_eq(axis_direction.length_squared(), 0.) {
         return Ok(false);
     }
+    let axis_origin = axis_origin_at_profile(topo, face, axis_origin, axis_direction)?;
     Ok(
         analytic_full_revolution_plan(topo, face, axis_origin, axis, axis_direction, true)?
             .is_some()
@@ -1393,7 +1473,8 @@ fn analytic_plan_in_frame(
             axis,
             direction,
             lin,
-        ) else {
+        )
+        .or_else(|| spindle_band(topo, edge, axis_origin, axis, direction)) else {
             return Ok(None);
         };
         // Interior samples for arcs, taken in the curve's NATURAL start→end
@@ -1484,14 +1565,10 @@ fn analytic_plan_in_frame(
     if pts2.iter().any(|&(x, _)| x < -lin) {
         return Ok(None);
     }
-    let mut area2 = 0.0_f64;
-    let mut scale = 0.0_f64;
-    for i in 0..pts2.len() {
-        let (x0, y0) = pts2[i];
-        let (x1, y1) = pts2[(i + 1) % pts2.len()];
-        area2 += x0.mul_add(y1, -(x1 * y0));
-        scale = scale.max(x0.abs()).max(y0.abs());
-    }
+    let scale = pts2
+        .iter()
+        .fold(0.0_f64, |scale, (x, y)| scale.max(x.abs()).max(y.abs()));
+    let area2 = 2.0 * meridian::signed_area(topo, &oriented, e_r.cross(axis))?.value;
     if area2.abs() <= scale * scale * DEGENERATE_PROFILE_AREA_REL_TOL {
         return Ok(None); // degenerate (zero-area) profile — defer
     }
@@ -1542,7 +1619,7 @@ fn try_holed_sphere_revolution(
     for hole in holes {
         if let [oe] = topo.wire(hole)?.edges() {
             let edge = topo.edge(oe.edge())?;
-            let Some(arc) = torus_meridian(edge, true, axis_origin, axis, direction)
+            let Some(arc) = torus_meridian(topo, edge, true, axis_origin, axis, direction)
                 .filter(|arc| edge.start() == edge.end() && arc.sphere.is_none())
             else {
                 return Ok(None);
@@ -1574,19 +1651,22 @@ fn try_holed_sphere_revolution(
         cavities.push(Cavity::Analytic(plan));
     }
 
-    let outer_faces = match outer {
-        Outer::Analytic(plan) => build_analytic_revolution_faces(
+    let body = match outer {
+        Outer::Analytic(plan) => build_analytic_revolution(
             topo,
             plan.origin,
             axis,
             plan.radial,
             plan.ccw,
             &plan.profile,
-            None,
         )?,
-        Outer::Segment(segment) => polar::segment_faces(topo, segment)?,
+        Outer::Segment(segment) => {
+            let shell = Shell::new(polar::segment_faces(topo, segment)?)?;
+            let shell = topo.add_shell(shell);
+            topo.add_solid(Solid::new(shell, vec![]))
+        }
     };
-    let mut inner_shells = Vec::with_capacity(cavities.len());
+    let mut inner_shells = topo.solid(body)?.inner_shells().to_vec();
     for cavity in cavities {
         let faces = match cavity {
             // The other winding puts the material outside the hole.
@@ -1598,7 +1678,10 @@ fn try_holed_sphere_revolution(
                 !plan.ccw,
                 &plan.profile,
                 None,
-            )?,
+            )?
+            .into_iter()
+            .map(|(_, face)| face)
+            .collect(),
             Cavity::Ring(surface) => {
                 // The torus fast path's face, its fundamental polygon
                 // a → b → a⁻¹ → b⁻¹ run the other way and the face reversed.
@@ -1628,8 +1711,8 @@ fn try_holed_sphere_revolution(
         inner_shells
             .push(topo.add_shell(Shell::new(faces).map_err(crate::OperationsError::Topology)?));
     }
-    let shell = topo.add_shell(Shell::new(outer_faces).map_err(crate::OperationsError::Topology)?);
-    Ok(Some(topo.add_solid(Solid::new(shell, inner_shells))))
+    *topo.solid_mut(body)? = Solid::new(topo.solid(body)?.outer_shell(), inner_shells);
+    Ok(Some(body))
 }
 
 /// Build the periodic faces for a classified analytic full revolution (see
@@ -1658,12 +1741,107 @@ fn build_analytic_revolution_recorded(
 ) -> Result<SolidId, crate::OperationsError> {
     let faces =
         build_analytic_revolution_faces(topo, axis_origin, axis, e_r, ccw, profile, construction)?;
-    let shell = Shell::new(faces).map_err(crate::OperationsError::Topology)?;
-    let shell_id = topo.add_shell(shell);
-    Ok(topo.add_solid(Solid::new(shell_id, vec![])))
+    let on_axis: Vec<bool> = profile
+        .iter()
+        .map(|pe| matches!(pe.class, RevEdge::OnAxis))
+        .collect();
+    let heights: Vec<f64> = profile
+        .iter()
+        .map(|pe| (pe.sp - axis_origin).dot(axis))
+        .collect();
+    let lin = Tolerance::new().linear;
+    let corners: Vec<bool> = profile
+        .iter()
+        .map(|pe| radial_axial(pe.sp, axis_origin, axis).0 < lin)
+        .collect();
+    let chains = axis_chains(&on_axis, &corners, &heights, ccw)?;
+    solid_of_chains(topo, faces, &chains)
 }
 
-/// The faces of [`build_analytic_revolution_recorded`]. With `ccw` the
+/// The shell each profile edge's faces bound in a full turn: 0 for the outer
+/// one, then the cavities.
+///
+/// The profile runs along the axis wherever its material reaches it, so each
+/// stretch between two such runs, or two corners on the axis, closes on its
+/// own. The outer one runs along the axis the way the profile turns, up it for
+/// one that turns counterclockwise (`ccw`) in the radial and axial chart. Any
+/// other runs back and encloses a void on the axis, which may touch the skin
+/// or the next void at such a corner. `on_axis` says which edges run along
+/// the axis, `corners` which start on it, and `heights` where along it.
+fn axis_chains(
+    on_axis: &[bool],
+    corners: &[bool],
+    heights: &[f64],
+    ccw: bool,
+) -> Result<Vec<usize>, crate::OperationsError> {
+    let n = on_axis.len();
+    let mut shells = vec![0; n];
+    let leaves = |i: usize| corners[i] && !on_axis[i];
+    let Some(first) = (0..n).find(|&i| leaves(i)) else {
+        return Ok(shells);
+    };
+    // Each stretch with how far up the axis it leads.
+    let mut chains: Vec<(Vec<usize>, f64)> = Vec::new();
+    for i in (0..n).map(|k| (first + k) % n) {
+        if on_axis[i] {
+            continue;
+        }
+        if leaves(i) {
+            chains.push((Vec::new(), -heights[i]));
+        }
+        if let Some((edges, up)) = chains.last_mut() {
+            edges.push(i);
+            if corners[(i + 1) % n] {
+                *up += heights[(i + 1) % n];
+            }
+        }
+    }
+    if chains.len() == 1 {
+        return Ok(shells);
+    }
+    let lin = Tolerance::new().linear;
+    let along = |up: f64| if ccw { up } else { -up };
+    let outer = chains.iter().filter(|(_, up)| along(*up) > lin).count();
+    let voids = chains.iter().filter(|(_, up)| along(*up) < -lin).count();
+    if outer != 1 || voids + 1 != chains.len() {
+        return Err(meridian::refusal(
+            "a full turn whose parts touch at a point of the axis",
+        ));
+    }
+    let mut next = 0;
+    for (edges, up) in &chains {
+        if along(*up) < 0.0 {
+            next += 1;
+            for &i in edges {
+                shells[i] = next;
+            }
+        }
+    }
+    Ok(shells)
+}
+
+/// The solid of `faces`, each given with the profile edge it was swept from,
+/// in the shells `chains` names ([`axis_chains`]).
+fn solid_of_chains(
+    topo: &mut Topology,
+    faces: Vec<(usize, FaceId)>,
+    chains: &[usize],
+) -> Result<SolidId, crate::OperationsError> {
+    let count = chains.iter().max().map_or(1, |last| last + 1);
+    let mut shells = vec![Vec::new(); count];
+    for (edge, face) in faces {
+        shells[chains[edge]].push(face);
+    }
+    let mut ids = shells
+        .into_iter()
+        .map(|faces| Ok(topo.add_shell(Shell::new(faces)?)))
+        .collect::<Result<Vec<_>, crate::OperationsError>>()?;
+    let outer = ids.remove(0);
+    Ok(topo.add_solid(Solid::new(outer, ids)))
+}
+
+/// The faces of [`build_analytic_revolution_recorded`], each with the profile
+/// edge it was swept from. With `ccw` the
 /// other way round from the profile's winding they bound the material
 /// outside the swept profile: a cavity.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
@@ -1675,7 +1853,7 @@ fn build_analytic_revolution_faces(
     ccw: bool,
     profile: &[ProfileEdge],
     mut construction: Option<&mut RevolveConstruction>,
-) -> Result<Vec<FaceId>, crate::OperationsError> {
+) -> Result<Vec<(usize, FaceId)>, crate::OperationsError> {
     use remus_topology::edge::EdgeId;
     let lin = Tolerance::new().linear;
     let n = profile.len();
@@ -1712,7 +1890,7 @@ fn build_analytic_revolution_faces(
         }
     }
 
-    let mut faces: Vec<FaceId> = Vec::with_capacity(n);
+    let mut faces: Vec<(usize, FaceId)> = Vec::with_capacity(n);
 
     for (idx, pe) in profile.iter().enumerate() {
         let next = (idx + 1) % n;
@@ -1744,11 +1922,12 @@ fn build_analytic_revolution_faces(
                 let wire = topo.add_wire(Wire::new(vec![OrientedEdge::new(rim, north)], true)?);
                 let surface =
                     FaceSurface::Sphere(SphericalSurface::with_axis(center, radius, axis)?);
-                faces.push(topo.add_face(if north == effective_forward {
+                let face = topo.add_face(if north == effective_forward {
                     Face::new(wire, vec![], surface)
                 } else {
                     Face::new_reversed(wire, vec![], surface)
-                }));
+                });
+                faces.push((idx, face));
             }
             RevEdge::SphereBand { center, radius } => {
                 use remus_math::surfaces::SphericalSurface;
@@ -1767,11 +1946,12 @@ fn build_analytic_revolution_faces(
                 let inner = topo.add_wire(Wire::new(vec![OrientedEdge::new(hi, false)], true)?);
                 let surface =
                     FaceSurface::Sphere(SphericalSurface::with_axis(center, radius, axis)?);
-                faces.push(topo.add_face(if rising == ccw {
+                let face = topo.add_face(if rising == ccw {
                     Face::new(outer, vec![inner], surface)
                 } else {
                     Face::new_reversed(outer, vec![inner], surface)
-                }));
+                });
+                faces.push((idx, face));
             }
             RevEdge::Plane => {
                 // A disc (one end on the axis) or an annulus (both ends off the
@@ -1794,14 +1974,15 @@ fn build_analytic_revolution_faces(
                         .map_err(crate::OperationsError::Topology)?;
                     inner_wids.push(topo.add_wire(hole_wire));
                 }
-                faces.push(topo.add_face(Face::new(
+                let face = topo.add_face(Face::new(
                     cap_wid,
                     inner_wids,
                     FaceSurface::Plane {
                         normal: cap_normal,
                         d,
                     },
-                )));
+                ));
+                faces.push((idx, face));
             }
             RevEdge::Cylinder { .. } | RevEdge::Cone { .. } | RevEdge::Torus { .. } => {
                 if let Some(record) = construction.as_deref_mut() {
@@ -1889,11 +2070,12 @@ fn build_analytic_revolution_faces(
                 }
                 .map_err(crate::OperationsError::Topology)?;
                 let wall_wid = topo.add_wire(wall_wire);
-                faces.push(if reversed {
-                    topo.add_face(Face::new_reversed(wall_wid, vec![], surface))
+                let face = topo.add_face(if reversed {
+                    Face::new_reversed(wall_wid, vec![], surface)
                 } else {
-                    topo.add_face(Face::new(wall_wid, vec![], surface))
+                    Face::new(wall_wid, vec![], surface)
                 });
+                faces.push((idx, face));
             }
         }
     }
@@ -1904,7 +2086,7 @@ fn build_analytic_revolution_faces(
         });
     }
     if let Some(record) = construction {
-        record.faces.clone_from(&faces);
+        record.faces = faces.iter().map(|&(_, face)| face).collect();
     }
     Ok(faces)
 }
@@ -2279,14 +2461,16 @@ fn profile_winding_samples(
 }
 
 /// Traversal winding in the (radial, axial) chart about `axis`, or `None`
-/// for a degenerate polygon. Use the farthest-off-axis sample for the radial
-/// basis, matching [`try_analytic_full_revolution`].
+/// for a degenerate loop ([`meridian::signed_area`]).
+/// Use the farthest-off-axis sample for the radial basis, matching
+/// [`try_analytic_full_revolution`].
 fn profile_chart_is_ccw(
+    topo: &Topology,
+    oriented: &[OrientedEdge],
     pts: &[Point3],
     axis_origin: Point3,
     axis: Vec3,
-    local_chart: bool,
-) -> Option<bool> {
+) -> Result<Option<bool>, crate::OperationsError> {
     let mut e_r: Option<Vec3> = None;
     let mut best_r = 0.0_f64;
     for &p in pts {
@@ -2298,35 +2482,10 @@ fn profile_chart_is_ccw(
             e_r = radial.normalize().ok();
         }
     }
-    let e_r = e_r?; // None when the whole profile is on the axis.
-
-    // For a holed full turn each loop needs a resolved winding. Translate
-    // after selecting the radial basis so a small loop, or an origin far
-    // along the axis, cannot set the area threshold by its placement.
-    let chart_origin = if local_chart {
-        *pts.first()?
-    } else {
-        axis_origin
+    let Some(e_r) = e_r else {
+        return Ok(None); // the whole profile is on the axis
     };
-    let chart: Vec<(f64, f64)> = pts
-        .iter()
-        .map(|p| {
-            let v = *p - chart_origin;
-            (v.dot(e_r), v.dot(axis))
-        })
-        .collect();
-    let mut area2 = 0.0_f64;
-    let mut scale = 0.0_f64;
-    for i in 0..chart.len() {
-        let (x0, y0) = chart[i];
-        let (x1, y1) = chart[(i + 1) % chart.len()];
-        area2 += x0.mul_add(y1, -(x1 * y0));
-        scale = scale.max(x0.abs()).max(y0.abs());
-    }
-    if area2.abs() <= scale * scale * 1e-9 {
-        return None;
-    }
-    Some(area2 > 0.0)
+    Ok(meridian::signed_area(topo, oriented, e_r.cross(axis))?.turns_ccw())
 }
 
 /// Revolve a face around an axis to produce a solid of revolution.
@@ -2354,7 +2513,10 @@ fn profile_chart_is_ccw(
 /// turn of a spline meridian closed by a chord is refused if the kernel
 /// cannot preserve the meridian. A planar profile whose line and arc
 /// boundaries are proven to cross or retrace each other, or with a hole
-/// reaching outside its outline, is invalid input.
+/// reaching outside its outline, is invalid input. A planar profile not
+/// proven on one side of the axis (of the line nearest the axis, where its
+/// plane does not hold it) would sweep through itself and is refused, as is
+/// one that rises along the axis by no more than the linear tolerance.
 pub fn revolve(
     topo: &mut Topology,
     face: FaceId,
@@ -2739,43 +2901,92 @@ fn revolve_impl(
     let input_wire_id = face_data.outer_wire();
     let inner_wire_ids: Vec<remus_topology::wire::WireId> = face_data.inner_wires().to_vec();
 
-    // An exact meridian on any loop needs its rotated copies on every
-    // ring of a partial sweep, including the shared end-cap boundary.
-    // Keep a mixed freeform profile on its existing construction until
-    // every curved boundary can be carried to the cap without chording.
-    // The analytic full-turn path takes no holes, so a holed full turn
-    // also sweeps here; carry its meridians on every ring the same way,
-    // rather than revolving the chords between their split points.
-    let mut analytic_profile = !is_full || !inner_wire_ids.is_empty();
-    let mut has_meridian = false;
+    let mut profile_edges = Vec::new();
     for wire_id in std::iter::once(input_wire_id).chain(inner_wire_ids.iter().copied()) {
-        let edge_ids: Vec<_> = topo
-            .wire(wire_id)?
-            .edges()
-            .iter()
-            .map(OrientedEdge::edge)
-            .collect();
-        for edge_id in edge_ids {
-            crate::normalize_legacy_edge_domain(topo, edge_id, "revolve raw profile edge")?;
-            if analytic_profile {
-                let edge = topo.edge(edge_id)?;
-                if !matches!(edge.curve(), EdgeCurve::Line) {
-                    analytic_profile =
-                        torus_meridian(edge, true, axis_origin, axis, axis_direction).is_some();
-                    has_meridian |= analytic_profile;
-                }
+        profile_edges.extend(topo.wire(wire_id)?.edges().iter().map(OrientedEdge::edge));
+    }
+    for &edge in &profile_edges {
+        crate::normalize_legacy_edge_domain(topo, edge, "revolve raw profile edge")?;
+    }
+    let axis_origin = axis_origin_at_profile(topo, face, axis_origin, axis_direction)?;
+
+    // A boundary in one plane is a plane profile, whatever surface carries it:
+    // every check of one is asked of it here, once, on that plane.
+    let wire_ids: Vec<_> = std::iter::once(input_wire_id)
+        .chain(inner_wire_ids.iter().copied())
+        .collect();
+    let read_plane = if stored_plane_normal.is_some() {
+        None
+    } else {
+        meridian::boundary_plane(topo, &wire_ids, axis_origin, axis)?
+    };
+    let plane_normal = stored_plane_normal.or_else(|| read_plane.map(|(normal, _)| normal));
+    if let Some((normal, point)) = read_plane {
+        let d = dot_normal_point(normal, point);
+        let carrier = topo.face(face)?.surface().clone();
+        topo.face_mut(face)?
+            .set_surface(FaceSurface::Plane { normal, d });
+        let checked = crate::extrude::nesting::refuse_nested_profile(topo, face, "revolution")
+            .and_then(|()| refuse_crossing_profile(topo, face, tol.linear));
+        topo.face_mut(face)?.set_surface(carrier);
+        checked?;
+    }
+
+    // A curved edge on any loop needs its rotated copies on every ring of
+    // the sweep, including the shared end-cap boundary: the meridians of a
+    // torus or a sphere, or the edges of its own exact patches. Never sweep
+    // the chord between its ends, unless the edge is a spline whose path that
+    // is: it is a line then, here and below.
+    let mut has_curve = false;
+    let mut has_patch = false;
+    let mut has_pole = false;
+    // Faces of a profile of lines and of arcs clear of the axis keep the
+    // layout the caller names, as saved references read them. Beside any other
+    // side, none was ever swept as drawn, and each wall faces out.
+    let mut walls = axis_corners;
+    for edge_id in profile_edges {
+        let edge = topo.edge(edge_id)?;
+        if matches!(edge.curve(), EdgeCurve::Line) {
+            continue;
+        }
+        if meridian::straight(topo, edge, axis_origin, axis)? {
+            walls = AxisCorners::Shared;
+            continue;
+        }
+        has_curve = true;
+        let arc = torus_meridian(topo, edge, true, axis_origin, axis, axis_direction);
+        if arc.as_ref().is_none_or(|arc| {
+            let reach = radial_axial(arc.circle.center(), axis_origin, axis).0;
+            arc.sphere.is_none() && reach <= arc.circle.radius()
+        }) {
+            walls = AxisCorners::Shared;
+        }
+        if arc.is_none() {
+            has_patch = true;
+            for end in [edge.start(), edge.end()] {
+                let (radius, _) = radial_axial(topo.vertex(end)?.point(), axis_origin, axis);
+                has_pole |= radius < tol.linear;
             }
         }
     }
-    let preserve_meridians = analytic_profile && has_meridian;
     refuse_crossing_profile(topo, face, tol.linear)?;
-    if !is_full
-        && !preserve_meridians
-        && holds_sphere_meridian(topo, face, axis_origin, axis_direction)?
-    {
-        // Every ring of a partial sweep keeps a spherical meridian only
-        // when the whole profile is lines and meridians. Otherwise the
-        // segmented sweep would chord it.
+    // A profile that strays from its carrier is read without it.
+    let mut off_carrier = None;
+    let mut plane_normal = plane_normal;
+    if let Some(normal) = &mut plane_normal {
+        off_carrier = meridian::off_carrier(topo, &wire_ids, *normal, axis_origin, axis)?;
+        if let Some(read) = &off_carrier {
+            *normal = read.normal;
+        }
+        meridian::refuse_crossing_curves(topo, &wire_ids, *normal, axis_origin, axis)?;
+    } else if has_patch {
+        // Only a plane profile is known not to sweep through itself.
+        return Err(meridian::refusal(
+            "a curved profile boundary that lies in no plane",
+        ));
+    }
+    if !is_full && has_patch && holds_sphere_meridian(topo, face, axis_origin, axis_direction)? {
+        // A spherical meridian that is no certified one is not carried.
         return Err(sphere_meridian_refusal());
     }
 
@@ -2898,95 +3109,90 @@ fn revolve_impl(
             });
         }
     }
-    let winding_points = if preserve_meridians {
-        &samples
+    let input_normal = if let Some(normal) = plane_normal {
+        let area = meridian::signed_area(topo, oriented, normal)?;
+        if has_curve && area.turns_ccw().is_none() {
+            return Err(meridian::refusal(
+                "a curved profile whose winding is unresolved",
+            ));
+        }
+        if area.value < 0.0 { -normal } else { normal }
+    } else if !is_full && wire_positions.len() < 3 {
+        return Err(crate::OperationsError::InvalidInput {
+            reason: "partial revolve of a non-planar profile requires a polygonal boundary".into(),
+        });
     } else {
-        &wire_positions
-    };
-    let input_normal = {
-        if let Some(normal) = stored_plane_normal {
-            // Planar profile: keep the stored normal, corrected to CCW.
-            if crate::winding::is_cw_winding(winding_points, &normal) {
-                -normal
-            } else {
-                normal
-            }
-        } else if is_full {
-            // A full revolution has no caps, so the profile normal is unused;
-            // accept any boundary (including a single closed edge). Derive a
-            // best-effort normal, falling back to the axis when degenerate.
-            crate::winding::newell_normal(&wire_positions)
-                .normalize()
-                .unwrap_or(axis)
+        // A full revolution has no caps, so the profile normal is unused;
+        // accept any boundary, falling back to the axis when degenerate. A
+        // partial one closes its ends with bilinear/Coons caps, whose
+        // boundary iso-curves are exactly the ring chords.
+        let about = samples[0];
+        let area = (0..samples.len()).fold(Vec3::new(0.0, 0.0, 0.0), |area, i| {
+            let next = samples[(i + 1) % samples.len()];
+            area + (samples[i] - about).cross(next - about)
+        });
+        if is_full {
+            area.normalize().unwrap_or(axis)
         } else {
-            // A partial revolution closes its ends with cap faces. A planar
-            // boundary gets exact Plane caps; a non-planar polygonal (all
-            // line-edge, hole-free) boundary gets bilinear/Coons caps whose
-            // boundary iso-curves are exactly the ring chords. A non-planar
-            // boundary with curved edges or holes has no exact cap fill and
-            // stays a typed refusal.
-            if wire_positions.len() < 3 {
-                return Err(crate::OperationsError::InvalidInput {
-                    reason: "partial revolve of a non-planar profile requires a polygonal boundary"
-                        .into(),
-                });
-            }
-            crate::winding::newell_normal(&wire_positions).normalize()?
+            area.normalize()?
         }
     };
 
-    // Whether the end caps can be exact planes. Decided from the boundary
-    // itself: the stored surface may be non-planar while the boundary ring is
-    // planar (a sphere patch on a planar ring).
-    let caps_planar = if is_full {
-        true
+    // A sweep that meets its axis can keep each point on the axis one vertex,
+    // and each edge along the axis one edge, on every ring: a sphere wedge, a
+    // cone sector or a patch that ends there then meets its pole at a vertex
+    // between two meridians, with no zero-length sweep arc there, and the caps
+    // meet along the axis with no zero-area band between them. A sphere wedge
+    // and a patch can have no other layout; elsewhere the caller asks for it.
+    let shares = if is_full {
+        has_patch
     } else {
-        let plane_pt = wire_positions[0];
-        let max_dev = wire_positions
-            .iter()
-            .map(|p| (*p - plane_pt).dot(input_normal).abs())
-            .fold(0.0, f64::max);
-        let scale = wire_positions
-            .iter()
-            .map(|p| (*p - plane_pt).length())
-            .fold(0.0, f64::max);
-        max_dev <= PLANARITY_REL_TOL * scale
+        has_pole || axis_corners == AxisCorners::Shared
     };
+    let holds_sphere = has_curve && holds_sphere_meridian(topo, face, axis_origin, axis_direction)?;
+    let through = off_carrier.as_ref().and_then(|read| read.through);
+    let through = through.unwrap_or(input_normal);
+    let collapses = holds_sphere
+        || (shares && meets_axis_on_one_side(topo, face, &samples, through, axis_origin, axis)?);
 
-    if !is_full {
-        if caps_planar {
-            let plane_point = wire_positions[0];
-            let scale = wire_positions
-                .iter()
-                .map(|point| (*point - plane_point).length())
-                .fold(0.0, f64::max);
-            let cap_tolerance = (PLANARITY_REL_TOL * scale).max(tol.linear);
-            validate_cap_wires_planar(
-                topo,
-                std::iter::once(input_wire_id).chain(inner_wire_ids.iter().copied()),
-                plane_point,
-                input_normal,
-                cap_tolerance,
-            )?;
-        } else {
-            if !inner_wire_ids.is_empty() {
+    // The end caps are flat only where one plane holds every edge of every
+    // wire within what the edge states, whatever surface carries the profile
+    // (a sphere patch on a planar ring has flat ends). That plane may lean far
+    // from the profile's own on a narrow loose one, so it answers for the caps
+    // alone: which side of the axis the profile is on, how its wires wind and
+    // whether its corners on the axis stay one are read in its own.
+    let flat_cap = if is_full {
+        None
+    } else {
+        let line = (axis_origin, axis);
+        let turn = collapses.then_some(angle);
+        match meridian::flat_cap(topo, &wire_ids, input_normal, line, turn)? {
+            Some((normal, point)) => {
+                let area = meridian::signed_area(topo, oriented, normal)?;
+                let normal = if area.value < 0.0 { -normal } else { normal };
+                Some((normal, point))
+            }
+            None => None,
+        }
+    };
+    if !is_full && flat_cap.is_none() {
+        if !inner_wire_ids.is_empty() {
+            return Err(crate::OperationsError::InvalidInput {
+                reason: "partial revolve of a non-planar profile boundary with holes \
+                         is not supported"
+                    .into(),
+            });
+        }
+        for oe in topo.wire(input_wire_id)?.edges() {
+            if !matches!(
+                topo.edge(oe.edge())?.curve(),
+                remus_topology::edge::EdgeCurve::Line
+            ) {
                 return Err(crate::OperationsError::InvalidInput {
-                    reason: "partial revolve of a non-planar profile boundary with holes \
-                             is not supported"
+                    reason: "partial revolve of a non-planar profile boundary with \
+                             curved edges is not supported"
                         .into(),
                 });
-            }
-            for oe in topo.wire(input_wire_id)?.edges() {
-                if !matches!(
-                    topo.edge(oe.edge())?.curve(),
-                    remus_topology::edge::EdgeCurve::Line
-                ) {
-                    return Err(crate::OperationsError::InvalidInput {
-                        reason: "partial revolve of a non-planar profile boundary with \
-                                 curved edges is not supported"
-                            .into(),
-                    });
-                }
             }
         }
     }
@@ -2997,30 +3203,30 @@ fn revolve_impl(
     // downstream orientation test then rejects (the shell classifies as a hole).
     // `try_analytic_full_revolution` derives each face's material-outward side
     // from this same shoelace sign; the segmented path builds faces straight
-    // from traversal order, so normalize the traversal itself instead. A
-    // degenerate chart leaves the traversal alone.
-    let flip_traversal =
-        profile_chart_is_ccw(&samples, axis_origin, axis, is_full && preserve_meridians)
-            .unwrap_or(false);
-    let input_normal = if flip_traversal {
-        -input_normal
+    // from traversal order, so normalize the traversal itself instead. A plane
+    // profile moves along its CCW normal or against it as a whole; the chart
+    // answers for any other, and a degenerate one leaves the traversal alone.
+    // One that strays from its carrier is asked in the half-plane of radius and
+    // height, and where it has curves, whose stretches are read by points along
+    // them there, its nearest plane has to give the same answer.
+    let planar = plane_normal.is_some();
+    let unresolved = || meridian::refusal("a curved profile whose winding is unresolved");
+    let flip_traversal = if let Some(read) = &off_carrier {
+        let turns = read.turns[0];
+        if has_curve && turns == meridian::side(topo, &wire_ids, input_normal, axis_origin, axis)? {
+            return Err(unresolved());
+        }
+        turns
+    } else if planar {
+        !meridian::side(topo, &wire_ids, input_normal, axis_origin, axis)?
     } else {
-        input_normal
+        profile_chart_is_ccw(topo, oriented, &samples, axis_origin, axis)?.unwrap_or(false)
     };
+    let along = if flip_traversal { -1.0 } else { 1.0 };
+    let input_normal = input_normal * along;
+    let flat_cap = flat_cap.map(|(normal, point)| (normal * along, point));
 
-    // A partial sweep that meets its axis can keep each point on the axis one
-    // vertex, and each edge along the axis one edge, on every ring: a sphere
-    // wedge or a cone sector then meets its pole or apex at a vertex between
-    // two meridians, with no zero-length sweep arc there, and the caps meet
-    // along the axis with no zero-area band between them.
-    // Outside a sphere wedge the caller asks for this layout.
-    let collapse_axis = (preserve_meridians
-        && holds_sphere_meridian(topo, face, axis_origin, axis_direction)?)
-        || (axis_corners == AxisCorners::Shared
-            && !is_full
-            && analytic_profile
-            && caps_planar
-            && meets_axis_on_one_side(topo, face, &samples, input_normal, axis_origin, axis)?);
+    let collapse_axis = holds_sphere || ((is_full || flat_cap.is_some()) && collapses);
     let (num_segs, seg_angle) = arc_segmentation(angle);
     let num_boundaries = if is_full { num_segs } else { num_segs + 1 };
 
@@ -3032,33 +3238,39 @@ fn revolve_impl(
 
         // A hole must run opposite the normalized outer loop, regardless of
         // its supplied winding. Its wall then uses the same traversal rule.
-        let flip_traversal = if preserve_meridians && wire_id != input_wire_id {
-            let points = profile_winding_samples(topo, &original_oriented)?;
-            if is_full {
-                // The outer loop was normalized to clockwise in the radial
-                // chart. A full turn has no cap normal, and a complete circle
-                // on a spline plane may have only one stored vertex.
-                !profile_chart_is_ccw(&points, axis_origin, axis, true).ok_or_else(|| {
-                    crate::OperationsError::Unsupported {
-                        operation: "revolve",
-                        reason: "unresolved meridian hole winding".into(),
-                    }
-                })?
-            } else {
-                !crate::winding::is_cw_winding(&points, &input_normal)
-            }
-        } else {
+        let flip_traversal = if wire_id == input_wire_id {
             flip_traversal
+        } else if let Some(read) = &off_carrier {
+            let at = wire_ids.iter().position(|&id| id == wire_id);
+            let turns = at.is_some_and(|at| read.turns[at]);
+            if has_curve {
+                let area = meridian::signed_area(topo, &original_oriented, input_normal)?;
+                if area.turns_ccw() != Some(!turns) {
+                    return Err(unresolved());
+                }
+            }
+            !turns
+        } else if planar {
+            meridian::signed_area(topo, &original_oriented, input_normal)?
+                .turns_ccw()
+                .ok_or_else(|| meridian::refusal("a hole whose winding is unresolved"))?
+        } else {
+            let points = profile_winding_samples(topo, &original_oriented)?;
+            // The outer loop was normalized to clockwise in the radial
+            // chart. A full turn has no cap normal, and a complete circle
+            // on a spline plane may have only one stored vertex.
+            !profile_chart_is_ccw(topo, &original_oriented, &points, axis_origin, axis)?
+                .ok_or_else(|| meridian::refusal("unresolved meridian hole winding"))?
         };
 
         // A whole meridian has a single sweep seam used in both directions.
         // Sweep the point on the meridian, not the nearby vertex that
         // bounds its trim. The vertex ball only qualifies the two ends
         // of each seam segment, not its interior on the torus.
-        let seam_point = if preserve_meridians && original_oriented.len() == 1 {
+        let seam_point = if has_curve && original_oriented.len() == 1 {
             let edge = topo.edge(original_oriented[0].edge())?;
             if edge.is_closed() {
-                torus_meridian(edge, true, axis_origin, axis, axis_direction)
+                torus_meridian(topo, edge, true, axis_origin, axis, axis_direction)
                     .map(|arc| arc.circle.evaluate(arc.range.0))
             } else {
                 None
@@ -3066,25 +3278,42 @@ fn revolve_impl(
         } else {
             None
         };
-        let split_oriented = if seam_point.is_some() {
+        let ordered: Vec<OrientedEdge> = if flip_traversal {
             original_oriented
-        } else {
-            crate::extrude::maybe_split_closed_wire(
-                topo,
-                &original_oriented,
-                tol.linear,
-                crate::extrude::DEFAULT_DEFLECTION,
-            )?
-        };
-        let input_oriented: Vec<OrientedEdge> = if flip_traversal {
-            split_oriented
                 .iter()
                 .rev()
                 .map(|oe| OrientedEdge::new(oe.edge(), !oe.is_forward()))
                 .collect()
         } else {
-            split_oriented
+            original_oriented
         };
+        let mut input_oriented = Vec::with_capacity(ordered.len());
+        let mut pieces = Vec::with_capacity(ordered.len());
+        for oe in ordered {
+            let edge = topo.edge(oe.edge())?;
+            if matches!(edge.curve(), EdgeCurve::Line)
+                || torus_meridian(topo, edge, true, axis_origin, axis, axis_direction).is_some()
+            {
+                input_oriented.push(oe);
+                pieces.push(None);
+                continue;
+            }
+            if let Some(oe) = meridian::evened(topo, oe, axis_origin, axis)? {
+                input_oriented.push(oe);
+                pieces.push(None);
+                continue;
+            }
+            for (use_, piece) in meridian::pieces(topo, oe, axis_origin, axis)? {
+                let closes = |on: bool| !on || collapse_axis;
+                if !piece.poles().into_iter().all(closes) {
+                    return Err(meridian::refusal(
+                        "a curved meridian ends on the axis of a profile on both sides of it",
+                    ));
+                }
+                input_oriented.push(use_);
+                pieces.push(Some(piece));
+            }
+        }
         let n = input_oriented.len();
 
         let mut input_verts: Vec<VertexId> = Vec::with_capacity(n);
@@ -3122,11 +3351,13 @@ fn revolve_impl(
             Vec::with_capacity(num_segs);
 
         // A latitude bounding a spherical meridian's band sweeps an exact
-        // circle, so the sphere's trim is read on circles alone.
-        let mut sphere_rim = vec![false; n];
-        if preserve_meridians {
+        // circle, so the sphere's trim is read on circles alone. So does every
+        // rim beside patches, for the flat faces that end there.
+        let mut circle_rim = vec![has_patch; n];
+        if has_curve && !has_patch {
             for (i, oe) in input_oriented.iter().enumerate() {
                 if torus_meridian(
+                    topo,
                     topo.edge(oe.edge())?,
                     oe.is_forward(),
                     axis_origin,
@@ -3135,14 +3366,58 @@ fn revolve_impl(
                 )
                 .is_some_and(|arc| arc.sphere.is_some())
                 {
-                    sphere_rim[i] = true;
-                    sphere_rim[(i + 1) % n] = true;
+                    circle_rim[i] = true;
+                    circle_rim[(i + 1) % n] = true;
                 }
             }
         }
 
+        // Beside a patch, a rim is where the sides that meet there end, half
+        // way where two curves end apart: a corner holds each, not both to one
+        // another. An edge states no more than its corner does, so where that is
+        // farther from either side than stated the rim is the corner's own,
+        // which no side ends farther from.
+        let mut rims: Vec<Option<Point3>> = Vec::with_capacity(n);
+        for i in 0..n {
+            let before = (i + n - 1) % n;
+            if pieces[i].is_none() && pieces[before].is_none() {
+                rims.push(None);
+                continue;
+            }
+            let side = |i: usize| meridian::Side::read(topo, input_oriented[i], pieces[i].as_ref());
+            let sides = [side(before)?, side(i)?];
+            let corner = topo.vertex(ring_verts[0][i])?;
+            let stated = corner.tolerance().max(tol.linear);
+            let corner = corner.point();
+            let ends = [
+                sides[0].ends().map(|ends| ends[1]),
+                sides[1].ends().map(|ends| ends[0]),
+            ];
+            if radial_axial(corner, axis_origin, axis).0 < tol.linear {
+                rims.push(None);
+                continue;
+            }
+            let far = |end: &Point3| (*end - corner).length() > stated;
+            if ends.iter().flatten().any(far) {
+                return Err(meridian::refusal(
+                    "a side that ends farther from a corner than it states",
+                ));
+            }
+            let between = match ends {
+                [Some(a), Some(b)] => Some(a + (b - a) * 0.5),
+                [end, None] | [None, end] => end,
+            };
+            let near = |at: &Point3| {
+                sides
+                    .iter()
+                    .all(|side| side.distance(*at, corner) <= stated)
+            };
+            rims.push(between.filter(near).or(Some(corner)));
+        }
         for seg in 0..num_segs {
             let next = next_ring_index(seg, num_segs, is_full);
+            #[allow(clippy::cast_precision_loss)]
+            let turned = seg_angle * seg as f64;
             let mut seg_edges = Vec::with_capacity(n);
             for (i, (&start_vid, &end_vid)) in
                 ring_verts[seg].iter().zip(&ring_verts[next]).enumerate()
@@ -3153,8 +3428,12 @@ fn revolve_impl(
                 }
                 let start_pos = topo.vertex(start_vid)?.point();
                 let end_pos = topo.vertex(end_vid)?.point();
-                let (radius, z) = radial_axial(start_pos, axis_origin, axis);
-                if sphere_rim[i] && radius >= tol.linear {
+                let (radius, _) = radial_axial(start_pos, axis_origin, axis);
+                if circle_rim[i] && radius >= tol.linear {
+                    let start_pos = rims[i].map_or(start_pos, |end| {
+                        rotate_point(end, axis_origin, axis, turned)
+                    });
+                    let (radius, z) = radial_axial(start_pos, axis_origin, axis);
                     let rim =
                         remus_math::curves::Circle3D::new(axis_origin + axis * z, axis, radius)?;
                     let start = rim.project(start_pos);
@@ -3165,13 +3444,12 @@ fn revolve_impl(
                         rim,
                         (start, start + seg_angle),
                         rotate_point(start_pos, axis_origin, axis, seg_angle / 2.0),
-                        "partial sphere latitude",
+                        "revolve latitude",
                     )?));
                     continue;
                 }
                 if let Some(point) = seam_point {
-                    #[allow(clippy::cast_precision_loss)]
-                    let start_pos = rotate_point(point, axis_origin, axis, seg_angle * seg as f64);
+                    let start_pos = rotate_point(point, axis_origin, axis, turned);
                     let (radius, z) = radial_axial(start_pos, axis_origin, axis);
                     let seam =
                         remus_math::curves::Circle3D::new(axis_origin + axis * z, axis, radius)?;
@@ -3208,8 +3486,9 @@ fn revolve_impl(
             Vec::with_capacity(num_boundaries);
         let mut on_axis = vec![false; n];
         for (i, oe) in input_oriented.iter().enumerate() {
+            let edge = topo.edge(oe.edge())?;
             on_axis[i] = collapse_axis
-                && matches!(topo.edge(oe.edge())?.curve(), EdgeCurve::Line)
+                && matches!(edge.curve(), EdgeCurve::Line)
                 && ring_verts[1..].iter().all(|ring| {
                     ring[i] == ring_verts[0][i] && ring[(i + 1) % n] == ring_verts[0][(i + 1) % n]
                 });
@@ -3227,15 +3506,17 @@ fn revolve_impl(
                     edges.push(oe.edge());
                     continue;
                 }
-                if preserve_meridians
-                    && let Some(arc) = torus_meridian(
-                        topo.edge(oe.edge())?,
-                        oe.is_forward(),
-                        axis_origin,
-                        axis,
-                        axis_direction,
-                    )
-                {
+                if let Some(piece) = &pieces[i] {
+                    let turn = (axis_origin, axis);
+                    edges.push(piece.turned_edge(topo, *oe, (start, end), turn, theta)?);
+                } else if let Some(arc) = torus_meridian(
+                    topo,
+                    topo.edge(oe.edge())?,
+                    oe.is_forward(),
+                    axis_origin,
+                    axis,
+                    axis_direction,
+                ) {
                     let c = arc.circle;
                     let rotated = remus_math::curves::Circle3D::with_axes(
                         rotate_point(c.center(), axis_origin, axis, theta),
@@ -3266,6 +3547,14 @@ fn revolve_impl(
                 } else {
                     edges.push(topo.add_edge(Edge::new(start, end, EdgeCurve::Line)));
                 }
+                // A turned edge lies on its cap no closer than the edge itself.
+                let stated = topo.edge(oe.edge())?.tolerance();
+                if let Some(&turned) = edges.last() {
+                    let turned = topo.edge_mut(turned)?;
+                    if stated > turned.tolerance() {
+                        turned.set_tolerance(stated)?;
+                    }
+                }
             }
             ring_edges.push(edges);
         }
@@ -3276,6 +3565,7 @@ fn revolve_impl(
             ring_edges,
             on_axis,
             input_oriented,
+            pieces,
             n,
         })
     };
@@ -3317,11 +3607,11 @@ fn revolve_impl(
             bottom_inner_wires.push(topo.add_wire(iw));
         }
 
-        let bottom_normal = -input_normal;
-        let fid = if caps_planar {
+        let bottom_normal = -flat_cap.map_or(input_normal, |(normal, _)| normal);
+        let fid = if let Some((_, point)) = flat_cap {
             let wire = Wire::new(reversed_edges, true).map_err(crate::OperationsError::Topology)?;
             let wid = topo.add_wire(wire);
-            let bottom_d = dot_normal_point(bottom_normal, input_positions[0]);
+            let bottom_d = dot_normal_point(bottom_normal, point);
             topo.add_face(Face::new(
                 wid,
                 bottom_inner_wires,
@@ -3353,13 +3643,16 @@ fn revolve_impl(
             }
             topo.add_face(face)
         };
-        all_faces.push(fid);
+        all_faces.push((usize::MAX, fid));
     }
 
     // The effective boundary runs along the profile, then along the sweep.
     // Use the same analytic bands for meridians and straight hole walls.
+    // The holes of a full turn of straight edges alone keep their ruled
+    // carriers and the wire order that goes with them.
     for (index, data) in std::iter::once(&outer).chain(&inner_data).enumerate() {
         let inner = index != 0;
+        let ruled = inner && !has_curve && is_full;
         for seg in 0..num_segs {
             let next = next_ring_index(seg, num_segs, is_full);
 
@@ -3370,29 +3663,20 @@ fn revolve_impl(
                     continue;
                 }
 
-                let fwd_seg = if seg == 0 {
-                    data.input_oriented[i].is_forward()
-                } else {
-                    true
-                };
-                let fwd_next = if next == 0 {
-                    data.input_oriented[i].is_forward()
-                } else {
-                    true
-                };
+                let fwd_seg = data.runs_forward(seg, i);
+                let fwd_next = data.runs_forward(next, i);
 
                 // A corner that stays one vertex may lie off the axis by less
-                // than the tolerance. The band is read where the sweep takes
-                // it, on the meridian of the edge's other end.
+                // than the tolerance, to any side of it. The band is read as
+                // closing on the axis there, whichever ring it is read on.
                 let swept = |ring: usize, index: usize| -> Result<Point3, crate::OperationsError> {
                     let point = topo.vertex(data.ring_verts[ring][index])?.point();
-                    let stays = axis_corners == AxisCorners::Shared
+                    let (radius, along) = radial_axial(point, axis_origin, axis);
+                    let stays = walls == AxisCorners::Shared
                         && data.arc_edges[seg][index].is_none()
-                        && radial_axial(point, axis_origin, axis).0 > ANALYTIC_BAND_TOL_MM;
-                    #[allow(clippy::cast_precision_loss)]
-                    let turned = seg_angle * ring as f64;
+                        && radius > ANALYTIC_BAND_TOL_MM;
                     Ok(if stays {
-                        rotate_point(point, axis_origin, axis, turned)
+                        axis_origin + axis * along
                     } else {
                         point
                     })
@@ -3402,16 +3686,19 @@ fn revolve_impl(
 
                 let oe = &data.input_oriented[i];
                 let edge = topo.edge(oe.edge())?;
-                let meridian = if preserve_meridians {
-                    torus_meridian(edge, oe.is_forward(), axis_origin, axis, axis_direction)
-                } else {
-                    None
-                };
-                let (surface, reversed) = if inner
-                    && (!preserve_meridians
-                        || (meridian.is_none() && !matches!(edge.curve(), EdgeCurve::Line)))
-                {
-                    // Other hole curves retain their original ruled carrier.
+                let meridian = torus_meridian(
+                    topo,
+                    edge,
+                    oe.is_forward(),
+                    axis_origin,
+                    axis,
+                    axis_direction,
+                );
+                let (surface, reversed) = if let Some(piece) = &data.pieces[i] {
+                    #[allow(clippy::cast_precision_loss)]
+                    let angle = seg_angle * seg as f64;
+                    piece.patch((axis_origin, axis), angle, seg_angle)?
+                } else if ruled {
                     (
                         FaceSurface::Nurbs(make_revolution_surface(
                             p0_start,
@@ -3435,18 +3722,17 @@ fn revolve_impl(
                         axis_origin,
                         axis,
                         seg_angle,
-                        axis_corners,
+                        walls,
                     )?
                 };
 
                 // A reversed face flips every edge's effective traversal, so the
-                // wire must be built reversed too. Outside meridian sweeps keep
-                // the previous inner NURBS wire order.
+                // wire must be built reversed too, and so must a ruled hole's.
                 // A point on the axis that stays one vertex sweeps no arc.
                 let arc = |index: usize, forward: bool| {
                     data.arc_edges[seg][index].map(|edge| OrientedEdge::new(edge, forward))
                 };
-                let side_wire = if reversed || (inner && !preserve_meridians) {
+                let side_wire = if reversed || ruled {
                     Wire::new(
                         [
                             arc(i, true),
@@ -3482,7 +3768,7 @@ fn revolve_impl(
                 } else {
                     topo.add_face(Face::new(side_wire_id, vec![], surface))
                 };
-                all_faces.push(fid);
+                all_faces.push((if inner { usize::MAX } else { i }, fid));
             }
         }
     }
@@ -3490,34 +3776,23 @@ fn revolve_impl(
     // End cap (top): rotated copy of the normalized profile.
     if !is_full {
         let last_ring = num_boundaries - 1;
-        // An edge along the axis is the profile's own, used as stored.
-        let top_wire = Wire::new(
-            outer.ring_edges[last_ring]
-                .iter()
-                .zip(&outer.on_axis)
-                .zip(&outer.input_oriented)
-                .map(|((&eid, &on_axis), oe)| OrientedEdge::new(eid, !on_axis || oe.is_forward()))
-                .collect(),
-            true,
-        )
-        .map_err(crate::OperationsError::Topology)?;
+        let top_wire =
+            Wire::new(outer.ring(last_ring), true).map_err(crate::OperationsError::Topology)?;
         let top_wire_id = topo.add_wire(top_wire);
 
         // Create inner wire holes for the top cap.
         let mut top_inner_wires = Vec::new();
         for iwd in &inner_data {
-            let inner_top_edges: Vec<OrientedEdge> = iwd.ring_edges[last_ring]
-                .iter()
-                .map(|&eid| OrientedEdge::new(eid, true))
-                .collect();
-            let iw = Wire::new(inner_top_edges, true).map_err(crate::OperationsError::Topology)?;
+            let iw =
+                Wire::new(iwd.ring(last_ring), true).map_err(crate::OperationsError::Topology)?;
             top_inner_wires.push(topo.add_wire(iw));
         }
 
-        let rotated_normal = rotate_vec(input_normal, axis, angle);
-        let top_pos = topo.vertex(outer.ring_verts[last_ring][0])?.point();
+        let cap_normal = flat_cap.map_or(input_normal, |(normal, _)| normal);
+        let rotated_normal = rotate_vec(cap_normal, axis, angle);
 
-        let fid = if caps_planar {
+        let fid = if let Some((_, point)) = flat_cap {
+            let top_pos = rotate_point(point, axis_origin, axis, angle);
             let top_d = dot_normal_point(rotated_normal, top_pos);
             topo.add_face(Face::new(
                 top_wire_id,
@@ -3540,10 +3815,11 @@ fn revolve_impl(
             let wire_id = if aligned {
                 top_wire_id
             } else {
-                let reversed: Vec<OrientedEdge> = outer.ring_edges[last_ring]
+                let reversed: Vec<OrientedEdge> = outer
+                    .ring(last_ring)
                     .iter()
                     .rev()
-                    .map(|&eid| OrientedEdge::new(eid, false))
+                    .map(|oe| OrientedEdge::new(oe.edge(), !oe.is_forward()))
                     .collect();
                 topo.add_wire(Wire::new(reversed, true).map_err(crate::OperationsError::Topology)?)
             };
@@ -3553,14 +3829,26 @@ fn revolve_impl(
             }
             topo.add_face(face)
         };
-        all_faces.push(fid);
+        all_faces.push((usize::MAX, fid));
     }
 
-    let shell = Shell::new(all_faces).map_err(crate::OperationsError::Topology)?;
-    let shell_id = topo.add_shell(shell);
-    let solid = topo.add_solid(Solid::new(shell_id, vec![]));
-
-    Ok(solid)
+    let mut chains = if is_full && collapse_axis {
+        let heights: Vec<f64> = input_positions
+            .iter()
+            .map(|&p| (p - axis_origin).dot(axis))
+            .collect();
+        let rings = outer.ring_verts[0].iter().zip(&outer.ring_verts[1]);
+        let corners: Vec<bool> = rings.map(|(a, b)| a == b).collect();
+        axis_chains(&outer.on_axis, &corners, &heights, false)?
+    } else {
+        vec![0; outer.n]
+    };
+    // Caps and holes, swept from no edge of the outline, bound the outer shell.
+    chains.push(0);
+    for (edge, _) in &mut all_faces {
+        *edge = (*edge).min(outer.n);
+    }
+    solid_of_chains(topo, all_faces, &chains)
 }
 
 #[cfg(test)]

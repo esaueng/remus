@@ -67,6 +67,10 @@ const MAX_DEPTH: u32 = 24;
 /// Panels one face may integrate before the reduction gives up.
 const PANEL_BUDGET: usize = 1 << 14;
 
+/// The share of half a ball below which the direction of a loop on it is
+/// rounding: a loop round a millionth of the radius encloses 5e-13 of it.
+const SLIVER: f64 = 1e-14;
+
 /// Accepted panel error, relative to the face's area scale (`L²`).
 const RELATIVE_PANEL_TOLERANCE: f64 = 1e-14;
 
@@ -160,6 +164,97 @@ pub(super) fn analytic_face_area(
     topo: &Topology,
     face_id: FaceId,
 ) -> Result<Option<f64>, CheckError> {
+    let Some((chart, loops)) = loop_terms(topo, face_id)? else {
+        return Ok(None);
+    };
+    let area = combine(&chart, &loops);
+    Ok(area.filter(|area| area.is_finite() && *area > 0.0))
+}
+
+/// The area of the ball on the left of a sphere face's only loop, looking down
+/// the outward normal, or `None` for any other face and where the reduction
+/// does not qualify.
+///
+/// Both sides of one loop on a ball are finite, and [`analytic_face_area`]
+/// reads the lesser one where the loop does not wind round the ball's axis. A
+/// ball with a rod out of its side is all of the ball but the inside of the
+/// rod's rim once its halves are merged. This is the side `sphere_green`
+/// measures for the volume.
+///
+/// # Errors
+///
+/// Returns an error only when a topology lookup fails.
+pub(super) fn ball_area_left_of_loop(
+    topo: &Topology,
+    face_id: FaceId,
+) -> Result<Option<f64>, CheckError> {
+    let face = topo.face(face_id)?;
+    if !matches!(face.surface(), FaceSurface::Sphere(_)) || !face.inner_wires().is_empty() {
+        return Ok(None);
+    }
+    let Some((chart, loops)) = loop_terms(topo, face_id)? else {
+        return Ok(None);
+    };
+    let (Kernel::Sphere { r, .. }, &[(term, turns)]) = (chart.kernel, loops.as_slice()) else {
+        return Ok(None);
+    };
+    // With the pole on its left closing it, a loop that winds round the axis
+    // leaves `r² ∮ du` less its own integral on that side, whichever way it
+    // runs. One that winds round neither pole has both on one side of it, the
+    // left one when it runs clockwise. A sliver of a loop, whose direction is
+    // rounding, holds none.
+    let half = TAU * r * r;
+    let area = if turns != 0.0 {
+        half - term
+    } else if term > half * SLIVER {
+        2.0f64.mul_add(half, -term)
+    } else {
+        term.abs()
+    };
+    Ok(Some(area).filter(|area| area.is_finite()))
+}
+
+/// Whether a face of a cylinder or a cone lies left of its stored loops looking
+/// down its surface's normal: `−∮ G du` over all of them is its area where it
+/// does, and as much less than nothing where it lies on their right. `None` for
+/// any other face, where the reduction does not qualify or the two readings of
+/// the area differ, and below a cone's apex.
+///
+/// A ring closes on itself both ways, so its loops bound the rest of the ring
+/// as well as the face, and tell no side.
+///
+/// # Errors
+///
+/// Returns an error only when a topology lookup fails.
+pub(super) fn wall_lies_left(topo: &Topology, face_id: FaceId) -> Result<Option<bool>, CheckError> {
+    let axis = match topo.face(face_id)?.surface() {
+        FaceSurface::Cylinder(wall) => wall.axis(),
+        FaceSurface::Cone(wall) => wall.axis(),
+        FaceSurface::Plane { .. }
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_)
+        | FaceSurface::Nurbs(_) => return Ok(None),
+    };
+    let Some((chart, loops)) = loop_terms(topo, face_id)? else {
+        return Ok(None);
+    };
+    let left = -loops.iter().map(|&(term, _)| term).sum::<f64>();
+    Ok(combine(&chart, &loops)
+        .filter(|&area| {
+            chart.z.dot(axis) > 0.0
+                && area > SLIVER.sqrt() * chart.scale * chart.scale
+                && (left.abs() - area).abs() < 1e-6 * area
+        })
+        .map(|_| left > 0.0))
+}
+
+/// A face's chart and each of its loops' `(∮ G du, turns)` in it, outer first,
+/// or `None` outside the qualified family.
+#[allow(clippy::type_complexity)]
+fn loop_terms(
+    topo: &Topology,
+    face_id: FaceId,
+) -> Result<Option<(Chart, Vec<(f64, f64)>)>, CheckError> {
     let face = topo.face(face_id)?;
     let mut wire_ids = Vec::with_capacity(1 + face.inner_wires().len());
     wire_ids.push(face.outer_wire());
@@ -202,8 +297,7 @@ pub(super) fn analytic_face_area(
         }
         loops.push((sum.area_term, turns));
     }
-    let area = combine(&chart, &loops);
-    Ok(area.filter(|area| area.is_finite() && *area > 0.0))
+    Ok(Some((chart, loops)))
 }
 
 /// The face's area from its loops' `(∮ G du, turns)`, outer loop first.

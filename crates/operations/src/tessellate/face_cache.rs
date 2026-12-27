@@ -18,7 +18,8 @@
 //!   positions) of every edge of the face, after circle sync, torus
 //!   densification, seam splits, contact refinement and Steiner reconcile;
 //! * the tolerances and policy: linear deflection, angular tolerance,
-//!   `circle_floor`, and the latitude-cap and analytic-hemisphere flags;
+//!   `circle_floor`, the wall fill, and the latitude-cap and
+//!   analytic-hemisphere flags;
 //! * the merge-grid lookups it performs on the shared vertex pool.
 //!
 //! The key (`FaceKey`) records all of the first three. Global vertex ids
@@ -132,7 +133,7 @@ const TRANSLATION_ULPS: f64 = 1024.0;
 const DIRECTION_ULPS: f64 = 64.0;
 
 /// Key layout version; bump when the recorded content changes.
-const KEY_VERSION: u64 = 2;
+const KEY_VERSION: u64 = 3;
 
 /// Corner flag marking a boundary ordinal (otherwise a local vertex index).
 const BOUNDARY_CORNER: u32 = 1 << 31;
@@ -258,6 +259,21 @@ pub(super) struct MeshRequest {
     pub(super) allow_latitude_cap: bool,
     pub(super) allow_analytic_hemisphere: bool,
     pub(super) cylinder_strip: CylinderStripPolicy,
+    pub(super) wall_fill: WallFill,
+}
+
+/// How a trimmed cylinder wall, or a spline wall between two level rims, is
+/// filled with triangles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WallFill {
+    /// Rows of points as dense as the columns where the trim crosses the
+    /// rulings and on every spline wall: near-square triangles, often well
+    /// inside the deflection.
+    Even,
+    /// Laid out by the rulings (`ruled_wall`), and on a spline wall in as few
+    /// rows as it needs (`rows_between_level_rims`): far fewer triangles, long
+    /// and thin, that use the deflection up. For display only.
+    SparseDisplay,
 }
 
 /// A strip certificate depends on world-space boundary residuals. Only
@@ -672,6 +688,7 @@ pub(super) fn face_key(
     b.flag(request.allow_latitude_cap);
     b.flag(request.allow_analytic_hemisphere);
     b.flag(request.cylinder_strip == CylinderStripPolicy::CertifyInWorldSpace);
+    b.flag(request.wall_fill == WallFill::SparseDisplay);
     b.flag(face.is_reversed());
 
     let mut edge_ordinals: DetHashMap<usize, u64> = DetHashMap::default();

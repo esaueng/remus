@@ -152,27 +152,21 @@ fn assert_exact_brep(topo: &Topology, solid: SolidId, what: &str) {
     }
 }
 
-/// The imported tube's planar end caps carry pcurves whose SameParameter
-/// proof the validator cannot make (see the data notes); a result keeps
-/// those caps, so it may report exactly that, and nothing else, as an error.
-fn assert_valid_but_for_inherited_caps(topo: &Topology, solid: SolidId, what: &str) {
+/// The strict validator certifies the result, the caps it keeps from its
+/// imported operands included.
+fn assert_strict_valid(topo: &Topology, solid: SolidId, what: &str) {
     let report = remus_check::validate::validate_solid(
         topo,
         solid,
         &remus_check::validate::ValidateOptions::default(),
     )
     .unwrap();
-    for issue in &report.issues {
-        if issue.severity == remus_check::validate::Severity::Error {
-            assert!(
-                matches!(
-                    issue.check,
-                    remus_check::validate::CheckId::EdgeSameParameter
-                ) && issue.description.contains("plane surface / circle edge"),
-                "{what}: {issue:?}"
-            );
-        }
-    }
+    let errors: Vec<_> = report
+        .issues
+        .iter()
+        .filter(|issue| issue.severity == remus_check::validate::Severity::Error)
+        .collect();
+    assert!(errors.is_empty(), "{what}: {errors:?}");
 }
 
 /// The operands as read, and the witnesses.
@@ -228,7 +222,7 @@ fn cut_is_exact_through_every_entry_point() {
             "{name}: cut volume {v}, reference {CUT_VOLUME}"
         );
         assert_exact_brep(&topo, result, name);
-        assert_valid_but_for_inherited_caps(&topo, result, name);
+        assert_strict_valid(&topo, result, name);
         assert_eq!(class(&topo, tube, WITNESS), PointClassification::Inside);
         assert_eq!(class(&topo, annulus, WITNESS), PointClassification::Inside);
         let v = solid_volume(&topo, tube, 0.005).unwrap();
@@ -275,7 +269,7 @@ fn fuse_and_intersect_are_exact_in_both_orders() {
                 "{what}: volume {v}, reference {reference}"
             );
             assert_exact_brep(&topo, result, &what);
-            assert_valid_but_for_inherited_caps(&topo, result, &what);
+            assert_strict_valid(&topo, result, &what);
         }
     }
     let (mut topo, tube, annulus) = operands();
