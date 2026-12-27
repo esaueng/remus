@@ -29,21 +29,22 @@ pub(super) fn groups(links: &[Vec<usize>]) -> Vec<Vec<usize>> {
     groups
 }
 
-/// Pair up as many of one of the [`groups`] as there can be. What `partners`
-/// already pairs stays paired, though maybe with others. `spend` is told of
-/// each link looked at; its `None` ends the search.
+/// Pair up one of the [`groups`] so that as few as there can be are left alone
+/// but for those that are to `spare`. Any other that `partners` already pairs
+/// stays paired, though maybe with others. `spend` is told of each link looked
+/// at; its `None` ends the search.
 pub(super) fn pair_up(
     group: &[usize],
     links: &[Vec<usize>],
+    spare: &[bool],
     partners: &mut [Option<usize>],
     spend: &mut impl FnMut(usize) -> Option<()>,
 ) -> Option<()> {
+    let alone = group.iter().filter(|&&one| partners[one].is_none());
+    let (may_be, may_not): (Vec<usize>, Vec<usize>) = alone.partition(|&&one| spare[one]);
     // One left alone has no other to be paired with, however the rest are.
-    let alone = |partners: &[Option<usize>]| {
-        let mut alone = group.iter().filter(|&&one| partners[one].is_none());
-        alone.next().is_some() && alone.next().is_some()
-    };
-    if !alone(partners) {
+    let settled = may_not.len() == 1 && may_be.is_empty() && !group.iter().any(|&one| spare[one]);
+    if may_not.is_empty() || settled {
         return Some(());
     }
     // The group by itself.
@@ -52,8 +53,10 @@ pub(super) fn pair_up(
         .iter()
         .map(|&one| links[one].iter().map(|other| place[other]).collect())
         .collect();
+    let spare: Vec<bool> = group.iter().map(|&one| spare[one]).collect();
     let mut search = Search {
         links: &inside,
+        spare: &spare,
         partners: group
             .iter()
             .map(|&one| partners[one].map(|other| place[&other]))
@@ -63,9 +66,9 @@ pub(super) fn pair_up(
         even: Vec::new(),
     };
     for root in 0..group.len() {
-        if search.partners[root].is_none() {
+        if search.partners[root].is_none() && !spare[root] {
             // Where there is none now, there is none later either.
-            if let Some(end) = search.another_alone(root, spend)? {
+            if let Some(end) = search.way_from(root, spend)? {
                 search.swap_to(end);
             }
         }
@@ -78,10 +81,13 @@ pub(super) fn pair_up(
 
 /// A search by Edmonds' method for a way from one left alone to another that
 /// takes a link and a pair by turns: its links paired instead of its pairs
-/// make one pair more. A ring of an odd number on the way can be gone round
+/// make one pair more. A way that ends with the pair of one to spare leaves
+/// that alone instead. A ring of an odd number on the way can be gone round
 /// either way, so all in it count as one, its base.
 struct Search<'a> {
     links: &'a [Vec<usize>],
+    /// Which of them may be left alone.
+    spare: &'a [bool],
     partners: Vec<Option<usize>>,
     /// What each was reached from by a link.
     from: Vec<Option<usize>>,
@@ -92,10 +98,10 @@ struct Search<'a> {
 }
 
 impl Search<'_> {
-    /// The end of such a way from `root`, if there is any. The outer `None`
-    /// means that `spend` ended it.
+    /// The end of the last link of such a way from `root`, if there is any;
+    /// it is alone then. The outer `None` means that `spend` ended it.
     #[allow(clippy::option_option)]
-    fn another_alone(
+    fn way_from(
         &mut self,
         root: usize,
         spend: &mut impl FnMut(usize) -> Option<()>,
@@ -117,18 +123,33 @@ impl Search<'_> {
                 let partner = self.partners[other];
                 if other == root || partner.is_some_and(|partner| self.from[partner].is_some()) {
                     spend(count)?;
+                    let before = queue.len();
                     self.close_ring(one, other, &mut queue);
+                    let found = queue.iter().skip(before).copied();
+                    if let Some(spare) = found.into_iter().find(|&at| self.spare[at]) {
+                        return Some(self.part(spare));
+                    }
                 } else if self.from[other].is_none() {
                     self.from[other] = Some(one);
                     let Some(partner) = partner else {
                         return Some(Some(other));
                     };
+                    if self.spare[partner] {
+                        return Some(self.part(partner));
+                    }
                     self.even[partner] = true;
                     queue.push_back(partner);
                 }
             }
         }
         Some(None)
+    }
+
+    /// Leave this one and its partner alone, and return the latter.
+    fn part(&mut self, one: usize) -> Option<usize> {
+        let partner = self.partners[one].take()?;
+        self.partners[partner] = None;
+        Some(partner)
     }
 
     /// The base before this one on the way back to the root.
@@ -199,8 +220,14 @@ mod tests {
 
     use super::*;
 
-    /// How many of `left`, a bit for each, can be paired at most, by trying.
-    fn most(links: &[Vec<usize>], left: u32, known: &mut [Option<usize>]) -> usize {
+    /// How few of `left`, a bit for each, are alone at least that are not to
+    /// spare, by trying.
+    fn fewest(
+        links: &[Vec<usize>],
+        spare: &[bool],
+        left: u32,
+        known: &mut [Option<usize>],
+    ) -> usize {
         if left == 0 {
             return 0;
         }
@@ -209,18 +236,20 @@ mod tests {
         }
         let first = left.trailing_zeros() as usize;
         let rest = left & !(1 << first);
-        let mut found = most(links, rest, known);
+        let mut found = usize::from(!spare[first]) + fewest(links, spare, rest, known);
         for &other in &links[first] {
             if rest & (1 << other) != 0 {
-                found = found.max(2 + most(links, rest & !(1 << other), known));
+                found = found.min(fewest(links, spare, rest & !(1 << other), known));
             }
         }
         known[left as usize] = Some(found);
         found
     }
 
-    /// Pairs found from the first that offers, then as many as there can be.
-    fn paired(links: &[Vec<usize>]) -> Vec<Option<usize>> {
+    /// Pairs found from the first that offers, then as many as there can be,
+    /// and then as many as it takes with some to spare.
+    fn check_pairs(links: &[Vec<usize>], spare: &[bool]) {
+        let count = links.len();
         let mut partners = vec![None; links.len()];
         for one in 0..links.len() {
             let free = links[one].iter().find(|&&other| partners[other].is_none());
@@ -229,20 +258,25 @@ mod tests {
                 partners[other] = Some(one);
             }
         }
-        let before = partners.clone();
-        for group in groups(links) {
-            pair_up(&group, links, &mut partners, &mut |_| Some(())).unwrap();
-        }
-        for (one, partner) in partners.iter().enumerate() {
-            if let Some(other) = *partner {
-                assert!(links[one].contains(&other) && partners[other] == Some(one));
+        for spare in [&vec![false; count][..], spare] {
+            let before = partners.clone();
+            for group in groups(links) {
+                pair_up(&group, links, spare, &mut partners, &mut |_| Some(())).unwrap();
             }
-            assert!(partner.is_some() || before[one].is_none());
+            for (one, partner) in partners.iter().enumerate() {
+                if let Some(other) = *partner {
+                    assert!(links[one].contains(&other) && partners[other] == Some(one));
+                }
+                assert!(partner.is_some() || before[one].is_none() || spare[one]);
+            }
+            let alone = (0..count).filter(|&one| partners[one].is_none() && !spare[one]);
+            let known = &mut vec![None; 1 << count];
+            let fewest = fewest(links, spare, (1 << count) - 1, known);
+            assert_eq!(alone.count(), fewest, "{links:?} {spare:?}");
         }
-        partners
     }
 
-    fn check(count: usize, linked: impl Fn(usize, usize) -> bool) {
+    fn check(count: usize, spare: &[bool], linked: impl Fn(usize, usize) -> bool) {
         let mut links = vec![Vec::new(); count];
         for one in 0..count {
             for other in 0..one {
@@ -252,18 +286,19 @@ mod tests {
                 }
             }
         }
-        let found = paired(&links).iter().flatten().count();
-        let most = most(&links, (1 << count) - 1, &mut vec![None; 1 << count]);
-        assert_eq!(found, most, "{links:?}");
+        check_pairs(&links, spare);
     }
 
     /// Every way six can be linked, and many ways ten and fourteen can, rings
-    /// of three within rings of five among them.
+    /// of three within rings of five among them, with this or that to spare.
     #[test]
     fn there_are_as_many_pairs_as_there_can_be() {
         let bit = |one: usize, other: usize| one * (one - 1) / 2 + other;
         for set in 0_u32..1 << 15 {
-            check(6, |one, other| set & (1 << bit(one, other)) != 0);
+            for spares in 0..=6 {
+                let spare: Vec<bool> = (0..6).map(|one| one < spares).collect();
+                check(6, &spare, |one, other| set & (1 << bit(one, other)) != 0);
+            }
         }
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
         for round in 0..3000_u64 {
@@ -276,7 +311,9 @@ mod tests {
                     state % 100 < 12 + round % 20
                 })
                 .collect();
-            check(count, |one, other| set[one * count + other]);
+            // The pairs of one with itself, which there are none of.
+            let spare: Vec<bool> = (0..count).map(|one| set[one * count + one]).collect();
+            check(count, &spare, |one, other| set[one * count + other]);
         }
     }
 
@@ -288,10 +325,16 @@ mod tests {
         for (allowed, found) in [(5, false), (100, true)] {
             let mut left: usize = allowed;
             let mut partners = start;
-            let done = pair_up(&[0, 1, 2, 3], &links, &mut partners, &mut |cost| {
-                left = left.checked_sub(cost)?;
-                Some(())
-            });
+            let done = pair_up(
+                &[0, 1, 2, 3],
+                &links,
+                &[false; 4],
+                &mut partners,
+                &mut |cost| {
+                    left = left.checked_sub(cost)?;
+                    Some(())
+                },
+            );
             assert_eq!(done.is_some(), found);
             assert_eq!(partners.iter().all(Option::is_some), found);
         }

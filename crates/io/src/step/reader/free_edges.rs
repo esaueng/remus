@@ -4,26 +4,28 @@
 //! the same where each stretch of such an edge is also a stretch of another:
 //! usually the neighbour's own copy of it, but the neighbour may have cut its
 //! copy in two, started a closed curve at another point, or written a circle
-//! as a spline. Whole edges are matched first. Those left over are cut where
-//! the ends of other left-over edges lie on them, and the stretches between
-//! are matched the same way. Two faces meet at an edge, so stretches go in
+//! as a spline.
+//!
+//! Whole edges are matched first. Two faces meet at an edge, so they go in
 //! pairs, as many as there can be ([`pair_up`]): where several lie within the
 //! tolerance of one another, how many are left alone does not depend on which
-//! face comes first.
+//! face comes first. One left alone is closed all the same where edges that
+//! are no whole match of it or of those about it lie along it, one after the
+//! other. Those are not counted: they may lie along more than one.
 //!
-//! A stretch no larger than the tolerance is not matched, since alone it can
-//! leave no gap that counts, but its ends cut others. Many in a row can leave
-//! one, so each row of such edges must keep to some other edge.
+//! An edge no larger than the tolerance is not matched, since alone it can
+//! leave no gap that counts. Many in a row can leave one, so each row of such
+//! edges must keep to some other edge. A row is of one boundary: a gap that
+//! only such edges of faces each of its own go round is not seen.
 //!
 //! A face may close on itself: the two sides of its seam are edges of one
 //! boundary. So are the two sides of a slot, which no other face fills
-//! however narrow it is. A slot's sides are next to each other but for edges
-//! at its bottom that together are no larger than the tolerance, while those
-//! of a seam have a rim between them on either way round. Where they have not,
-//! as at the apex of a cone, they are held to each other more closely
-//! ([`OWN`]).
+//! however narrow it is. The way from the one side of a slot to the other
+//! comes back along itself, while that from side to side of a seam goes round
+//! a rim. Edges with no such rim between them, as at the apex of a cone, are
+//! held to each other more closely ([`OWN`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use remus_math::aabb::Aabb3;
 use remus_math::bvh::Bvh;
@@ -215,32 +217,29 @@ fn runs_on(hull: &[Vec3]) -> bool {
 }
 
 /// Where in its boundary an edge is.
-///
-/// Each edge too large to be left unmatched has an even number, the next one
-/// two more. So does a run of small ones that together are larger than the
-/// tolerance. Any other run has the odd number between its neighbours'.
 #[derive(Clone, Copy, Default)]
 struct Place {
     boundary: usize,
-    number: usize,
-    /// The number after the last, where the first comes again.
-    round: usize,
+    /// The first and the last edge of the row it is in, or the edge itself.
+    ends: [usize; 2],
     /// The row it is in.
     row: Option<usize>,
 }
 
-impl Place {
-    /// Whether nothing is between the two, on one way round or the other, but
-    /// edges that together are no larger than the tolerance.
-    fn is_next_to(self, other: Self) -> bool {
-        if self.boundary != other.boundary {
-            return false;
-        }
-        let off = self.number.abs_diff(other.number);
-        let off = off.min(self.round - off);
-        let both_large = self.number.is_multiple_of(2) && other.number.is_multiple_of(2);
-        off <= 1 || (off == 2 && both_large)
-    }
+/// A boundary, turned so that no row goes on from its last edge to its first.
+struct Round {
+    edges: Vec<usize>,
+    /// Where each of them starts.
+    corners: Vec<Point3>,
+}
+
+/// How far a point is from the line between two others.
+fn off_line(point: Point3, ends: [Point3; 2]) -> f64 {
+    let along = ends[1] - ends[0];
+    let part = (point - ends[0]).dot(along) / along.dot(along);
+    // Not a number between two that are one point.
+    let part = if part > 0.0 { part.min(1.0) } else { 0.0 };
+    (point - (ends[0] + along * part)).length()
 }
 
 /// Consecutive edges of one boundary that are each too small to match and not
@@ -314,56 +313,25 @@ fn match_within(
     }
     let mut matcher = Matcher {
         edges: &edges,
+        small: Vec::with_capacity(edges.len()),
         places: vec![Place::default(); edges.len()],
+        rounds: Vec::with_capacity(placed.len()),
+        folded: HashMap::new(),
         work,
         joined: Vec::new(),
     };
-    let whole = |edge: usize| Stretch {
-        edge,
-        ends: edges[edge].ends,
-        range: edges[edge].range,
-    };
-    let mut small = Vec::with_capacity(edges.len());
-    for edge in 0..edges.len() {
-        let Some(is_small) = matcher.is_small(&whole(edge)) else {
-            return Ok(None);
-        };
-        small.push(is_small);
-    }
-    let Some(rows) = matcher.arrange(&placed, &small) else {
+    let Some(open) = matcher.open(&placed) else {
         return Ok(None);
     };
-    let free: Vec<Stretch> = (0..edges.len())
-        .filter(|&edge| !edges[edge].shared)
-        .map(whole)
-        .collect();
-    let Some(Unmatched {
-        alone: mut open,
-        unsettled,
-    }) = matcher.unmatched(&free)
-    else {
-        return Ok(None);
-    };
-    if !open.is_empty() {
-        let Some(pieces) = matcher.cut(&unsettled, &small) else {
-            return Ok(None);
-        };
-        if pieces.len() > unsettled.iter().map(Vec::len).sum() {
-            let Some(left) = matcher.unmatched(&pieces) else {
-                return Ok(None);
-            };
-            open = left.alone;
-            open.dedup();
-        }
-    }
-    let Some(stray) = matcher.stray(&rows) else {
-        return Ok(None);
-    };
-    open.extend(stray);
-    open.sort_unstable();
+    let joined = matcher.joined.iter();
     let found = FreeEdges {
         open: open.into_iter().map(|index| edges[index].id).collect(),
-        joined: matcher.joined,
+        joined: joined
+            .map(|&(pair, same_way)| JoinedEdges {
+                edges: pair.map(|index| edges[index].id),
+                same_way,
+            })
+            .collect(),
     };
     Ok(Some((found, matcher.work)))
 }
@@ -391,10 +359,45 @@ impl FreeEdge<'_> {
         }
     }
 
-    /// Whether a parameter is between those of the ends.
-    fn is_inside(&self, t: f64) -> bool {
-        let (from, to) = self.range;
-        (t > from && t < to) || (t > to && t < from)
+    /// About how long a stretch of it is.
+    fn length(&self, stretch: &Stretch) -> f64 {
+        let middle = self.at(stretch.at(0.5));
+        (middle - stretch.ends[0]).length() + (stretch.ends[1] - middle).length()
+    }
+
+    /// The stretches of it that these runs along it, by where they start,
+    /// leave out, and how much they cover.
+    fn bare(&self, index: usize, runs: &[Run]) -> (Vec<Stretch>, f64) {
+        let mut gaps = Vec::new();
+        let (mut at, mut covered) = (0.0, 0.0);
+        let runs = runs.iter().map(|run| run.places);
+        for [from, to] in runs.chain(std::iter::once([1.0; 2])) {
+            if from > at {
+                gaps.push(self.between(index, [at, from]));
+                at = from;
+            }
+            if to > at {
+                covered += self.length(&self.between(index, [at, to]));
+                at = to;
+            }
+        }
+        (gaps, covered)
+    }
+
+    /// The stretch between two fractions of the edge.
+    fn between(&self, index: usize, places: [f64; 2]) -> Stretch {
+        let [from, to] = places.map(|place| {
+            if place >= 1.0 {
+                self.range.1
+            } else {
+                (self.range.1 - self.range.0).mul_add(place, self.range.0)
+            }
+        });
+        Stretch {
+            edge: index,
+            ends: places.map(|place| self.part_way(place)),
+            range: (from, to),
+        }
     }
 
     /// What a point on the curve costs.
@@ -636,21 +639,34 @@ fn own_share(tolerance: f64) -> f64 {
     (OWN * tolerance).max(tolerance.min(Tolerance::new().linear))
 }
 
-/// What [`Matcher::unmatched`] did not pair up.
-struct Unmatched {
-    /// The edges of the stretches left alone, in the order given.
-    alone: Vec<usize>,
-    /// Those of each group in which one is: all that lie on it, from one to
-    /// the next, as any of them may be the one to spare.
-    unsettled: Vec<Vec<usize>>,
+/// The edges to be matched by where they are.
+struct Nearby {
+    tree: Bvh,
+    /// A box that holds what is within its tolerance of each, those left out
+    /// that are not to be matched.
+    boxes: Vec<Option<Aabb3>>,
+}
+
+/// A stretch of an edge along which another lies.
+struct Run {
+    /// Its ends, as fractions of the edge.
+    places: [f64; 2],
+    other: usize,
+    same_way: bool,
 }
 
 struct Matcher<'a> {
     edges: &'a [FreeEdge<'a>],
+    /// Which of them are no larger than their tolerance.
+    small: Vec<bool>,
     /// Where each of them is.
     places: Vec<Place>,
+    rounds: Vec<Round>,
+    /// What [`Matcher::folds`] found.
+    folded: HashMap<[usize; 3], bool>,
     work: usize,
-    joined: Vec<JoinedEdges>,
+    /// Those that lie on each other alone, with whether they run the same way.
+    joined: Vec<([usize; 2], bool)>,
 }
 
 impl Matcher<'_> {
@@ -659,164 +675,456 @@ impl Matcher<'_> {
         Some(())
     }
 
-    /// How far apart two edges may be and lie on each other.
-    fn reach(&self, a: usize, b: usize) -> f64 {
+    /// The edges some stretch of which no other lies on, in the order given.
+    /// `None` once out of work.
+    fn open(&mut self, boundaries: &[Vec<(usize, bool)>]) -> Option<Vec<usize>> {
+        for index in 0..self.edges.len() {
+            let whole = self.edges[index].between(index, [0.0, 1.0]);
+            let is_small = self.is_small(&whole)?;
+            self.small.push(is_small);
+        }
+        let rows = self.arrange(boundaries);
+        let links = self.links()?;
+        let mut partners = self.nearest_first(&links);
+        let links: Vec<Vec<usize>> = links
+            .into_iter()
+            .map(|links| links.into_iter().map(|(other, _)| other).collect())
+            .collect();
+        let mut spare = vec![false; self.edges.len()];
+        // Those in which one is left alone.
+        let mut unsettled = Vec::new();
+        for group in groups(&links) {
+            if !self.is_matched(group[0]) {
+                continue;
+            }
+            pair_up(&group, &links, &spare, &mut partners, &mut |work| {
+                self.spend(work)
+            })?;
+            if group.iter().any(|&index| partners[index].is_none()) {
+                unsettled.push(group);
+            }
+        }
+        if unsettled.is_empty() && rows.is_empty() {
+            return Some(Vec::new());
+        }
+        let nearby = self.nearby();
+        let mut beside = Vec::new();
+        // Those along which one of these lies.
+        let mut met = HashSet::new();
+        let mut open = Vec::new();
+        for group in unsettled {
+            let inside: HashSet<usize> = group.iter().copied().collect();
+            for &index in &group {
+                let runs = self.runs(index, &inside, &nearby)?;
+                spare[index] = self.closes_edge(index, &runs)?;
+                met.extend(runs.iter().map(|run| run.other));
+                if group.len() == 1 {
+                    self.alone_beside(index, &runs, &mut beside)?;
+                }
+            }
+            pair_up(&group, &links, &spare, &mut partners, &mut |work| {
+                self.spend(work)
+            })?;
+            let alone = |&index: &usize| partners[index].is_none() && !spare[index];
+            open.extend(group.into_iter().filter(alone));
+        }
+        // The whole edges that lie on each other are not alone there.
+        self.joined
+            .retain(|(pair, _)| !pair.iter().any(|index| met.contains(index)));
+        beside.sort_unstable();
+        beside.dedup();
+        for &(one, other, same_way) in &beside {
+            if one < other && beside.binary_search(&(other, one, same_way)).is_ok() {
+                self.joined.push(([one, other], same_way));
+            }
+        }
+        open.extend(self.stray(&rows, &nearby)?);
+        open.sort_unstable();
+        Some(open)
+    }
+
+    /// Whether an edge is there to be matched by itself.
+    fn is_matched(&self, index: usize) -> bool {
+        !self.small[index] && !self.edges[index].shared
+    }
+
+    /// How far apart two edges may be and lie on each other. `None` once out
+    /// of work.
+    fn reach(&mut self, a: usize, b: usize) -> Option<f64> {
         let most = self.edges[a].tolerance.max(self.edges[b].tolerance);
-        if self.places[a].is_next_to(self.places[b]) {
+        Some(if self.are_sides(a, b)? {
             own_share(most)
         } else {
             most
+        })
+    }
+
+    /// Whether two edges, or the rows they are in, are the two sides of a slot
+    /// or of a corner. `None` once out of work.
+    fn are_sides(&mut self, a: usize, b: usize) -> Option<bool> {
+        let [one, other] = [a, b].map(|index| self.places[index]);
+        if one.boundary != other.boundary {
+            return Some(false);
         }
+        Some(
+            one.ends == other.ends
+                || self.folds(one.boundary, one.ends[1], other.ends[0])?
+                || self.folds(one.boundary, other.ends[1], one.ends[0])?,
+        )
+    }
+
+    /// Whether the way from the end of one edge of a boundary on to the start
+    /// of another comes back along itself: gone along from both ends, it stays
+    /// within the tolerance of its other side until the two meet. No edge
+    /// larger than that is on it. `None` once out of work.
+    fn folds(&mut self, boundary: usize, last: usize, first: usize) -> Option<bool> {
+        if let Some(&known) = self.folded.get(&[boundary, last, first]) {
+            return Some(known);
+        }
+        let edges = self.edges;
+        let count = self.rounds[boundary].edges.len();
+        let next = |at: usize| if at + 1 < count { at + 1 } else { 0 };
+        let before = |at: usize| if at > 0 { at - 1 } else { count - 1 };
+        // The corner each end has come to, and the one it was at before.
+        let mut there = [next(last); 2];
+        let mut back = [first; 2];
+        let mut meets = true;
+        while there[0] != back[0] {
+            self.spend(PAIR)?;
+            let round = &self.rounds[boundary];
+            let ahead = [next(there[0]), before(back[0])];
+            let on = [there[0], ahead[1]].map(|at| round.edges[at]);
+            let tolerance = [round.edges[last], round.edges[first], on[0], on[1]]
+                .map(|index| edges[index].tolerance)
+                .into_iter()
+                .fold(0.0, f64::max);
+            let corner = |at: usize| round.corners[at];
+            let off = |at: usize, [here, was]: [usize; 2], to: usize, to_small: bool| {
+                let passed = off_line(corner(at), [corner(was), corner(here)]);
+                if to_small {
+                    passed.min(off_line(corner(at), [corner(here), corner(to)]))
+                } else {
+                    passed
+                }
+            };
+            let small = on.map(|index| self.small[index]);
+            let offs = [
+                off(ahead[0], back, ahead[1], small[1]),
+                off(ahead[1], there, ahead[0], small[0]),
+            ];
+            let may = [0, 1].map(|end| small[end] && offs[end] <= tolerance);
+            if may[0] {
+                there = [ahead[0], there[0]];
+            } else if may[1] {
+                back = [ahead[1], back[0]];
+            } else {
+                meets = false;
+                break;
+            }
+        }
+        self.folded.insert([boundary, last, first], meets);
+        Some(meets)
     }
 
     /// Give each edge its place in its boundary, and return the rows there
-    /// are. `None` once out of work.
-    fn arrange(&mut self, boundaries: &[Vec<(usize, bool)>], small: &[bool]) -> Option<Vec<Row>> {
+    /// are.
+    fn arrange(&mut self, boundaries: &[Vec<(usize, bool)>]) -> Vec<Row> {
         let edges = self.edges;
         let mut rows = Vec::new();
         for (boundary, used) in boundaries.iter().enumerate() {
-            // From where no run or row goes on from the last to the first.
-            let large = used.iter().position(|&(edge, _)| !small[edge]);
-            let start = large.or_else(|| used.iter().position(|&(edge, _)| edges[edge].shared));
+            let in_row = |&(edge, _): &(usize, bool)| self.small[edge] && !edges[edge].shared;
+            // From where no row goes on from the last to the first.
+            let start = used.iter().position(|used| !in_row(used));
             let mut turned = used.clone();
             turned.rotate_left(start.unwrap_or(0));
-            let mut round = 0;
-            for run in turned.chunk_by(|a, b| small[a.0] && small[b.0]) {
-                let is_small = small[run[0].0];
-                let number = if is_small && self.keeps_together(run)? {
-                    round.max(1) - 1
-                } else {
-                    round += 2;
-                    round - 2
-                };
+            let mut from = 0;
+            for run in turned.chunk_by(|a, b| in_row(a) && in_row(b)) {
+                let row = in_row(&run[0]).then_some(rows.len());
                 for &(edge, _) in run {
                     self.places[edge] = Place {
                         boundary,
-                        number,
-                        round: 0,
-                        row: None,
+                        ends: [from, from + run.len() - 1],
+                        row,
                     };
                 }
-                let free = run.split(|&(edge, _)| edges[edge].shared || !is_small);
-                for row in free.filter(|row| !row.is_empty()) {
-                    for &(edge, _) in row {
-                        self.places[edge].row = Some(rows.len());
-                    }
+                if row.is_some() {
                     rows.push(Row {
-                        edges: row.to_vec(),
-                        whole: row.len() == used.len(),
+                        edges: run.to_vec(),
+                        whole: start.is_none(),
                     });
                 }
+                from += run.len();
             }
-            for &(edge, _) in used {
-                self.places[edge].round = round;
-            }
+            let corner = |&(edge, forward): &(usize, bool)| edges[edge].ends[usize::from(!forward)];
+            self.rounds.push(Round {
+                corners: turned.iter().map(corner).collect(),
+                edges: turned.into_iter().map(|(edge, _)| edge).collect(),
+            });
         }
-        Some(rows)
+        rows
     }
 
-    /// Whether these small edges together stay within the tolerance of where
-    /// they start, or of where they end. `None` once out of work.
-    fn keeps_together(&mut self, run: &[(usize, bool)]) -> Option<bool> {
-        let edges = self.edges;
-        let tolerance = run.iter().map(|&(edge, _)| edges[edge].tolerance);
-        let tolerance = tolerance.fold(0.0, f64::max);
-        let mut points = Vec::with_capacity(3 * run.len());
-        for &(edge, forward) in run {
-            self.spend(edges[edge].evaluating())?;
-            let parts = if forward {
-                [0.0, 0.5, 1.0]
-            } else {
-                [1.0, 0.5, 0.0]
-            };
-            points.extend(parts.map(|part| edges[edge].part_way(part)));
-        }
-        let within = |from: &Point3| {
-            let near = |point: &Point3| apart(*point - *from, *from) <= tolerance;
-            points.iter().all(near)
-        };
-        Some(points.first().is_none_or(within) || points.last().is_none_or(within))
-    }
-
-    /// Pair up the stretches that lie on each other, those nearest to each
-    /// other first. `None` once out of work.
-    fn unmatched(&mut self, stretches: &[Stretch]) -> Option<Unmatched> {
+    /// The whole edges that lie on each of them, each with how far its ends
+    /// are off. `None` once out of work.
+    fn links(&mut self) -> Option<Vec<Vec<(usize, f64)>>> {
         // Two that lie on each other have the middle of their ends in common,
         // whichever way they run and whatever their parameters.
-        let middle =
-            |stretch: &Stretch| stretch.ends[0] + (stretch.ends[1] - stretch.ends[0]) * 0.5;
-        let cell = stretches
+        let edges = self.edges;
+        let middle = |index: usize| {
+            let [start, end] = edges[index].ends;
+            start + (end - start) * 0.5
+        };
+        let matched: Vec<usize> = (0..edges.len())
+            .filter(|&index| self.is_matched(index))
+            .collect();
+        let cell = matched
             .iter()
-            .map(|stretch| &self.edges[stretch.edge])
-            .map(|edge| edge.tolerance + edge.rounding)
+            .map(|&index| edges[index].tolerance + edges[index].rounding)
             .fold(Tolerance::new().linear, f64::max);
         let mut cells: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
-        for (index, stretch) in stretches.iter().enumerate() {
-            cells
-                .entry(cell_of(middle(stretch), cell))
-                .or_default()
-                .push(index);
+        for &index in &matched {
+            let at = cell_of(middle(index), cell);
+            cells.entry(at).or_default().push(index);
         }
-        let mut small = Vec::with_capacity(stretches.len());
-        for stretch in stretches {
-            small.push(self.is_small(stretch)?);
-        }
-        let mut links: Vec<Vec<usize>> = vec![Vec::new(); stretches.len()];
+        let mut links: Vec<Vec<(usize, f64)>> = vec![Vec::new(); edges.len()];
         let mut found = Vec::new();
-        for (index, stretch) in stretches.iter().enumerate() {
-            if small[index] {
-                continue;
-            }
-            for near in cells_about(cell_of(middle(stretch), cell)) {
+        for &index in &matched {
+            for near in cells_about(cell_of(middle(index), cell)) {
                 for &other in cells.get(&near).into_iter().flatten() {
                     self.spend(PAIR)?;
-                    if other <= index || small[other] {
+                    if other <= index {
                         continue;
                     }
-                    let twin = &stretches[other];
-                    let Some(same_way) = self.compare(stretch, twin)? else {
+                    let [one, twin] =
+                        [index, other].map(|index| edges[index].between(index, [0.0, 1.0]));
+                    let Some(same_way) = self.compare(&one, &twin)? else {
                         continue;
                     };
                     let [start, end] = twin.ends;
                     let ends = if same_way { [start, end] } else { [end, start] };
-                    let off = |k: usize| (stretch.ends[k] - ends[k]).length();
-                    found.push((off(0).max(off(1)), [index, other], same_way));
-                    links[index].push(other);
-                    links[other].push(index);
+                    let off = |k: usize| (one.ends[k] - ends[k]).length();
+                    let off = off(0).max(off(1));
+                    found.push(([index, other], same_way));
+                    links[index].push((other, off));
+                    links[other].push((index, off));
                 }
             }
         }
-        for &(_, [one, other], same_way) in &found {
+        for (pair, same_way) in found {
             // Where more than two meet, which of them belong together is not
             // known, and nothing is told from it.
-            if links[one].len() == 1 && links[other].len() == 1 {
-                self.joined.push(JoinedEdges {
-                    edges: [one, other].map(|index| self.edges[stretches[index].edge].id),
-                    same_way,
-                });
+            if pair.iter().all(|&index| links[index].len() == 1) {
+                self.joined.push((pair, same_way));
             }
         }
-        found.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        let mut partners = vec![None; stretches.len()];
-        for (_, [one, other], _) in found {
+        Some(links)
+    }
+
+    /// Pairs of the edges that lie on each other, those nearest to each other
+    /// first.
+    fn nearest_first(&self, links: &[Vec<(usize, f64)>]) -> Vec<Option<usize>> {
+        let mut pairs: Vec<(f64, [usize; 2])> = links
+            .iter()
+            .enumerate()
+            .flat_map(|(one, links)| links.iter().map(move |&(other, off)| (off, [one, other])))
+            .filter(|(_, [one, other])| one < other)
+            .collect();
+        pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut partners = vec![None; self.edges.len()];
+        for (_, [one, other]) in pairs {
             if partners[one].is_none() && partners[other].is_none() {
                 partners[one] = Some(other);
                 partners[other] = Some(one);
             }
         }
-        let mut unsettled = Vec::new();
-        for group in groups(&links) {
-            pair_up(&group, &links, &mut partners, &mut |work| self.spend(work))?;
-            let alone = |&index: &usize| partners[index].is_none() && !small[index];
-            if group.iter().any(alone) {
-                unsettled.push(group.iter().map(|&index| stretches[index].edge).collect());
+        partners
+    }
+
+    /// The edges to be matched by where they are, small ones too.
+    fn nearby(&self) -> Nearby {
+        let around = |edge: &FreeEdge| {
+            let bounds = edge.bounds().filter(|_| !edge.shared)?;
+            Some(bounds.expanded(edge.tolerance + edge.rounding))
+        };
+        let boxes: Vec<Option<Aabb3>> = self.edges.iter().map(around).collect();
+        let held: Vec<(usize, Aabb3)> = boxes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, bounds)| Some((index, (*bounds)?)))
+            .collect();
+        Nearby {
+            tree: Bvh::build(&held),
+            boxes,
+        }
+    }
+
+    /// The stretches of an edge along which others lie, by where they start.
+    /// Those of its own group that lie along all of it are left out: they are
+    /// there to be its pair. `None` once out of work.
+    fn runs(&mut self, index: usize, group: &HashSet<usize>, nearby: &Nearby) -> Option<Vec<Run>> {
+        let edges = self.edges;
+        let edge = &edges[index];
+        let mut near = Vec::new();
+        if let Some(bounds) = &nearby.boxes[index] {
+            nearby.tree.query_overlap_into(bounds, &mut near);
+        }
+        self.spend(near.len().saturating_mul(PAIR))?;
+        let mut runs = Vec::new();
+        for &other in near.iter().filter(|&&other| other != index) {
+            let on = &edges[other];
+            // Whether a point is where the other of the two may be.
+            let holds = |of: usize, more: f64, point: Point3| {
+                let at = Aabb3::try_from_points([point]).map(|at| at.expanded(more));
+                let bounds = nearby.boxes[of];
+                at.zip(bounds)
+                    .is_some_and(|(at, bounds)| bounds.intersects(at))
+            };
+            let theirs = on.ends.map(|end| holds(index, on.tolerance, end));
+            let own = edge.ends.map(|end| holds(other, edge.tolerance, end));
+            // Where they start and cease to lie along each other, one ends.
+            if theirs.iter().chain(&own).filter(|&&held| held).count() < 2 {
+                continue;
+            }
+            let reach = self.reach(index, other)?;
+            let mut places = Vec::with_capacity(4);
+            for (end, _) in on.ends.into_iter().zip(theirs).filter(|&(_, held)| held) {
+                self.spend(edge.locating())?;
+                let foot = edge.nearest(end, edge.range, reach);
+                if let Some((t, _)) = foot.filter(|&(_, off)| off <= reach) {
+                    places.push((t - edge.range.0) / (edge.range.1 - edge.range.0));
+                }
+            }
+            for ((end, held), place) in edge.ends.into_iter().zip(own).zip([0.0, 1.0]) {
+                if held {
+                    self.spend(on.locating())?;
+                    let foot = on.nearest(end, on.range, reach);
+                    if foot.is_some_and(|(_, off)| off <= reach) {
+                        places.push(place);
+                    }
+                }
+            }
+            places.sort_by(f64::total_cmp);
+            places.dedup();
+            let first = runs.len();
+            for ends in places.windows(2) {
+                let places = [ends[0], ends[1]];
+                let stretch = edge.between(index, places);
+                if let Some(same_way) = self.lies_along(&stretch, other, reach)? {
+                    runs.push(Run {
+                        places,
+                        other,
+                        same_way,
+                    });
+                }
+            }
+            if group.contains(&other) {
+                let (gaps, _) = edge.bare(index, &runs[first..]);
+                let bare: f64 = gaps.iter().map(|gap| edge.length(gap)).sum();
+                if bare <= 0.5 * reach {
+                    runs.truncate(first);
+                }
             }
         }
-        let alone = (0..stretches.len())
-            .filter(|&index| partners[index].is_none() && !small[index])
-            .map(|index| stretches[index].edge)
+        runs.sort_by(|a, b| {
+            let [a_places, b_places] = [a, b].map(|run| run.places);
+            let ends = a_places[0].total_cmp(&b_places[0]);
+            ends.then(a_places[1].total_cmp(&b_places[1]))
+                .then(a.other.cmp(&b.other))
+        });
+        Some(runs)
+    }
+
+    /// Whether an edge lies along a stretch of another from end to end, and if
+    /// so whether it runs the same way. One that ends there and leads off may
+    /// be within the tolerance of all of a short stretch, but does not go
+    /// along it. The outer `None` means out of work.
+    #[allow(clippy::option_option)]
+    fn lies_along(&mut self, stretch: &Stretch, other: usize, reach: f64) -> Option<Option<bool>> {
+        let edges = self.edges;
+        let on = &edges[other];
+        self.spend(on.locating().saturating_mul(2))?;
+        let foot = |point: Point3| {
+            let foot = on.nearest(point, on.range, reach);
+            foot.filter(|&(_, off)| off <= reach).map(|(t, _)| t)
+        };
+        let [start, end] = stretch.ends;
+        let (Some(first), Some(last)) = (foot(start), foot(end)) else {
+            return Some(None);
+        };
+        // At the vertex of a closed curve either end of it may be meant.
+        let meant = |point: Point3, t: f64| {
+            let ends = on.ends.into_iter().zip([on.range.0, on.range.1]);
+            let ends = ends.filter(move |&(end, _)| apart(end - point, point) <= reach);
+            std::iter::once(t).chain(ends.map(|(_, t)| t))
+        };
+        for from in meant(start, first) {
+            for to in meant(end, last) {
+                let beside = Stretch {
+                    edge: other,
+                    ends: [on.at(from), on.at(to)],
+                    range: (from, to),
+                };
+                if on.length(&beside) >= 0.5 * edges[stretch.edge].length(stretch)
+                    && self.follows(stretch, &beside, true, reach)?
+                    && self.follows(&beside, stretch, true, reach)?
+                {
+                    return Some(Some((to > from) == (on.range.1 > on.range.0)));
+                }
+            }
+        }
+        Some(None)
+    }
+
+    /// Whether these runs close an edge: they leave out no stretch larger than
+    /// the tolerance, nor together more of the edge than they cover. `None`
+    /// once out of work.
+    fn closes_edge(&mut self, index: usize, runs: &[Run]) -> Option<bool> {
+        let edge = &self.edges[index];
+        let (gaps, covered) = edge.bare(index, runs);
+        for gap in &gaps {
+            if !self.is_small(gap)? {
+                return Some(false);
+            }
+        }
+        Some(gaps.iter().map(|gap| edge.length(gap)).sum::<f64>() <= covered)
+    }
+
+    /// Add those edges that alone lie along a stretch of this one larger than
+    /// the tolerance, each with whether it runs the same way. `None` once out
+    /// of work.
+    fn alone_beside(
+        &mut self,
+        index: usize,
+        runs: &[Run],
+        found: &mut Vec<(usize, usize, bool)>,
+    ) -> Option<()> {
+        let edge = &self.edges[index];
+        // Where each starts and where it ends, and which are there between.
+        let mut turns: Vec<(f64, usize)> = runs
+            .iter()
+            .enumerate()
+            .flat_map(|(run, at)| at.places.map(|place| (place, run)))
             .collect();
-        Some(Unmatched { alone, unsettled })
+        turns.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut there: BTreeSet<usize> = BTreeSet::new();
+        let mut since = (0.0, None);
+        for (place, run) in turns {
+            if !there.remove(&run) {
+                there.insert(run);
+            }
+            let only = there.first().copied().filter(|_| there.len() == 1);
+            if only == since.1 {
+                continue;
+            }
+            let (from, was) = std::mem::replace(&mut since, (place, only));
+            if let Some(run) = was
+                && place > from
+                && !self.is_small(&edge.between(index, [from, place]))?
+            {
+                found.push((index, runs[run].other, runs[run].same_way));
+            }
+        }
+        Some(())
     }
 
     /// Whether a stretch lies within its edge's tolerance of its own start.
@@ -861,7 +1169,7 @@ impl Matcher<'_> {
     /// the same way. The outer `None` means out of work.
     #[allow(clippy::option_option)]
     fn compare(&mut self, a: &Stretch, b: &Stretch) -> Option<Option<bool>> {
-        let reach = self.reach(a.edge, b.edge);
+        let reach = self.reach(a.edge, b.edge)?;
         let within = |p: Point3, q: Point3| apart(p - q, q) <= reach;
         let along = within(a.ends[0], b.ends[0]) && within(a.ends[1], b.ends[1]);
         let against = within(a.ends[0], b.ends[1]) && within(a.ends[1], b.ends[0]);
@@ -1011,119 +1319,11 @@ impl Matcher<'_> {
         Some(Some((last > first) == (b.range.1 > b.range.0)))
     }
 
-    /// The edges of `open` cut wherever an end of another of them, or of an
-    /// edge too small to match, lies on them. Those of one group lie on each
-    /// other and are cut at the same places, or a piece of one would lie on
-    /// the whole of the next. `None` once out of work.
-    fn cut(&mut self, open: &[Vec<usize>], small: &[bool]) -> Option<Vec<Stretch>> {
-        let small = (0..small.len()).filter(|&edge| small[edge] && !self.edges[edge].shared);
-        let ends: Vec<(Point3, usize)> = open
-            .iter()
-            .flatten()
-            .copied()
-            .chain(small)
-            .flat_map(|edge| self.edges[edge].ends.map(|end| (end, edge)))
-            .collect();
-        let boxes: Vec<(usize, Aabb3)> = ends
-            .iter()
-            .enumerate()
-            .filter_map(|(index, &(end, of))| {
-                let at = Aabb3::try_from_points([end])?;
-                Some((index, at.expanded(self.edges[of].tolerance + rounding(end))))
-            })
-            .collect();
-        let tree = Bvh::build(&boxes);
-        let mut near = Vec::new();
-        let mut pieces = Vec::new();
-        for group in open {
-            let mut corners = Vec::new();
-            for &index in group {
-                let edges = self.edges;
-                let edge = &edges[index];
-                let Some(bounds) = edge.bounds() else {
-                    continue;
-                };
-                let around = bounds.expanded(edge.tolerance + edge.rounding);
-                tree.query_overlap_into(&around, &mut near);
-                self.spend(near.len().saturating_mul(edge.locating()))?;
-                for &found in &near {
-                    let (end, of) = ends[found];
-                    let reach = self.reach(index, of);
-                    let on = edge.nearest(end, edge.range, reach);
-                    if on.is_some_and(|(t, off)| off <= reach && edge.is_inside(t)) {
-                        corners.push(found);
-                    }
-                }
-            }
-            corners.sort_unstable();
-            corners.dedup();
-            let corners: Vec<Point3> = corners.into_iter().map(|found| ends[found].0).collect();
-            for &index in group {
-                self.cut_at(index, &corners, &mut pieces)?;
-            }
-        }
-        Some(pieces)
-    }
-
-    /// The pieces of an edge cut nearest to each of these `corners`.
-    fn cut_at(
-        &mut self,
-        index: usize,
-        corners: &[Point3],
-        pieces: &mut Vec<Stretch>,
-    ) -> Option<()> {
-        let edges = self.edges;
-        let edge = &edges[index];
-        let (from, to) = edge.range;
-        self.spend(corners.len().saturating_mul(edge.locating()))?;
-        let mut breaks: Vec<f64> = corners
-            .iter()
-            .filter_map(|&corner| edge.nearest(corner, edge.range, edge.tolerance))
-            .map(|(t, _)| t)
-            .filter(|&t| edge.is_inside(t))
-            .collect();
-        let rank = |t: f64| (t - from) / (to - from);
-        breaks.sort_by(|a, b| rank(*a).total_cmp(&rank(*b)));
-        // The same corner is stated by each edge that ends there, and the
-        // pieces between are small. Each piece ends on its own edge, not at
-        // the corner that cut it: two that the same corner cuts may lie on
-        // either side of it, out of each other's reach.
-        let (mut start, mut at) = (edge.ends[0], from);
-        for t in breaks {
-            let end = edge.at(t);
-            pieces.push(Stretch {
-                edge: index,
-                ends: [start, end],
-                range: (at, t),
-            });
-            (start, at) = (end, t);
-        }
-        pieces.push(Stretch {
-            edge: index,
-            ends: [start, edge.ends[1]],
-            range: (at, to),
-        });
-        Some(())
-    }
-
     /// The edges too small to match that leave a gap: those of a row that
     /// leads away from every other edge and does not come back the same way.
     /// `None` once out of work.
-    fn stray(&mut self, rows: &[Row]) -> Option<Vec<usize>> {
-        if rows.is_empty() {
-            return Some(Vec::new());
-        }
+    fn stray(&mut self, rows: &[Row], nearby: &Nearby) -> Option<Vec<usize>> {
         let edges = self.edges;
-        let boxes: Vec<(usize, Aabb3)> = edges
-            .iter()
-            .enumerate()
-            .filter(|(_, edge)| !edge.shared)
-            .filter_map(|(index, edge)| {
-                let around = edge.tolerance + edge.rounding;
-                Some((index, edge.bounds()?.expanded(around)))
-            })
-            .collect();
-        let tree = Bvh::build(&boxes);
         let mut stray = Vec::new();
         for row in rows {
             // Three points stand for an edge, which is no larger than what
@@ -1131,13 +1331,13 @@ impl Matcher<'_> {
             let mut lies = Vec::with_capacity(row.edges.len());
             for &(index, _) in &row.edges {
                 let points = [0.0, 0.5, 1.0].map(|part| edges[index].part_way(part));
-                let on = self.lying_on(index, &points, &tree)?;
+                let on = self.lying_on(index, &points, nearby)?;
                 lies.push(!on.contains(&On::Nothing));
             }
             if !lies.contains(&false) {
                 continue;
             }
-            let stops = self.stops(row, &lies, &tree)?;
+            let stops = self.stops(row, &lies, nearby)?;
             let mut gaping = vec![false; row.edges.len()];
             let mut next = 0;
             while let Some(first) = (next..stops.len()).find(|&stop| stops[stop].on == On::Nothing)
@@ -1173,23 +1373,24 @@ impl Matcher<'_> {
     /// What each of these points of a small edge lies on, its own row left
     /// out: the next edge in it starts where this one ends. `None` once out
     /// of work.
-    fn lying_on(&mut self, index: usize, points: &[Point3], tree: &Bvh) -> Option<Vec<On>> {
+    fn lying_on(&mut self, index: usize, points: &[Point3], nearby: &Nearby) -> Option<Vec<On>> {
         let edges = self.edges;
         let edge = &edges[index];
         let mut found = vec![On::Nothing; points.len()];
         let mut near = Vec::new();
         if let Some(bounds) = Aabb3::try_from_points(points.iter().copied()) {
-            tree.query_overlap_into(&bounds.expanded(edge.tolerance + edge.rounding), &mut near);
+            let bounds = bounds.expanded(edge.tolerance + edge.rounding);
+            nearby.tree.query_overlap_into(&bounds, &mut near);
         }
         self.spend(near.len())?;
         for &other in &near {
             if self.places[index].row == self.places[other].row {
                 continue;
             }
-            let next = self.places[index].is_next_to(self.places[other]);
+            let next = self.are_sides(index, other)?;
             let on = &edges[other];
             self.spend(on.locating().saturating_mul(points.len()))?;
-            let reach = self.reach(index, other);
+            let reach = self.reach(index, other)?;
             for (found, &point) in found.iter_mut().zip(points) {
                 let lies = on
                     .nearest(point, on.range, reach)
@@ -1208,7 +1409,7 @@ impl Matcher<'_> {
     /// The way along a row, by points so close that its two sides can be told
     /// from each other; that round a whole boundary from one that lies on
     /// something, where any does, and back to it. `None` once out of work.
-    fn stops(&mut self, row: &Row, lies: &[bool], tree: &Bvh) -> Option<Vec<Stop>> {
+    fn stops(&mut self, row: &Row, lies: &[bool], nearby: &Nearby) -> Option<Vec<Stop>> {
         let edges = self.edges;
         let mut stops: Vec<Stop> = Vec::new();
         for (of, &(index, forward)) in row.edges.iter().enumerate() {
@@ -1226,7 +1427,7 @@ impl Matcher<'_> {
             let on = if lies[of] {
                 vec![On::Another; points.len()]
             } else {
-                self.lying_on(index, &points, tree)?
+                self.lying_on(index, &points, nearby)?
             };
             for (at, on) in points.into_iter().zip(on) {
                 let leaves = |last: &Stop| (at - last.at).length() >= 0.5 * step;
@@ -1371,6 +1572,20 @@ mod tests {
         free.iter()
             .map(|&edge| vec![used(edge), back(edge)])
             .collect()
+    }
+
+    /// The arc between two fractions of a turn that begins at `start`.
+    fn arc(topo: &mut Topology, radius: f64, start: f64, part: (f64, f64)) -> EdgeId {
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let circle = Circle3D::new(origin, Vec3::new(0.0, 0.0, 1.0), radius).unwrap();
+        let from = std::f64::consts::TAU.mul_add(part.0, start);
+        // No more than a turn, also as rounded.
+        let turn = std::f64::consts::TAU * (part.1 - part.0) * (1.0 - 1e-15);
+        let ends =
+            [from, from + turn].map(|t| topo.add_vertex(Vertex::new(circle.evaluate(t), 1e-7)));
+        let mut edge = Edge::new(ends[0], ends[1], EdgeCurve::Circle(circle));
+        edge.set_trim(Some((from, from + turn)));
+        topo.add_edge(edge)
     }
 
     /// Lines from corner to corner, and from the last back to the first.
@@ -1804,6 +2019,59 @@ mod tests {
         }
     }
 
+    /// Edges that lie on each other are told as belonging together, and which
+    /// way they run, but not where a third lies on them too.
+    #[test]
+    fn edges_that_lie_on_parts_of_each_other_belong_together() {
+        let at = |x: f64, y: f64| [x, y, 0.0];
+        let mut topo = Topology::new();
+        let free = lines(
+            &mut topo,
+            [
+                [at(0.0, 0.0), at(10.0, 0.0)],
+                [at(5.0, 0.0), at(0.0, 0.0)],
+                [at(5.0, 0.0), at(10.0, 0.0)],
+                // Another two on the first half.
+                [at(0.0, 5e-4), at(5.0, 5e-4)],
+                [at(5.0, 5e-4), at(0.0, 5e-4)],
+                // One that lies on the start of them alone.
+                [at(0.0, 9e-4), at(1.0, 9e-4)],
+                // Two that lie each on a part of the first and of one more.
+                [at(0.0, 0.0), at(3.0, 0.0)],
+                [at(9.0, 0.0), at(6.0, 0.0)],
+            ]
+            .into_iter(),
+        );
+        let joined = |edges: &[EdgeId]| {
+            let found = match_free_edges(&topo, &apiece(edges), 1e-3);
+            let joined = found.unwrap().unwrap().joined.into_iter();
+            let place = |edge: EdgeId| free.iter().position(|&other| other == edge).unwrap();
+            let mut joined: Vec<([usize; 2], bool)> = joined
+                .map(|pair| {
+                    let mut edges = pair.edges.map(place);
+                    edges.sort_unstable();
+                    (edges, pair.same_way)
+                })
+                .collect();
+            joined.sort_unstable();
+            joined
+        };
+        assert_eq!(joined(&free[..3]), [([0, 1], false), ([0, 2], true)]);
+        assert_eq!(joined(&free[..4]), [([0, 2], true)]);
+        assert_eq!(joined(&free[3..5]), [([3, 4], false)]);
+        assert_eq!(joined(&free[3..6]), []);
+        let [first, second, third, .., fourth, fifth] = free[..] else {
+            unreachable!()
+        };
+        for edges in [
+            [first, second, third, fourth, fifth],
+            [fifth, fourth, third, second, first],
+        ] {
+            let found = joined(&edges);
+            assert_eq!(found, [([0, 1], false), ([0, 2], true)]);
+        }
+    }
+
     /// A corner between two edges, in reach of both, does not bring them into
     /// reach of each other.
     #[test]
@@ -1936,6 +2204,40 @@ mod tests {
                             assert_eq!(across, usize::from(open && width > 1e-3), "{case}");
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// Nor does it matter that other faces have some of the steps in its sides:
+    /// the way from the one to the other comes back along itself all the same.
+    #[test]
+    fn a_slot_is_open_also_where_its_sides_are_partly_shared() {
+        let at = |x: f64, y: f64| [x, y, 0.0];
+        for (width, open) in [(9e-4, true), (5e-4, true), (5e-5, false)] {
+            for (step, other) in [(5e-4_f64, 5e-4), (9e-4, 9e-4), (3e-4, 8e-4), (9e-4, 2e-4)] {
+                if !open && (step - other).abs() > 1e-6 {
+                    // Then not all lie opposite one that is not shared.
+                    continue;
+                }
+                for every in [2, 3] {
+                    let depth = 0.02;
+                    let corners = [
+                        at(5.0, 0.0),
+                        at(5.0, -depth),
+                        at(5.0 + width, -depth),
+                        at(5.0 + width, 0.0),
+                    ];
+                    let mut way = in_steps(&corners, &[step, 1.0, other]);
+                    way.push(corners[3]);
+                    let mut topo = Topology::new();
+                    let mut seam = seam_with(&mut topo, &way);
+                    // As far down on the one side as on the other.
+                    for (step, used) in seam[0][1..way.len()].iter_mut().enumerate() {
+                        used.shared |= step.min(way.len() - 2 - step) % every == 0;
+                    }
+                    let (sides, _) = open_in_first(&topo, &seam);
+                    assert_eq!(sides > 0, open, "{width} in {step} and {other}, {every}");
                 }
             }
         }
@@ -2385,5 +2687,218 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Three that lie on each other, one of them to spare, stay three where
+    /// others end on them that do not run along them.
+    #[test]
+    fn edges_that_only_end_on_others_neither_close_nor_cut_them() {
+        for (length, reach) in [(2.4e-3, -2e-4), (2.4e-3, -5.0), (10.0, -2e-4), (10.0, -5.0)] {
+            for lean in [0.0, 5e-5] {
+                let mut topo = Topology::new();
+                let across = [7.5e-4, 0.0, 1.5e-3].map(|y| [[0.0, y, 0.0], [length, y, 0.0]]);
+                let places = (1..).map(|k| f64::from(k) * 8e-4);
+                let ending = places
+                    .take_while(|x| x + 1e-5 < length)
+                    .map(|x| [[x, 0.0, 0.0], [x + lean, reach, 0.0]]);
+                let edges = lines(&mut topo, across.into_iter().chain(ending));
+                let found = match_free_edges(&topo, &apiece(&edges), 1e-3)
+                    .unwrap()
+                    .unwrap();
+                let open = found.open.iter().filter(|edge| edges[..3].contains(edge));
+                assert_eq!(open.count(), 1, "{length} {reach} {lean}");
+            }
+        }
+    }
+
+    /// One left alone is closed in part by an edge that is itself the pair of
+    /// another, and by small ones for the rest.
+    #[test]
+    fn an_edge_may_lie_on_part_of_one_paired_with_another() {
+        // The first line is cut at 0.21, 1.79 and 2.07, the second at 0.19,
+        // 1.2 and 2.3 of the tolerance.
+        let mut topo = Topology::new();
+        let mut edges = Vec::new();
+        for cuts in [[0.0, 0.21, 1.79, 2.07, 2.4], [0.0, 0.19, 1.2, 2.3, 2.4]] {
+            let ends = cuts.map(|cut| [cut * 1e-3, 0.0, 0.0]);
+            edges.extend(lines(&mut topo, ends.windows(2).map(|w| [w[0], w[1]])));
+        }
+        let open = |edges: &[EdgeId]| {
+            let found = match_free_edges(&topo, &apiece(edges), 1e-3);
+            found.unwrap().unwrap().open
+        };
+        assert_eq!(open(&edges), []);
+        // Without that edge neither is.
+        let [short, last] = [edges[5], edges[6]];
+        edges.remove(1);
+        assert_eq!(open(&edges), [short, last]);
+    }
+
+    /// A wall no edge of which is larger than the tolerance closes on its own
+    /// seam as any other does.
+    #[test]
+    fn a_seam_and_its_rims_may_both_be_in_short_edges() {
+        let radius = 0.01_f64;
+        for (off, open) in [(0.0, false), (5e-4, false), (9e-4, false), (1.5e-3, true)] {
+            let mut topo = Topology::new();
+            let start = (0.5 * off / radius).asin();
+            let rim = |z: f64| -> Vec<[f64; 3]> {
+                (0..=80)
+                    .map(|k| {
+                        let turn = (std::f64::consts::TAU - 2.0 * start)
+                            .mul_add(f64::from(k) / 80.0, start);
+                        [radius * turn.sin(), radius * turn.cos(), z]
+                    })
+                    .collect()
+            };
+            let low = rim(0.0);
+            let mut high = rim(3e-3);
+            high.reverse();
+            let mut wall = Boundary::new();
+            for points in [&low, &high] {
+                wall.extend(shared(&mut topo, points));
+                let [x, y, z] = points[80];
+                let at = |k: u32| [x, y, (3e-3 - 2.0 * z).mul_add(f64::from(k) / 6.0, z)];
+                let side = lines(&mut topo, (0..6).map(|k| [at(k), at(k + 1)]));
+                wall.extend(side.into_iter().map(used));
+            }
+            let (found, _) = open_in_first(&topo, &[wall]);
+            assert_eq!(found > 0, open, "{off}");
+        }
+    }
+
+    /// Lines that lie on parts of each other, any of which may be to spare.
+    #[test]
+    fn as_many_edges_are_open_in_whatever_order_they_come() {
+        let mut topo = Topology::new();
+        let cases = [
+            (1, 3, 5, 5),
+            (1, 3, 3, 3),
+            (1, 2, 3, 3),
+            (0, 2, 2, 4),
+            (1, 3, 4, 4),
+        ];
+        let ends = cases.into_iter().map(|(from, to, y, z)| {
+            [(from, y), (to, z)].map(|(x, y)| [f64::from(x), f64::from(y) * 4e-4, 0.0])
+        });
+        let free = lines(&mut topo, ends);
+        matched(&topo, &free, 1e-3);
+    }
+
+    /// Whole numbers below a limit, as if drawn by lot but the same each time.
+    fn lots(mut state: u32) -> impl FnMut(u32) -> u32 {
+        move |limit| {
+            state = state.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+            let mixed = ((state >> ((state >> 28) + 4)) ^ state).wrapping_mul(277_803_737);
+            ((mixed >> 22) ^ mixed) % limit
+        }
+    }
+
+    fn shuffle<T>(list: &mut [T], lot: &mut impl FnMut(u32) -> u32) {
+        for (last, limit) in (0..list.len()).zip(1..).skip(1) {
+            list.swap(last, lot(limit) as usize);
+        }
+    }
+
+    /// How many edges are open, in some orders of the faces.
+    fn open_in_any_order(
+        topo: &Topology,
+        faces: &mut [Boundary],
+        lot: &mut impl FnMut(u32) -> u32,
+    ) -> usize {
+        let count = |faces: &[Boundary]| {
+            let found = match_free_edges(topo, faces, 1e-3).unwrap().unwrap();
+            found.open.len()
+        };
+        let first = count(faces);
+        for _ in 0..3 {
+            shuffle(faces, lot);
+            assert_eq!(count(faces), first, "{faces:?}");
+        }
+        first
+    }
+
+    /// Any lines close together, one or two to a face.
+    #[test]
+    fn as_many_of_any_lines_are_open_in_whatever_order_they_come() {
+        for (seed, along) in (0..1500).zip([1.0, 6e-4].into_iter().cycle()) {
+            let mut lot = lots(seed);
+            let mut topo = Topology::new();
+            let ends: Vec<[[f64; 3]; 2]> = (0..3 + lot(6))
+                .map(|_| {
+                    [(); 2].map(|()| [f64::from(lot(5)) * along, f64::from(lot(5)) * 4e-4, 0.0])
+                })
+                .collect();
+            let edges = lines(&mut topo, ends.into_iter());
+            let mut faces: Vec<Boundary> = Vec::new();
+            for edges in edges.chunks(1 + lot(2) as usize) {
+                let back = apiece(&edges[..1]).remove(0).remove(1);
+                faces.push(edges.iter().copied().map(used).chain([back]).collect());
+            }
+            open_in_any_order(&topo, &mut faces, &mut lot);
+        }
+    }
+
+    /// Up to three layers of a line or a circle, as close together as may be,
+    /// both sides of each cut anywhere and their corners a little off, are
+    /// closed. Without the edges of one face on one side they are not.
+    #[test]
+    fn layers_are_closed_however_their_sides_are_cut() {
+        let mut missed = 0;
+        for seed in 0..1500 {
+            let mut lot = lots(seed);
+            let mut topo = Topology::new();
+            let round = lot(3) == 0;
+            let length: f64 = [2.4e-3, 0.01, 10.0][lot(3) as usize];
+            let spacing = [3e-4, 7e-4, 9.5e-4, 1.4e-3, 5e-3][lot(5) as usize];
+            let off = [0.0, 2e-4][lot(2) as usize];
+            let mut faces: Vec<Boundary> = Vec::new();
+            for side in 0..2 * (1 + lot(3)) {
+                let height = f64::from(side / 2) * spacing;
+                let part = |lot: &mut dyn FnMut(u32) -> u32| f64::from(lot(10_000)) / 10_000.0;
+                let mut cuts = vec![0.0, 1.0];
+                cuts.extend((0..lot(5)).map(|_| part(&mut lot)));
+                cuts.sort_by(f64::total_cmp);
+                cuts.dedup();
+                let edges: Vec<EdgeId> = if round {
+                    let start = part(&mut lot) * std::f64::consts::TAU;
+                    let radius = height + length.max(3e-3);
+                    let turns = cuts.windows(2).map(|ends| (ends[0], ends[1]));
+                    turns
+                        .map(|(from, to)| arc(&mut topo, radius, start, (from, to)))
+                        .collect()
+                } else {
+                    let mut corner = |along: f64| {
+                        let mut nudge = || off * 2.0f64.mul_add(part(&mut lot), -1.0);
+                        [along.mul_add(length, nudge()), height + nudge(), 0.0]
+                    };
+                    let corners: Vec<[f64; 3]> = cuts.into_iter().map(&mut corner).collect();
+                    lines(&mut topo, corners.windows(2).map(|ends| [ends[0], ends[1]]))
+                };
+                if lot(2) == 0 {
+                    faces.extend(apiece(&edges));
+                } else {
+                    let back = apiece(&edges[..1]).remove(0).remove(1);
+                    faces.push(edges.into_iter().map(used).chain([back]).collect());
+                }
+            }
+            let found = open_in_any_order(&topo, &mut faces, &mut lot);
+            assert_eq!(found, 0, "{seed}: {faces:?}");
+            if spacing > 1e-3 && length > 5e-3 && !round {
+                let large = |face: &Boundary| {
+                    face.iter().any(|used| {
+                        let edge = topo.edge(used.edge).unwrap();
+                        let [start, end] = [edge.start(), edge.end()]
+                            .map(|vertex| topo.vertex(vertex).unwrap().point());
+                        (end - start).length() > 3e-3
+                    })
+                };
+                let gone = faces.iter().position(large).unwrap();
+                faces.swap_remove(gone);
+                let found = open_in_any_order(&topo, &mut faces, &mut lot);
+                missed += usize::from(found == 0);
+            }
+        }
+        assert_eq!(missed, 0);
     }
 }
