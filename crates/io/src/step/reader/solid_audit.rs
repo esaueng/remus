@@ -38,9 +38,10 @@ use remus_topology::solid::SolidId;
 use super::free_edges::{FreeEdges, match_free_edges};
 use super::{IoError, StepBuilder, StepImportDiagnostic};
 
-/// Boundary uses and control points one body may cost the audit. Each is
-/// sampled or projected a bounded number of times, so this caps the time a
-/// hostile file can spend there; a larger body is imported unaudited. Matching
+/// Boundary uses and control points one body may cost the audit, those of a
+/// high degree counting for more. Each is sampled or projected a bounded
+/// number of times, so this caps the time a hostile file can spend there; a
+/// larger body is imported unaudited. Matching
 /// unshared edges and placing normals carry limits of their own
 /// (`match_free_edges`, `inward_faces_joined`), past which they say nothing.
 const MAX_AUDIT_WORK: usize = 1 << 21;
@@ -51,12 +52,17 @@ const MAX_AUDIT_WORK: usize = 1 << 21;
 /// move a volume or a mesh.
 const REPORTED_GAP_MM: f64 = 1e-3;
 
+/// Spacings of a point's coordinates by which its distance from a surface may
+/// be off, since the surface's own place is rounded as they are.
+const ROUNDING: f64 = 16.0 * f64::EPSILON;
+
 /// Points of an edge measured against a surface, ends left out: they are the
 /// vertices, which other checks hold.
 const GAP_FRACTIONS: [f64; 3] = [0.25, 0.5, 0.75];
 
-/// Gaps on B-spline surfaces confirmed by a dense search per body. A gap a
-/// single projection finds past this many is not reported.
+/// Gaps on B-spline surfaces confirmed by a dense search per body, a surface
+/// of a high degree counting as several ([`evaluating`]). A gap a single
+/// projection finds past this many is not reported.
 const MAX_CONFIRMED_GAPS: usize = 64;
 
 /// The widest gap between an edge and a face it bounds.
@@ -80,14 +86,17 @@ fn carrier_distance(surface: &FaceSurface, point: Point3) -> Option<f64> {
             // To the two generators in the point's own meridian plane: the
             // foot by axial height is not the nearest point of a cone, and
             // the lower nappe lies half a turn round from its azimuth.
-            let (u, _) = cone.project_point(point);
-            let apex = cone.apex();
-            let arm = point - apex;
-            let to_generator = |u: f64| {
-                let generator = (cone.evaluate(u, 1.0) - apex).normalize().ok()?;
-                Some((arm - generator * arm.dot(generator)).length())
+            // The generators are read as directions: a point a unit from an
+            // apex far from the origin is rounded away.
+            let (sin_u, cos_u) = cone.project_point(point).0.sin_cos();
+            let (sin_a, cos_a) = cone.half_angle().sin_cos();
+            let arm = point - cone.apex();
+            let radial = cone.x_axis() * cos_u + cone.y_axis() * sin_u;
+            let to_generator = |out: f64| {
+                let generator = radial * (out * cos_a) + cone.axis() * sin_a;
+                (arm - generator * arm.dot(generator)).length()
             };
-            to_generator(u)?.min(to_generator(u + std::f64::consts::PI)?)
+            to_generator(1.0).min(to_generator(-1.0))
         }
         FaceSurface::Torus(torus) => {
             // To both circles the tube cuts from the point's own meridian
@@ -110,6 +119,16 @@ fn carrier_distance(surface: &FaceSurface, point: Point3) -> Option<f64> {
         }
     };
     distance.is_finite().then_some(distance)
+}
+
+/// What a point on a surface costs, against one on a bicubic patch.
+fn evaluating(surface: &NurbsSurface) -> usize {
+    let [u, v] = [surface.degree_u(), surface.degree_v()].map(|degree| degree.saturating_add(1));
+    let products = u
+        .saturating_mul(u)
+        .saturating_add(v.saturating_mul(v))
+        .saturating_add(u.saturating_mul(v));
+    (products / 48).max(1)
 }
 
 /// The distance from `point` to a B-spline surface by projection from the
@@ -146,21 +165,25 @@ impl StepBuilder<'_> {
         let mut work = 0usize;
         for &face_id in &faces {
             let face = self.topo.face(face_id)?;
-            if let FaceSurface::Nurbs(surface) = face.surface() {
+            let per_use = if let FaceSurface::Nurbs(surface) = face.surface() {
                 work = work.saturating_add(surface.control_points().iter().map(Vec::len).sum());
-            }
+                evaluating(surface)
+            } else {
+                1
+            };
             for &loop_id in face.boundary_loops() {
                 for &coedge_id in self.topo.face_loop(loop_id)?.coedges() {
                     let edge = self.topo.coedge(coedge_id)?.edge();
                     *uses.entry(edge).or_default() += 1;
-                    work = work.saturating_add(match self.topo.edge(edge)?.curve() {
-                        EdgeCurve::NurbsCurve(curve) => curve.control_points().len(),
-                        EdgeCurve::Line
-                        | EdgeCurve::Circle(_)
-                        | EdgeCurve::Ellipse(_)
-                        | EdgeCurve::Hyperbola(_)
-                        | EdgeCurve::Parabola(_) => 1,
-                    });
+                    work = work.saturating_add(per_use);
+                    if let EdgeCurve::NurbsCurve(curve) = self.topo.edge(edge)?.curve() {
+                        // A point costs the square of the degree, which the
+                        // control points of ordinary curves outweigh.
+                        let order = curve.degree().saturating_add(1);
+                        work = work
+                            .saturating_add(curve.control_points().len())
+                            .saturating_add(order.saturating_mul(order) / 16);
+                    }
                 }
             }
         }
@@ -237,6 +260,10 @@ impl StepBuilder<'_> {
                     let start = self.topo.vertex(edge.start())?.point();
                     let end = self.topo.vertex(edge.end())?.point();
                     let (first, last) = stored_range(edge)?;
+                    let limit = |point: Point3| {
+                        let rounding = ROUNDING * point.0.iter().map(|x| x.abs()).sum::<f64>();
+                        allowed.max(edge.effective_tolerance(0.0)) + rounding
+                    };
                     let mut worst: Option<(f64, Point3)> = None;
                     for fraction in GAP_FRACTIONS {
                         let point = edge.curve().evaluate_with_endpoints(
@@ -245,7 +272,7 @@ impl StepBuilder<'_> {
                             end,
                         );
                         if let Some(distance) = carrier_distance(face.surface(), point)
-                            && distance > allowed.max(edge.effective_tolerance(0.0))
+                            && distance > limit(point)
                             && worst.is_none_or(|(most, _)| distance > most)
                         {
                             worst = Some((distance, point));
@@ -255,12 +282,13 @@ impl StepBuilder<'_> {
                         continue;
                     };
                     if let FaceSurface::Nurbs(surface) = face.surface() {
-                        if searches == MAX_CONFIRMED_GAPS {
+                        let cost = evaluating(surface);
+                        if cost > MAX_CONFIRMED_GAPS - searches {
                             continue;
                         }
-                        searches += 1;
+                        searches += cost;
                         distance = searched_distance(surface, point, distance);
-                        if distance <= allowed.max(edge.effective_tolerance(0.0)) {
+                        if distance <= limit(point) {
                             continue;
                         }
                     }
@@ -311,9 +339,32 @@ pub(super) fn stored_range(edge: &Edge) -> Result<(f64, f64), IoError> {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use remus_math::surfaces::ToroidalSurface;
+    use remus_math::surfaces::{ConicalSurface, ToroidalSurface};
+    use remus_math::vec::Vec3;
 
     use super::*;
+
+    /// The generators of a cone are directions, whatever the place of its
+    /// apex; both of the point's meridian plane count, on either nappe.
+    #[test]
+    fn a_cone_is_measured_alike_wherever_its_apex_lies() {
+        let axis = Vec3::new(0.0, 0.6, 0.8);
+        // A whole number of units out, so that the points are exact there.
+        for x in [0.0, 1e6, 1e12] {
+            let apex = Point3::new(x, 0.0, 0.0);
+            let cone = ConicalSurface::new(apex, axis, 1.1).unwrap();
+            let surface = FaceSurface::Cone(cone.clone());
+            for (u, v) in [(0.0, 300.0), (2.0, 250.0), (4.0, -200.0)] {
+                let on = cone.evaluate(u, v);
+                let off = on + cone.normal(u, v) * 0.5;
+                let slack = 1e-10_f64.max(8.0 * f64::EPSILON * x);
+                let distance = carrier_distance(&surface, on).unwrap();
+                assert!(distance <= slack, "{x} {u}: {distance}");
+                let distance = carrier_distance(&surface, off).unwrap();
+                assert!((distance - 0.5).abs() <= slack, "{x} {u}: {distance}");
+            }
+        }
+    }
 
     /// A tube wider than its ring reaches past the axis, where the nearest
     /// circle of the point's meridian plane is the far one.

@@ -25,7 +25,7 @@ use remus_math::diagnostic::ToDiagnostic;
 use remus_math::mat::Mat4;
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::measure::mass_properties;
-use remus_operations::primitives::{make_box, make_cylinder};
+use remus_operations::primitives::{make_box, make_cone, make_cylinder};
 use remus_operations::shell_op::shell;
 use remus_operations::transform::transform_solid;
 use remus_topology::Topology;
@@ -451,6 +451,30 @@ fn an_unshared_edge_cut_on_one_side_only_closes_the_shell() {
     );
 }
 
+/// The cut nearer to the edge's end than the uncertainty the file declares:
+/// the short piece is no larger than what may be off anywhere.
+#[test]
+fn a_cut_within_the_declared_uncertainty_of_an_end_closes_the_shell() {
+    let declare = |file: &str| {
+        file.replace(
+            "(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT",
+            "(GEOMETRIC_REPRESENTATION_CONTEXT(3) \
+             GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#8)) GLOBAL_UNIT",
+        )
+        .replace(
+            "#5=CLOSED_SHELL",
+            "#8=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.001),#1,\
+             'distance_accuracy_value','');\n#5=CLOSED_SHELL",
+        )
+    };
+    for at in [5e-5, 1.0 - 5e-5] {
+        let closed = read(&declare(&unshared_cube(1, 10.0, Some((at, 0.0)))));
+        assert_eq!(closed.diagnostics, [], "cut at {at}");
+    }
+    let ajar = declare(&unshared_cube(1, 9.99, None));
+    assert_eq!(open_edges(&read(&ajar)), 8);
+}
+
 /// 5 400 faces that share no edge. Each is placed from its neighbours, not
 /// by rays of its own, for which the work of one body would not reach.
 #[test]
@@ -741,6 +765,21 @@ fn a_surface_off_the_edges_that_bound_it_is_reported() {
     let (_, after) = after.split_once(')').unwrap();
     let loose = format!("{before}UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.0){after}");
     assert_eq!(read(&loose).diagnostics, []);
+}
+
+/// A frustum as far from the origin as the reviewer of the check put it: its
+/// apex is rounded to a tenth of a micrometre there.
+#[test]
+fn a_frustum_far_from_the_origin_lies_on_its_own_cone() {
+    for x in [0.0, 1e9, 1e12] {
+        let mut topo = Topology::new();
+        let frustum = make_cone(&mut topo, 200.0, 100.0, 100.0).unwrap();
+        transform_solid(&mut topo, frustum, &Mat4::translation(x, 0.0, 0.0)).unwrap();
+        let file = without_pcurves(&write_step(&topo, &[frustum]).unwrap());
+        let mut topo = Topology::new();
+        let result = read_step_with_report(&file, &mut topo).unwrap();
+        assert_eq!(result.diagnostics(), [], "{x}");
+    }
 }
 
 /// The caps of this foreign part are straight between points of a B-spline
