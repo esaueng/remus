@@ -28,7 +28,7 @@ use std::collections::{HashMap, HashSet};
 use remus_math::nurbs::NurbsSurface;
 use remus_math::nurbs::projection::{project_point_to_surface, project_point_to_surface_seeded};
 use remus_math::tolerance::Tolerance;
-use remus_math::vec::Point3;
+use remus_math::vec::{Point3, Vec3};
 use remus_operations::face_sense::inward_faces_joined;
 use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
 use remus_topology::explorer::solid_faces;
@@ -69,14 +69,35 @@ struct Gap {
     distance: f64,
 }
 
-/// Distance from `point` to the whole carrier of a face; `None` where it
-/// cannot be measured. On a B-spline surface it is what one projection found,
-/// so never less than the true distance.
-fn carrier_distance(surface: &FaceSurface, point: Point3) -> Option<f64> {
-    let distance = match surface {
+/// The way to `point` from the nearest point of the whole carrier of a face;
+/// `None` where it cannot be measured. On a B-spline surface it comes from
+/// what one projection found, so it is never shorter than the true distance.
+fn carrier_offset(surface: &FaceSurface, point: Point3) -> Option<Vec3> {
+    let shorter = |a: Vec3, b: Vec3| if b.length() < a.length() { b } else { a };
+    // Along `arm` to a sphere or circle of this radius about its foot, and
+    // some way out where the arm is at the middle.
+    let to_round = |arm: Vec3, radius: f64, out: Vec3| {
+        let length = arm.length();
+        if length > 0.0 {
+            arm * (1.0 - radius / length)
+        } else {
+            out * -radius
+        }
+    };
+    let offset = match surface {
         FaceSurface::Plane { normal, d } => {
-            let offset = (point - Point3::new(0.0, 0.0, 0.0)).dot(*normal) - d;
-            offset.abs() / normal.length()
+            let height = (point - Point3::new(0.0, 0.0, 0.0)).dot(*normal) - d;
+            *normal * (height / normal.dot(*normal))
+        }
+        // The radius alone counts: what rounding does along the axis, which
+        // may be far from the origin, is no gap.
+        FaceSurface::Cylinder(cylinder) => {
+            let arm = point - cylinder.origin();
+            let out = arm - cylinder.axis() * arm.dot(cylinder.axis());
+            to_round(out, cylinder.radius(), cylinder.x_axis())
+        }
+        FaceSurface::Sphere(sphere) => {
+            to_round(point - sphere.center(), sphere.radius(), sphere.x_axis())
         }
         FaceSurface::Cone(cone) => {
             // To the two generators in the point's own meridian plane: the
@@ -90,31 +111,44 @@ fn carrier_distance(surface: &FaceSurface, point: Point3) -> Option<f64> {
             let radial = cone.x_axis() * cos_u + cone.y_axis() * sin_u;
             let to_generator = |out: f64| {
                 let generator = radial * (out * cos_a) + cone.axis() * sin_a;
-                (arm - generator * arm.dot(generator)).length()
+                arm - generator * arm.dot(generator)
             };
-            to_generator(1.0).min(to_generator(-1.0))
+            shorter(to_generator(1.0), to_generator(-1.0))
         }
         FaceSurface::Torus(torus) => {
             // To both circles the tube cuts from the point's own meridian
             // plane: where the tube reaches past the axis, its inner sheet is
             // the far circle's.
             let arm = point - torus.center();
-            let height = arm.dot(torus.z_axis());
-            let out = (arm - torus.z_axis() * height).length();
-            let to_circle = |across: f64| (across.hypot(height) - torus.minor_radius()).abs();
-            to_circle(out - torus.major_radius()).min(to_circle(out + torus.major_radius()))
-        }
-        FaceSurface::Cylinder(_) | FaceSurface::Sphere(_) => {
-            let (u, v) = surface.project_point(point)?;
-            (surface.evaluate(u, v)? - point).length()
+            let out = arm - torus.z_axis() * arm.dot(torus.z_axis());
+            let out = out.normalize().unwrap_or_else(|_| torus.x_axis());
+            let to_circle = |major: f64| to_round(arm - out * major, torus.minor_radius(), out);
+            shorter(
+                to_circle(torus.major_radius()),
+                to_circle(-torus.major_radius()),
+            )
         }
         FaceSurface::Nurbs(surface) => {
-            project_point_to_surface(surface, point, Tolerance::new().linear)
-                .ok()?
-                .distance
+            point
+                - project_point_to_surface(surface, point, Tolerance::new().linear)
+                    .ok()?
+                    .point
         }
     };
-    distance.is_finite().then_some(distance)
+    offset.length().is_finite().then_some(offset)
+}
+
+/// How far apart two points `way` from each other lie, `at` one of them, less
+/// what the rounding of their coordinates may account for: a few of their
+/// spacings along that way. Those of a coordinate the way does not run along
+/// take nothing off it, however far out it is.
+pub(super) fn apart(way: Vec3, at: Point3) -> f64 {
+    let length = way.length();
+    if length <= 0.0 || !length.is_finite() {
+        return length;
+    }
+    let along: f64 = (0..3).map(|k| (way.0[k] * at.0[k]).abs()).sum();
+    (length - 2.0 * f64::EPSILON * along / length).max(0.0)
 }
 
 /// What a point on a surface costs, against one on a bicubic patch.
@@ -127,9 +161,9 @@ fn evaluating(surface: &NurbsSurface) -> usize {
     (products / 48).max(1)
 }
 
-/// The distance from `point` to a B-spline surface by projection from the
-/// nearest nodes of a dense grid, no more than `found`.
-fn searched_distance(surface: &NurbsSurface, point: Point3, found: f64) -> f64 {
+/// [`carrier_offset`] of a B-spline surface by projection from the nearest
+/// nodes of a dense grid, no longer than `found`.
+fn searched_offset(surface: &NurbsSurface, point: Point3, found: Vec3) -> Vec3 {
     const NODES: u32 = 48;
     const STARTS: usize = 12;
     let ((u0, u1), (v0, v1)) = (surface.domain_u(), surface.domain_v());
@@ -138,15 +172,21 @@ fn searched_distance(surface: &NurbsSurface, point: Point3, found: f64) -> f64 {
         for j in 0..=NODES {
             let u = (u1 - u0).mul_add(f64::from(i) / f64::from(NODES), u0);
             let v = (v1 - v0).mul_add(f64::from(j) / f64::from(NODES), v0);
-            nodes.push(((surface.evaluate(u, v) - point).length(), (u, v)));
+            nodes.push((point - surface.evaluate(u, v), (u, v)));
         }
     }
-    nodes.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut best = found.min(nodes.first().map_or(found, |node| node.0));
-    for &(_, seed) in nodes.iter().take(STARTS) {
+    nodes.sort_by(|a, b| a.0.length().total_cmp(&b.0.length()));
+    let mut best = found;
+    let mut keep = |offset: Vec3| {
+        if offset.length() < best.length() {
+            best = offset;
+        }
+    };
+    for &(offset, seed) in nodes.iter().take(STARTS) {
+        keep(offset);
         let foot = project_point_to_surface_seeded(surface, point, Tolerance::new().linear, seed);
         if let Ok(foot) = foot {
-            best = best.min(foot.distance);
+            keep(point - foot.point);
         }
     }
     best
@@ -157,9 +197,10 @@ impl StepBuilder<'_> {
     /// normals of the solid just built from `brep_id`.
     pub(super) fn audit_solid(&mut self, brep_id: u64, solid_id: SolidId) -> Result<(), IoError> {
         let faces = solid_faces(self.topo, solid_id)?;
-        let mut uses: HashMap<EdgeId, usize> = HashMap::new();
+        // How often each edge is used, and by which face last.
+        let mut uses: HashMap<EdgeId, (usize, usize)> = HashMap::new();
         let mut work = 0usize;
-        for &face_id in &faces {
+        for (index, &face_id) in faces.iter().enumerate() {
             let face = self.topo.face(face_id)?;
             let per_use = if let FaceSurface::Nurbs(surface) = face.surface() {
                 work = work.saturating_add(surface.control_points().iter().map(Vec::len).sum());
@@ -170,7 +211,8 @@ impl StepBuilder<'_> {
             for &loop_id in face.boundary_loops() {
                 for &coedge_id in self.topo.face_loop(loop_id)?.coedges() {
                     let edge = self.topo.coedge(coedge_id)?.edge();
-                    *uses.entry(edge).or_default() += 1;
+                    let used = uses.entry(edge).or_default();
+                    *used = (used.0 + 1, index);
                     work = work.saturating_add(per_use);
                     if let EdgeCurve::NurbsCurve(curve) = self.topo.edge(edge)?.curve() {
                         // A point costs the square of the degree, which the
@@ -200,12 +242,12 @@ impl StepBuilder<'_> {
                 edge_count: gaps.len(),
             });
         }
-        let mut free: Vec<EdgeId> = uses
+        let mut free: Vec<(EdgeId, usize)> = uses
             .iter()
-            .filter(|&(_, &count)| count == 1)
-            .map(|(&edge, _)| edge)
+            .filter(|&(_, &(count, _))| count == 1)
+            .map(|(&edge, &(_, face))| (edge, face))
             .collect();
-        free.sort_by_key(|edge| edge.index());
+        free.sort_by_key(|(edge, _)| edge.index());
         let Some(FreeEdges { open, joined }) =
             match_free_edges(self.topo, &free, self.model_tolerance_cap)?
         else {
@@ -256,24 +298,22 @@ impl StepBuilder<'_> {
                     let start = self.topo.vertex(edge.start())?.point();
                     let end = self.topo.vertex(edge.end())?.point();
                     let (first, last) = stored_range(edge)?;
-                    let limit = |point: Point3| {
-                        allowed.max(edge.effective_tolerance(0.0)) + rounding(point)
-                    };
-                    let mut worst: Option<(f64, Point3)> = None;
+                    let limit = allowed.max(edge.effective_tolerance(0.0));
+                    let mut worst: Option<(Vec3, Point3)> = None;
                     for fraction in GAP_FRACTIONS {
                         let point = edge.curve().evaluate_with_endpoints(
                             (last - first).mul_add(fraction, first),
                             start,
                             end,
                         );
-                        if let Some(distance) = carrier_distance(face.surface(), point)
-                            && distance > limit(point)
-                            && worst.is_none_or(|(most, _)| distance > most)
+                        if let Some(offset) = carrier_offset(face.surface(), point)
+                            && apart(offset, point) > limit
+                            && worst.is_none_or(|(most, _)| offset.length() > most.length())
                         {
-                            worst = Some((distance, point));
+                            worst = Some((offset, point));
                         }
                     }
-                    let Some((mut distance, point)) = worst else {
+                    let Some((mut offset, point)) = worst else {
                         continue;
                     };
                     if let FaceSurface::Nurbs(surface) = face.surface() {
@@ -282,15 +322,15 @@ impl StepBuilder<'_> {
                             continue;
                         }
                         searches += cost;
-                        distance = searched_distance(surface, point, distance);
-                        if distance <= limit(point) {
+                        offset = searched_offset(surface, point, offset);
+                        if apart(offset, point) <= limit {
                             continue;
                         }
                     }
                     gaps.push(Gap {
                         face: face_id,
                         edge: edge_id,
-                        distance,
+                        distance: offset.length(),
                     });
                 }
             }
@@ -322,12 +362,6 @@ impl StepBuilder<'_> {
     }
 }
 
-/// How far two readings of the place of `point` may lie apart because its
-/// coordinates are rounded: a few of their spacings.
-pub(super) fn rounding(point: Point3) -> f64 {
-    2.0 * f64::EPSILON * point.0.iter().map(|x| x.abs()).sum::<f64>()
-}
-
 /// The parameter range `edge` was built with. The reader stores one on every
 /// edge it builds, so there is none to reconstruct here.
 pub(super) fn stored_range(edge: &Edge) -> Result<(f64, f64), IoError> {
@@ -341,7 +375,6 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use remus_math::surfaces::{ConicalSurface, ToroidalSurface};
-    use remus_math::vec::Vec3;
 
     use super::*;
 
@@ -359,9 +392,9 @@ mod tests {
                 let on = cone.evaluate(u, v);
                 let off = on + cone.normal(u, v) * 0.5;
                 let slack = 1e-10_f64.max(8.0 * f64::EPSILON * x);
-                let distance = carrier_distance(&surface, on).unwrap();
+                let distance = carrier_offset(&surface, on).unwrap().length();
                 assert!(distance <= slack, "{x} {u}: {distance}");
-                let distance = carrier_distance(&surface, off).unwrap();
+                let distance = carrier_offset(&surface, off).unwrap().length();
                 assert!((distance - 0.5).abs() <= slack, "{x} {u}: {distance}");
             }
         }
@@ -378,11 +411,14 @@ mod tests {
             for step in 0..32 {
                 let v = f64::from(step) * std::f64::consts::TAU / 32.0;
                 let on = torus.evaluate(0.3, v);
-                assert!(carrier_distance(&surface, on).unwrap() < 1e-12, "{v}");
+                assert!(
+                    carrier_offset(&surface, on).unwrap().length() < 1e-12,
+                    "{v}"
+                );
                 let tube = torus.center()
                     + (torus.evaluate(0.3, 0.0) - torus.center()) * (major / (major + minor));
                 let off = tube + (on - tube) * (1.0 + 1e-3);
-                let distance = carrier_distance(&surface, off).unwrap();
+                let distance = carrier_offset(&surface, off).unwrap().length();
                 // Outside this circle's tube, unless the far one is nearer.
                 assert!(distance <= minor * 1e-3 + 1e-12, "{v}: {distance}");
                 if major > minor {

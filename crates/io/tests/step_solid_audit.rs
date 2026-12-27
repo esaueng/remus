@@ -369,10 +369,10 @@ impl Unshared {
 
 /// A 10 mm cube of `n` x `n` squares a side, none of which shares an edge
 /// with another, though every edge lies on its neighbour's: the shell is
-/// closed. `depth` below 10 leaves the top short of the walls. `cut` is
-/// where the first square of the `x = 10` side alone has one edge cut in
-/// two, and how far the corner there stands off that edge.
-fn unshared_cube(n: u32, depth: f64, cut: Option<(f64, f64)>) -> String {
+/// closed. `depth` below 10 leaves the top short of the walls. `cut` holds
+/// the corners that the first square of the `x = 10` side alone has along one
+/// edge: how far along it each is, and how far off it.
+fn unshared_cube(n: u32, depth: f64, cut: &[[f64; 2]]) -> String {
     let mut file = Unshared::new(0.0);
     let unit = |axis: usize, value: f64| {
         let mut v = [0.0; 3];
@@ -392,10 +392,8 @@ fn unshared_cube(n: u32, depth: f64, cut: Option<(f64, f64)>) -> String {
                 let [a, b] = [i, j].map(|k| [f64::from(k) * size, f64::from(k + 1) * size]);
                 // Counter-clockwise seen from outside.
                 let mut square = vec![[a[0], b[0]], [a[1], b[0]], [a[1], b[1]], [a[0], b[1]]];
-                if let Some((at, off)) = cut
-                    && (high, axis, i, j) == (true, 0, 0, 0)
-                {
-                    square.insert(1, [at * size, off]);
+                if (high, axis, i, j) == (true, 0, 0, 0) {
+                    square.splice(1..1, cut.iter().copied());
                 }
                 if !high {
                     square.reverse();
@@ -431,60 +429,85 @@ fn open_edges(read: &Read) -> usize {
 
 #[test]
 fn unshared_edges_close_a_shell_only_where_they_coincide() {
-    let closed = read(&unshared_cube(1, 10.0, None));
+    let closed = read(&unshared_cube(1, 10.0, &[]));
     assert!((closed.volume - 1000.0).abs() < 1e-9);
     assert_eq!(closed.diagnostics, []);
 
     // The four edges of the top face, and the four of the walls under it.
-    assert_eq!(open_edges(&read(&unshared_cube(1, 9.99, None))), 8);
+    assert_eq!(open_edges(&read(&unshared_cube(1, 9.99, &[]))), 8);
 }
 
 /// One face states an edge in two pieces, its neighbour in one: the shell is
 /// as closed as before.
 #[test]
 fn an_unshared_edge_cut_on_one_side_only_closes_the_shell() {
-    for at in [0.5, 0.013, 0.99] {
-        let closed = read(&unshared_cube(1, 10.0, Some((at, 0.0))));
+    for at in [5.0, 0.13, 9.9] {
+        let closed = read(&unshared_cube(1, 10.0, &[[at, 0.0]]));
         assert!((closed.volume - 1000.0).abs() < 1e-9);
         assert_eq!(closed.diagnostics, [], "cut at {at}");
     }
     // The corner 0.01 mm off the neighbour's edge leaves a sliver open: both
     // pieces and the whole edge.
     assert_eq!(
-        open_edges(&read(&unshared_cube(1, 10.0, Some((0.5, 0.01))))),
+        open_edges(&read(&unshared_cube(1, 10.0, &[[5.0, 0.01]]))),
         3
     );
+}
+
+/// `file` with an uncertainty of 0.001 mm.
+fn declaring(file: &str) -> String {
+    file.replace(
+        "(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT",
+        "(GEOMETRIC_REPRESENTATION_CONTEXT(3) \
+         GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#8)) GLOBAL_UNIT",
+    )
+    .replace(
+        "#5=CLOSED_SHELL",
+        "#8=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.001),#1,\
+         'distance_accuracy_value','');\n#5=CLOSED_SHELL",
+    )
 }
 
 /// The cut nearer to the edge's end than the uncertainty the file declares:
 /// the short piece is no larger than what may be off anywhere.
 #[test]
 fn a_cut_within_the_declared_uncertainty_of_an_end_closes_the_shell() {
-    let declare = |file: &str| {
-        file.replace(
-            "(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT",
-            "(GEOMETRIC_REPRESENTATION_CONTEXT(3) \
-             GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#8)) GLOBAL_UNIT",
-        )
-        .replace(
-            "#5=CLOSED_SHELL",
-            "#8=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.001),#1,\
-             'distance_accuracy_value','');\n#5=CLOSED_SHELL",
-        )
-    };
-    for at in [5e-5, 1.0 - 5e-5] {
-        let closed = read(&declare(&unshared_cube(1, 10.0, Some((at, 0.0)))));
+    for at in [5e-4, 10.0 - 5e-4] {
+        let closed = read(&declaring(&unshared_cube(1, 10.0, &[[at, 0.0]])));
         assert_eq!(closed.diagnostics, [], "cut at {at}");
     }
-    let ajar = declare(&unshared_cube(1, 9.99, None));
+    let ajar = declaring(&unshared_cube(1, 9.99, &[]));
     assert_eq!(open_edges(&read(&ajar)), 8);
+}
+
+/// Notches in one face's edge deeper than the uncertainty the file declares.
+/// Stated in steps that are shorter, a step alone leaves no gap that counts,
+/// but all of them do.
+#[test]
+fn notches_in_steps_within_the_declared_uncertainty_leave_the_shell_open() {
+    let notched = |depth: f64, steps: u32, width: f64| {
+        let mut corners = Vec::new();
+        for notch in 0..6 {
+            let at = f64::from(notch).mul_add(1.5, 1.0);
+            let down = (0..=steps).map(|k| [at, depth * f64::from(k) / f64::from(steps)]);
+            corners.extend(down.clone());
+            corners.extend(down.rev().map(|[at, off]| [at + width, off]));
+        }
+        read(&declaring(&unshared_cube(1, 10.0, &corners)))
+    };
+    // Six notches of three steps each way and a floor; of each the first and
+    // the last step keep to the rest of the edge.
+    assert_eq!(open_edges(&notched(3e-3, 4, 5e-4)), 6 * 7);
+    // Wide and in one step: the sides and floors, and the edge across them.
+    assert_eq!(open_edges(&notched(3e-3, 1, 1e-2)), 6 * 3 + 1);
+    assert_eq!(notched(9e-4, 1, 5e-4).diagnostics, []);
 }
 
 /// 5 400 faces that share no edge. Each is placed from its neighbours, not
 /// by rays of its own, for which the work of one body would not reach.
 #[test]
 fn a_face_turned_among_thousands_that_share_no_edge_is_reported() {
-    let file = unshared_cube(30, 10.0, None);
+    let file = unshared_cube(30, 10.0, &[]);
     let (face, range) = statements(&file, "ADVANCED_FACE").pop().unwrap();
     let mut topo = Topology::new();
     let edited = turn(&file, vec![range]);
@@ -812,10 +835,21 @@ fn a_sound_body_far_from_the_origin_reports_nothing() {
 /// state it.
 #[test]
 fn a_gap_far_from_the_origin_is_reported() {
-    for x in [0.0, 5e9, 1e12] {
+    // Moved across its axis and along it, where the radius loses nothing.
+    let along = Mat4::rotation_y(std::f64::consts::FRAC_PI_2);
+    let places = [
+        (0.0, Mat4::identity()),
+        (5e9, Mat4::identity()),
+        (1e12, Mat4::identity()),
+        (3e12, Mat4::identity()),
+        (0.0, along),
+        (3e12, along),
+        (1e14, along),
+    ];
+    for (x, turn) in places {
         let mut topo = Topology::new();
         let drum = make_cylinder(&mut topo, 6.0, 20.0).unwrap();
-        transform_solid(&mut topo, drum, &Mat4::translation(x, 0.0, 0.0)).unwrap();
+        transform_solid(&mut topo, drum, &(Mat4::translation(x, 0.0, 0.0) * turn)).unwrap();
         let mut file = without_pcurves(&write_step(&topo, &[drum]).unwrap());
         let [(_, range)] = &statements(&file, "CYLINDRICAL_SURFACE")[..] else {
             panic!("one cylinder expected");
