@@ -104,9 +104,11 @@ pub struct StepPresentationSummary {
 /// A STEP file read with its product structure.
 #[derive(Debug)]
 pub struct StepStructureReadResult {
-    /// Placed solid roots: each node's own solids in B-Rep entity order, then
+    /// Placed solid roots: each node's own solids, in the order its
+    /// representation lists them and the mapped items that place them, then
     /// its components depth-first in occurrence entity order; solids no
-    /// product reaches come last.
+    /// product reaches come last. Representations that share one frame follow
+    /// each other in entity order.
     pub solids: Vec<SolidId>,
     /// For each entry of [`Self::solids`], the node it belongs to; `None` for
     /// a solid no product reaches.
@@ -152,12 +154,13 @@ pub fn read_step_structure_with_limits(
     } else {
         tessellated_bodies_only(&entities)
     };
+    let unread = unread_bodies(&entities, false);
     let Some(units) = resolve_unit_scale(&entities, has_geometry)? else {
         return Ok(StepStructureReadResult {
             solids: Vec::new(),
             solid_nodes: Vec::new(),
             nodes: Vec::new(),
-            diagnostics: tessellated_only.into_iter().collect(),
+            diagnostics: tessellated_only.into_iter().chain(unread).collect(),
             presentation: StepPresentationSummary::default(),
         });
     };
@@ -171,6 +174,7 @@ pub fn read_step_structure_with_limits(
         let face_origins = builder.face_origins.take().unwrap_or_default();
         let mut diagnostics = std::mem::take(&mut builder.diagnostics);
         diagnostics.extend(tessellated_only.clone());
+        diagnostics.extend(unread.iter().cloned());
         drop(builder);
         for &(_, solid) in &definitions {
             merge_split_rim_arcs(topo, solid, Tolerance::new())?;
@@ -308,27 +312,43 @@ struct MappedItem {
     mapped: u64,
 }
 
-/// A product definition's shape: its representations and their solids.
+/// Something a representation lists that puts bodies in its frame.
+#[derive(Clone, Copy)]
+enum Body {
+    Solid(u64),
+    /// A mapped item that places body geometry no product definition owns.
+    Mapped(MappedItem),
+}
+
+/// A solid an entity number names or a mapped item one does.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Listed {
+    Solid(u64),
+    Mapped(u64),
+}
+
+/// A product definition's shape: its representations and their bodies, each
+/// once, in the order they are first listed.
 #[derive(Default)]
 struct Shape {
     representations: BTreeSet<u64>,
-    breps: BTreeSet<u64>,
-    /// Mapped items that place body geometry no product definition owns.
-    geometry_maps: Vec<MappedItem>,
+    bodies: Vec<Body>,
 }
 
 /// What a representation mapped as body geometry holds: the solids and the
-/// further mapped items of every representation untransformed links reach.
+/// further mapped items of every representation untransformed links reach,
+/// each once, in the order they are first listed.
 #[derive(Default)]
 struct MappedContent {
-    breps: BTreeSet<u64>,
-    maps: Vec<MappedItem>,
+    bodies: Vec<Body>,
 }
 
-/// Occurrence transforms and each definition's mapped body geometry.
+/// Occurrence transforms and each definition's own bodies, in listed order:
+/// the solids of its shape (`None`, in its frame) and those its mapped items
+/// place in it.
 struct Placements {
     occurrences: HashMap<u64, Mat4>,
-    geometry: BTreeMap<u64, Vec<(u64, Mat4)>>,
+    geometry: BTreeMap<u64, Vec<(u64, Option<Mat4>)>>,
 }
 
 struct ProductGraph {
@@ -546,18 +566,25 @@ impl ProductGraph {
         let mut component_maps: BTreeMap<(u64, u64), Vec<MappedItem>> = BTreeMap::new();
         let mut geometry_reps: Vec<u64> = Vec::new();
         for (&definition, shape) in &mut shapes {
-            let mut mapped = BTreeSet::new();
+            let mut seen = BTreeSet::new();
+            let mut listed = Vec::new();
             for &representation in &shape.representations {
-                let (breps, maps) = representation_content(entities, representation)?;
-                shape.breps.extend(breps);
-                mapped.extend(maps);
+                let content = representation_content(entities, representation)?;
+                listed.extend(content.into_iter().filter(|&item| seen.insert(item)));
             }
-            for id in mapped {
+            for item in listed {
+                let id = match item {
+                    Listed::Solid(brep) => {
+                        shape.bodies.push(Body::Solid(brep));
+                        continue;
+                    }
+                    Listed::Mapped(id) => id,
+                };
                 let item = mapped_item(entities, id)?;
                 match owners.get(&item.mapped).map(Vec::as_slice) {
                     None | Some([]) => {
                         geometry_reps.push(item.mapped);
-                        shape.geometry_maps.push(item);
+                        shape.bodies.push(Body::Mapped(item));
                     }
                     Some(&[child]) if child != definition => {
                         component_maps
@@ -582,6 +609,10 @@ impl ProductGraph {
             }
         }
 
+        for items in component_maps.values_mut() {
+            items.sort_unstable_by_key(|item| item.id);
+        }
+
         // Content of every representation mapped as body geometry, nested
         // mapped items included. A product's shape mapped from inside body
         // geometry has no occurrence to name it.
@@ -601,7 +632,8 @@ impl ProductGraph {
             let group = mapped_content.len();
             let members = linked(representation)?;
             let mut content = MappedContent::default();
-            let mut nested = BTreeSet::new();
+            let mut seen = BTreeSet::new();
+            let mut listed = Vec::new();
             for &member in &members {
                 mapped_groups.insert(member, group);
             }
@@ -611,11 +643,17 @@ impl ProductGraph {
                         "mapped representation #{representation} is linked to a product's shape"
                     )));
                 }
-                let (breps, maps) = representation_content(entities, member)?;
-                content.breps.extend(breps);
-                nested.extend(maps);
+                let content = representation_content(entities, member)?;
+                listed.extend(content.into_iter().filter(|&item| seen.insert(item)));
             }
-            for id in nested {
+            for item in listed {
+                let id = match item {
+                    Listed::Solid(brep) => {
+                        content.bodies.push(Body::Solid(brep));
+                        continue;
+                    }
+                    Listed::Mapped(id) => id,
+                };
                 let item = mapped_item(entities, id)?;
                 if owners.contains_key(&item.mapped) {
                     return Err(IoError::UnsupportedEntity {
@@ -623,7 +661,7 @@ impl ProductGraph {
                     });
                 }
                 geometry_reps.push(item.mapped);
-                content.maps.push(item);
+                content.bodies.push(Body::Mapped(item));
             }
             mapped_content.push(content);
         }
@@ -743,29 +781,42 @@ impl ProductGraph {
             occurrences.insert(occurrence.id, transform);
         }
 
-        // Mapped body geometry, nested maps composed outside in. Every map
-        // visited is charged, so maps that nest without holding solids
+        // Each definition's bodies, nested maps composed outside in. Every
+        // map visited is charged, so maps that nest without holding solids
         // cannot multiply work unboundedly.
         let mut item_transforms: HashMap<u64, Mat4> = HashMap::new();
         let mut visited = 0usize;
         let mut geometry = BTreeMap::new();
+        let maps = |bodies: &[Body]| {
+            let mapped = |body: &&Body| matches!(body, Body::Mapped(_));
+            bodies.iter().filter(mapped).count()
+        };
         for (&definition, shape) in &self.shapes {
             let mut placed = Vec::new();
+            let mut mapped_solids = 0usize;
             // Maps are charged as they are pushed, so the pending stack
-            // never holds more than the budget allows.
-            visited = visited.saturating_add(shape.geometry_maps.len());
+            // never holds more than the budget allows and the file's own
+            // solids.
+            visited = visited.saturating_add(maps(&shape.bodies));
             ensure_limit(
                 "expanded STEP mapped items",
                 visited,
                 limits.max_model_entities,
             )?;
-            let mut stack: Vec<(MappedItem, Mat4, usize)> = shape
-                .geometry_maps
+            let mut stack: Vec<(Body, Option<Mat4>, usize)> = shape
+                .bodies
                 .iter()
                 .rev()
-                .map(|&item| (item, Mat4::identity(), 1))
+                .map(|&body| (body, None, 1))
                 .collect();
-            while let Some((item, outer, depth)) = stack.pop() {
+            while let Some((body, outer, depth)) = stack.pop() {
+                let item = match body {
+                    Body::Solid(brep) => {
+                        placed.push((brep, outer));
+                        continue;
+                    }
+                    Body::Mapped(item) => item,
+                };
                 ensure_limit("STEP mapped item depth", depth, MAX_PRODUCT_DEPTH)?;
                 let local = if let Some(&local) = item_transforms.get(&item.id) {
                     local
@@ -774,27 +825,26 @@ impl ProductGraph {
                     item_transforms.insert(item.id, local);
                     local
                 };
-                let world = outer * local;
+                let world = outer.unwrap_or_else(Mat4::identity) * local;
                 if world.0.iter().flatten().any(|value| !value.is_finite()) {
                     return Err(invalid("non-finite composed mapped item placement"));
                 }
                 let content = &self.mapped_content[self.mapped_groups[&item.mapped]];
-                for &brep in &content.breps {
-                    placed.push((brep, world));
-                    ensure_limit(
-                        "expanded STEP mapped items",
-                        visited.saturating_add(placed.len()),
-                        limits.max_model_entities,
-                    )?;
-                }
-                visited = visited.saturating_add(content.maps.len());
+                let nested = maps(&content.bodies);
+                mapped_solids = mapped_solids.saturating_add(content.bodies.len() - nested);
+                ensure_limit(
+                    "expanded STEP mapped items",
+                    visited.saturating_add(mapped_solids),
+                    limits.max_model_entities,
+                )?;
+                visited = visited.saturating_add(nested);
                 ensure_limit(
                     "expanded STEP mapped items",
                     visited,
                     limits.max_model_entities,
                 )?;
-                for &nested in content.maps.iter().rev() {
-                    stack.push((nested, world, depth + 1));
+                for &body in content.bodies.iter().rev() {
+                    stack.push((body, Some(world), depth + 1));
                 }
             }
             if !placed.is_empty() {
@@ -811,7 +861,7 @@ impl ProductGraph {
     /// found once by walking occurrences upward from the definitions with
     /// solids: linear in the occurrence count, however often definitions are
     /// shared.
-    fn with_geometry(&self, geometry: &BTreeMap<u64, Vec<(u64, Mat4)>>) -> BTreeSet<u64> {
+    fn with_geometry<T>(&self, geometry: &BTreeMap<u64, T>) -> BTreeSet<u64> {
         let mut parents: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
         for occurrence in self.children.values().flatten() {
             parents
@@ -819,13 +869,7 @@ impl ProductGraph {
                 .or_default()
                 .push(occurrence.parent);
         }
-        let mut found: BTreeSet<u64> = self
-            .shapes
-            .iter()
-            .filter(|(_, shape)| !shape.breps.is_empty())
-            .map(|(&id, _)| id)
-            .chain(geometry.keys().copied())
-            .collect();
+        let mut found: BTreeSet<u64> = geometry.keys().copied().collect();
         let mut pending: Vec<u64> = found.iter().copied().collect();
         while let Some(id) = pending.pop() {
             for &parent in parents.get(&id).into_iter().flatten() {
@@ -894,24 +938,6 @@ impl ProductGraph {
                 parent: frame.parent,
             });
             visited.insert(frame.definition);
-            if let Some(shape) = self.shapes.get(&frame.definition) {
-                for &brep in &shape.breps {
-                    if !definitions.contains_key(&brep) {
-                        return Err(invalid(format!("solid #{brep} was not built")));
-                    }
-                    ensure_limit(
-                        "expanded STEP occurrences",
-                        instances.len() + 1,
-                        limits.max_model_entities,
-                    )?;
-                    reached.insert(brep);
-                    instances.push(Instance {
-                        brep,
-                        node: Some(node),
-                        world: frame.world,
-                    });
-                }
-            }
             for &(brep, local) in placements
                 .geometry
                 .get(&frame.definition)
@@ -926,7 +952,7 @@ impl ProductGraph {
                     instances.len() + 1,
                     limits.max_model_entities,
                 )?;
-                let world = frame.world * local;
+                let world = local.map_or(frame.world, |local| frame.world * local);
                 if world.0.iter().flatten().any(|value| !value.is_finite()) {
                     return Err(invalid("non-finite composed mapped item placement"));
                 }
@@ -989,6 +1015,122 @@ impl ProductGraph {
     }
 }
 
+/// Largest entry-wise difference from the identity of a placement that moves
+/// nothing: rounding in a frame's directions, and in a frame product of
+/// ordinary model size.
+const UNMOVED: f64 = 1e-9;
+
+/// What a flat reader, which builds each solid once where it is defined,
+/// leaves out of the file's product structure: `None` when every solid
+/// occurs once and unmoved, so nothing.
+///
+/// A structure this reader would refuse is not judged: it says nothing a
+/// flat import could be compared with.
+pub(super) fn unplaced_occurrences(
+    builder: &StepBuilder<'_>,
+    definitions: &[(u64, SolidId)],
+    limits: ImportLimits,
+) -> Option<StepImportDiagnostic> {
+    let entities = builder.entities;
+    if definitions.is_empty()
+        || !entities.values().any(|entity| {
+            is_type(entity, "NEXT_ASSEMBLY_USAGE_OCCURRENCE") || is_type(entity, "MAPPED_ITEM")
+        })
+    {
+        return None;
+    }
+    let graph = ProductGraph::read(entities).ok()?;
+    let placements = graph.placements(builder, limits).ok()?;
+    let definitions: BTreeMap<u64, SolidId> = definitions.iter().copied().collect();
+    let instances = graph
+        .expand(&definitions, &placements, limits)
+        .ok()?
+        .instances;
+    let moved = instances
+        .iter()
+        .filter(|instance| {
+            let identity = Mat4::identity();
+            let entries = instance.world.0.iter().flatten();
+            !entries
+                .zip(identity.0.iter().flatten())
+                .all(|(a, b)| (a - b).abs() <= UNMOVED)
+        })
+        .count();
+    if moved == 0 && instances.len() == definitions.len() {
+        return None;
+    }
+    let mut occurrences: BTreeMap<u64, usize> = BTreeMap::new();
+    for instance in &instances {
+        *occurrences.entry(instance.brep).or_default() += 1;
+    }
+    Some(StepImportDiagnostic::OccurrencesNotPlaced {
+        solid_count: definitions.len(),
+        occurrence_count: instances.len(),
+        moved_occurrence_count: moved,
+        repeated_solid_count: occurrences.values().filter(|&&count| count > 1).count(),
+    })
+}
+
+/// Exact body kinds of ISO 10303-42 that a shape representation can list and
+/// that no reader here builds.
+const UNREAD_BODY_KINDS: [&str; 10] = [
+    "FACETED_BREP",
+    "FACETED_BREP_AND_BREP_WITH_VOIDS",
+    "FACE_BASED_SURFACE_MODEL",
+    "CSG_SOLID",
+    "SWEPT_AREA_SOLID",
+    "EXTRUDED_AREA_SOLID",
+    "REVOLVED_AREA_SOLID",
+    "SWEPT_FACE_SOLID",
+    "EXTRUDED_FACE_SOLID",
+    "REVOLVED_FACE_SOLID",
+];
+
+/// The exact bodies a shape representation lists and this import does not
+/// build, one report per kind: the kinds no reader builds, and surface
+/// models where the caller asked for solids alone.
+pub(super) fn unread_bodies(
+    entities: &HashMap<u64, StepEntity<'_>>,
+    include_sheets: bool,
+) -> Vec<StepImportDiagnostic> {
+    const SHEET: &str = "SHELL_BASED_SURFACE_MODEL";
+    let kind_of = |entity: &StepEntity<'_>| {
+        UNREAD_BODY_KINDS
+            .into_iter()
+            .chain((!include_sheets).then_some(SHEET))
+            .find(|kind| is_type(entity, kind))
+    };
+    // Most files hold none; only then are representations read.
+    let candidates: BTreeMap<u64, &'static str> = entities
+        .iter()
+        .filter_map(|(&id, entity)| kind_of(entity).map(|kind| (id, kind)))
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let listed: BTreeSet<u64> = entities
+        .values()
+        .filter_map(representation_items)
+        .flatten()
+        .flatten()
+        .filter(|item| candidates.contains_key(item))
+        .collect();
+    let mut found: BTreeMap<&'static str, (u64, usize)> = BTreeMap::new();
+    for id in listed {
+        found.entry(candidates[&id]).or_insert((id, 0)).1 += 1;
+    }
+    found
+        .into_iter()
+        .map(
+            |(body_type, (body_entity, body_count))| StepImportDiagnostic::BodiesNotRead {
+                body_type,
+                body_entity,
+                body_count,
+            },
+        )
+        .collect()
+}
+
 /// Whether this reader lists the items of `entity`: a simple instance of any
 /// shape representation type (`SHAPE_REPRESENTATION`,
 /// `ADVANCED_BREP_SHAPE_REPRESENTATION`, `ELEMENTARY_BREP_SHAPE_REPRESENTATION`
@@ -1014,27 +1156,25 @@ fn representation_items(entity: &StepEntity<'_>) -> Option<Result<Vec<u64>, IoEr
     Some(references(&slots, 1, entity.type_str()))
 }
 
-/// The solids and mapped items one shape representation lists.
+/// The solids and mapped items one shape representation lists, in its order.
 fn representation_content(
     entities: &HashMap<u64, StepEntity<'_>>,
     representation: u64,
-) -> Result<(Vec<u64>, Vec<u64>), IoError> {
+) -> Result<Vec<Listed>, IoError> {
     let Some(entity) = entities.get(&representation) else {
         return Err(invalid(format!("missing representation #{representation}")));
     };
-    let mut breps = Vec::new();
-    let mut maps = Vec::new();
     let Some(items) = representation_items(entity) else {
-        return Ok((breps, maps));
+        return Ok(Vec::new());
     };
-    for item in items? {
-        match entities.get(&item) {
-            Some(entity) if is_solid_brep(entity) => breps.push(item),
-            Some(entity) if is_type(entity, "MAPPED_ITEM") => maps.push(item),
-            _ => {}
-        }
-    }
-    Ok((breps, maps))
+    Ok(items?
+        .into_iter()
+        .filter_map(|item| match entities.get(&item) {
+            Some(entity) if is_solid_brep(entity) => Some(Listed::Solid(item)),
+            Some(entity) if is_type(entity, "MAPPED_ITEM") => Some(Listed::Mapped(item)),
+            _ => None,
+        })
+        .collect())
 }
 
 /// A `MAPPED_ITEM` and its `REPRESENTATION_MAP`, read by reference.

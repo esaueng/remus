@@ -125,6 +125,41 @@ fn a_vertex_off_its_carriers_within_the_declared_uncertainty_moves_onto_their_co
     assert_exact_cylinder(&topo, structure.solids[0]);
 }
 
+/// The same vertex missing its corner by `scale` of the offset above. A miss
+/// under the 1e-4 mm an edge on a B-spline may absorb was left alone by the
+/// placement and refused by the seam's `PCURVE`, which absorbs 1e-7 mm: the
+/// file was read when it was wrong by 1e-3 mm and refused when by 1e-5 mm.
+#[test]
+fn a_vertex_off_its_carriers_by_less_than_an_edge_may_absorb_moves_too() {
+    for scale in [1e-1, 1e-2, 1e-3, 1e-4] {
+        let stored = format!(
+            "#23 = CARTESIAN_POINT('',({:.12},{:.12},{:.12}));",
+            0.0015_f64.mul_add(scale, 8.0),
+            0.001 * scale,
+            0.002_f64.mul_add(scale, 8.0)
+        );
+        let text = CYLINDER.replace(STORED, &stored).replace(
+            UNCERTAINTY,
+            "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(5.E-03)",
+        );
+        let mut topo = Topology::new();
+        let result = read_step_with_report(&text, &mut topo)
+            .unwrap_or_else(|error| panic!("off by {:e}: {error}", MOVED * scale));
+        assert_exact_cylinder(&topo, result.solids()[0]);
+        let [StepImportDiagnostic::VertexMovedToCarrierCorner { moved_mm, .. }] =
+            result.diagnostics()
+        else {
+            panic!("expected one move, got {:?}", result.diagnostics());
+        };
+        assert!((moved_mm - MOVED * scale).abs() < 1e-9, "{moved_mm}");
+
+        // Past what the file declares, the seam still refuses.
+        let mut topo = Topology::new();
+        let strict = CYLINDER.replace(STORED, &stored);
+        assert!(read_step_with_report(&strict, &mut topo).is_err());
+    }
+}
+
 /// `count` `EDGE_CURVE`s no face uses, from the moved vertex `#22` to the
 /// bottom vertex `#56`, each on its own line along y.
 fn with_unreferenced_edges(text: &str, count: u64) -> String {
