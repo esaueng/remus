@@ -13,8 +13,10 @@
 //! neighbouring faces are related across their shared edge, and one point
 //! just behind one face of each group so related is classified against the
 //! body by ray parity, which reads no orientation at all. It costs one trim
-//! test per face and a few rays per body, not an integral over the surface.
-//! Nothing here moves or repairs anything.
+//! test per face and a few rays per group, not an integral over the surface.
+//! A body of very many groups is placed until [`ProbeBudget`] is spent, and
+//! the rest of its faces are left undecided. Nothing here moves or repairs
+//! anything.
 
 use std::collections::VecDeque;
 
@@ -282,12 +284,61 @@ const MAX_ANCHORS: usize = 4;
 /// them inconsistently.
 const MAX_SINGLE_ANCHORS: usize = 256;
 
+/// What placing the faces of one body may still cost.
+///
+/// Every probe classifies two points, and each reads every face of the body
+/// at least once, so a body of many unrelated groups would cost the square of
+/// its faces. Bodies of real files hold a few groups: their lumps and voids.
+#[derive(Debug, Clone, Copy)]
+struct ProbeBudget {
+    probes: usize,
+    face_visits: usize,
+}
+
+impl ProbeBudget {
+    const FULL: Self = Self {
+        probes: 1 << 12,
+        face_visits: 1 << 25,
+    };
+
+    /// Pay for one probe of a body of `faces` faces; `false` once spent.
+    fn take(&mut self, faces: usize) -> bool {
+        if let (Some(probes), Some(face_visits)) = (
+            self.probes.checked_sub(1),
+            self.face_visits.checked_sub(faces),
+        ) {
+            *self = Self {
+                probes,
+                face_visits,
+            };
+            return true;
+        }
+        self.probes = 0;
+        false
+    }
+
+    const fn is_spent(self) -> bool {
+        self.probes == 0
+    }
+}
+
+/// Two edges, each bounding one face, that lie on each other over the same
+/// stretch: the faces meet there as they would along one shared edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JoinedEdges {
+    /// The two edges.
+    pub edges: [EdgeId; 2],
+    /// Whether both run the same way along that stretch.
+    pub same_way: bool,
+}
+
 /// What [`inward_faces`] found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InwardFaces {
     /// Faces whose normal points into the material, in face order.
     pub inward: Vec<FaceId>,
-    /// Faces whose normal could not be placed either way, in face order.
+    /// Faces whose normal could not be placed either way, or was not reached
+    /// within the work one body may cost, in face order.
     pub undecided: Vec<FaceId>,
 }
 
@@ -303,6 +354,22 @@ pub struct InwardFaces {
 ///
 /// Returns an error if an entity the solid refers to is missing.
 pub fn inward_faces(topo: &Topology, solid: SolidId) -> Result<InwardFaces, OperationsError> {
+    inward_faces_joined(topo, solid, &[])
+}
+
+/// [`inward_faces`] where some faces meet along edges of their own.
+///
+/// `joined` names the pairs of edges that stand for one shared edge. Faces it
+/// leaves out are placed one group at a time, which costs far more.
+///
+/// # Errors
+///
+/// Returns an error if an entity the solid refers to is missing.
+pub fn inward_faces_joined(
+    topo: &Topology,
+    solid: SolidId,
+    joined: &[JoinedEdges],
+) -> Result<InwardFaces, OperationsError> {
     let faces = remus_topology::explorer::solid_faces(topo, solid)?;
     let mut senses = Vec::with_capacity(faces.len());
     // Each edge's uses by the faces: the face's index, and the direction the
@@ -329,17 +396,25 @@ pub fn inward_faces(topo: &Topology, solid: SolidId) -> Result<InwardFaces, Oper
         );
     }
     let mut neighbours: Vec<Vec<(usize, bool)>> = vec![Vec::new(); faces.len()];
-    for uses in edge_uses.values() {
-        if let [(a, a_forward), (b, b_forward)] = uses[..]
-            && a != b
-            && related[a]
-            && related[b]
-        {
+    let mut relate = |(a, a_forward): (usize, bool), (b, b_forward): (usize, bool)| {
+        if a != b && related[a] && related[b] {
             // Two outward (or two inward) normals ask opposite directions of
             // the edge between them.
             let alike = a_forward != b_forward;
             neighbours[a].push((b, alike));
             neighbours[b].push((a, alike));
+        }
+    };
+    for uses in edge_uses.values() {
+        if let [a, b] = uses[..] {
+            relate(a, b);
+        }
+    }
+    for pair in joined {
+        let [a, b] = pair.edges.map(|edge| edge_uses.get(&edge));
+        if let (Some(&[a]), Some(&[(b, b_forward)])) = (a.map(Vec::as_slice), b.map(Vec::as_slice))
+        {
+            relate(a, (b, b_forward == pair.same_way));
         }
     }
 
@@ -347,6 +422,7 @@ pub fn inward_faces(topo: &Topology, solid: SolidId) -> Result<InwardFaces, Oper
         topo,
         solid,
         classifier: None,
+        budget: ProbeBudget::FULL,
     };
     let mut verdicts: Vec<Option<bool>> = vec![None; faces.len()];
     let mut group_of: Vec<Option<bool>> = vec![None; faces.len()];
@@ -420,19 +496,27 @@ struct NormalPlacer<'a> {
     topo: &'a Topology,
     solid: SolidId,
     classifier: Option<PreparedSolid<'a>>,
+    budget: ProbeBudget,
 }
 
 impl NormalPlacer<'_> {
     /// Whether the face's normal points out of the material: the point just
     /// before the face is outside and the one just behind it inside. `None`
     /// where no pair of points says so either way.
+    ///
+    /// Only a pair with this face alone between its points can tell. Beside a
+    /// thin wall or gap a step may pass the next face too, and the two points
+    /// then say the opposite; a shorter step is tried instead.
     fn points_outward(&mut self, face_id: FaceId) -> Result<Option<bool>, OperationsError> {
         /// Distances stepped off the face, as fractions of the probed edge's
         /// extent. The step into the face is ten times the largest.
-        const OFFSETS: [f64; 3] = [5e-3, 5e-4, 5e-5];
+        const OFFSETS: [f64; 4] = [5e-3, 5e-4, 5e-5, 5e-6];
         /// Interior points tried on one face.
         const MAX_POINTS: usize = 3;
 
+        if self.budget.is_spent() {
+            return Ok(None);
+        }
         let topo = self.topo;
         let face = topo.face(face_id)?;
         let surface = face.surface();
@@ -469,10 +553,17 @@ impl NormalPlacer<'_> {
             };
             let outward = if face.is_reversed() { -normal } else { normal };
             for offset in OFFSETS {
+                if !self.budget.take(classifier.face_count()) {
+                    return Ok(None);
+                }
                 let step = outward * (probe.extent * offset);
+                let (front, back) = (foot + step, foot - step);
+                if faces_between(classifier, front, back, -outward) != Some(1) {
+                    continue;
+                }
                 let sides = (
-                    classifier.classify_point(foot + step, &options),
-                    classifier.classify_point(foot - step, &options),
+                    classifier.classify_point(front, &options),
+                    classifier.classify_point(back, &options),
                 );
                 match sides {
                     (Ok(PointClassification::Outside), Ok(PointClassification::Inside)) => {
@@ -490,5 +581,30 @@ impl NormalPlacer<'_> {
             }
         }
         Ok(None)
+    }
+}
+
+/// Faces crossed on the way from `from` to `to`, which lies `along` it: those
+/// a ray from the first point crosses and the same ray from the second does
+/// not. `None` where a contact on the ray cannot be counted.
+fn faces_between(solid: &PreparedSolid<'_>, from: Point3, to: Point3, along: Vec3) -> Option<u32> {
+    let all = solid.count_ray_crossings(from, along).ok()?;
+    all.checked_sub(solid.count_ray_crossings(to, along).ok()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ProbeBudget;
+
+    #[test]
+    fn a_budget_is_spent_by_probes_or_by_faces_read() {
+        let mut budget = ProbeBudget::FULL;
+        let probes = (0..10_000).take_while(|_| budget.take(6)).count();
+        assert_eq!((probes, budget.is_spent()), (1 << 12, true));
+
+        let mut budget = ProbeBudget::FULL;
+        let probes = (0..10_000).take_while(|_| budget.take(1 << 20)).count();
+        assert_eq!((probes, budget.is_spent()), (32, true));
+        assert!(!budget.take(1));
     }
 }
