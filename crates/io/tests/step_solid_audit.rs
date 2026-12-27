@@ -518,28 +518,26 @@ fn notches_deeper_than_the_declared_uncertainty_leave_the_shell_open() {
 }
 
 /// A slot cut in the middle of a face is as open as one cut from its side,
-/// whether it is that of a hole that a face tells by its bounds. A slit is
-/// not.
+/// whether it is that of a hole that a face tells by its bounds, and however
+/// its sides are cut. A slit is not.
 #[test]
 fn a_narrow_hole_no_face_fills_leaves_the_shell_open() {
-    let pierced = |width: f64| {
+    let pierced = |length: f64, cuts: u32, width: f64| {
         let mut file = unshared_cube(1, 10.0, &[]);
         // The last face is the top one, its plane level at 10.
         let at = file.rfind("ADVANCED_FACE").unwrap();
         let at = file[..at].rfind('#').unwrap();
         let mut hole = Unshared::new(0.0);
         hole.next = 100_000;
-        let corners = [
-            [3.0, 5.0],
-            [3.0, 5.0 + width],
-            [7.0, 5.0 + width],
-            [7.0, 5.0],
-        ];
-        let corners = corners.map(|[x, y]| [x, y, 10.0]);
-        let vertices = corners.map(|p| hole.vertex(p));
-        let uses: Vec<String> = (0..4)
+        // Up one side, each of its edges as long, and back down the other.
+        let up = (0..=cuts).map(|k| [3.0 + length * f64::from(k) / f64::from(cuts), 5.0 + width]);
+        let down = up.clone().rev().map(|[x, _]| [x, 5.0]);
+        let corners: Vec<[f64; 3]> = up.chain(down).map(|[x, y]| [x, y, 10.0]).collect();
+        let count = corners.len();
+        let vertices: Vec<u64> = corners.iter().map(|&p| hole.vertex(p)).collect();
+        let uses: Vec<String> = (0..count)
             .map(|i| {
-                let [from, to] = [i, (i + 1) % 4];
+                let [from, to] = [i, (i + 1) % count];
                 let ends = [vertices[from], vertices[to]];
                 let edge = hole.line(ends, [corners[from], corners[to]]);
                 let used = hole.emit(&format!("ORIENTED_EDGE('',*,*,#{edge},.T.)"));
@@ -551,12 +549,19 @@ fn a_narrow_hole_no_face_fills_leaves_the_shell_open() {
         let face = file.split_off(at);
         file + &hole.data + &face.replacen("),#", &format!(",#{bound}),#"), 1)
     };
-    for (width, open) in [(5e-5, 0), (5e-4, 2), (3e-3, 4)] {
-        let found = read(&declaring(&pierced(width)));
+    for (length, cuts, width, open) in [
+        (4.0, 1, 5e-5, 0),
+        (4.0, 1, 5e-4, 2),
+        (4.0, 1, 3e-3, 4),
+        (1.2e-3, 3, 4.3e-4, 8),
+        (8e-4, 2, 4.3e-4, 0),
+    ] {
+        let found = read(&declaring(&pierced(length, cuts, width)));
+        let case = format!("{length} in {cuts} x {width}");
         if open == 0 {
-            assert_eq!(found.diagnostics, [], "{width}");
+            assert_eq!(found.diagnostics, [], "{case}");
         } else {
-            assert_eq!(open_edges(&found), open, "{width}");
+            assert_eq!(open_edges(&found), open, "{case}");
         }
     }
 }

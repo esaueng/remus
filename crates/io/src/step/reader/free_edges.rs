@@ -1220,13 +1220,16 @@ impl Matcher<'_> {
         Some(())
     }
 
-    /// Whether a stretch lies within its edge's tolerance of its own start.
+    /// Whether a stretch lies within its edge's tolerance of both its ends.
     /// `None` means out of work.
     fn is_small(&mut self, stretch: &Stretch) -> Option<bool> {
         let edges = self.edges;
         let edge = &edges[stretch.edge];
         let [start, end] = stretch.ends;
-        let near = |point: Point3| apart(point - start, start) <= edge.tolerance;
+        let near = |point: Point3| {
+            let off = |from: Point3| apart(point - from, from);
+            off(start).max(off(end)) <= edge.tolerance
+        };
         if !near(end) {
             return Some(false);
         }
@@ -1431,6 +1434,9 @@ impl Matcher<'_> {
                 continue;
             }
             let stops = self.stops(row, &found, nearby)?;
+            if row.whole && self.rooms(&stops)?.last() == Some(&0) {
+                continue;
+            }
             if row.whole && stops.iter().all(|stop| stop.on == On::Nothing) {
                 if !self.closes_round(&stops)? {
                     stray.extend(row.edges.iter().map(|&(index, _)| index));
@@ -1496,6 +1502,7 @@ impl Matcher<'_> {
                 if apart <= 1 || apart + 1 == count || self.goes_together(index, other)? {
                     continue;
                 }
+                self.spend(on.locating().saturating_mul(points.len()))?;
                 let most = edge.tolerance.max(on.tolerance);
                 let near = |&point: &Point3| {
                     let foot = on.nearest(point, on.range, most);
@@ -1621,7 +1628,7 @@ impl Matcher<'_> {
             if bounds.iter().any(Option::is_none) {
                 return Some(false);
             }
-        } else if first_within(stops, last) <= first || last_within(stops, first) >= last {
+        } else if self.rooms(&stops[first..=last])?.last() == Some(&0) {
             return Some(true);
         }
         // From where it leaves to where it comes back.
@@ -1676,9 +1683,7 @@ impl Matcher<'_> {
     /// once out of work.
     fn closed_ways(&mut self, way: &[Stop], near: &[Vec<usize>]) -> Option<Vec<Vec<usize>>> {
         let mut closed: Vec<Vec<usize>> = Vec::with_capacity(way.len());
-        // The last stop up to which the way stays within the tolerance of each,
-        // where that was asked for.
-        let mut stays: Vec<Option<usize>> = vec![None; way.len()];
+        let rooms = self.rooms(way)?;
         let has = |from: &[usize], stop: usize| from.binary_search_by(|at| stop.cmp(at)).is_ok();
         for j in 0..way.len() {
             let round = j - j % near.len();
@@ -1694,24 +1699,11 @@ impl Matcher<'_> {
             self.spend(near.len())?;
             near.retain(|&i| i + 1 < j);
             near.sort_unstable_by(|a, b| b.cmp(a));
-            let least = first_within(way, j);
-            self.spend(j - least)?;
             // One leg goes round nothing.
             let mut found: Vec<usize> = j.checked_sub(1).into_iter().collect();
             for i in near {
                 self.spend(found.len())?;
-                if i >= least || found.iter().any(|&k| has(&closed[k], i)) {
-                    found.push(i);
-                    continue;
-                }
-                let stays = if let Some(stays) = stays[i] {
-                    stays
-                } else {
-                    let last = last_within(way, i);
-                    self.spend(last - i)?;
-                    *stays[i].insert(last)
-                };
-                if stays >= j {
+                if i >= rooms[j] || found.iter().any(|&k| has(&closed[k], i)) {
                     found.push(i);
                 }
             }
@@ -1719,26 +1711,24 @@ impl Matcher<'_> {
         }
         Some(closed)
     }
-}
 
-/// Whether a stop is further from another than the latter's tolerance.
-fn leaves(stop: &Stop, other: &Stop) -> bool {
-    apart(stop.at - other.at, other.at) > other.tolerance
-}
-
-/// The first stop from which the way to stop `last` stays within the tolerance
-/// of it, as an edge too small to match does of its own start.
-fn first_within(stops: &[Stop], last: usize) -> usize {
-    let end = &stops[last];
-    let before = stops[..last].iter().rposition(|stop| leaves(stop, end));
-    before.map_or(0, |stop| stop + 1)
-}
-
-/// The last stop up to which the way from stop `first` does.
-fn last_within(stops: &[Stop], first: usize) -> usize {
-    let start = &stops[first];
-    let after = stops[first..].iter().position(|stop| leaves(stop, start));
-    after.map_or(stops.len(), |stop| first + stop) - 1
+    /// For each stop of a way the first from which on no two up to it are
+    /// further apart than the tolerance. `None` once out of work.
+    fn rooms(&mut self, way: &[Stop]) -> Option<Vec<usize>> {
+        let mut first = 0;
+        let mut rooms = Vec::with_capacity(way.len());
+        for (j, stop) in way.iter().enumerate() {
+            self.spend(j - first)?;
+            let is_far = |other: &Stop| {
+                apart(other.at - stop.at, stop.at) > stop.tolerance.max(other.tolerance)
+            };
+            if let Some(far) = way[first..j].iter().rposition(is_far) {
+                first += far + 1;
+            }
+            rooms.push(first);
+        }
+        Some(rooms)
+    }
 }
 
 #[cfg(test)]
@@ -3189,9 +3179,151 @@ mod tests {
         }
     }
 
+    /// A hole is open where it is larger than the tolerance from end to end,
+    /// however its sides are cut and wherever its boundary starts: that it is
+    /// not from the middle of a side makes no difference.
+    #[test]
+    fn a_hole_is_as_large_as_it_is_from_end_to_end() {
+        for (length, width, open) in [
+            (1.2e-3, 4.3e-4, true),
+            (1.9e-3, 1.5e-4, true),
+            (9.5e-4, 9.5e-4, true),
+            (1.05e-3, 2e-4, true),
+            (8.5e-4, 4.3e-4, false),
+            (6.5e-4, 6.5e-4, false),
+        ] {
+            let ring = [
+                [0.0; 3],
+                [length, 0.0, 0.0],
+                [length, width, 0.0],
+                [0.0, width, 0.0],
+                [0.0; 3],
+            ];
+            for cuts in [
+                [1.0, 1.0],
+                [1.0, 3.0],
+                [3.0, 1.0],
+                [3.0, 3.0],
+                [2.0, 5.0],
+                [6.0, 6.0],
+            ] {
+                let [under, over] = cuts.map(|cuts| 1.001 * length / cuts);
+                let points = in_steps(&ring, &[under, 1.0, over, 1.0]);
+                let mut topo = Topology::new();
+                let mut hole = hole(&round(&mut topo, &points));
+                for start in 0..points.len() {
+                    hole.rotate_left(1);
+                    for hole in [turned(&hole), hole.clone()] {
+                        let (found, _) = open_in_first(&topo, &[hole]);
+                        let case = format!("{length} x {width} in {cuts:?} from {start}");
+                        assert_eq!(found > 0, open, "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A face no larger than the tolerance leaves no gap, also where one edge
+    /// goes back along all the others.
+    #[test]
+    fn a_face_no_larger_than_the_tolerance_leaves_no_gap() {
+        for (top, open) in [(6e-4, false), (9.3e-4, false), (3e-3, true)] {
+            for cuts in [
+                vec![0.0, 0.11, 0.145, 0.22, 0.35, 0.54, 0.76],
+                vec![0.0, 0.16, 0.18, 0.35, 0.42, 0.59, 0.74, 0.87, 0.99],
+            ] {
+                let mut ring: Vec<[f64; 3]> = cuts.iter().map(|y| [0.0, y * top, 0.0]).collect();
+                ring.push([0.0, top, 0.0]);
+                if open {
+                    ring.push([top, 0.5 * top, 0.0]);
+                }
+                let mut topo = Topology::new();
+                let mut face = round(&mut topo, &ring);
+                for start in 0..ring.len() {
+                    face.rotate_left(1);
+                    for face in [turned(&face), face.clone()] {
+                        let (found, _) = open_in_first(&topo, &[face]);
+                        assert_eq!(found > 0, open, "{top} from {start}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Looking for the nearest point of an edge of the same row is paid for
+    /// before it is done, also where it is not near.
+    #[test]
+    fn edges_of_one_row_are_held_to_each_other_within_the_work_limit() {
+        let mut topo = Topology::new();
+        let corners = [
+            [0.0; 3],
+            [1e-4, -1e-4, 0.0],
+            [8.5e-4, 6.5e-4, 0.0],
+            [7.5e-4, 7.5e-4, 0.0],
+        ];
+        let mut face = round(&mut topo, &corners);
+        let along = |k: u32| 1e-4 * f64::from(k) / 4096.0;
+        let points = (0..=4096).map(along);
+        let points = points.map(|by| Point3::new(8.5e-4 - by, 6.5e-4 + by, 0.0));
+        face[2].edge = spline(&mut topo, 1, points.collect());
+        let edges: Vec<FreeEdge> = face
+            .iter()
+            .map(|used| {
+                let edge = topo.edge(used.edge).unwrap();
+                FreeEdge {
+                    id: used.edge,
+                    curve: edge.curve(),
+                    ends: [edge.start(), edge.end()].map(|end| topo.vertex(end).unwrap().point()),
+                    range: stored_range(edge).unwrap(),
+                    tolerance: 1e-3,
+                    rounding: 0.0,
+                    shared: false,
+                    in_hole: false,
+                }
+            })
+            .collect();
+        let cost = edges[2].locating();
+        for (work, found) in [(cost, false), (100 * cost, true)] {
+            let mut matcher = Matcher {
+                edges: &edges,
+                small: vec![true; 4],
+                places: vec![Place::default(); 4],
+                rounds: Vec::new(),
+                folded: vec![DetLookupHashMap::default()],
+                joined: Vec::new(),
+                work,
+            };
+            matcher.arrange(&[(0..4).map(|index| (index, true)).collect()]);
+            let nearby = matcher.nearby();
+            let on = matcher.lying_on(0, &[edges[0].ends[0]], &nearby);
+            assert_eq!(on.is_some(), found);
+        }
+    }
+
+    /// What two others leave of a curve is as large whichever way that is
+    /// stated: here the gap leads further from its one end than from the other.
+    #[test]
+    fn a_gap_in_a_curve_is_as_large_whichever_way_it_is_stated() {
+        let at = |x: f64, y: f64| Point3::new(x * 1e-3, y * 1e-3, 0.0);
+        for (top, open) in [((4.7, 0.85), 1), ((5.3, 0.4), 0)] {
+            let ends = [(0.0, 0.0), (5.0, 0.0), top, (5.7, 0.0), (10.7, 0.0)];
+            let mut points: Vec<Point3> = ends.map(|(x, y)| at(x, y)).to_vec();
+            for _ in 0..2 {
+                let mut topo = Topology::new();
+                let beside = [
+                    [[0.0; 3], [5e-3, 0.0, 0.0]],
+                    [[5.7e-3, 0.0, 0.0], [1.07e-2, 0.0, 0.0]],
+                ];
+                let mut free = lines(&mut topo, beside.into_iter());
+                free.push(spline(&mut topo, 1, points.clone()));
+                assert_eq!(matched(&topo, &free, 1e-3).0, open, "{top:?}");
+                points.reverse();
+            }
+        }
+    }
+
     /// A slit with a room at its end is one from wherever its boundary starts,
-    /// also in the room, as long as this leads no further from one of the two
-    /// corners at its door than the tolerance.
+    /// also in the room, as long as this is no larger than the tolerance.
     #[test]
     fn a_slit_with_a_room_is_read_alike_from_wherever_it_starts() {
         let at = |x: f64, y: f64| [x, y, 0.0];
@@ -3199,10 +3331,10 @@ mod tests {
         for (deep, open) in [
             (4e-4, false),
             (9.5e-4, false),
-            (1e-3, false),
-            (1.2e-3, true),
+            (9.7e-4, false),
+            (1.05e-3, true),
         ] {
-            // The room is to one side, further from one corner than the other.
+            // The room is to one side.
             let ring = [
                 at(0.0, 0.0),
                 at(width, 0.0),
