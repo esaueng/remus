@@ -14,7 +14,7 @@ use remus_math::surfaces::SphericalSurface;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
-use remus_topology::explorer::solid_faces;
+use remus_topology::explorer::{solid_edges, solid_faces};
 use remus_topology::face::{Face, FaceId, FaceSurface};
 use remus_topology::shell::Shell;
 use remus_topology::solid::{Solid, SolidId};
@@ -2320,6 +2320,171 @@ fn holed_halves_of_a_ball_never_reach_the_fill() {
                 sound && reached == 0,
                 "{what}, {deflection}: {sound}, {reached}"
             );
+        }
+    }
+}
+
+/// Every edge of a body made a straight line between its ends, as older STEP
+/// exports wrote the rims of a ball's halves.
+fn straighten(topo: &mut Topology, solid: SolidId) {
+    for edge in solid_edges(topo, solid).unwrap() {
+        topo.edge_mut(edge).unwrap().set_curve(EdgeCurve::Line);
+    }
+}
+
+/// A ball whose halves meet in straight edges keeps the analytic mesh of one
+/// whose halves meet in arcs: the edges would cut a flat facet each into both
+/// halves, and the fill takes several times the triangles.
+#[test]
+fn a_whole_ball_with_straight_rims_meshes_as_the_ball() {
+    for count in [4, 5, 8, 32] {
+        for degrees in [0.0, 75.0] {
+            let mesh = |straight: bool| {
+                let mut topo = Topology::new();
+                let ball = make_sphere(&mut topo, 6.0, count).unwrap();
+                let turn = rotation_degrees(Vec3::new(1.0, 2.0, 3.0), degrees, ORIGIN).unwrap();
+                transform_solid(&mut topo, ball, &turn).unwrap();
+                if straight {
+                    straighten(&mut topo, ball);
+                }
+                let (mesh, reached) =
+                    test_hooks::counting(|| tessellate_solid(&topo, ball, 0.0024).unwrap());
+                assert_eq!(reached, 0, "{count}, {degrees}, {straight}");
+                assert!(is_watertight(&mesh), "{count}, {degrees}, {straight}");
+                (mesh.positions, mesh.indices)
+            };
+            let (arcs, straight) = (mesh(false), mesh(true));
+            assert_eq!(arcs.1, straight.1, "{count}, {degrees}");
+            let apart = arcs.0.iter().zip(&straight.0);
+            assert!(
+                arcs.0.len() == straight.0.len()
+                    && apart.map(|(&p, &q)| (p - q).length()).fold(0.0, f64::max) < 1e-9,
+                "{count}, {degrees}"
+            );
+        }
+    }
+}
+
+/// Straight-rimmed balls the analytic grid does not suit stay with the region
+/// fill: corners it would not read a full turn from, and a ball so small that
+/// the grid's vertices about the poles merge.
+#[test]
+fn straight_rims_the_analytic_grid_cannot_sweep_mesh_whole() {
+    let mut topo = Topology::new();
+    let corners = [0.0, 5e-8, TAU / 3.0 + 1e-8, 3.3, 4.3, 5.3];
+    let uneven = halves_meeting_at(&mut topo, 6.0, &corners);
+    let tiny = make_sphere(&mut topo, 6e-5, 8).unwrap();
+    let turn = rotation_degrees(Vec3::new(1.0, 2.0, 3.0), 75.0, ORIGIN).unwrap();
+    transform_solid(&mut topo, tiny, &turn).unwrap();
+    straighten(&mut topo, tiny);
+    for (what, ball, deflection) in [("uneven", uneven, 0.0024), ("tiny", tiny, 2.4e-8)] {
+        let mesh = tessellate_solid(&topo, ball, deflection).unwrap();
+        assert!(is_watertight(&mesh), "{what}");
+    }
+}
+
+/// A ball of two halves that meet in straight edges between the corners at
+/// these azimuths of its equator.
+fn halves_meeting_at(topo: &mut Topology, radius: f64, azimuths: &[f64]) -> SolidId {
+    let at = |t: f64| ORIGIN + Vec3::new(t.cos(), t.sin(), 0.0) * radius;
+    let corners: Vec<VertexId> = azimuths
+        .iter()
+        .map(|&t| topo.add_vertex(Vertex::new(at(t), 1e-7)))
+        .collect();
+    let next = corners.iter().cycle().skip(1);
+    let edges: Vec<EdgeId> = corners
+        .iter()
+        .zip(next)
+        .map(|(&from, &to)| topo.add_edge(Edge::new(from, to, EdgeCurve::Line)))
+        .collect();
+    let sphere = SphericalSurface::new(ORIGIN, radius).unwrap();
+    let faces = [true, false].map(|forward| {
+        let mut run: Vec<OrientedEdge> = edges
+            .iter()
+            .map(|&edge| OrientedEdge::new(edge, forward))
+            .collect();
+        if !forward {
+            run.reverse();
+        }
+        let wire = topo.add_wire(Wire::new(run, true).unwrap());
+        topo.add_face(Face::new(wire, vec![], FaceSurface::Sphere(sphere.clone())))
+    });
+    let shell = topo.add_shell(Shell::new(faces.to_vec()).unwrap());
+    topo.add_solid(Solid::new(shell, vec![]))
+}
+
+/// A straight edge between points of the sphere sags past a fine deflection
+/// however the face beside it is meshed. Its triangles are let off by as much,
+/// and the ones beside them step by step less, where refinement used to go on
+/// to its limit from every projection point and leave the face, holes and all,
+/// to the mesh that ignores holes.
+#[test]
+fn a_drilled_ball_with_straight_rims_meshes_whole_in_a_few_passes() {
+    let (radius, drill_radius) = (6.0, 1.0);
+    let across = f64::sqrt(radius * radius - drill_radius * drill_radius);
+    let volume = 4.0 / 3.0 * PI * across.powi(3);
+    for degrees in [30.0, 60.0] {
+        let mut topo = Topology::new();
+        let ball = make_sphere(&mut topo, radius, 32).unwrap();
+        straighten(&mut topo, ball);
+        let drill = make_cylinder(&mut topo, drill_radius, 20.0).unwrap();
+        transform_solid(&mut topo, drill, &Mat4::translation(0.0, 0.0, -10.0)).unwrap();
+        let turn = rotation_degrees(Vec3::new(1.0, 0.0, 0.0), degrees, ORIGIN).unwrap();
+        transform_solid(&mut topo, drill, &turn).unwrap();
+        let solid = boolean(&mut topo, BooleanOp::Cut, ball, drill).unwrap();
+        for deflection in [0.1, 0.01, 0.0024] {
+            let ((audit, passes), faces) = test_hooks::counting(|| {
+                test_hooks::refining(|| audit_display_mesh(&topo, solid, deflection, ANGULAR))
+            });
+            assert!(
+                audit.sound(deflection, volume),
+                "{degrees}, {deflection}: {audit:?}"
+            );
+            assert!(
+                faces > 0 && passes <= 4 * faces,
+                "{degrees}, {deflection}: {passes} passes for {faces} faces"
+            );
+        }
+    }
+}
+
+/// Straight rims of few segments and many, round a hemisphere, less and more
+/// of the ball, wherever the stored poles lie, alone and beside another.
+#[test]
+fn bites_with_straight_rims_mesh_whole() {
+    let a = aslant();
+    for count in [5, 8, 16, 32] {
+        for (what, bites) in [
+            ("half", vec![Bite::arcs(a, 0.5 * PI, count)]),
+            ("most", vec![Bite::arcs(a, 0.7, count)]),
+            (
+                "two",
+                vec![Bite::arcs(a, 0.9, count), Bite::arcs(-a, 0.4, count)],
+            ),
+        ] {
+            for axis in [a, Vec3::new(0.0, 0.0, 1.0), bites[0].direction(1.1, 2.0)] {
+                for reversed in [false, true] {
+                    let ball = Ball {
+                        center: ORIGIN,
+                        radius: 1.0,
+                        axis,
+                    };
+                    let mut body = bitten(ball, &bites, reversed);
+                    straighten(&mut body.topo, body.solid);
+                    for deflection in DEFLECTIONS {
+                        let audit = audit_display_mesh(&body.topo, body.solid, deflection, ANGULAR);
+                        assert_eq!(
+                            (
+                                audit.boundary_edges,
+                                audit.non_manifold_edges,
+                                audit.inverted
+                            ),
+                            (0, 0, 0),
+                            "{what} of {count}, {axis:?}, {reversed}, {deflection}: {audit:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 }
