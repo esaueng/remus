@@ -6,9 +6,18 @@
 //! copy in two, started a closed curve at another point, or written a circle
 //! as a spline. Whole edges are matched first. Those left over are cut where
 //! the ends of other left-over edges lie on them, and the stretches between
-//! are matched the same way. A stretch no larger than the tolerance is not
-//! matched, since alone it can leave no gap that counts, but its ends cut
-//! others, and a chain of such edges must keep to some other edge.
+//! are matched the same way.
+//!
+//! A stretch no larger than the tolerance is not matched, since alone it can
+//! leave no gap that counts, but its ends cut others. Many in a row can leave
+//! one, so each row of such edges must keep to some other edge.
+//!
+//! A face may close on itself: the two sides of its seam are edges of one
+//! boundary. So are the two sides of a slot, which no other face fills
+//! however narrow it is. A slot's sides are next to each other but for edges
+//! at its bottom that are no larger than the tolerance, while those of a seam
+//! have a rim between them on either way round. Where they have not, as at
+//! the apex of a cone, they are held to each other more closely ([`OWN`]).
 
 use std::collections::HashMap;
 
@@ -50,6 +59,10 @@ const DENSITIES: [usize; 2] = [1, 8];
 /// to by [`Matcher::runs_along`].
 const SETTLED: f64 = std::f64::consts::FRAC_1_SQRT_2;
 
+/// The share of the tolerance within which two edges next to each other in one
+/// boundary must lie to close it: further apart they are the sides of a slot.
+const OWN: f64 = 0.1;
+
 /// Halvings, nearly, of a stretch searched for its nearest point.
 const SEARCH_STEPS: usize = 64;
 
@@ -62,11 +75,14 @@ pub(super) struct FreeEdges {
     pub(super) joined: Vec<JoinedEdges>,
 }
 
+/// The edges round one boundary of a face in their order, each with whether
+/// the boundary runs its way. `None` stands for an edge that bounds another
+/// face too.
+pub(super) type Boundary = Vec<Option<(EdgeId, bool)>>;
+
 /// An edge that bounds one face.
 struct FreeEdge<'a> {
     id: EdgeId,
-    /// The face it bounds, by its place in the body.
-    face: usize,
     curve: &'a EdgeCurve,
     ends: [Point3; 2],
     range: (f64, f64),
@@ -184,43 +200,160 @@ fn runs_on(hull: &[Vec3]) -> bool {
         })
 }
 
-/// Match every edge of `free`, given with the face it bounds, with the others
-/// that lie on it, each within the larger of the two edges' tolerances and
+/// Where in its boundary an edge is. Edges too small to match stand between
+/// the others, which are counted from any one of them.
+#[derive(Clone, Copy)]
+struct Place {
+    boundary: usize,
+    /// How many the boundary has that are not small.
+    count: usize,
+    /// The number of this one, or for a small one of the last before it.
+    order: usize,
+    small: bool,
+}
+
+impl Place {
+    /// Whether nothing is between the two, on one way round or the other, but
+    /// small edges.
+    fn is_next_to(self, other: Self) -> bool {
+        let after = |a: Self, b: Self| (a.order + 1) % a.count == b.order;
+        self.boundary == other.boundary
+            && (self.order == other.order
+                || match (self.small, other.small) {
+                    (false, false) => after(self, other) || after(other, self),
+                    (true, false) => after(self, other),
+                    (false, true) => after(other, self),
+                    (true, true) => false,
+                })
+    }
+}
+
+/// Consecutive edges of one boundary that are each too small to match, as
+/// long a row as there is.
+struct Row {
+    /// Each with whether the boundary runs its way.
+    edges: Vec<(usize, bool)>,
+    /// Whether they are the whole boundary.
+    whole: bool,
+}
+
+/// The rows of small edges in these boundaries, and the place of each edge.
+fn arrange(boundaries: &[Vec<Option<(usize, bool)>>], small: &[bool]) -> (Vec<Row>, Vec<Place>) {
+    let of_row = |used: &Option<(usize, bool)>| used.filter(|&(index, _)| small[index]);
+    let mut rows = Vec::new();
+    let mut places = Vec::with_capacity(small.len());
+    for (number, boundary) in boundaries.iter().enumerate() {
+        let count = boundary
+            .iter()
+            .filter(|used| of_row(used).is_none())
+            .count();
+        // Those before the first that is not small follow the last.
+        let mut order = count.saturating_sub(1);
+        let mut row = Vec::new();
+        let mut before_first = None;
+        for used in boundary {
+            let is_small = of_row(used).is_some();
+            if let Some(next) = of_row(used) {
+                row.push(next);
+            } else {
+                let ended = std::mem::take(&mut row);
+                if before_first.is_none() {
+                    before_first = Some(ended);
+                    order = 0;
+                } else {
+                    rows.push(ended);
+                    order += 1;
+                }
+            }
+            if used.is_some() {
+                places.push(Place {
+                    boundary: number,
+                    count,
+                    order,
+                    small: is_small,
+                });
+            }
+        }
+        row.extend(before_first.into_iter().flatten());
+        rows.push(row);
+    }
+    let whole = |row: &[(usize, bool)]| row.first().is_some_and(|&(at, _)| places[at].count == 0);
+    let rows = rows
+        .into_iter()
+        .filter(|row| !row.is_empty())
+        .map(|edges| Row {
+            whole: whole(&edges),
+            edges,
+        })
+        .collect();
+    (rows, places)
+}
+
+/// A point of a row of small edges.
+#[derive(Clone, Copy)]
+struct Stop {
+    at: Point3,
+    tolerance: f64,
+    /// Which edge of the row it is on.
+    of: usize,
+    on: On,
+}
+
+/// What a point of a row of small edges lies on besides that row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum On {
+    Nothing,
+    /// An edge next to the row, within its share of the tolerance ([`OWN`]).
+    Next,
+    Another,
+}
+
+/// Match every edge of `boundaries` that bounds one face with the others that
+/// lie on it, each within the larger of the two edges' tolerances and
 /// `declared`. `None` when that costs more than [`MAX_WORK`], and nothing is
 /// known.
 pub(super) fn match_free_edges(
     topo: &Topology,
-    free: &[(EdgeId, usize)],
+    boundaries: &[Boundary],
     declared: f64,
 ) -> Result<Option<FreeEdges>, IoError> {
-    Ok(match_within(topo, free, declared, MAX_WORK)?.map(|(found, _)| found))
+    Ok(match_within(topo, boundaries, declared, MAX_WORK)?.map(|(found, _)| found))
 }
 
 /// [`match_free_edges`] for no more than `work`, with what it left of it.
 fn match_within(
     topo: &Topology,
-    free: &[(EdgeId, usize)],
+    boundaries: &[Boundary],
     declared: f64,
     work: usize,
 ) -> Result<Option<(FreeEdges, usize)>, IoError> {
-    let mut edges = Vec::with_capacity(free.len());
-    for &(id, face) in free {
-        let edge = topo.edge(id)?;
-        let (start, end) = (topo.vertex(edge.start())?, topo.vertex(edge.end())?);
-        edges.push(FreeEdge {
-            id,
-            face,
-            curve: edge.curve(),
-            ends: [start.point(), end.point()],
-            range: stored_range(edge)?,
-            tolerance: edge
-                .effective_tolerance(start.tolerance().max(end.tolerance()))
-                .max(declared),
-            rounding: rounding(start.point()).max(rounding(end.point())),
-        });
+    let mut edges = Vec::new();
+    let mut placed = Vec::with_capacity(boundaries.len());
+    for boundary in boundaries {
+        let mut places = Vec::with_capacity(boundary.len());
+        for used in boundary {
+            places.push(used.map(|(_, forward)| (edges.len(), forward)));
+            let Some((id, _)) = *used else {
+                continue;
+            };
+            let edge = topo.edge(id)?;
+            let (start, end) = (topo.vertex(edge.start())?, topo.vertex(edge.end())?);
+            edges.push(FreeEdge {
+                id,
+                curve: edge.curve(),
+                ends: [start.point(), end.point()],
+                range: stored_range(edge)?,
+                tolerance: edge
+                    .effective_tolerance(start.tolerance().max(end.tolerance()))
+                    .max(declared),
+                rounding: rounding(start.point()).max(rounding(end.point())),
+            });
+        }
+        placed.push(places);
     }
     let mut matcher = Matcher {
         edges: &edges,
+        places: Vec::new(),
         work,
         joined: Vec::new(),
     };
@@ -231,16 +364,18 @@ fn match_within(
             range: edges[edge].range,
         })
         .collect();
-    let Some(mut open) = matcher.unmatched(&whole) else {
-        return Ok(None);
-    };
-    let mut small = Vec::new();
+    let mut small = Vec::with_capacity(whole.len());
     for stretch in &whole {
         let Some(is_small) = matcher.is_small(stretch) else {
             return Ok(None);
         };
         small.push(is_small);
     }
+    let (rows, places) = arrange(&placed, &small);
+    matcher.places = places;
+    let Some(mut open) = matcher.unmatched(&whole) else {
+        return Ok(None);
+    };
     if !open.is_empty() {
         let Some(pieces) = matcher.cut(&open, &small) else {
             return Ok(None);
@@ -253,7 +388,7 @@ fn match_within(
             open.dedup();
         }
     }
-    let Some(stray) = matcher.stray(&small) else {
+    let Some(stray) = matcher.stray(&rows) else {
         return Ok(None);
     };
     open.extend(stray);
@@ -275,6 +410,17 @@ impl FreeEdge<'_> {
     fn at(&self, t: f64) -> Point3 {
         self.curve
             .evaluate_with_endpoints(t, self.ends[0], self.ends[1])
+    }
+
+    /// The point at a fraction of the edge, its vertices at the ends.
+    fn part_way(&self, place: f64) -> Point3 {
+        if place <= 0.0 {
+            self.ends[0]
+        } else if place >= 1.0 {
+            self.ends[1]
+        } else {
+            self.at((self.range.1 - self.range.0).mul_add(place, self.range.0))
+        }
     }
 
     /// What a point on the curve costs.
@@ -492,8 +638,34 @@ impl FreeEdge<'_> {
     }
 }
 
+/// The cell of a grid of cubes this large that a point is in.
+fn cell_of(point: Point3, size: f64) -> [i64; 3] {
+    #[allow(clippy::cast_possible_truncation)]
+    point.0.map(|x| (x / size).floor() as i64)
+}
+
+/// A cell and those it touches: what lies within a cell's size of a point in
+/// it is in one of them.
+fn cells_about([x, y, z]: [i64; 3]) -> impl Iterator<Item = [i64; 3]> {
+    (0..27).map(move |offset| {
+        [
+            x.saturating_add(offset % 3 - 1),
+            y.saturating_add(offset / 3 % 3 - 1),
+            z.saturating_add(offset / 9 - 1),
+        ]
+    })
+}
+
+/// What of `tolerance` two edges next to each other in one boundary may be
+/// apart ([`OWN`]), but no less than what points are told apart by at all.
+fn own_share(tolerance: f64) -> f64 {
+    (OWN * tolerance).max(tolerance.min(Tolerance::new().linear))
+}
+
 struct Matcher<'a> {
     edges: &'a [FreeEdge<'a>],
+    /// Where each of them is.
+    places: Vec<Place>,
     work: usize,
     joined: Vec<JoinedEdges>,
 }
@@ -502,6 +674,16 @@ impl Matcher<'_> {
     fn spend(&mut self, work: usize) -> Option<()> {
         self.work = self.work.checked_sub(work)?;
         Some(())
+    }
+
+    /// How far apart two edges may be and lie on each other.
+    fn reach(&self, a: usize, b: usize) -> f64 {
+        let most = self.edges[a].tolerance.max(self.edges[b].tolerance);
+        if self.places[a].is_next_to(self.places[b]) {
+            own_share(most)
+        } else {
+            most
+        }
     }
 
     /// Pair up the stretches that lie on each other, and return the edge of
@@ -516,12 +698,10 @@ impl Matcher<'_> {
             .map(|stretch| &self.edges[stretch.edge])
             .map(|edge| edge.tolerance + edge.rounding)
             .fold(Tolerance::new().linear, f64::max);
-        #[allow(clippy::cast_possible_truncation)]
-        let cell_of = |point: Point3| point.0.map(|x| (x / cell).floor() as i64);
         let mut cells: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
         for (index, stretch) in stretches.iter().enumerate() {
             cells
-                .entry(cell_of(middle(stretch)))
+                .entry(cell_of(middle(stretch), cell))
                 .or_default()
                 .push(index);
         }
@@ -535,13 +715,7 @@ impl Matcher<'_> {
             if small[index] {
                 continue;
             }
-            let [x, y, z] = cell_of(middle(stretch));
-            for offset in 0..27 {
-                let near = [
-                    x.saturating_add(offset % 3 - 1),
-                    y.saturating_add(offset / 3 % 3 - 1),
-                    z.saturating_add(offset / 9 - 1),
-                ];
+            for near in cells_about(cell_of(middle(stretch), cell)) {
                 for &other in cells.get(&near).into_iter().flatten() {
                     self.spend(PAIR)?;
                     if other <= index || small[other] {
@@ -623,9 +797,7 @@ impl Matcher<'_> {
     /// the same way. The outer `None` means out of work.
     #[allow(clippy::option_option)]
     fn compare(&mut self, a: &Stretch, b: &Stretch) -> Option<Option<bool>> {
-        let edges = self.edges;
-        let (on_a, on_b) = (&edges[a.edge], &edges[b.edge]);
-        let reach = on_a.tolerance.max(on_b.tolerance);
+        let reach = self.reach(a.edge, b.edge);
         let within = |p: Point3, q: Point3| apart(p - q, q) <= reach;
         let along = within(a.ends[0], b.ends[0]) && within(a.ends[1], b.ends[1]);
         let against = within(a.ends[0], b.ends[1]) && within(a.ends[1], b.ends[0]);
@@ -770,21 +942,18 @@ impl Matcher<'_> {
     /// edge too small to match, lies on them. `None` once out of work.
     fn cut(&mut self, open: &[usize], small: &[bool]) -> Option<Vec<Stretch>> {
         let small = (0..small.len()).filter(|&edge| small[edge]);
-        let ends: Vec<(Point3, f64)> = open
+        let ends: Vec<(Point3, usize)> = open
             .iter()
             .copied()
             .chain(small)
-            .flat_map(|edge| {
-                let edge = &self.edges[edge];
-                edge.ends.map(|end| (end, edge.tolerance))
-            })
+            .flat_map(|edge| self.edges[edge].ends.map(|end| (end, edge)))
             .collect();
         let boxes: Vec<(usize, Aabb3)> = ends
             .iter()
             .enumerate()
-            .filter_map(|(index, &(end, tolerance))| {
+            .filter_map(|(index, &(end, of))| {
                 let at = Aabb3::try_from_points([end])?;
-                Some((index, at.expanded(tolerance + rounding(end))))
+                Some((index, at.expanded(self.edges[of].tolerance + rounding(end))))
             })
             .collect();
         let tree = Bvh::build(&boxes);
@@ -800,8 +969,8 @@ impl Matcher<'_> {
                 tree.query_overlap_into(&around, &mut near);
                 self.spend(near.len().saturating_mul(edge.locating()))?;
                 for &found in &near {
-                    let (end, tolerance) = ends[found];
-                    let reach = tolerance.max(edge.tolerance);
+                    let (end, of) = ends[found];
+                    let reach = self.reach(index, of);
                     let Some((t, off)) = edge.nearest(end, edge.range, reach) else {
                         continue;
                     };
@@ -836,11 +1005,11 @@ impl Matcher<'_> {
         Some(pieces)
     }
 
-    /// The edges too small to match that lead away from every other edge, in
-    /// chains larger than their tolerance. Each may be as small as it likes:
-    /// many in a row still leave a gap. `None` once out of work.
-    fn stray(&mut self, small: &[bool]) -> Option<Vec<usize>> {
-        if !small.contains(&true) {
+    /// The edges too small to match that leave a gap: those of a row that
+    /// leads away from every other edge and does not come back the same way.
+    /// `None` once out of work.
+    fn stray(&mut self, rows: &[Row]) -> Option<Vec<usize>> {
+        if rows.is_empty() {
             return Some(Vec::new());
         }
         let edges = self.edges;
@@ -853,107 +1022,197 @@ impl Matcher<'_> {
             })
             .collect();
         let tree = Bvh::build(&boxes);
-        let mut near = Vec::new();
-        // Each with the points that stand for it, which is no larger than
-        // what they may be off.
-        let mut loose: Vec<(usize, [Point3; 3])> = Vec::new();
-        for (index, edge) in edges.iter().enumerate().filter(|&(index, _)| small[index]) {
-            let middle = edge.at((edge.range.1 - edge.range.0).mul_add(0.5, edge.range.0));
-            let points = [edge.ends[0], middle, edge.ends[1]];
-            let Some(bounds) = Aabb3::try_from_points(points) else {
-                continue;
-            };
-            let around = bounds.expanded(edge.tolerance + edge.rounding);
-            tree.query_overlap_into(&around, &mut near);
-            let mut kept = [false; 3];
-            for &other in &near {
-                let on = &edges[other];
-                // The next in the same chain says nothing, as it is as small
-                // and starts where this one ends.
-                let chain = small[other] && on.face == edge.face;
-                if other == index || (chain && !twins(edge, on)) {
-                    continue;
-                }
-                self.spend(on.locating().saturating_mul(3))?;
-                let reach = edge.tolerance.max(on.tolerance);
-                for (kept, point) in kept.iter_mut().zip(points) {
-                    *kept |= on
-                        .nearest(point, on.range, reach)
-                        .is_some_and(|(_, off)| off <= reach);
-                }
-                if kept == [true; 3] {
-                    break;
-                }
-            }
-            if kept != [true; 3] {
-                loose.push((index, points));
-            }
-        }
-        // Follow each chain from edge to edge by the ends that meet.
-        let boxes: Vec<(usize, Aabb3)> = loose
-            .iter()
-            .enumerate()
-            .filter_map(|(at, &(index, points))| {
-                let edge = &edges[index];
-                let bounds = Aabb3::try_from_points(points)?;
-                Some((at, bounds.expanded(edge.tolerance + edge.rounding)))
-            })
-            .collect();
-        let tree = Bvh::build(&boxes);
-        let mut seen = vec![false; loose.len()];
         let mut stray = Vec::new();
-        for first in 0..loose.len() {
-            if std::mem::replace(&mut seen[first], true) {
+        for row in rows {
+            // Three points stand for an edge, which is no larger than what
+            // they may be off.
+            let mut lies = Vec::with_capacity(row.edges.len());
+            for &(index, _) in &row.edges {
+                let points = [0.0, 0.5, 1.0].map(|part| edges[index].part_way(part));
+                let on = self.lying_on(index, &points, &tree)?;
+                lies.push(!on.contains(&On::Nothing));
+            }
+            if !lies.contains(&false) {
                 continue;
             }
-            let mut chain = vec![first];
+            let stops = self.stops(row, &lies, &tree)?;
+            let mut gaping = vec![false; row.edges.len()];
             let mut next = 0;
-            while let Some(&at) = chain.get(next) {
-                next += 1;
-                let (index, points) = loose[at];
-                let Some(bounds) = Aabb3::try_from_points(points) else {
+            while let Some(first) = (next..stops.len()).find(|&stop| stops[stop].on == On::Nothing)
+            {
+                next = (first..stops.len())
+                    .find(|&stop| stops[stop].on != On::Nothing)
+                    .unwrap_or(stops.len());
+                if self.closes(&stops, first, next - 1)? {
                     continue;
-                };
-                tree.query_overlap_into(&bounds, &mut near);
-                self.spend(near.len().saturating_mul(PAIR))?;
-                for &other in &near {
-                    let (on, others) = loose[other];
-                    let reach = edges[index].tolerance.max(edges[on].tolerance);
-                    let meet = [points[0], points[2]].iter().any(|&p| {
-                        [others[0], others[2]]
-                            .iter()
-                            .any(|&q| apart(p - q, q) <= reach)
-                    });
-                    if meet && !std::mem::replace(&mut seen[other], true) {
-                        chain.push(other);
+                }
+                // Every edge on the way, also those too short for a stop.
+                let after = stops.get(next).map_or(row.edges.len() - 1, |s| s.of);
+                let mut at = stops[first.saturating_sub(1)].of;
+                let way = stops[first..next].iter().map(|stop| stop.of);
+                for to in way.chain(std::iter::once(after)) {
+                    gaping[at] = true;
+                    while at != to {
+                        at = (at + 1) % row.edges.len();
+                        gaping[at] = true;
                     }
                 }
             }
-            if chain.len() == 1 {
-                continue;
-            }
-            let points = chain.iter().flat_map(|&at| loose[at].1);
-            let reach = chain
-                .iter()
-                .map(|&at| edges[loose[at].0].tolerance)
-                .fold(0.0, f64::max);
-            if let Some(bounds) = Aabb3::try_from_points(points)
-                && apart(bounds.max - bounds.min, bounds.max) > reach
-            {
-                stray.extend(chain.iter().map(|&at| loose[at].0));
-            }
+            let found = row.edges.iter().zip(gaping.iter().zip(&lies));
+            stray.extend(
+                found
+                    .filter(|&(_, (&gaping, &lies))| gaping && !lies)
+                    .map(|(&(index, _), _)| index),
+            );
         }
         Some(stray)
     }
+
+    /// What each of these points of a small edge lies on, its own row left
+    /// out: the next edge in it starts where this one ends. `None` once out
+    /// of work.
+    fn lying_on(&mut self, index: usize, points: &[Point3], tree: &Bvh) -> Option<Vec<On>> {
+        let edges = self.edges;
+        let edge = &edges[index];
+        let mut found = vec![On::Nothing; points.len()];
+        let mut near = Vec::new();
+        if let Some(bounds) = Aabb3::try_from_points(points.iter().copied()) {
+            tree.query_overlap_into(&bounds.expanded(edge.tolerance + edge.rounding), &mut near);
+        }
+        self.spend(near.len())?;
+        for &other in &near {
+            let next = self.places[index].is_next_to(self.places[other]);
+            if next && self.places[other].small {
+                continue;
+            }
+            let on = &edges[other];
+            self.spend(on.locating().saturating_mul(points.len()))?;
+            let reach = self.reach(index, other);
+            for (found, &point) in found.iter_mut().zip(points) {
+                let lies = on
+                    .nearest(point, on.range, reach)
+                    .is_some_and(|(_, off)| off <= reach);
+                if lies && *found != On::Another {
+                    *found = if next { On::Next } else { On::Another };
+                }
+            }
+            if found.iter().all(|&on| on == On::Another) {
+                break;
+            }
+        }
+        Some(found)
+    }
+
+    /// The way along a row, by points so close that its two sides can be told
+    /// from each other; that round a whole boundary from one that lies on
+    /// something, where any does, and back to it. `None` once out of work.
+    fn stops(&mut self, row: &Row, lies: &[bool], tree: &Bvh) -> Option<Vec<Stop>> {
+        let edges = self.edges;
+        let mut stops: Vec<Stop> = Vec::new();
+        for (of, &(index, forward)) in row.edges.iter().enumerate() {
+            let edge = &edges[index];
+            let step = 0.5 * own_share(edge.tolerance);
+            let [start, middle, end] = [0.0, 0.5, 1.0].map(|part| edge.part_way(part));
+            let length = (middle - start).length() + (end - middle).length();
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let count = (length / step).ceil().clamp(1.0, 4.0 / OWN) as u32;
+            let points: Vec<Point3> = (0..=count)
+                .map(|k| if forward { k } else { count - k })
+                .map(|k| edge.part_way(f64::from(k) / f64::from(count)))
+                .collect();
+            self.spend(edge.evaluating().saturating_mul(points.len()))?;
+            let on = if lies[of] {
+                vec![On::Another; points.len()]
+            } else {
+                self.lying_on(index, &points, tree)?
+            };
+            for (at, on) in points.into_iter().zip(on) {
+                let leaves = |last: &Stop| (at - last.at).length() >= 0.5 * step;
+                if stops.last().is_none_or(leaves) {
+                    stops.push(Stop {
+                        at,
+                        tolerance: edge.tolerance,
+                        of,
+                        on,
+                    });
+                }
+            }
+        }
+        if row.whole && !stops.is_empty() {
+            let first = stops.iter().position(|stop| stop.on != On::Nothing);
+            stops.rotate_left(first.unwrap_or(0));
+            stops.push(stops[0]);
+        }
+        Some(stops)
+    }
+
+    /// Whether the way from stop `first` to stop `last`, none of which lies on
+    /// anything, leaves no gap. Next to no other edge that it leaves, it may
+    /// be as large as the tolerance. Otherwise it must come back the way it
+    /// went: lines between its own stops, none longer than the two sides of a
+    /// slit may be apart, cut all it goes round into triangles and into parts
+    /// no larger than the tolerance. `None` once out of work.
+    fn closes(&mut self, stops: &[Stop], first: usize, last: usize) -> Option<bool> {
+        let before = first.checked_sub(1).map(|before| &stops[before]);
+        let away = [before, stops.get(last + 1)]
+            .into_iter()
+            .flatten()
+            .any(|stop| stop.on == On::Another);
+        if !away && first_within(stops, last) <= first {
+            return Some(true);
+        }
+        // From where it leaves to where it comes back.
+        let way = &stops[first.saturating_sub(1)..stops.len().min(last + 2)];
+        let within = |i: usize, j: usize| {
+            let (a, b) = (&way[i], &way[j]);
+            apart(a.at - b.at, b.at) <= own_share(a.tolerance.max(b.tolerance))
+        };
+        if !within(0, way.len() - 1) {
+            return Some(false);
+        }
+        let size = way
+            .iter()
+            .map(|stop| own_share(stop.tolerance) + rounding(stop.at))
+            .fold(0.0, f64::max);
+        let mut cells: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
+        // For each stop those before it, the last first, from which the way
+        // to it closes.
+        let mut closed: Vec<Vec<usize>> = Vec::with_capacity(way.len());
+        let has = |from: &[usize], stop: usize| from.binary_search_by(|at| stop.cmp(at)).is_ok();
+        for (j, stop) in way.iter().enumerate() {
+            let cell = cell_of(stop.at, size);
+            let mut near: Vec<usize> = cells_about(cell)
+                .filter_map(|cell| cells.get(&cell))
+                .flatten()
+                .copied()
+                .collect();
+            self.spend(near.len().saturating_add(1).saturating_mul(PAIR))?;
+            near.retain(|&i| i + 1 < j && within(i, j));
+            near.sort_unstable_by(|a, b| b.cmp(a));
+            let least = first_within(way, j);
+            self.spend(j - least)?;
+            // One leg goes round nothing.
+            let mut found: Vec<usize> = j.checked_sub(1).into_iter().collect();
+            for i in near {
+                self.spend(found.len())?;
+                if i >= least || found.iter().any(|&k| has(&closed[k], i)) {
+                    found.push(i);
+                }
+            }
+            closed.push(found);
+            cells.entry(cell).or_default().push(j);
+        }
+        Some(closed.last().is_some_and(|from| from.last() == Some(&0)))
+    }
 }
 
-/// Whether two edges have the same ends, by far more closely than either is
-/// long.
-fn twins(a: &FreeEdge<'_>, b: &FreeEdge<'_>) -> bool {
-    let size = (a.ends[1] - a.ends[0]).length();
-    let off = |i: usize, j: usize| apart(a.ends[i] - b.ends[j], b.ends[j]);
-    let [along, against] = [off(0, 0).max(off(1, 1)), off(0, 1).max(off(1, 0))];
-    along.min(against) <= 0.25 * size
+/// The first stop from which the way to stop `last` stays within the tolerance
+/// of it, as an edge too small to match does of its own start.
+fn first_within(stops: &[Stop], last: usize) -> usize {
+    let end = &stops[last];
+    let leaves = |stop: &Stop| apart(stop.at - end.at, end.at) > end.tolerance;
+    let before = stops[..last].iter().rposition(leaves);
+    before.map_or(0, |stop| stop + 1)
 }
 
 #[cfg(test)]
@@ -978,8 +1237,18 @@ mod tests {
     }
 
     /// The edges, each on a face of its own.
-    fn apiece(free: &[EdgeId]) -> Vec<(EdgeId, usize)> {
-        free.iter().copied().zip(0..).collect()
+    fn apiece(free: &[EdgeId]) -> Vec<Boundary> {
+        free.iter()
+            .map(|&edge| vec![Some((edge, true)), None])
+            .collect()
+    }
+
+    /// Lines from corner to corner, and from the last back to the first.
+    fn round(topo: &mut Topology, corners: &[[f64; 3]]) -> Boundary {
+        let next = corners.iter().cycle().skip(1);
+        let sides = corners.iter().zip(next).map(|(&from, &to)| [from, to]);
+        let edges = lines(topo, sides);
+        edges.into_iter().map(|edge| Some((edge, true))).collect()
     }
 
     /// Edges that share a coordinate, as every edge along one side of a part
@@ -1309,9 +1578,14 @@ mod tests {
     /// its length, not of the tolerance.
     #[test]
     fn a_curve_that_turns_back_past_its_neighbours_end_is_open() {
-        // Out by `0.75 a^2 / (b + 2 a)` before a sixtieth of its span.
+        // Out by `0.75 a^2 / (b + 2 a)`, farthest at `a / (b + 2 a)` of its
+        // span: at a place looked at, before the first, and before the first
+        // of the dense ones.
         for (a, b, end, open) in [
             (2.0, 113.0, 150.0, true),
+            (2.0, 1000.0, 1500.0, true),
+            (200.0, 1e6, 1.5e6, true),
+            (0.05, 1000.0, 1500.0, false),
             (0.2, 113.0, 150.0, false),
             (20.0, 1130.0, 1500.0, true),
             (0.0, 50.0, 150.0, false),
@@ -1399,62 +1673,321 @@ mod tests {
         }
     }
 
-    /// Edges each within the tolerance may lead as far away as they like, and
-    /// leave a gap as large.
+    /// The square under one from (0, 0) to (10, 0), its side there left for
+    /// `way` between the two, and the same from the other side without it.
+    fn seam_with(topo: &mut Topology, way: &[[f64; 3]]) -> Vec<Boundary> {
+        let mut corners = vec![[0.0; 3]];
+        corners.extend(way);
+        corners.extend([[10.0, 0.0, 0.0], [10.0, -10.0, 0.0], [0.0, -10.0, 0.0]]);
+        let mut under = round(topo, &corners);
+        // The other three sides are shared.
+        let kept = under.len() - 3;
+        under.truncate(kept);
+        under.push(None);
+        let over = lines(topo, std::iter::once([[10.0, 0.0, 0.0], [0.0; 3]]));
+        vec![under, vec![Some((over[0], true)), None]]
+    }
+
+    /// How many of the edges that bound the first of `boundaries` are open,
+    /// and how many others.
+    fn open_in_first(topo: &Topology, boundaries: &[Boundary]) -> (usize, usize) {
+        let found = match_free_edges(topo, boundaries, 1e-3).unwrap().unwrap();
+        let first: Vec<EdgeId> = boundaries[0].iter().flatten().map(|used| used.0).collect();
+        let (inside, others): (Vec<EdgeId>, Vec<EdgeId>) =
+            found.open.iter().partition(|edge| first.contains(edge));
+        (inside.len(), others.len())
+    }
+
+    /// The points from one to the next of `corners`, no more than `steps` of
+    /// that leg apart, the last left out.
+    fn in_steps(corners: &[[f64; 3]], steps: &[f64]) -> Vec<[f64; 3]> {
+        let legs = corners.windows(2).zip(steps);
+        legs.flat_map(|(ends, step)| {
+            let size = (0..3).map(|k| (ends[1][k] - ends[0][k]).abs());
+            let size = size.fold(0.0, f64::max);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let count = (size / step).ceil().max(1.0) as u32;
+            (0..count).map(move |k| {
+                let part = f64::from(k) / f64::from(count);
+                std::array::from_fn(|k| (ends[1][k] - ends[0][k]).mul_add(part, ends[0][k]))
+            })
+        })
+        .collect()
+    }
+
+    /// A slot in the side of a face that goes deeper than the tolerance is
+    /// open however narrow it is and however its sides are cut: they lie on
+    /// each other, but no other face fills it. Only a slit, whose sides are in
+    /// one place, is none.
     #[test]
-    fn a_chain_of_small_edges_is_open_where_it_strays() {
+    fn a_slot_deeper_than_the_tolerance_is_open_however_its_sides_are_cut() {
         let at = |x: f64, y: f64| [x, y, 0.0];
-        let size = 5e-4;
-        for (steps, open) in [(20_u32, true), (6, true), (1, false)] {
-            let mut topo = Topology::new();
-            let depth = f64::from(steps) * size;
-            // Along one side of a face, down a notch one step wide and up.
-            let mut corners = vec![at(0.0, 0.0)];
-            corners.extend((0..=steps).map(|k| at(5.0, -f64::from(k) * size)));
-            corners.extend((0..=steps).map(|k| at(5.0 + size, f64::from(k) * size - depth)));
-            corners.push(at(10.0, 0.0));
-            let mut free: Vec<(EdgeId, usize)> =
-                lines(&mut topo, corners.windows(2).map(|ends| [ends[0], ends[1]]))
-                    .into_iter()
-                    .map(|edge| (edge, 0))
-                    .collect();
-            let whole = lines(&mut topo, std::iter::once([at(10.0, 0.0), at(0.0, 0.0)]))[0];
-            free.push((whole, 1));
-            let found = match_free_edges(&topo, &free, 1e-3).unwrap().unwrap();
-            assert_eq!(!found.open.is_empty(), open, "{steps} steps");
-            assert!(!found.open.contains(&whole));
+        for (width, depth, open) in [
+            (5e-4, 3e-3, true),
+            (5e-4, 1.05e-3, true),
+            (2e-4, 0.05, true),
+            (9.8e-4, 3e-3, true),
+            (1.1e-3, 3e-3, true),
+            (3e-3, 3e-3, true),
+            (5e-4, 9e-4, false),
+            (3e-3, 9e-4, false),
+            (0.0, 3e-3, false),
+            (5e-5, 3e-3, false),
+            (5e-5, 0.05, false),
+        ] {
+            for step in [1.0, 9e-4, 5e-4, 3.1e-4, 2e-5] {
+                for other in [step, 0.77 * step, 1.0] {
+                    let corners = [
+                        at(5.0, 0.0),
+                        at(5.0, -depth),
+                        at(5.0 + width, -depth),
+                        at(5.0 + width, 0.0),
+                    ];
+                    let mut way = in_steps(&corners, &[step, step, other]);
+                    way.push(corners[3]);
+                    for turned in [false, true] {
+                        let mut topo = Topology::new();
+                        let mut way = way.clone();
+                        if turned {
+                            way.reverse();
+                            for corner in &mut way {
+                                corner[0] = 10.0 - corner[0];
+                            }
+                        }
+                        let seam = seam_with(&mut topo, &way);
+                        let (sides, across) = open_in_first(&topo, &seam);
+                        // Also the side in one step beside one in many.
+                        if other >= 1.0 && depth > 1e-3 {
+                            let whole = if turned { 1 } else { way.len() - 1 };
+                            let found = match_free_edges(&topo, &seam, 1e-3).unwrap().unwrap();
+                            let whole = seam[0][whole].unwrap().0;
+                            assert_eq!(found.open.contains(&whole), open, "{width} x {depth}");
+                        }
+                        let case = format!("{width} x {depth} in {step} and {other}");
+                        assert_eq!(sides > 0, open, "{case}");
+                        assert_eq!(across, usize::from(open && width > 1e-3), "{case}");
+                    }
+                }
+            }
         }
-        // Round a hole with nothing in it, and with a plug.
-        let ring = |topo: &mut Topology, turned: f64| {
-            let corner = |k: u32| {
-                let turn = std::f64::consts::TAU * (f64::from(k) + turned) / 100.0;
-                at(0.01 * turn.cos(), 0.01 * turn.sin())
-            };
-            lines(topo, (0..100).map(|k| [corner(k), corner(k + 1)]))
+    }
+
+    /// A face whose edges are all small is followed round from wherever its
+    /// boundary starts, and whichever way each of them runs.
+    #[test]
+    fn a_face_of_small_edges_is_read_alike_from_wherever_it_starts() {
+        let at = |x: f64, y: f64| [x, y, 0.0];
+        for (width, open) in [(0.0, false), (5e-5, false), (5e-4, true)] {
+            let corners = [
+                at(0.0, 0.0),
+                at(4e-3, 0.0),
+                at(4e-3, 4e-3),
+                at(4e-3 + width, 4e-3),
+                at(4e-3 + width, 0.0),
+                at(1e-2, 0.0),
+                at(1e-2, 1e-2),
+                at(0.0, 1e-2),
+                at(0.0, 0.0),
+            ];
+            let points = in_steps(&corners, &[9e-4; 8]);
+            for start in 0..points.len() {
+                let mut topo = Topology::new();
+                let mut points = points.clone();
+                points.rotate_left(start);
+                let ends = points.iter().zip(points.iter().cycle().skip(1));
+                // Every other one runs against the boundary.
+                let ends = ends.zip([false, true].into_iter().cycle());
+                let ends =
+                    ends.map(|((&from, &to), turned)| if turned { [to, from] } else { [from, to] });
+                let edges = lines(&mut topo, ends).into_iter();
+                let along = [true, false].into_iter().cycle();
+                let mut faces: Vec<Boundary> = vec![edges.zip(along).map(Some).collect()];
+                let outside = [corners[0], corners[7], corners[6], corners[5], corners[0]];
+                let outside = lines(&mut topo, outside.windows(2).map(|side| [side[0], side[1]]));
+                faces.extend(apiece(&outside));
+                let (found, _) = open_in_first(&topo, &faces);
+                assert_eq!(found > 0, open, "{width} from {start}");
+            }
+        }
+    }
+
+    /// A hole that no other face fills is a gap unless its two sides are in
+    /// one place, also where these fork or go round a small room.
+    #[test]
+    fn a_hole_is_open_unless_it_is_a_slit() {
+        let ring = |x: f64, y: f64, turned: f64| -> Vec<[f64; 3]> {
+            (0..100)
+                .map(|k| {
+                    let turn = std::f64::consts::TAU * (f64::from(k) + turned) / 100.0;
+                    [x * turn.cos(), y * turn.sin(), 0.0]
+                })
+                .collect()
         };
-        for turned in [0.0, 0.4] {
+        for (x, y, open) in [
+            (0.01, 0.01, true),
+            (0.01, 2e-4, true),
+            (0.01, 2e-5, false),
+            (4e-4, 4e-4, false),
+        ] {
             let mut topo = Topology::new();
-            let hole = ring(&mut topo, 0.0).into_iter().map(|edge| (edge, 0));
-            let mut free: Vec<(EdgeId, usize)> = hole.collect();
-            let found = match_free_edges(&topo, &free, 1e-3).unwrap().unwrap();
-            assert_eq!(found.open.len(), 100);
-            free.extend(ring(&mut topo, turned).into_iter().map(|edge| (edge, 1)));
-            let found = match_free_edges(&topo, &free, 1e-3).unwrap().unwrap();
-            assert!(found.open.is_empty(), "{turned}");
+            let hole = round(&mut topo, &ring(x, y, 0.0));
+            let found = open_in_first(&topo, std::slice::from_ref(&hole));
+            assert_eq!(found, if open { (100, 0) } else { (0, 0) }, "{x} {y}");
+            for turned in [0.0, 0.4] {
+                let plug = round(&mut topo, &ring(x, y, turned));
+                let found = open_in_first(&topo, &[hole.clone(), plug]);
+                assert_eq!(found, (0, 0), "{turned}");
+            }
         }
-        // Both sides of a face's own seam, and an edge that is but a point.
+        // A slit that parts in two, and one with a room at its end.
+        let at = |x: f64, y: f64| [x, y, 0.0];
+        for (arm, width, open) in [
+            (4e-3, 5e-5, false),
+            (4e-3, 5e-4, true),
+            (2e-4, 5e-4, false),
+            (4e-4, 3e-3, true),
+        ] {
+            let corners = [
+                at(0.0, 0.0),
+                at(5e-5, 0.0),
+                at(5e-5, 0.02),
+                at(5e-5 + arm, 0.02),
+                at(5e-5 + arm, 0.02 + width),
+                at(-arm, 0.02 + width),
+                at(-arm, 0.02),
+                at(0.0, 0.02),
+                at(0.0, 0.0),
+            ];
+            for step in [3e-4, 9e-4] {
+                let mut topo = Topology::new();
+                let hole = round(&mut topo, &in_steps(&corners, &[step; 8]));
+                let (found, _) = open_in_first(&topo, &[hole]);
+                assert_eq!(found > 0, open, "{arm} x {width} in {step}");
+            }
+        }
+    }
+
+    /// Edges each within the tolerance may lead as far away as they like, and
+    /// leave a gap as large. A row that turns to and fro on its way leaves
+    /// the same one: it does not come back.
+    #[test]
+    fn a_row_of_small_edges_is_open_where_it_strays() {
+        for wide in [0.0, 5e-5, 5e-4] {
+            // Round three sides of a square of 0.1.
+            let way: Vec<[f64; 3]> = (0..=400_u32)
+                .map(|k| {
+                    let along = f64::from(k) * 7.5e-4;
+                    let side = if k % 2 == 0 { 0.0 } else { wide };
+                    if along < 0.1 {
+                        [5.0 + side, -along, 0.0]
+                    } else if along < 0.2 {
+                        [4.9 + along, -0.1 - side, 0.0]
+                    } else {
+                        [5.1 + side, along - 0.3, 0.0]
+                    }
+                })
+                .collect();
+            let mut topo = Topology::new();
+            let seam = seam_with(&mut topo, &way);
+            let (found, _) = open_in_first(&topo, &seam);
+            assert!((390..=400).contains(&found), "{wide}: {found}");
+        }
+    }
+
+    /// The two sides of a face's own seam close it, however each is cut. With
+    /// a rim between them they are held to each other as any two edges are,
+    /// and where they meet, as at the apex of a cone, more closely.
+    #[test]
+    fn a_face_closes_on_its_own_seam_however_its_sides_are_cut() {
+        let side = |count: u32, off: f64| -> Vec<[f64; 3]> {
+            (0..=count)
+                .map(|k| [off, 0.03 * f64::from(k) / f64::from(count), 0.0])
+                .collect()
+        };
+        for (up, down) in [(50, 50), (50, 37), (31, 300), (50, 1), (1, 1), (3, 2)] {
+            for (off, open, open_at_apex) in [
+                (0.0, false, false),
+                (5e-5, false, false),
+                (5e-4, false, true),
+                (2e-3, true, true),
+            ] {
+                let mut topo = Topology::new();
+                let mut steps = |from: Vec<[f64; 3]>| -> Vec<Option<(EdgeId, bool)>> {
+                    let ends = from.windows(2).map(|ends| [ends[0], ends[1]]);
+                    let edges = lines(&mut topo, ends);
+                    edges.into_iter().map(|edge| Some((edge, true))).collect()
+                };
+                let there = steps(side(up, 0.0));
+                // Stated upwards and used downwards.
+                let back = steps(side(down, off)).into_iter().rev();
+                let back = back.map(|used| used.map(|(edge, _)| (edge, false)));
+                let mut between_rims = there.clone();
+                between_rims.push(None);
+                between_rims.extend(back.clone());
+                between_rims.push(None);
+                let (found, _) = open_in_first(&topo, &[between_rims]);
+                assert_eq!(found > 0, open, "{up} {down} {off}");
+                let to_apex = there.into_iter().chain(back).chain([None]).collect();
+                let (found, _) = open_in_first(&topo, &[to_apex]);
+                assert_eq!(found > 0, open_at_apex, "{up} {down} {off}");
+            }
+        }
+        // An edge that is but a point.
         let mut topo = Topology::new();
-        let up = |k: u32| at(0.0, f64::from(k) * size);
-        let sides = (0..50)
-            .map(|k| [up(k), up(k + 1)])
-            .chain((0..50).map(|k| [up(k + 1), up(k)]))
-            .chain(std::iter::once([at(3.0, 0.0), at(3.0, 0.0)]));
-        let free: Vec<(EdgeId, usize)> = lines(&mut topo, sides)
-            .into_iter()
-            .map(|edge| (edge, 0))
-            .collect();
-        let found = match_free_edges(&topo, &free, 1e-3).unwrap().unwrap();
-        assert!(found.open.is_empty());
+        let point = lines(&mut topo, std::iter::once([[3.0, 0.0, 0.0]; 2]));
+        let found = open_in_first(&topo, &[vec![Some((point[0], true))]]);
+        assert_eq!(found, (0, 0));
+    }
+
+    /// Only the edges that go round a gap in a row are named.
+    #[test]
+    fn a_row_names_the_edges_of_its_gaps_alone() {
+        let at = |x: f64, y: f64| [x, y, 0.0];
+        let slot = |x: f64, width: f64| [at(x, 0.0), at(x, -4e-3), at(x + width, -4e-3)];
+        let mut corners = slot(5.0, 5e-5).to_vec();
+        corners.push(at(5.0 + 5e-5, 0.0));
+        corners.extend(slot(5.001, 5e-4));
+        corners.push(at(5.0015, 0.0));
+        let mut way = in_steps(&corners, &[5e-4; 7]);
+        way.push(at(5.0015, 0.0));
+        let mut topo = Topology::new();
+        let seam = seam_with(&mut topo, &way);
+        let found = match_free_edges(&topo, &seam, 1e-3).unwrap().unwrap();
+        assert!((12..=14).contains(&found.open.len()), "{:?}", found.open);
+        for edge in found.open {
+            let start = topo.edge(edge).unwrap().start();
+            assert!(topo.vertex(start).unwrap().point().x() > 5.0009);
+        }
+    }
+
+    /// A row costs a set amount for each of its edges, so that one of a
+    /// hundred thousand is followed; one that goes over itself again and
+    /// again stops at the work limit.
+    #[test]
+    fn following_a_row_costs_the_same_for_each_edge() {
+        let circle = |count: u32| -> Vec<[f64; 3]> {
+            let radius = 5e-4 * f64::from(count) / std::f64::consts::TAU;
+            (0..count)
+                .map(|k| {
+                    let turn = std::f64::consts::TAU * f64::from(k) / f64::from(count);
+                    [radius * turn.cos(), radius * turn.sin(), 0.0]
+                })
+                .collect()
+        };
+        for count in [500, 4000] {
+            let mut topo = Topology::new();
+            let hole = round(&mut topo, &circle(count));
+            let (found, left) = match_within(&topo, &[hole], 1e-3, MAX_WORK)
+                .unwrap()
+                .unwrap();
+            assert_eq!(found.open.len(), count as usize);
+            let each = (MAX_WORK - left) / count as usize;
+            assert!(each <= MAX_WORK / 100_000, "{each}");
+        }
+        let mut topo = Topology::new();
+        let over: Vec<[f64; 3]> = std::iter::repeat_n(circle(40), 200).flatten().collect();
+        let hole = round(&mut topo, &over);
+        assert!(match_free_edges(&topo, &[hole], 1e-3).unwrap().is_none());
     }
 
     /// Rounding takes off a gap only what the coordinates it runs along are

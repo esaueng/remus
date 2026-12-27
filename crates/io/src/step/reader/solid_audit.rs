@@ -35,7 +35,7 @@ use remus_topology::explorer::solid_faces;
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
-use super::free_edges::{FreeEdges, match_free_edges};
+use super::free_edges::{Boundary, FreeEdges, match_free_edges};
 use super::{IoError, StepBuilder, StepImportDiagnostic};
 
 /// Boundary uses and control points one body may cost the audit, those of a
@@ -197,10 +197,10 @@ impl StepBuilder<'_> {
     /// normals of the solid just built from `brep_id`.
     pub(super) fn audit_solid(&mut self, brep_id: u64, solid_id: SolidId) -> Result<(), IoError> {
         let faces = solid_faces(self.topo, solid_id)?;
-        // How often each edge is used, and by which face last.
-        let mut uses: HashMap<EdgeId, (usize, usize)> = HashMap::new();
+        // How often each edge is used.
+        let mut uses: HashMap<EdgeId, usize> = HashMap::new();
         let mut work = 0usize;
-        for (index, &face_id) in faces.iter().enumerate() {
+        for &face_id in &faces {
             let face = self.topo.face(face_id)?;
             let per_use = if let FaceSurface::Nurbs(surface) = face.surface() {
                 work = work.saturating_add(surface.control_points().iter().map(Vec::len).sum());
@@ -211,8 +211,7 @@ impl StepBuilder<'_> {
             for &loop_id in face.boundary_loops() {
                 for &coedge_id in self.topo.face_loop(loop_id)?.coedges() {
                     let edge = self.topo.coedge(coedge_id)?.edge();
-                    let used = uses.entry(edge).or_default();
-                    *used = (used.0 + 1, index);
+                    *uses.entry(edge).or_default() += 1;
                     work = work.saturating_add(per_use);
                     if let EdgeCurve::NurbsCurve(curve) = self.topo.edge(edge)?.curve() {
                         // A point costs the square of the degree, which the
@@ -242,14 +241,22 @@ impl StepBuilder<'_> {
                 edge_count: gaps.len(),
             });
         }
-        let mut free: Vec<(EdgeId, usize)> = uses
-            .iter()
-            .filter(|&(_, &(count, _))| count == 1)
-            .map(|(&edge, &(_, face))| (edge, face))
-            .collect();
-        free.sort_by_key(|(edge, _)| edge.index());
+        let mut boundaries: Vec<Boundary> = Vec::new();
+        for &face_id in &faces {
+            for &loop_id in self.topo.face(face_id)?.boundary_loops() {
+                let mut boundary = Boundary::new();
+                for &coedge_id in self.topo.face_loop(loop_id)?.coedges() {
+                    let coedge = self.topo.coedge(coedge_id)?;
+                    let alone = uses.get(&coedge.edge()) == Some(&1);
+                    boundary.push(alone.then(|| (coedge.edge(), coedge.is_forward())));
+                }
+                if boundary.iter().any(Option::is_some) {
+                    boundaries.push(boundary);
+                }
+            }
+        }
         let Some(FreeEdges { open, joined }) =
-            match_free_edges(self.topo, &free, self.model_tolerance_cap)?
+            match_free_edges(self.topo, &boundaries, self.model_tolerance_cap)?
         else {
             return Ok(());
         };

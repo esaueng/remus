@@ -333,14 +333,16 @@ impl Unshared {
     }
 
     /// A planar face with `corners` counter-clockwise about `normal`, and
-    /// vertices and edges of its own.
+    /// vertices and edges of its own, every other one stated against its use.
     fn polygon(&mut self, corners: &[[f64; 3]], normal: [f64; 3], reference: [f64; 3]) {
         let vertices: Vec<u64> = corners.iter().map(|&p| self.vertex(p)).collect();
         let uses: Vec<(u64, bool)> = (0..corners.len())
             .map(|i| {
                 let next = (i + 1) % corners.len();
-                let ends = [vertices[i], vertices[next]];
-                (self.line(ends, [corners[i], corners[next]]), true)
+                let forward = i % 2 == 0;
+                let [from, to] = if forward { [i, next] } else { [next, i] };
+                let ends = [vertices[from], vertices[to]];
+                (self.line(ends, [corners[from], corners[to]]), forward)
             })
             .collect();
         let frame = self.frame(corners[0], normal, reference);
@@ -480,27 +482,39 @@ fn a_cut_within_the_declared_uncertainty_of_an_end_closes_the_shell() {
     assert_eq!(open_edges(&read(&ajar)), 8);
 }
 
-/// Notches in one face's edge deeper than the uncertainty the file declares.
-/// Stated in steps that are shorter, a step alone leaves no gap that counts,
-/// but all of them do.
+/// Notches in one face's edge deeper than the uncertainty the file declares
+/// leave the shell open, though they be narrower. They do however their sides
+/// are cut: steps shorter than the uncertainty alone leave no gap that
+/// counts, but all of them do, and that the two sides lie on each other does
+/// not fill what is between them.
 #[test]
-fn notches_in_steps_within_the_declared_uncertainty_leave_the_shell_open() {
+fn notches_deeper_than_the_declared_uncertainty_leave_the_shell_open() {
     let notched = |depth: f64, steps: u32, width: f64| {
         let mut corners = Vec::new();
         for notch in 0..6 {
             let at = f64::from(notch).mul_add(1.5, 1.0);
-            let down = (0..=steps).map(|k| [at, depth * f64::from(k) / f64::from(steps)]);
-            corners.extend(down.clone());
-            corners.extend(down.rev().map(|[at, off]| [at + width, off]));
+            let part = |k: u32| f64::from(k) / f64::from(steps);
+            corners.extend((0..steps).map(|k| [at, depth * part(k)]));
+            corners.extend((0..steps).map(|k| [width.mul_add(part(k), at), depth]));
+            corners.extend((0..=steps).map(|k| [at + width, depth * part(steps - k)]));
         }
         read(&declaring(&unshared_cube(1, 10.0, &corners)))
     };
-    // Six notches of three steps each way and a floor; of each the first and
-    // the last step keep to the rest of the edge.
-    assert_eq!(open_edges(&notched(3e-3, 4, 5e-4)), 6 * 7);
-    // Wide and in one step: the sides and floors, and the edge across them.
-    assert_eq!(open_edges(&notched(3e-3, 1, 1e-2)), 6 * 3 + 1);
-    assert_eq!(notched(9e-4, 1, 5e-4).diagnostics, []);
+    // Six notches: their sides, and for the wide ones their floors and the
+    // edge across them.
+    assert_eq!(open_edges(&notched(3e-3, 1, 5e-4)), 6 * 2);
+    assert_eq!(open_edges(&notched(3e-3, 1, 3e-3)), 6 * 3 + 1);
+    // In four steps to a side, the first and the last of which keep to the
+    // rest of the edge.
+    assert_eq!(open_edges(&notched(3e-3, 4, 5e-4)), 6 * 10);
+    assert_eq!(open_edges(&notched(3e-3, 4, 3e-3)), 6 * 10 + 1);
+    for steps in [1, 4, 7] {
+        // Not as deep, and slits.
+        for (depth, width) in [(9e-4, 3e-3), (9e-4, 5e-4), (3e-3, 5e-5), (0.1, 5e-5)] {
+            let closed = notched(depth, steps, width);
+            assert_eq!(closed.diagnostics, [], "{depth} x {width} in {steps}");
+        }
+    }
 }
 
 /// 5 400 faces that share no edge. Each is placed from its neighbours, not
