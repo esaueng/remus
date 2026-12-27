@@ -35,6 +35,7 @@ mod bound_budget;
 mod derived_pcurve;
 mod edge_closure;
 mod extrusion_extent;
+mod free_edges;
 use super::pcurve_chart::{
     AffineTrace, ConicArcs, ConicTurns, PcurveTransform, affine_pcurve_line,
     cone_line_follows_edge, cone_offset, cone_uv, cone_vertex_uvs, surface_reach,

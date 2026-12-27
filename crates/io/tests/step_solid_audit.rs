@@ -9,9 +9,10 @@
 //!
 //! The files are written here from bodies the kernel builds, then edited as
 //! text. The controls are the same files unedited, faces whose sense and
-//! surface normal are turned together (which means nothing), a shell whose
-//! faces share no edge, and corpus files whose LOOPS contradict their faces
-//! while the normals, and so the volumes, are right.
+//! surface normal are turned together (which means nothing), shells whose
+//! faces share no edge, however each face states its own, thin fins in every
+//! face order, and corpus files whose LOOPS contradict their faces while the
+//! normals, and so the volumes, are right.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::fmt::Write as _;
@@ -251,117 +252,364 @@ fn a_missing_face_is_reported() {
     }
 }
 
-/// A cube whose six faces each carry their own four edges: no edge is
-/// shared, yet every one lies on its neighbour's, so the shell is closed.
-/// `depth` below 10 leaves the top face short of the walls.
-fn unshared_cube(depth: f64) -> String {
-    let mut data = String::new();
-    let mut next = 100;
-    let mut emit = |text: String| {
-        next += 1;
-        writeln!(data, "#{next}={text};").unwrap();
-        next
-    };
-    let point = |p: [f64; 3]| format!("CARTESIAN_POINT('',({:?},{:?},{:?}))", p[0], p[1], p[2]);
-    let direction = |d: [f64; 3]| format!("DIRECTION('',({:?},{:?},{:?}))", d[0], d[1], d[2]);
-    let e = |axis: usize, value: f64| {
+/// A STEP file written entity by entity, whose faces share nothing.
+struct Unshared {
+    data: String,
+    next: u64,
+    faces: Vec<String>,
+}
+
+fn triple([x, y, z]: [f64; 3]) -> String {
+    format!("({x:?},{y:?},{z:?})")
+}
+
+impl Unshared {
+    const fn new() -> Self {
+        Self {
+            data: String::new(),
+            next: 100,
+            faces: Vec::new(),
+        }
+    }
+
+    fn emit(&mut self, text: &str) -> u64 {
+        self.next += 1;
+        writeln!(self.data, "#{}={text};", self.next).unwrap();
+        self.next
+    }
+
+    fn point(&mut self, p: [f64; 3]) -> u64 {
+        self.emit(&format!("CARTESIAN_POINT('',{})", triple(p)))
+    }
+
+    fn vertex(&mut self, p: [f64; 3]) -> u64 {
+        let point = self.point(p);
+        self.emit(&format!("VERTEX_POINT('',#{point})"))
+    }
+
+    fn frame(&mut self, origin: [f64; 3], axis: [f64; 3], reference: [f64; 3]) -> u64 {
+        let origin = self.point(origin);
+        let [axis, reference] =
+            [axis, reference].map(|d| self.emit(&format!("DIRECTION('',{})", triple(d))));
+        self.emit(&format!(
+            "AXIS2_PLACEMENT_3D('',#{origin},#{axis},#{reference})"
+        ))
+    }
+
+    /// An `EDGE_CURVE` along a straight line.
+    fn line(&mut self, [from, to]: [u64; 2], [a, b]: [[f64; 3]; 2]) -> u64 {
+        let along: [f64; 3] = std::array::from_fn(|k| b[k] - a[k]);
+        let length = along.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let start = self.point(a);
+        let direction = self.emit(&format!(
+            "DIRECTION('',{})",
+            triple(along.map(|x| x / length))
+        ));
+        let vector = self.emit(&format!("VECTOR('',#{direction},1.)"));
+        let line = self.emit(&format!("LINE('',#{start},#{vector})"));
+        self.emit(&format!("EDGE_CURVE('',#{from},#{to},#{line},.T.)"))
+    }
+
+    /// A face with one outer bound, of (edge, orientation) uses.
+    fn face(&mut self, surface: &str, uses: &[(u64, bool)]) {
+        let uses: Vec<String> = uses
+            .iter()
+            .map(|&(edge, forward)| {
+                let sense = if forward { ".T." } else { ".F." };
+                let used = self.emit(&format!("ORIENTED_EDGE('',*,*,#{edge},{sense})"));
+                format!("#{used}")
+            })
+            .collect();
+        let surface = self.emit(surface);
+        let edge_loop = self.emit(&format!("EDGE_LOOP('',({}))", uses.join(",")));
+        let bound = self.emit(&format!("FACE_OUTER_BOUND('',#{edge_loop},.T.)"));
+        let face = self.emit(&format!("ADVANCED_FACE('',(#{bound}),#{surface},.T.)"));
+        self.faces.push(format!("#{face}"));
+    }
+
+    /// A planar face with `corners` counter-clockwise about `normal`, and
+    /// vertices and edges of its own.
+    fn polygon(&mut self, corners: &[[f64; 3]], normal: [f64; 3], reference: [f64; 3]) {
+        let vertices: Vec<u64> = corners.iter().map(|&p| self.vertex(p)).collect();
+        let uses: Vec<(u64, bool)> = (0..corners.len())
+            .map(|i| {
+                let next = (i + 1) % corners.len();
+                let ends = [vertices[i], vertices[next]];
+                (self.line(ends, [corners[i], corners[next]]), true)
+            })
+            .collect();
+        let frame = self.frame(corners[0], normal, reference);
+        self.face(&format!("PLANE('',#{frame})"), &uses);
+    }
+
+    fn finish(self) -> String {
+        format!(
+            "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\n\
+             FILE_NAME('','',(''),(''),'','','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\n\
+             DATA;\n{}\
+             #1=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));\n\
+             #2=(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.));\n\
+             #3=(NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT());\n\
+             #4=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2,#3)) \
+             REPRESENTATION_CONTEXT('',''));\n\
+             #5=CLOSED_SHELL('',({}));\n\
+             #6=MANIFOLD_SOLID_BREP('',#5);\n\
+             #7=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#6),#4);\n\
+             ENDSEC;\nEND-ISO-10303-21;\n",
+            self.data,
+            self.faces.join(",")
+        )
+    }
+}
+
+/// A 10 mm cube of `n` x `n` squares a side, none of which shares an edge
+/// with another, though every edge lies on its neighbour's: the shell is
+/// closed. `depth` below 10 leaves the top short of the walls. `cut` is
+/// where the first square of the `x = 10` side alone has one edge cut in
+/// two, and how far the corner there stands off that edge.
+fn unshared_cube(n: u32, depth: f64, cut: Option<(f64, f64)>) -> String {
+    let mut file = Unshared::new();
+    let unit = |axis: usize, value: f64| {
         let mut v = [0.0; 3];
         v[axis] = value;
         v
     };
-    let mut faces = Vec::new();
+    let size = 10.0 / f64::from(n);
     for axis in 0..3 {
         for high in [false, true] {
             let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
-            let top = axis == 2 && high;
-            let level = if !high {
-                0.0
-            } else if top {
-                depth
-            } else {
-                10.0
+            let level = match (high, axis) {
+                (false, _) => 0.0,
+                (true, 2) => depth,
+                (true, _) => 10.0,
             };
-            // Counter-clockwise seen from outside.
-            let mut square = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
-            if !high {
-                square.reverse();
+            for (i, j) in (0..n).flat_map(|i| (0..n).map(move |j| (i, j))) {
+                let [a, b] = [i, j].map(|k| [f64::from(k) * size, f64::from(k + 1) * size]);
+                // Counter-clockwise seen from outside.
+                let mut square = vec![[a[0], b[0]], [a[1], b[0]], [a[1], b[1]], [a[0], b[1]]];
+                if let Some((at, off)) = cut
+                    && (high, axis, i, j) == (true, 0, 0, 0)
+                {
+                    square.insert(1, [at * size, off]);
+                }
+                if !high {
+                    square.reverse();
+                }
+                let corners: Vec<[f64; 3]> = square
+                    .into_iter()
+                    .map(|[a, b]| {
+                        let mut p = unit(axis, level);
+                        p[u] = a;
+                        p[v] = b;
+                        p
+                    })
+                    .collect();
+                let normal = unit(axis, if high { 1.0 } else { -1.0 });
+                file.polygon(&corners, normal, unit(u, 1.0));
             }
-            let corners = square.map(|[a, b]| {
-                let mut p = e(axis, level);
-                p[u] = a;
-                p[v] = b;
-                p
-            });
-            let points = corners.map(|p| emit(point(p)));
-            let vertices = points.map(|p| emit(format!("VERTEX_POINT('',#{p})")));
-            let mut edges = Vec::new();
-            for i in 0..4 {
-                let (a, b) = (corners[i], corners[(i + 1) % 4]);
-                let along = std::array::from_fn(|k| (b[k] - a[k]) / 10.0);
-                let d = emit(direction(along));
-                let vector = emit(format!("VECTOR('',#{d},1.)"));
-                let line = emit(format!("LINE('',#{},#{vector})", points[i]));
-                let edge = emit(format!(
-                    "EDGE_CURVE('',#{},#{},#{line},.T.)",
-                    vertices[i],
-                    vertices[(i + 1) % 4]
-                ));
-                edges.push(format!(
-                    "#{}",
-                    emit(format!("ORIENTED_EDGE('',*,*,#{edge},.T.)"))
-                ));
-            }
-            let normal = emit(direction(e(axis, if high { 1.0 } else { -1.0 })));
-            let reference = emit(direction(e(u, 1.0)));
-            let frame = emit(format!(
-                "AXIS2_PLACEMENT_3D('',#{},#{normal},#{reference})",
-                points[0]
-            ));
-            let plane = emit(format!("PLANE('',#{frame})"));
-            let edge_loop = emit(format!("EDGE_LOOP('',({}))", edges.join(",")));
-            let bound = emit(format!("FACE_OUTER_BOUND('',#{edge_loop},.T.)"));
-            faces.push(format!(
-                "#{}",
-                emit(format!("ADVANCED_FACE('',(#{bound}),#{plane},.T.)"))
-            ));
         }
     }
-    format!(
-        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\n\
-         FILE_NAME('','',(''),(''),'','','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\n\
-         DATA;\n{data}\
-         #1=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));\n\
-         #2=(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.));\n\
-         #3=(NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT());\n\
-         #4=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2,#3)) \
-         REPRESENTATION_CONTEXT('',''));\n\
-         #5=CLOSED_SHELL('',({}));\n\
-         #6=MANIFOLD_SOLID_BREP('',#5);\n\
-         #7=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#6),#4);\n\
-         ENDSEC;\nEND-ISO-10303-21;\n",
-        faces.join(",")
-    )
+    file.finish()
+}
+
+fn open_edges(read: &Read) -> usize {
+    let [
+        StepImportDiagnostic::ShellNotClosed {
+            open_edge_count, ..
+        },
+    ] = read.diagnostics.as_slice()
+    else {
+        panic!("one open report expected, got {:?}", read.diagnostics);
+    };
+    *open_edge_count
 }
 
 #[test]
 fn unshared_edges_close_a_shell_only_where_they_coincide() {
-    let closed = read(&unshared_cube(10.0));
+    let closed = read(&unshared_cube(1, 10.0, None));
     assert!((closed.volume - 1000.0).abs() < 1e-9);
     assert_eq!(closed.diagnostics, []);
 
-    let ajar = read(&unshared_cube(9.99));
     // The four edges of the top face, and the four of the walls under it.
+    assert_eq!(open_edges(&read(&unshared_cube(1, 9.99, None))), 8);
+}
+
+/// One face states an edge in two pieces, its neighbour in one: the shell is
+/// as closed as before.
+#[test]
+fn an_unshared_edge_cut_on_one_side_only_closes_the_shell() {
+    for at in [0.5, 0.013, 0.99] {
+        let closed = read(&unshared_cube(1, 10.0, Some((at, 0.0))));
+        assert!((closed.volume - 1000.0).abs() < 1e-9);
+        assert_eq!(closed.diagnostics, [], "cut at {at}");
+    }
+    // The corner 0.01 mm off the neighbour's edge leaves a sliver open: both
+    // pieces and the whole edge.
+    assert_eq!(
+        open_edges(&read(&unshared_cube(1, 10.0, Some((0.5, 0.01))))),
+        3
+    );
+}
+
+/// 5 400 faces that share no edge. Each is placed from its neighbours, not
+/// by rays of its own, for which the work of one body would not reach.
+#[test]
+fn a_face_turned_among_thousands_that_share_no_edge_is_reported() {
+    let file = unshared_cube(30, 10.0, None);
+    let (face, range) = statements(&file, "ADVANCED_FACE").pop().unwrap();
+    let mut topo = Topology::new();
+    let edited = turn(&file, vec![range]);
+    let result = read_step_with_report(&edited, &mut topo).unwrap();
     assert!(
         matches!(
-            ajar.diagnostics.as_slice(),
-            [StepImportDiagnostic::ShellNotClosed {
-                open_edge_count: 8,
+            result.diagnostics(),
+            [StepImportDiagnostic::FaceNormalsInward {
+                face_entity,
+                inward_face_count: 1,
+                face_count: 5400,
                 ..
-            }]
+            }] if *face_entity == face
         ),
         "{:?}",
-        ajar.diagnostics
+        result.diagnostics()
     );
+}
+
+/// How the caps of [`unshared_drum`] state their circles.
+#[derive(Debug, Clone, Copy)]
+enum Rim {
+    /// As the wall does: from the seam, once round.
+    Same,
+    /// Starting this far round from the seam.
+    Turned(f64),
+    /// As a rational quadratic spline from the seam.
+    Spline,
+    /// The same with its radius this much larger half way round.
+    Bulged(f64),
+}
+
+/// A cylinder of radius 5 and height 8 whose wall and caps share no edge.
+fn unshared_drum(rim: Rim) -> String {
+    const RADIUS: f64 = 5.0;
+    let mut file = Unshared::new();
+    let circle = |file: &mut Unshared, z: f64, turn: f64| {
+        let start = file.vertex([RADIUS * turn.cos(), RADIUS * turn.sin(), z]);
+        let frame = file.frame([0.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let circle = file.emit(&format!("CIRCLE('',#{frame},{RADIUS:?})"));
+        let edge = file.emit(&format!("EDGE_CURVE('',#{start},#{start},#{circle},.T.)"));
+        (start, edge)
+    };
+    let (bottom, low) = circle(&mut file, 0.0, 0.0);
+    let (top, high) = circle(&mut file, 8.0, 0.0);
+    let seam = file.line([bottom, top], [[RADIUS, 0.0, 0.0], [RADIUS, 0.0, 8.0]]);
+    let frame = file.frame([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    file.face(
+        &format!("CYLINDRICAL_SURFACE('',#{frame},{RADIUS:?})"),
+        &[(low, true), (seam, true), (high, false), (seam, false)],
+    );
+    for (z, up) in [(0.0, -1.0), (8.0, 1.0)] {
+        let edge = match rim {
+            Rim::Same => circle(&mut file, z, 0.0).1,
+            Rim::Turned(turn) => circle(&mut file, z, turn).1,
+            Rim::Spline => spline_circle(&mut file, z, RADIUS, 0.0),
+            Rim::Bulged(by) => spline_circle(&mut file, z, RADIUS, by),
+        };
+        let frame = file.frame([0.0, 0.0, z], [0.0, 0.0, up], [1.0, 0.0, 0.0]);
+        file.face(&format!("PLANE('',#{frame})"), &[(edge, up > 0.0)]);
+    }
+    file.finish()
+}
+
+/// A full circle as four rational quadratic arcs, its point opposite the
+/// start moved outward by `bulge`.
+fn spline_circle(file: &mut Unshared, z: f64, r: f64, bulge: f64) -> u64 {
+    let far = -r - bulge;
+    let poles = [
+        [r, 0.0],
+        [r, r],
+        [0.0, r],
+        [far, r],
+        [far, 0.0],
+        [far, -r],
+        [0.0, -r],
+        [r, -r],
+        [r, 0.0],
+    ];
+    let poles: Vec<String> = poles
+        .iter()
+        .map(|&[x, y]| format!("#{}", file.point([x, y, z])))
+        .collect();
+    let start = file.vertex([r, 0.0, z]);
+    let side = std::f64::consts::FRAC_1_SQRT_2;
+    let weights: Vec<String> = (0..9)
+        .map(|i| format!("{:?}", if i % 2 == 0 { 1.0 } else { side }))
+        .collect();
+    let curve = file.emit(&format!(
+        "(BOUNDED_CURVE() B_SPLINE_CURVE(2,({}),.UNSPECIFIED.,.T.,.F.) \
+         B_SPLINE_CURVE_WITH_KNOTS((3,2,2,2,3),(0.,1.,2.,3.,4.),.UNSPECIFIED.) CURVE() \
+         GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_CURVE(({})) \
+         REPRESENTATION_ITEM(''))",
+        poles.join(","),
+        weights.join(",")
+    ));
+    file.emit(&format!("EDGE_CURVE('',#{start},#{start},#{curve},.T.)"))
+}
+
+#[test]
+fn a_circle_stated_two_ways_closes_the_shell() {
+    let volume = std::f64::consts::PI * 25.0 * 8.0;
+    for rim in [
+        Rim::Same,
+        Rim::Turned(1.0),
+        Rim::Turned(std::f64::consts::PI),
+        Rim::Turned(6.0),
+        Rim::Spline,
+    ] {
+        let drum = read(&unshared_drum(rim));
+        assert_eq!(drum.diagnostics, [], "{rim:?}");
+        assert!(
+            (drum.volume - volume).abs() < 1e-6 * volume,
+            "{rim:?}: {}",
+            drum.volume
+        );
+    }
+    // Same ends, another curve between them.
+    assert_eq!(open_edges(&read(&unshared_drum(Rim::Bulged(0.05)))), 4);
+}
+
+/// A 1 m heat sink with four fins 1 mm thick and 1 mm apart. A step off a
+/// fin's side sized by its length lands past the next fin, and where the
+/// first face listed was such a side, the whole body was reported inward.
+#[test]
+fn thin_fins_are_read_right_whichever_face_comes_first() {
+    let mut topo = Topology::new();
+    let mut sink = make_box(&mut topo, 1000.0, 7.0, 25.0).unwrap();
+    for y in [1.0, 3.0, 5.0] {
+        let slot = make_box(&mut topo, 1020.0, 1.0, 30.0).unwrap();
+        transform_solid(&mut topo, slot, &Mat4::translation(-10.0, y, 5.0)).unwrap();
+        sink = boolean(&mut topo, BooleanOp::Cut, sink, slot).unwrap();
+    }
+    let file = write_step(&topo, &[sink]).unwrap();
+    let faces = statements(&file, "ADVANCED_FACE");
+    let [(_, shell)] = &statements(&file, "CLOSED_SHELL")[..] else {
+        panic!("one shell expected");
+    };
+    let mut order: Vec<String> = faces.iter().map(|(id, _)| format!("#{id}")).collect();
+    let one_side = &faces[faces.len() / 2];
+    for _ in 0..faces.len() {
+        order.rotate_left(1);
+        let (open, _) = file[shell.clone()].split_once("(#").unwrap();
+        let listed = format!("{open}({}));\n", order.join(","));
+        // The shell follows its faces, so their places in the text stay.
+        assert!(shell.start > one_side.1.end);
+        let mut edited = file.clone();
+        edited.replace_range(shell.clone(), &listed);
+        let sound = read(&edited);
+        assert_eq!(sound.diagnostics, [], "first {}", order[0]);
+        assert!((sound.volume - 1000.0 * (35.0 + 80.0)).abs() < 1e-3);
+        let turned = read(&turn(&edited, vec![one_side.1.clone()]));
+        assert_eq!(inward(&turned), (one_side.0, 1, faces.len()));
+    }
 }
 
 /// Every STEP file of the fixture corpus that reads, foreign and own: the

@@ -29,17 +29,20 @@ use remus_math::nurbs::NurbsSurface;
 use remus_math::nurbs::projection::{project_point_to_surface, project_point_to_surface_seeded};
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::Point3;
-use remus_operations::face_sense::inward_faces;
+use remus_operations::face_sense::inward_faces_joined;
 use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
 use remus_topology::explorer::solid_faces;
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
+use super::free_edges::{FreeEdges, match_free_edges};
 use super::{IoError, StepBuilder, StepImportDiagnostic};
 
 /// Boundary uses and control points one body may cost the audit. Each is
 /// sampled or projected a bounded number of times, so this caps the time a
-/// hostile file can spend there; a larger body is imported unaudited.
+/// hostile file can spend there; a larger body is imported unaudited. Matching
+/// unshared edges and placing normals carry limits of their own
+/// (`match_free_edges`, `inward_faces_joined`), past which they say nothing.
 const MAX_AUDIT_WORK: usize = 1 << 21;
 
 /// Gap between an edge and its face's surface below which nothing is
@@ -86,7 +89,17 @@ fn carrier_distance(surface: &FaceSurface, point: Point3) -> Option<f64> {
             };
             to_generator(u)?.min(to_generator(u + std::f64::consts::PI)?)
         }
-        FaceSurface::Cylinder(_) | FaceSurface::Sphere(_) | FaceSurface::Torus(_) => {
+        FaceSurface::Torus(torus) => {
+            // To both circles the tube cuts from the point's own meridian
+            // plane: where the tube reaches past the axis, its inner sheet is
+            // the far circle's.
+            let arm = point - torus.center();
+            let height = arm.dot(torus.z_axis());
+            let out = (arm - torus.z_axis() * height).length();
+            let to_circle = |across: f64| (across.hypot(height) - torus.minor_radius()).abs();
+            to_circle(out - torus.major_radius()).min(to_circle(out + torus.major_radius()))
+        }
+        FaceSurface::Cylinder(_) | FaceSurface::Sphere(_) => {
             let (u, v) = surface.project_point(point)?;
             (surface.evaluate(u, v)? - point).length()
         }
@@ -168,25 +181,28 @@ impl StepBuilder<'_> {
                 edge_count: gaps.len(),
             });
         }
-        let free: Vec<EdgeId> = uses
+        let mut free: Vec<EdgeId> = uses
             .iter()
             .filter(|&(_, &count)| count == 1)
             .map(|(&edge, _)| edge)
             .collect();
-        if !free.is_empty() {
-            let unmatched = self.edges_without_a_twin(&free)?;
-            if !unmatched.is_empty() {
-                self.diagnostics.push(StepImportDiagnostic::ShellNotClosed {
-                    solid_entity: brep_id,
-                    edge_curve_entity: self.lowest_edge_curve(&unmatched),
-                    open_edge_count: unmatched.len(),
-                });
-                // Rays leave an open body through the gap, so their parity
-                // says nothing about its normals.
-                return Ok(());
-            }
+        free.sort_by_key(|edge| edge.index());
+        let Some(FreeEdges { open, joined }) =
+            match_free_edges(self.topo, &free, self.model_tolerance_cap)?
+        else {
+            return Ok(());
+        };
+        if !open.is_empty() {
+            self.diagnostics.push(StepImportDiagnostic::ShellNotClosed {
+                solid_entity: brep_id,
+                edge_curve_entity: self.lowest_edge_curve(&open),
+                open_edge_count: open.len(),
+            });
+            // Rays leave an open body through the gap, so their parity says
+            // nothing about its normals.
+            return Ok(());
         }
-        let found = inward_faces(self.topo, solid_id)?;
+        let found = inward_faces_joined(self.topo, solid_id, &joined)?;
         let inward: HashSet<FaceId> = found.inward.iter().copied().collect();
         if let Some(&(face_entity, face)) = self
             .built_faces
@@ -259,71 +275,6 @@ impl StepBuilder<'_> {
         Ok(gaps)
     }
 
-    /// The edges of `free` that no other edge of `free` lies on: same ends
-    /// in either order and same middle, within the edges' own tolerances.
-    /// A shell whose faces were written without shared edges is closed all
-    /// the same where every such edge has its twin.
-    fn edges_without_a_twin(&self, free: &[EdgeId]) -> Result<Vec<EdgeId>, IoError> {
-        struct Span {
-            edge: EdgeId,
-            ends: [Point3; 2],
-            middle: Point3,
-            tolerance: f64,
-        }
-        let mut spans = Vec::with_capacity(free.len());
-        for &edge_id in free {
-            let edge = self.topo.edge(edge_id)?;
-            let start = self.topo.vertex(edge.start())?;
-            let end = self.topo.vertex(edge.end())?;
-            let (first, last) = stored_range(edge)?;
-            spans.push(Span {
-                edge: edge_id,
-                ends: [start.point(), end.point()],
-                middle: edge.curve().evaluate_with_endpoints(
-                    f64::midpoint(first, last),
-                    start.point(),
-                    end.point(),
-                ),
-                tolerance: edge
-                    .effective_tolerance(start.tolerance().max(end.tolerance()))
-                    .max(self.model_tolerance_cap),
-            });
-        }
-        spans.sort_by(|a, b| {
-            a.middle
-                .x()
-                .total_cmp(&b.middle.x())
-                .then_with(|| a.edge.index().cmp(&b.edge.index()))
-        });
-        let widest = spans.iter().map(|span| span.tolerance).fold(0.0, f64::max);
-        let twins = |a: &Span, b: &Span| {
-            let within = |p: Point3, q: Point3| (p - q).length() <= a.tolerance.max(b.tolerance);
-            within(a.middle, b.middle)
-                && ((within(a.ends[0], b.ends[0]) && within(a.ends[1], b.ends[1]))
-                    || (within(a.ends[0], b.ends[1]) && within(a.ends[1], b.ends[0])))
-        };
-        let mut matched = vec![false; spans.len()];
-        for index in 0..spans.len() {
-            if matched[index] {
-                continue;
-            }
-            let reach = spans[index].middle.x() + widest;
-            let twin = (index + 1..spans.len())
-                .take_while(|&other| spans[other].middle.x() <= reach)
-                .find(|&other| !matched[other] && twins(&spans[index], &spans[other]));
-            if let Some(other) = twin {
-                matched[index] = true;
-                matched[other] = true;
-            }
-        }
-        Ok(spans
-            .iter()
-            .zip(matched)
-            .filter(|(_, matched)| !matched)
-            .map(|(span, _)| span.edge)
-            .collect())
-    }
-
     /// The lowest `EDGE_CURVE` entity among `edges`; `0` when the reader
     /// synthesized them all.
     fn lowest_edge_curve(&self, edges: &[EdgeId]) -> u64 {
@@ -350,8 +301,42 @@ impl StepBuilder<'_> {
 
 /// The parameter range `edge` was built with. The reader stores one on every
 /// edge it builds, so there is none to reconstruct here.
-fn stored_range(edge: &Edge) -> Result<(f64, f64), IoError> {
+pub(super) fn stored_range(edge: &Edge) -> Result<(f64, f64), IoError> {
     edge.strict_domain().map_err(|error| IoError::ParseError {
         reason: format!("edge without a parameter range: {error}"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use remus_math::surfaces::ToroidalSurface;
+
+    use super::*;
+
+    /// A tube wider than its ring reaches past the axis, where the nearest
+    /// circle of the point's meridian plane is the far one.
+    #[test]
+    fn a_torus_is_measured_on_both_sides_of_its_axis() {
+        let center = Point3::new(1.0, -2.0, 3.0);
+        for (major, minor) in [(3.0, 5.0), (10.0, 2.0), (4.0, 4.0)] {
+            let torus = ToroidalSurface::new(center, major, minor).unwrap();
+            let surface = FaceSurface::Torus(torus.clone());
+            for step in 0..32 {
+                let v = f64::from(step) * std::f64::consts::TAU / 32.0;
+                let on = torus.evaluate(0.3, v);
+                assert!(carrier_distance(&surface, on).unwrap() < 1e-12, "{v}");
+                let tube = torus.center()
+                    + (torus.evaluate(0.3, 0.0) - torus.center()) * (major / (major + minor));
+                let off = tube + (on - tube) * (1.0 + 1e-3);
+                let distance = carrier_distance(&surface, off).unwrap();
+                // Outside this circle's tube, unless the far one is nearer.
+                assert!(distance <= minor * 1e-3 + 1e-12, "{v}: {distance}");
+                if major > minor {
+                    assert!((distance - minor * 1e-3).abs() < 1e-12, "{v}: {distance}");
+                }
+            }
+        }
+    }
 }
