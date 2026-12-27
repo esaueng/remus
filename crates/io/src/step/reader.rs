@@ -47,6 +47,7 @@ mod generator_record;
 mod implied_knots;
 mod null_step;
 mod outer_bound;
+mod pairing;
 mod planar_conic;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod sew;

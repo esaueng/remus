@@ -35,7 +35,7 @@ use remus_topology::explorer::solid_faces;
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
-use super::free_edges::{Boundary, FreeEdges, match_free_edges};
+use super::free_edges::{Boundary, FreeEdges, Used, match_free_edges};
 use super::{IoError, StepBuilder, StepImportDiagnostic};
 
 /// Boundary uses and control points one body may cost the audit, those of a
@@ -138,17 +138,17 @@ fn carrier_offset(surface: &FaceSurface, point: Point3) -> Option<Vec3> {
     offset.length().is_finite().then_some(offset)
 }
 
-/// How far apart two points `way` from each other lie, `at` one of them, less
-/// what the rounding of their coordinates may account for: a few of their
-/// spacings along that way. Those of a coordinate the way does not run along
-/// take nothing off it, however far out it is.
+/// How far apart two points `way` from each other lie, `at` one of them, at
+/// the least that the rounding of their coordinates leaves open: each may be
+/// a few of its spacings off. That of one far out takes nothing off what lies
+/// between them along the others.
 pub(super) fn apart(way: Vec3, at: Point3) -> f64 {
     let length = way.length();
-    if length <= 0.0 || !length.is_finite() {
+    if !length.is_finite() {
         return length;
     }
-    let along: f64 = (0..3).map(|k| (way.0[k] * at.0[k]).abs()).sum();
-    (length - 2.0 * f64::EPSILON * along / length).max(0.0)
+    let left = |k: usize| (way.0[k].abs() - 2.0 * f64::EPSILON * at.0[k].abs()).max(0.0);
+    Vec3::new(left(0), left(1), left(2)).length()
 }
 
 /// What a point on a surface costs, against one on a bicubic patch.
@@ -247,10 +247,13 @@ impl StepBuilder<'_> {
                 let mut boundary = Boundary::new();
                 for &coedge_id in self.topo.face_loop(loop_id)?.coedges() {
                     let coedge = self.topo.coedge(coedge_id)?;
-                    let alone = uses.get(&coedge.edge()) == Some(&1);
-                    boundary.push(alone.then(|| (coedge.edge(), coedge.is_forward())));
+                    boundary.push(Used {
+                        edge: coedge.edge(),
+                        forward: coedge.is_forward(),
+                        shared: uses.get(&coedge.edge()) != Some(&1),
+                    });
                 }
-                if boundary.iter().any(Option::is_some) {
+                if boundary.iter().any(|used| !used.shared) {
                     boundaries.push(boundary);
                 }
             }
