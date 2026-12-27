@@ -52,10 +52,6 @@ const MAX_AUDIT_WORK: usize = 1 << 21;
 /// move a volume or a mesh.
 const REPORTED_GAP_MM: f64 = 1e-3;
 
-/// Spacings of a point's coordinates by which its distance from a surface may
-/// be off, since the surface's own place is rounded as they are.
-const ROUNDING: f64 = 16.0 * f64::EPSILON;
-
 /// Points of an edge measured against a surface, ends left out: they are the
 /// vertices, which other checks hold.
 const GAP_FRACTIONS: [f64; 3] = [0.25, 0.5, 0.75];
@@ -261,8 +257,7 @@ impl StepBuilder<'_> {
                     let end = self.topo.vertex(edge.end())?.point();
                     let (first, last) = stored_range(edge)?;
                     let limit = |point: Point3| {
-                        let rounding = ROUNDING * point.0.iter().map(|x| x.abs()).sum::<f64>();
-                        allowed.max(edge.effective_tolerance(0.0)) + rounding
+                        allowed.max(edge.effective_tolerance(0.0)) + rounding(point)
                     };
                     let mut worst: Option<(f64, Point3)> = None;
                     for fraction in GAP_FRACTIONS {
@@ -325,6 +320,12 @@ impl StepBuilder<'_> {
         }
         Ok(edges)
     }
+}
+
+/// How far two readings of the place of `point` may lie apart because its
+/// coordinates are rounded: a few of their spacings.
+pub(super) fn rounding(point: Point3) -> f64 {
+    2.0 * f64::EPSILON * point.0.iter().map(|x| x.abs()).sum::<f64>()
 }
 
 /// The parameter range `edge` was built with. The reader stores one on every

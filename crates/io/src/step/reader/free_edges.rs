@@ -6,13 +6,14 @@
 //! copy in two, started a closed curve at another point, or written a circle
 //! as a spline. Whole edges are matched first. Those left over are cut where
 //! the ends of other left-over edges lie on them, and the stretches between
-//! are matched the same way. An edge no larger than the tolerance is not
-//! matched: it can leave no gap that counts.
+//! are matched the same way. A stretch no larger than the tolerance is not
+//! matched, since it can leave no gap that counts, but its ends cut others.
 
 use std::collections::HashMap;
 
 use remus_math::aabb::Aabb3;
 use remus_math::bvh::Bvh;
+use remus_math::nurbs::NurbsCurve;
 use remus_math::nurbs::projection::project_point_to_curve;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::Point3;
@@ -21,7 +22,7 @@ use remus_topology::Topology;
 use remus_topology::edge::{EdgeCurve, EdgeId};
 
 use super::IoError;
-use super::solid_audit::stored_range;
+use super::solid_audit::{rounding, stored_range};
 
 /// Work that matching one body's edges may cost, counted in products of basis
 /// functions, which is what a point on a spline takes. A body with a
@@ -34,9 +35,21 @@ const MAX_WORK: usize = 1 << 28;
 /// What looking at a pair of stretches costs, in the unit of [`MAX_WORK`].
 const PAIR: usize = 16;
 
-/// Where a line or a conic is compared with another: with their ends, more
-/// points than two different ones can share.
-const FRACTIONS: [f64; 3] = [0.25, 0.5, 0.75];
+/// How closely the points lie at which one curve is held to another, against
+/// the coarsest: first those that settle curves well within reach of each
+/// other or well out of it, then those for the rest.
+const DENSITIES: [usize; 2] = [1, 8];
+
+/// The share of the reach within which every coarse point must lie for the
+/// curve to be within reach between them too. The distance of a curve from
+/// a line or conic, squared for the latter, follows a polynomial of up to
+/// twice its degree. At four points a degree that exceeds its largest value
+/// among them by no more than `1 / cos(pi / 4)`; at the dense ones by half a
+/// percent.
+const SETTLED: f64 = std::f64::consts::FRAC_1_SQRT_2;
+
+/// Halvings, nearly, of a stretch searched for its nearest point.
+const SEARCH_STEPS: usize = 64;
 
 /// What [`match_free_edges`] found.
 #[derive(Debug, Default)]
@@ -99,13 +112,15 @@ fn match_within(
             range: stored_range(edge)?,
             tolerance: edge
                 .effective_tolerance(start.tolerance().max(end.tolerance()))
-                .max(declared),
+                .max(declared)
+                + rounding(start.point()).max(rounding(end.point())),
         });
     }
     let mut matcher = Matcher {
         edges: &edges,
         work,
         joined: Vec::new(),
+        small: Vec::new(),
     };
     let whole: Vec<Stretch> = (0..edges.len())
         .map(|edge| Stretch {
@@ -118,6 +133,13 @@ fn match_within(
         return Ok(None);
     };
     if !open.is_empty() {
+        for (index, stretch) in whole.iter().enumerate() {
+            match matcher.is_small(stretch) {
+                Some(true) => matcher.small.push(index),
+                Some(false) => {}
+                None => return Ok(None),
+            }
+        }
         let Some(pieces) = matcher.cut(&open) else {
             return Ok(None);
         };
@@ -153,20 +175,36 @@ impl FreeEdge<'_> {
             | EdgeCurve::Circle(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => 1,
+            | EdgeCurve::Parabola(_) => 8,
         }
     }
 
-    /// Where along `range` the curve is compared with another, as fractions
-    /// of the range. On each span of a spline these are the nodes that fix a
-    /// polynomial of its degree and keep it close to its values there, so a
-    /// curve that is near another at all of them is near it between them.
-    fn places(&self, range: (f64, f64)) -> Box<dyn Iterator<Item = f64> + '_> {
-        let EdgeCurve::NurbsCurve(curve) = self.curve else {
-            return Box::new(FRACTIONS.into_iter());
+    /// Where along `range` the curve is held to another, as fractions of the
+    /// range, ends left out where they are known to meet.
+    ///
+    /// On each span of a spline these are Chebyshev nodes, four a degree at
+    /// a `density` of one, and more by the root of what its weights differ
+    /// by: a heavy weight makes the curve run most of its length in as small
+    /// a part of the span next to the span's end.
+    fn places(&self, range: (f64, f64), density: usize) -> Box<dyn Iterator<Item = f64> + '_> {
+        /// Points along a conic at a density of one.
+        const ALONG: usize = 16;
+        #[allow(clippy::cast_precision_loss)]
+        let part = |k: usize, count: usize| k as f64 / count as f64;
+        let curve = match self.curve {
+            // Straight between its ends.
+            EdgeCurve::Line => return Box::new(std::iter::empty()),
+            EdgeCurve::Circle(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => {
+                let count = ALONG * density;
+                return Box::new((1..count).map(move |k| part(k, count)));
+            }
+            EdgeCurve::NurbsCurve(curve) => curve,
         };
         let (low, high) = (range.0.min(range.1), range.0.max(range.1));
-        let degree = curve.degree().max(1);
+        let count = Self::nodes(curve).saturating_mul(density);
         let spans = curve.knots().windows(2).filter_map(move |span| {
             let (from, to) = (span[0].max(low), span[1].min(high));
             (to > from).then_some((from, to))
@@ -174,18 +212,63 @@ impl FreeEdge<'_> {
         // One at a time: there may be as many as the square of the curve's
         // control points.
         Box::new(spans.flat_map(move |(from, to)| {
-            (0..=degree).map(move |node| {
-                #[allow(clippy::cast_precision_loss)]
-                let turn = std::f64::consts::PI * node as f64 / degree as f64;
+            (0..=count).map(move |node| {
+                let turn = std::f64::consts::PI * part(node, count);
                 let t = (to - from).mul_add(0.5 * (1.0 - turn.cos()), from);
                 (t - range.0) / (range.1 - range.0)
             })
         }))
     }
 
-    /// The parameter within `range` where the curve passes `point`, no
-    /// further off than `reach`.
-    fn locate(&self, point: Point3, range: (f64, f64), reach: f64) -> Option<f64> {
+    /// The places on one span of a spline at a density of one.
+    fn nodes(curve: &NurbsCurve) -> usize {
+        let least = curve.weights().iter().copied().fold(f64::MAX, f64::min);
+        let uneven = (curve.max_weight() / least).sqrt().max(1.0);
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss
+        )]
+        let count = (4.0 * curve.degree() as f64 * uneven).ceil() as usize;
+        count.max(1)
+    }
+
+    /// [`Self::nearest`] on a spline, searched for on both sides of the
+    /// nearest of its places. A projection starts from
+    /// points spaced evenly, which miss most of a curve that runs unevenly.
+    fn searched(&self, point: Point3, range: (f64, f64)) -> (f64, f64) {
+        let at = |place: f64| (range.1 - range.0).mul_add(place, range.0);
+        let off = |place: f64| (self.at(at(place)) - point).length();
+        let mut best = (f64::INFINITY, [0.0; 2]);
+        let mut before = 0.0;
+        let mut last_best = false;
+        for place in self.places(range, DENSITIES[0]) {
+            if last_best {
+                best.1[1] = place;
+            }
+            let distance = off(place);
+            last_best = distance < best.0;
+            if last_best {
+                best = (distance, [before, place]);
+            }
+            before = place;
+        }
+        let [mut low, mut high] = best.1;
+        for _ in 0..SEARCH_STEPS {
+            let third = (high - low) / 3.0;
+            let (a, b) = (low + third, high - third);
+            if off(a) < off(b) {
+                high = b;
+            } else {
+                low = a;
+            }
+        }
+        (at(low), off(low))
+    }
+
+    /// The parameter within `range` where the curve comes nearest to `point`,
+    /// and how near; past `reach` that may be further than it is.
+    fn nearest(&self, point: Point3, range: (f64, f64), reach: f64) -> Option<(f64, f64)> {
         use std::f64::consts::TAU;
         let (low, high) = (range.0.min(range.1), range.0.max(range.1));
         let turned = |t: f64| {
@@ -211,10 +294,15 @@ impl FreeEdge<'_> {
                 [foot.parameter; 2]
             }
         };
-        found
-            .into_iter()
+        let found = found
             .map(|t| t.clamp(low, high))
-            .find(|&t| (self.at(t) - point).length() <= reach)
+            .map(|t| (t, (self.at(t) - point).length()))
+            .into_iter()
+            .min_by(|a, b| a.1.total_cmp(&b.1))?;
+        if found.1 > reach && matches!(self.curve, EdgeCurve::NurbsCurve(_)) {
+            return Some(self.searched(point, range));
+        }
+        Some(found)
     }
 
     /// What finding a point on the curve costs.
@@ -225,16 +313,17 @@ impl FreeEdge<'_> {
             EdgeCurve::NurbsCurve(curve) => {
                 let order = curve.degree().saturating_add(1);
                 let spans = curve.knots().windows(2).filter(|k| k[1] > k[0]).count();
+                let seeds = order.max(5).saturating_mul(2).saturating_add(1);
                 spans
-                    .saturating_mul(order.max(5).saturating_mul(2).saturating_add(1))
-                    .saturating_add(REFINING)
+                    .saturating_mul(seeds.saturating_add(Self::nodes(curve)))
+                    .saturating_add(REFINING + 2 * SEARCH_STEPS)
                     .saturating_mul(self.evaluating())
             }
             EdgeCurve::Line
             | EdgeCurve::Circle(_)
             | EdgeCurve::Ellipse(_)
             | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => 1,
+            | EdgeCurve::Parabola(_) => self.evaluating(),
         }
     }
 
@@ -256,8 +345,8 @@ impl FreeEdge<'_> {
             // is at most twice as far as the arc at its middle parameter.
             EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
                 let middle = self.ends[0] + (self.ends[1] - self.ends[0]) * 0.5;
-                let reach = FRACTIONS
-                    .map(|part| {
+                let reach = [0.25, 0.5, 0.75]
+                    .map(|part: f64| {
                         let t = (self.range.1 - self.range.0).mul_add(part, self.range.0);
                         (self.at(t) - middle).length()
                     })
@@ -273,6 +362,8 @@ struct Matcher<'a> {
     edges: &'a [FreeEdge<'a>],
     work: usize,
     joined: Vec<JoinedEdges>,
+    /// Edges no larger than their tolerance.
+    small: Vec<usize>,
 }
 
 impl Matcher<'_> {
@@ -366,7 +457,7 @@ impl Matcher<'_> {
         if (end - start).length() > edge.tolerance {
             return Some(false);
         }
-        for place in edge.places(stretch.range) {
+        for place in edge.places(stretch.range, DENSITIES[0]) {
             self.spend(edge.evaluating())?;
             if (edge.at(stretch.at(place)) - start).length() > edge.tolerance {
                 return Some(false);
@@ -395,15 +486,13 @@ impl Matcher<'_> {
                 None => return Some(None),
             },
         };
-        // Whatever bends more than a conic is followed at its own places.
-        let spline = |edge: &FreeEdge<'_>| matches!(edge.curve, EdgeCurve::NurbsCurve(_));
-        let follows = if spline(on_a) || !spline(on_b) {
-            self.follows(a, b, same_way, reach)?
-        } else {
-            true
-        };
-        if !follows || (spline(on_b) && !self.follows(b, a, same_way, reach)?) {
-            return Some(None);
+        // Each is held to the other at places of its own, as neither tells
+        // what the other does between its own. A curve that stays near a line
+        // from end to end leaves none of the line out.
+        for (one, other) in [(a, b), (b, a)] {
+            if !self.follows(one, other, same_way, reach)? {
+                return Some(None);
+            }
         }
         Some(Some(same_way))
     }
@@ -413,17 +502,28 @@ impl Matcher<'_> {
     fn follows(&mut self, a: &Stretch, b: &Stretch, same_way: bool, reach: f64) -> Option<bool> {
         let edges = self.edges;
         let (on_a, on_b) = (&edges[a.edge], &edges[b.edge]);
-        for place in on_a.places(a.range) {
-            self.spend(on_a.evaluating().saturating_add(on_b.evaluating()))?;
-            let point = on_a.at(a.at(place));
-            // Curves written alike have their points at the same parameters.
-            let twin = on_b.at(b.at(if same_way { place } else { 1.0 - place }));
-            if (twin - point).length() <= reach {
-                continue;
+        for density in DENSITIES {
+            let mut most = 0.0_f64;
+            for place in on_a.places(a.range, density) {
+                self.spend(on_a.evaluating().saturating_add(on_b.evaluating()))?;
+                let point = on_a.at(a.at(place));
+                // Curves written alike have their points at the same
+                // parameters.
+                let twin = on_b.at(b.at(if same_way { place } else { 1.0 - place }));
+                let mut gap = (twin - point).length();
+                if gap > SETTLED * reach {
+                    self.spend(on_b.locating())?;
+                    if let Some((_, nearest)) = on_b.nearest(point, b.range, reach) {
+                        gap = gap.min(nearest);
+                    }
+                }
+                if gap.is_nan() || gap > reach {
+                    return Some(false);
+                }
+                most = most.max(gap);
             }
-            self.spend(on_b.locating())?;
-            if on_b.locate(point, b.range, reach).is_none() {
-                return Some(false);
+            if most <= SETTLED * reach {
+                break;
             }
         }
         Some(true)
@@ -451,18 +551,22 @@ impl Matcher<'_> {
             return Some(Some(false));
         }
         self.spend(on_b.locating().saturating_mul(2))?;
-        let [Some(first), Some(last)] = points.map(|point| on_b.locate(point, b.range, reach))
-        else {
+        let found = points.map(|point| on_b.nearest(point, b.range, reach));
+        let [Some((first, off)), Some((last, off_last))] = found else {
             return Some(None);
         };
+        if off.max(off_last) > reach {
+            return Some(None);
+        }
         Some(Some((last > first) == (b.range.1 > b.range.0)))
     }
 
-    /// The edges of `open` cut wherever an end of another of them lies on
-    /// them. `None` once out of work.
+    /// The edges of `open` cut wherever an end of another of them, or of an
+    /// edge too small to match, lies on them. `None` once out of work.
     fn cut(&mut self, open: &[usize]) -> Option<Vec<Stretch>> {
         let ends: Vec<(Point3, f64)> = open
             .iter()
+            .chain(&self.small)
             .flat_map(|&edge| {
                 let edge = &self.edges[edge];
                 edge.ends.map(|end| (end, edge.tolerance))
@@ -481,6 +585,7 @@ impl Matcher<'_> {
         for &index in open {
             let edges = self.edges;
             let edge = &edges[index];
+            let (from, to) = edge.range;
             let mut breaks: Vec<(f64, Point3)> = Vec::new();
             if let Some(bounds) = edge.bounds() {
                 tree.query_overlap_into(&bounds.expanded(edge.tolerance), &mut near);
@@ -488,23 +593,21 @@ impl Matcher<'_> {
                 for &found in &near {
                     let (end, tolerance) = ends[found];
                     let reach = tolerance.max(edge.tolerance);
-                    if edge.ends.iter().any(|&own| (own - end).length() <= reach) {
+                    let Some((t, off)) = edge.nearest(end, edge.range, reach) else {
                         continue;
-                    }
-                    if let Some(t) = edge.locate(end, edge.range, reach) {
+                    };
+                    let inside = (t > from && t < to) || (t > to && t < from);
+                    if inside && off <= reach {
                         breaks.push((t, end));
                     }
                 }
             }
-            let (from, to) = edge.range;
             let rank = |t: f64| (t - from) / (to - from);
             breaks.sort_by(|a, b| rank(a.0).total_cmp(&rank(b.0)));
             let (mut start, mut at) = (edge.ends[0], from);
+            // The same corner is stated by each edge that ends there, and the
+            // pieces between are small.
             for (t, end) in breaks {
-                // The same corner, stated by each edge that ends there.
-                if (end - start).length() <= edge.tolerance {
-                    continue;
-                }
                 pieces.push(Stretch {
                     edge: index,
                     ends: [start, end],
@@ -526,7 +629,8 @@ impl Matcher<'_> {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use remus_math::nurbs::NurbsCurve;
+    use remus_math::curves::Circle3D;
+    use remus_math::vec::Vec3;
     use remus_topology::edge::Edge;
     use remus_topology::vertex::Vertex;
 
@@ -588,6 +692,16 @@ mod tests {
     /// A spline of one span or of many between two points, its control points
     /// as given.
     fn spline(topo: &mut Topology, degree: usize, points: Vec<Point3>) -> EdgeId {
+        let weights = vec![1.0; points.len()];
+        weighted(topo, degree, points, weights)
+    }
+
+    fn weighted(
+        topo: &mut Topology,
+        degree: usize,
+        points: Vec<Point3>,
+        weights: Vec<f64>,
+    ) -> EdgeId {
         let ends = [points[0], points[points.len() - 1]];
         let spans = points.len() - degree;
         let mut knots = vec![0.0; degree];
@@ -595,7 +709,6 @@ mod tests {
         knots.extend((0..=spans).map(|knot| knot as f64));
         #[allow(clippy::cast_precision_loss)]
         knots.extend(std::iter::repeat_n(spans as f64, degree));
-        let weights = vec![1.0; points.len()];
         let curve = NurbsCurve::new(degree, knots, points, weights).unwrap();
         let [start, end] = ends.map(|end| topo.add_vertex(Vertex::new(end, 1e-7)));
         let mut edge = Edge::new(start, end, EdgeCurve::NurbsCurve(curve));
@@ -697,5 +810,134 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(found.open, [free[0]]);
+    }
+
+    fn matched(topo: &Topology, free: &[EdgeId], declared: f64) -> (usize, usize) {
+        let mut turned = free.to_vec();
+        turned.reverse();
+        let [one, other] = [free, &turned].map(|free| {
+            let found = match_free_edges(topo, free, declared).unwrap().unwrap();
+            (found.open.len(), found.joined.len())
+        });
+        assert_eq!(one, other, "in either order");
+        one
+    }
+
+    /// Between the points looked at a curve may reach further than at them:
+    /// one that comes near the tolerance is looked at more closely.
+    #[test]
+    fn a_curve_just_out_of_reach_between_two_places_is_open() {
+        let reach = 1e-3;
+        // The bows of a cubic, one to a side or both to one, and their peaks.
+        let bows = [
+            [1.0, 1.0, 0.75],
+            [1.0, 0.0, 4.0 / 9.0],
+            [1.0, -1.0, 0.288_675],
+        ];
+        for [first, last, peak] in bows {
+            for (share, open) in [(1.01, 2), (1.2, 2), (0.99, 0), (0.6, 0)] {
+                let lift = share * reach / peak;
+                let mut topo = Topology::new();
+                let mut free = lines(&mut topo, std::iter::once([[0.0; 3], [1.0, 0.0, 0.0]]));
+                let lifts = [0.0, first * lift, last * lift, 0.0];
+                free.push(spline(&mut topo, 3, row(3, |k| lifts[k as usize])));
+                assert_eq!(matched(&topo, &free, reach).0, open, "{lifts:?}");
+            }
+        }
+    }
+
+    /// A chord written as a spline meets its arc at the ends alone.
+    #[test]
+    fn an_arc_is_told_from_its_chord_however_the_chord_is_written() {
+        let mut topo = Topology::new();
+        let center = Point3::new(0.0, 0.0, 0.0);
+        let arc = Circle3D::new(center, Vec3::new(0.0, 0.0, 1.0), 5.0).unwrap();
+        // The square about the half from the circle's own start.
+        let corners = [[1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [-1.0, 1.0], [-1.0, 0.0]];
+        let points = corners
+            .map(|[x, y]| center + arc.u_axis() * (5.0 * x) + arc.v_axis() * (5.0 * y))
+            .to_vec();
+        let half = [0.0, std::f64::consts::PI];
+        let ends = half.map(|t| arc.evaluate(t));
+        let [start, end] = ends.map(|at| topo.add_vertex(Vertex::new(at, 1e-7)));
+        let mut edge = Edge::new(start, end, EdgeCurve::Circle(arc));
+        edge.set_trim(Some((half[0], half[1])));
+        let arc = topo.add_edge(edge);
+        for weights in [[1.0, 1.0], [1.0, 2.0], [1e6, 1.0]] {
+            let chord = weighted(&mut topo, 1, ends.to_vec(), weights.to_vec());
+            assert_eq!(matched(&topo, &[arc, chord], 1e-3), (2, 0), "{weights:?}");
+        }
+        // The same arc as a spline is the arc.
+        let side = std::f64::consts::FRAC_1_SQRT_2;
+        let curve = NurbsCurve::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+            points,
+            vec![1.0, side, 1.0, side, 1.0],
+        );
+        let [start, end] = ends.map(|at| topo.add_vertex(Vertex::new(at, 1e-7)));
+        let mut edge = Edge::new(start, end, EdgeCurve::NurbsCurve(curve.unwrap()));
+        edge.set_trim(Some((0.0, 2.0)));
+        let same = topo.add_edge(edge);
+        assert_eq!(matched(&topo, &[arc, same], 0.0), (0, 1));
+    }
+
+    /// A heavy weight draws the curve through most of its length in a small
+    /// part of its span.
+    #[test]
+    fn a_detour_in_a_small_part_of_a_span_is_seen() {
+        let corner = |x: f64, y: f64| Point3::new(x, y, 0.0);
+        for heavy in [1.0, 1e2, 1e4] {
+            let mut topo = Topology::new();
+            // Over the corner at (1, 1), by a straight way and by a bowed one.
+            let points = vec![corner(0.0, 0.0), corner(1.0, 1.0), corner(2.0, 0.0)];
+            let straight = spline(&mut topo, 1, points.clone());
+            let bowed = weighted(&mut topo, 2, points, vec![1.0, heavy, 1.0]);
+            // They part by about the inverse of the weight.
+            assert_eq!(matched(&topo, &[straight, bowed], 0.1 / heavy), (2, 0));
+            assert_eq!(matched(&topo, &[straight, bowed], 1.0 / heavy), (0, 1));
+            // Cut by its neighbour where it runs fastest, half way up.
+            let halves = lines(
+                &mut topo,
+                [
+                    [[0.0; 3], [0.5, 0.5, 0.0]],
+                    [[0.5, 0.5, 0.0], [1.0, 1.0, 0.0]],
+                    [[1.0, 1.0, 0.0], [2.0, 0.0, 0.0]],
+                ]
+                .into_iter(),
+            );
+            if heavy > 1.0 {
+                let free = [bowed, halves[0], halves[1], halves[2]];
+                assert_eq!(matched(&topo, &free, 1.0 / heavy).0, 0, "{heavy}");
+            }
+        }
+    }
+
+    /// Several pieces in a row, each within the tolerance, that together are
+    /// not: their ends cut the neighbour as finely.
+    #[test]
+    fn a_row_of_small_pieces_closes_what_it_covers() {
+        let at = |x: f64| [x, 0.0, 0.0];
+        for (pieces, covered) in [(3_u32, true), (40, true), (40, false)] {
+            let mut topo = Topology::new();
+            let size = 5e-4;
+            let from = 10.0 - f64::from(pieces) * size;
+            let place = |k: u32| from + f64::from(k) * size;
+            // Without the middle of the row a gap is left.
+            let kept = |k: &u32| covered || !(10..20).contains(k);
+            let mut free = lines(
+                &mut topo,
+                [[at(0.0), at(10.0)], [at(from), at(0.0)]].into_iter(),
+            );
+            free.extend(lines(
+                &mut topo,
+                (0..pieces)
+                    .filter(kept)
+                    .map(|k| [at(place(k + 1)), at(place(k))]),
+            ));
+            let found = match_free_edges(&topo, &free, 1e-3).unwrap().unwrap();
+            let open: &[EdgeId] = if covered { &[] } else { &free[..1] };
+            assert_eq!(found.open, open, "{pieces} pieces");
+        }
     }
 }

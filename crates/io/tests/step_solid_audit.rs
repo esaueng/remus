@@ -29,6 +29,7 @@ use remus_operations::primitives::{make_box, make_cone, make_cylinder};
 use remus_operations::shell_op::shell;
 use remus_operations::transform::transform_solid;
 use remus_topology::Topology;
+use remus_topology::solid::SolidId;
 
 const BLOCK: f64 = 60.0 * 40.0 * 20.0;
 const BORE: f64 = std::f64::consts::PI * 36.0 * 20.0;
@@ -257,6 +258,8 @@ struct Unshared {
     data: String,
     next: u64,
     faces: Vec<String>,
+    /// How far along x everything stands.
+    x: f64,
 }
 
 fn triple([x, y, z]: [f64; 3]) -> String {
@@ -264,11 +267,12 @@ fn triple([x, y, z]: [f64; 3]) -> String {
 }
 
 impl Unshared {
-    const fn new() -> Self {
+    const fn new(x: f64) -> Self {
         Self {
             data: String::new(),
             next: 100,
             faces: Vec::new(),
+            x,
         }
     }
 
@@ -278,7 +282,8 @@ impl Unshared {
         self.next
     }
 
-    fn point(&mut self, p: [f64; 3]) -> u64 {
+    fn point(&mut self, [x, y, z]: [f64; 3]) -> u64 {
+        let p = [x + self.x, y, z];
         self.emit(&format!("CARTESIAN_POINT('',{})", triple(p)))
     }
 
@@ -368,7 +373,7 @@ impl Unshared {
 /// where the first square of the `x = 10` side alone has one edge cut in
 /// two, and how far the corner there stands off that edge.
 fn unshared_cube(n: u32, depth: f64, cut: Option<(f64, f64)>) -> String {
-    let mut file = Unshared::new();
+    let mut file = Unshared::new(0.0);
     let unit = |axis: usize, value: f64| {
         let mut v = [0.0; 3];
         v[axis] = value;
@@ -512,10 +517,11 @@ enum Rim {
     Bulged(f64),
 }
 
-/// A cylinder of radius 5 and height 8 whose wall and caps share no edge.
-fn unshared_drum(rim: Rim) -> String {
+/// A cylinder of radius 5 and height 8, `x` along the x axis, whose wall and
+/// caps share no edge.
+fn unshared_drum(rim: Rim, x: f64) -> String {
     const RADIUS: f64 = 5.0;
-    let mut file = Unshared::new();
+    let mut file = Unshared::new(x);
     let circle = |file: &mut Unshared, z: f64, turn: f64| {
         let start = file.vertex([RADIUS * turn.cos(), RADIUS * turn.sin(), z]);
         let frame = file.frame([0.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
@@ -589,7 +595,7 @@ fn a_circle_stated_two_ways_closes_the_shell() {
         Rim::Turned(6.0),
         Rim::Spline,
     ] {
-        let drum = read(&unshared_drum(rim));
+        let drum = read(&unshared_drum(rim, 0.0));
         assert_eq!(drum.diagnostics, [], "{rim:?}");
         assert!(
             (drum.volume - volume).abs() < 1e-6 * volume,
@@ -598,7 +604,7 @@ fn a_circle_stated_two_ways_closes_the_shell() {
         );
     }
     // Same ends, another curve between them.
-    assert_eq!(open_edges(&read(&unshared_drum(Rim::Bulged(0.05)))), 4);
+    assert_eq!(open_edges(&read(&unshared_drum(Rim::Bulged(0.05), 0.0))), 4);
 }
 
 /// A 1 m heat sink with four fins 1 mm thick and 1 mm apart. A step off a
@@ -767,18 +773,81 @@ fn a_surface_off_the_edges_that_bound_it_is_reported() {
     assert_eq!(read(&loose).diagnostics, []);
 }
 
-/// A frustum as far from the origin as the reviewer of the check put it: its
-/// apex is rounded to a tenth of a micrometre there.
+/// `solid` turned out of the axes, then moved `x` along each of them.
+fn placed(topo: &mut Topology, solid: SolidId, x: f64) {
+    let turn = Mat4::rotation_x(0.4) * Mat4::rotation_z(1.1);
+    transform_solid(topo, solid, &(Mat4::translation(x, x, x) * turn)).unwrap();
+}
+
+/// A cone's generators were read as points a unit from its apex, which are
+/// rounded away far from the origin. Turned bodies are read as far out as an
+/// edge's own tolerance holds the rounding, one along the axes further.
 #[test]
-fn a_frustum_far_from_the_origin_lies_on_its_own_cone() {
-    for x in [0.0, 1e9, 1e12] {
+fn a_sound_body_far_from_the_origin_reports_nothing() {
+    for x in [1e9, 1e12] {
         let mut topo = Topology::new();
         let frustum = make_cone(&mut topo, 200.0, 100.0, 100.0).unwrap();
         transform_solid(&mut topo, frustum, &Mat4::translation(x, 0.0, 0.0)).unwrap();
         let file = without_pcurves(&write_step(&topo, &[frustum]).unwrap());
+        assert_eq!(read(&file).diagnostics, [], "{x}");
+    }
+    for x in [0.0, 1e6, 1e8] {
+        let mut topo = Topology::new();
+        let frustum = make_cone(&mut topo, 200.0, 100.0, 100.0).unwrap();
+        placed(&mut topo, frustum, x);
+        let block = make_box(&mut topo, 600.0, 400.0, 200.0).unwrap();
+        let drill = make_cylinder(&mut topo, 60.0, 300.0).unwrap();
+        transform_solid(&mut topo, drill, &Mat4::translation(300.0, 200.0, -50.0)).unwrap();
+        let bored = boolean(&mut topo, BooleanOp::Cut, block, drill).unwrap();
+        placed(&mut topo, bored, x);
+        let file = without_pcurves(&write_step(&topo, &[frustum, bored]).unwrap());
         let mut topo = Topology::new();
         let result = read_step_with_report(&file, &mut topo).unwrap();
+        assert_eq!(result.solids().len(), 2);
         assert_eq!(result.diagnostics(), [], "{x}");
+    }
+}
+
+/// A gap of 0.002 mm is reported wherever coordinates are fine enough to
+/// state it.
+#[test]
+fn a_gap_far_from_the_origin_is_reported() {
+    for x in [0.0, 5e9, 1e12] {
+        let mut topo = Topology::new();
+        let drum = make_cylinder(&mut topo, 6.0, 20.0).unwrap();
+        transform_solid(&mut topo, drum, &Mat4::translation(x, 0.0, 0.0)).unwrap();
+        let mut file = without_pcurves(&write_step(&topo, &[drum]).unwrap());
+        let [(_, range)] = &statements(&file, "CYLINDRICAL_SURFACE")[..] else {
+            panic!("one cylinder expected");
+        };
+        let statement = file[range.clone()].rsplit_once(',').unwrap().0;
+        let wide = format!("{statement},6.002);\n");
+        file.replace_range(range.clone(), &wide);
+        let mut topo = Topology::new();
+        let result = read_step_with_report(&file, &mut topo).unwrap();
+        assert!(
+            matches!(
+                result.diagnostics(),
+                [StepImportDiagnostic::EdgesOffFaces { gap_mm, .. }]
+                    if (gap_mm - 0.002).abs() < 1e-3
+            ),
+            "{x}: {:?}",
+            result.diagnostics()
+        );
+    }
+}
+
+/// Edges stated by each face for itself still meet where coordinates are
+/// rounded by more than an edge's tolerance.
+#[test]
+fn unshared_edges_far_from_the_origin_close_the_shell() {
+    for x in [1e6, 1e8] {
+        for rim in [Rim::Same, Rim::Turned(1.0), Rim::Spline] {
+            let file = unshared_drum(rim, x);
+            let mut topo = Topology::new();
+            let result = read_step_with_report(&file, &mut topo).unwrap();
+            assert_eq!(result.diagnostics(), [], "{rim:?} at {x}");
+        }
     }
 }
 
