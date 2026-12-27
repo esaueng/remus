@@ -288,8 +288,16 @@ struct Stop {
     on: On,
 }
 
+impl Stop {
+    /// How far from another it is, [`apart`] the same from either.
+    fn off(&self, other: &Self) -> f64 {
+        let way = self.at - other.at;
+        apart(way, self.at).min(apart(way, other.at))
+    }
+}
+
 /// What a point of a row of small edges lies on besides that row.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum On {
     Nothing,
     /// An edge next to the row, within its share of the tolerance ([`OWN`]).
@@ -1429,8 +1437,7 @@ impl Matcher<'_> {
                 let points = [0.0, 0.5, 1.0].map(|part| edges[index].part_way(part));
                 found.push(self.lying_on(index, &points, nearby)?);
             }
-            let lies: Vec<bool> = found.iter().map(|on| !on.contains(&On::Nothing)).collect();
-            if !lies.contains(&false) {
+            if !found.iter().flatten().any(|&on| on == On::Nothing) {
                 continue;
             }
             let stops = self.stops(row, &found, nearby)?;
@@ -1450,27 +1457,14 @@ impl Matcher<'_> {
                 next = (first..stops.len())
                     .find(|&stop| stops[stop].on != On::Nothing)
                     .unwrap_or(stops.len());
-                if self.closes(&stops, first, next - 1)? {
-                    continue;
-                }
-                // Every edge on the way, also those too short for a stop.
-                let after = stops.get(next).map_or(row.edges.len() - 1, |s| s.of);
-                let mut at = stops[first].of;
-                let way = stops[first..next].iter().map(|stop| stop.of);
-                for to in way.chain(std::iter::once(after)) {
-                    gaping[at] = true;
-                    while at != to {
-                        at = (at + 1) % row.edges.len();
-                        gaping[at] = true;
+                if !self.closes(&stops, first, next - 1)? {
+                    for stop in &stops[first..next] {
+                        gaping[stop.of] = true;
                     }
                 }
             }
-            let found = row.edges.iter().zip(gaping.iter().zip(&lies));
-            stray.extend(
-                found
-                    .filter(|&(_, (&gaping, &lies))| gaping && !lies)
-                    .map(|(&(index, _), _)| index),
-            );
+            let gaping = row.edges.iter().zip(gaping).filter(|(_, gaping)| *gaping);
+            stray.extend(gaping.map(|(&(index, _), _)| index));
         }
         Some(stray)
     }
@@ -1592,20 +1586,16 @@ impl Matcher<'_> {
             } else {
                 self.lying_on(index, &points, nearby)?
             };
-            for (at, on) in points.into_iter().zip(on) {
-                let is_near = |last: &&mut Stop| (at - last.at).length() < 0.5 * step;
-                if let Some(last) = stops.last_mut().filter(is_near) {
-                    // A corner lies on whatever either of its edges does there.
-                    last.on = last.on.max(on);
-                } else {
-                    stops.push(Stop {
-                        at,
-                        tolerance: edge.tolerance,
-                        of,
-                        on,
-                    });
-                }
-            }
+            // A corner is one of each of its edges, which may find it to lie on
+            // different ones.
+            let tolerance = edge.tolerance;
+            let made = points.into_iter().zip(on);
+            stops.extend(made.map(|(at, on)| Stop {
+                at,
+                tolerance,
+                of,
+                on,
+            }));
         }
         // One that lies on something goes on from there and back to it.
         let first = stops.iter().position(|stop| stop.on != On::Nothing);
@@ -1663,7 +1653,7 @@ impl Matcher<'_> {
             self.spend(found.len().saturating_add(1).saturating_mul(PAIR))?;
             found.retain(|&i| {
                 let a = &stops[i];
-                apart(a.at - b.at, b.at) <= own_share(a.tolerance.max(b.tolerance))
+                a.off(b) <= own_share(a.tolerance.max(b.tolerance))
             });
             for &i in &found {
                 near[i].push(j);
@@ -1719,9 +1709,7 @@ impl Matcher<'_> {
         let mut rooms = Vec::with_capacity(way.len());
         for (j, stop) in way.iter().enumerate() {
             self.spend(j - first)?;
-            let is_far = |other: &Stop| {
-                apart(other.at - stop.at, stop.at) > stop.tolerance.max(other.tolerance)
-            };
+            let is_far = |other: &Stop| stop.off(other) > stop.tolerance.max(other.tolerance);
             if let Some(far) = way[first..j].iter().rposition(is_far) {
                 first += far + 1;
             }
@@ -3318,6 +3306,50 @@ mod tests {
                 free.push(spline(&mut topo, 1, points.clone()));
                 assert_eq!(matched(&topo, &free, 1e-3).0, open, "{top:?}");
                 points.reverse();
+            }
+        }
+    }
+
+    /// Where a slit leaves out as much as its sides may be apart, but for
+    /// rounding, that comes out alike from either side of it.
+    #[test]
+    fn a_slit_as_open_as_may_be_is_read_alike_whichever_way_round() {
+        for k in 0..100 {
+            let start = 1e-6 * f64::from(k);
+            let under = [0.0, start, start + 1e-4, 9e-4, 1.8e-3];
+            let mut ring: Vec<[f64; 3]> = under.map(|x| [x, 0.0, 0.0]).to_vec();
+            ring.extend([1.8e-3, 9e-4, 0.0].map(|x| [x, 5e-5, 0.0]));
+            // From nothing to nothing is no edge.
+            ring.dedup();
+            let mut topo = Topology::new();
+            let mut slit = hole(&round(&mut topo, &ring));
+            slit[usize::from(k > 0)].shared = true;
+            let expected = open_in_first(&topo, std::slice::from_ref(&slit));
+            assert_eq!(open_in_first(&topo, &[turned(&slit)]), expected, "{start}");
+        }
+    }
+
+    /// So is one whose corners are cut off by edges far below the tolerance,
+    /// and that is hardly larger than it, or smaller.
+    #[test]
+    fn a_hole_is_as_large_from_wherever_it_starts() {
+        let (width, short) = (4.3e-4_f64, 1.2e-5);
+        for (size, open) in [(1.002e-3_f64, 12), (1.012e-3, 12), (9.98e-4, 0)] {
+            let length = size.mul_add(size, -width * width).sqrt();
+            let sides = [[0.0, short, length - short], [0.0, short, width - short]];
+            let [along, up] = sides;
+            let mut ring: Vec<[f64; 3]> = along.map(|x| [x, 0.0, 0.0]).to_vec();
+            ring.extend(up.map(|y| [length, y, 0.0]));
+            ring.extend(along.map(|x| [length - x, width, 0.0]));
+            ring.extend(up.map(|y| [0.0, width - y, 0.0]));
+            let mut topo = Topology::new();
+            let mut hole = hole(&round(&mut topo, &ring));
+            for start in 0..ring.len() {
+                hole.rotate_left(1);
+                for hole in [turned(&hole), hole.clone()] {
+                    let (found, _) = open_in_first(&topo, &[hole]);
+                    assert_eq!(found, open, "{size} from {start}");
+                }
             }
         }
     }
