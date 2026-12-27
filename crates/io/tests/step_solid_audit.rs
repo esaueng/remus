@@ -517,6 +517,50 @@ fn notches_deeper_than_the_declared_uncertainty_leave_the_shell_open() {
     }
 }
 
+/// A slot cut in the middle of a face is as open as one cut from its side,
+/// whether it is that of a hole that a face tells by its bounds. A slit is
+/// not.
+#[test]
+fn a_narrow_hole_no_face_fills_leaves_the_shell_open() {
+    let pierced = |width: f64| {
+        let mut file = unshared_cube(1, 10.0, &[]);
+        // The last face is the top one, its plane level at 10.
+        let at = file.rfind("ADVANCED_FACE").unwrap();
+        let at = file[..at].rfind('#').unwrap();
+        let mut hole = Unshared::new(0.0);
+        hole.next = 100_000;
+        let corners = [
+            [3.0, 5.0],
+            [3.0, 5.0 + width],
+            [7.0, 5.0 + width],
+            [7.0, 5.0],
+        ];
+        let corners = corners.map(|[x, y]| [x, y, 10.0]);
+        let vertices = corners.map(|p| hole.vertex(p));
+        let uses: Vec<String> = (0..4)
+            .map(|i| {
+                let [from, to] = [i, (i + 1) % 4];
+                let ends = [vertices[from], vertices[to]];
+                let edge = hole.line(ends, [corners[from], corners[to]]);
+                let used = hole.emit(&format!("ORIENTED_EDGE('',*,*,#{edge},.T.)"));
+                format!("#{used}")
+            })
+            .collect();
+        let edge_loop = hole.emit(&format!("EDGE_LOOP('',({}))", uses.join(",")));
+        let bound = hole.emit(&format!("FACE_BOUND('',#{edge_loop},.T.)"));
+        let face = file.split_off(at);
+        file + &hole.data + &face.replacen("),#", &format!(",#{bound}),#"), 1)
+    };
+    for (width, open) in [(5e-5, 0), (5e-4, 2), (3e-3, 4)] {
+        let found = read(&declaring(&pierced(width)));
+        if open == 0 {
+            assert_eq!(found.diagnostics, [], "{width}");
+        } else {
+            assert_eq!(open_edges(&found), open, "{width}");
+        }
+    }
+}
+
 /// 5 400 faces that share no edge. Each is placed from its neighbours, not
 /// by rays of its own, for which the work of one body would not reach.
 #[test]

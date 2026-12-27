@@ -243,7 +243,7 @@ impl StepBuilder<'_> {
         }
         let mut boundaries: Vec<Boundary> = Vec::new();
         for &face_id in &faces {
-            for &loop_id in self.topo.face(face_id)?.boundary_loops() {
+            for (hole, &loop_id) in self.topo.face(face_id)?.boundary_loops().iter().enumerate() {
                 let mut boundary = Boundary::new();
                 for &coedge_id in self.topo.face_loop(loop_id)?.coedges() {
                     let coedge = self.topo.coedge(coedge_id)?;
@@ -251,6 +251,8 @@ impl StepBuilder<'_> {
                         edge: coedge.edge(),
                         forward: coedge.is_forward(),
                         shared: uses.get(&coedge.edge()) != Some(&1),
+                        // The outer one comes first.
+                        in_hole: hole > 0,
                     });
                 }
                 if boundary.iter().any(|used| !used.shared) {
