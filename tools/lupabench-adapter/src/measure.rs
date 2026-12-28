@@ -23,6 +23,7 @@ use remus_topology::solid::SolidId;
 
 use crate::lumps::Lumps;
 use crate::protocol::{Aabb, Body, Mesh, Options, Response};
+use crate::replay::{EMPTY_RESULT, Refusal};
 
 /// Samples per edge for curves with no closed-form extremes.
 const CURVE_SAMPLES: u32 = 512;
@@ -371,18 +372,12 @@ pub fn respond(
                 invalid.get_or_insert_with(|| numbered("solid", index, solids.len(), reason));
             }
             Err(reason) => {
-                return Response::Refused {
-                    stage: "measure:lumps".to_owned(),
-                    reason,
-                };
+                return Refusal::kernel("measure:lumps", reason).into_response();
             }
         }
     }
     if lumps.is_empty() {
-        return Response::Refused {
-            stage: empty_stage.to_owned(),
-            reason: crate::replay::EMPTY_RESULT.to_owned(),
-        };
+        return Refusal::kernel(empty_stage, EMPTY_RESULT).into_response();
     }
     match measure(topo, &lumps, options, started, invalid) {
         Ok(body) => match body.first_non_finite() {
@@ -393,7 +388,7 @@ pub fn respond(
                 reason: format!("the measured body's {field} is not finite"),
             },
         },
-        Err((stage, reason)) => Response::Refused { stage, reason },
+        Err((stage, reason)) => Refusal::kernel(&stage, reason).into_response(),
     }
 }
 

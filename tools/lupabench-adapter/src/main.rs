@@ -1,20 +1,14 @@
-//! `remus-lupabench-adapter`: answers one `lupabench/1` request from stdin
-//! on stdout. See the crate documentation.
+//! `remus-lupabench-adapter`: answers the `lupabench/1` requests on stdin,
+//! one line on stdout for each. See the crate documentation.
 
-use std::io::{Read as _, Write as _};
 use std::process::ExitCode;
 
-use remus_lupabench_adapter::answer_line;
+use remus_lupabench_adapter::job::serve;
 
 fn main() -> ExitCode {
-    let mut text = String::new();
-    if std::io::stdin().read_to_string(&mut text).is_err() {
-        return ExitCode::from(2);
+    let input = std::io::BufReader::new(std::io::stdin());
+    match serve(input, &mut std::io::stdout().lock()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::from(2),
     }
-    let line = answer_line(&text);
-    let mut out = std::io::stdout().lock();
-    if writeln!(out, "{line}").is_err() {
-        return ExitCode::from(2);
-    }
-    ExitCode::SUCCESS
 }

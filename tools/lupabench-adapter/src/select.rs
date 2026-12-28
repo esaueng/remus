@@ -1,4 +1,5 @@
-//! Find the edges a fillet or chamfer names.
+//! Find the edges a fillet or chamfer names, and the faces a shell or an edit
+//! names.
 //!
 //! A history names edges by geometry, never by a kernel's own order or
 //! handles, so the adapter reads the body the way `lupabench.history/2`
@@ -25,6 +26,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use remus_check::classify::PreparedFaceTrim;
 use remus_check::distance::point_to_edge;
 use remus_check::properties::PropertiesOptions;
 use remus_check::properties::face_integrator::integrate_face;
@@ -41,7 +43,7 @@ use remus_topology::solid::SolidId;
 use remus_topology::vertex::VertexId;
 
 use crate::measure::solid_box;
-use crate::protocol::{EdgeSelector, P3};
+use crate::protocol::{EdgeSelector, FaceSelector, P3};
 use crate::replay::{Refusal, SKETCH_TOLERANCE};
 
 /// Faces meeting, or edges turning, by no more than this are smooth,
@@ -56,7 +58,7 @@ const CLEAR: f64 = 1e-4;
 const PARALLEL: f64 = 1e-6;
 /// How close two surfaces must be to count as one. Looser than the kernel's
 /// default because a recognized spline's axis and angle are fitted.
-const SAME_SURFACE: Tolerance = Tolerance {
+pub(crate) const SAME_SURFACE: Tolerance = Tolerance {
     linear: 1e-6,
     angular: 1e-9,
     relative: 1e-10,
@@ -74,7 +76,7 @@ const BOUNDARY_SAMPLES: u32 = 8;
 const CHORDS: u32 = 512;
 
 fn refuse(error: impl std::fmt::Display) -> Refusal {
-    Refusal::at("select", error)
+    Refusal::adapter("select", error)
 }
 
 /// The sets of a disjoint-set forest over `0..n`.
@@ -249,7 +251,7 @@ impl Piece {
 }
 
 /// The outward unit normal of `face` at `p`, a point on it.
-fn outward(topo: &Topology, face: FaceId, p: Point3) -> Result<Vec3, Refusal> {
+pub(crate) fn outward(topo: &Topology, face: FaceId, p: Point3) -> Result<Vec3, Refusal> {
     let face = topo.face(face).map_err(refuse)?;
     let normal = match face.surface() {
         FaceSurface::Plane { normal, .. } => *normal,
@@ -264,13 +266,13 @@ fn outward(topo: &Topology, face: FaceId, p: Point3) -> Result<Vec3, Refusal> {
     Ok(if face.is_reversed() { -normal } else { normal })
 }
 
-fn angle(a: Vec3, b: Vec3) -> f64 {
+pub(crate) fn angle(a: Vec3, b: Vec3) -> f64 {
     a.cross(b).length().atan2(a.dot(b))
 }
 
 /// The surface a spline face really lies on, when it is one of the simple
 /// ones: a revolve by part of a turn, for one, keeps its cones as splines.
-fn carrier(surface: &FaceSurface) -> Option<FaceSurface> {
+pub(crate) fn carrier(surface: &FaceSurface) -> Option<FaceSurface> {
     let FaceSurface::Nurbs(spline) = surface else {
         return Some(surface.clone());
     };
@@ -510,6 +512,18 @@ struct Body {
 }
 
 impl Body {
+    /// A body whose faces can be told apart.
+    fn within_reach(topo: &Topology, solid: SolidId) -> Result<Self, Refusal> {
+        // The box as it is reported, the reach of the body to within rounding.
+        let reach = solid_box(topo, solid).map_err(refuse)?;
+        if reach.min.iter().chain(&reach.max).any(|c| c.abs() > REACH) {
+            return Err(refuse(format!(
+                "the body reaches more than {REACH} mm from the origin, too far to tell its faces apart"
+            )));
+        }
+        Self::read(topo, solid)
+    }
+
     fn read(topo: &Topology, solid: SolidId) -> Result<Self, Refusal> {
         let faces = solid_faces(topo, solid).map_err(refuse)?;
         let mut around: BTreeMap<EdgeId, BTreeSet<usize>> = BTreeMap::new();
@@ -695,12 +709,7 @@ impl Body {
             }
             EdgeSelector::Face { direction } => {
                 let d = unit(direction)?;
-                let reach = self
-                    .groups
-                    .iter()
-                    .map(|group| Ok(along(face_centre(topo, group)?, d)))
-                    .collect::<Result<Vec<_>, Refusal>>()?;
-                let faces = farthest(&reach)?;
+                let faces = farthest(&self.reach(topo, d)?)?;
                 self.edges
                     .iter()
                     .enumerate()
@@ -713,6 +722,48 @@ impl Body {
             return Err(refuse(format!("{selector:?} names no sharp edge")));
         }
         Ok(found)
+    }
+
+    /// The faces one selector names, as indices of face groups.
+    fn named_faces(
+        &self,
+        topo: &Topology,
+        selector: &FaceSelector,
+    ) -> Result<BTreeSet<usize>, Refusal> {
+        let found = match selector {
+            FaceSelector::Through { point } => {
+                let p = position(point)?;
+                let mut found = BTreeSet::new();
+                for (index, group) in self.groups.iter().enumerate() {
+                    for &face in group {
+                        if passes_through(topo, face, p)? {
+                            found.insert(index);
+                            break;
+                        }
+                    }
+                }
+                if found.len() > 1 {
+                    return Err(refuse(format!(
+                        "ambiguous: the point names {} faces",
+                        found.len()
+                    )));
+                }
+                found
+            }
+            FaceSelector::Extreme { direction } => farthest(&self.reach(topo, unit(direction)?)?)?,
+        };
+        if found.is_empty() {
+            return Err(refuse(format!("{selector:?} names no face")));
+        }
+        Ok(found)
+    }
+
+    /// How far the centre of each face lies along `d`.
+    fn reach(&self, topo: &Topology, d: Vec3) -> Result<Vec<f64>, Refusal> {
+        self.groups
+            .iter()
+            .map(|group| Ok(along(face_centre(topo, group)?, d)))
+            .collect()
     }
 
     /// The ends of sharp edges at each vertex: which edge, and the direction
@@ -857,7 +908,7 @@ fn middle(topo: &Topology, pieces: &[Piece], members: &[usize]) -> Result<(usize
 }
 
 /// The centroid by area of the faces on one surface.
-fn face_centre(topo: &Topology, faces: &[FaceId]) -> Result<Point3, Refusal> {
+pub(crate) fn face_centre(topo: &Topology, faces: &[FaceId]) -> Result<Point3, Refusal> {
     let order = PropertiesOptions::default().gauss_order;
     let (mut area, mut moment) = (0.0, Vec3::new(0.0, 0.0, 0.0));
     for &face in faces {
@@ -921,6 +972,30 @@ fn only_one(found: BTreeSet<usize>) -> Result<BTreeSet<usize>, Refusal> {
     }
 }
 
+/// Whether `face` passes within [`TIE`] of `p`.
+fn passes_through(topo: &Topology, face: FaceId, p: Point3) -> Result<bool, Refusal> {
+    let lying = Lying::read(topo, face)?;
+    let used = topo.face(face).map_err(refuse)?;
+    let off = match &lying.carrier {
+        Some(carrier) => lying.off(carrier, p),
+        None => lying.off(used.surface(), p),
+    };
+    if off > TIE {
+        return Ok(false);
+    }
+    // At an edge rounding decides on which side of it a point lies.
+    for wire in std::iter::once(used.outer_wire()).chain(used.inner_wires().iter().copied()) {
+        for edge in topo.wire(wire).map_err(refuse)?.edges() {
+            if Piece::read(topo, edge.edge())?.distance(topo, p)? <= TIE {
+                return Ok(true);
+            }
+        }
+    }
+    PreparedFaceTrim::new(topo, face)
+        .and_then(|trim| trim.contains(p))
+        .map_err(refuse)
+}
+
 /// The edges a blend is made on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selection {
@@ -947,14 +1022,7 @@ pub fn select(
     if selectors.is_empty() {
         return Err(refuse("no edges are selected"));
     }
-    // The box as it is reported, the reach of the body to within rounding.
-    let reach = solid_box(topo, solid).map_err(refuse)?;
-    if reach.min.iter().chain(&reach.max).any(|c| c.abs() > REACH) {
-        return Err(refuse(format!(
-            "the body reaches more than {REACH} mm from the origin, too far to tell its faces apart"
-        )));
-    }
-    let body = Body::read(topo, solid)?;
+    let body = Body::within_reach(topo, solid)?;
     let mut chosen = BTreeSet::new();
     for selector in selectors {
         chosen.extend(body.named(topo, selector)?);
@@ -971,4 +1039,34 @@ pub fn select(
             .map(|&piece| body.pieces[piece].id)
             .collect(),
     })
+}
+
+/// The faces of `solid` that `selectors` name together, those on one surface
+/// as one: the kernel's faces of each. None when there is no selector.
+///
+/// # Errors
+///
+/// As [`select`].
+pub fn select_faces(
+    topo: &Topology,
+    solid: SolidId,
+    selectors: &[FaceSelector],
+) -> Result<Vec<Vec<FaceId>>, Refusal> {
+    if selectors.is_empty() {
+        return Ok(Vec::new());
+    }
+    let body = Body::within_reach(topo, solid)?;
+    let mut chosen = BTreeSet::new();
+    for selector in selectors {
+        chosen.extend(body.named_faces(topo, selector)?);
+    }
+    Ok(chosen
+        .into_iter()
+        .map(|group| body.groups[group].clone())
+        .collect())
+}
+
+/// All faces of `solid`, those on one surface as one.
+pub(crate) fn whole_faces(topo: &Topology, solid: SolidId) -> Result<Vec<Vec<FaceId>>, Refusal> {
+    Ok(Body::read(topo, solid)?.groups)
 }

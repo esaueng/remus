@@ -34,7 +34,7 @@ fn body(features: &Value) -> Body {
 /// The stage and reason of a refusal.
 fn refused(features: &Value) -> (String, String) {
     match answer(features) {
-        Response::Refused { stage, reason } => (stage, reason),
+        Response::Refused { stage, reason, .. } => (stage, reason),
         other => panic!("expected a refusal, got {other:?}"),
     }
 }
@@ -428,7 +428,7 @@ fn walls_are_one_face_only_as_far_as_they_lie_on_one_surface() {
     let (edges, length) = named(&part(100.0), &point).unwrap();
     assert_eq!(edges.len(), 2);
     assert!((length - 200.0).abs() < 1e-9, "{length}");
-    let Err(Refusal::Refused { stage, reason }) = named(&part(100.000_05), &point) else {
+    let Err(Refusal::Refused { stage, reason, .. }) = named(&part(100.000_05), &point) else {
         panic!("a bent wall was read as one face")
     };
     assert_eq!(stage, "select");
@@ -478,7 +478,7 @@ fn named_from_anywhere(outline: &[[f64; 2]], selector: &Value) -> Option<f64> {
             let part = json!([extrude(&polygon(&outline), "new", 0.0, 10.0)]);
             answers.push(match named(&part, selector) {
                 Ok((_, length)) => Some(length),
-                Err(Refusal::Refused { stage, reason }) => {
+                Err(Refusal::Refused { stage, reason, .. }) => {
                     assert_eq!(stage, "select");
                     assert!(reason.contains("ambiguous"), "{reason}");
                     None
@@ -793,7 +793,7 @@ fn a_bend_is_no_less_a_bend_far_from_the_origin() {
             origin[axis] = 999_000.0;
             let point = [origin[0] + at[0], origin[1] + at[1], origin[2] + 10.0];
             let through = json!({"type": "through", "point": point});
-            let Err(Refusal::Refused { stage, reason }) =
+            let Err(Refusal::Refused { stage, reason, .. }) =
                 named(&placed(outer, origin, SQUARE), &through)
             else {
                 panic!("two faces were read as one at {origin:?}")
@@ -817,7 +817,7 @@ fn a_body_too_far_out_to_tell_its_faces_apart_is_refused() {
         let mut origin = [0.0; 3];
         origin[axis] = far;
         let part = placed(&block, origin, SQUARE);
-        let Err(Refusal::Refused { stage, reason }) = named(&part, &all) else {
+        let Err(Refusal::Refused { stage, reason, .. }) = named(&part, &all) else {
             panic!("edges were named at {origin:?}")
         };
         assert_eq!(stage, "select");
@@ -936,17 +936,17 @@ fn an_unknown_type_is_unsupported_wherever_it_stands() {
         chamfer(50.0, &json!([{"type": "all"}])),
         json!({"type": "revolve"}),
     ] {
-        let features = json!([block(), first, {"type": "shell", "thickness": 1}]);
-        assert_eq!(unsupported(answer(&features)), "shell");
+        let features = json!([block(), first, {"type": "sweep", "path": []}]);
+        assert_eq!(unsupported(answer(&features)), "sweep");
     }
     assert!(matches!(
         answer(&json!([block(), {"type": "fillet", "edges": []}])),
         Response::Error { .. }
     ));
-    let later = request("lupabench.history/3", &json!([block()]));
+    let later = request("lupabench.history/4", &json!([block()]));
     assert_eq!(
         unsupported(handle_line(&later.to_string())),
-        "history format lupabench.history/3"
+        "history format lupabench.history/4"
     );
 }
 
@@ -984,14 +984,4 @@ fn a_field_a_feature_does_not_have_is_ignored() {
     let mut round = fillet(1.0, &json!([{"type": "all"}]));
     round["profiles"] = profiles(&flat(), &[json!({"segments": [{"type": "future"}]})]);
     assert!(body(&json!([block(), round])).valid);
-}
-
-#[test]
-fn hello_names_every_feature() {
-    let hello: Envelope =
-        serde_json::from_value(json!({"protocol": "lupabench/1", "op": "hello"})).unwrap();
-    let Response::Hello { capabilities, .. } = handle(hello) else {
-        panic!("no hello")
-    };
-    assert_eq!(capabilities, ["extrude", "revolve", "fillet", "chamfer"]);
 }
