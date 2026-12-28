@@ -7721,6 +7721,7 @@ mod narrow_band;
 mod ruled_wall;
 mod sheared_chart;
 mod torus_folded_band;
+pub(super) mod torus_region;
 
 pub(super) use narrow_band::tessellate_narrow_ruled_band_shared;
 #[cfg(test)]
