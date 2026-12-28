@@ -69,10 +69,10 @@ const STRAY: f64 = 1e-4;
 /// How close the polynomials that stand for a sine and a cosine come to them.
 #[cfg(feature = "step")]
 const CLOSE: f64 = 1e-12;
-/// The shortest way, as a part of the whole, on which a spline may use up the
-/// knots that let it jump.
+/// How far off a place on a curve can be, as a part of the largest number on
+/// the way there.
 #[cfg(feature = "step")]
-const APART: f64 = 1e-6;
+const ROUNDING: f64 = 8.0 * f64::EPSILON;
 
 /// The part of a job.
 struct Part {
@@ -166,20 +166,44 @@ fn inner(knots: &[f64], from: f64, to: f64) -> impl Iterator<Item = f64> + '_ {
     fractions.filter(|f| *f > 0.0 && *f < 1.0)
 }
 
-/// Whether a spline goes from `from` to `to` without a jump.
+/// How far a spline can move, anywhere between `from` and `to`, while the
+/// place on it changes by no more than rounding. `step` is the distance from
+/// the control point before the one with this number.
 ///
-/// It has a jump where one knot more than its degree come together, and next
-/// to a jump its value on one side says nothing about the other. Where they
-/// come almost together it moves too fast to be followed.
+/// That is next to nothing, except where the curve jumps, or nearly does: one
+/// knot more than its degree come together there, and what is measured can
+/// belong to the other side.
+///
+/// The curve moves by a part of each step. That part grows from nothing to
+/// all of it between the knot of that number and the one `degree` further,
+/// and no faster than `degree` times as fast as evenly.
 #[cfg(feature = "step")]
-fn runs_on(knots: &[f64], degree: usize, from: f64, to: f64) -> bool {
+fn slip(
+    knots: &[f64],
+    degree: usize,
+    weights: &[f64],
+    step: impl Fn(usize) -> f64,
+    (from, to): (f64, f64),
+) -> f64 {
     let (low, high) = (from.min(to), from.max(to));
-    // The first and the last knot are where it begins and ends.
-    let between = knots.get(1..knots.len().saturating_sub(1));
-    between.unwrap_or_default().windows(degree + 1).all(|near| {
-        let (first, last) = (near[0], near[degree]);
-        last < low || first > high || last - first > APART * (high - low)
-    })
+    let off = ROUNDING * low.abs().max(high.abs());
+    let lightest = weights.iter().copied().fold(f64::INFINITY, f64::min);
+    let length: f64 = (1..weights.len()).map(&step).sum();
+    let mut most = 0.0;
+    for i in 1..weights.len() {
+        let (first, last) = (knots[i], knots[i + degree]);
+        if last < low - off || first > high + off {
+            continue;
+        }
+        let part = match last - first {
+            way if way > 0.0 => (degree as f64 * off / way).min(1.0),
+            _ => 1.0,
+        };
+        // Where the weights differ, the steps before and after count too.
+        let (before, now) = (weights[i - 1], weights[i]);
+        most += part * now.mul_add(step(i), (now - before).abs() * length) / lightest;
+    }
+    most
 }
 
 /// How many times as heavy as its lightest point the heaviest of a spline is.
@@ -264,10 +288,17 @@ fn deviation(
 
     let mut ends = vec![0.0, 1.0];
     let mut uneven = 1.0;
+    // How far what is measured can be off on each of the two.
+    let (mut slip_on_chart, mut slip_on_edge) = (0.0, 0.0);
     if let Curve2D::Nurbs(spline) = curve.curve() {
-        if !runs_on(spline.knots(), spline.degree(), first, last) {
-            return Ok(None);
-        }
+        let points = spline.control_points();
+        slip_on_chart = slip(
+            spline.knots(),
+            spline.degree(),
+            spline.weights(),
+            |i| (points[i] - points[i - 1]).length(),
+            (first, last),
+        );
         ends.extend(inner(spline.knots(), first, last));
         uneven *= unevenness(spline.weights());
     }
@@ -276,9 +307,14 @@ fn deviation(
         return Ok(None);
     }
     if let EdgeCurve::NurbsCurve(spline) = edge.curve() {
-        if !runs_on(spline.knots(), spline.degree(), from, to) {
-            return Ok(None);
-        }
+        let points = spline.control_points();
+        slip_on_edge = slip(
+            spline.knots(),
+            spline.degree(),
+            spline.weights(),
+            |i| (points[i] - points[i - 1]).length(),
+            (from, to),
+        );
         ends.extend(inner(spline.knots(), from, to));
         uneven *= unevenness(spline.weights());
     }
@@ -309,7 +345,8 @@ fn deviation(
                 .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), u| {
                     (low.min(u), high.max(u))
                 });
-            let (middle, half) = (f64::midpoint(low, high), (high - low) / 2.0 / seen);
+            let middle = f64::midpoint(low, high);
+            let half = ((high - low) / 2.0 + slip_on_chart) / seen;
             (middle - half, middle + half)
         };
         let round = |(low, high): (f64, f64)| on_chart.saturating_mul(bend(high - low));
@@ -355,7 +392,8 @@ fn deviation(
             EdgeCurve::Hyperbola(_) => return Ok(None),
         };
         // Up to two of them are multiplied, in each of three directions.
-        let missed = 4.0 * CLOSE * (wide + long);
+        let sines = 4.0 * CLOSE * (wide + long);
+        let missed = slip_on_chart.mul_add(wide.max(1.0), sines + slip_on_edge);
         let degree = if uneven > 1.0 {
             on_face.saturating_add(on_edge)
         } else {
@@ -686,6 +724,51 @@ mod tests {
                 assert!((through - sine(x)).abs() < 1e-11, "{angle} at {x}");
             }
         }
+    }
+
+    /// Splines with knots so close together that they jump, or nearly, near
+    /// each of which the curve is followed in steps as small as rounding.
+    #[test]
+    fn a_spline_moves_no_further_by_rounding_than_it_says() {
+        let mut state = 1_u64;
+        let mut random = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 40) as f64 / f64::from(1 << 24)
+        };
+        let mut largest = 0.0_f64;
+        for round in 0..400 {
+            let degree = 1 + round % 4;
+            let mut knots = vec![0.0; degree + 1];
+            for place in [0.3, 0.6] {
+                let mut at = place;
+                for _ in 0..=degree {
+                    knots.push(at);
+                    at += [0.0, 1e-16, 1e-15, 1e-14, 1e-3][(random() * 5.0) as usize];
+                }
+            }
+            knots.extend(vec![1.0; degree + 1]);
+            let count = knots.len() - degree - 1;
+            let points: Vec<Point2> = (0..count)
+                .map(|_| Point2::new(random(), random()))
+                .collect();
+            let weights: Vec<f64> = (0..count)
+                .map(|_| if round % 3 == 0 { 1.0 } else { 0.5 + random() })
+                .collect();
+            let step = |i: usize| (points[i] - points[i - 1]).length();
+            let most = slip(&knots, degree, &weights, step, (0.0, 1.0));
+            let spline = NurbsCurve2D::new(degree, knots.clone(), points.clone(), weights).unwrap();
+            for knot in &knots[degree + 1..count] {
+                for i in -80..80 {
+                    let from = f64::from(i).mul_add(ROUNDING / 4.0, *knot);
+                    let moved = spline.evaluate(from + ROUNDING) - spline.evaluate(from);
+                    assert!(moved.length() <= most + 1e-9, "{knots:?} {moved:?} {most}");
+                    largest = largest.max(moved.length() / most);
+                }
+            }
+        }
+        assert!(largest > 0.9, "{largest}");
     }
 
     /// A curve that goes round 65 times is at the same places as its edge at

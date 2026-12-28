@@ -368,6 +368,9 @@ fn curves_that_only_repeat_their_edges_do_not_stop_an_edit() {
     assert_volume(&mut session, (40.0 * 30.0 - 9.0 * PI) * 10.0);
 }
 
+/// The knots, but for the first and the last, of two lines that need not meet.
+const HALVES: [f64; 4] = [0.0, 0.5, 0.5, 1.0];
+
 #[test]
 fn a_curve_that_strays_from_its_edge_is_found() {
     let files = Files::new("stray");
@@ -414,16 +417,10 @@ fn a_curve_that_strays_from_its_edge_is_found() {
     for ((topo, solid), repeats) in [
         (splined(bent(0.1)), false),
         (splined(spike), false),
-        // It is on the edge from its middle on, and just before that a hair
-        // more than the limit away.
-        (
-            splined(lines(&[0.0, 0.5, 0.5, 1.0], &[0.0, 0.708e-4, 0.0, 0.0])),
-            false,
-        ),
-        (
-            splined(lines(&[0.0, 0.5, 0.5, 1.0], &[0.0, 0.0, 0.708e-4, 0.0])),
-            false,
-        ),
+        // It jumps in its middle. On one side of that it is on the edge, and
+        // on the other a hair more than the limit of 1e-4 mm away.
+        (splined(lines(&HALVES, &[0.0, 0.7075e-4, 0.0, 0.0])), false),
+        (splined(lines(&HALVES, &[0.0, 0.0, 0.7075e-4, 0.0])), false),
         // A needle no wider than the rounding of a number.
         (
             splined(lines(
@@ -431,6 +428,20 @@ fn a_curve_that_strays_from_its_edge_is_found() {
                 &[0.0, 0.0, 1.0, 0.0, 0.0],
             )),
             false,
+        ),
+        // As many knots in one place, or almost, and it follows the edge.
+        (splined(lines(&HALVES, &[0.0; 4])), true),
+        (
+            splined(lines(&[0.0, 0.5, 0.5 + 1e-15, 1.0], &[0.0; 4])),
+            true,
+        ),
+        (
+            splined(lines(&[0.0, 0.5, 0.500_000_5, 1.0], &[0.0; 4])),
+            true,
+        ),
+        (
+            splined(lines(&[0.0, 1e-9, 0.5, 1.0 - 1e-9, 1.0], &[0.0; 5])),
+            true,
         ),
         // Below the limit of 1e-4 mm at each 64th of its length.
         (splined(cubic(1.0001e-4)), false),

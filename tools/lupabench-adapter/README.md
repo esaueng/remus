@@ -118,8 +118,8 @@ cannot prove one of them and all lie within 1e-4 mm of their edges. Between
 two knots a curve is a polynomial, so its distance at a few points per degree
 bounds that along the whole piece (`places` in `src/job.rs`). Remus works the
 curves out itself where there are none. When one strays further, or the
-adapter cannot tell, as on a spline surface or where a curve jumps, all stay,
-and the validators report the body.
+adapter cannot tell, as on a spline surface, all stay, and the validators
+report the body.
 
 ## Measuring
 
