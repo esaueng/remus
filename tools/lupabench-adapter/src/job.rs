@@ -11,6 +11,8 @@
 //! for browsers has no threads: it answers line by line and does not offer
 //! `cancel`.
 
+#[cfg(feature = "step")]
+use std::f64::consts::PI;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -22,7 +24,7 @@ use remus_math::curves2d::Curve2D;
 use remus_math::frame::Frame3;
 #[cfg(feature = "step")]
 use remus_math::vec::{Point2, Point3};
-use remus_operations::measure::solid_volume;
+use remus_operations::measure::{solid_surface_area, solid_volume};
 use remus_topology::Topology;
 #[cfg(feature = "step")]
 use remus_topology::TopologyError;
@@ -53,28 +55,20 @@ pub(crate) const REQUESTS: &[&str] = if cfg!(not(feature = "step")) {
     &["open", "edit", "measure", "export", "cancel"]
 };
 
-/// Samples along each piece of a curve on a face, to compare it with its
-/// edge. A piece is a polynomial, or a quotient of two. One of degree `n`
-/// that stays below a bound at `n²` even steps stays below a few times that
-/// bound between them, so a piece of a high degree gets more.
+/// The fewest steps along each piece of a curve on a face, to compare it with
+/// its edge.
 #[cfg(feature = "step")]
-const SAMPLES: usize = 64;
-/// How many times as heavy as the lightest point of a curve its heaviest may
-/// be. That is how much more a quotient can stray between samples.
+const STEPS: u32 = 32;
+/// The highest degree at which the comparison can tell anything.
 #[cfg(feature = "step")]
-const WEIGHTS: f64 = 10.0;
-/// The farthest that a curve may go around a face from one sample to the
-/// next, radians. One that goes around more often could look like its edge at
-/// every sample.
-#[cfg(feature = "step")]
-const TURN: f64 = 1.0;
+const HIGHEST: u32 = 1024;
 /// How far from its edge a curve on a face may be to repeat it, millimetres.
 /// The check crate's validator allows as much.
 #[cfg(feature = "step")]
 const STRAY: f64 = 1e-4;
-/// The share of their volume that the solids of a file may lose where they
-/// become one body.
-const OVERLAP: f64 = 1e-5;
+/// How deep the solids of a file may lie in each other and still touch,
+/// millimetres. Remus takes points this close for one.
+const TOUCH: f64 = 1e-7;
 /// How fine a mesh Remus takes for a volume that it has no formula for,
 /// millimetres.
 const FINE: f64 = 0.01;
@@ -164,20 +158,62 @@ fn drop_copies(topo: &mut Topology, solid: SolidId) -> Result<(), TopologyError>
     Ok(())
 }
 
-/// The ends of the pieces of a spline between `from` and `to`, as fractions
-/// of that way. Nothing when its weights differ too much.
+/// The knots of a spline between `from` and `to`, as fractions of that way.
 #[cfg(feature = "step")]
-fn pieces(knots: &[f64], weights: &[f64], from: f64, to: f64) -> Option<Vec<f64>> {
-    let heaviest = weights.iter().copied().fold(0.0, f64::max);
-    if weights.iter().any(|&weight| weight * WEIGHTS < heaviest) {
-        return None;
-    }
-    let fractions = knots.iter().map(|knot| (knot - from) / (to - from));
-    Some(fractions.filter(|f| *f > 0.0 && *f < 1.0).collect())
+fn inner(knots: &[f64], from: f64, to: f64) -> impl Iterator<Item = f64> + '_ {
+    let fractions = knots.iter().map(move |knot| (knot - from) / (to - from));
+    fractions.filter(|f| *f > 0.0 && *f < 1.0)
 }
 
-/// How far the curve stored for `edge` on `face` strays from the edge, both
-/// followed from one end to the other. `None` when that cannot be told.
+/// How many times as heavy as its lightest point the heaviest of a spline is.
+#[cfg(feature = "step")]
+fn unevenness(weights: &[f64]) -> f64 {
+    let heaviest = weights.iter().copied().fold(0.0, f64::max);
+    let lightest = weights.iter().copied().fold(f64::INFINITY, f64::min);
+    heaviest / lightest
+}
+
+/// The degree of a polynomial that follows a sine and a cosine through this
+/// angle, to a ten-billionth.
+#[cfg(feature = "step")]
+fn bend(angle: f64) -> u32 {
+    let mut error = 2.0;
+    for degree in 1..HIGHEST {
+        error *= angle / 4.0 / f64::from(degree);
+        if error < 1e-10 {
+            return degree;
+        }
+    }
+    HIGHEST
+}
+
+/// Where to measure a polynomial of this degree on a piece, and how much of
+/// its largest value the largest of these numbers is at least.
+///
+/// The places are those of `cos` at even steps, so on them the polynomial is
+/// a sum of waves, none faster than the `degree`. By a lemma of M. Riesz such
+/// a sum falls from its top no faster than a wave of that speed does, and
+/// from any top the next place is at most half a step away.
+#[cfg(feature = "step")]
+fn places(piece: &[f64], degree: u32) -> (impl Iterator<Item = f64>, f64) {
+    let steps = STEPS.max(3 * degree);
+    let step = PI / f64::from(steps);
+    let (middle, half) = (
+        f64::midpoint(piece[0], piece[1]),
+        (piece[1] - piece[0]) / 2.0,
+    );
+    (
+        (0..=steps).map(move |i| half.mul_add(-(f64::from(i) * step).cos(), middle)),
+        (f64::from(degree) * step / 2.0).cos(),
+    )
+}
+
+/// The most that the curve stored for `edge` on `face` strays from the edge,
+/// both followed from one end to the other. `None` when that cannot be told.
+///
+/// Between two knots both are polynomials, or quotients of two, and an arc is
+/// as good as one. So the most follows from what [`places`] finds. A quotient
+/// can be larger by as much as its weights differ.
 #[cfg(feature = "step")]
 fn deviation(
     topo: &Topology,
@@ -189,18 +225,13 @@ fn deviation(
         return Ok(Some(0.0));
     };
     let surface = topo.face(face)?.surface();
-    // The chart of a plane, as Remus's STEP reader sets it up, and which of
-    // the two parameters of another surface are angles.
-    let (chart, angles) = match surface {
+    // The chart of a plane, as Remus's STEP reader sets it up.
+    let chart = match surface {
         FaceSurface::Plane { normal, d } => {
             let foot = *normal * (d / normal.length_squared());
-            let chart = Frame3::from_normal(Point3::new(foot.x(), foot.y(), foot.z()), *normal);
-            (chart.ok(), [false, false])
+            Frame3::from_normal(Point3::new(foot.x(), foot.y(), foot.z()), *normal).ok()
         }
-        FaceSurface::Cylinder(_) | FaceSurface::Cone(_) => (None, [true, false]),
-        FaceSurface::Sphere(_) | FaceSurface::Torus(_) => (None, [true, true]),
-        // It has pieces of its own.
-        FaceSurface::Nurbs(_) => return Ok(None),
+        _ => None,
     };
     let edge = topo.edge(edge)?;
     let (start, end) = (
@@ -211,39 +242,85 @@ fn deviation(
     if !forward {
         std::mem::swap(&mut from, &mut to);
     }
+    let (first, last) = (curve.t_start(), curve.t_end());
+    let at = |f: f64| curve.evaluate((last - first).mul_add(f, first));
+
     let mut ends = vec![0.0, 1.0];
-    let mut degree = 1;
+    let mut uneven = 1.0;
     if let Curve2D::Nurbs(spline) = curve.curve() {
-        let (first, last) = (curve.t_start(), curve.t_end());
-        let Some(inner) = pieces(spline.knots(), spline.weights(), first, last) else {
-            return Ok(None);
-        };
-        ends.extend(inner);
-        degree = degree.max(spline.degree());
+        ends.extend(inner(spline.knots(), first, last));
+        uneven *= unevenness(spline.weights());
+    }
+    // Round a face, only what has one weight stays a polynomial.
+    if uneven > 1.0 && chart.is_none() {
+        return Ok(None);
     }
     if let EdgeCurve::NurbsCurve(spline) = edge.curve() {
-        let Some(inner) = pieces(spline.knots(), spline.weights(), from, to) else {
-            return Ok(None);
-        };
-        ends.extend(inner);
-        degree += spline.degree();
+        ends.extend(inner(spline.knots(), from, to));
+        uneven *= unevenness(spline.weights());
     }
     ends.sort_by(f64::total_cmp);
     ends.dedup();
-    let samples = SAMPLES.max(degree * degree);
-    let mut farthest = 0.0_f64;
-    let mut before: Option<Point2> = None;
+
+    let mut most = 0.0_f64;
     for piece in ends.windows(2) {
-        for i in 0..=samples {
-            #[allow(clippy::cast_precision_loss)]
-            let f = (piece[1] - piece[0]).mul_add(i as f64 / samples as f64, piece[0]);
-            let uv = curve.evaluate((curve.t_end() - curve.t_start()).mul_add(f, curve.t_start()));
-            if let Some(last) = before.replace(uv)
-                && ((angles[0] && (uv.x() - last.x()).abs() > TURN)
-                    || (angles[1] && (uv.y() - last.y()).abs() > TURN))
-            {
-                return Ok(None);
+        let share = piece[1] - piece[0];
+        let on_chart = match curve.curve() {
+            Curve2D::Line(_) => 1,
+            Curve2D::Nurbs(spline) => u32::try_from(spline.degree()).unwrap_or(HIGHEST),
+            Curve2D::Circle(_) | Curve2D::Ellipse(_) if chart.is_some() => {
+                bend((last - first) * share)
             }
+            Curve2D::Circle(_) | Curve2D::Ellipse(_) => return Ok(None),
+        };
+        if on_chart >= HIGHEST {
+            return Ok(None);
+        }
+        // How far the curve goes round the face, by the same rule.
+        let round = |angle: fn(Point2) -> f64| {
+            let (places, seen) = places(piece, on_chart);
+            let (low, high) = places
+                .map(|f| angle(at(f)))
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), u| {
+                    (low.min(u), high.max(u))
+                });
+            on_chart.saturating_mul(bend((high - low) / seen))
+        };
+        let on_face = match surface {
+            FaceSurface::Plane { .. } => on_chart,
+            FaceSurface::Cylinder(_) | FaceSurface::Cone(_) => {
+                round(Point2::x).saturating_add(on_chart)
+            }
+            FaceSurface::Sphere(_) | FaceSurface::Torus(_) => {
+                round(Point2::x).saturating_add(round(Point2::y))
+            }
+            // It has pieces of its own.
+            FaceSurface::Nurbs(_) => return Ok(None),
+        };
+        let on_edge = match edge.curve() {
+            EdgeCurve::Line => 1,
+            EdgeCurve::NurbsCurve(spline) => u32::try_from(spline.degree()).unwrap_or(HIGHEST),
+            EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_) => bend((to - from).abs() * share),
+            EdgeCurve::Parabola(_) => 2,
+            // Its sine and cosine are hyperbolic. A short way is no harder to
+            // follow than an arc.
+            EdgeCurve::Hyperbola(_) if (to - from).abs() * share <= 4.0 => {
+                bend((to - from).abs() * share)
+            }
+            EdgeCurve::Hyperbola(_) => return Ok(None),
+        };
+        let degree = if uneven > 1.0 {
+            on_face.saturating_add(on_edge)
+        } else {
+            on_face.max(on_edge)
+        };
+        if degree >= HIGHEST {
+            return Ok(None);
+        }
+        let (places, seen) = places(piece, degree);
+        let mut farthest = 0.0_f64;
+        for f in places {
+            let uv = at(f);
             let on_face = match &chart {
                 Some(chart) => Some(chart.origin + chart.x * uv.x() + chart.y * uv.y()),
                 None => surface.evaluate(uv.x(), uv.y()),
@@ -256,8 +333,10 @@ fn deviation(
                 _ => return Ok(None),
             }
         }
+        most = most.max(uneven * farthest / seen);
     }
-    Ok(Some(farthest))
+    // Uneven weights may be no numbers.
+    Ok(most.is_finite().then_some(most))
 }
 
 /// Whether Remus can tell if the curve stored for `edge` on `face` follows
@@ -311,15 +390,14 @@ fn whole(
     if let &[solid] = solids {
         return Ok(solid);
     }
-    let volume = |topo: &Topology, solid: SolidId| {
-        solid_volume(topo, solid, FINE).map_err(|e| Refusal::kernel("import", e))
-    };
-    let mut apart = 0.0;
+    let lost = |e| Refusal::kernel("import", e);
+    let (mut volume, mut area) = (0.0, 0.0);
     for &solid in solids {
-        apart += volume(topo, solid)?;
+        volume += solid_volume(topo, solid, FINE).map_err(lost)?;
+        area += solid_surface_area(topo, solid, FINE).map_err(lost)?;
     }
     let body = unite(topo, solids, cancel)?;
-    if apart - volume(topo, body)? > OVERLAP * apart {
+    if volume - solid_volume(topo, body, FINE).map_err(lost)? > TOUCH * area {
         return Err(Refusal::adapter(
             "import",
             "the solids of the file overlap, so they are not one body",
@@ -429,8 +507,10 @@ struct Asked {
 
 /// Whether a line asks to give up the request that is worked on.
 fn is_cancel(line: &str) -> bool {
-    serde_json::from_str::<Asked>(line)
-        .is_ok_and(|asked| asked.protocol == PROTOCOL && asked.op == "cancel")
+    // An array of the two words would pass for one otherwise.
+    line.trim_start().starts_with('{')
+        && serde_json::from_str::<Asked>(line)
+            .is_ok_and(|asked| asked.protocol == PROTOCOL && asked.op == "cancel")
 }
 
 /// Answer the requests of `input` on `output`, a line for each, until the
@@ -494,8 +574,58 @@ mod tests {
 
     use super::*;
 
+    /// The value at `x` of the Chebyshev polynomial of this degree, which
+    /// swings between -1 and 1 as often as a polynomial can.
+    fn swing(degree: u32, x: f64) -> f64 {
+        let (mut before, mut now) = (1.0, x);
+        for _ in 1..degree {
+            (before, now) = (now, (2.0 * x).mul_add(now, -before));
+        }
+        now
+    }
+
+    #[test]
+    fn no_polynomial_is_larger_between_the_places_than_they_say() {
+        for degree in [1, 2, 3, 5, 8, 13, 21, 34, 55, 79] {
+            for squeeze in [0.9, 0.99, 0.999] {
+                let (places, seen) = places(&[2.0, 5.0], degree);
+                let value = |f: f64| swing(degree, squeeze * (f - 3.5) / 1.5).abs();
+                let found = places.map(value).fold(0.0, f64::max);
+                let most = (0..=20_000)
+                    .map(|i| value(f64::from(i).mul_add(3.0 / 20_000.0, 2.0)))
+                    .fold(0.0, f64::max);
+                assert!(
+                    seen > 0.8 && most <= found / seen,
+                    "{degree}: {found} {most}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_polynomial_of_that_degree_follows_an_arc() {
+        for angle in [0.01, 0.5, 2.0, TAU, 20.0] {
+            // The one through the sine at the zeros of the next polynomial.
+            let count = bend(angle) + 1;
+            let node = |i: u32| ((f64::from(i) + 0.5) * PI / f64::from(count)).cos();
+            let sine = |x: f64| (x * angle / 2.0 + 1.0).sin();
+            for x in (0..200).map(|i| f64::from(i).mul_add(0.01, -0.995)) {
+                let through: f64 = (0..count)
+                    .map(|i| {
+                        let others = (0..count).filter(|&j| j != i);
+                        sine(node(i))
+                            * others
+                                .map(|j| (x - node(j)) / (node(i) - node(j)))
+                                .product::<f64>()
+                    })
+                    .sum();
+                assert!((through - sine(x)).abs() < 1e-9, "{angle} at {x}");
+            }
+        }
+    }
+
     /// A curve that goes round 65 times is at the same places as its edge at
-    /// all of the 65 samples.
+    /// each 64th of its length.
     #[test]
     fn a_curve_that_goes_round_too_often_does_not_repeat_its_edge() {
         let mut topo = Topology::new();

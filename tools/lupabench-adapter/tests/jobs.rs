@@ -269,6 +269,8 @@ fn a_cancel_ends_the_request_before_it_and_no_other() {
         // However long it is.
         line("cancel", &json!({"note": "x".repeat(5000)})),
         line("edit", &history(&json!([raise(2.0)]))),
+        // The words alone are none.
+        json!(["lupabench/1", "cancel"]).to_string(),
         line(
             "measure",
             &json!({"options": {"deflection": 0.01, "mesh": false}}),
@@ -293,8 +295,8 @@ fn a_cancel_ends_the_request_before_it_and_no_other() {
         .iter()
         .map(|answer| answer["status"].as_str().unwrap())
         .collect();
-    assert_eq!(said, ["done", "cancelled", "done", "ok"]);
-    let volume = answers[3]["body"]["volume"].as_f64().unwrap();
+    assert_eq!(said, ["done", "cancelled", "done", "error", "ok"]);
+    let volume = answers[4]["body"]["volume"].as_f64().unwrap();
     assert!((volume - 40.0 * 30.0 * 12.0).abs() < 1e-6, "{volume}");
 }
 
@@ -382,17 +384,36 @@ fn a_curve_that_strays_from_its_edge_is_found() {
         let knots = vec![0.0, 0.0, out, top, back, 1.0, 1.0];
         NurbsCurve2D::new(1, knots, points, vec![1.0; 5]).unwrap()
     };
-    for (topo, solid) in [splined(bent(0.1)), splined(spike)] {
+    // A cubic that is farthest away, by this much, a third of the way along.
+    let cubic = |by: f64| {
+        move |from: Point2, to: Point2| {
+            let points = vec![
+                from,
+                on_the_way(from, to, 1.0 / 3.0, by * 9.0 / 4.0 / 2.0f64.sqrt()),
+                on_the_way(from, to, 2.0 / 3.0, 0.0),
+                to,
+            ];
+            let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+            NurbsCurve2D::new(3, knots, points, vec![1.0; 4]).unwrap()
+        }
+    };
+    for ((topo, solid), repeats) in [
+        (splined(bent(0.1)), false),
+        (splined(spike), false),
+        // Below the limit of 1e-4 mm at each 64th of its length.
+        (splined(cubic(1.0001e-4)), false),
+        (splined(cubic(0.8e-4)), true),
+    ] {
         let mut session = Session::default();
         done(ask(&mut session, "open", &files.step(&topo, &[solid])));
-        assert!(!measured(&mut session).valid);
+        assert_eq!(measured(&mut session).valid, repeats);
     }
 }
 
 #[test]
 fn solids_that_overlap_are_not_one_body() {
     let files = Files::new("solids");
-    for (by, apart) in [(5.0, false), (10.0, true), (20.0, true)] {
+    for (by, apart) in [(5.0, false), (9.9999, false), (10.0, true), (20.0, true)] {
         let mut topo = Topology::new();
         let cubes = [0.0, by].map(|at| {
             let cube = make_box(&mut topo, 10.0, 10.0, 10.0).unwrap();
@@ -425,4 +446,9 @@ fn a_request_to_open_a_part_names_its_case() {
     request.as_object_mut().unwrap().remove("id");
     let response = ask(&mut session, "open", &request);
     assert!(matches!(response, Response::Error { .. }), "{response:?}");
+    // An edit has none, so whatever it says there is passed over.
+    done(ask(&mut session, "open", &history(&json!([block()]))));
+    let mut request = history(&json!([raise(2.0)]));
+    request["id"] = json!(123);
+    done(ask(&mut session, "edit", &request));
 }

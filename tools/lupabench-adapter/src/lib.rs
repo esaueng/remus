@@ -80,8 +80,6 @@ struct ReplayFields {
 #[derive(Deserialize)]
 struct JobFields {
     protocol: String,
-    /// Only `open` has to name the case.
-    id: Option<String>,
     /// Only a part that is opened may come from files instead.
     history: Option<HistoryFields>,
 }
@@ -106,8 +104,9 @@ fn history_of(value: &Value) -> Result<Option<HistoryFields>, String> {
         }
         Some(op @ ("open" | "edit")) => {
             let fields = JobFields::deserialize(value).map_err(bad)?;
-            if op == "open" && fields.id.is_none() {
-                return Err("bad request: missing field `id`".to_owned());
+            // Only `open` has to name the case.
+            if op == "open" && !value.get("id").is_some_and(Value::is_string) {
+                return Err("bad request: `id` is missing or no string".to_owned());
             }
             (fields.protocol, fields.history)
         }
