@@ -528,7 +528,7 @@ fn chamfer(
 
 /// What every operation runs under: exact results only, and `cancel`, by
 /// which another thread can stop it.
-fn exactly(cancel: Option<&CancellationToken>) -> OperationContext {
+pub(crate) fn exactly(cancel: Option<&CancellationToken>) -> OperationContext {
     let context = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
     match cancel {
         Some(token) => context.with_cancellation(token.clone()),
@@ -808,30 +808,6 @@ pub(crate) fn carry_on(
         State::Empty(stage) => Err(Refusal::kernel(stage, EMPTY_RESULT)),
         State::Nothing => Err(Refusal::Unsupported("history with no features".to_owned())),
     }
-}
-
-/// The `solids` of a part as one body.
-pub(crate) fn unite(
-    topo: &mut Topology,
-    solids: &[SolidId],
-    cancel: &CancellationToken,
-) -> Result<SolidId, Refusal> {
-    let context = exactly(Some(cancel));
-    let mut whole: Option<SolidId> = None;
-    for &solid in solids {
-        whole = Some(match whole {
-            None => solid,
-            Some(so_far) => combine(
-                topo,
-                &context,
-                BooleanOp::Fuse,
-                so_far,
-                solid,
-                "boolean:fuse-pieces",
-            )?,
-        });
-    }
-    whole.ok_or_else(|| Refusal::adapter("select", "the part has no solids"))
 }
 
 /// Replay `history` into `topo`, returning the final body.

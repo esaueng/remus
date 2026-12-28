@@ -397,9 +397,41 @@ fn a_curve_that_strays_from_its_edge_is_found() {
             NurbsCurve2D::new(3, knots, points, vec![1.0; 4]).unwrap()
         }
     };
+    // Straight lines through these points at these knots, away from the edge
+    // by so much in each direction.
+    let lines = |parts: &'static [f64], offs: &'static [f64]| {
+        move |from: Point2, to: Point2| {
+            let points: Vec<Point2> = std::iter::zip(parts, offs)
+                .map(|(part, off)| on_the_way(from, to, *part, *off))
+                .collect();
+            let mut knots = vec![0.0];
+            knots.extend(parts);
+            knots.push(1.0);
+            let weights = vec![1.0; points.len()];
+            NurbsCurve2D::new(1, knots, points, weights).unwrap()
+        }
+    };
     for ((topo, solid), repeats) in [
         (splined(bent(0.1)), false),
         (splined(spike), false),
+        // It is on the edge from its middle on, and just before that a hair
+        // more than the limit away.
+        (
+            splined(lines(&[0.0, 0.5, 0.5, 1.0], &[0.0, 0.708e-4, 0.0, 0.0])),
+            false,
+        ),
+        (
+            splined(lines(&[0.0, 0.5, 0.5, 1.0], &[0.0, 0.0, 0.708e-4, 0.0])),
+            false,
+        ),
+        // A needle no wider than the rounding of a number.
+        (
+            splined(lines(
+                &[0.0, 0.5, 0.5 + 1e-16, 0.5 + 2e-16, 1.0],
+                &[0.0, 0.0, 1.0, 0.0, 0.0],
+            )),
+            false,
+        ),
         // Below the limit of 1e-4 mm at each 64th of its length.
         (splined(cubic(1.0001e-4)), false),
         (splined(cubic(0.8e-4)), true),
@@ -413,24 +445,50 @@ fn a_curve_that_strays_from_its_edge_is_found() {
 #[test]
 fn solids_that_overlap_are_not_one_body() {
     let files = Files::new("solids");
-    for (by, apart) in [(5.0, false), (9.9999, false), (10.0, true), (20.0, true)] {
-        let mut topo = Topology::new();
-        let cubes = [0.0, by].map(|at| {
-            let cube = make_box(&mut topo, 10.0, 10.0, 10.0).unwrap();
-            transform_solid(&mut topo, cube, &Mat4::translation(at, 0.0, 0.0)).unwrap();
-            cube
-        });
-        let mut session = Session::default();
-        done(ask(&mut session, "open", &files.step(&topo, &cubes)));
-        assert_volume(&mut session, 2000.0);
-        let slide = json!({"type": "move_faces", "name": "slide", "by": [1, 0, 0],
-            "faces": [{"type": "through", "point": [2, 2, 10]}]});
-        match ask(&mut session, "edit", &history(&json!([slide]))) {
-            Response::Done { .. } => assert!(apart, "{by}"),
-            Response::Refused { by: who, .. } => assert!(!apart && who == By::Adapter, "{by}"),
-            other => panic!("{by}: {other:?}"),
+    // Where the second cube of 10 mm begins, how wide the cubes after it are,
+    // and whether the first two only touch or lie apart.
+    let far = 50.0;
+    for (at, more, apart) in [
+        ([5.0, 0.0, 0.0], None, false),
+        ([9.9999, 0.0, 0.0], None, false),
+        ([10.0, 0.0, 0.0], None, true),
+        ([20.0, 0.0, 0.0], None, true),
+        // What they have in common is small, or small beside the rest.
+        ([9.9999, 9.9, 9.9], None, false),
+        ([9.9999, 0.0, 0.0], Some(200.0), false),
+        ([10.0, 0.0, 0.0], Some(200.0), true),
+    ] {
+        for order in [[0, 1, 2], [2, 0, 1], [1, 2, 0]] {
+            let mut topo = Topology::new();
+            let cubes = [
+                Some((10.0, [0.0; 3])),
+                Some((10.0, at)),
+                more.map(|size| (size, [far, 0.0, 0.0])),
+            ];
+            let solids: Vec<SolidId> = order
+                .into_iter()
+                .filter_map(|index| cubes[index])
+                .map(|(size, [x, y, z])| {
+                    let cube = make_box(&mut topo, size, size, size).unwrap();
+                    transform_solid(&mut topo, cube, &Mat4::translation(x, y, z)).unwrap();
+                    cube
+                })
+                .collect();
+            let volume = 2000.0 + more.map_or(0.0, |size: f64| size.powi(3));
+            let mut session = Session::default();
+            done(ask(&mut session, "open", &files.step(&topo, &solids)));
+            assert_volume(&mut session, volume);
+            let slide = json!({"type": "move_faces", "name": "slide", "by": [1, 0, 0],
+                "faces": [{"type": "through", "point": [2, 2, 10]}]});
+            match ask(&mut session, "edit", &history(&json!([slide]))) {
+                Response::Done { .. } => assert!(apart, "{at:?} {more:?}"),
+                Response::Refused { by, .. } => {
+                    assert!(!apart && by == By::Adapter, "{at:?} {more:?}");
+                }
+                other => panic!("{at:?} {more:?}: {other:?}"),
+            }
+            assert_volume(&mut session, volume);
         }
-        assert_volume(&mut session, 2000.0);
     }
 }
 

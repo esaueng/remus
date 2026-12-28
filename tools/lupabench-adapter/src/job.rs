@@ -24,7 +24,7 @@ use remus_math::curves2d::Curve2D;
 use remus_math::frame::Frame3;
 #[cfg(feature = "step")]
 use remus_math::vec::{Point2, Point3};
-use remus_operations::measure::{solid_surface_area, solid_volume};
+use remus_operations::boolean::BooleanOp;
 use remus_topology::Topology;
 #[cfg(feature = "step")]
 use remus_topology::TopologyError;
@@ -44,7 +44,7 @@ use serde::Deserialize;
 use crate::lumps::{Lumps, lumps};
 use crate::measure;
 use crate::protocol::{History, Options, PROTOCOL, Response, Source};
-use crate::replay::{EMPTY_RESULT, Refusal, carry_on, unite};
+use crate::replay::{EMPTY_RESULT, Refusal, carry_on, combine, exactly};
 
 /// The requests of a job that this build answers.
 pub(crate) const REQUESTS: &[&str] = if cfg!(not(feature = "step")) {
@@ -66,12 +66,13 @@ const HIGHEST: u32 = 1024;
 /// The check crate's validator allows as much.
 #[cfg(feature = "step")]
 const STRAY: f64 = 1e-4;
-/// How deep the solids of a file may lie in each other and still touch,
-/// millimetres. Remus takes points this close for one.
-const TOUCH: f64 = 1e-7;
-/// How fine a mesh Remus takes for a volume that it has no formula for,
-/// millimetres.
-const FINE: f64 = 0.01;
+/// How close the polynomials that stand for a sine and a cosine come to them.
+#[cfg(feature = "step")]
+const CLOSE: f64 = 1e-12;
+/// The shortest way, as a part of the whole, on which a spline may use up the
+/// knots that let it jump.
+#[cfg(feature = "step")]
+const APART: f64 = 1e-6;
 
 /// The part of a job.
 struct Part {
@@ -165,6 +166,22 @@ fn inner(knots: &[f64], from: f64, to: f64) -> impl Iterator<Item = f64> + '_ {
     fractions.filter(|f| *f > 0.0 && *f < 1.0)
 }
 
+/// Whether a spline goes from `from` to `to` without a jump.
+///
+/// It has a jump where one knot more than its degree come together, and next
+/// to a jump its value on one side says nothing about the other. Where they
+/// come almost together it moves too fast to be followed.
+#[cfg(feature = "step")]
+fn runs_on(knots: &[f64], degree: usize, from: f64, to: f64) -> bool {
+    let (low, high) = (from.min(to), from.max(to));
+    // The first and the last knot are where it begins and ends.
+    let between = knots.get(1..knots.len().saturating_sub(1));
+    between.unwrap_or_default().windows(degree + 1).all(|near| {
+        let (first, last) = (near[0], near[degree]);
+        last < low || first > high || last - first > APART * (high - low)
+    })
+}
+
 /// How many times as heavy as its lightest point the heaviest of a spline is.
 #[cfg(feature = "step")]
 fn unevenness(weights: &[f64]) -> f64 {
@@ -174,13 +191,13 @@ fn unevenness(weights: &[f64]) -> f64 {
 }
 
 /// The degree of a polynomial that follows a sine and a cosine through this
-/// angle, to a ten-billionth.
+/// angle as closely as [`CLOSE`] says.
 #[cfg(feature = "step")]
 fn bend(angle: f64) -> u32 {
     let mut error = 2.0;
     for degree in 1..HIGHEST {
         error *= angle / 4.0 / f64::from(degree);
-        if error < 1e-10 {
+        if error < CLOSE {
             return degree;
         }
     }
@@ -212,8 +229,8 @@ fn places(piece: &[f64], degree: u32) -> (impl Iterator<Item = f64>, f64) {
 /// both followed from one end to the other. `None` when that cannot be told.
 ///
 /// Between two knots both are polynomials, or quotients of two, and an arc is
-/// as good as one. So the most follows from what [`places`] finds. A quotient
-/// can be larger by as much as its weights differ.
+/// as good as one but for a little. So the most follows from what [`places`]
+/// finds. A quotient can be larger by as much as its weights differ.
 #[cfg(feature = "step")]
 fn deviation(
     topo: &Topology,
@@ -248,6 +265,9 @@ fn deviation(
     let mut ends = vec![0.0, 1.0];
     let mut uneven = 1.0;
     if let Curve2D::Nurbs(spline) = curve.curve() {
+        if !runs_on(spline.knots(), spline.degree(), first, last) {
+            return Ok(None);
+        }
         ends.extend(inner(spline.knots(), first, last));
         uneven *= unevenness(spline.weights());
     }
@@ -256,6 +276,9 @@ fn deviation(
         return Ok(None);
     }
     if let EdgeCurve::NurbsCurve(spline) = edge.curve() {
+        if !runs_on(spline.knots(), spline.degree(), from, to) {
+            return Ok(None);
+        }
         ends.extend(inner(spline.knots(), from, to));
         uneven *= unevenness(spline.weights());
     }
@@ -265,50 +288,74 @@ fn deviation(
     let mut most = 0.0_f64;
     for piece in ends.windows(2) {
         let share = piece[1] - piece[0];
-        let on_chart = match curve.curve() {
-            Curve2D::Line(_) => 1,
-            Curve2D::Nurbs(spline) => u32::try_from(spline.degree()).unwrap_or(HIGHEST),
-            Curve2D::Circle(_) | Curve2D::Ellipse(_) if chart.is_some() => {
-                bend((last - first) * share)
+        // The degree of each part of the way, and how large the sines in it are.
+        let (on_chart, flat) = match curve.curve() {
+            Curve2D::Line(_) => (1, 0.0),
+            Curve2D::Nurbs(spline) => (u32::try_from(spline.degree()).unwrap_or(HIGHEST), 0.0),
+            Curve2D::Circle(arc) if chart.is_some() => (bend((last - first) * share), arc.radius()),
+            Curve2D::Ellipse(arc) if chart.is_some() => {
+                (bend((last - first) * share), arc.semi_major())
             }
             Curve2D::Circle(_) | Curve2D::Ellipse(_) => return Ok(None),
         };
         if on_chart >= HIGHEST {
             return Ok(None);
         }
-        // How far the curve goes round the face, by the same rule.
-        let round = |angle: fn(Point2) -> f64| {
+        // Between what values a coordinate on the face stays, by the same rule.
+        let range = |coordinate: fn(Point2) -> f64| {
             let (places, seen) = places(piece, on_chart);
             let (low, high) = places
-                .map(|f| angle(at(f)))
+                .map(|f| coordinate(at(f)))
                 .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), u| {
                     (low.min(u), high.max(u))
                 });
-            on_chart.saturating_mul(bend((high - low) / seen))
+            let (middle, half) = (f64::midpoint(low, high), (high - low) / 2.0 / seen);
+            (middle - half, middle + half)
         };
-        let on_face = match surface {
-            FaceSurface::Plane { .. } => on_chart,
-            FaceSurface::Cylinder(_) | FaceSurface::Cone(_) => {
-                round(Point2::x).saturating_add(on_chart)
+        let round = |(low, high): (f64, f64)| on_chart.saturating_mul(bend(high - low));
+        let (on_face, wide) = match surface {
+            FaceSurface::Plane { .. } => (on_chart, flat),
+            FaceSurface::Cylinder(wall) => (
+                round(range(Point2::x)).saturating_add(on_chart),
+                wall.radius(),
+            ),
+            FaceSurface::Cone(_) => {
+                let (low, high) = range(Point2::y);
+                (
+                    round(range(Point2::x)).saturating_add(on_chart),
+                    low.abs().max(high.abs()),
+                )
             }
-            FaceSurface::Sphere(_) | FaceSurface::Torus(_) => {
-                round(Point2::x).saturating_add(round(Point2::y))
-            }
+            FaceSurface::Sphere(ball) => (
+                round(range(Point2::x)).saturating_add(round(range(Point2::y))),
+                ball.radius(),
+            ),
+            FaceSurface::Torus(ring) => (
+                round(range(Point2::x)).saturating_add(round(range(Point2::y))),
+                ring.major_radius() + ring.minor_radius(),
+            ),
             // It has pieces of its own.
             FaceSurface::Nurbs(_) => return Ok(None),
         };
-        let on_edge = match edge.curve() {
-            EdgeCurve::Line => 1,
-            EdgeCurve::NurbsCurve(spline) => u32::try_from(spline.degree()).unwrap_or(HIGHEST),
-            EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_) => bend((to - from).abs() * share),
-            EdgeCurve::Parabola(_) => 2,
-            // Its sine and cosine are hyperbolic. A short way is no harder to
-            // follow than an arc.
-            EdgeCurve::Hyperbola(_) if (to - from).abs() * share <= 4.0 => {
-                bend((to - from).abs() * share)
+        let way = (to - from).abs() * share;
+        let (on_edge, long) = match edge.curve() {
+            EdgeCurve::Line => (1, 0.0),
+            EdgeCurve::NurbsCurve(spline) => {
+                (u32::try_from(spline.degree()).unwrap_or(HIGHEST), 0.0)
             }
+            EdgeCurve::Circle(arc) => (bend(way), arc.radius()),
+            EdgeCurve::Ellipse(arc) => (bend(way), arc.semi_major()),
+            EdgeCurve::Parabola(_) => (2, 0.0),
+            // Its sine and cosine are hyperbolic. A short way is no harder to
+            // follow than an arc of the size it has at its far end.
+            EdgeCurve::Hyperbola(arc) if way <= 4.0 => (
+                bend(way),
+                (arc.semi_major() + arc.semi_minor()) * from.abs().max(to.abs()).exp(),
+            ),
             EdgeCurve::Hyperbola(_) => return Ok(None),
         };
+        // Up to two of them are multiplied, in each of three directions.
+        let missed = 4.0 * CLOSE * (wide + long);
         let degree = if uneven > 1.0 {
             on_face.saturating_add(on_edge)
         } else {
@@ -333,10 +380,13 @@ fn deviation(
                 _ => return Ok(None),
             }
         }
-        most = most.max(uneven * farthest / seen);
+        let bound = uneven.mul_add((farthest + missed) / seen, missed);
+        if !bound.is_finite() {
+            return Ok(None);
+        }
+        most = most.max(bound);
     }
-    // Uneven weights may be no numbers.
-    Ok(most.is_finite().then_some(most))
+    Ok(Some(most))
 }
 
 /// Whether Remus can tell if the curve stored for `edge` on `face` follows
@@ -381,27 +431,41 @@ fn write(_: &Topology, _: &[SolidId], _: &Path) -> Result<(), Response> {
 }
 
 /// The `solids` of a part as one body. Those of a file may lie apart or
-/// touch, but where two overlap the file does not say what the part is.
+/// touch, but where two have material in common the file does not say what
+/// the part is.
 fn whole(
     topo: &mut Topology,
     solids: &[SolidId],
     cancel: &CancellationToken,
 ) -> Result<SolidId, Refusal> {
-    if let &[solid] = solids {
-        return Ok(solid);
-    }
-    let lost = |e| Refusal::kernel("import", e);
-    let (mut volume, mut area) = (0.0, 0.0);
+    let context = exactly(Some(cancel));
+    let mut solids = solids.iter();
+    let Some(&(mut body)) = solids.next() else {
+        return Err(Refusal::adapter("select", "the part has no solids"));
+    };
     for &solid in solids {
-        volume += solid_volume(topo, solid, FINE).map_err(lost)?;
-        area += solid_surface_area(topo, solid, FINE).map_err(lost)?;
-    }
-    let body = unite(topo, solids, cancel)?;
-    if volume - solid_volume(topo, body, FINE).map_err(lost)? > TOUCH * area {
-        return Err(Refusal::adapter(
-            "import",
-            "the solids of the file overlap, so they are not one body",
-        ));
+        let common = combine(
+            topo,
+            &context,
+            BooleanOp::Intersect,
+            body,
+            solid,
+            "boolean:intersect-pieces",
+        )?;
+        if !topo.is_empty_solid(common) {
+            return Err(Refusal::adapter(
+                "import",
+                "the solids of the file overlap, so they are not one body",
+            ));
+        }
+        body = combine(
+            topo,
+            &context,
+            BooleanOp::Fuse,
+            body,
+            solid,
+            "boolean:fuse-pieces",
+        )?;
     }
     Ok(body)
 }
@@ -619,7 +683,7 @@ mod tests {
                                 .product::<f64>()
                     })
                     .sum();
-                assert!((through - sine(x)).abs() < 1e-9, "{angle} at {x}");
+                assert!((through - sine(x)).abs() < 1e-11, "{angle} at {x}");
             }
         }
     }

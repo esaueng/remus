@@ -99,8 +99,9 @@ In a job (`src/job.rs`) the process keeps a part and changes it step by step.
 `write_step`, a solid for each piece. Every request works on a copy of the
 topology, which takes its place only when all went well, so a refused or
 cancelled request leaves the part as it was. An edit first makes one body of
-the solids of a file, and is refused where they overlap by more than the
-1e-7 mm within which Remus takes two points for one.
+the solids of a file. It is refused where Remus finds material that two of
+them share, so an overlap of less than the 1e-7 mm within which Remus takes
+two points for one counts as touching.
 
 `cancel` arrives while Remus works. A thread reads the requests, and sets the
 `CancellationToken` of the one before it. The adapter looks at the token
@@ -117,8 +118,8 @@ cannot prove one of them and all lie within 1e-4 mm of their edges. Between
 two knots a curve is a polynomial, so its distance at a few points per degree
 bounds that along the whole piece (`places` in `src/job.rs`). Remus works the
 curves out itself where there are none. When one strays further, or the
-adapter cannot tell, as on a spline surface, all stay, and the validators
-report the body.
+adapter cannot tell, as on a spline surface or where a curve jumps, all stay,
+and the validators report the body.
 
 ## Measuring
 
