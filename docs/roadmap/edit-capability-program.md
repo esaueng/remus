@@ -2727,10 +2727,12 @@ refusal stands.
     vertex counts, volume to 1e-9, strict validation, watertight meshes
     and ray-cast probes; seeds 0, 744 and 335 also against closed-form
     volumes;
-  - refusals that stand: seed 3's move uncovering a boss that rises out of
-    the block, and seed 58's move past a tangent boss whose caps lie on the
-    block's top and bottom. Each keeps the rebuild's refusal and leaves the
-    arena exactly as the rebuild's own refusal leaves it;
+  - a refusal that stands: seed 3's move uncovering a boss that rises out of
+    the block. It keeps the rebuild's refusal and leaves the arena exactly as
+    the rebuild's own refusal leaves it. Seed 58's move past a tangent boss
+    whose caps lie on the block's top and bottom was refused too until the
+    boolean's check for lost material asked the result as well (#3016); it
+    builds now, against its twin and a closed-form volume;
   - from the review: two coaxial bosses with a gap between their levels
     (built as the fresh part, closed-form volume), and a split on an
     untouched edge that survives the move.

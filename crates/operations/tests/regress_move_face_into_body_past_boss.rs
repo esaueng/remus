@@ -23,7 +23,8 @@
 //!   to the side's old plane (seed 231's history step), which the rung
 //!   builds with the prism grown past that plane;
 //! - a side moved in past a boss tangent to the next side (seed 405's
-//!   history step);
+//!   history step), and past one tangent to its old plane with its caps on
+//!   the block's top and bottom (seed 58's history step);
 //! - a side moved out past a boss tangent to it (seed 744, rung 4) and past a
 //!   boss tangent to two sides and taller than the block (seed 3, rung 4).
 //!
@@ -31,11 +32,9 @@
 //! with the boss and unified): the same faces, the same edges up to edges
 //! left split where the source had a vertex, the same volume (and the
 //! closed form where it is short), strict validation, a watertight mesh and
-//! ray-cast probes. Two moves are declined with the source byte-identical:
-//! a boss buried in the block below its top (seed 3, rung 0), whose hidden
-//! part the source does not bound, and a boss tangent to the moved plane
-//! with its caps on the block's top and bottom (seed 58's history step),
-//! which the exact pipeline does not cut.
+//! ray-cast probes. One move is declined with the source byte-identical: a
+//! boss buried in the block below its top (seed 3, rung 0), whose hidden part
+//! the source does not bound.
 //!
 //! From the review of #2157: two coaxial bosses with a gap between their
 //! levels build as a fresh part does (the gap emptied), and a split the
@@ -413,14 +412,34 @@ fn move_uncovering_a_buried_boss_is_declined() {
 /// Seed 58's history step: the block's `x_min` face at 25.5 moved in by 7
 /// past a boss (r7.5 at (33, 31.25)) tangent to its old plane, crossing the
 /// block's `y_min` side and as tall as the block, so its caps lie on the
-/// block's top and bottom. The exact pipeline cuts neither the prism nor
-/// the prism grown past the tangent plane, so the rung declines.
+/// block's top and bottom.
 #[test]
-fn move_past_a_tangent_boss_flush_with_the_block_is_declined() {
-    declined_case(
+fn side_moved_in_past_a_tangent_boss_flush_with_the_block() {
+    let volume = move_case(
         ([25.5, 29.5], [56.5, 41.0, 33.0], [33.0, 31.25], 7.5, 33.0),
         (0, 25.5, -7.0),
-        "swept face reaches nonadjacent face",
+        ([32.5, 29.5], [49.5, 41.0, 33.0]),
+        &[
+            ([26.0, 31.25, 16.0], Inside),
+            ([33.0, 24.0, 32.5], Inside),
+            ([33.0, 31.25, 16.0], Inside),
+            ([60.0, 50.0, 16.0], Inside),
+            ([26.0, 60.0, 16.0], Outside),
+            ([26.0, 24.5, 16.0], Outside),
+            ([33.0, 31.25, 33.5], Outside),
+        ],
+        "seed 58",
+    );
+    // The boss's disc inside the block's footprint: a quarter, and beside it
+    // what the disc has within 0.5 left of its centre and 1.75 below it.
+    let r = 7.5_f64;
+    let beside = |d: f64| 0.25 * (std::f64::consts::PI * r * r - 2.0 * segment(r, d));
+    let quarter = 0.25 * std::f64::consts::PI * r * r;
+    let inside = quarter + beside(0.5) + beside(1.75) + 0.5 * 1.75;
+    let exact = 33.0 * (49.5 * 41.0 + std::f64::consts::PI * r * r - inside);
+    assert!(
+        (volume - exact).abs() <= 1e-9 * exact,
+        "seed 58: volume {volume}, closed form {exact}"
     );
 }
 
