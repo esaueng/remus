@@ -31,6 +31,7 @@ use crate::builder_utils::{
 };
 use crate::closed_walk::cross_drill::EndPolicy;
 use crate::corner;
+use crate::end_walls::{self, EndLeg};
 use crate::g1_chain;
 use crate::radius_law::RadiusLaw;
 use crate::spine::Spine;
@@ -1093,6 +1094,14 @@ pub(crate) fn stitch_end(
         return Ok(None);
     };
 
+    // The patch stands in the arc's plane, so it ends the body only where the
+    // neighbours run on along the spine or a wall stands in that plane. A
+    // wall across the spine at any other angle cuts the blend itself; the
+    // patch would stop it square, short of that wall or past it.
+    if let Some(face) = wall_across_end(topo, edit, v_id, [sub1, sub2], cap_normal)? {
+        return Err(BlendError::TrimmingFailure { face });
+    }
+
     // Traverse the arc opposite to the blend face; then chain through v_id.
     let cap_from = if arc_blend_from == c1 { c2 } else { c1 };
     let cap_to = if cap_from == c1 { c2 } else { c1 };
@@ -1141,6 +1150,46 @@ pub(crate) fn stitch_end(
         },
     );
     Ok(Some(topo.add_face(face)))
+}
+
+/// A face of the body at vertex `v_id` that cuts the blend whose flat end
+/// patch has the legs `legs` there ([`end_walls`]). A flat wall square to
+/// `along` never does: a walk may stop a few tolerances short of it, which
+/// the patch closes.
+fn wall_across_end(
+    topo: &Topology,
+    edit: &BodyEdit<'_>,
+    v_id: VertexId,
+    legs: [EdgeId; 2],
+    along: Vec3,
+) -> Result<Option<FaceId>, BlendError> {
+    let along = along.normalize()?;
+    let legs = [
+        EndLeg::on_edge(topo, legs[0], v_id)?,
+        EndLeg::on_edge(topo, legs[1], v_id)?,
+    ];
+    for id in edit.body_faces(topo) {
+        let face = topo.face(id)?;
+        let mut at_corner = false;
+        for &wire in std::iter::once(&face.outer_wire()).chain(face.inner_wires()) {
+            for oe in topo.wire(wire)?.edges() {
+                let edge = topo.edge(oe.edge())?;
+                at_corner |= edge.start() == v_id || edge.end() == v_id;
+            }
+        }
+        if !at_corner {
+            continue;
+        }
+        if let FaceSurface::Plane { normal, .. } = face.surface()
+            && normal.normalize()?.cross(along).length() <= 1e-6
+        {
+            continue;
+        }
+        if end_walls::wall_cuts_flat_end(topo, id, v_id, along, &legs)? {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
 }
 
 /// The boundary wires of the body under construction: the input solid's face
