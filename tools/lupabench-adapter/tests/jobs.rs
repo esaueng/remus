@@ -13,8 +13,10 @@ use remus_lupabench_adapter::protocol::{Body, By, Response};
 use remus_math::context::CancellationToken;
 use remus_math::curves2d::{Curve2D, NurbsCurve2D};
 use remus_math::frame::Frame3;
+use remus_math::mat::Mat4;
 use remus_math::vec::{Point2, Point3};
 use remus_operations::primitives::make_box;
+use remus_operations::transform::transform_solid;
 use remus_topology::Topology;
 use remus_topology::explorer::solid_faces;
 use remus_topology::face::FaceSurface;
@@ -116,10 +118,10 @@ impl Files {
         self.0.join(name)
     }
 
-    /// The solid in a file of its own.
-    fn step(&self, topo: &Topology, solid: SolidId) -> Value {
+    /// These solids in a file of their own.
+    fn step(&self, topo: &Topology, solids: &[SolidId]) -> Value {
         let path = self.path("part.step");
-        std::fs::write(&path, write_step(topo, &[solid]).unwrap()).unwrap();
+        std::fs::write(&path, write_step(topo, solids).unwrap()).unwrap();
         json!({"id": "synthetic", "files": [path]})
     }
 }
@@ -264,7 +266,8 @@ fn a_cancel_ends_the_request_before_it_and_no_other() {
         line("open", &history(&json!([block()]))),
         String::new(),
         line("edit", &history(&json!([hole(10.0, 10.0)]))),
-        line("cancel", &json!({})),
+        // However long it is.
+        line("cancel", &json!({"note": "x".repeat(5000)})),
         line("edit", &history(&json!([raise(2.0)]))),
         line(
             "measure",
@@ -295,9 +298,25 @@ fn a_cancel_ends_the_request_before_it_and_no_other() {
     assert!((volume - 40.0 * 30.0 * 12.0).abs() < 1e-6, "{volume}");
 }
 
+/// A curve from one point to another whose middle is pulled `off` the line.
+fn bent(off: f64) -> impl Fn(Point2, Point2) -> NurbsCurve2D {
+    move |from, to| {
+        let middle = on_the_way(from, to, 0.5, off);
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        NurbsCurve2D::new(2, knots, vec![from, middle, to], vec![1.0; 3]).unwrap()
+    }
+}
+
+fn on_the_way(from: Point2, to: Point2, part: f64, off: f64) -> Point2 {
+    Point2::new(
+        (to.x() - from.x()).mul_add(part, from.x()) + off,
+        (to.y() - from.y()).mul_add(part, from.y()) + off,
+    )
+}
+
 /// A block whose faces hold the curves of their edges as splines, as other
-/// kernels write them, the last one `off` by this much.
-fn splined(off: f64) -> (Topology, SolidId) {
+/// kernels write them. `last` makes the last one, by where it starts and ends.
+fn splined(last: impl Fn(Point2, Point2) -> NurbsCurve2D) -> (Topology, SolidId) {
     let mut topo = Topology::new();
     let solid = make_box(&mut topo, 40.0, 30.0, 10.0).unwrap();
     let mut curves = Vec::new();
@@ -315,25 +334,17 @@ fn splined(off: f64) -> (Topology, SolidId) {
                 let from_origin = topo.vertex(vertex).unwrap().point() - chart.origin;
                 Point2::new(from_origin.dot(chart.x), from_origin.dot(chart.y))
             });
-            let (t0, t1) = edge.strict_domain().unwrap();
-            curves.push((used.edge(), id, used.is_forward(), from, to, t0, t1));
+            curves.push((used.edge(), id, used.is_forward(), from, to));
         }
     }
-    let last = curves.len() - 1;
-    for (index, (edge, face, forward, from, to, t0, t1)) in curves.into_iter().enumerate() {
-        let shift = if index == last { off } else { 0.0 };
-        let middle = Point2::new(
-            f64::midpoint(from.x(), to.x()) + shift,
-            f64::midpoint(from.y(), to.y()) + shift,
-        );
-        let spline = NurbsCurve2D::new(
-            2,
-            vec![t0, t0, t0, t1, t1, t1],
-            vec![from, middle, to],
-            vec![1.0; 3],
-        )
-        .unwrap();
-        let curve = PCurve::new(Curve2D::Nurbs(spline), t0, t1);
+    let count = curves.len();
+    for (index, (edge, face, forward, from, to)) in curves.into_iter().enumerate() {
+        let spline = if index + 1 == count {
+            last(from, to)
+        } else {
+            bent(0.0)(from, to)
+        };
+        let curve = PCurve::new(Curve2D::Nurbs(spline), 0.0, 1.0);
         topo.set_pcurve_oriented(edge, face, forward, curve)
             .unwrap();
     }
@@ -343,9 +354,9 @@ fn splined(off: f64) -> (Topology, SolidId) {
 #[test]
 fn curves_that_only_repeat_their_edges_do_not_stop_an_edit() {
     let files = Files::new("splines");
-    let (topo, solid) = splined(0.0);
+    let (topo, solid) = splined(bent(0.0));
     let mut session = Session::default();
-    done(ask(&mut session, "open", &files.step(&topo, solid)));
+    done(ask(&mut session, "open", &files.step(&topo, &[solid])));
     assert_volume(&mut session, BLOCK);
     done(ask(
         &mut session,
@@ -358,8 +369,60 @@ fn curves_that_only_repeat_their_edges_do_not_stop_an_edit() {
 #[test]
 fn a_curve_that_strays_from_its_edge_is_found() {
     let files = Files::new("stray");
-    let (topo, solid) = splined(0.1);
+    // It leaves the edge for less than a hundredth of its length.
+    let spike = |from: Point2, to: Point2| {
+        let [out, top, back] = [10.2, 10.5, 10.8].map(|part| part / 64.0);
+        let points = vec![
+            from,
+            on_the_way(from, to, out, 0.0),
+            on_the_way(from, to, top, 0.1),
+            on_the_way(from, to, back, 0.0),
+            to,
+        ];
+        let knots = vec![0.0, 0.0, out, top, back, 1.0, 1.0];
+        NurbsCurve2D::new(1, knots, points, vec![1.0; 5]).unwrap()
+    };
+    for (topo, solid) in [splined(bent(0.1)), splined(spike)] {
+        let mut session = Session::default();
+        done(ask(&mut session, "open", &files.step(&topo, &[solid])));
+        assert!(!measured(&mut session).valid);
+    }
+}
+
+#[test]
+fn solids_that_overlap_are_not_one_body() {
+    let files = Files::new("solids");
+    for (by, apart) in [(5.0, false), (10.0, true), (20.0, true)] {
+        let mut topo = Topology::new();
+        let cubes = [0.0, by].map(|at| {
+            let cube = make_box(&mut topo, 10.0, 10.0, 10.0).unwrap();
+            transform_solid(&mut topo, cube, &Mat4::translation(at, 0.0, 0.0)).unwrap();
+            cube
+        });
+        let mut session = Session::default();
+        done(ask(&mut session, "open", &files.step(&topo, &cubes)));
+        assert_volume(&mut session, 2000.0);
+        let slide = json!({"type": "move_faces", "name": "slide", "by": [1, 0, 0],
+            "faces": [{"type": "through", "point": [2, 2, 10]}]});
+        match ask(&mut session, "edit", &history(&json!([slide]))) {
+            Response::Done { .. } => assert!(apart, "{by}"),
+            Response::Refused { by: who, .. } => assert!(!apart && who == By::Adapter, "{by}"),
+            other => panic!("{by}: {other:?}"),
+        }
+        assert_volume(&mut session, 2000.0);
+    }
+}
+
+#[test]
+fn a_request_to_open_a_part_names_its_case() {
     let mut session = Session::default();
-    done(ask(&mut session, "open", &files.step(&topo, solid)));
-    assert!(!measured(&mut session).valid);
+    let mut request = history(&json!([{"type": "draft"}]));
+    let response = ask(&mut session, "open", &request);
+    assert!(
+        matches!(response, Response::Unsupported { .. }),
+        "{response:?}"
+    );
+    request.as_object_mut().unwrap().remove("id");
+    let response = ask(&mut session, "open", &request);
+    assert!(matches!(response, Response::Error { .. }), "{response:?}");
 }

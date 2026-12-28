@@ -385,6 +385,87 @@ fn blends_get_another_size() {
     }
 }
 
+/// The edges round the top of the block, and a point on what a blend of
+/// `size` leaves of each.
+fn rim(kind: &str, size: f64) -> ([Value; 4], [Value; 4]) {
+    let half = 0.5f64.sqrt();
+    let in_by = size * if kind == "fillet" { 1.0 - half } else { 0.5 };
+    (
+        [
+            through(20.0, 0.0, 10.0),
+            through(40.0, 15.0, 10.0),
+            through(20.0, 30.0, 10.0),
+            through(0.0, 15.0, 10.0),
+        ],
+        [
+            through(20.0, in_by, 10.0 - in_by),
+            through(40.0 - in_by, 15.0, 10.0 - in_by),
+            through(20.0, 30.0 - in_by, 10.0 - in_by),
+            through(in_by, 15.0, 10.0 - in_by),
+        ],
+    )
+}
+
+#[test]
+fn a_round_at_a_corner_ball_changes_alone() {
+    let (edges, faces) = rim("fillet", 1.0);
+    let all = json!({"type": "all"});
+    let part = json!([
+        block(10.0),
+        blend("fillet", 1.0, std::slice::from_ref(&all)),
+        resize("resize_fillet", 2.0, &faces[..1])
+    ]);
+    // The wide one first: then the others run round its ends.
+    let drawn = json!([
+        block(10.0),
+        blend("fillet", 2.0, &edges[..1]),
+        blend("fillet", 1.0, &[all])
+    ]);
+    assert_same(&part, &drawn);
+}
+
+#[test]
+fn a_round_that_runs_on_into_another_is_not_that_one() {
+    let (edges, faces) = rim("fillet", 1.0);
+    let four = [block(10.0), blend("fillet", 1.0, &edges)];
+    let gone = json!({"type": "delete_faces", "name": "gone", "faces": [faces[0]]});
+    let three = json!([block(10.0), blend("fillet", 1.0, &edges[1..])]);
+    assert_same(&json!([four[0], four[1], gone]), &three);
+    // Remus has no way to make such a corner of two radii, or to make it
+    // again with another one.
+    for named in [&faces[..1], &faces[..]] {
+        for size in [0.5, 2.0] {
+            let part = json!([four[0], four[1], resize("resize_fillet", size, named)]);
+            assert_eq!(refused(&part), ("resize_fillet".to_owned(), By::Adapter));
+        }
+        assert_same(
+            &json!([four[0], four[1], resize("resize_fillet", 1.0, named)]),
+            &json!(four),
+        );
+    }
+}
+
+#[test]
+fn a_chamfer_that_meets_another_is_not_that_one() {
+    let (edges, faces) = rim("chamfer", 1.0);
+    let part = |named: &[Value]| {
+        json!([
+            block(10.0),
+            blend("chamfer", 1.0, &edges[..2]),
+            resize("resize_chamfer", 2.0, named)
+        ])
+    };
+    // What each takes off along its edge, less what both do at the corner.
+    assert_volume(
+        &part(&faces[..1]),
+        BLOCK - 2.0 * 40.0 - 0.5 * 30.0 + 5.0 / 6.0,
+    );
+    assert_volume(
+        &part(&faces[..2]),
+        BLOCK - 2.0 * 40.0 - 2.0 * 30.0 + 8.0 / 3.0,
+    );
+}
+
 #[test]
 fn a_chamfer_with_a_hole_in_it_gets_another_size() {
     let part = |size: f64| {

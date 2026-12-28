@@ -22,7 +22,7 @@
 //!
 //! Patterns and mirrors carry the features they name out again (see
 //! [`crate::copies`]), and a shell or an edit changes the body so far by its
-//! faces (see [`crate::edit`]).
+//! faces (see `edit.rs`).
 
 use remus_blend::g1_chain::expand_g1_chain;
 use remus_math::context::{CancellationToken, FallbackPolicy, OperationContext};

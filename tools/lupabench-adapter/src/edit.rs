@@ -24,6 +24,7 @@ use remus_math::context::OperationContext;
 use remus_math::mat::Mat4;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::OperationsError;
+use remus_operations::blend_cluster::resize_band_through_group;
 use remus_operations::feature_model::{
     BlendFeature, Feature, FeatureEdit, FeatureEditSpec, FeatureExpectation, FeatureReading,
     Parameter, edit_feature, feature_at,
@@ -535,6 +536,55 @@ fn smooth(topo: &Topology, a: FaceId, b: FaceId, edge: EdgeId) -> Result<bool, R
 struct Whole {
     faces: BTreeSet<FaceId>,
     size: f64,
+    /// The others that it meets at its corners. Remus reads them all as one
+    /// feature.
+    others: BTreeSet<FaceId>,
+    /// Whether it meets one of these without a ball between them, as beside
+    /// an edge that stayed sharp.
+    mitred: bool,
+}
+
+impl Whole {
+    /// All faces of what Remus read at `face` into which it runs on smoothly,
+    /// up to the balls at its corners.
+    fn read(
+        topo: &Topology,
+        beside: &Beside,
+        face: FaceId,
+        reading: &FeatureReading,
+        size: f64,
+    ) -> Result<Self, Refusal> {
+        let ball = |face: FaceId| {
+            topo.face(face)
+                .is_ok_and(|face| matches!(face.surface(), FaceSurface::Sphere(_)))
+        };
+        let mut others: BTreeSet<FaceId> = reading
+            .faces
+            .iter()
+            .copied()
+            .filter(|&member| member != face && !ball(member))
+            .collect();
+        let mut faces = BTreeSet::from([face]);
+        let mut ahead = vec![face];
+        while let Some(at) = ahead.pop() {
+            for (next, edge) in beside.of(at) {
+                if others.contains(&next) && smooth(topo, at, next, edge)? {
+                    others.remove(&next);
+                    faces.insert(next);
+                    ahead.push(next);
+                }
+            }
+        }
+        let mitred = faces
+            .iter()
+            .any(|&at| beside.of(at).any(|(next, _)| others.contains(&next)));
+        Ok(Self {
+            faces,
+            size,
+            others,
+            mitred,
+        })
+    }
 }
 
 /// Whether the faces beside a round would meet in an edge without it. The
@@ -575,24 +625,7 @@ fn round(
     if blend.chamfer || !meet(topo, blend) {
         return Ok(None);
     }
-    let ball = |face: FaceId| {
-        topo.face(face)
-            .is_ok_and(|face| matches!(face.surface(), FaceSurface::Sphere(_)))
-    };
-    let members: BTreeSet<FaceId> = reading.faces.iter().copied().collect();
-    let mut faces = BTreeSet::from([face]);
-    let mut ahead = vec![face];
-    while let Some(at) = ahead.pop() {
-        for (next, _) in beside.of(at) {
-            if members.contains(&next) && !ball(next) && faces.insert(next) {
-                ahead.push(next);
-            }
-        }
-    }
-    Ok(Some(Whole {
-        faces,
-        size: blend.radius,
-    }))
+    Whole::read(topo, beside, face, &reading, blend.radius).map(Some)
 }
 
 /// Take the named faces away with the rounds beside them, and close the gap.
@@ -642,37 +675,50 @@ pub fn resize_blends(
     if matches!(blend, Blend::Chamfer(_))
         && named
             .iter()
-            .any(|group| bevel(topo, body, group[0], stage).is_err())
+            .any(|group| bevel(topo, body, &beside, group[0], stage).is_err())
         && let Some(result) = resize_flats(topo, body, &beside, named, wanted)?
     {
         return Ok(result);
     }
     let mut places: Vec<Vec<FaceId>> = Vec::new();
     let mut seen: BTreeSet<FaceId> = BTreeSet::new();
+    let mut others: BTreeSet<FaceId> = BTreeSet::new();
     for group in named {
         let whole = match blend {
             Blend::Fillet(_) => round(topo, body, &beside, group[0], stage)?
                 .ok_or_else(|| Refusal::adapter(stage, "a named face is no round"))?,
-            Blend::Chamfer(_) => bevel(topo, body, group[0], stage)?,
+            Blend::Chamfer(_) => bevel(topo, body, &beside, group[0], stage)?,
         };
+        others.extend(&whole.others);
         if !seen.contains(&group[0]) {
             places.push(group.clone());
         }
         seen.extend(whole.faces);
     }
+    // Remus's usual way gives all rounds that meet at a corner the new radius.
+    let some = !others.is_subset(&seen);
     in_turn(topo, context, body, &places, stage, |topo, body, face| {
-        let size = match blend {
-            Blend::Fillet(_) => {
-                let beside = Beside::read(topo, body, stage)?;
-                round(topo, body, &beside, face, stage)?.map(|whole| whole.size)
-            }
-            Blend::Chamfer(_) => Some(bevel(topo, body, face, stage)?.size),
+        let beside = Beside::read(topo, body, stage)?;
+        let whole = match blend {
+            Blend::Fillet(_) => round(topo, body, &beside, face, stage)?
+                .ok_or_else(|| Refusal::adapter(stage, "a named face is no round"))?,
+            Blend::Chamfer(_) => bevel(topo, body, &beside, face, stage)?,
         };
-        let size = size.ok_or_else(|| Refusal::adapter(stage, "a named face is no round"))?;
+        let size = whole.size;
         if (size - wanted).abs() <= STILL {
             return Ok(body);
         }
         match blend {
+            Blend::Fillet(_) if whole.mitred => Err(Refusal::adapter(
+                stage,
+                "Remus would put a ball where this round and the next one run on until they meet",
+            )),
+            Blend::Fillet(_) if some => resize_band_through_group(topo, body, face, size, wanted)
+                .map_err(|e| Refusal::kernel(stage, e))?
+                .map(|resized| resized.solid)
+                .ok_or_else(|| {
+                    Refusal::kernel(stage, "the rounds that meet here are no blend group")
+                }),
             Blend::Fillet(_) => resize_blend_with_quality(topo, body, face, size, wanted)
                 .map(|resized| resized.result.solid)
                 .map_err(|e: OperationsError| Refusal::kernel(stage, e)),
@@ -688,13 +734,18 @@ pub fn resize_blends(
 }
 
 /// The chamfer that `face` is part of.
-fn bevel(topo: &Topology, body: SolidId, face: FaceId, stage: &str) -> Result<Whole, Refusal> {
+fn bevel(
+    topo: &Topology,
+    body: SolidId,
+    beside: &Beside,
+    face: FaceId,
+    stage: &str,
+) -> Result<Whole, Refusal> {
     let reading = feature(topo, body, face, stage)?;
     match &reading.feature {
-        Feature::Blend(blend) if blend.chamfer => Ok(Whole {
-            faces: reading.faces.iter().copied().collect(),
-            size: blend.radius,
-        }),
+        Feature::Blend(blend) if blend.chamfer => {
+            Whole::read(topo, beside, face, &reading, blend.radius)
+        }
         _ => Err(Refusal::adapter(stage, "a named face is no chamfer")),
     }
 }

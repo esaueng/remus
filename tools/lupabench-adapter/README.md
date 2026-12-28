@@ -81,6 +81,12 @@ replayed yet, and are `unsupported`.
   `edit_feature`. Remus reads no chamfer with a hole in it, and neither of
   two that lie side by side. A flat one like that is resized by moving its
   plane.
+- **Rounds that meet at a corner** are one feature to Remus, and several to
+  the format. `resize_blend_with_quality` gives them all the new radius, so
+  when only some are named the adapter calls `resize_band_through_group`.
+  Neither keeps a corner where two rounds run on until they meet beside a
+  sharp edge: Remus puts a ball there. That is another part, so the adapter
+  refuses to resize a round with such a corner.
 
 Several features are edited one after another. A face still to come is found
 again in the new body by its surface and its place on it.
@@ -92,7 +98,8 @@ In a job (`src/job.rs`) the process keeps a part and changes it step by step.
 `measure` measures it as `replay` does, and `export` writes a STEP file with
 `write_step`, a solid for each piece. Every request works on a copy of the
 topology, which takes its place only when all went well, so a refused or
-cancelled request leaves the part as it was.
+cancelled request leaves the part as it was. An edit first makes one body of
+the solids of a file, and is refused where they overlap.
 
 `cancel` arrives while Remus works. A thread reads the requests, and sets the
 `CancellationToken` of the one before it. The adapter looks at the token
@@ -105,9 +112,12 @@ the surface of a face (a `PCURVE`). Other kernels write most of these as
 splines, also for a straight edge on a plane, and Remus has no proof that such
 a curve follows its edge: it then calls the body invalid and refuses to edit
 it. So after reading a file, the adapter drops the curves of a face when Remus
-cannot prove one of them and all lie within 1e-4 mm of their edges at 65
-points. Remus works them out itself where there are none. When one strays
-further, all stay, and the validators report the body.
+cannot prove one of them and all lie within 1e-4 mm of their edges. It
+measures that at 65 or more points on each piece of a curve, between two
+knots, where a polynomial cannot stray much further between the points. Remus
+works the curves out itself where there are none. When one strays further, or
+the adapter cannot tell, as on a spline surface, all stay, and the validators
+report the body.
 
 ## Measuring
 
