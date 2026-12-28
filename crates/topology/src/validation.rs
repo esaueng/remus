@@ -963,6 +963,17 @@ fn check_same_parameter_strict_with_tolerance(
         ));
     }
     let (oriented_start, oriented_end) = if forward { (start, end) } else { (end, start) };
+    // A line that stands exactly still in `u` has its own certificate on a
+    // cylinder, below.
+    let exact_generator = matches!(
+        (pcurve.curve(), &surface, edge.curve()),
+        (
+            remus_math::curves2d::Curve2D::Line(line),
+            crate::face::FaceSurface::Cylinder(_),
+            crate::edge::EdgeCurve::Line,
+        ) if matches!(line.direction().x().to_bits(), 0 | 0x8000_0000_0000_0000)
+            && uv0.x().to_bits() == uv1.x().to_bits()
+    );
     let proof = match edge.curve() {
         crate::edge::EdgeCurve::Line => match &surface {
             crate::face::FaceSurface::Plane { normal, d } => match pcurve.curve() {
@@ -1149,6 +1160,30 @@ fn check_same_parameter_strict_with_tolerance(
         | crate::edge::EdgeCurve::Hyperbola(_)
         | crate::edge::EdgeCurve::Parabola(_) => None,
     };
+    // Whatever has no closed form of its own, or is beyond it, is enclosed
+    // piece by piece.
+    let proof = match proof {
+        Some(
+            settled @ (same_parameter_proof::ProofResult::Certified(_)
+            | same_parameter_proof::ProofResult::NonFinite),
+        ) => Some(settled),
+        None if exact_generator => None,
+        Some(same_parameter_proof::ProofResult::Unavailable) | None => {
+            Some(same_parameter_proof::enclosure::enclosed(
+                &surface,
+                pcurve.curve(),
+                edge.curve(),
+                (oriented_start, oriented_end),
+                same_parameter_proof::CurveUse {
+                    p0,
+                    p1,
+                    edge_domain: domain,
+                    forward,
+                },
+                tolerance_hint,
+            ))
+        }
+    };
     if let Some(proof) = proof {
         match proof {
             same_parameter_proof::ProofResult::Certified(bound) => {
@@ -1183,8 +1218,7 @@ fn check_same_parameter_strict_with_tolerance(
         crate::face::FaceSurface::Cylinder(cylinder),
         crate::edge::EdgeCurve::Line,
     ) = (pcurve.curve(), &surface, edge.curve())
-        && matches!(line.direction().x().to_bits(), 0 | 0x8000_0000_0000_0000)
-        && uv0.x().to_bits() == uv1.x().to_bits()
+        && exact_generator
     {
         let on_surface_start = cylinder.evaluate(uv0.x(), uv0.y());
         let on_surface_end = cylinder.evaluate(uv1.x(), uv1.y());
@@ -1385,7 +1419,9 @@ pub fn check_same_range(
 ///
 /// The edge must carry authoritative domain data even though SameRange itself
 /// compares only the pcurve endpoints: otherwise endpoint agreement could
-/// certify a use whose interior 3D parameterization is unknown.
+/// certify a use whose interior 3D parameterization is unknown. On a plane a
+/// use whose interior is measured beyond the linear tolerance reports that
+/// gap, not the one at its ends.
 ///
 /// # Errors
 ///
@@ -1444,17 +1480,22 @@ pub fn check_same_range_strict(
         ));
     }
     if let crate::face::FaceSurface::Plane { normal, d } = &surface {
-        let supported = if matches!(
+        // The matching elementary pairs have an endpoint proof of their own.
+        // Every other pair, quartics included, first needs its whole-interval
+        // certificate in the native parameters, and ends that agree say
+        // nothing for a use whose interior is measured to be off.
+        if !matches!(
             (pcurve.curve(), edge.curve()),
             (
-                remus_math::curves2d::Curve2D::Nurbs(_),
-                crate::edge::EdgeCurve::NurbsCurve(_)
+                remus_math::curves2d::Curve2D::Line(_),
+                crate::edge::EdgeCurve::Line
+            ) | (
+                remus_math::curves2d::Curve2D::Circle(_),
+                crate::edge::EdgeCurve::Circle(_)
             )
         ) {
-            // Every newly admitted NURBS endpoint family first needs its
-            // whole-interval native-parameter certificate, including quartics.
-            check_same_parameter_strict(topo, edge_id, face_id, forward, 0).map_err(|error| {
-                match error {
+            let report = check_same_parameter_strict(topo, edge_id, face_id, forward, 0).map_err(
+                |error| match error {
                     CurveUseValidationError::SameParameterProofUnavailable { .. } => {
                         CurveUseValidationError::SameRangeProofUnavailable {
                             edge: edge_id,
@@ -1464,37 +1505,26 @@ pub fn check_same_range_strict(
                         }
                     }
                     other => other,
-                }
-            })?;
-            true
-        } else {
-            matches!(
-                (pcurve.curve(), edge.curve()),
-                (
-                    remus_math::curves2d::Curve2D::Line(_),
-                    crate::edge::EdgeCurve::Line
-                ) | (
-                    remus_math::curves2d::Curve2D::Circle(_),
-                    crate::edge::EdgeCurve::Circle(_)
-                )
-            )
-        };
-        let proof = if supported {
-            same_parameter_proof::plane_range(
-                *normal,
-                *d,
-                same_parameter_proof::PlaneEndpoints {
-                    uv0,
-                    uv1,
-                    oriented_start,
-                    oriented_end,
-                    p0: pcurve.t_start(),
-                    p1: pcurve.t_end(),
                 },
-            )
-        } else {
-            same_parameter_proof::ProofResult::Unavailable
-        };
+            )?;
+            if let Some(report) = report
+                && report.max_deviation > Tolerance::new().linear
+            {
+                return Ok(Some(report.max_deviation));
+            }
+        }
+        let proof = same_parameter_proof::plane_range(
+            *normal,
+            *d,
+            same_parameter_proof::PlaneEndpoints {
+                uv0,
+                uv1,
+                oriented_start,
+                oriented_end,
+                p0: pcurve.t_start(),
+                p1: pcurve.t_end(),
+            },
+        );
         return match proof {
             same_parameter_proof::ProofResult::Certified(bound) => Ok(Some(bound.max_deviation)),
             same_parameter_proof::ProofResult::NonFinite => Err(non_finite_pcurve_use(
@@ -2971,9 +3001,15 @@ mod same_parameter_tests {
         let (topo, edge, face) = affine_line_use(affine_surface(0.0, vec![vec![3.0; 2]; 2]));
         validate_same_parameter_strict(&topo, edge, face, true, 1e-7, 2).unwrap();
 
-        for unsupported in [
+        // Nearly affine is measured by enclosure instead.
+        for nearly in [
             affine_surface(1e-9, vec![vec![3.0; 2]; 2]),
             affine_surface(0.0, vec![vec![3.0, 3.0], vec![3.0, 3.000_000_000_001]]),
+        ] {
+            let (topo, edge, face) = affine_line_use(nearly);
+            validate_same_parameter_strict(&topo, edge, face, true, 1e-7, 2).unwrap();
+        }
+        for unsupported in [
             affine_surface(0.0, vec![vec![f64::from_bits(1); 2]; 2]),
             affine_surface(0.0, vec![vec![f64::MAX / 2.0; 2]; 2]),
         ] {
@@ -3059,7 +3095,7 @@ mod same_parameter_tests {
     }
 
     #[test]
-    fn sphere_circle_wrong_orientation_nonfinite_and_rational_nurbs_refuse() {
+    fn sphere_circle_wrong_orientation_and_nonfinite_nurbs_refuse() {
         let (mut topo, edge, face) = sphere_circle_use(false, exact_equator_uv(), vec![1.0; 4]);
         let wrong = topo.pcurve_oriented(edge, face, false).unwrap().clone();
         topo.set_pcurve_oriented(
@@ -3078,10 +3114,8 @@ mod same_parameter_tests {
 
         let (topo, edge, face) =
             sphere_circle_use(true, exact_equator_uv(), vec![1.0, 1.0, 1.0 + 1e-12, 1.0]);
-        assert!(matches!(
-            check_same_parameter_strict(&topo, edge, face, true, 2),
-            Err(CurveUseValidationError::SameParameterProofUnavailable { .. })
-        ));
+        // Unequal weights shift the trace along the equator by as little.
+        validate_same_parameter_strict(&topo, edge, face, true, 1e-7, 2).unwrap();
 
         let mut poisoned = exact_equator_uv();
         poisoned[1] = Point2::new(1.0 / 3.0, f64::NAN);
@@ -3093,7 +3127,7 @@ mod same_parameter_tests {
     }
 
     #[test]
-    fn localized_nurbs_bump_is_typed_unproven_instead_of_sampled_clean() {
+    fn localized_nurbs_bump_is_measured_instead_of_sampled_clean() {
         let (mut topo, seam, face) = cylinder_seam();
         let bowed = NurbsCurve2D::new(
             1,
@@ -3117,15 +3151,19 @@ mod same_parameter_tests {
         .unwrap();
 
         validate_same_range_strict(&topo, seam, face, true, 1e-7).unwrap();
-        let error = validate_same_parameter_strict(&topo, seam, face, true, 1e-7, 32).unwrap_err();
+        let report = check_same_parameter_strict(&topo, seam, face, true, 32)
+            .unwrap()
+            .unwrap();
+        // The bump's tip turns 0.3 round the unit cylinder.
+        let tip = 2.0 * 0.15_f64.sin();
+        assert!((report.max_deviation - tip).abs() < 2e-2 * tip);
+        assert!((report.at_parameter - 0.11).abs() < 2e-3);
         assert!(matches!(
-            error,
-            CurveUseValidationError::SameParameterProofUnavailable { .. }
+            validate_same_parameter_strict(&topo, seam, face, true, 1e-7, 32),
+            Err(CurveUseValidationError::Topology(
+                TopologyError::SameParameterExceeded { .. }
+            ))
         ));
-        assert_eq!(
-            error.diagnostic().code(),
-            "same_parameter_proof_unavailable"
-        );
     }
 
     #[test]
@@ -3318,23 +3356,22 @@ mod same_parameter_tests {
 
     #[test]
     fn proof_refusal_names_the_stored_pcurve_type() {
-        // A slanted line on the cylinder is not the certified vertical-line
-        // case, so each stored kind reaches the refusal and must name itself.
+        // Coordinates this far from zero are coarser than the tolerance, so
+        // each stored kind reaches the refusal and must name itself.
+        let far = Point2::new(1e12, 0.0);
         assert_eq!(
             proof_refusal_pcurve_type(Curve2D::Line(
-                Line2D::new(Point2::new(0.0, 0.0), Vec2::new(0.6, 0.8)).unwrap()
+                Line2D::new(far, Vec2::new(0.6, 0.8)).unwrap()
             )),
             "line"
         );
         assert_eq!(
-            proof_refusal_pcurve_type(Curve2D::Circle(
-                Circle2D::new(Point2::new(0.0, 0.0), 1.0).unwrap()
-            )),
+            proof_refusal_pcurve_type(Curve2D::Circle(Circle2D::new(far, 1.0).unwrap())),
             "circle"
         );
         assert_eq!(
             proof_refusal_pcurve_type(Curve2D::Ellipse(
-                Ellipse2D::new(Point2::new(0.0, 0.0), 1.0, 0.5, 0.0).unwrap()
+                Ellipse2D::new(far, 1.0, 0.5, 0.0).unwrap()
             )),
             "ellipse"
         );
@@ -3343,7 +3380,7 @@ mod same_parameter_tests {
                 NurbsCurve2D::new(
                     1,
                     vec![0.0, 0.0, 1.0, 1.0],
-                    vec![Point2::new(0.0, 0.0), Point2::new(0.5, 1.0)],
+                    vec![far, Point2::new(1e12, 1.0)],
                     vec![1.0; 2],
                 )
                 .unwrap()

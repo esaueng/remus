@@ -3107,59 +3107,74 @@ fn ordinary_validator_keeps_valid_unproved_native_pcurve_families() {
     use remus_math::nurbs::curve::NurbsCurve;
     use remus_math::vec::{Point2, Vec2};
     use remus_topology::pcurve::PCurve;
-    let mut topo = Topology::new();
-    let input = crate::primitives::make_box(&mut topo, 1.0, 1.0, 1.0).unwrap();
-    let specs = positional_cube_specs(&topo, input);
-    let (a, b) = (Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0));
-    let curve = NurbsCurve::new(1, vec![0.0, 0.0, 1.0, 1.0], vec![a, b], vec![1.0, 1.0]).unwrap();
-    let solid = assemble_solid_mixed_with_history_and_curves(
-        &mut topo,
-        &specs,
-        &[BoundaryCurveOverride {
-            start: a,
-            end: b,
-            curve: EdgeCurve::NurbsCurve(curve),
-            trim: (0.0, 1.0),
-        }],
-        Tolerance::new(),
-    )
-    .unwrap()
-    .solid;
-    let edge = solid_edges(&topo, solid)
+    // One straight edge, stated as a spline of either degree. No spline this
+    // high is proved, and an unproved use is no fault of the solid.
+    for (degree, proved) in [(1_u32, true), (26, false)] {
+        let mut topo = Topology::new();
+        let input = crate::primitives::make_box(&mut topo, 1.0, 1.0, 1.0).unwrap();
+        let specs = positional_cube_specs(&topo, input);
+        let (a, b) = (Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0));
+        let count = degree as usize + 1;
+        let knots = [vec![0.0; count], vec![1.0; count]].concat();
+        let poles = (0..=degree)
+            .map(|k| a + (b - a) * (f64::from(k) / f64::from(degree)))
+            .collect();
+        let curve = NurbsCurve::new(degree as usize, knots, poles, vec![1.0; count]).unwrap();
+        let solid = assemble_solid_mixed_with_history_and_curves(
+            &mut topo,
+            &specs,
+            &[BoundaryCurveOverride {
+                start: a,
+                end: b,
+                curve: EdgeCurve::NurbsCurve(curve),
+                trim: (0.0, 1.0),
+            }],
+            Tolerance::new(),
+        )
         .unwrap()
-        .into_iter()
-        .find(|&id| matches!(topo.edge(id).unwrap().curve(), EdgeCurve::NurbsCurve(_)))
-        .unwrap();
-    let faces = topo
-        .build_adjacency(solid)
-        .unwrap()
-        .faces_for_edge(edge)
-        .to_vec();
-    for face in faces {
-        let wire = topo.face(face).unwrap().outer_wire();
-        let forward = topo
-            .wire(wire)
+        .solid;
+        let edge = solid_edges(&topo, solid)
             .unwrap()
-            .edges()
-            .iter()
-            .find(|u| u.edge() == edge)
-            .unwrap()
-            .is_forward();
-        // Both incident planes use canonical chart v=-x. This exact linear
-        // use is geometrically valid, but Plane/Line-pcurve/NURBS-edge has
-        // no whole-interval proof family yet and must not be promoted.
-        let pc = Curve2D::Line(Line2D::new(Point2::new(0.0, 0.0), Vec2::new(0.0, -1.0)).unwrap());
-        let (p0, p1) = if forward { (0.0, 1.0) } else { (1.0, 0.0) };
-        topo.set_pcurve_oriented(edge, face, forward, PCurve::new(pc, p0, p1))
+            .into_iter()
+            .find(|&id| matches!(topo.edge(id).unwrap().curve(), EdgeCurve::NurbsCurve(_)))
             .unwrap();
-        assert!(matches!(remus_topology::validation::check_same_parameter_strict(&topo,edge,face,forward,0),Err(remus_topology::validation::CurveUseValidationError::SameParameterProofUnavailable {..})));
-    }
-    assert!(
-        crate::validate::validate_solid(&topo, solid)
+        let faces = topo
+            .build_adjacency(solid)
             .unwrap()
-            .is_valid()
-    );
-    assert!((crate::measure::solid_volume(&topo, solid, 0.001).unwrap() - 1.0).abs() < 1e-9);
+            .faces_for_edge(edge)
+            .to_vec();
+        for face in faces {
+            let wire = topo.face(face).unwrap().outer_wire();
+            let forward = topo
+                .wire(wire)
+                .unwrap()
+                .edges()
+                .iter()
+                .find(|u| u.edge() == edge)
+                .unwrap()
+                .is_forward();
+            // Both incident planes use canonical chart v=-x.
+            let pc =
+                Curve2D::Line(Line2D::new(Point2::new(0.0, 0.0), Vec2::new(0.0, -1.0)).unwrap());
+            let (p0, p1) = if forward { (0.0, 1.0) } else { (1.0, 0.0) };
+            topo.set_pcurve_oriented(edge, face, forward, PCurve::new(pc, p0, p1))
+                .unwrap();
+            let proof = remus_topology::validation::check_same_parameter_strict(
+                &topo, edge, face, forward, 0,
+            );
+            if proved {
+                proof.unwrap();
+            } else {
+                assert!(matches!(proof, Err(remus_topology::validation::CurveUseValidationError::SameParameterProofUnavailable { .. })));
+            }
+        }
+        assert!(
+            crate::validate::validate_solid(&topo, solid)
+                .unwrap()
+                .is_valid()
+        );
+        assert!((crate::measure::solid_volume(&topo, solid, 0.001).unwrap() - 1.0).abs() < 1e-9);
+    }
 }
 
 #[test]
