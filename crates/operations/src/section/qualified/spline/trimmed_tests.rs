@@ -6,7 +6,7 @@
 #![allow(clippy::unwrap_used)]
 
 use super::super::solid_section_area;
-use super::tests::{O, X, Z, check, lens};
+use super::tests::{O, X, Z, check, declined, lens};
 use super::*;
 use crate::{
     boolean::{BooleanOp, boolean, boolean_with_context},
@@ -261,7 +261,7 @@ fn a_whole_span_with_a_trim_a_rounding_off_its_end_is_refused() {
             } else {
                 (u.next_up(), v)
             }));
-            assert!(solid_section_area(&t, id, O + Z, Z).is_err());
+            declined(&t, id, O + Z, Z, (8. / 3., 1e-11));
         }
     }
 }
@@ -309,7 +309,8 @@ fn refuses_trims_off_their_vertices_and_rims_off_the_walls() {
                 split_rim(&mut t, id, rim, 0.05);
             }
         }
-        assert!(solid_section_area(&t, id, O + Z, Z).is_err(), "{mutation}");
+        // The cut is halfway up the walls, which are whole.
+        declined(&t, id, O + Z, Z, (8. / 3., 1e-8));
     }
 }
 
@@ -434,8 +435,9 @@ fn walls_whose_sweeps_disagree_are_refused_within_vertex_tolerances() {
                 lens(o, x, z, 1.)
             };
             shift_one_wall(&mut t, id, o, z, x * 5e-8);
-            assert!(solid_section_area(&t, id, o + z, z).is_err());
-            assert!(solid_section_area(&t, id, o + z, z - x * 0.5).is_err());
+            declined(&t, id, o + z, z, (8. / 3., 1e-7));
+            let tilted = 8. / 3. * 1.25_f64.sqrt();
+            declined(&t, id, o + z, z - x * 0.5, (tilted, 1e-7));
         }
     }
 }
@@ -444,7 +446,7 @@ fn walls_whose_sweeps_disagree_are_refused_within_vertex_tolerances() {
 /// the parameters at which the cap's use of each starts and ends, in
 /// the order the cap passes them. Consecutive edges meet at a new
 /// vertex on the curve where the earlier one ends.
-fn rechain(t: &mut Topology, id: SolidId, rim: EdgeId, pieces: &[(f64, f64)]) -> bool {
+fn rechain(t: &mut Topology, id: SolidId, rim: EdgeId, pieces: &[(f64, f64)]) {
     let faces = t
         .shell(t.solid(id).unwrap().outer_shell())
         .unwrap()
@@ -499,9 +501,6 @@ fn rechain(t: &mut Topology, id: SolidId, rim: EdgeId, pieces: &[(f64, f64)]) ->
                 .collect()
         }
     });
-    let (s, e) = edge.trim().unwrap();
-    // Whether the cap passes the rim towards increasing parameters.
-    forward == (e > s)
 }
 
 /// The parameters at which the cap's use of `rim` starts and ends.
@@ -573,14 +572,11 @@ fn an_edge_of_a_rim_must_end_past_the_one_before_it_in_either_direction() {
                     let m = s.midpoint(e);
                     let d = 1e-12 * (e - s);
                     let sliver = if progress { (m, m + d) } else { (m - d, m) };
-                    let ascending = rechain(&mut t, id, rim, &[(s, m), sliver, (m, e)]);
+                    rechain(&mut t, id, rim, &[(s, m), sliver, (m, e)]);
                     if progress {
                         lens_areas(&t, id, o, x, z);
                     } else {
-                        assert!(
-                            solid_section_area(&t, id, o + z, z).is_err(),
-                            "{fixture} {which} ascending {ascending}"
-                        );
+                        declined(&t, id, o + z, z, (8. / 3., 1e-11));
                     }
                 }
             }
@@ -620,7 +616,7 @@ fn gaps_between_the_edges_of_rims_are_charged_together() {
             if skip == 0. {
                 lens_areas(&t, id, o, x, z);
             } else {
-                assert!(solid_section_area(&t, id, o + z, z).is_err());
+                declined(&t, id, o + z, z, (8. / 3., 1e-8));
             }
         }
     }
@@ -699,8 +695,9 @@ fn caps_tilted_past_rounding_or_cut_along_a_tilted_cap_are_refused() {
     for toward in [Z, -Z] {
         let (mut t, id) = lens(O, X, Z, 1.);
         tilt_cap(&mut t, id, toward, X * 2e-14);
-        assert!(solid_section_area(&t, id, O + Z, Z).is_err());
-        assert!(solid_section_area(&t, id, O + Z, Z - X * 0.5).is_err());
+        declined(&t, id, O + Z, Z, (8. / 3., 1e-11));
+        let tilted = 8. / 3. * 1.25_f64.sqrt();
+        declined(&t, id, O + Z, Z - X * 0.5, (tilted, 1e-11));
     }
     for (o, x, z) in FRAMES {
         // Fitted to the same profile, the caps of a prism are opposite
@@ -708,8 +705,9 @@ fn caps_tilted_past_rounding_or_cut_along_a_tilted_cap_are_refused() {
         for toward in [z, -z] {
             let (mut t, id) = lens(o, x, z, 1.);
             tilt_cap(&mut t, id, toward, x * 1e-12);
-            assert!(solid_section_area(&t, id, o + z, z).is_err());
-            assert!(solid_section_area(&t, id, o + z, z - x * 0.5).is_err());
+            declined(&t, id, o + z, z, (8. / 3., 1e-11));
+            let tilted = 8. / 3. * 1.25_f64.sqrt();
+            declined(&t, id, o + z, z - x * 0.5, (tilted, 1e-11));
         }
         // A cut along the base cap, which leans off it by the tilt, may
         // keep any part of it: it is refused, where the exact cap gives
