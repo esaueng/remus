@@ -23,10 +23,11 @@
 //! therefore count as equally good. Of those the caller's own order is kept if
 //! it is one, else the first is taken, going round from the caller's start.
 //! Every other limit here is the rounding error of the coordinates themselves
-//! ([`ROUNDING`]), so that the size of a section never decides anything, and
-//! where it stands only once its last digits are in question. An outline that
-//! stands for a point has a turn of its own like any other: only the caller
-//! can say that it means none ([`match_rings`]).
+//! ([`ROUNDING`]), or tells a loft that is flat ([`FLAT`]), so that the size
+//! of a section never decides anything, and where it stands only once its last
+//! digits are in question. An outline that stands for a point has a turn of
+//! its own like any other: only the caller can say that it means none
+//! ([`match_rings`]).
 //!
 //! # Sections with different numbers of points
 //!
@@ -61,6 +62,14 @@ const SPREAD_TIE: f64 = 1e-10;
 /// coordinate, and each is right to half the last place of what it returns.
 const ROUNDING: f64 = 3.0 * 0.5 * f64::EPSILON;
 
+/// How far a section's centre has to stand out of the other's plane for that
+/// plane to face it, as a part of the extent of the two. It is for sections in
+/// one plane, whose loft is flat and has no right winding: the drawn order
+/// stays. [`ROUNDING`] cannot tell that alone, as points that were far out on
+/// their way here bring an error that their last coordinates do not show. The
+/// flattest lofts tested are at 1e-7.
+const FLAT: f64 = 1e-10;
+
 /// A section about its centre.
 struct Outline {
     corner: Point3,
@@ -70,6 +79,8 @@ struct Outline {
     spokes: Vec<Vec3>,
     /// The way the section winds about, twice its area long.
     normal: Vec3,
+    /// The farthest point's distance from the centre.
+    reach: f64,
     /// How far rounding may have moved each coordinate of a point.
     blur: f64,
     /// How far adding up the normal may have moved it.
@@ -110,6 +121,7 @@ impl Outline {
             centre,
             spokes,
             normal,
+            reach,
             blur,
             slack: count * f64::EPSILON * reach * around,
             doubt,
@@ -124,6 +136,7 @@ pub(super) fn opposed(a: &[Point3], b: &[Point3]) -> bool {
         return false;
     };
     let way = (b.corner - a.corner) + (b.centre - a.centre);
+    let extent = way.length() + a.reach + b.reach;
     let sizes = |v: Vec3| v.0.iter().map(|x| x.abs()).sum::<f64>();
     // A plane that holds the way across faces neither side of it, and only
     // rounding says that it does not. The rise is the way times the normal.
@@ -136,8 +149,9 @@ pub(super) fn opposed(a: &[Point3], b: &[Point3]) -> bool {
         let error = outline.blur * moved
             + (a.blur + b.blur) * sizes(outline.normal)
             + outline.slack * way.length();
+        let flat = FLAT * extent * outline.normal.length();
         let rise = outline.normal.dot(way);
-        if rise.abs() > error {
+        if rise.abs() > error.max(flat) {
             rise.signum()
         } else {
             0.0
@@ -470,6 +484,8 @@ mod tests {
 
     use std::f64::consts::{FRAC_PI_4, TAU};
 
+    use remus_math::mat::Mat4;
+
     use super::*;
     use crate::winding::newell_normal;
 
@@ -613,6 +629,29 @@ mod tests {
         let mut upper = square(2000.0, far, 1.0 / 65536.0);
         upper.reverse();
         assert!(!opposed(&square(0.0, far, 0.0), &upper));
+    }
+
+    /// Two sections in one plane, placed by way of a place far out, which their
+    /// coordinates do not show: the drawn order stays.
+    #[test]
+    fn sections_in_one_plane_keep_the_drawn_order() {
+        let place = Mat4::rotation_y(0.8) * Mat4::rotation_z(0.7);
+        let place = place * Mat4::translation(-128.0, 0.0, 0.0);
+        for height in [0.0, 8e-15, 1e-14, -8e-15] {
+            for scale in [1.0, f64::from(1 << 25)] {
+                let diamond = |y: f64, z: f64| -> Vec<_> {
+                    [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)]
+                        .map(|(dx, dy)| place.mul_point(Point3::new(128.0 + dx, y + dy, z)))
+                        .map(|p| Point3::new(scale * p.x(), scale * p.y(), scale * p.z()))
+                        .to_vec()
+                };
+                let drawn = [diamond(0.0, 0.0), diamond(3.0, height)];
+                assert!(!opposed(&drawn[0], &drawn[1]), "{height} {scale}");
+                let mut rings = drawn.clone();
+                match_rings(&mut rings, 4, true, [false; 2]);
+                assert_eq!(rings, drawn, "{height} {scale}");
+            }
+        }
     }
 
     #[test]
