@@ -697,7 +697,12 @@ fn cell_refinement_error(
     let diag = (p11 - p00).length().max((p10 - p01).length());
     let normal_sag = max_normal_dev * diag * 0.5;
 
-    sag.max(max_edge_sag).max(normal_sag)
+    // Two flat triangles stand off a cell that leaves the plane of its corners,
+    // even where every line of the surface is straight: at the middle, by a
+    // quarter of what the corners miss a parallelogram by.
+    let warp = ((p00 - p10) - (p01 - p11)).dot(n_mid).abs() / 4.0;
+
+    sag.max(max_edge_sag).max(normal_sag).max(warp)
 }
 
 /// Linear interpolation (midpoint) of two points.

@@ -4867,6 +4867,8 @@ fn tessellate_nonplanar_cdt_in(
     // A ruled wall's interior points, their samples and the merge cells
     // taken, for the points its triangles still ask for.
     let mut wall_interior: Option<(ConeInterior, MergeCells)> = None;
+    // The same of a twisted NURBS face (see `twist`).
+    let mut twisted_interior: Option<(ConeInterior, MergeCells)> = None;
 
     if du > 1e-15 && dv > 1e-15 {
         let sheared_grid = sheared.map(|(chart, surface)| {
@@ -4881,6 +4883,9 @@ fn tessellate_nonplanar_cdt_in(
                 ),
             )
         });
+        // The lines of a grid with more of them where the face twists.
+        let mut twisted: Option<twist::GridLines> = None;
+        let mut fill_twist = sheared_grid.is_some_and(|(_, grid)| grid.twisted);
         let (n_u, n_v) = if let Some((_, grid)) = sheared_grid {
             (grid.n_s, grid.n_v)
         } else if ruled_wall.is_some() {
@@ -4927,17 +4932,36 @@ fn tessellate_nonplanar_cdt_in(
                 n_u,
                 n_v,
             );
-            (n_u, n_v)
+            if let FaceSurface::Nurbs(surface) = chart_surface {
+                let bounds = (u_min, u_max, v_min, v_max);
+                match twist::grid_lines(surface, bounds, (n_u, n_v), deflection, angular_tol) {
+                    twist::Twist::Lines(lines) => (twisted, fill_twist) = (Some(lines), true),
+                    twist::Twist::Close => fill_twist = true,
+                    twist::Twist::Slight => {}
+                }
+            }
+            twisted
+                .as_ref()
+                .map_or((n_u, n_v), |lines| (lines.us.len() - 1, lines.vs.len() - 1))
         };
         validate_interior_grid_size(n_u, n_v)?;
         // Column `iu` of the row at `v`. A sheared chart spaces its columns
         // evenly in `s`, so each row has its own `u` values.
         let grid_u = |iu: usize, v: f64| {
+            if let Some(lines) = &twisted {
+                return lines.us[iu];
+            }
             sheared_grid.map_or_else(
                 || u_min + du * (iu as f64 / n_u as f64),
                 |(chart, grid)| {
                     chart.u_at(grid.s_span.mul_add(iu as f64 / n_u as f64, grid.s_min), v)
                 },
+            )
+        };
+        let grid_v = |iv: usize| {
+            twisted.as_ref().map_or_else(
+                || v_min + dv * (iv as f64 / n_v as f64),
+                |lines| lines.vs[iv],
             )
         };
 
@@ -4969,7 +4993,7 @@ fn tessellate_nonplanar_cdt_in(
         let mut grid_inside = vec![false; n_u.saturating_sub(1) * rows];
         let mut grid_us: Vec<f64> = Vec::with_capacity(n_u.saturating_sub(1));
         for iv in 1..n_v {
-            let v = v_min + dv * (iv as f64 / n_v as f64);
+            let v = grid_v(iv);
             grid_us.clear();
             grid_us.extend((1..n_u).map(|iu| grid_u(iu, v)));
             let mut inside = polygon_row_contains(boundary_uv_ref, &grid_us, v);
@@ -4987,9 +5011,9 @@ fn tessellate_nonplanar_cdt_in(
         }
         let mut interior_pts: Vec<Point2> = (1..n_u)
             .flat_map(|iu| {
-                let grid_inside = &grid_inside;
+                let (grid_inside, grid_u, grid_v) = (&grid_inside, &grid_u, &grid_v);
                 (1..n_v).filter_map(move |iv| {
-                    let v = v_min + dv * (iv as f64 / n_v as f64);
+                    let v = grid_v(iv);
                     let u = grid_u(iu, v);
                     let point = Point2::new(u, v);
                     (grid_inside[(iu - 1) * rows + (iv - 1)] && !on_boundary(point))
@@ -5279,6 +5303,8 @@ fn tessellate_nonplanar_cdt_in(
         }
         if watched_wall.is_some() {
             wall_interior = Some(((interior_pts, kept_samples), taken));
+        } else if fill_twist {
+            twisted_interior = Some(((interior_pts, kept_samples), taken));
         }
     }
 
@@ -5335,6 +5361,61 @@ fn tessellate_nonplanar_cdt_in(
                 let sample = interior_point_3d(point);
                 if taken.insert(point_merge_key(sample.0, MERGE_GRID)) {
                     points.push(point);
+                    samples.push(sample);
+                }
+            }
+            if points.len() == before {
+                break;
+            }
+            // A rebuild that fails leaves the face the mesh it has.
+            let Ok((mut next, mut next_ids, ..)) = build_constrained() else {
+                break;
+            };
+            let mut next_reuse = Vec::new();
+            if insert_interior_samples(&mut next, &points, &samples, &mut next_ids, &mut next_reuse)
+                .is_err()
+            {
+                break;
+            }
+            next.remove_exterior(&boundary_pairs);
+            triangles = next.triangles();
+            (cdt, cdt_to_global, interior_samples) = (next, next_ids, next_reuse);
+        }
+    }
+
+    if let (Some(frame), Some(((mut points, mut samples), mut taken))) =
+        (nurbs_frame.as_ref(), twisted_interior)
+    {
+        for _ in 0..twist::MAX_FILLS {
+            let vertices = cdt.vertices();
+            let corner = |id: usize| {
+                let shared = cdt_to_global.get(id).copied().flatten();
+                (
+                    id,
+                    from_cdt(vertices[id]),
+                    shared.map(|gid| merged.positions[gid as usize]),
+                )
+            };
+            let missing = twist::missing_points(
+                frame,
+                triangles
+                    .iter()
+                    .filter(|t| t.0 >= 3 && t.1 >= 3 && t.2 >= 3)
+                    .map(|t| [corner(t.0), corner(t.1), corner(t.2)]),
+                deflection,
+            );
+            let before = points.len();
+            for (u, v) in missing {
+                let place = Point2::new(u, v);
+                if points.len() >= MAX_INTERIOR_GRID_POINTS
+                    || !point_in_polygon_2d(&boundary_uv, place)
+                    || hole_uvs.iter().any(|hole| point_in_polygon_2d(hole, place))
+                {
+                    continue;
+                }
+                let sample = interior_point_3d(to_cdt(u, v));
+                if taken.insert(point_merge_key(sample.0, MERGE_GRID)) {
+                    points.push(to_cdt(u, v));
                     samples.push(sample);
                 }
             }
@@ -7721,10 +7802,12 @@ mod narrow_band;
 mod ruled_wall;
 mod sheared_chart;
 mod torus_folded_band;
+mod twist;
 
 pub(super) use narrow_band::tessellate_narrow_ruled_band_shared;
 #[cfg(test)]
 pub use narrow_band::{BENDS, LADDERS, REFINED_SPANS};
+pub(super) use twist::refine_twisted_edges;
 
 /// Prefer the carrier's own chart, then test great-circle frames against the
 /// entire sampled boundary. A meridian's normal alone does not identify the

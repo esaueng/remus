@@ -72,6 +72,8 @@ pub(super) struct ShearedGrid {
     pub(super) s_span: f64,
     pub(super) n_s: usize,
     pub(super) n_v: usize,
+    /// Whether the twist asked for more than the bending did.
+    pub(super) twisted: bool,
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -181,11 +183,18 @@ impl ShearedChart {
         let along_s = (1.0 / self.a, 0.0);
         let along_t = (-self.b / (self.a * self.c), 1.0 / self.c);
         let (mut k_s, mut k_t) = (0.0_f64, 0.0_f64);
+        // How fast the normal turns about each chart line, and the surface
+        // leaves the plane of a cell of both, by the mixed derivative.
+        let (mut turn_s, mut turn_t, mut warp) = (0.0_f64, 0.0_f64, 0.0_f64);
         for u in lattice(u_min, u_max, CURVATURE_SAMPLES) {
             for v in lattice(v_min, v_max, CURVATURE_SAMPLES) {
                 let d = surface.derivatives(u, v, 2);
                 k_s = k_s.max(curvature(&d, along_s));
                 k_t = k_t.max(curvature(&d, along_t));
+                let twist = twist(&d, along_s, along_t);
+                turn_s = turn_s.max(twist.0);
+                turn_t = turn_t.max(twist.1);
+                warp = warp.max(twist.2);
             }
         }
         let own =
@@ -193,11 +202,33 @@ impl ShearedChart {
         let (own_s, own_t) = (own(k_s, s_span), own(k_t, t_span));
         let n_s = own_s.unwrap_or_else(|| isotropic_rows(s_span, own_t, t_span));
         let n_v = own_t.unwrap_or_else(|| isotropic_rows(t_span, own_s, s_span));
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let at_least = |n: usize, wanted: f64| n.max(wanted.ceil() as usize);
+        let bent = (n_s, n_v);
+        let (mut n_s, mut n_v) = bent;
+        if angular_tol > 0.0 {
+            n_s = at_least(n_s, turn_s * s_span / angular_tol);
+            n_v = at_least(n_v, turn_t * t_span / angular_tol);
+        }
+        // Cells square on the surface share out what the warp asks for.
+        #[allow(clippy::cast_precision_loss)]
+        let over = warp * s_span * t_span / (4.0 * deflection * n_s as f64 * n_v as f64);
+        if over > 1.0 && over.is_finite() {
+            #[allow(clippy::cast_precision_loss)]
+            let (wide, high) = (s_span / n_s as f64, t_span / n_v as f64);
+            let more_s = (over * wide / high).sqrt().clamp(1.0, over);
+            #[allow(clippy::cast_precision_loss)]
+            {
+                n_s = at_least(n_s, n_s as f64 * more_s);
+                n_v = at_least(n_v, n_v as f64 * over / more_s);
+            }
+        }
         ShearedGrid {
             s_min,
             s_span,
             n_s,
             n_v,
+            twisted: (n_s, n_v) != bent,
         }
     }
 }
@@ -234,4 +265,33 @@ fn curvature(d: &[Vec<Vec3>], (du, dv): (f64, f64)) -> f64 {
     }
     let k = first.cross(second).length() / (speed * speed * speed);
     if k.is_finite() { k } else { 0.0 }
+}
+
+/// How far the normal turns about each of two parameter directions per unit of
+/// it, beyond the direction's own bending, and how fast the surface leaves the
+/// plane of a cell with those sides: its second form of both, `M`.
+fn twist(d: &[Vec<Vec3>], along_s: (f64, f64), along_t: (f64, f64)) -> (f64, f64, f64) {
+    let first = |(du, dv): (f64, f64)| d[1][0] * du + d[0][1] * dv;
+    let (s, t) = (first(along_s), first(along_t));
+    let area = s.cross(t);
+    let size = area.length();
+    if size.is_nan() || size <= 0.0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let normal = area * (1.0 / size);
+    let second = |a: (f64, f64), b: (f64, f64)| {
+        (d[2][0] * (a.0 * b.0) + d[1][1] * a.0.mul_add(b.1, a.1 * b.0) + d[0][2] * (a.1 * b.1))
+            .dot(normal)
+    };
+    let mixed = second(along_s, along_t);
+    let about = |along: (f64, f64), side: Vec3| {
+        let length = side.dot(side);
+        (mixed - second(along, along) * s.dot(t) / length).abs() * length.sqrt() / size
+    };
+    let finite = |x: f64| if x.is_finite() { x } else { 0.0 };
+    (
+        finite(about(along_s, s)),
+        finite(about(along_t, t)),
+        finite(mixed.abs()),
+    )
 }
