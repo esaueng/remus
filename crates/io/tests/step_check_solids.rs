@@ -1,0 +1,503 @@
+//! What [`check_step_solids`] says of whole, open, mixed and damaged files.
+#![cfg(not(target_arch = "wasm32"))]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod step_shape_support;
+
+use std::f64::consts::PI;
+
+use remus_io::step::{
+    StepCheckOptions, StepSolidCheck, StepSolidOutcome, StepUnreadable, check_step_solids,
+    read_step_bodies, read_step_with_report, write_step, write_step_bodies,
+};
+use remus_math::diagnostic::ToDiagnostic;
+use remus_math::mat::Mat4;
+use remus_math::vec::{Point3, Vec3};
+use remus_operations::boolean::{BooleanOp, boolean};
+use remus_operations::primitives::{make_box, make_cylinder, make_sphere};
+use remus_operations::transform::transform_solid;
+use remus_topology::Topology;
+use remus_topology::explorer::solid_faces;
+use remus_topology::face::{Face, FaceSurface};
+use remus_topology::shell::Shell;
+use remus_topology::solid::Solid;
+use step_shape_support::{
+    BOX, block, block_faces, edit, entities, facet_solid, faceted_ball, list, loose_faces,
+    loose_polygons, open_solid, poly_faces, wrapped,
+};
+
+fn check(text: &str) -> StepSolidCheck {
+    check_step_solids(text.as_bytes(), &StepCheckOptions::default())
+}
+
+/// `[solids, faces, loose faces, open edges]`.
+fn counts(check: &StepSolidCheck) -> [usize; 4] {
+    [
+        check.solids.len(),
+        check.faces,
+        check.loose_faces,
+        check.open_edges,
+    ]
+}
+
+fn close(value: f64, expected: f64) -> bool {
+    (value - expected).abs() <= expected.abs() * 1e-9
+}
+
+fn codes(check: &StepSolidCheck) -> Vec<String> {
+    let code = |found: &remus_io::step::StepImportDiagnostic| found.diagnostic().code().to_string();
+    check.diagnostics.iter().map(code).collect()
+}
+
+#[test]
+fn a_closed_block_is_one_solid_with_the_triangles_of_its_faces_in_file_order() {
+    let text = block();
+    let found = check(&text);
+    assert_eq!(found.outcome, StepSolidOutcome::ClosedSolids);
+    assert_eq!(counts(&found), [1, 6, 0, 0]);
+    assert!(close(found.volume_mm3, 960.0));
+    assert!(close(found.diagonal_mm, 308f64.sqrt()));
+    let faces: Vec<u64> = found
+        .triangles
+        .iter()
+        .map(|face| face.face_entity)
+        .collect();
+    assert_eq!(faces, entities(&text, "ADVANCED_FACE"));
+    let mut volume = 0.0;
+    for face in &found.triangles {
+        assert!(face.in_solid);
+        assert_eq!(face.body, 0);
+        assert_eq!(face.mesh.indices.len(), 6);
+        assert_eq!(face.mesh.positions.len(), 4);
+        for triangle in face.mesh.indices.chunks_exact(3) {
+            let [a, b, c] = std::array::from_fn(|k| {
+                face.mesh.positions[triangle[k] as usize] - Point3::new(0.0, 0.0, 0.0)
+            });
+            volume += a.dot(b.cross(c)) / 6.0;
+        }
+    }
+    assert!(close(volume, 960.0), "the triangles face outward: {volume}");
+    let bare = StepCheckOptions::default().with_triangles(false);
+    let bare = check_step_solids(text.as_bytes(), &bare);
+    assert!(bare.triangles.is_empty());
+    assert_eq!(counts(&bare), counts(&found));
+}
+
+/// Most systems list surface bodies in a representation of their own kind,
+/// which no reader here used to accept.
+#[test]
+fn surface_bodies_are_read_from_any_kind_of_shape_representation() {
+    let plain = loose_polygons(&block_faces(BOX));
+    let representation = entities(&plain, "SHAPE_REPRESENTATION")[0];
+    let named = edit(
+        &plain,
+        representation,
+        "SHAPE_REPRESENTATION",
+        "MANIFOLD_SURFACE_SHAPE_REPRESENTATION",
+    );
+    assert_ne!(plain, named);
+    for text in [&plain, &named] {
+        let mut topo = Topology::new();
+        assert_eq!(read_step_bodies(text, &mut topo).unwrap().sheets().len(), 6);
+        let found = check(text);
+        assert_eq!(found.outcome, StepSolidOutcome::NoSolid);
+        assert_eq!(counts(&found), [0, 6, 6, 24]);
+        assert_eq!(found.triangles.len(), 6);
+        assert!(found.triangles.iter().all(|face| !face.in_solid));
+        assert!(close(found.volume_mm3 + 1.0, 1.0));
+    }
+}
+
+#[test]
+fn an_open_shell_is_no_solid_whatever_the_file_calls_it() {
+    let mut topo = Topology::new();
+    let solid = make_box(&mut topo, BOX[0], BOX[1], BOX[2]).unwrap();
+    let top = |topo: &Topology, face| {
+        topo.face(face)
+            .unwrap()
+            .effective_plane_normal()
+            .is_some_and(|normal| normal.z() > 0.5)
+    };
+    let faces = solid_faces(&topo, solid).unwrap();
+    let lid = *faces.iter().find(|&&face| top(&topo, face)).unwrap();
+    let text = open_solid(&mut topo, solid, |face| face == lid);
+    let found = check(&text);
+    assert_eq!(found.outcome, StepSolidOutcome::NoSolid);
+    assert_eq!(counts(&found), [0, 5, 5, 4]);
+    assert_eq!(codes(&found), ["step_shell_not_closed"]);
+
+    let mut topo = Topology::new();
+    let solid = make_cylinder(&mut topo, 3.0, 7.0).unwrap();
+    let planar: Vec<_> = solid_faces(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter(|&face| topo.face(face).unwrap().surface().is_planar())
+        .collect();
+    let text = open_solid(&mut topo, solid, |face| planar.contains(&face));
+    let found = check(&text);
+    assert_eq!(found.outcome, StepSolidOutcome::NoSolid);
+    assert_eq!(counts(&found), [0, 1, 1, 2]);
+}
+
+#[test]
+fn a_sheet_alone_and_a_sheet_beside_a_solid() {
+    let square = vec![block_faces([20.0, 20.0, 1.0])[0].clone()];
+    let found = check(&loose_polygons(&square));
+    assert_eq!(found.outcome, StepSolidOutcome::NoSolid);
+    assert_eq!(counts(&found), [0, 1, 1, 4]);
+
+    let mut topo = Topology::new();
+    let solid = make_box(&mut topo, BOX[0], BOX[1], BOX[2]).unwrap();
+    let far: Vec<Point3> = square[0]
+        .iter()
+        .map(|&corner| corner + Vec3::new(50.0, 0.0, 0.0))
+        .collect();
+    let face = remus_topology::builder::make_planar_face(&mut topo, &far, 1e-7).unwrap();
+    let text = loose_faces(&mut topo, &[solid], &[face]);
+    // The solid reader sees nothing but the solid, and says so.
+    let mut plain = Topology::new();
+    let read = read_step_with_report(&text, &mut plain).unwrap();
+    assert_eq!(read.solids().len(), 1);
+    let found = check(&text);
+    assert_eq!(found.outcome, StepSolidOutcome::LooseFaces);
+    assert_eq!(counts(&found), [1, 7, 1, 4]);
+    assert!(close(found.volume_mm3, 960.0));
+}
+
+#[test]
+fn several_solids_cavities_and_bores_are_measured() {
+    let mut topo = Topology::new();
+    let one = make_box(&mut topo, BOX[0], BOX[1], BOX[2]).unwrap();
+    let two = make_cylinder(&mut topo, 2.0, 5.0).unwrap();
+    transform_solid(&mut topo, two, &Mat4::translation(40.0, 0.0, 0.0)).unwrap();
+    let found = check(&write_step(&topo, &[one, two]).unwrap());
+    assert_eq!(found.outcome, StepSolidOutcome::ClosedSolids);
+    assert_eq!(counts(&found), [2, 9, 0, 0]);
+    assert!(close(found.solids[0].volume_mm3, 960.0));
+    assert!(close(found.solids[1].volume_mm3, 20.0 * PI));
+
+    let mut topo = Topology::new();
+    let outer = make_box(&mut topo, 20.0, 20.0, 20.0).unwrap();
+    let inner = make_box(&mut topo, 6.0, 6.0, 6.0).unwrap();
+    transform_solid(&mut topo, inner, &Mat4::translation(7.0, 7.0, 7.0)).unwrap();
+    let hollow = boolean(&mut topo, BooleanOp::Cut, outer, inner).unwrap();
+    let found = check(&write_step(&topo, &[hollow]).unwrap());
+    assert_eq!(found.outcome, StepSolidOutcome::ClosedSolids);
+    assert_eq!(counts(&found), [1, 12, 0, 0]);
+    assert!(close(found.volume_mm3, 8000.0 - 216.0));
+
+    let mut topo = Topology::new();
+    let plate = make_box(&mut topo, 20.0, 20.0, 5.0).unwrap();
+    let drill = make_cylinder(&mut topo, 3.0, 9.0).unwrap();
+    transform_solid(&mut topo, drill, &Mat4::translation(10.0, 10.0, -2.0)).unwrap();
+    let bored = boolean(&mut topo, BooleanOp::Cut, plate, drill).unwrap();
+    let found = check(&write_step(&topo, &[bored]).unwrap());
+    assert_eq!(found.outcome, StepSolidOutcome::ClosedSolids);
+    assert_eq!(counts(&found), [1, 7, 0, 0]);
+    assert!(close(found.volume_mm3, 2000.0 - 45.0 * PI));
+}
+
+/// A whole sphere is one face of a file, and two of ours.
+#[test]
+fn a_face_built_in_parts_counts_once() {
+    let text = include_str!("data/reference_vertex_loop_sphere.step");
+    let found = check(text);
+    assert_eq!(found.outcome, StepSolidOutcome::ClosedSolids);
+    assert_eq!(counts(&found), [1, 1, 0, 0]);
+    assert!(close(found.volume_mm3, 4000.0 * PI / 3.0));
+    assert_eq!(found.triangles.len(), 1);
+}
+
+/// Two faces on each other close, and hold nothing.
+#[test]
+fn a_solid_without_volume_is_named() {
+    let mut topo = Topology::new();
+    let corners = &block_faces([10.0, 10.0, 1.0])[1];
+    let one = remus_topology::builder::make_planar_face(&mut topo, corners, 1e-7).unwrap();
+    let front = topo.face(one).unwrap();
+    let (wire, surface) = (front.outer_wire(), front.surface().clone());
+    let back = topo.wire(wire).unwrap().clone();
+    let back = topo.add_wire(back);
+    let two = topo.add_face(Face::new_reversed(back, Vec::new(), surface));
+    let shell = topo.add_shell(Shell::new(vec![one, two]).unwrap());
+    let flat = topo.add_solid(Solid::new(shell, Vec::new()));
+    let good = make_box(&mut topo, 1.0, 1.0, 1.0).unwrap();
+    for solids in [vec![flat], vec![good, flat]] {
+        let found = check(&write_step(&topo, &solids).unwrap());
+        assert_eq!(found.outcome, StepSolidOutcome::SolidWithoutVolume);
+        assert_eq!(found.solids.len(), solids.len());
+        let last = found.solids.last().unwrap();
+        assert!(!last.has_volume && last.volume_mm3 < 1e-9);
+    }
+}
+
+#[test]
+fn a_file_cut_short_anywhere_is_damaged() {
+    let text = block();
+    let end = text.rfind("ENDSEC").unwrap();
+    let mut lengths: Vec<usize> = (0..end).step_by(97).collect();
+    lengths.push(end);
+    for length in lengths {
+        let found = check(&text[..length]);
+        assert!(
+            matches!(
+                found.outcome,
+                StepSolidOutcome::Unreadable(StepUnreadable::Damaged { .. })
+            ),
+            "{length}: {:?}",
+            found.outcome
+        );
+        assert_eq!(counts(&found), [0; 4]);
+    }
+    for junk in ["", "  \n", "solid cube\nendsolid", "\u{0}\u{1}\u{2}"] {
+        assert!(matches!(
+            check(junk).outcome,
+            StepSolidOutcome::Unreadable(StepUnreadable::Damaged { .. })
+        ));
+    }
+    // Whole statements, one of them gone.
+    let point = entities(&text, "CARTESIAN_POINT")[0];
+    let gone = text.replacen(&format!("#{point} "), "#99999 ", 1);
+    let gone = if gone == text {
+        text.replacen(&format!("#{point}="), "#99999=", 1)
+    } else {
+        gone
+    };
+    let outcome = check(&gone).outcome;
+    let StepSolidOutcome::Unreadable(StepUnreadable::Damaged { reason }) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(reason.contains(&format!("#{point}")), "{reason}");
+}
+
+#[test]
+fn what_is_not_supported_is_not_called_damaged() {
+    let unsupported =
+        |bytes: &[u8]| match check_step_solids(bytes, &StepCheckOptions::default()).outcome {
+            StepSolidOutcome::Unreadable(StepUnreadable::Unsupported { reason }) => reason,
+            other => panic!("{other:?}"),
+        };
+    assert!(unsupported(b"PK\x03\x04rest").contains("compressed"));
+    let ball =
+        "#10=CSG_SOLID('',#11);\n#11=SPHERE('',2.,#12);\n#12=CARTESIAN_POINT('',(0.,0.,0.));\n";
+    let csg = wrapped("SHAPE_REPRESENTATION", "#10", ball);
+    assert!(unsupported(csg.as_bytes()).contains("CSG_SOLID #10"));
+    // Beside a whole solid too: the answer would leave it out.
+    let more = ball.replace("#1", "#91");
+    let both = block().replacen("ENDSEC;\nEND-ISO", &format!("{more}ENDSEC;\nEND-ISO"), 1);
+    let listing = entities(&both, "ADVANCED_BREP_SHAPE_REPRESENTATION")
+        .first()
+        .copied()
+        .unwrap_or_else(|| entities(&both, "SHAPE_REPRESENTATION")[0]);
+    let both = edit(&both, listing, "(#", "(#910,#");
+    assert!(unsupported(both.as_bytes()).contains("CSG_SOLID #910"));
+    let limits = remus_io::ImportLimits {
+        max_model_entities: 20,
+        ..Default::default()
+    };
+    let small = StepCheckOptions::default().with_limits(limits);
+    assert!(matches!(
+        check_step_solids(block().as_bytes(), &small).outcome,
+        StepSolidOutcome::Unreadable(StepUnreadable::LimitExceeded { .. })
+    ));
+    let none = wrapped(
+        "SHAPE_REPRESENTATION",
+        "#10",
+        "#10=CARTESIAN_POINT('',(0.,0.,0.));\n",
+    );
+    assert_eq!(
+        check(&none).outcome,
+        StepSolidOutcome::Unreadable(StepUnreadable::NoFaces)
+    );
+    // Whole, and at odds with itself: an edge misses its own end.
+    let text = include_str!("data/mambo_b1_untrimmed_nurbs.step");
+    assert!(matches!(
+        check(text).outcome,
+        StepSolidOutcome::Unreadable(StepUnreadable::Contradictory { .. })
+    ));
+}
+
+/// One face written inside out leaves every edge used once each way.
+#[test]
+fn faces_stated_inside_out_are_counted_and_measured_the_right_way_round() {
+    let text = block();
+    let faces = entities(&text, "ADVANCED_FACE");
+    for wrong in [&faces[..1], &faces[2..4], &faces[..]] {
+        let mut text = text.clone();
+        for &face in wrong {
+            let statement = text
+                .split(';')
+                .find(|part| part.trim().starts_with(&format!("#{face}")))
+                .unwrap()
+                .to_string();
+            let (from, to) = if statement.contains(".T.") {
+                (".T.", ".F.")
+            } else {
+                (".F.", ".T.")
+            };
+            text = edit(&text, face, from, to);
+        }
+        let found = check(&text);
+        assert_eq!(found.outcome, StepSolidOutcome::ClosedSolids);
+        assert_eq!(found.inverted_faces, wrong.len());
+        assert!(close(found.volume_mm3, 960.0), "{}", found.volume_mm3);
+    }
+}
+
+#[test]
+fn faceted_bodies_and_faces_no_body_owns_are_read() {
+    let polygons = block_faces(BOX);
+    let (geometry, faces) = poly_faces(&polygons, 20);
+    let shell = |kind: &str| format!("{geometry}#11={kind}('',({}));\n", list(&faces));
+    let faceted = format!("{}#10=FACETED_BREP('',#11);\n", shell("CLOSED_SHELL"));
+    let faceted = wrapped("FACETED_BREP_SHAPE_REPRESENTATION", "#10", &faceted);
+    let found = check(&faceted);
+    assert_eq!(found.outcome, StepSolidOutcome::ClosedSolids, "{found:?}");
+    assert_eq!(counts(&found), [1, 6, 0, 0]);
+    assert!(close(found.volume_mm3, 960.0));
+
+    let model = format!(
+        "{}#10=FACE_BASED_SURFACE_MODEL('',(#11));\n",
+        shell("CONNECTED_FACE_SET")
+    );
+    // A model, a shell of it alone, its faces alone, and faces listed nowhere.
+    for (items, geometry) in [
+        ("#10".to_string(), model),
+        ("#11".to_string(), shell("OPEN_SHELL")),
+        (list(&faces), geometry.clone()),
+        (String::new(), geometry.clone()),
+    ] {
+        let found = check(&wrapped("SHAPE_REPRESENTATION", &items, &geometry));
+        assert_eq!(
+            found.outcome,
+            StepSolidOutcome::NoSolid,
+            "{items}: {found:?}"
+        );
+        assert_eq!(counts(&found), [0, 6, 6, 0], "{items}");
+        let entities: Vec<u64> = found
+            .triangles
+            .iter()
+            .map(|face| face.face_entity)
+            .collect();
+        assert_eq!(entities, faces);
+    }
+
+    // Beside a body, faces nothing lists are left out, and that is said.
+    let (stray, more) = poly_faces(&block_faces([1.0, 1.0, 1.0])[..2], 500);
+    let beside = format!(
+        "{}#10=FACETED_BREP('',#11);\n{stray}",
+        shell("CLOSED_SHELL")
+    );
+    let found = check(&wrapped("SHAPE_REPRESENTATION", "#10", &beside));
+    assert_eq!(found.outcome, StepSolidOutcome::ClosedSolids);
+    assert_eq!(counts(&found), [1, 6, 0, 0]);
+    assert_eq!(codes(&found), ["step_faces_not_listed"]);
+    // Listed beside it they are loose.
+    let items = format!("#10,{}", list(&more));
+    let found = check(&wrapped("SHAPE_REPRESENTATION", &items, &beside));
+    assert_eq!(found.outcome, StepSolidOutcome::LooseFaces);
+    assert_eq!(counts(&found), [1, 8, 2, 8]);
+}
+
+#[test]
+fn a_tessellated_file_is_judged_by_its_triangles() {
+    let file = |triangles: &str| {
+        let geometry = format!(
+            "#10=COORDINATES_LIST('',4,((0.,0.,0.),(3.,0.,0.),(0.,4.,0.),(0.,0.,5.)));\n\
+             #11=TRIANGULATED_FACE('',#10,0,(),$,(),({triangles}));\n\
+             #12=TESSELLATED_SOLID('',(#11),$);\n"
+        );
+        wrapped("TESSELLATED_SHAPE_REPRESENTATION", "#12", &geometry)
+    };
+    let found = check(&file("(1,3,2),(1,2,4),(2,3,4),(1,4,3)"));
+    assert_eq!(found.outcome, StepSolidOutcome::ClosedSolids, "{found:?}");
+    assert_eq!(counts(&found), [1, 1, 0, 0]);
+    assert!(close(found.volume_mm3, 10.0));
+    let found = check(&file("(1,3,2),(1,2,4),(2,3,4)"));
+    assert_eq!(found.outcome, StepSolidOutcome::NoSolid, "{found:?}");
+    assert_eq!(counts(&found), [0, 1, 1, 3]);
+}
+
+#[test]
+fn every_placed_part_of_an_assembly_counts() {
+    for text in [
+        include_str!("data/step_structure/nested_assembly_ap214.step"),
+        include_str!("data/step_structure/nested_assembly_ap242.step"),
+        include_str!("data/step_structure/nested_assembly_inch.step"),
+    ] {
+        let found = check(text);
+        assert_eq!(found.outcome, StepSolidOutcome::ClosedSolids);
+        assert_eq!(found.solids.len(), 5);
+        assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+        // A plate and four pins of 108 pi.
+        let expected = 6000.0 + 4.0 * 108.0 * PI;
+        assert!(
+            (found.volume_mm3 - expected).abs() < 1e-3,
+            "{}",
+            found.volume_mm3
+        );
+    }
+}
+
+#[test]
+fn size_and_place_change_nothing() {
+    for (scale, away) in [(1.0, 1e5), (0.1 / 12.0, 0.0), (10_000.0 / 12.0, 0.0)] {
+        let mut topo = Topology::new();
+        let [x, y, z] = BOX.map(|side| side * scale);
+        let solid = make_box(&mut topo, x, y, z).unwrap();
+        let bore = make_cylinder(&mut topo, 2.0 * scale, 20.0 * scale).unwrap();
+        let place = Mat4::translation(6.0 * scale, 5.0 * scale, -4.0 * scale);
+        transform_solid(&mut topo, bore, &place).unwrap();
+        let part = boolean(&mut topo, BooleanOp::Cut, solid, bore).unwrap();
+        transform_solid(&mut topo, part, &Mat4::translation(away, -away, away)).unwrap();
+        let found = check(&write_step(&topo, &[part]).unwrap());
+        assert_eq!(found.outcome, StepSolidOutcome::ClosedSolids, "{scale}");
+        assert_eq!(counts(&found), [1, 7, 0, 0]);
+        let expected = (960.0 - 32.0 * PI) * scale.powi(3);
+        assert!(
+            (found.volume_mm3 - expected).abs() < expected * 1e-6,
+            "{scale}"
+        );
+    }
+}
+
+/// More than 20,000 triangles, each a planar face, in either way of writing
+/// them.
+#[test]
+fn a_part_of_many_flat_facets_is_checked() {
+    let (triangles, volume) = faceted_ball(72, 25.0);
+    assert!(triangles.len() > 20_000);
+    let (geometry, faces) = poly_faces(&triangles, 20);
+    let geometry = format!(
+        "{geometry}#11=CLOSED_SHELL('',({}));\n#10=FACETED_BREP('',#11);\n",
+        list(&faces)
+    );
+    let poly = wrapped("FACETED_BREP_SHAPE_REPRESENTATION", "#10", &geometry);
+    let mut topo = Topology::new();
+    let solid = facet_solid(&mut topo, &triangles);
+    let exact = write_step(&topo, &[solid]).unwrap();
+    for text in [&poly, &exact] {
+        let found = check(text);
+        assert_eq!(found.outcome, StepSolidOutcome::ClosedSolids);
+        assert_eq!(counts(&found), [1, triangles.len(), 0, 0]);
+        assert_eq!(found.triangles.len(), triangles.len());
+        assert!((found.volume_mm3 - volume).abs() < volume * 1e-9);
+    }
+}
+
+/// A ball written as a surface model: no solid, though it closes.
+#[test]
+fn a_surface_model_that_closes_is_still_no_solid() {
+    let mut topo = Topology::new();
+    let ball = make_sphere(&mut topo, 2.0, 16).unwrap();
+    let faces = solid_faces(&topo, ball).unwrap();
+    assert!(
+        faces
+            .iter()
+            .all(|&face| matches!(topo.face(face).unwrap().surface(), FaceSurface::Sphere(_)))
+    );
+    let sheet = remus_operations::sew::make_sheet_body(&mut topo, &faces).unwrap();
+    let found = check(&write_step_bodies(&topo, &[], &[sheet]).unwrap());
+    assert_eq!(found.outcome, StepSolidOutcome::NoSolid);
+    assert_eq!(counts(&found), [0, 2, 2, 0]);
+}

@@ -48,7 +48,7 @@
 //! A solid that no product reaches is still imported, as a root outside every
 //! node, so a file whose product data is partial loses no geometry.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 #[cfg(test)]
@@ -67,9 +67,9 @@ use remus_topology::transaction::run_append_only;
 use super::{
     AttrSlot, ImportLimits, IoError, OccurrencePlacementOrder, StepBuilder, StepEntity,
     StepImportDiagnostic, Tolerance, Topology, diagnostic_entity_type, ensure_input_size,
-    ensure_limit, exact_reference_list, find_exact_composite_component, is_solid_brep,
-    merge_split_rim_arcs, occurrence_placement_order, parse_step_entities, resolve_unit_scale,
-    split_attr_slots, tessellated_bodies_only,
+    ensure_limit, exact_reference_list, find_exact_composite_component, is_sheet_model,
+    is_solid_brep, merge_split_rim_arcs, occurrence_placement_order, parse_step_entities,
+    resolve_unit_scale, split_attr_slots, tessellated_bodies_only,
 };
 
 /// Deepest product nesting accepted, matching the assembly reader.
@@ -346,12 +346,12 @@ struct MappedContent {
 /// Occurrence transforms and each definition's own bodies, in listed order:
 /// the solids of its shape (`None`, in its frame) and those its mapped items
 /// place in it.
-struct Placements {
+pub(super) struct Placements {
     occurrences: HashMap<u64, Mat4>,
     geometry: BTreeMap<u64, Vec<(u64, Option<Mat4>)>>,
 }
 
-struct ProductGraph {
+pub(super) struct ProductGraph {
     /// Product definitions in entity order, with their product names.
     definitions: BTreeMap<u64, Rc<str>>,
     shapes: BTreeMap<u64, Shape>,
@@ -367,20 +367,33 @@ struct ProductGraph {
     mapped_groups: BTreeMap<u64, usize>,
 }
 
-struct Instance {
-    brep: u64,
+/// One placed occurrence of a body.
+pub(super) struct Instance {
+    /// The body's entity number.
+    pub(super) brep: u64,
     node: Option<usize>,
-    world: Mat4,
+    /// Its placement in the file's own frame.
+    pub(super) world: Mat4,
 }
 
-struct Expansion {
+pub(super) struct Expansion {
     nodes: Vec<StepProductNode>,
-    instances: Vec<Instance>,
+    pub(super) instances: Vec<Instance>,
 }
 
 impl ProductGraph {
-    #[allow(clippy::too_many_lines)]
+    /// The graph of the solids.
     fn read(entities: &HashMap<u64, StepEntity<'_>>) -> Result<Self, IoError> {
+        Self::read_bodies(entities, false)
+    }
+
+    /// The graph of the solids, or with `sheets` of the solids and surface
+    /// models, which are then placed exactly as solids are.
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn read_bodies(
+        entities: &HashMap<u64, StepEntity<'_>>,
+        sheets: bool,
+    ) -> Result<Self, IoError> {
         let ordered: BTreeMap<u64, &StepEntity<'_>> =
             entities.iter().map(|(&id, entity)| (id, entity)).collect();
 
@@ -569,7 +582,7 @@ impl ProductGraph {
             let mut seen = BTreeSet::new();
             let mut listed = Vec::new();
             for &representation in &shape.representations {
-                let content = representation_content(entities, representation)?;
+                let content = representation_content(entities, representation, sheets)?;
                 listed.extend(content.into_iter().filter(|&item| seen.insert(item)));
             }
             for item in listed {
@@ -643,7 +656,7 @@ impl ProductGraph {
                         "mapped representation #{representation} is linked to a product's shape"
                     )));
                 }
-                let content = representation_content(entities, member)?;
+                let content = representation_content(entities, member, sheets)?;
                 listed.extend(content.into_iter().filter(|&item| seen.insert(item)));
             }
             for item in listed {
@@ -758,7 +771,7 @@ impl ProductGraph {
 
     /// Every placed occurrence's transform from child into parent coordinates,
     /// and every definition's mapped body geometry in its own coordinates.
-    fn placements(
+    pub(super) fn placements(
         &self,
         builder: &StepBuilder<'_>,
         limits: ImportLimits,
@@ -882,9 +895,9 @@ impl ProductGraph {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn expand(
+    pub(super) fn expand<T>(
         &self,
-        definitions: &BTreeMap<u64, SolidId>,
+        definitions: &BTreeMap<u64, T>,
         placements: &Placements,
         limits: ImportLimits,
     ) -> Result<Expansion, IoError> {
@@ -1073,7 +1086,7 @@ pub(super) fn unplaced_occurrences(
 
 /// Exact body kinds of ISO 10303-42 that a shape representation can list and
 /// that no reader here builds.
-const UNREAD_BODY_KINDS: [&str; 10] = [
+pub(super) const UNREAD_BODY_KINDS: [&str; 10] = [
     "FACETED_BREP",
     "FACETED_BREP_AND_BREP_WITH_VOIDS",
     "FACE_BASED_SURFACE_MODEL",
@@ -1147,8 +1160,28 @@ fn is_shape_representation(entity: &StepEntity<'_>) -> bool {
         && !kind.eq_ignore_ascii_case(b"CONTEXT_DEPENDENT_SHAPE_REPRESENTATION")
 }
 
+/// The shape representations of the standard that state shape by surfaces or
+/// facets, beside those for exact solids.
+const SURFACE_REPRESENTATIONS: [&str; 4] = [
+    "MANIFOLD_SURFACE_SHAPE_REPRESENTATION",
+    "NON_MANIFOLD_SURFACE_SHAPE_REPRESENTATION",
+    "GEOMETRICALLY_BOUNDED_SURFACE_SHAPE_REPRESENTATION",
+    "FACETED_BREP_SHAPE_REPRESENTATION",
+];
+
+/// Whether `entity` is one of [`SURFACE_REPRESENTATIONS`] and lists one of
+/// `bodies`. A malformed item list holds none.
+pub(super) fn lists_as_surfaces(entity: &StepEntity<'_>, bodies: &HashSet<u64>) -> bool {
+    SURFACE_REPRESENTATIONS
+        .iter()
+        .any(|kind| entity.type_str().eq_ignore_ascii_case(kind))
+        && representation_items(entity)
+            .and_then(Result::ok)
+            .is_some_and(|items| items.iter().any(|item| bodies.contains(item)))
+}
+
 /// The item list of a shape representation, or `None` for other entities.
-fn representation_items(entity: &StepEntity<'_>) -> Option<Result<Vec<u64>, IoError>> {
+pub(super) fn representation_items(entity: &StepEntity<'_>) -> Option<Result<Vec<u64>, IoError>> {
     if !is_shape_representation(entity) {
         return None;
     }
@@ -1160,6 +1193,7 @@ fn representation_items(entity: &StepEntity<'_>) -> Option<Result<Vec<u64>, IoEr
 fn representation_content(
     entities: &HashMap<u64, StepEntity<'_>>,
     representation: u64,
+    sheets: bool,
 ) -> Result<Vec<Listed>, IoError> {
     let Some(entity) = entities.get(&representation) else {
         return Err(invalid(format!("missing representation #{representation}")));
@@ -1170,7 +1204,9 @@ fn representation_content(
     Ok(items?
         .into_iter()
         .filter_map(|item| match entities.get(&item) {
-            Some(entity) if is_solid_brep(entity) => Some(Listed::Solid(item)),
+            Some(entity) if is_solid_brep(entity) || (sheets && is_sheet_model(entity)) => {
+                Some(Listed::Solid(item))
+            }
             Some(entity) if is_type(entity, "MAPPED_ITEM") => Some(Listed::Mapped(item)),
             _ => None,
         })

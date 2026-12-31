@@ -8,6 +8,17 @@ repository. The
 
 ## Unreleased
 
+* **Whether a STEP file holds closed solids.** `check_step_solids` (native
+  Rust) reads a file's bytes and says whether it holds closed solids, loose
+  faces, no solid, or nothing this reader can judge, with counts, volumes and
+  the triangles of every face. A damaged file, one that contradicts itself
+  and one that states something not supported get different answers. It also
+  reads faceted B-reps, face-based surface models and faces no body owns.
+
+  Every STEP reader now accepts surface models in a
+  `MANIFOLD_SURFACE_SHAPE_REPRESENTATION`, as most systems write them. They
+  used to be refused.
+
 * **One corner on the axis for partial revolves, on request.** A revolve of
   less than a full turn whose profile meets the axis gives every ring of the
   sweep its own copy of a corner on the axis, joined by arcs of no length.

@@ -5,6 +5,8 @@ mod generator_record;
 mod normalize;
 mod pcurve_chart;
 pub mod reader;
+#[cfg(not(target_arch = "wasm32"))]
+mod solids;
 pub mod writer;
 
 use remus_math::vec::{Point3, Vec3};
@@ -26,6 +28,11 @@ pub use reader::{
     StepValidationOptions, StepValidationProperties, StepValidationProperty, StepValidationReport,
     read_step, read_step_bodies, read_step_bodies_with_limits, read_step_with_limits,
     read_step_with_limits_and_report, read_step_with_report, read_step_with_validation,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use solids::{
+    StepCheckOptions, StepFaceTriangles, StepSolidCheck, StepSolidOutcome, StepSolidSummary,
+    StepUnreadable, check_step_solids,
 };
 pub use writer::assembly::write_step_assembly;
 pub use writer::{

@@ -61,6 +61,26 @@ const GAP_FRACTIONS: [f64; 3] = [0.25, 0.5, 0.75];
 /// projection finds past this many is not reported.
 const MAX_CONFIRMED_GAPS: usize = 64;
 
+/// Whether the shells of a solid enclose something.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Closure {
+    /// Every edge bounds two faces, or lies on edges of other faces all along.
+    Closed,
+    /// Some stretch of an edge bounds one face, or a face hangs inside.
+    Open,
+    /// Edges bound one face each and matching them costs too much.
+    Undecided,
+}
+
+/// What the audit found of one solid.
+#[derive(Debug, Clone)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(super) struct SolidFinding {
+    pub(super) closure: Closure,
+    /// Faces whose normal points into the material, of a closed solid.
+    pub(super) inward: Vec<FaceId>,
+}
+
 /// The widest gap between an edge and a face it bounds.
 #[derive(Debug, Clone, Copy)]
 struct Gap {
@@ -196,6 +216,16 @@ impl StepBuilder<'_> {
     /// Report edges off their faces' surfaces, an open shell or inward face
     /// normals of the solid just built from `brep_id`.
     pub(super) fn audit_solid(&mut self, brep_id: u64, solid_id: SolidId) -> Result<(), IoError> {
+        let finding = self.audit_shells(brep_id, solid_id)?;
+        self.findings.insert(brep_id, finding);
+        Ok(())
+    }
+
+    fn audit_shells(&mut self, brep_id: u64, solid_id: SolidId) -> Result<SolidFinding, IoError> {
+        let found = |closure| SolidFinding {
+            closure,
+            inward: Vec::new(),
+        };
         let faces = solid_faces(self.topo, solid_id)?;
         // How often each edge is used.
         let mut uses: HashMap<EdgeId, usize> = HashMap::new();
@@ -224,8 +254,15 @@ impl StepBuilder<'_> {
                 }
             }
         }
+        let hanging = uses.values().any(|&count| count > 1 && count % 2 == 1);
         if work > MAX_AUDIT_WORK {
-            return Ok(());
+            return Ok(found(if hanging {
+                Closure::Open
+            } else if uses.values().any(|&count| count == 1) {
+                Closure::Undecided
+            } else {
+                Closure::Closed
+            }));
         }
         let gaps = self.edges_off_faces(&faces)?;
         if let Some(worst) = gaps.iter().max_by(|a, b| a.distance.total_cmp(&b.distance)) {
@@ -263,7 +300,11 @@ impl StepBuilder<'_> {
         let Some(FreeEdges { open, joined }) =
             match_free_edges(self.topo, &boundaries, self.model_tolerance_cap)?
         else {
-            return Ok(());
+            return Ok(found(if hanging {
+                Closure::Open
+            } else {
+                Closure::Undecided
+            }));
         };
         if !open.is_empty() {
             self.diagnostics.push(StepImportDiagnostic::ShellNotClosed {
@@ -273,8 +314,13 @@ impl StepBuilder<'_> {
             });
             // Rays leave an open body through the gap, so their parity says
             // nothing about its normals.
-            return Ok(());
+            return Ok(found(Closure::Open));
         }
+        let closure = if hanging {
+            Closure::Open
+        } else {
+            Closure::Closed
+        };
         let found = inward_faces_joined(self.topo, solid_id, &joined)?;
         let inward: HashSet<FaceId> = found.inward.iter().copied().collect();
         if let Some(&(face_entity, face)) = self
@@ -292,7 +338,10 @@ impl StepBuilder<'_> {
                     face_count: faces.len(),
                 });
         }
-        Ok(())
+        Ok(SolidFinding {
+            closure,
+            inward: found.inward,
+        })
     }
 
     /// Every edge use whose edge leaves its face's surface by more than the
