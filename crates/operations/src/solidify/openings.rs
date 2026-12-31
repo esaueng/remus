@@ -115,8 +115,11 @@ fn is_flat(soup: &Soup, members: &[usize]) -> bool {
 
 /// Cover every opening: flat ones with their plane, those that lie in one
 /// plane within each other together, and any other with a surface through its
-/// edges. Returns how many faces that took.
-pub(super) fn cover(soup: &mut Soup, openings: Vec<Opening>) -> Result<usize, CloseRefusal> {
+/// edges. Returns how many faces that took, and how many of them are curved.
+pub(super) fn cover(
+    soup: &mut Soup,
+    openings: Vec<Opening>,
+) -> Result<(usize, usize), CloseRefusal> {
     let mut flat: Vec<Flat> = Vec::new();
     let mut curved = Vec::new();
     for opening in openings {
@@ -132,17 +135,29 @@ pub(super) fn cover(soup: &mut Soup, openings: Vec<Opening>) -> Result<usize, Cl
             curved.push(opening);
         }
     }
-    let mut faces = 0;
-    for patch in flat_covers(soup, &flat)? {
-        soup.patches.push(patch);
-        faces += 1;
-    }
+    let flat = flat_covers(soup, &flat)?;
+    let counts = (flat.len() + curved.len(), curved.len());
+    soup.patches.extend(flat);
     for opening in curved {
         let patch = fill(soup, opening)?;
         soup.patches.push(patch);
-        faces += 1;
     }
-    Ok(faces)
+    Ok(counts)
+}
+
+/// How many of the pieces the faces make up have an opening.
+pub(super) fn open_pieces(soup: &Soup, components: &[Vec<usize>]) -> usize {
+    let counts = soup.counts();
+    let is_open = |members: &[usize]| {
+        members
+            .iter()
+            .flat_map(|&member| soup.patches[member].loops.iter().flatten())
+            .any(|used| counts[used.strand] == 1)
+    };
+    components
+        .iter()
+        .filter(|members| is_open(members) && !is_flat(soup, members))
+        .count()
 }
 
 /// An opening that lies in a plane, which it runs round counter-clockwise.

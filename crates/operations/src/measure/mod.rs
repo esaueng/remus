@@ -7,6 +7,7 @@ mod affine_sphere_tests;
 mod area;
 mod bounding_box;
 mod edge_length;
+mod enclosed;
 mod face_box_memo;
 mod face_digest;
 pub(crate) mod guard_readings;
@@ -33,6 +34,7 @@ pub(crate) use bounding_box::{
 pub(crate) use bounding_box::{face_set_bounding_box, face_set_vertex_bounding_box};
 pub use bounding_box::{sheet_bounding_box, solid_bounding_box};
 pub use edge_length::{body_length, edge_length, face_perimeter, wire_length};
+pub use enclosed::{EnclosedVolume, enclosed_by_triangles};
 pub(crate) use face_box_memo::face_bounding_box;
 pub use face_box_memo::{
     DEFAULT_FACE_BOX_MEMO_BYTE_BUDGET, DEFAULT_FACE_BOX_MEMO_CAPACITY, FaceBoxMemoStats,

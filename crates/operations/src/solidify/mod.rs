@@ -9,7 +9,9 @@
 //! or leave out an opening it cannot cover. It then refuses, or reports the
 //! faces it could not use.
 //!
-//! Tier: native. Faces in, solids out; the faces are only read.
+//! Tier: native, and compiled for wasm32 too: no package of this repository
+//! exports it, programs that build these crates themselves may. Faces in,
+//! solids out; the faces are only read.
 
 mod assemble;
 mod fill;
@@ -69,6 +71,11 @@ pub struct ClosedFaces {
     pub openings: usize,
     /// Faces made to cover them.
     pub new_faces: usize,
+    /// Those of them that lie in no plane.
+    pub curved_faces: usize,
+    /// Pieces the joined faces made up, sharing no edge with each other, that
+    /// had the openings. Zero where none was covered.
+    pub open_pieces: usize,
 }
 
 /// Why [`close_faces`] made nothing.
@@ -178,7 +185,8 @@ fn close(
                 limit: options.max_openings,
             });
         }
-        result.new_faces = openings::cover(&mut soup, openings)?;
+        result.open_pieces = openings::open_pieces(&soup, &components);
+        (result.new_faces, result.curved_faces) = openings::cover(&mut soup, openings)?;
         components = soup.components();
         closed = assemble::orient(&mut soup, &components);
     }
