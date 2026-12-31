@@ -87,6 +87,8 @@ pub mod delete_faces;
 pub mod feature_model;
 pub mod heal;
 pub mod sew;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod solidify;
 pub mod untrim;
 
 pub mod classify;

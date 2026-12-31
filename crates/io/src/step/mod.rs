@@ -31,8 +31,9 @@ pub use reader::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use solids::{
-    StepCheckOptions, StepFaceTriangles, StepSolidCheck, StepSolidOutcome, StepSolidSummary,
-    StepUnreadable, check_step_solids,
+    StepCheckOptions, StepFaceTriangles, StepRepair, StepRepairError, StepRepairMethod,
+    StepRepairOptions, StepRepairRefusal, StepRepairReport, StepShapeCounts, StepSolidCheck,
+    StepSolidOutcome, StepSolidSummary, StepUnreadable, check_step_solids, repair_step_solids,
 };
 pub use writer::assembly::write_step_assembly;
 pub use writer::{

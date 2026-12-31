@@ -229,6 +229,5 @@ pub fn facet_solid(topo: &mut Topology, triangles: &[Vec<Point3>]) -> SolidId {
         });
         mesh.indices.push(index);
     }
-    mesh.normals = vec![Vec3::new(0.0, 0.0, 1.0); mesh.positions.len()];
     remus_io::stl::import::import_mesh(topo, &mesh, 1e-7).unwrap()
 }

@@ -1,0 +1,519 @@
+//! Closing the gaps of a STEP file that holds no closed solid, or loose
+//! faces beside one.
+//!
+//! The faces that belong to no closed solid are handed to
+//! [`close_faces`]; solids that are closed already stay as they are. What
+//! comes of it counts only once it is written, read back and checked again.
+
+use remus_operations::measure::solid_volume;
+use remus_operations::solidify::{CloseOptions, CloseRefusal, close_faces};
+use remus_topology::Topology;
+use remus_topology::explorer::solid_faces;
+use remus_topology::solid::SolidId;
+
+use super::super::reader::shape::read_shape;
+use super::super::writer::write_step;
+use super::measure::{MeshRequest, Survey, survey};
+use super::{
+    StepCheckOptions, StepSolidCheck, StepSolidOutcome, StepUnreadable, check_step_solids,
+    step_text,
+};
+use crate::ImportLimits;
+
+/// How far [`repair_step_solids`] may go.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct StepRepairOptions {
+    /// What reading the file may cost.
+    pub limits: ImportLimits,
+    /// The widest gap to close, in millimetres. `None` takes a thousandth of
+    /// the part's diagonal, but no more than 0.05 and no less than 1e-7.
+    pub tolerance: Option<f64>,
+    /// Openings that may be covered with new faces where closing the gaps
+    /// alone gives no solid. More refuse; zero never adds a face.
+    pub max_openings: usize,
+    /// The largest change of the part's diagonal, as a share of it.
+    pub max_size_change: f64,
+    /// The largest change of the volume, as a share of it, for a file that
+    /// held a closed solid before.
+    pub max_volume_change: f64,
+    /// See [`StepCheckOptions::deflection`]; for [`StepRepair::check`].
+    pub deflection: Option<f64>,
+    /// See [`StepCheckOptions::keep_triangles`]; for [`StepRepair::check`].
+    pub keep_triangles: bool,
+}
+
+impl Default for StepRepairOptions {
+    fn default() -> Self {
+        Self {
+            limits: ImportLimits::default(),
+            tolerance: None,
+            max_openings: 16,
+            max_size_change: 0.02,
+            max_volume_change: 0.05,
+            deflection: None,
+            keep_triangles: true,
+        }
+    }
+}
+
+impl StepRepairOptions {
+    /// These options under other import limits.
+    #[must_use]
+    pub const fn with_limits(mut self, limits: ImportLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// These options with gaps up to `tolerance` millimetres closed.
+    #[must_use]
+    pub const fn with_tolerance(mut self, tolerance: f64) -> Self {
+        self.tolerance = Some(tolerance);
+        self
+    }
+
+    /// These options with up to `count` openings covered.
+    #[must_use]
+    pub const fn with_max_openings(mut self, count: usize) -> Self {
+        self.max_openings = count;
+        self
+    }
+
+    /// These options with other limits on how much size and volume may
+    /// change, as shares of what they were.
+    #[must_use]
+    pub const fn with_max_changes(mut self, size: f64, volume: f64) -> Self {
+        self.max_size_change = size;
+        self.max_volume_change = volume;
+        self
+    }
+
+    /// These options with triangles within `deflection` millimetres.
+    #[must_use]
+    pub const fn with_deflection(mut self, deflection: f64) -> Self {
+        self.deflection = Some(deflection);
+        self
+    }
+
+    /// These options with or without the triangles in the result.
+    #[must_use]
+    pub const fn with_triangles(mut self, keep: bool) -> Self {
+        self.keep_triangles = keep;
+        self
+    }
+}
+
+/// What it took to close a file's solids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StepRepairMethod {
+    /// Edges were joined. No face is new.
+    Healed,
+    /// Edges were joined, and openings covered with new faces.
+    HealedAndCapped,
+}
+
+/// The shape of a file in numbers, as [`StepSolidCheck`] counts them.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[non_exhaustive]
+pub struct StepShapeCounts {
+    /// Closed solids.
+    pub solids: usize,
+    /// Faces.
+    pub faces: usize,
+    /// Faces that belong to no closed solid.
+    pub loose_faces: usize,
+    /// Edges that bound one face, once.
+    pub open_edges: usize,
+    /// What the solids enclose, in cubic millimetres.
+    pub volume_mm3: f64,
+    /// The box round every face from corner to corner, in millimetres.
+    pub diagonal_mm: f64,
+}
+
+impl From<&Survey> for StepShapeCounts {
+    fn from(survey: &Survey) -> Self {
+        Self {
+            solids: survey.solids.len(),
+            faces: survey.faces,
+            loose_faces: survey.loose_faces,
+            open_edges: survey.open_edges,
+            volume_mm3: survey.volume_mm3(),
+            diagonal_mm: survey.diagonal_mm(),
+        }
+    }
+}
+
+impl From<&StepSolidCheck> for StepShapeCounts {
+    fn from(check: &StepSolidCheck) -> Self {
+        Self {
+            solids: check.solids.len(),
+            faces: check.faces,
+            loose_faces: check.loose_faces,
+            open_edges: check.open_edges,
+            volume_mm3: check.volume_mm3,
+            diagonal_mm: check.diagonal_mm,
+        }
+    }
+}
+
+/// What [`repair_step_solids`] did.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct StepRepairReport {
+    /// Whether faces are new.
+    pub method: StepRepairMethod,
+    /// The widest gap that was to be closed, in millimetres.
+    pub tolerance_mm: f64,
+    /// Openings that were covered.
+    pub capped_openings: usize,
+    /// Faces made to cover them: fewer than openings where one lies inside
+    /// another, as at the end of a pipe.
+    pub new_faces: usize,
+    /// The file as it came.
+    pub before: StepShapeCounts,
+    /// The file that was written, read back.
+    pub after: StepShapeCounts,
+    /// Change of the volume as a share of what it was, never negative.
+    /// `None` where no closed solid was there before.
+    pub volume_change: Option<f64>,
+    /// Change of the diagonal as a share of what it was, never negative.
+    pub size_change: f64,
+}
+
+/// A file whose faces all belong to closed solids.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct StepRepair {
+    /// The solids as an exact STEP file.
+    pub step: String,
+    /// What was done.
+    pub report: StepRepairReport,
+    /// [`check_step_solids`] of [`Self::step`]: always
+    /// [`StepSolidOutcome::ClosedSolids`].
+    pub check: StepSolidCheck,
+    /// The arena that holds [`Self::solids`].
+    pub topology: Topology,
+    /// The solids: those the file held, then those that were closed.
+    pub solids: Vec<SolidId>,
+}
+
+/// Why a file's gaps were not closed.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum StepRepairRefusal {
+    /// The file cannot be read, or states no face.
+    #[error("the file cannot be read")]
+    Unreadable(StepUnreadable),
+    /// An option is no number it could be used with.
+    #[error("invalid option: {reason}")]
+    InvalidOption {
+        /// Which, and why.
+        reason: String,
+    },
+    /// No solid came of it: gaps are wider than the tolerance.
+    #[error("no closed solid: {open_edges} edges stay open")]
+    NoSolid {
+        /// Edges that still bound one face only.
+        open_edges: usize,
+    },
+    /// Solids came of it, or were there, and faces are left over.
+    #[error("{faces} faces belong to no closed solid")]
+    LooseFaces {
+        /// How many.
+        faces: usize,
+        /// Edges that still bound one face only.
+        open_edges: usize,
+    },
+    /// A solid encloses nothing.
+    #[error("a solid encloses no volume")]
+    NoVolume,
+    /// There are more openings than may be covered. None was covered.
+    #[error("{found} openings, where at most {limit} are covered")]
+    TooManyOpenings {
+        /// Openings left once the gaps were closed.
+        found: usize,
+        /// [`StepRepairOptions::max_openings`].
+        limit: usize,
+    },
+    /// No face covers one of the openings.
+    #[error("an opening cannot be covered: {reason}")]
+    OpeningNotCovered {
+        /// What is in the way.
+        reason: String,
+    },
+    /// The part would change its size too much.
+    #[error("the size would change by {change}, more than {limit}")]
+    SizeChanged {
+        /// Change of the diagonal as a share of what it was.
+        change: f64,
+        /// [`StepRepairOptions::max_size_change`].
+        limit: f64,
+    },
+    /// The solids would change their volume too much.
+    #[error("the volume would change by {change}, more than {limit}")]
+    VolumeChanged {
+        /// Change of the volume as a share of what it was.
+        change: f64,
+        /// [`StepRepairOptions::max_volume_change`].
+        limit: f64,
+    },
+    /// Faces of the result have no triangles.
+    #[error("{faces} faces cannot be triangulated")]
+    FacesNotTriangulated {
+        /// How many.
+        faces: usize,
+    },
+    /// The faces close, but into no sound solid, or into one that does not
+    /// survive being written.
+    #[error("no sound solid: {reason}")]
+    Unsound {
+        /// What is wrong with it.
+        reason: String,
+    },
+}
+
+/// A refusal, with what was known of the file by then.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+#[error("{refusal}")]
+pub struct StepRepairError {
+    /// Why nothing was repaired.
+    pub refusal: StepRepairRefusal,
+    /// The file as it came, unless it could not be read.
+    pub before: Option<StepShapeCounts>,
+    /// The widest gap that was to be closed, in millimetres, unless it did
+    /// not come to that.
+    pub tolerance_mm: Option<f64>,
+}
+
+impl From<StepRepairRefusal> for StepRepairError {
+    fn from(refusal: StepRepairRefusal) -> Self {
+        Self {
+            refusal,
+            before: None,
+            tolerance_mm: None,
+        }
+    }
+}
+
+/// The widest gap to close in a part of this diagonal.
+fn default_tolerance(diagonal: f64) -> f64 {
+    (diagonal * 1e-3).clamp(1e-7, 0.05)
+}
+
+/// Make closed solids of everything a STEP file holds, or say why not.
+///
+/// Faces that belong to no closed solid are joined along the edges they
+/// share, within [`StepRepairOptions::tolerance`]. Only if the file then
+/// still holds no solid at all is each opening that is left covered with a
+/// new face: its plane where it is flat, else a surface through its edges.
+/// New faces are counted in the report. Solids that are closed already are
+/// not touched.
+///
+/// The result is written as STEP, read back and checked before it is handed
+/// out, and refused where any face is left over, any solid empty, or size or
+/// volume changed by more than the options allow.
+///
+/// # Errors
+///
+/// Returns the reason, with the counts of the file as it came.
+pub fn repair_step_solids(
+    bytes: &[u8],
+    options: &StepRepairOptions,
+) -> Result<StepRepair, StepRepairError> {
+    for (name, value) in [
+        ("tolerance", options.tolerance.unwrap_or(1.0)),
+        ("max_size_change", options.max_size_change),
+        ("max_volume_change", options.max_volume_change),
+    ] {
+        if !value.is_finite() || value < 0.0 || (name == "tolerance" && value == 0.0) {
+            return Err(StepRepairRefusal::InvalidOption {
+                reason: format!("{name} is {value}"),
+            }
+            .into());
+        }
+    }
+    let text = step_text(bytes).map_err(StepRepairRefusal::Unreadable)?;
+    let mut topo = Topology::new();
+    let shape = read_shape(&text, &mut topo, options.limits)
+        .map_err(|refusal| StepRepairRefusal::Unreadable(refusal.into()))?;
+    let request = MeshRequest {
+        deflection: options.deflection,
+        keep: false,
+    };
+    let surveyed = survey(&topo, &shape.bodies, request).map_err(|error| {
+        StepRepairRefusal::Unreadable(StepUnreadable::Contradictory {
+            reason: error.to_string(),
+        })
+    })?;
+    let before = StepShapeCounts::from(&surveyed);
+    let tolerance_mm = options
+        .tolerance
+        .unwrap_or_else(|| default_tolerance(before.diagonal_mm));
+    let refuse = |refusal| StepRepairError {
+        refusal,
+        before: Some(before),
+        tolerance_mm: Some(tolerance_mm),
+    };
+
+    if surveyed.solids.iter().any(|solid| !solid.has_volume) {
+        return Err(refuse(StepRepairRefusal::NoVolume));
+    }
+
+    let mut solids = Vec::new();
+    let mut loose = Vec::new();
+    for body in &shape.bodies {
+        if body.is_solid {
+            solids.push(body.solid);
+        } else {
+            loose.extend(solid_faces(&topo, body.solid).map_err(|error| refuse(unsound(&error)))?);
+        }
+    }
+    drop(shape);
+    let (mut capped_openings, mut new_faces) = (0, 0);
+    if !loose.is_empty() {
+        let openings = if solids.is_empty() {
+            options.max_openings
+        } else {
+            0
+        };
+        let closing = CloseOptions::new(tolerance_mm).with_max_openings(openings);
+        let closed =
+            close_faces(&mut topo, &loose, closing).map_err(|error| refuse(error.into()))?;
+        solids.extend(closed.solids);
+        if solids.is_empty() {
+            return Err(refuse(StepRepairRefusal::NoSolid {
+                open_edges: closed.open_edges,
+            }));
+        }
+        if !closed.loose.is_empty() {
+            return Err(refuse(StepRepairRefusal::LooseFaces {
+                faces: closed.loose.len(),
+                open_edges: closed.open_edges,
+            }));
+        }
+        capped_openings = closed.openings;
+        new_faces = closed.new_faces;
+    }
+
+    let deflection = before.diagonal_mm / 500.0;
+    let added = solids[before.solids..]
+        .iter()
+        .map(|&solid| solid_volume(&topo, solid, deflection))
+        .sum::<Result<f64, _>>()
+        .map_err(|error| refuse(unsound(&error)))?;
+    let step = write_step(&topo, &solids).map_err(|error| refuse(unsound(&error)))?;
+    let check =
+        read_back(&step, solids.len(), before.volume_mm3 + added, options).map_err(refuse)?;
+    let after = StepShapeCounts::from(&check);
+    let size_change = (after.diagonal_mm - before.diagonal_mm).abs() / before.diagonal_mm;
+    let volume_change = (before.volume_mm3 > 0.0)
+        .then(|| (after.volume_mm3 - before.volume_mm3).abs() / before.volume_mm3);
+    if size_change > options.max_size_change {
+        return Err(refuse(StepRepairRefusal::SizeChanged {
+            change: size_change,
+            limit: options.max_size_change,
+        }));
+    }
+    if let Some(change) = volume_change.filter(|&change| change > options.max_volume_change) {
+        return Err(refuse(StepRepairRefusal::VolumeChanged {
+            change,
+            limit: options.max_volume_change,
+        }));
+    }
+    Ok(StepRepair {
+        step,
+        report: StepRepairReport {
+            method: if new_faces == 0 {
+                StepRepairMethod::Healed
+            } else {
+                StepRepairMethod::HealedAndCapped
+            },
+            tolerance_mm,
+            capped_openings,
+            new_faces,
+            before,
+            after,
+            volume_change,
+            size_change,
+        },
+        check,
+        topology: topo,
+        solids,
+    })
+}
+
+fn unsound(error: &dyn std::error::Error) -> StepRepairRefusal {
+    StepRepairRefusal::Unsound {
+        reason: error.to_string(),
+    }
+}
+
+impl From<CloseRefusal> for StepRepairRefusal {
+    fn from(refusal: CloseRefusal) -> Self {
+        match refusal {
+            CloseRefusal::TooManyOpenings { found, limit } => {
+                Self::TooManyOpenings { found, limit }
+            }
+            CloseRefusal::OpeningNotCovered { reason } => Self::OpeningNotCovered { reason },
+            CloseRefusal::OpeningsNotLoops => Self::OpeningNotCovered {
+                reason: refusal.to_string(),
+            },
+            CloseRefusal::NoVolume => Self::NoVolume,
+            other => Self::Unsound {
+                reason: other.to_string(),
+            },
+        }
+    }
+}
+
+/// What the written file is to a reader, if that is `count` solids of
+/// `volume` together.
+fn read_back(
+    step: &str,
+    count: usize,
+    volume: f64,
+    options: &StepRepairOptions,
+) -> Result<StepSolidCheck, StepRepairRefusal> {
+    // The file is our own: it may be longer than the one it came from.
+    let mut limits = options.limits;
+    limits.max_input_bytes = limits.max_input_bytes.max(step.len());
+    limits.max_model_entities = limits.max_model_entities.max(step.len());
+    let check = check_step_solids(
+        step.as_bytes(),
+        &StepCheckOptions {
+            limits,
+            deflection: options.deflection,
+            keep_triangles: options.keep_triangles,
+        },
+    );
+    match &check.outcome {
+        StepSolidOutcome::ClosedSolids => {}
+        StepSolidOutcome::FacesNotTriangulated => {
+            return Err(StepRepairRefusal::FacesNotTriangulated {
+                faces: check.untriangulated_faces.len(),
+            });
+        }
+        StepSolidOutcome::SolidWithoutVolume => return Err(StepRepairRefusal::NoVolume),
+        outcome => {
+            return Err(StepRepairRefusal::Unsound {
+                reason: format!("written and read back it is {outcome:?}"),
+            });
+        }
+    }
+    let changed = (check.volume_mm3 - volume).abs() > volume * SAME_VOLUME;
+    if check.solids.len() != count || changed {
+        return Err(StepRepairRefusal::Unsound {
+            reason: format!(
+                "{count} solids of {volume} mm3, written and read back, are {} of {}",
+                check.solids.len(),
+                check.volume_mm3
+            ),
+        });
+    }
+    Ok(check)
+}
+
+/// How near the volumes of a part and of its file must be, as a share.
+const SAME_VOLUME: f64 = 1e-6;

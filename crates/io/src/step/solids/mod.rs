@@ -2,13 +2,21 @@
 //!
 //! [`check_step_solids`] reads everything a file states about shape, meshes
 //! and measures it, and says in one word what it is. Nothing is repaired.
+//! [`repair_step_solids`] closes the gaps of a file that holds none, or says
+//! why it cannot.
 //!
 //! Tier: native. Document in, report out: no session is involved.
 
 mod measure;
+mod repair;
 
 use remus_operations::tessellate::TriangleMesh;
 use remus_topology::Topology;
+
+pub use self::repair::{
+    StepRepair, StepRepairError, StepRepairMethod, StepRepairOptions, StepRepairRefusal,
+    StepRepairReport, StepShapeCounts, repair_step_solids,
+};
 
 use self::measure::{MeshRequest, Survey, survey};
 use super::reader::StepImportDiagnostic;

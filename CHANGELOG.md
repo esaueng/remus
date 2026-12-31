@@ -19,6 +19,13 @@ repository. The
   `MANIFOLD_SURFACE_SHAPE_REPRESENTATION`, as most systems write them. They
   used to be refused.
 
+* **Close the gaps of a STEP file.** `repair_step_solids` (native Rust) joins
+  the faces outside a file's closed solids within a tolerance, covers what
+  openings are left only where the file then holds no solid, and returns the
+  solids, their exact STEP file and a report. New faces are always counted; a
+  gap wider than the tolerance is refused, not stretched over. The work on
+  the faces is `remus_operations::solidify::close_faces`.
+
 * **One corner on the axis for partial revolves, on request.** A revolve of
   less than a full turn whose profile meets the axis gives every ring of the
   sweep its own copy of a corner on the axis, joined by arcs of no length.

@@ -59,7 +59,7 @@ TIERS: dict[str, list[str]] = {
     ],
     "remus-operations": [
         "journal_ops", "prepared_move", "multi_move", "imprint", "pattern", "assembly",
-        "sketch", "linked_sketch", "sew", "untrim", "offset_wire", "gear",
+        "sketch", "linked_sketch", "sew", "solidify", "untrim", "offset_wire", "gear",
     ],
 }
 
