@@ -242,7 +242,7 @@ fn a_chord_on_a_sheared_chart_reads_the_cells_of_that_chart() {
         limits,
     );
     let chord = ((0.4, 0.0), (1.0, 0.0), 2.4);
-    let mut twists =
+    let twists =
         |cells: &Cells| chord_twists(&mut Reader::new(&surface), cells, chord, bounds, limits);
     assert!(!twists(&chart));
     // The same cell upright in the parameters.

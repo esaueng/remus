@@ -455,7 +455,6 @@ fn read(topo: &Topology, solid: SolidId, deflection: f64, turn: f64, sparse: boo
         let range = offsets[i] as usize..offsets[i + 1] as usize;
         read_face(topo, face, &mesh, &mesh.indices[range], &mut reading);
     }
-    println!("deflection {deflection:e} turn {turn} sparse {sparse}: {reading:?}");
     reading
 }
 
@@ -622,7 +621,6 @@ fn a_twisted_face_alone_follows_its_surface() {
         let mesh = tessellate_with_tolerance(&body.topo, faces[2], deflection, 0.0).unwrap();
         let mut r = Reading::default();
         read_face(&body.topo, faces[2], &mesh, &mesh.indices, &mut r);
-        println!("alone at {deflection}: {r:?}");
         assert!(r.distance <= deflection * 1.001, "{r:?} at {deflection}");
         assert!(r.tilt < std::f64::consts::FRAC_PI_2);
     }

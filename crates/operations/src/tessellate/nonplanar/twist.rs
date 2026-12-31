@@ -45,7 +45,7 @@ use super::{
 };
 
 /// Rounds of halving, and so the most parts of one interval or chord: 2^12.
-const MAX_ROUNDS: usize = 12;
+const MAX_ROUNDS: i32 = 12;
 /// No interval or chord this short is halved: a hundred cells of the grid that
 /// merges mesh vertices.
 const MIN_LENGTH: f64 = 100.0 * super::MERGE_GRID;
@@ -238,7 +238,9 @@ fn before(from: f64, crease: f64) -> f64 {
     (crease - from).mul_add(-1e-6, crease)
 }
 
-/// The knots inside `(lo, hi)` across which the surface may fold.
+/// The knots inside `(lo, hi)` across which the surface may fold. A repeated
+/// knot is stored with the same bits each time.
+#[allow(clippy::float_cmp)]
 fn creases(knots: &[f64], degree: usize, (lo, hi): (f64, f64)) -> Vec<f64> {
     knots
         .chunk_by(|a, b| a == b)
@@ -321,8 +323,7 @@ pub(super) fn grid_lines(
     let mut us = lines((u0, u1), n_u, &folds_u);
     let mut vs = lines((v0, v1), n_v, &folds_v);
     let (mut changed, mut close) = (false, false);
-    #[allow(clippy::cast_precision_loss)]
-    let least = 0.5_f64.powi(MAX_ROUNDS as i32);
+    let least = 0.5_f64.powi(MAX_ROUNDS);
     for _ in 0..MAX_ROUNDS {
         if us.len().saturating_mul(vs.len()) > MAX_INTERIOR_GRID_POINTS {
             break;
@@ -763,6 +764,9 @@ pub(super) const MAX_FILLS: usize = 8;
 /// that is a sample of the boundary.
 pub(super) type Corner = (usize, (f64, f64), Option<Point3>);
 
+/// A side of a chart triangle: its two ids, the lower first, and its middle.
+type Side = ((usize, usize), (f64, f64));
+
 /// Where a triangulation of a twisted face still stands off the surface by
 /// more than `deflection`: places for more points.
 ///
@@ -781,7 +785,7 @@ pub(super) fn missing_points(
     };
     let origin = Point3::new(0.0, 0.0, 0.0);
     let mut reader = Reader::new(surface);
-    let mut sides: Vec<((usize, usize), (f64, f64))> = Vec::new();
+    let mut sides: Vec<Side> = Vec::new();
     let mut inside = Vec::new();
     for corners in triangles {
         let points = corners.map(|(_, (u, v), sample)| {
@@ -798,7 +802,7 @@ pub(super) fn missing_points(
                 let mut flat = Vec3::new(0.0, 0.0, 0.0);
                 for ((&part, (_, place, _)), point) in parts.iter().zip(corners).zip(points) {
                     uv = (part.mul_add(place.0, uv.0), part.mul_add(place.1, uv.1));
-                    flat = flat + (point - origin) * part;
+                    flat += (point - origin) * part;
                 }
                 let place = reader.at(uv.0, uv.1);
                 let off = place
@@ -841,7 +845,7 @@ pub(super) fn missing_points(
         .filter(|pair| pair[0].0 == pair[1].0)
         .map(|pair| pair[0])
         .collect();
-    let split = |side: &Option<((usize, usize), (f64, f64))>| {
+    let split = |side: &Option<Side>| {
         side.is_some_and(|(ends, _)| shared.binary_search_by_key(&ends, |s| s.0).is_ok())
     };
     let inside = inside
