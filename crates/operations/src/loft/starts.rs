@@ -18,109 +18,265 @@
 //! and does not change when either is moved, tilted or scaled.
 //!
 //! A square and the same square turned by 45° have two best shifts, which
-//! rounding would choose between. Shifts within [`TIE`] of the best therefore
-//! count as equally good. Of those the caller's own order is kept if it is
-//! one, else the first is taken, going round from the caller's start.
+//! rounding would choose between. Shifts that moving the points by a
+//! millionth of their distance from the centre could make the best ([`TIE`])
+//! therefore count as equally good. Of those the caller's own order is kept if
+//! it is one, else the first is taken, going round from the caller's start.
+//! Every other limit here is the rounding error of the coordinates themselves
+//! ([`Outline::doubt`]), so that neither the size of a section nor where it
+//! stands decides anything.
 //!
 //! # Sections with different numbers of points
 //!
 //! Every section gets as many points as the one with the most, and keeps every
 //! corner it was drawn with. The points a section has to spare are shared out
 //! between its sides by length, and each side spreads its own evenly
-//! ([`layouts`]). The shares are seldom whole, so there are a few ways to round
-//! them. They are compared together with the shifts, by the same closeness: one
-//! choice settles both which corners are joined and where the points between
-//! them lie.
+//! ([`Layouts`]). The shares are seldom whole, so there are a few ways to
+//! round them. All are compared together with the shifts, by the same
+//! closeness: one choice settles both which corners are joined and where the
+//! points between them lie.
+
+use std::f64::consts::PI;
+use std::ops::{Add, Range, Sub};
 
 use remus_math::compact_sort::CompactSort as _;
-use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
 
-use crate::winding::{newell_normal, polygon_centroid};
+use crate::winding::polygon_centroid;
 
-/// Closeness below the best that still counts as equally good. It is far above
-/// rounding, and far below the 1 − cos(2π/n) that one step costs among `n`
-/// points spread round a circle, for any `n` under 4000.
+/// How far, as a part of their distance from the centre, the points may be off
+/// for two shifts to count as equally good. It protects the caller's order
+/// where a tie was drawn with coordinates of six or seven digits, and turns
+/// nothing by more than a millionth of a radian.
 const TIE: f64 = 1e-6;
 
-/// Whether the section's points are told apart by more than their tolerance.
-/// A section drawn to stand for a point turns nothing that can be seen.
-const LEAST_REACH: f64 = 100.0;
+/// The same where a section's spare points can be placed in several ways and
+/// the caller drew none of them. It protects from the last digits of the input
+/// only: with thousands of points, one corner a step out of place costs less
+/// than [`TIE`] would let pass.
+const SPREAD_TIE: f64 = 1e-10;
 
-/// A section's points about their centre, and the unit normal they wind
-/// about. `None` for a section that is no more than a point or a line.
-fn about_centre(ring: &[Point3]) -> Option<(Vec<Vec3>, Vec3)> {
-    let centre = polygon_centroid(ring);
-    let spokes: Vec<Vec3> = ring.iter().map(|&p| p - centre).collect();
-    let reach = spokes.iter().map(|s| s.length()).fold(0.0, f64::max);
-    if !reach.is_finite() || reach <= LEAST_REACH * Tolerance::new().linear {
-        return None;
+/// A section smaller than its neighbour by this factor stands for a point, and
+/// keeps the caller's order: turned any way at all, it moves no wall by more
+/// than this part of the loft's width.
+const STANDS_FOR_A_POINT: f64 = 1e-6;
+
+/// How far a coordinate may be off, as a part of the largest one: the few
+/// roundings that placing a point takes.
+const ROUNDING: f64 = 8.0 * f64::EPSILON;
+
+/// A section about its centre.
+struct Outline {
+    centre: Point3,
+    spokes: Vec<Vec3>,
+    /// The unit normal the section winds about.
+    normal: Vec3,
+    /// The farthest point's distance from the centre.
+    reach: f64,
+    /// How far rounding may have moved a point.
+    blur: f64,
+    /// The angle rounding may have turned the section by, or tilted its
+    /// normal: `blur` over the section's width.
+    doubt: f64,
+}
+
+impl Outline {
+    /// `None` for a section whose points rounding cannot tell from a point or
+    /// a line, which winds about nothing.
+    fn of(ring: &[Point3]) -> Option<Self> {
+        let centre = polygon_centroid(ring);
+        let spokes: Vec<Vec3> = ring.iter().map(|&p| p - centre).collect();
+        let next = spokes.iter().cycle().skip(1);
+        let (mut normal, mut around) = (Vec3::new(0.0, 0.0, 0.0), 0.0);
+        for (&a, &b) in spokes.iter().zip(next) {
+            normal += a.cross(b);
+            around += (b - a).length();
+        }
+        let reach = spokes.iter().map(|s| s.length()).fold(0.0, f64::max);
+        let farthest = ring.iter().flat_map(|p| p.0).map(f64::abs);
+        let blur = ROUNDING * farthest.fold(reach, f64::max);
+        // Moving every point by `blur` changes the normal, twice the area
+        // long, by no more than twice the way round times that.
+        let doubt = 2.0 * blur * around / normal.length();
+        (doubt < 1.0).then_some(())?;
+        Some(Self {
+            centre,
+            spokes,
+            normal: normal.normalize().ok()?,
+            reach,
+            blur,
+            doubt,
+        })
     }
-    Some((spokes, newell_normal(ring).normalize().ok()?))
 }
 
 /// Whether the two outlines wind opposite ways about the line between their
 /// centres, so that one has to be read backwards.
 pub(super) fn opposed(a: &[Point3], b: &[Point3]) -> bool {
-    let faces = |ring: &[Point3], way: Vec3| newell_normal(ring).normalize().map(|n| n.dot(way));
-    let Ok(way) = (polygon_centroid(b) - polygon_centroid(a)).normalize() else {
+    let (Some(a), Some(b)) = (Outline::of(a), Outline::of(b)) else {
         return false;
     };
-    let (Ok(a), Ok(b)) = (faces(a, way), faces(b, way)) else {
-        return false;
+    let way = b.centre - a.centre;
+    let blur = a.blur + b.blur;
+    // A plane that holds the way across faces neither side of it, and only
+    // rounding says that it does not.
+    let side = |outline: &Outline| {
+        let rise = outline.normal.dot(way);
+        let clear = rise.abs() > outline.doubt * way.length() + blur;
+        if clear { rise.signum() } else { 0.0 }
     };
-    // A plane that holds the way across faces neither side of it.
-    a.min(b) < -TIE && a.max(b) > TIE
+    side(&a) * side(&b) < 0.0
 }
 
-/// The closeness of `a` and `b` for each shift of `b`. `None` where a turn
-/// means nothing: a section that is a point or a line, or planes that face
-/// exactly opposite ways, which no smallest turn lays parallel.
-pub(super) fn closeness(a: &[Point3], b: &[Point3]) -> Option<Vec<f64>> {
-    let (p, na) = about_centre(a)?;
-    let (q, nb) = about_centre(b)?;
-    let (axis, cos) = (nb.cross(na), nb.dot(na));
-    if p.len() != q.len() || cos < TIE - 1.0 {
-        return None;
-    }
-    let laid: Vec<Vec3> = q
-        .iter()
-        .map(|&v| {
-            let across = axis.cross(v);
-            v + across + axis.cross(across) * (1.0 / (1.0 + cos))
+/// Two sections laid parallel, their centres together, by the smallest turn
+/// that does it.
+struct Pair {
+    near: Vec<Vec3>,
+    laid: Vec<Vec3>,
+    /// The angle between them that rounding leaves open.
+    doubt: f64,
+}
+
+impl Pair {
+    /// `None` where a turn means nothing: a section that is, or stands for, no
+    /// more than a point or a line, or planes that face exactly opposite ways,
+    /// which no smallest turn lays parallel.
+    fn of(near: &[Point3], ring: &[Point3]) -> Option<Self> {
+        let (a, b) = (Outline::of(near)?, Outline::of(ring)?);
+        if a.reach.min(b.reach) <= STANDS_FOR_A_POINT * a.reach.max(b.reach) {
+            return None;
+        }
+        // Mirrored across its own plane, then across the plane halfway to the
+        // other's. Halfway is as uncertain as the normals are, over how much
+        // of them is left when they are added up.
+        let sum = a.normal + b.normal;
+        let halfway = sum.normalize().ok()?;
+        let mirror = |v: Vec3, across: Vec3| v - across * (2.0 * across.dot(v));
+        let laid = |&v: &Vec3| mirror(mirror(v, b.normal), halfway);
+        Some(Self {
+            laid: b.spokes.iter().map(laid).collect(),
+            near: a.spokes,
+            doubt: (a.doubt + b.doubt) * (1.0 + 2.0 / sum.length()),
         })
-        .collect();
-    let squares = |spokes: &[Vec3]| spokes.iter().map(|s| s.dot(*s)).sum::<f64>();
-    let scale = 1.0 / (squares(&p).sqrt() * squares(&laid).sqrt());
-    let n = p.len();
-    let shifts = (0..n).map(|shift| {
-        let turned = laid[shift..].iter().chain(&laid[..shift]);
-        p.iter().zip(turned).map(|(p, q)| p.dot(*q)).sum::<f64>() * scale
+    }
+
+    /// Call `each` with the number of every layout of the laid section's
+    /// corners and its closeness for each of the `shifts`.
+    ///
+    /// From one layout to the next few corners move, by one step each, and
+    /// only the points on the sides beside them with them. Every corner moves
+    /// at most once, so all the layouts together cost no more than three
+    /// comparisons of every point with every other.
+    #[allow(clippy::cast_precision_loss)]
+    fn compare(
+        &self,
+        layouts: &Layouts,
+        shifts: Range<usize>,
+        mut each: impl FnMut(usize, &[f64]),
+    ) {
+        let n = self.near.len();
+        let mut places = layouts.first.clone();
+        let mut laid = fill(&self.laid, &places);
+        // The near points add up to nothing, so the sums do not depend on
+        // where the laid ones' centre is, which moves with the layout.
+        let mut sums: Vec<f64> = shifts
+            .clone()
+            .map(|shift| {
+                let turned = laid[shift..].iter().chain(&laid[..shift]);
+                self.near.iter().zip(turned).map(|(p, q)| p.dot(*q)).sum()
+            })
+            .collect();
+        let near_square: f64 = self.near.iter().map(|p| p.dot(*p)).sum();
+        for layout in 0..=layouts.moves.len() {
+            if layout > 0 {
+                let moved = &layouts.moves[layout - 1];
+                for &corner in moved {
+                    places[corner] += 1;
+                }
+                for side in moved.iter().flat_map(|&corner| [corner - 1, corner]) {
+                    for (at, point) in (places[side]..).zip(along(&self.laid, &places, side)) {
+                        let by = point - laid[at];
+                        laid[at] = point;
+                        for (sum, shift) in sums.iter_mut().zip(shifts.clone()) {
+                            *sum += self.near[(at + n - shift) % n].dot(by);
+                        }
+                    }
+                }
+            }
+            let centre = laid.iter().fold(Vec3::new(0.0, 0.0, 0.0), |c, &q| c + q);
+            let square: f64 = laid.iter().map(|q| q.dot(*q)).sum();
+            let square = square - centre.dot(centre) / n as f64;
+            let scale = 1.0 / (near_square.sqrt() * square.sqrt());
+            let closeness: Vec<f64> = sums.iter().map(|sum| sum * scale).collect();
+            each(layout, &closeness);
+        }
+    }
+
+    /// The least closeness as good as `best`: that of a section turned further
+    /// by the angle that moving every point by a part `tie` of its distance
+    /// can turn it. Adding up `n` products is off by at most `n` roundings.
+    #[allow(clippy::cast_precision_loss)]
+    fn as_good_as(&self, best: f64, tie: f64) -> f64 {
+        let turn = (tie + self.doubt).min(PI);
+        let sine = (1.0 - best * best).max(0.0).sqrt();
+        best * turn.cos() - sine * turn.sin() - self.near.len() as f64 * f64::EPSILON
+    }
+}
+
+/// The shift of `ring` that turns it least from `near`, among those that
+/// `fit`. `None` when none does. Where a turn means nothing it is the first
+/// that fits.
+pub(super) fn least_turn(
+    near: &[Point3],
+    ring: &[Point3],
+    fits: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let mut fitting = (0..ring.len()).filter(|&shift| fits(shift));
+    let Some(pair) = Pair::of(near, ring).filter(|_| near.len() == ring.len()) else {
+        return fitting.next();
+    };
+    let mut closeness = Vec::new();
+    let drawn = Layouts::of(ring, ring.len());
+    pair.compare(&drawn, 0..ring.len(), |_, row| closeness = row.to_vec());
+    let fitting: Vec<usize> = fitting.collect();
+    let best = fitting.iter().map(|&shift| closeness[shift]);
+    let least = pair.as_good_as(best.fold(f64::NEG_INFINITY, f64::max), TIE);
+    fitting.into_iter().find(|&shift| closeness[shift] >= least)
+}
+
+/// The least turned way to give the laid section `near`'s number of points:
+/// the layout and the shift, one of the `shifts`. Of equally good ones it is
+/// the first layout at the first shift.
+fn least_turned_layout(pair: &Pair, layouts: &Layouts, shifts: Range<usize>) -> (usize, usize) {
+    let mut best = vec![f64::NEG_INFINITY; shifts.len()];
+    pair.compare(layouts, shifts.clone(), |_, row| {
+        for (best, &closeness) in best.iter_mut().zip(row) {
+            *best = best.max(closeness);
+        }
     });
-    Some(shifts.collect())
+    let tie = if layouts.moves.is_empty() {
+        TIE
+    } else {
+        SPREAD_TIE
+    };
+    let most = best.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let least = pair.as_good_as(most, tie);
+    let shift = shifts.start + best.iter().position(|&c| c >= least).unwrap_or(0);
+    // The same sums again, for that shift alone.
+    let mut taken = None;
+    pair.compare(layouts, shift..shift + 1, |layout, row| {
+        if taken.is_none() && row[0] >= least {
+            taken = Some(layout);
+        }
+    });
+    (taken.unwrap_or(0), shift)
 }
 
-/// The shift to take among those that `fit`: one as good as the best of them
-/// if the caller's own order fits, else one as good as the best of all.
-/// `None` when no shift that fits is.
-pub(super) fn least_turn(closeness: &[f64], fits: impl Fn(usize) -> bool) -> Option<usize> {
-    let own = fits(0);
-    let best = closeness
-        .iter()
-        .enumerate()
-        .filter(|&(shift, _)| !own || fits(shift))
-        .map(|(_, &c)| c)
-        .fold(f64::NEG_INFINITY, f64::max);
-    (0..closeness.len()).find(|&shift| closeness[shift] >= best - TIE && fits(shift))
-}
-
-/// Parameters closer together than this are one, whatever rounding made of
-/// them.
+/// Parts of a step closer together than this are one. It protects from the
+/// rounding of the sums of the shares, which made two corners round at once
+/// into two layouts; it is that of thousands of points, and a billionth of a
+/// step.
 const SAME_PLACE: f64 = 1e-9;
-
-/// Comparisons of two points that choosing one section's layout may take.
-/// Past it only some of the layouts are tried.
-const MOST_COMPARISONS: usize = 1 << 26;
 
 /// Share `count` points out between the sides of a closed outline, in
 /// proportion to their lengths but at least one to each, so that a short side
@@ -151,71 +307,101 @@ fn shares(lengths: &[f64], count: usize) -> Vec<f64> {
     }
 }
 
-/// The ways to place a section's corners among `count` points: for each, the
-/// place of every corner, the first at 0, and `count` to close.
+/// The ways to place a section's corners among a number of points.
 ///
 /// Corner `e` belongs at the sum `G` of the shares before it, which is rounded
 /// after moving all of them on by the same part of a step. The parts at which
 /// some corner rounds the other way divide the step, and each piece is one
 /// layout. The layouts are the same from whichever corner the outline is
 /// drawn, and there is only the even one where every `G` is whole.
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss
-)]
-fn layouts(ring: &[Point3], count: usize) -> Vec<Vec<usize>> {
-    if ring.len() >= count || ring.is_empty() {
-        return vec![(0..=ring.len()).collect()];
-    }
-    let next = ring.iter().cycle().skip(1);
-    let lengths: Vec<f64> = ring
-        .iter()
-        .zip(next)
-        .map(|(&a, &b)| (b - a).length())
-        .collect();
-    let mut reached = 0.0;
-    let mut places = vec![0.0];
-    for share in &shares(&lengths, count)[..ring.len() - 1] {
-        reached += share;
-        places.push(reached);
-    }
-    // In (−0.5, 0.5]; corner 0 itself rounds the other way at 0.5.
-    let mut parts: Vec<f64> = places
-        .iter()
-        .map(|g| 0.5 - g)
-        .map(|x| x - (x - 0.5).ceil())
-        .collect();
-    parts.push(-0.5);
-    parts.compact_sort_unstable_by(f64::total_cmp);
-    let pieces = parts
-        .windows(2)
-        .filter(|pair| pair[1] - pair[0] > SAME_PLACE);
-    let middles: Vec<f64> = pieces.map(|pair| f64::midpoint(pair[0], pair[1])).collect();
-    let each = count.saturating_mul(count);
-    let stride = middles.len().saturating_mul(each) / MOST_COMPARISONS + 1;
-    middles
-        .iter()
-        .step_by(stride)
-        .map(|middle| {
-            let places = places.iter().map(|g| (middle + g).round() as usize);
-            places.chain([count]).collect()
-        })
-        .collect()
+struct Layouts {
+    /// The place of every corner in the first layout, corner 0 at 0, and the
+    /// number of points to close.
+    first: Vec<usize>,
+    /// The corners that move on by one step to each layout after it.
+    moves: Vec<Vec<usize>>,
 }
 
-/// The section's corners at their places, and points spread evenly along the
-/// sides between them.
+impl Layouts {
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )]
+    fn of(ring: &[Point3], count: usize) -> Self {
+        if ring.len() >= count || ring.is_empty() {
+            return Self {
+                first: (0..=ring.len()).collect(),
+                moves: Vec::new(),
+            };
+        }
+        let next = ring.iter().cycle().skip(1);
+        let lengths: Vec<f64> = ring
+            .iter()
+            .zip(next)
+            .map(|(&a, &b)| (b - a).length())
+            .collect();
+        let mut reached = 0.0;
+        let mut first = vec![0];
+        // The part of a step at which each corner rounds up, in (−0.5, 0.5].
+        // Corner 0 does at 0.5, where the step ends.
+        let mut parts = Vec::with_capacity(ring.len());
+        for (corner, share) in (1..).zip(&shares(&lengths, count)[..ring.len() - 1]) {
+            reached += share;
+            let part = 0.5 - reached;
+            let part = part - (part - 0.5).ceil();
+            first.push((reached + part - 0.5).round() as usize);
+            parts.push((part, corner));
+        }
+        first.push(count);
+        parts.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut moves: Vec<Vec<usize>> = Vec::new();
+        let mut before = -0.5;
+        for (part, corner) in parts {
+            if 0.5 - part <= SAME_PLACE {
+                break;
+            }
+            if part - before > SAME_PLACE {
+                moves.push(vec![corner]);
+            } else if let Some(together) = moves.last_mut() {
+                together.push(corner);
+            } else {
+                first[corner] += 1;
+            }
+            before = part;
+        }
+        Self { first, moves }
+    }
+
+    /// The places of the corners in layout `layout`.
+    fn places(&self, layout: usize) -> Vec<usize> {
+        let mut places = self.first.clone();
+        for &corner in self.moves[..layout].iter().flatten() {
+            places[corner] += 1;
+        }
+        places
+    }
+}
+
+/// Corner `side` and the points spread evenly from it to the next.
 #[allow(clippy::cast_precision_loss)]
-fn fill(ring: &[Point3], places: &[usize]) -> Vec<Point3> {
-    let next = ring.iter().cycle().skip(1);
-    let sides = ring.iter().zip(next).zip(places.windows(2));
-    sides
-        .flat_map(|((&a, &b), places)| {
-            let parts = places[1] - places[0];
-            let between = move |i| a + (b - a) * (i as f64 / parts as f64);
-            std::iter::once(a).chain((1..parts).map(between))
-        })
+fn along<P>(corners: &[P], places: &[usize], side: usize) -> impl Iterator<Item = P>
+where
+    P: Copy + Add<Vec3, Output = P> + Sub<Output = Vec3>,
+{
+    let (a, b) = (corners[side], corners[(side + 1) % corners.len()]);
+    let parts = places[side + 1] - places[side];
+    let between = move |i| a + (b - a) * (i as f64 / parts as f64);
+    std::iter::once(a).chain((1..parts).map(between))
+}
+
+/// The section's corners at their places, and the points between them.
+fn fill<P>(corners: &[P], places: &[usize]) -> Vec<P>
+where
+    P: Copy + Add<Vec3, Output = P> + Sub<Output = Vec3>,
+{
+    (0..corners.len())
+        .flat_map(|side| along(corners, places, side))
         .collect()
 }
 
@@ -226,41 +412,33 @@ fn fill(ring: &[Point3], places: &[usize]) -> Vec<Point3> {
 /// and winds the same way; without, corner 0 of each stays with corner 0 of
 /// the next. The sections are matched outwards from the first that has `count`
 /// points already. Index 0 stays the first section's own first corner, and
-/// every other section's too where that is as close as any.
-pub(super) fn match_rings(rings: &mut [Vec<Point3>], count: usize, turn: bool) {
+/// every other section's too where that is as close as any. `points` says
+/// whether the first and the last section stand for a point, which has no
+/// turn.
+pub(super) fn match_rings(rings: &mut [Vec<Point3>], count: usize, turn: bool, points: [bool; 2]) {
     let widest = rings.iter().position(|r| r.len() == count).unwrap_or(0);
+    let last = rings.len() - 1;
     let up = (widest + 1..rings.len()).map(|k| (k - 1, k));
     let down = (0..widest).rev().map(|k| (k + 1, k));
     let mut turned = vec![0; rings.len()];
     for (near, k) in up.chain(down) {
         let mut ring = std::mem::take(&mut rings[k]);
-        let near_ring = &rings[near];
-        if turn && opposed(near_ring, &ring) {
+        // Compared as the caller paired the two, wherever the neighbour has
+        // been turned to since.
+        let mut near_ring = rings[near].clone();
+        near_ring.rotate_right(turned[near]);
+        if turn && opposed(&near_ring, &ring) {
             ring[1..].reverse();
         }
-        // The neighbour is already turned; the shift is counted from the
-        // caller's own pairing of the two.
-        let mut ways: Vec<Vec<Point3>> = layouts(&ring, count)
-            .iter()
-            .map(|places| {
-                let mut way = fill(&ring, places);
-                way.rotate_left(turned[near]);
-                way
-            })
-            .collect();
-        let scores: Option<Vec<_>> = ways.iter().map(|way| closeness(near_ring, way)).collect();
-        let taken = scores.and_then(|scores| {
-            // Every layout at the first shift, then every one at the next.
-            let all: Vec<f64> = (0..count)
-                .flat_map(|shift| scores.iter().map(move |score| score[shift]))
-                .collect();
-            least_turn(&all, |i| turn || i < scores.len())
-        });
-        let taken = taken.unwrap_or(0);
-        let (shift, way) = (taken / ways.len(), taken % ways.len());
-        let mut ring = ways.swap_remove(way);
-        ring.rotate_left(shift);
+        let point = |k: usize| (k == 0 && points[0]) || (k == last && points[1]);
+        let layouts = Layouts::of(&ring, count);
+        let shifts = 0..if turn { count } else { 1 };
+        let (layout, shift) = Pair::of(&near_ring, &ring)
+            .filter(|_| !point(near) && !point(k))
+            .map_or((0, 0), |pair| least_turned_layout(&pair, &layouts, shifts));
+        let mut ring = fill(&ring, &layouts.places(layout));
         turned[k] = (turned[near] + shift) % count;
+        ring.rotate_left(turned[k]);
         rings[k] = ring;
     }
     // Back to where the first section was drawn from.
@@ -277,6 +455,7 @@ mod tests {
     use std::f64::consts::{FRAC_PI_4, TAU};
 
     use super::*;
+    use crate::winding::newell_normal;
 
     fn regular(sides: u32, turn: f64) -> Vec<Point3> {
         (0..sides)
@@ -288,13 +467,28 @@ mod tests {
     }
 
     fn shift(a: &[Point3], b: &[Point3]) -> usize {
-        least_turn(&closeness(a, b).unwrap(), |_| true).unwrap()
+        least_turn(a, b, |_| true).unwrap()
+    }
+
+    fn closeness(a: &[Point3], b: &[Point3]) -> Vec<f64> {
+        let mut out = Vec::new();
+        let pair = Pair::of(a, b).unwrap();
+        pair.compare(&Layouts::of(b, a.len()), 0..a.len(), |_, row| {
+            out.extend(row);
+        });
+        out
+    }
+
+    fn every_layout(ring: &[Point3], count: usize) -> Vec<Vec<usize>> {
+        let layouts = Layouts::of(ring, count);
+        let all = (0..=layouts.moves.len()).map(|k| layouts.places(k));
+        all.collect()
     }
 
     #[test]
     fn closeness_is_the_cosine_of_the_turn() {
         for turn in [0.0_f64, 0.3, 1.2] {
-            let c = closeness(&regular(8, 0.0), &regular(8, turn)).unwrap();
+            let c = closeness(&regular(8, 0.0), &regular(8, turn));
             for (k, c) in (0_u32..).zip(c) {
                 let angle = turn + f64::from(k) * FRAC_PI_4;
                 assert!((c - angle.cos()).abs() < 1e-14, "{turn} {k}: {c}");
@@ -316,26 +510,67 @@ mod tests {
     }
 
     #[test]
-    fn a_shift_that_does_not_fit_is_taken_only_past_the_callers_own() {
-        let c = [0.2, 0.9, 0.5, -0.9];
-        assert_eq!(least_turn(&c, |_| true), Some(1));
-        assert_eq!(least_turn(&c, |s| s % 2 == 0), Some(2));
-        assert_eq!(least_turn(&c, |s| s == 1), Some(1));
-        assert_eq!(least_turn(&c, |s| s == 2), None);
-        assert_eq!(least_turn(&c, |_| false), None);
+    fn the_best_shift_that_fits_is_taken_from_every_start() {
+        // Steps of 45°, the upper one turned back by one and a bit.
+        let (lower, upper) = (regular(8, 0.0), regular(8, -FRAC_PI_4 - 0.1));
+        assert_eq!(shift(&lower, &upper), 1);
+        for first in 0..8 {
+            let mut drawn = upper.clone();
+            drawn.rotate_left(first);
+            let even = |shift: usize| (shift + first).is_multiple_of(2);
+            let taken = least_turn(&lower, &drawn, even).unwrap();
+            assert_eq!((taken + first) % 8, 2);
+            assert_eq!(least_turn(&lower, &drawn, |s| s == 5), Some(5));
+            assert_eq!(least_turn(&lower, &drawn, |_| false), None);
+        }
+    }
+
+    /// The sums carried from layout to layout against those of every layout
+    /// filled afresh.
+    #[test]
+    fn every_layout_is_compared_as_if_it_were_the_only_one() {
+        let corner = |x, y| Point3::new(x, y, 0.0);
+        let ring = [
+            corner(0.0, 0.0),
+            corner(41.0, 0.0),
+            corner(40.0, 19.9),
+            corner(39.9, 20.0),
+            corner(7.0, 11.0),
+            corner(0.0, 20.0),
+        ];
+        for count in 7_u32..60 {
+            let near = regular(count, 0.4);
+            let count = near.len();
+            let layouts = Layouts::of(&ring, count);
+            let ways: Vec<_> = (0..=layouts.moves.len())
+                .map(|k| fill(&ring, &layouts.places(k)))
+                .collect();
+            let alone: Vec<f64> = ways.iter().flat_map(|way| closeness(&near, way)).collect();
+            let mut carried = Vec::new();
+            let pair = Pair::of(&near, &ring).unwrap();
+            pair.compare(&layouts, 0..count, |_, row| carried.extend(row));
+            assert_eq!(carried.len(), alone.len());
+            for (a, b) in carried.iter().zip(&alone) {
+                assert!((a - b).abs() < 1e-14, "{count}: {a} {b}");
+            }
+            let most = alone.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let (layout, shift) = least_turned_layout(&pair, &layouts, 0..count);
+            assert!(alone[layout * count + shift] > most - 1e-9);
+        }
     }
 
     #[test]
     fn a_section_standing_for_a_point_is_left_alone() {
         let point: Vec<_> = regular(4, 0.0)
             .into_iter()
-            .map(|p| Point3::new(p.x() * 1e-6, p.y() * 1e-6, 9.0))
+            .map(|p| Point3::new(p.x() * 1e-7, p.y() * 1e-7, 9.0))
             .collect();
         let mut rings = [regular(4, 2.0), point.clone(), regular(4, 3.0)];
         let kept = rings.clone();
-        match_rings(&mut rings, 4, true);
+        match_rings(&mut rings, 4, true, [false; 2]);
         assert_eq!(rings, kept);
-        assert!(closeness(&point, &kept[0]).is_none());
+        assert!(Pair::of(&point, &kept[0]).is_none());
+        assert!(Pair::of(&point, &point).is_some());
     }
 
     #[test]
@@ -354,7 +589,7 @@ mod tests {
                 let mut ring = sliver.to_vec();
                 ring.rotate_left(first);
                 let mut found = Vec::new();
-                for places in layouts(&ring, count) {
+                for places in every_layout(&ring, count) {
                     let filled = fill(&ring, &places);
                     assert_eq!(filled.len(), count);
                     for (corner, &place) in ring.iter().zip(&places) {
@@ -387,10 +622,10 @@ mod tests {
             ]
             .map(|(x, y)| Point3::new(x, y, 0.0))
             .to_vec();
-            assert_eq!(layouts(&ring, 12), [[0, 4, 6, 10, 12]]);
+            assert_eq!(every_layout(&ring, 12), [[0, 4, 6, 10, 12]]);
             // 10⅔ points to a long side: two ways, one the other's mirror.
             let two = [[0, 10, 16, 26, 32], [0, 11, 16, 27, 32]];
-            assert_eq!(layouts(&ring, 32), two);
+            assert_eq!(every_layout(&ring, 32), two);
         }
     }
 
@@ -398,7 +633,81 @@ mod tests {
     fn sections_that_are_no_more_than_a_point_are_filled() {
         let point = vec![Point3::new(1.0, 2.0, 3.0); 3];
         let mut rings = [point.clone(), regular(8, 0.0)];
-        match_rings(&mut rings, 8, true);
+        match_rings(&mut rings, 8, true, [false; 2]);
         assert_eq!(rings, [vec![point[0]; 8], regular(8, 0.0)]);
+    }
+
+    /// Random pairs of outlines of any size, tapered, turned, bent and moved
+    /// aside: whichever corner the second is drawn from and whichever way
+    /// round, the same points are joined.
+    #[test]
+    fn neither_the_start_nor_the_direction_decides() {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut random = move |low: f64, high: f64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            low + (high - low) * f64::from((state >> 32) as u32) / f64::from(u32::MAX)
+        };
+        for case in 0..300 {
+            let size = 10.0_f64.powf(random(-5.0, 5.0));
+            let taper = 10.0_f64.powf(random(-3.0, 0.0));
+            let aside = [0.0, 1.0, 1000.0][case % 3] * random(-1.0, 1.0);
+            let bend = [0.0, 1.0, PI - 1e-4][case / 3 % 3];
+            let place = |p: [f64; 2]| {
+                let (x, y) = (taper * p[0] + 3.0, taper * p[1]);
+                let (sin, cos) = f64::sin_cos(bend);
+                Point3::new(
+                    size * (x * cos + aside),
+                    size * (y + 0.3 * aside),
+                    size * (1.0 - x * sin),
+                )
+            };
+            let mut outline = |sides: u32| -> Vec<[f64; 2]> {
+                let turn = random(0.0, TAU);
+                (0..sides)
+                    .map(|i| {
+                        let part = (f64::from(i) + random(-0.3, 0.3)) / f64::from(sides);
+                        let (sin, cos) = (turn + TAU * part).sin_cos();
+                        let radius = random(0.5, 1.0);
+                        [radius * cos, radius * sin]
+                    })
+                    .collect()
+            };
+            let most = if case % 10 == 9 { 400 } else { 9 };
+            let lower: Vec<Point3> = outline(3 + case as u32 * 7 % most)
+                .iter()
+                .map(|p| Point3::new(size * p[0], size * p[1], 0.0))
+                .collect();
+            let upper: Vec<Point3> = outline(3 + case as u32 * 5 % most)
+                .into_iter()
+                .map(place)
+                .collect();
+            let count = lower.len().max(upper.len());
+            let mut joined: Option<Vec<Point3>> = None;
+            for first in (0..upper.len()).step_by(upper.len() / 7 + 1) {
+                for back in [false, true] {
+                    let mut drawn = upper.clone();
+                    drawn.rotate_left(first);
+                    if back {
+                        drawn.reverse();
+                    }
+                    let mut rings = [lower.clone(), drawn];
+                    match_rings(&mut rings, count, true, [false; 2]);
+                    // Both follow the one with the most points round.
+                    if newell_normal(&rings[0]).z() < 0.0 {
+                        for ring in &mut rings {
+                            ring[1..].reverse();
+                        }
+                    }
+                    let ring = rings.concat();
+                    let kept = joined.get_or_insert_with(|| ring.clone());
+                    for (p, q) in kept.iter().zip(&ring) {
+                        let off = (*p - *q).length();
+                        assert!(off < 1e-9 * size * taper, "{case} {first} {back}: {off}");
+                    }
+                }
+            }
+        }
     }
 }

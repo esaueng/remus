@@ -43,6 +43,9 @@ fn canonical_polygon_junctions(points: Vec<Point3>) -> Vec<Point3> {
 enum Starts {
     /// Where the section is least turned from the one before ([`starts`]).
     LeastTurn,
+    /// The same, with a first or a last section that stands for a point and
+    /// has no turn of its own.
+    ToPoints { first: bool, last: bool },
     /// Where the caller's outline starts.
     AsGiven,
 }
@@ -442,7 +445,11 @@ fn match_rings(
             reason: "loft profiles must have at least 3 vertices".into(),
         });
     }
-    starts::match_rings(profile_verts, n, starts == Starts::LeastTurn);
+    let points = match starts {
+        Starts::ToPoints { first, last } => [first, last],
+        Starts::LeastTurn | Starts::AsGiven => [false; 2],
+    };
+    starts::match_rings(profile_verts, n, starts != Starts::AsGiven, points);
 
     // Ensure profile vertex winding is CCW relative to the stacking direction.
     // The side normal formula `edge_dir.cross(connect_dir)` gives outward normals
@@ -972,9 +979,7 @@ fn reverse_profile_edges(profile: &mut [ProfileEdgeGeom], up: Option<bool>) -> b
 /// Start every profile at the edge that turns it least from the one before,
 /// lines on lines and arcs on arcs, and trace it the same way round.
 ///
-/// Profiles whose edges match as they were drawn keep matching. If they do
-/// not, the edges are matched only where that costs no turn, and `false` is
-/// returned where it would.
+/// `false` when some profile's edges match its neighbour's from no start.
 fn align_profile_edges(profiles: &mut [Vec<ProfileEdgeGeom>]) -> bool {
     let mut turned = 0;
     for k in 1..profiles.len() {
@@ -989,15 +994,12 @@ fn align_profile_edges(profiles: &mut [Vec<ProfileEdgeGeom>]) -> bool {
             return false;
         }
         profile.rotate_left(turned);
-        let Some(closeness) = starts::closeness(&from, &junctions(profile)) else {
-            continue;
-        };
         let fits = |shift| same_kinds(before, profile, shift);
-        let Some(shift) = starts::least_turn(&closeness, fits) else {
+        let Some(shift) = starts::least_turn(&from, &junctions(profile), fits) else {
             return false;
         };
         profile.rotate_left(shift);
-        turned = (turned + shift) % closeness.len();
+        turned = (turned + shift) % profile.len();
     }
     true
 }
@@ -1133,7 +1135,7 @@ fn try_loft_matching_curved_profiles(
     // Same edge count + matching per-edge curve type across all profiles.
     let n = profs[0].len();
     if profs.iter().any(|p| p.len() != n)
-        || (starts == Starts::LeastTurn && !align_profile_edges(&mut profs))
+        || (starts != Starts::AsGiven && !align_profile_edges(&mut profs))
         || profs.iter().any(|p| !same_kinds(&profs[0], p, 0))
     {
         return Ok(None);
@@ -2173,7 +2175,7 @@ pub fn loft_smooth(
 ) -> Result<SolidId, crate::OperationsError> {
     remus_topology::transaction::run_validated(
         topo,
-        |topo| loft_smooth_impl(topo, profiles),
+        |topo| loft_smooth_impl(topo, profiles, Starts::LeastTurn),
         |topo, solid| validate_loft_result(topo, *solid),
     )
 }
@@ -2182,6 +2184,7 @@ pub fn loft_smooth(
 fn loft_smooth_impl(
     topo: &mut Topology,
     profiles: &[FaceId],
+    starts: Starts,
 ) -> Result<SolidId, crate::OperationsError> {
     if profiles.len() < 2 {
         return Err(crate::OperationsError::InvalidInput {
@@ -2192,7 +2195,7 @@ fn loft_smooth_impl(
 
     // For 2 profiles, delegate to the basic loft (ruled surfaces are optimal).
     if profiles.len() == 2 {
-        return loft_impl(topo, profiles, Starts::LeastTurn);
+        return loft_impl(topo, profiles, starts);
     }
 
     let mut profile_verts: Vec<_> = loft_profile_polygons(topo, profiles)?
@@ -2200,7 +2203,7 @@ fn loft_smooth_impl(
         .map(canonical_polygon_junctions)
         .collect();
 
-    let n = match_rings(&mut profile_verts, Starts::LeastTurn)?;
+    let n = match_rings(&mut profile_verts, starts)?;
     let num_profiles = profile_verts.len();
     let degree_u = (num_profiles - 1).min(3);
     let parameters = smooth_profile_parameters(&profile_verts)?;
@@ -2214,6 +2217,69 @@ fn loft_smooth_impl(
         })
         .collect::<Result<Vec<_>, _>>()?;
     build_rail_loft(topo, &profile_verts, &rails)
+}
+
+/// Loft from a point, to a point, or both, through `profiles` between them.
+///
+/// Like [`loft`], or [`loft_smooth`] with `smooth`. A point is built as a level
+/// outline of radius 1e-6 with as many corners as the first profile. It has no
+/// turn, so its corners stay paired, from the first on, with those of the
+/// section beside it as they were drawn.
+///
+/// # Errors
+///
+/// As [`loft`]; every error leaves the topology unchanged.
+pub fn loft_to_points(
+    topo: &mut Topology,
+    profiles: &[FaceId],
+    start: Option<Point3>,
+    end: Option<Point3>,
+    smooth: bool,
+) -> Result<SolidId, crate::OperationsError> {
+    let starts = Starts::ToPoints {
+        first: start.is_some(),
+        last: end.is_some(),
+    };
+    remus_topology::transaction::run_validated(
+        topo,
+        |topo| {
+            let corners = match profiles.first() {
+                Some(&face) => crate::polygon::face_polygon(topo, face)?.len().max(3),
+                None => 3,
+            };
+            let mut sections = Vec::with_capacity(profiles.len() + 2);
+            if let Some(point) = start {
+                sections.push(point_face(topo, point, corners)?);
+            }
+            sections.extend_from_slice(profiles);
+            if let Some(point) = end {
+                sections.push(point_face(topo, point, corners)?);
+            }
+            if smooth {
+                loft_smooth_impl(topo, &sections, starts)
+            } else {
+                loft_impl(topo, &sections, starts)
+            }
+        },
+        |topo, solid| validate_loft_result(topo, *solid),
+    )
+}
+
+/// The outline that stands for a point.
+#[allow(clippy::cast_precision_loss)]
+fn point_face(
+    topo: &mut Topology,
+    point: Point3,
+    corners: usize,
+) -> Result<FaceId, crate::OperationsError> {
+    let ring: Vec<Point3> = (0..corners)
+        .map(|i| {
+            let angle = 2.0 * std::f64::consts::PI * (i as f64) / (corners as f64);
+            point + Vec3::new(1e-6 * angle.cos(), 1e-6 * angle.sin(), 0.0)
+        })
+        .collect();
+    let wire = remus_topology::builder::make_polygon_wire(topo, &ring, 1e-7)?;
+    Ok(remus_topology::builder::make_face_from_wire(topo, wire)?)
 }
 
 /// Close the walls between consecutive junction rails into a solid.

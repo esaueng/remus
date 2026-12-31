@@ -28,7 +28,7 @@ use remus_math::curves::Circle3D;
 use remus_math::mat::Mat4;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::OperationsError;
-use remus_operations::loft::{loft, loft_smooth, loft_with_connections};
+use remus_operations::loft::{loft, loft_smooth, loft_to_points, loft_with_connections};
 use remus_operations::measure::solid_volume;
 use remus_operations::tessellate::{
     boundary_edge_count, non_manifold_edge_count, tessellate_solid,
@@ -932,6 +932,38 @@ fn a_loft_to_a_point_keeps_every_corner() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A point has no turn, whatever the size of the section beside it: its
+/// outline's corners stay with the section's as they always were.
+#[test]
+fn a_point_keeps_the_order_of_its_section() {
+    for size in [1e-3, 0.05, 1.0, 40.0] {
+        for first in 0..4 {
+            for point_first in [false, true] {
+                let what = format!("{size} {first} {point_first}");
+                let section = polygon(&SQUARE, size / 20.0, 0.0, 0.0).from(first);
+                let mut topo = Topology::new();
+                let face = section.face(&mut topo);
+                let height = if point_first { -size } else { size };
+                let tip = Point3::new(0.0, 0.0, height);
+                let (start, end) = if point_first {
+                    (Some(tip), None)
+                } else {
+                    (None, Some(tip))
+                };
+                let solid = loft_to_points(&mut topo, &[face], start, end, false).unwrap();
+                let point = regular(4, 1e-6, 0.0, height).points();
+                for (i, &corner) in section.points().iter().enumerate() {
+                    let to = joined(&topo, solid, corner, &point, 1e-9);
+                    assert_eq!(to, [i], "{what}");
+                }
+            }
+        }
+    }
+    let mut topo = Topology::new();
+    let face = polygon(&SQUARE, 1.0, 0.0, 0.0).face(&mut topo);
+    assert!(loft_to_points(&mut topo, &[face], None, None, false).is_err());
+}
+
 /// Named vertices stay joined, and the corners between them are kept too.
 #[test]
 fn connections_between_uneven_sections_keep_every_corner() {
@@ -967,6 +999,190 @@ fn connections_still_turn_a_loft() {
         let solid = loft_with_connections(&mut topo, &faces, &starts, false).unwrap();
         let volume = sound_volume(&topo, solid, 50.0, "connections");
         assert!((volume - exact).abs() < 1e-9 * exact, "{first}: {volume}");
+    }
+}
+
+/// Loft `lower` to `upper` drawn from every corner or edge and both ways
+/// round. Every body must have the walls `walls` and the volume `exact`.
+fn from_every_start(
+    lower: &Section,
+    upper: &Section,
+    size: f64,
+    walls: &BTreeMap<&str, usize>,
+    exact: f64,
+    what: &str,
+) {
+    let count = match &upper.outline {
+        Outline::Polygon(points) => points.len(),
+        Outline::Circle(..) => 1,
+        Outline::Rounded(..) => 8,
+    };
+    let mut wrong = Vec::new();
+    for first in 0..count {
+        for back in [false, true] {
+            let drawn = upper.clone().from(first);
+            let drawn = if back { drawn.clockwise() } else { drawn };
+            let (topo, solid) = build(&[lower.clone(), drawn], false);
+            let solid = solid.unwrap();
+            assert!(validate_solid(&topo, solid).unwrap().is_valid(), "{what}");
+            let volume = solid_volume(&topo, solid, 0.0005 * size).unwrap();
+            let made = kinds(&topo, solid);
+            if made != *walls || (volume - exact).abs() > 1e-6 * exact {
+                wrong.push(format!("from {first}, {back}: {volume}, {made:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{what}, not {exact}: {wrong:#?}");
+}
+
+/// Whether the arcs are kept is not for the edge the caller drew first to
+/// say. From an arc this fell to 68 flat and twisted walls of 78,357.29.
+#[test]
+fn turned_rounded_sections_keep_their_arcs_from_every_start() {
+    let lower = at(Outline::Rounded(20.0, 20.0, 10.0), 0.0);
+    // The level section at t is the outline blended with itself turned by
+    // `turn`, whose area is A(1 − 2t(1 − t)(1 − cos turn)).
+    for turn in [0.2_f64, 0.69, -0.69] {
+        let upper = at(Outline::Rounded(20.0, 20.0, 10.0), 50.0).then(&Mat4::rotation_z(turn));
+        let area = 1600.0 - (4.0 - PI) * 100.0;
+        let exact = area * 50.0 * (1.0 - (1.0 - turn.cos()) / 3.0);
+        let walls = BTreeMap::from([("nurbs", 8), ("plane", 2)]);
+        from_every_start(&lower, &upper, 50.0, &walls, exact, &format!("{turn}"));
+    }
+}
+
+/// A star with `points` corners, its upper copy with one side cut in half. The
+/// flat-walled prism is the only loft that turns nothing.
+fn cut_star(points: u32) -> (Section, Section) {
+    let corners: Vec<_> = (0..points)
+        .map(|i| {
+            let angle = TAU * f64::from(i) / f64::from(points);
+            let radius = if i % 2 == 0 { 10.0 } else { 15.0 };
+            (radius * angle.cos(), radius * angle.sin())
+        })
+        .collect();
+    let (a, b) = (corners[0], corners[1]);
+    let mut cut = corners.clone();
+    cut.insert(1, (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1)));
+    (
+        polygon(&corners, 1.0, 0.0, 0.0),
+        polygon(&cut, 1.0, 0.0, 10.0),
+    )
+}
+
+/// However many corners there are, every way to place the spare point is
+/// tried. From corner 0 one line of this one ran across a wall.
+#[test]
+fn one_spare_point_among_many_corners_finds_its_side() {
+    let (lower, upper) = cut_star(414);
+    let sine = (TAU / 414.0).sin();
+    let exact = 10.0 * 414.0 * 0.5 * 150.0 * sine;
+    for (cut_above, first, back) in [
+        (true, 0, false),
+        (true, 1, false),
+        (true, 207, true),
+        (false, 0, false),
+        (false, 1, true),
+        (false, 300, false),
+    ] {
+        let what = format!("{cut_above} {first} {back}");
+        let mut lower = lower.clone().from(first);
+        if back {
+            lower = lower.clockwise();
+        }
+        let mut sections = [lower, upper.clone()];
+        if !cut_above {
+            sections.reverse();
+        }
+        let (topo, solid) = build(&sections, false);
+        let solid = solid.unwrap();
+        assert_eq!(
+            kinds(&topo, solid),
+            BTreeMap::from([("plane", 417)]),
+            "{what}"
+        );
+        let volume = solid_volume(&topo, solid, 0.005).unwrap();
+        assert!((volume - exact).abs() < 1e-9 * exact, "{what}: {volume}");
+    }
+}
+
+/// Sections far off to the side of each other still have a side they face.
+#[test]
+fn a_flat_oblique_loft_tells_which_way_its_sections_wind() {
+    let square = |z| regular(4, 1.0, 0.0, z);
+    for (aside, height) in [(2000.0, 0.001), (2000.0, 0.003), (5000.0, 0.0005)] {
+        let lower = square(0.0);
+        let upper = square(height).then(&Mat4::translation(aside, 0.0, 0.0));
+        for first in 0..4 {
+            for back in [false, true] {
+                let what = format!("{aside} {height} {first} {back}");
+                let upper = upper.clone().from(first);
+                let upper = if back { upper.clockwise() } else { upper };
+                let (topo, solid) = build(&[lower.clone(), upper], false);
+                let solid = solid.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                for corner in lower.points() {
+                    let over = corner + Vec3::new(aside, 0.0, height);
+                    let to = joined(&topo, solid, corner, &[over], 1e-7);
+                    assert_eq!(to, [0], "{what}: {corner:?}");
+                }
+                assert_eq!(
+                    kinds(&topo, solid),
+                    BTreeMap::from([("plane", 6)]),
+                    "{what}"
+                );
+            }
+        }
+    }
+}
+
+/// Small sections turn as large ones do.
+#[test]
+fn small_sections_do_not_turn() {
+    for reach in [1.8e-5, 9e-6, 3e-6] {
+        // The same model, only smaller; and one between unlike sections.
+        for wide in [1.0, 100.0] {
+            let lower = regular(4, wide * reach, 0.3, 0.0);
+            let upper = regular(4, reach, 0.3, 0.01);
+            for first in 0..4 {
+                for back in [false, true] {
+                    let what = format!("{reach} {wide} {first} {back}");
+                    let upper = upper.clone().from(first);
+                    let upper = if back { upper.clockwise() } else { upper };
+                    let (topo, solid) = build(&[lower.clone(), upper], false);
+                    let solid = solid.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                    for corner in lower.points() {
+                        let over = Point3::new(corner.x() / wide, corner.y() / wide, 0.01);
+                        let to = joined(&topo, solid, corner, &[over], 1e-9);
+                        assert_eq!(to, [0], "{what}: {corner:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Short of half a turn there is a smallest turn that lays two planes
+/// parallel, however close it is.
+#[test]
+fn a_bend_just_short_of_half_a_turn_does_not_twist() {
+    let lower = polygon(&RECTANGLE, 1.0, 0.3, 0.0);
+    for short in [2e-3, 1e-3, 1e-4, -1e-3] {
+        let roll = Mat4::translation(60.0, 0.0, 0.0) * Mat4::rotation_y(PI - short);
+        let roll = roll * Mat4::translation(-60.0, 0.0, 0.0);
+        let upper = polygon(&RECTANGLE, 0.6, 0.3, 0.0).then(&roll);
+        for first in 0..4 {
+            for back in [false, true] {
+                let what = format!("{short} {first} {back}");
+                let drawn = upper.clone().from(first);
+                let drawn = if back { drawn.clockwise() } else { drawn };
+                let (topo, solid) = build(&[lower.clone(), drawn], false);
+                let solid = solid.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                for (corner, over) in lower.points().into_iter().zip(upper.points()) {
+                    let to = joined(&topo, solid, corner, &[over], 1e-7);
+                    assert_eq!(to, [0], "{what}: {corner:?}");
+                }
+            }
+        }
     }
 }
 
