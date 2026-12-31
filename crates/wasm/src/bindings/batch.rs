@@ -2906,7 +2906,7 @@ impl RemusKernel {
                 };
                 let face_ids = self.resolve_faces_structured(&face_handles)?;
                 let result =
-                    super::operations::loft_with_options_impl(self.topo_mut(), face_ids, &options)
+                    super::operations::loft_with_options_impl(self.topo_mut(), &face_ids, &options)
                         .map_err(StructuredWasmError::from)?;
                 Ok(serde_json::Value::from(solid_id_to_u32(result)))
             }

@@ -96,12 +96,12 @@ fn guide_option_refusals_are_typed() {
     ] {
         let mut kernel = RemusKernel::new();
         let faces = squares(&mut kernel);
-        let face_ids = faces
+        let face_ids: Vec<_> = faces
             .iter()
             .map(|&face| kernel.resolve_face(face).unwrap())
             .collect();
         let error =
-            super::operations::loft_with_options_impl(kernel.topo_mut(), face_ids, &options)
+            super::operations::loft_with_options_impl(kernel.topo_mut(), &face_ids, &options)
                 .expect_err(label);
         let crate::error::WasmError::Operations(remus_operations::OperationsError::InvalidInput {
             ..
