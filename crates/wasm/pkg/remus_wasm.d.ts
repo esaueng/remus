@@ -3357,12 +3357,15 @@ export class RemusKernel {
     /**
      * Loft two or more profile faces into a solid.
      *
-     * Takes an array of face handles. Returns a solid handle (`u32`).
+     * Takes an array of face handles. Returns a solid handle (`u32`). Where
+     * each outline starts and which way it runs make no difference, and
+     * profiles may have different numbers of vertices: each keeps all of its
+     * own. `loftWithOptions` takes connections to turn a loft on purpose.
      *
      * # Errors
      *
-     * Returns an error if fewer than 2 faces or profiles have
-     * different vertex counts.
+     * Returns an error if fewer than 2 faces are given or the result is not
+     * a valid solid.
      */
     loft(faces: Uint32Array): number;
     /**
@@ -3371,13 +3374,14 @@ export class RemusKernel {
      * Like `loft()`, but produces smooth NURBS side surfaces for 3+
      * profiles instead of piecewise-planar quads. The surfaces
      * interpolate through all intermediate profiles with C1+ continuity.
+     * Profiles are joined as `loft()` joins them.
      *
      * Returns a solid handle (`u32`).
      *
      * # Errors
      *
-     * Returns an error if fewer than 2 profiles are given, profiles have
-     * different vertex counts, or surface fitting fails.
+     * Returns an error if fewer than 2 profiles are given or surface fitting
+     * fails.
      */
     loftSmooth(faces: Uint32Array): number;
     /**
