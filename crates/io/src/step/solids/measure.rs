@@ -1,5 +1,7 @@
 //! Triangles, volumes and sizes of the bodies of a file.
 
+use std::collections::HashMap;
+
 use remus_math::aabb::Aabb3;
 use remus_math::chord::DEFAULT_ANGULAR_TOL;
 use remus_math::vec::Point3;
@@ -8,9 +10,10 @@ use remus_operations::tessellate::{
     TriangleMesh, tessellate, tessellate_solid_grouped_with_tolerance,
 };
 use remus_topology::Topology;
-use remus_topology::explorer::solid_faces;
+use remus_topology::explorer::{face_vertices, solid_faces};
 use remus_topology::face::FaceId;
 use remus_topology::solid::SolidId;
+use remus_topology::vertex::VertexId;
 
 use super::super::reader::shape::ShapeBody;
 use super::{StepFaceTriangles, StepSolidSummary};
@@ -101,6 +104,7 @@ pub(super) fn survey(
                 volume_mm3,
                 diagonal_mm,
                 has_volume: has_volume(volume_mm3, diagonal_mm),
+                pieces: pieces(topo, body.solid)?,
             });
         } else {
             survey.loose_faces += meshes.len();
@@ -123,6 +127,32 @@ pub(super) fn survey(
         }
     }
     Ok(survey)
+}
+
+/// Parts of a solid's outer shell that share no vertex.
+fn pieces(topo: &Topology, solid: SolidId) -> Result<usize, IoError> {
+    let faces = topo.shell(topo.solid(solid)?.outer_shell())?.faces();
+    let mut part: Vec<usize> = (0..faces.len()).collect();
+    let root = |part: &mut Vec<usize>, mut at: usize| {
+        while part[at] != at {
+            part[at] = part[part[at]];
+            at = part[at];
+        }
+        at
+    };
+    let mut first: HashMap<VertexId, usize> = HashMap::new();
+    let mut pieces = faces.len();
+    for (index, &face) in faces.iter().enumerate() {
+        for vertex in face_vertices(topo, face)? {
+            let other = *first.entry(vertex).or_insert(index);
+            let (a, b) = (root(&mut part, index), root(&mut part, other));
+            if a != b {
+                part[a] = b;
+                pieces -= 1;
+            }
+        }
+    }
+    Ok(pieces)
 }
 
 fn is_meshed(mesh: &TriangleMesh) -> bool {

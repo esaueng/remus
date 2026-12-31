@@ -24,7 +24,8 @@ used once does not open it where it lies along edges of other faces within
 the declared uncertainty (`solid_audit.rs`, `free_edges.rs`); such edges are
 counted in `open_edges`. Faces of an open solid, and of every surface model,
 closed or not, are loose. Faces whose normals point into the material are
-turned round before anything is measured, and counted.
+turned round before anything is measured, and counted. A shell may hold
+several separate bodies: that is one solid, and its `pieces` tell.
 
 The check meshes every face, and hands the triangles out per face in file
 order, so a caller that draws the part need not mesh it again. Assemblies are

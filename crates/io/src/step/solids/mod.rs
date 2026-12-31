@@ -145,6 +145,11 @@ pub struct StepSolidSummary {
     /// Whether it encloses anything: more than its diagonal cubed times
     /// `1e-12`, and more than `1e-12` cubic millimetres.
     pub has_volume: bool,
+    /// Parts its outer shell falls into that share no vertex. More than one
+    /// is a file that states several separate bodies as one solid. Where
+    /// [`StepSolidCheck::open_edges`] are counted, parts that merely lie on
+    /// each other count apart.
+    pub pieces: usize,
 }
 
 /// The triangles of one face of a file.

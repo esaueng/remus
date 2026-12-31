@@ -461,6 +461,24 @@ fn size_and_place_change_nothing() {
     }
 }
 
+/// Two bodies in one shell: one solid as the file has it, in two pieces.
+#[test]
+fn separate_bodies_stated_as_one_solid_are_two_pieces() {
+    let text = include_str!("data/scoop_scoop_0.step");
+    let found = check(text);
+    assert_eq!(found.outcome, StepSolidOutcome::ClosedSolids);
+    assert_eq!((found.solids.len(), found.solids[0].pieces), (1, 2));
+    let whole = check(&block());
+    assert_eq!(whole.solids[0].pieces, 1);
+    let mut topo = Topology::new();
+    let outer = make_box(&mut topo, 20.0, 20.0, 20.0).unwrap();
+    let inner = make_box(&mut topo, 10.0, 10.0, 10.0).unwrap();
+    transform_solid(&mut topo, inner, &Mat4::translation(5.0, 5.0, 5.0)).unwrap();
+    let hollow = boolean(&mut topo, BooleanOp::Cut, outer, inner).unwrap();
+    let found = check(&write_step(&topo, &[hollow]).unwrap());
+    assert_eq!(found.solids[0].pieces, 1);
+}
+
 /// More than 20,000 triangles, each a planar face, in either way of writing
 /// them.
 #[test]
