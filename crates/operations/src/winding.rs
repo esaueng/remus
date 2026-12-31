@@ -83,8 +83,12 @@ pub fn ensure_ccw_profiles(profile_verts: &mut [Vec<Point3>]) -> bool {
     let c0 = polygon_centroid(&profile_verts[0]);
     let c1 = polygon_centroid(&profile_verts[profile_verts.len() - 1]);
     let stack_dir = c1 - c0;
-    let newell = newell_normal(&profile_verts[0]);
-    let dot = newell.dot(stack_dir);
+    // The outline that stands for a point has no winding to speak of, and need
+    // not even lie across the stack: the first real section tells.
+    let normals: Vec<Vec3> = profile_verts.iter().map(|p| newell_normal(p)).collect();
+    let widest = normals.iter().map(|n| n.length()).fold(0.0, f64::max);
+    let tells = normals.iter().find(|n| n.length() >= 1e-6 * widest);
+    let dot = tells.unwrap_or(&normals[0]).dot(stack_dir);
 
     // Degenerate case: profiles share the same centroid (coplanar loft) or
     // the Newell normal is zero (degenerate polygon). Cannot determine

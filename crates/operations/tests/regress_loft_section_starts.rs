@@ -23,6 +23,7 @@ use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 use std::fmt::Write as _;
 
+use remus_math::compact_sort::CompactSort as _;
 use remus_math::curves::Circle3D;
 use remus_math::mat::Mat4;
 use remus_math::vec::{Point3, Vec3};
@@ -45,6 +46,7 @@ use remus_topology::wire::{OrientedEdge, Wire};
 
 const SQUARE: [(f64, f64); 4] = [(-20.0, -20.0), (20.0, -20.0), (20.0, 20.0), (-20.0, 20.0)];
 const RECTANGLE: [(f64, f64); 4] = [(-20.0, -10.0), (20.0, -10.0), (20.0, 10.0), (-20.0, 10.0)];
+const LONG: [(f64, f64); 4] = [(-50.0, -1.0), (50.0, -1.0), (50.0, 1.0), (-50.0, 1.0)];
 const TRIANGLE: [(f64, f64); 3] = [(-20.0, -12.0), (24.0, -12.0), (3.0, 18.0)];
 
 #[derive(Clone)]
@@ -112,7 +114,7 @@ impl Section {
     }
 
     /// The points a polygon loft joins, in the order they are drawn: corners,
-    /// or 32 points of a circle.
+    /// 32 points of a circle, or 17 of each rounded corner.
     fn points(&self) -> Vec<Point3> {
         let mut flat = match &self.outline {
             Outline::Polygon(points) => points.clone(),
@@ -122,7 +124,19 @@ impl Section {
                     (radius * angle.cos(), radius * angle.sin())
                 })
                 .collect(),
-            Outline::Rounded(..) => panic!("a rounded outline has no corners"),
+            &Outline::Rounded(width, depth, radius) => {
+                let (x, y) = (width - radius, depth - radius);
+                let centers = [(x, -y), (x, y), (-x, y), (-x, -y)];
+                let corners = centers.into_iter().zip([-1.0, 0.0, 1.0, 2.0]);
+                corners
+                    .flat_map(|((x, y), quarter)| {
+                        (0..=16).map(move |i| {
+                            let angle = (quarter + f64::from(i) / 16.0) * FRAC_PI_2;
+                            (x + radius * angle.cos(), y + radius * angle.sin())
+                        })
+                    })
+                    .collect()
+            }
         };
         if self.clockwise {
             flat[1..].reverse();
@@ -537,6 +551,17 @@ fn ties_are_settled_alike_however_the_last_digits_fall() {
             polygon(&SQUARE, 1.0, 0.0, 0.0),
             round(PI / 32.0),
         ),
+        // Different numbers of points: two layouts, one the other's mirror.
+        (
+            "long rectangle to a circle",
+            polygon(&LONG, 1.0, 0.0, 0.0),
+            round(0.0),
+        ),
+        (
+            "square to a hexagon",
+            polygon(&SQUARE, 1.0, 0.0, 0.0),
+            regular(6, 12.0, FRAC_PI_4 / 3.0, 50.0),
+        ),
     ];
     for (what, lower, upper) in cases {
         let mut taken = None;
@@ -571,6 +596,360 @@ fn ties_are_settled_alike_however_the_last_digits_fall() {
         }
         if what.contains("ahead") || what.contains("behind") {
             assert_eq!(taken, Some(0), "{what}: the caller's own start is as good");
+        }
+    }
+}
+
+const LETTER_L: [(f64, f64); 6] = [
+    (-20.0, -20.0),
+    (20.0, -20.0),
+    (20.0, -6.0),
+    (-7.0, -6.0),
+    (-7.0, 20.0),
+    (-20.0, 20.0),
+];
+
+fn round(radius: f64, z: f64) -> Section {
+    at(Outline::Circle(radius, 0.0), z)
+}
+
+/// Sections with different numbers of points, with the volume the least turned
+/// loft through all their corners has. The volumes were worked out apart from
+/// the kernel, trying every way to share a section's points out between its
+/// corners and every start, and integrating the walls' level sections.
+fn uneven() -> Vec<(&'static str, Vec<Section>, f64)> {
+    let flat = |points: &[(f64, f64)], z| polygon(points, 1.0, 0.0, z);
+    let close = [
+        (-20.0, -10.0),
+        (20.0, -10.0),
+        (20.0, 9.9),
+        (19.9, 10.0),
+        (-20.0, 10.0),
+    ];
+    let small = [(-14.0, -14.0), (14.0, -14.0), (14.0, 14.0), (-14.0, 14.0)];
+    vec![
+        (
+            "rectangle to circle",
+            vec![flat(&RECTANGLE, 0.0), round(8.0, 30.0)],
+            14_203.394_9,
+        ),
+        (
+            "square to hexagon",
+            vec![flat(&SQUARE, 0.0), regular(6, 12.0, 0.0, 50.0)],
+            45_830.252_8,
+        ),
+        (
+            "triangle to square",
+            vec![flat(&TRIANGLE, 0.0), polygon(&SQUARE, 0.5, 0.0, 50.0)],
+            26_041.666_7,
+        ),
+        (
+            "L to circle",
+            vec![flat(&LETTER_L, 0.0), round(8.0, 50.0)],
+            25_623.844_6,
+        ),
+        (
+            "long thin rectangle to circle",
+            vec![flat(&LONG, 0.0), round(8.0, 50.0)],
+            15_865.313_1,
+        ),
+        (
+            "rounded rectangle to circle",
+            vec![at(Outline::Rounded(20.0, 10.0, 3.0), 0.0), round(8.0, 50.0)],
+            24_152.014_6,
+        ),
+        (
+            "corners close together to circle",
+            vec![flat(&close, 0.0), round(8.0, 50.0)],
+            23_611.851_8,
+        ),
+        (
+            "triangle, circle, square",
+            vec![flat(&TRIANGLE, 0.0), round(9.0, 30.0), flat(&small, 70.0)],
+            13_499.985_2 + 19_855.169_6,
+        ),
+        (
+            "rectangle, hexagon, pentagon",
+            vec![
+                flat(&RECTANGLE, 0.0),
+                regular(6, 12.0, 0.2, 30.0),
+                regular(5, 15.0, 0.5, 70.0),
+            ],
+            17_124.962_8 + 17_909.210_4,
+        ),
+    ]
+}
+
+fn drawn_corners(topo: &Topology, face: FaceId) -> Vec<Point3> {
+    let wire = topo.wire(topo.face(face).unwrap().outer_wire()).unwrap();
+    let starts = wire.edges().iter().map(|oriented| {
+        let start = oriented.oriented_start(topo.edge(oriented.edge()).unwrap());
+        topo.vertex(start).unwrap().point()
+    });
+    starts.collect()
+}
+
+fn area(ring: &[Point3]) -> f64 {
+    let spokes = ring
+        .windows(2)
+        .map(|pair| (pair[0] - ring[0]).cross(pair[1] - ring[0]));
+    0.5 * spokes
+        .fold(Vec3::new(0.0, 0.0, 0.0), |sum, v| sum + v)
+        .length()
+}
+
+/// Whether no two sides of a level ring cross.
+fn simple(ring: &[Point3]) -> bool {
+    let n = ring.len();
+    let side = |i: usize, c: Point3| {
+        let (a, b) = (ring[i], ring[(i + 1) % n]);
+        (b.x() - a.x()) * (c.y() - a.y()) - (b.y() - a.y()) * (c.x() - a.x())
+    };
+    let parted = |i: usize, j: usize| side(i, ring[j]) * side(i, ring[(j + 1) % n]) > -1e-18;
+    (0..n).all(|i| (i + 2..n).all(|j| (i, j) == (0, n - 1) || parted(i, j) || parted(j, i)))
+}
+
+/// Loft the sections and check that the result passes through each as drawn.
+/// Returns the volume.
+fn through(sections: &[Section], smooth: bool, size: f64, what: &str) -> f64 {
+    let mut topo = Topology::new();
+    let faces: Vec<_> = sections.iter().map(|s| s.face(&mut topo)).collect();
+    let drawn: Vec<_> = sections
+        .iter()
+        .zip(&faces)
+        .map(|(section, &face)| match section.outline {
+            Outline::Circle(..) | Outline::Rounded(..) => section.points(),
+            Outline::Polygon(_) => drawn_corners(&topo, face),
+        })
+        .collect();
+    let solid = if smooth {
+        loft_smooth(&mut topo, &faces).unwrap()
+    } else {
+        loft(&mut topo, &faces).unwrap()
+    };
+
+    // The caps are the first and last faces.
+    let shell = topo.solid(solid).unwrap().outer_shell();
+    let made = topo.shell(shell).unwrap().faces().to_vec();
+    let caps = [made[0], made[made.len() - 1]].map(|face| drawn_corners(&topo, face));
+    for (cap, drawn) in caps.iter().zip([&drawn[0], &drawn[drawn.len() - 1]]) {
+        let (cap, drawn) = (area(cap), area(drawn));
+        assert!(
+            (cap - drawn).abs() < 1e-12 * drawn,
+            "{what}: cap {cap}, drawn {drawn}"
+        );
+    }
+
+    let mut vertices = solid_vertices(&topo, solid).unwrap();
+    vertices.compact_sort_by_key(|v| v.index());
+    let points: Vec<_> = vertices
+        .iter()
+        .map(|&v| topo.vertex(v).unwrap().point())
+        .collect();
+    let count = caps[0].len();
+    let mut edges = solid_edges(&topo, solid).unwrap();
+    edges.compact_sort_by_key(|edge| edge.index());
+    let rails: Vec<_> = edges
+        .into_iter()
+        .filter_map(|edge| match topo.edge(edge).unwrap().curve() {
+            EdgeCurve::NurbsCurve(rail) => Some(rail.clone()),
+            _ => None,
+        })
+        .collect();
+    let smooth = !rails.is_empty();
+    for (k, (section, drawn)) in sections.iter().zip(&drawn).enumerate() {
+        // The kernel samples curves itself, to the last digit but one.
+        let near = match section.outline {
+            Outline::Polygon(_) => 0.0,
+            _ => 1e-12 * size * 50.0,
+        };
+        let within = smooth && k > 0 && k + 1 < sections.len();
+        for &corner in drawn {
+            let kept = if within {
+                rails.iter().any(|rail| {
+                    let foot =
+                        remus_math::nurbs::projection::project_point_to_curve(rail, corner, 1e-12);
+                    foot.is_ok_and(|foot| foot.distance < 1e-9 * size)
+                })
+            } else {
+                points.iter().any(|&p| (p - corner).length() <= near)
+            };
+            assert!(kept, "{what}: section {k} lost its corner {corner:?}");
+        }
+    }
+
+    // Rings of points in the order the walls join them.
+    let rings: Vec<Vec<Point3>> = if smooth {
+        (0..=200)
+            .map(|i| {
+                rails
+                    .iter()
+                    .map(|rail| rail.evaluate(f64::from(i) / 200.0))
+                    .collect()
+            })
+            .collect()
+    } else {
+        points.chunks(count).map(<[Point3]>::to_vec).collect()
+    };
+    if !smooth {
+        assert_eq!(rings.len(), sections.len(), "{what}");
+        for (ring, drawn) in rings.iter().zip(&drawn) {
+            let sides = |ring: &[Point3]| {
+                let next = ring.iter().cycle().skip(1);
+                ring.iter()
+                    .zip(next)
+                    .map(|(&a, &b)| (b - a).length())
+                    .collect::<Vec<_>>()
+            };
+            let made = sides(ring);
+            #[allow(clippy::cast_precision_loss)]
+            let step = made.iter().sum::<f64>() / count as f64;
+            let shortest = sides(drawn).into_iter().fold(0.5 * step, f64::min);
+            assert!(
+                made.iter().all(|&s| s > 0.999 * shortest),
+                "{what}: needle, {made:?}"
+            );
+        }
+    }
+    // Level sections: the walls cut them in straight lines.
+    if rings
+        .iter()
+        .all(|ring| ring.iter().all(|p| (p.z() - ring[0].z()).abs() < 1e-9))
+    {
+        for pair in rings.windows(2) {
+            for t in (0..=20).map(|t| f64::from(t) / 20.0) {
+                let level: Vec<_> = pair[0]
+                    .iter()
+                    .zip(&pair[1])
+                    .map(|(&a, &b)| a + (b - a) * t)
+                    .collect();
+                assert!(simple(&level), "{what}: walls cross at {t}");
+            }
+        }
+    }
+
+    let volume = sound_volume(&topo, solid, 50.0 * size, what);
+    let exact = ruled_volume(&rings).abs();
+    let close = if smooth { 1e-4 } else { 1e-6 };
+    assert!(
+        (volume - exact).abs() < close * exact,
+        "{what}: {volume}, rails {exact}"
+    );
+    volume
+}
+
+#[test]
+fn every_corner_of_every_section_is_kept() {
+    for (name, sections, exact) in uneven() {
+        for (size, place) in placements() {
+            let placed: Vec<_> = sections.iter().map(|s| s.clone().then(&place)).collect();
+            let volume = through(&placed, false, size, &format!("{name}, {size}"));
+            let exact = exact * size.powi(3);
+            assert!(
+                (volume - exact).abs() < 1e-6 * exact,
+                "{name}, {size}: {volume}, not {exact}"
+            );
+        }
+        // Drawn from every corner in turn, both ways round.
+        for k in 0..sections.len() {
+            let Outline::Polygon(points) = &sections[k].outline else {
+                continue;
+            };
+            for first in 0..points.len() {
+                for back in [false, true] {
+                    let what = format!("{name}, section {k} from {first}, {back}");
+                    let mut drawn = sections.clone();
+                    drawn[k] = drawn[k].clone().from(first);
+                    if back {
+                        drawn[k] = drawn[k].clone().clockwise();
+                    }
+                    let volume = through(&drawn, false, 1.0, &what);
+                    assert!(
+                        (volume - exact).abs() < 1e-6 * exact,
+                        "{what}: {volume}, not {exact}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_smooth_loft_passes_through_every_corner() {
+    for (name, sections, _) in uneven() {
+        through(&sections, true, 1.0, &format!("smooth {name}"));
+    }
+}
+
+/// A pyramid over a section with fewer corners than the outline that stands
+/// for its point, whichever comes first and whichever way it is drawn.
+#[test]
+fn a_loft_to_a_point_keeps_every_corner() {
+    let mut wrong = Vec::new();
+    let lying = Mat4::rotation_y(FRAC_PI_2);
+    for (name, points, base) in [
+        ("triangle", &TRIANGLE[..], 660.0),
+        ("rectangle", &RECTANGLE[..], 800.0),
+        ("L", &LETTER_L[..], 898.0),
+    ] {
+        for (first, back, along) in [
+            (0, false, Mat4::identity()),
+            (1, false, Mat4::identity()),
+            (2, true, Mat4::identity()),
+            (0, false, lying),
+            (0, true, lying),
+        ] {
+            let mut section = polygon(points, 1.0, 0.0, 0.0).from(first);
+            if back {
+                section = section.clockwise();
+            }
+            for height in [50.0, -50.0] {
+                for point_first in [false, true] {
+                    let what = format!("{name} {first} {back} {height} {point_first}");
+                    // Always level and counter-clockwise, as the kernel's own.
+                    let top = along.mul_point(Point3::new(0.0, 0.0, height));
+                    let mut point = regular(8, 1e-6, 0.0, 0.0);
+                    point.place = Mat4::translation(top.x(), top.y(), top.z());
+                    let mut sections = [section.clone().then(&along), point];
+                    if point_first {
+                        sections.reverse();
+                    }
+                    let (topo, solid) = build(&sections, false);
+                    let exact = base * 50.0 / 3.0;
+                    match solid {
+                        Ok(solid) => {
+                            let volume = sound_volume(&topo, solid, 50.0, &what);
+                            if (volume - exact).abs() > 1e-6 * exact {
+                                wrong.push(format!("{what}: {volume}, not {exact}"));
+                            }
+                        }
+                        Err(error) => wrong.push(format!("{what}: {error:?}")),
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Named vertices stay joined, and the corners between them are kept too.
+#[test]
+fn connections_between_uneven_sections_keep_every_corner() {
+    let lower = polygon(&TRIANGLE, 1.0, 0.0, 0.0);
+    let upper = regular(6, 12.0, 0.0, 30.0);
+    for first in 0..6 {
+        let mut topo = Topology::new();
+        let faces = [lower.face(&mut topo), upper.face(&mut topo)];
+        let ends = [lower.points()[0], upper.points()[first]];
+        let solid = loft_with_connections(&mut topo, &faces, &ends, false).unwrap();
+        let to = joined(&topo, solid, ends[0], &upper.points(), 1e-9);
+        assert_eq!(to, [first]);
+        let vertices = solid_vertices(&topo, solid).unwrap();
+        for corner in lower.points().into_iter().chain(upper.points()) {
+            let kept = vertices
+                .iter()
+                .any(|&v| topo.vertex(v).unwrap().point() == corner);
+            assert!(kept, "{first}: {corner:?}");
         }
     }
 }
@@ -701,7 +1080,7 @@ fn describe() -> String {
         let (topo, solid) = build(&sections, smooth);
         let solid = solid.unwrap();
         let mut vertices = solid_vertices(&topo, solid).unwrap();
-        vertices.sort_by_key(|v| v.index());
+        vertices.compact_sort_by_key(|v| v.index());
         for &vertex in &vertices {
             let p = topo.vertex(vertex).unwrap().point();
             writeln!(out, "v {:.10} {:.10} {:.10}", p.x(), p.y(), p.z()).unwrap();

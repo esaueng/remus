@@ -47,56 +47,6 @@ enum Starts {
     AsGiven,
 }
 
-/// Resample a closed polygon to `target_count` evenly spaced points.
-///
-/// Distributes `target_count` points at equal arc-length intervals
-/// along the polygon boundary.
-#[allow(clippy::cast_precision_loss)]
-fn resample_closed_polygon(points: &[Point3], target_count: usize) -> Vec<Point3> {
-    let n = points.len();
-    if n == 0 || target_count == 0 {
-        return Vec::new();
-    }
-    // Compute cumulative arc lengths (closed: last segment wraps to first point)
-    let mut cum_len = Vec::with_capacity(n + 1);
-    cum_len.push(0.0);
-    for i in 0..n {
-        let next = (i + 1) % n;
-        let seg = (points[next] - points[i]).length();
-        cum_len.push(cum_len[i] + seg);
-    }
-    let total = *cum_len.last().unwrap_or(&0.0);
-    if total < 1e-15 {
-        return vec![points[0]; target_count];
-    }
-
-    let mut result = Vec::with_capacity(target_count);
-    for i in 0..target_count {
-        let target_len = total * (i as f64) / (target_count as f64);
-        // Binary search for the segment containing target_len
-        let seg = cum_len
-            .partition_point(|&l| l < target_len)
-            .saturating_sub(1)
-            .min(n - 1);
-        let seg_start = cum_len[seg];
-        let seg_end = cum_len[seg + 1];
-        let seg_len = seg_end - seg_start;
-        let t = if seg_len > 1e-15 {
-            (target_len - seg_start) / seg_len
-        } else {
-            0.0
-        };
-        let a = points[seg];
-        let b = points[(seg + 1) % n];
-        result.push(Point3::new(
-            a.x() + t * (b.x() - a.x()),
-            a.y() + t * (b.y() - a.y()),
-            a.z() + t * (b.z() - a.z()),
-        ));
-    }
-    result
-}
-
 /// Outward cap normal from the corrected (CCW-relative-to-stack) profile
 /// vertices.
 ///
@@ -399,14 +349,15 @@ fn align_taper(
 /// boundary vertices between adjacent profiles with ruled surfaces and closes
 /// the first and last sections as end caps: a planar section boundary gets an
 /// exact `Plane` cap, while a non-planar boundary is filled by a bilinear patch
-/// through its corners. Profiles are resampled to a common vertex count when
-/// they differ. Profiles with inner wires are refused rather than silently
-/// emitting hole-free caps and walls.
+/// through its corners. A profile with fewer vertices than another gets more
+/// along its sides and keeps all of its own, so the loft passes through every
+/// section as it was drawn. Profiles with inner wires are refused rather than
+/// silently emitting hole-free caps and walls.
 ///
 /// Where an outline starts and which way it runs make no difference to the
-/// shape. Each section is joined to the one before from the vertex that turns
-/// it least: the one whose connecting lines have the least sum of squared
-/// lengths once the two sections are centred on each other and laid parallel.
+/// shape. Each section is joined to its neighbour from the vertex that turns it
+/// least: the one whose connecting lines have the least sum of squared lengths
+/// once the two sections are centred on each other and laid parallel.
 /// Where several are equally good, as for a square and the same square turned
 /// by 45°, the caller's own order is kept if it is one of them, else the first
 /// going round from it is taken. Sections with matching lines and arcs are
@@ -418,7 +369,7 @@ fn align_taper(
 /// Returns an error if:
 /// - Fewer than 2 profiles are provided
 /// - A profile has an inner wire (unsupported loft correspondence)
-/// - Profiles resample to fewer than 3 vertices
+/// - No profile has 3 vertices or more
 /// - A section boundary is non-planar with more than 4 edges (unsupported cap)
 /// - The constructed solid fails default validation; construction is rolled back
 pub fn loft(topo: &mut Topology, profiles: &[FaceId]) -> Result<SolidId, crate::OperationsError> {
@@ -483,22 +434,15 @@ fn match_rings(
     profile_verts: &mut [Vec<Point3>],
     starts: Starts,
 ) -> Result<usize, crate::OperationsError> {
-    // Resample all profiles to the maximum vertex count so that lofting
-    // between different-resolution profiles (e.g. rectangle ↔ circle) works.
+    // Every profile gets as many points as the largest, so that lofting between
+    // profiles of different counts (e.g. rectangle ↔ circle) works.
     let n = profile_verts.iter().map(Vec::len).max().unwrap_or(0);
     if n < 3 {
         return Err(crate::OperationsError::InvalidInput {
             reason: "loft profiles must have at least 3 vertices".into(),
         });
     }
-    for verts in profile_verts.iter_mut() {
-        if verts.len() != n {
-            *verts = resample_closed_polygon(verts, n);
-        }
-    }
-    if starts == Starts::LeastTurn {
-        starts::align_rings(profile_verts);
-    }
+    starts::match_rings(profile_verts, n, starts == Starts::LeastTurn);
 
     // Ensure profile vertex winding is CCW relative to the stacking direction.
     // The side normal formula `edge_dir.cross(connect_dir)` gives outward normals
@@ -2210,17 +2154,16 @@ fn smooth_profile_parameters(profiles: &[Vec<Point3>]) -> Result<Vec<f64>, crate
 ///
 /// For 2 profiles, the result is equivalent to the basic [`loft`] (ruled
 /// surfaces). For 3+ profiles, the result is a smooth blend. Profiles may have
-/// planar or curved surfaces (only the boundary is used) and are resampled to a
-/// common vertex count when they differ; end caps are filled like [`loft`].
-/// Each section is joined to the one before from the vertex that turns it
-/// least, as [`loft`] does.
+/// planar or curved surfaces (only the boundary is used); end caps are filled
+/// like [`loft`]. Sections are joined as [`loft`] joins them: from the vertex
+/// that turns each least, and through every vertex of every one.
 ///
 /// # Errors
 ///
 /// Returns an error if:
 /// - Fewer than 2 profiles are provided
 /// - A profile has an inner wire (unsupported loft correspondence)
-/// - Profiles resample to fewer than 3 vertices
+/// - No profile has 3 vertices or more
 /// - A section boundary is non-planar with more than 4 edges (unsupported cap)
 /// - The constructed solid fails default validation; construction is rolled back
 /// - Surface interpolation fails
