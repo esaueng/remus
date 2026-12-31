@@ -74,7 +74,6 @@ pub(super) enum Closure {
 
 /// What the audit found of one solid.
 #[derive(Debug, Clone)]
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(super) struct SolidFinding {
     pub(super) closure: Closure,
     /// Faces whose normal points into the material, of a closed solid.

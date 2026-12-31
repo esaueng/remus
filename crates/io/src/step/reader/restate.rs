@@ -92,7 +92,7 @@ pub(super) fn restate_bodies(
 }
 
 /// Give entities that are laid out exactly as one the builders read its kind.
-fn restate_kinds(entities: &mut Entities<'_>) -> Result<(), IoError> {
+pub(super) fn restate_kinds(entities: &mut Entities<'_>) -> Result<(), IoError> {
     for (id, entity) in entities.iter_mut() {
         if entity.kind != EntityKind::Unknown {
             continue;
@@ -340,8 +340,9 @@ fn own_loose_faces(added: &mut Added<'_, '_>) -> Result<Option<StepImportDiagnos
     Ok(None)
 }
 
-/// The shells a solid names, oriented ones resolved to what they orient.
-fn solid_shells(entities: &Entities<'_>, solid: &StepEntity<'_>) -> Vec<u64> {
+/// The shells a solid names, oriented ones resolved to what they orient, in
+/// its order.
+pub(super) fn solid_shells(entities: &Entities<'_>, solid: &StepEntity<'_>) -> Vec<u64> {
     let mut found = Vec::new();
     let mut pending = Vec::new();
     let texts = if solid.is_complex() {
@@ -381,6 +382,7 @@ fn solid_shells(entities: &Entities<'_>, solid: &StepEntity<'_>) -> Vec<u64> {
             found.push(id);
         }
     }
+    found.reverse();
     found
 }
 
@@ -413,19 +415,51 @@ fn surface_model(
         .map(Some)
 }
 
+/// Where in the attributes the list of attribute 1 stands.
+fn list_place(attrs: &str) -> Option<std::ops::Range<usize>> {
+    let slots = split_attr_slots(attrs);
+    let Some(AttrSlot::List(list)) = slots.get(1) else {
+        return None;
+    };
+    // The list is a part of the attributes.
+    let start = (list.as_ptr() as usize).checked_sub(attrs.as_ptr() as usize)?;
+    Some(start..start.checked_add(list.len())?)
+}
+
+/// Take `gone` out of the list of attribute 1.
+pub(super) fn strike(entity: &mut StepEntity<'_>, gone: &HashSet<u64>) {
+    let attrs = entity.attrs_str();
+    let Some(place) = list_place(attrs) else {
+        return;
+    };
+    let Some(ids) = attrs
+        .get(place.clone())
+        .and_then(|list| exact_reference_list(list).ok())
+        .filter(|ids| ids.iter().any(|id| gone.contains(id)))
+    else {
+        return;
+    };
+    let left: Vec<String> = ids
+        .iter()
+        .filter(|id| !gone.contains(id))
+        .map(|id| format!("#{id}"))
+        .collect();
+    let stated = format!(
+        "{}({}){}",
+        &attrs[..place.start],
+        left.join(","),
+        &attrs[place.end..]
+    );
+    entity.attrs = Cow::Owned(stated);
+}
+
 /// Append `item` to the item list of a representation.
 fn list_item(representation: &mut StepEntity<'_>, item: u64) {
     let attrs = representation.attrs_str();
-    let list = match split_attr_slots(attrs).get(1) {
-        Some(AttrSlot::List(list)) => *list,
-        _ => return,
-    };
-    // The list is a part of the attributes; its place there is what is
-    // rewritten.
-    let end = (list.as_ptr() as usize)
-        .saturating_sub(attrs.as_ptr() as usize)
-        .saturating_add(list.len());
-    let Some(close) = attrs.get(..end).and_then(|head| head.rfind(')')) else {
+    let Some(close) = list_place(attrs)
+        .and_then(|place| attrs.get(..place.end))
+        .and_then(|head| head.rfind(')'))
+    else {
         return;
     };
     let head = attrs[..close].trim_end().trim_end_matches(',');

@@ -5,22 +5,26 @@
 //! [`repair_step_solids`] closes the gaps of a file that holds none, or says
 //! why it cannot.
 //!
-//! Tier: native. Document in, report out: no session is involved.
+//! Tier: native, and compiled for wasm32 too: no package of this repository
+//! exports it, programs that build these crates themselves may. Document in,
+//! report out: no session is involved.
 
 mod measure;
 mod repair;
 
+use remus_operations::measure::solid_volume;
 use remus_operations::tessellate::TriangleMesh;
 use remus_topology::Topology;
 
 pub use self::repair::{
-    StepRepair, StepRepairError, StepRepairMethod, StepRepairOptions, StepRepairRefusal,
-    StepRepairReport, StepShapeCounts, repair_step_solids,
+    StepRepair, StepRepairDoubt, StepRepairError, StepRepairMethod, StepRepairOptions,
+    StepRepairRefusal, StepRepairReport, StepShapeCounts, repair_step_solids,
 };
 
-use self::measure::{MeshRequest, Survey, survey};
+use self::measure::{ExactVolume, MeshRequest, Survey, survey};
 use super::reader::StepImportDiagnostic;
 use super::reader::shape::{ShapeRefusal, read_shape};
+use super::reader::unread_faces::UnreadFace;
 use crate::ImportLimits;
 
 /// What [`check_step_solids`] may cost and gives back.
@@ -35,6 +39,7 @@ pub struct StepCheckOptions {
     /// Whether to hand out the triangles every face was checked with
     /// ([`StepSolidCheck::triangles`]).
     pub keep_triangles: bool,
+    exact_volume: Option<ExactVolume>,
 }
 
 impl Default for StepCheckOptions {
@@ -43,6 +48,7 @@ impl Default for StepCheckOptions {
             limits: ImportLimits::default(),
             deflection: None,
             keep_triangles: true,
+            exact_volume: None,
         }
     }
 }
@@ -68,6 +74,18 @@ impl StepCheckOptions {
         self.keep_triangles = keep;
         self
     }
+
+    /// These options with volumes integrated over the faces themselves, not
+    /// read from their triangles.
+    ///
+    /// A program that never calls this is linked without the integration,
+    /// which would be a good part of what the check adds to one for the
+    /// browser. The outcome does not need it.
+    #[must_use]
+    pub fn with_exact_volumes(mut self) -> Self {
+        self.exact_volume = Some(solid_volume);
+        self
+    }
 }
 
 /// Why a file says nothing about solids.
@@ -75,7 +93,7 @@ impl StepCheckOptions {
 #[non_exhaustive]
 pub enum StepUnreadable {
     /// The file is damaged: it is no STEP file, ends too early, or refers to
-    /// entities it does not hold.
+    /// entities it does not hold and has no face that can do without them.
     Damaged {
         /// What is wrong.
         reason: String,
@@ -126,7 +144,8 @@ pub enum StepSolidOutcome {
     NoSolid,
     /// One of its solids encloses nothing.
     SolidWithoutVolume,
-    /// It holds closed solids, and faces that belong to none of them.
+    /// It holds closed solids, and faces that belong to none of them: loose
+    /// ones, or ones that could not be read ([`StepSolidCheck::unread_faces`]).
     LooseFaces,
     /// It holds closed solids and nothing else.
     ClosedSolids,
@@ -140,16 +159,45 @@ pub struct StepSolidSummary {
     pub entity: u64,
     /// What it encloses, less its cavities, in cubic millimetres.
     pub volume_mm3: f64,
+    /// How far [`Self::volume_mm3`] may be off, in cubic millimetres: what
+    /// fits between its curved faces and their triangles. Next to nothing
+    /// for flat faces; zero where the volume was integrated
+    /// ([`StepCheckOptions::with_exact_volumes`]).
+    pub volume_error_mm3: f64,
     /// Its bounding box from corner to corner, in millimetres.
     pub diagonal_mm: f64,
     /// Whether it encloses anything: more than its diagonal cubed times
-    /// `1e-12`, and more than `1e-12` cubic millimetres.
+    /// `1e-12`, and more than `1e-12` cubic millimetres. A thin solid of
+    /// curved faces is never called empty because of its triangles alone.
     pub has_volume: bool,
     /// Parts its outer shell falls into that share no vertex. More than one
     /// is a file that states several separate bodies as one solid. Where
     /// [`StepSolidCheck::open_edges`] are counted, parts that merely lie on
     /// each other count apart.
     pub pieces: usize,
+}
+
+/// A face the file names and does not state in full, by its entities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StepUnreadFace {
+    /// The entity that states the face.
+    pub face: u64,
+    /// The entity that is not in the file: the plane of the face, say, the
+    /// line of one of its edges, or the face itself.
+    pub missing: u64,
+    /// The entity that refers to it.
+    pub referring: u64,
+}
+
+impl From<&UnreadFace> for StepUnreadFace {
+    fn from(unread: &UnreadFace) -> Self {
+        Self {
+            face: unread.face,
+            missing: unread.missing,
+            referring: unread.referring,
+        }
+    }
 }
 
 /// The triangles of one face of a file.
@@ -179,10 +227,15 @@ pub struct StepSolidCheck {
     pub outcome: StepSolidOutcome,
     /// Its closed solids, in file order, each placed occurrence once.
     pub solids: Vec<StepSolidSummary>,
-    /// Its faces.
+    /// Its faces, without [`Self::unread_faces`].
     pub faces: usize,
     /// Those that belong to no closed solid.
     pub loose_faces: usize,
+    /// Faces that could not be read, as the file refers to something of
+    /// theirs that it does not hold. The file is damaged; everything else
+    /// here is said of the rest of it. No body that lost a face counts as a
+    /// closed solid.
+    pub unread_faces: Vec<StepUnreadFace>,
     /// Edges that bound one face, once. A closed solid may have some: files
     /// often give each face edges of its own, on those of its neighbour.
     pub open_edges: usize,
@@ -193,6 +246,8 @@ pub struct StepSolidCheck {
     pub untriangulated_faces: Vec<u64>,
     /// What all solids enclose, in cubic millimetres.
     pub volume_mm3: f64,
+    /// How far [`Self::volume_mm3`] may be off, in cubic millimetres.
+    pub volume_error_mm3: f64,
     /// The box round every face from corner to corner, in millimetres.
     pub diagonal_mm: f64,
     /// The coarsest uncertainty the file declares for a body, in millimetres,
@@ -211,10 +266,12 @@ impl StepSolidCheck {
             solids: Vec::new(),
             faces: 0,
             loose_faces: 0,
+            unread_faces: Vec::new(),
             open_edges: 0,
             inverted_faces: 0,
             untriangulated_faces: Vec::new(),
             volume_mm3: 0.0,
+            volume_error_mm3: 0.0,
             diagonal_mm: 0.0,
             uncertainty_mm: 0.0,
             triangles: Vec::new(),
@@ -222,14 +279,19 @@ impl StepSolidCheck {
         }
     }
 
-    fn of(survey: Survey, uncertainty_mm: f64, diagnostics: Vec<StepImportDiagnostic>) -> Self {
+    fn of(
+        survey: Survey,
+        unread: &[UnreadFace],
+        uncertainty_mm: f64,
+        diagnostics: Vec<StepImportDiagnostic>,
+    ) -> Self {
         let outcome = if !survey.untriangulated.is_empty() {
             StepSolidOutcome::FacesNotTriangulated
         } else if survey.solids.is_empty() {
             StepSolidOutcome::NoSolid
         } else if survey.solids.iter().any(|solid| !solid.has_volume) {
             StepSolidOutcome::SolidWithoutVolume
-        } else if survey.loose_faces > 0 {
+        } else if survey.loose_faces > 0 || !unread.is_empty() {
             StepSolidOutcome::LooseFaces
         } else {
             StepSolidOutcome::ClosedSolids
@@ -237,11 +299,13 @@ impl StepSolidCheck {
         Self {
             outcome,
             volume_mm3: survey.volume_mm3(),
+            volume_error_mm3: survey.volume_error_mm3(),
             diagonal_mm: survey.diagonal_mm(),
             uncertainty_mm,
             solids: survey.solids,
             faces: survey.faces,
             loose_faces: survey.loose_faces,
+            unread_faces: unread.iter().map(StepUnreadFace::from).collect(),
             open_edges: survey.open_edges,
             inverted_faces: survey.turned_faces,
             untriangulated_faces: survey.untriangulated,
@@ -263,6 +327,10 @@ impl StepSolidCheck {
 /// those of a surface model are, even one that happens to close.
 ///
 /// Assemblies are placed: a part used twice counts twice.
+///
+/// Where a file is whole and only lacks entities some of its faces rest on,
+/// the outcome is that of the other faces, and
+/// [`StepSolidCheck::unread_faces`] names those.
 #[must_use]
 pub fn check_step_solids(bytes: &[u8], options: &StepCheckOptions) -> StepSolidCheck {
     let text = match step_text(bytes) {
@@ -277,9 +345,15 @@ pub fn check_step_solids(bytes: &[u8], options: &StepCheckOptions) -> StepSolidC
     let request = MeshRequest {
         deflection: options.deflection,
         keep: options.keep_triangles,
+        exact_volume: options.exact_volume,
     };
     match survey(&topo, &shape.bodies, request) {
-        Ok(survey) => StepSolidCheck::of(survey, shape.uncertainty, shape.diagnostics),
+        Ok(survey) => StepSolidCheck::of(
+            survey,
+            &shape.unread.faces,
+            shape.uncertainty,
+            shape.diagnostics,
+        ),
         Err(error) => StepSolidCheck::unreadable(StepUnreadable::Contradictory {
             reason: error.to_string(),
         }),

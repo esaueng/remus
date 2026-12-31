@@ -41,7 +41,6 @@ use super::pcurve_chart::{
     cone_line_follows_edge, cone_offset, cone_uv, cone_vertex_uvs, surface_reach,
     transform_curve2d,
 };
-#[cfg(not(target_arch = "wasm32"))]
 pub(super) mod facets;
 mod generator_record;
 mod implied_knots;
@@ -49,16 +48,15 @@ mod null_step;
 mod outer_bound;
 mod pairing;
 mod planar_conic;
-#[cfg(not(target_arch = "wasm32"))]
 mod restate;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod sew;
-#[cfg(not(target_arch = "wasm32"))]
 pub(super) mod shape;
 mod shared_uncertainty;
 mod solid_audit;
 #[path = "reader/structure.rs"]
 pub mod structure;
+pub(super) mod unread_faces;
 
 pub mod assembly {
     //! Named, rigid STEP occurrences over shared solid definitions.
@@ -4350,7 +4348,6 @@ enum BodyRoots {
     SolidsAndSheets,
     /// The same, and a body no shape representation lists is built under the
     /// kernel tolerance rather than refused.
-    #[cfg(not(target_arch = "wasm32"))]
     Everything,
 }
 

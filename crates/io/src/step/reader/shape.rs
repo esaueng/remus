@@ -26,6 +26,7 @@ use remus_topology::solid::{Solid, SolidId};
 
 use super::solid_audit::Closure;
 use super::structure::{ProductGraph, UNREAD_BODY_KINDS, unread_bodies};
+use super::unread_faces::{Unread, leave_out};
 use super::{
     BodyRoots, ImportLimits, IoError, StepBuilder, StepEntity, StepImportDiagnostic,
     ensure_input_size, ensure_limit, facets, is_instance_of_any, is_sheet_model, is_solid_brep,
@@ -76,6 +77,8 @@ pub(in crate::step) struct Shape {
     /// The coarsest uncertainty the file declares for a body it holds, in
     /// millimetres, and no less than the kernel tolerance.
     pub(in crate::step) uncertainty: f64,
+    /// Faces that are not there because the file lacks a part of them.
+    pub(in crate::step) unread: Unread,
 }
 
 type Entities<'a> = HashMap<u64, StepEntity<'a>>;
@@ -87,10 +90,13 @@ const LOOSE_SURFACES: [&str; 3] = [
     "RECTANGULAR_COMPOSITE_SURFACE",
 ];
 
-/// Build every body of `input` in `topo`.
+/// Build every body of `input` in `topo`, which must be empty.
 ///
-/// `topo` keeps what a failed attempt allocated; callers hand in a scratch
-/// arena or roll it back.
+/// Where the file names entities it does not state, the faces that rest on
+/// them are left out and named in [`Shape::unread`]. A file of which nothing
+/// can be read that way is damaged.
+///
+/// `topo` keeps what a failed attempt allocated.
 pub(in crate::step) fn read_shape(
     input: &str,
     topo: &mut Topology,
@@ -103,9 +109,35 @@ pub(in crate::step) fn read_shape(
         Ok(shape) if shape.bodies.is_empty() => Err(ShapeRefusal::NoFaces),
         Ok(shape) => Ok(shape),
         Err(refusal @ ShapeRefusal::Contradictory(_)) => {
-            Err(dangling_reference(&entities).unwrap_or(refusal))
+            let Some(damage) = dangling_reference(&entities) else {
+                return Err(refusal);
+            };
+            drop(entities);
+            *topo = Topology::new();
+            read_the_rest(input, topo, limits).unwrap_or(Err(damage))
         }
         Err(refusal) => Err(refusal),
+    }
+}
+
+/// The bodies of a file less the faces it lacks a part of. `None` where that
+/// is not what keeps it from being read.
+fn read_the_rest(
+    input: &str,
+    topo: &mut Topology,
+    limits: ImportLimits,
+) -> Option<Result<Shape, ShapeRefusal>> {
+    let mut entities = parse_step_entities(input, limits).ok()?;
+    restate::restate_kinds(&mut entities).ok()?;
+    let unread = leave_out(&mut entities);
+    if unread.faces.is_empty() {
+        return None;
+    }
+    match build(input, &mut entities, topo, limits) {
+        Ok(shape) if shape.bodies.is_empty() => None,
+        Ok(shape) => Some(Ok(Shape { unread, ..shape })),
+        Err(ShapeRefusal::Contradictory(_) | ShapeRefusal::NoFaces) => None,
+        Err(refusal) => Some(Err(refusal)),
     }
 }
 
@@ -256,6 +288,7 @@ fn build(
         bodies,
         diagnostics,
         uncertainty,
+        unread: Unread::default(),
     })
 }
 
@@ -286,6 +319,7 @@ fn build_without_roots(
             }],
             diagnostics: Vec::new(),
             uncertainty: Tolerance::new().linear,
+            unread: Unread::default(),
         });
     }
     let unread = entities

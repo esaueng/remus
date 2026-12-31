@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use remus_math::aabb::Aabb3;
 use remus_math::chord::DEFAULT_ANGULAR_TOL;
-use remus_math::vec::Point3;
-use remus_operations::measure::{solid_bounding_box, solid_volume};
+use remus_operations::OperationsError;
+use remus_operations::measure::{enclosed_by_triangles, solid_bounding_box};
 use remus_operations::tessellate::{
     TriangleMesh, tessellate, tessellate_solid_grouped_with_tolerance,
 };
@@ -26,11 +26,17 @@ const EMPTY: f64 = 1e-12;
 /// The part's diagonal over the default deflection.
 const DEFLECTIONS: f64 = 500.0;
 
-/// How the faces are to be meshed.
+/// A reading of a solid's volume from its faces themselves. Held as a
+/// pointer that only the options asking for it name, so that a program that
+/// never does is linked without the integration behind it.
+pub(super) type ExactVolume = fn(&Topology, SolidId, f64) -> Result<f64, OperationsError>;
+
+/// How the faces are to be meshed and the solids measured.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct MeshRequest {
     pub(super) deflection: Option<f64>,
     pub(super) keep: bool,
+    pub(super) exact_volume: Option<ExactVolume>,
 }
 
 /// All bodies of a file in numbers.
@@ -53,6 +59,12 @@ impl Survey {
             .fold(0.0, |sum, solid| sum + solid.volume_mm3)
     }
 
+    pub(super) fn volume_error_mm3(&self) -> f64 {
+        self.solids
+            .iter()
+            .fold(0.0, |sum, solid| sum + solid.volume_error_mm3)
+    }
+
     pub(super) fn diagonal_mm(&self) -> f64 {
         self.bounds.map_or(0.0, diagonal)
     }
@@ -62,9 +74,72 @@ fn diagonal(bounds: Aabb3) -> f64 {
     (bounds.max - bounds.min).length()
 }
 
-/// Whether a volume is one, for a body of this diagonal.
-pub(super) fn has_volume(volume: f64, diagonal: f64) -> bool {
-    volume > (diagonal.powi(3) * EMPTY).max(EMPTY)
+/// The volume at which a body of this diagonal encloses something.
+fn least_volume(diagonal: f64) -> f64 {
+    (diagonal.powi(3) * EMPTY).max(EMPTY)
+}
+
+/// The volume of a solid.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SolidVolume {
+    pub(super) volume: f64,
+    /// How far that may be off.
+    pub(super) error: f64,
+    /// Whether it is more than [`least_volume`].
+    is_one: bool,
+}
+
+/// The volume of a solid from its faces, or from their triangles where that
+/// is not asked for or does not come off.
+fn volume(
+    topo: &Topology,
+    solid: SolidId,
+    faces: &[(FaceId, TriangleMesh)],
+    (deflection, diagonal): (f64, f64),
+    exact: Option<ExactVolume>,
+) -> Result<SolidVolume, IoError> {
+    let least = least_volume(diagonal);
+    if let Some(volume) = exact_volume(topo, solid, deflection, exact) {
+        return Ok(SolidVolume {
+            volume,
+            error: 0.0,
+            is_one: volume > least,
+        });
+    }
+    let faces = faces.iter().map(|(face, mesh)| (*face, mesh));
+    let read = enclosed_by_triangles(topo, faces, deflection, least)?;
+    Ok(SolidVolume {
+        volume: read.volume.abs(),
+        error: read.error,
+        is_one: !read.is_empty,
+    })
+}
+
+fn exact_volume(
+    topo: &Topology,
+    solid: SolidId,
+    deflection: f64,
+    exact: Option<ExactVolume>,
+) -> Option<f64> {
+    exact?(topo, solid, deflection)
+        .ok()
+        .map(f64::abs)
+        .filter(|volume| volume.is_finite())
+}
+
+/// The volume of a solid that has no triangles yet.
+pub(super) fn solid_volume(
+    topo: &Topology,
+    solid: SolidId,
+    deflection: f64,
+    exact: Option<ExactVolume>,
+) -> Result<SolidVolume, IoError> {
+    let faces = if exact_volume(topo, solid, deflection, exact).is_some() {
+        Vec::new()
+    } else {
+        mesh_body(topo, solid, &solid_faces(topo, solid)?, deflection)
+    };
+    volume(topo, solid, &faces, (deflection, 0.0), exact)
 }
 
 /// Mesh and measure `bodies`.
@@ -91,22 +166,27 @@ pub(super) fn survey(
         });
     }
     for (index, (body, (faces, bounds))) in bodies.iter().zip(boxes).enumerate() {
-        let meshes = face_meshes(topo, body, &faces, deflection);
+        let built = mesh_body(topo, body.solid, &faces, deflection);
         if body.is_solid {
             let diagonal_mm = diagonal(bounds);
-            let volume_mm3 = solid_volume(topo, body.solid, deflection)
-                .map(f64::abs)
-                .ok()
-                .filter(|volume| volume.is_finite())
-                .unwrap_or_else(|| enclosed(&meshes));
+            let read = volume(
+                topo,
+                body.solid,
+                &built,
+                (deflection, diagonal_mm),
+                request.exact_volume,
+            )?;
             survey.solids.push(StepSolidSummary {
                 entity: body.entity,
-                volume_mm3,
+                volume_mm3: read.volume,
+                volume_error_mm3: read.error,
                 diagonal_mm,
-                has_volume: has_volume(volume_mm3, diagonal_mm),
+                has_volume: read.is_one,
                 pieces: pieces(topo, body.solid)?,
             });
-        } else {
+        }
+        let meshes = face_meshes(body, built);
+        if !body.is_solid {
             survey.loose_faces += meshes.len();
         }
         survey.faces += meshes.len();
@@ -165,16 +245,10 @@ fn is_meshed(mesh: &TriangleMesh) -> bool {
 
 /// The triangles of each face the file states. One it states may have been
 /// built as several, one after the other: a whole sphere is two halves here.
-fn face_meshes(
-    topo: &Topology,
-    body: &ShapeBody,
-    faces: &[FaceId],
-    deflection: f64,
-) -> Vec<(u64, TriangleMesh)> {
-    let split = mesh_body(topo, body.solid, faces, deflection);
-    let mut meshes: Vec<(u64, TriangleMesh)> = Vec::with_capacity(split.len());
+fn face_meshes(body: &ShapeBody, built: Vec<(FaceId, TriangleMesh)>) -> Vec<(u64, TriangleMesh)> {
+    let mut meshes: Vec<(u64, TriangleMesh)> = Vec::with_capacity(built.len());
     let mut last_failed = false;
-    for (&entity, mesh) in body.face_entities.iter().zip(split) {
+    for (&entity, (_, mesh)) in body.face_entities.iter().zip(built) {
         let failed = !is_meshed(&mesh);
         match meshes.last_mut() {
             Some((previous, whole)) if *previous == entity && entity != 0 => {
@@ -214,7 +288,7 @@ fn mesh_body(
     solid: SolidId,
     faces: &[FaceId],
     deflection: f64,
-) -> Vec<TriangleMesh> {
+) -> Vec<(FaceId, TriangleMesh)> {
     let mut meshes = Vec::with_capacity(faces.len());
     let grouped =
         tessellate_solid_grouped_with_tolerance(topo, solid, deflection, DEFAULT_ANGULAR_TOL);
@@ -231,7 +305,7 @@ fn mesh_body(
             *mesh = tessellate(topo, face, deflection).unwrap_or_default();
         }
     }
-    meshes
+    faces.iter().copied().zip(meshes).collect()
 }
 
 /// The triangles `indices` names, with only the points they use. `places` is
@@ -254,24 +328,4 @@ fn part_of(mesh: &TriangleMesh, indices: &[u32], places: &mut [u32]) -> Triangle
         places[index as usize] = u32::MAX;
     }
     part
-}
-
-/// What triangles enclose, for a solid nothing else can measure.
-fn enclosed(meshes: &[(u64, TriangleMesh)]) -> f64 {
-    let Some(about) = meshes
-        .iter()
-        .find_map(|(_, mesh)| mesh.positions.first().copied())
-    else {
-        return 0.0;
-    };
-    let mut six = 0.0;
-    for (_, mesh) in meshes {
-        for triangle in mesh.indices.chunks_exact(3) {
-            let [a, b, c] = [triangle[0], triangle[1], triangle[2]]
-                .map(|index| -> Point3 { mesh.positions[index as usize] })
-                .map(|point| point - about);
-            six += a.dot(b.cross(c));
-        }
-    }
-    (six / 6.0).abs()
 }

@@ -94,6 +94,25 @@ pub fn entities(text: &str, kind: &str) -> Vec<u64> {
     found
 }
 
+/// `text` without the statement of entity `id`.
+pub fn without(text: &str, id: u64) -> String {
+    let head = format!("#{id}");
+    let is_it = |statement: &&str| {
+        statement
+            .trim()
+            .split_once('=')
+            .is_some_and(|(name, _)| name.trim() == head)
+    };
+    let statements: Vec<&str> = text.split(';').collect();
+    let kept: Vec<&str> = statements
+        .iter()
+        .copied()
+        .filter(|statement| !is_it(statement))
+        .collect();
+    assert_eq!(kept.len() + 1, statements.len(), "no #{id}");
+    kept.join(";")
+}
+
 /// Replace `from` with `to` in the statement of entity `id`.
 pub fn edit(text: &str, id: u64, from: &str, to: &str) -> String {
     let head = format!("#{id}");

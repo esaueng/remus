@@ -10,9 +10,9 @@ mod step_shape_support;
 use std::f64::consts::PI;
 
 use remus_io::step::{
-    StepCheckOptions, StepRepair, StepRepairError, StepRepairMethod, StepRepairOptions,
-    StepRepairRefusal, StepSolidOutcome, StepUnreadable, check_step_solids, read_step,
-    repair_step_solids, write_step,
+    StepCheckOptions, StepRepair, StepRepairDoubt, StepRepairError, StepRepairMethod,
+    StepRepairOptions, StepRepairRefusal, StepSolidOutcome, StepUnreadable, check_step_solids,
+    read_step, repair_step_solids, write_step,
 };
 use remus_math::mat::Mat4;
 use remus_math::vec::{Point3, Vec3};
@@ -28,14 +28,39 @@ use remus_topology::explorer::{solid_edges, solid_faces};
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 use step_shape_support::{
-    BOX, block, block_faces, faceted_ball, loose_faces, loose_polygons, open_solid, poly_faces,
-    shift, wrapped,
+    BOX, block, block_faces, entities, faceted_ball, loose_faces, loose_polygons, open_solid,
+    poly_faces, shift, without, wrapped,
 };
 
+use StepRepairDoubt::{CurvedFace, SeparatePieces, SeveralNewFaces, SeveralSolids, UnreadFaces};
 use StepRepairMethod::{Healed, HealedAndCapped};
 
+/// The repair as programs for this machine get it, once it has done the same
+/// as the one for a browser, which reads volumes from triangles.
 fn repair(text: &str) -> Result<StepRepair, StepRepairError> {
-    repair_step_solids(text.as_bytes(), &StepRepairOptions::default())
+    let options = StepRepairOptions::default();
+    let exact = repair_step_solids(text.as_bytes(), &options);
+    let read = repair_step_solids(text.as_bytes(), &options.with_triangle_volumes());
+    match (&exact, &read) {
+        (Ok(exact), Ok(read)) => {
+            assert_eq!(exact.step, read.step);
+            assert_eq!(exact.report.doubts(), read.report.doubts());
+            let off = (exact.report.after.volume_mm3 - read.report.after.volume_mm3).abs();
+            let within = read.check.volume_error_mm3 + 1e-12 * exact.report.after.volume_mm3;
+            assert!(off <= within, "{off} {within}");
+            if let (Some(exact), Some(read)) =
+                (exact.report.volume_change, read.report.volume_change)
+            {
+                assert!((exact - read).abs() < 1e-3, "{exact} {read}");
+            }
+        }
+        (Err(exact), Err(read)) => assert_eq!(
+            std::mem::discriminant(&exact.refusal),
+            std::mem::discriminant(&read.refusal)
+        ),
+        _ => panic!("{exact:?} {read:?}"),
+    }
+    exact
 }
 
 fn refusal(text: &str) -> StepRepairRefusal {
@@ -54,6 +79,8 @@ fn assert_sound(result: &StepRepair, method: StepRepairMethod, volume: f64, with
     let report = &result.report;
     assert_eq!(report.method, method);
     assert_eq!(report.new_faces == 0, method == Healed);
+    assert_eq!(report.open_pieces == 0, method == Healed);
+    assert_eq!(report.is_guess(), !report.doubts().is_empty());
     assert_eq!(result.check.outcome, StepSolidOutcome::ClosedSolids);
     assert_eq!([report.after.loose_faces, report.after.open_edges], [0, 0]);
     assert!(
@@ -218,7 +245,8 @@ fn real_parts_in_pieces_are_put_together_again() {
         include_str!("data/shapr3d_walking_stick_foot.step"),
         include_str!("data/lemon-torus-band.step"),
     ] {
-        let whole = check_step_solids(text.as_bytes(), &StepCheckOptions::default());
+        let options = StepCheckOptions::default().with_exact_volumes();
+        let whole = check_step_solids(text.as_bytes(), &options);
         assert_eq!(whole.solids.len(), 1);
         let result = repair(&apart(text, |_, _| true)).unwrap();
         let report = &result.report;
@@ -342,6 +370,7 @@ fn a_block_without_its_top_gets_one_flat_face() {
     assert_eq!([report.capped_openings, report.new_faces], [1, 1]);
     assert_eq!([report.before.faces, report.after.faces], [5, 6]);
     assert_eq!(surfaces(&result), ["plane"; 6]);
+    assert!(!report.is_guess());
 
     // The same, written as the solid it is not.
     let mut topo = Topology::new();
@@ -363,6 +392,7 @@ fn a_cylinder_without_its_ends_gets_two_flat_faces() {
     });
     let result = repaired(&text, HealedAndCapped, 720.0 * PI, 1e-9);
     assert_eq!(result.report.capped_openings, 2);
+    assert_eq!(result.report.doubts(), [SeveralNewFaces]);
     assert_eq!(surfaces(&result), ["cylinder", "plane", "plane"]);
 }
 
@@ -401,7 +431,77 @@ fn an_opening_within_another_is_its_hole() {
             [4, 2],
             "{thick}"
         );
+        assert_eq!(report.doubts(), [SeveralNewFaces, SeparatePieces]);
+        // With one end there, the other is certain.
+        let text = open_solid(&mut topo.clone(), pipe, |face| is_level(&topo, face, 20.0));
+        let report = repaired(&text, HealedAndCapped, volume, 1e-8).report;
+        assert_eq!([report.capped_openings, report.new_faces], [2, 1]);
+        assert!(!report.is_guess(), "{thick}");
     }
+}
+
+/// Two rooms with a wall between them, and without it: the faces round the
+/// opening are the same as those of two boxes that never were one part.
+#[test]
+fn a_result_that_is_a_guess_says_so() {
+    let mut faces = block_faces(BOX);
+    let mut beside = block_faces(BOX);
+    for face in &mut beside {
+        shift(face, Vec3::new(BOX[0] + 3.0, 0.0, 0.0));
+    }
+    let faces_at = |faces: &[Vec<Point3>], x: f64| {
+        faces
+            .iter()
+            .position(|face| face.iter().all(|corner| (corner.x() - x).abs() < 1e-9))
+            .unwrap()
+    };
+    faces.remove(faces_at(&faces, BOX[0]));
+    beside.remove(faces_at(&beside, BOX[0] + 3.0));
+    faces.extend(beside);
+    let report = repaired(&loose_polygons(&faces), HealedAndCapped, 1920.0, 1e-9).report;
+    assert_eq!(report.after.solids, 2);
+    assert_eq!(
+        report.doubts(),
+        [SeveralNewFaces, SeparatePieces, SeveralSolids]
+    );
+}
+
+/// What the file does not state in full is an opening like any other, but
+/// never a certain one.
+#[test]
+fn a_face_missing_from_the_file_is_covered_and_doubted() {
+    let text = block();
+    let gone = |kind: &str| without(&text, entities(&text, kind)[0]);
+    let report = repaired(&gone("PLANE"), HealedAndCapped, 960.0, 1e-9).report;
+    assert_eq!([report.before.faces, report.before.unread_faces], [5, 1]);
+    assert_eq!([report.after.faces, report.after.unread_faces], [6, 0]);
+    assert_eq!(report.doubts(), [UnreadFaces]);
+    // The two faces along an edge without its line.
+    let report = repaired(&gone("LINE"), HealedAndCapped, 960.0, 1e-9).report;
+    assert_eq!(report.before.unread_faces, 2);
+    assert_eq!(report.doubts(), [SeveralNewFaces, UnreadFaces]);
+
+    // A cavity that is gone without a trace is not left out quietly.
+    let mut topo = Topology::new();
+    let outer = make_box(&mut topo, 20.0, 20.0, 20.0).unwrap();
+    let inner = make_box(&mut topo, 6.0, 6.0, 6.0).unwrap();
+    transform_solid(&mut topo, inner, &Mat4::translation(7.0, 7.0, 7.0)).unwrap();
+    let hollow = boolean(&mut topo, BooleanOp::Cut, outer, inner).unwrap();
+    let text = write_step(&topo, &[hollow]).unwrap();
+    let shells = entities(&text, "CLOSED_SHELL");
+    let cavity = text
+        .split(';')
+        .find(|line| line.trim().starts_with(&format!("#{}", shells[1])))
+        .unwrap();
+    let mut gutted = text.clone();
+    for id in cavity.split('#').skip(2) {
+        let digits: String = id.chars().take_while(char::is_ascii_digit).collect();
+        gutted = without(&gutted, digits.parse().unwrap());
+    }
+    assert_eq!(
+        refusal(&gutted),
+        StepRepairRefusal::FacesNotRead { faces: 6 }
+    );
 }
 
 /// Two missing sides leave one opening round an edge that is gone: two flat
@@ -414,6 +514,7 @@ fn an_opening_round_a_corner_is_covered_flat() {
     let result = repaired(&loose_polygons(&faces), HealedAndCapped, 960.0, 1e-12);
     let report = &result.report;
     assert_eq!([report.capped_openings, report.new_faces], [1, 2]);
+    assert_eq!(report.doubts(), [SeveralNewFaces]);
     assert_eq!(surfaces(&result), ["plane"; 6]);
 }
 
@@ -429,7 +530,11 @@ fn an_opening_with_a_twisted_edge_gets_the_surface_through_it() {
         }
     }
     let result = repaired(&loose_polygons(&faces), HealedAndCapped, 1020.0, 1e-9);
-    assert_eq!(result.report.new_faces, 1);
+    assert_eq!(
+        [result.report.new_faces, result.report.curved_faces],
+        [1, 1]
+    );
+    assert_eq!(result.report.doubts(), [CurvedFace]);
     assert_eq!(surfaces(&result)[0], "nurbs");
 }
 
@@ -664,6 +769,7 @@ fn closed_solids_are_left_as_they_are() {
         assert_eq!(report.before.faces, report.after.faces);
         assert!(report.volume_change.unwrap() < 1e-9);
         assert!(report.size_change < 1e-12);
+        assert!(!report.is_guess());
     }
 }
 

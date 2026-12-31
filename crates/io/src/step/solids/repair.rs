@@ -5,15 +5,14 @@
 //! [`close_faces`]; solids that are closed already stay as they are. What
 //! comes of it counts only once it is written, read back and checked again.
 
-use remus_operations::measure::solid_volume;
-use remus_operations::solidify::{CloseOptions, CloseRefusal, close_faces};
+use remus_operations::solidify::{CloseOptions, CloseRefusal, ClosedFaces, close_faces};
 use remus_topology::Topology;
 use remus_topology::explorer::solid_faces;
 use remus_topology::solid::SolidId;
 
 use super::super::reader::shape::read_shape;
 use super::super::writer::write_step;
-use super::measure::{MeshRequest, Survey, survey};
+use super::measure::{ExactVolume, MeshRequest, SolidVolume, Survey, solid_volume, survey};
 use super::{
     StepCheckOptions, StepSolidCheck, StepSolidOutcome, StepUnreadable, check_step_solids,
     step_text,
@@ -41,7 +40,15 @@ pub struct StepRepairOptions {
     pub deflection: Option<f64>,
     /// See [`StepCheckOptions::keep_triangles`]; for [`StepRepair::check`].
     pub keep_triangles: bool,
+    exact_volume: Option<ExactVolume>,
 }
+
+/// Exact volumes, but not in a browser, where they weigh too much to come
+/// unasked.
+#[cfg(not(target_arch = "wasm32"))]
+const VOLUMES: Option<ExactVolume> = Some(remus_operations::measure::solid_volume);
+#[cfg(target_arch = "wasm32")]
+const VOLUMES: Option<ExactVolume> = None;
 
 impl Default for StepRepairOptions {
     fn default() -> Self {
@@ -53,6 +60,7 @@ impl Default for StepRepairOptions {
             max_volume_change: 0.05,
             deflection: None,
             keep_triangles: true,
+            exact_volume: VOLUMES,
         }
     }
 }
@@ -101,6 +109,24 @@ impl StepRepairOptions {
         self.keep_triangles = keep;
         self
     }
+
+    /// These options with volumes integrated over the faces themselves: the
+    /// default, except on wasm32. See
+    /// [`StepCheckOptions::with_exact_volumes`].
+    #[must_use]
+    pub fn with_exact_volumes(mut self) -> Self {
+        self.exact_volume = Some(remus_operations::measure::solid_volume);
+        self
+    }
+
+    /// These options with volumes read from triangles: the default on
+    /// wasm32. The written file is then compared with the solids no closer
+    /// than the triangles are to round faces.
+    #[must_use]
+    pub const fn with_triangle_volumes(mut self) -> Self {
+        self.exact_volume = None;
+        self
+    }
 }
 
 /// What it took to close a file's solids.
@@ -123,6 +149,8 @@ pub struct StepShapeCounts {
     pub faces: usize,
     /// Faces that belong to no closed solid.
     pub loose_faces: usize,
+    /// Faces that could not be read, see [`StepSolidCheck::unread_faces`].
+    pub unread_faces: usize,
     /// Edges that bound one face, once.
     pub open_edges: usize,
     /// What the solids enclose, in cubic millimetres.
@@ -131,12 +159,13 @@ pub struct StepShapeCounts {
     pub diagonal_mm: f64,
 }
 
-impl From<&Survey> for StepShapeCounts {
-    fn from(survey: &Survey) -> Self {
+impl StepShapeCounts {
+    fn of(survey: &Survey, unread_faces: usize) -> Self {
         Self {
             solids: survey.solids.len(),
             faces: survey.faces,
             loose_faces: survey.loose_faces,
+            unread_faces,
             open_edges: survey.open_edges,
             volume_mm3: survey.volume_mm3(),
             diagonal_mm: survey.diagonal_mm(),
@@ -150,6 +179,7 @@ impl From<&StepSolidCheck> for StepShapeCounts {
             solids: check.solids.len(),
             faces: check.faces,
             loose_faces: check.loose_faces,
+            unread_faces: check.unread_faces.len(),
             open_edges: check.open_edges,
             volume_mm3: check.volume_mm3,
             diagonal_mm: check.diagonal_mm,
@@ -170,6 +200,11 @@ pub struct StepRepairReport {
     /// Faces made to cover them: fewer than openings where one lies inside
     /// another, as at the end of a pipe.
     pub new_faces: usize,
+    /// Those of them that lie in no plane.
+    pub curved_faces: usize,
+    /// Pieces the faces made up, sharing no edge with each other, that had
+    /// the openings. Zero where none was covered.
+    pub open_pieces: usize,
     /// The file as it came.
     pub before: StepShapeCounts,
     /// The file that was written, read back.
@@ -179,6 +214,55 @@ pub struct StepRepairReport {
     pub volume_change: Option<f64>,
     /// Change of the diagonal as a share of what it was, never negative.
     pub size_change: f64,
+}
+
+/// Why the solids of a repaired file may not be the part that was meant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StepRepairDoubt {
+    /// More than one face is new. Where neighbours are missing, or a wall
+    /// between two parts, covers of the same openings can enclose very
+    /// different solids.
+    SeveralNewFaces,
+    /// A new face lies in no plane: other surfaces have the same edges.
+    CurvedFace,
+    /// The openings were in pieces that shared no edge.
+    SeparatePieces,
+    /// Faces were added and more than one solid came of it.
+    SeveralSolids,
+    /// The file names faces it does not state in full. What was put in their
+    /// place is not theirs.
+    UnreadFaces,
+}
+
+impl StepRepairReport {
+    /// Every reason to look at the result before it is used.
+    ///
+    /// There is none where edges were only joined, or where one flat face
+    /// closed one piece into one solid: every other cover would have to
+    /// leave the plane its whole edge lies in.
+    #[must_use]
+    pub fn doubts(&self) -> Vec<StepRepairDoubt> {
+        [
+            (self.new_faces > 1, StepRepairDoubt::SeveralNewFaces),
+            (self.curved_faces > 0, StepRepairDoubt::CurvedFace),
+            (self.open_pieces > 1, StepRepairDoubt::SeparatePieces),
+            (
+                self.new_faces > 0 && self.after.solids > 1,
+                StepRepairDoubt::SeveralSolids,
+            ),
+            (self.before.unread_faces > 0, StepRepairDoubt::UnreadFaces),
+        ]
+        .into_iter()
+        .filter_map(|(holds, doubt)| holds.then_some(doubt))
+        .collect()
+    }
+
+    /// Whether there is any of [`Self::doubts`].
+    #[must_use]
+    pub fn is_guess(&self) -> bool {
+        !self.doubts().is_empty()
+    }
 }
 
 /// A file whose faces all belong to closed solids.
@@ -224,6 +308,13 @@ pub enum StepRepairRefusal {
         faces: usize,
         /// Edges that still bound one face only.
         open_edges: usize,
+    },
+    /// The file lacks parts of faces, and holds nothing of the shells they
+    /// are of that could be closed instead.
+    #[error("{faces} faces are not in the file, and nothing round them is")]
+    FacesNotRead {
+        /// How many.
+        faces: usize,
     },
     /// A solid encloses nothing.
     #[error("a solid encloses no volume")]
@@ -311,6 +402,10 @@ fn default_tolerance(diagonal: f64) -> f64 {
 /// New faces are counted in the report. Solids that are closed already are
 /// not touched.
 ///
+/// Faces the file does not state in full are openings like others. The
+/// report counts them, and calls the result a guess
+/// ([`StepRepairReport::is_guess`]).
+///
 /// The result is written as STEP, read back and checked before it is handed
 /// out, and refused where any face is left over, any solid empty, or size or
 /// volume changed by more than the options allow.
@@ -341,13 +436,14 @@ pub fn repair_step_solids(
     let request = MeshRequest {
         deflection: options.deflection,
         keep: false,
+        exact_volume: options.exact_volume,
     };
     let surveyed = survey(&topo, &shape.bodies, request).map_err(|error| {
         StepRepairRefusal::Unreadable(StepUnreadable::Contradictory {
             reason: error.to_string(),
         })
     })?;
-    let before = StepShapeCounts::from(&surveyed);
+    let before = StepShapeCounts::of(&surveyed, shape.unread.faces.len());
     let tolerance_mm = options
         .tolerance
         .unwrap_or_else(|| default_tolerance(before.diagonal_mm));
@@ -360,6 +456,11 @@ pub fn repair_step_solids(
     if surveyed.solids.iter().any(|solid| !solid.has_volume) {
         return Err(refuse(StepRepairRefusal::NoVolume));
     }
+    if shape.unread.with_nothing_left > 0 {
+        return Err(refuse(StepRepairRefusal::FacesNotRead {
+            faces: shape.unread.with_nothing_left,
+        }));
+    }
 
     let mut solids = Vec::new();
     let mut loose = Vec::new();
@@ -371,7 +472,7 @@ pub fn repair_step_solids(
         }
     }
     drop(shape);
-    let (mut capped_openings, mut new_faces) = (0, 0);
+    let mut closed = ClosedFaces::default();
     if !loose.is_empty() {
         let openings = if solids.is_empty() {
             options.max_openings
@@ -379,9 +480,8 @@ pub fn repair_step_solids(
             0
         };
         let closing = CloseOptions::new(tolerance_mm).with_max_openings(openings);
-        let closed =
-            close_faces(&mut topo, &loose, closing).map_err(|error| refuse(error.into()))?;
-        solids.extend(closed.solids);
+        closed = close_faces(&mut topo, &loose, closing).map_err(|error| refuse(error.into()))?;
+        solids.extend(&closed.solids);
         if solids.is_empty() {
             return Err(refuse(StepRepairRefusal::NoSolid {
                 open_edges: closed.open_edges,
@@ -393,19 +493,18 @@ pub fn repair_step_solids(
                 open_edges: closed.open_edges,
             }));
         }
-        capped_openings = closed.openings;
-        new_faces = closed.new_faces;
     }
 
     let deflection = before.diagonal_mm / 500.0;
-    let added = solids[before.solids..]
-        .iter()
-        .map(|&solid| solid_volume(&topo, solid, deflection))
-        .sum::<Result<f64, _>>()
-        .map_err(|error| refuse(unsound(&error)))?;
+    let mut expected = (before.volume_mm3, surveyed.volume_error_mm3());
+    for &solid in &closed.solids {
+        let SolidVolume { volume, error, .. } =
+            solid_volume(&topo, solid, deflection, options.exact_volume)
+                .map_err(|error| refuse(unsound(&error)))?;
+        expected = (expected.0 + volume, expected.1 + error);
+    }
     let step = write_step(&topo, &solids).map_err(|error| refuse(unsound(&error)))?;
-    let check =
-        read_back(&step, solids.len(), before.volume_mm3 + added, options).map_err(refuse)?;
+    let check = read_back(&step, solids.len(), expected, options).map_err(refuse)?;
     let after = StepShapeCounts::from(&check);
     let size_change = (after.diagonal_mm - before.diagonal_mm).abs() / before.diagonal_mm;
     let volume_change = (before.volume_mm3 > 0.0)
@@ -425,14 +524,16 @@ pub fn repair_step_solids(
     Ok(StepRepair {
         step,
         report: StepRepairReport {
-            method: if new_faces == 0 {
+            method: if closed.new_faces == 0 {
                 StepRepairMethod::Healed
             } else {
                 StepRepairMethod::HealedAndCapped
             },
             tolerance_mm,
-            capped_openings,
-            new_faces,
+            capped_openings: closed.openings,
+            new_faces: closed.new_faces,
+            curved_faces: closed.curved_faces,
+            open_pieces: closed.open_pieces,
             before,
             after,
             volume_change,
@@ -469,11 +570,11 @@ impl From<CloseRefusal> for StepRepairRefusal {
 }
 
 /// What the written file is to a reader, if that is `count` solids of
-/// `volume` together.
+/// `volume` together, which is known to within `error`.
 fn read_back(
     step: &str,
     count: usize,
-    volume: f64,
+    (volume, error): (f64, f64),
     options: &StepRepairOptions,
 ) -> Result<StepSolidCheck, StepRepairRefusal> {
     // The file is our own: it may be longer than the one it came from.
@@ -486,6 +587,7 @@ fn read_back(
             limits,
             deflection: options.deflection,
             keep_triangles: options.keep_triangles,
+            exact_volume: options.exact_volume,
         },
     );
     match &check.outcome {
@@ -502,7 +604,8 @@ fn read_back(
             });
         }
     }
-    let changed = (check.volume_mm3 - volume).abs() > volume * SAME_VOLUME;
+    let within = volume * SAME_VOLUME + error + check.volume_error_mm3;
+    let changed = (check.volume_mm3 - volume).abs() > within;
     if check.solids.len() != count || changed {
         return Err(StepRepairRefusal::Unsound {
             reason: format!(
@@ -515,5 +618,6 @@ fn read_back(
     Ok(check)
 }
 
-/// How near the volumes of a part and of its file must be, as a share.
+/// How near the volumes of a part and of its file must be, as a share, beyond
+/// what they are known to.
 const SAME_VOLUME: f64 = 1e-6;

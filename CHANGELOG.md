@@ -14,6 +14,9 @@ repository. The
   the triangles of every face. A damaged file, one that contradicts itself
   and one that states something not supported get different answers. It also
   reads faceted B-reps, face-based surface models and faces no body owns.
+  Where a whole file lacks entities some faces rest on, those faces are named
+  and the outcome is that of the others. Volumes are read from the triangles,
+  with their error; exact ones are there on request.
 
   Every STEP reader now accepts surface models in a
   `MANIFOLD_SURFACE_SHAPE_REPRESENTATION`, as most systems write them. They
@@ -23,8 +26,12 @@ repository. The
   the faces outside a file's closed solids within a tolerance, covers what
   openings are left only where the file then holds no solid, and returns the
   solids, their exact STEP file and a report. New faces are always counted; a
-  gap wider than the tolerance is refused, not stretched over. The work on
-  the faces is `remus_operations::solidify::close_faces`.
+  gap wider than the tolerance is refused, not stretched over. The report
+  names every reason to doubt that the result is the part that was meant. The
+  work on the faces is `remus_operations::solidify::close_faces`.
+
+  No package exports either; both compile for wasm32 for programs that build
+  the crates themselves.
 
 * **One corner on the axis for partial revolves, on request.** A revolve of
   less than a full turn whose profile meets the axis gives every ring of the

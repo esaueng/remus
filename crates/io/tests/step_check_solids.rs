@@ -23,11 +23,29 @@ use remus_topology::shell::Shell;
 use remus_topology::solid::Solid;
 use step_shape_support::{
     BOX, block, block_faces, edit, entities, facet_solid, faceted_ball, list, loose_faces,
-    loose_polygons, open_solid, poly_faces, wrapped,
+    loose_polygons, open_solid, poly_faces, without, wrapped,
 };
 
+/// The check with volumes integrated over the faces, once it has said the
+/// same as the one that reads them from triangles.
 fn check(text: &str) -> StepSolidCheck {
-    check_step_solids(text.as_bytes(), &StepCheckOptions::default())
+    let options = StepCheckOptions::default();
+    let read = check_step_solids(text.as_bytes(), &options);
+    let exact = check_step_solids(text.as_bytes(), &options.with_exact_volumes());
+    assert_eq!(read.outcome, exact.outcome);
+    assert_eq!(counts(&read), counts(&exact));
+    assert_eq!(read.unread_faces, exact.unread_faces);
+    for (read, exact) in read.solids.iter().zip(&exact.solids) {
+        assert_eq!(read.has_volume, exact.has_volume);
+        assert!(
+            (read.volume_mm3 - exact.volume_mm3).abs()
+                <= read.volume_error_mm3 + 1e-12 * exact.volume_mm3,
+            "{read:?} {exact:?}"
+        );
+        assert!(exact.volume_error_mm3 <= 0.0);
+        assert!(!exact.has_volume || read.volume_error_mm3 < exact.volume_mm3);
+    }
+    exact
 }
 
 /// `[solids, faces, loose faces, open edges]`.
@@ -255,19 +273,136 @@ fn a_file_cut_short_anywhere_is_damaged() {
             StepSolidOutcome::Unreadable(StepUnreadable::Damaged { .. })
         ));
     }
-    // Whole statements, one of them gone.
-    let point = entities(&text, "CARTESIAN_POINT")[0];
-    let gone = text.replacen(&format!("#{point} "), "#99999 ", 1);
-    let gone = if gone == text {
-        text.replacen(&format!("#{point}="), "#99999=", 1)
-    } else {
-        gone
-    };
-    let outcome = check(&gone).outcome;
-    let StepSolidOutcome::Unreadable(StepUnreadable::Damaged { reason }) = outcome else {
-        panic!("{outcome:?}");
-    };
-    assert!(reason.contains(&format!("#{point}")), "{reason}");
+    // Whole statements, one of them gone that no face can do without, or
+    // that says what the faces are of.
+    for kind in ["CLOSED_SHELL", "UNCERTAINTY_MEASURE_WITH_UNIT"] {
+        let id = entities(&text, kind)[0];
+        let outcome = check(&without(&text, id)).outcome;
+        let StepSolidOutcome::Unreadable(StepUnreadable::Damaged { reason }) = outcome else {
+            panic!("{kind}: {outcome:?}");
+        };
+        assert!(reason.contains(&format!("#{id}")), "{reason}");
+    }
+    let mut none = text.clone();
+    for id in entities(&text, "PLANE") {
+        none = without(&none, id);
+    }
+    assert!(matches!(
+        check(&none).outcome,
+        StepSolidOutcome::Unreadable(StepUnreadable::Damaged { .. })
+    ));
+}
+
+/// `[faces, loose faces, open edges, unread faces]` of a file that lacks
+/// `gone`, which every unread face must name.
+fn lacking(text: &str, gone: u64) -> (StepSolidCheck, [usize; 4]) {
+    let found = check(&without(text, gone));
+    assert!(found.unread_faces.iter().all(|face| face.missing == gone));
+    let counts = [
+        found.faces,
+        found.loose_faces,
+        found.open_edges,
+        found.unread_faces.len(),
+    ];
+    (found, counts)
+}
+
+#[test]
+fn a_face_the_file_does_not_state_in_full_is_left_out_and_named() {
+    let text = block();
+    let faces = entities(&text, "ADVANCED_FACE");
+    let first = |kind: &str| entities(&text, kind)[0];
+
+    let (found, counts) = lacking(&text, first("PLANE"));
+    assert_eq!(found.outcome, StepSolidOutcome::NoSolid);
+    assert_eq!(counts, [5, 5, 4, 1]);
+    assert_eq!(found.triangles.len(), 5);
+    let unread = found.unread_faces[0];
+    assert!(faces.contains(&unread.face));
+    assert_eq!(unread.referring, unread.face);
+    assert!(found.solids.is_empty());
+
+    // An edge is a part of two faces, a corner of three.
+    let (found, counts) = lacking(&text, first("LINE"));
+    assert_eq!(found.outcome, StepSolidOutcome::NoSolid);
+    assert_eq!(counts, [4, 4, 6, 2]);
+    let edge = found.unread_faces[0].referring;
+    assert!(entities(&text, "EDGE_CURVE").contains(&edge));
+    let (_, counts) = lacking(&text, first("VERTEX_POINT"));
+    assert_eq!(counts, [3, 3, 6, 3]);
+
+    // The face itself.
+    let (found, counts) = lacking(&text, faces[2]);
+    assert_eq!(counts, [5, 5, 4, 1]);
+    assert_eq!(found.unread_faces[0].face, faces[2]);
+}
+
+/// A body that lost a face is no solid, whatever else the file holds, and
+/// the others stay what they are.
+#[test]
+fn a_face_that_is_missing_opens_only_the_body_it_is_of() {
+    let mut topo = Topology::new();
+    let one = make_box(&mut topo, BOX[0], BOX[1], BOX[2]).unwrap();
+    let two = make_cylinder(&mut topo, 2.0, 5.0).unwrap();
+    transform_solid(&mut topo, two, &Mat4::translation(40.0, 0.0, 0.0)).unwrap();
+    let text = write_step(&topo, &[one, two]).unwrap();
+    let wall = entities(&text, "CYLINDRICAL_SURFACE")[0];
+    let (found, counts) = lacking(&text, wall);
+    assert_eq!(found.outcome, StepSolidOutcome::LooseFaces);
+    assert_eq!(counts, [8, 2, 2, 1]);
+    assert_eq!(found.solids.len(), 1);
+    assert!(close(found.volume_mm3, 960.0));
+
+    // A cavity of which nothing can be read: the rest closes, and is not
+    // the solid the file states.
+    let mut topo = Topology::new();
+    let outer = make_box(&mut topo, 20.0, 20.0, 20.0).unwrap();
+    let ball = make_sphere(&mut topo, 5.0, 16).unwrap();
+    transform_solid(&mut topo, ball, &Mat4::translation(10.0, 10.0, 10.0)).unwrap();
+    let hollow = boolean(&mut topo, BooleanOp::Cut, outer, ball).unwrap();
+    let text = write_step(&topo, &[hollow]).unwrap();
+    let mut gone = text.clone();
+    for id in entities(&text, "SPHERICAL_SURFACE") {
+        gone = without(&gone, id);
+    }
+    let found = check(&gone);
+    assert_eq!(found.outcome, StepSolidOutcome::NoSolid);
+    assert_eq!([found.faces, found.loose_faces], [6, 6]);
+    assert!(!found.unread_faces.is_empty());
+
+    // A sheet beside a solid, gone altogether.
+    let mut topo = Topology::new();
+    let solid = make_box(&mut topo, BOX[0], BOX[1], BOX[2]).unwrap();
+    let mut corners = block_faces(BOX).remove(1);
+    step_shape_support::shift(&mut corners, Vec3::new(0.0, 0.0, 5.0));
+    let sheet = remus_topology::builder::make_planar_face(&mut topo, &corners, 1e-7).unwrap();
+    let text = loose_faces(&mut topo, &[solid], &[sheet]);
+    let plane = *entities(&text, "PLANE").last().unwrap();
+    let (found, counts) = lacking(&text, plane);
+    assert_eq!(found.outcome, StepSolidOutcome::LooseFaces);
+    assert_eq!((found.solids.len(), counts), (1, [6, 0, 0, 1]));
+}
+
+/// A thin shell of round walls encloses less than its triangles may be off,
+/// and a lens thinner than they are lies between two flat ones.
+#[test]
+fn thin_round_solids_have_a_volume() {
+    let mut topo = Topology::new();
+    let outer = make_cylinder(&mut topo, 50.0, 80.0).unwrap();
+    let tool = make_cylinder(&mut topo, 50.0 - 1e-3, 100.0).unwrap();
+    transform_solid(&mut topo, tool, &Mat4::translation(0.0, 0.0, -10.0)).unwrap();
+    let film = boolean(&mut topo, BooleanOp::Cut, outer, tool).unwrap();
+    let ball = make_sphere(&mut topo, 100.0, 16).unwrap();
+    let other = make_sphere(&mut topo, 100.0, 16).unwrap();
+    transform_solid(&mut topo, other, &Mat4::translation(0.0, 0.0, 199.998)).unwrap();
+    let lens = boolean(&mut topo, BooleanOp::Intersect, ball, other).unwrap();
+    for solid in [film, lens] {
+        let text = write_step(&topo, &[solid]).unwrap();
+        let found = check_step_solids(text.as_bytes(), &StepCheckOptions::default());
+        assert_eq!(found.outcome, StepSolidOutcome::ClosedSolids);
+        assert!(found.solids[0].has_volume);
+        assert!(found.solids[0].volume_error_mm3 > 0.0);
+    }
 }
 
 #[test]
