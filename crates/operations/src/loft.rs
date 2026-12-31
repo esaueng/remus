@@ -38,6 +38,15 @@ fn canonical_polygon_junctions(points: Vec<Point3>) -> Vec<Point3> {
     junctions
 }
 
+/// Which point of each section its correspondence starts from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Starts {
+    /// Where the section is least turned from the one before ([`starts`]).
+    LeastTurn,
+    /// Where the caller's outline starts.
+    AsGiven,
+}
+
 /// Resample a closed polygon to `target_count` evenly spaced points.
 ///
 /// Distributes `target_count` points at equal arc-length intervals
@@ -229,7 +238,7 @@ pub fn loft_tapered(
             strip_straight_splits(a);
             strip_straight_splits(b);
             align_taper(a, b, scale, height)?;
-            loft_polygons(topo, &mut rings)
+            loft_polygons(topo, &mut rings, Starts::AsGiven)
         },
         |topo, solid| validate_loft_result(topo, *solid),
     )
@@ -303,7 +312,7 @@ fn curved_taper(
             return Err(unmatched_taper());
         }
     }
-    try_loft_matching_curved_profiles(topo, &profiles)?.ok_or_else(unmatched_taper)
+    try_loft_matching_curved_profiles(topo, &profiles, Starts::AsGiven)?.ok_or_else(unmatched_taper)
 }
 
 // Retain reversals and even very shallow corners. A point is redundant
@@ -394,6 +403,16 @@ fn align_taper(
 /// they differ. Profiles with inner wires are refused rather than silently
 /// emitting hole-free caps and walls.
 ///
+/// Where an outline starts and which way it runs make no difference to the
+/// shape. Each section is joined to the one before from the vertex that turns
+/// it least: the one whose connecting lines have the least sum of squared
+/// lengths once the two sections are centred on each other and laid parallel.
+/// Where several are equally good, as for a square and the same square turned
+/// by 45°, the caller's own order is kept if it is one of them, else the first
+/// going round from it is taken. Sections with matching lines and arcs are
+/// joined line to line and arc to arc. Use [`loft_with_connections`] to choose
+/// the vertices, or to turn the loft on purpose.
+///
 /// # Errors
 ///
 /// Returns an error if:
@@ -405,13 +424,17 @@ fn align_taper(
 pub fn loft(topo: &mut Topology, profiles: &[FaceId]) -> Result<SolidId, crate::OperationsError> {
     remus_topology::transaction::run_validated(
         topo,
-        |topo| loft_impl(topo, profiles),
+        |topo| loft_impl(topo, profiles, Starts::LeastTurn),
         |topo, solid| validate_loft_result(topo, *solid),
     )
 }
 
 #[allow(clippy::too_many_lines)]
-fn loft_impl(topo: &mut Topology, profiles: &[FaceId]) -> Result<SolidId, crate::OperationsError> {
+fn loft_impl(
+    topo: &mut Topology,
+    profiles: &[FaceId],
+    starts: Starts,
+) -> Result<SolidId, crate::OperationsError> {
     if profiles.len() < 2 {
         return Err(crate::OperationsError::InvalidInput {
             reason: "loft requires at least 2 profiles".into(),
@@ -442,7 +465,7 @@ fn loft_impl(topo: &mut Topology, profiles: &[FaceId]) -> Result<SolidId, crate:
     // ruled surfaces per corresponding edge pair so curved edges stay curved —
     // a rounded-rect loft becomes a true rounded-rect frustum (arc corners),
     // not an octagon. The general polygon path below handles everything else.
-    if let Some(curved_solid) = try_loft_matching_curved_profiles(topo, profiles)? {
+    if let Some(curved_solid) = try_loft_matching_curved_profiles(topo, profiles, starts)? {
         return Ok(curved_solid);
     }
 
@@ -451,14 +474,15 @@ fn loft_impl(topo: &mut Topology, profiles: &[FaceId]) -> Result<SolidId, crate:
         .map(canonical_polygon_junctions)
         .collect();
 
-    loft_polygons(topo, &mut profile_verts)
+    loft_polygons(topo, &mut profile_verts, starts)
 }
 
-fn loft_polygons(
-    topo: &mut Topology,
+/// Bring every section to one point count, its correspondence and its winding,
+/// and return the count.
+fn match_rings(
     profile_verts: &mut [Vec<Point3>],
-) -> Result<SolidId, crate::OperationsError> {
-    let tol = Tolerance::new();
+    starts: Starts,
+) -> Result<usize, crate::OperationsError> {
     // Resample all profiles to the maximum vertex count so that lofting
     // between different-resolution profiles (e.g. rectangle ↔ circle) works.
     let n = profile_verts.iter().map(Vec::len).max().unwrap_or(0);
@@ -472,12 +496,24 @@ fn loft_polygons(
             *verts = resample_closed_polygon(verts, n);
         }
     }
+    if starts == Starts::LeastTurn {
+        starts::align_rings(profile_verts);
+    }
 
     // Ensure profile vertex winding is CCW relative to the stacking direction.
     // The side normal formula `edge_dir.cross(connect_dir)` gives outward normals
     // only when vertices go CCW from the stacking direction.
     let _ = ensure_ccw_profiles(profile_verts);
+    Ok(n)
+}
 
+fn loft_polygons(
+    topo: &mut Topology,
+    profile_verts: &mut [Vec<Point3>],
+    starts: Starts,
+) -> Result<SolidId, crate::OperationsError> {
+    let tol = Tolerance::new();
+    let n = match_rings(profile_verts, starts)?;
     let num_profiles = profile_verts.len();
     let num_sections = num_profiles - 1;
 
@@ -936,6 +972,92 @@ fn profile_oriented_edges(
     Ok(Some(merge_cocircular_arcs(out)))
 }
 
+fn junctions(profile: &[ProfileEdgeGeom]) -> Vec<Point3> {
+    profile.iter().map(|e| e.start).collect()
+}
+
+/// Whether edge `i` of `a` is the same type of curve as edge `i + shift` of
+/// `b`, for every `i`.
+fn same_kinds(a: &[ProfileEdgeGeom], b: &[ProfileEdgeGeom], shift: usize) -> bool {
+    a.iter()
+        .zip(b.iter().cycle().skip(shift))
+        .all(|(a, b)| std::mem::discriminant(&a.curve) == std::mem::discriminant(&b.curve))
+}
+
+/// Whether a profile's first arc runs up its circle's parameter.
+fn ascending(profile: &[ProfileEdgeGeom]) -> Option<bool> {
+    profile.iter().find_map(|e| e.trim.map(|(a, b)| b > a))
+}
+
+/// Trace a profile the other way round from the same junction. Every arc then
+/// runs up its circle's parameter, or down it, as `up` says; `None` keeps each
+/// as it was. `false` when an arc cannot keep its span.
+fn reverse_profile_edges(profile: &mut [ProfileEdgeGeom], up: Option<bool>) -> bool {
+    profile.reverse();
+    for e in profile {
+        std::mem::swap(&mut e.start, &mut e.end);
+        if let EdgeCurve::Circle(c) = &e.curve {
+            let Some((from, to)) = e.trim else {
+                return false;
+            };
+            if up.is_some_and(|up| up != (to > from)) {
+                e.trim = Some((to, from));
+                continue;
+            }
+            // Reversing an arc's endpoints alone selects the complementary
+            // span (the natural circle direction now runs the long way
+            // around); flip the circle normal so the same minor arc is traced
+            // in the opposite direction.
+            let middle = c.evaluate(f64::midpoint(from, to));
+            let Ok(flipped) =
+                remus_math::curves::Circle3D::new(c.center(), c.normal() * -1.0, c.radius())
+            else {
+                return false;
+            };
+            let Some(trim) = circle_trim_through_point(&flipped, e.start, middle, e.end, true)
+            else {
+                return false;
+            };
+            e.curve = EdgeCurve::Circle(flipped);
+            e.trim = Some(trim);
+        }
+    }
+    true
+}
+
+/// Start every profile at the edge that turns it least from the one before,
+/// lines on lines and arcs on arcs, and trace it the same way round.
+///
+/// Profiles whose edges match as they were drawn keep matching. If they do
+/// not, the edges are matched only where that costs no turn, and `false` is
+/// returned where it would.
+fn align_profile_edges(profiles: &mut [Vec<ProfileEdgeGeom>]) -> bool {
+    let mut turned = 0;
+    for k in 1..profiles.len() {
+        let (before, rest) = profiles.split_at_mut(k);
+        let (before, profile) = (&before[k - 1], &mut rest[0]);
+        let from = junctions(before);
+        // Neighbouring rims run the same way along their circles, as they do
+        // when both are drawn alike.
+        if starts::opposed(&from, &junctions(profile))
+            && !reverse_profile_edges(profile, ascending(before))
+        {
+            return false;
+        }
+        profile.rotate_left(turned);
+        let Some(closeness) = starts::closeness(&from, &junctions(profile)) else {
+            continue;
+        };
+        let fits = |shift| same_kinds(before, profile, shift);
+        let Some(shift) = starts::least_turn(&closeness, fits) else {
+            return false;
+        };
+        profile.rotate_left(shift);
+        turned = (turned + shift) % closeness.len();
+    }
+    true
+}
+
 /// When two corner arcs are coaxial (same axis direction, centers differing
 /// only along that axis), the ruled surface between them is an exact analytic
 /// `Cylinder` (equal radii) or `Cone` (unequal radii) — which downstream
@@ -1023,11 +1145,14 @@ fn ruled_arc_surface(
 /// faceting them. Returns `None` (fall back to the polygon path) unless every
 /// profile is planar, hole-free, winds CCW about the stacking direction, has
 /// the same edge count, the i-th edge has the same curve type in every profile,
-/// at least one edge is curved, and all edges are `Line`/`Circle`.
+/// at least one edge is curved, and all edges are `Line`/`Circle`. With
+/// [`Starts::LeastTurn`] the `i`-th edges are counted from where each profile
+/// is least turned ([`align_profile_edges`]).
 #[allow(clippy::too_many_lines)]
 fn try_loft_matching_curved_profiles(
     topo: &mut Topology,
     profiles: &[FaceId],
+    starts: Starts,
 ) -> Result<Option<SolidId>, crate::OperationsError> {
     let tol = Tolerance::new();
     let num_profiles = profiles.len();
@@ -1052,23 +1177,8 @@ fn try_loft_matching_curved_profiles(
         }
     }
 
-    // 2. Same edge count + matching per-edge curve type across all profiles.
-    let n = profs[0].len();
-    let kind = |c: &EdgeCurve| match c {
-        EdgeCurve::Line => 0u8,
-        EdgeCurve::Circle(_) => 1,
-        EdgeCurve::Ellipse(_) => 2,
-        EdgeCurve::NurbsCurve(_) => 3,
-        EdgeCurve::Hyperbola(_) => 4,
-        EdgeCurve::Parabola(_) => 5,
-    };
-    for p in &profs {
-        if p.len() != n || (0..n).any(|i| kind(&p[i].curve) != kind(&profs[0][i].curve)) {
-            return Ok(None);
-        }
-    }
-    // Only Line/Circle edges are handled, and only worth it if some edge is
-    // curved (an all-Line profile gives the identical polygon result).
+    // 2. Only Line/Circle edges are handled, and only worth it if some edge is
+    //    curved (an all-Line profile gives the identical polygon result).
     let all_line = profs[0].iter().all(|e| matches!(e.curve, EdgeCurve::Line));
     let unsupported = profs[0]
         .iter()
@@ -1076,11 +1186,18 @@ fn try_loft_matching_curved_profiles(
     if all_line || unsupported {
         return Ok(None);
     }
+    // Same edge count + matching per-edge curve type across all profiles.
+    let n = profs[0].len();
+    if profs.iter().any(|p| p.len() != n)
+        || (starts == Starts::LeastTurn && !align_profile_edges(&mut profs))
+        || profs.iter().any(|p| !same_kinds(&profs[0], p, 0))
+    {
+        return Ok(None);
+    }
 
     // 3. Stacking direction + CCW gate. Each profile's junction points (edge
     //    starts) must wind CCW about the stacking axis so corner arcs stay
     //    convex and cap normals point outward.
-    let junctions = |p: &[ProfileEdgeGeom]| -> Vec<Point3> { p.iter().map(|e| e.start).collect() };
     #[allow(clippy::cast_precision_loss)]
     let centroid = |pts: &[Point3]| -> Point3 {
         let (mut x, mut y, mut z) = (0.0, 0.0, 0.0);
@@ -1123,43 +1240,8 @@ fn try_loft_matching_curved_profiles(
         return Ok(None);
     }
     if windings.iter().all(|&w| w < 0.0) {
-        for p in &mut profs {
-            p.reverse();
-            for e in p.iter_mut() {
-                std::mem::swap(&mut e.start, &mut e.end);
-                // Reversing an arc's endpoints alone selects the complementary
-                // span (the natural circle direction now runs the long way
-                // around); flip the circle normal so the same minor arc is
-                // traced in the opposite direction.
-                if let EdgeCurve::Circle(c) = &e.curve {
-                    let source_midpoint = e
-                        .trim
-                        .map(|(start, end)| c.evaluate(f64::midpoint(start, end)));
-                    match remus_math::curves::Circle3D::new(
-                        c.center(),
-                        c.normal() * -1.0,
-                        c.radius(),
-                    ) {
-                        Ok(flipped) => {
-                            let Some(source_midpoint) = source_midpoint else {
-                                return Ok(None);
-                            };
-                            let Some(trim) = circle_trim_through_point(
-                                &flipped,
-                                e.start,
-                                source_midpoint,
-                                e.end,
-                                true,
-                            ) else {
-                                return Ok(None);
-                            };
-                            e.curve = EdgeCurve::Circle(flipped);
-                            e.trim = Some(trim);
-                        }
-                        Err(_) => return Ok(None),
-                    }
-                }
-            }
+        if !profs.iter_mut().all(|p| reverse_profile_edges(p, None)) {
+            return Ok(None);
         }
     } else if windings.iter().any(|&w| w < 0.0) {
         return Ok(None);
@@ -2130,6 +2212,8 @@ fn smooth_profile_parameters(profiles: &[Vec<Point3>]) -> Result<Vec<f64>, crate
 /// surfaces). For 3+ profiles, the result is a smooth blend. Profiles may have
 /// planar or curved surfaces (only the boundary is used) and are resampled to a
 /// common vertex count when they differ; end caps are filled like [`loft`].
+/// Each section is joined to the one before from the vertex that turns it
+/// least, as [`loft`] does.
 ///
 /// # Errors
 ///
@@ -2165,7 +2249,7 @@ fn loft_smooth_impl(
 
     // For 2 profiles, delegate to the basic loft (ruled surfaces are optimal).
     if profiles.len() == 2 {
-        return loft_impl(topo, profiles);
+        return loft_impl(topo, profiles, Starts::LeastTurn);
     }
 
     let mut profile_verts: Vec<_> = loft_profile_polygons(topo, profiles)?
@@ -2173,21 +2257,7 @@ fn loft_smooth_impl(
         .map(canonical_polygon_junctions)
         .collect();
 
-    let n = profile_verts.iter().map(Vec::len).max().unwrap_or(0);
-    if n < 3 {
-        return Err(crate::OperationsError::InvalidInput {
-            reason: "loft profiles must have at least 3 vertices".into(),
-        });
-    }
-    for verts in &mut profile_verts {
-        if verts.len() != n {
-            *verts = resample_closed_polygon(verts, n);
-        }
-    }
-
-    // Ensure profile vertex winding is CCW relative to the stacking direction.
-    let _ = ensure_ccw_profiles(&mut profile_verts);
-
+    let n = match_rings(&mut profile_verts, Starts::LeastTurn)?;
     let num_profiles = profile_verts.len();
     let degree_u = (num_profiles - 1).min(3);
     let parameters = smooth_profile_parameters(&profile_verts)?;
@@ -2394,7 +2464,9 @@ pub fn loft_with_connections(
             }
         }
         if all_lines {
-            return loft(topo, &entered);
+            let solid = loft_impl(topo, &entered, Starts::AsGiven)?;
+            validate_loft_result(topo, solid)?;
+            return Ok(solid);
         }
         // Curved sections must take the curve-preserving loft from the chosen
         // vertices, or nothing: the polygon fallback would chord their arcs.
@@ -2416,7 +2488,8 @@ pub fn loft_with_connections(
                 ));
             }
         }
-        let Some(solid) = try_loft_matching_curved_profiles(topo, &entered)? else {
+        let Some(solid) = try_loft_matching_curved_profiles(topo, &entered, Starts::AsGiven)?
+        else {
             return Err(refuse(
                 0,
                 "and the others do not have the same edges, in the same order, from them",
@@ -2491,6 +2564,8 @@ pub use through::loft_through;
 
 mod guide;
 pub use guide::loft_with_guide;
+
+mod starts;
 
 #[cfg(test)]
 mod tests;
