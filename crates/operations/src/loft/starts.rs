@@ -368,7 +368,7 @@ mod tests {
                 }
                 found.sort();
                 assert_eq!(
-                    *gaps.get_or_insert(found.clone()),
+                    *gaps.get_or_insert_with(|| found.clone()),
                     found,
                     "{count}, {first}"
                 );
