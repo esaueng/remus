@@ -2222,9 +2222,12 @@ fn loft_smooth_impl(
 /// Loft from a point, to a point, or both, through `profiles` between them.
 ///
 /// Like [`loft`], or [`loft_smooth`] with `smooth`. A point is built as a level
-/// outline of radius 1e-6 with as many corners as the first profile. It has no
-/// turn, so its corners stay paired, from the first on, with those of the
-/// section beside it as they were drawn.
+/// outline of radius 1e-6 with as many corners as the first profile,
+/// counter-clockwise about +z. It has no turn, so its first corner stays with
+/// the first corner of the section beside it, and the others follow in the
+/// order they are drawn. A section that runs the other way round the line to
+/// the point is followed backwards: the corners of a level square drawn
+/// clockwise meet those of the point as `[0, 3, 2, 1]`.
 ///
 /// # Errors
 ///

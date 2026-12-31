@@ -225,6 +225,18 @@ fn build(sections: &[Section], smooth: bool) -> (Topology, Result<SolidId, Opera
     (topo, solid)
 }
 
+fn to_point(section: &Section, tip: Point3, point_first: bool) -> (Topology, SolidId) {
+    let mut topo = Topology::new();
+    let face = section.face(&mut topo);
+    let (start, end) = if point_first {
+        (Some(tip), None)
+    } else {
+        (None, Some(tip))
+    };
+    let solid = loft_to_points(&mut topo, &[face], start, end, false).unwrap();
+    (topo, solid)
+}
+
 /// The volume of a valid loft with a closed mesh.
 fn sound_volume(topo: &Topology, solid: SolidId, size: f64, what: &str) -> f64 {
     let report = validate_solid(topo, solid).unwrap();
@@ -881,10 +893,10 @@ fn a_smooth_loft_passes_through_every_corner() {
     }
 }
 
-/// A pyramid over a section with fewer corners than the outline that stands
-/// for its point, whichever comes first and whichever way it is drawn.
+/// Almost a pyramid, over a section with fewer corners than the outline at its
+/// tip, whichever comes first and whichever way it is drawn.
 #[test]
-fn a_loft_to_a_point_keeps_every_corner() {
+fn a_loft_to_a_tiny_outline_keeps_every_corner() {
     let mut wrong = Vec::new();
     let lying = Mat4::rotation_y(FRAC_PI_2);
     for (name, points, base) in [
@@ -906,7 +918,6 @@ fn a_loft_to_a_point_keeps_every_corner() {
             for height in [50.0, -50.0] {
                 for point_first in [false, true] {
                     let what = format!("{name} {first} {back} {height} {point_first}");
-                    // Always level and counter-clockwise, as the kernel's own.
                     let top = along.mul_point(Point3::new(0.0, 0.0, height));
                     let mut point = regular(8, 1e-6, 0.0, 0.0);
                     point.place = Mat4::translation(top.x(), top.y(), top.z());
@@ -932,36 +943,86 @@ fn a_loft_to_a_point_keeps_every_corner() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// A point has no turn, whatever the size of the section beside it: its
-/// outline's corners stay with the section's as they always were.
+/// The same to a point. The L is judged by its rails alone: the mesh from a
+/// point of six corners to it misses a wall, as it did before the starts were
+/// aligned, and so does the volume measured on that mesh.
 #[test]
-fn a_point_keeps_the_order_of_its_section() {
-    for size in [1e-3, 0.05, 1.0, 40.0] {
-        for first in 0..4 {
-            for point_first in [false, true] {
-                let what = format!("{size} {first} {point_first}");
-                let section = polygon(&SQUARE, size / 20.0, 0.0, 0.0).from(first);
-                let mut topo = Topology::new();
-                let face = section.face(&mut topo);
-                let height = if point_first { -size } else { size };
-                let tip = Point3::new(0.0, 0.0, height);
-                let (start, end) = if point_first {
-                    (Some(tip), None)
-                } else {
-                    (None, Some(tip))
-                };
-                let solid = loft_to_points(&mut topo, &[face], start, end, false).unwrap();
-                let point = regular(4, 1e-6, 0.0, height).points();
-                for (i, &corner) in section.points().iter().enumerate() {
-                    let to = joined(&topo, solid, corner, &point, 1e-9);
-                    assert_eq!(to, [i], "{what}");
+fn a_loft_to_a_point_keeps_every_corner() {
+    let lying = Mat4::rotation_y(FRAC_PI_2);
+    for (name, points, base) in [
+        ("triangle", &TRIANGLE[..], 660.0),
+        ("rectangle", &RECTANGLE[..], 800.0),
+        ("L", &LETTER_L[..], 898.0),
+    ] {
+        for (back, along) in [
+            (false, Mat4::identity()),
+            (true, Mat4::identity()),
+            (false, lying),
+            (true, lying),
+        ] {
+            let mut section = polygon(points, 1.0, 0.0, 0.0).then(&along);
+            section.clockwise = back;
+            for height in [50.0, -50.0] {
+                for point_first in [false, true] {
+                    let what = format!("{name} {back} {height} {point_first}");
+                    let tip = along.mul_point(Point3::new(0.0, 0.0, height));
+                    let (topo, solid) = to_point(&section, tip, point_first);
+                    assert!(validate_solid(&topo, solid).unwrap().is_valid(), "{what}");
+                    let mut vertices = solid_vertices(&topo, solid).unwrap();
+                    vertices.compact_sort_by_key(|v| v.index());
+                    let ends: Vec<_> = vertices
+                        .iter()
+                        .map(|&v| topo.vertex(v).unwrap().point())
+                        .collect();
+                    let rings: Vec<_> = ends.chunks(points.len()).map(<[Point3]>::to_vec).collect();
+                    let mut volumes = vec![ruled_volume(&rings).abs()];
+                    if name != "L" {
+                        volumes.push(sound_volume(&topo, solid, 50.0, &what));
+                    }
+                    let exact = base * 50.0 / 3.0;
+                    for volume in volumes {
+                        assert!((volume - exact).abs() < 1e-6 * exact, "{what}: {volume}");
+                    }
                 }
             }
         }
     }
+}
+
+/// A point has no turn, whatever the size of the section beside it: its
+/// outline's corners stay with the section's as they always were, backwards
+/// where the section is drawn clockwise.
+#[test]
+fn a_point_keeps_the_order_of_its_section() {
+    for back in [false, true] {
+        a_point_keeps_the_order(back);
+    }
     let mut topo = Topology::new();
     let face = polygon(&SQUARE, 1.0, 0.0, 0.0).face(&mut topo);
     assert!(loft_to_points(&mut topo, &[face], None, None, false).is_err());
+}
+
+fn a_point_keeps_the_order(back: bool) {
+    for size in [1e-3, 0.05, 1.0, 40.0] {
+        for first in 0..4 {
+            for point_first in [false, true] {
+                let what = format!("{size} {first} {back} {point_first}");
+                let mut section = polygon(&SQUARE, size / 20.0, 0.0, 0.0).from(first);
+                if back {
+                    section = section.clockwise();
+                }
+                let height = if point_first { -size } else { size };
+                let tip = Point3::new(0.0, 0.0, height);
+                let (topo, solid) = to_point(&section, tip, point_first);
+                let point = regular(4, 1e-6, 0.0, height).points();
+                for (i, &corner) in section.points().iter().enumerate() {
+                    let to = joined(&topo, solid, corner, &point, 1e-9);
+                    let along = if back { [0, 3, 2, 1][i] } else { i };
+                    assert_eq!(to, [along], "{what}");
+                }
+            }
+        }
+    }
 }
 
 /// Named vertices stay joined, and the corners between them are kept too.
@@ -1109,13 +1170,32 @@ fn one_spare_point_among_many_corners_finds_its_side() {
 /// Sections far off to the side of each other still have a side they face.
 #[test]
 fn a_flat_oblique_loft_tells_which_way_its_sections_wind() {
-    let square = |z| regular(4, 1.0, 0.0, z);
-    for (aside, height) in [(2000.0, 0.001), (2000.0, 0.003), (5000.0, 0.0005)] {
-        let lower = square(0.0);
-        let upper = square(height).then(&Mat4::translation(aside, 0.0, 0.0));
+    // Every y is whole, so that moving the sections along y is exact.
+    let square = |z| {
+        polygon(
+            &[(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)],
+            1.0,
+            0.0,
+            z,
+        )
+    };
+    let far = f64::from(1 << 27);
+    let cases = [
+        (2000.0, 0.001, 0.0),
+        (2000.0, 0.003, 0.0),
+        (5000.0, 0.0005, 0.0),
+        (2000.0, 1.0 / 1024.0, 0.0),
+        (2000.0, 1.0 / 1024.0, far),
+        (2000.0, 1.0 / 1024.0, -far),
+        (2000.0, 0.003, far),
+        (5000.0, 0.0005, far),
+    ];
+    for (aside, height, out) in cases {
+        let lower = square(0.0).then(&Mat4::translation(0.0, out, 0.0));
+        let upper = square(height).then(&Mat4::translation(aside, out, 0.0));
         for first in 0..4 {
             for back in [false, true] {
-                let what = format!("{aside} {height} {first} {back}");
+                let what = format!("{aside} {height} {out} {first} {back}");
                 let upper = upper.clone().from(first);
                 let upper = if back { upper.clockwise() } else { upper };
                 let (topo, solid) = build(&[lower.clone(), upper], false);
@@ -1132,6 +1212,21 @@ fn a_flat_oblique_loft_tells_which_way_its_sections_wind() {
                 );
             }
         }
+    }
+}
+
+/// However small a section is beside its neighbour, it has a turn of its own.
+/// At a millionth of it four twisted walls became flat ones from one digit to
+/// the next.
+#[test]
+fn a_section_far_smaller_than_its_neighbour_does_not_turn() {
+    let lower = regular(4, 2000.0, 0.0, 0.0);
+    let flat = BTreeMap::from([("plane", 6)]);
+    for small in [0.2, 0.002_000_000_000_000_1, 0.002, 0.001_9, 0.0002] {
+        // A frustum.
+        let exact = 2.0 * 100.0 / 3.0 * (2000.0 * 2000.0 + 2000.0 * small + small * small);
+        let upper = regular(4, small, 0.0, 100.0);
+        from_every_start(&lower, &upper, 2000.0, &flat, exact, &format!("{small}"));
     }
 }
 
@@ -1192,7 +1287,6 @@ fn matching() -> Vec<(&'static str, bool, Vec<Section>)> {
     let square = |factor, turn, z| polygon(&SQUARE, factor, turn, z);
     let rounded = |w, d, r, z| at(Outline::Rounded(w, d, r), z);
     let tilt = Mat4::rotation_y(FRAC_PI_2) * Mat4::translation(-50.0, 0.0, 50.0);
-    let apex = |z| regular(4, 1e-6, 0.0, z);
     let round = |r, start, z| at(Outline::Circle(r, start), z);
     let mut out = vec![
         (
@@ -1263,8 +1357,9 @@ fn matching() -> Vec<(&'static str, bool, Vec<Section>)> {
                 round(12.0, 1.0, 50.0).then(&Mat4::translation(7.0, 0.0, 0.0)),
             ],
         ),
-        ("square to a point", vec![square(1.0, 0.0, 0.0), apex(50.0)]),
-        ("point to square", vec![apex(-9.0), square(1.0, 0.0, 0.0)]),
+        // Their points are in `describe`.
+        ("square to a point", vec![square(1.0, 0.0, 0.0)]),
+        ("point to square", vec![square(1.0, 0.0, 0.0)]),
     ]
     .into_iter()
     .map(|(name, sections)| (name, false, sections))
@@ -1293,8 +1388,15 @@ fn describe() -> String {
     let mut out = String::new();
     for (name, smooth, sections) in matching() {
         writeln!(out, "loft {name}").unwrap();
-        let (topo, solid) = build(&sections, smooth);
-        let solid = solid.unwrap();
+        let tip = |z| Point3::new(0.0, 0.0, z);
+        let (topo, solid) = match name {
+            "square to a point" => to_point(&sections[0], tip(50.0), false),
+            "point to square" => to_point(&sections[0], tip(-9.0), true),
+            _ => {
+                let (topo, solid) = build(&sections, smooth);
+                (topo, solid.unwrap())
+            }
+        };
         let mut vertices = solid_vertices(&topo, solid).unwrap();
         vertices.compact_sort_by_key(|v| v.index());
         for &vertex in &vertices {

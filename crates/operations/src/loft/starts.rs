@@ -23,8 +23,10 @@
 //! therefore count as equally good. Of those the caller's own order is kept if
 //! it is one, else the first is taken, going round from the caller's start.
 //! Every other limit here is the rounding error of the coordinates themselves
-//! ([`Outline::doubt`]), so that neither the size of a section nor where it
-//! stands decides anything.
+//! ([`ROUNDING`]), so that the size of a section never decides anything, and
+//! where it stands only once its last digits are in question. An outline that
+//! stands for a point has a turn of its own like any other: only the caller
+//! can say that it means none ([`match_rings`]).
 //!
 //! # Sections with different numbers of points
 //!
@@ -42,8 +44,6 @@ use std::ops::{Add, Range, Sub};
 use remus_math::compact_sort::CompactSort as _;
 use remus_math::vec::{Point3, Vec3};
 
-use crate::winding::polygon_centroid;
-
 /// How far, as a part of their distance from the centre, the points may be off
 /// for two shifts to count as equally good. It protects the caller's order
 /// where a tie was drawn with coordinates of six or seven digits, and turns
@@ -56,55 +56,62 @@ const TIE: f64 = 1e-6;
 /// than [`TIE`] would let pass.
 const SPREAD_TIE: f64 = 1e-10;
 
-/// A section smaller than its neighbour by this factor stands for a point, and
-/// keeps the caller's order: turned any way at all, it moves no wall by more
-/// than this part of the loft's width.
-const STANDS_FOR_A_POINT: f64 = 1e-6;
-
-/// How far a coordinate may be off, as a part of the largest one: the few
-/// roundings that placing a point takes.
-const ROUNDING: f64 = 8.0 * f64::EPSILON;
+/// How far a coordinate may be off, as a part of the largest one of its
+/// section. The kernel places a point with three fused multiply-adds to a
+/// coordinate, and each is right to half the last place of what it returns.
+const ROUNDING: f64 = 3.0 * 0.5 * f64::EPSILON;
 
 /// A section about its centre.
 struct Outline {
-    centre: Point3,
+    corner: Point3,
+    /// The centre, from `corner`.
+    centre: Vec3,
+    /// The points, from the centre.
     spokes: Vec<Vec3>,
-    /// The unit normal the section winds about.
+    /// The way the section winds about, twice its area long.
     normal: Vec3,
-    /// The farthest point's distance from the centre.
-    reach: f64,
-    /// How far rounding may have moved a point.
+    /// How far rounding may have moved each coordinate of a point.
     blur: f64,
-    /// The angle rounding may have turned the section by, or tilted its
-    /// normal: `blur` over the section's width.
+    /// How far adding up the normal may have moved it.
+    slack: f64,
+    /// The angle `blur` may have tilted the normal by.
     doubt: f64,
 }
 
 impl Outline {
     /// `None` for a section whose points rounding cannot tell from a point or
     /// a line, which winds about nothing.
+    #[allow(clippy::cast_precision_loss)]
     fn of(ring: &[Point3]) -> Option<Self> {
-        let centre = polygon_centroid(ring);
-        let spokes: Vec<Vec3> = ring.iter().map(|&p| p - centre).collect();
-        let next = spokes.iter().cycle().skip(1);
-        let (mut normal, mut around) = (Vec3::new(0.0, 0.0, 0.0), 0.0);
-        for (&a, &b) in spokes.iter().zip(next) {
+        // Everything is measured from one corner. Points near each other are
+        // subtracted without error however far out they are, so what is left
+        // is the error they came with.
+        let corner = *ring.first()?;
+        let mut spokes: Vec<Vec3> = ring.iter().map(|&p| p - corner).collect();
+        let zero = Vec3::new(0.0, 0.0, 0.0);
+        let count = ring.len() as f64;
+        let centre = spokes.iter().fold(zero, |sum, &s| sum + s) * (1.0 / count);
+        for spoke in &mut spokes {
+            *spoke -= centre;
+        }
+        let (mut normal, mut around) = (zero, 0.0);
+        for (&a, &b) in spokes.iter().zip(spokes.iter().cycle().skip(1)) {
             normal += a.cross(b);
             around += (b - a).length();
         }
         let reach = spokes.iter().map(|s| s.length()).fold(0.0, f64::max);
         let farthest = ring.iter().flat_map(|p| p.0).map(f64::abs);
-        let blur = ROUNDING * farthest.fold(reach, f64::max);
-        // Moving every point by `blur` changes the normal, twice the area
-        // long, by no more than twice the way round times that.
-        let doubt = 2.0 * blur * around / normal.length();
-        (doubt < 1.0).then_some(())?;
-        Some(Self {
+        let blur = ROUNDING * farthest.fold(0.0, f64::max);
+        // A point moves by √3 `blur` at most, and the normal by that times the
+        // line between its neighbours. Those lines are twice the way round.
+        let doubt = 3.0_f64.sqrt() * blur * 2.0 * around / normal.length();
+        (doubt < 1.0).then_some(Self {
+            corner,
             centre,
             spokes,
-            normal: normal.normalize().ok()?,
-            reach,
+            normal,
             blur,
+            slack: count * f64::EPSILON * reach * around,
             doubt,
         })
     }
@@ -116,14 +123,25 @@ pub(super) fn opposed(a: &[Point3], b: &[Point3]) -> bool {
     let (Some(a), Some(b)) = (Outline::of(a), Outline::of(b)) else {
         return false;
     };
-    let way = b.centre - a.centre;
-    let blur = a.blur + b.blur;
+    let way = (b.corner - a.corner) + (b.centre - a.centre);
+    let sizes = |v: Vec3| v.0.iter().map(|x| x.abs()).sum::<f64>();
     // A plane that holds the way across faces neither side of it, and only
-    // rounding says that it does not.
+    // rounding says that it does not. The rise is the way times the normal.
+    // Moving point `i` by `d` changes it by `d · (p(i+1) − p(i−1)) × way`:
+    // out of a level plane that is all of `d`, along it nothing.
     let side = |outline: &Outline| {
+        let (spokes, n) = (&outline.spokes, outline.spokes.len());
+        let line = |i: usize| spokes[(i + 1) % n] - spokes[(i + n - 1) % n];
+        let moved: f64 = (0..n).map(|i| sizes(line(i).cross(way))).sum();
+        let error = outline.blur * moved
+            + (a.blur + b.blur) * sizes(outline.normal)
+            + outline.slack * way.length();
         let rise = outline.normal.dot(way);
-        let clear = rise.abs() > outline.doubt * way.length() + blur;
-        if clear { rise.signum() } else { 0.0 }
+        if rise.abs() > error {
+            rise.signum()
+        } else {
+            0.0
+        }
     };
     side(&a) * side(&b) < 0.0
 }
@@ -138,21 +156,19 @@ struct Pair {
 }
 
 impl Pair {
-    /// `None` where a turn means nothing: a section that is, or stands for, no
-    /// more than a point or a line, or planes that face exactly opposite ways,
-    /// which no smallest turn lays parallel.
+    /// `None` where a turn means nothing: a section that is no more than a
+    /// point or a line, or planes that face exactly opposite ways, which no
+    /// smallest turn lays parallel.
     fn of(near: &[Point3], ring: &[Point3]) -> Option<Self> {
         let (a, b) = (Outline::of(near)?, Outline::of(ring)?);
-        if a.reach.min(b.reach) <= STANDS_FOR_A_POINT * a.reach.max(b.reach) {
-            return None;
-        }
+        let (up, over) = (a.normal.normalize().ok()?, b.normal.normalize().ok()?);
         // Mirrored across its own plane, then across the plane halfway to the
         // other's. Halfway is as uncertain as the normals are, over how much
         // of them is left when they are added up.
-        let sum = a.normal + b.normal;
+        let sum = up + over;
         let halfway = sum.normalize().ok()?;
         let mirror = |v: Vec3, across: Vec3| v - across * (2.0 * across.dot(v));
-        let laid = |&v: &Vec3| mirror(mirror(v, b.normal), halfway);
+        let laid = |&v: &Vec3| mirror(mirror(v, over), halfway);
         Some(Self {
             laid: b.spokes.iter().map(laid).collect(),
             near: a.spokes,
@@ -560,17 +576,43 @@ mod tests {
     }
 
     #[test]
-    fn a_section_standing_for_a_point_is_left_alone() {
-        let point: Vec<_> = regular(4, 0.0)
-            .into_iter()
-            .map(|p| Point3::new(p.x() * 1e-7, p.y() * 1e-7, 9.0))
-            .collect();
-        let mut rings = [regular(4, 2.0), point.clone(), regular(4, 3.0)];
-        let kept = rings.clone();
+    fn only_a_section_said_to_be_a_point_is_left_alone() {
+        let small = |turn| -> Vec<_> {
+            let ring = regular(4, turn).into_iter();
+            ring.map(|p| Point3::new(p.x() * 1e-7, p.y() * 1e-7, 9.0))
+                .collect()
+        };
+        let drawn = [regular(4, 0.2), small(2.0)];
+        let mut rings = drawn.clone();
+        match_rings(&mut rings, 4, true, [false, true]);
+        assert_eq!(rings, drawn);
+        // Turned by 1.8, which is a quarter turn and 0.23.
         match_rings(&mut rings, 4, true, [false; 2]);
-        assert_eq!(rings, kept);
-        assert!(Pair::of(&point, &kept[0]).is_none());
-        assert!(Pair::of(&point, &point).is_some());
+        let mut kept = drawn[1].clone();
+        kept.rotate_right(1);
+        assert_eq!(rings, [drawn[0].clone(), kept]);
+    }
+
+    /// The error a placement can bring in is told from a rise that is there.
+    #[test]
+    fn a_plane_faces_a_side_only_beyond_the_last_digits() {
+        let far = f64::from(1 << 27);
+        let square = |x: f64, y: f64, z: f64| -> Vec<_> {
+            let ring = regular(4, 0.0).into_iter();
+            ring.map(|p| Point3::new(p.x() + x, p.y() + y, z)).collect()
+        };
+        for out in [0.0, far] {
+            for part in [1024.0, 4096.0] {
+                let mut upper = square(2000.0, out, 1.0 / part);
+                assert!(!opposed(&square(0.0, out, 0.0), &upper));
+                upper.reverse();
+                assert!(opposed(&square(0.0, out, 0.0), &upper));
+            }
+        }
+        // The last place is 3e-8 there: over 2000 that is this much height.
+        let mut upper = square(2000.0, far, 1.0 / 65536.0);
+        upper.reverse();
+        assert!(!opposed(&square(0.0, far, 0.0), &upper));
     }
 
     #[test]
