@@ -363,13 +363,15 @@ mod tests {
         let mut topo = Topology::new();
         let cube = make_box(&mut topo, 1.0, 1.0, 1.0).unwrap();
         let face = solid_faces(&topo, cube).unwrap()[0];
-        let mut mesh = TriangleMesh::default();
-        mesh.positions = points;
-        mesh.indices = corners
-            .iter()
-            .flatten()
-            .map(|&at| u32::try_from(at).unwrap())
-            .collect();
+        let mesh = TriangleMesh {
+            positions: points,
+            indices: corners
+                .iter()
+                .flatten()
+                .map(|&at| u32::try_from(at).unwrap())
+                .collect(),
+            ..TriangleMesh::default()
+        };
         enclosed_by_triangles(&topo, [(face, &mesh)].into_iter(), 0.0, limit).unwrap()
     }
 

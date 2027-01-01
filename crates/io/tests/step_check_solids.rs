@@ -5,6 +5,7 @@
 mod step_shape_support;
 
 use std::f64::consts::PI;
+use std::fmt::Write as _;
 
 use remus_io::step::{
     StepCheckOptions, StepSolidCheck, StepSolidOutcome, StepUnreadable, check_step_solids,
@@ -722,10 +723,14 @@ fn of_triangles(triangles: &[[usize; 3]]) -> [String; 3] {
         "#10=COORDINATES_LIST('',4,((0.,0.,0.),(3.,0.,0.),(0.,4.,0.),(0.,0.,5.)));\n".to_string();
     let mut faces = Vec::new();
     for (face, [a, b, c]) in (20_u64..).zip(triangles) {
-        geometry += &format!("#{face}=TRIANGULATED_FACE('',#10,0,(),$,(),(({a},{b},{c})));\n");
+        writeln!(
+            geometry,
+            "#{face}=TRIANGULATED_FACE('',#10,0,(),$,(),(({a},{b},{c})));"
+        )
+        .unwrap();
         faces.push(face);
     }
-    geometry += &format!("#11=TESSELLATED_SOLID('',({}),$);\n", list(&faces));
+    writeln!(geometry, "#11=TESSELLATED_SOLID('',({}),$);", list(&faces)).unwrap();
     let tessellated = wrapped("TESSELLATED_SHAPE_REPRESENTATION", "#11", &geometry);
     let polygons: Vec<Vec<Point3>> = triangles
         .iter()

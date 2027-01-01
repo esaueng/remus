@@ -117,9 +117,10 @@ fn volume(
     let near = |exact: &f64| (exact - read.volume.abs()).abs() <= read.error + SAME * exact;
     let (volume, error) = exact_volume(topo, solid, deflection, exact)
         .filter(near)
-        .map_or((read.volume.abs(), read.error), |volume| {
-            (volume, read.rounding)
-        });
+        .map_or_else(
+            || (read.volume.abs(), read.error),
+            |volume| (volume, read.rounding),
+        );
     Ok(SolidVolume {
         volume,
         error,
