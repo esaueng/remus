@@ -52,12 +52,16 @@ A normal that points into the material makes its face count against the
 volume, and the edges do not show it. A solid is turned round as a whole or
 not at all:
 
-| Normals found | What is done |
+| Normals found, over all separate parts | What is done |
 |---------------|--------------|
 | all out of the material | nothing |
 | some into it, none out of it | every face is turned; `turned_solids`, `inverted_faces`, `step_solid_turned_round` |
 | some into it and some out of it | nothing; `FaceSidesUndecided` |
 | some not to be told | nothing; `FaceSidesUndecided`, or `SolidWithoutVolume` or `SolidVolumeUndecided` where that holds |
+
+Everything that is said of a solid, its outcome, counts, triangles and volume,
+comes from that one decision: nothing is turned before it is made, so an
+undecided solid has the triangles the file states.
 
 Turning only the faces found to point inward looked like the better repair and
 was not: where one of the others had merely not been found, the result was
@@ -75,6 +79,16 @@ crosses the others an even number of times on the outside. That is how a whole
 ring is told, a single face with no edge that bounds it. Triangles that
 contradict each other, or what the rays said, make the solid
 `FaceSidesUndecided`, as does a volume that comes out negative all the same.
+
+Faces that share no vertex and no stretch of an edge belong to separate parts,
+and nothing of one tells which way another points (`step/solids/sides.rs`).
+One part whose faces point inward beside one that is not told is
+`FaceSidesUndecided`. To be told, a part is meshed by its own size, and finer
+where that does not do: the triangles of the whole file may be farther off
+than a part is thick, as those of a thin ring or of a small part far from a
+large one are. Where the faces of a solid are all related and still nothing
+tells which way they point, nothing contradicts the file, and it is taken at
+its word unless its volume comes out negative.
 
 One fault leaves every normal pointing out. A loop on a ball or a ring bounds
 two regions, and the normal says which is meant, so a wrong one does not turn
@@ -193,10 +207,15 @@ faces are exact, and curved ones are read between their triangles, so a lens
 thinner than the deflection is not called empty. What is not certain to be
 empty counts as a volume.
 
+A solid of several parts is integrated part by part, each counted as material
+or as a void by its own triangles: taken together such solids mostly do not
+meet what the exact rules ask for, and were read from triangles with no word
+of how far that is off.
+
 Exact volumes come with `StepCheckOptions::with_exact_volumes`. It holds the
 integration as a function pointer, and nothing else names it: a program that
 never calls it is linked without. On wasm32 (release, before `wasm-opt`) the
-check adds 343 KB to a program that already reads and meshes STEP files, where
+check adds 431 KB to a program that already reads and meshes STEP files, where
 it added 1,554 KB with exact volumes always there.
 
 ### Faces the file does not state in full

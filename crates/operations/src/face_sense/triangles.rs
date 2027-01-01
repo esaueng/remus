@@ -41,6 +41,9 @@ pub struct TriangleSides {
     /// some of these triangles look in while others look out, whatever
     /// [`Self::outward`] says.
     pub contradicted: bool,
+    /// Whether all faces are related to each other. Then they look the same
+    /// way or contradict each other, also where nobody knows which way.
+    pub related: bool,
 }
 
 /// Rays one body may cost, and boxes of triangles they may meet. Bodies whose
@@ -70,11 +73,13 @@ pub fn sides_by_triangles(faces: &[FaceTriangles<'_>]) -> TriangleSides {
     // Whether each face looks as the first of its group does.
     let mut as_first: Vec<Option<bool>> = vec![None; faces.len()];
     let mut rays = None;
+    let mut groups = 0;
     for first in 0..faces.len() {
         if as_first[first].is_some() {
             continue;
         }
         as_first[first] = Some(true);
+        groups += 1;
         let mut group = Vec::new();
         let mut queue = VecDeque::from([(first, true)]);
         let mut first_outward: Option<bool> = None;
@@ -105,6 +110,7 @@ pub fn sides_by_triangles(faces: &[FaceTriangles<'_>]) -> TriangleSides {
     TriangleSides {
         outward,
         contradicted,
+        related: groups < 2,
     }
 }
 

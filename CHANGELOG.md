@@ -18,7 +18,11 @@ repository. The
   `FaceSidesUndecided`, and the repair refuses it. This includes solids with a
   few faces inside out, which were turned before. Spheres and tori whose
   normal makes them the rest of their surface are found where they do not fit
-  the body.
+  the body. Each separate part of a solid is told by triangles that suit its
+  own size, and one that is not told keeps the others from being turned.
+  Exact volumes of solids of several separate parts are the sum of theirs;
+  they came from triangles before, off by up to some thousandths with a
+  stated error of next to nothing.
 
 * **Whether a STEP file holds closed solids.** `check_step_solids` (native
   Rust) reads a file's bytes and says whether it holds closed solids, loose

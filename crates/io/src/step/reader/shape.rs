@@ -16,7 +16,7 @@ use remus_math::mat::Mat4;
 use remus_math::tolerance::Tolerance;
 use remus_operations::copy::copy_and_transform_solid_detailed;
 use remus_operations::face_sense::{
-    InwardFaces, LoopSense, face_loop_sense, inward_by_few_faces, inward_faces,
+    InwardFaces, LoopSense, face_loop_sense, inward_faces, separate_parts,
 };
 use remus_operations::transform::TransformPolicy;
 use remus_topology::BodyClass;
@@ -27,7 +27,7 @@ use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::{Solid, SolidId};
 
 use super::loose_surfaces::{self, LooseSurface, loose_surfaces};
-use super::solid_audit::{Closure, OffFaces, SolidFinding, fits_a_solid};
+use super::solid_audit::{Closure, OffFaces, fits_a_solid};
 use super::structure::{ProductGraph, UNREAD_BODY_KINDS, unread_bodies};
 use super::structure_damage::{missing_entity, places_bodies};
 use super::unread_faces::{Unread, leave_out};
@@ -54,46 +54,31 @@ pub(in crate::step) enum ShapeRefusal {
     NoFaces,
 }
 
-/// Where the normals of a solid's faces point.
+/// What the faces of a closed solid say of where their normals point, by
+/// their places among those of the solid. Nothing is turned for it: that is
+/// decided once the triangles have been asked as well.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in crate::step) struct Sides {
-    /// Every face was turned round: some pointed into the material, and none
-    /// out of it.
-    pub(in crate::step) turned: bool,
-    /// Some faces point into the material and some out of it, or may be other
-    /// regions of their surfaces than were meant. Nothing was turned.
-    pub(in crate::step) contradict: bool,
-    /// Faces, by their places among those of the solid, of which nothing is
-    /// known. All others point out of the material, unless they
-    /// [`contradict`](Self::contradict).
-    pub(in crate::step) undecided: Vec<usize>,
+    /// Whether each normal points out of the material, if that is known.
+    pub(in crate::step) outward: Vec<Option<bool>>,
+    /// The separate part of the solid each face belongs to, from zero.
+    pub(in crate::step) parts: Vec<usize>,
+    /// Whether faces may be other regions of their surfaces than were meant.
+    pub(in crate::step) folds_back: bool,
 }
 
 impl Sides {
-    /// What is to be done about `found` of the faces of a closed solid.
-    ///
-    /// A solid is only ever turned as a whole. Where its faces disagree,
-    /// either the file is wrong in some of them or what was found is, and
-    /// turning those that seem to look inward gives a wrong solid that
-    /// nothing tells from a right one.
-    /// Nor is it where the file would be as right with a few other faces
-    /// turned instead, which is another solid.
-    fn of(
-        topo: &Topology,
-        solid: SolidId,
-        faces: &[FaceId],
-        found: &InwardFaces,
-    ) -> Result<Self, IoError> {
-        let outward = faces.len() - found.inward.len() - found.undecided.len();
+    fn of(faces: &[FaceId], found: &InwardFaces, parts: Vec<usize>, folds_back: bool) -> Self {
+        let inward: HashSet<FaceId> = found.inward.iter().copied().collect();
         let undecided: HashSet<FaceId> = found.undecided.iter().copied().collect();
-        let turned = !found.inward.is_empty() && outward == 0 && !inward_by_few_faces(topo, solid)?;
-        Ok(Self {
-            turned,
-            contradict: !found.inward.is_empty() && !turned,
-            undecided: (0..faces.len())
-                .filter(|&place| undecided.contains(&faces[place]))
+        Self {
+            outward: faces
+                .iter()
+                .map(|face| (!undecided.contains(face)).then(|| !inward.contains(face)))
                 .collect(),
-        })
+            parts,
+            folds_back,
+        }
     }
 }
 
@@ -116,7 +101,7 @@ pub(in crate::step) struct ShapeBody {
     pub(in crate::step) face_entities: Vec<u64>,
     /// Edges that bound one face, once.
     pub(in crate::step) open_edges: usize,
-    /// Where its faces point, if it is a solid.
+    /// Where its faces point, if it is a closed solid.
     pub(in crate::step) sides: Sides,
     /// Edges that leave the surface of a face they bound, if it is stated as
     /// a solid.
@@ -325,11 +310,6 @@ fn build(
     drop(builder);
     diagnostics.extend(unlisted);
     diagnostics.extend(loose_surfaces::report(&surfaces));
-    for body in definitions.values().flatten() {
-        if body.sides.turned {
-            turn_round(topo, body.solid).map_err(whole)?;
-        }
-    }
 
     let instances = placed.and_then(|(graph, placements)| {
         Ok(graph
@@ -461,10 +441,7 @@ fn build_without_roots(
 
 /// The edges of a tessellated body that bound one triangle, whether it is
 /// closed, if that can be told, and where its triangles look.
-fn close_facets(
-    topo: &mut Topology,
-    solid: SolidId,
-) -> Result<(usize, Option<bool>, Sides), IoError> {
+fn close_facets(topo: &Topology, solid: SolidId) -> Result<(usize, Option<bool>, Sides), IoError> {
     let faces = solid_faces(topo, solid)?;
     let uses = open_edges(topo, &faces)?;
     if !uses.even {
@@ -474,10 +451,8 @@ fn close_facets(
     if !fits_a_solid(topo, &faces, &[], &found)? {
         return Ok((uses.single, None, Sides::default()));
     }
-    let sides = Sides::of(topo, solid, &faces, &found)?;
-    if sides.turned {
-        turn_round(topo, solid)?;
-    }
+    let parts = separate_parts(topo, &faces, &[])?;
+    let sides = Sides::of(&faces, &found, parts, false);
     Ok((uses.single, Some(true), sides))
 }
 
@@ -511,8 +486,7 @@ fn face_entities(built: &[(u64, FaceId)], faces: &[FaceId]) -> Vec<u64> {
         .collect()
 }
 
-/// A solid as the file states it. One whose [`Sides::turned`] is set has yet
-/// to be turned round.
+/// A solid as the file states it.
 fn build_solid(builder: &mut StepBuilder<'_>, root: u64) -> Result<ShapeBody, IoError> {
     let solid = builder.build_solid_root(root)?;
     merge_split_rim_arcs(builder.topo, solid, Tolerance::new())?;
@@ -524,23 +498,17 @@ fn build_solid(builder: &mut StepBuilder<'_>, root: u64) -> Result<ShapeBody, Io
     let faces = solid_faces(builder.topo, solid)?;
     let closed = finding.filter(|finding| finding.closure == Closure::Closed);
     let is_solid = closed.is_some();
-    let sides = match closed {
-        Some(SolidFinding {
-            inward,
-            undecided,
-            folds_back,
-            ..
-        }) => {
-            let found = InwardFaces { inward, undecided };
-            let sides = Sides::of(builder.topo, solid, &faces, &found)?;
-            Sides {
-                turned: sides.turned && !folds_back,
-                contradict: sides.contradict || folds_back,
-                ..sides
-            }
-        }
-        None => Sides::default(),
-    };
+    let sides = closed.map_or_else(Sides::default, |finding| {
+        let parts = faces
+            .iter()
+            .map(|face| finding.parts.get(face).copied().unwrap_or_default())
+            .collect();
+        let found = InwardFaces {
+            inward: finding.inward,
+            undecided: finding.undecided,
+        };
+        Sides::of(&faces, &found, parts, finding.folds_back)
+    });
     Ok(ShapeBody {
         entity: root,
         solid,

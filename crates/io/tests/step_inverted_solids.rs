@@ -22,54 +22,7 @@ use remus_operations::validate::validate_solid;
 use remus_topology::Topology;
 use remus_topology::explorer::solid_faces;
 use remus_topology::solid::SolidId;
-use step_shape_support::{block, entities, open_solid, refs, statement};
-
-/// What is turned of a face.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Way {
-    /// Its normal alone, so that its loops contradict it.
-    Normal,
-    /// Its normal and its loops.
-    Both,
-}
-
-const WAYS: [Way; 2] = [Way::Normal, Way::Both];
-
-/// `text` with `faces` turned.
-fn turned(text: &str, faces: &[u64], way: Way) -> String {
-    let mut ids: Vec<u64> = faces.to_vec();
-    if way == Way::Both {
-        for &face in faces {
-            // The last one is the surface.
-            let (_, bounds) = refs(text, face)
-                .split_last()
-                .map(|(a, b)| (*a, b.to_vec()))
-                .unwrap();
-            ids.extend(bounds);
-        }
-    }
-    let ids: std::collections::HashSet<u64> = ids.into_iter().collect();
-    let flip = |part: &str| {
-        let id = part.trim().strip_prefix('#')?.split_once('=')?.0.trim();
-        ids.contains(&id.parse().ok()?).then(|| {
-            let at = part.rfind(".T.").max(part.rfind(".F.")).unwrap();
-            let to = if part[at..].starts_with(".T.") {
-                ".F."
-            } else {
-                ".T."
-            };
-            format!("{}{to}{}", &part[..at], &part[at + 3..])
-        })
-    };
-    text.split(';')
-        .map(|part| flip(part).unwrap_or_else(|| part.to_string()))
-        .collect::<Vec<_>>()
-        .join(";")
-}
-
-fn faces(text: &str) -> Vec<u64> {
-    entities(text, "ADVANCED_FACE")
-}
+use step_shape_support::{WAYS, Way, block, faces, open_solid, refs, statement, turned};
 
 /// The faces of `text` on a surface of this kind.
 fn faces_on(text: &str, kind: &str) -> Vec<u64> {
@@ -195,35 +148,64 @@ fn moved(topo: &mut Topology, solid: SolidId, x: f64, y: f64, z: f64) -> SolidId
 
 const PIPE_TEE: &str = include_str!("data/pipe-tee-10-mm-fillet.step");
 
-/// Rays place most faces of these from the faces themselves, and none of some:
-/// those used to be left as they were while the others were turned.
+const LEMON: &str = include_str!("data/lemon-torus-band.step");
+const LIP: &str = include_str!("data/lipfuse_2x1_lip.step");
+const GECKO: &str = include_str!("../../operations/tests/data/gentle_gecko_filleted.step");
+
+/// Rays place most faces of the files below from the faces themselves, and
+/// none of some: those used to be left as they were while the others were
+/// turned.
+fn assert_turned_as_a_whole(name: &str, text: &str, way: Way) {
+    let sound = check(text);
+    assert_eq!(sound.outcome, StepSolidOutcome::ClosedSolids, "{name}");
+    assert_eq!(
+        (sound.turned_solids, sound.inverted_faces),
+        (0, 0),
+        "{name}"
+    );
+    let inside_out = turned(text, &faces(text), way);
+    assert_turned(&inside_out, sound.volume_mm3, &format!("{name} {way:?}"));
+}
+
 #[test]
-fn a_solid_written_inside_out_is_turned_as_a_whole() {
-    for (name, text, ways) in [
-        ("pipe tee", PIPE_TEE, &WAYS[..]),
-        ("lemon", include_str!("data/lemon-torus-band.step"), &WAYS),
-        ("lip", include_str!("data/lipfuse_2x1_lip.step"), &WAYS),
-        // With its normals alone turned, the rest of its balls are meant.
-        (
-            "gecko",
-            include_str!("../../operations/tests/data/gentle_gecko_filleted.step"),
-            &WAYS[1..],
-        ),
-    ] {
-        let sound = check(text);
-        assert_eq!(sound.outcome, StepSolidOutcome::ClosedSolids, "{name}");
-        assert_eq!(
-            (sound.turned_solids, sound.inverted_faces),
-            (0, 0),
-            "{name}"
-        );
-        for &way in ways {
-            let inside_out = turned(text, &faces(text), way);
-            assert_turned(&inside_out, sound.volume_mm3, &format!("{name} {way:?}"));
-        }
-    }
-    let gecko = include_str!("../../operations/tests/data/gentle_gecko_filleted.step");
-    assert_undecided(&turned(gecko, &faces(gecko), Way::Normal), "gecko normals");
+fn a_pipe_tee_written_inside_out_by_its_normals_is_turned_as_a_whole() {
+    assert_turned_as_a_whole("pipe tee", PIPE_TEE, Way::Normal);
+}
+
+#[test]
+fn a_pipe_tee_written_inside_out_with_its_loops_is_turned_as_a_whole() {
+    assert_turned_as_a_whole("pipe tee", PIPE_TEE, Way::Both);
+}
+
+#[test]
+fn a_ring_band_written_inside_out_by_its_normals_is_turned_as_a_whole() {
+    assert_turned_as_a_whole("lemon", LEMON, Way::Normal);
+}
+
+#[test]
+fn a_ring_band_written_inside_out_with_its_loops_is_turned_as_a_whole() {
+    assert_turned_as_a_whole("lemon", LEMON, Way::Both);
+}
+
+#[test]
+fn a_lip_written_inside_out_by_its_normals_is_turned_as_a_whole() {
+    assert_turned_as_a_whole("lip", LIP, Way::Normal);
+}
+
+#[test]
+fn a_lip_written_inside_out_with_its_loops_is_turned_as_a_whole() {
+    assert_turned_as_a_whole("lip", LIP, Way::Both);
+}
+
+#[test]
+fn a_part_with_balls_written_inside_out_with_its_loops_is_turned_as_a_whole() {
+    assert_turned_as_a_whole("gecko", GECKO, Way::Both);
+}
+
+/// The rest of its balls is meant then.
+#[test]
+fn a_part_with_balls_and_its_normals_alone_turned_is_undecided() {
+    assert_undecided(&turned(GECKO, &faces(GECKO), Way::Normal), "gecko normals");
 }
 
 /// A whole ring has no edge that bounds it, so its faces say nothing; its
@@ -251,27 +233,61 @@ fn a_ring_of_one_face_is_told_by_its_triangles() {
     }
 }
 
-/// A face, and all but it: of some nothing is known from the faces
-/// themselves. Of the pipe tee one face of each kind, every one of a block.
+/// One face, and all but it: of some nothing is known from the faces
+/// themselves.
+fn assert_undecided_in_part(name: &str, text: &str, one: u64, way: Way) {
+    let mut some = vec![one];
+    if way == Way::Both {
+        some = faces(text);
+        some.retain(|&face| face != one);
+    }
+    let what = format!("{name} #{one} {way:?}");
+    assert_undecided(&turned(text, &some, way), &what);
+}
+
 #[test]
-fn a_solid_turned_in_part_is_never_called_closed() {
+fn a_block_turned_in_part_is_never_called_closed() {
     let block = block();
-    let tee = ["PLANE", "CYLINDRICAL_SURFACE", "B_SPLINE_SURFACE"]
-        .map(|kind| *faces_on(PIPE_TEE, kind).first().unwrap());
-    let cases = [
-        ("block", block.as_str(), faces(&block)),
-        ("pipe tee", PIPE_TEE, tee.to_vec()),
-    ];
-    for (name, text, some) in cases {
-        let all = faces(text);
-        for one in some {
-            let others: Vec<u64> = all.iter().copied().filter(|&face| face != one).collect();
-            for (way, faces) in [(Way::Normal, vec![one]), (Way::Both, others)] {
-                let what = format!("{name} #{one} {way:?}");
-                assert_undecided(&turned(text, &faces, way), &what);
-            }
+    for one in faces(&block) {
+        for way in WAYS {
+            assert_undecided_in_part("block", &block, one, way);
         }
     }
+}
+
+fn assert_tee_undecided_in_part(kind: &str, way: Way) {
+    let one = *faces_on(PIPE_TEE, kind).first().unwrap();
+    assert_undecided_in_part(kind, PIPE_TEE, one, way);
+}
+
+#[test]
+fn a_pipe_tee_with_a_plane_turned_is_never_called_closed() {
+    assert_tee_undecided_in_part("PLANE", Way::Normal);
+}
+
+#[test]
+fn a_pipe_tee_with_all_but_a_plane_turned_is_never_called_closed() {
+    assert_tee_undecided_in_part("PLANE", Way::Both);
+}
+
+#[test]
+fn a_pipe_tee_with_a_cylinder_turned_is_never_called_closed() {
+    assert_tee_undecided_in_part("CYLINDRICAL_SURFACE", Way::Normal);
+}
+
+#[test]
+fn a_pipe_tee_with_all_but_a_cylinder_turned_is_never_called_closed() {
+    assert_tee_undecided_in_part("CYLINDRICAL_SURFACE", Way::Both);
+}
+
+#[test]
+fn a_pipe_tee_with_a_spline_turned_is_never_called_closed() {
+    assert_tee_undecided_in_part("B_SPLINE_SURFACE", Way::Normal);
+}
+
+#[test]
+fn a_pipe_tee_with_all_but_a_spline_turned_is_never_called_closed() {
+    assert_tee_undecided_in_part("B_SPLINE_SURFACE", Way::Both);
 }
 
 /// A void that is wound outward, and one of two lumps inside out.

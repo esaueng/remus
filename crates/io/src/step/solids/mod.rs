@@ -11,6 +11,7 @@
 
 mod measure;
 mod repair;
+mod sides;
 
 use remus_operations::measure::solid_volume;
 use remus_operations::tessellate::TriangleMesh;

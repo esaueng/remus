@@ -12,7 +12,7 @@ use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::face_sense::{
     FaceTriangles, InwardFaces, JoinedEdges, LoopSense, TriangleSides, face_loop_sense,
     faces_folding_back, inward_by_few_faces, inward_faces, inward_faces_joined, run_through_others,
-    sides_by_triangles,
+    separate_parts, sides_by_triangles,
 };
 use remus_operations::primitives::{make_box, make_cone, make_cylinder, make_sphere, make_torus};
 use remus_operations::shell_op::shell;
@@ -293,6 +293,8 @@ fn triangles_tell_which_way_faces_look() {
                     let all = TriangleSides {
                         outward: vec![Some(outward); count],
                         contradicted: false,
+                        // The walls of a void share nothing with the others.
+                        related: count != 12,
                     };
                     assert_eq!(told(&|_| None), all, "{scale} {away} {solid:?}");
                     assert_eq!(told(&|at| (at == 0).then_some(outward)), all);
@@ -307,6 +309,68 @@ fn triangles_tell_which_way_faces_look() {
             }
         }
     }
+}
+
+/// Triangles as far off as a ring is thick do not tell, and say so; finer
+/// ones do, of the ring by itself and as a void in a block.
+#[test]
+fn a_thin_ring_is_told_by_fine_triangles() {
+    let mut topo = Topology::new();
+    let ring = make_torus(&mut topo, 10.0, 0.1, 16).unwrap();
+    let drill = make_torus(&mut topo, 10.0, 0.1, 16).unwrap();
+    let block = make_box(&mut topo, 40.0, 40.0, 40.0).unwrap();
+    transform_solid(&mut topo, block, &Mat4::translation(-20.0, -20.0, -20.0)).unwrap();
+    let hollow = boolean(&mut topo, BooleanOp::Cut, block, drill).unwrap();
+    for (solid, related) in [(ring, true), (hollow, false)] {
+        let count = solid_faces(&topo, solid).unwrap().len();
+        for outward in [true, false] {
+            for (deflection, tells) in [(0.1, false), (0.02, true)] {
+                let meshes = face_meshes(&topo, solid, deflection);
+                let told = sides_by_triangles(&asked(&topo, solid, &meshes, deflection, |_| None));
+                assert!(!told.contradicted);
+                assert_eq!(told.related, related);
+                assert!(!told.outward.contains(&Some(!outward)), "{solid:?}");
+                let known = told.outward.iter().flatten().count();
+                assert_eq!(known == count, tells, "{solid:?} {deflection}");
+            }
+            for face in solid_faces(&topo, solid).unwrap() {
+                topo.face_mut(face).unwrap().compose_orientation(true);
+            }
+        }
+    }
+}
+
+/// The void of a hollow block is a part, and so is a ring beside it; two
+/// bodies joined along an edge of each are one.
+#[test]
+fn parts_share_a_vertex_or_a_joined_edge() {
+    let mut topo = Topology::new();
+    let cube = make_box(&mut topo, 20.0, 20.0, 20.0).unwrap();
+    let hollow = shell(&mut topo, cube, 3.0, &[]).unwrap();
+    let ring = make_torus(&mut topo, 10.0, 3.0, 16).unwrap();
+    let other = make_box(&mut topo, 1.0, 1.0, 1.0).unwrap();
+    let mut faces = solid_faces(&topo, hollow).unwrap();
+    faces.extend(solid_faces(&topo, ring).unwrap());
+    faces.extend(solid_faces(&topo, other).unwrap());
+    let parts = separate_parts(&topo, &faces, &[]).unwrap();
+    let expected: Vec<usize> = [(0, 6), (1, 6), (2, 1), (3, 6)]
+        .into_iter()
+        .flat_map(|(part, count)| std::iter::repeat_n(part, count))
+        .collect();
+    assert_eq!(parts, expected);
+
+    let edges = [hollow, other].map(|solid| solid_edges(&topo, solid).unwrap()[0]);
+    let joined = JoinedEdges {
+        edges,
+        same_way: true,
+    };
+    let parts = separate_parts(&topo, &faces, &[joined]).unwrap();
+    assert_eq!(parts[..12], expected[..12]);
+    assert_eq!(parts[12], 2);
+    assert!(
+        parts[13..].iter().all(|&part| part == parts[0]),
+        "{parts:?}"
+    );
 }
 
 #[test]
@@ -342,7 +406,11 @@ fn regions_of_balls_are_held_against_the_rest() {
         (bored_block(&mut topo), false),
     ] {
         assert_eq!(faces_folding_back(&topo, solid, &[]).unwrap(), []);
-        assert_eq!(inward_by_few_faces(&topo, solid).unwrap(), few, "{solid:?}");
+        assert_eq!(
+            inward_by_few_faces(&topo, &solid_faces(&topo, solid).unwrap()).unwrap(),
+            few,
+            "{solid:?}"
+        );
         let meshes = face_meshes(&topo, solid, 0.05);
         let faces = asked(&topo, solid, &meshes, 0.05, |_| None);
         let all: Vec<usize> = (0..faces.len()).collect();

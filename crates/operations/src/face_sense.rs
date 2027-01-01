@@ -37,7 +37,7 @@ use crate::OperationsError;
 mod regions;
 mod triangles;
 
-pub use regions::{chooses_region, faces_folding_back, inward_by_few_faces};
+pub use regions::{chooses_region, faces_folding_back, inward_by_few_faces, separate_parts};
 pub use triangles::{FaceTriangles, TriangleSides, run_through_others, sides_by_triangles};
 
 /// What a face's loops say about its normal.

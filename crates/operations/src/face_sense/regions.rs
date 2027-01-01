@@ -15,9 +15,10 @@ use remus_math::det_hash::DetHashMap;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::EdgeId;
-use remus_topology::explorer::solid_faces;
+use remus_topology::explorer::{face_vertices, solid_faces};
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
+use remus_topology::vertex::VertexId;
 
 use super::{
     EdgeProbe, JoinedEdges, LoopSense, MAX_PROBED_EDGES, face_edge_uses, face_loop_sense,
@@ -167,21 +168,21 @@ fn folds(topo: &Topology, face: FaceId, probe: &EdgeProbe, cosine: f64) -> bool 
         .is_ok_and(|trim| super::holds(&trim, surface, there) == Some(true))
 }
 
-/// Whether a solid all of whose normals point into it would be a sound one as
-/// well with the normal of only some faces on balls and rings turned.
+/// Whether `faces`, a solid or a separate part of one, all of whose normals
+/// point into the material, would bound a sound one as well with the normals
+/// of only some faces on balls and rings turned.
 ///
-/// That changes the solid by the whole ball, so that every other face has its
+/// That changes it by the whole ball, so that every other face has its
 /// other side in the material if it lies in there. A cap of a ball written
 /// inside out is, number for number, the rest of that ball with one normal
 /// wrong.
 ///
 /// # Errors
 ///
-/// Returns an error if an entity the solid refers to is missing.
-pub fn inward_by_few_faces(topo: &Topology, solid: SolidId) -> Result<bool, OperationsError> {
-    let faces = solid_faces(topo, solid)?;
+/// Returns an error if an entity a face refers to is missing.
+pub fn inward_by_few_faces(topo: &Topology, faces: &[FaceId]) -> Result<bool, OperationsError> {
     let mut choosing = Vec::new();
-    for &face in &faces {
+    for &face in faces {
         let surface = topo.face(face)?.surface();
         if chooses_region(surface) {
             choosing.push(surface.clone());
@@ -194,7 +195,7 @@ pub fn inward_by_few_faces(topo: &Topology, solid: SolidId) -> Result<bool, Oper
     // all lie in, and whether there are others.
     let mut alone = vec![(true, false); choosing.len()];
     let mut all = (true, false);
-    for &face in &faces {
+    for &face in faces {
         let surface = topo.face(face)?.surface();
         let Some(point) = point_inside(topo, face)? else {
             continue;
@@ -258,4 +259,54 @@ fn same_carrier(a: &FaceSurface, b: &FaceSurface) -> bool {
             _,
         ) => false,
     }
+}
+
+/// For each of `faces` the separate part of them it belongs to.
+///
+/// Parts are numbered from zero by the first of their faces. Two faces are of
+/// one part where they share a vertex or meet along one of the `joined` pairs
+/// of edges, and where others lead from one to the other so.
+///
+/// # Errors
+///
+/// Returns an error if an entity a face refers to is missing.
+pub fn separate_parts(
+    topo: &Topology,
+    faces: &[FaceId],
+    joined: &[JoinedEdges],
+) -> Result<Vec<usize>, OperationsError> {
+    fn root(above: &mut [usize], mut at: usize) -> usize {
+        while above[at] != at {
+            above[at] = above[above[at]];
+            at = above[at];
+        }
+        at
+    }
+    // The lower place stays on top.
+    fn join(above: &mut [usize], a: usize, b: usize) {
+        let (a, b) = (root(above, a), root(above, b));
+        above[a.max(b)] = a.min(b);
+    }
+    let mut above: Vec<usize> = (0..faces.len()).collect();
+    let mut at_vertex: DetHashMap<VertexId, usize> = DetHashMap::default();
+    for (place, &face) in faces.iter().enumerate() {
+        for vertex in face_vertices(topo, face)? {
+            let first = *at_vertex.entry(vertex).or_insert(place);
+            join(&mut above, first, place);
+        }
+    }
+    for pair in joined {
+        let [a, b] = pair.edges;
+        let [a, b] = [topo.edge(a)?.start(), topo.edge(b)?.start()].map(|end| at_vertex.get(&end));
+        if let (Some(&a), Some(&b)) = (a, b) {
+            join(&mut above, a, b);
+        }
+    }
+    let mut numbers: DetHashMap<usize, usize> = DetHashMap::default();
+    Ok((0..faces.len())
+        .map(|place| {
+            let next = numbers.len();
+            *numbers.entry(root(&mut above, place)).or_insert(next)
+        })
+        .collect())
 }

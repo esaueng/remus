@@ -652,7 +652,7 @@ pub fn repair_step_solids(
     let mut expected = surveyed.volume();
     for &solid in &closed.solids {
         let SolidVolume { volume, error, .. } =
-            solid_volume(&topo, solid, deflection, options.exact_volume)
+            solid_volume(&mut topo, solid, deflection, options.exact_volume)
                 .map_err(|error| refuse(unsound(&error)))?;
         expected.add(volume, error);
     }

@@ -31,6 +31,7 @@ use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::face_sense::{
     InwardFaces, JoinedEdges, LoopSense, face_loop_sense, faces_folding_back, inward_faces_joined,
+    separate_parts,
 };
 use remus_topology::Topology;
 use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
@@ -88,6 +89,9 @@ pub(super) struct SolidFinding {
     /// Whether faces of it on a ball or a ring fold back on their neighbours,
     /// so that they are hardly the regions that were meant.
     pub(super) folds_back: bool,
+    /// For each face the separate part of the solid it belongs to, if the
+    /// body is judged ([`separate_parts`]).
+    pub(super) parts: HashMap<FaceId, usize>,
     /// Edges that leave the surface of a face they bound.
     pub(super) off_faces: OffFaces,
 }
@@ -427,6 +431,7 @@ impl StepBuilder<'_> {
             inward: Vec::new(),
             undecided: Vec::new(),
             folds_back: false,
+            parts: HashMap::new(),
             off_faces,
         };
         let faces = solid_faces(self.topo, solid_id)?;
@@ -441,6 +446,7 @@ impl StepBuilder<'_> {
                 Closure::Undecided
             };
             return Ok(SolidFinding {
+                parts: self.parts(&faces, &[])?,
                 undecided: faces,
                 ..found(closure, off_faces)
             });
@@ -531,8 +537,22 @@ impl StepBuilder<'_> {
             undecided: found.undecided,
             folds_back: self.judges_bodies
                 && !faces_folding_back(self.topo, solid_id, &joined)?.is_empty(),
+            parts: self.parts(&faces, &joined)?,
             off_faces,
         })
+    }
+
+    /// The separate part each face belongs to, where the body is judged.
+    fn parts(
+        &self,
+        faces: &[FaceId],
+        joined: &[JoinedEdges],
+    ) -> Result<HashMap<FaceId, usize>, IoError> {
+        if !self.judges_bodies {
+            return Ok(HashMap::new());
+        }
+        let parts = separate_parts(self.topo, faces, joined)?;
+        Ok(faces.iter().copied().zip(parts).collect())
     }
 
     /// Every edge use whose edge leaves its face's surface by more than the
