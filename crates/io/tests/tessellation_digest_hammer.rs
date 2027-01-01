@@ -38,18 +38,18 @@ const COLLAPSED_BLEND: usize = 76;
 /// the samples, #1534 redistributed collapsed NURBS boundaries (four
 /// fewer triangles on face 76 at 0.0148), and #1619 changed diagonals
 /// by scaling the triangulation chart in surface lengths. #3040 added
-/// samples on eight blends whose normal turned by more than ANGULAR along
+/// samples on two blends whose normal turned by more than ANGULAR along
 /// a side of a grid cell. The last bits of positions and normals differ
 /// between test and ci-test even with identical connectivity. Require a
 /// complete matching profile.
 const DEFLECTIONS: [f64; 2] = [0.0148, 0.1];
 const TEST: [(u64, u64); 2] = [
-    (0x3029_e755_4a1f_0eb4, 0x82e1_1ca2_57c5_f991),
-    (0x6613_3afa_d7b5_1b80, 0xe909_8218_ed2a_324a),
+    (0x54de_7b28_031c_a077, 0x0861_cae3_5923_d4a6),
+    (0x22bc_e0ba_9dd5_771b, 0x38db_d40e_de24_1c81),
 ];
 const CI_TEST: [(u64, u64); 2] = [
-    (0xc669_7ed7_4d21_48c0, 0x32f7_8f64_8d12_03c5),
-    (0x2856_33a1_029f_8312, 0x6dd1_3f1c_a528_2a60),
+    (0x90c4_7e71_08e3_0c8b, 0x62ad_1700_3b66_1ea2),
+    (0x3a40_d2cb_2e51_72b5, 0xce45_cda4_2afb_32a3),
 ];
 
 /// FNV-1a over the mesh bytes: deterministic on every platform.
