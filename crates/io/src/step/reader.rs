@@ -41,7 +41,6 @@ use super::pcurve_chart::{
     cone_line_follows_edge, cone_offset, cone_uv, cone_vertex_uvs, surface_reach,
     transform_curve2d,
 };
-#[cfg(not(target_arch = "wasm32"))]
 pub(super) mod facets;
 mod generator_record;
 mod implied_knots;
@@ -49,12 +48,16 @@ mod null_step;
 mod outer_bound;
 mod pairing;
 mod planar_conic;
+mod restate;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod sew;
+pub(super) mod shape;
 mod shared_uncertainty;
 mod solid_audit;
 #[path = "reader/structure.rs"]
 pub mod structure;
+mod structure_damage;
+pub(super) mod unread_faces;
 
 pub mod assembly {
     //! Named, rigid STEP occurrences over shared solid definitions.
@@ -935,6 +938,29 @@ pub enum StepImportDiagnostic {
         /// How many the file lists.
         body_count: usize,
     },
+    /// The file states faces that no body and no shape representation lists,
+    /// beside bodies that are listed, so they were left out.
+    FacesNotListed {
+        /// The lowest-numbered such `ADVANCED_FACE`.
+        face_entity: u64,
+        /// How many the file states.
+        face_count: usize,
+    },
+    /// The file's product structure could not be read, so every body stands
+    /// once, where it is defined.
+    ProductStructureNotRead {
+        /// Why it could not be read.
+        reason: String,
+    },
+    /// Whether a solid is closed could not be told: edges of it bound one
+    /// face each, and whether they lie on each other takes too much work to
+    /// say; or an edge is not used once in each direction, as where a face is
+    /// stated twice, and nothing tells which of its faces are those of a
+    /// solid.
+    SolidClosureUndecided {
+        /// STEP solid entity number.
+        solid_entity: u64,
+    },
     /// The file carries no exact body root the import reads
     /// (`MANIFOLD_SOLID_BREP`, `BREP_WITH_VOIDS`, or for a body-aware import
     /// `SHELL_BASED_SURFACE_MODEL`), only tessellated bodies
@@ -991,6 +1017,9 @@ impl StepImportDiagnostic {
             Self::TessellatedBodiesOnly { .. }
             | Self::OccurrencesNotPlaced { .. }
             | Self::BodiesNotRead { .. }
+            | Self::FacesNotListed { .. }
+            | Self::ProductStructureNotRead { .. }
+            | Self::SolidClosureUndecided { .. }
             | Self::ElementaryNormalized { .. }
             | Self::ElementaryNormalizationRefused { .. } => 0,
             Self::UntrimmedNurbsDomainRecovered {
@@ -1324,6 +1353,39 @@ impl remus_math::diagnostic::ToDiagnostic for StepImportDiagnostic {
                 usize::try_from(*body_entity).unwrap_or(usize::MAX),
             )
             .with_detail("bodyCount", *body_count),
+            Self::FacesNotListed {
+                face_entity,
+                face_count,
+            } => Diagnostic::new(
+                FailureCategory::Unsupported,
+                "step_faces_not_listed",
+                format!(
+                    "the file states {face_count} faces (the first #{face_entity}) that no body \
+                     and no shape representation lists; they were left out"
+                ),
+            )
+            .with_detail(
+                "faceEntity",
+                usize::try_from(*face_entity).unwrap_or(usize::MAX),
+            )
+            .with_detail("faceCount", *face_count),
+            Self::ProductStructureNotRead { reason } => Diagnostic::new(
+                FailureCategory::Unsupported,
+                "step_product_structure_not_read",
+                format!("every body stands where it is defined, not where it is placed: {reason}"),
+            ),
+            Self::SolidClosureUndecided { solid_entity } => Diagnostic::new(
+                FailureCategory::ResourceLimit,
+                "step_solid_closure_undecided",
+                format!(
+                    "whether solid #{solid_entity} is closed cannot be told: edges of it are \
+                     not used once in each direction, or too many bound one face each"
+                ),
+            )
+            .with_detail(
+                "solidEntity",
+                usize::try_from(*solid_entity).unwrap_or(usize::MAX),
+            ),
             Self::TessellatedBodiesOnly {
                 tessellated_entity,
                 tessellated_body_count,
@@ -4281,6 +4343,29 @@ impl ClosedShellEdgeUses {
     }
 }
 
+/// Which body roots an import builds, and what it asks of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyRoots {
+    /// `MANIFOLD_SOLID_BREP` and its subtypes.
+    Solids,
+    /// Those and `SHELL_BASED_SURFACE_MODEL`.
+    SolidsAndSheets,
+    /// The same, and a body no shape representation lists is built under the
+    /// kernel tolerance rather than refused.
+    Everything,
+}
+
+impl BodyRoots {
+    const fn has_sheets(self) -> bool {
+        !matches!(self, Self::Solids)
+    }
+
+    /// Whether every body must be listed by a representation with a context.
+    const fn needs_context(self) -> bool {
+        matches!(self, Self::Solids | Self::SolidsAndSheets)
+    }
+}
+
 /// Reconstructs topology from parsed STEP entities.
 struct StepBuilder<'a> {
     topo: &'a mut Topology,
@@ -4362,6 +4447,9 @@ struct StepBuilder<'a> {
     /// Carriers built for the corner placement, by curve entity; `None` for
     /// a curve it cannot project onto.
     corner_carriers: HashMap<u64, Option<CornerCarrier>>,
+    /// What the audit found of each solid built so far
+    /// ([`Self::audit_solid`]).
+    findings: HashMap<u64, solid_audit::SolidFinding>,
     /// The generating record the file's Remus property assigns each
     /// B-spline surface entity, still unverified
     /// ([`generator_record::surface_generator_records`]).
@@ -4428,7 +4516,7 @@ impl<'a> StepBuilder<'a> {
         units: UnitScale,
         limits: ImportLimits,
     ) -> Result<Self, IoError> {
-        Self::new_with_roots(topo, entities, units, limits, false)
+        Self::new_with_roots(topo, entities, units, limits, BodyRoots::Solids)
     }
 
     fn new_for_body_import(
@@ -4437,7 +4525,7 @@ impl<'a> StepBuilder<'a> {
         units: UnitScale,
         limits: ImportLimits,
     ) -> Result<Self, IoError> {
-        Self::new_with_roots(topo, entities, units, limits, true)
+        Self::new_with_roots(topo, entities, units, limits, BodyRoots::SolidsAndSheets)
     }
 
     fn new_with_roots(
@@ -4445,9 +4533,9 @@ impl<'a> StepBuilder<'a> {
         entities: &'a HashMap<u64, StepEntity<'_>>,
         units: UnitScale,
         limits: ImportLimits,
-        include_sheets: bool,
+        roots: BodyRoots,
     ) -> Result<Self, IoError> {
-        let brep_tolerance_caps = representation_model_tolerances(entities, include_sheets)?;
+        let brep_tolerance_caps = representation_model_tolerances(entities, roots)?;
         Ok(Self {
             topo,
             entities,
@@ -4480,6 +4568,7 @@ impl<'a> StepBuilder<'a> {
             placing_vertices_on_carriers: false,
             vertex_incidence: None,
             corner_carriers: HashMap::new(),
+            findings: HashMap::new(),
             surface_generators: generator_record::surface_generator_records(entities),
         })
     }
@@ -4581,30 +4670,42 @@ impl<'a> StepBuilder<'a> {
 
         let mut solid_ids = Vec::new();
         for brep_id in brep_ids {
-            self.model_tolerance_cap =
-                self.brep_tolerance_caps
-                    .get(&brep_id)
-                    .copied()
-                    .ok_or_else(|| IoError::ParseError {
-                        reason: format!(
-                            "solid B-Rep #{brep_id} has no unambiguous shape-representation context"
-                        ),
-                    })?;
-            // A topology item reused by two representations must be rebuilt
-            // under the owning representation's cap, never inherited from
-            // whichever solid happened to be visited first.
-            self.null_steps_reported.clear();
-            self.vertex_cache.clear();
-            self.edge_cache.clear();
-            self.seam_vertices.clear();
-            self.band_rims.clear();
-            self.repaired_circles.clear();
-            self.bound_budget.begin_root();
-            let solid_id = self.build_solid_placing_vertices(brep_id)?;
-            self.audit_solid(brep_id, solid_id)?;
-            solid_ids.push((brep_id, solid_id));
+            solid_ids.push((brep_id, self.build_solid_root(brep_id)?));
         }
         Ok(solid_ids)
+    }
+
+    /// Build and audit one solid under its own representation's tolerance.
+    fn build_solid_root(&mut self, brep_id: u64) -> Result<SolidId, IoError> {
+        let cap = self
+            .brep_tolerance_caps
+            .get(&brep_id)
+            .copied()
+            .ok_or_else(|| IoError::ParseError {
+                reason: format!(
+                    "solid B-Rep #{brep_id} has no unambiguous shape-representation context"
+                ),
+            })?;
+        self.begin_root(cap);
+        let solid_id = self.build_solid_placing_vertices(brep_id)?;
+        self.audit_solid(brep_id, solid_id)?;
+        Ok(solid_id)
+    }
+
+    /// Forget what the previous root built.
+    ///
+    /// A topology item reused by two representations must be rebuilt under
+    /// the owning representation's cap, never inherited from whichever body
+    /// happened to be visited first.
+    fn begin_root(&mut self, tolerance_cap: f64) {
+        self.model_tolerance_cap = tolerance_cap;
+        self.null_steps_reported.clear();
+        self.vertex_cache.clear();
+        self.edge_cache.clear();
+        self.seam_vertices.clear();
+        self.band_rims.clear();
+        self.repaired_circles.clear();
+        self.bound_budget.begin_root();
     }
 
     /// Build standalone sheet bodies from `SHELL_BASED_SURFACE_MODEL` roots.
@@ -4623,66 +4724,67 @@ impl<'a> StepBuilder<'a> {
 
         let mut sheets = Vec::new();
         for model_id in model_ids {
-            self.model_tolerance_cap = self
-                .brep_tolerance_caps
-                .get(&model_id)
-                .copied()
-                .ok_or_else(|| IoError::ParseError {
-                    reason: format!(
-                        "sheet model #{model_id} has no unambiguous shape-representation context"
-                    ),
-                })?;
-            self.null_steps_reported.clear();
-            self.vertex_cache.clear();
-            self.edge_cache.clear();
-            self.seam_vertices.clear();
-            self.band_rims.clear();
-            self.repaired_circles.clear();
-            self.bound_budget.begin_root();
+            sheets.extend(self.build_sheet_root(model_id)?);
+        }
+        Ok(sheets)
+    }
 
-            let slots = split_attr_slots(&self.get_entity(model_id)?.attrs);
-            let shell_refs = match slots.get(1) {
-                Some(AttrSlot::List(items)) => {
-                    exact_reference_list(items).map_err(|reason| IoError::ParseError {
-                        reason: format!(
-                            "SHELL_BASED_SURFACE_MODEL #{model_id} has an invalid shell list: {reason}"
-                        ),
-                    })?
-                }
-                other => {
-                    return Err(IoError::ParseError {
-                        reason: format!(
-                            "SHELL_BASED_SURFACE_MODEL #{model_id} needs a shell list, got {}",
-                            describe_slot(other)
-                        ),
-                    });
-                }
-            };
-            if shell_refs.is_empty() {
+    /// Build the shells of one `SHELL_BASED_SURFACE_MODEL`, in list order.
+    fn build_sheet_root(&mut self, model_id: u64) -> Result<Vec<ShellId>, IoError> {
+        let cap = self
+            .brep_tolerance_caps
+            .get(&model_id)
+            .copied()
+            .ok_or_else(|| IoError::ParseError {
+                reason: format!(
+                    "sheet model #{model_id} has no unambiguous shape-representation context"
+                ),
+            })?;
+        self.begin_root(cap);
+
+        let slots = split_attr_slots(&self.get_entity(model_id)?.attrs);
+        let shell_refs = match slots.get(1) {
+            Some(AttrSlot::List(items)) => {
+                exact_reference_list(items).map_err(|reason| IoError::ParseError {
+                    reason: format!(
+                        "SHELL_BASED_SURFACE_MODEL #{model_id} has an invalid shell list: {reason}"
+                    ),
+                })?
+            }
+            other => {
                 return Err(IoError::ParseError {
                     reason: format!(
-                        "SHELL_BASED_SURFACE_MODEL #{model_id} declares no shell constituents"
+                        "SHELL_BASED_SURFACE_MODEL #{model_id} needs a shell list, got {}",
+                        describe_slot(other)
                     ),
                 });
             }
+        };
+        if shell_refs.is_empty() {
+            return Err(IoError::ParseError {
+                reason: format!(
+                    "SHELL_BASED_SURFACE_MODEL #{model_id} declares no shell constituents"
+                ),
+            });
+        }
 
-            for shell_ref in shell_refs {
-                let shell_entity = self.get_entity(shell_ref)?;
-                if !matches!(
-                    shell_entity.kind,
-                    EntityKind::OpenShell | EntityKind::ClosedShell
-                ) {
-                    return Err(IoError::UnsupportedEntity {
-                        entity: format!(
-                            "{} as SHELL_BASED_SURFACE_MODEL #{model_id} constituent",
-                            diagnostic_entity_type(shell_entity)
-                        ),
-                    });
-                }
-                let sheet = self.build_shell(shell_ref, false)?;
-                self.topo.set_shell_body_class(sheet, BodyClass::Sheet)?;
-                sheets.push(sheet);
+        let mut sheets = Vec::new();
+        for shell_ref in shell_refs {
+            let shell_entity = self.get_entity(shell_ref)?;
+            if !matches!(
+                shell_entity.kind,
+                EntityKind::OpenShell | EntityKind::ClosedShell
+            ) {
+                return Err(IoError::UnsupportedEntity {
+                    entity: format!(
+                        "{} as SHELL_BASED_SURFACE_MODEL #{model_id} constituent",
+                        diagnostic_entity_type(shell_entity)
+                    ),
+                });
             }
+            let sheet = self.build_shell(shell_ref, false)?;
+            self.topo.set_shell_body_class(sheet, BodyClass::Sheet)?;
+            sheets.push(sheet);
         }
         Ok(sheets)
     }
@@ -16593,12 +16695,14 @@ fn occurrence_placement_order(
 /// must not broaden the accepted residuals of this representation.
 fn representation_model_tolerances(
     entities: &HashMap<u64, StepEntity<'_>>,
-    include_sheets: bool,
+    roots: BodyRoots,
 ) -> Result<HashMap<u64, f64>, IoError> {
     let mut unit_resolver = UnitResolver::new(entities);
     let body_refs: HashSet<u64> = entities
         .iter()
-        .filter(|(_, entity)| is_solid_brep(entity) || (include_sheets && is_sheet_model(entity)))
+        .filter(|(_, entity)| {
+            is_solid_brep(entity) || (roots.has_sheets() && is_sheet_model(entity))
+        })
         .map(|(&id, _)| id)
         .collect();
     if body_refs.is_empty() {
@@ -16621,9 +16725,18 @@ fn representation_model_tolerances(
                     &entity.attrs,
                     "ADVANCED_BREP_SHAPE_REPRESENTATION",
                 )
+                .is_some()
+                || find_exact_composite_component(
+                    &entity.attrs,
+                    "MANIFOLD_SURFACE_SHAPE_REPRESENTATION",
+                )
                 .is_some())
         {
             find_exact_composite_component(&entity.attrs, "REPRESENTATION")
+        } else if structure::lists_as_surfaces(entity, &body_refs) {
+            // Surface models are written in a
+            // MANIFOLD_SURFACE_SHAPE_REPRESENTATION, for one.
+            Some(entity.attrs_str())
         } else {
             None
         };
@@ -16901,6 +17014,12 @@ fn representation_model_tolerances(
         .filter(|body_ref| !result.contains_key(body_ref))
         .collect();
     missing.sort_unstable();
+    if !roots.needs_context() {
+        for body_ref in missing {
+            result.insert(body_ref, Tolerance::new().linear);
+        }
+        return Ok(result);
+    }
     if let Some(body_ref) = missing.first() {
         return Err(IoError::ParseError {
             reason: format!(

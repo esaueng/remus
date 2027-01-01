@@ -348,6 +348,13 @@ jobs:
         run: |
           cargo clippy -p remus-wasm --target wasm32-unknown-unknown --no-default-features -- -D warnings
           cargo test -p remus-wasm --no-default-features --profile ci-test
+      # No package exports these; programs that build remus-io for the browser
+      # themselves do. Fails where they stop compiling, answer otherwise than
+      # natively, or the check alone pulls in the exact volume integration.
+      - name: Run the STEP solid check and repair on wasm32
+        run: |
+          cargo clippy -p remus-io --target wasm32-unknown-unknown -- -D warnings
+          python3 scripts/test-step-solids-wasm.py
   wasm-compile:
     # Build the kernel and translator packages on separate runners so neither
     # Cargo+LTO nor multithreaded `wasm-opt -Oz` competes for four cores.

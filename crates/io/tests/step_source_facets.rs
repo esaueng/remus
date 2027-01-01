@@ -500,3 +500,21 @@ fn product_frame_and_feature_alias_share_the_same_owner() {
     }
     refuse(&extra("#7=SHAPE_REPRESENTATION('',(#5),#2);"));
 }
+
+/// Triangles that look inward, and a shell that lacks one and has every other
+/// twice, are no solid to this reader.
+#[test]
+fn facets_used_the_wrong_way_or_twice_are_refused() {
+    for triangles in [
+        "(1,2,3),(1,4,2),(2,4,3),(1,3,4)",
+        "(1,3,2),(1,2,4),(2,3,4),(1,3,2),(1,2,4),(2,3,4)",
+        "(1,3,2),(1,2,4),(2,3,4),(1,4,3),(1,3,2),(1,2,4),(2,3,4),(1,4,3)",
+        "(1,2,3),(1,2,4),(2,3,4),(1,4,3)",
+    ] {
+        let input = file().replace(TRIS, triangles);
+        assert!(input.contains(triangles));
+        let mut topo = Topology::new();
+        let read = read_step_source_facets(&input, &mut topo, ImportLimits::default());
+        assert!(read.is_err(), "{triangles}");
+    }
+}
