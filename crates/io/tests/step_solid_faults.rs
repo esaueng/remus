@@ -354,6 +354,45 @@ fn edges_with_vertices_of_their_own_are_put_in_order() {
     }
 }
 
+/// Corners 0.0015 mm apart are two, though ends 0.00035 mm apart are one: the
+/// list is put in order, whichever of its edges change places.
+#[test]
+fn corners_near_each_other_are_not_taken_for_one() {
+    let [length, width, height] = [12.0, 0.0015, 8.0];
+    let text = written(|topo| make_box(topo, length, width, height).unwrap());
+    let uncertainty = entities(&text, "UNCERTAINTY_MEASURE_WITH_UNIT")[0];
+    let text = edit(&text, uncertainty, "1.E-07", "4.E-04");
+    for id in entities(&text, "EDGE_LOOP") {
+        let edges = refs(&text, id);
+        let edge = refs(&text, edges[0])[0];
+        let vertex = refs(&text, edge)[0];
+        let at = numbers(&text, refs(&text, vertex)[0]);
+        for axis in 0..3 {
+            let mut at = at.clone();
+            at[axis] += 0.00035;
+            let [x, y, z] = at[..] else { unreachable!() };
+            let more = format!(
+                "#9000=CARTESIAN_POINT('',({x:?},{y:?},{z:?}));\n#9001=VERTEX_POINT('',#9000);\n"
+            );
+            let own = edit(
+                &with_more(&text, &more),
+                edge,
+                &format!("#{vertex}"),
+                "#9001",
+            );
+            for order in orders(&edges) {
+                let found = check(&with_loop(&own, id, &order));
+                assert_eq!(
+                    found.outcome,
+                    StepSolidOutcome::ClosedSolids,
+                    "#{id} {axis} {order:?}"
+                );
+                assert_eq!(found.reordered_loops, usize::from(order != edges));
+            }
+        }
+    }
+}
+
 const PLANE: &str = "#901=CARTESIAN_POINT('',(40.,0.,0.));\n\
     #902=DIRECTION('',(0.,0.,1.));\n#903=DIRECTION('',(1.,0.,0.));\n\
     #904=AXIS2_PLACEMENT_3D('',#901,#902,#903);\n#905=PLANE('',#904);\n";

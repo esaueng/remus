@@ -31,6 +31,7 @@
 use std::collections::HashMap;
 
 use remus_math::aabb::Aabb3;
+use remus_math::det_hash::DetHashMap;
 use remus_math::vec::Point3;
 use remus_topology::vertex::VertexId;
 use remus_topology::wire::OrientedEdge;
@@ -161,64 +162,103 @@ fn order_of(
 ///
 /// How near is not known beforehand, only that it is no more than `allowed`,
 /// which two corners of a small loop may be as well. So it is worked up to in
-/// steps of ten, and the first order counts: ends are then joined no farther
-/// than it takes to join all of them. As soon as an edge would begin and end
-/// in one place, corners can no longer be told from ends of one, and there is
-/// no order.
+/// steps of two, and the first order counts: ends are then joined no farther
+/// than twice what it takes to join all of them. As soon as an edge would
+/// begin and end in one place, corners can no longer be told from ends of
+/// one, and there is no order.
 ///
 /// Time and memory are in proportion to the steps.
 fn order_within(steps: &[(usize, usize)], points: &[Point3], allowed: f64) -> Option<Vec<usize>> {
+    let mut places = points.len();
     for power in (0..=12).rev() {
-        let Some((place, count)) = joined(points, allowed * 0.1_f64.powi(power)) else {
+        let widest = allowed * 0.1_f64.powi(power);
+        if matches!(joined(points, widest), Joined::Places(_, count) if count == places) {
+            // No more is joined at any distance up to this one.
             continue;
-        };
-        if steps.iter().any(|&(a, b)| a != b && place[a] == place[b]) {
-            return None;
         }
-        let steps: Vec<_> = steps.iter().map(|&(a, b)| (place[a], place[b])).collect();
-        if let Some(order) = only_circuit(&steps, count) {
-            return Some(order);
+        for part in [0.125, 0.25, 0.5, 1.0] {
+            let (place, count) = match joined(points, widest * part) {
+                Joined::Places(place, count) => (place, count),
+                Joined::TooNearToTell => continue,
+                Joined::TooMany => return None,
+            };
+            if steps.iter().any(|&(a, b)| a != b && place[a] == place[b]) {
+                return None;
+            }
+            let steps: Vec<_> = steps.iter().map(|&(a, b)| (place[a], place[b])).collect();
+            if let Some(order) = only_circuit(&steps, count) {
+                return Some(order);
+            }
+            places = count;
         }
     }
     None
 }
 
-/// The place of each of `points`, where those within `reach` of each other are
-/// one, and how many places there are. Points up to four times as far apart
-/// may be one too. `None` where so small a reach cannot be told apart.
-fn joined(points: &[Point3], reach: f64) -> Option<(Vec<usize>, usize)> {
-    let bounds = Aabb3::try_from_points(points.iter().copied())?;
+/// What [`joined`] finds.
+enum Joined {
+    /// The place of each point, and how many places there are.
+    Places(Vec<usize>, usize),
+    /// So small a reach is lost in the numbers.
+    TooNearToTell,
+    /// More points are in one place than edges of a loop can end at.
+    TooMany,
+}
+
+/// Most points in a cube as wide as the reach. Each step leaves one place and
+/// arrives at one, and no place is visited more than twice
+/// ([`only_circuit`]), so at most four ends are in one; and points in the same
+/// eighth of such a cube are in one place.
+const MOST_IN_A_CELL: usize = 4 * 8;
+
+/// Make one place of points no more than `reach` apart, and of what hangs
+/// together by such points. The points must all be different.
+///
+/// They are filed in cells as wide as `reach`, and each is measured against
+/// those of the cells round it, which are never more than
+/// [`MOST_IN_A_CELL`] each.
+fn joined(points: &[Point3], reach: f64) -> Joined {
+    let Some(bounds) = Aabb3::try_from_points(points.iter().copied()) else {
+        return Joined::TooNearToTell;
+    };
     let across = (bounds.max - bounds.min).length() / reach;
     if across >= 1e15 || across.is_nan() {
-        return None;
+        return Joined::TooNearToTell;
     }
-    let mut cells: HashMap<[i64; 3], usize> = HashMap::new();
-    let mut at = Vec::with_capacity(points.len());
-    for &point in points {
+    // How many points a cell has, and the last one; of each point, the one
+    // that was filed before it.
+    let mut cells: DetHashMap<[i64; 3], (usize, usize)> = DetHashMap::default();
+    let mut filed_before = vec![None; points.len()];
+    let mut groups = Groups::new(points.len());
+    for (index, &point) in points.iter().enumerate() {
         let way = point - bounds.min;
         #[allow(clippy::cast_possible_truncation)]
-        let cell = way.0.map(|value| (value / reach).floor() as i64);
-        let next = cells.len();
-        at.push(*cells.entry(cell).or_insert(next));
-    }
-    let mut groups = Groups::new(cells.len());
-    for (&[x, y, z], &index) in &cells {
+        let [x, y, z] = way.0.map(|value| (value / reach).floor() as i64);
         for side in 0..27 {
             let near = [x + side % 3 - 1, y + side / 3 % 3 - 1, z + side / 9 - 1];
-            if let Some(&other) = cells.get(&near) {
-                groups.join(index, other);
+            let mut next = cells.get(&near).map(|&(_, last)| last);
+            while let Some(other) = next {
+                if (points[other] - point).length() <= reach {
+                    groups.join(index, other);
+                }
+                next = filed_before[other];
             }
         }
+        let (count, last) = cells.entry([x, y, z]).or_insert((0, index));
+        if *count == MOST_IN_A_CELL {
+            return Joined::TooMany;
+        }
+        filed_before[index] = (*count > 0).then_some(*last);
+        (*count, *last) = (*count + 1, index);
     }
     let mut numbers: HashMap<usize, usize> = HashMap::new();
-    let place = at
-        .into_iter()
-        .map(|cell| {
+    let place = (0..points.len())
+        .map(|index| {
             let next = numbers.len();
-            *numbers.entry(groups.of(cell)).or_insert(next)
+            *numbers.entry(groups.of(index)).or_insert(next)
         })
         .collect();
-    Some((place, numbers.len()))
+    Joined::Places(place, numbers.len())
 }
 
 /// The places edges of a loop end at. Vertices at the same coordinates are
@@ -472,19 +512,45 @@ mod tests {
             [10.0, 1e-8, 0.0],
             [0.0, 10.0, 0.0],
         ];
-        let mut refused = 0;
         for off in [2e-9, 4e-9, 8e-9, 1e-8, 2e-8, 3e-8] {
             let listed = [0, 2, 1, 3];
             let (steps, points) = loose(&short, &listed, off);
-            match order_of(&steps, &points, 1e-7) {
-                Ok(found) => assert_eq!(found, Some(vec![0, 2, 1, 3]), "{off}"),
-                Err(_) => refused += 1,
-            }
+            let found = order_of(&steps, &points, 1e-7);
+            assert_eq!(found, Ok(Some(vec![0, 2, 1, 3])), "{off}");
         }
-        assert!(refused > 0);
+        // Where the gap is wider than an edge is long there is no telling.
+        let (steps, mut points) = loose(&short, &[0, 2, 1, 3], 0.0);
+        points[1] = Point3::new(10.0 + 3e-8, 0.0, 0.0);
+        assert!(order_of(&steps, &points, 1e-7).is_err());
         // In order it is let pass, as the gaps are.
         let (steps, points) = loose(&short, &[0, 1, 2, 3], 1e-8);
         assert_eq!(order_of(&steps, &points, 1e-7), Ok(None));
+    }
+
+    /// Ends more than twice as far apart as those that meet are never taken
+    /// for one place, whatever the numbers, and wherever in its corner the
+    /// loose end lies.
+    #[test]
+    fn twice_the_gap_tells_corners_apart() {
+        for scale in 0..60 {
+            let gap = 1e-9 * 1.25_f64.powi(scale);
+            for way in [[1.0_f64, 0.0], [0.0, 1.0], [0.0, -1.0], [0.6, 0.8]] {
+                let wide = gap * (2.01 + way[1].abs());
+                let corners = [
+                    [0.0; 3],
+                    [12.0, 0.0, 0.0],
+                    [12.0, wide, 0.0],
+                    [0.0, wide, 0.0],
+                ];
+                for listed in [[0, 2, 1, 3], [0, 3, 2, 1], [0, 1, 3, 2], [0, 2, 3, 1]] {
+                    let (steps, mut points) = loose(&corners, &listed, 0.0);
+                    points[0] = Point3::new(gap * way[0], gap * way[1], 0.0);
+                    let found = order_of(&steps, &points, gap * 30.0).unwrap().unwrap();
+                    let walked: Vec<usize> = found.iter().map(|&at| listed[at]).collect();
+                    assert_eq!(walked, [0, 1, 2, 3], "{gap} {way:?} {listed:?}");
+                }
+            }
+        }
     }
 
     /// The ends of very many edges are looked at in cells, not in pairs.

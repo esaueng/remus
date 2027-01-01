@@ -81,12 +81,17 @@ other but for a gap do so if it is within the uncertainty of the body, or
 within 0.001 mm and a thousandth of the loop, and an order is found across
 such gaps as well. Which ends are one place is not known beforehand, and two
 corners of a small loop may be as near to each other as that. So ends are
-joined from a millionth of a millionth of the limit up, in steps of ten, and
-the first distance at which there is one order counts: no more is joined than
-it takes. As soon as the two ends of an edge would be one place, corners can
-no longer be told from ends of one, and the search stops. A list that is out
-of order then makes the file `Contradictory`, as where one end is off by more
-than the shortest edge of the loop is long.
+joined by their distances, from a millionth of a millionth of the limit up, in
+steps of at most two, and the first distance at which there is one order
+counts. As soon as the two ends of an edge would be one place, corners can no
+longer be told from ends of one, and the search stops.
+
+So a list that is out of order is put in order where ends at two different
+corners, whether an edge joins these or not, are always more than twice as far
+apart as the ends that meet in a corner. Nearer than that they may be taken for
+one place; the loop may then have no order, and the file is `Contradictory`,
+even if a reader who knew the part could give one. A list that is in order but for
+gaps is not put through this.
 
 ### Surfaces that are no faces
 
@@ -173,6 +178,21 @@ What else a file can lack (`reader/structure_damage.rs`):
 
 The repair refuses a `Damaged` file, and lists `UnreadFaces` and
 `UnplacedBodies` among its doubts.
+
+### What counts as the same file
+
+ISO 10303-21 lets a file write one thing in several ways: a line break or
+another control character may stand anywhere outside a string, in the middle of
+a name or a number too, comments and print directives (`\N\`, `\F\`) between
+any two of them, and files write names in lower case. None of this changes
+what the check says. `reader/wording.rs` puts every statement in one wording as
+`reader/shape.rs` takes it in, so the code shared with the other readers sees
+only that one; and `kind_among` there is the one place where the check asks
+what kind an entity is of, for an instance of one kind and of several alike.
+The other readers take the text as it is written, as before.
+
+A name that is in two parts, as a comment or a space inside it leaves it, names
+nothing, and the file is `Damaged`.
 
 ### What is read
 

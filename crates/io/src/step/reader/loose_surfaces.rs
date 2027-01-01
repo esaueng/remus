@@ -11,19 +11,20 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::structure::{UNREAD_BODY_KINDS, representation_items};
+use super::wording::{is_any_of, kind_among};
 use super::{
-    AttrSlot, EntityKind, StepEntity, StepImportDiagnostic, exact_reference_list,
-    find_exact_composite_component, is_sheet_model, is_solid_brep, split_attr_slots,
+    AttrSlot, EntityKind, StepEntity, StepImportDiagnostic, exact_reference_list, is_sheet_model,
+    is_solid_brep, split_attr_slots,
 };
 
 type Entities<'a> = HashMap<u64, StepEntity<'a>>;
 
 /// Kinds that hold points, curves and surfaces as one item of a shape. An
-/// instance of several is of the last of them.
+/// instance of several is of the first of them.
 pub(super) const SETS: [&str; 3] = [
-    "GEOMETRIC_SET",
-    "GEOMETRIC_CURVE_SET",
     "GEOMETRIC_SURFACE_SET",
+    "GEOMETRIC_CURVE_SET",
+    "GEOMETRIC_SET",
 ];
 
 /// Kinds of faces and of what is made of them.
@@ -103,7 +104,7 @@ impl Listed {
                 continue;
             }
             match entities.get(&item) {
-                Some(set) if !set.is_complex() && kind_among(set, &SETS).is_some() => {
+                Some(set) if !set.is_complex() && is_any_of(set, &SETS) => {
                     pending.extend(members(set).into_iter().rev());
                 }
                 _ => found.push(item),
@@ -183,18 +184,6 @@ pub(super) fn report(surfaces: &[LooseSurface]) -> Vec<StepImportDiagnostic> {
             }
         })
         .collect()
-}
-
-/// The first of `kinds` that `entity` is an instance of.
-fn kind_among(entity: &StepEntity<'_>, kinds: &[&'static str]) -> Option<&'static str> {
-    let is_a = |kind: &&&str| {
-        if entity.is_complex() {
-            find_exact_composite_component(entity.attrs_str(), kind).is_some()
-        } else {
-            entity.type_str().eq_ignore_ascii_case(kind)
-        }
-    };
-    kinds.iter().find(is_a).copied()
 }
 
 /// What a geometric set holds: the references of its one list.

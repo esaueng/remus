@@ -60,6 +60,8 @@ pub(super) mod solid_audit;
 pub mod structure;
 mod structure_damage;
 pub(super) mod unread_faces;
+mod wording;
+use wording::Wording;
 
 pub mod assembly {
     //! Named, rigid STEP occurrences over shared solid definitions.
@@ -72,7 +74,7 @@ pub mod assembly {
 
     use super::{
         AttrSlot, HashMap, ImportLimits, IoError, OccurrencePlacementOrder, SolidId, StepBuilder,
-        StepEntity, StepImportDiagnostic, Tolerance, Topology, diagnostic_entity_type,
+        StepEntity, StepImportDiagnostic, Tolerance, Topology, Wording, diagnostic_entity_type,
         ensure_input_size, ensure_limit, exact_reference_list, find_exact_composite_component,
         is_solid_brep, legacy_cone_pcurve_header, merge_split_rim_arcs, occurrence_placement_order,
         parse_step_entities, resolve_unit_scale, run_append_only, split_attr_slots,
@@ -128,7 +130,8 @@ pub mod assembly {
         // The guard retains mutation-local rollback and retires failed handles.
         run_append_only(topo, |topo| {
             let mut builder = StepBuilder::new(topo, &entities, units, limits)?;
-            builder.legacy_cone_pcurves = legacy_cone_pcurve_header(input, limits)?;
+            builder.legacy_cone_pcurves =
+                legacy_cone_pcurve_header(input, limits, Wording::AsWritten)?;
             let graph = Graph::read(&builder)?;
             let definitions = builder.build_all_solids()?;
             let solid_map = definitions.iter().copied().collect();
@@ -1700,7 +1703,8 @@ fn read_step_impl_with_path(
             } else {
                 StepBuilder::new(topo, &entities, units, limits)?
             };
-            builder.legacy_cone_pcurves = legacy_cone_pcurve_header(input, limits)?;
+            builder.legacy_cone_pcurves =
+                legacy_cone_pcurve_header(input, limits, Wording::AsWritten)?;
             let solids = builder.build_all_solids()?;
             let sheets = if include_sheets {
                 builder.build_all_sheet_models()?
@@ -2174,10 +2178,14 @@ fn diagnostic_entity_type(entity: &StepEntity<'_>) -> String {
 /// Old Remus exports used its apex-centred generator coordinate for cones.
 /// The header is only an eligibility check. The binding must still prove
 /// the legacy trim against the authoritative 3D edge.
-fn legacy_cone_pcurve_header(input: &str, limits: ImportLimits) -> Result<bool, IoError> {
+fn legacy_cone_pcurve_header(
+    input: &str,
+    limits: ImportLimits,
+    wording: Wording,
+) -> Result<bool, IoError> {
     let mut in_header = false;
     let mut old_writer = false;
-    visit_step_statements(input, limits, |statement, _| {
+    visit_step_statements(input, limits, wording, |statement, _| {
         let stmt = statement.trim();
         if stmt.eq_ignore_ascii_case("HEADER") {
             in_header = true;
@@ -2208,6 +2216,24 @@ fn parse_step_entities(
     input: &str,
     limits: ImportLimits,
 ) -> Result<HashMap<u64, StepEntity<'_>>, IoError> {
+    index_entities(input, limits, Wording::AsWritten)
+}
+
+/// [`parse_step_entities`] with every statement in [`Wording::Plain`], for
+/// [`shape`], which has to know an entity however it is written. A name that
+/// is broken in two is an error.
+fn parse_plain_entities(
+    input: &str,
+    limits: ImportLimits,
+) -> Result<HashMap<u64, StepEntity<'_>>, IoError> {
+    index_entities(input, limits, Wording::Plain)
+}
+
+fn index_entities(
+    input: &str,
+    limits: ImportLimits,
+    wording: Wording,
+) -> Result<HashMap<u64, StepEntity<'_>>, IoError> {
     let mut entities = HashMap::new();
     let mut in_data = false;
     let mut found_data = false;
@@ -2216,6 +2242,7 @@ fn parse_step_entities(
     visit_step_statements(
         input,
         limits,
+        wording,
         |statement: std::borrow::Cow<'_, str>, stmt_pos| {
             match statement {
                 std::borrow::Cow::Borrowed(s) => {
@@ -2237,6 +2264,7 @@ fn parse_step_entities(
                     if let Some(eq_pos) = stmt.find('=') {
                         let id_part = stmt[..eq_pos].trim();
                         let rest = stmt[eq_pos + 1..].trim();
+                        ensure_whole_names(rest, wording, stmt_pos)?;
                         if let Some(id) = parse_entity_id(id_part)
                             && let Some(paren_pos) = rest.find('(')
                         {
@@ -2289,6 +2317,7 @@ fn parse_step_entities(
                     if let Some(eq_pos) = stmt.find('=') {
                         let id_part = stmt[..eq_pos].trim();
                         let rest = stmt[eq_pos + 1..].trim();
+                        ensure_whole_names(rest, wording, stmt_pos)?;
                         if let Some(id) = parse_entity_id(id_part)
                             && let Some(paren_pos) = rest.find('(')
                         {
@@ -2339,6 +2368,17 @@ fn parse_step_entities(
     }
 }
 
+/// Refuse a record in plain wording that has a broken name, so that nobody
+/// takes what it is for nothing or for something else.
+fn ensure_whole_names(record: &str, wording: Wording, pos: usize) -> Result<(), IoError> {
+    if wording == Wording::Plain && !wording::has_whole_names(record) {
+        return Err(IoError::ParseError {
+            reason: format!("no entity name before the attributes at byte {pos}"),
+        });
+    }
+    Ok(())
+}
+
 /// Visit Part 21 statements without treating semicolons inside strings or
 /// block comments as terminators. Statements are delivered one at a time so
 /// hostile input cannot create a collection proportional to its statement
@@ -2350,6 +2390,8 @@ fn parse_step_entities(
 /// preserved); a statement containing a block comment is normalized once into
 /// an owned `Cow::Owned` (each comment replaced by a single space, exactly as
 /// before). `stmt_pos` is the byte offset of the statement start in `input`.
+/// In [`Wording::Plain`] a statement is owned too where it is written any
+/// other way.
 ///
 /// `limits.max_input_bytes` bounds every delivered statement before the
 /// caller materializes anything from it.
@@ -2359,6 +2401,7 @@ fn parse_step_entities(
 fn visit_step_statements<'a>(
     input: &'a str,
     limits: ImportLimits,
+    wording: Wording,
     mut visit: impl FnMut(std::borrow::Cow<'a, str>, usize) -> Result<bool, IoError>,
 ) -> Result<(), IoError> {
     let bytes = input.as_bytes();
@@ -2368,6 +2411,10 @@ fn visit_step_statements<'a>(
     let mut stmt_has_comment = false;
     let mut in_string = false;
     let mut in_comment = false;
+    let worded = |statement: std::borrow::Cow<'a, str>| match wording {
+        Wording::AsWritten => statement,
+        Wording::Plain => wording::plain(statement),
+    };
 
     // Scan for statement terminators first; normalization (if needed) happens
     // per statement below so the common comment-free path never allocates.
@@ -2410,20 +2457,13 @@ fn visit_step_statements<'a>(
             b';' => {
                 let raw = &input[stmt_start..i];
                 ensure_limit("STEP statement bytes", raw.len(), limits.max_input_bytes)?;
-                if stmt_has_comment {
-                    let normalized = normalize_statement_comments(raw)?;
-                    if !normalized.trim().is_empty()
-                        && !visit(std::borrow::Cow::Owned(normalized), stmt_start)?
-                    {
-                        return Ok(());
-                    }
+                let statement = worded(if stmt_has_comment {
+                    std::borrow::Cow::Owned(normalize_statement_comments(raw)?)
                 } else {
-                    let trimmed = raw.trim();
-                    if !trimmed.is_empty()
-                        && !visit(std::borrow::Cow::Borrowed(trimmed), stmt_start)?
-                    {
-                        return Ok(());
-                    }
+                    std::borrow::Cow::Borrowed(raw.trim())
+                });
+                if !statement.trim().is_empty() && !visit(statement, stmt_start)? {
+                    return Ok(());
                 }
                 stmt_start = i + 1;
                 stmt_has_comment = false;
@@ -2445,7 +2485,14 @@ fn visit_step_statements<'a>(
             reason: "unterminated STEP block comment".to_string(),
         });
     }
-    if !input[stmt_start..].trim().is_empty() {
+    let rest = &input[stmt_start..];
+    let rest = if stmt_has_comment && wording == Wording::Plain {
+        // A comment may stand behind the last statement too.
+        std::borrow::Cow::Owned(normalize_statement_comments(rest)?)
+    } else {
+        std::borrow::Cow::Borrowed(rest)
+    };
+    if !worded(rest).trim().is_empty() {
         return Err(IoError::ParseError {
             reason: "unterminated STEP statement".to_string(),
         });
@@ -15980,8 +16027,22 @@ fn placement_slots<'a>(attrs: &'a str, is_complex: bool, leaf: &str) -> Vec<Attr
 /// than restarting it at the next candidate name, so hostile input cannot
 /// make it quadratic.
 fn complex_leaf_params<'a>(text: &'a str, leaf: &str) -> Option<&'a str> {
+    complex_leaf_where(text, &mut |name| {
+        name.iter()
+            .filter(|&&b| !is_step_ignored_byte(b) && b != b' ')
+            .eq(leaf.as_bytes())
+    })
+}
+
+/// The parameter list of the first leaf of a Part 21 complex instance whose
+/// name `is_wanted`, read as [`complex_leaf_params`] says. Every name before
+/// it is asked for once, as it is written: with the characters a reader is to
+/// ignore, and the spaces behind a `!`.
+fn complex_leaf_where<'a>(
+    text: &'a str,
+    is_wanted: &mut dyn FnMut(&[u8]) -> bool,
+) -> Option<&'a str> {
     let bytes = text.as_bytes();
-    let leaf_bytes = leaf.as_bytes();
     let mut in_string = false;
     let mut depth = 0usize;
     // The identifier most recently seen at depth zero, as a byte range that
@@ -16026,14 +16087,7 @@ fn complex_leaf_params<'a>(text: &'a str, leaf: &str) -> Option<&'a str> {
                 name = None;
             }
             b'(' => {
-                if depth == 0
-                    && name.is_some_and(|(start, end)| {
-                        bytes[start..end]
-                            .iter()
-                            .filter(|&&b| !is_step_ignored_byte(b) && b != b' ')
-                            .eq(leaf_bytes)
-                    })
-                {
+                if depth == 0 && name.is_some_and(|(start, end)| is_wanted(&bytes[start..end])) {
                     open = Some(i + 1);
                 }
                 name = None;

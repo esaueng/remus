@@ -22,17 +22,32 @@ use std::fmt::Write as _;
 
 use super::loose_surfaces::{Listed, SETS};
 use super::structure::representation_items;
+use super::wording::{is_any_of, kind_among, stated_as};
 use super::{
     AttrSlot, EntityKind, ImportLimits, IoError, StepEntity, StepImportDiagnostic,
-    diagnostic_entity_type, ensure_limit, exact_reference_list, find_exact_composite_component,
-    is_instance_of_any, is_sheet_model, is_solid_brep, parse_refs_outside_strings,
-    real_triple_attribute, split_attr_slots,
+    diagnostic_entity_type, ensure_limit, exact_reference_list, is_sheet_model, is_solid_brep,
+    parse_refs_outside_strings, real_triple_attribute, split_attr_slots,
 };
 
 type Entities<'a> = HashMap<u64, StepEntity<'a>>;
 
 /// Faces that state no surface, or stand for another face.
 const UNREAD_FACES: [&str; 3] = ["FACE", "ORIENTED_FACE", "SUBFACE"];
+
+/// Kinds that are laid out exactly as one the builders read, and that one.
+const READ_AS: [(&str, EntityKind); 5] = [
+    ("FACETED_BREP", EntityKind::ManifoldSolidBrep),
+    (
+        "FACETED_BREP_AND_BREP_WITH_VOIDS",
+        EntityKind::BrepWithVoids,
+    ),
+    ("FACE_SURFACE", EntityKind::AdvancedFace),
+    ("CONNECTED_FACE_SET", EntityKind::OpenShell),
+    (
+        "FACE_BASED_SURFACE_MODEL",
+        EntityKind::ShellBasedSurfaceModel,
+    ),
+];
 
 /// The kinds of shape representations, the one all others are of first.
 const SHAPES: [&str; 12] = [
@@ -157,18 +172,13 @@ pub(super) fn restate_kinds(entities: &mut Entities<'_>) -> Result<(), IoError> 
         if entity.kind != EntityKind::Unknown {
             continue;
         }
-        let kind = match entity.type_str().to_ascii_uppercase().as_str() {
-            "FACETED_BREP" => EntityKind::ManifoldSolidBrep,
-            "FACETED_BREP_AND_BREP_WITH_VOIDS" => EntityKind::BrepWithVoids,
-            "FACE_SURFACE" => EntityKind::AdvancedFace,
-            "CONNECTED_FACE_SET" => EntityKind::OpenShell,
-            "FACE_BASED_SURFACE_MODEL" => EntityKind::ShellBasedSurfaceModel,
-            name if UNREAD_FACES.contains(&name) => {
-                return Err(IoError::UnsupportedEntity {
-                    entity: format!("{} #{id}", diagnostic_entity_type(entity)),
-                });
-            }
-            _ => continue,
+        if let Some(kind) = kind_among(entity, &UNREAD_FACES) {
+            return Err(IoError::UnsupportedEntity {
+                entity: format!("{kind} #{id}"),
+            });
+        }
+        let Some(&(_, kind)) = READ_AS.iter().find(|(name, _)| is_any_of(entity, &[name])) else {
+            continue;
         };
         entity.kind = kind;
         entity.type_raw = Cow::Borrowed(kind.as_str());
@@ -185,37 +195,25 @@ pub(super) fn restate_kinds(entities: &mut Entities<'_>) -> Result<(), IoError> 
 /// and for what they declare looks for plain instances. A drawing that is a
 /// shape as well stays one.
 fn restate_complex(entity: &mut StepEntity<'_>) {
-    let attrs = entity.attrs_str();
-    // Keywords may be in lower case, and have the same length then.
-    let upper = attrs.to_ascii_uppercase();
-    let component = |name: &str| {
-        let group = find_exact_composite_component(&upper, name)?;
-        let start = (group.as_ptr() as usize).checked_sub(upper.as_ptr() as usize)?;
-        attrs.get(start..start.checked_add(group.len())?)
-    };
-    let (kind, name, group) = if upper.contains("SHAPE_REPRESENTATION")
-        && SHAPES.iter().any(|name| component(name).is_some())
-        && component("DRAUGHTING_MODEL").is_none()
-    {
-        // What a representation lists is an attribute of that kind. Where it
-        // is not stated there the readers say so.
-        let group = component("REPRESENTATION").unwrap_or_default();
-        (
-            EntityKind::ShapeRepresentation,
-            "SHAPE_REPRESENTATION",
-            group,
-        )
-    } else if upper.contains("GEOMETRIC_")
-        && let Some(name) = SETS.into_iter().rfind(|name| component(name).is_some())
-    {
-        let lists = |group: &&str| group.contains('#');
-        let group = SETS.iter().filter_map(|name| component(name)).find(lists);
-        (EntityKind::Unknown, name, group.unwrap_or("()"))
-    } else if let Some(group) = component("MAPPED_ITEM") {
-        (EntityKind::Unknown, "MAPPED_ITEM", group)
-    } else {
-        return;
-    };
+    let (kind, name, group) =
+        if is_any_of(entity, &SHAPES) && !is_any_of(entity, &["DRAUGHTING_MODEL"]) {
+            // What a representation lists is an attribute of that kind. Where it
+            // is not stated there the readers say so.
+            let group = stated_as(entity, "REPRESENTATION").unwrap_or_default();
+            (
+                EntityKind::ShapeRepresentation,
+                "SHAPE_REPRESENTATION",
+                group,
+            )
+        } else if let Some(name) = kind_among(entity, &SETS) {
+            let mut stated = SETS.iter().filter_map(|name| stated_as(entity, name));
+            let group = stated.find(|group| group.contains('#'));
+            (EntityKind::Unknown, name, group.unwrap_or("()"))
+        } else if let Some(group) = stated_as(entity, "MAPPED_ITEM") {
+            (EntityKind::Unknown, "MAPPED_ITEM", group)
+        } else {
+            return;
+        };
     // The name stands with `REPRESENTATION_ITEM`, unless it does not.
     let first = split_attr_slots(group).into_iter().next();
     let stated = if matches!(first, Some(AttrSlot::List(_) | AttrSlot::Ref(_))) {
@@ -249,7 +247,7 @@ fn restate_poly_loops(added: &mut Added<'_, '_>) -> Result<(), IoError> {
     let loops: BTreeSet<u64> = added
         .entities
         .iter()
-        .filter(|(_, entity)| is_instance_of_any(entity, &["POLY_LOOP"]) && !entity.is_complex())
+        .filter(|(_, entity)| !entity.is_complex() && is_any_of(entity, &["POLY_LOOP"]))
         .map(|(&id, _)| id)
         .collect();
     let mut vertices: HashMap<[u64; 3], u64> = HashMap::new();
@@ -468,7 +466,7 @@ pub(super) fn solid_shells(entities: &Entities<'_>, solid: &StepEntity<'_>) -> V
     let texts = if solid.is_complex() {
         ["MANIFOLD_SOLID_BREP", "BREP_WITH_VOIDS"]
             .iter()
-            .filter_map(|name| find_exact_composite_component(&solid.attrs, name))
+            .filter_map(|name| stated_as(solid, name))
             .collect()
     } else {
         vec![solid.attrs_str()]

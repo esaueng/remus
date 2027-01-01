@@ -29,11 +29,12 @@ use super::solid_audit::{Closure, OffFaces, fits_a_solid};
 use super::structure::{ProductGraph, UNREAD_BODY_KINDS, unread_bodies};
 use super::structure_damage::{missing_entity, places_bodies};
 use super::unread_faces::{Unread, leave_out};
+use super::wording::{Wording, kind_among};
 use super::{
     BodyRoots, ImportLimits, IoError, StepBuilder, StepEntity, StepImportDiagnostic,
-    ensure_input_size, ensure_limit, facets, is_instance_of_any, is_sheet_model, is_solid_brep,
-    legacy_cone_pcurve_header, merge_split_rim_arcs, parse_refs_outside_strings,
-    parse_step_entities, resolve_unit_scale, restate, tessellated_bodies_only,
+    ensure_input_size, ensure_limit, facets, is_sheet_model, is_solid_brep,
+    legacy_cone_pcurve_header, merge_split_rim_arcs, parse_plain_entities,
+    parse_refs_outside_strings, resolve_unit_scale, restate, tessellated_bodies_only,
 };
 
 /// Why a file has no shape to speak of.
@@ -106,6 +107,9 @@ const LOOSE_SURFACES: [&str; 3] = [
 
 /// Build every body of `input` in `topo`, which must be empty.
 ///
+/// The text is taken in one wording ([`super::wording`]), so it does not
+/// matter which of several ways the file writes something in.
+///
 /// Where the file names entities it does not state, the faces that rest on
 /// them are left out and named in [`Shape::unread`]. A file of which nothing
 /// can be read that way is damaged.
@@ -121,7 +125,7 @@ pub(in crate::step) fn read_shape(
     most_gap: f64,
 ) -> Result<Shape, ShapeRefusal> {
     ensure_input_size(input.len(), limits).map_err(whole)?;
-    let mut entities = parse_step_entities(input, limits).map_err(damaged)?;
+    let mut entities = parse_plain_entities(input, limits).map_err(damaged)?;
     facets::check_sections(input, limits, entities.len()).map_err(damaged)?;
     match build(input, &mut entities, topo, limits, most_gap) {
         Ok(shape) if shape.bodies.is_empty() => Err(ShapeRefusal::NoFaces),
@@ -130,7 +134,7 @@ pub(in crate::step) fn read_shape(
             // What is missing is told from what the file states alone, not
             // from what was added to it or rewritten since.
             drop(entities);
-            let stated = parse_step_entities(input, limits).map_err(damaged)?;
+            let stated = parse_plain_entities(input, limits).map_err(damaged)?;
             let Some(damage) = dangling_reference(&stated) else {
                 return Err(refusal);
             };
@@ -247,7 +251,8 @@ fn build(
     let mut builder =
         StepBuilder::new_with_roots(topo, entities, units, limits, BodyRoots::Everything)
             .map_err(whole)?;
-    builder.legacy_cone_pcurves = legacy_cone_pcurve_header(input, limits).map_err(whole)?;
+    builder.legacy_cone_pcurves =
+        legacy_cone_pcurve_header(input, limits, Wording::Plain).map_err(whole)?;
     builder.judges_bodies = true;
     builder.most_gap = most_gap;
     let placed = ProductGraph::read_bodies(entities, true).and_then(|graph| {
@@ -395,11 +400,11 @@ fn build_without_roots(
         .map(|surface| (surface.entity, surface.kind.to_string()));
     let unread = entities
         .iter()
-        .filter(|(_, entity)| {
-            is_instance_of_any(entity, &LOOSE_SURFACES)
-                || is_instance_of_any(entity, &UNREAD_BODY_KINDS)
+        .filter_map(|(&id, entity)| {
+            kind_among(entity, &LOOSE_SURFACES)
+                .or_else(|| kind_among(entity, &UNREAD_BODY_KINDS))
+                .map(|kind| (id, kind.to_string()))
         })
-        .map(|(&id, entity)| (id, super::diagnostic_entity_type(entity)))
         .chain(listed)
         .min();
     match unread {

@@ -11,9 +11,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::generator_record::record_geometry_links;
 use super::structure::{is_transformed, representation_items};
+use super::wording::{is_any_of, stated_as};
 use super::{
-    AttrSlot, EntityKind, StepEntity, find_exact_composite_component, is_instance_of_any,
-    is_sheet_model, is_solid_brep, parse_refs_outside_strings, split_attr_slots,
+    AttrSlot, StepEntity, is_sheet_model, is_solid_brep, parse_refs_outside_strings,
+    split_attr_slots,
 };
 
 type Entities<'a> = HashMap<u64, StepEntity<'a>>;
@@ -81,7 +82,7 @@ pub(super) fn places_bodies(entities: &Entities<'_>) -> bool {
         "ITEM_DEFINED_TRANSFORMATION",
     ];
     entities.values().any(|entity| {
-        is_named(entity, &PLACING)
+        is_any_of(entity, &PLACING)
             || is_relation(entity)
             || representation_items(entity)
                 .and_then(Result::ok)
@@ -89,7 +90,7 @@ pub(super) fn places_bodies(entities: &Entities<'_>) -> bool {
                     items.iter().any(|item| {
                         entities
                             .get(item)
-                            .is_some_and(|item| is_named(item, &["MAPPED_ITEM"]))
+                            .is_some_and(|item| is_any_of(item, &["MAPPED_ITEM"]))
                     })
                 })
     })
@@ -110,8 +111,8 @@ pub(super) fn missing_entity(entities: &Entities<'_>, places_bodies: bool) -> Op
             is_body(entity)
                 || representation_items(entity).is_some()
                 || is_relation(entity)
-                || (is_named(entity, &STRUCTURE) && !of_remus.contains(id))
-                || (places_bodies && is_named(entity, &DEFINITIONS[..3]))
+                || (is_any_of(entity, &STRUCTURE) && !of_remus.contains(id))
+                || (places_bodies && is_simple(entity, &DEFINITIONS[..3]))
         })
         .map(|(&id, _)| id)
         .collect();
@@ -124,11 +125,10 @@ pub(super) fn missing_entity(entities: &Entities<'_>, places_bodies: bool) -> Op
                 continue;
             };
             let enters = is_body(entity)
-                || is_named(entity, &PARTS)
-                || is_named(entity, &UNITS)
-                || is_instance_of_any(entity, &UNITS)
+                || is_any_of(entity, &PARTS)
+                || is_any_of(entity, &UNITS)
                 || (places_bodies
-                    && (is_named(entity, &PLACEMENTS) || is_named(entity, &DEFINITIONS)));
+                    && (is_any_of(entity, &PLACEMENTS) || is_simple(entity, &DEFINITIONS)));
             if enters && seen.insert(reference) {
                 pending.push(reference);
             }
@@ -139,21 +139,21 @@ pub(super) fn missing_entity(entities: &Entities<'_>, places_bodies: bool) -> Op
 
 /// What an entity says by other entities, of what matters here.
 fn rests_on(entity: &StepEntity<'_>, places_bodies: bool) -> Vec<u64> {
-    let only = |slot: usize| match split_attr_slots(&entity.attrs).get(slot) {
+    let attrs = stated_as(entity, "PROPERTY_DEFINITION_REPRESENTATION");
+    let attrs = attrs.unwrap_or_else(|| entity.attrs_str());
+    let only = |slot: usize| match split_attr_slots(attrs).get(slot) {
         Some(&AttrSlot::Ref(reference)) => vec![reference],
         _ => Vec::new(),
     };
-    if is_named(entity, &DEFINITIONS) {
+    if is_simple(entity, &DEFINITIONS) {
         return only(2);
     }
-    if !places_bodies && is_named(entity, &["SHAPE_DEFINITION_REPRESENTATION"]) {
+    if !places_bodies && is_any_of(entity, &["SHAPE_DEFINITION_REPRESENTATION"]) {
         return only(1);
     }
     let mut all = parse_refs_outside_strings(entity.attrs_str());
     // The exponents of a unit repeat what its kind says.
-    if entity.is_complex()
-        && let Some(exponents) = find_exact_composite_component(&entity.attrs, "NAMED_UNIT")
-    {
+    if let Some(exponents) = stated_as(entity, "NAMED_UNIT") {
         let exponents = parse_refs_outside_strings(exponents);
         all.retain(|reference| !exponents.contains(reference));
     }
@@ -168,10 +168,8 @@ fn is_relation(entity: &StepEntity<'_>) -> bool {
     entity.is_complex() && is_transformed(entity)
 }
 
-/// Whether this is a simple instance of one of `names`.
-fn is_named(entity: &StepEntity<'_>, names: &[&str]) -> bool {
-    !matches!(entity.kind, EntityKind::Complex)
-        && names
-            .iter()
-            .any(|name| entity.type_str().eq_ignore_ascii_case(name))
+/// Whether this is a simple instance of one of `names`, whose attributes are
+/// told by their places.
+fn is_simple(entity: &StepEntity<'_>, names: &[&'static str]) -> bool {
+    !entity.is_complex() && is_any_of(entity, names)
 }
