@@ -47,7 +47,7 @@ fn mix(a: Point3, b: Point3, t: f64) -> Point3 {
 // ---------------------------------------------------------------- bodies
 
 /// How a wall that is ruled between two rails is written down.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Net {
     /// One span each way.
     Plain,
@@ -55,6 +55,9 @@ enum Net {
     Spans,
     /// Uneven weights that move the parameters along the lines and nothing else.
     Rational,
+    /// The same with each weight this many times its neighbour's, along the
+    /// rails and across them.
+    Weights(f64, f64),
     /// Knots a thousand long.
     LongKnots,
     /// A larger surface, of which the wall's boundary keeps the middle.
@@ -109,9 +112,13 @@ fn ruled(bottom: &[Point3], top: &[Point3], net: Net) -> NurbsSurface {
                 clamped(1, &[0.45], 1.0),
             )
         }
-        Net::Rational => {
+        Net::Rational | Net::Weights(..) => {
             assert_eq!(n, 2);
-            let weights = vec![vec![1.0, 0.4], vec![3.0, 1.2]];
+            let weights = if let Net::Weights(along, up) = net {
+                vec![vec![1.0, up], vec![along, along * up]]
+            } else {
+                vec![vec![1.0, 0.4], vec![3.0, 1.2]]
+            };
             (plain, weights, clamped(1, &[], 1.0), clamped(1, &[], 1.0))
         }
         Net::Wide => {
@@ -672,5 +679,265 @@ fn walls_within_the_limits_keep_the_least_mesh() {
         assert!(slight.nets.iter().all(|(a, b)| twist(a, b) > 1e-3));
         let r = read(&slight.topo, slight.solid, 0.01, 0.12, false);
         assert_eq!((r.triangles, r.most), (20, 4), "{net:?}");
+    }
+}
+
+// ------------------------------------------------- folds and uneven weights
+
+/// Reads the triangles of one wall of a prism without a bulge. Both its rails
+/// are level, so the line of the wall through any point of it is the one at the
+/// point's height. A low wall turned far lies over itself: a triangle is held to
+/// the wall where its own corners are, and not to the sheet that is nearest.
+fn read_wall(body: &Prism, wall: usize, mesh: &TriangleMesh, indices: &[u32], r: &mut Reading) {
+    const PARTS: u32 = 4;
+    const LEVELS: u32 = 400;
+    let data = body
+        .topo
+        .face(solid_faces(&body.topo, body.solid).unwrap()[wall + 2]);
+    let data = data.unwrap();
+    assert!(matches!(data.surface(), FaceSurface::Nurbs(_)));
+    let (lower, upper) = &body.nets[wall];
+    let height = upper[0].z() - lower[0].z();
+    // The nearest place of the line at `v`, and how far off it is.
+    let on_line = |q: Point3, v: f64| {
+        let (from, to) = (mix(lower[0], upper[0], v), mix(lower[1], upper[1], v));
+        let along = to - from;
+        let u = ((q - from).dot(along) / along.dot(along)).clamp(0.0, 1.0);
+        (u, v, (q - mix(from, to, u)).length())
+    };
+    let level = |q: Point3| on_line(q, ((q.z() - lower[0].z()) / height).clamp(0.0, 1.0));
+    // How far the wall is: the nearest of many lines, and then between its two
+    // neighbours.
+    let nearest = |q: Point3| {
+        let off = |v: f64| on_line(q, v.clamp(0.0, 1.0)).2;
+        let step = 1.0 / f64::from(LEVELS);
+        let at = (0..=LEVELS)
+            .map(|i| f64::from(i) * step)
+            .min_by(|&a, &b| off(a).total_cmp(&off(b)))
+            .unwrap();
+        let (mut lo, mut hi) = (at - step, at + step);
+        for _ in 0..60 {
+            let (a, b) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+            if off(a) < off(b) {
+                hi = b;
+            } else {
+                lo = a;
+            }
+        }
+        off(f64::midpoint(lo, hi)).min(off(at))
+    };
+    let normal = |u: f64, v: f64| {
+        let along = mix(lower[1], upper[1], v) - mix(lower[0], upper[0], v);
+        let up = mix(upper[0], upper[1], u) - mix(lower[0], lower[1], u);
+        along.cross(up).normalize().unwrap()
+    };
+    r.most = r.most.max(indices.len() / 3);
+    for corners in indices.chunks_exact(3) {
+        let [a, b, c] = [corners[0], corners[1], corners[2]].map(|i| mesh.positions[i as usize]);
+        let area = (b - a).cross(c - a);
+        let longest = (b - a).length().max((c - a).length());
+        if area.length() < 1e-5 * longest {
+            // Beside boundary samples that uneven weights crowd together.
+            continue;
+        }
+        let facing = area.normalize().unwrap() * if data.is_reversed() { -1.0 } else { 1.0 };
+        let feet = [a, b, c].map(level);
+        for i in 0..=PARTS {
+            for j in 0..=PARTS - i {
+                let part = |k: u32| f64::from(k) / f64::from(PARTS);
+                let parts = [1.0 - part(i) - part(j), part(i), part(j)];
+                let place = a + (b - a) * part(i) + (c - a) * part(j);
+                let mut distance = level(place).2;
+                if distance > r.distance {
+                    distance = distance.min(nearest(place));
+                }
+                r.distance = r.distance.max(distance);
+                let at = |k: fn(&(f64, f64, f64)) -> f64| -> f64 {
+                    parts.iter().zip(&feet).map(|(w, foot)| w * k(foot)).sum()
+                };
+                let n = normal(at(|foot| foot.0), at(|foot| foot.1));
+                r.tilt = r.tilt.max(facing.dot(n).clamp(-1.0, 1.0).acos());
+            }
+        }
+    }
+}
+
+/// Reads the four walls of a prism, and not those of a tunnel.
+fn read_walls(body: &Prism, deflection: f64, turn: f64) -> Reading {
+    let (mesh, offsets) =
+        tessellate_solid_grouped_with_tolerance(&body.topo, body.solid, deflection, turn).unwrap();
+    let mut reading = Reading {
+        triangles: mesh.indices.len() / 3,
+        open: boundary_edge_count(&mesh),
+        crowded: non_manifold_edge_count(&mesh),
+        volume: enclosed(&mesh),
+        ..Reading::default()
+    };
+    for wall in 0..4 {
+        let range = offsets[wall + 2] as usize..offsets[wall + 3] as usize;
+        read_wall(body, wall, &mesh, &mesh.indices[range], &mut reading);
+    }
+    reading
+}
+
+/// How far a triangle may tilt: twice the turn limit, and never more than 1 rad,
+/// which also holds where there is no such limit.
+fn most_tilt(turn: f64) -> f64 {
+    if turn > 0.0 {
+        (2.0 * turn).min(1.0)
+    } else {
+        1.0
+    }
+}
+
+/// Turned by nearly half a turn, the lines of a wall all but meet halfway up it.
+/// The one there is a hundredth of the others, and was taken for the tip of a
+/// surface that ends in a point, where the normal says nothing: triangles were
+/// left 1.97 rad off.
+#[test]
+fn a_wall_turned_by_nearly_half_a_turn_follows() {
+    for turn in [3.0, 3.1, std::f64::consts::PI - 1.6e-3] {
+        let body = prism(40.0, 50.0, turn, 0.0, Net::Plain, false);
+        let r = read_walls(&body, NO_DEFLECTION, 0.12);
+        assert_sound(&r, "nearly half a turn");
+        assert!(r.tilt <= most_tilt(0.12) * 1.001, "{turn}: {r:?}");
+        assert!(r.most <= 2_000, "{turn}: {r:?}");
+    }
+}
+
+/// A wall much lower than it is wide folds over along a curve across all of its
+/// lines. A grid as fine as the fold all over took 488,388 triangles at the
+/// first of these, with one still 3.02 rad off; read for distance alone a
+/// triangle may lie on the wrong sheet and be near enough.
+#[test]
+fn a_low_wall_that_folds_over_follows_in_proportion() {
+    for (height, angle, tunnel) in [
+        // Edges on which a search for the place of a sample ended elsewhere, and
+        // which stayed one chord for it.
+        (5.0, 3.1, false),
+        (1.0, 1.1, true),
+        (1.0, 3.1, true),
+    ] {
+        let body = prism(40.0, height, angle, 0.0, Net::Plain, tunnel);
+        for (deflection, turn) in [(0.05, 0.0), (0.05, 0.35)] {
+            let r = read_walls(&body, deflection, turn);
+            let what = format!("{height} tall, {angle} rad at {deflection}, {turn}");
+            assert_sound(&r, &what);
+            assert!(r.tilt <= most_tilt(turn) * 1.001, "{what}: {r:?}");
+            assert!(r.distance <= deflection * 1.001, "{what}: {r:?}");
+            assert!(r.most <= 8_000, "{what}: {r:?}");
+        }
+    }
+    for (height, deflection, turn, most) in [
+        (0.5, 0.05, 0.0, 4_000),
+        (0.5, 0.0125, 0.0, 4_000),
+        (0.5, NO_DEFLECTION, 0.35, 8_000),
+        (0.5, NO_DEFLECTION, 0.12, 25_000),
+        (5.0, 0.05, 0.35, 4_000),
+        (0.1, 0.05, 0.0, 15_000),
+    ] {
+        let body = prism(40.0, height, 1.1, 0.0, Net::Plain, false);
+        let r = read_walls(&body, deflection, turn);
+        let what = format!("{height} tall at {deflection}, {turn}");
+        assert_sound(&r, &what);
+        assert!(r.tilt <= most_tilt(turn) * 1.001, "{what}: {r:?}");
+        assert!(r.distance <= deflection * 1.001, "{what}: {r:?}");
+        assert!(r.most <= most, "{what}: {r:?}");
+    }
+}
+
+/// Weights move the parameters along the lines of a wall and leave the wall
+/// where it is. Evenly spaced parameters then all lie in one corner of it, where
+/// it does not turn: it took four triangles at any tolerance.
+#[test]
+fn a_wall_with_uneven_weights_follows() {
+    for (along, up) in [(100.0, 100.0), (1.0, 100.0), (0.01, 100.0), (10.0, 0.1)] {
+        let body = prism(40.0, 50.0, 1.1, 0.0, Net::Weights(along, up), false);
+        for (deflection, turn) in [(0.05, 0.0), (NO_DEFLECTION, 0.12), (0.05, 0.12)] {
+            let what = format!("weights {along}, {up} at {deflection}, {turn}");
+            let r = read_walls(&body, deflection, turn);
+            assert_sound(&r, &what);
+            assert!(r.tilt <= most_tilt(turn) * 1.001, "{what}: {r:?}");
+            assert!(r.distance <= deflection * 1.001, "{what}: {r:?}");
+            assert!(r.most <= 2_000, "{what}: {r:?}");
+        }
+    }
+}
+
+/// A hole in such a wall lies in a sliver of its parameters. Three samples in line
+/// left a triangle of no height whose middle could be on either side of the
+/// hole's edge, and samples were placed on another sheet: both were refused.
+#[test]
+fn a_hole_through_walls_with_uneven_weights_stays_open() {
+    for (height, angle, along, up) in [
+        (50.0, 0.1, 1.0, 100.0),
+        (500.0, 2.0, 1.0, 100.0),
+        (1.0, 1.1, 1.0, 100.0),
+        (1.0, 1.1, 100.0, 100.0),
+    ] {
+        let body = prism(40.0, height, angle, 0.0, Net::Weights(along, up), true);
+        for (deflection, turn) in [(0.05, 0.35), (NO_DEFLECTION, 0.12)] {
+            let what = format!("{height} tall, {angle} rad, {along}, {up} at {deflection}, {turn}");
+            let r = read_walls(&body, deflection, turn);
+            assert_sound(&r, &what);
+            assert!(r.distance <= deflection * 1.001, "{what}: {r:?}");
+            if height > 1.0 {
+                assert!(r.tilt <= most_tilt(turn) * 1.001, "{what}: {r:?}");
+            }
+        }
+    }
+}
+
+/// Weights thousands of times their neighbours' leave parts of a wall without
+/// parameters to tell them by, and it may not reach the limits. It is closed all
+/// the same, faces out, is no farther off than four triangles are, and the work
+/// on it ends.
+#[test]
+fn a_wall_with_extreme_weights_stays_sound() {
+    for (along, up) in [
+        (1.0, 1e3),
+        (1.0, 1e4),
+        (1e4, 1e4),
+        (1e-4, 1e4),
+        (1e6, 1e6),
+        (1e8, 1.0),
+    ] {
+        let body = prism(40.0, 50.0, 1.1, 0.0, Net::Weights(along, up), false);
+        // Four triangles to the middle of each wall, as it was.
+        let least = body
+            .nets
+            .iter()
+            .map(|(a, b)| twist(a, b) / 4.0)
+            .fold(0.0, f64::max);
+        for (deflection, turn) in [(0.2, 0.0), (0.05, 0.12)] {
+            let what = format!("weights {along}, {up} at {deflection}, {turn}");
+            let r = read_walls(&body, deflection, turn);
+            assert_sound(&r, &what);
+            assert!(r.distance <= 2.0 * least, "{what}: {r:?}, not {least}");
+            assert!(r.most <= 20_000, "{what}: {r:?}");
+        }
+    }
+}
+
+/// The mesh of a face on its own halves its parameters to a fixed depth, which
+/// uneven weights and a fold use up.
+#[test]
+fn a_twisted_face_alone_follows_past_the_depth_of_its_tree() {
+    for (height, net, deflection, turn) in [
+        (50.0, Net::Weights(1e4, 1e4), NO_DEFLECTION, 0.12),
+        (50.0, Net::Weights(1e4, 1e4), NO_DEFLECTION, 0.05),
+        (50.0, Net::Weights(100.0, 100.0), NO_DEFLECTION, 0.05),
+        (50.0, Net::Weights(1.0, 100.0), 0.05, 0.12),
+        (0.5, Net::Plain, NO_DEFLECTION, 0.35),
+    ] {
+        let body = prism(40.0, height, 1.1, 0.0, net, false);
+        let faces = solid_faces(&body.topo, body.solid).unwrap();
+        let mesh = tessellate_with_tolerance(&body.topo, faces[2], deflection, turn).unwrap();
+        let mut r = Reading::default();
+        read_wall(&body, 0, &mesh, &mesh.indices, &mut r);
+        let what = format!("{height} tall, {net:?} at {deflection}, {turn}");
+        assert!(r.tilt <= most_tilt(turn) * 1.001, "{what}: {r:?}");
+        assert!(r.distance <= deflection * 1.001, "{what}: {r:?}");
+        assert!(r.most <= 10_000, "{what}: {r:?}");
     }
 }

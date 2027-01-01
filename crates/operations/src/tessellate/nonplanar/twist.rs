@@ -24,15 +24,29 @@
 //! turn is in the middle), so intervals are halved where the turn is, rather
 //! than counted for the worst place.
 //!
-//! What is left between that grid and sides out of step with it is closed by
-//! [`missing_points`], read off the triangulation itself.
+//! Lines run all the way across a face, and a twist need not. A low wall turned
+//! far folds over along a curve across all of its lines, and a grid as fine as
+//! the fold everywhere is out of proportion to it. An interval is halved only
+//! where a fair part of the cells along it ask for that. The rest, and what is
+//! left between the grid and sides out of step with it, is for [`refine`]: it
+//! reads the triangles themselves, for how far they stand off and for how far
+//! they tilt, and turns or splits those past a limit one by one.
+//!
+//! Where the weights of a net are far apart, most of a face lies in a sliver of
+//! its parameters. So a line is halved at the middle of its length where that is
+//! nowhere near the middle of its parameters, and a boundary sample that was
+//! charted onto another sheet is looked for from [`Seeds`] even by length.
 //!
 //! A face within both limits keeps the grid and the edges it had.
 
+use std::collections::VecDeque;
+use std::f64::consts::FRAC_PI_2;
+
 use remus_math::compact_sort::CompactSort;
-use remus_math::det_hash::DetHashSet;
+use remus_math::det_hash::{DetHashMap, DetHashSet};
 use remus_math::nurbs::surface::{DerivativeScratch, NurbsSurface};
-use remus_math::vec::{Point3, Vec3};
+use remus_math::predicates::orient2d;
+use remus_math::vec::{Point2, Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::EdgeId;
 use remus_topology::face::{FaceId, FaceSurface};
@@ -51,16 +65,52 @@ const MAX_ROUNDS: i32 = 12;
 const MIN_LENGTH: f64 = 100.0 * super::MERGE_GRID;
 /// Nor a chord this small a part of its edge. Two edges that run together into
 /// a tip would else be sampled where they no longer stand apart.
-const MIN_PART: f64 = 1.0 / 1024.0;
+const MIN_PART: f64 = 1.0 / 65536.0;
 
+/// How uneven a line is matters from this part of the surface's size on.
+const SMALL: f64 = 1.0 / 64.0;
+/// Lines of a grid nearer to each other than this part of its widest interval
+/// crowd.
+const CROWDED: f64 = 1e-3;
 /// The share of the deflection from which a cell's warp counts as [`Twist::Close`].
 const CLOSE: f64 = 0.1;
-/// A parameter line this much shorter than the cell or chord beside it, at the
-/// speed it has there, has collapsed onto a point.
-const COLLAPSED: f64 = 1e-3;
+/// An interval of the grid is halved for one in this many of its cells.
+const SHARE: usize = 8;
+/// A side of the surface this small a part of all of it has collapsed onto a
+/// point (a pole, the tip of a blend).
+const COLLAPSED: f64 = 1e-5;
+/// The most a face may turn along one chord, or tilt off one triangle, where
+/// the caller sets no limit or a wider one: past a right angle the triangle
+/// faces against the surface.
+const FACING: f64 = 1.0;
+/// Two triangles take their other diagonal where that passes the limits by no
+/// more than this part of what they do.
+const BETTER: f64 = 0.9;
+/// A triangle this narrow a part of its longest side, as the limits measure both,
+/// is flat.
+const NARROW: f64 = 0.1;
+/// A triangle leans from this tilt on, in radians.
+const LEANING: f64 = 0.2;
+/// A triangle of this height or less is flat: ten cells of the grid that merges
+/// mesh vertices.
+const FLAT: f64 = 10.0 * super::MERGE_GRID;
+/// The steps [`refine`] may take for each triangle it starts from, and the
+/// fewest triangles that counts for. The grid and the sides are as fine as the
+/// limits ask for along them, so what is missing between them is a matter of a
+/// few each (up to six on a wall 1/400 as high as it is wide), unless the
+/// parameters run so unevenly that parts get no better.
+const STEPS: usize = 16;
+const LEAST_COUNT: usize = 512;
+/// A line is halved at the middle of its parameters while neither part is this
+/// many times as long as the other, and else at the middle of its length.
+const EVEN: f64 = 4.0;
+/// [`Seeds`] has two to this power intervals each way, and from this many of them
+/// at most a place is looked for.
+const SEED_ROUNDS: usize = 5;
+const SEEDS_TRIED: usize = 8;
 /// How far off the surface a boundary sample's place may stand before it is
 /// looked for on all of the surface.
-const PLACE_TOLERANCE: f64 = 10.0 * super::MERGE_GRID;
+pub(super) const PLACE_TOLERANCE: f64 = 10.0 * super::MERGE_GRID;
 
 /// The lines of an interior grid, ends included, in increasing order.
 pub(super) struct GridLines {
@@ -68,7 +118,7 @@ pub(super) struct GridLines {
     pub(super) vs: Vec<f64>,
 }
 
-/// The two limits a cell is held to. An `angular` of zero or less is no limit.
+/// The two limits a cell is held to.
 #[derive(Clone, Copy)]
 struct Limits {
     deflection: f64,
@@ -76,11 +126,30 @@ struct Limits {
 }
 
 impl Limits {
+    /// An `angular` of zero or less asks for no more than [`FACING`].
+    fn new(deflection: f64, angular: f64) -> Self {
+        let angular = if angular > 0.0 {
+            angular.min(FACING / 2.0)
+        } else {
+            FACING / 2.0
+        };
+        Self {
+            deflection,
+            angular,
+        }
+    }
+
     /// Whether a turn about a line that itself bends by `bend` asks for more
     /// lines. One that bends half as much or more is already cut for that: what
     /// the surface turns about it there stays within twice the limit.
     fn turns(self, (turn, bend): (f64, f64)) -> bool {
-        self.angular > 0.0 && turn > self.angular * (1.0 + 1e-9) && turn > 2.0 * bend
+        turn > self.angular * (1.0 + 1e-9) && turn > 2.0 * bend
+    }
+
+    /// How far a triangle may tilt off the surface: a cell turns by one limit
+    /// about either of its sides.
+    fn tilt(self) -> f64 {
+        (2.0 * self.angular).min(FACING)
     }
 }
 
@@ -93,6 +162,16 @@ struct Place {
 }
 
 impl Place {
+    /// The directions along a line of constant `v` and across it.
+    const fn on_u(&self) -> [Vec3; 2] {
+        [self.du, self.dv]
+    }
+
+    /// The same for a line of constant `u`.
+    const fn on_v(&self) -> [Vec3; 2] {
+        [self.dv, self.du]
+    }
+
     fn normal(&self) -> Option<Vec3> {
         self.du.cross(self.dv).normalize().ok()
     }
@@ -102,14 +181,135 @@ impl Place {
 struct Reader<'a> {
     surface: &'a NurbsSurface,
     scratch: DerivativeScratch,
+    /// The `u` and the `v` at which a side of the surface, or of a piece of it
+    /// between folds, has collapsed onto a point. The normal says nothing there.
+    /// Between such ends a line may be short, and is still a line.
+    tips: (Vec<f64>, Vec<f64>),
+    /// Whether all of the surface has collapsed onto a line, as what an edge on
+    /// the axis of a revolution sweeps. It has no normal anywhere.
+    is_line: bool,
+    /// The size of the net, never zero.
+    reach: f64,
+    /// Steps over which to read how the normal turns.
+    steps: (f64, f64),
 }
 
 impl<'a> Reader<'a> {
     fn new(surface: &'a NurbsSurface) -> Self {
-        Self {
+        let mut reader = Self {
             surface,
             scratch: DerivativeScratch::new(),
+            tips: (Vec::new(), Vec::new()),
+            is_line: false,
+            reach: 1.0,
+            steps: {
+                let ((u0, u1), (v0, v1)) = (surface.domain_u(), surface.domain_v());
+                (1e-6 * (u1 - u0), 1e-6 * (v1 - v0))
+            },
+        };
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let net = surface.control_points().iter().flatten();
+        let reach = |points: &mut dyn Iterator<Item = Point3>| {
+            let mut from = None;
+            points.fold(0.0_f64, |reach, point| {
+                let from = *from.get_or_insert(point);
+                reach.max((point - from).length())
+            })
+        };
+        let least = f64::EPSILON * (surface.control_points()[0][0] - origin).length();
+        reader.reach = reach(&mut net.copied()).max(least).max(f64::MIN_POSITIVE);
+        let small = COLLAPSED * reader.reach;
+        let (domain_u, domain_v) = (surface.domain_u(), surface.domain_v());
+        let ends = |knots: &[f64], degree: usize, (lo, hi): (f64, f64)| {
+            let mut ends = creases(knots, degree, (lo, hi));
+            ends.extend([lo, hi]);
+            ends
+        };
+        // Places along a side: its knots, and the middles between them.
+        let along = |knots: &[f64], (lo, hi): (f64, f64)| {
+            let mut places: Vec<f64> = knots
+                .iter()
+                .copied()
+                .filter(|k| (lo..=hi).contains(k))
+                .collect();
+            places.dedup();
+            let middles: Vec<f64> = places
+                .windows(2)
+                .map(|k| f64::midpoint(k[0], k[1]))
+                .collect();
+            places.extend(middles);
+            places
+        };
+        let (us, vs) = (
+            along(surface.knots_u(), domain_u),
+            along(surface.knots_v(), domain_v),
+        );
+        let mut tips = (
+            ends(surface.knots_u(), surface.degree_u(), domain_u),
+            ends(surface.knots_v(), surface.degree_v(), domain_v),
+        );
+        let mut gone_u = |u: f64| reach(&mut vs.iter().map(|&v| reader.at(u, v).point)) <= small;
+        tips.0.retain(|&u| gone_u(u));
+        let line_u = us.iter().all(|&u| gone_u(u));
+        let mut gone_v = |v: f64| reach(&mut us.iter().map(|&u| reader.at(u, v).point)) <= small;
+        tips.1.retain(|&v| gone_v(v));
+        let line_v = vs.iter().all(|&v| gone_v(v));
+        reader.is_line = line_u || line_v;
+        reader.tips = tips;
+        reader
+    }
+
+    /// Whether `u`, and whether `v`, says nothing at a place: all of its line
+    /// there is one point.
+    fn lost(&self, (u, v): (f64, f64)) -> (bool, bool) {
+        (self.tips.1.contains(&v), self.tips.0.contains(&u))
+    }
+
+    fn at_tip(&self, place: (f64, f64)) -> bool {
+        let lost = self.lost(place);
+        lost.0 || lost.1
+    }
+
+    /// The part of the way from one place to another, straight in the
+    /// parameters, at which to halve it: the half, unless the points run so
+    /// unevenly (as uneven weights make them) that it is nowhere near the
+    /// middle of the two in space.
+    fn middle(&mut self, from: (f64, f64), to: (f64, f64)) -> f64 {
+        let mut point = |part: f64| {
+            let (u, v) = between(from, to, part);
+            self.at(u, v).point
+        };
+        let ends = (point(0.0), point(1.0));
+        let (mut lo, mut hi, mut part) = (0.0, 1.0, 0.5);
+        for _ in 0..48 {
+            let at = point(part);
+            let (first, second) = ((at - ends.0).length(), (ends.1 - at).length());
+            if first > EVEN * second {
+                hi = part;
+            } else if second > EVEN * first {
+                lo = part;
+            } else {
+                return part;
+            }
+            part = f64::midpoint(lo, hi);
         }
+        0.5
+    }
+
+    /// Whether the middle of the parameters will do, or the two are so near each
+    /// other that it does not matter.
+    fn is_even(&mut self, from: (f64, f64), to: (f64, f64)) -> bool {
+        let small = SMALL * self.reach;
+        let mut point = |part: f64| {
+            let (u, v) = between(from, to, part);
+            self.at(u, v).point
+        };
+        let middle = point(0.5);
+        let (a, b) = (
+            (middle - point(0.0)).length(),
+            (point(1.0) - middle).length(),
+        );
+        a + b <= small || (a <= EVEN * b && b <= EVEN * a)
     }
 
     fn at(&mut self, u: f64, v: f64) -> Place {
@@ -128,13 +328,33 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// How far the normal turns about a line from one place of it to another,
-/// beyond the turn the line's own bending gives it: the angle left between the
-/// normals once the first is carried along by the least rotation that takes
-/// the line's one direction onto the other. The whole angle between the
-/// normals where the line is straight, and none along a line of curvature. With
-/// it, how far the line itself bends.
-fn turn_about((from, along0): (&Place, Vec3), (to, along1): (&Place, Vec3)) -> (f64, f64) {
+/// The place a part of the way from one to another.
+fn between(from: (f64, f64), to: (f64, f64), part: f64) -> (f64, f64) {
+    (
+        (to.0 - from.0).mul_add(part, from.0),
+        (to.1 - from.1).mul_add(part, from.1),
+    )
+}
+
+fn angle(a: Vec3, b: Vec3) -> f64 {
+    a.cross(b).length().atan2(a.dot(b))
+}
+
+/// How far the surface turns about a line from one place of it to another,
+/// beyond the turn the line's own bending gives it, each place with the
+/// directions along the line and across it there. With it, how far the line
+/// itself bends.
+///
+/// It is the angle left between the normals once the first is carried along by
+/// the least rotation that takes the line's one direction onto the other: all of
+/// the angle between them where the line is straight, none along a line of
+/// curvature. Where the two directions across lie in one plane with the chord it
+/// is none either. A flat strip fits there, however askew to the line, as on any
+/// cylinder or cone.
+fn turn_about(
+    (from, [along0, across0]): (&Place, [Vec3; 2]),
+    (to, [along1, across1]): (&Place, [Vec3; 2]),
+) -> (f64, f64) {
     let (Some(n0), Some(n1), Ok(t0), Ok(t1)) = (
         from.normal(),
         to.normal(),
@@ -149,8 +369,9 @@ fn turn_about((from, along0): (&Place, Vec3), (to, along1): (&Place, Vec3)) -> (
         return (0.0, 0.0);
     }
     let carried = n0 - (t0 + t1) * (n0.dot(t1) / facing);
-    let angle = |a: Vec3, b: Vec3| a.cross(b).length().atan2(a.dot(b));
-    (angle(carried, n1), angle(t0, t1))
+    let chord = to.point - from.point;
+    let strip = angle(chord.cross(across0), chord.cross(across1));
+    (angle(carried, n1).min(strip), angle(t0, t1))
 }
 
 /// How far the surface over a cell with these corners stands off the flat
@@ -170,6 +391,12 @@ fn may_twist(
     (n_u, n_v): (usize, usize),
     limits: Limits,
 ) -> bool {
+    if reader.is_line {
+        return false;
+    }
+    if corners_twist(reader, bounds, limits) {
+        return true;
+    }
     let count = |knots: &[f64]| {
         let spans = knots.windows(2).filter(|k| k[1] > k[0]).count();
         spans.clamp(4, 16)
@@ -199,12 +426,12 @@ fn may_twist(
     let along_u = |j: usize| {
         places.windows(2).map(move |rows| {
             let (a, b) = (&rows[0][j], &rows[1][j]);
-            turn_about((a, a.du), (b, b.du))
+            turn_about((a, a.on_u()), (b, b.on_u()))
         })
     };
     let along_v = |row: &[Place]| -> Vec<(f64, f64)> {
         row.windows(2)
-            .map(|ends| turn_about((&ends[0], ends[0].dv), (&ends[1], ends[1].dv)))
+            .map(|ends| turn_about((&ends[0], ends[0].on_v()), (&ends[1], ends[1].on_v())))
             .collect()
     };
     (0..vs.len()).any(|j| turns(&mut along_u(j), share_u))
@@ -218,6 +445,102 @@ fn may_twist(
                 4.0 * share_u * share_v * off > limits.deflection
             })
         })
+}
+
+/// Whether a surface twists so much that its edges or its interior may ask for
+/// samples of their own, read over all of it.
+pub(super) fn may_ask(surface: &NurbsSurface, deflection: f64, angular: f64) -> bool {
+    let limits = Limits::new(deflection, angular);
+    may_twist(
+        &mut Reader::new(surface),
+        whole_domain(surface),
+        (1, 1),
+        limits,
+    )
+}
+
+fn whole_domain(surface: &NurbsSurface) -> (f64, f64, f64, f64) {
+    let ((u0, u1), (v0, v1)) = (surface.domain_u(), surface.domain_v());
+    (u0, u1, v0, v1)
+}
+
+/// The same from the corners of the box and of the spans in it. Places inside
+/// come at even steps of the parameters, and uneven weights can put all of them
+/// in one corner of the face; its corners are where they are.
+fn corners_twist(
+    reader: &mut Reader<'_>,
+    (u0, u1, v0, v1): (f64, f64, f64, f64),
+    limits: Limits,
+) -> bool {
+    let lines = |knots: &[f64], (lo, hi): (f64, f64)| {
+        let mut lines = vec![lo];
+        lines.extend(knots.iter().copied().filter(|&k| k > lo && k < hi));
+        lines.dedup();
+        let step = lines.len().div_ceil(16);
+        lines = lines.into_iter().step_by(step).collect();
+        lines.push(hi);
+        lines
+    };
+    let us = lines(reader.surface.knots_u(), (u0, u1));
+    let vs = lines(reader.surface.knots_v(), (v0, v1));
+    let mut from: Vec<Place> = vs.iter().map(|&v| reader.at(us[0], v)).collect();
+    for u in us.windows(2) {
+        let to: Vec<Place> = vs.iter().map(|&v| reader.at(u[1], v)).collect();
+        for (j, v) in vs.windows(2).enumerate() {
+            let cell = [&from[j], &to[j], &from[j + 1], &to[j + 1]];
+            let places = [(u[0], v[0]), (u[1], v[0]), (u[0], v[1]), (u[1], v[1])];
+            let long = |i: usize, k: usize| (cell[k].point - cell[i].point).length();
+            let sound = places.map(|place| !reader.at_tip(place));
+            let turns = |i: usize, k: usize, on: fn(&Place) -> [Vec3; 2]| {
+                sound[i]
+                    && sound[k]
+                    && long(i, k) > MIN_LENGTH
+                    && limits.turns(turn_about((cell[i], on(cell[i])), (cell[k], on(cell[k]))))
+            };
+            let points = cell.map(|place| place.point);
+            let off = (0..4)
+                .filter(|&i| sound[i])
+                .map(|i| warp(points, cell[i].normal()))
+                .fold(0.0, f64::max);
+            if off > limits.deflection
+                || turns(0, 1, Place::on_u)
+                || turns(2, 3, Place::on_u)
+                || turns(0, 2, Place::on_v)
+                || turns(1, 3, Place::on_v)
+            {
+                return true;
+            }
+        }
+        from = to;
+    }
+    false
+}
+
+/// Whether a face turns over between two places of a coarse lattice, about its
+/// own lines and beyond how they bend. A chart that takes all of it to have
+/// about one metric then says nothing about it.
+pub(super) fn folds(surface: &NurbsSurface, (u0, u1, v0, v1): (f64, f64, f64, f64)) -> bool {
+    const PARTS: usize = 6;
+    let limits = Limits::new(f64::INFINITY, FACING);
+    let mut reader = Reader::new(surface);
+    let vs = evenly((v0, v1), PARTS, 1.0 / 64.0);
+    let mut from: Vec<Place> = Vec::new();
+    for u in evenly((u0, u1), PARTS, 1.0 / 64.0) {
+        let row: Vec<Place> = vs.iter().map(|&v| reader.at(u, v)).collect();
+        let turned = |p: &Place, q: &Place, on: fn(&Place) -> [Vec3; 2]| {
+            limits.turns(turn_about((p, on(p)), (q, on(q))))
+        };
+        if from
+            .iter()
+            .zip(&row)
+            .any(|(p, q)| turned(p, q, Place::on_u))
+            || row.windows(2).any(|v| turned(&v[0], &v[1], Place::on_v))
+        {
+            return true;
+        }
+        from = row;
+    }
+    false
 }
 
 /// `n + 1` even places of a range, its ends drawn in by the share `inset`
@@ -270,16 +593,81 @@ fn lines((lo, hi): (f64, f64), n: usize, creases: &[f64]) -> Vec<f64> {
     lines
 }
 
-/// Halve the marked intervals.
-fn halve(lines: &mut Vec<f64>, marked: &[bool]) {
+/// The `lines` of a grid without those that crowd: uneven weights lay many
+/// within a small part of the surface, and say nothing about the rest. One stays
+/// where it is on a crease, or where the interval up to it is somewhere more than
+/// a small part ([`CROWDED`]) as wide as the widest.
+fn apart(
+    lines: &[f64],
+    creases: &[f64],
+    mut at: impl FnMut(f64, f64) -> Point3,
+    across: &[f64],
+) -> Vec<f64> {
+    let places: Vec<Vec<Point3>> = lines
+        .iter()
+        .map(|&line| across.iter().map(|&k| at(line, k)).collect())
+        .collect();
+    let width = |i: usize, j: usize| {
+        let pairs = places[i].iter().zip(&places[j]);
+        pairs.fold(0.0_f64, |width, (&p, &q)| width.max((q - p).length()))
+    };
+    let last = lines.len() - 1;
+    let least = CROWDED * (1..=last).fold(0.0_f64, |most, i| most.max(width(i - 1, i)));
+    let mut kept = vec![0];
+    for i in 1..last {
+        let from = kept[kept.len() - 1];
+        if creases.contains(&lines[i]) || (width(from, i) >= least && width(i, last) >= least) {
+            kept.push(i);
+        }
+    }
+    kept.push(last);
+    kept.into_iter().map(|i| lines[i]).collect()
+}
+
+/// What the cells between two lines of a grid ask of the interval: how many
+/// want it halved, and the longest of their sides across it, with the place of
+/// that along the lines.
+#[derive(Clone, Copy, Default)]
+struct Asked {
+    cells: usize,
+    longest: (f64, f64),
+}
+
+impl Asked {
+    fn read(&mut self, length: f64, at: f64) {
+        if length > self.longest.0 {
+            self.longest = (length, at);
+        }
+    }
+}
+
+/// Halve the intervals that enough of the `cells` along them ask for. `middle`
+/// finds that of an interval, on the line where it is longest. Returns whether
+/// there were any.
+fn halve(
+    lines: &mut Vec<f64>,
+    asked: &[Asked],
+    cells: usize,
+    mut middle: impl FnMut(f64, (f64, f64)) -> f64,
+) -> bool {
     let mut halved = Vec::with_capacity(lines.len() * 2);
     for (i, &line) in lines.iter().enumerate() {
         halved.push(line);
-        if marked.get(i).copied().unwrap_or(false) {
-            halved.push(f64::midpoint(line, lines[i + 1]));
+        if let Some(asked) = asked.get(i)
+            && asked.cells * SHARE >= cells
+            && asked.cells > 0
+        {
+            let to = lines[i + 1];
+            let part = middle(asked.longest.1, (line, to));
+            let place = (to - line).mul_add(part, line);
+            if place > line && place < to {
+                halved.push(place);
+            }
         }
     }
+    let more = halved.len() > lines.len();
     *lines = halved;
+    more
 }
 
 /// What the twist of a face asks of its grid.
@@ -287,15 +675,14 @@ pub(super) enum Twist {
     /// Nothing.
     Slight,
     /// The grid as it is, but its cells stand off by a tenth of the deflection
-    /// or more, on top of what they do for their bending: see
-    /// [`missing_points`].
+    /// or more, on top of what they do for their bending: see [`refine`].
     Close,
-    /// More lines, and [`missing_points`] between them and the boundary.
+    /// More lines, and [`refine`] for what they leave.
     Lines(GridLines),
 }
 
 /// Reads the grid of `n_u` by `n_v` even intervals over the parameter box
-/// `(u0, u1, v0, v1)`, and halves its intervals until no cell passes a limit.
+/// `(u0, u1, v0, v1)`, and halves its intervals until few cells pass a limit.
 ///
 /// Halving stops past [`MAX_INTERIOR_GRID_POINTS`], which the caller refuses as it refuses any
 /// other grid of that size.
@@ -306,15 +693,9 @@ pub(super) fn grid_lines(
     deflection: f64,
     angular: f64,
 ) -> Twist {
-    let limits = Limits {
-        deflection,
-        angular,
-    };
+    let limits = Limits::new(deflection, angular);
     let (mut reader, mut tips) = (Reader::new(surface), Reader::new(surface));
-    let close_to = Limits {
-        deflection: CLOSE * deflection,
-        angular,
-    };
+    let close_to = Limits::new(CLOSE * deflection, angular);
     if !may_twist(&mut reader, (u0, u1, v0, v1), (n_u, n_v), close_to) {
         return Twist::Slight;
     }
@@ -322,13 +703,20 @@ pub(super) fn grid_lines(
     let folds_v = creases(surface.knots_v(), surface.degree_v(), (v0, v1));
     let mut us = lines((u0, u1), n_u, &folds_u);
     let mut vs = lines((v0, v1), n_v, &folds_v);
+    (us, vs) = (
+        apart(&us, &folds_u, |u, v| reader.at(u, v).point, &vs),
+        apart(&vs, &folds_v, |v, u| reader.at(u, v).point, &us),
+    );
     let (mut changed, mut close) = (false, false);
     let least = 0.5_f64.powi(MAX_ROUNDS);
     for _ in 0..MAX_ROUNDS {
         if us.len().saturating_mul(vs.len()) > MAX_INTERIOR_GRID_POINTS {
             break;
         }
-        let mut split = (vec![false; us.len() - 1], vec![false; vs.len() - 1]);
+        let mut split = (
+            vec![Asked::default(); us.len() - 1],
+            vec![Asked::default(); vs.len() - 1],
+        );
         let mut row = |u: f64| -> Vec<(Place, Place)> {
             let mut from = reader.at(u, vs[0]);
             vs.windows(2)
@@ -355,57 +743,76 @@ pub(super) fn grid_lines(
                 let len_u = long(p00, p10).max(long(p01, p11));
                 let len_v = long(p00, p01).max(long(p10, p11));
                 let (may_u, may_v) = (wide && len_u > MIN_LENGTH, high && len_v > MIN_LENGTH);
-                // Where a side of the box collapses onto a point the normal says
-                // nothing: it is read a little before that end.
-                let (step_u, step_v) = (u[1] - u[0], vs[j + 1] - vs[j]);
-                let lost = |p: &Place| {
-                    (p.du * step_u).length() < COLLAPSED * len_u
-                        || (p.dv * step_v).length() < COLLAPSED * len_v
-                };
-                let mut turns = |(p, at): (&Place, (f64, f64)), (q, to): (&Place, (f64, f64))| {
+                split.0[i].read(long(p00, p10), vs[j]);
+                split.0[i].read(long(p01, p11), vs[j + 1]);
+                split.1[j].read(long(p00, p01), u[0]);
+                split.1[j].read(long(p10, p11), u[1]);
+                // Where a side of the surface collapses onto a point the normal
+                // says nothing: it is read a little before that end.
+                let (a, b) = ((p00, (u[0], vs[j])), (p10, (u[1], vs[j])));
+                let (c, d) = ((p01, (u[0], vs[j + 1])), (p11, (u[1], vs[j + 1])));
+                let gone = [a, b, c, d].map(|(_, place)| tips.at_tip(place));
+                let mut turns = |i: usize, k: usize, on: fn(&Place) -> [Vec3; 2]| {
+                    let ((p, at), (q, to)) = ([a, b, c, d][i], [a, b, c, d][k]);
                     if long(p, q) <= MIN_LENGTH {
                         return false;
                     }
-                    let (du, dv) = (to.0 - at.0, to.1 - at.1);
-                    let mut read = |place: &Place, part: f64| {
-                        if lost(place) {
-                            tips.at(du.mul_add(part, at.0), dv.mul_add(part, at.1))
+                    let mut read = |i: usize, place: &Place, part: f64| {
+                        if gone[i] {
+                            let (u, v) = between(at, to, part);
+                            tips.at(u, v)
                         } else {
                             *place
                         }
                     };
-                    let (p, q) = (read(p, 1.0 / 64.0), read(q, 63.0 / 64.0));
-                    let along = |p: &Place| p.du * du + p.dv * dv;
-                    limits.turns(turn_about((&p, along(&p)), (&q, along(&q))))
+                    let (p, q) = (read(i, p, 1.0 / 64.0), read(k, q, 63.0 / 64.0));
+                    limits.turns(turn_about((&p, on(&p)), (&q, on(&q))))
                 };
-                let (a, b) = ((p00, (u[0], vs[j])), (p10, (u[1], vs[j])));
-                let (c, d) = ((p01, (u[0], vs[j + 1])), (p11, (u[1], vs[j + 1])));
-                if may_u && !split.0[i] && (turns(a, b) || turns(c, d)) {
-                    split.0[i] = true;
-                }
-                if may_v && !split.1[j] && (turns(a, c) || turns(b, d)) {
-                    split.1[j] = true;
-                }
-                let sound = [p00, p10, p01, p11].into_iter().find(|p| !lost(p));
-                let normal = sound.and_then(Place::normal);
+                let turned = (
+                    may_u && (turns(0, 1, Place::on_u) || turns(2, 3, Place::on_u)),
+                    may_v && (turns(0, 2, Place::on_v) || turns(1, 3, Place::on_v)),
+                );
+                let sound = [p00, p10, p01, p11].into_iter().zip(gone);
+                let normal = sound
+                    .filter(|&(_, gone)| !gone)
+                    .find_map(|(p, _)| p.normal());
                 let off = warp([p00.point, p10.point, p01.point, p11.point], normal);
                 close |= off > close_to.deflection;
-                if off > limits.deflection {
-                    if len_u >= len_v && may_u {
-                        split.0[i] = true;
-                    } else if may_v {
-                        split.1[j] = true;
-                    }
-                }
+                let warped = off > limits.deflection;
+                let wider = len_u >= len_v && may_u;
+                split.0[i].cells += usize::from(turned.0 || (warped && wider));
+                split.1[j].cells += usize::from(turned.1 || (warped && !wider && may_v));
             }
             from = next;
         }
-        if !split.0.iter().chain(&split.1).any(|&marked| marked) {
+        // Cells along which the points run unevenly, as uneven weights make them,
+        // are halved for that alone: what is straight across one in the
+        // parameters is not in space.
+        for (asked, u) in split.0.iter_mut().zip(us.windows(2)) {
+            let (length, v) = asked.longest;
+            if length > 0.0 && !reader.is_even((u[0], v), (u[1], v)) {
+                asked.cells = vs.len();
+            }
+        }
+        for (asked, v) in split.1.iter_mut().zip(vs.windows(2)) {
+            let (length, u) = asked.longest;
+            if length > 0.0 && !reader.is_even((u, v[0]), (u, v[1])) {
+                asked.cells = us.len();
+            }
+        }
+        // Cells the lines are not halved for are left to the triangles.
+        close |= split.0.iter().chain(&split.1).any(|asked| asked.cells > 0);
+        let (columns, rows) = (us.len() - 1, vs.len() - 1);
+        let more_u = halve(&mut us, &split.0, rows, |v, (from, to)| {
+            reader.middle((from, v), (to, v))
+        });
+        let more_v = halve(&mut vs, &split.1, columns, |u, (from, to)| {
+            reader.middle((u, from), (u, to))
+        });
+        if !more_u && !more_v {
             break;
         }
         changed = true;
-        halve(&mut us, &split.0);
-        halve(&mut vs, &split.1);
     }
     if changed {
         Twist::Lines(GridLines { us, vs })
@@ -414,6 +821,25 @@ pub(super) fn grid_lines(
     } else {
         Twist::Slight
     }
+}
+
+/// Whether a sheared chart's grid, whose cells have these `sides`, leaves some
+/// twist to [`refine`]. Its lines are counted for how they bend alone.
+pub(super) fn twists_on_chart(
+    surface: &NurbsSurface,
+    bounds: (f64, f64, f64, f64),
+    &[(du, _), (_, dv)]: &[(f64, f64); 2],
+    (deflection, angular): (f64, f64),
+) -> bool {
+    let (u0, u1, v0, v1) = bounds;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let count = |span: f64, step: f64| ((span / step).round() as usize).max(1);
+    may_twist(
+        &mut Reader::new(surface),
+        bounds,
+        (count(u1 - u0, du), count(v1 - v0, dv)),
+        Limits::new(CLOSE * deflection, angular),
+    )
 }
 
 /// Halve the chords of the shared edges of twisted NURBS faces until none
@@ -437,21 +863,14 @@ pub(in crate::tessellate) fn refine_twisted_edges(
     deflection: f64,
     angular: f64,
 ) -> Result<usize, crate::OperationsError> {
-    let limits = Limits {
-        deflection,
-        angular,
-    };
+    let limits = Limits::new(deflection, angular);
     let mut inserted = 0;
     for &face_id in faces {
         let face = topo.face(face_id)?;
         let FaceSurface::Nurbs(surface) = face.surface() else {
             continue;
         };
-        let domain = |s: &NurbsSurface| {
-            let ((u0, u1), (v0, v1)) = (s.domain_u(), s.domain_v());
-            (u0, u1, v0, v1)
-        };
-        if !may_twist(&mut Reader::new(surface), domain(surface), (1, 1), limits) {
+        if !may_ask(surface, deflection, angular) {
             continue;
         }
         let Some(frame) = NurbsFrame::new(surface) else {
@@ -460,6 +879,7 @@ pub(in crate::tessellate) fn refine_twisted_edges(
         let FaceSurface::Nurbs(relative) = frame.surface() else {
             continue;
         };
+        let corner = (relative.domain_u().0, relative.domain_v().0);
         // Every edge once, with the chart place of each of its samples.
         let mut seen: DetHashSet<usize> = DetHashSet::default();
         let mut sides: Vec<(EdgeId, Vec<(f64, f64)>)> = Vec::new();
@@ -473,7 +893,7 @@ pub(in crate::tessellate) fn refine_twisted_edges(
                     continue;
                 };
                 let pcurve = topo.pcurve_oriented(edge, face_id, oriented.is_forward());
-                let places: Option<Vec<(f64, f64)>> = points
+                let mut places: Vec<Option<(f64, f64)>> = points
                     .iter()
                     .map(|&point| {
                         let near =
@@ -481,13 +901,39 @@ pub(in crate::tessellate) fn refine_twisted_edges(
                         place_on(&frame, relative, point, near)
                     })
                     .collect();
-                if let Some(places) = places {
+                // Where the surface folds a search from afar may end nowhere, or
+                // at another sheet: one from the sample beside it does not.
+                let off = |at: usize, place: Option<(f64, f64)>| {
+                    place.map_or(f64::INFINITY, |place| frame.residual(points[at], place))
+                };
+                let count = places.len();
+                for (at, beside) in (1..count)
+                    .map(|at| (at, at - 1))
+                    .chain((1..count).rev().map(|at| (at - 1, at)))
+                {
+                    if off(at, places[at]) > PLACE_TOLERANCE {
+                        let other = places[beside]
+                            .and_then(|near| place_on(&frame, relative, points[at], Some(near)));
+                        if off(at, other) < off(at, places[at]) {
+                            places[at] = other;
+                        }
+                    }
+                }
+                // A place at a corner stands for one that was not found yet.
+                let mut places: Vec<(f64, f64)> = places
+                    .into_iter()
+                    .map(|place| place.unwrap_or(corner))
+                    .collect();
+                rechart(&frame, points, &mut places, PLACE_TOLERANCE);
+                if (points.iter().zip(&places))
+                    .all(|(&point, &place)| frame.residual(point, place) <= deflection)
+                {
                     sides.push((edge, places));
                 }
             }
         }
         let closed = (relative.is_periodic_u(), relative.is_periodic_v());
-        let mut bounds = domain(relative);
+        let mut bounds = whole_domain(relative);
         let trimmed = sides.iter().flat_map(|(_, places)| places).fold(
             (
                 f64::INFINITY,
@@ -506,7 +952,7 @@ pub(in crate::tessellate) fn refine_twisted_edges(
         if !(bounds.1 > bounds.0 && bounds.3 > bounds.2) {
             continue;
         }
-        let cells = Cells::of(frame.surface(), relative, bounds, limits);
+        let cells = Cells::of(frame.surface(), relative, bounds, (deflection, angular));
         let mut reader = Reader::new(relative);
         for (edge, mut places) in sides {
             let whole: f64 = edge_points.get(&edge.index()).map_or(0.0, |points| {
@@ -531,6 +977,7 @@ pub(in crate::tessellate) fn refine_twisted_edges(
                                 bounds,
                                 limits,
                             )
+                            && has_room(&mut reader, (ends[0], ends[1]), bounds)
                     })
                     .map(|(at, _)| at)
                     .collect();
@@ -543,7 +990,7 @@ pub(in crate::tessellate) fn refine_twisted_edges(
                 let Some(points) = edge_points.get(&edge.index()) else {
                     break;
                 };
-                let Some(next) = places_after(&frame, &old, &places, points) else {
+                let Some(next) = places_after(&frame, relative, &old, &places, points) else {
                     break;
                 };
                 places = next;
@@ -588,9 +1035,100 @@ fn place_on(
     ))
 }
 
-/// The chart places of a chain once some of its chords are halved.
+/// Places all over a surface, even by length. Uneven weights crowd most of a
+/// surface into a sliver of its parameters, where seeds even in those have none
+/// and a projection ends on another sheet.
+pub(super) struct Seeds {
+    /// In rows of equal length, each the places along one line.
+    rows: Vec<Vec<((f64, f64), Point3)>>,
+}
+
+impl Seeds {
+    pub(super) fn of(surface: &NurbsSurface) -> Self {
+        let mut reader = Reader::new(surface);
+        let (u0, u1, v0, v1) = whole_domain(surface);
+        let (mut us, mut vs) = (vec![u0, u1], vec![v0, v1]);
+        let between = [(u0, u1), (v0, v1)].map(|(lo, hi)| f64::midpoint(lo, hi));
+        for _ in 0..SEED_ROUNDS {
+            us = halved(&us, |a, b| reader.middle((a, between[1]), (b, between[1])));
+            vs = halved(&vs, |a, b| reader.middle((between[0], a), (between[0], b)));
+        }
+        let rows = us.iter().map(|&u| {
+            vs.iter()
+                .map(|&v| ((u, v), surface.evaluate(u, v)))
+                .collect()
+        });
+        Self {
+            rows: rows.collect(),
+        }
+    }
+
+    /// The place of a boundary sample, from the seeds that are nearer to it than
+    /// those around them, and how far off the surface it stands.
+    fn place(&self, frame: &NurbsFrame, point: Point3) -> Option<((f64, f64), f64)> {
+        let at = self_relative(point, frame.anchor);
+        let far = |i: usize, j: usize| (self.rows[i][j].1 - at).length();
+        let mut nearest = Vec::new();
+        for i in 0..self.rows.len() {
+            for j in 0..self.rows[i].len() {
+                let own = far(i, j);
+                let around = (i.saturating_sub(1)..(i + 2).min(self.rows.len())).all(|k| {
+                    (j.saturating_sub(1)..(j + 2).min(self.rows[k].len())).all(|l| own <= far(k, l))
+                });
+                if around {
+                    nearest.push((own, self.rows[i][j].0));
+                }
+            }
+        }
+        nearest.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
+        nearest
+            .into_iter()
+            .take(SEEDS_TRIED)
+            .filter_map(|(_, seed)| frame.project_seeded(point, seed))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+    }
+}
+
+/// Lines with one more in each interval between them, at a part of the way.
+fn halved(lines: &[f64], mut middle: impl FnMut(f64, f64) -> f64) -> Vec<f64> {
+    let mut next = vec![lines[0]];
+    for ends in lines.windows(2) {
+        let part = middle(ends[0], ends[1]);
+        next.extend([(ends[1] - ends[0]).mul_add(part, ends[0]), ends[1]]);
+    }
+    next
+}
+
+/// Looks for the places of boundary samples again that stand more than `limit`
+/// off the surface at those they have.
+pub(super) fn rechart(
+    frame: &NurbsFrame,
+    points: &[Point3],
+    places: &mut [(f64, f64)],
+    limit: f64,
+) {
+    let FaceSurface::Nurbs(surface) = frame.surface() else {
+        return;
+    };
+    let mut seeds = None;
+    for (&point, place) in points.iter().zip(places) {
+        let off = frame.residual(point, *place);
+        if off > limit
+            && let Some((found, less)) = seeds
+                .get_or_insert_with(|| Seeds::of(surface))
+                .place(frame, point)
+            && less < off
+        {
+            *place = found;
+        }
+    }
+}
+
+/// The chart places of a chain once some of its chords are halved, those between
+/// looked for from the middle of their chord.
 fn places_after(
     frame: &NurbsFrame,
+    surface: &NurbsSurface,
     old: &[Point3],
     places: &[(f64, f64)],
     points: &[Point3],
@@ -605,12 +1143,7 @@ fn places_after(
         }
         let (a, b) = (places.get(kept.checked_sub(1)?)?, places.get(kept)?);
         let middle = (f64::midpoint(a.0, b.0), f64::midpoint(a.1, b.1));
-        next.push(
-            frame
-                .project_seeded(point, middle)
-                .map(|(place, _)| place)
-                .or_else(|| frame.project(point).ok())?,
-        );
+        next.push(place_on(frame, surface, point, Some(middle))?);
     }
     Some(next)
 }
@@ -618,9 +1151,8 @@ fn places_after(
 /// The size of a grid's cell at any place of its box.
 enum Cells {
     Even(f64, f64),
-    /// Of a sheared chart: the width, the height, and how far a step up by that
-    /// height leads along `u`.
-    Sheared(f64, f64, f64),
+    /// Of a sheared chart, as steps in the parameters.
+    Sheared([(f64, f64); 2]),
     Lines(GridLines),
 }
 
@@ -631,21 +1163,13 @@ impl Cells {
         surface: &FaceSurface,
         nurbs: &NurbsSurface,
         bounds: (f64, f64, f64, f64),
-        limits: Limits,
+        (deflection, angular): (f64, f64),
     ) -> Self {
         let (u0, u1, v0, v1) = bounds;
-        let (deflection, angular) = (limits.deflection, limits.angular);
         if let Some(chart) = ShearedChart::detect(nurbs, bounds) {
             let corners = [(u0, v0), (u1, v0), (u0, v1), (u1, v1)];
             let grid = chart.grid(nurbs, &corners, bounds, deflection, angular);
-            let column = grid.s_span / grid.n_s as f64;
-            let row = (v1 - v0) / grid.n_v as f64;
-            let origin = chart.u_at(0.0, 0.0);
-            return Self::Sheared(
-                chart.u_at(column, 0.0) - origin,
-                row,
-                chart.u_at(0.0, row) - origin,
-            );
+            return Self::Sheared(chart.cell(&grid));
         }
         let (n_u, n_v) = interior_grid_resolution(surface, u1 - u0, v1 - v0, deflection, angular);
         match grid_lines(nurbs, bounds, (n_u, n_v), deflection, angular) {
@@ -665,10 +1189,25 @@ impl Cells {
         };
         match self {
             Self::Even(du, dv) => [(*du, 0.0), (0.0, *dv)],
-            Self::Sheared(du, dv, lean) => [(*du, 0.0), (*lean, *dv)],
+            Self::Sheared(sides) => *sides,
             Self::Lines(grid) => [(width(&grid.us, u), 0.0), (0.0, width(&grid.vs, v))],
         }
     }
+}
+
+/// Whether a sample halfway along a boundary chord is clear of both its ends in
+/// the parameters. Very uneven weights crowd nearly all of an edge into a sliver
+/// of them, where the chart does not tell samples apart.
+fn has_room(
+    reader: &mut Reader<'_>,
+    (from, to): ((f64, f64), (f64, f64)),
+    (u0, u1, v0, v1): (f64, f64, f64, f64),
+) -> bool {
+    let part = reader.middle(from, to);
+    let step = ((to.0 - from.0) / (u1 - u0))
+        .abs()
+        .max(((to.1 - from.1) / (v1 - v0)).abs());
+    step * part.min(1.0 - part) > 0.5 * MIN_PART
 }
 
 /// Whether the face passes a limit on the boundary chord between two places,
@@ -682,17 +1221,15 @@ fn chord_twists(
 ) -> bool {
     // Where a parameter line has collapsed onto the chord's end (a pole, the tip
     // of a blend), its parameter there says nothing: the other end's is taken.
-    let still = |side: Vec3, step: f64| (side * step).length() < COLLAPSED * length;
-    let (start, end) = (reader.at(from.0, from.1), reader.at(to.0, to.1));
-    let (du, dv) = (to.0 - from.0, to.1 - from.1);
+    let (gone_from, gone_to) = (reader.lost(from), reader.lost(to));
     let (from, to) = (
         (
-            if still(start.du, du) { to.0 } else { from.0 },
-            if still(start.dv, dv) { to.1 } else { from.1 },
+            if gone_from.0 { to.0 } else { from.0 },
+            if gone_from.1 { to.1 } else { from.1 },
         ),
         (
-            if still(end.du, du) { from.0 } else { to.0 },
-            if still(end.dv, dv) { from.1 } else { to.1 },
+            if gone_to.0 { from.0 } else { to.0 },
+            if gone_to.1 { from.1 } else { to.1 },
         ),
     );
     let (du, dv) = (to.0 - from.0, to.1 - from.1);
@@ -710,14 +1247,7 @@ fn chord_twists(
         return false;
     }
     let along = |place: &Place| place.du * du + place.dv * dv;
-    // Read a little inside the chord: the normal is lost on a collapsed end.
-    let mut inside = |part: f64| reader.at(du.mul_add(part, from.0), dv.mul_add(part, from.1));
-    let (first, last) = (inside(1.0 / 64.0), inside(63.0 / 64.0));
-    let (turn, bend) = turn_about((&first, along(&first)), (&last, along(&last)));
-    if limits.turns((turn * 64.0 / 62.0, bend)) {
-        return true;
-    }
-    let middle = (f64::midpoint(from.0, to.0), f64::midpoint(from.1, to.1));
+    let middle = between(from, to, 0.5);
     let under = reader.at(middle.0, middle.1);
     // The cell on the chord, as deep as the grid's: along whichever of its sides
     // leads more squarely away from it, as far as the box goes the longer way.
@@ -732,6 +1262,37 @@ fn chord_twists(
     } else {
         high
     };
+    // Read a little before a collapsed end: the normal is lost on it.
+    let mut inside = |gone: (bool, bool), place: Place, part: f64| {
+        if gone.0 || gone.1 {
+            let (u, v) = between(from, to, part);
+            reader.at(u, v)
+        } else {
+            place
+        }
+    };
+    let (first, last) = (
+        inside(gone_from, a, 1.0 / 64.0),
+        inside(gone_to, b, 63.0 / 64.0),
+    );
+    let on = |place: &Place| [along(place), place.du * side.0 + place.dv * side.1];
+    // The surface may turn over and back between the two ends.
+    let between = [0.25, 0.5, 0.75].map(|part| {
+        let (u, v) = between(from, to, part);
+        reader.at(u, v)
+    });
+    let places: Vec<&Place> = between.iter().chain([&last]).collect();
+    if places
+        .iter()
+        .any(|place| limits.turns(turn_about((&first, on(&first)), (place, on(place)))))
+    {
+        return true;
+    }
+    // A chord along which the points run unevenly is no place to put a triangle
+    // straight in the parameters.
+    if !reader.is_even(from, to) {
+        return true;
+    }
     let room = |sign: f64| {
         let part = |step: f64, at: f64, (lo, hi): (f64, f64)| {
             if step > 0.0 {
@@ -757,102 +1318,699 @@ fn chord_twists(
     warp([a.point, b.point, c.point, d.point], under.normal()) > limits.deflection
 }
 
-/// Most rounds of [`missing_points`] a face takes.
-pub(super) const MAX_FILLS: usize = 8;
+/// A triangulation of a face over its parameters.
+pub(in crate::tessellate) struct Facets {
+    /// The parameters of each vertex, and its point in the frame of the surface:
+    /// on the boundary that of the shared sample.
+    pub(in crate::tessellate) uvs: Vec<(f64, f64)>,
+    pub(super) points: Vec<Point3>,
+    /// The triangles, counter-clockwise in the parameters.
+    pub(in crate::tessellate) triangles: Vec<[usize; 3]>,
+    /// Whether the outline may be split too: nothing else has its vertices.
+    pub(super) alone: bool,
+}
 
-/// A corner of a chart triangle: its id, its place, and its own point where
-/// that is a sample of the boundary.
-pub(super) type Corner = (usize, (f64, f64), Option<Point3>);
+/// What the surface does along one side of a triangle.
+#[derive(Clone, Copy)]
+struct Side {
+    length: f64,
+    /// Its length as the limits count it: how many times over the surface turns
+    /// along it, and strays from it, by what they allow.
+    span: f64,
+    /// What the limits count a step for about its middle: see
+    /// [`Refined::strays`].
+    strays: [f64; 3],
+}
 
-/// A side of a chart triangle: its two ids, the lower first, and its middle.
-type Side = ((usize, usize), (f64, f64));
+/// How a triangle stands to the surface.
+struct Read {
+    /// The most of what it stands off and of what it tilts, in parts of the
+    /// limits: past one it passes them.
+    past: f64,
+    /// How far it tilts, zero where it is too flat to have a direction.
+    tilt: f64,
+    /// How wide it is across its longest side.
+    height: f64,
+}
 
-/// Where a triangulation of a twisted face still stands off the surface by
-/// more than `deflection`: places for more points.
+/// Splits triangles until none passes a limit: none stands farther off the
+/// surface than the deflection, and none tilts farther off it than twice the
+/// angular limit, or than [`FACING`] where that is less.
 ///
-/// The grid holds its own cells to the limit. Triangles between it and a side
-/// sampled out of step with it (a hole, a trim, a side the neighbour asked
-/// more of) span parts of several, and where a face bends as well both errors
-/// add up. Each triangle is read at the quarters of its sides and inside; a
-/// side of two triangles is asked its middle, and else the worst place inside.
-pub(super) fn missing_points(
-    frame: &NurbsFrame,
-    triangles: impl Iterator<Item = [Corner; 3]>,
-    deflection: f64,
-) -> Vec<(f64, f64)> {
-    let FaceSurface::Nurbs(surface) = frame.surface() else {
-        return Vec::new();
+/// A side is measured by its [`Side::span`], and a triangle past a limit is
+/// split across its longest one, once that is the longest of the triangle beyond
+/// it too: until then the one beyond is split first. So parts keep their shape,
+/// as the limits measure it. Across a fold triangles get narrow, and along it
+/// they stay long. A triangle that is flat in that measure has no use for a new
+/// vertex on its long side, and the two on that side take their other diagonal.
+///
+/// Either way the parameters stay covered once, and the outline is left as it
+/// is.
+///
+/// `admit` is asked for each new vertex, and may refuse a place that another
+/// vertex has. No more than `room` are added, in no more than [`STEPS`] for each
+/// triangle there was; past that the triangles stay as they are then. Where one
+/// of them faces against the surface and none did so far before, the triangles
+/// stay as they were at first. Returns how far the worst one tilts.
+pub(super) fn refine(
+    surface: &NurbsSurface,
+    facets: &mut Facets,
+    (deflection, angular): (f64, f64),
+    room: usize,
+    mut admit: impl FnMut((f64, f64)) -> bool,
+) -> f64 {
+    let limits = Limits::new(deflection, angular);
+    let mut mesh = Refined {
+        reader: Reader::new(surface),
+        limits,
+        normals: Vec::new(),
+        spans: DetHashMap::default(),
+        sides: Sides::of(&facets.triangles),
+        outline: DetHashSet::default(),
+        given_up: DetHashMap::default(),
+        facets,
     };
-    let origin = Point3::new(0.0, 0.0, 0.0);
-    let mut reader = Reader::new(surface);
-    let mut sides: Vec<Side> = Vec::new();
-    let mut inside = Vec::new();
-    for corners in triangles {
-        let points = corners.map(|(_, (u, v), sample)| {
-            sample.map_or_else(
-                || surface.evaluate(u, v),
-                |point| self_relative(point, frame.anchor),
-            )
-        });
-        // The worst of some places of the triangle, where it is past the limit.
-        let mut worst = |places: &[[f64; 3]]| {
-            let mut found = (deflection, None);
-            for parts in places {
-                let mut uv = (0.0, 0.0);
-                let mut flat = Vec3::new(0.0, 0.0, 0.0);
-                for ((&part, (_, place, _)), point) in parts.iter().zip(corners).zip(points) {
-                    uv = (part.mul_add(place.0, uv.0), part.mul_add(place.1, uv.1));
-                    flat += (point - origin) * part;
-                }
-                let place = reader.at(uv.0, uv.1);
-                let off = place
-                    .normal()
-                    .map_or(0.0, |n| ((place.point - origin) - flat).dot(n).abs());
-                if off > found.0 {
-                    found = (off, Some(uv));
+    if !mesh.facets.alone {
+        for (&(a, b), on) in &mesh.sides.0 {
+            if on[1].is_none() {
+                mesh.outline.extend([a, b]);
+            }
+        }
+    }
+    let start = mesh.facets.triangles.clone();
+    let (known, tilt) = (mesh.facets.uvs.len(), mesh.most_tilted());
+    let most = known.saturating_add(room);
+    let mut steps = STEPS * start.len().max(LEAST_COUNT);
+    let mut waiting: VecDeque<usize> = (0..start.len()).collect();
+    let mut is_waiting = vec![true; start.len()];
+    while let Some(t) = waiting.pop_front() {
+        is_waiting[t] = false;
+        if steps == 0 || mesh.facets.uvs.len() >= most {
+            break;
+        }
+        steps -= 1;
+        if mesh.read(mesh.facets.triangles[t]).past <= 1.0 {
+            continue;
+        }
+        let old = is_waiting.len();
+        let Some(pair) = mesh.improve(t, &mut admit) else {
+            continue;
+        };
+        is_waiting.resize(mesh.facets.triangles.len(), false);
+        for on in [t, pair[0], pair[1]]
+            .into_iter()
+            .chain(old..is_waiting.len())
+        {
+            if !std::mem::replace(&mut is_waiting[on], true) {
+                waiting.push_back(on);
+            }
+        }
+    }
+    let now = mesh.most_tilted();
+    if now > FRAC_PI_2 && now > tilt {
+        mesh.facets.triangles = start;
+        mesh.facets.uvs.truncate(known);
+        mesh.facets.points.truncate(known);
+        return tilt;
+    }
+    now
+}
+
+/// Triangles on their way through [`refine`], and what is known of them.
+struct Refined<'a, 'b> {
+    reader: Reader<'a>,
+    limits: Limits,
+    facets: &'b mut Facets,
+    /// The normal at each vertex, `None` at a tip.
+    normals: Vec<Option<Vec3>>,
+    spans: DetHashMap<(usize, usize), Side>,
+    sides: Sides,
+    /// The vertices of the outline, where that is not to be split.
+    outline: DetHashSet<usize>,
+    /// How many times a side was given up for the other diagonal.
+    given_up: DetHashMap<(usize, usize), u8>,
+}
+
+impl Refined<'_, '_> {
+    /// How far the triangle that tilts most is off the surface.
+    fn most_tilted(&mut self) -> f64 {
+        (0..self.facets.triangles.len())
+            .map(|t| self.read(self.facets.triangles[t]).tilt)
+            .fold(0.0, f64::max)
+    }
+
+    /// One step to bring a triangle within the limits, and the two it changes.
+    fn improve(
+        &mut self,
+        t: usize,
+        admit: &mut impl FnMut((f64, f64)) -> bool,
+    ) -> Option<[usize; 2]> {
+        let mut better: Option<(f64, [usize; 2], [[usize; 3]; 2])> = None;
+        for ends in ends_of(self.facets.triangles[t]) {
+            if let Some(pair) = self.sides.pair(ends)
+                && let Some(new) = self.other_diagonal(ends, pair, 1)
+                && let Some(gain) = self.gain(pair, new)
+                && better.is_none_or(|(most, ..)| gain > most)
+            {
+                better = Some((gain, pair, new));
+            }
+        }
+        if let Some((_, pair, new)) = better {
+            self.swap(pair, new);
+            return Some(pair);
+        }
+        // Samples of a straight side are in line but for rounding, and a triangle
+        // of three of them hides the one between from the triangle beyond.
+        for ends in ends_of(self.facets.triangles[t]) {
+            if let Some(pair) = self.sides.pair(ends)
+                && pair.iter().any(|&on| on != t && self.is_needle(on, ends))
+                && self.give_up(ends, pair, 8)
+            {
+                return Some(pair);
+            }
+        }
+        // No part of a triangle without height has any.
+        if self.read(self.facets.triangles[t]).height <= FLAT {
+            return ends_of(self.facets.triangles[t])
+                .into_iter()
+                .find_map(|ends| {
+                    let pair = self.sides.pair(ends)?;
+                    self.give_up(ends, pair, 4).then_some(pair)
+                });
+        }
+        let own = self.longest(t)?;
+        let (mut ends, mut pair) = self.beyond(t, own);
+        // Whatever the two tilt by: all of a fan on a curved outline may tilt
+        // alike.
+        let flat = self.is_flat(ends, pair);
+        if flat && self.give_up(ends, pair, 1) {
+            return Some(pair);
+        }
+        // Nor has a flat one between chords of the outline a use for a vertex,
+        // unless it is for the distance alone.
+        let leans = self.read(self.facets.triangles[t]).tilt > LEANING;
+        let ear = flat && leans && pair.iter().any(|&t| self.is_ear(t));
+        // The longest side near it may be one that cannot be split.
+        if ear || !self.may_split(ends, pair) {
+            pair = self.sides.pair(own).unwrap_or([t, t]);
+            if (ear && own == ends) || !self.may_split(own, [t, t]) {
+                return None;
+            }
+            ends = own;
+        }
+        // Where the middle is taken, a corner across from it has it.
+        (self.split(ends, pair, admit) || self.give_up(ends, pair, 4)).then_some(pair)
+    }
+
+    /// The normal at a vertex, unless a side of the surface has collapsed there.
+    fn normal(&mut self, vertex: usize) -> Option<Vec3> {
+        while self.normals.len() <= vertex {
+            let at = self.facets.uvs[self.normals.len()];
+            let tip = self.reader.at_tip(at);
+            let normal = self.reader.at(at.0, at.1).normal();
+            self.normals.push(normal.filter(|_| !tip));
+        }
+        self.normals[vertex]
+    }
+
+    fn side(&mut self, ends: (usize, usize)) -> Side {
+        if let Some(&side) = self.spans.get(&ends) {
+            return side;
+        }
+        let (from, to) = (self.facets.uvs[ends.0], self.facets.uvs[ends.1]);
+        let length = (self.facets.points[ends.1] - self.facets.points[ends.0]).length();
+        let mut turn = 0.0;
+        let mut before = self.normal(ends.0);
+        let end = self.normal(ends.1);
+        for part in [0.25, 0.5, 0.75] {
+            let (u, v) = between(from, to, part);
+            let place = self.reader.at(u, v);
+            let next = place.normal();
+            if let (Some(before), Some(next)) = (before, next) {
+                turn += angle(before, next);
+            }
+            before = next.or(before);
+        }
+        if let (Some(before), Some(end)) = (before, end) {
+            turn += angle(before, end);
+        }
+        let strays = self.strays(between(from, to, 0.5));
+        let span = (turn / self.limits.tilt()).hypot(measured(strays, from, to));
+        let side = Side {
+            length,
+            span,
+            strays,
+        };
+        self.spans.insert(ends, side);
+        side
+    }
+
+    /// How far the surface strays from a chord at a place, as the limits count it:
+    /// the coefficients of its square in the step the chord makes, `du^2`,
+    /// `2 du dv` and `dv^2`.
+    ///
+    /// Over a length `l` it strays by `k l^2 / 8`, `k` its curvature that way. A
+    /// triangle stands off by that, and where it is as narrow as the surface's
+    /// greatest curvature `most` has it, `tilt / most`, it tilts by `most` times
+    /// as much. Each way counts for how it curves and not for its sign: along a
+    /// ruling of a surface that twists, `k` is zero and a triangle is not flat.
+    fn strays(&mut self, (u, v): (f64, f64)) -> [f64; 3] {
+        let place = self.reader.at(u, v);
+        // The surface may do nothing along a side. A longer one is still longer.
+        let least = (1e-3 / self.reader.reach).powi(2);
+        let plain = [
+            place.du.dot(place.du),
+            place.du.dot(place.dv),
+            place.dv.dot(place.dv),
+        ]
+        .map(|by| least * by);
+        let (Some(normal), Ok(e0)) = (place.normal(), place.du.normalize()) else {
+            return plain;
+        };
+        let e1 = normal.cross(e0);
+        let (step_u, step_v) = self.reader.steps;
+        let mut turning = |du: f64, dv: f64| {
+            let (a, b) = (
+                self.reader.at(u - du, v - dv),
+                self.reader.at(u + du, v + dv),
+            );
+            match (a.normal(), b.normal()) {
+                (Some(a), Some(b)) => (b - a) * (0.5 / (du + dv)),
+                _ => Vec3::new(0.0, 0.0, 0.0),
+            }
+        };
+        let (n_u, n_v) = (turning(step_u, 0.0), turning(0.0, step_v));
+        // The turn of the normal per length along each axis of the plane: a
+        // symmetric matrix, its sign of no account.
+        let (length_u, along, across) = (place.du.dot(e0), place.dv.dot(e0), place.dv.dot(e1));
+        let n_0 = n_u * (1.0 / length_u);
+        let n_1 = (n_v - n_0 * along) * (1.0 / across);
+        let (a, b, d) = (
+            n_0.dot(e0),
+            f64::midpoint(n_0.dot(e1), n_1.dot(e0)),
+            n_1.dot(e1),
+        );
+        let det = a.mul_add(d, -(b * b)).abs();
+        let sum = (a * a + 2.0 * b * b + d * d + 2.0 * det).sqrt();
+        if !(sum > 0.0 && sum.is_finite()) {
+            return plain;
+        }
+        let most = f64::midpoint(sum, sum.mul_add(sum, -4.0 * det).max(0.0).sqrt());
+        let tilt = self.limits.tilt();
+        let by = (most / (tilt * tilt) + 1.0 / self.limits.deflection) / (8.0 * sum);
+        // The matrix with both its curvatures made positive, times `sum`.
+        let (xx, xy, yy) = (a * a + b * b + det, b * (a + d), b * b + d * d + det);
+        [
+            by.mul_add(length_u * length_u * xx, plain[0]),
+            by.mul_add(length_u * (along * xx + across * xy), plain[1]),
+            by.mul_add(
+                along * along * xx + 2.0 * along * across * xy + across * across * yy,
+                plain[2],
+            ),
+        ]
+    }
+
+    /// The longest side of a triangle that is not on the outline.
+    fn longest(&mut self, t: usize) -> Option<(usize, usize)> {
+        let mut longest = None;
+        for ends in ends_of(self.facets.triangles[t]) {
+            if self.facets.alone || self.sides.pair(ends).is_some() {
+                let span = self.side(ends).span;
+                if longest.is_none_or(|(most, _)| span > most) {
+                    longest = Some((span, ends));
                 }
             }
-            found.1
+        }
+        longest.map(|(_, ends)| ends)
+    }
+
+    /// Whether a side is long enough to split, with the triangles on it. Beside a
+    /// chord of the outline a triangle stays about as deep as that is long:
+    /// flatter, it would tilt by what the chord strays.
+    fn may_split(&mut self, ends: (usize, usize), pair: [usize; 2]) -> bool {
+        let base = self
+            .outline_length(pair[0])
+            .max(self.outline_length(pair[1]));
+        self.side(ends).length > MIN_LENGTH.max(0.5 * base)
+    }
+
+    /// Whether all corners of a triangle are on the outline.
+    fn is_ear(&self, t: usize) -> bool {
+        let corners = self.facets.triangles[t];
+        corners.iter().all(|corner| self.outline.contains(corner))
+    }
+
+    fn outline_length(&mut self, t: usize) -> f64 {
+        let mut most = 0.0_f64;
+        for ends in ends_of(self.facets.triangles[t]) {
+            if !self.facets.alone && self.sides.pair(ends).is_none() {
+                most = most.max(self.side(ends).length);
+            }
+        }
+        most
+    }
+
+    /// From the longest side of a triangle on to that of the one beyond it,
+    /// until the side is the longest of both on it. Each is longer than the one
+    /// before.
+    fn beyond(&mut self, mut t: usize, mut ends: (usize, usize)) -> ((usize, usize), [usize; 2]) {
+        loop {
+            let Some(pair) = self.sides.pair(ends) else {
+                return (ends, [t, t]);
+            };
+            let other = if pair[0] == t { pair[1] } else { pair[0] };
+            match self.longest(other) {
+                Some(next) if self.side(next).span > self.side(ends).span => {
+                    (t, ends) = (other, next);
+                }
+                _ => return (ends, pair),
+            }
+        }
+    }
+
+    /// The two triangles on a side, on their other diagonal, where there are such.
+    /// One that was given up `most` times does not come back.
+    fn other_diagonal(
+        &self,
+        ends: (usize, usize),
+        pair: [usize; 2],
+        most: u8,
+    ) -> Option<[[usize; 3]; 2]> {
+        let [a, b, c] = from_side(self.facets.triangles[pair[0]], ends);
+        let [_, _, d] = from_side(self.facets.triangles[pair[1]], ends);
+        let new = [[a, d, c], [d, b, c]];
+        let upright = |[a, b, c]: [usize; 3]| {
+            let at = |i: usize| Point2::new(self.facets.uvs[i].0, self.facets.uvs[i].1);
+            orient2d(at(a), at(b), at(c)) > 0.0
         };
-        let mut side = |i: usize, j: usize| {
-            let places = [0.5, 0.25, 0.75].map(|part| {
-                let mut parts = [0.0; 3];
-                (parts[i], parts[j]) = (part, 1.0 - part);
-                parts
+        let other = ordered(c, d);
+        let free = c != d && !self.sides.0.contains_key(&other);
+        let times = self.given_up.get(&other).copied().unwrap_or(0);
+        (free && times < most && new.into_iter().all(upright)).then_some(new)
+    }
+
+    /// By how much less two triangles pass the limits once they are two others,
+    /// where that is clearly less.
+    fn gain(&mut self, pair: [usize; 2], new: [[usize; 3]; 2]) -> Option<f64> {
+        let [was, now] = [pair.map(|t| self.facets.triangles[t]), new]
+            .map(|two| two.map(|corners| self.read(corners).past));
+        let (before, after) = (was[0] + was[1], now[0] + now[1]);
+        (after < BETTER * before && now[0].max(now[1]) <= was[0].max(was[1]))
+            .then_some(before - after)
+    }
+
+    /// Whether a triangle has no height over a side.
+    fn is_needle(&mut self, t: usize, ends: (usize, usize)) -> bool {
+        let corners = self.facets.triangles[t];
+        let long = self.side(ends).length;
+        self.read(corners).height <= FLAT
+            && ends_of(corners)
+                .into_iter()
+                .all(|other| self.side(other).length <= long)
+    }
+
+    /// Gives up a side for the other diagonal, where there is one.
+    fn give_up(&mut self, ends: (usize, usize), pair: [usize; 2], times: u8) -> bool {
+        let Some(new) = self.other_diagonal(ends, pair, times) else {
+            return false;
+        };
+        *self.given_up.entry(ends).or_default() += 1;
+        self.swap(pair, new);
+        true
+    }
+
+    /// Whether a side is so long beside how far the two across it stand from it
+    /// that a new vertex on it would be next to one of them.
+    fn is_flat(&mut self, ends: (usize, usize), pair: [usize; 2]) -> bool {
+        pair.into_iter().any(|t| {
+            let [_, _, apex] = from_side(self.facets.triangles[t], ends);
+            self.is_beside(self.facets.uvs[apex], ends)
+        })
+    }
+
+    /// Whether a place is next to a side, beside how long that is. Read in the
+    /// parameters, where triangles can trade it for the other diagonal.
+    fn is_beside(&mut self, place: (f64, f64), ends: (usize, usize)) -> bool {
+        let strays = self.side(ends).strays;
+        let [a, b] = [ends.0, ends.1].map(|i| self.facets.uvs[i]);
+        let long = measured(strays, a, b);
+        let (p, q) = (measured(strays, a, place), measured(strays, b, place));
+        // How far along it the foot of the place is, by the three sides, and
+        // from that how high it stands.
+        let foot = q.mul_add(-q, long.mul_add(long, p * p)) / (2.0 * long);
+        (0.0..=long).contains(&foot) && p.mul_add(p, -(foot * foot)) < (NARROW * long).powi(2)
+    }
+
+    /// Whether a place is next to a side, in the parameters and in space.
+    fn crowds(&mut self, place: (f64, f64), ends: (usize, usize)) -> bool {
+        let (from, to) = (self.facets.points[ends.0], self.facets.points[ends.1]);
+        let (chord, at) = (to - from, self.reader.at(place.0, place.1).point - from);
+        let length = chord.length();
+        chord.cross(at).length() < NARROW * length * length && self.is_beside(place, ends)
+    }
+
+    fn swap(&mut self, pair: [usize; 2], new: [[usize; 3]; 2]) {
+        for (t, corners) in pair.into_iter().zip(new) {
+            for ends in ends_of(self.facets.triangles[t]) {
+                self.sides.take(ends, t);
+            }
+            self.facets.triangles[t] = corners;
+        }
+        for (t, corners) in pair.into_iter().zip(new) {
+            for ends in ends_of(corners) {
+                self.sides.add(ends, t);
+            }
+        }
+    }
+
+    /// Splits a side and both triangles on it, unless the new place is refused.
+    fn split(
+        &mut self,
+        ends: (usize, usize),
+        pair: [usize; 2],
+        admit: &mut impl FnMut((f64, f64)) -> bool,
+    ) -> bool {
+        let (from, to) = (self.facets.uvs[ends.0], self.facets.uvs[ends.1]);
+        let place = between(from, to, self.reader.middle(from, to));
+        // Next to a chord of the outline, which stays, others would follow closer
+        // and closer to it.
+        let crowds = !self.facets.alone
+            && pair.into_iter().any(|t| {
+                ends_of(self.facets.triangles[t])
+                    .into_iter()
+                    .any(|side| self.sides.pair(side).is_none() && self.crowds(place, side))
             });
-            worst(&places).map(|_| {
-                let ((a, from, _), (b, to, _)) = (corners[i], corners[j]);
-                let middle = (f64::midpoint(from.0, to.0), f64::midpoint(from.1, to.1));
-                ((a.min(b), a.max(b)), middle)
-            })
-        };
-        let loose = [side(0, 1), side(1, 2), side(2, 0)];
-        sides.extend(loose.into_iter().flatten());
-        let third = 1.0 / 3.0;
-        if let Some(uv) = worst(&[
-            [third; 3],
+        if place == from || place == to || crowds {
+            return false;
+        }
+        // Nor next to a corner that lies on the side already.
+        let point = self.reader.at(place.0, place.1).point;
+        let taken = pair.into_iter().any(|t| {
+            let [_, _, apex] = from_side(self.facets.triangles[t], ends);
+            (self.facets.points[apex] - point).length() < FLAT
+        });
+        if taken || !admit(place) {
+            return false;
+        }
+        let new = self.facets.uvs.len();
+        self.facets.uvs.push(place);
+        self.facets.points.push(point);
+        for old in pair
+            .into_iter()
+            .take(if pair[0] == pair[1] { 1 } else { 2 })
+        {
+            let [a, b, c] = from_side(self.facets.triangles[old], ends);
+            let added = self.facets.triangles.len();
+            for side in ends_of([a, b, c]) {
+                self.sides.take(side, old);
+            }
+            self.facets.triangles[old] = [a, new, c];
+            self.facets.triangles.push([new, b, c]);
+            for t in [old, added] {
+                for side in ends_of(self.facets.triangles[t]) {
+                    self.sides.add(side, t);
+                }
+            }
+        }
+        true
+    }
+
+    /// Reads one triangle at its corners, at the middles and quarters of its
+    /// sides and inside.
+    fn read(&mut self, corners: [usize; 3]) -> Read {
+        const PARTS: [[f64; 3]; 13] = [
+            [1.0 / 3.0; 3],
             [0.5, 0.25, 0.25],
             [0.25, 0.5, 0.25],
             [0.25, 0.25, 0.5],
-        ]) {
-            inside.push((loose, uv));
+            [0.5, 0.5, 0.0],
+            [0.0, 0.5, 0.5],
+            [0.5, 0.0, 0.5],
+            [0.75, 0.25, 0.0],
+            [0.25, 0.75, 0.0],
+            [0.0, 0.75, 0.25],
+            [0.0, 0.25, 0.75],
+            [0.25, 0.0, 0.75],
+            [0.75, 0.0, 0.25],
+        ];
+        let uvs = corners.map(|i| self.facets.uvs[i]);
+        let points = corners.map(|i| self.facets.points[i]);
+        let area = (points[1] - points[0]).cross(points[2] - points[0]);
+        let longest = ends_of(corners)
+            .map(|ends| self.side(ends).length)
+            .into_iter()
+            .fold(0.0, f64::max);
+        let height = area.length() / longest;
+        let Some(normal) = area.normalize().ok().filter(|_| height > FLAT) else {
+            // Flatter than the mesh tells points apart, it has no direction.
+            return Read {
+                past: 1e6,
+                tilt: 0.0,
+                height: 0.0,
+            };
+        };
+        let (mut off, mut tilt) = (0.0_f64, 0.0_f64);
+        for corner in corners {
+            tilt = tilt.max(self.normal(corner).map_or(0.0, |n| angle(n, normal)));
+        }
+        for parts in PARTS {
+            let mut uv = (0.0, 0.0);
+            for (part, at) in parts.into_iter().zip(uvs) {
+                uv = (part.mul_add(at.0, uv.0), part.mul_add(at.1, uv.1));
+            }
+            let place = self.reader.at(uv.0, uv.1);
+            // From its plane: the place below may be off to the side, where the
+            // points run unevenly.
+            off = off.max((place.point - points[0]).dot(normal).abs());
+            if let Some(n) = place.normal() {
+                tilt = tilt.max(angle(n, normal));
+            }
+        }
+        // Beside a fold two sheets of the surface lie closer to each other than
+        // the deflection. A triangle that leans and stands off by a fair part of
+        // its own width is nearer to the other one.
+        let deflection = if tilt > LEANING {
+            (self.limits.deflection * tilt.cos()).min(height / 4.0)
+        } else {
+            self.limits.deflection
+        };
+        Read {
+            past: (off / deflection).max(tilt / self.limits.tilt()),
+            tilt,
+            height,
         }
     }
-    // A side of one triangle is a chord of the boundary, and stays.
-    sides.compact_sort_by_key(|side| side.0);
-    let shared: Vec<_> = sides
-        .windows(2)
-        .filter(|pair| pair[0].0 == pair[1].0)
-        .map(|pair| pair[0])
-        .collect();
-    let split = |side: &Option<Side>| {
-        side.is_some_and(|(ends, _)| shared.binary_search_by_key(&ends, |s| s.0).is_ok())
+}
+
+/// The length of the step from one place to another by these coefficients.
+fn measured([uu, uv, vv]: [f64; 3], from: (f64, f64), to: (f64, f64)) -> f64 {
+    let (du, dv) = (to.0 - from.0, to.1 - from.1);
+    (uu * du * du + 2.0 * uv * du * dv + vv * dv * dv)
+        .max(0.0)
+        .sqrt()
+}
+
+fn ends_of([a, b, c]: [usize; 3]) -> [(usize, usize); 3] {
+    [ordered(a, b), ordered(b, c), ordered(c, a)]
+}
+
+/// The triangles on each side of a triangulation: two, or one on its outline.
+struct Sides(DetHashMap<(usize, usize), [Option<usize>; 2]>);
+
+impl Sides {
+    fn of(triangles: &[[usize; 3]]) -> Self {
+        let mut sides = Self(DetHashMap::default());
+        for (t, &corners) in triangles.iter().enumerate() {
+            for i in 0..3 {
+                sides.add(ordered(corners[i], corners[(i + 1) % 3]), t);
+            }
+        }
+        sides
+    }
+
+    fn add(&mut self, ends: (usize, usize), t: usize) {
+        let on = self.0.entry(ends).or_default();
+        on[usize::from(on[0].is_some())] = Some(t);
+    }
+
+    fn take(&mut self, ends: (usize, usize), t: usize) {
+        if let Some(on) = self.0.get_mut(&ends) {
+            if on[0] == Some(t) {
+                on[0] = on[1];
+            }
+            on[1] = None;
+            if on[0].is_none() || on[0] == Some(t) {
+                self.0.remove(&ends);
+            }
+        }
+    }
+
+    fn pair(&self, ends: (usize, usize)) -> Option<[usize; 2]> {
+        match self.0.get(&ends) {
+            Some(&[Some(a), Some(b)]) => Some([a, b]),
+            _ => None,
+        }
+    }
+}
+
+const fn ordered(a: usize, b: usize) -> (usize, usize) {
+    if a < b { (a, b) } else { (b, a) }
+}
+
+/// The corners of a triangle in their order, those of one side first.
+fn from_side(corners: [usize; 3], ends: (usize, usize)) -> [usize; 3] {
+    let [a, b, c] = corners;
+    if ordered(b, c) == ends {
+        [b, c, a]
+    } else if ordered(c, a) == ends {
+        [c, a, b]
+    } else {
+        corners
+    }
+}
+
+/// The mesh of a surface that twists more than a grid of `n_u` by `n_v` shows,
+/// over all of its domain. `None` where that grid would do.
+pub(in crate::tessellate) fn whole_twisted_surface(
+    surface: &NurbsSurface,
+    deflection: f64,
+    angular: f64,
+) -> Option<Facets> {
+    let ((u0, u1), (v0, v1)) = (surface.domain_u(), surface.domain_v());
+    let face = FaceSurface::Nurbs(surface.clone());
+    let size = interior_grid_resolution(&face, u1 - u0, v1 - v0, deflection, angular);
+    let grid = match grid_lines(surface, (u0, u1, v0, v1), size, deflection, angular) {
+        Twist::Lines(grid) => grid,
+        Twist::Close => GridLines {
+            us: evenly((u0, u1), size.0, 0.0),
+            vs: evenly((v0, v1), size.1, 0.0),
+        },
+        Twist::Slight => return None,
     };
-    let inside = inside
+    let rows = grid.vs.len();
+    let uvs: Vec<(f64, f64)> = grid
+        .us
         .iter()
-        .filter(|(loose, _)| !loose.iter().any(split))
-        .map(|&(_, uv)| uv);
-    inside.chain(shared.iter().map(|side| side.1)).collect()
+        .flat_map(|&u| grid.vs.iter().map(move |&v| (u, v)))
+        .collect();
+    let mut triangles = Vec::with_capacity(2 * uvs.len());
+    for i in 1..grid.us.len() {
+        for j in 1..rows {
+            let (a, b) = ((i - 1) * rows + j - 1, i * rows + j - 1);
+            triangles.push([a, b, b + 1]);
+            triangles.push([a, b + 1, a + 1]);
+        }
+    }
+    let points = uvs.iter().map(|&(u, v)| surface.evaluate(u, v)).collect();
+    let mut facets = Facets {
+        uvs,
+        points,
+        triangles,
+        alone: true,
+    };
+    let room = MAX_INTERIOR_GRID_POINTS.saturating_sub(facets.uvs.len());
+    refine(surface, &mut facets, (deflection, angular), room, |_| true);
+    Some(facets)
 }
 
 #[cfg(test)]

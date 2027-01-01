@@ -4127,29 +4127,20 @@ fn tessellate_nonplanar_cdt_in(
     // a short straight span between two collapsed corners charted onto a
     // corner, centimetres off. Re-seed such a sample from the per-span seed
     // grid and from its neighbours' chart points and keep the closest answer.
+    // Where the surface twists, two sheets of it may lie within any deflection of
+    // each other, and a sample chart onto the other one.
+    let twists = matches!(nurbs_frame.as_ref().map(NurbsFrame::surface), Some(FaceSurface::Nurbs(surface))
+        if twist::may_ask(surface, deflection, angular_tol));
+    let stray = if twists {
+        deflection.min(twist::PLACE_TOLERANCE)
+    } else {
+        deflection
+    };
     if let Some(frame) = nurbs_frame.as_ref() {
-        let limit = deflection.max(1e-9);
-        let n = boundary_uv.len();
-        for i in 0..n {
-            let point = boundary_3d[i].0;
-            let mut best = frame.residual(point, boundary_uv[i]);
-            if best <= limit {
-                continue;
-            }
-            if let Some((uv, distance)) = frame.project_spans(point)
-                && distance < best
-            {
-                best = distance;
-                boundary_uv[i] = uv;
-            }
-            for seed in [boundary_uv[(i + n - 1) % n], boundary_uv[(i + 1) % n]] {
-                if let Some((uv, distance)) = frame.project_seeded(point, seed)
-                    && distance < best
-                {
-                    best = distance;
-                    boundary_uv[i] = uv;
-                }
-            }
+        let points: Vec<Point3> = boundary_3d.iter().map(|sample| sample.0).collect();
+        rechart_strays(frame, &points, &mut boundary_uv, stray.max(1e-9));
+        if twists {
+            twist::rechart(frame, &points, &mut boundary_uv, stray.max(1e-9));
         }
     }
     // A NURBS side whose iso-curve collapses to one point (a pole, or a blend
@@ -4467,11 +4458,22 @@ fn tessellate_nonplanar_cdt_in(
                     {
                         return Ok(uv);
                     }
-                    chart_uv(face_data.surface(), nurbs_frame.as_ref(), *point)
+                    match chart_uv(face_data.surface(), nurbs_frame.as_ref(), *point) {
+                        // Left to the samples beside it.
+                        Err(_) if twists => Ok((u_min, v_min)),
+                        place => place,
+                    }
                 })
                 .collect::<Result<Vec<_>, _>>()
         })
         .collect::<Result<Vec<_>, crate::OperationsError>>()?;
+    if let (true, Some(frame)) = (twists, nurbs_frame.as_ref()) {
+        for (hole, samples) in hole_uvs.iter_mut().zip(&hole_boundaries_3d) {
+            let points: Vec<Point3> = samples.iter().map(|sample| sample.0).collect();
+            rechart_strays(frame, &points, hole, stray.max(1e-9));
+            twist::rechart(frame, &points, hole, stray.max(1e-9));
+        }
+    }
     if matches!(face_data.surface(), FaceSurface::Torus(_)) {
         let tau = std::f64::consts::TAU;
         for hole in &mut hole_uvs {
@@ -4867,8 +4869,9 @@ fn tessellate_nonplanar_cdt_in(
     // A ruled wall's interior points, their samples and the merge cells
     // taken, for the points its triangles still ask for.
     let mut wall_interior: Option<(ConeInterior, MergeCells)> = None;
-    // The same of a twisted NURBS face (see `twist`).
-    let mut twisted_interior: Option<(ConeInterior, MergeCells)> = None;
+    // Whether a NURBS face twists, and its triangles may ask for more points
+    // (see `twist`).
+    let mut twisted_face = false;
 
     if du > 1e-15 && dv > 1e-15 {
         let sheared_grid = sheared.map(|(chart, surface)| {
@@ -4885,8 +4888,13 @@ fn tessellate_nonplanar_cdt_in(
         });
         // The lines of a grid with more of them where the face twists.
         let mut twisted: Option<twist::GridLines> = None;
-        let mut fill_twist = sheared_grid.is_some_and(|(_, grid)| grid.twisted);
-        let (n_u, n_v) = if let Some((_, grid)) = sheared_grid {
+        let mut fill_twist = false;
+        let (n_u, n_v) = if let Some((chart, grid)) = sheared_grid {
+            let bounds = (u_min, u_max, v_min, v_max);
+            if let FaceSurface::Nurbs(surface) = chart_surface {
+                let limits = (deflection, angular_tol);
+                fill_twist = twist::twists_on_chart(surface, bounds, &chart.cell(&grid), limits);
+            }
             (grid.n_s, grid.n_v)
         } else if ruled_wall.is_some() {
             // Its own rows are laid below, clear of the boundary.
@@ -5304,7 +5312,7 @@ fn tessellate_nonplanar_cdt_in(
         if watched_wall.is_some() {
             wall_interior = Some(((interior_pts, kept_samples), taken));
         } else if fill_twist {
-            twisted_interior = Some(((interior_pts, kept_samples), taken));
+            twisted_face = true;
         }
     }
 
@@ -5383,58 +5391,107 @@ fn tessellate_nonplanar_cdt_in(
         }
     }
 
-    if let (Some(frame), Some(((mut points, mut samples), mut taken))) =
-        (nurbs_frame.as_ref(), twisted_interior)
+    // Vertices put on the triangles of a face that twists, after those of the CDT.
+    let mut refined: Vec<Point2> = Vec::new();
+    if let (true, Some(frame)) = (twisted_face, nurbs_frame.as_ref())
+        && let FaceSurface::Nurbs(surface) = frame.surface()
     {
-        for _ in 0..twist::MAX_FILLS {
+        // The triangles of a CDT refined, the vertices that took, and how far the
+        // worst of them tilts off the surface.
+        let refine = |cdt: &remus_math::cdt::Cdt,
+                      shared: &[Option<u32>],
+                      samples: &mut Vec<Option<(Point2, (Point3, Vec3))>>| {
+            let triangles = cdt.triangles();
             let vertices = cdt.vertices();
-            let corner = |id: usize| {
-                let shared = cdt_to_global.get(id).copied().flatten();
-                (
-                    id,
-                    from_cdt(vertices[id]),
-                    shared.map(|gid| merged.positions[gid as usize]),
-                )
+            samples.resize(vertices.len(), None);
+            let uvs: Vec<(f64, f64)> = vertices.iter().map(|&at| from_cdt(at)).collect();
+            // What a hole takes stays out, read from its edges: samples in line
+            // leave triangles whose middle may be on either side of them.
+            let inward: Vec<(usize, usize)> = hole_cdt_ids
+                .iter()
+                .flat_map(|ids| {
+                    let ring: Vec<Point2> = ids.iter().map(|&id| vertices[id]).collect();
+                    let turns = remus_math::polygon_boolean::signed_area(&ring) > 0.0;
+                    (0..ids.len()).map(move |i| {
+                        let (a, b) = (ids[i], ids[(i + 1) % ids.len()]);
+                        if turns { (a, b) } else { (b, a) }
+                    })
+                })
+                .collect();
+            let sorted = |mut corners: [usize; 3]| {
+                corners.compact_sort_unstable();
+                corners
             };
-            let missing = twist::missing_points(
-                frame,
-                triangles
-                    .iter()
-                    .filter(|t| t.0 >= 3 && t.1 >= 3 && t.2 >= 3)
-                    .map(|t| [corner(t.0), corner(t.1), corner(t.2)]),
-                deflection,
+            let taken_out: DetHashSet<[usize; 3]> = if inward.is_empty() {
+                DetHashSet::default()
+            } else {
+                let inside = cdt.triangles_left_of(&inward);
+                inside.into_iter().map(sorted).collect()
+            };
+            let faces: Vec<[usize; 3]> = triangles
+                .iter()
+                .map(|&(a, b, c)| [a, b, c])
+                .filter(|&t| t.iter().all(|&id| id >= 3) && !taken_out.contains(&sorted(t)))
+                .collect();
+            let mut taken = MergeCells::default();
+            let mut points = Vec::with_capacity(vertices.len());
+            for (id, &(u, v)) in uvs.iter().enumerate() {
+                let shared = shared.get(id).copied().flatten();
+                let place = shared
+                    .map(|gid| merged.positions[gid as usize])
+                    .or_else(|| samples[id].map(|(_, sample)| sample.0));
+                taken.extend(place.map(|place| point_merge_key(place, MERGE_GRID)));
+                points.push(match (shared, place) {
+                    (Some(_), Some(place)) => self_relative(place, frame.anchor),
+                    _ => surface.evaluate(u, v),
+                });
+            }
+            let mut facets = twist::Facets {
+                uvs,
+                points,
+                triangles: faces,
+                alone: false,
+            };
+            let mut refined = Vec::new();
+            let tilt = twist::refine(
+                surface,
+                &mut facets,
+                (deflection, angular_tol),
+                MAX_INTERIOR_GRID_POINTS.saturating_sub(vertices.len()),
+                |(u, v)| {
+                    let place = to_cdt(u, v);
+                    let sample = interior_point_3d(place);
+                    let free = taken.insert(point_merge_key(sample.0, MERGE_GRID));
+                    if free {
+                        refined.push(place);
+                        samples.push(Some((place, sample)));
+                    }
+                    free
+                },
             );
-            let before = points.len();
-            for (u, v) in missing {
-                let place = Point2::new(u, v);
-                if points.len() >= MAX_INTERIOR_GRID_POINTS
-                    || !point_in_polygon_2d(&boundary_uv, place)
-                    || hole_uvs.iter().any(|hole| point_in_polygon_2d(hole, place))
-                {
-                    continue;
-                }
-                let sample = interior_point_3d(to_cdt(u, v));
-                if taken.insert(point_merge_key(sample.0, MERGE_GRID)) {
-                    points.push(to_cdt(u, v));
-                    samples.push(sample);
-                }
+            // It may have gone back to where it started.
+            refined.truncate(facets.uvs.len() - vertices.len());
+            let triangles: Vec<_> = facets
+                .triangles
+                .iter()
+                .map(|&[a, b, c]| (a, b, c))
+                .collect();
+            (triangles, refined, tilt)
+        };
+        let tilt;
+        (triangles, refined, tilt) = refine(&cdt, &cdt_to_global, &mut interior_samples);
+        // Weights thousands of times apart turn triangles over between the lines
+        // of the grid. Those of the boundary's samples alone may all face out.
+        if tilt > std::f64::consts::FRAC_PI_2
+            && let Ok((mut bare, ids, ..)) = build_constrained()
+        {
+            bare.remove_exterior(&boundary_pairs);
+            let mut samples = Vec::new();
+            let (facing, added, less) = refine(&bare, &ids, &mut samples);
+            if less < tilt {
+                (cdt, cdt_to_global, interior_samples) = (bare, ids, samples);
+                (triangles, refined) = (facing, added);
             }
-            if points.len() == before {
-                break;
-            }
-            // A rebuild that fails leaves the face the mesh it has.
-            let Ok((mut next, mut next_ids, ..)) = build_constrained() else {
-                break;
-            };
-            let mut next_reuse = Vec::new();
-            if insert_interior_samples(&mut next, &points, &samples, &mut next_ids, &mut next_reuse)
-                .is_err()
-            {
-                break;
-            }
-            next.remove_exterior(&boundary_pairs);
-            triangles = next.triangles();
-            (cdt, cdt_to_global, interior_samples) = (next, next_ids, next_reuse);
         }
     }
 
@@ -5598,7 +5655,13 @@ fn tessellate_nonplanar_cdt_in(
         }
     }
 
-    let cdt_verts = cdt.vertices();
+    let with_refined;
+    let cdt_verts = if refined.is_empty() {
+        cdt.vertices()
+    } else {
+        with_refined = [cdt.vertices(), &refined].concat();
+        &with_refined
+    };
 
     // Size by the FINAL vertex count, not the insert-time id map: constraint
     // recovery can grow the triangulation past what insert_points_hilbert
@@ -5660,9 +5723,11 @@ fn tessellate_nonplanar_cdt_in(
         );
         let (centroid_u, centroid_v) = from_cdt(cdt_centroid);
         let centroid = Point2::new(centroid_u, centroid_v);
-        if hole_uvs
-            .iter()
-            .any(|hole| point_in_polygon_2d(hole, centroid))
+        // Of a face that twists they are out already.
+        if !twisted_face
+            && hole_uvs
+                .iter()
+                .any(|hole| point_in_polygon_2d(hole, centroid))
         {
             continue;
         }
@@ -6024,6 +6089,33 @@ impl NurbsFrame {
                 }))
             })
             .map_err(crate::OperationsError::Math)
+    }
+}
+
+/// Projects the samples of a closed boundary again whose chart points miss them
+/// by more than `limit`: from the seed grid of every knot span and from the
+/// chart points of their neighbours. The closest answer stands.
+fn rechart_strays(frame: &NurbsFrame, points: &[Point3], charted: &mut [(f64, f64)], limit: f64) {
+    let n = charted.len();
+    for (i, &point) in points.iter().enumerate() {
+        let mut best = frame.residual(point, charted[i]);
+        if best <= limit {
+            continue;
+        }
+        if let Some((uv, distance)) = frame.project_spans(point)
+            && distance < best
+        {
+            best = distance;
+            charted[i] = uv;
+        }
+        for seed in [charted[(i + n - 1) % n], charted[(i + 1) % n]] {
+            if let Some((uv, distance)) = frame.project_seeded(point, seed)
+                && distance < best
+            {
+                best = distance;
+                charted[i] = uv;
+            }
+        }
     }
 }
 
@@ -7807,7 +7899,7 @@ mod twist;
 pub(super) use narrow_band::tessellate_narrow_ruled_band_shared;
 #[cfg(test)]
 pub use narrow_band::{BENDS, LADDERS, REFINED_SPANS};
-pub(super) use twist::refine_twisted_edges;
+pub(super) use twist::{refine_twisted_edges, whole_twisted_surface};
 
 /// Prefer the carrier's own chart, then test great-circle frames against the
 /// entire sampled boundary. A meridian's normal alone does not identify the

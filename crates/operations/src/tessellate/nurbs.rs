@@ -714,7 +714,8 @@ fn lerp_point(a: Point3, b: Point3) -> Point3 {
     )
 }
 
-/// Build the adaptive quadtree by recursive subdivision.
+/// Build the adaptive quadtree by recursive subdivision. Returns whether every
+/// cell got within the limits before the depth ran out.
 #[allow(clippy::similar_names)]
 fn build_quadtree(
     surface: &remus_math::nurbs::surface::NurbsSurface,
@@ -722,11 +723,8 @@ fn build_quadtree(
     cell_idx: usize,
     threshold: f64,
     angular_tol: f64,
-) {
+) -> bool {
     let cell = &cells[cell_idx];
-    if cell.depth >= MAX_DEPTH {
-        return;
-    }
 
     let u_min = cell.u_min;
     let u_max = cell.u_max;
@@ -737,7 +735,10 @@ fn build_quadtree(
     let error = cell_refinement_error(surface, u_min, u_max, v_min, v_max);
     let angular_exceeded = cell_exceeds_angular(surface, u_min, u_max, v_min, v_max, angular_tol);
     if error <= threshold && !angular_exceeded {
-        return;
+        return true;
+    }
+    if depth >= MAX_DEPTH {
+        return false;
     }
 
     let u_mid = 0.5 * (u_min + u_max);
@@ -780,9 +781,11 @@ fn build_quadtree(
 
     cells[cell_idx].children = Some([c0, c0 + 1, c0 + 2, c0 + 3]);
 
+    let mut within = true;
     for i in 0..4 {
-        build_quadtree(surface, cells, c0 + i, threshold, angular_tol);
+        within &= build_quadtree(surface, cells, c0 + i, threshold, angular_tol);
     }
+    within
 }
 
 /// Conforming pass: ensure no more than 1 level difference between adjacent leaf cells.
@@ -985,8 +988,32 @@ pub(super) fn tessellate_nurbs(
     }
 
     let n_roots = INITIAL_CELLS * INITIAL_CELLS;
+    let mut within = true;
     for i in 0..n_roots {
-        build_quadtree(surface, &mut cells, i, deflection, angular_tol);
+        within &= build_quadtree(surface, &mut cells, i, deflection, angular_tol);
+    }
+    // The tree halves the parameters to a fixed depth, and a twist can be
+    // narrower than that. Lines and triangles placed by it are not so limited.
+    if !within
+        && let Some(facets) =
+            super::nonplanar::whole_twisted_surface(surface, deflection, angular_tol)
+    {
+        let mut mesh = TriangleMesh::default();
+        for &(u, v) in &facets.uvs {
+            let (point, normal) = point_and_safe_normal(surface, u, v);
+            mesh.positions.push(point);
+            mesh.normals.push(normal);
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        mesh.indices.extend(
+            facets
+                .triangles
+                .iter()
+                .flatten()
+                .map(|&corner| corner as u32),
+        );
+        let uvs = facets.uvs.into_iter().map(|(u, v)| [u, v]).collect();
+        return TriangleMeshUV { mesh, uvs };
     }
 
     conforming_pass(surface, &mut cells);

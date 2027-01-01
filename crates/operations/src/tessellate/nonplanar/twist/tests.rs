@@ -7,7 +7,9 @@ use remus_math::vec::Point3;
 use remus_topology::face::FaceSurface;
 
 use super::super::sheared_chart::ShearedChart;
-use super::{Cells, GridLines, Limits, Reader, Twist, chord_twists, grid_lines};
+use super::{
+    Cells, GridLines, Limits, Reader, Twist, chord_twists, folds, grid_lines, twists_on_chart,
+};
 
 /// The bilinear patch on four corners, over knots `[0, k]`.
 fn patch([a, b, c, d]: [[f64; 3]; 4], k: f64) -> NurbsSurface {
@@ -146,15 +148,14 @@ fn a_fold_at_a_knot_is_no_twist() {
     assert!(grid(&folded, 1e-3, 0.05).is_none());
 }
 
-/// A sheared chart counts its lines rather than placing them, from how they
-/// bend. The surface here is `z = k s t` over that chart's own `s` and `t`: its
-/// `u` lines are straight and its `v` lines bend, but neither line of the chart
-/// does, and only the twist asks for any.
+/// A sheared chart counts its lines from how they bend. The surface here is
+/// `z = k s t` over that chart's own `s` and `t`: neither line of it bends, and
+/// what the twist asks for is left to the triangles.
 #[test]
-fn a_sheared_grid_counts_the_twist() {
+fn a_twist_on_a_sheared_chart_is_seen() {
     let bounds = (0.0, 1.0, 0.0, 1.0);
     let outline = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
-    let size = |k: f64, deflection: f64, turn: f64| {
+    let twists = |k: f64, deflection: f64, turn: f64| {
         let at = |x: f64, y: f64, z: f64| Point3::new(x, y, k * z);
         let surface = NurbsSurface::new(
             1,
@@ -170,15 +171,87 @@ fn a_sheared_grid_counts_the_twist() {
         .unwrap();
         let chart = ShearedChart::detect(&surface, bounds).unwrap();
         let grid = chart.grid(&surface, &outline, bounds, deflection, turn);
-        (grid.n_s, grid.n_v, grid.twisted)
+        twists_on_chart(&surface, bounds, &chart.cell(&grid), (deflection, turn))
     };
-    assert!(!size(0.0, 1e-3, 0.05).2);
-    assert!(!size(0.07, 1.0, 0.0).2);
-    // 0.07 * 7 * 1 over four deflections, and 0.07 * 7 rad across.
-    let fine = size(0.07, 1e-3, 0.0);
-    assert!(fine.2 && fine.0 * fine.1 >= 120, "{fine:?}");
-    let turned = size(0.07, 1e9, 0.05);
-    assert!(turned.2 && turned.0.max(turned.1) >= 8, "{turned:?}");
+    assert!(!twists(0.0, 1e-3, 0.05));
+    assert!(!twists(0.07, 10.0, 0.0));
+    assert!(twists(0.07, 1e-3, 0.0));
+    assert!(twists(0.07, 1e9, 0.05));
+}
+
+/// A circle swept along a line that leans far over (an oblique cylinder): the
+/// normal turns about the circle's chords, and flat strips fit it all the same.
+#[test]
+fn an_oblique_cylinder_does_not_twist() {
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    for height in [1.0, 0.1, 0.01] {
+        let arc = [[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let surface = NurbsSurface::new(
+            1,
+            2,
+            vec![0.0, 0.0, 1.0, 1.0],
+            knots.clone(),
+            [0.0, 1.0]
+                .map(|t| arc.map(|[x, y]| Point3::new(x + t, y, t * height)).to_vec())
+                .to_vec(),
+            vec![vec![1.0, w, 1.0]; 2],
+        )
+        .unwrap();
+        assert!(grid(&surface, 1e9, 0.05).is_none(), "height {height}");
+        assert!(!folds(&surface, (0.0, 1.0, 0.0, 1.0)), "height {height}");
+    }
+}
+
+/// An edge on the axis of a revolution sweeps a wall without width. Its normals
+/// are rounding, and read as twist they took a hundred thousand triangles.
+#[test]
+fn a_wall_without_width_does_not_twist() {
+    let noise = |i: u32, j: u32| f64::from((7 * i + 3 * j) % 5) * 1e-14;
+    let surface = NurbsSurface::new(
+        1,
+        2,
+        vec![0.0, 0.0, 1.0, 1.0],
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        (0..2)
+            .map(|i| {
+                let z = 2.0 * f64::from(i);
+                (0..3)
+                    .map(|j| Point3::new(noise(i, j), noise(j, i + 1), z))
+                    .collect()
+            })
+            .collect(),
+        vec![vec![1.0, 0.9, 1.0]; 2],
+    )
+    .unwrap();
+    assert!(grid(&surface, 0.01, 0.5).is_none());
+}
+
+/// Uneven weights bring all evenly spaced parameters into one corner of the
+/// patch, where it hardly turns. Its corners still show the twist.
+#[test]
+fn uneven_weights_do_not_hide_a_twist() {
+    let plain = strip(1.1, 3.0, 1.0, 1.0);
+    for [a, b, c, d] in [
+        [1.0, 100.0, 100.0, 1e4],
+        [1.0, 1e4, 1e4, 1e8],
+        [1.0, 1.0, 1.0, 100.0],
+    ] {
+        let weights = vec![vec![a, b], vec![c, d]];
+        let surface = NurbsSurface::new(
+            1,
+            1,
+            plain.knots_u().to_vec(),
+            plain.knots_v().to_vec(),
+            plain.control_points().to_vec(),
+            weights,
+        )
+        .unwrap();
+        for (deflection, turn) in [(0.01, 0.0), (1e9, 0.12)] {
+            let lines = grid(&surface, deflection, turn);
+            assert!(lines.is_some(), "weights {a} {b} {c} {d}");
+        }
+    }
 }
 
 /// A cone's rulings carry one normal each. Where they meet it is lost, and the
@@ -231,15 +304,12 @@ fn a_chord_on_a_sheared_chart_reads_the_cells_of_that_chart() {
     )
     .unwrap();
     let bounds = (0.0, 1.0, 0.0, 1.0);
-    let limits = Limits {
-        deflection: 0.02,
-        angular: 0.0,
-    };
+    let limits = Limits::new(0.02, 0.0);
     let chart = Cells::of(
         &FaceSurface::Nurbs(surface.clone()),
         &surface,
         bounds,
-        limits,
+        (0.02, 0.0),
     );
     let chord = ((0.4, 0.0), (1.0, 0.0), 2.4);
     let twists =
