@@ -16,6 +16,7 @@ use remus_topology::solid::SolidId;
 use remus_topology::vertex::VertexId;
 
 use super::super::reader::shape::ShapeBody;
+use super::super::reader::solid_audit::OffFaces;
 use super::{StepFaceTriangles, StepSolidSummary};
 use crate::IoError;
 
@@ -50,6 +51,7 @@ pub(super) struct Survey {
     pub(super) loose_faces: usize,
     pub(super) open_edges: usize,
     pub(super) turned_faces: usize,
+    pub(super) off_faces: OffFaces,
     pub(super) untriangulated: Vec<u64>,
     pub(super) triangles: Vec<StepFaceTriangles>,
     pub(super) bounds: Option<Aabb3>,
@@ -208,6 +210,8 @@ pub(super) fn survey(
         survey.faces += meshes.len();
         survey.open_edges += body.open_edges;
         survey.turned_faces += turned_faces;
+        survey.off_faces.edges += body.off_faces.edges;
+        survey.off_faces.gap = survey.off_faces.gap.max(body.off_faces.gap);
         for (face_entity, mesh) in meshes {
             if !is_meshed(&mesh) {
                 survey.untriangulated.push(face_entity);

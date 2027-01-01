@@ -12,11 +12,12 @@ use remus_topology::explorer::solid_faces;
 use remus_topology::solid::SolidId;
 
 use super::super::reader::StepImportDiagnostic;
-use super::super::reader::shape::read_shape;
-use super::super::writer::write_step;
+use super::super::reader::shape::{Shape, read_shape};
+use super::super::reader::solid_audit::OffFaces;
+use super::super::writer::write_step_within;
 use super::measure::{ExactVolume, MeshRequest, SolidVolume, Survey, solid_volume, survey};
 use super::{
-    StepCheckOptions, StepSolidCheck, StepSolidOutcome, StepUnreadable, check_step_solids,
+    StepCheckOptions, StepSolidCheck, StepSolidOutcome, StepUnreadable, check, reordered_loops,
     step_text,
 };
 use crate::ImportLimits;
@@ -165,13 +166,13 @@ pub struct StepShapeCounts {
 }
 
 impl StepShapeCounts {
-    fn of(survey: &Survey, unread_faces: usize, unplaced_bodies: usize) -> Self {
+    fn of(survey: &Survey, shape: &Shape) -> Self {
         Self {
             solids: survey.solids.len(),
             faces: survey.faces,
             loose_faces: survey.loose_faces,
-            unread_faces,
-            unplaced_bodies,
+            unread_faces: shape.unread.faces.len(),
+            unplaced_bodies: shape.unplaced,
             open_edges: survey.open_edges,
             volume_mm3: survey.volume().volume(),
             diagonal_mm: survey.diagonal_mm(),
@@ -212,6 +213,12 @@ pub struct StepRepairReport {
     /// Pieces the faces made up, sharing no edge with each other, that had
     /// the openings. Zero where none was covered.
     pub open_pieces: usize,
+    /// Loops of the file as it came that were put in order, see
+    /// [`StepSolidCheck::reordered_loops`]. They are written in order.
+    pub reordered_loops: usize,
+    /// Edges of the file as it came that left a face they bound, see
+    /// [`StepSolidCheck::edges_off_faces`]. None of the result does.
+    pub edges_off_faces: usize,
     /// The file as it came.
     pub before: StepShapeCounts,
     /// The file that was written, read back.
@@ -243,6 +250,12 @@ pub enum StepRepairDoubt {
     /// The file places bodies, and does not say where some belong. They may
     /// be in the wrong place, and more of them may be meant.
     UnplacedBodies,
+    /// The file lists the edges of loops in an order in which they do not
+    /// follow each other. The one in which they do was taken.
+    ReorderedLoops,
+    /// Edges of the file left the surface of a face they bound. They no
+    /// longer do, and which of the two was right is not known.
+    EdgesOffFaces,
 }
 
 impl StepRepairReport {
@@ -251,7 +264,8 @@ impl StepRepairReport {
     /// There is none where edges were only joined, or where one flat face
     /// closed one piece into one solid: every other cover would have to
     /// leave the plane its whole edge lies in. Either way the file has to
-    /// state all its faces, and where its bodies belong.
+    /// state all its faces, their loops in order and their edges on them, and
+    /// where its bodies belong.
     #[must_use]
     pub fn doubts(&self) -> Vec<StepRepairDoubt> {
         [
@@ -267,6 +281,8 @@ impl StepRepairReport {
                 self.before.unplaced_bodies > 0,
                 StepRepairDoubt::UnplacedBodies,
             ),
+            (self.reordered_loops > 0, StepRepairDoubt::ReorderedLoops),
+            (self.edges_off_faces > 0, StepRepairDoubt::EdgesOffFaces),
         ]
         .into_iter()
         .filter_map(|(holds, doubt)| holds.then_some(doubt))
@@ -290,7 +306,7 @@ pub struct StepRepair {
     pub report: StepRepairReport,
     /// What the reader noticed of the file as it came.
     pub diagnostics: Vec<StepImportDiagnostic>,
-    /// [`check_step_solids`] of [`Self::step`]: always
+    /// [`super::check_step_solids`] of [`Self::step`]: always
     /// [`StepSolidOutcome::ClosedSolids`].
     pub check: StepSolidCheck,
     /// The arena that holds [`Self::solids`].
@@ -332,6 +348,23 @@ pub enum StepRepairRefusal {
     FacesNotRead {
         /// How many.
         faces: usize,
+    },
+    /// The file lists surfaces that are no faces
+    /// ([`StepSolidCheck::unread_surfaces`]). Nothing is made of them, and
+    /// they are not dropped.
+    #[error("{surfaces} surfaces are no faces")]
+    SurfacesNotRead {
+        /// How many.
+        surfaces: usize,
+    },
+    /// The faces close, but edges leave the surface of a face they bound
+    /// ([`StepSolidOutcome::EdgesOffFaces`]).
+    #[error("{edges} edges leave a face they bound, by up to {gap_mm} mm")]
+    EdgesOffFaces {
+        /// How many.
+        edges: usize,
+        /// How far the farthest leaves its face, in millimetres.
+        gap_mm: f64,
     },
     /// A solid encloses nothing.
     #[error("a solid encloses no volume")]
@@ -436,9 +469,11 @@ fn default_tolerance(diagonal: f64) -> f64 {
 /// report counts them, and calls the result a guess
 /// ([`StepRepairReport::is_guess`]).
 ///
-/// The result is written as STEP, read back and checked before it is handed
-/// out, and refused where any face is left over, any solid empty, or size or
-/// volume changed by more than the options allow.
+/// The result is written as STEP that declares the uncertainty of the file it
+/// came from, or more where gaps were wider, read back and checked before it is handed
+/// out, and refused where any face is left over, any solid empty, any edge
+/// off a face it bounds, or size or volume changed by more than the options
+/// allow. A file that lists surfaces which are no faces is refused as well.
 ///
 /// # Errors
 ///
@@ -461,7 +496,7 @@ pub fn repair_step_solids(
     }
     let text = step_text(bytes).map_err(StepRepairRefusal::Unreadable)?;
     let mut topo = Topology::new();
-    let shape = read_shape(&text, &mut topo, options.limits)
+    let shape = read_shape(&text, &mut topo, options.limits, f64::INFINITY)
         .map_err(|refusal| StepRepairRefusal::Unreadable(refusal.into()))?;
     let request = MeshRequest {
         deflection: options.deflection,
@@ -473,7 +508,7 @@ pub fn repair_step_solids(
             reason: error.to_string(),
         })
     })?;
-    let before = StepShapeCounts::of(&surveyed, shape.unread.faces.len(), shape.unplaced);
+    let before = StepShapeCounts::of(&surveyed, &shape);
     let tolerance_mm = options
         .tolerance
         .unwrap_or_else(|| default_tolerance(before.diagonal_mm));
@@ -493,6 +528,24 @@ pub fn repair_step_solids(
     if shape.unread.with_nothing_left > 0 {
         return Err(refuse(StepRepairRefusal::FacesNotRead {
             faces: shape.unread.with_nothing_left,
+        }));
+    }
+    if !shape.surfaces.is_empty() {
+        return Err(refuse(StepRepairRefusal::SurfacesNotRead {
+            surfaces: shape.surfaces.len(),
+        }));
+    }
+
+    // Solids that close are not touched, so neither are their gaps.
+    let mut kept = OffFaces::default();
+    for body in shape.bodies.iter().filter(|body| body.is_solid) {
+        kept.edges += body.off_faces.edges;
+        kept.gap = kept.gap.max(body.off_faces.gap);
+    }
+    if kept.edges > 0 {
+        return Err(refuse(StepRepairRefusal::EdgesOffFaces {
+            edges: kept.edges,
+            gap_mm: kept.gap,
         }));
     }
 
@@ -537,8 +590,18 @@ pub fn repair_step_solids(
                 .map_err(|error| refuse(unsound(&error)))?;
         expected.add(volume, error);
     }
-    let step = write_step(&topo, &solids).map_err(|error| refuse(unsound(&error)))?;
-    let check = read_back(&step, solids.len(), expected, options).map_err(refuse)?;
+    // The part is known no better than before: gaps the file allowed for are
+    // still there.
+    let step = write_step_within(&topo, &solids, shape.uncertainty)
+        .map_err(|error| refuse(unsound(&error)))?;
+    // The writer declares whatever makes the file true, a plane that misses its
+    // corners by half the part as well.
+    let most_gap = if closed.solids.is_empty() {
+        shape.uncertainty
+    } else {
+        shape.uncertainty.max(tolerance_mm)
+    };
+    let check = read_back(&step, solids.len(), expected, most_gap, options).map_err(refuse)?;
     let after = StepShapeCounts::from(&check);
     let size_change = (after.diagonal_mm - before.diagonal_mm).abs() / before.diagonal_mm;
     let volume_change = (before.volume_mm3 > 0.0)
@@ -568,6 +631,8 @@ pub fn repair_step_solids(
             new_faces: closed.new_faces,
             curved_faces: closed.curved_faces,
             open_pieces: closed.open_pieces,
+            reordered_loops: reordered_loops(&diagnostics),
+            edges_off_faces: surveyed.off_faces.edges,
             before,
             after,
             volume_change,
@@ -608,18 +673,20 @@ impl From<CloseRefusal> for StepRepairRefusal {
 }
 
 /// What the written file is to a reader, if that is `count` solids of
-/// the `expected` volume together.
+/// the `expected` volume together whose edges lie within `most_gap`
+/// millimetres of their faces.
 fn read_back(
     step: &str,
     count: usize,
     expected: VolumeTotal,
+    most_gap: f64,
     options: &StepRepairOptions,
 ) -> Result<StepSolidCheck, StepRepairRefusal> {
     // The file is our own: it may be longer than the one it came from.
     let mut limits = options.limits;
     limits.max_input_bytes = limits.max_input_bytes.max(step.len());
     limits.max_model_entities = limits.max_model_entities.max(step.len());
-    let check = check_step_solids(
+    let check = check(
         step.as_bytes(),
         &StepCheckOptions {
             limits,
@@ -627,12 +694,19 @@ fn read_back(
             keep_triangles: options.keep_triangles,
             exact_volume: options.exact_volume,
         },
+        most_gap,
     );
     match &check.outcome {
         StepSolidOutcome::ClosedSolids => {}
         StepSolidOutcome::FacesNotTriangulated => {
             return Err(StepRepairRefusal::FacesNotTriangulated {
                 faces: check.untriangulated_faces.len(),
+            });
+        }
+        StepSolidOutcome::EdgesOffFaces => {
+            return Err(StepRepairRefusal::EdgesOffFaces {
+                edges: check.edges_off_faces,
+                gap_mm: check.widest_gap_mm,
             });
         }
         StepSolidOutcome::SolidWithoutVolume => return Err(StepRepairRefusal::NoVolume),

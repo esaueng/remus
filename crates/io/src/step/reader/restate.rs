@@ -17,6 +17,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
+use super::loose_surfaces::with_set_members;
 use super::structure::representation_items;
 use super::{
     AttrSlot, EntityKind, ImportLimits, IoError, StepEntity, StepImportDiagnostic,
@@ -280,9 +281,10 @@ fn straight_edge(
 
 /// Give the shells and faces no body owns a surface model of their own.
 ///
-/// Those a shape representation lists join one it lists too, so they are
-/// placed with it. Those nothing lists are read only where the file states no
-/// body at all: beside one they may be leftovers, and are reported instead.
+/// Those a shape representation lists, by themselves or in a geometric set,
+/// join one it lists too, so they are placed with it. Those nothing lists are
+/// read only where the file states no body at all: beside one they may be
+/// leftovers, and are reported instead.
 fn own_loose_faces(added: &mut Added<'_, '_>) -> Result<Option<StepImportDiagnostic>, IoError> {
     let shells: BTreeMap<u64, Vec<u64>> = added
         .entities
@@ -318,6 +320,7 @@ fn own_loose_faces(added: &mut Added<'_, '_>) -> Result<Option<StepImportDiagnos
         .entities
         .iter()
         .filter_map(|(&id, entity)| Some((id, representation_items(entity)?.ok()?)))
+        .map(|(id, items)| (id, with_set_members(added.entities, items)))
         .collect();
     for (representation, items) in listing {
         let mut own = Vec::new();

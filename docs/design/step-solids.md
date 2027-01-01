@@ -18,15 +18,19 @@ is its `outcome`:
    `Damaged` (cut short, no STEP file, nothing left without a missing
    entity, or a missing entity that says which bodies there are, where they
    stand or how large they are) from
-   `Contradictory` (whole, but an edge misses its own end, say) and from
+   `Contradictory` (whole, but an edge misses its own end, say, or the edges
+   of a loop do not follow each other) and from
    `Unsupported` and `LimitExceeded`, which say nothing against the file.
 2. `FacesNotTriangulated`
 3. `NoSolid`
 4. `SolidWithoutVolume`: at most `max(diagonal³ · 1e-12, 1e-12)` mm³, by the
    solid's own diagonal.
 5. `SolidVolumeUndecided`: whether a solid has a volume cannot be told.
-6. `LooseFaces`: faces beside the solids, read or not.
-7. `ClosedSolids`
+6. `EdgesOffFaces`: every edge is used once each way, but some leave the
+   surface of a face they bound.
+7. `LooseFaces`: faces beside the solids, read or not, or surfaces that are no
+   faces.
+8. `ClosedSolids`
 
 A solid is one the file states as a solid and whose shells close. An edge
 used once does not open it where it lies along edges of other faces within
@@ -41,6 +45,50 @@ closed or not, are loose. Faces whose normals point into the material are
 turned round before anything is measured, and counted in `inverted_faces`. A
 shell may hold
 several separate bodies: that is one solid, and its `pieces` tell.
+
+### Loops out of order
+
+An `EDGE_LOOP` lists its edges in the order they are walked. A list that does
+not still uses every edge once each way, so the shell counts as closed while
+the face is another region (`reader/loop_order.rs`).
+
+The order of the list is stated once. Which way each edge is walked is stated
+twice: by the loop, and by the neighbouring face, which walks it the other
+way. So where these directions leave one order in which every edge is walked
+once, that is the order. The loop is read in it, `reordered_loops` counts it,
+`step_loop_reordered` names it, and a repair has the doubt `ReorderedLoops`.
+Any other list makes the file `Contradictory`: an edge missing, twice, or the
+wrong way round leaves no order, and two slits from one corner leave two.
+
+What is compared is where edges end in space, not in the parameters of the
+surface. Closed edges, seams walked up and down, and the ends of a wall at a
+tip or a pole follow each other like any edges, and vertices of their own in
+one place are one place. Edges that follow each other but for a gap do so if
+it is within the declared uncertainty, or within 0.001 mm and a thousandth of
+the loop.
+
+### Surfaces that are no faces
+
+A representation may list a surface by itself, or in a `GEOMETRIC_SET`: a
+trimmed patch, a spline, a whole plane. Nothing here makes a face of one.
+Each is in `unread_surfaces`, with a diagnostic for each kind
+(`reader/loose_surfaces.rs`), whether there is a solid or not. Beside closed
+solids the outcome is `LooseFaces`; alone in a file, `Unsupported`. A surface
+that a face lies on as well is not among them, nor are points and curves.
+Faces and shells in a set are read, as if they were listed by themselves.
+
+### Edges off their faces
+
+An edge used once each way says that two faces share it, not that it lies on
+them. Where one leaves the surface of a face by more than 0.001 mm and more
+than the declared uncertainty, the solid is closed edge by edge and its
+surfaces do not meet: a plane may stand half a millimetre off its own corners,
+and the mesh, which follows the edges, does not show it. Either the edge or
+the surface is wrong, and nobody can tell which, so the outcome is not
+`ClosedSolids`. `edges_off_faces` counts them and `widest_gap_mm` is the
+widest gap. It is found at a few points of each edge, so edges may leave their
+faces in between and not be counted; loose faces, and bodies past the bounded
+work of `solid_audit.rs`, are not looked at.
 
 The check meshes every face, and hands the triangles out per face in file
 order, so a caller that draws the part need not mesh it again. Assemblies are
@@ -112,7 +160,7 @@ the one most systems write surfaces in, and by the other surface and facet
 representations of the standard.
 
 Refused as `Unsupported`: CSG and swept solids, faces without a surface of
-their own, trimmed surfaces in geometric sets, several DATA sections, several
+their own, surfaces with no face in the file, several DATA sections, several
 or placed tessellated bodies, and compressed or UTF-16 files.
 
 ## Repair
@@ -130,7 +178,11 @@ knows nothing of files.
 3. The result is written, read back by the check and compared: every face in
    a closed solid with a volume and with triangles, the diagonal changed by
    at most 2 %, the volume, if there was one, by at most 5 %, and the volume
-   of the file that of the solids to `1e-6`.
+   of the file that of the solids to `1e-6`. No edge may leave a face by more
+   than the source allowed for, or than the tolerance where faces were joined
+   (`EdgesOffFaces`): the writer declares an uncertainty that covers any gap,
+   so what the file says of itself does not count here. It declares no less
+   than its source did.
 
 Volumes are exact there, except on wasm32, where they are read from triangles
 unless asked for. That is enough for the 5 %: solids that were closed are not
@@ -209,6 +261,9 @@ Time and memory are in proportion to the faces and edges, but for these:
 - `UnreadFaces`: the file names faces it does not state in full.
 - `UnplacedBodies`: the file places bodies, and does not say where some
   belong.
+- `ReorderedLoops`: the edges of a loop were put in order.
+- `EdgesOffFaces`: edges left a face they bound, and joining moved them onto
+  it. Which of the two was right is not in the file.
 
 None holds where edges were only joined, or where one flat face, with or
 without holes, closed one piece into one solid.
@@ -216,6 +271,7 @@ without holes, closed one piece into one solid.
 ### What it does not do
 
 - Drop faces. A second copy of a face of a solid is a loose face and refuses.
+  So do surfaces that are no faces (`SurfacesNotRead`).
 - Cover an open body beside a closed one: which of the two was meant to close
   is not in the file.
 - Find a face that was left out where faces around it were left out too: a

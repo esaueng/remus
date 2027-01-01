@@ -53,7 +53,7 @@ const MAX_AUDIT_WORK: usize = 1 << 21;
 /// reported, in millimetres, unless the file declares a coarser uncertainty.
 /// Files routinely carry gaps of a micrometre; those of the reported size
 /// move a volume or a mesh.
-const REPORTED_GAP_MM: f64 = 1e-3;
+pub(super) const REPORTED_GAP_MM: f64 = 1e-3;
 
 /// Points of an edge measured against a surface, ends left out: they are the
 /// vertices, which other checks hold.
@@ -83,6 +83,17 @@ pub(super) struct SolidFinding {
     pub(super) closure: Closure,
     /// Faces whose normal points into the material, of a closed solid.
     pub(super) inward: Vec<FaceId>,
+    /// Edges that leave the surface of a face they bound.
+    pub(super) off_faces: OffFaces,
+}
+
+/// Edges that leave the surface of a face they bound.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(in crate::step) struct OffFaces {
+    /// How many, each counted with every face it leaves.
+    pub(in crate::step) edges: usize,
+    /// The widest gap, in millimetres.
+    pub(in crate::step) gap: f64,
 }
 
 /// Whether the faces round every edge can be those of a solid, once `found`
@@ -280,9 +291,11 @@ impl StepBuilder<'_> {
     }
 
     fn audit_shells(&mut self, brep_id: u64, solid_id: SolidId) -> Result<SolidFinding, IoError> {
-        let found = |closure| SolidFinding {
+        let mut off_faces = OffFaces::default();
+        let found = |closure, off_faces| SolidFinding {
             closure,
             inward: Vec::new(),
+            off_faces,
         };
         let faces = solid_faces(self.topo, solid_id)?;
         // How often each edge is used, and how often forward.
@@ -317,16 +330,21 @@ impl StepBuilder<'_> {
         }
         let hanging = uses.values().any(|&(count, _)| count > 1 && count % 2 == 1);
         if work > MAX_AUDIT_WORK {
-            return Ok(found(if hanging {
+            let closure = if hanging {
                 Closure::Open
             } else if uses.values().all(|&used| used == (2, 1)) {
                 Closure::Closed
             } else {
                 Closure::Undecided
-            }));
+            };
+            return Ok(found(closure, off_faces));
         }
         let gaps = self.edges_off_faces(&faces)?;
         if let Some(worst) = gaps.iter().max_by(|a, b| a.distance.total_cmp(&b.distance)) {
+            off_faces = OffFaces {
+                edges: gaps.len(),
+                gap: worst.distance,
+            };
             self.diagnostics.push(StepImportDiagnostic::EdgesOffFaces {
                 solid_entity: brep_id,
                 face_entity: self
@@ -363,11 +381,12 @@ impl StepBuilder<'_> {
         let Some(FreeEdges { open, joined }) =
             match_free_edges(self.topo, &boundaries, self.model_tolerance_cap)?
         else {
-            return Ok(found(if hanging {
+            let closure = if hanging {
                 Closure::Open
             } else {
                 Closure::Undecided
-            }));
+            };
+            return Ok(found(closure, off_faces));
         };
         if !open.is_empty() {
             self.diagnostics.push(StepImportDiagnostic::ShellNotClosed {
@@ -377,7 +396,7 @@ impl StepBuilder<'_> {
             });
             // Rays leave an open body through the gap, so their parity says
             // nothing about its normals.
-            return Ok(found(Closure::Open));
+            return Ok(found(Closure::Open, off_faces));
         }
         let found = inward_faces_joined(self.topo, solid_id, &joined)?;
         let closure = if hanging {
@@ -406,13 +425,16 @@ impl StepBuilder<'_> {
         Ok(SolidFinding {
             closure,
             inward: found.inward,
+            off_faces,
         })
     }
 
     /// Every edge use whose edge leaves its face's surface by more than the
-    /// file declares and [`REPORTED_GAP_MM`].
+    /// file declares, or [`StepBuilder::most_gap`] where that is less, and
+    /// [`REPORTED_GAP_MM`].
     fn edges_off_faces(&self, faces: &[FaceId]) -> Result<Vec<Gap>, IoError> {
-        let allowed = self.model_tolerance_cap.max(REPORTED_GAP_MM);
+        let most = self.most_gap.max(REPORTED_GAP_MM);
+        let allowed = self.model_tolerance_cap.max(REPORTED_GAP_MM).min(most);
         let mut gaps = Vec::new();
         let mut searches = 0;
         for &face_id in faces {
@@ -424,7 +446,7 @@ impl StepBuilder<'_> {
                     let start = self.topo.vertex(edge.start())?.point();
                     let end = self.topo.vertex(edge.end())?.point();
                     let (first, last) = stored_range(edge)?;
-                    let limit = allowed.max(edge.effective_tolerance(0.0));
+                    let limit = allowed.max(edge.effective_tolerance(0.0).min(most));
                     let mut worst: Option<(Vec3, Point3)> = None;
                     for fraction in GAP_FRACTIONS {
                         let point = edge.curve().evaluate_with_endpoints(

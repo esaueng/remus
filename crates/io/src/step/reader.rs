@@ -44,6 +44,8 @@ use super::pcurve_chart::{
 pub(super) mod facets;
 mod generator_record;
 mod implied_knots;
+mod loop_order;
+pub(super) mod loose_surfaces;
 mod null_step;
 mod outer_bound;
 mod pairing;
@@ -53,7 +55,7 @@ mod restate;
 pub(super) mod sew;
 pub(super) mod shape;
 mod shared_uncertainty;
-mod solid_audit;
+pub(super) mod solid_audit;
 #[path = "reader/structure.rs"]
 pub mod structure;
 mod structure_damage;
@@ -946,6 +948,25 @@ pub enum StepImportDiagnostic {
         /// How many the file states.
         face_count: usize,
     },
+    /// An `EDGE_LOOP` lists its edges out of order. They can be walked in
+    /// one order only, each the way the file states, and were read in it.
+    LoopReordered {
+        /// STEP `EDGE_LOOP` entity number.
+        edge_loop_entity: u64,
+        /// Edges the loop has.
+        edge_count: usize,
+    },
+    /// Shape representations of the file list surfaces that bound nothing
+    /// and are not read as faces, by themselves or in a geometric set, so
+    /// what was read is not the whole file. Reported once per kind.
+    SurfacesNotRead {
+        /// The STEP entity type.
+        surface_type: &'static str,
+        /// The lowest-numbered such surface.
+        surface_entity: u64,
+        /// How many the file lists.
+        surface_count: usize,
+    },
     /// The file's product structure could not be read, so every body stands
     /// once, where it is defined.
     ProductStructureNotRead {
@@ -1018,6 +1039,8 @@ impl StepImportDiagnostic {
             | Self::OccurrencesNotPlaced { .. }
             | Self::BodiesNotRead { .. }
             | Self::FacesNotListed { .. }
+            | Self::LoopReordered { .. }
+            | Self::SurfacesNotRead { .. }
             | Self::ProductStructureNotRead { .. }
             | Self::SolidClosureUndecided { .. }
             | Self::ElementaryNormalized { .. }
@@ -1369,6 +1392,40 @@ impl remus_math::diagnostic::ToDiagnostic for StepImportDiagnostic {
                 usize::try_from(*face_entity).unwrap_or(usize::MAX),
             )
             .with_detail("faceCount", *face_count),
+            Self::LoopReordered {
+                edge_loop_entity,
+                edge_count,
+            } => Diagnostic::new(
+                FailureCategory::InvalidTopology,
+                "step_loop_reordered",
+                format!(
+                    "the {edge_count} edges of EDGE_LOOP #{edge_loop_entity} do not follow one \
+                     another as listed; they were read in the only order in which they do"
+                ),
+            )
+            .with_detail(
+                "edgeLoopEntity",
+                usize::try_from(*edge_loop_entity).unwrap_or(usize::MAX),
+            )
+            .with_detail("edgeCount", *edge_count),
+            Self::SurfacesNotRead {
+                surface_type,
+                surface_entity,
+                surface_count,
+            } => Diagnostic::new(
+                FailureCategory::Unsupported,
+                "step_surfaces_not_read",
+                format!(
+                    "the file lists {surface_count} {surface_type} surfaces (the first \
+                     #{surface_entity}) that are not faces; they were left out"
+                ),
+            )
+            .with_detail("surfaceType", *surface_type)
+            .with_detail(
+                "surfaceEntity",
+                usize::try_from(*surface_entity).unwrap_or(usize::MAX),
+            )
+            .with_detail("surfaceCount", *surface_count),
             Self::ProductStructureNotRead { reason } => Diagnostic::new(
                 FailureCategory::Unsupported,
                 "step_product_structure_not_read",
@@ -4374,6 +4431,12 @@ struct StepBuilder<'a> {
     /// applied to every length- and angle-valued quantity as it is read.
     units: UnitScale,
     legacy_cone_pcurves: bool,
+    /// Whether the edges of every loop must follow one another
+    /// ([`loop_order`]).
+    holds_loops: bool,
+    /// The widest gap between an edge and a face it bounds that
+    /// [`solid_audit`] lets pass, in millimetres, whatever the file declares.
+    most_gap: f64,
     /// Hostile-input budgets: every allocation-driving attribute count
     /// (bound lists, point aggregates, knot expansions) is measured against
     /// these before the buffer is sized.
@@ -4541,6 +4604,8 @@ impl<'a> StepBuilder<'a> {
             entities,
             units,
             legacy_cone_pcurves: false,
+            holds_loops: false,
+            most_gap: f64::INFINITY,
             limits,
             generated_entities: Cell::new(0),
             bound_budget: FaceBoundBudget::new(entities.len()),
@@ -8609,6 +8674,7 @@ impl<'a> StepBuilder<'a> {
                 },
             ));
         }
+        self.follow_loop(loop_ref, &mut uses)?;
         if reverse {
             uses.reverse();
             for (oriented, _) in &mut uses {

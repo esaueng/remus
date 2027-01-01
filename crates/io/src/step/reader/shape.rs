@@ -24,7 +24,8 @@ use remus_topology::explorer::{solid_edges, solid_faces, solid_vertices};
 use remus_topology::face::FaceId;
 use remus_topology::solid::{Solid, SolidId};
 
-use super::solid_audit::{Closure, fits_a_solid};
+use super::loose_surfaces::{self, LooseSurface, loose_surfaces};
+use super::solid_audit::{Closure, OffFaces, fits_a_solid};
 use super::structure::{ProductGraph, UNREAD_BODY_KINDS, unread_bodies};
 use super::structure_damage::{missing_entity, places_bodies};
 use super::unread_faces::{Unread, leave_out};
@@ -68,6 +69,9 @@ pub(in crate::step) struct ShapeBody {
     pub(in crate::step) open_edges: usize,
     /// Faces stated inside out, already turned round.
     pub(in crate::step) turned_faces: usize,
+    /// Edges that leave the surface of a face they bound, if it is stated as
+    /// a solid.
+    pub(in crate::step) off_faces: OffFaces,
 }
 
 /// A whole file.
@@ -83,11 +87,14 @@ pub(in crate::step) struct Shape {
     pub(in crate::step) unplaced: usize,
     /// Faces that are not there because the file lacks a part of them.
     pub(in crate::step) unread: Unread,
+    /// Surfaces that are not there because they are no faces.
+    pub(in crate::step) surfaces: Vec<LooseSurface>,
 }
 
 type Entities<'a> = HashMap<u64, StepEntity<'a>>;
 
-/// Surfaces a geometric set may hold in place of faces.
+/// Surfaces that stand for a face where a file without bodies states them,
+/// listed or not.
 const LOOSE_SURFACES: [&str; 3] = [
     "RECTANGULAR_TRIMMED_SURFACE",
     "CURVE_BOUNDED_SURFACE",
@@ -100,16 +107,20 @@ const LOOSE_SURFACES: [&str; 3] = [
 /// them are left out and named in [`Shape::unread`]. A file of which nothing
 /// can be read that way is damaged.
 ///
+/// An edge that leaves a face it bounds by more than `most_gap` millimetres is
+/// counted ([`ShapeBody::off_faces`]) whatever uncertainty the file declares.
+///
 /// `topo` keeps what a failed attempt allocated.
 pub(in crate::step) fn read_shape(
     input: &str,
     topo: &mut Topology,
     limits: ImportLimits,
+    most_gap: f64,
 ) -> Result<Shape, ShapeRefusal> {
     ensure_input_size(input.len(), limits).map_err(whole)?;
     let mut entities = parse_step_entities(input, limits).map_err(damaged)?;
     facets::check_sections(input, limits, entities.len()).map_err(damaged)?;
-    match build(input, &mut entities, topo, limits) {
+    match build(input, &mut entities, topo, limits, most_gap) {
         Ok(shape) if shape.bodies.is_empty() => Err(ShapeRefusal::NoFaces),
         Ok(shape) => Ok(shape),
         Err(refusal @ ShapeRefusal::Contradictory(_)) => {
@@ -121,7 +132,7 @@ pub(in crate::step) fn read_shape(
                 return Err(refusal);
             };
             *topo = Topology::new();
-            read_the_rest(input, stated, topo, limits).unwrap_or(Err(damage))
+            read_the_rest(input, stated, topo, limits, most_gap).unwrap_or(Err(damage))
         }
         Err(refusal) => Err(refusal),
     }
@@ -135,13 +146,14 @@ fn read_the_rest(
     mut entities: Entities<'_>,
     topo: &mut Topology,
     limits: ImportLimits,
+    most_gap: f64,
 ) -> Option<Result<Shape, ShapeRefusal>> {
     restate::restate_kinds(&mut entities).ok()?;
     let unread = leave_out(&mut entities);
     if unread.faces.is_empty() {
         return None;
     }
-    match build(input, &mut entities, topo, limits) {
+    match build(input, &mut entities, topo, limits, most_gap) {
         Ok(shape) if shape.bodies.is_empty() => None,
         Ok(shape) => Some(Ok(Shape { unread, ..shape })),
         Err(ShapeRefusal::Contradictory(_) | ShapeRefusal::NoFaces) => None,
@@ -192,6 +204,7 @@ fn build(
     entities: &mut Entities<'_>,
     topo: &mut Topology,
     limits: ImportLimits,
+    most_gap: f64,
 ) -> Result<Shape, ShapeRefusal> {
     restate::restate_kinds(entities).map_err(whole)?;
     // Before anything is added that the file does not state.
@@ -199,6 +212,7 @@ fn build(
     if let Some(missing) = missing_entity(entities, places_bodies) {
         return Err(not_stated(missing));
     }
+    let surfaces = loose_surfaces(entities);
     let unlisted = restate::restate_bodies(entities, limits).map_err(whole)?;
     let entities = &*entities;
     if let Some(StepImportDiagnostic::BodiesNotRead {
@@ -218,7 +232,7 @@ fn build(
         .collect();
     roots.sort_unstable();
     if roots.is_empty() {
-        return build_without_roots(entities, topo, limits);
+        return build_without_roots(entities, topo, limits, surfaces);
     }
 
     let units = resolve_unit_scale(entities, true)
@@ -228,6 +242,8 @@ fn build(
         StepBuilder::new_with_roots(topo, entities, units, limits, BodyRoots::Everything)
             .map_err(whole)?;
     builder.legacy_cone_pcurves = legacy_cone_pcurve_header(input, limits).map_err(whole)?;
+    builder.holds_loops = true;
+    builder.most_gap = most_gap;
     let placed = ProductGraph::read_bodies(entities, true).and_then(|graph| {
         let placements = graph.placements(&builder, limits)?;
         Ok((graph, placements))
@@ -252,6 +268,7 @@ fn build(
     let mut diagnostics = std::mem::take(&mut builder.diagnostics);
     drop(builder);
     diagnostics.extend(unlisted);
+    diagnostics.extend(loose_surfaces::report(&surfaces));
     turn_faces(topo, &inward).map_err(whole)?;
 
     let instances = placed.and_then(|(graph, placements)| {
@@ -316,6 +333,7 @@ fn build(
         uncertainty,
         unplaced,
         unread: Unread::default(),
+        surfaces,
     })
 }
 
@@ -325,6 +343,7 @@ fn build_without_roots(
     entities: &Entities<'_>,
     topo: &mut Topology,
     limits: ImportLimits,
+    surfaces: Vec<LooseSurface>,
 ) -> Result<Shape, ShapeRefusal> {
     if let Some(StepImportDiagnostic::TessellatedBodiesOnly {
         tessellated_entity, ..
@@ -335,12 +354,12 @@ fn build_without_roots(
         let (solid, origins) = facets::read_open(entities, topo, limits).map_err(whole)?;
         let face_entities: Vec<u64> = origins.iter().map(|face| face.source_face).collect();
         let (open_edges, closed, turned) = close_facets(topo, solid).map_err(whole)?;
-        let diagnostics = match closed {
-            None => vec![StepImportDiagnostic::SolidClosureUndecided {
+        let mut diagnostics = loose_surfaces::report(&surfaces);
+        if closed.is_none() {
+            diagnostics.push(StepImportDiagnostic::SolidClosureUndecided {
                 solid_entity: tessellated_entity,
-            }],
-            Some(_) => Vec::new(),
-        };
+            });
+        }
         let faces = solid_faces(topo, solid).map_err(topology)?;
         let turned_entities: HashSet<u64> = faces
             .iter()
@@ -355,25 +374,29 @@ fn build_without_roots(
                 face_entities,
                 open_edges,
                 turned_faces: turned_entities.len(),
+                off_faces: OffFaces::default(),
             }],
             diagnostics,
             uncertainty: Tolerance::new().linear,
             unplaced: 0,
             unread: Unread::default(),
+            surfaces,
         });
     }
+    let listed = surfaces
+        .first()
+        .map(|surface| (surface.entity, surface.kind.to_string()));
     let unread = entities
         .iter()
         .filter(|(_, entity)| {
             is_instance_of_any(entity, &LOOSE_SURFACES)
                 || is_instance_of_any(entity, &UNREAD_BODY_KINDS)
         })
-        .min_by_key(|(id, _)| **id);
+        .map(|(&id, entity)| (id, super::diagnostic_entity_type(entity)))
+        .chain(listed)
+        .min();
     match unread {
-        Some((id, entity)) => Err(ShapeRefusal::Unsupported(format!(
-            "{} #{id}",
-            super::diagnostic_entity_type(entity)
-        ))),
+        Some((id, kind)) => Err(ShapeRefusal::Unsupported(format!("{kind} #{id}"))),
         None => Err(ShapeRefusal::NoFaces),
     }
 }
@@ -444,6 +467,10 @@ fn build_solid(
         .as_ref()
         .map(|finding| finding.inward.clone())
         .unwrap_or_default();
+    let off_faces = finding
+        .as_ref()
+        .map(|finding| finding.off_faces)
+        .unwrap_or_default();
     let faces = solid_faces(builder.topo, solid)?;
     Ok((
         ShapeBody {
@@ -453,6 +480,7 @@ fn build_solid(
             face_entities: face_entities(&builder.built_faces, &faces),
             open_edges: open_edges(builder.topo, &faces)?.single,
             turned_faces: inward.len(),
+            off_faces,
         },
         inward,
     ))
@@ -474,6 +502,7 @@ fn build_sheets(builder: &mut StepBuilder<'_>, root: u64) -> Result<Vec<ShapeBod
             face_entities: face_entities(&builder.built_faces, &faces),
             open_edges: open_edges(builder.topo, &faces)?.single,
             turned_faces: 0,
+            off_faces: OffFaces::default(),
         });
     }
     Ok(bodies)

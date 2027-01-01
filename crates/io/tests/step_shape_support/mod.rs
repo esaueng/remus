@@ -250,3 +250,48 @@ pub fn facet_solid(topo: &mut Topology, triangles: &[Vec<Point3>]) -> SolidId {
     }
     remus_io::stl::import::import_mesh(topo, &mesh, 1e-7).unwrap()
 }
+
+/// The statement of entity `id`, from its kind on.
+pub fn statement(text: &str, id: u64) -> &str {
+    let head = format!("#{id}");
+    text.split(';')
+        .filter_map(|statement| statement.trim().split_once('='))
+        .find(|(name, _)| name.trim() == head)
+        .unwrap_or_else(|| panic!("no #{id}"))
+        .1
+        .trim()
+}
+
+/// What entity `id` refers to, in the order it does.
+pub fn refs(text: &str, id: u64) -> Vec<u64> {
+    let digits = |part: &str| -> String { part.chars().take_while(char::is_ascii_digit).collect() };
+    let parts = statement(text, id).split('#').skip(1);
+    parts.map(|part| digits(part).parse().unwrap()).collect()
+}
+
+/// `text` with `edges` in the list of `EDGE_LOOP` `id`.
+pub fn with_loop(text: &str, id: u64, edges: &[u64]) -> String {
+    let (head, _) = statement(text, id).rsplit_once('(').unwrap();
+    edit(
+        text,
+        id,
+        statement(text, id),
+        &format!("{head}({}))", list(edges)),
+    )
+}
+
+/// `text` with more statements at its end.
+pub fn with_more(text: &str, more: &str) -> String {
+    let end = text.rfind("ENDSEC;").unwrap();
+    format!("{}{more}{}", &text[..end], &text[end..])
+}
+
+/// `text` with `items` listed first in the representation of its solids, and
+/// the statements they need.
+pub fn listing(text: &str, items: &str, more: &str) -> String {
+    let shape = entities(text, "ADVANCED_BREP_SHAPE_REPRESENTATION")
+        .first()
+        .copied()
+        .unwrap_or_else(|| entities(text, "SHAPE_REPRESENTATION")[0]);
+    with_more(&edit(text, shape, "(#", &format!("({items},#")), more)
+}

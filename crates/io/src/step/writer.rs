@@ -474,12 +474,33 @@ pub fn write_step_bodies(
 /// Returns an error if both root lists are empty, a sheet handle has the wrong
 /// body class, validation properties are requested for a sheet document,
 /// topology lookup fails, or an unsupported geometry type is encountered.
-#[allow(clippy::too_many_lines)]
 pub fn write_step_bodies_with_options(
     topo: &Topology,
     solids: &[SolidId],
     sheets: &[remus_topology::shell::ShellId],
     options: &StepWriteOptions,
+) -> Result<String, IoError> {
+    write_bodies(topo, solids, sheets, options, 0.0)
+}
+
+/// [`write_step`] of a part that is known no closer than `uncertainty`
+/// millimetres: the file declares that much, or more where the part needs
+/// it.
+pub(in crate::step) fn write_step_within(
+    topo: &Topology,
+    solids: &[SolidId],
+    uncertainty: f64,
+) -> Result<String, IoError> {
+    write_bodies(topo, solids, &[], &StepWriteOptions::default(), uncertainty)
+}
+
+#[allow(clippy::too_many_lines)]
+fn write_bodies(
+    topo: &Topology,
+    solids: &[SolidId],
+    sheets: &[remus_topology::shell::ShellId],
+    options: &StepWriteOptions,
+    least_uncertainty: f64,
 ) -> Result<String, IoError> {
     if solids.is_empty() && sheets.is_empty() {
         return Err(IoError::InvalidTopology {
@@ -496,7 +517,7 @@ pub fn write_step_bodies_with_options(
     // any such seam on a private copy before anything is written.
     let relocated = seam::relocate_crossed_seams(topo, solids, sheets)?;
     let topo = relocated.as_ref().unwrap_or(topo);
-    let uncertainty = export_uncertainty(topo, solids, sheets)?;
+    let uncertainty = export_uncertainty(topo, solids, sheets)?.max(least_uncertainty);
 
     let mut ctx = StepWriteContext::new(options.clone());
 
