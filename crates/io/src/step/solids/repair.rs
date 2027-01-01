@@ -10,6 +10,7 @@ use remus_topology::Topology;
 use remus_topology::explorer::solid_faces;
 use remus_topology::solid::SolidId;
 
+use super::super::reader::StepImportDiagnostic;
 use super::super::reader::shape::read_shape;
 use super::super::writer::write_step;
 use super::measure::{ExactVolume, MeshRequest, SolidVolume, Survey, solid_volume, survey};
@@ -151,6 +152,9 @@ pub struct StepShapeCounts {
     pub loose_faces: usize,
     /// Faces that could not be read, see [`StepSolidCheck::unread_faces`].
     pub unread_faces: usize,
+    /// Bodies the file does not say the place of, see
+    /// [`StepSolidCheck::unplaced_bodies`].
+    pub unplaced_bodies: usize,
     /// Edges that bound one face, once.
     pub open_edges: usize,
     /// What the solids enclose, in cubic millimetres.
@@ -160,12 +164,13 @@ pub struct StepShapeCounts {
 }
 
 impl StepShapeCounts {
-    fn of(survey: &Survey, unread_faces: usize) -> Self {
+    fn of(survey: &Survey, unread_faces: usize, unplaced_bodies: usize) -> Self {
         Self {
             solids: survey.solids.len(),
             faces: survey.faces,
             loose_faces: survey.loose_faces,
             unread_faces,
+            unplaced_bodies,
             open_edges: survey.open_edges,
             volume_mm3: survey.volume_mm3(),
             diagonal_mm: survey.diagonal_mm(),
@@ -180,6 +185,7 @@ impl From<&StepSolidCheck> for StepShapeCounts {
             faces: check.faces,
             loose_faces: check.loose_faces,
             unread_faces: check.unread_faces.len(),
+            unplaced_bodies: check.unplaced_bodies,
             open_edges: check.open_edges,
             volume_mm3: check.volume_mm3,
             diagonal_mm: check.diagonal_mm,
@@ -233,6 +239,9 @@ pub enum StepRepairDoubt {
     /// The file names faces it does not state in full. What was put in their
     /// place is not theirs.
     UnreadFaces,
+    /// The file places bodies, and does not say where some belong. They may
+    /// be in the wrong place, and more of them may be meant.
+    UnplacedBodies,
 }
 
 impl StepRepairReport {
@@ -240,7 +249,8 @@ impl StepRepairReport {
     ///
     /// There is none where edges were only joined, or where one flat face
     /// closed one piece into one solid: every other cover would have to
-    /// leave the plane its whole edge lies in.
+    /// leave the plane its whole edge lies in. Either way the file has to
+    /// state all its faces, and where its bodies belong.
     #[must_use]
     pub fn doubts(&self) -> Vec<StepRepairDoubt> {
         [
@@ -252,6 +262,10 @@ impl StepRepairReport {
                 StepRepairDoubt::SeveralSolids,
             ),
             (self.before.unread_faces > 0, StepRepairDoubt::UnreadFaces),
+            (
+                self.before.unplaced_bodies > 0,
+                StepRepairDoubt::UnplacedBodies,
+            ),
         ]
         .into_iter()
         .filter_map(|(holds, doubt)| holds.then_some(doubt))
@@ -273,6 +287,8 @@ pub struct StepRepair {
     pub step: String,
     /// What was done.
     pub report: StepRepairReport,
+    /// What the reader noticed of the file as it came.
+    pub diagnostics: Vec<StepImportDiagnostic>,
     /// [`check_step_solids`] of [`Self::step`]: always
     /// [`StepSolidOutcome::ClosedSolids`].
     pub check: StepSolidCheck,
@@ -447,7 +463,7 @@ pub fn repair_step_solids(
             reason: error.to_string(),
         })
     })?;
-    let before = StepShapeCounts::of(&surveyed, shape.unread.faces.len());
+    let before = StepShapeCounts::of(&surveyed, shape.unread.faces.len(), shape.unplaced);
     let tolerance_mm = options
         .tolerance
         .unwrap_or_else(|| default_tolerance(before.diagonal_mm));
@@ -479,7 +495,7 @@ pub fn repair_step_solids(
             loose.extend(solid_faces(&topo, body.solid).map_err(|error| refuse(unsound(&error)))?);
         }
     }
-    drop(shape);
+    let diagnostics = shape.diagnostics;
     let mut closed = ClosedFaces::default();
     if !loose.is_empty() {
         let openings = if solids.is_empty() {
@@ -547,6 +563,7 @@ pub fn repair_step_solids(
             volume_change,
             size_change,
         },
+        diagnostics,
         check,
         topology: topo,
         solids,
@@ -612,6 +629,14 @@ fn read_back(
                 reason: format!("written and read back it is {outcome:?}"),
             });
         }
+    }
+    if check.inverted_faces > 0 {
+        return Err(StepRepairRefusal::Unsound {
+            reason: format!(
+                "written and read back, {} faces look into it",
+                check.inverted_faces
+            ),
+        });
     }
     let within = volume * SAME_VOLUME + error + check.volume_error_mm3;
     let changed = (check.volume_mm3 - volume).abs() > within;

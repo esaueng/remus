@@ -844,3 +844,11 @@ fn bodies_that_meet_along_an_edge_stay_solid() {
         assert!(close(found.volume_mm3, 20.0));
     }
 }
+
+/// A hole wound as its outline is says nothing of the faces round it.
+#[test]
+fn a_hole_wound_the_wrong_way_opens_nothing() {
+    let found = check(include_str!("data/lipfuse_3x3_lip.step"));
+    assert_eq!(found.outcome, StepSolidOutcome::ClosedSolids);
+    assert_eq!((found.solids.len(), found.inverted_faces), (1, 0));
+}

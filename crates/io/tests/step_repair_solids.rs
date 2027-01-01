@@ -32,7 +32,9 @@ use step_shape_support::{
     poly_faces, shift, without, wrapped,
 };
 
-use StepRepairDoubt::{CurvedFace, SeparatePieces, SeveralNewFaces, SeveralSolids, UnreadFaces};
+use StepRepairDoubt::{
+    CurvedFace, SeparatePieces, SeveralNewFaces, SeveralSolids, UnplacedBodies, UnreadFaces,
+};
 use StepRepairMethod::{Healed, HealedAndCapped};
 
 /// The repair as programs for this machine get it, once it has done the same
@@ -816,5 +818,123 @@ fn damaged_files_and_wrong_options_are_refused_by_name() {
             error.refusal,
             StepRepairRefusal::InvalidOption { .. }
         ));
+    }
+}
+
+/// One tetrahedron of 10 cubic millimetres, mapped twice into the shape of a
+/// product.
+fn mapped_twice() -> String {
+    let at = |x, y, z| Point3::new(x, y, z);
+    let [a, b, c, d] = [
+        at(0.0, 0.0, 0.0),
+        at(3.0, 0.0, 0.0),
+        at(0.0, 4.0, 0.0),
+        at(0.0, 0.0, 5.0),
+    ];
+    let polygons = [[a, c, b], [a, b, d], [b, c, d], [a, d, c]].map(|corners| corners.to_vec());
+    let (faces, ids) = poly_faces(&polygons, 100);
+    let ids: Vec<String> = ids.iter().map(|id| format!("#{id}")).collect();
+    let geometry = format!(
+        "{faces}#10=CLOSED_SHELL('',({}));\n\
+         #11=MANIFOLD_SOLID_BREP('',#10);\n\
+         #12=SHAPE_REPRESENTATION('',(#11,#13),#4);\n\
+         #13=AXIS2_PLACEMENT_3D('',#14,$,$);\n\
+         #14=CARTESIAN_POINT('',(0.,0.,0.));\n\
+         #15=REPRESENTATION_MAP(#13,#12);\n\
+         #16=MAPPED_ITEM('',#15,#17);\n\
+         #17=AXIS2_PLACEMENT_3D('',#18,$,$);\n\
+         #18=CARTESIAN_POINT('',(10.,0.,0.));\n\
+         #19=MAPPED_ITEM('',#15,#20);\n\
+         #20=AXIS2_PLACEMENT_3D('',#21,$,$);\n\
+         #21=CARTESIAN_POINT('',(20.,0.,0.));\n\
+         #30=APPLICATION_CONTEXT('');\n\
+         #31=PRODUCT_CONTEXT('',#30,'');\n\
+         #32=PRODUCT('part','part','',(#31));\n\
+         #33=PRODUCT_DEFINITION_FORMATION('','',#32);\n\
+         #34=PRODUCT_DEFINITION_CONTEXT('',#30,'');\n\
+         #35=PRODUCT_DEFINITION('','',#33,#34);\n\
+         #36=PRODUCT_DEFINITION_SHAPE('','',#35);\n\
+         #37=SHAPE_DEFINITION_REPRESENTATION(#36,#5);\n",
+        ids.join(",")
+    );
+    wrapped("SHAPE_REPRESENTATION", "#16,#19", &geometry)
+}
+
+/// An occurrence that names a product the file does not hold was read as no
+/// assembly at all: one plate and one pin, where five parts belong.
+#[test]
+fn an_assembly_that_lacks_a_product_is_damaged() {
+    let text = include_str!("data/step_structure/nested_assembly_ap214.step");
+    let lacking = text.replacen("#5,#384,$);", "#5,#99999,$);", 1);
+    assert_ne!(lacking, text);
+    let damaged = |reason: &StepUnreadable| matches!(reason, StepUnreadable::Damaged { reason } if reason.contains("#99999"));
+    let found = check_step_solids(lacking.as_bytes(), &StepCheckOptions::default());
+    assert!(
+        matches!(&found.outcome, StepSolidOutcome::Unreadable(reason) if damaged(reason)),
+        "{found:?}"
+    );
+    let refused = refusal(&lacking);
+    assert!(
+        matches!(&refused, StepRepairRefusal::Unreadable(reason) if damaged(reason)),
+        "{refused:?}"
+    );
+}
+
+/// Whatever statement a file lacks, either the same solids are found in the
+/// same places, or the check says that something is missing and the repair
+/// refuses or doubts.
+#[test]
+fn no_missing_statement_loses_a_body_or_its_place_silently() {
+    let assembly = include_str!("data/step_structure/nested_assembly_ap214.step");
+    let colours = include_str!("data/step_structure/part_solid_and_face_colours_inch.step");
+    let options = StepCheckOptions::default().with_triangles(false);
+    for (name, text, solids) in [
+        ("assembly", assembly.to_string(), 5),
+        ("colours", colours.to_string(), 2),
+        ("mapped", mapped_twice(), 2),
+    ] {
+        let whole = check_step_solids(text.as_bytes(), &options);
+        assert_eq!(whole.outcome, StepSolidOutcome::ClosedSolids, "{whole:?}");
+        assert_eq!((whole.solids.len(), whole.unplaced_bodies), (solids, 0));
+        let ids: Vec<u64> = text
+            .split(';')
+            .filter_map(|statement| {
+                let (id, _) = statement.trim().split_once('=')?;
+                id.trim().strip_prefix('#')?.parse().ok()
+            })
+            .collect();
+        assert!(ids.len() > 50);
+        let (mut harmless, mut placeless) = (0, 0);
+        for id in ids {
+            let lacking = without(&text, id);
+            let found = check_step_solids(lacking.as_bytes(), &options);
+            let what = format!("{name} #{id}: {:?}", found.outcome);
+            if matches!(found.outcome, StepSolidOutcome::Unreadable(_)) {
+                continue;
+            }
+            if !found.unread_faces.is_empty() {
+                assert_ne!(found.outcome, StepSolidOutcome::ClosedSolids, "{what}");
+                continue;
+            }
+            let repaired = repair_step_solids(lacking.as_bytes(), &StepRepairOptions::default());
+            if found.unplaced_bodies > 0 {
+                placeless += 1;
+                let repaired = repaired.unwrap_or_else(|error| panic!("{what}: {error}"));
+                assert_eq!(repaired.report.doubts(), [UnplacedBodies], "{what}");
+                assert_eq!(repaired.diagnostics, found.diagnostics, "{what}");
+                continue;
+            }
+            harmless += 1;
+            for found in [&found, &repaired.unwrap().check] {
+                assert_eq!(found.solids.len(), solids, "{what}");
+                let same = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b;
+                assert!(same(found.diagonal_mm, whole.diagonal_mm), "{what}");
+                let off = (found.volume_mm3 - whole.volume_mm3).abs();
+                assert!(off <= 2.0 * whole.volume_error_mm3, "{what}");
+            }
+        }
+        // Names, colours and contexts; and links that nothing refers to.
+        assert!(harmless > 2, "{name}: {harmless}");
+        assert_eq!(placeless > 0, name != "colours", "{name}");
     }
 }

@@ -56,6 +56,7 @@ mod shared_uncertainty;
 mod solid_audit;
 #[path = "reader/structure.rs"]
 pub mod structure;
+mod structure_damage;
 pub(super) mod unread_faces;
 
 pub mod assembly {

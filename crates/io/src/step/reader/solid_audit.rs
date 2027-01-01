@@ -89,58 +89,50 @@ pub(super) struct SolidFinding {
 /// has said which of them look into it.
 ///
 /// An even number of uses says nothing of that: a shell that lacks a face and
-/// has every other twice has one of each edge. Where points beside the faces
-/// have told their outer sides, those are faces of a solid. Each edge of any
-/// other face has to be used once in each direction, as their normals have it
-/// when those that look inward are turned.
+/// has every other twice has one of each edge. A face whose outer side points
+/// beside it have told is one of a solid. Any other may share an edge with
+/// one other face only, and where that one is undecided too, the two have to
+/// use the edge in opposite directions, as their normals have it when those
+/// that look inward are turned.
 pub(super) fn fits_a_solid(
     topo: &Topology,
     faces: &[FaceId],
     joined: &[JoinedEdges],
     found: &InwardFaces,
 ) -> Result<bool, IoError> {
+    /// The uses of an edge: all of them, and those by undecided faces against
+    /// and along it.
+    #[derive(Default)]
+    struct Uses {
+        all: usize,
+        undecided: [usize; 2],
+    }
     if found.undecided.is_empty() {
         return Ok(true);
     }
-    let mut uses: HashMap<EdgeId, [usize; 2]> = HashMap::new();
+    let mut uses: HashMap<EdgeId, Uses> = HashMap::new();
     for &face in &found.undecided {
+        let contradicts = face_loop_sense(topo, face)? == LoopSense::Contradicts;
+        let turned = topo.face(face)?.is_reversed() != contradicts;
         for used in topo.face_oriented_edges(face)? {
-            uses.insert(used.edge(), [0; 2]);
+            let along = used.is_forward() != turned;
+            uses.entry(used.edge()).or_default().undecided[usize::from(along)] += 1;
         }
     }
-    // An edge of its own that stands for one of an undecided face.
-    for pair in joined {
-        if pair.edges.iter().any(|edge| uses.contains_key(edge)) {
-            for edge in pair.edges {
-                uses.entry(edge).or_default();
-            }
-        }
-    }
-    let inward: HashSet<FaceId> = found.inward.iter().copied().collect();
     for &face in faces {
-        let mut turned = None;
         for used in topo.face_oriented_edges(face)? {
-            let Some(uses) = uses.get_mut(&used.edge()) else {
-                continue;
-            };
-            let turned = if let Some(turned) = turned {
-                turned
-            } else {
-                let contradicts = face_loop_sense(topo, face)? == LoopSense::Contradicts;
-                let is_turned =
-                    topo.face(face)?.is_reversed() ^ contradicts ^ inward.contains(&face);
-                *turned.insert(is_turned)
-            };
-            uses[usize::from(used.is_forward() != turned)] += 1;
+            if let Some(uses) = uses.get_mut(&used.edge()) {
+                uses.all += 1;
+            }
         }
     }
     let is_shared = uses
         .values()
-        .all(|&[back, forth]| back + forth == 1 || (back == 1 && forth == 1));
+        .all(|uses| uses.all <= 2 && uses.undecided.iter().all(|&count| count < 2));
     let is_joined = joined.iter().all(|pair| {
         let [a, b] = pair.edges.map(|edge| uses.get(&edge));
         match (a, b) {
-            (Some([a, _]), Some([b, _])) => (a == b) != pair.same_way,
+            (Some(a), Some(b)) => (a.undecided == b.undecided) != pair.same_way,
             _ => true,
         }
     });

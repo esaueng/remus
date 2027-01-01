@@ -26,6 +26,7 @@ use remus_topology::solid::{Solid, SolidId};
 
 use super::solid_audit::{Closure, fits_a_solid};
 use super::structure::{ProductGraph, UNREAD_BODY_KINDS, unread_bodies};
+use super::structure_damage::{missing_entity, places_bodies};
 use super::unread_faces::{Unread, leave_out};
 use super::{
     BodyRoots, ImportLimits, IoError, StepBuilder, StepEntity, StepImportDiagnostic,
@@ -77,6 +78,9 @@ pub(in crate::step) struct Shape {
     /// The coarsest uncertainty the file declares for a body it holds, in
     /// millimetres, and no less than the kernel tolerance.
     pub(in crate::step) uncertainty: f64,
+    /// Bodies that stand where they are defined as the file, which places
+    /// others, does not say where they belong.
+    pub(in crate::step) unplaced: usize,
     /// Faces that are not there because the file lacks a part of them.
     pub(in crate::step) unread: Unread,
 }
@@ -170,11 +174,13 @@ fn dangling_reference(entities: &Entities<'_>) -> Option<ShapeRefusal> {
                 .map(|reference| (id, reference))
         })
         .min()
-        .map(|(id, reference)| {
-            ShapeRefusal::Damaged(format!(
-                "#{id} refers to #{reference}, which the file does not state"
-            ))
-        })
+        .map(not_stated)
+}
+
+fn not_stated((id, reference): (u64, u64)) -> ShapeRefusal {
+    ShapeRefusal::Damaged(format!(
+        "#{id} refers to #{reference}, which the file does not state"
+    ))
 }
 
 fn build(
@@ -185,6 +191,10 @@ fn build(
 ) -> Result<Shape, ShapeRefusal> {
     let unlisted = restate::restate_bodies(entities, limits).map_err(whole)?;
     let entities = &*entities;
+    let places_bodies = places_bodies(entities);
+    if let Some(missing) = missing_entity(entities, places_bodies) {
+        return Err(not_stated(missing));
+    }
     if let Some(StepImportDiagnostic::BodiesNotRead {
         body_type,
         body_entity,
@@ -243,7 +253,7 @@ fn build(
             .expand(&definitions, &placements, limits)?
             .instances
             .into_iter()
-            .map(|instance| (instance.brep, instance.world))
+            .map(|instance| (instance.brep, instance.world, instance.node.is_some()))
             .collect::<Vec<_>>())
     });
     let instances = match instances {
@@ -265,9 +275,19 @@ fn build(
             });
             definitions
                 .keys()
-                .map(|&root| (root, Mat4::identity()))
+                .map(|&root| (root, Mat4::identity(), false))
                 .collect()
         }
+    };
+    let unplaced = if places_bodies {
+        let bodies_of = |root| definitions.get(root).map_or(0, Vec::len);
+        instances
+            .iter()
+            .filter(|(.., is_placed)| !is_placed)
+            .map(|(root, ..)| bodies_of(root))
+            .sum()
+    } else {
+        0
     };
     let bodies = place(topo, &definitions, &instances, limits).map_err(whole)?;
     for body in definitions.values().flatten() {
@@ -288,6 +308,7 @@ fn build(
         bodies,
         diagnostics,
         uncertainty,
+        unplaced,
         unread: Unread::default(),
     })
 }
@@ -331,6 +352,7 @@ fn build_without_roots(
             }],
             diagnostics,
             uncertainty: Tolerance::new().linear,
+            unplaced: 0,
             unread: Unread::default(),
         });
     }
@@ -472,13 +494,13 @@ fn turn_faces(topo: &mut Topology, faces: &[FaceId]) -> Result<(), IoError> {
 fn place(
     topo: &mut Topology,
     definitions: &BTreeMap<u64, Vec<ShapeBody>>,
-    instances: &[(u64, Mat4)],
+    instances: &[(u64, Mat4, bool)],
     limits: ImportLimits,
 ) -> Result<Vec<ShapeBody>, IoError> {
     let mut used = HashSet::new();
     let mut copied = 0usize;
     let mut placed = Vec::new();
-    for &(root, world) in instances {
+    for &(root, world, _) in instances {
         let as_defined = world == Mat4::identity() && used.insert(root);
         for body in definitions.get(&root).into_iter().flatten() {
             if as_defined {

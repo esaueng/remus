@@ -371,7 +371,7 @@ pub(super) struct ProductGraph {
 pub(super) struct Instance {
     /// The body's entity number.
     pub(super) brep: u64,
-    node: Option<usize>,
+    pub(super) node: Option<usize>,
     /// Its placement in the file's own frame.
     pub(super) world: Mat4,
 }
@@ -1240,7 +1240,7 @@ fn mapped_item(entities: &HashMap<u64, StepEntity<'_>>, id: u64) -> Result<Mappe
 }
 
 /// Whether a relationship carries a transformation.
-fn is_transformed(relation: &StepEntity<'_>) -> bool {
+pub(super) fn is_transformed(relation: &StepEntity<'_>) -> bool {
     relation.is_complex()
         && find_exact_composite_component(
             &relation.attrs,

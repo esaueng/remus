@@ -1,6 +1,6 @@
 //! Triangles, volumes and sizes of the bodies of a file.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use remus_math::aabb::Aabb3;
 use remus_math::chord::DEFAULT_ANGULAR_TOL;
@@ -90,6 +90,8 @@ pub(super) struct SolidVolume {
     pub(super) error: f64,
     /// Whether it is more than [`least_volume`], if that can be told.
     is_one: Option<bool>,
+    /// Whether the triangles look into it, all in all.
+    is_inside_out: bool,
 }
 
 /// The volume of a solid from its faces, or from their triangles where that
@@ -122,6 +124,7 @@ fn volume(
         volume,
         error,
         is_one,
+        is_inside_out: is_one == Some(true) && read.volume < 0.0,
     })
 }
 
@@ -172,7 +175,8 @@ pub(super) fn survey(
         });
     }
     for (index, (body, (faces, bounds))) in bodies.iter().zip(boxes).enumerate() {
-        let built = mesh_body(topo, body.solid, &faces, deflection);
+        let mut built = mesh_body(topo, body.solid, &faces, deflection);
+        let mut turned_faces = body.turned_faces;
         if body.is_solid {
             let diagonal_mm = diagonal(bounds);
             let read = volume(
@@ -182,6 +186,14 @@ pub(super) fn survey(
                 (deflection, diagonal_mm),
                 request.exact_volume,
             )?;
+            if read.is_inside_out {
+                // The reader turns what it can tell to be inside out face by
+                // face. This is what it could not place.
+                turned_faces = body.face_entities.iter().collect::<HashSet<_>>().len();
+                for (_, mesh) in &mut built {
+                    turn(mesh);
+                }
+            }
             survey.solids.push(StepSolidSummary {
                 entity: body.entity,
                 volume_mm3: read.volume,
@@ -197,7 +209,7 @@ pub(super) fn survey(
         }
         survey.faces += meshes.len();
         survey.open_edges += body.open_edges;
-        survey.turned_faces += body.turned_faces;
+        survey.turned_faces += turned_faces;
         for (face_entity, mesh) in meshes {
             if !is_meshed(&mesh) {
                 survey.untriangulated.push(face_entity);
@@ -213,6 +225,15 @@ pub(super) fn survey(
         }
     }
     Ok(survey)
+}
+
+fn turn(mesh: &mut TriangleMesh) {
+    for corners in mesh.indices.chunks_exact_mut(3) {
+        corners.swap(1, 2);
+    }
+    for normal in &mut mesh.normals {
+        *normal = -*normal;
+    }
 }
 
 /// Parts of a solid's outer shell that share no vertex.

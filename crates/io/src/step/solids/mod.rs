@@ -243,6 +243,11 @@ pub struct StepSolidCheck {
     /// here is said of the rest of it. No body that lost a face counts as a
     /// closed solid.
     pub unread_faces: Vec<StepUnreadFace>,
+    /// Bodies that stand where they are defined, once, as the file does not
+    /// say where they belong though it places bodies: part of what says so is
+    /// missing or contradicts itself. They may be in the wrong place, and
+    /// more of them may be meant.
+    pub unplaced_bodies: usize,
     /// Edges that bound one face, once. A closed solid may have some: files
     /// often give each face edges of its own, on those of its neighbour.
     pub open_edges: usize,
@@ -274,6 +279,7 @@ impl StepSolidCheck {
             faces: 0,
             loose_faces: 0,
             unread_faces: Vec::new(),
+            unplaced_bodies: 0,
             open_edges: 0,
             inverted_faces: 0,
             untriangulated_faces: Vec::new(),
@@ -289,6 +295,7 @@ impl StepSolidCheck {
     fn of(
         survey: Survey,
         unread: &[UnreadFace],
+        unplaced_bodies: usize,
         uncertainty_mm: f64,
         diagnostics: Vec<StepImportDiagnostic>,
     ) -> Self {
@@ -315,6 +322,7 @@ impl StepSolidCheck {
             faces: survey.faces,
             loose_faces: survey.loose_faces,
             unread_faces: unread.iter().map(StepUnreadFace::from).collect(),
+            unplaced_bodies,
             open_edges: survey.open_edges,
             inverted_faces: survey.turned_faces,
             untriangulated_faces: survey.untriangulated,
@@ -335,7 +343,10 @@ impl StepSolidCheck {
 /// uncertainty the file declares. The faces of any other solid are loose, as
 /// those of a surface model are, even one that happens to close.
 ///
-/// Assemblies are placed: a part used twice counts twice.
+/// Assemblies are placed: a part used twice counts twice. A file that lacks
+/// an entity its bodies, their places or its units rest on is damaged, as
+/// nobody can tell what was lost. One that states all it refers to and still
+/// does not place every body has [`StepSolidCheck::unplaced_bodies`].
 ///
 /// Where a file is whole and only lacks entities some of its faces rest on,
 /// the outcome is that of the other faces, and
@@ -360,6 +371,7 @@ pub fn check_step_solids(bytes: &[u8], options: &StepCheckOptions) -> StepSolidC
         Ok(survey) => StepSolidCheck::of(
             survey,
             &shape.unread.faces,
+            shape.unplaced,
             shape.uncertainty,
             shape.diagnostics,
         ),
