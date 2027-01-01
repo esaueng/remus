@@ -144,6 +144,26 @@ fn read_observed(
     .map(|(result, _)| result)
 }
 
+/// Refuse text that is not one whole DATA section of indexed entities, of
+/// which there are `count`.
+pub(super) fn check_sections(input: &str, limits: ImportLimits, count: usize) -> Result<()> {
+    representation::check_sections(input, limits, count)
+}
+
+/// The same triangles as planar faces of one solid, whether or not they close.
+///
+/// For a caller that goes on to find out: nothing says that they bound
+/// anything, or which way they face.
+pub(super) fn read_open(
+    entities: &Entities<'_>,
+    topo: &mut Topology,
+    limits: ImportLimits,
+) -> Result<(SolidId, Vec<StepFacetOrigin>)> {
+    let part = representation::select(entities, limits)?;
+    let boundary = decode::read(entities, &part, limits)?;
+    boundary.append(topo, &mut || Ok(()))
+}
+
 // Integrate the constructed shell through its directed coedges. Project
 // each triangle's vector area onto the stored outward plane normal, using
 // its first corner as the local origin. World-coordinate polygon sums

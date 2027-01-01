@@ -27,8 +27,8 @@ use crate::handles::{
 use remus_geometry::extrema::point_to_nurbs_surface;
 
 use crate::helpers::{
-    RepeatedKey, TOL, classify_to_string, create_apex_face, fillet_failure_js_error, panic_message,
-    parse_points, silhouettes_json, try_chamfer_with_origins, try_fillet_with_origins,
+    RepeatedKey, TOL, classify_to_string, fillet_failure_js_error, panic_message, parse_points,
+    silhouettes_json, try_chamfer_with_origins, try_fillet_with_origins,
 };
 use crate::kernel::RemusKernel;
 use crate::types::FaceEvolutionPayloadV1;
@@ -289,7 +289,7 @@ pub fn parse_join_type_str(s: &str) -> Result<JoinType, WasmError> {
 /// points.
 pub(super) fn loft_with_options_impl(
     topo: &mut remus_topology::Topology,
-    mut face_ids: Vec<remus_topology::face::FaceId>,
+    face_ids: &[remus_topology::face::FaceId],
     options: &serde_json::Value,
 ) -> Result<remus_topology::solid::SolidId, WasmError> {
     // `guide`: one NURBS curve through a corner of every section, which the
@@ -317,7 +317,7 @@ pub(super) fn loft_with_options_impl(
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(true);
         return Ok(remus_operations::loft::loft_with_guide(
-            topo, &face_ids, &curve, !ruled,
+            topo, face_ids, &curve, !ruled,
         )?);
     }
     // `connections`: one [x, y, z] vertex per section, where each section's
@@ -355,41 +355,28 @@ pub(super) fn loft_with_options_impl(
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(true);
         return Ok(remus_operations::loft::loft_with_connections(
-            topo, &face_ids, &points, !ruled,
+            topo, face_ids, &points, !ruled,
         )?);
     }
-    if let Some(sp) = options.get("startPoint").and_then(|value| value.as_array())
-        && sp.len() >= 3
-    {
-        let point = Point3::new(
-            sp[0].as_f64().unwrap_or(0.0),
-            sp[1].as_f64().unwrap_or(0.0),
-            sp[2].as_f64().unwrap_or(0.0),
-        );
-        let apex_face = create_apex_face(topo, point, &face_ids)?;
-        face_ids.insert(0, apex_face);
-    }
-
-    if let Some(ep) = options.get("endPoint").and_then(|value| value.as_array())
-        && ep.len() >= 3
-    {
-        let point = Point3::new(
-            ep[0].as_f64().unwrap_or(0.0),
-            ep[1].as_f64().unwrap_or(0.0),
-            ep[2].as_f64().unwrap_or(0.0),
-        );
-        let apex_face = create_apex_face(topo, point, &face_ids)?;
-        face_ids.push(apex_face);
-    }
-
+    let point = |key: &str| {
+        let point = options.get(key).and_then(serde_json::Value::as_array);
+        let point = point.filter(|xyz| xyz.len() >= 3)?;
+        let [x, y, z] = [0, 1, 2].map(|k| point[k].as_f64().unwrap_or(0.0));
+        Some(Point3::new(x, y, z))
+    };
+    let (start, end) = (point("startPoint"), point("endPoint"));
     let ruled = options
         .get("ruled")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(true);
-    if ruled {
-        Ok(remus_operations::loft::loft(topo, &face_ids)?)
+    if start.is_some() || end.is_some() {
+        Ok(remus_operations::loft::loft_to_points(
+            topo, face_ids, start, end, !ruled,
+        )?)
+    } else if ruled {
+        Ok(remus_operations::loft::loft(topo, face_ids)?)
     } else {
-        Ok(remus_operations::loft::loft_smooth(topo, &face_ids)?)
+        Ok(remus_operations::loft::loft_smooth(topo, face_ids)?)
     }
 }
 
@@ -741,12 +728,15 @@ impl RemusKernel {
 
     /// Loft two or more profile faces into a solid.
     ///
-    /// Takes an array of face handles. Returns a solid handle (`u32`).
+    /// Takes an array of face handles. Returns a solid handle (`u32`). Where
+    /// each outline starts and which way it runs make no difference, and
+    /// profiles may have different numbers of vertices: each keeps all of its
+    /// own. `loftWithOptions` takes connections to turn a loft on purpose.
     ///
     /// # Errors
     ///
-    /// Returns an error if fewer than 2 faces or profiles have
-    /// different vertex counts.
+    /// Returns an error if fewer than 2 faces are given or the result is not
+    /// a valid solid.
     #[wasm_bindgen(js_name = "loft")]
     #[allow(clippy::needless_pass_by_value)]
     pub fn loft_faces(&mut self, faces: Vec<u32>) -> Result<u32, JsError> {
@@ -761,13 +751,14 @@ impl RemusKernel {
     /// Like `loft()`, but produces smooth NURBS side surfaces for 3+
     /// profiles instead of piecewise-planar quads. The surfaces
     /// interpolate through all intermediate profiles with C1+ continuity.
+    /// Profiles are joined as `loft()` joins them.
     ///
     /// Returns a solid handle (`u32`).
     ///
     /// # Errors
     ///
-    /// Returns an error if fewer than 2 profiles are given, profiles have
-    /// different vertex counts, or surface fitting fails.
+    /// Returns an error if fewer than 2 profiles are given or surface fitting
+    /// fails.
     #[wasm_bindgen(js_name = "loftSmooth")]
     #[allow(clippy::needless_pass_by_value)]
     pub fn loft_smooth_faces(&mut self, faces: Vec<u32>) -> Result<u32, JsError> {
@@ -802,7 +793,7 @@ impl RemusKernel {
         let opts = parse_loft_options(options)?;
 
         let face_ids: Vec<remus_topology::face::FaceId> = self.resolve_faces(&faces)?;
-        let solid_id = loft_with_options_impl(self.topo_mut(), face_ids, &opts)?;
+        let solid_id = loft_with_options_impl(self.topo_mut(), &face_ids, &opts)?;
         Ok(solid_id_to_u32(solid_id))
     }
 

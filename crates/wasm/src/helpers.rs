@@ -11,7 +11,6 @@ use remus_math::mat::Mat4;
 use remus_math::vec::{Point2, Point3, Vec3};
 use remus_operations::boolean::BooleanOp;
 use remus_operations::tessellate;
-use remus_topology::Topology;
 use wasm_bindgen::prelude::*;
 
 use crate::error::{StructuredWasmError, WasmError, validate_all_finite};
@@ -709,38 +708,6 @@ pub fn panic_message(payload: &Box<dyn std::any::Any + Send>, operation: &str) -
     } else {
         format!("{operation} operation panicked (unknown cause)")
     }
-}
-
-/// Create a tiny degenerate polygon face at a point, matching the vertex
-/// count of the first existing profile. Used for loft start/end points.
-pub fn create_apex_face(
-    topo: &mut Topology,
-    point: Point3,
-    existing_profiles: &[remus_topology::face::FaceId],
-) -> Result<remus_topology::face::FaceId, WasmError> {
-    // Determine target vertex count from the first profile.
-    let n = if let Some(&fid) = existing_profiles.first() {
-        let verts = remus_operations::boolean::face_polygon(topo, fid)?;
-        verts.len().max(3)
-    } else {
-        3
-    };
-
-    // Create a tiny polygon at the apex point.
-    let epsilon = 1e-6;
-    let mut pts = Vec::with_capacity(n);
-    for i in 0..n {
-        let angle = 2.0 * std::f64::consts::PI * (i as f64) / (n as f64);
-        pts.push(Point3::new(
-            point.x() + epsilon * angle.cos(),
-            point.y() + epsilon * angle.sin(),
-            point.z(),
-        ));
-    }
-
-    let wire_id = remus_topology::builder::make_polygon_wire(topo, &pts, TOL)?;
-    let face_id = remus_topology::builder::make_face_from_wire(topo, wire_id)?;
-    Ok(face_id)
 }
 
 // ── Mesh / tessellation helpers ───────────────────────────────────

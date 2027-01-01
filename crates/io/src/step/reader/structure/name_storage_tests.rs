@@ -83,7 +83,7 @@ fn output_names_still_obey_the_expanded_byte_budget() {
         max_input_bytes: 4096,
         ..ImportLimits::default()
     };
-    match graph.expand(&BTreeMap::new(), &no_placements(), limits) {
+    match graph.expand(&BTreeMap::<u64, SolidId>::new(), &no_placements(), limits) {
         Err(IoError::LimitExceeded { resource, .. }) => {
             assert_eq!(resource, "expanded STEP name bytes");
         }
@@ -91,7 +91,7 @@ fn output_names_still_obey_the_expanded_byte_budget() {
     }
     let expanded = graph
         .expand(
-            &BTreeMap::new(),
+            &BTreeMap::<u64, SolidId>::new(),
             &no_placements(),
             ImportLimits {
                 max_input_bytes: 8192,
