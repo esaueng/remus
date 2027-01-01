@@ -194,6 +194,31 @@ pub(super) fn is_any_of(entity: &StepEntity<'_>, kinds: &[&'static str]) -> bool
     kind_among(entity, kinds).is_some()
 }
 
+/// Kinds an instance of several states beside what item of a representation it
+/// is.
+pub(super) const GENERAL: [&str; 3] = [
+    "REPRESENTATION_ITEM",
+    "GEOMETRIC_REPRESENTATION_ITEM",
+    "TOPOLOGICAL_REPRESENTATION_ITEM",
+];
+
+/// Whether `entity` is an instance of one of `kinds`, and of nothing else: an
+/// instance of several names beside them only `general` ones, which do not say
+/// what it is.
+pub(super) fn is_nothing_but(entity: &StepEntity<'_>, kinds: &[&str], general: &[&str]) -> bool {
+    let among = |kinds: &[&str], name: &[u8]| kinds.iter().any(|kind| is_name(name, kind));
+    if !entity.is_complex() {
+        return among(kinds, entity.type_str().as_bytes());
+    }
+    let mut is_one = false;
+    let other = complex_leaf_where(entity.attrs_str(), &mut |name| {
+        let is_named = among(kinds, name);
+        is_one |= is_named;
+        !is_named && !among(general, name)
+    });
+    is_one && other.is_none()
+}
+
 /// What an instance of several kinds states as one of `kind`, without the
 /// parentheses.
 pub(super) fn stated_as<'a>(entity: &'a StepEntity<'_>, kind: &str) -> Option<&'a str> {
