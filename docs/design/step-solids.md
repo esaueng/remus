@@ -65,7 +65,7 @@ empty counts as a volume.
 Exact volumes come with `StepCheckOptions::with_exact_volumes`. It holds the
 integration as a function pointer, and nothing else names it: a program that
 never calls it is linked without. On wasm32 (release, before `wasm-opt`) the
-check adds 312 KB to a program that already reads and meshes STEP files, where
+check adds 343 KB to a program that already reads and meshes STEP files, where
 it added 1,554 KB with exact volumes always there.
 
 ### Faces the file does not state in full
