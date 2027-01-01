@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use remus_math::aabb::Aabb3;
 use remus_math::chord::DEFAULT_ANGULAR_TOL;
 use remus_operations::OperationsError;
-use remus_operations::measure::{Encloses, enclosed_by_triangles, solid_bounding_box};
+use remus_operations::measure::{Encloses, VolumeTotal, enclosed_by_triangles, solid_bounding_box};
 use remus_operations::tessellate::{
     TriangleMesh, tessellate, tessellate_solid_grouped_with_tolerance,
 };
@@ -56,16 +56,13 @@ pub(super) struct Survey {
 }
 
 impl Survey {
-    pub(super) fn volume_mm3(&self) -> f64 {
-        self.solids
-            .iter()
-            .fold(0.0, |sum, solid| sum + solid.volume_mm3)
-    }
-
-    pub(super) fn volume_error_mm3(&self) -> f64 {
-        self.solids
-            .iter()
-            .fold(0.0, |sum, solid| sum + solid.volume_error_mm3)
+    /// What all solids enclose together.
+    pub(super) fn volume(&self) -> VolumeTotal {
+        let mut total = VolumeTotal::default();
+        for solid in &self.solids {
+            total.add(solid.volume_mm3, solid.volume_error_mm3);
+        }
+        total
     }
 
     pub(super) fn diagonal_mm(&self) -> f64 {

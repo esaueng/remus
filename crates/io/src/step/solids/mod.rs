@@ -312,10 +312,11 @@ impl StepSolidCheck {
         } else {
             StepSolidOutcome::ClosedSolids
         };
+        let volume = survey.volume();
         Self {
             outcome,
-            volume_mm3: survey.volume_mm3(),
-            volume_error_mm3: survey.volume_error_mm3(),
+            volume_mm3: volume.volume(),
+            volume_error_mm3: volume.error(),
             diagonal_mm: survey.diagonal_mm(),
             uncertainty_mm,
             solids: survey.solids,

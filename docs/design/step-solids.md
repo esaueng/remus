@@ -52,7 +52,8 @@ placed. A face that is built in parts here (a whole sphere) counts once.
 that may be off: twice the deflection times the area of the curved faces, and
 rounding. For flat faces it is next to nothing. Each solid is measured from a
 point of its own, and the sum is compensated, so that the bound on its
-rounding does not grow with the number of triangles. What the coordinates
+rounding does not grow with the number of triangles. So is the sum over the
+solids of a file, whose own rounding is part of its error. What the coordinates
 themselves are rounded to is part of the error: it grows with the distance
 from the origin. Where it passes what the solid encloses, as for a part of
 1 mm some 1e15 mm out, the outcome is `SolidVolumeUndecided`, not that there

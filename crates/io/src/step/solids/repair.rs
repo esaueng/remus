@@ -5,6 +5,7 @@
 //! [`close_faces`]; solids that are closed already stay as they are. What
 //! comes of it counts only once it is written, read back and checked again.
 
+use remus_operations::measure::VolumeTotal;
 use remus_operations::solidify::{CloseOptions, CloseRefusal, ClosedFaces, close_faces};
 use remus_topology::Topology;
 use remus_topology::explorer::solid_faces;
@@ -172,7 +173,7 @@ impl StepShapeCounts {
             unread_faces,
             unplaced_bodies,
             open_edges: survey.open_edges,
-            volume_mm3: survey.volume_mm3(),
+            volume_mm3: survey.volume().volume(),
             diagonal_mm: survey.diagonal_mm(),
         }
     }
@@ -529,12 +530,12 @@ pub fn repair_step_solids(
     }
 
     let deflection = before.diagonal_mm / 500.0;
-    let mut expected = (before.volume_mm3, surveyed.volume_error_mm3());
+    let mut expected = surveyed.volume();
     for &solid in &closed.solids {
         let SolidVolume { volume, error, .. } =
             solid_volume(&topo, solid, deflection, options.exact_volume)
                 .map_err(|error| refuse(unsound(&error)))?;
-        expected = (expected.0 + volume, expected.1 + error);
+        expected.add(volume, error);
     }
     let step = write_step(&topo, &solids).map_err(|error| refuse(unsound(&error)))?;
     let check = read_back(&step, solids.len(), expected, options).map_err(refuse)?;
@@ -607,11 +608,11 @@ impl From<CloseRefusal> for StepRepairRefusal {
 }
 
 /// What the written file is to a reader, if that is `count` solids of
-/// `volume` together, which is known to within `error`.
+/// the `expected` volume together.
 fn read_back(
     step: &str,
     count: usize,
-    (volume, error): (f64, f64),
+    expected: VolumeTotal,
     options: &StepRepairOptions,
 ) -> Result<StepSolidCheck, StepRepairRefusal> {
     // The file is our own: it may be longer than the one it came from.
@@ -650,7 +651,8 @@ fn read_back(
             ),
         });
     }
-    let within = volume * SAME_VOLUME + error + check.volume_error_mm3;
+    let volume = expected.volume();
+    let within = volume * SAME_VOLUME + expected.error() + check.volume_error_mm3;
     let changed = (check.volume_mm3 - volume).abs() > within;
     if check.solids.len() != count || changed {
         return Err(StepRepairRefusal::Unsound {

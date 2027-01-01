@@ -857,3 +857,61 @@ fn a_hole_wound_the_wrong_way_opens_nothing() {
     assert_eq!(found.outcome, StepSolidOutcome::ClosedSolids);
     assert_eq!((found.solids.len(), found.inverted_faces), (1, 0));
 }
+
+/// Solids `count` times over one tetrahedron of a sixth of a cubic
+/// millimetre, after one cube of each of `cubes`.
+fn tetrahedra(count: u64, cubes: &[f64]) -> String {
+    let at = |x, y, z| Point3::new(x, y, z);
+    let [a, b, c, d] = [
+        at(0.0, 0.0, 0.0),
+        at(1.0, 0.0, 0.0),
+        at(0.0, 1.0, 0.0),
+        at(0.0, 0.0, 1.0),
+    ];
+    let small = [[a, c, b], [a, b, d], [b, c, d], [a, d, c]].map(|face| face.to_vec());
+    let mut text = String::new();
+    let mut roots = Vec::new();
+    for (index, side) in (0..).zip(cubes) {
+        let (faces, ids) = poly_faces(&block_faces([*side; 3]), 1000 * (index + 2));
+        let id = 10 + 2 * index;
+        writeln!(
+            text,
+            "{faces}#{id}=CLOSED_SHELL('',({}));\n#{}=FACETED_BREP('',#{id});",
+            list(&ids),
+            id + 1
+        )
+        .unwrap();
+        roots.push(id + 1);
+    }
+    let (faces, ids) = poly_faces(&small, 1000);
+    writeln!(text, "{faces}#9=CLOSED_SHELL('',({}));", list(&ids)).unwrap();
+    for id in 100_000..100_000 + count {
+        writeln!(text, "#{id}=FACETED_BREP('',#9);").unwrap();
+        roots.push(id);
+    }
+    wrapped("FACETED_BREP_SHAPE_REPRESENTATION", &list(&roots), &text)
+}
+
+/// The sum over the solids of a file loses something with every one of them,
+/// most where small ones follow a large one.
+#[test]
+fn the_error_holds_a_sum_over_many_solids() {
+    let options = StepCheckOptions::default().with_triangles(false);
+    for (cubes, volume, within) in [
+        (&[][..], 500.0, 1e-11),
+        (&[1e5][..], 1e15 + 500.0, 40.0),
+        (&[1e-2, 1e5, 10.0][..], 1e15 + 1500.0 + 1e-6, 40.0),
+    ] {
+        let found = check_step_solids(tetrahedra(3000, cubes).as_bytes(), &options);
+        assert_eq!(found.outcome, StepSolidOutcome::ClosedSolids);
+        assert_eq!(found.solids.len(), 3000 + cubes.len());
+        let (sum, error) = (found.volume_mm3, found.volume_error_mm3);
+        assert!((sum - volume).abs() <= error, "{sum} {error} {volume}");
+        assert!((sum - volume).abs() <= 2.0 * f64::EPSILON * volume, "{sum}");
+        assert!(error <= within, "{error}");
+    }
+    let one = check_step_solids(tetrahedra(1, &[]).as_bytes(), &options);
+    let same = |a: f64, b: f64| assert_eq!(a.to_bits(), b.to_bits());
+    same(one.volume_mm3, one.solids[0].volume_mm3);
+    same(one.volume_error_mm3, one.solids[0].volume_error_mm3);
+}

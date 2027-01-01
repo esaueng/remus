@@ -88,6 +88,47 @@ impl Sum {
     }
 }
 
+/// The volumes of several bodies together, and how far that may be off.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VolumeTotal {
+    volume: Sum,
+    error: Sum,
+    size: f64,
+    bodies: usize,
+}
+
+impl VolumeTotal {
+    /// Add a body of `volume`, known to within `error`.
+    pub fn add(&mut self, volume: f64, error: f64) {
+        self.volume.add(volume);
+        self.error.add(error);
+        self.size += volume.abs();
+        self.bodies += 1;
+    }
+
+    /// The volume of all bodies.
+    #[must_use]
+    pub fn volume(self) -> f64 {
+        self.volume.value()
+    }
+
+    /// How far [`Self::volume`] may be off: what the bodies may be off by,
+    /// and the rounding of the sum.
+    #[must_use]
+    pub fn error(self) -> f64 {
+        let error = self.error.value();
+        if self.bodies < 2 {
+            return error;
+        }
+        // The sum itself is off by less than one epsilon of the sizes, for
+        // up to some fifty million bodies: half of one for its last
+        // addition, and a term that grows with the square of their number
+        // and of half an epsilon. What is lost in adding up errors is as
+        // small a share of them.
+        (error + f64::EPSILON * self.size) * (1.0 + 4.0 * f64::EPSILON)
+    }
+}
+
 /// Measure what `faces`, each with its triangles, enclose.
 ///
 /// The faces must close. The triangles must lie within `deflection` of them,
@@ -304,6 +345,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Against sums in whole numbers, of bodies of very different size, large
+    /// and small ones first and mixed.
+    #[test]
+    fn the_error_of_a_total_holds_what_adding_up_loses() {
+        let unit = 2.0_f64.powi(-60);
+        let mut state = 7_u64;
+        let mut random = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut lost_plainly = 0;
+        for round in 0..300 {
+            let mut volumes: Vec<u128> = (0..2 + random() % 2000)
+                .map(|_| u128::from(random() >> 11) << (random() % 60))
+                .collect();
+            match round % 3 {
+                0 => volumes.sort_unstable(),
+                1 => volumes.sort_unstable_by(|a, b| b.cmp(a)),
+                _ => {}
+            }
+            let (mut total, mut plain) = (VolumeTotal::default(), 0.0);
+            for &volume in &volumes {
+                // Exact: each has 53 bits.
+                let volume = volume as f64 * unit;
+                total.add(volume, 0.0);
+                plain += volume;
+            }
+            let exact: u128 = volumes.iter().sum();
+            let off = |value: f64| exact.abs_diff((value / unit) as u128) as f64 * unit;
+            assert!(off(total.volume()) <= total.error(), "{total:?}");
+            assert!(total.error() <= 1e-15 * total.volume(), "{total:?}");
+            lost_plainly += usize::from(off(plain) > total.error());
+        }
+        assert!(lost_plainly > 100, "{lost_plainly}");
     }
 
     /// Two balls that overlap by a lens far thinner than the deflection: its
