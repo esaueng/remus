@@ -44,6 +44,7 @@ use super::pcurve_chart::{
 pub(super) mod facets;
 mod generator_record;
 mod implied_knots;
+mod links;
 mod loop_order;
 pub(super) mod loose_surfaces;
 mod null_step;
@@ -62,6 +63,7 @@ mod structure_damage;
 pub(super) mod unread_faces;
 mod without_body;
 mod wording;
+use links::Relationship;
 use without_body::WithoutBody;
 use wording::Wording;
 
@@ -2169,6 +2171,10 @@ struct StepEntity<'a> {
     type_raw: std::borrow::Cow<'a, str>,
     attrs: std::borrow::Cow<'a, str>,
     pos: usize,
+    /// Whether the file states more of it than is here: [`shape`] has put it
+    /// in a plainer form, or taken out of it what cannot be read, and with
+    /// that something is gone.
+    is_partial: bool,
 }
 
 impl StepEntity<'_> {
@@ -2313,6 +2319,7 @@ fn index_entities(
                                     type_raw: std::borrow::Cow::Borrowed(type_slice),
                                     attrs: std::borrow::Cow::Borrowed(attrs_slice),
                                     pos: stmt_pos,
+                                    is_partial: false,
                                 },
                             );
                             if previous.is_some() {
@@ -2365,6 +2372,7 @@ fn index_entities(
                                     type_raw: std::borrow::Cow::Owned(type_slice.to_string()),
                                     attrs: std::borrow::Cow::Owned(attrs_slice.to_string()),
                                     pos: stmt_pos,
+                                    is_partial: false,
                                 },
                             );
                             if previous.is_some() {
@@ -17000,36 +17008,14 @@ fn representation_model_tolerances(
     // reuse that context while participating in an unrelated occurrence.
     let mut related_representations: Vec<(u64, u64)> = Vec::new();
     for entity in entities.values() {
-        let relationship_attrs = if entity.kind.as_str() == "SHAPE_REPRESENTATION_RELATIONSHIP" {
-            Some(entity.attrs_str())
-        } else if entity.is_complex()
-            && find_exact_composite_component(
-                &entity.attrs,
-                "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION",
-            )
-            .is_none()
-            && find_exact_composite_component(&entity.attrs, "SHAPE_REPRESENTATION_RELATIONSHIP")
-                .is_some()
-        {
-            find_exact_composite_component(&entity.attrs, "REPRESENTATION_RELATIONSHIP")
-        } else {
-            None
-        };
-        let Some(relationship_attrs) = relationship_attrs else {
-            continue;
-        };
-        let slots = split_attr_slots(relationship_attrs);
-        let Some(first) = slots
-            .get(2)
-            .and_then(AttrSlot::as_ref_id)
-            .filter(|reference| representation_tolerances.contains_key(reference))
+        let Some(relationship) =
+            Relationship::of(entity).filter(|_| !links::is_transformed(entity))
         else {
             continue;
         };
-        let Some(second) = slots
-            .get(3)
-            .and_then(AttrSlot::as_ref_id)
-            .filter(|reference| representation_tolerances.contains_key(reference))
+        let [Some(first), Some(second)] = relationship
+            .ends()
+            .map(|end| end.filter(|reference| representation_tolerances.contains_key(reference)))
         else {
             continue;
         };
@@ -20799,6 +20785,7 @@ mod tests {
                         definition + 10_000
                     )),
                     pos: 0,
+                    is_partial: false,
                 },
             );
         }
@@ -20809,6 +20796,7 @@ mod tests {
                 type_raw: std::borrow::Cow::Borrowed("SHAPE_DEFINITION_REPRESENTATION"),
                 attrs: std::borrow::Cow::Borrowed("#1,#50000"),
                 pos: 0,
+                is_partial: false,
             },
         );
 
@@ -29633,6 +29621,7 @@ REPRESENTATION_CONTEXT('','') );\n\
                         type_raw: std::borrow::Cow::Borrowed(type_raw),
                         attrs: std::borrow::Cow::Borrowed(attrs),
                         pos: 0,
+                        is_partial: false,
                     },
                 );
             }

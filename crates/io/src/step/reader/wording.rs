@@ -194,6 +194,14 @@ pub(super) fn is_any_of(entity: &StepEntity<'_>, kinds: &[&'static str]) -> bool
     kind_among(entity, kinds).is_some()
 }
 
+/// Kinds an instance of several states beside what item of a representation it
+/// is.
+pub(super) const GENERAL: [&str; 3] = [
+    "REPRESENTATION_ITEM",
+    "GEOMETRIC_REPRESENTATION_ITEM",
+    "TOPOLOGICAL_REPRESENTATION_ITEM",
+];
+
 /// Whether `entity` is an instance of one of `kinds`, and of nothing else: an
 /// instance of several names beside them only `general` ones, which do not say
 /// what it is.

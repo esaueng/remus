@@ -67,6 +67,7 @@ use remus_topology::face::FaceId;
 use remus_topology::solid::SolidId;
 use remus_topology::transaction::run_append_only;
 
+use super::links::{Links, Relationship, is_transformed};
 use super::without_body::WithoutBody;
 use super::{
     AttrSlot, ImportLimits, IoError, OccurrencePlacementOrder, StepBuilder, StepEntity,
@@ -244,17 +245,17 @@ pub fn read_step_structure_with_limits(
     .map(|(result, _)| result)
 }
 
-fn invalid(reason: impl Into<String>) -> IoError {
+pub(super) fn invalid(reason: impl Into<String>) -> IoError {
     IoError::ParseError {
         reason: reason.into(),
     }
 }
 
-fn is_type(entity: &StepEntity<'_>, kind: &str) -> bool {
+pub(super) fn is_type(entity: &StepEntity<'_>, kind: &str) -> bool {
     entity.type_str().eq_ignore_ascii_case(kind)
 }
 
-fn typed<'a, 'input>(
+pub(super) fn typed<'a, 'input>(
     entities: &'a HashMap<u64, StepEntity<'input>>,
     id: u64,
     kind: &str,
@@ -265,7 +266,7 @@ fn typed<'a, 'input>(
         .ok_or_else(|| invalid(format!("expected {kind} at #{id}")))
 }
 
-fn reference(slots: &[AttrSlot<'_>], index: usize, what: &str) -> Result<u64, IoError> {
+pub(super) fn reference(slots: &[AttrSlot<'_>], index: usize, what: &str) -> Result<u64, IoError> {
     slots
         .get(index)
         .and_then(AttrSlot::as_ref_id)
@@ -420,9 +421,7 @@ impl ProductGraph {
         let mut product_names: HashMap<u64, Rc<str>> = HashMap::new();
         let mut definitions = BTreeMap::new();
         for (&id, entity) in &ordered {
-            if !is_type(entity, "PRODUCT_DEFINITION")
-                && !is_type(entity, "PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS")
-            {
+            if !is_product_definition(entity) {
                 continue;
             }
             let slots = split_attr_slots(&entity.attrs);
@@ -458,59 +457,8 @@ impl ProductGraph {
             definitions.insert(id, name);
         }
 
-        // Each occurrence's contextual shape representation, read first: the
-        // relationship it names joins a child's frame to its parent's, so it
-        // is never an untransformed link between representations.
-        let mut placements: BTreeMap<u64, u64> = BTreeMap::new();
-        for (&id, entity) in &ordered {
-            if !is_type(entity, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION") {
-                continue;
-            }
-            let slots = split_attr_slots(&entity.attrs);
-            let relation = reference(&slots, 0, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION")?;
-            let shape = typed(
-                entities,
-                reference(&slots, 1, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION")?,
-                "PRODUCT_DEFINITION_SHAPE",
-            )?;
-            let occurrence = reference(
-                &split_attr_slots(&shape.attrs),
-                2,
-                "PRODUCT_DEFINITION_SHAPE",
-            )?;
-            if placements.insert(occurrence, relation).is_some() {
-                return Err(invalid(format!(
-                    "occurrence #{occurrence} has more than one placement (#{id})"
-                )));
-            }
-        }
-        // Only an assembly occurrence's relationship joins two frames; a
-        // contextual representation of another definition relationship
-        // keeps its link.
-        let occurrence_relations: BTreeSet<u64> = placements
-            .iter()
-            .filter(|(occurrence, _)| {
-                entities
-                    .get(occurrence)
-                    .is_some_and(|entity| is_type(entity, "NEXT_ASSEMBLY_USAGE_OCCURRENCE"))
-            })
-            .map(|(_, &relation)| relation)
-            .collect();
-
-        // Untransformed representation links, both directions.
-        let mut links: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
-        for (&id, entity) in &ordered {
-            if !is_type(entity, "SHAPE_REPRESENTATION_RELATIONSHIP")
-                || occurrence_relations.contains(&id)
-            {
-                continue;
-            }
-            let slots = split_attr_slots(&entity.attrs);
-            let first = reference(&slots, 2, "SHAPE_REPRESENTATION_RELATIONSHIP")?;
-            let second = reference(&slots, 3, "SHAPE_REPRESENTATION_RELATIONSHIP")?;
-            links.entry(first).or_default().insert(second);
-            links.entry(second).or_default().insert(first);
-        }
+        let links = Links::read(entities, &ordered, |id| definitions.contains_key(&id))?;
+        let placements = links.placements;
         let linked = |start: u64| -> Result<BTreeSet<u64>, IoError> {
             let mut reached = BTreeSet::new();
             let mut pending = vec![start];
@@ -523,50 +471,13 @@ impl ProductGraph {
                     reached.len(),
                     entities.len(),
                 )?;
-                pending.extend(links.get(&current).into_iter().flatten().copied());
+                pending.extend(links.joined.get(&current).into_iter().flatten().copied());
             }
             Ok(reached)
         };
 
         let mut shapes: BTreeMap<u64, Shape> = BTreeMap::new();
-        // The record links whose definition is gone, found once for the
-        // whole file when the first dangling link needs them.
-        let mut record_links = None;
-        for (&id, entity) in &ordered {
-            if !is_type(entity, "SHAPE_DEFINITION_REPRESENTATION") {
-                continue;
-            }
-            let slots = split_attr_slots(&entity.attrs);
-            let Some(shape) =
-                entities.get(&reference(&slots, 0, "SHAPE_DEFINITION_REPRESENTATION")?)
-            else {
-                // Only a generator record's surface link may lose its
-                // definition (metadata cleanup that removed the record's
-                // assignment): it is no product's shape. Any other link
-                // could have carried product geometry, so it still refuses.
-                if record_links
-                    .get_or_insert_with(|| super::generator_record::record_geometry_links(entities))
-                    .contains(&id)
-                {
-                    continue;
-                }
-                return Err(invalid(format!("shape definition #{id} has no shape")));
-            };
-            if !is_type(shape, "PRODUCT_DEFINITION_SHAPE") {
-                // A property-of-a-shape representation (validation
-                // properties, for example) is not product geometry.
-                continue;
-            }
-            let definition = reference(
-                &split_attr_slots(&shape.attrs),
-                2,
-                "PRODUCT_DEFINITION_SHAPE",
-            )?;
-            if !definitions.contains_key(&definition) {
-                // A shape aspect or an occurrence's own shape.
-                continue;
-            }
-            let representation = reference(&slots, 1, "SHAPE_DEFINITION_REPRESENTATION")?;
+        for &(definition, representation) in &links.shapes {
             // Every representation untransformed links reach shares the
             // definition's coordinate frame.
             let reached = linked(representation)?;
@@ -1160,6 +1071,12 @@ pub(super) fn unread_bodies(
         .collect()
 }
 
+/// Whether `entity` is a product in one of the forms this reader follows.
+pub(super) fn is_product_definition(entity: &StepEntity<'_>) -> bool {
+    is_type(entity, "PRODUCT_DEFINITION")
+        || is_type(entity, "PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS")
+}
+
 /// Whether this reader lists the items of `entity`: a simple instance of any
 /// shape representation type (`SHAPE_REPRESENTATION`,
 /// `ADVANCED_BREP_SHAPE_REPRESENTATION`, `ELEMENTARY_BREP_SHAPE_REPRESENTATION`
@@ -1257,16 +1174,6 @@ fn mapped_item(entities: &HashMap<u64, StepEntity<'_>>, id: u64) -> Result<Mappe
     })
 }
 
-/// Whether a relationship carries a transformation.
-pub(super) fn is_transformed(relation: &StepEntity<'_>) -> bool {
-    relation.is_complex()
-        && find_exact_composite_component(
-            &relation.attrs,
-            "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION",
-        )
-        .is_some()
-}
-
 /// A mapped item's rigid transform from the mapped representation's
 /// coordinates into the listing representation's: the target frame after the
 /// inverse of the origin frame.
@@ -1300,7 +1207,7 @@ fn occurrence_transform(
         .ok_or_else(|| invalid(format!("missing occurrence relationship #{relation_id}")))?;
     let (base, transformation) = if relation.is_complex() {
         (
-            find_exact_composite_component(&relation.attrs, "REPRESENTATION_RELATIONSHIP"),
+            Relationship::of(relation),
             find_exact_composite_component(
                 &relation.attrs,
                 "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION",
@@ -1316,9 +1223,7 @@ fn occurrence_transform(
             diagnostic_entity_type(relation)
         )));
     };
-    let slots = split_attr_slots(base);
-    let first_rep = reference(&slots, 2, "REPRESENTATION_RELATIONSHIP")?;
-    let second_rep = reference(&slots, 3, "REPRESENTATION_RELATIONSHIP")?;
+    let [first_rep, second_rep] = base.both()?;
     let in_shape = |shape: Option<&Shape>, rep: u64| {
         shape.is_some_and(|shape| shape.representations.contains(&rep))
     };

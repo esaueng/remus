@@ -20,9 +20,10 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
+use super::links::SHAPE_REPRESENTATIONS;
 use super::loose_surfaces::{Listed, SETS};
 use super::structure::representation_items;
-use super::wording::{is_any_of, kind_among, stated_as};
+use super::wording::{GENERAL, is_any_of, is_nothing_but, kind_among, stated_as};
 use super::{
     AttrSlot, EntityKind, ImportLimits, IoError, StepEntity, StepImportDiagnostic,
     diagnostic_entity_type, ensure_limit, exact_reference_list, is_sheet_model, is_solid_brep,
@@ -47,22 +48,6 @@ const READ_AS: [(&str, EntityKind); 5] = [
         "FACE_BASED_SURFACE_MODEL",
         EntityKind::ShellBasedSurfaceModel,
     ),
-];
-
-/// The kinds of shape representations, the one all others are of first.
-const SHAPES: [&str; 12] = [
-    "SHAPE_REPRESENTATION",
-    "ADVANCED_BREP_SHAPE_REPRESENTATION",
-    "CSG_SHAPE_REPRESENTATION",
-    "EDGE_BASED_WIREFRAME_SHAPE_REPRESENTATION",
-    "ELEMENTARY_BREP_SHAPE_REPRESENTATION",
-    "FACETED_BREP_SHAPE_REPRESENTATION",
-    "GEOMETRICALLY_BOUNDED_SURFACE_SHAPE_REPRESENTATION",
-    "GEOMETRICALLY_BOUNDED_WIREFRAME_SHAPE_REPRESENTATION",
-    "MANIFOLD_SURFACE_SHAPE_REPRESENTATION",
-    "NON_MANIFOLD_SURFACE_SHAPE_REPRESENTATION",
-    "SHELL_BASED_WIREFRAME_SHAPE_REPRESENTATION",
-    "TESSELLATED_SHAPE_REPRESENTATION",
 ];
 
 /// Entities added to a file. None has a number the file states or refers
@@ -126,6 +111,7 @@ impl Added<'_, '_> {
                 type_raw: Cow::Borrowed(kind.as_str()),
                 attrs: Cow::Owned(attrs),
                 pos,
+                is_partial: false,
             },
         );
         Ok(id)
@@ -194,26 +180,34 @@ pub(super) fn restate_kinds(entities: &mut Entities<'_>) -> Result<(), IoError> 
 /// of that one kind. Whatever looks for representations, for what they list
 /// and for what they declare looks for plain instances. A drawing that is a
 /// shape as well stays one.
+///
+/// What else the instance is, a surface for one, is gone after that, and
+/// [`StepEntity::is_partial`] says so.
 fn restate_complex(entity: &mut StepEntity<'_>) {
-    let (kind, name, group) =
-        if is_any_of(entity, &SHAPES) && !is_any_of(entity, &["DRAUGHTING_MODEL"]) {
+    let (kind, name, group, is_all) =
+        if is_any_of(entity, &SHAPE_REPRESENTATIONS) && !is_any_of(entity, &["DRAUGHTING_MODEL"]) {
             // What a representation lists is an attribute of that kind. Where it
             // is not stated there the readers say so.
-            let group = stated_as(entity, "REPRESENTATION").unwrap_or_default();
             (
                 EntityKind::ShapeRepresentation,
                 "SHAPE_REPRESENTATION",
-                group,
+                stated_as(entity, "REPRESENTATION").unwrap_or_default(),
+                is_nothing_but(entity, &SHAPE_REPRESENTATIONS, &["REPRESENTATION"]),
             )
         } else if let Some(name) = kind_among(entity, &SETS) {
             let mut stated = SETS.iter().filter_map(|name| stated_as(entity, name));
-            let group = stated.find(|group| group.contains('#'));
-            (EntityKind::Unknown, name, group.unwrap_or("()"))
+            let group = stated.find(|group| group.contains('#')).unwrap_or("()");
+            let is_all = is_nothing_but(entity, &SETS, &GENERAL);
+            (EntityKind::Unknown, name, group, is_all)
         } else if let Some(group) = stated_as(entity, "MAPPED_ITEM") {
-            (EntityKind::Unknown, "MAPPED_ITEM", group)
+            let is_all = is_nothing_but(entity, &["MAPPED_ITEM"], &GENERAL);
+            (EntityKind::Unknown, "MAPPED_ITEM", group, is_all)
         } else {
             return;
         };
+    // Two of its kinds may list something.
+    let references = |text| parse_refs_outside_strings(text).len();
+    let is_all = is_all && references(group) == references(entity.attrs_str());
     // The name stands with `REPRESENTATION_ITEM`, unless it does not.
     let first = split_attr_slots(group).into_iter().next();
     let stated = if matches!(first, Some(AttrSlot::List(_) | AttrSlot::Ref(_))) {
@@ -224,6 +218,7 @@ fn restate_complex(entity: &mut StepEntity<'_>) {
     entity.kind = kind;
     entity.type_raw = Cow::Borrowed(name);
     entity.attrs = Cow::Owned(stated);
+    entity.is_partial |= !is_all;
 }
 
 /// The references of the list in attribute 1.
@@ -544,7 +539,8 @@ fn list_place(attrs: &str) -> Option<std::ops::Range<usize>> {
     Some(start..start.checked_add(list.len())?)
 }
 
-/// Take `gone` out of the list of attribute 1.
+/// Take `gone` out of the list of attribute 1, which is then not all the file
+/// states there.
 pub(super) fn strike(entity: &mut StepEntity<'_>, gone: &HashSet<u64>) {
     let attrs = entity.attrs_str();
     let Some(place) = list_place(attrs) else {
@@ -569,6 +565,7 @@ pub(super) fn strike(entity: &mut StepEntity<'_>, gone: &HashSet<u64>) {
         &attrs[place.end..]
     );
     entity.attrs = Cow::Owned(stated);
+    entity.is_partial = true;
 }
 
 /// Append `item` to the item list of a representation.

@@ -735,3 +735,359 @@ fn a_sketch_is_told_in_any_wording() {
         assert_eq!(said(&check.diagnostics), [(sketch, 1)]);
     }
 }
+
+/// A sketch placed at 50 along X, to which `link` links a solid, a surface or
+/// whatever else it makes, beside a block; and what `link` returns.
+fn linked_to_a_sketch<T>(link: impl FnOnce(&mut Scene, Part) -> T) -> (Scene, Part, T) {
+    let mut scene = Scene::new();
+    let sketch = scene.sketch();
+    let assembly = scene.assembly();
+    scene.place(sketch, assembly, [50.0, 0.0, 0.0], false);
+    let made = link(&mut scene, sketch);
+    let block = scene.block();
+    scene.place(block, assembly, [100.0, 0.0, 0.0], true);
+    (scene, sketch, made)
+}
+
+/// A representation in the space of `part` that is linked to nothing yet.
+fn beside(s: &mut Scene, part: Part, kind: &str, items: &[u64]) -> u64 {
+    let context = s.shapes[part.0].context;
+    s.add(&format!("{kind}('',({}),#{context})", list(items)))
+}
+
+fn plane(s: &mut Scene) -> u64 {
+    let axes = s.axes([0.0; 3], false);
+    s.add(&format!("PLANE('',#{axes})"))
+}
+
+/// The product graph follows one way to join two representations. A solid
+/// joined to a sketch in any other would stand where it was drawn and not
+/// where the sketch is placed.
+#[test]
+fn a_solid_joined_in_a_way_not_followed_keeps_the_file_refused() {
+    type Link = fn(u64, u64) -> String;
+    let links: [Link; 7] = [
+        |sketch, solid| {
+            format!(
+                "(REPRESENTATION_RELATIONSHIP('','',#{sketch},#{solid}) \
+                 SHAPE_REPRESENTATION_RELATIONSHIP())"
+            )
+        },
+        |sketch, solid| {
+            format!(
+                "(REPRESENTATION_RELATIONSHIP('','',#{solid},#{sketch}) \
+                 SHAPE_REPRESENTATION_RELATIONSHIP())"
+            )
+        },
+        |sketch, solid| format!("REPRESENTATION_RELATIONSHIP('','',#{sketch},#{solid})"),
+        |sketch, solid| format!("(REPRESENTATION_RELATIONSHIP('','',#{sketch},#{solid}))"),
+        |sketch, solid| format!("SOMETHING_NEW(#{sketch},(#{solid}))"),
+        |sketch, solid| {
+            format!("(SHAPE_REPRESENTATION_RELATIONSHIP('','',#{sketch},#{solid}) SOMETHING_NEW())")
+        },
+        // Moved, and by no occurrence.
+        |sketch, solid| {
+            format!(
+                "(REPRESENTATION_RELATIONSHIP('','',#{sketch},#{solid}) \
+                 REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#1) \
+                 SHAPE_REPRESENTATION_RELATIONSHIP())"
+            )
+        },
+    ];
+    for link in links {
+        let (scene, ..) = linked_to_a_sketch(|s, sketch| {
+            let solid = s.solid();
+            let solid = beside(s, sketch, "ADVANCED_BREP_SHAPE_REPRESENTATION", &[solid]);
+            let record = link(s.representation(sketch), solid);
+            s.add(&record);
+        });
+        assert_refused(&scene.text());
+    }
+}
+
+/// A record of several kinds is what it states with all of them, though the
+/// check goes on with a plainer one.
+#[test]
+fn a_record_that_states_more_than_a_set_is_no_set() {
+    type Make = fn(&mut Scene, u64) -> String;
+    let point = |s: &mut Scene| s.add("CARTESIAN_POINT('',(3.,4.,5.))");
+    let cases: [Make; 6] = [
+        |_, point| format!("(GEOMETRIC_SET((#{point})) REPRESENTATION_ITEM('') SURFACE())"),
+        |_, point| {
+            format!(
+                "(GEOMETRIC_REPRESENTATION_ITEM() GEOMETRIC_SET((#{point})) PLANE() \
+                 REPRESENTATION_ITEM('') SURFACE())"
+            )
+        },
+        |_, point| format!("(GEOMETRIC_SET((#{point})) REPRESENTATION_ITEM('') SOMETHING_NEW())"),
+        |s, point| {
+            let sketch = s.sketch();
+            let map = s.axes([0.0; 3], false);
+            let map = s.add(&format!(
+                "REPRESENTATION_MAP(#{map},#{})",
+                s.representation(sketch)
+            ));
+            let there = s.axes([1.0, 0.0, 0.0], true);
+            format!(
+                "(GEOMETRIC_SET((#{point})) MAPPED_ITEM(#{map},#{there}) REPRESENTATION_ITEM(''))"
+            )
+        },
+        // A list in each of two kinds, in either order.
+        |s, point| {
+            let plane = plane(s);
+            format!(
+                "(GEOMETRIC_CURVE_SET((#{plane})) GEOMETRIC_SET((#{point})) \
+                 REPRESENTATION_ITEM(''))"
+            )
+        },
+        |s, point| {
+            let plane = plane(s);
+            format!(
+                "(GEOMETRIC_CURVE_SET((#{point})) GEOMETRIC_SET((#{plane})) \
+                 REPRESENTATION_ITEM(''))"
+            )
+        },
+    ];
+    for make in cases {
+        for kind in [WIRES, "GEOMETRICALLY_BOUNDED_SURFACE_SHAPE_REPRESENTATION"] {
+            // By itself, and in a set.
+            for is_nested in [false, true] {
+                let (text, _) = beside_a_block(kind, |s| {
+                    let point = point(s);
+                    let record = make(s, point);
+                    let set = s.add(&record);
+                    if is_nested {
+                        vec![s.add(&format!("GEOMETRIC_SET('',(#{set}))"))]
+                    } else {
+                        vec![set]
+                    }
+                });
+                assert_refused(&text);
+            }
+        }
+    }
+    // The same of a representation joined to the sketch.
+    let (scene, ..) = linked_to_a_sketch(|s, sketch| {
+        let [point, plane] = [point(s), plane(s)];
+        let Shape {
+            context,
+            representation,
+            ..
+        } = s.shapes[sketch.0];
+        let other = s.add(&format!(
+            "(REPRESENTATION('',(#{point}),#{context}) SHAPE_REPRESENTATION() \
+             SOMETHING_NEW(#{plane}))"
+        ));
+        s.add(&format!(
+            "SHAPE_REPRESENTATION_RELATIONSHIP('','',#{representation},#{other})"
+        ));
+    });
+    assert_refused(&scene.text());
+}
+
+/// Whatever gives a component another representation counts.
+#[test]
+fn a_surface_of_a_property_or_another_definition_keeps_the_file_refused() {
+    type Link = fn(&mut Scene, [u64; 3]) -> ();
+    let links: [Link; 10] = [
+        |s, [shape, _, other]| {
+            s.add(&format!(
+                "(PROPERTY_DEFINITION_REPRESENTATION(#{shape},#{other}) \
+                 SHAPE_DEFINITION_REPRESENTATION())"
+            ));
+        },
+        |s, [shape, _, other]| {
+            s.add(&format!(
+                "PROPERTY_DEFINITION_REPRESENTATION(#{shape},#{other})"
+            ));
+        },
+        |s, [shape, _, other]| {
+            s.add(&format!("SOMETHING_NEW(#{shape},#{other})"));
+        },
+        |s, [_, definition, other]| {
+            s.add(&format!("SOMETHING_NEW(#{definition},#{other})"));
+        },
+        // A property of its own, one of another kind and one of a property.
+        |s, [_, definition, other]| {
+            let property = s.add(&format!("PROPERTY_DEFINITION('','',#{definition})"));
+            s.add(&format!(
+                "PROPERTY_DEFINITION_REPRESENTATION(#{property},#{other})"
+            ));
+        },
+        |s, [_, definition, other]| {
+            let property = s.add(&format!(
+                "(PROPERTY_DEFINITION('','',#{definition}) PRODUCT_DEFINITION_SHAPE())"
+            ));
+            s.add(&format!(
+                "SHAPE_DEFINITION_REPRESENTATION(#{property},#{other})"
+            ));
+        },
+        // An aspect of its shape.
+        |s, [shape, _, other]| {
+            let aspect = s.add(&format!("SHAPE_ASPECT('','',#{shape},.T.)"));
+            let property = s.add(&format!("PROPERTY_DEFINITION('','',#{aspect})"));
+            s.add(&format!(
+                "SHAPE_DEFINITION_REPRESENTATION(#{property},#{other})"
+            ));
+        },
+        // Where it is used: the shape of its occurrence.
+        |s, [_, definition, other]| {
+            let text = s.text.clone();
+            let occurrence = entities(&text, "NEXT_ASSEMBLY_USAGE_OCCURRENCE")
+                .into_iter()
+                .find(|&id| refs(&text, id).contains(&definition))
+                .unwrap();
+            let shape = entities(&text, "PRODUCT_DEFINITION_SHAPE")
+                .into_iter()
+                .find(|&id| refs(&text, id).contains(&occurrence))
+                .unwrap();
+            s.add(&format!(
+                "SHAPE_DEFINITION_REPRESENTATION(#{shape},#{other})"
+            ));
+        },
+        // Another definition of the formation, and of the product.
+        |s, [_, definition, other]| {
+            let formation = refs(&s.text, definition)[0];
+            let definition = s.add(&format!("PRODUCT_DEFINITION('other','',#{formation},$)"));
+            s.show(definition, other);
+        },
+        |s, [_, definition, other]| {
+            let formation = refs(&s.text, definition)[0];
+            let product = refs(&s.text, formation)[0];
+            let formation = s.add(&format!("PRODUCT_DEFINITION_FORMATION('b','',#{product})"));
+            let definition = s.add(&format!("PRODUCT_DEFINITION('other','',#{formation},$)"));
+            s.show(definition, other);
+        },
+    ];
+    for link in links {
+        for is_solid in [false, true] {
+            let (scene, ..) = linked_to_a_sketch(|s, sketch| {
+                let other = if is_solid {
+                    let solid = s.solid();
+                    beside(s, sketch, "ADVANCED_BREP_SHAPE_REPRESENTATION", &[solid])
+                } else {
+                    let plane = plane(s);
+                    beside(s, sketch, "SHAPE_REPRESENTATION", &[plane])
+                };
+                let Shape {
+                    representation,
+                    definition,
+                    ..
+                } = s.shapes[sketch.0];
+                // Written right after the number of the representation was
+                // taken.
+                link(s, [representation + 1, definition, other]);
+            });
+            assert_refused(&scene.text());
+        }
+    }
+}
+
+/// Numbers, words, points and approvals of a component are no doubt.
+#[test]
+fn properties_without_a_shape_leave_a_sketch_a_sketch() {
+    let (scene, sketch, ()) = linked_to_a_sketch(|s, sketch| {
+        let Shape {
+            context,
+            representation,
+            definition,
+            ..
+        } = s.shapes[sketch.0];
+        let shape = representation + 1;
+        let point = s.add("CARTESIAN_POINT('centre of mass',(3.,4.,5.))");
+        let word = s.add("DESCRIPTIVE_REPRESENTATION_ITEM('material','steel')");
+        let number = s.add("MEASURE_REPRESENTATION_ITEM('length',LENGTH_MEASURE(5.),#1)");
+        let several = s.add(
+            "(LENGTH_MEASURE_WITH_UNIT() MEASURE_REPRESENTATION_ITEM() \
+             MEASURE_WITH_UNIT(LENGTH_MEASURE(5.),#1) REPRESENTATION_ITEM('length'))",
+        );
+        for items in [vec![point], vec![word, number, several]] {
+            let property = s.add(&format!("PROPERTY_DEFINITION('','',#{definition})"));
+            let stated = s.add(&format!("REPRESENTATION('',({}),#{context})", list(&items)));
+            s.add(&format!(
+                "PROPERTY_DEFINITION_REPRESENTATION(#{property},#{stated})"
+            ));
+        }
+        // Curves of an aspect.
+        let aspect = s.add(&format!("SHAPE_ASPECT('','',#{shape},.T.)"));
+        let property = s.add(&format!("PROPERTY_DEFINITION('','',#{aspect})"));
+        let curves = s.curves();
+        let curves = beside(s, sketch, "SHAPE_REPRESENTATION", &curves);
+        s.add(&format!(
+            "SHAPE_DEFINITION_REPRESENTATION(#{property},#{curves})"
+        ));
+        let formation = refs(&s.text, definition)[0];
+        let product = refs(&s.text, formation)[0];
+        s.add(&format!(
+            "PRODUCT_RELATED_PRODUCT_CATEGORY('part','',(#{product}))"
+        ));
+        s.add(&format!(
+            "CC_DESIGN_APPROVAL($,(#{formation},#{definition}))"
+        ));
+    });
+    let expected = [block_at([100.0, 0.0, 0.0], true)];
+    let left_out = (scene.representation(sketch), 1);
+    assert_reads(&scene.text(), 1, &expected, left_out);
+}
+
+/// A representation is no item of another, whatever it is called.
+#[test]
+fn an_item_called_a_representation_is_not_known() {
+    for kind in [
+        "CUSTOM_SHAPE_REPRESENTATION",
+        "SHAPE_REPRESENTATION",
+        WIRES,
+        "REPRESENTATION",
+    ] {
+        for is_in_a_set in [false, true] {
+            let (text, _) = beside_a_block(WIRES, |s| {
+                let point = s.add("CARTESIAN_POINT('',(3.,4.,5.))");
+                let plane = plane(s);
+                let item = s.add(&format!("{kind}('',(#{point}),#4,#{plane})"));
+                if is_in_a_set {
+                    vec![s.add(&format!("GEOMETRIC_SET('',(#{item}))"))]
+                } else {
+                    vec![item]
+                }
+            });
+            assert_refused(&text);
+        }
+    }
+}
+
+/// A wire is made of edges and vertices, and a set and a representation state
+/// nothing beside their list.
+#[test]
+fn what_known_items_are_made_of_counts() {
+    type Make = fn(&mut Scene, u64) -> u64;
+    let others: [Make; 3] = [
+        |s, _| s.add("SOMETHING_NEW('')"),
+        |_, plane| plane,
+        |s, plane| {
+            let face = s.add(&format!("ADVANCED_FACE('',(),#{plane},.T.)"));
+            s.add(&format!("OPEN_SHELL('',(#{face}))"))
+        },
+    ];
+    let holders = [
+        "SHELL_BASED_WIREFRAME_MODEL('',(#))",
+        "EDGE_BASED_WIREFRAME_MODEL('',(#))",
+        "CONNECTED_EDGE_SET('',(#))",
+        "WIRE_SHELL('',(#))",
+        "(CONNECTED_EDGE_SET((#)) REPRESENTATION_ITEM('') TOPOLOGICAL_REPRESENTATION_ITEM())",
+        "GEOMETRIC_SET('',(),#)",
+    ];
+    for other in others {
+        for holder in holders {
+            let (text, _) = beside_a_block(WIRES, |s| {
+                let plane = plane(s);
+                let other = other(s, plane);
+                vec![s.add(&holder.replace('#', &format!("#{other}")))]
+            });
+            assert_refused(&text);
+        }
+    }
+    let (text, sketch) = beside_a_block(WIRES, |s| s.curves().to_vec());
+    let stated = statement(&text, sketch);
+    let more = stated.strip_suffix(')').unwrap();
+    assert_refused(&text.replace(stated, &format!("{more},(#100))")));
+}
