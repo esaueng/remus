@@ -2171,10 +2171,10 @@ struct StepEntity<'a> {
     type_raw: std::borrow::Cow<'a, str>,
     attrs: std::borrow::Cow<'a, str>,
     pos: usize,
-    /// Whether the file states more of it than is here: [`shape`] has put it
-    /// in a plainer form, or taken out of it what cannot be read, and with
-    /// that something is gone.
-    is_partial: bool,
+    /// Everything the file refers to in it, where it states more than is here:
+    /// [`shape`] has put it in a plainer form, or taken out of it what cannot
+    /// be read, and with that something is gone. `None` where all is here.
+    dropped: Option<Box<[u64]>>,
 }
 
 impl StepEntity<'_> {
@@ -2192,6 +2192,27 @@ impl StepEntity<'_> {
     /// Raw type token as a plain string slice.
     fn type_str(&self) -> &str {
         self.type_raw.as_ref()
+    }
+
+    /// Whether the file states more of it than is here.
+    const fn is_partial(&self) -> bool {
+        self.dropped.is_some()
+    }
+
+    /// Put `attrs`, which are not all the file states, in the place of its
+    /// attributes.
+    fn shorten(&mut self, attrs: String) {
+        if self.dropped.is_none() {
+            self.dropped = Some(parse_refs_outside_strings(self.attrs_str()).into());
+        }
+        self.attrs = std::borrow::Cow::Owned(attrs);
+    }
+
+    /// Everything the file refers to in it, here or not.
+    fn stated_refs(&self) -> Vec<u64> {
+        let mut refs = parse_refs_outside_strings(self.attrs_str());
+        refs.extend(self.dropped.iter().flatten());
+        refs
     }
 }
 
@@ -2319,7 +2340,7 @@ fn index_entities(
                                     type_raw: std::borrow::Cow::Borrowed(type_slice),
                                     attrs: std::borrow::Cow::Borrowed(attrs_slice),
                                     pos: stmt_pos,
-                                    is_partial: false,
+                                    dropped: None,
                                 },
                             );
                             if previous.is_some() {
@@ -2372,7 +2393,7 @@ fn index_entities(
                                     type_raw: std::borrow::Cow::Owned(type_slice.to_string()),
                                     attrs: std::borrow::Cow::Owned(attrs_slice.to_string()),
                                     pos: stmt_pos,
-                                    is_partial: false,
+                                    dropped: None,
                                 },
                             );
                             if previous.is_some() {
@@ -20785,7 +20806,7 @@ mod tests {
                         definition + 10_000
                     )),
                     pos: 0,
-                    is_partial: false,
+                    dropped: None,
                 },
             );
         }
@@ -20796,7 +20817,7 @@ mod tests {
                 type_raw: std::borrow::Cow::Borrowed("SHAPE_DEFINITION_REPRESENTATION"),
                 attrs: std::borrow::Cow::Borrowed("#1,#50000"),
                 pos: 0,
-                is_partial: false,
+                dropped: None,
             },
         );
 
@@ -29621,7 +29642,7 @@ REPRESENTATION_CONTEXT('','') );\n\
                         type_raw: std::borrow::Cow::Borrowed(type_raw),
                         attrs: std::borrow::Cow::Borrowed(attrs),
                         pos: 0,
-                        is_partial: false,
+                        dropped: None,
                     },
                 );
             }

@@ -23,6 +23,7 @@
 //! a face, a body no reader builds, a kind that is not known, or a record that
 //! states more than one of these kinds does, leaves the relationship refused.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::links::{Links, Relationship, SHAPE_REPRESENTATIONS, is_transformed};
@@ -354,6 +355,8 @@ struct File<'e, 'a> {
     shapes_of: HashMap<u64, Vec<u64>>,
     /// What refers to each entity that something may be linked to.
     referrers: HashMap<u64, Vec<u64>>,
+    /// The references [`Self::slot`] has read.
+    slots: RefCell<HashMap<(u64, usize), Option<u64>>>,
 }
 
 impl<'e, 'a> File<'e, 'a> {
@@ -375,7 +378,7 @@ impl<'e, 'a> File<'e, 'a> {
         let linked: HashSet<u64> = entities.keys().copied().filter(is_linked).collect();
         let mut referrers: HashMap<u64, Vec<u64>> = HashMap::new();
         for (&id, entity) in entities {
-            let mut named = parse_refs_outside_strings(entity.attrs_str());
+            let mut named = entity.stated_refs();
             named.retain(|reference| linked.contains(reference));
             named.sort_unstable();
             named.dedup();
@@ -399,7 +402,28 @@ impl<'e, 'a> File<'e, 'a> {
             shape_of,
             shapes_of,
             referrers,
+            slots: RefCell::default(),
         })
+    }
+
+    /// The reference in an attribute of a simple instance. Each is read once:
+    /// a record may be long, and many may ask for what it refers to.
+    fn slot(&self, id: u64, index: usize) -> Option<u64> {
+        *self
+            .slots
+            .borrow_mut()
+            .entry((id, index))
+            .or_insert_with(|| {
+                let entity = self.entities.get(&id)?;
+                if entity.is_complex() {
+                    return None;
+                }
+                #[cfg(test)]
+                tests::record_scan(entity.attrs_str());
+                split_attr_slots(entity.attrs_str())
+                    .get(index)
+                    .and_then(AttrSlot::as_ref_id)
+            })
     }
 
     /// What `node` holds, and in `leads_to` what belongs to the component
@@ -417,7 +441,7 @@ impl<'e, 'a> File<'e, 'a> {
                     return None;
                 }
                 let shape = if role == Role::Definition {
-                    lead(leads_to, Role::Product, [&self.product(entity)?]);
+                    lead(leads_to, Role::Product, [&self.product(id)?]);
                     Role::Shape
                 } else {
                     Role::OtherShape
@@ -451,7 +475,7 @@ impl<'e, 'a> File<'e, 'a> {
     ) -> Option<Holds> {
         let is_known = is_shape_representation(entity) && is_any_of(entity, &SHAPE_REPRESENTATIONS)
             || role == Role::OfProperty && is_simple(entity, &["REPRESENTATION"]);
-        if !is_known || entity.is_partial {
+        if !is_known || entity.is_partial() {
             return None;
         }
         let [_, AttrSlot::List(items), _] = split_attr_slots(entity.attrs_str())[..] else {
@@ -507,7 +531,7 @@ impl<'e, 'a> File<'e, 'a> {
                 lead(leads_to, Role::Property, [&by]);
             } else if is_simple(entity, &[OCCURRENCE]) {
                 // What is used in it is a component of its own.
-                if slot(entity, 4)? == id {
+                if self.slot(by, 4)? == id {
                     lead(leads_to, Role::Occurrence, [&by]);
                 }
             } else if !is_simple(entity, &NO_LINKS) {
@@ -522,7 +546,7 @@ impl<'e, 'a> File<'e, 'a> {
         for by in self.unfollowed(id) {
             let entity = &self.entities[&by];
             if is_simple(entity, &PROPERTY_LINKS) {
-                lead(leads_to, Role::OfProperty, [&slot(entity, 1)?]);
+                lead(leads_to, Role::OfProperty, [&self.slot(by, 1)?]);
             } else if is_simple(entity, &PROPERTIES) {
                 lead(leads_to, Role::Property, [&by]);
             } else if !is_simple(entity, &NO_LINKS) {
@@ -533,20 +557,23 @@ impl<'e, 'a> File<'e, 'a> {
     }
 
     /// The product a definition is of.
-    fn product(&self, definition: &StepEntity<'_>) -> Option<u64> {
-        let formation = self.entities.get(&slot(definition, 2)?)?;
-        slot(formation, 2).filter(|_| is_simple(formation, &FORMATIONS))
+    fn product(&self, definition: u64) -> Option<u64> {
+        let formation = self.slot(definition, 2)?;
+        let is_formation = is_simple(self.entities.get(&formation)?, &FORMATIONS);
+        self.slot(formation, 2).filter(|_| is_formation)
     }
 
-    /// All definitions of a product.
+    /// All definitions of a product. `None` where one of them or a formation
+    /// is linked in any other way than as such.
     fn definitions(&self, product: u64) -> Option<Vec<u64>> {
         let mut found = Vec::new();
         for by in self.unfollowed(product) {
             let entity = &self.entities[&by];
-            if is_simple(entity, &FORMATIONS) {
-                for by in self.unfollowed(by) {
+            if is_simple(entity, &FORMATIONS) && self.slot(by, 2) == Some(product) {
+                let formation = by;
+                for by in self.unfollowed(formation) {
                     let entity = &self.entities[&by];
-                    if is_simple(entity, &[DEFINITION]) {
+                    if is_simple(entity, &[DEFINITION]) && self.slot(by, 2) == Some(formation) {
                         found.push(by);
                     } else if !is_simple(entity, &NO_LINKS) {
                         return None;
@@ -574,16 +601,6 @@ fn lead<'i>(leads_to: &mut Vec<Node>, role: Role, ids: impl IntoIterator<Item = 
     leads_to.extend(ids.into_iter().map(|&id| Node { id, role }));
 }
 
-/// The reference in an attribute of a simple instance.
-fn slot(entity: &StepEntity<'_>, index: usize) -> Option<u64> {
-    if entity.is_complex() {
-        return None;
-    }
-    split_attr_slots(entity.attrs_str())
-        .get(index)
-        .and_then(AttrSlot::as_ref_id)
-}
-
 /// Whether an entity is a simple instance of one of `kinds`.
 fn is_simple(entity: &StepEntity<'_>, kinds: &[&'static str]) -> bool {
     !entity.is_complex() && is_any_of(entity, kinds)
@@ -593,7 +610,7 @@ fn is_simple(entity: &StepEntity<'_>, kinds: &[&'static str]) -> bool {
 /// if it is a point, a curve, axes or a measure. `None` where that cannot be
 /// told, or it is something else.
 fn held_by(entity: &StepEntity<'_>) -> Option<Vec<u64>> {
-    if entity.is_partial {
+    if entity.is_partial() {
         return None;
     }
     let is_all = |kinds: &[&'static str]| is_nothing_but(entity, kinds, &GENERAL);
@@ -627,7 +644,7 @@ fn held_by(entity: &StepEntity<'_>) -> Option<Vec<u64>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     #![allow(clippy::unwrap_used)]
 
     use std::cell::Cell;
@@ -639,6 +656,12 @@ mod tests {
 
     thread_local! {
         static STEPS: Cell<usize> = const { Cell::new(0) };
+        static SCANNED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Attributes were split to find one reference in them.
+    pub(in super::super) fn record_scan(attrs: &str) {
+        SCANNED.set(SCANNED.get() + attrs.len());
     }
 
     /// Something that belongs to a component was met, one way or the other.
@@ -748,6 +771,68 @@ mod tests {
             assert_eq!(found.representations, HashSet::from([11]));
             assert_eq!(found.report(), None);
             assert!(steps > count && steps <= 20 * count, "{count}: {steps}");
+        }
+    }
+
+    /// `count` placed representations, each of a definition of its own and all
+    /// of one more. The definitions are of one formation, and one occurrence
+    /// names them all. The records they share are as long as the rest.
+    fn of_one_product(count: usize) -> String {
+        let name = "x".repeat(100 * count);
+        let all: Vec<String> = (0..count).map(|id| format!("#{}", 100 + 9 * id)).collect();
+        let mut text = format!(
+            "DATA;\n#1=SHAPE_REPRESENTATION('',(#2),$);\n#2=CARTESIAN_POINT('',(0.,0.,0.));\n\
+             #3=PRODUCT('{name}','','',());\n#4=PRODUCT_DEFINITION_FORMATION('{name}','',#3);\n\
+             #5=PRODUCT_DEFINITION('{name}','',#4,$);\n\
+             #6=PRODUCT_DEFINITION_SHAPE('{name}','',#5);\n\
+             #7=NEXT_ASSEMBLY_USAGE_OCCURRENCE('{name}','','',#5,#5,({}));\n",
+            all.join(",")
+        );
+        for id in 0..count {
+            let [
+                definition,
+                shape,
+                wires,
+                relation,
+                occurrence,
+                used,
+                a,
+                b,
+                c,
+            ] = [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|k| 100 + 9 * id + k);
+            writeln!(
+                text,
+                "#{definition}=PRODUCT_DEFINITION('','',#4,$);\n\
+                 #{shape}=PRODUCT_DEFINITION_SHAPE('','',#{definition});\n\
+                 #{wires}=GEOMETRICALLY_BOUNDED_WIREFRAME_SHAPE_REPRESENTATION('',(#2),$);\n\
+                 #{relation}=(REPRESENTATION_RELATIONSHIP('','',#{wires},#1) \
+                 REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#2) \
+                 SHAPE_REPRESENTATION_RELATIONSHIP());\n\
+                 #{occurrence}=NEXT_ASSEMBLY_USAGE_OCCURRENCE('','','',#5,#{definition},$);\n\
+                 #{used}=PRODUCT_DEFINITION_SHAPE('','',#{occurrence});\n\
+                 #{a}=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#{relation},#{used});\n\
+                 #{b}=SHAPE_DEFINITION_REPRESENTATION(#{shape},#{wires});\n\
+                 #{c}=SHAPE_DEFINITION_REPRESENTATION(#6,#{wires});"
+            )
+            .unwrap();
+        }
+        text + "ENDSEC;\n"
+    }
+
+    /// A record that many refer to is split once, not once for each of them.
+    #[test]
+    fn a_long_record_that_many_name_is_read_once() {
+        for count in [10, 100, 1000] {
+            let text = of_one_product(count);
+            let entities = parse_step_entities(&text, ImportLimits::default()).unwrap();
+            SCANNED.set(0);
+            let found = WithoutBody::of(&entities, &HashSet::new());
+            let scanned = SCANNED.get();
+            assert_eq!(found.representations.len(), count);
+            assert!(
+                scanned > 0 && scanned <= 4 * text.len(),
+                "{count}: {scanned}"
+            );
         }
     }
 }

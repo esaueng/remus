@@ -766,7 +766,7 @@ fn plane(s: &mut Scene) -> u64 {
 #[test]
 fn a_solid_joined_in_a_way_not_followed_keeps_the_file_refused() {
     type Link = fn(u64, u64) -> String;
-    let links: [Link; 7] = [
+    let links: [Link; 9] = [
         |sketch, solid| {
             format!(
                 "(REPRESENTATION_RELATIONSHIP('','',#{sketch},#{solid}) \
@@ -793,6 +793,20 @@ fn a_solid_joined_in_a_way_not_followed_keeps_the_file_refused() {
                  SHAPE_REPRESENTATION_RELATIONSHIP())"
             )
         },
+        // By what is a set or a placed item as well, which is all the check
+        // goes on with. The first entity is a point.
+        |sketch, solid| {
+            format!(
+                "(GEOMETRIC_SET((#100)) REPRESENTATION_RELATIONSHIP('','',#{sketch},#{solid}) \
+                 SHAPE_REPRESENTATION_RELATIONSHIP())"
+            )
+        },
+        |sketch, solid| {
+            format!(
+                "(MAPPED_ITEM(#100,#100) REPRESENTATION_RELATIONSHIP('','',#{solid},#{sketch}) \
+                 SHAPE_REPRESENTATION_RELATIONSHIP())"
+            )
+        },
     ];
     for link in links {
         let (scene, ..) = linked_to_a_sketch(|s, sketch| {
@@ -803,6 +817,22 @@ fn a_solid_joined_in_a_way_not_followed_keeps_the_file_refused() {
         });
         assert_refused(&scene.text());
     }
+    // By what is a representation as well.
+    let (scene, ..) = linked_to_a_sketch(|s, sketch| {
+        let solid = s.solid();
+        let solid = beside(s, sketch, "ADVANCED_BREP_SHAPE_REPRESENTATION", &[solid]);
+        let Shape {
+            context,
+            representation,
+            ..
+        } = s.shapes[sketch.0];
+        s.add(&format!(
+            "(REPRESENTATION('',(#100),#{context}) \
+             REPRESENTATION_RELATIONSHIP('','',#{representation},#{solid}) \
+             SHAPE_REPRESENTATION() SHAPE_REPRESENTATION_RELATIONSHIP())"
+        ));
+    });
+    assert_refused(&scene.text());
 }
 
 /// A record of several kinds is what it states with all of them, though the
@@ -889,7 +919,14 @@ fn a_record_that_states_more_than_a_set_is_no_set() {
 #[test]
 fn a_surface_of_a_property_or_another_definition_keeps_the_file_refused() {
     type Link = fn(&mut Scene, [u64; 3]) -> ();
-    let links: [Link; 10] = [
+    let links: [Link; 11] = [
+        // The first entity is a point.
+        |s, [shape, _, other]| {
+            s.add(&format!(
+                "(GEOMETRIC_SET((#100)) PROPERTY_DEFINITION_REPRESENTATION(#{shape},#{other}) \
+                 SHAPE_DEFINITION_REPRESENTATION())"
+            ));
+        },
         |s, [shape, _, other]| {
             s.add(&format!(
                 "(PROPERTY_DEFINITION_REPRESENTATION(#{shape},#{other}) \

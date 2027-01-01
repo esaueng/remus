@@ -166,14 +166,15 @@ impl Links {
         // The record links whose definition is gone, found once for the
         // whole file when the first dangling link needs them.
         let mut record_links = None;
+        // Many may name one shape, and its record may be long.
+        let mut definitions: HashMap<u64, u64> = HashMap::new();
         for (&id, entity) in ordered {
             if !is_type(entity, "SHAPE_DEFINITION_REPRESENTATION") {
                 continue;
             }
             let slots = split_attr_slots(&entity.attrs);
-            let Some(shape) =
-                entities.get(&reference(&slots, 0, "SHAPE_DEFINITION_REPRESENTATION")?)
-            else {
+            let shape_id = reference(&slots, 0, "SHAPE_DEFINITION_REPRESENTATION")?;
+            let Some(shape) = entities.get(&shape_id) else {
                 // Only a generator record's surface link may lose its
                 // definition (metadata cleanup that removed the record's
                 // assignment): it is no product's shape. Any other link
@@ -191,11 +192,16 @@ impl Links {
                 // properties, for example) is not product geometry.
                 continue;
             }
-            let definition = reference(
-                &split_attr_slots(&shape.attrs),
-                2,
-                "PRODUCT_DEFINITION_SHAPE",
-            )?;
+            let definition = if let Some(&definition) = definitions.get(&shape_id) {
+                definition
+            } else {
+                #[cfg(test)]
+                super::without_body::tests::record_scan(&shape.attrs);
+                let slots = split_attr_slots(&shape.attrs);
+                let definition = reference(&slots, 2, "PRODUCT_DEFINITION_SHAPE")?;
+                definitions.insert(shape_id, definition);
+                definition
+            };
             if !is_definition(definition) {
                 // A shape aspect or an occurrence's own shape.
                 continue;

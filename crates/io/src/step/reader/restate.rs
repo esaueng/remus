@@ -73,7 +73,7 @@ impl FreeNumbers {
             next: last.saturating_add(1),
             referred: entities
                 .values()
-                .flat_map(|entity| parse_refs_outside_strings(entity.attrs_str()))
+                .flat_map(StepEntity::stated_refs)
                 .filter(|&id| id > last)
                 .collect(),
         }
@@ -111,7 +111,7 @@ impl Added<'_, '_> {
                 type_raw: Cow::Borrowed(kind.as_str()),
                 attrs: Cow::Owned(attrs),
                 pos,
-                is_partial: false,
+                dropped: None,
             },
         );
         Ok(id)
@@ -182,7 +182,7 @@ pub(super) fn restate_kinds(entities: &mut Entities<'_>) -> Result<(), IoError> 
 /// shape as well stays one.
 ///
 /// What else the instance is, a surface for one, is gone after that, and
-/// [`StepEntity::is_partial`] says so.
+/// [`StepEntity::dropped`] says so.
 fn restate_complex(entity: &mut StepEntity<'_>) {
     let (kind, name, group, is_all) =
         if is_any_of(entity, &SHAPE_REPRESENTATIONS) && !is_any_of(entity, &["DRAUGHTING_MODEL"]) {
@@ -217,8 +217,11 @@ fn restate_complex(entity: &mut StepEntity<'_>) {
     };
     entity.kind = kind;
     entity.type_raw = Cow::Borrowed(name);
-    entity.attrs = Cow::Owned(stated);
-    entity.is_partial |= !is_all;
+    if is_all {
+        entity.attrs = Cow::Owned(stated);
+    } else {
+        entity.shorten(stated);
+    }
 }
 
 /// The references of the list in attribute 1.
@@ -564,8 +567,7 @@ pub(super) fn strike(entity: &mut StepEntity<'_>, gone: &HashSet<u64>) {
         left.join(","),
         &attrs[place.end..]
     );
-    entity.attrs = Cow::Owned(stated);
-    entity.is_partial = true;
+    entity.shorten(stated);
 }
 
 /// Append `item` to the item list of a representation.
