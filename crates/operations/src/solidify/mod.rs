@@ -19,6 +19,7 @@ mod openings;
 mod settle;
 mod soup;
 mod stitch;
+mod work;
 
 use remus_topology::Topology;
 use remus_topology::face::FaceId;
@@ -26,6 +27,7 @@ use remus_topology::solid::SolidId;
 use remus_topology::transaction::run_transacted;
 
 use self::soup::Soup;
+use self::work::Work;
 use crate::OperationsError;
 
 /// How far [`close_faces`] may go.
@@ -118,6 +120,15 @@ pub enum CloseRefusal {
         /// What is wrong with it.
         reason: String,
     },
+    /// So many edges or faces lie on each other, or nearly so, that telling
+    /// which belong together takes too much work.
+    #[error("more than {limit} {resource}")]
+    LimitExceeded {
+        /// What there is too much of.
+        resource: &'static str,
+        /// How much may be looked at.
+        limit: usize,
+    },
     /// The faces cannot be read or built.
     #[error(transparent)]
     Operation(#[from] OperationsError),
@@ -147,6 +158,12 @@ impl From<remus_topology::TopologyError> for CloseRefusal {
 ///
 /// `faces` are not changed and may go on being used.
 ///
+/// Memory is in proportion to the faces and their edges, and so is time but
+/// for pairs that are near each other. Of those a number is looked at that no
+/// part comes near; more refuse ([`CloseRefusal::LimitExceeded`]). Covers
+/// that lie in one plane are compared with each other, as many pairs as the
+/// square of [`CloseOptions::max_openings`].
+///
 /// # Errors
 ///
 /// Refuses as [`CloseRefusal`] says, with `topo` as it was, also where an edge
@@ -171,7 +188,8 @@ fn close(
     options: CloseOptions,
 ) -> Result<ClosedFaces, CloseRefusal> {
     let mut soup = Soup::read(topo, faces)?;
-    let (joints, bundles) = stitch::stitch(&mut soup, options.tolerance);
+    let mut work = Work::new(soup.strands.iter().map(|strand| &strand.curve));
+    let (joints, bundles) = stitch::stitch(&mut soup, options.tolerance, &mut work)?;
     settle::settle(&mut soup, &joints, &bundles, options.tolerance)
         .ok_or(CloseRefusal::CornersTooFarApart)?;
     let mut components = soup.components();
@@ -209,6 +227,6 @@ fn close(
                 .count();
         }
     }
-    result.solids = assemble::solids(topo, &soup, &whole)?;
+    result.solids = assemble::solids(topo, &soup, &whole, &mut work)?;
     Ok(result)
 }

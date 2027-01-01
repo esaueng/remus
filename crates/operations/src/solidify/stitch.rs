@@ -18,7 +18,9 @@ use remus_math::det_hash::DetHashMap;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::edge::EdgeCurve;
 
+use super::CloseRefusal;
 use super::soup::{Corner, LINEAR, Soup, Strand, Use};
+use super::work::{Work, search_cost};
 
 /// Points at which two strands are held against each other.
 const SAMPLES: u32 = 9;
@@ -65,7 +67,14 @@ impl Joints {
     }
 
     fn join_corners(&mut self, a: usize, b: usize) {
-        let (a, b) = (self.corner(a), self.corner(b));
+        let [a, b] = [a, b].map(|mut corner| {
+            while self.corner[corner] != corner {
+                // Halving the way keeps chains of corners short.
+                self.corner[corner] = self.corner[self.corner[corner]];
+                corner = self.corner[corner];
+            }
+            corner
+        });
         self.corner[a.max(b)] = a.min(b);
     }
 
@@ -92,19 +101,20 @@ impl Joints {
 
     /// The strands that stand for `strand` in the end, in the order it runs.
     fn resolve(&self, strand: usize, forward: bool, into: &mut Vec<(usize, bool)>) {
-        if let Some((same, reversed)) = self.same[strand] {
-            self.resolve(same, forward != reversed, into);
-        } else if let Some([first, second]) = self.parts[strand] {
-            let order = if forward {
-                [first, second]
+        let mut pending = vec![(strand, forward)];
+        while let Some((strand, forward)) = pending.pop() {
+            if let Some((same, reversed)) = self.same[strand] {
+                pending.push((same, forward != reversed));
+            } else if let Some([first, second]) = self.parts[strand] {
+                // The last one pushed is read first.
+                pending.extend(if forward {
+                    [(second, forward), (first, forward)]
+                } else {
+                    [(first, forward), (second, forward)]
+                });
             } else {
-                [second, first]
-            };
-            for part in order {
-                self.resolve(part, forward, into);
+                into.push((strand, forward));
             }
-        } else {
-            into.push((strand, forward));
         }
     }
 }
@@ -112,18 +122,30 @@ impl Joints {
 /// Join what lies within `tolerance`, and give every patch the strands that
 /// stand for its own. What is one edge is listed under the strand that
 /// stands for it.
-pub(super) fn stitch(soup: &mut Soup, tolerance: f64) -> (Joints, Vec<Bundle>) {
+///
+/// # Errors
+///
+/// Refuses where telling what lies on what takes more than `work`.
+pub(super) fn stitch(
+    soup: &mut Soup,
+    tolerance: f64,
+    work: &mut Work,
+) -> Result<(Joints, Vec<Bundle>), CloseRefusal> {
     let mut joints = Joints::new(soup);
     let mut reach = LINEAR.min(tolerance);
     loop {
-        pair(soup, &mut joints, reach);
-        if split_at_ends(soup, &mut joints, reach) {
-            pair(soup, &mut joints, reach);
+        pair(soup, &mut joints, reach, work)?;
+        if split_at_ends(soup, &mut joints, reach, work)? {
+            pair(soup, &mut joints, reach, work)?;
         }
         if reach >= tolerance {
             break;
         }
         reach = (reach * 10.0).min(tolerance);
+    }
+    // Each corner stands under an earlier one.
+    for corner in 0..joints.corner.len() {
+        joints.corner[corner] = joints.corner[joints.corner[corner]];
     }
     let mut bundles = vec![Bundle::default(); soup.strands.len()];
     for strand in 0..soup.strands.len() {
@@ -154,7 +176,7 @@ pub(super) fn stitch(soup: &mut Soup, tolerance: f64) -> (Joints, Vec<Bundle>) {
             *uses = resolved;
         }
     }
-    (joints, bundles)
+    Ok((joints, bundles))
 }
 
 type Cell = [i64; 3];
@@ -166,73 +188,128 @@ fn cell(point: Point3, size: f64) -> Cell {
     point.0.map(|value| (value / size).floor() as i64)
 }
 
+/// The first two strands found to lie on one, and whether each runs against
+/// it. Two are as good as a thousand: which one belongs to it cannot be told.
+#[derive(Debug, Clone, Copy, Default)]
+struct Partners {
+    found: [Option<(usize, bool)>; 2],
+    /// Not every strand near this one was held against it.
+    stopped: bool,
+}
+
+impl Partners {
+    fn add(&mut self, other: usize, reversed: bool) {
+        if let Some(free) = self.found.iter_mut().find(|found| found.is_none()) {
+            *free = Some((other, reversed));
+        }
+    }
+
+    fn holds(&self, other: usize) -> bool {
+        self.found.iter().flatten().any(|&(held, _)| held == other)
+    }
+
+    const fn is_full(&self) -> bool {
+        self.found[1].is_some()
+    }
+
+    const fn only(&self) -> Option<(usize, bool)> {
+        if self.is_full() { None } else { self.found[0] }
+    }
+}
+
 /// Join every free strand to the one other that lies on it. One that has
 /// several is left alone: which two belong together cannot be told.
-fn pair(soup: &Soup, joints: &mut Joints, reach: f64) {
+///
+/// Strands that lie on each other have their middles within the reach too, so
+/// each is looked up under that alone, and the search for one ends with the
+/// second that lies on it.
+fn pair(soup: &Soup, joints: &mut Joints, reach: f64, work: &mut Work) -> Result<(), CloseRefusal> {
     let free = joints.free();
     let ends: Vec<[Point3; 2]> = free
         .iter()
         .map(|&strand| [soup.at(strand, 0.0), soup.at(strand, 1.0)])
         .collect();
+    let place = |[start, end]: [Point3; 2]| cell(start + (end - start) * 0.5, reach);
     let mut grid: DetHashMap<Cell, Vec<usize>> = DetHashMap::default();
-    for (index, [start, end]) in ends.iter().enumerate() {
-        let (start, end) = (cell(*start, reach), cell(*end, reach));
-        grid.entry(start).or_default().push(index);
-        if end != start {
-            grid.entry(end).or_default().push(index);
-        }
+    for (index, &ends) in ends.iter().enumerate() {
+        grid.entry(place(ends)).or_default().push(index);
     }
-    let mut partners: Vec<Vec<(usize, bool)>> = vec![Vec::new(); free.len()];
-    for (index, [start, end]) in ends.iter().enumerate() {
-        let [x, y, z] = cell(*start, reach);
-        let mut near: Vec<usize> = Vec::new();
+    let mut partners = vec![Partners::default(); free.len()];
+    for index in 0..free.len() {
+        let [x, y, z] = place(ends[index]);
+        let mut cells = Vec::with_capacity(27);
         for i in -1..=1 {
             for j in -1..=1 {
                 for k in -1..=1 {
-                    let cell = [
+                    cells.push([
                         x.saturating_add(i),
                         y.saturating_add(j),
                         z.saturating_add(k),
-                    ];
-                    near.extend(
-                        grid.get(&cell)
-                            .into_iter()
-                            .flatten()
-                            .filter(|&&n| n > index),
-                    );
+                    ]);
                 }
             }
         }
-        near.compact_sort_unstable();
-        near.dedup();
-        for other in near {
-            let [first, last] = ends[other];
-            let close = |a: Point3, b: Point3| (a - b).length() <= reach;
-            let along = close(*start, first) && close(*end, last);
-            let against = close(*start, last) && close(*end, first);
-            let (a, b) = (free[index], free[other]);
-            let reversed = match (along, against) {
-                (false, false) => continue,
-                (true, false) => false,
-                (false, true) => true,
-                // Rings, and strands no longer than the reach: the curves
-                // tell which way.
-                (true, true) => soup.direction(a, 0.0).dot(soup.direction_near(b, a)) < 0.0,
-            };
-            if lies_on(soup, a, b, reach) && lies_on(soup, b, a, reach) {
-                partners[index].push((other, reversed));
-                partners[other].push((index, reversed));
+        // Where the grid ends several are the same.
+        cells.dedup();
+        for &other in cells.iter().filter_map(|cell| grid.get(cell)).flatten() {
+            if partners[index].is_full() {
+                partners[index].stopped = true;
+                break;
+            }
+            work.take(1)?;
+            // An earlier one has been held against this already, unless it
+            // had enough before.
+            let is_known = other < index && !partners[other].stopped;
+            if other == index || is_known || partners[index].holds(other) {
+                continue;
+            }
+            let (a, b) = (index.min(other), index.max(other));
+            if let Some(reversed) =
+                is_same(soup, (free[a], ends[a]), (free[b], ends[b]), reach, work)?
+            {
+                partners[index].add(other, reversed);
+                partners[other].add(index, reversed);
             }
         }
     }
     for index in 0..free.len() {
-        if let [(other, reversed)] = partners[index][..]
+        if let Some((other, reversed)) = partners[index].only()
             && other > index
-            && partners[other].len() == 1
+            && partners[other].only().is_some()
         {
             joints.join(soup, free[index], free[other], reversed);
         }
     }
+    Ok(())
+}
+
+/// Whether two strands lie on each other, and then whether they run against
+/// each other.
+fn is_same(
+    soup: &Soup,
+    (a, [start, end]): (usize, [Point3; 2]),
+    (b, [first, last]): (usize, [Point3; 2]),
+    reach: f64,
+    work: &mut Work,
+) -> Result<Option<bool>, CloseRefusal> {
+    let close = |a: Point3, b: Point3| (a - b).length() <= reach;
+    let along = close(start, first) && close(end, last);
+    let against = close(start, last) && close(end, first);
+    if !along && !against {
+        return Ok(None);
+    }
+    let [curve, other] = [a, b].map(|strand| &soup.strands[strand].curve);
+    if !matches!((curve, other), (EdgeCurve::Line, EdgeCurve::Line)) {
+        let cost = search_cost(curve).saturating_add(search_cost(other));
+        work.take(cost.saturating_mul(SAMPLES as usize))?;
+    }
+    // Rings, and strands no longer than the reach: the curves tell which way.
+    let reversed = if along && against {
+        soup.direction(a, 0.0).dot(soup.direction_near(b, a)) < 0.0
+    } else {
+        against
+    };
+    Ok((lies_on(soup, a, b, reach) && lies_on(soup, b, a, reach)).then_some(reversed))
 }
 
 /// Whether every sampled point of `a` is within `reach` of `b`.
@@ -250,21 +327,32 @@ fn lies_on(soup: &Soup, a: usize, b: usize, reach: f64) -> bool {
 
 /// Split free strands where ends of others lie on them. Says whether any
 /// was.
-fn split_at_ends(soup: &mut Soup, joints: &mut Joints, reach: f64) -> bool {
+fn split_at_ends(
+    soup: &mut Soup,
+    joints: &mut Joints,
+    reach: f64,
+    work: &mut Work,
+) -> Result<bool, CloseRefusal> {
     let free = joints.free();
     if free.len() < 2 {
-        return false;
+        return Ok(false);
     }
     let boxes: Vec<(usize, Aabb3)> = free
         .iter()
         .filter_map(|&strand| Some((strand, soup.reach_of(strand, reach)?)))
         .collect();
     let tree = Bvh::build(&boxes);
+    let mut ends = vec![None; soup.strands.len()];
+    for &strand in &free {
+        ends[strand] = Some([soup.at(strand, 0.0), soup.at(strand, 1.0)]);
+    }
     let mut cuts: DetHashMap<usize, Vec<f64>> = DetHashMap::default();
     let mut near = Vec::new();
     for &strand in &free {
-        for end in [0.0, 1.0] {
-            let point = soup.at(strand, end);
+        for (end, point) in [0.0, 1.0]
+            .into_iter()
+            .zip(ends[strand].into_iter().flatten())
+        {
             near.clear();
             tree.query_overlap_into(
                 &Aabb3 {
@@ -273,15 +361,21 @@ fn split_at_ends(soup: &mut Soup, joints: &mut Joints, reach: f64) -> bool {
                 },
                 &mut near,
             );
+            work.take(near.len())?;
             for &other in &near {
-                if other == strand || !runs_along(soup, strand, end, other, reach) {
+                let mut theirs = ends[other].into_iter().flatten();
+                if theirs.any(|end| (end - point).length() <= reach) {
                     continue;
                 }
+                let cost = search_cost(&soup.strands[other].curve);
+                work.take(cost)?;
                 let (t, distance) = soup.nearest(other, point);
-                let at_an_end = [0.0, 1.0]
-                    .iter()
-                    .any(|&end| (soup.at(other, end) - point).length() <= reach);
-                if distance <= reach && !at_an_end {
+                if distance > reach {
+                    continue;
+                }
+                // Up to three points of the strand.
+                work.take(3 * cost)?;
+                if runs_along(soup, strand, end, other, reach) {
                     cuts.entry(other).or_default().push(t);
                 }
             }
@@ -303,12 +397,16 @@ fn split_at_ends(soup: &mut Soup, joints: &mut Joints, reach: f64) -> bool {
             if (point - last).length() <= reach {
                 continue;
             }
+            if let EdgeCurve::NurbsCurve(curve) = &whole.curve {
+                // Both parts keep the whole curve.
+                work.take(curve.control_points().len())?;
+            }
             rest = split(soup, joints, rest, t, point);
             last = point;
             any = true;
         }
     }
-    any
+    Ok(any)
 }
 
 /// Whether `strand`, away from one of its ends, starts out along `other`.

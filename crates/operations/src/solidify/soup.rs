@@ -216,7 +216,7 @@ impl Soup {
 
     /// Groups of patches held together by strands they share.
     pub(super) fn components(&self) -> Vec<Vec<usize>> {
-        let strands = self.patches_of_strands();
+        let mut strands = self.patches_of_strands();
         let mut group = vec![usize::MAX; self.patches.len()];
         let mut components = Vec::new();
         for first in 0..self.patches.len() {
@@ -229,7 +229,8 @@ impl Soup {
             while let Some(&patch) = members.get(next) {
                 next += 1;
                 for used in self.patches[patch].loops.iter().flatten() {
-                    for &other in &strands[used.strand] {
+                    // All of a strand are reached at once.
+                    for other in std::mem::take(&mut strands[used.strand]) {
                         if group[other] == usize::MAX {
                             group[other] = components.len();
                             members.push(other);

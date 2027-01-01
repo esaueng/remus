@@ -375,6 +375,15 @@ pub enum StepRepairRefusal {
         /// How many.
         faces: usize,
     },
+    /// So many edges or faces lie on each other, or nearly so, that telling
+    /// which belong together takes too much work.
+    #[error("more than {limit} {resource}")]
+    LimitExceeded {
+        /// What there is too much of.
+        resource: &'static str,
+        /// How much may be looked at.
+        limit: usize,
+    },
     /// The faces close, but into no sound solid, or into one that does not
     /// survive being written.
     #[error("no sound solid: {reason}")]
@@ -587,6 +596,9 @@ impl From<CloseRefusal> for StepRepairRefusal {
                 reason: refusal.to_string(),
             },
             CloseRefusal::NoVolume => Self::NoVolume,
+            CloseRefusal::LimitExceeded { resource, limit } => {
+                Self::LimitExceeded { resource, limit }
+            }
             other => Self::Unsound {
                 reason: other.to_string(),
             },

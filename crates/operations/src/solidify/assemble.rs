@@ -13,6 +13,7 @@ use remus_topology::solid::{Solid, SolidId};
 
 use super::CloseRefusal;
 use super::soup::{LINEAR, Soup};
+use super::work::Work;
 use crate::measure::{conservative_face_set_bounding_box, faces_signed_volume};
 use crate::tessellate::tessellate_solid_grouped_with_tolerance;
 use crate::triangle_intersection::triangles_cross;
@@ -96,6 +97,7 @@ pub(super) fn solids(
     topo: &mut Topology,
     soup: &Soup,
     closed: &[&Vec<usize>],
+    work: &mut Work,
 ) -> Result<Vec<SolidId>, CloseRefusal> {
     let mut skins = Vec::with_capacity(closed.len());
     for members in closed {
@@ -123,18 +125,25 @@ pub(super) fn solids(
             volume: volume.abs(),
         });
     }
-    let around = nesting(topo, &skins)?;
+    let around = nesting(topo, &skins, work)?;
+    // What each holds with nothing between them.
+    let mut held: Vec<Vec<usize>> = vec![Vec::new(); skins.len()];
+    for (inner, holders) in around.iter().enumerate() {
+        for &holder in holders {
+            if holders.len() == around[holder].len() + 1 {
+                held[holder].push(inner);
+            }
+        }
+    }
     let mut solids = Vec::new();
     for (index, skin) in skins.iter().enumerate() {
         if around[index].len() % 2 == 1 {
             continue;
         }
         let mut voids = Vec::new();
-        for (inner, holders) in around.iter().enumerate() {
-            if holders.contains(&index) && holders.len() == around[index].len() + 1 {
-                turn(topo, &skins[inner].faces)?;
-                voids.push(shell(topo, &skins[inner].faces)?);
-            }
+        for &inner in &held[index] {
+            turn(topo, &skins[inner].faces)?;
+            voids.push(shell(topo, &skins[inner].faces)?);
         }
         let outer = shell(topo, &skin.faces)?;
         let solid = topo.add_solid(Solid::new(outer, voids));
@@ -151,7 +160,7 @@ pub(super) fn solids(
         solids.push(solid);
     }
     let covers: Vec<FaceId> = skins.iter().flat_map(|skin| skin.covers.clone()).collect();
-    if !covers.is_empty() && !covers_are_clear(topo, &solids, &covers)? {
+    if !covers.is_empty() && !covers_are_clear(topo, &solids, &covers, work)? {
         return Err(CloseRefusal::OpeningNotCovered {
             reason: "its cover would run through another face".into(),
         });
@@ -165,6 +174,7 @@ fn covers_are_clear(
     topo: &Topology,
     solids: &[SolidId],
     covers: &[FaceId],
+    work: &mut Work,
 ) -> Result<bool, CloseRefusal> {
     struct Facet {
         corners: [Point3; 3],
@@ -202,6 +212,7 @@ fn covers_are_clear(
         .enumerate()
         .map(|(index, facet)| (index, Aabb3::from_points(facet.corners).expanded(facet.off)))
         .collect();
+    work.allow(facets.len());
     let tree = Bvh::build(&boxes);
     let mut near = Vec::new();
     for facet in facets.iter().filter(|facet| facet.is_cover) {
@@ -210,6 +221,7 @@ fn covers_are_clear(
             &Aabb3::from_points(facet.corners).expanded(facet.off),
             &mut near,
         );
+        work.take(near.len())?;
         for other in near.iter().map(|&index| &facets[index]) {
             if other.face == facet.face {
                 continue;
@@ -281,7 +293,13 @@ fn signed_volume(topo: &Topology, faces: &[FaceId], diagonal: f64) -> Option<f64
 }
 
 /// For each shell, those it lies in.
-fn nesting(topo: &Topology, skins: &[Skin]) -> Result<Vec<Vec<usize>>, CloseRefusal> {
+///
+/// Only shells whose boxes say so are held against each other.
+fn nesting(
+    topo: &Topology,
+    skins: &[Skin],
+    work: &mut Work,
+) -> Result<Vec<Vec<usize>>, CloseRefusal> {
     let mut around = vec![Vec::new(); skins.len()];
     if skins.len() < 2 {
         return Ok(around);
@@ -293,8 +311,17 @@ fn nesting(topo: &Topology, skins: &[Skin]) -> Result<Vec<Vec<usize>>, CloseRefu
     let mut order: Vec<usize> = (0..skins.len()).collect();
     order.compact_sort_by(|&a, &b| skins[b].volume.total_cmp(&skins[a].volume));
     let mut meshes: Vec<Option<Vec<[Point3; 3]>>> = vec![None; skins.len()];
+    // By their places in the order.
+    let placed: Vec<(usize, Aabb3)> = order.iter().map(|&skin| boxes[skin]).enumerate().collect();
+    let tree = Bvh::build(&placed);
+    let mut near = Vec::new();
     for (place, &outer) in order.iter().enumerate() {
-        for &inner in &order[place + 1..] {
+        near.clear();
+        tree.query_overlap_into(&boxes[outer], &mut near);
+        work.take(near.len())?;
+        near.retain(|&other| other > place);
+        near.compact_sort_unstable();
+        for inner in near.iter().map(|&place| order[place]) {
             let (a, b) = (boxes[outer], boxes[inner]);
             if !(a.contains_point(b.min) && a.contains_point(b.max)) {
                 continue;
@@ -303,9 +330,11 @@ fn nesting(topo: &Topology, skins: &[Skin]) -> Result<Vec<Vec<usize>>, CloseRefu
                 if meshes[index].is_none() {
                     let size = (boxes[index].max - boxes[index].min).length();
                     let mesh = component_triangles(topo, &skins[index].faces, size / DEFLECTIONS);
-                    meshes[index] = Some(mesh.ok_or_else(|| CloseRefusal::Unsound {
+                    let mesh = mesh.ok_or_else(|| CloseRefusal::Unsound {
                         reason: "it cannot be told which of its shells lies in which".into(),
-                    })?);
+                    })?;
+                    work.allow(mesh.len());
+                    meshes[index] = Some(mesh);
                 }
             }
             let (Some(outside), Some(inside)) = (&meshes[outer], &meshes[inner]) else {
@@ -313,6 +342,7 @@ fn nesting(topo: &Topology, skins: &[Skin]) -> Result<Vec<Vec<usize>>, CloseRefu
             };
             // Most of a few points: one may lie on the outer shell.
             let step = (inside.len() / PROBES).max(1);
+            work.take(outside.len().saturating_mul(PROBES))?;
             let probes: Vec<Point3> = inside.iter().step_by(step).map(|t| t[0]).collect();
             let held = triangles_enclose_points(outside, &probes).unwrap_or_default();
             if held.iter().filter(|&&held| held).count() * 2 > probes.len() {

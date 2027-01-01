@@ -298,3 +298,138 @@ fn an_arc_without_a_trim_is_refused() {
     assert!(refused.to_string().contains("which part of its curve"));
     assert_eq!(count(&topo), before);
 }
+
+/// A flat face with its own edges.
+fn flat(topo: &mut Topology, corners: &[(f64, f64, f64)]) -> FaceId {
+    let corners: Vec<_> = corners
+        .iter()
+        .map(|&(x, y, z)| Point3::new(x, y, z))
+        .collect();
+    make_planar_face(topo, &corners, 1e-7).unwrap()
+}
+
+/// Faces stacked on each other are all near each other. They are refused
+/// long before the square of them is looked at, and the arena stays as it
+/// was. No pair is stored, so that what this takes is time alone.
+#[test]
+fn faces_stacked_on_each_other_are_refused_by_what_they_cost() {
+    for step in [0.0, 1e-7] {
+        let mut topo = Topology::new();
+        let faces: Vec<_> = (0..3000)
+            .map(|index| {
+                let z = f64::from(index) * step;
+                flat(&mut topo, &[(0.0, 0.0, z), (10.0, 0.0, z), (0.0, 10.0, z)])
+            })
+            .collect();
+        let before = [
+            topo.vertices().iter().count(),
+            topo.edges().iter().count(),
+            topo.faces().iter().count(),
+        ];
+        let options = CloseOptions::new(0.01).with_max_openings(16);
+        let refused = close_faces(&mut topo, &faces, options).unwrap_err();
+        let CloseRefusal::LimitExceeded { limit, .. } = refused else {
+            panic!("{step}: {refused}");
+        };
+        // Each of 18,000 ends lies near each of 9,000 edges.
+        assert!(limit < 18_000 * 9_000 / 5, "{step}: {limit}");
+        let after = [
+            topo.vertices().iter().count(),
+            topo.edges().iter().count(),
+            topo.faces().iter().count(),
+        ];
+        assert_eq!(after, before);
+    }
+}
+
+/// The same faces beside each other, and a part of many faces, cost little.
+#[test]
+fn many_faces_that_lie_apart_are_joined() {
+    let mut topo = Topology::new();
+    let sheets: Vec<_> = (0..10_000)
+        .map(|index| {
+            let z = f64::from(index) * 0.1;
+            flat(&mut topo, &[(0.0, 0.0, z), (10.0, 0.0, z), (0.0, 10.0, z)])
+        })
+        .collect();
+    let closed = close_faces(&mut topo, &sheets, CloseOptions::new(0.01)).unwrap();
+    assert_eq!((closed.solids.len(), closed.loose.len()), (0, 10_000));
+
+    // A cube of 10 whose sides are 40 by 40 squares each.
+    let mut topo = Topology::new();
+    let mut squares = Vec::new();
+    for side in 0..6 {
+        for row in 0..40 {
+            for column in 0..40 {
+                let corner = |right: i32, up: i32| {
+                    let (a, b) = (f64::from(row + right) / 4.0, f64::from(column + up) / 4.0);
+                    match side {
+                        0 => (a, b, 0.0),
+                        1 => (a, b, 10.0),
+                        2 => (0.0, a, b),
+                        3 => (10.0, a, b),
+                        4 => (a, 0.0, b),
+                        _ => (a, 10.0, b),
+                    }
+                };
+                let corners = [corner(0, 0), corner(1, 0), corner(1, 1), corner(0, 1)];
+                squares.push(flat(&mut topo, &corners));
+            }
+        }
+    }
+    let closed = close_faces(&mut topo, &squares, CloseOptions::new(0.01)).unwrap();
+    assert_eq!((closed.solids.len(), closed.loose.len()), (1, 0));
+    let volume = solid_volume(&topo, closed.solids[0], 0.1).unwrap();
+    assert!((volume - 1000.0).abs() < 1e-9, "{volume}");
+}
+
+/// One opening of many edges is one cover, and many openings at one corner
+/// are told apart, neither by trying one edge against all others.
+#[test]
+fn openings_of_many_edges_and_many_at_one_corner_are_found() {
+    let sides = 3000;
+    let around = |index: i32, z: f64| {
+        let angle = TAU * f64::from(index % sides) / f64::from(sides);
+        (100.0 * angle.cos(), 100.0 * angle.sin(), z)
+    };
+    let mut topo = Topology::new();
+    let bottom: Vec<_> = (0..sides).map(|index| around(index, 0.0)).collect();
+    let mut faces = vec![flat(&mut topo, &bottom)];
+    for index in 0..sides {
+        let (a, b) = (around(index, 0.0), around(index + 1, 0.0));
+        let (c, d) = (around(index + 1, 5.0), around(index, 5.0));
+        faces.push(flat(&mut topo, &[a, b, c, d]));
+    }
+    let options = CloseOptions::new(0.01).with_max_openings(16);
+    let closed = close_faces(&mut topo, &faces, options).unwrap();
+    assert_eq!(
+        [closed.solids.len(), closed.openings, closed.new_faces],
+        [1, 1, 1]
+    );
+    let exact = f64::from(sides) * 100.0 * 100.0 * (TAU / f64::from(sides)).sin() / 2.0 * 5.0;
+    let volume = solid_volume(&topo, closed.solids[0], 0.1).unwrap();
+    assert!((volume / exact - 1.0).abs() < 1e-9, "{volume} of {exact}");
+
+    // Spikes that meet in their tips, each without one of its sides.
+    let mut topo = Topology::new();
+    let mut faces = Vec::new();
+    let tip = (0.0, 0.0, 0.0);
+    for index in 0..1000 {
+        let (a, b) = (around(3 * index, 0.0), around(3 * index + 2, 0.0));
+        let top = around(3 * index + 1, 1.0);
+        faces.push(flat(&mut topo, &[a, b, top]));
+        faces.push(flat(&mut topo, &[tip, a, top]));
+        faces.push(flat(&mut topo, &[tip, b, top]));
+    }
+    let refused = close_faces(&mut topo, &faces, options).unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            CloseRefusal::TooManyOpenings {
+                found: 1000,
+                limit: 16
+            }
+        ),
+        "{refused}"
+    );
+}

@@ -796,6 +796,19 @@ fn many_loose_facets_are_joined() {
     assert!((report.after.volume_mm3 - volume).abs() < volume * 1e-9);
 }
 
+/// So many faces on one another that telling their edges apart would take
+/// the square of them.
+#[test]
+fn faces_stacked_on_each_other_are_refused_by_name() {
+    let corner = |x: f64, y: f64| Point3::new(x, y, 0.0);
+    let sheet = vec![corner(0.0, 0.0), corner(10.0, 0.0), corner(0.0, 10.0)];
+    let refused = refusal(&loose_polygons(&vec![sheet; 2000]));
+    assert!(
+        matches!(refused, StepRepairRefusal::LimitExceeded { .. }),
+        "{refused:?}"
+    );
+}
+
 #[test]
 fn damaged_files_and_wrong_options_are_refused_by_name() {
     let whole = block();

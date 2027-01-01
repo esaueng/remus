@@ -40,20 +40,21 @@ pub(super) fn openings(soup: &Soup, components: &[Vec<usize>]) -> Option<Vec<Ope
             }
         }
     }
-    let mut at: DetHashMap<usize, Vec<usize>> = DetHashMap::default();
-    for (strand, run) in runs.iter().enumerate() {
-        if run.is_some() {
-            let [start, end] = soup.strands[strand].ends;
-            at.entry(start).or_default().push(strand);
-            if end != start {
-                at.entry(end).or_default().push(strand);
-            }
-        }
-    }
     let ends = |strand: usize, forward: bool| {
         let [start, end] = soup.strands[strand].ends;
         if forward { (start, end) } else { (end, start) }
     };
+    let mut at: DetHashMap<usize, Meeting> = DetHashMap::default();
+    for (strand, run) in runs.iter().enumerate() {
+        if let &Some(run) = run {
+            let (start, end) = ends(strand, run);
+            at.entry(start).or_default().leaving.push(strand);
+            at.entry(start).or_default().add(strand);
+            if end != start {
+                at.entry(end).or_default().add(strand);
+            }
+        }
+    }
     let mut used = vec![false; soup.strands.len()];
     let mut openings = Vec::new();
     for first in 0..runs.len() {
@@ -62,38 +63,69 @@ pub(super) fn openings(soup: &Soup, components: &[Vec<usize>]) -> Option<Vec<Ope
         };
         let mut strand = first;
         let mut path: Opening = Vec::new();
+        // Where in the path each corner is left.
+        let mut left: DetHashMap<usize, usize> = DetHashMap::default();
         loop {
             used[strand] = true;
+            let (tail, head) = ends(strand, run);
+            left.insert(tail, path.len());
             path.push((strand, run));
-            let (_, head) = ends(strand, run);
-            if let Some(start) = path
-                .iter()
-                .position(|&(strand, run)| ends(strand, run).0 == head)
-            {
-                openings.push(path.split_off(start));
+            for corner in [Some(tail), Some(head).filter(|&head| head != tail)] {
+                if let Some(meeting) = corner.and_then(|corner| at.get_mut(&corner)) {
+                    meeting.unused -= 1;
+                }
+            }
+            if let Some(&start) = left.get(&head) {
+                let opening = path.split_off(start);
+                for &(strand, run) in &opening {
+                    left.remove(&ends(strand, run).0);
+                }
+                openings.push(opening);
                 if path.is_empty() {
                     break;
                 }
             }
-            let onward: Vec<usize> = at
-                .get(&head)
-                .into_iter()
-                .flatten()
-                .copied()
-                .filter(|&strand| !used[strand])
-                .collect();
-            // Faces of different pieces may run either way: with one edge
-            // to follow its own direction does not matter.
-            let next = onward
-                .iter()
-                .copied()
-                .find(|&strand| runs[strand].is_some_and(|run| ends(strand, run).0 == head))
-                .or_else(|| (onward.len() == 1).then(|| onward[0]))?;
-            strand = next;
+            strand = at.get_mut(&head)?.onward(&used)?;
             run = ends(strand, true).0 == head;
         }
     }
     Some(openings)
+}
+
+/// The open edges at a corner.
+///
+/// Edges are only ever used up, so each list is gone through once, however
+/// often the corner is passed.
+#[derive(Debug, Default)]
+struct Meeting {
+    all: Vec<usize>,
+    /// Those that run on from here against their face.
+    leaving: Vec<usize>,
+    unused: usize,
+    /// How many of each list are used up from its start.
+    passed: [usize; 2],
+}
+
+impl Meeting {
+    fn add(&mut self, strand: usize) {
+        self.all.push(strand);
+        self.unused += 1;
+    }
+
+    /// The edge that follows one that ends here: the first that runs on
+    /// against its face. Faces of different pieces may run either way, so
+    /// with one edge to follow its own direction does not matter.
+    fn onward(&mut self, used: &[bool]) -> Option<usize> {
+        let [leaving, all] = &mut self.passed;
+        let next = |list: &[usize], passed: &mut usize| {
+            while list.get(*passed).is_some_and(|&strand| used[strand]) {
+                *passed += 1;
+            }
+            list.get(*passed).copied()
+        };
+        next(&self.leaving, leaving)
+            .or_else(|| (self.unused == 1).then(|| next(&self.all, all)).flatten())
+    }
 }
 
 /// Whether all faces of a component lie in one plane.

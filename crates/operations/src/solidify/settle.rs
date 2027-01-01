@@ -22,6 +22,10 @@ const BETWEEN_SAMPLES: f64 = 1.25;
 /// all count and then where nearly tangent ones only steady each other.
 const DAMPING: [f64; 2] = [1e-10, 1e-3];
 
+/// Joined corners whose own places are tried where the faces do not say
+/// where to meet. Any more of them lie as near.
+const OWN_PLACES: usize = 64;
+
 /// Settle what `joints` and `bundles` joined within `tolerance`. `None`
 /// where no point is within the tolerance of all corners that were joined
 /// into one.
@@ -153,7 +157,7 @@ fn place(soup: &Soup, patches: &[usize], points: &[Point3], tolerance: f64) -> O
         .iter()
         .filter_map(|&damping| meeting_point(soup, patches, mean, damping))
         .chain([mean])
-        .chain(points.iter().copied())
+        .chain(points.iter().copied().take(OWN_PLACES))
         .filter(|&place| {
             points
                 .iter()

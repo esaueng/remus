@@ -135,7 +135,6 @@ pub(super) fn corners(soup: &Soup, opening: &Opening) -> Vec<usize> {
 /// The edges of `opening` its sides start with: two, three or four, or none
 /// where it has more corners.
 fn sides(soup: &Soup, opening: &Opening) -> Vec<usize> {
-    let count = opening.len();
     let corners = corners(soup, opening);
     let lengths: Vec<f64> = opening
         .iter()
@@ -148,36 +147,48 @@ fn sides(soup: &Soup, opening: &Opening) -> Vec<usize> {
                 .sum()
         })
         .collect();
-    let between = |from: usize, to: usize| -> f64 {
-        let to = if to <= from { to + count } else { to };
-        (from..to).map(|index| lengths[index % count]).sum()
-    };
     match corners.len() {
         3 | 4 => corners,
-        0..=2 => {
-            // Halves, from one corner to the other where it has two.
-            let ends: Vec<usize> = (0..count).collect();
-            let (first, second) = match corners[..] {
-                [a, b] => (vec![a], vec![b]),
-                [a] => (vec![a], ends),
-                _ => (ends.clone(), ends),
-            };
-            let mut best = (f64::INFINITY, Vec::new());
-            for &a in &first {
-                for &b in second.iter().filter(|&&b| b > a || corners.len() == 1) {
-                    if a == b {
-                        continue;
-                    }
-                    let uneven = (between(a, b) - between(b, a)).abs();
-                    if uneven < best.0 * (1.0 - 1e-9) {
-                        best = (uneven, vec![a, b]);
-                    }
-                }
-            }
-            best.1
-        }
+        0..=2 => halves(&lengths, &corners).map_or_else(Vec::new, Vec::from),
         _ => Vec::new(),
     }
+}
+
+/// Two edges that part a loop of edges of these `lengths` in halves as even
+/// as can be: its `corners` where it has two, and one of them where it has
+/// one. Of several as even the first.
+fn halves(lengths: &[f64], corners: &[usize]) -> Option<[usize; 2]> {
+    let count = lengths.len();
+    let firsts = match *corners {
+        [a, b] => return Some([a, b]),
+        [a] => a..a + 1,
+        _ => 0..count,
+    };
+    // The way from the first edge to each, twice round.
+    let mut ways = vec![0.0; 2 * count + 1];
+    for index in 0..2 * count {
+        ways[index + 1] = ways[index] + lengths[index % count];
+    }
+    let whole = ways[count];
+    let mut best: Option<(f64, [usize; 2])> = None;
+    for a in firsts {
+        // The ways only grow, so the most even parts are on either side of
+        // where they pass the half.
+        let half = ways[a].midpoint(ways[a] + whole);
+        let past = ways.partition_point(|&way| way < half);
+        let last = if corners.is_empty() { count } else { a + count };
+        for b in [past.saturating_sub(1), past] {
+            let b = b.min(last - 1).max(a + 1);
+            if b >= last {
+                continue;
+            }
+            let uneven = (2.0 * (ways[b] - ways[a]) - whole).abs();
+            if best.is_none_or(|(least, _)| uneven < 1e-9_f64.mul_add(-whole, least)) {
+                best = Some((uneven, [a, b % count]));
+            }
+        }
+    }
+    best.map(|(_, parts)| parts)
 }
 
 /// The part of a strand's curve it runs over, from its start to its end the
