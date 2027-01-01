@@ -6,13 +6,16 @@
 //! the material can tell.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::f64::consts::TAU;
+
 use remus_math::mat::Mat4;
+use remus_math::vec::Point3;
 use remus_operations::blend_ops::fillet_v2;
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::face_sense::{
     FaceTriangles, InwardFaces, JoinedEdges, LoopSense, TriangleSides, face_loop_sense,
-    faces_folding_back, inward_by_few_faces, inward_faces, inward_faces_joined, run_through_others,
-    separate_parts, sides_by_triangles,
+    faces_folding_back, inward_by_few_faces, inward_faces, inward_faces_joined,
+    look_out_of_their_own, run_through_others, separate_parts, sides_by_triangles,
 };
 use remus_operations::primitives::{make_box, make_cone, make_cylinder, make_sphere, make_torus};
 use remus_operations::shell_op::shell;
@@ -293,8 +296,6 @@ fn triangles_tell_which_way_faces_look() {
                     let all = TriangleSides {
                         outward: vec![Some(outward); count],
                         contradicted: false,
-                        // The walls of a void share nothing with the others.
-                        related: count != 12,
                     };
                     assert_eq!(told(&|_| None), all, "{scale} {away} {solid:?}");
                     assert_eq!(told(&|at| (at == 0).then_some(outward)), all);
@@ -311,31 +312,110 @@ fn triangles_tell_which_way_faces_look() {
     }
 }
 
-/// Triangles as far off as a ring is thick do not tell, and say so; finer
-/// ones do, of the ring by itself and as a void in a block.
+/// Triangles farther off than a ring is thick tell which way it looks, by
+/// itself and as a void in a block, however thin it is.
 #[test]
-fn a_thin_ring_is_told_by_fine_triangles() {
-    let mut topo = Topology::new();
-    let ring = make_torus(&mut topo, 10.0, 0.1, 16).unwrap();
-    let drill = make_torus(&mut topo, 10.0, 0.1, 16).unwrap();
-    let block = make_box(&mut topo, 40.0, 40.0, 40.0).unwrap();
-    transform_solid(&mut topo, block, &Mat4::translation(-20.0, -20.0, -20.0)).unwrap();
-    let hollow = boolean(&mut topo, BooleanOp::Cut, block, drill).unwrap();
-    for (solid, related) in [(ring, true), (hollow, false)] {
-        let count = solid_faces(&topo, solid).unwrap().len();
+fn a_thin_ring_is_told_by_coarse_triangles() {
+    for tube in [0.1, 1e-3, 1e-5] {
+        let mut topo = Topology::new();
+        let ring = make_torus(&mut topo, 10.0, tube, 16).unwrap();
+        let void = make_torus(&mut topo, 10.0, tube, 16).unwrap();
+        let block = make_box(&mut topo, 40.0, 40.0, 40.0).unwrap();
+        transform_solid(&mut topo, block, &Mat4::translation(-20.0, -20.0, -20.0)).unwrap();
+        let void = solid_faces(&topo, void).unwrap();
+        for &face in &void {
+            topo.face_mut(face).unwrap().compose_orientation(true);
+        }
+        let mut faces = solid_faces(&topo, block).unwrap();
+        faces.extend(void);
+        let shell = topo.add_shell(Shell::new(faces).unwrap());
+        let hollow = topo.add_solid(Solid::new(shell, Vec::new()));
+        for solid in [ring, hollow] {
+            let count = solid_faces(&topo, solid).unwrap().len();
+            for outward in [true, false] {
+                for deflection in [0.5, 0.02] {
+                    let meshes = face_meshes(&topo, solid, deflection);
+                    let told =
+                        sides_by_triangles(&asked(&topo, solid, &meshes, deflection, |_| None));
+                    assert_eq!(
+                        told,
+                        TriangleSides {
+                            outward: vec![Some(outward); count],
+                            contradicted: false,
+                        },
+                        "{tube} {deflection}"
+                    );
+                }
+                for face in solid_faces(&topo, solid).unwrap() {
+                    topo.face_mut(face).unwrap().compose_orientation(true);
+                }
+            }
+        }
+    }
+}
+
+/// A tube of `outer` flat walls outside and `inner` ones inside, as one mesh.
+fn prism_tube((outer, radius): (u32, f64), (inner, bore): (u32, f64)) -> TriangleMesh {
+    let mut mesh = TriangleMesh::default();
+    for z in [0.0, 30.0] {
+        for (count, radius) in [(outer, radius), (inner, bore)] {
+            for step in 0..count {
+                let (y, x) = (TAU * f64::from(step) / f64::from(count)).sin_cos();
+                mesh.positions.push(Point3::new(radius * x, radius * y, z));
+            }
+        }
+    }
+    let level = outer + inner;
+    let out = |step: u32| step % outer;
+    let of_bore = |step: u32| outer + step % inner;
+    for step in 0..outer {
+        let (a, b) = (out(step), out(step + 1));
+        mesh.indices
+            .extend([a, b, b + level, a, b + level, a + level]);
+    }
+    for step in 0..inner {
+        let (a, b) = (of_bore(step), of_bore(step + 1));
+        mesh.indices
+            .extend([a, b + level, b, a, a + level, b + level]);
+    }
+    // The ends, from one rim to the other by turns.
+    let (mut i, mut j) = (0, 0);
+    while i < outer || j < inner {
+        let corners = if (i + 1) * inner <= (j + 1) * outer && i < outer || j == inner {
+            i += 1;
+            [out(i - 1), out(i), of_bore(j)]
+        } else {
+            j += 1;
+            [of_bore(j), of_bore(j - 1), out(i)]
+        };
+        let [a, b, c] = corners;
+        mesh.indices
+            .extend([a, c, b, a + level, b + level, c + level]);
+    }
+    mesh
+}
+
+/// The rims of a tube in unlike numbers of pieces: the walls inside come out
+/// through those outside, and the volume may have the wrong sign.
+#[test]
+fn triangles_that_run_through_each_other_do_not_tell() {
+    for (outer, inner, tells) in [(24, 24, true), (12, 48, false), (48, 12, true)] {
+        let mesh = prism_tube((outer, 10.0), (inner, 9.99));
         for outward in [true, false] {
-            for (deflection, tells) in [(0.1, false), (0.02, true)] {
-                let meshes = face_meshes(&topo, solid, deflection);
-                let told = sides_by_triangles(&asked(&topo, solid, &meshes, deflection, |_| None));
-                assert!(!told.contradicted);
-                assert_eq!(told.related, related);
-                assert!(!told.outward.contains(&Some(!outward)), "{solid:?}");
-                let known = told.outward.iter().flatten().count();
-                assert_eq!(known == count, tells, "{solid:?} {deflection}");
+            let mut mesh = mesh.clone();
+            if !outward {
+                for corners in mesh.indices.chunks_exact_mut(3) {
+                    corners.swap(1, 2);
+                }
             }
-            for face in solid_faces(&topo, solid).unwrap() {
-                topo.face_mut(face).unwrap().compose_orientation(true);
-            }
+            let face = FaceTriangles {
+                mesh: &mesh,
+                off: 0.4,
+                outward: None,
+            };
+            let expected = tells.then_some(outward);
+            assert_eq!(look_out_of_their_own(&[face]), expected, "{outer} {inner}");
+            assert_eq!(sides_by_triangles(&[face]).outward, [expected]);
         }
     }
 }

@@ -129,6 +129,68 @@ impl VolumeTotal {
     }
 }
 
+/// The volume that triangles enclose, summed from a point near them, and what
+/// rounding leaves in doubt of it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TriangleVolume {
+    about: Point3,
+    six: Sum,
+    products: f64,
+    area: f64,
+    place: [f64; 3],
+}
+
+impl TriangleVolume {
+    pub(crate) fn about(about: Point3) -> Self {
+        Self {
+            about,
+            six: Sum::default(),
+            products: 0.0,
+            area: 0.0,
+            place: [0.0; 3],
+        }
+    }
+
+    /// Add the triangles of `mesh`, turned round unless `as_wound`. Their
+    /// area.
+    pub(crate) fn add(&mut self, mesh: &TriangleMesh, as_wound: bool) -> f64 {
+        let mut own = 0.0;
+        for [a, b, c] in triangles(mesh) {
+            let (from, along, across) = (a - self.about, b - a, c - a);
+            let doubled = along.cross(across);
+            let six = from.dot(doubled);
+            self.six.add(if as_wound { six } else { -six });
+            self.products += from.length() * along.length() * across.length();
+            own += doubled.length() / 2.0;
+        }
+        for point in &mesh.positions {
+            for (most, at) in self.place.iter_mut().zip(point.0) {
+                *most = most.max(at.abs());
+            }
+        }
+        self.area += own;
+        own
+    }
+
+    /// Positive where the triangles look outward.
+    pub(crate) fn volume(&self) -> f64 {
+        self.six.value() / 6.0
+    }
+
+    /// How far a corner may lie from where it is meant to, for rounding.
+    pub(crate) fn step(&self) -> f64 {
+        let [x, y, z] = self.place;
+        f64::EPSILON * Vec3::new(x, y, z).length()
+    }
+
+    /// How far [`Self::volume`] may be off for rounding.
+    pub(crate) fn rounding(&self) -> f64 {
+        // Corners that move by no more than some length sweep no more than
+        // that times the area.
+        PRODUCT * f64::EPSILON * self.products / 6.0 + self.step() * self.area
+    }
+}
+
 /// Measure what `faces`, each with its triangles, enclose.
 ///
 /// The faces must close. The triangles must lie within `deflection` of them,
@@ -157,38 +219,20 @@ pub fn enclosed_by_triangles<'a>(
             encloses: Encloses::Nothing,
         });
     };
-    let mut six = Sum::default();
-    let (mut products, mut area, mut curved_area) = (0.0, 0.0, 0.0);
-    let mut place = [0.0_f64; 3];
+    let mut summed = TriangleVolume::about(about);
+    let mut curved_area = 0.0;
     for (face, mesh) in faces.clone() {
-        let mut own = 0.0;
-        for [a, b, c] in triangles(mesh) {
-            let (from, along, across) = (a - about, b - a, c - a);
-            let doubled = along.cross(across);
-            six.add(from.dot(doubled));
-            products += from.length() * along.length() * across.length();
-            own += doubled.length() / 2.0;
-        }
-        for point in &mesh.positions {
-            for (most, at) in place.iter_mut().zip(point.0) {
-                *most = most.max(at.abs());
-            }
-        }
-        area += own;
+        let own = summed.add(mesh, true);
         if !topo.face(face)?.surface().is_planar() {
             curved_area += own;
         }
     }
-    // Corners that move by no more than some length sweep no more than that
-    // times the area.
-    let [x, y, z] = place;
-    let moved = f64::EPSILON * Vec3::new(x, y, z).length() * area;
-    let rounding = PRODUCT * f64::EPSILON * products / 6.0 + moved;
+    let rounding = summed.rounding();
     // The solid and its triangles differ by points within the deflection of
     // a curved face, on either side of it.
     let between = 2.0 * deflection * curved_area;
     let mut read = EnclosedVolume {
-        volume: six.value() / 6.0,
+        volume: summed.volume(),
         error: between + rounding,
         rounding,
         encloses: Encloses::Unknown,

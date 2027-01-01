@@ -40,6 +40,16 @@ enum Part {
 use Part::{Ball, Cube, Hollow, Ring, Tube};
 
 impl Part {
+    fn scaled(self, by: f64) -> Self {
+        match self {
+            Ring(ring, tube) => Ring(ring * by, tube * by),
+            Cube(size) => Cube(size * by),
+            Ball(radius) => Ball(radius * by),
+            Tube(outside, inside, length) => Tube(outside * by, inside * by, length * by),
+            Hollow(size) => Hollow(size * by),
+        }
+    }
+
     fn volume(self) -> f64 {
         let ball = |radius: f64| 4.0 / 3.0 * PI * radius.powi(3);
         match self {
@@ -293,6 +303,45 @@ fn sound_parts_that_are_thin_or_far_from_others_are_closed() {
             let file = Parts::of(parts, gap, as_one);
             let what = format!("{parts:?} {gap} apart, one solid: {as_one}");
             assert_closed(&file.text, file.volume(), (0, 0), &what);
+        }
+    }
+}
+
+/// Parts thinner than triangles fine enough for their size are off by, by a
+/// thousand and by a million times.
+#[test]
+fn a_hair_thin_part_far_from_a_cube_is_told_by_itself() {
+    for scale in [1.0, 100.0] {
+        for thin in [
+            Ring(10.0, 0.01),
+            Ring(10.0, 1e-4),
+            Tube(10.0, 9.999, 30.0),
+            Tube(10.0, 9.9999, 30.0),
+        ] {
+            let parts = [thin, Cube(20.0)].map(|part| part.scaled(scale));
+            let file = Parts::of(&parts, 2e3 * scale, true);
+            file.assert_each_subset(&format!("{thin:?} and a cube, times {scale}"));
+        }
+    }
+}
+
+/// A hundred parts in one shell, in a row.
+#[test]
+fn many_parts_of_one_shell_are_turned_together_or_not_at_all() {
+    let parts: Vec<Part> = [Ring(2.0, 0.5), Cube(3.0), Ring(2.0, 1e-3), Cube(0.5)]
+        .into_iter()
+        .cycle()
+        .take(100)
+        .collect();
+    let file = Parts::of(&parts, 1.0, true);
+    let all: Vec<usize> = (0..parts.len()).collect();
+    let faces = file.faces.iter().map(Vec::len).sum();
+    assert_closed(&file.text, file.volume(), (0, 0), "as they are");
+    for way in WAYS {
+        let turned = file.turned(&all, way);
+        assert_closed(&turned, file.volume(), (1, faces), &format!("{way:?}"));
+        for some in [&all[..1], &all[2..3], &all[1..]] {
+            assert_undecided(&file.turned(some, way), &format!("{some:?} {way:?}"));
         }
     }
 }

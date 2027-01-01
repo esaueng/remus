@@ -28,111 +28,59 @@ pub(super) enum Facing {
     PartlyIn,
     /// None into it, and nobody knows of some.
     Unknown,
-    /// All of them the same way, and nobody knows which.
-    Alike,
 }
 
 /// A part's diagonal over the deflection it is meshed with at most, to be
 /// told which side it looks to.
-pub(super) const DEFLECTIONS: f64 = 100.0;
+const DEFLECTIONS: f64 = 100.0;
 
-/// By how much finer a part is meshed that did not tell, and how often.
-pub(super) const FINER: f64 = 8.0;
-pub(super) const TIMES: usize = 4;
-
-/// Triangles of a solid that are made to see where it points.
-pub(super) const MAX_TRIANGLES: usize = 1 << 22;
-
-/// The triangles of a solid's faces, each part's as fine as its own size
-/// asks for.
+/// The triangles of a solid's faces, those of each part no coarser than its
+/// own size asks for.
 struct Meshes<'a> {
-    faces: &'a [(FaceId, TriangleMesh)],
     /// For each face its triangles, and how far they may lie from it.
     of: Vec<(Cow<'a, TriangleMesh>, f64)>,
-    /// The places of the faces of each part, and the deflection it is meshed
-    /// with. A part without curved faces is the same with any.
-    parts: Vec<(Vec<usize>, Option<f64>)>,
-    made: usize,
+    /// The places of the faces of each part.
+    parts: Vec<Vec<usize>>,
 }
 
 impl<'a> Meshes<'a> {
+    /// `faces` are meshed with `deflection`; the parts that is too coarse for
+    /// are meshed again.
     fn of(
-        topo: &Topology,
+        topo: &mut Topology,
         faces: &'a [(FaceId, TriangleMesh)],
         part_of: &[usize],
         deflection: f64,
     ) -> Result<Self, IoError> {
         let count = part_of.iter().max().map_or(0, |most| most + 1);
-        let mut parts = vec![(Vec::new(), None); count];
+        let mut parts = vec![Vec::new(); count];
         let mut of = Vec::with_capacity(faces.len());
         for (place, ((face, mesh), &part)) in faces.iter().zip(part_of).enumerate() {
             let is_planar = topo.face(*face)?.surface().is_planar();
-            of.push((
-                Cow::Borrowed(mesh),
-                if is_planar { 0.0 } else { deflection },
-            ));
-            parts[part].0.push(place);
-            if !is_planar {
-                parts[part].1 = Some(deflection);
+            let off = if is_planar { 0.0 } else { deflection };
+            of.push((Cow::Borrowed(mesh), off));
+            parts[part].push(place);
+        }
+        for places in &parts {
+            let points = places.iter().flat_map(|&place| &faces[place].1.positions);
+            let suits = Aabb3::try_from_points(points.copied()).map_or(0.0, |bounds| {
+                (bounds.max - bounds.min).length() / DEFLECTIONS
+            });
+            let is_curved = places.iter().any(|&place| of[place].1 > 0.0);
+            if !(is_curved && suits > 0.0 && suits < deflection) {
+                continue;
+            }
+            // Meshed as a solid of its own: its faces meet in equal points.
+            let own: Vec<FaceId> = places.iter().map(|&place| faces[place].0).collect();
+            let meshes = aside(topo, &own, |topo, solid| {
+                mesh_body(topo, solid, &own, suits)
+            })?;
+            for (&place, (_, mesh)) in places.iter().zip(meshes) {
+                let off = of[place].1.min(suits);
+                of[place] = (Cow::Owned(mesh), off);
             }
         }
-        Ok(Self {
-            faces,
-            of,
-            parts,
-            made: 0,
-        })
-    }
-
-    /// The diagonal of a part, as its triangles have it.
-    fn diagonal(&self, part: usize) -> f64 {
-        let points = self.parts[part]
-            .0
-            .iter()
-            .flat_map(|&place| self.of[place].0.positions.iter().copied());
-        Aabb3::try_from_points(points).map_or(0.0, |bounds| (bounds.max - bounds.min).length())
-    }
-
-    /// Mesh a part with `deflection`, if it is curved and that is finer.
-    /// Whether it was done.
-    fn refine(
-        &mut self,
-        topo: &mut Topology,
-        part: usize,
-        deflection: f64,
-    ) -> Result<bool, IoError> {
-        let (places, Some(now)) = &self.parts[part] else {
-            return Ok(false);
-        };
-        if !(deflection > 0.0 && deflection < *now) {
-            return Ok(false);
-        }
-        // Of a surface that bends both ways there are as many more.
-        let before: usize = places
-            .iter()
-            .map(|&place| self.of[place].0.indices.len() / 3)
-            .sum();
-        #[allow(
-            clippy::cast_precision_loss,
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss
-        )]
-        let likely = (before as f64 * (now / deflection)) as usize;
-        if self.made.saturating_add(likely) > MAX_TRIANGLES {
-            return Ok(false);
-        }
-        // Meshed as a solid of its own: its faces meet in equal points.
-        let own: Vec<FaceId> = places.iter().map(|&place| self.faces[place].0).collect();
-        let meshes = aside(topo, &own, |topo, solid| {
-            mesh_body(topo, solid, &own, deflection)
-        })?;
-        for (place, (face, mesh)) in places.clone().into_iter().zip(meshes) {
-            self.made += mesh.indices.len() / 3;
-            let is_planar = topo.face(face)?.surface().is_planar();
-            self.of[place] = (Cow::Owned(mesh), if is_planar { 0.0 } else { deflection });
-        }
-        self.parts[part].1 = Some(deflection);
-        Ok(true)
+        Ok(Self { of, parts })
     }
 
     fn asked(&self, outward: &[Option<bool>]) -> Vec<FaceTriangles<'_>> {
@@ -170,35 +118,10 @@ pub(super) fn facing(
             choosing.push(place);
         }
     }
-    let mut meshes = Meshes::of(topo, faces, &sides.parts, deflection)?;
-    for part in 0..meshes.parts.len() {
-        let suits = meshes.diagonal(part) / DEFLECTIONS;
-        meshes.refine(topo, part, suits)?;
-    }
-    let mut told = sides_by_triangles(&meshes.asked(&sides.outward));
-    for time in 0..TIMES {
-        if told.contradicted || !told.outward.contains(&None) {
-            break;
-        }
-        let mut is_finer = false;
-        for part in 0..meshes.parts.len() {
-            let (places, now) = &meshes.parts[part];
-            // What lies beside a part may be too coarse as well.
-            let is_told = places.iter().all(|&place| told.outward[place].is_some());
-            if let Some(now) = *now
-                && (time > 0 || !is_told)
-            {
-                is_finer |= meshes.refine(topo, part, now / FINER)?;
-            }
-        }
-        if is_finer {
-            told = sides_by_triangles(&meshes.asked(&sides.outward));
-        } else if time > 0 {
-            break;
-        }
-    }
-
-    if told.contradicted || run_through_others(&meshes.asked(&sides.outward), &choosing) {
+    let meshes = Meshes::of(topo, faces, &sides.parts, deflection)?;
+    let asked = meshes.asked(&sides.outward);
+    let told = sides_by_triangles(&asked);
+    if told.contradicted || run_through_others(&asked, &choosing) {
         return Ok(Facing::Both);
     }
     let any = |side| told.outward.contains(&side);
@@ -208,13 +131,12 @@ pub(super) fn facing(
         (false, true, false) => {
             let all: Vec<FaceId> = faces.iter().map(|&(face, _)| face).collect();
             let mut by_few = inward_by_few_faces(topo, &all)?;
-            for (places, _) in meshes.parts.iter().filter(|_| meshes.parts.len() > 1) {
+            for places in meshes.parts.iter().filter(|_| meshes.parts.len() > 1) {
                 let part: Vec<FaceId> = places.iter().map(|&place| all[place]).collect();
                 by_few = by_few || inward_by_few_faces(topo, &part)?;
             }
             if by_few { Facing::Both } else { Facing::In }
         }
-        (false, false, true) if told.related => Facing::Alike,
         (_, false, true) => Facing::Unknown,
         (_, false, false) => Facing::Out,
     })

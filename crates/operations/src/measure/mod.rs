@@ -7,7 +7,7 @@ mod affine_sphere_tests;
 mod area;
 mod bounding_box;
 mod edge_length;
-mod enclosed;
+pub(crate) mod enclosed;
 mod face_box_memo;
 mod face_digest;
 pub(crate) mod guard_readings;

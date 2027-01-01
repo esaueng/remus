@@ -74,21 +74,35 @@ Where normals point is read in two steps. Rays from points beside the faces
 settle most of them (`face_sense.rs`, `inward_faces`). For the rest the
 triangles are asked (`face_sense/triangles.rs`): two faces that share a
 stretch of boundary look the same way if their triangles run along it in
-opposite directions, and where no neighbour is known, a ray from a triangle
-crosses the others an even number of times on the outside. That is how a whole
-ring is told, a single face with no edge that bounds it. Triangles that
-contradict each other, or what the rays said, make the solid
-`FaceSidesUndecided`, as does a volume that comes out negative all the same.
+opposite directions. Where the triangles of faces related so close, the sign
+of the volume they enclose says whether the faces look out of it. Whether that
+is material or a void depends on how many other such groups they lie in, which
+a ray from any of their corners tells that leaves out their own triangles.
+Neither asks for triangles finer than a part is thick, so a ring a million
+times thinner than it is wide is told as any other. The sign is trusted where
+the volume is more than fits between the faces and their triangles, or where
+no two of the triangles run through each other, as those of a thin wall may
+whose rims are cut in unlike numbers of pieces; it has to be clear of rounding
+as well. Where the triangles do not close, a ray from one crosses the others
+an even number of times on the outside. Triangles that contradict each other,
+or what the rays said, make the solid `FaceSidesUndecided`, as does a volume
+that comes out negative all the same.
 
 Faces that share no vertex and no stretch of an edge belong to separate parts,
 and nothing of one tells which way another points (`step/solids/sides.rs`).
 One part whose faces point inward beside one that is not told is
-`FaceSidesUndecided`. To be told, a part is meshed by its own size, and finer
-where that does not do: the triangles of the whole file may be farther off
-than a part is thick, as those of a thin ring or of a small part far from a
-large one are. Where the faces of a solid are all related and still nothing
-tells which way they point, nothing contradicts the file, and it is taken at
-its word unless its volume comes out negative.
+`FaceSidesUndecided`. To be told, a part is meshed by its own size where the
+triangles of the whole file are coarser: they say how near another part may
+come before a corner could lie on either side of it.
+
+The work grows with the file. A part whose corners lie in the box of no other
+lies in none, and takes no ray; a tree of triangles is built only over parts
+that may hold another, and triangles are held against each other only where
+faces come into each other's boxes. Of 1,600 rings and blocks in one shell
+the check takes about twice as long as without all this, and some ten times as
+long where half of them are rings ten thousand times thinner than wide, whose
+triangles are each held against their neighbours. Rays and pairs of triangles
+are bounded; what is not read by then is not told, and the solid undecided.
 
 One fault leaves every normal pointing out. A loop on a ball or a ring bounds
 two regions, and the normal says which is meant, so a wrong one does not turn

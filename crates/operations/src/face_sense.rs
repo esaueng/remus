@@ -38,7 +38,9 @@ mod regions;
 mod triangles;
 
 pub use regions::{chooses_region, faces_folding_back, inward_by_few_faces, separate_parts};
-pub use triangles::{FaceTriangles, TriangleSides, run_through_others, sides_by_triangles};
+pub use triangles::{
+    FaceTriangles, TriangleSides, look_out_of_their_own, run_through_others, sides_by_triangles,
+};
 
 /// What a face's loops say about its normal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

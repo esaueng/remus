@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 use remus_math::aabb::Aabb3;
 use remus_math::chord::DEFAULT_ANGULAR_TOL;
 use remus_operations::OperationsError;
-use remus_operations::face_sense::separate_parts;
+use remus_operations::face_sense::{FaceTriangles, look_out_of_their_own, separate_parts};
 use remus_operations::measure::{
     EnclosedVolume, Encloses, VolumeTotal, enclosed_by_triangles, solid_bounding_box,
 };
@@ -23,7 +23,7 @@ use remus_topology::vertex::VertexId;
 use super::super::reader::StepImportDiagnostic;
 use super::super::reader::shape::{ShapeBody, turn_round};
 use super::super::reader::solid_audit::OffFaces;
-use super::sides::{self, Facing, facing};
+use super::sides::{Facing, facing};
 use super::{StepFaceTriangles, StepSolidSummary};
 use crate::IoError;
 
@@ -184,52 +184,30 @@ fn exact_volume(
         let Some(volume) = aside(topo, &own, read)? else {
             return Ok(None);
         };
-        let Some(own) = clear_of_zero(topo, &own, &meshes, deflection)? else {
-            return Ok(None);
-        };
-        if !fits(volume, &own) {
+        let enclosed = enclosed_by_triangles(topo, meshes.iter().copied(), deflection, EMPTY)?;
+        if !fits(volume, &enclosed) {
             return Ok(None);
         }
+        let mut asked = Vec::with_capacity(meshes.len());
+        for &(face, mesh) in &meshes {
+            let is_planar = topo.face(face)?.surface().is_planar();
+            asked.push(FaceTriangles {
+                mesh,
+                off: if is_planar { 0.0 } else { deflection },
+                outward: None,
+            });
+        }
+        let Some(is_material) = look_out_of_their_own(&asked) else {
+            return Ok(None);
+        };
         // A part that bounds a void counts against what is around it.
-        if own.volume > 0.0 {
+        if is_material {
             added += volume;
         } else {
             taken += volume;
         }
     }
     Ok(Some((added - taken).abs()))
-}
-
-/// What the triangles of a part enclose, with triangles so fine that they
-/// tell whether it is its material or a void that they go round.
-fn clear_of_zero(
-    topo: &mut Topology,
-    own: &[FaceId],
-    meshes: &[(FaceId, &TriangleMesh)],
-    deflection: f64,
-) -> Result<Option<EnclosedVolume>, IoError> {
-    let tells = |read: &EnclosedVolume| read.volume.abs() > read.error;
-    let mut read = enclosed_by_triangles(topo, meshes.iter().copied(), deflection, EMPTY)?;
-    let points = || meshes.iter().flat_map(|(_, mesh)| &mesh.positions);
-    let size = Aabb3::try_from_points(points().copied()).map_or(0.0, diagonal);
-    let mut finer = deflection.min(size / sides::DEFLECTIONS);
-    for _ in 0..=sides::TIMES {
-        if tells(&read) {
-            return Ok(Some(read));
-        }
-        if !(finer > 0.0 && read.error > read.rounding) {
-            break;
-        }
-        let meshed = aside(topo, own, |topo, solid| mesh_body(topo, solid, own, finer))?;
-        let triangles: usize = meshed.iter().map(|(_, mesh)| mesh.indices.len() / 3).sum();
-        let of = meshed.iter().map(|(face, mesh)| (*face, mesh));
-        read = enclosed_by_triangles(topo, of, finer, EMPTY)?;
-        if triangles > sides::MAX_TRIANGLES / 8 {
-            break;
-        }
-        finer /= sides::FINER;
-    }
-    Ok(Some(read).filter(tells))
 }
 
 /// Ask for something of `faces` as a solid of their own, and leave nothing of
@@ -306,7 +284,6 @@ pub(super) fn survey(
                 // All in all the triangles have to look the same way, if they
                 // are fine enough to tell.
                 Facing::Out => (is_one && enclosed.volume < -enclosed.error).then_some(true),
-                Facing::Alike => (is_one && enclosed.volume < 0.0).then_some(true),
                 Facing::In => (is_one && enclosed.volume > enclosed.error).then_some(true),
             };
             if facing == Facing::In && contradicts.is_none() {
