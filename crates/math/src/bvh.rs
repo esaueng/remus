@@ -47,7 +47,7 @@ impl Bvh {
 
         let mut indices: Vec<usize> = (0..aabbs.len()).collect();
         let mut nodes = Vec::with_capacity(2 * aabbs.len());
-        build_recursive(aabbs, &mut indices, &mut nodes);
+        build_recursive(aabbs, &mut indices, 0, &mut nodes);
         Self { nodes }
     }
 
@@ -213,11 +213,18 @@ impl Bvh {
     }
 }
 
+/// Levels below which a node is split into halves, whatever that costs its
+/// queries. Boxes that all lie on each other have no better split than one
+/// box against the rest, and the tree would be as deep as they are many.
+/// No tree over boxes that lie apart comes near it.
+const DEEP: usize = 64;
+
 /// Recursively build the BVH, appending nodes to `nodes`.
 #[allow(clippy::expect_used, clippy::cast_precision_loss)]
 fn build_recursive(
     aabbs: &[(usize, Aabb3)],
     indices: &mut [usize],
+    depth: usize,
     nodes: &mut Vec<BvhNode>,
 ) -> usize {
     let node_idx = nodes.len();
@@ -248,8 +255,8 @@ fn build_recursive(
             left: 0,
             end: 0,
         });
-        build_recursive(aabbs, &mut indices[1..], nodes);
-        nodes[node_idx].left = build_recursive(aabbs, &mut indices[..1], nodes);
+        build_recursive(aabbs, &mut indices[1..], depth + 1, nodes);
+        nodes[node_idx].left = build_recursive(aabbs, &mut indices[..1], depth + 1, nodes);
         nodes[node_idx].end = nodes.len();
         return node_idx;
     }
@@ -289,6 +296,10 @@ fn build_recursive(
         }
     }
 
+    if depth >= DEEP {
+        best_split = indices.len() / 2;
+    }
+
     // Re-sort by the best axis.
     sort_by_centroid(aabbs, indices, best_axis);
 
@@ -301,8 +312,8 @@ fn build_recursive(
     });
 
     let (left_indices, right_indices) = indices.split_at_mut(best_split);
-    build_recursive(aabbs, right_indices, nodes);
-    nodes[node_idx].left = build_recursive(aabbs, left_indices, nodes);
+    build_recursive(aabbs, right_indices, depth + 1, nodes);
+    nodes[node_idx].left = build_recursive(aabbs, left_indices, depth + 1, nodes);
     nodes[node_idx].end = nodes.len();
 
     node_idx
@@ -466,5 +477,29 @@ mod tests {
             hits.contains(&50),
             "expected primitive 50 in hits: {hits:?}"
         );
+    }
+
+    /// Levels of the subtree at `node`.
+    fn depth(bvh: &Bvh, node: usize) -> usize {
+        let BvhNode { left, .. } = bvh.nodes[node];
+        if bvh.nodes[node].is_leaf() {
+            return 1;
+        }
+        1 + depth(bvh, left).max(depth(bvh, node + 1))
+    }
+
+    /// No split of boxes that lie on each other is better than any other.
+    #[test]
+    fn boxes_on_each_other_make_no_deep_tree() {
+        for step in [0.0, 1e-9, 1e-3] {
+            let boxes: Vec<_> = (0..20_000_u32)
+                .map(|i| make_box(i as usize, 0.0, 0.0, f64::from(i) * step, 100.0))
+                .collect();
+            let bvh = Bvh::build(&boxes);
+            assert!(depth(&bvh, 0) <= DEEP + 16, "{step}");
+            let mut hits = bvh.query_overlap(&boxes[0].1);
+            hits.sort_unstable();
+            assert!(hits.iter().copied().eq(0..20_000), "{step}");
+        }
     }
 }
