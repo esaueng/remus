@@ -79,6 +79,8 @@ const SHARE: usize = 8;
 /// A side of the surface this small a part of all of it has collapsed onto a
 /// point (a pole, the tip of a blend).
 const COLLAPSED: f64 = 1e-5;
+/// Two directions at less than this angle, in radians, run alike.
+const ALIKE: f64 = 1e-6;
 /// The most a face may turn along one chord, or tilt off one triangle, where
 /// the caller sets no limit or a wider one: past a right angle the triangle
 /// faces against the surface.
@@ -172,8 +174,12 @@ impl Place {
         [self.dv, self.du]
     }
 
+    /// The normal, where the two directions tell one: along a side on which they
+    /// run alike it is made up of their rounding.
     fn normal(&self) -> Option<Vec3> {
-        self.du.cross(self.dv).normalize().ok()
+        let normal = self.du.cross(self.dv);
+        let told = normal.length() > ALIKE * self.du.length() * self.dv.length();
+        normal.normalize().ok().filter(|_| told)
     }
 }
 
@@ -1370,8 +1376,8 @@ struct Read {
 /// `admit` is asked for each new vertex, and may refuse a place that another
 /// vertex has. No more than `room` are added, in no more than [`STEPS`] for each
 /// triangle there was; past that the triangles stay as they are then. Where one
-/// of them faces against the surface and none did so far before, the triangles
-/// stay as they were at first. Returns how far the worst one tilts.
+/// of them tilts more than any did at first, and faces against the surface or is
+/// farther past the limits, they stay as they were at first. Returns how far the worst one tilts.
 pub(super) fn refine(
     surface: &NurbsSurface,
     facets: &mut Facets,
@@ -1398,7 +1404,7 @@ pub(super) fn refine(
         }
     }
     let start = mesh.facets.triangles.clone();
-    let (known, tilt) = (mesh.facets.uvs.len(), mesh.most_tilted());
+    let (known, (tilt, past)) = (mesh.facets.uvs.len(), mesh.worst());
     let most = known.saturating_add(room);
     let mut steps = STEPS * start.len().max(LEAST_COUNT);
     let mut waiting: VecDeque<usize> = (0..start.len()).collect();
@@ -1426,8 +1432,8 @@ pub(super) fn refine(
             }
         }
     }
-    let now = mesh.most_tilted();
-    if now > FRAC_PI_2 && now > tilt {
+    let (now, still) = mesh.worst();
+    if now > tilt && (now > FRAC_PI_2 || still > past) {
         mesh.facets.triangles = start;
         mesh.facets.uvs.truncate(known);
         mesh.facets.points.truncate(known);
@@ -1452,11 +1458,15 @@ struct Refined<'a, 'b> {
 }
 
 impl Refined<'_, '_> {
-    /// How far the triangle that tilts most is off the surface.
-    fn most_tilted(&mut self) -> f64 {
+    /// The most any triangle tilts, and the most any with a direction is past the
+    /// limits.
+    fn worst(&mut self) -> (f64, f64) {
         (0..self.facets.triangles.len())
-            .map(|t| self.read(self.facets.triangles[t]).tilt)
-            .fold(0.0, f64::max)
+            .map(|t| self.read(self.facets.triangles[t]))
+            .filter(|read| read.height > FLAT)
+            .fold((0.0, 0.0), |(tilt, past), read| {
+                (read.tilt.max(tilt), read.past.max(past))
+            })
     }
 
     /// One step to bring a triangle within the limits, and the two it changes.
@@ -1660,14 +1670,34 @@ impl Refined<'_, '_> {
         corners.iter().all(|corner| self.outline.contains(corner))
     }
 
-    fn outline_length(&mut self, t: usize) -> f64 {
-        let mut most = 0.0_f64;
-        for ends in ends_of(self.facets.triangles[t]) {
-            if !self.facets.alone && self.sides.pair(ends).is_none() {
-                most = most.max(self.side(ends).length);
-            }
+    /// The chords of the outline on a triangle that bound how flat it may get. A
+    /// straight one does not where the triangle faces well: it only stands off,
+    /// and less so the flatter it is.
+    fn outline_chords(&mut self, t: usize) -> Vec<(usize, usize)> {
+        let corners = self.facets.triangles[t];
+        let mut chords = ends_of(corners).to_vec();
+        chords.retain(|&ends| !self.facets.alone && self.sides.pair(ends).is_none());
+        if !chords.is_empty() && self.read(corners).tilt <= self.limits.tilt() {
+            chords.retain(|&ends| !self.is_straight(ends));
         }
-        most
+        chords
+    }
+
+    fn outline_length(&mut self, t: usize) -> f64 {
+        let chords = self.outline_chords(t).into_iter();
+        chords.fold(0.0, |most, ends| self.side(ends).length.max(most))
+    }
+
+    /// Whether the surface is on a side at its middle.
+    fn is_straight(&mut self, ends: (usize, usize)) -> bool {
+        let [a, b] = [ends.0, ends.1].map(|i| self.facets.uvs[i]);
+        let (u, v) = between(a, b, 0.5);
+        let from = self.facets.points[ends.0];
+        let (chord, at) = (
+            self.facets.points[ends.1] - from,
+            self.reader.at(u, v).point - from,
+        );
+        chord.cross(at).length() <= FLAT * chord.length()
     }
 
     /// From the longest side of a triangle on to that of the one beyond it,
@@ -1794,12 +1824,10 @@ impl Refined<'_, '_> {
         let place = between(from, to, self.reader.middle(from, to));
         // Next to a chord of the outline, which stays, others would follow closer
         // and closer to it.
-        let crowds = !self.facets.alone
-            && pair.into_iter().any(|t| {
-                ends_of(self.facets.triangles[t])
-                    .into_iter()
-                    .any(|side| self.sides.pair(side).is_none() && self.crowds(place, side))
-            });
+        let crowds = pair.into_iter().any(|t| {
+            let mut chords = self.outline_chords(t).into_iter();
+            chords.any(|chord| self.crowds(place, chord))
+        });
         if place == from || place == to || crowds {
             return false;
         }

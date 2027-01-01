@@ -5481,14 +5481,15 @@ fn tessellate_nonplanar_cdt_in(
         let tilt;
         (triangles, refined, tilt) = refine(&cdt, &cdt_to_global, &mut interior_samples);
         // Weights thousands of times apart turn triangles over between the lines
-        // of the grid. Those of the boundary's samples alone may all face out.
+        // of the grid. Those of the boundary's samples alone may all face out,
+        // and are taken only if they do.
         if tilt > std::f64::consts::FRAC_PI_2
             && let Ok((mut bare, ids, ..)) = build_constrained()
         {
             bare.remove_exterior(&boundary_pairs);
             let mut samples = Vec::new();
             let (facing, added, less) = refine(&bare, &ids, &mut samples);
-            if less < tilt {
+            if less <= std::f64::consts::FRAC_PI_2 {
                 (cdt, cdt_to_global, interior_samples) = (bare, ids, samples);
                 (triangles, refined) = (facing, added);
             }

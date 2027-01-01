@@ -572,6 +572,47 @@ fn a_loft_between_turned_squares_follows_its_walls() {
     }
 }
 
+/// A square run up to a circle of 32 chords turned by more than a third of a
+/// turn: narrow walls, which face well before they lie within the deflection.
+/// What keeps triangles from getting flat beside an outline that bends must not
+/// hold them beside one that is straight.
+#[test]
+fn a_loft_from_a_square_to_a_round_keeps_its_narrow_walls_within() {
+    const SIDE: u32 = 8;
+    let mut topo = Topology::new();
+    let (mut profiles, mut starts) = (Vec::new(), Vec::new());
+    let mut square = Vec::new();
+    for rail in section(40.0, 0.0, 0.0, 0.0) {
+        let (from, to) = (rail[0], rail[rail.len() - 1]);
+        square.extend((0..SIDE).map(|i| mix(from, to, f64::from(i) / f64::from(SIDE))));
+    }
+    let first = square[0].y().atan2(square[0].x()) - 0.75 * std::f64::consts::PI;
+    let round = (0..4 * SIDE).map(|i| {
+        let at = first + f64::from(i) * std::f64::consts::TAU / f64::from(4 * SIDE);
+        p(12.0 * at.cos(), 12.0 * at.sin(), 50.0)
+    });
+    let rails = [square.clone(), round.collect()];
+    for (corners, z) in rails.iter().zip([0.0, 50.0]) {
+        let wire = make_polygon_wire(&mut topo, corners, 1e-7).unwrap();
+        let normal = Vec3::new(0.0, 0.0, 1.0);
+        let plane = FaceSurface::Plane { normal, d: z };
+        profiles.push(topo.add_face(Face::new(wire, vec![], plane)));
+        starts.push(corners[0]);
+    }
+    let solid = loft_with_connections(&mut topo, &profiles, &starts, false).unwrap();
+    for i in 0..square.len() {
+        let next = (i + 1) % square.len();
+        let [lower, upper] = [&rails[0], &rails[1]].map(|rail| [rail[i], rail[next]]);
+        assert!(twist(&lower, &upper) > 0.5, "wall {i} does not twist");
+    }
+    for deflection in [1.0, 0.2, 0.1, 0.05, 0.02] {
+        let r = read(&topo, solid, deflection, 0.35, false);
+        assert_sound(&r, "square to round");
+        assert!(r.distance <= deflection * 1.001, "{r:?} at {deflection}");
+        assert!(r.tilt <= 0.7, "{r:?} at {deflection}");
+    }
+}
+
 /// The same surface written down in other ways takes no more and no fewer
 /// triangles than it needs: not by its knots, spans or weights.
 #[test]
