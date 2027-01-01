@@ -44,6 +44,8 @@ use super::pcurve_chart::{
 pub(super) mod facets;
 mod generator_record;
 mod implied_knots;
+mod loop_order;
+pub(super) mod loose_surfaces;
 mod null_step;
 mod outer_bound;
 mod pairing;
@@ -53,11 +55,13 @@ mod restate;
 pub(super) mod sew;
 pub(super) mod shape;
 mod shared_uncertainty;
-mod solid_audit;
+pub(super) mod solid_audit;
 #[path = "reader/structure.rs"]
 pub mod structure;
 mod structure_damage;
 pub(super) mod unread_faces;
+mod wording;
+use wording::Wording;
 
 pub mod assembly {
     //! Named, rigid STEP occurrences over shared solid definitions.
@@ -70,7 +74,7 @@ pub mod assembly {
 
     use super::{
         AttrSlot, HashMap, ImportLimits, IoError, OccurrencePlacementOrder, SolidId, StepBuilder,
-        StepEntity, StepImportDiagnostic, Tolerance, Topology, diagnostic_entity_type,
+        StepEntity, StepImportDiagnostic, Tolerance, Topology, Wording, diagnostic_entity_type,
         ensure_input_size, ensure_limit, exact_reference_list, find_exact_composite_component,
         is_solid_brep, legacy_cone_pcurve_header, merge_split_rim_arcs, occurrence_placement_order,
         parse_step_entities, resolve_unit_scale, run_append_only, split_attr_slots,
@@ -126,7 +130,8 @@ pub mod assembly {
         // The guard retains mutation-local rollback and retires failed handles.
         run_append_only(topo, |topo| {
             let mut builder = StepBuilder::new(topo, &entities, units, limits)?;
-            builder.legacy_cone_pcurves = legacy_cone_pcurve_header(input, limits)?;
+            builder.legacy_cone_pcurves =
+                legacy_cone_pcurve_header(input, limits, Wording::AsWritten)?;
             let graph = Graph::read(&builder)?;
             let definitions = builder.build_all_solids()?;
             let solid_map = definitions.iter().copied().collect();
@@ -946,6 +951,25 @@ pub enum StepImportDiagnostic {
         /// How many the file states.
         face_count: usize,
     },
+    /// An `EDGE_LOOP` lists its edges out of order. They can be walked in
+    /// one order only, each the way the file states, and were read in it.
+    LoopReordered {
+        /// STEP `EDGE_LOOP` entity number.
+        edge_loop_entity: u64,
+        /// Edges the loop has.
+        edge_count: usize,
+    },
+    /// Shape representations of the file list surfaces that bound nothing
+    /// and are not read as faces, by themselves or in a geometric set, so
+    /// what was read is not the whole file. Reported once per kind.
+    SurfacesNotRead {
+        /// The STEP entity type.
+        surface_type: &'static str,
+        /// The lowest-numbered such surface.
+        surface_entity: u64,
+        /// How many the file lists.
+        surface_count: usize,
+    },
     /// The file's product structure could not be read, so every body stands
     /// once, where it is defined.
     ProductStructureNotRead {
@@ -1018,6 +1042,8 @@ impl StepImportDiagnostic {
             | Self::OccurrencesNotPlaced { .. }
             | Self::BodiesNotRead { .. }
             | Self::FacesNotListed { .. }
+            | Self::LoopReordered { .. }
+            | Self::SurfacesNotRead { .. }
             | Self::ProductStructureNotRead { .. }
             | Self::SolidClosureUndecided { .. }
             | Self::ElementaryNormalized { .. }
@@ -1369,6 +1395,40 @@ impl remus_math::diagnostic::ToDiagnostic for StepImportDiagnostic {
                 usize::try_from(*face_entity).unwrap_or(usize::MAX),
             )
             .with_detail("faceCount", *face_count),
+            Self::LoopReordered {
+                edge_loop_entity,
+                edge_count,
+            } => Diagnostic::new(
+                FailureCategory::InvalidTopology,
+                "step_loop_reordered",
+                format!(
+                    "the {edge_count} edges of EDGE_LOOP #{edge_loop_entity} do not follow one \
+                     another as listed; they were read in the only order in which they do"
+                ),
+            )
+            .with_detail(
+                "edgeLoopEntity",
+                usize::try_from(*edge_loop_entity).unwrap_or(usize::MAX),
+            )
+            .with_detail("edgeCount", *edge_count),
+            Self::SurfacesNotRead {
+                surface_type,
+                surface_entity,
+                surface_count,
+            } => Diagnostic::new(
+                FailureCategory::Unsupported,
+                "step_surfaces_not_read",
+                format!(
+                    "the file lists {surface_count} {surface_type} surfaces (the first \
+                     #{surface_entity}) that are not faces; they were left out"
+                ),
+            )
+            .with_detail("surfaceType", *surface_type)
+            .with_detail(
+                "surfaceEntity",
+                usize::try_from(*surface_entity).unwrap_or(usize::MAX),
+            )
+            .with_detail("surfaceCount", *surface_count),
             Self::ProductStructureNotRead { reason } => Diagnostic::new(
                 FailureCategory::Unsupported,
                 "step_product_structure_not_read",
@@ -1643,7 +1703,8 @@ fn read_step_impl_with_path(
             } else {
                 StepBuilder::new(topo, &entities, units, limits)?
             };
-            builder.legacy_cone_pcurves = legacy_cone_pcurve_header(input, limits)?;
+            builder.legacy_cone_pcurves =
+                legacy_cone_pcurve_header(input, limits, Wording::AsWritten)?;
             let solids = builder.build_all_solids()?;
             let sheets = if include_sheets {
                 builder.build_all_sheet_models()?
@@ -2117,10 +2178,14 @@ fn diagnostic_entity_type(entity: &StepEntity<'_>) -> String {
 /// Old Remus exports used its apex-centred generator coordinate for cones.
 /// The header is only an eligibility check. The binding must still prove
 /// the legacy trim against the authoritative 3D edge.
-fn legacy_cone_pcurve_header(input: &str, limits: ImportLimits) -> Result<bool, IoError> {
+fn legacy_cone_pcurve_header(
+    input: &str,
+    limits: ImportLimits,
+    wording: Wording,
+) -> Result<bool, IoError> {
     let mut in_header = false;
     let mut old_writer = false;
-    visit_step_statements(input, limits, |statement, _| {
+    visit_step_statements(input, limits, wording, |statement, _| {
         let stmt = statement.trim();
         if stmt.eq_ignore_ascii_case("HEADER") {
             in_header = true;
@@ -2151,6 +2216,24 @@ fn parse_step_entities(
     input: &str,
     limits: ImportLimits,
 ) -> Result<HashMap<u64, StepEntity<'_>>, IoError> {
+    index_entities(input, limits, Wording::AsWritten)
+}
+
+/// [`parse_step_entities`] with every statement in [`Wording::Plain`], for
+/// [`shape`], which has to know an entity however it is written. A name that
+/// is broken in two is an error.
+fn parse_plain_entities(
+    input: &str,
+    limits: ImportLimits,
+) -> Result<HashMap<u64, StepEntity<'_>>, IoError> {
+    index_entities(input, limits, Wording::Plain)
+}
+
+fn index_entities(
+    input: &str,
+    limits: ImportLimits,
+    wording: Wording,
+) -> Result<HashMap<u64, StepEntity<'_>>, IoError> {
     let mut entities = HashMap::new();
     let mut in_data = false;
     let mut found_data = false;
@@ -2159,6 +2242,7 @@ fn parse_step_entities(
     visit_step_statements(
         input,
         limits,
+        wording,
         |statement: std::borrow::Cow<'_, str>, stmt_pos| {
             match statement {
                 std::borrow::Cow::Borrowed(s) => {
@@ -2180,6 +2264,7 @@ fn parse_step_entities(
                     if let Some(eq_pos) = stmt.find('=') {
                         let id_part = stmt[..eq_pos].trim();
                         let rest = stmt[eq_pos + 1..].trim();
+                        ensure_whole_names(rest, wording, stmt_pos)?;
                         if let Some(id) = parse_entity_id(id_part)
                             && let Some(paren_pos) = rest.find('(')
                         {
@@ -2232,6 +2317,7 @@ fn parse_step_entities(
                     if let Some(eq_pos) = stmt.find('=') {
                         let id_part = stmt[..eq_pos].trim();
                         let rest = stmt[eq_pos + 1..].trim();
+                        ensure_whole_names(rest, wording, stmt_pos)?;
                         if let Some(id) = parse_entity_id(id_part)
                             && let Some(paren_pos) = rest.find('(')
                         {
@@ -2282,6 +2368,17 @@ fn parse_step_entities(
     }
 }
 
+/// Refuse a record in plain wording that has a broken name, so that nobody
+/// takes what it is for nothing or for something else.
+fn ensure_whole_names(record: &str, wording: Wording, pos: usize) -> Result<(), IoError> {
+    if wording == Wording::Plain && !wording::has_whole_names(record) {
+        return Err(IoError::ParseError {
+            reason: format!("no entity name before the attributes at byte {pos}"),
+        });
+    }
+    Ok(())
+}
+
 /// Visit Part 21 statements without treating semicolons inside strings or
 /// block comments as terminators. Statements are delivered one at a time so
 /// hostile input cannot create a collection proportional to its statement
@@ -2293,6 +2390,8 @@ fn parse_step_entities(
 /// preserved); a statement containing a block comment is normalized once into
 /// an owned `Cow::Owned` (each comment replaced by a single space, exactly as
 /// before). `stmt_pos` is the byte offset of the statement start in `input`.
+/// In [`Wording::Plain`] a statement is owned too where it is written any
+/// other way.
 ///
 /// `limits.max_input_bytes` bounds every delivered statement before the
 /// caller materializes anything from it.
@@ -2302,6 +2401,7 @@ fn parse_step_entities(
 fn visit_step_statements<'a>(
     input: &'a str,
     limits: ImportLimits,
+    wording: Wording,
     mut visit: impl FnMut(std::borrow::Cow<'a, str>, usize) -> Result<bool, IoError>,
 ) -> Result<(), IoError> {
     let bytes = input.as_bytes();
@@ -2311,6 +2411,10 @@ fn visit_step_statements<'a>(
     let mut stmt_has_comment = false;
     let mut in_string = false;
     let mut in_comment = false;
+    let worded = |statement: std::borrow::Cow<'a, str>| match wording {
+        Wording::AsWritten => statement,
+        Wording::Plain => wording::plain(statement),
+    };
 
     // Scan for statement terminators first; normalization (if needed) happens
     // per statement below so the common comment-free path never allocates.
@@ -2353,20 +2457,13 @@ fn visit_step_statements<'a>(
             b';' => {
                 let raw = &input[stmt_start..i];
                 ensure_limit("STEP statement bytes", raw.len(), limits.max_input_bytes)?;
-                if stmt_has_comment {
-                    let normalized = normalize_statement_comments(raw)?;
-                    if !normalized.trim().is_empty()
-                        && !visit(std::borrow::Cow::Owned(normalized), stmt_start)?
-                    {
-                        return Ok(());
-                    }
+                let statement = worded(if stmt_has_comment {
+                    std::borrow::Cow::Owned(normalize_statement_comments(raw)?)
                 } else {
-                    let trimmed = raw.trim();
-                    if !trimmed.is_empty()
-                        && !visit(std::borrow::Cow::Borrowed(trimmed), stmt_start)?
-                    {
-                        return Ok(());
-                    }
+                    std::borrow::Cow::Borrowed(raw.trim())
+                });
+                if !statement.trim().is_empty() && !visit(statement, stmt_start)? {
+                    return Ok(());
                 }
                 stmt_start = i + 1;
                 stmt_has_comment = false;
@@ -2388,7 +2485,14 @@ fn visit_step_statements<'a>(
             reason: "unterminated STEP block comment".to_string(),
         });
     }
-    if !input[stmt_start..].trim().is_empty() {
+    let rest = &input[stmt_start..];
+    let rest = if stmt_has_comment && wording == Wording::Plain {
+        // A comment may stand behind the last statement too.
+        std::borrow::Cow::Owned(normalize_statement_comments(rest)?)
+    } else {
+        std::borrow::Cow::Borrowed(rest)
+    };
+    if !worded(rest).trim().is_empty() {
         return Err(IoError::ParseError {
             reason: "unterminated STEP statement".to_string(),
         });
@@ -4374,6 +4478,14 @@ struct StepBuilder<'a> {
     /// applied to every length- and angle-valued quantity as it is read.
     units: UnitScale,
     legacy_cone_pcurves: bool,
+    /// Whether the bodies are built to say what the file is ([`shape`]): the
+    /// edges of every loop must follow one another ([`loop_order`]), and
+    /// edges are held to what the body's own representation declares, and not
+    /// to what an assembly around it does.
+    judges_bodies: bool,
+    /// The widest gap between an edge and a face it bounds that
+    /// [`solid_audit`] lets pass, in millimetres, whatever the file declares.
+    most_gap: f64,
     /// Hostile-input budgets: every allocation-driving attribute count
     /// (bound lists, point aggregates, knot expansions) is measured against
     /// these before the buffer is sized.
@@ -4396,6 +4508,12 @@ struct StepBuilder<'a> {
     /// Per-solid tolerance caps resolved through the shape representation
     /// that owns each B-Rep item.
     brep_tolerance_caps: HashMap<u64, f64>,
+    /// The uncertainty each body's own representation declares, whatever the
+    /// assemblies that place it do ([`BodyUncertainties::stated`]).
+    stated_uncertainties: HashMap<u64, f64>,
+    /// What the edges of the body being built may be off by, held against
+    /// each other and against their faces.
+    audit_tolerance: f64,
     vertex_cache: HashMap<u64, remus_topology::vertex::VertexId>,
     edge_cache: HashMap<u64, remus_topology::edge::EdgeId>,
     /// Vertices an edge the reader synthesized (a band's seam) ends at: a
@@ -4535,12 +4653,17 @@ impl<'a> StepBuilder<'a> {
         limits: ImportLimits,
         roots: BodyRoots,
     ) -> Result<Self, IoError> {
-        let brep_tolerance_caps = representation_model_tolerances(entities, roots)?;
+        let BodyUncertainties {
+            reached: brep_tolerance_caps,
+            stated: stated_uncertainties,
+        } = representation_model_tolerances(entities, roots)?;
         Ok(Self {
             topo,
             entities,
             units,
             legacy_cone_pcurves: false,
+            judges_bodies: false,
+            most_gap: f64::INFINITY,
             limits,
             generated_entities: Cell::new(0),
             bound_budget: FaceBoundBudget::new(entities.len()),
@@ -4550,6 +4673,8 @@ impl<'a> StepBuilder<'a> {
             constructed_geometry_items: Cell::new(0),
             model_tolerance_cap: Tolerance::new().linear,
             brep_tolerance_caps,
+            stated_uncertainties,
+            audit_tolerance: Tolerance::new().linear,
             vertex_cache: HashMap::new(),
             edge_cache: HashMap::new(),
             seam_vertices: HashSet::new(),
@@ -4686,7 +4811,7 @@ impl<'a> StepBuilder<'a> {
                     "solid B-Rep #{brep_id} has no unambiguous shape-representation context"
                 ),
             })?;
-        self.begin_root(cap);
+        self.begin_root(brep_id, cap);
         let solid_id = self.build_solid_placing_vertices(brep_id)?;
         self.audit_solid(brep_id, solid_id)?;
         Ok(solid_id)
@@ -4697,8 +4822,13 @@ impl<'a> StepBuilder<'a> {
     /// A topology item reused by two representations must be rebuilt under
     /// the owning representation's cap, never inherited from whichever body
     /// happened to be visited first.
-    fn begin_root(&mut self, tolerance_cap: f64) {
+    fn begin_root(&mut self, root: u64, tolerance_cap: f64) {
         self.model_tolerance_cap = tolerance_cap;
+        self.audit_tolerance = if self.judges_bodies {
+            self.stated_uncertainty(root)
+        } else {
+            tolerance_cap
+        };
         self.null_steps_reported.clear();
         self.vertex_cache.clear();
         self.edge_cache.clear();
@@ -4706,6 +4836,12 @@ impl<'a> StepBuilder<'a> {
         self.band_rims.clear();
         self.repaired_circles.clear();
         self.bound_budget.begin_root();
+    }
+
+    /// What the representation of body `root` declares itself.
+    fn stated_uncertainty(&self, root: u64) -> f64 {
+        let stated = self.stated_uncertainties.get(&root);
+        stated.copied().unwrap_or(Tolerance::new().linear)
     }
 
     /// Build standalone sheet bodies from `SHELL_BASED_SURFACE_MODEL` roots.
@@ -4740,7 +4876,7 @@ impl<'a> StepBuilder<'a> {
                     "sheet model #{model_id} has no unambiguous shape-representation context"
                 ),
             })?;
-        self.begin_root(cap);
+        self.begin_root(model_id, cap);
 
         let slots = split_attr_slots(&self.get_entity(model_id)?.attrs);
         let shell_refs = match slots.get(1) {
@@ -8609,6 +8745,7 @@ impl<'a> StepBuilder<'a> {
                 },
             ));
         }
+        self.follow_loop(loop_ref, &mut uses)?;
         if reverse {
             uses.reverse();
             for (oriented, _) in &mut uses {
@@ -15890,8 +16027,22 @@ fn placement_slots<'a>(attrs: &'a str, is_complex: bool, leaf: &str) -> Vec<Attr
 /// than restarting it at the next candidate name, so hostile input cannot
 /// make it quadratic.
 fn complex_leaf_params<'a>(text: &'a str, leaf: &str) -> Option<&'a str> {
+    complex_leaf_where(text, &mut |name| {
+        name.iter()
+            .filter(|&&b| !is_step_ignored_byte(b) && b != b' ')
+            .eq(leaf.as_bytes())
+    })
+}
+
+/// The parameter list of the first leaf of a Part 21 complex instance whose
+/// name `is_wanted`, read as [`complex_leaf_params`] says. Every name before
+/// it is asked for once, as it is written: with the characters a reader is to
+/// ignore, and the spaces behind a `!`.
+fn complex_leaf_where<'a>(
+    text: &'a str,
+    is_wanted: &mut dyn FnMut(&[u8]) -> bool,
+) -> Option<&'a str> {
     let bytes = text.as_bytes();
-    let leaf_bytes = leaf.as_bytes();
     let mut in_string = false;
     let mut depth = 0usize;
     // The identifier most recently seen at depth zero, as a byte range that
@@ -15936,14 +16087,7 @@ fn complex_leaf_params<'a>(text: &'a str, leaf: &str) -> Option<&'a str> {
                 name = None;
             }
             b'(' => {
-                if depth == 0
-                    && name.is_some_and(|(start, end)| {
-                        bytes[start..end]
-                            .iter()
-                            .filter(|&&b| !is_step_ignored_byte(b) && b != b' ')
-                            .eq(leaf_bytes)
-                    })
-                {
+                if depth == 0 && name.is_some_and(|(start, end)| is_wanted(&bytes[start..end])) {
                     open = Some(i + 1);
                 }
                 name = None;
@@ -15951,7 +16095,12 @@ fn complex_leaf_params<'a>(text: &'a str, leaf: &str) -> Option<&'a str> {
             }
             b')' => {
                 // A `)` at depth zero closes the instance itself.
-                depth = depth.checked_sub(1)?;
+                let Some(outer) = depth.checked_sub(1) else {
+                    #[cfg(test)]
+                    tests::record_leaf_scan_bytes(i + 1);
+                    return None;
+                };
+                depth = outer;
                 if depth == 0
                     && let Some(start) = open
                 {
@@ -16689,6 +16838,18 @@ fn occurrence_placement_order(
     }
 }
 
+/// How well a file knows each of its bodies, in millimetres, and never below
+/// the kernel tolerance.
+#[derive(Default)]
+struct BodyUncertainties {
+    /// The most any representation declares that its own is joined to or
+    /// placed in: what a body may be off by and still be read.
+    reached: HashMap<u64, f64>,
+    /// What its own representation declares, the least where several list it:
+    /// what the file says of the body itself.
+    stated: HashMap<u64, f64>,
+}
+
 /// Resolve the uncertainty cap for every imported body root through the
 /// `SHAPE_REPRESENTATION` that names it and its representation context.
 /// An uncertainty context elsewhere in the file is unrelated authority and
@@ -16696,7 +16857,7 @@ fn occurrence_placement_order(
 fn representation_model_tolerances(
     entities: &HashMap<u64, StepEntity<'_>>,
     roots: BodyRoots,
-) -> Result<HashMap<u64, f64>, IoError> {
+) -> Result<BodyUncertainties, IoError> {
     let mut unit_resolver = UnitResolver::new(entities);
     let body_refs: HashSet<u64> = entities
         .iter()
@@ -16706,7 +16867,7 @@ fn representation_model_tolerances(
         .map(|(&id, _)| id)
         .collect();
     if body_refs.is_empty() {
-        return Ok(HashMap::new());
+        return Ok(BodyUncertainties::default());
     }
 
     let mut representation_tolerances = HashMap::new();
@@ -16990,9 +17151,13 @@ fn representation_model_tolerances(
         &occurrence_parent,
     );
     let mut result = HashMap::new();
+    let mut stated: HashMap<u64, f64> = HashMap::new();
     for (&representation_ref, owned_bodies) in &representation_bodies {
         let tolerance = reached[&representation_ref];
+        let own = representation_tolerances[&representation_ref].max(Tolerance::new().linear);
         for body_ref in owned_bodies {
+            let least = stated.entry(*body_ref).or_insert(own);
+            *least = least.min(own);
             match result.get(body_ref).copied() {
                 None => {
                     result.insert(*body_ref, tolerance);
@@ -17018,7 +17183,10 @@ fn representation_model_tolerances(
         for body_ref in missing {
             result.insert(body_ref, Tolerance::new().linear);
         }
-        return Ok(result);
+        return Ok(BodyUncertainties {
+            reached: result,
+            stated,
+        });
     }
     if let Some(body_ref) = missing.first() {
         return Err(IoError::ParseError {
@@ -17027,7 +17195,10 @@ fn representation_model_tolerances(
             ),
         });
     }
-    Ok(result)
+    Ok(BodyUncertainties {
+        reached: result,
+        stated,
+    })
 }
 
 fn context_model_tolerance(
@@ -18752,14 +18923,18 @@ mod tests {
     }
 
     /// Bytes [`complex_leaf_params`] walked, summed over the calls since the
-    /// last [`counted_leaf_scan`].
+    /// last [`counted_leaf_scans`].
     pub(super) fn record_leaf_scan_bytes(bytes: usize) {
         LEAF_SCAN_BYTES.with(|count| count.set(count.get() + bytes));
     }
 
     fn counted_leaf_scan<'a>(text: &'a str, leaf: &str) -> (Option<&'a str>, usize) {
+        counted_leaf_scans(|| complex_leaf_params(text, leaf))
+    }
+
+    pub(super) fn counted_leaf_scans<T>(run: impl FnOnce() -> T) -> (T, usize) {
         LEAF_SCAN_BYTES.with(|count| count.set(0));
-        let found = complex_leaf_params(text, leaf);
+        let found = run();
         (found, LEAF_SCAN_BYTES.with(std::cell::Cell::get))
     }
 

@@ -30,8 +30,8 @@ pub use reader::{
 pub use solids::{
     StepCheckOptions, StepFaceTriangles, StepRepair, StepRepairDoubt, StepRepairError,
     StepRepairMethod, StepRepairOptions, StepRepairRefusal, StepRepairReport, StepShapeCounts,
-    StepSolidCheck, StepSolidOutcome, StepSolidSummary, StepUnreadFace, StepUnreadable,
-    check_step_solids, repair_step_solids,
+    StepSolidCheck, StepSolidOutcome, StepSolidSummary, StepUnreadFace, StepUnreadSurface,
+    StepUnreadable, check_step_solids, repair_step_solids,
 };
 pub use writer::assembly::write_step_assembly;
 pub use writer::{

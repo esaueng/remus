@@ -3,8 +3,8 @@ use std::collections::{HashMap, HashSet};
 
 use super::super::{balanced_group_after, si_prefix_factor};
 use super::{
-    Entities, ImportLimits, Result, StepEntity, attrs, ensure_limit, entity, fields, inner,
-    invalid, reference, slots, unsupported, visit_step_statements,
+    Entities, ImportLimits, Result, StepEntity, Wording, attrs, ensure_limit, entity, fields,
+    inner, invalid, reference, slots, unsupported, visit_step_statements,
 };
 
 pub(super) struct Part {
@@ -16,11 +16,16 @@ pub(super) struct Part {
 
 // The general reader intentionally stops after the first DATA section and
 // ignores non-entity statements. Neither is safe for a completeness claim.
-pub(super) fn check_sections(input: &str, limits: ImportLimits, count: usize) -> Result<()> {
+pub(super) fn check_sections(
+    input: &str,
+    limits: ImportLimits,
+    wording: Wording,
+    count: usize,
+) -> Result<()> {
     let mut data = false;
     let mut found = false;
     let mut records = 0;
-    visit_step_statements(input, limits, |statement, _| {
+    visit_step_statements(input, limits, wording, |statement, _| {
         let s = statement.trim();
         if s.eq_ignore_ascii_case("DATA") {
             if found {

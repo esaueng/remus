@@ -23,7 +23,8 @@ pub use self::repair::{
 
 use self::measure::{ExactVolume, MeshRequest, Survey, survey};
 use super::reader::StepImportDiagnostic;
-use super::reader::shape::{ShapeRefusal, read_shape};
+use super::reader::loose_surfaces::LooseSurface;
+use super::reader::shape::{Shape, ShapeRefusal, read_shape};
 use super::reader::unread_faces::UnreadFace;
 use crate::ImportLimits;
 
@@ -99,7 +100,8 @@ pub enum StepUnreadable {
         reason: String,
     },
     /// The file is whole, but its statements contradict each other, so that
-    /// no shape fits them: an edge that misses its own ends, for example.
+    /// no shape fits them: an edge that misses its own ends, for example, or
+    /// a loop whose edges do not follow each other.
     Contradictory {
         /// What does not fit.
         reason: String,
@@ -148,10 +150,19 @@ pub enum StepSolidOutcome {
     /// coordinates are too coarse for its size so far from the origin, or its
     /// round walls lie too near each other.
     SolidVolumeUndecided,
-    /// It holds closed solids, and faces that belong to none of them: loose
-    /// ones, or ones that could not be read ([`StepSolidCheck::unread_faces`]).
+    /// Its solids close edge by edge, and some of those edges do not lie on
+    /// the surface of a face they bound: [`StepSolidCheck::edges_off_faces`]
+    /// of them, by up to [`StepSolidCheck::widest_gap_mm`]. The edges of its
+    /// faces meet, their surfaces do not: one of the two is wrong, and the
+    /// file does not say which.
+    EdgesOffFaces,
+    /// It holds closed solids, and faces or surfaces that belong to none of
+    /// them: loose faces, faces that could not be read
+    /// ([`StepSolidCheck::unread_faces`]), or surfaces that are no faces
+    /// ([`StepSolidCheck::unread_surfaces`]).
     LooseFaces,
-    /// It holds closed solids and nothing else.
+    /// It holds closed solids and nothing else. Some of their loops may have
+    /// been put in order first ([`StepSolidCheck::reordered_loops`]).
     ClosedSolids,
 }
 
@@ -207,6 +218,25 @@ impl From<&UnreadFace> for StepUnreadFace {
     }
 }
 
+/// A surface the file lists as part of a shape without making a face of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StepUnreadSurface {
+    /// The entity that states it.
+    pub entity: u64,
+    /// What it is, as STEP calls it: `RECTANGULAR_TRIMMED_SURFACE`, say.
+    pub kind: &'static str,
+}
+
+impl From<&LooseSurface> for StepUnreadSurface {
+    fn from(surface: &LooseSurface) -> Self {
+        Self {
+            entity: surface.entity,
+            kind: surface.kind,
+        }
+    }
+}
+
 /// The triangles of one face of a file.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -243,6 +273,10 @@ pub struct StepSolidCheck {
     /// here is said of the rest of it. No body that lost a face counts as a
     /// closed solid.
     pub unread_faces: Vec<StepUnreadFace>,
+    /// Surfaces that a shape of the file lists, by themselves or in a
+    /// geometric set, and that bound no face: none of them is read, and
+    /// nothing else here counts them. In file order.
+    pub unread_surfaces: Vec<StepUnreadSurface>,
     /// Bodies that stand where they are defined, once, as the file does not
     /// say where they belong though it places bodies: part of what says so is
     /// missing or contradicts itself. They may be in the wrong place, and
@@ -254,6 +288,18 @@ pub struct StepSolidCheck {
     /// Faces of closed solids whose normals the file states inside out. The
     /// volumes and triangles here are those of the faces turned round.
     pub inverted_faces: usize,
+    /// Loops of faces whose edges the file lists in an order in which they do
+    /// not follow each other, and which the way each edge runs puts in one
+    /// order only. The faces here are those of that order.
+    pub reordered_loops: usize,
+    /// Edges of what it states as solids that leave a face they bound by
+    /// more than 0.001 mm and more than the uncertainty that the
+    /// representation of the solid itself declares, each counted once for
+    /// every face it leaves.
+    /// Loose faces are not looked at, nor is a body of a great many faces.
+    pub edges_off_faces: usize,
+    /// How far the farthest of them leaves its face, in millimetres.
+    pub widest_gap_mm: f64,
     /// Entities of the faces that have no triangles.
     pub untriangulated_faces: Vec<u64>,
     /// What all solids enclose, in cubic millimetres.
@@ -279,9 +325,13 @@ impl StepSolidCheck {
             faces: 0,
             loose_faces: 0,
             unread_faces: Vec::new(),
+            unread_surfaces: Vec::new(),
             unplaced_bodies: 0,
             open_edges: 0,
             inverted_faces: 0,
+            reordered_loops: 0,
+            edges_off_faces: 0,
+            widest_gap_mm: 0.0,
             untriangulated_faces: Vec::new(),
             volume_mm3: 0.0,
             volume_error_mm3: 0.0,
@@ -292,13 +342,7 @@ impl StepSolidCheck {
         }
     }
 
-    fn of(
-        survey: Survey,
-        unread: &[UnreadFace],
-        unplaced_bodies: usize,
-        uncertainty_mm: f64,
-        diagnostics: Vec<StepImportDiagnostic>,
-    ) -> Self {
+    fn of(survey: Survey, shape: Shape) -> Self {
         let outcome = if !survey.untriangulated.is_empty() {
             StepSolidOutcome::FacesNotTriangulated
         } else if survey.solids.is_empty() {
@@ -307,7 +351,12 @@ impl StepSolidCheck {
             StepSolidOutcome::SolidWithoutVolume
         } else if survey.solids.iter().any(|s| s.has_volume.is_none()) {
             StepSolidOutcome::SolidVolumeUndecided
-        } else if survey.loose_faces > 0 || !unread.is_empty() {
+        } else if survey.off_faces.edges > 0 {
+            StepSolidOutcome::EdgesOffFaces
+        } else if survey.loose_faces > 0
+            || !shape.unread.faces.is_empty()
+            || !shape.surfaces.is_empty()
+        {
             StepSolidOutcome::LooseFaces
         } else {
             StepSolidOutcome::ClosedSolids
@@ -318,19 +367,36 @@ impl StepSolidCheck {
             volume_mm3: volume.volume(),
             volume_error_mm3: volume.error(),
             diagonal_mm: survey.diagonal_mm(),
-            uncertainty_mm,
+            uncertainty_mm: shape.uncertainty,
             solids: survey.solids,
             faces: survey.faces,
             loose_faces: survey.loose_faces,
-            unread_faces: unread.iter().map(StepUnreadFace::from).collect(),
-            unplaced_bodies,
+            unread_faces: shape
+                .unread
+                .faces
+                .iter()
+                .map(StepUnreadFace::from)
+                .collect(),
+            unread_surfaces: shape.surfaces.iter().map(StepUnreadSurface::from).collect(),
+            unplaced_bodies: shape.unplaced,
             open_edges: survey.open_edges,
             inverted_faces: survey.turned_faces,
+            reordered_loops: reordered_loops(&shape.diagnostics),
+            edges_off_faces: survey.off_faces.edges,
+            widest_gap_mm: survey.off_faces.gap,
             untriangulated_faces: survey.untriangulated,
             triangles: survey.triangles,
-            diagnostics,
+            diagnostics: shape.diagnostics,
         }
     }
+}
+
+/// How many loops the reader put in order.
+fn reordered_loops(diagnostics: &[StepImportDiagnostic]) -> usize {
+    diagnostics
+        .iter()
+        .filter(|diagnostic| matches!(diagnostic, StepImportDiagnostic::LoopReordered { .. }))
+        .count()
 }
 
 /// Say what a STEP file holds: closed solids, loose faces, or nothing this
@@ -341,8 +407,9 @@ impl StepSolidCheck {
 ///
 /// A solid is one the file states as such and whose shells close: every edge
 /// bounds two faces, or lies along edges of other faces within the
-/// uncertainty the file declares. The faces of any other solid are loose, as
-/// those of a surface model are, even one that happens to close.
+/// uncertainty the representation of that solid declares. The faces of any
+/// other solid are loose, as those of a surface model are, even one that
+/// happens to close.
 ///
 /// Assemblies are placed: a part used twice counts twice. A file that lacks
 /// an entity its bodies, their places or its units rest on is damaged, as
@@ -352,14 +419,27 @@ impl StepSolidCheck {
 /// Where a file is whole and only lacks entities some of its faces rest on,
 /// the outcome is that of the other faces, and
 /// [`StepSolidCheck::unread_faces`] names those.
+///
+/// A loop whose edges do not follow each other bounds nothing. Where the way
+/// its edges run leaves one order in which they do, if need be across gaps
+/// that are small against all of them, that order is taken and
+/// counted ([`StepSolidCheck::reordered_loops`]); every other such loop makes
+/// the file [`StepUnreadable::Contradictory`].
 #[must_use]
 pub fn check_step_solids(bytes: &[u8], options: &StepCheckOptions) -> StepSolidCheck {
+    check(bytes, options, f64::INFINITY)
+}
+
+/// [`check_step_solids`], with edges that leave a face by more than
+/// `most_gap` millimetres counted even where the file declares an
+/// uncertainty that allows for them.
+fn check(bytes: &[u8], options: &StepCheckOptions, most_gap: f64) -> StepSolidCheck {
     let text = match step_text(bytes) {
         Ok(text) => text,
         Err(reason) => return StepSolidCheck::unreadable(reason),
     };
     let mut topo = Topology::new();
-    let shape = match read_shape(&text, &mut topo, options.limits) {
+    let shape = match read_shape(&text, &mut topo, options.limits, most_gap) {
         Ok(shape) => shape,
         Err(refusal) => return StepSolidCheck::unreadable(refusal.into()),
     };
@@ -369,13 +449,7 @@ pub fn check_step_solids(bytes: &[u8], options: &StepCheckOptions) -> StepSolidC
         exact_volume: options.exact_volume,
     };
     match survey(&topo, &shape.bodies, request) {
-        Ok(survey) => StepSolidCheck::of(
-            survey,
-            &shape.unread.faces,
-            shape.unplaced,
-            shape.uncertainty,
-            shape.diagnostics,
-        ),
+        Ok(survey) => StepSolidCheck::of(survey, shape),
         Err(error) => StepSolidCheck::unreadable(StepUnreadable::Contradictory {
             reason: error.to_string(),
         }),

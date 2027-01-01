@@ -60,6 +60,22 @@ fn faces_become_a_solid_and_stay_as_they_are() {
     assert!((solid_volume(&topo, solid, 0.1).unwrap() - 960.0).abs() < 1e-9);
     let made = solid_faces(&topo, solid).unwrap();
     assert!(faces.iter().all(|face| !made.contains(face)));
+    // Each is known by the one it was made from, on the same surface.
+    let (new, old): (Vec<FaceId>, Vec<FaceId>) = closed.sources.iter().copied().unzip();
+    assert_eq!((new, old.len()), (made, faces.len()));
+    assert!(faces.iter().all(|face| old.contains(face)));
+    for &(new, old) in &closed.sources {
+        let [new, old] = [new, old].map(|face| topo.face(face).unwrap().surface().clone());
+        assert_eq!(format!("{new:?}"), format!("{old:?}"));
+    }
+    // A cover was made from none.
+    let open = close_faces(
+        &mut topo,
+        &faces[1..],
+        CloseOptions::new(0.01).with_max_openings(4),
+    )
+    .unwrap();
+    assert_eq!((open.new_faces, open.sources.len()), (1, 5));
     // Read again they give the same.
     let again = close_faces(&mut topo, &faces, CloseOptions::new(0.01)).unwrap();
     assert_eq!(again.solids.len(), 1);

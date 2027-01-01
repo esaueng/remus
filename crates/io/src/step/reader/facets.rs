@@ -13,7 +13,7 @@ use remus_topology::{
 };
 
 use super::{
-    AttrSlotSpans, StepEntity, parse_ref_token, parse_step_entities, visit_step_statements,
+    AttrSlotSpans, StepEntity, Wording, parse_ref_token, parse_step_entities, visit_step_statements,
 };
 use crate::{
     ImportLimits, IoError,
@@ -111,7 +111,7 @@ fn read_observed(
 ) -> Result<StepSourceFacets> {
     ensure_input_size(input.len(), limits)?;
     let entities = parse_step_entities(input, limits)?;
-    representation::check_sections(input, limits, entities.len())?;
+    representation::check_sections(input, limits, Wording::AsWritten, entities.len())?;
     let part = representation::select(&entities, limits)?;
     let boundary = decode::read(&entities, &part, limits)?;
     let (area, volume) = qualify::check(&boundary, limits)?;
@@ -145,9 +145,9 @@ fn read_observed(
 }
 
 /// Refuse text that is not one whole DATA section of indexed entities, of
-/// which there are `count`.
+/// which there are `count`, in [`Wording::Plain`].
 pub(super) fn check_sections(input: &str, limits: ImportLimits, count: usize) -> Result<()> {
-    representation::check_sections(input, limits, count)
+    representation::check_sections(input, limits, Wording::Plain, count)
 }
 
 /// The same triangles as planar faces of one solid, whether or not they close.
