@@ -358,7 +358,7 @@ fn properly_cross(first: &Chord, second: &Chord) -> bool {
 
 /// Bisect the chords of `edge` that start at the samples `at` (ascending),
 /// each at the middle of its parameter span. Returns the samples inserted.
-fn bisect_chords(
+pub(super) fn bisect_chords(
     topo: &Topology,
     edge: usize,
     at: &[usize],
@@ -368,7 +368,12 @@ fn bisect_chords(
     let Some(edge_id) = topo.edge_id_from_index(edge) else {
         return Ok(0);
     };
-    let curve = topo.edge(edge_id)?.curve();
+    let edge_data = topo.edge(edge_id)?;
+    let curve = edge_data.curve();
+    let ends = [
+        topo.vertex(edge_data.start())?.point(),
+        topo.vertex(edge_data.end())?.point(),
+    ];
     let anchored = match curve {
         EdgeCurve::NurbsCurve(nurbs) => AnchoredNurbsCurve::new(nurbs),
         EdgeCurve::Line
@@ -382,7 +387,11 @@ fn bisect_chords(
     // neighbours do.
     let evaluate = |t: f64| -> Option<Point3> {
         match curve {
-            EdgeCurve::Line => None,
+            // A line's samples carry their distance from its start.
+            EdgeCurve::Line => {
+                let along = ends[1] - ends[0];
+                Some(ends[0] + along * (t / along.length()))
+            }
             EdgeCurve::Circle(circle) => {
                 let r = circle.radius();
                 Some(
