@@ -24,7 +24,10 @@
 //! placement comes from its `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION` and the
 //! `ITEM_DEFINED_TRANSFORMATION` of its transformed relationship, with the
 //! item order proven by representation membership exactly as the flat reader
-//! proves it. Geometry-free intermediate assemblies are ordinary nodes.
+//! proves it. Geometry-free intermediate assemblies are ordinary nodes. So is a
+//! component whose shape is a sketch, a wire or some points: it has no solid,
+//! and a diagnostic says that they were left out. One that holds something else
+//! no body is read from, a surface for example, is refused.
 //!
 //! `MAPPED_ITEM`s are read by where they are listed. One in a presentation
 //! (the `DRAUGHTING_MODEL` every Shapr3D export carries per product) or in no
@@ -64,6 +67,7 @@ use remus_topology::face::FaceId;
 use remus_topology::solid::SolidId;
 use remus_topology::transaction::run_append_only;
 
+use super::without_body::WithoutBody;
 use super::{
     AttrSlot, ImportLimits, IoError, OccurrencePlacementOrder, StepBuilder, StepEntity,
     StepImportDiagnostic, Tolerance, Topology, diagnostic_entity_type, ensure_input_size,
@@ -160,7 +164,11 @@ pub fn read_step_structure_with_limits(
             solids: Vec::new(),
             solid_nodes: Vec::new(),
             nodes: Vec::new(),
-            diagnostics: tessellated_only.into_iter().chain(unread).collect(),
+            diagnostics: tessellated_only
+                .into_iter()
+                .chain(unread)
+                .chain(WithoutBody::of(&entities, &HashSet::new()).report())
+                .collect(),
             presentation: StepPresentationSummary::default(),
         });
     };
@@ -1159,7 +1167,7 @@ pub(super) fn unread_bodies(
 ///
 /// Constant work whatever the token's length: many maps may name one
 /// representation, so its type is compared by its fixed-length suffix only.
-fn is_shape_representation(entity: &StepEntity<'_>) -> bool {
+pub(super) fn is_shape_representation(entity: &StepEntity<'_>) -> bool {
     const SUFFIX: &[u8] = b"SHAPE_REPRESENTATION";
     let kind = entity.type_str().as_bytes();
     !entity.is_complex()

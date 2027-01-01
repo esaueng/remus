@@ -60,7 +60,9 @@ pub(super) mod solid_audit;
 pub mod structure;
 mod structure_damage;
 pub(super) mod unread_faces;
+mod without_body;
 mod wording;
+use without_body::WithoutBody;
 use wording::Wording;
 
 pub mod assembly {
@@ -943,6 +945,15 @@ pub enum StepImportDiagnostic {
         /// How many the file lists.
         body_count: usize,
     },
+    /// Components of the file's assembly hold no body, only points, curves and
+    /// axes, in shape representations no body is read from: sketches, wires.
+    /// They were left out.
+    ComponentsWithoutBody {
+        /// The lowest-numbered such representation.
+        representation_entity: u64,
+        /// How many such representations the assembly places.
+        representation_count: usize,
+    },
     /// The file states faces that no body and no shape representation lists,
     /// beside bodies that are listed, so they were left out.
     FacesNotListed {
@@ -1041,6 +1052,7 @@ impl StepImportDiagnostic {
             Self::TessellatedBodiesOnly { .. }
             | Self::OccurrencesNotPlaced { .. }
             | Self::BodiesNotRead { .. }
+            | Self::ComponentsWithoutBody { .. }
             | Self::FacesNotListed { .. }
             | Self::LoopReordered { .. }
             | Self::SurfacesNotRead { .. }
@@ -1379,6 +1391,23 @@ impl remus_math::diagnostic::ToDiagnostic for StepImportDiagnostic {
                 usize::try_from(*body_entity).unwrap_or(usize::MAX),
             )
             .with_detail("bodyCount", *body_count),
+            Self::ComponentsWithoutBody {
+                representation_entity,
+                representation_count,
+            } => Diagnostic::new(
+                FailureCategory::Unsupported,
+                "step_components_without_body",
+                format!(
+                    "the file's assembly places {representation_count} shape representations (the \
+                     first #{representation_entity}) that hold only points, curves or axes and no \
+                     body; this import left them out"
+                ),
+            )
+            .with_detail(
+                "representationEntity",
+                usize::try_from(*representation_entity).unwrap_or(usize::MAX),
+            )
+            .with_detail("representationCount", *representation_count),
             Self::FacesNotListed {
                 face_entity,
                 face_count,
@@ -1681,7 +1710,11 @@ fn read_step_impl_with_path(
             StepReadResult {
                 solids: Vec::new(),
                 sheets: Vec::new(),
-                diagnostics: tessellated_only.into_iter().chain(unread).collect(),
+                diagnostics: tessellated_only
+                    .into_iter()
+                    .chain(unread)
+                    .chain(WithoutBody::of(&entities, &HashSet::new()).report())
+                    .collect(),
                 validation: Vec::new(),
             },
             AppendPath::AppendOnly,
@@ -4656,6 +4689,7 @@ impl<'a> StepBuilder<'a> {
         let BodyUncertainties {
             reached: brep_tolerance_caps,
             stated: stated_uncertainties,
+            without_body,
         } = representation_model_tolerances(entities, roots)?;
         Ok(Self {
             topo,
@@ -4684,7 +4718,7 @@ impl<'a> StepBuilder<'a> {
             null_steps: None,
             null_steps_reported: std::collections::BTreeSet::new(),
             boundary_referrers: None,
-            diagnostics: Vec::new(),
+            diagnostics: without_body.into_iter().collect(),
             face_origins: None,
             face_origin_log: Vec::new(),
             built_faces: Vec::new(),
@@ -16848,6 +16882,30 @@ struct BodyUncertainties {
     /// What its own representation declares, the least where several list it:
     /// what the file says of the body itself.
     stated: HashMap<u64, f64>,
+    /// What the import leaves out because it is no body, if anything.
+    without_body: Option<StepImportDiagnostic>,
+}
+
+/// The attributes `entity` states as a shape representation, if it is one of
+/// those bodies are read from. `bodies` are all that are read.
+fn bodies_representation<'e>(entity: &'e StepEntity<'_>, bodies: &HashSet<u64>) -> Option<&'e str> {
+    if matches!(
+        entity.kind.as_str(),
+        "SHAPE_REPRESENTATION" | "ADVANCED_BREP_SHAPE_REPRESENTATION"
+    ) {
+        return Some(entity.attrs_str());
+    }
+    let states = |kind| find_exact_composite_component(&entity.attrs, kind).is_some();
+    if entity.is_complex()
+        && (states("SHAPE_REPRESENTATION")
+            || states("ADVANCED_BREP_SHAPE_REPRESENTATION")
+            || states("MANIFOLD_SURFACE_SHAPE_REPRESENTATION"))
+    {
+        return find_exact_composite_component(&entity.attrs, "REPRESENTATION");
+    }
+    // Surface models are written in a MANIFOLD_SURFACE_SHAPE_REPRESENTATION,
+    // for one.
+    structure::lists_as_surfaces(entity, bodies).then(|| entity.attrs_str())
 }
 
 /// Resolve the uncertainty cap for every imported body root through the
@@ -16866,8 +16924,12 @@ fn representation_model_tolerances(
         })
         .map(|(&id, _)| id)
         .collect();
+    let without_body = WithoutBody::of(entities, &body_refs);
     if body_refs.is_empty() {
-        return Ok(BodyUncertainties::default());
+        return Ok(BodyUncertainties {
+            without_body: without_body.report(),
+            ..BodyUncertainties::default()
+        });
     }
 
     let mut representation_tolerances = HashMap::new();
@@ -16875,32 +16937,12 @@ fn representation_model_tolerances(
     let mut representation_bodies: HashMap<u64, Vec<u64>> = HashMap::new();
     let mut representation_items: HashMap<u64, HashSet<u64>> = HashMap::new();
     for (&representation_ref, entity) in entities {
-        let attrs = if matches!(
-            entity.kind.as_str(),
-            "SHAPE_REPRESENTATION" | "ADVANCED_BREP_SHAPE_REPRESENTATION"
-        ) {
-            Some(entity.attrs_str())
-        } else if entity.is_complex()
-            && (find_exact_composite_component(&entity.attrs, "SHAPE_REPRESENTATION").is_some()
-                || find_exact_composite_component(
-                    &entity.attrs,
-                    "ADVANCED_BREP_SHAPE_REPRESENTATION",
-                )
-                .is_some()
-                || find_exact_composite_component(
-                    &entity.attrs,
-                    "MANIFOLD_SURFACE_SHAPE_REPRESENTATION",
-                )
-                .is_some())
-        {
-            find_exact_composite_component(&entity.attrs, "REPRESENTATION")
-        } else if structure::lists_as_surfaces(entity, &body_refs) {
-            // Surface models are written in a
-            // MANIFOLD_SURFACE_SHAPE_REPRESENTATION, for one.
-            Some(entity.attrs_str())
-        } else {
-            None
-        };
+        let attrs = bodies_representation(entity, &body_refs).or_else(|| {
+            without_body
+                .representations
+                .contains(&representation_ref)
+                .then(|| entity.attrs_str())
+        });
         let Some(attrs) = attrs else {
             continue;
         };
@@ -17186,6 +17228,7 @@ fn representation_model_tolerances(
         return Ok(BodyUncertainties {
             reached: result,
             stated,
+            without_body: without_body.report(),
         });
     }
     if let Some(body_ref) = missing.first() {
@@ -17198,6 +17241,7 @@ fn representation_model_tolerances(
     Ok(BodyUncertainties {
         reached: result,
         stated,
+        without_body: without_body.report(),
     })
 }
 
