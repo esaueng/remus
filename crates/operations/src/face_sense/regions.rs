@@ -42,7 +42,10 @@ fn holds(surface: &FaceSurface, point: Point3) -> bool {
             let out = (arm - torus.z_axis() * height).length() - torus.major_radius();
             out.hypot(height) < torus.minor_radius()
         }
-        _ => false,
+        FaceSurface::Plane { .. }
+        | FaceSurface::Nurbs(_)
+        | FaceSurface::Cylinder(_)
+        | FaceSurface::Cone(_) => false,
     }
 }
 
@@ -245,6 +248,14 @@ fn same_carrier(a: &FaceSurface, b: &FaceSurface) -> bool {
                 + a.z_axis().cross(b.z_axis()).length() * a.major_radius()
                 <= SAME * a.minor_radius()
         }
-        _ => false,
+        (
+            FaceSurface::Plane { .. }
+            | FaceSurface::Nurbs(_)
+            | FaceSurface::Cylinder(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_),
+            _,
+        ) => false,
     }
 }

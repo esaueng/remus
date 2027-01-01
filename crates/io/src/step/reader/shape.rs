@@ -596,7 +596,7 @@ pub(in crate::step) fn turn_round(topo: &mut Topology, solid: SolidId) -> Result
             {
                 unsure.push(face);
             }
-            _ => {}
+            LoopSense::Agrees | LoopSense::Undecided => {}
         }
         topo.face_mut(face)?.compose_orientation(true);
     }
