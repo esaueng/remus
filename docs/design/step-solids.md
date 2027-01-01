@@ -16,22 +16,30 @@ is its `outcome`:
 
 1. `Unreadable`: the file cannot be read, or states no face. The reason tells
    `Damaged` (cut short, no STEP file, nothing left without a missing
-   entity) from
+   entity, or a missing entity that says which bodies there are, where they
+   stand or how large they are) from
    `Contradictory` (whole, but an edge misses its own end, say) and from
    `Unsupported` and `LimitExceeded`, which say nothing against the file.
 2. `FacesNotTriangulated`
 3. `NoSolid`
 4. `SolidWithoutVolume`: at most `max(diagonal³ · 1e-12, 1e-12)` mm³, by the
    solid's own diagonal.
-5. `LooseFaces`: faces beside the solids, read or not.
-6. `ClosedSolids`
+5. `SolidVolumeUndecided`: whether a solid has a volume cannot be told.
+6. `LooseFaces`: faces beside the solids, read or not.
+7. `ClosedSolids`
 
 A solid is one the file states as a solid and whose shells close. An edge
 used once does not open it where it lies along edges of other faces within
 the declared uncertainty (`solid_audit.rs`, `free_edges.rs`); such edges are
-counted in `open_edges`. Faces of an open solid, and of every surface model,
+counted in `open_edges`. However a body is stated, as exact faces, facets or
+triangles, every edge has to be used twice, once each way. Faces whose
+normals point into the material are found by rays and turned round before
+that is asked; where rays cannot tell, as beside faces stated twice, the
+edges decide (`solid_audit.rs`, `fits_a_solid`), and where they cannot either
+the body counts as open. Faces of an open solid, and of every surface model,
 closed or not, are loose. Faces whose normals point into the material are
-turned round before anything is measured, and counted. A shell may hold
+turned round before anything is measured, and counted in `inverted_faces`. A
+shell may hold
 several separate bodies: that is one solid, and its `pieces` tell.
 
 The check meshes every face, and hands the triangles out per face in file
@@ -42,8 +50,13 @@ placed. A face that is built in parts here (a whole sphere) counts once.
 
 `volume_mm3` is what the triangles enclose, and `volume_error_mm3` how far
 that may be off: twice the deflection times the area of the curved faces, and
-rounding. For flat faces it is next to nothing. Whether a solid has a volume at
-all is read from the same triangles (`measure/enclosed.rs`). Triangles that
+rounding. For flat faces it is next to nothing. Each solid is measured from a
+point of its own, and the sum is compensated, so that the bound on its
+rounding does not grow with the number of triangles. What the coordinates
+themselves are rounded to is part of the error: it grows with the distance
+from the origin. Where it passes what the solid encloses, as for a part of
+1 mm some 1e15 mm out, the outcome is `SolidVolumeUndecided`, not that there
+is no volume. Whether a solid has a volume at all is read from the same triangles (`measure/enclosed.rs`). Triangles that
 enclose more than a thousand times the limit settle it. Below that, flat
 faces are exact, and curved ones are read between their triangles, so a lens
 thinner than the deflection is not called empty. What is not certain to be
@@ -62,8 +75,27 @@ read for that, the faces that rest on such an entity are left out and named in
 `unread_faces`, with the entity that is missing and the one that refers to it
 (`reader/unread_faces.rs`), and everything else is read. A body that lost a
 face is not a closed solid, even where what is left of it closes: the file
-says there is more to it. A file with no face left, or without something that
-is no part of a face, stays `Damaged`, as one cut short does.
+says there is more to it. A file with no face left stays `Damaged`, as one
+cut short does.
+
+### Entities that are missing elsewhere
+
+What else a file can lack (`reader/structure_damage.rs`):
+
+| Missing | Outcome |
+|---------|---------|
+| surface, curve, edge, vertex, point, direction, loop or bound of a face, or the face itself | the face is in `unread_faces`; `LooseFaces` or `NoSolid` |
+| shell, body, shape representation, set of faces | `Damaged`, naming both entities |
+| unit, its conversion factor, context, uncertainty | `Damaged` |
+| placement of a body, its point or directions, mapped item, transformation | `Damaged` |
+| use of a part in an assembly, relationship of two representations | `Damaged` |
+| product, its version, definition or shape, in a file that places bodies | `Damaged` |
+| the same in a file that places none | no change, as it says nothing about the shape; a diagnostic |
+| an entity nothing refers to that places a part | `unplaced_bodies` counts the bodies left where they are defined |
+| names, colours, layers, dates, people | no change |
+
+The repair refuses a `Damaged` file, and lists `UnreadFaces` and
+`UnplacedBodies` among its doubts.
 
 ### What is read
 
@@ -119,6 +151,9 @@ the triangles, which for flat faces is still `1e-6`.
   surface is stated as the tolerance of the edge or corner, and as the
   uncertainty of the file. A box whose top lies 0.00005 too high is therefore
   960.006 mm³, not 960: its top stays where it was drawn.
+- Faces that lie on each other in great number have as many pairs as the
+  square of them. What is looked at is bounded, and no pair is stored
+  (`solidify/work.rs`); see below.
 - A gap wider than the tolerance stays open. Nothing is stretched over it.
 - A wall thinner than the tolerance whose two sides are both open is joined
   to itself. The tolerance is a statement about the part.
@@ -142,6 +177,24 @@ Faces are only ever invented here, and `new_faces` counts them.
 - Sheets that lie in one plane have an outline, not an opening. They stay
   loose.
 
+### What it may cost
+
+Time and memory are in proportion to the faces and edges, but for these:
+
+| Step | Bound |
+|------|-------|
+| edges that may be one (`stitch.rs`) | each edge is filed once, by its middle, and looks at the edges in the cells round it, until it has found two; two are kept at most |
+| ends that may lie on other edges (`stitch.rs`) | each end looks at the edges whose boxes hold it |
+| shells inside one another (`assemble.rs`) | only those whose boxes lie in each other: a few points of one against the triangles of the other |
+| covers that run through a face (`assemble.rs`) | each triangle of a cover looks at those near it |
+| all four together | one budget of comparisons, `Work` in `work.rs`: `LimitExceeded` past it |
+| places a corner may take (`settle.rs`) | 64 of its own points, and the one where its surfaces meet |
+| pieces that share an edge (`soup.rs`) | each use of an edge is read once |
+| loops of open edges (`openings.rs`) | each open edge is read once at each of its ends |
+| outlines within each other in one plane (`openings.rs`) | the square of `max_openings` |
+| parting an opening along straight lines (`openings.rs`) | openings of at most 16 corners |
+| the two halves of a ring (`fill.rs`) | each corner once, and a binary search |
+
 ### What is certain and what is a guess
 
 `StepRepairReport::doubts` lists every reason to look at the result, and
@@ -153,6 +206,8 @@ Faces are only ever invented here, and `new_faces` counts them.
 - `SeparatePieces`: the openings were in pieces that shared no edge.
 - `SeveralSolids`: faces were added, and more than one solid came of it.
 - `UnreadFaces`: the file names faces it does not state in full.
+- `UnplacedBodies`: the file places bodies, and does not say where some
+  belong.
 
 None holds where edges were only joined, or where one flat face, with or
 without holes, closed one piece into one solid.

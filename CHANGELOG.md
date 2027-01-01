@@ -15,8 +15,9 @@ repository. The
   and one that states something not supported get different answers. It also
   reads faceted B-reps, face-based surface models and faces no body owns.
   Where a whole file lacks entities some faces rest on, those faces are named
-  and the outcome is that of the others. Volumes are read from the triangles,
-  with their error; exact ones are there on request.
+  and the outcome is that of the others; one that lacks what says which bodies
+  it holds, where they stand or how large they are is damaged. Volumes are
+  read from the triangles, with their error; exact ones are there on request.
 
   Every STEP reader now accepts surface models in a
   `MANIFOLD_SURFACE_SHAPE_REPRESENTATION`, as most systems write them. They
