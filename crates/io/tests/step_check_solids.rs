@@ -453,9 +453,10 @@ fn what_is_not_supported_is_not_called_damaged() {
     ));
 }
 
-/// One face written inside out leaves every edge used once each way.
+/// One face written inside out leaves every edge used once each way. Only a
+/// solid that is so as a whole is turned.
 #[test]
-fn faces_stated_inside_out_are_counted_and_measured_the_right_way_round() {
+fn a_block_stated_inside_out_is_measured_the_right_way_round() {
     let text = block();
     let faces = entities(&text, "ADVANCED_FACE");
     for wrong in [&faces[..1], &faces[2..4], &faces[..]] {
@@ -474,8 +475,13 @@ fn faces_stated_inside_out_are_counted_and_measured_the_right_way_round() {
             text = edit(&text, face, from, to);
         }
         let found = check(&text);
+        if wrong.len() < faces.len() {
+            assert_eq!(found.outcome, StepSolidOutcome::FaceSidesUndecided);
+            assert_eq!((found.turned_solids, found.inverted_faces), (0, 0));
+            continue;
+        }
         assert_eq!(found.outcome, StepSolidOutcome::ClosedSolids);
-        assert_eq!(found.inverted_faces, wrong.len());
+        assert_eq!((found.turned_solids, found.inverted_faces), (1, 6));
         assert!(close(found.volume_mm3, 960.0), "{}", found.volume_mm3);
     }
 }
@@ -763,6 +769,15 @@ fn faces_inside_out_are_counted_however_they_are_stated() {
     for which in [&[][..], &[0], &[2], &[0, 1], &[1, 2, 3], &[0, 1, 2, 3]] {
         for text in of_triangles(&turned(which)) {
             let found = check(&text);
+            if !which.is_empty() && which.len() < TETRAHEDRON.len() {
+                assert_eq!(
+                    found.outcome,
+                    StepSolidOutcome::FaceSidesUndecided,
+                    "{which:?}"
+                );
+                assert_eq!(found.inverted_faces, 0, "{which:?}");
+                continue;
+            }
             assert_eq!(found.outcome, StepSolidOutcome::ClosedSolids, "{found:?}");
             assert_eq!(found.inverted_faces, which.len(), "{which:?}");
             assert!(close(found.volume_mm3, 10.0), "{which:?}");
@@ -844,6 +859,14 @@ fn bodies_that_meet_along_an_edge_stay_solid() {
             "#12",
             &geometry,
         ));
+        if inward == 4 {
+            assert_eq!(
+                found.outcome,
+                StepSolidOutcome::FaceSidesUndecided,
+                "{found:?}"
+            );
+            continue;
+        }
         assert_eq!(found.outcome, StepSolidOutcome::ClosedSolids, "{found:?}");
         assert_eq!(found.inverted_faces, usize::from(inward > 0));
         assert!(close(found.volume_mm3, 20.0));

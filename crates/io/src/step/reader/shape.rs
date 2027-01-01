@@ -15,17 +15,19 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use remus_math::mat::Mat4;
 use remus_math::tolerance::Tolerance;
 use remus_operations::copy::copy_and_transform_solid_detailed;
-use remus_operations::face_sense::{LoopSense, face_loop_sense, inward_faces};
+use remus_operations::face_sense::{
+    InwardFaces, LoopSense, face_loop_sense, inward_by_few_faces, inward_faces,
+};
 use remus_operations::transform::TransformPolicy;
 use remus_topology::BodyClass;
 use remus_topology::Topology;
 use remus_topology::edge::EdgeId;
 use remus_topology::explorer::{solid_edges, solid_faces, solid_vertices};
-use remus_topology::face::FaceId;
+use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::{Solid, SolidId};
 
 use super::loose_surfaces::{self, LooseSurface, loose_surfaces};
-use super::solid_audit::{Closure, OffFaces, fits_a_solid};
+use super::solid_audit::{Closure, OffFaces, SolidFinding, fits_a_solid};
 use super::structure::{ProductGraph, UNREAD_BODY_KINDS, unread_bodies};
 use super::structure_damage::{missing_entity, places_bodies};
 use super::unread_faces::{Unread, leave_out};
@@ -52,6 +54,49 @@ pub(in crate::step) enum ShapeRefusal {
     NoFaces,
 }
 
+/// Where the normals of a solid's faces point.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(in crate::step) struct Sides {
+    /// Every face was turned round: some pointed into the material, and none
+    /// out of it.
+    pub(in crate::step) turned: bool,
+    /// Some faces point into the material and some out of it, or may be other
+    /// regions of their surfaces than were meant. Nothing was turned.
+    pub(in crate::step) contradict: bool,
+    /// Faces, by their places among those of the solid, of which nothing is
+    /// known. All others point out of the material, unless they
+    /// [`contradict`](Self::contradict).
+    pub(in crate::step) undecided: Vec<usize>,
+}
+
+impl Sides {
+    /// What is to be done about `found` of the faces of a closed solid.
+    ///
+    /// A solid is only ever turned as a whole. Where its faces disagree,
+    /// either the file is wrong in some of them or what was found is, and
+    /// turning those that seem to look inward gives a wrong solid that
+    /// nothing tells from a right one.
+    /// Nor is it where the file would be as right with a few other faces
+    /// turned instead, which is another solid.
+    fn of(
+        topo: &Topology,
+        solid: SolidId,
+        faces: &[FaceId],
+        found: &InwardFaces,
+    ) -> Result<Self, IoError> {
+        let outward = faces.len() - found.inward.len() - found.undecided.len();
+        let undecided: HashSet<FaceId> = found.undecided.iter().copied().collect();
+        let turned = !found.inward.is_empty() && outward == 0 && !inward_by_few_faces(topo, solid)?;
+        Ok(Self {
+            turned,
+            contradict: !found.inward.is_empty() && !turned,
+            undecided: (0..faces.len())
+                .filter(|&place| undecided.contains(&faces[place]))
+                .collect(),
+        })
+    }
+}
+
 /// One body a file states, placed.
 ///
 /// Whatever the file calls it, it is held as a [`Solid`] so that it can be
@@ -63,13 +108,16 @@ pub(in crate::step) struct ShapeBody {
     pub(in crate::step) solid: SolidId,
     /// Stated as a solid, and closed.
     pub(in crate::step) is_solid: bool,
+    /// Stated as a solid, so that the normals of its faces say where the
+    /// material is.
+    pub(in crate::step) is_stated_solid: bool,
     /// The face entity each face was built from, in the order of
     /// [`solid_faces`].
     pub(in crate::step) face_entities: Vec<u64>,
     /// Edges that bound one face, once.
     pub(in crate::step) open_edges: usize,
-    /// Faces stated inside out, already turned round.
-    pub(in crate::step) turned_faces: usize,
+    /// Where its faces point, if it is a solid.
+    pub(in crate::step) sides: Sides,
     /// Edges that leave the surface of a face they bound, if it is stated as
     /// a solid.
     pub(in crate::step) off_faces: OffFaces,
@@ -265,12 +313,9 @@ fn build(
         .fold(Tolerance::new().linear, |most, &cap| most.max(cap));
 
     let mut definitions: BTreeMap<u64, Vec<ShapeBody>> = BTreeMap::new();
-    let mut inward = Vec::new();
     for root in roots {
         let bodies = if entities.get(&root).is_some_and(is_solid_brep) {
-            let (body, turned) = build_solid(&mut builder, root).map_err(whole)?;
-            inward.extend(turned);
-            vec![body]
+            vec![build_solid(&mut builder, root).map_err(whole)?]
         } else {
             build_sheets(&mut builder, root).map_err(whole)?
         };
@@ -280,7 +325,11 @@ fn build(
     drop(builder);
     diagnostics.extend(unlisted);
     diagnostics.extend(loose_surfaces::report(&surfaces));
-    turn_faces(topo, &inward).map_err(whole)?;
+    for body in definitions.values().flatten() {
+        if body.sides.turned {
+            turn_round(topo, body.solid).map_err(whole)?;
+        }
+    }
 
     let instances = placed.and_then(|(graph, placements)| {
         Ok(graph
@@ -364,27 +413,24 @@ fn build_without_roots(
         // a defect of the indices is the file's own.
         let (solid, origins) = facets::read_open(entities, topo, limits).map_err(whole)?;
         let face_entities: Vec<u64> = origins.iter().map(|face| face.source_face).collect();
-        let (open_edges, closed, turned) = close_facets(topo, solid).map_err(whole)?;
+        let (open_edges, closed, sides) = close_facets(topo, solid).map_err(whole)?;
         let mut diagnostics = loose_surfaces::report(&surfaces);
         if closed.is_none() {
             diagnostics.push(StepImportDiagnostic::SolidClosureUndecided {
                 solid_entity: tessellated_entity,
             });
         }
-        let faces = solid_faces(topo, solid).map_err(topology)?;
-        let turned_entities: HashSet<u64> = faces
-            .iter()
-            .zip(&face_entities)
-            .filter_map(|(face, &entity)| turned.contains(face).then_some(entity))
-            .collect();
         return Ok(Shape {
             bodies: vec![ShapeBody {
                 entity: tessellated_entity,
                 solid,
                 is_solid: closed == Some(true),
+                is_stated_solid: entities
+                    .get(&tessellated_entity)
+                    .is_some_and(|entity| kind_among(entity, &["TESSELLATED_SOLID"]).is_some()),
                 face_entities,
                 open_edges,
-                turned_faces: turned_entities.len(),
+                sides,
                 off_faces: OffFaces::default(),
                 uncertainty: Tolerance::new().linear,
             }],
@@ -414,27 +460,25 @@ fn build_without_roots(
 }
 
 /// The edges of a tessellated body that bound one triangle, whether it is
-/// closed, if that can be told, and the triangles that looked into it, which
-/// are turned round.
+/// closed, if that can be told, and where its triangles look.
 fn close_facets(
     topo: &mut Topology,
     solid: SolidId,
-) -> Result<(usize, Option<bool>, HashSet<FaceId>), IoError> {
+) -> Result<(usize, Option<bool>, Sides), IoError> {
     let faces = solid_faces(topo, solid)?;
     let uses = open_edges(topo, &faces)?;
     if !uses.even {
-        return Ok((uses.single, Some(false), HashSet::new()));
+        return Ok((uses.single, Some(false), Sides::default()));
     }
     let found = inward_faces(topo, solid)?;
     if !fits_a_solid(topo, &faces, &[], &found)? {
-        return Ok((uses.single, None, HashSet::new()));
+        return Ok((uses.single, None, Sides::default()));
     }
-    turn_faces(topo, &found.inward)?;
-    Ok((uses.single, Some(true), found.inward.into_iter().collect()))
-}
-
-fn topology(error: remus_topology::TopologyError) -> ShapeRefusal {
-    whole(error.into())
+    let sides = Sides::of(topo, solid, &faces, &found)?;
+    if sides.turned {
+        turn_round(topo, solid)?;
+    }
+    Ok((uses.single, Some(true), sides))
 }
 
 /// Edges by how often a set of faces uses them.
@@ -467,36 +511,47 @@ fn face_entities(built: &[(u64, FaceId)], faces: &[FaceId]) -> Vec<u64> {
         .collect()
 }
 
-/// A solid, and those of its faces that are stated inside out.
-fn build_solid(
-    builder: &mut StepBuilder<'_>,
-    root: u64,
-) -> Result<(ShapeBody, Vec<FaceId>), IoError> {
+/// A solid as the file states it. One whose [`Sides::turned`] is set has yet
+/// to be turned round.
+fn build_solid(builder: &mut StepBuilder<'_>, root: u64) -> Result<ShapeBody, IoError> {
     let solid = builder.build_solid_root(root)?;
     merge_split_rim_arcs(builder.topo, solid, Tolerance::new())?;
     let finding = builder.findings.remove(&root);
-    let inward = finding
-        .as_ref()
-        .map(|finding| finding.inward.clone())
-        .unwrap_or_default();
     let off_faces = finding
         .as_ref()
         .map(|finding| finding.off_faces)
         .unwrap_or_default();
     let faces = solid_faces(builder.topo, solid)?;
-    Ok((
-        ShapeBody {
-            entity: root,
-            solid,
-            is_solid: finding.is_some_and(|finding| finding.closure == Closure::Closed),
-            face_entities: face_entities(&builder.built_faces, &faces),
-            open_edges: open_edges(builder.topo, &faces)?.single,
-            turned_faces: inward.len(),
-            off_faces,
-            uncertainty: builder.stated_uncertainty(root),
-        },
-        inward,
-    ))
+    let closed = finding.filter(|finding| finding.closure == Closure::Closed);
+    let is_solid = closed.is_some();
+    let sides = match closed {
+        Some(SolidFinding {
+            inward,
+            undecided,
+            folds_back,
+            ..
+        }) => {
+            let found = InwardFaces { inward, undecided };
+            let sides = Sides::of(builder.topo, solid, &faces, &found)?;
+            Sides {
+                turned: sides.turned && !folds_back,
+                contradict: sides.contradict || folds_back,
+                ..sides
+            }
+        }
+        None => Sides::default(),
+    };
+    Ok(ShapeBody {
+        entity: root,
+        solid,
+        is_solid,
+        is_stated_solid: true,
+        face_entities: face_entities(&builder.built_faces, &faces),
+        open_edges: open_edges(builder.topo, &faces)?.single,
+        sides,
+        off_faces,
+        uncertainty: builder.stated_uncertainty(root),
+    })
 }
 
 /// The shells of a surface model, a body each.
@@ -512,9 +567,10 @@ fn build_sheets(builder: &mut StepBuilder<'_>, root: u64) -> Result<Vec<ShapeBod
             entity: root,
             solid,
             is_solid: false,
+            is_stated_solid: false,
             face_entities: face_entities(&builder.built_faces, &faces),
             open_edges: open_edges(builder.topo, &faces)?.single,
-            turned_faces: 0,
+            sides: Sides::default(),
             off_faces: OffFaces::default(),
             uncertainty: builder.stated_uncertainty(root),
         });
@@ -522,20 +578,72 @@ fn build_sheets(builder: &mut StepBuilder<'_>, root: u64) -> Result<Vec<ShapeBod
     Ok(bodies)
 }
 
-/// Turn faces round so that their normals leave the material.
+/// Turn every face of a solid round, so that normals that point into the
+/// material leave it.
 ///
 /// Where the loops of a face contradict its normal the loops are right: they
 /// already run against those of its neighbours, and must go on doing so.
-fn turn_faces(topo: &mut Topology, faces: &[FaceId]) -> Result<(), IoError> {
+pub(in crate::step) fn turn_round(topo: &mut Topology, solid: SolidId) -> Result<(), IoError> {
+    let faces = solid_faces(topo, solid)?;
     let mut contradicted = Vec::new();
-    for &face in faces {
-        if face_loop_sense(topo, face)? == LoopSense::Contradicts {
-            contradicted.push(face);
+    let mut unsure = Vec::new();
+    for &face in &faces {
+        match face_loop_sense(topo, face)? {
+            LoopSense::Contradicts => contradicted.push(face),
+            // The loops of a sphere choose its region, and always fit.
+            LoopSense::Undecided
+                if !matches!(topo.face(face)?.surface(), FaceSurface::Sphere(_)) =>
+            {
+                unsure.push(face);
+            }
+            _ => {}
         }
         topo.face_mut(face)?.compose_orientation(true);
     }
     topo.reverse_face_boundaries(&contradicted)?;
+    let along = runs_along_neighbours(topo, &faces, &unsure)?;
+    topo.reverse_face_boundaries(&along)?;
     Ok(())
+}
+
+/// Those of `unsure` that use every edge they share with one other face, which
+/// is none of them, the way that one does, and not against it.
+fn runs_along_neighbours(
+    topo: &Topology,
+    faces: &[FaceId],
+    unsure: &[FaceId],
+) -> Result<Vec<FaceId>, IoError> {
+    if unsure.is_empty() {
+        return Ok(Vec::new());
+    }
+    let is_unsure: HashSet<FaceId> = unsure.iter().copied().collect();
+    let mut uses: HashMap<EdgeId, Vec<(FaceId, bool)>> = HashMap::new();
+    for &face in faces {
+        let reversed = topo.face(face)?.is_reversed();
+        for used in topo.face_oriented_edges(face)? {
+            let forward = used.is_forward() != reversed;
+            uses.entry(used.edge()).or_default().push((face, forward));
+        }
+    }
+    // For each how many neighbours run with it, and how many against it.
+    let mut found: HashMap<FaceId, [usize; 2]> = HashMap::new();
+    for shared in uses.values() {
+        if let &[(a, a_forward), (b, b_forward)] = shared.as_slice()
+            && is_unsure.contains(&a) != is_unsure.contains(&b)
+        {
+            let face = if is_unsure.contains(&a) { a } else { b };
+            found.entry(face).or_default()[usize::from(a_forward != b_forward)] += 1;
+        }
+    }
+    Ok(unsure
+        .iter()
+        .copied()
+        .filter(|face| {
+            found
+                .get(face)
+                .is_some_and(|&[along, against]| along > 0 && against == 0)
+        })
+        .collect())
 }
 
 /// Every occurrence of every body. The first unmoved one of each is the body

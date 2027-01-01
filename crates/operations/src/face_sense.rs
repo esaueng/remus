@@ -15,8 +15,9 @@
 //! body by ray parity, which reads no orientation at all. It costs one trim
 //! test per face and a few rays per group, not an integral over the surface.
 //! A body of very many groups is placed until the work one body may cost is
-//! spent, and the rest of its faces are left undecided. Nothing here moves or
-//! repairs anything.
+//! spent, and the rest of its faces are left undecided.
+//! [`sides_by_triangles`] completes what is left from a mesh of the body.
+//! Nothing here moves or repairs anything.
 
 use std::collections::VecDeque;
 
@@ -32,6 +33,12 @@ use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
 use crate::OperationsError;
+
+mod regions;
+mod triangles;
+
+pub use regions::{chooses_region, faces_folding_back, inward_by_few_faces};
+pub use triangles::{FaceTriangles, TriangleSides, run_through_others, sides_by_triangles};
 
 /// What a face's loops say about its normal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,6 +224,17 @@ impl EdgeProbe {
             left,
             extent,
         }))
+    }
+
+    /// A point of the face beside the edge, and the surface's normal there.
+    fn inside(&self, trim: &PreparedFaceTrim<'_>, surface: &FaceSurface) -> Option<(Point3, Vec3)> {
+        let point = PROBE_STEPS.into_iter().find_map(|step| {
+            let offset = self.left * (self.extent * step);
+            [self.middle + offset, self.middle - offset]
+                .into_iter()
+                .find(|&point| holds(trim, surface, point) == Some(true))
+        })?;
+        foot_and_normal(surface, point)
     }
 }
 
@@ -541,14 +559,7 @@ impl NormalPlacer<'_> {
             let Some(probe) = EdgeProbe::read(topo, surface, edge, forward)? else {
                 continue;
             };
-            let interior = PROBE_STEPS.into_iter().find_map(|step| {
-                let offset = probe.left * (probe.extent * step);
-                [probe.middle + offset, probe.middle - offset]
-                    .into_iter()
-                    .find(|&point| holds(&trim, surface, point) == Some(true))
-            });
-            let Some((foot, normal)) = interior.and_then(|point| foot_and_normal(surface, point))
-            else {
+            let Some((foot, normal)) = probe.inside(&trim, surface) else {
                 continue;
             };
             let outward = if face.is_reversed() { -normal } else { normal };

@@ -144,6 +144,14 @@ pub enum StepSolidOutcome {
     FacesNotTriangulated,
     /// It holds faces, but no closed solid.
     NoSolid,
+    /// Its solids close, and of one of them it cannot be told which side of
+    /// its faces the material lies on: the normals of some point into it and
+    /// those of others out of it, or nothing tells where some point
+    /// ([`StepSolidSummary::sides_known`]). Either some faces are stated
+    /// inside out or they bound something else than they seem to, and what the
+    /// solid encloses is not known. A solid all of whose faces point into it
+    /// is no such case: see [`StepSolidCheck::turned_solids`].
+    FaceSidesUndecided,
     /// One of its solids encloses nothing.
     SolidWithoutVolume,
     /// Whether one of its solids encloses anything cannot be told: its
@@ -162,7 +170,8 @@ pub enum StepSolidOutcome {
     /// ([`StepSolidCheck::unread_surfaces`]).
     LooseFaces,
     /// It holds closed solids and nothing else. Some of their loops may have
-    /// been put in order first ([`StepSolidCheck::reordered_loops`]).
+    /// been put in order first ([`StepSolidCheck::reordered_loops`]), and some
+    /// of the solids turned round ([`StepSolidCheck::turned_solids`]).
     ClosedSolids,
 }
 
@@ -172,7 +181,8 @@ pub enum StepSolidOutcome {
 pub struct StepSolidSummary {
     /// The entity that states it.
     pub entity: u64,
-    /// What it encloses, less its cavities, in cubic millimetres.
+    /// What it encloses, less its cavities, in cubic millimetres. Zero, with
+    /// its box as the error, where [`Self::sides_known`] is not set.
     pub volume_mm3: f64,
     /// How far [`Self::volume_mm3`] may be off, in cubic millimetres: what
     /// fits between its curved faces and their triangles, and rounding. Next
@@ -186,8 +196,12 @@ pub struct StepSolidSummary {
     /// `1e-12`, and more than `1e-12` cubic millimetres. A thin solid of
     /// curved faces is never called empty because of its triangles alone.
     /// `None` where it cannot be told
-    /// ([`StepSolidOutcome::SolidVolumeUndecided`]).
+    /// ([`StepSolidOutcome::SolidVolumeUndecided`],
+    /// [`StepSolidOutcome::FaceSidesUndecided`]).
     pub has_volume: Option<bool>,
+    /// Whether it is known of all its faces which side the material lies on,
+    /// and the same one for all ([`StepSolidOutcome::FaceSidesUndecided`]).
+    pub sides_known: bool,
     /// Parts its outer shell falls into that share no vertex. More than one
     /// is a file that states several separate bodies as one solid. Where
     /// [`StepSolidCheck::open_edges`] are counted, parts that merely lie on
@@ -249,7 +263,9 @@ pub struct StepFaceTriangles {
     /// Whether that body is a closed solid.
     pub in_solid: bool,
     /// Its triangles in millimetres, counterclockwise seen from outside a
-    /// solid. Neighbouring faces of a body meet in equal positions.
+    /// solid, or as the file states the face where
+    /// [`StepSolidSummary::sides_known`] is not set. Neighbouring faces of a
+    /// body meet in equal positions.
     pub mesh: TriangleMesh,
 }
 
@@ -285,8 +301,12 @@ pub struct StepSolidCheck {
     /// Edges that bound one face, once. A closed solid may have some: files
     /// often give each face edges of its own, on those of its neighbour.
     pub open_edges: usize,
-    /// Faces of closed solids whose normals the file states inside out. The
-    /// volumes and triangles here are those of the faces turned round.
+    /// Closed solids whose faces the file states inside out: the normals of
+    /// some point into the material and none points out of it. The file does
+    /// not say that it means them so. They are turned round as a whole, and
+    /// the volumes and triangles here are those of the result.
+    pub turned_solids: usize,
+    /// The faces of [`Self::turned_solids`].
     pub inverted_faces: usize,
     /// Loops of faces whose edges the file lists in an order in which they do
     /// not follow each other, and which the way each edge runs puts in one
@@ -328,6 +348,7 @@ impl StepSolidCheck {
             unread_surfaces: Vec::new(),
             unplaced_bodies: 0,
             open_edges: 0,
+            turned_solids: 0,
             inverted_faces: 0,
             reordered_loops: 0,
             edges_off_faces: 0,
@@ -347,6 +368,8 @@ impl StepSolidCheck {
             StepSolidOutcome::FacesNotTriangulated
         } else if survey.solids.is_empty() {
             StepSolidOutcome::NoSolid
+        } else if survey.solids.iter().any(|s| !s.sides_known) {
+            StepSolidOutcome::FaceSidesUndecided
         } else if survey.solids.iter().any(|s| s.has_volume == Some(false)) {
             StepSolidOutcome::SolidWithoutVolume
         } else if survey.solids.iter().any(|s| s.has_volume.is_none()) {
@@ -380,13 +403,14 @@ impl StepSolidCheck {
             unread_surfaces: shape.surfaces.iter().map(StepUnreadSurface::from).collect(),
             unplaced_bodies: shape.unplaced,
             open_edges: survey.open_edges,
+            turned_solids: survey.turned_solids,
             inverted_faces: survey.turned_faces,
             reordered_loops: reordered_loops(&shape.diagnostics),
             edges_off_faces: survey.off_faces.edges,
             widest_gap_mm: survey.off_faces.gap,
             untriangulated_faces: survey.untriangulated,
             triangles: survey.triangles,
-            diagnostics: shape.diagnostics,
+            diagnostics: [shape.diagnostics, survey.sides].concat(),
         }
     }
 }
@@ -448,7 +472,7 @@ fn check(bytes: &[u8], options: &StepCheckOptions, most_gap: f64) -> StepSolidCh
         keep: options.keep_triangles,
         exact_volume: options.exact_volume,
     };
-    match survey(&topo, &shape.bodies, request) {
+    match survey(&mut topo, &shape.bodies, request) {
         Ok(survey) => StepSolidCheck::of(survey, shape),
         Err(error) => StepSolidCheck::unreadable(StepUnreadable::Contradictory {
             reason: error.to_string(),

@@ -30,7 +30,7 @@ use remus_math::nurbs::projection::{project_point_to_surface, project_point_to_s
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::face_sense::{
-    InwardFaces, JoinedEdges, LoopSense, face_loop_sense, inward_faces_joined,
+    InwardFaces, JoinedEdges, LoopSense, face_loop_sense, faces_folding_back, inward_faces_joined,
 };
 use remus_topology::Topology;
 use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
@@ -83,6 +83,11 @@ pub(super) struct SolidFinding {
     pub(super) closure: Closure,
     /// Faces whose normal points into the material, of a closed solid.
     pub(super) inward: Vec<FaceId>,
+    /// Faces of a closed solid of which that could not be told.
+    pub(super) undecided: Vec<FaceId>,
+    /// Whether faces of it on a ball or a ring fold back on their neighbours,
+    /// so that they are hardly the regions that were meant.
+    pub(super) folds_back: bool,
     /// Edges that leave the surface of a face they bound.
     pub(super) off_faces: OffFaces,
 }
@@ -420,6 +425,8 @@ impl StepBuilder<'_> {
         let found = |closure, off_faces| SolidFinding {
             closure,
             inward: Vec::new(),
+            undecided: Vec::new(),
+            folds_back: false,
             off_faces,
         };
         let faces = solid_faces(self.topo, solid_id)?;
@@ -433,7 +440,10 @@ impl StepBuilder<'_> {
             } else {
                 Closure::Undecided
             };
-            return Ok(found(closure, off_faces));
+            return Ok(SolidFinding {
+                undecided: faces,
+                ..found(closure, off_faces)
+            });
         }
         let gaps = self.off_faces(&faces)?;
         if let Some(worst) = gaps.iter().max_by(|a, b| a.distance.total_cmp(&b.distance)) {
@@ -518,6 +528,9 @@ impl StepBuilder<'_> {
         Ok(SolidFinding {
             closure,
             inward: found.inward,
+            undecided: found.undecided,
+            folds_back: self.judges_bodies
+                && !faces_folding_back(self.topo, solid_id, &joined)?.is_empty(),
             off_faces,
         })
     }

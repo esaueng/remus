@@ -10,10 +10,13 @@ use remus_math::mat::Mat4;
 use remus_operations::blend_ops::fillet_v2;
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::face_sense::{
-    InwardFaces, JoinedEdges, LoopSense, face_loop_sense, inward_faces, inward_faces_joined,
+    FaceTriangles, InwardFaces, JoinedEdges, LoopSense, TriangleSides, face_loop_sense,
+    faces_folding_back, inward_by_few_faces, inward_faces, inward_faces_joined, run_through_others,
+    sides_by_triangles,
 };
 use remus_operations::primitives::{make_box, make_cone, make_cylinder, make_sphere, make_torus};
 use remus_operations::shell_op::shell;
+use remus_operations::tessellate::{TriangleMesh, tessellate_solid_grouped_with_tolerance};
 use remus_operations::transform::transform_solid;
 use remus_topology::Topology;
 use remus_topology::builder::{make_face_from_wire, make_polygon_wire};
@@ -226,4 +229,139 @@ fn faces_joined_by_edges_of_their_own_are_related() {
     joined[0].same_way = !joined[0].same_way;
     let found = inward_faces_joined(&topo, solid, &joined).unwrap();
     assert_eq!(found, InwardFaces::default());
+}
+
+/// The triangles of each face of a solid, meshed together.
+fn face_meshes(topo: &Topology, solid: SolidId, deflection: f64) -> Vec<TriangleMesh> {
+    let (mesh, offsets) =
+        tessellate_solid_grouped_with_tolerance(topo, solid, deflection, 0.5).unwrap();
+    offsets
+        .windows(2)
+        .map(|range| TriangleMesh {
+            positions: mesh.positions.clone(),
+            normals: mesh.normals.clone(),
+            indices: mesh.indices[range[0] as usize..range[1] as usize].to_vec(),
+        })
+        .collect()
+}
+
+fn asked<'a>(
+    topo: &Topology,
+    solid: SolidId,
+    meshes: &'a [TriangleMesh],
+    deflection: f64,
+    known: impl Fn(usize) -> Option<bool>,
+) -> Vec<FaceTriangles<'a>> {
+    let faces = solid_faces(topo, solid).unwrap();
+    assert_eq!(faces.len(), meshes.len());
+    let one = |(place, (&face, mesh)): (usize, (&FaceId, &'a TriangleMesh))| {
+        let is_planar = topo.face(face).unwrap().surface().is_planar();
+        FaceTriangles {
+            mesh,
+            off: if is_planar { 0.0 } else { deflection },
+            outward: known(place),
+        }
+    };
+    faces.iter().zip(meshes).enumerate().map(one).collect()
+}
+
+/// A bored block, a ring, a hollow cube and a ball, at several sizes and far
+/// out, as they are and turned, with nothing known and with one face known.
+#[test]
+fn triangles_tell_which_way_faces_look() {
+    for scale in [1e-3, 1.0, 1e3] {
+        for away in [0.0, 1e4] {
+            let mut topo = Topology::new();
+            let cube = make_box(&mut topo, 20.0, 20.0, 20.0).unwrap();
+            let bodies = [
+                bored_block(&mut topo),
+                make_torus(&mut topo, 10.0, 3.0, 16).unwrap(),
+                shell(&mut topo, cube, 3.0, &[]).unwrap(),
+                make_sphere(&mut topo, 4.0, 16).unwrap(),
+            ];
+            for solid in bodies {
+                let place = Mat4::translation(away * scale, 0.0, -away * scale)
+                    * Mat4::scale(scale, scale, scale);
+                transform_solid(&mut topo, solid, &place).unwrap();
+                let deflection = 0.05 * scale;
+                let count = solid_faces(&topo, solid).unwrap().len();
+                for outward in [true, false] {
+                    let meshes = face_meshes(&topo, solid, deflection);
+                    let told = |known: &dyn Fn(usize) -> Option<bool>| {
+                        sides_by_triangles(&asked(&topo, solid, &meshes, deflection, known))
+                    };
+                    let all = TriangleSides {
+                        outward: vec![Some(outward); count],
+                        contradicted: false,
+                    };
+                    assert_eq!(told(&|_| None), all, "{scale} {away} {solid:?}");
+                    assert_eq!(told(&|at| (at == 0).then_some(outward)), all);
+                    if count > 1 && count != 12 {
+                        let wrong = told(&|at| (at < 2).then_some(at == 0));
+                        assert!(wrong.contradicted, "{solid:?}");
+                    }
+                    for face in solid_faces(&topo, solid).unwrap() {
+                        topo.face_mut(face).unwrap().compose_orientation(true);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn one_face_turned_contradicts_its_neighbours_triangles() {
+    let mut topo = Topology::new();
+    let solid = bored_block(&mut topo);
+    for face in solid_faces(&topo, solid).unwrap() {
+        topo.face_mut(face).unwrap().compose_orientation(true);
+        let meshes = face_meshes(&topo, solid, 0.05);
+        let told = sides_by_triangles(&asked(&topo, solid, &meshes, 0.05, |_| None));
+        assert!(!told.contradicted);
+        let inward = told.outward.iter().filter(|&&side| side == Some(false));
+        assert_eq!(inward.count(), 1, "{face:?}");
+        topo.face_mut(face).unwrap().compose_orientation(true);
+    }
+}
+
+/// No corner of a sound body folds back or runs through another face, and
+/// whether others lie in its balls is told.
+#[test]
+fn regions_of_balls_are_held_against_the_rest() {
+    let mut topo = Topology::new();
+    let cube = make_box(&mut topo, 20.0, 20.0, 20.0).unwrap();
+    let edges = solid_edges(&topo, cube).unwrap();
+    let rounded = fillet_v2(&mut topo, cube, &edges, 2.0).unwrap().solid;
+    let ball = make_sphere(&mut topo, 4.0, 16).unwrap();
+    let block = make_box(&mut topo, 20.0, 20.0, 20.0).unwrap();
+    transform_solid(&mut topo, block, &Mat4::translation(-10.0, -10.0, -3.0)).unwrap();
+    let cap = boolean(&mut topo, BooleanOp::Intersect, ball, block).unwrap();
+    for (solid, few) in [
+        (rounded, false),
+        (cap, true),
+        (bored_block(&mut topo), false),
+    ] {
+        assert_eq!(faces_folding_back(&topo, solid, &[]).unwrap(), []);
+        assert_eq!(inward_by_few_faces(&topo, solid).unwrap(), few, "{solid:?}");
+        let meshes = face_meshes(&topo, solid, 0.05);
+        let faces = asked(&topo, solid, &meshes, 0.05, |_| None);
+        let all: Vec<usize> = (0..faces.len()).collect();
+        assert!(!run_through_others(&faces, &all), "{solid:?}");
+    }
+    // Two blocks through each other, as if they were one body.
+    let (one, other) = (
+        make_box(&mut topo, 4.0, 4.0, 4.0).unwrap(),
+        make_box(&mut topo, 2.0, 2.0, 9.0).unwrap(),
+    );
+    transform_solid(&mut topo, other, &Mat4::translation(1.0, 1.0, 1.0)).unwrap();
+    let meshes = [face_meshes(&topo, one, 0.1), face_meshes(&topo, other, 0.1)].concat();
+    let faces: Vec<FaceTriangles<'_>> = meshes
+        .iter()
+        .map(|mesh| FaceTriangles {
+            mesh,
+            off: 0.0,
+            outward: None,
+        })
+        .collect();
+    assert!(run_through_others(&faces, &[6, 7, 8, 9, 10, 11]));
 }
