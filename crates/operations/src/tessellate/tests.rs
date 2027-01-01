@@ -4452,8 +4452,9 @@ fn bar_through_cone_wall_seam_is_watertight() {
     }
 }
 
-/// A bilinear carrier is flat: its interior grid must be the two-column
-/// minimum however many millimetres its knot span covers. Feeding the span
+/// A bilinear carrier on a parallelogram is flat (one that twists is not, see
+/// `nonplanar/twist.rs`): its interior grid must be the two-column minimum
+/// however many millimetres its knot span covers. Feeding the span
 /// to the circular-arc chord formula as radians demanded thousands of
 /// columns for a converted 100×10 plane, blew the interior-grid work limit,
 /// and dropped the face to the untrimmed rectangular fallback.

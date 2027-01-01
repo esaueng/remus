@@ -1902,6 +1902,18 @@ fn build_boundary_plan(
         }
     }
 
+    // Stage A4a: a face that turns about its own boundary edges needs samples
+    // on them, however straight they are: one chord has one triangle, and one
+    // normal, for all of the turn along it.
+    super::nonplanar::refine_twisted_edges(
+        topo,
+        all_faces,
+        &mut edge_points,
+        &mut edge_params,
+        deflection,
+        angular_tol,
+    )?;
+
     // Stage A4b: a planar face triangulates its sampled outline, which must
     // be simple. Where two of its boundary curves leave a vertex at a small
     // angle, a coarse chord of one can cross the other's samples; bisect such

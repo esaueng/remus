@@ -72,6 +72,7 @@ pub(super) struct ShearedGrid {
     pub(super) s_span: f64,
     pub(super) n_s: usize,
     pub(super) n_v: usize,
+    v_span: f64,
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -82,8 +83,8 @@ fn lattice(lo: f64, hi: f64, n: usize) -> impl Iterator<Item = f64> {
 impl ShearedChart {
     /// The metric chart of `surface` over the parameter box
     /// `(u_min, u_max, v_min, v_max)`, or `None` when the surface is closed
-    /// in either direction, its metric degenerates, or its parameter lines
-    /// are not sheared enough to need one.
+    /// in either direction, its metric degenerates, it folds over, or its
+    /// parameter lines are not sheared enough to need one.
     pub(super) fn detect(surface: &NurbsSurface, bounds: (f64, f64, f64, f64)) -> Option<Self> {
         if surface.is_periodic_u() || surface.is_periodic_v() {
             return None;
@@ -114,6 +115,10 @@ impl ShearedChart {
         // EG − F² > 0 on a regular surface; a vanishing determinant is a
         // degenerate chart the per-axis grid already handles.
         if c2 <= 1e-12 * g {
+            return None;
+        }
+        // Nor is there one metric to average on a face that folds over.
+        if super::twist::folds(surface, bounds) {
             return None;
         }
         Some(Self { a, b, c: c2.sqrt() })
@@ -153,6 +158,18 @@ impl ShearedChart {
                 )
             },
         )
+    }
+
+    /// The sides of a cell of `grid`, as steps in `(u, v)`: its width, and its
+    /// height, which leads some way along `u` as well.
+    #[allow(clippy::cast_precision_loss)]
+    pub(super) fn cell(self, grid: &ShearedGrid) -> [(f64, f64); 2] {
+        let row = grid.v_span / grid.n_v as f64;
+        let origin = self.u_at(0.0, 0.0);
+        [
+            (self.u_at(grid.s_span / grid.n_s as f64, 0.0) - origin, 0.0),
+            (self.u_at(0.0, row) - origin, row),
+        ]
     }
 
     /// Size the interior grid in chart units, which are lengths on the
@@ -198,6 +215,7 @@ impl ShearedChart {
             s_span,
             n_s,
             n_v,
+            v_span: v_max - v_min,
         }
     }
 }
