@@ -29,7 +29,10 @@ use remus_math::nurbs::NurbsSurface;
 use remus_math::nurbs::projection::{project_point_to_surface, project_point_to_surface_seeded};
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
-use remus_operations::face_sense::inward_faces_joined;
+use remus_operations::face_sense::{
+    InwardFaces, JoinedEdges, LoopSense, face_loop_sense, inward_faces_joined,
+};
+use remus_topology::Topology;
 use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
 use remus_topology::explorer::solid_faces;
 use remus_topology::face::{FaceId, FaceSurface};
@@ -64,11 +67,13 @@ const MAX_CONFIRMED_GAPS: usize = 64;
 /// Whether the shells of a solid enclose something.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Closure {
-    /// Every edge bounds two faces, or lies on edges of other faces all along.
+    /// Every edge bounds two faces that lie on opposite sides of it, or lies
+    /// on edges of other faces all along.
     Closed,
     /// Some stretch of an edge bounds one face, or a face hangs inside.
     Open,
-    /// Edges bound one face each and matching them costs too much.
+    /// Edges bound one face each and matching them costs too much, or faces
+    /// use an edge in ways that fit no solid ([`fits_a_solid`]).
     Undecided,
 }
 
@@ -78,6 +83,68 @@ pub(super) struct SolidFinding {
     pub(super) closure: Closure,
     /// Faces whose normal points into the material, of a closed solid.
     pub(super) inward: Vec<FaceId>,
+}
+
+/// Whether the faces round every edge can be those of a solid, once `found`
+/// has said which of them look into it.
+///
+/// An even number of uses says nothing of that: a shell that lacks a face and
+/// has every other twice has one of each edge. Where points beside the faces
+/// have told their outer sides, those are faces of a solid. Each edge of any
+/// other face has to be used once in each direction, as their normals have it
+/// when those that look inward are turned.
+pub(super) fn fits_a_solid(
+    topo: &Topology,
+    faces: &[FaceId],
+    joined: &[JoinedEdges],
+    found: &InwardFaces,
+) -> Result<bool, IoError> {
+    if found.undecided.is_empty() {
+        return Ok(true);
+    }
+    let mut uses: HashMap<EdgeId, [usize; 2]> = HashMap::new();
+    for &face in &found.undecided {
+        for used in topo.face_oriented_edges(face)? {
+            uses.insert(used.edge(), [0; 2]);
+        }
+    }
+    // An edge of its own that stands for one of an undecided face.
+    for pair in joined {
+        if pair.edges.iter().any(|edge| uses.contains_key(edge)) {
+            for edge in pair.edges {
+                uses.entry(edge).or_default();
+            }
+        }
+    }
+    let inward: HashSet<FaceId> = found.inward.iter().copied().collect();
+    for &face in faces {
+        let mut turned = None;
+        for used in topo.face_oriented_edges(face)? {
+            let Some(uses) = uses.get_mut(&used.edge()) else {
+                continue;
+            };
+            let turned = if let Some(turned) = turned {
+                turned
+            } else {
+                let contradicts = face_loop_sense(topo, face)? == LoopSense::Contradicts;
+                let is_turned =
+                    topo.face(face)?.is_reversed() ^ contradicts ^ inward.contains(&face);
+                *turned.insert(is_turned)
+            };
+            uses[usize::from(used.is_forward() != turned)] += 1;
+        }
+    }
+    let is_shared = uses
+        .values()
+        .all(|&[back, forth]| back + forth == 1 || (back == 1 && forth == 1));
+    let is_joined = joined.iter().all(|pair| {
+        let [a, b] = pair.edges.map(|edge| uses.get(&edge));
+        match (a, b) {
+            (Some([a, _]), Some([b, _])) => (a == b) != pair.same_way,
+            _ => true,
+        }
+    });
+    Ok(is_shared && is_joined)
 }
 
 /// The widest gap between an edge and a face it bounds.
@@ -226,8 +293,8 @@ impl StepBuilder<'_> {
             inward: Vec::new(),
         };
         let faces = solid_faces(self.topo, solid_id)?;
-        // How often each edge is used.
-        let mut uses: HashMap<EdgeId, usize> = HashMap::new();
+        // How often each edge is used, and how often forward.
+        let mut uses: HashMap<EdgeId, (usize, usize)> = HashMap::new();
         let mut work = 0usize;
         for &face_id in &faces {
             let face = self.topo.face(face_id)?;
@@ -239,8 +306,11 @@ impl StepBuilder<'_> {
             };
             for &loop_id in face.boundary_loops() {
                 for &coedge_id in self.topo.face_loop(loop_id)?.coedges() {
-                    let edge = self.topo.coedge(coedge_id)?.edge();
-                    *uses.entry(edge).or_default() += 1;
+                    let coedge = self.topo.coedge(coedge_id)?;
+                    let edge = coedge.edge();
+                    let (count, forward) = uses.entry(edge).or_default();
+                    *count += 1;
+                    *forward += usize::from(coedge.is_forward() != face.is_reversed());
                     work = work.saturating_add(per_use);
                     if let EdgeCurve::NurbsCurve(curve) = self.topo.edge(edge)?.curve() {
                         // A point costs the square of the degree, which the
@@ -253,14 +323,14 @@ impl StepBuilder<'_> {
                 }
             }
         }
-        let hanging = uses.values().any(|&count| count > 1 && count % 2 == 1);
+        let hanging = uses.values().any(|&(count, _)| count > 1 && count % 2 == 1);
         if work > MAX_AUDIT_WORK {
             return Ok(found(if hanging {
                 Closure::Open
-            } else if uses.values().any(|&count| count == 1) {
-                Closure::Undecided
-            } else {
+            } else if uses.values().all(|&used| used == (2, 1)) {
                 Closure::Closed
+            } else {
+                Closure::Undecided
             }));
         }
         let gaps = self.edges_off_faces(&faces)?;
@@ -286,7 +356,9 @@ impl StepBuilder<'_> {
                     boundary.push(Used {
                         edge: coedge.edge(),
                         forward: coedge.is_forward(),
-                        shared: uses.get(&coedge.edge()) != Some(&1),
+                        shared: uses
+                            .get(&coedge.edge())
+                            .is_none_or(|&(count, _)| count != 1),
                         // The outer one comes first.
                         in_hole: hole > 0,
                     });
@@ -315,12 +387,14 @@ impl StepBuilder<'_> {
             // nothing about its normals.
             return Ok(found(Closure::Open));
         }
+        let found = inward_faces_joined(self.topo, solid_id, &joined)?;
         let closure = if hanging {
             Closure::Open
-        } else {
+        } else if fits_a_solid(self.topo, &faces, &joined, &found)? {
             Closure::Closed
+        } else {
+            Closure::Undecided
         };
-        let found = inward_faces_joined(self.topo, solid_id, &joined)?;
         let inward: HashSet<FaceId> = found.inward.iter().copied().collect();
         if let Some(&(face_entity, face)) = self
             .built_faces

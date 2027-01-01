@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use remus_math::mat::Mat4;
 use remus_math::tolerance::Tolerance;
 use remus_operations::copy::copy_and_transform_solid_detailed;
-use remus_operations::face_sense::{LoopSense, face_loop_sense};
+use remus_operations::face_sense::{LoopSense, face_loop_sense, inward_faces};
 use remus_operations::transform::TransformPolicy;
 use remus_topology::BodyClass;
 use remus_topology::Topology;
@@ -24,7 +24,7 @@ use remus_topology::explorer::{solid_edges, solid_faces, solid_vertices};
 use remus_topology::face::FaceId;
 use remus_topology::solid::{Solid, SolidId};
 
-use super::solid_audit::Closure;
+use super::solid_audit::{Closure, fits_a_solid};
 use super::structure::{ProductGraph, UNREAD_BODY_KINDS, unread_bodies};
 use super::unread_faces::{Unread, leave_out};
 use super::{
@@ -305,19 +305,31 @@ fn build_without_roots(
     {
         // Whatever the facet reader turns down here it does not build; only
         // a defect of the indices is the file's own.
-        let (solid, faces) = facets::read_open(entities, topo, limits).map_err(whole)?;
-        let open_edges =
-            open_edges(topo, &solid_faces(topo, solid).map_err(topology)?).map_err(whole)?;
+        let (solid, origins) = facets::read_open(entities, topo, limits).map_err(whole)?;
+        let face_entities: Vec<u64> = origins.iter().map(|face| face.source_face).collect();
+        let (open_edges, closed, turned) = close_facets(topo, solid).map_err(whole)?;
+        let diagnostics = match closed {
+            None => vec![StepImportDiagnostic::SolidClosureUndecided {
+                solid_entity: tessellated_entity,
+            }],
+            Some(_) => Vec::new(),
+        };
+        let faces = solid_faces(topo, solid).map_err(topology)?;
+        let turned_entities: HashSet<u64> = faces
+            .iter()
+            .zip(&face_entities)
+            .filter_map(|(face, &entity)| turned.contains(face).then_some(entity))
+            .collect();
         return Ok(Shape {
             bodies: vec![ShapeBody {
                 entity: tessellated_entity,
                 solid,
-                is_solid: open_edges.closed,
-                face_entities: faces.iter().map(|face| face.source_face).collect(),
-                open_edges: open_edges.single,
-                turned_faces: 0,
+                is_solid: closed == Some(true),
+                face_entities,
+                open_edges,
+                turned_faces: turned_entities.len(),
             }],
-            diagnostics: Vec::new(),
+            diagnostics,
             uncertainty: Tolerance::new().linear,
             unread: Unread::default(),
         });
@@ -338,6 +350,26 @@ fn build_without_roots(
     }
 }
 
+/// The edges of a tessellated body that bound one triangle, whether it is
+/// closed, if that can be told, and the triangles that looked into it, which
+/// are turned round.
+fn close_facets(
+    topo: &mut Topology,
+    solid: SolidId,
+) -> Result<(usize, Option<bool>, HashSet<FaceId>), IoError> {
+    let faces = solid_faces(topo, solid)?;
+    let uses = open_edges(topo, &faces)?;
+    if !uses.even {
+        return Ok((uses.single, Some(false), HashSet::new()));
+    }
+    let found = inward_faces(topo, solid)?;
+    if !fits_a_solid(topo, &faces, &[], &found)? {
+        return Ok((uses.single, None, HashSet::new()));
+    }
+    turn_faces(topo, &found.inward)?;
+    Ok((uses.single, Some(true), found.inward.into_iter().collect()))
+}
+
 fn topology(error: remus_topology::TopologyError) -> ShapeRefusal {
     whole(error.into())
 }
@@ -347,7 +379,7 @@ struct EdgeUses {
     /// Used once.
     single: usize,
     /// None is used an odd number of times.
-    closed: bool,
+    even: bool,
 }
 
 fn open_edges(topo: &Topology, faces: &[FaceId]) -> Result<EdgeUses, IoError> {
@@ -359,7 +391,7 @@ fn open_edges(topo: &Topology, faces: &[FaceId]) -> Result<EdgeUses, IoError> {
     }
     Ok(EdgeUses {
         single: uses.values().filter(|&&count| count == 1).count(),
-        closed: uses.values().all(|count| count % 2 == 0),
+        even: uses.values().all(|count| count % 2 == 0),
     })
 }
 

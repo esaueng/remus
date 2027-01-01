@@ -951,8 +951,11 @@ pub enum StepImportDiagnostic {
         /// Why it could not be read.
         reason: String,
     },
-    /// Edges of a solid bound one face each, and whether they lie on each
-    /// other, which would close it, takes too much work to tell.
+    /// Whether a solid is closed could not be told: edges of it bound one
+    /// face each, and whether they lie on each other takes too much work to
+    /// say; or an edge is not used once in each direction, as where a face is
+    /// stated twice, and nothing tells which of its faces are those of a
+    /// solid.
     SolidClosureUndecided {
         /// STEP solid entity number.
         solid_entity: u64,
@@ -1374,8 +1377,8 @@ impl remus_math::diagnostic::ToDiagnostic for StepImportDiagnostic {
                 FailureCategory::ResourceLimit,
                 "step_solid_closure_undecided",
                 format!(
-                    "whether solid #{solid_entity} is closed takes too much work to tell: many \
-                     of its edges bound one face each"
+                    "whether solid #{solid_entity} is closed cannot be told: edges of it are \
+                     not used once in each direction, or too many bound one face each"
                 ),
             )
             .with_detail(

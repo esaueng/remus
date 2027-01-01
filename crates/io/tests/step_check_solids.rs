@@ -704,3 +704,143 @@ fn small_parts_far_out_keep_their_volume() {
         assert_eq!(solid(1.0, 0.0, away).outcome, expected, "{away}");
     }
 }
+
+/// The triangles of a tetrahedron of 10 cubic millimetres, outward.
+const TETRAHEDRON: [[usize; 3]; 4] = [[1, 3, 2], [1, 2, 4], [2, 3, 4], [1, 4, 3]];
+
+/// A tetrahedron out of these triangles, a face each, in every way a file can
+/// state it: tessellated, of polygons, and of polygons as shells of a solid
+/// of exact faces.
+fn of_triangles(triangles: &[[usize; 3]]) -> [String; 3] {
+    let corners = [
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(3.0, 0.0, 0.0),
+        Point3::new(0.0, 4.0, 0.0),
+        Point3::new(0.0, 0.0, 5.0),
+    ];
+    let mut geometry =
+        "#10=COORDINATES_LIST('',4,((0.,0.,0.),(3.,0.,0.),(0.,4.,0.),(0.,0.,5.)));\n".to_string();
+    let mut faces = Vec::new();
+    for (face, [a, b, c]) in (20_u64..).zip(triangles) {
+        geometry += &format!("#{face}=TRIANGULATED_FACE('',#10,0,(),$,(),(({a},{b},{c})));\n");
+        faces.push(face);
+    }
+    geometry += &format!("#11=TESSELLATED_SOLID('',({}),$);\n", list(&faces));
+    let tessellated = wrapped("TESSELLATED_SHAPE_REPRESENTATION", "#11", &geometry);
+    let polygons: Vec<Vec<Point3>> = triangles
+        .iter()
+        .map(|at| at.map(|at| corners[at - 1]).to_vec())
+        .collect();
+    let (geometry, faces) = poly_faces(&polygons, 20);
+    let solid = |kind: &str| {
+        let geometry = format!(
+            "{geometry}#10=CLOSED_SHELL('',({}));\n#11={kind}('',#10);\n",
+            list(&faces)
+        );
+        wrapped("SHAPE_REPRESENTATION", "#11", &geometry)
+    };
+    [
+        tessellated,
+        solid("FACETED_BREP"),
+        solid("MANIFOLD_SOLID_BREP"),
+    ]
+}
+
+#[test]
+fn faces_inside_out_are_counted_however_they_are_stated() {
+    let turned = |which: &[usize]| {
+        let mut triangles = TETRAHEDRON;
+        for &at in which {
+            triangles[at].swap(1, 2);
+        }
+        triangles
+    };
+    for which in [&[][..], &[0], &[2], &[0, 1], &[1, 2, 3], &[0, 1, 2, 3]] {
+        for text in of_triangles(&turned(which)) {
+            let found = check(&text);
+            assert_eq!(found.outcome, StepSolidOutcome::ClosedSolids, "{found:?}");
+            assert_eq!(found.inverted_faces, which.len(), "{which:?}");
+            assert!(close(found.volume_mm3, 10.0), "{which:?}");
+            // The triangles handed out look outward.
+            let middle = Point3::new(0.5, 0.5, 0.5);
+            for face in &found.triangles {
+                let [a, b, c] =
+                    [0, 1, 2].map(|at| face.mesh.positions[face.mesh.indices[at] as usize]);
+                assert!((b - a).cross(c - a).dot(a - middle) > 0.0, "{which:?}");
+            }
+        }
+    }
+}
+
+/// A shell that lacks a face and has every other twice uses each edge an even
+/// number of times.
+#[test]
+fn faces_stated_twice_close_nothing() {
+    for text in of_triangles(&TETRAHEDRON) {
+        assert_eq!(check(&text).outcome, StepSolidOutcome::ClosedSolids);
+    }
+    let twice = |faces: &[[usize; 3]]| [faces, faces].concat();
+    let mut back = TETRAHEDRON;
+    for triangle in &mut back {
+        triangle.swap(1, 2);
+    }
+    for triangles in [
+        twice(&TETRAHEDRON[..3]),
+        twice(&TETRAHEDRON[1..]),
+        twice(&TETRAHEDRON),
+        twice(&back[..3]),
+        [&TETRAHEDRON[..3], &back[..3], &TETRAHEDRON[..3]].concat(),
+    ] {
+        let [tessellated, exact @ ..] = of_triangles(&triangles);
+        let found = check(&tessellated);
+        assert_eq!(found.outcome, StepSolidOutcome::NoSolid, "{found:?}");
+        assert_eq!(counts(&found)[..3], [0, triangles.len(), triangles.len()]);
+        // Exact faces may not even be built with more than two to an edge.
+        for text in exact {
+            let found = check(&text);
+            assert!(
+                matches!(
+                    found.outcome,
+                    StepSolidOutcome::Unreadable(StepUnreadable::Contradictory { .. })
+                ),
+                "{found:?}"
+            );
+        }
+    }
+}
+
+/// Two tetrahedra that meet along an edge use it four times, and are solid.
+#[test]
+fn bodies_that_meet_along_an_edge_stay_solid() {
+    let mut triangles = TETRAHEDRON.to_vec();
+    // The other one half a turn about the edge from the first corner to the
+    // last, which are its own too.
+    for triangle in TETRAHEDRON {
+        triangles.push(triangle.map(|at| if at == 2 || at == 3 { at + 3 } else { at }));
+    }
+    for inward in [0, 4, 8] {
+        let mut triangles = triangles.clone();
+        for triangle in &mut triangles[..inward] {
+            triangle.swap(1, 2);
+        }
+        let corners = "(0.,0.,0.),(3.,0.,0.),(0.,4.,0.),(0.,0.,5.),(-3.,0.,0.),(0.,-4.,0.)";
+        let list: Vec<String> = triangles
+            .iter()
+            .map(|[a, b, c]| format!("({a},{b},{c})"))
+            .collect();
+        let geometry = format!(
+            "#10=COORDINATES_LIST('',6,({corners}));\n\
+             #11=TRIANGULATED_FACE('',#10,0,(),$,(),({}));\n\
+             #12=TESSELLATED_SOLID('',(#11),$);\n",
+            list.join(",")
+        );
+        let found = check(&wrapped(
+            "TESSELLATED_SHAPE_REPRESENTATION",
+            "#12",
+            &geometry,
+        ));
+        assert_eq!(found.outcome, StepSolidOutcome::ClosedSolids, "{found:?}");
+        assert_eq!(found.inverted_faces, usize::from(inward > 0));
+        assert!(close(found.volume_mm3, 20.0));
+    }
+}
