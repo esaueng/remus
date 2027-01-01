@@ -398,6 +398,13 @@ impl ProductGraph {
         let ordered: BTreeMap<u64, &StepEntity<'_>> =
             entities.iter().map(|(&id, entity)| (id, entity)).collect();
 
+        // Many representations may list one record.
+        let solids: HashSet<u64> = entities
+            .iter()
+            .filter(|(_, entity)| is_solid_brep(entity))
+            .map(|(&id, _)| id)
+            .collect();
+
         // Product names, resolved once per product.
         // Definitions may all refer to one long product name, including
         // definitions that expansion never visits. Retain its decoded bytes
@@ -583,7 +590,7 @@ impl ProductGraph {
             let mut seen = BTreeSet::new();
             let mut listed = Vec::new();
             for &representation in &shape.representations {
-                let content = representation_content(entities, representation, sheets)?;
+                let content = representation_content(entities, &solids, representation, sheets)?;
                 listed.extend(content.into_iter().filter(|&item| seen.insert(item)));
             }
             for item in listed {
@@ -657,7 +664,7 @@ impl ProductGraph {
                         "mapped representation #{representation} is linked to a product's shape"
                     )));
                 }
-                let content = representation_content(entities, member, sheets)?;
+                let content = representation_content(entities, &solids, member, sheets)?;
                 listed.extend(content.into_iter().filter(|&item| seen.insert(item)));
             }
             for item in listed {
@@ -1190,9 +1197,11 @@ pub(super) fn representation_items(entity: &StepEntity<'_>) -> Option<Result<Vec
     Some(references(&slots, 1, entity.type_str()))
 }
 
-/// The solids and mapped items one shape representation lists, in its order.
+/// Those of `solids`, which are all there are, and the mapped items that one
+/// shape representation lists, in its order.
 fn representation_content(
     entities: &HashMap<u64, StepEntity<'_>>,
+    solids: &HashSet<u64>,
     representation: u64,
     sheets: bool,
 ) -> Result<Vec<Listed>, IoError> {
@@ -1205,7 +1214,7 @@ fn representation_content(
     Ok(items?
         .into_iter()
         .filter_map(|item| match entities.get(&item) {
-            Some(entity) if is_solid_brep(entity) || (sheets && is_sheet_model(entity)) => {
+            Some(entity) if solids.contains(&item) || (sheets && is_sheet_model(entity)) => {
                 Some(Listed::Solid(item))
             }
             Some(entity) if is_type(entity, "MAPPED_ITEM") => Some(Listed::Mapped(item)),

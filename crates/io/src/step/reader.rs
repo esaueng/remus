@@ -16095,7 +16095,12 @@ fn complex_leaf_where<'a>(
             }
             b')' => {
                 // A `)` at depth zero closes the instance itself.
-                depth = depth.checked_sub(1)?;
+                let Some(outer) = depth.checked_sub(1) else {
+                    #[cfg(test)]
+                    tests::record_leaf_scan_bytes(i + 1);
+                    return None;
+                };
+                depth = outer;
                 if depth == 0
                     && let Some(start) = open
                 {
@@ -18918,14 +18923,18 @@ mod tests {
     }
 
     /// Bytes [`complex_leaf_params`] walked, summed over the calls since the
-    /// last [`counted_leaf_scan`].
+    /// last [`counted_leaf_scans`].
     pub(super) fn record_leaf_scan_bytes(bytes: usize) {
         LEAF_SCAN_BYTES.with(|count| count.set(count.get() + bytes));
     }
 
     fn counted_leaf_scan<'a>(text: &'a str, leaf: &str) -> (Option<&'a str>, usize) {
+        counted_leaf_scans(|| complex_leaf_params(text, leaf))
+    }
+
+    pub(super) fn counted_leaf_scans<T>(run: impl FnOnce() -> T) -> (T, usize) {
         LEAF_SCAN_BYTES.with(|count| count.set(0));
-        let found = complex_leaf_params(text, leaf);
+        let found = run();
         (found, LEAF_SCAN_BYTES.with(std::cell::Cell::get))
     }
 

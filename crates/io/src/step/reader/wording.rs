@@ -16,6 +16,10 @@
 //! asks for the kind of an entity, [`kind_among`] answers. That function does
 //! not rest on the wording: there is no way to write a name it does not know.
 //!
+//! A name behind a `!` is the writer's own, and never one of the standard's
+//! that it may spell. In [`Wording::Plain`] all of them are [`OWN_NAME`], so
+//! a search of the text does not find one either.
+//!
 //! The other readers take statements as they are written
 //! ([`Wording::AsWritten`]), and read what they always read.
 
@@ -29,9 +33,13 @@ pub(super) enum Wording {
     /// As the file has them, less comments.
     AsWritten,
     /// In upper case, and without the characters and directives a reader is
-    /// to ignore. Strings stay as they are.
+    /// to ignore, every name of the writer's own as [`OWN_NAME`]. Strings stay
+    /// as they are.
     Plain,
 }
+
+/// What stands for every user-defined name, behind its `!`.
+const OWN_NAME: &str = "USER_DEFINED";
 
 /// A statement without comments in [`Wording::Plain`], the same one if it is
 /// in it already.
@@ -42,8 +50,11 @@ pub(super) fn plain(statement: Cow<'_, str>) -> Cow<'_, str> {
     let mut from = 0;
     let mut at = 0;
     let mut in_string = false;
+    // Whether the name that comes next has a `!` before it.
+    let mut is_own = false;
     while let Some(&byte) = bytes.get(at) {
         let mut next = at + 1;
+        let after_mark = std::mem::replace(&mut is_own, byte == b'!' && !in_string);
         let instead = if byte == b'\'' {
             // A doubled quote closes a string and opens it again.
             in_string = !in_string;
@@ -54,10 +65,23 @@ pub(super) fn plain(statement: Cow<'_, str>) -> Cow<'_, str> {
             next = after;
             None
         } else if is_step_ignored_byte(byte) {
+            is_own = after_mark;
             Some("")
         } else if let Some(after) = print_directive_end(bytes, at) {
+            is_own = after_mark;
             next = after;
             Some(" ")
+        } else if byte == b' ' {
+            is_own = after_mark;
+            None
+        } else if after_mark && is_name_byte(byte) {
+            while bytes
+                .get(next)
+                .is_some_and(|&byte| is_name_byte(byte) || is_step_ignored_byte(byte))
+            {
+                next += 1;
+            }
+            (&statement[at..next] != OWN_NAME).then_some(OWN_NAME)
         } else if byte.is_ascii_lowercase() {
             while bytes.get(next).is_some_and(u8::is_ascii_lowercase) {
                 next += 1;
@@ -83,6 +107,10 @@ pub(super) fn plain(statement: Cow<'_, str>) -> Cow<'_, str> {
     Cow::Owned(stated)
 }
 
+const fn is_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
 /// The index just past a print directive, `\N\` or `\F\`, that starts at
 /// `at`.
 fn print_directive_end(bytes: &[u8], at: usize) -> Option<usize> {
@@ -103,10 +131,7 @@ pub(super) fn has_whole_names(record: &str) -> bool {
     let whole = |name: &str| {
         let name = name.trim();
         let name = name.strip_prefix('!').map_or(name, str::trim_start);
-        !name.is_empty()
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        !name.is_empty() && name.bytes().all(is_name_byte)
     };
     let Some((name, groups)) = record.split_once('(') else {
         return true;
@@ -206,6 +231,11 @@ mod tests {
             ("#1=\\N\\A(.t.,\\\nf\\\n$)", "#1= A(.T., $)"),
             ("#1=A('\\N\\ é\\X\\e9',ß)", "#1=A('\\N\\ é\\X\\e9',ß)"),
             ("#1=a(<Files/\n*x.jpg>)", "#1=A(<Files/\n*x.jpg>)"),
+            (
+                "#1=(! Pl\nane(!A_1('!b'),.T.)\\N\\!\n\\N\\ x\n(1)PLANE())",
+                "#1=(! USER_DEFINED(!USER_DEFINED('!b'),.T.) !  USER_DEFINED(1)PLANE())",
+            ),
+            ("#1=!PLA NE(!,a)", "#1=!USER_DEFINED NE(!,A)"),
             ("", ""),
         ] {
             let found = plain(Cow::Borrowed(written));

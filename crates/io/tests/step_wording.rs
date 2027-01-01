@@ -324,6 +324,33 @@ fn one_record_in_another_wording_is_not_passed_over() {
     assert_eq!(told, [expected.clone(), expected]);
 }
 
+/// A name behind a `!` is the writer's own, whatever it spells: such a
+/// representation lists nothing, and such a set, body or face is none.
+#[test]
+fn a_name_of_the_writers_own_is_none_of_the_standards() {
+    let text = block();
+    let (_, context) = representation(&text);
+    let alone = said(&with_more(&text, PLANE));
+    assert!(alone.starts_with("ClosedSolids"), "{alone}");
+    for own in [
+        format!("!SHAPE_REPRESENTATION('',(#905),#{context})"),
+        format!("! /* own */ SHAPE_REPRESENTATION('',(#906),#{context})"),
+        format!("!FACETED_BREP_SHAPE_REPRESENTATION('',(#905),#{context})"),
+        format!(
+            "(!SHAPE_REPRESENTATION() REPRESENTATION('',(#905),#{context}) \
+             ! SHAPE_REPRESENTATION())"
+        ),
+        "!FACETED_BREP('',#905)".to_string(),
+        "(!FACE() !ORIENTED_FACE('',*,#905,.T.))".to_string(),
+    ] {
+        let text = with_more(&text, &format!("{PLANE}#911={own};\n"));
+        assert_eq!(said(&text), alone, "{own}");
+        for (way, written) in ways(&text) {
+            assert_eq!(said(&written), alone, "{own} in {way}");
+        }
+    }
+}
+
 /// What is missing, and what nothing here builds, is so in any wording.
 #[test]
 fn damage_and_unread_kinds_are_told_however_they_are_written() {

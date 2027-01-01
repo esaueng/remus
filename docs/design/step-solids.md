@@ -192,7 +192,8 @@ what kind an entity is of, for an instance of one kind and of several alike.
 The other readers take the text as it is written, as before.
 
 A name that is in two parts, as a comment or a space inside it leaves it, names
-nothing, and the file is `Damaged`.
+nothing, and the file is `Damaged`. A name behind a `!` is the writer's own and
+never one of the standard's, whatever it spells.
 
 ### What is read
 
