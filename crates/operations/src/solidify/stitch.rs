@@ -461,7 +461,10 @@ impl Soup {
                     best_of(&[from, to])
                 }
             }
-            _ => {
+            EdgeCurve::Ellipse(_)
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => {
                 let step = (to - from) / f64::from(SEARCHED);
                 let mut best = (from, f64::INFINITY);
                 for index in 0..=SEARCHED {

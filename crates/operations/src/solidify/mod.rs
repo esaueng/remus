@@ -149,8 +149,10 @@ impl From<remus_topology::TopologyError> for CloseRefusal {
 ///
 /// # Errors
 ///
-/// Refuses as [`CloseRefusal`] says, with `topo` as it was. Faces that merely
-/// stay open are no error: they are [`ClosedFaces::loose`].
+/// Refuses as [`CloseRefusal`] says, with `topo` as it was, also where an edge
+/// that is no straight line stores no trim, as its ends do not say which part
+/// of the curve it is. Faces that merely stay open are no error: they are
+/// [`ClosedFaces::loose`].
 pub fn close_faces(
     topo: &mut Topology,
     faces: &[FaceId],

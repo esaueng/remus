@@ -140,10 +140,16 @@ impl Soup {
                 self.corners.len() - 1
             };
         }
+        // Its ends alone do not say which part of a curve an edge is: two
+        // points of a circle bound two arcs.
+        let trim = edge
+            .strict_domain()
+            .map_err(|error| OperationsError::InvalidInput {
+                reason: format!("an edge does not say which part of its curve it is: {error}"),
+            })?;
         self.strands.push(Strand {
             curve: edge.curve().clone(),
-            trim: edge
-                .domain_with_endpoints(self.corners[ends[0]].point, self.corners[ends[1]].point),
+            trim,
             ends,
             tolerance: edge.tolerance(),
             untouched: true,

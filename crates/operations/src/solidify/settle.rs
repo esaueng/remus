@@ -232,7 +232,10 @@ fn retrim(soup: &mut Soup, index: usize) {
                 let start = near(from, 0);
                 (start, start + (to - from))
             }
-            _ => (from, to),
+            EdgeCurve::Line
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => (from, to),
         }
     } else {
         (near(from, 0), near(to, 1))
