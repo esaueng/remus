@@ -852,17 +852,26 @@ fn a_wall_turned_by_nearly_half_a_turn_follows() {
 /// triangle may lie on the wrong sheet and be near enough.
 #[test]
 fn a_low_wall_that_folds_over_follows_in_proportion() {
-    for (height, angle, tunnel) in [
+    for (height, angle, net, tunnel) in [
         // Edges on which a search for the place of a sample ended elsewhere, and
         // which stayed one chord for it.
-        (5.0, 3.1, false),
-        (1.0, 1.1, true),
-        (1.0, 3.1, true),
+        (5.0, 3.1, Net::Plain, false),
+        (1.0, 1.1, Net::Plain, true),
+        (1.0, 3.1, Net::Plain, true),
+        // A triangle on the outline whose longest side was too short to split, and
+        // which was left 0.75 rad off for it where its next side would do.
+        (2.0, 3.1, Net::Plain, true),
+        (1.0, 2.0, Net::Plain, true),
+        (2.0, 3.1, Net::Plain, false),
+        (2.0, 3.1, Net::Wide, true),
+        (2.5, 3.1, Net::Wide, true),
+        (1.5, 3.1, Net::Wide, false),
+        (3.0, 3.1, Net::Plain, true),
     ] {
-        let body = prism(40.0, height, angle, 0.0, Net::Plain, tunnel);
+        let body = prism(40.0, height, angle, 0.0, net, tunnel);
         for (deflection, turn) in [(0.05, 0.0), (0.05, 0.35)] {
             let r = read_walls(&body, deflection, turn);
-            let what = format!("{height} tall, {angle} rad at {deflection}, {turn}");
+            let what = format!("{height} tall, {angle} rad, {net:?} at {deflection}, {turn}");
             assert_sound(&r, &what);
             assert!(r.tilt <= most_tilt(turn) * 1.001, "{what}: {r:?}");
             assert!(r.distance <= deflection * 1.001, "{what}: {r:?}");
@@ -930,31 +939,26 @@ fn a_hole_through_walls_with_uneven_weights_stays_open() {
 }
 
 /// Weights thousands of times their neighbours' leave parts of a wall without
-/// parameters to tell them by, and it may not reach the limits. It is closed all
-/// the same, faces out, is no farther off than four triangles are, and the work
-/// on it ends.
+/// parameters to tell them by, and it need not reach the limits. At these settings
+/// it does, but for weights a hundred million apart, and the work on it ends. Taken
+/// for untwisted, the first stood 3.84 off at the first of them.
 #[test]
 fn a_wall_with_extreme_weights_stays_sound() {
-    for (along, up) in [
-        (1.0, 1e3),
-        (1.0, 1e4),
-        (1e4, 1e4),
-        (1e-4, 1e4),
-        (1e6, 1e6),
-        (1e8, 1.0),
+    let asked = [(0.05, 0.0), (0.05, 0.12), (0.2, 0.0)];
+    for (along, up, asked, loose) in [
+        (1e4, 1e4, &asked[..], 1.001),
+        (1.0, 1e3, &asked[1..], 1.001),
+        (1.0, 1e4, &asked[1..], 1.001),
+        (1e-4, 1e4, &asked[1..], 1.001),
+        (1e6, 1e6, &asked[1..], 1.001),
+        (1e8, 1.0, &asked[1..], 1.5),
     ] {
         let body = prism(40.0, 50.0, 1.1, 0.0, Net::Weights(along, up), false);
-        // Four triangles to the middle of each wall, as it was.
-        let least = body
-            .nets
-            .iter()
-            .map(|(a, b)| twist(a, b) / 4.0)
-            .fold(0.0, f64::max);
-        for (deflection, turn) in [(0.2, 0.0), (0.05, 0.12)] {
+        for &(deflection, turn) in asked {
             let what = format!("weights {along}, {up} at {deflection}, {turn}");
             let r = read_walls(&body, deflection, turn);
             assert_sound(&r, &what);
-            assert!(r.distance <= 2.0 * least, "{what}: {r:?}, not {least}");
+            assert!(r.distance <= loose * deflection, "{what}: {r:?}");
             assert!(r.most <= 20_000, "{what}: {r:?}");
         }
     }
@@ -980,5 +984,68 @@ fn a_twisted_face_alone_follows_past_the_depth_of_its_tree() {
         assert!(r.tilt <= most_tilt(turn) * 1.001, "{what}: {r:?}");
         assert!(r.distance <= deflection * 1.001, "{what}: {r:?}");
         assert!(r.most <= 10_000, "{what}: {r:?}");
+    }
+}
+
+/// Limits far finer than a mesh can meet. The bend of the parameter lines alone
+/// asks for 65,536 intervals each way here, whose points took 96 GiB before they
+/// were counted. The face gets the mesh it would have without its twist, alone and
+/// as the face of a body.
+#[test]
+fn limits_past_any_mesh_leave_the_work_bounded() {
+    let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    // z = u v + (u² + v²) / 10 over the unit square.
+    let net: Vec<Vec<Point3>> = [0.0_f64, 0.5, 1.0]
+        .map(|u| {
+            [0.0_f64, 0.5, 1.0]
+                .map(|v| p(u, v, u * v + 0.1 * (u.floor() + v.floor())))
+                .to_vec()
+        })
+        .to_vec();
+    let surface = NurbsSurface::new(
+        2,
+        2,
+        knots.clone(),
+        knots.clone(),
+        net.clone(),
+        vec![vec![1.0; 3]; 3],
+    )
+    .unwrap();
+    let twist = net[2][2] - net[2][0] - (net[0][2] - net[0][0]);
+    assert!((twist.length() - 1.0).abs() < 1e-12);
+    let rails: [Vec<Point3>; 4] = [
+        net.iter().map(|row| row[0]).collect(),
+        net[2].clone(),
+        net.iter().rev().map(|row| row[2]).collect(),
+        net[0].iter().rev().copied().collect(),
+    ];
+    let mut topo = Topology::new();
+    let corners = [0, 1, 2, 3].map(|i: usize| topo.add_vertex(Vertex::new(rails[i][0], 1e-7)));
+    let sides = (0..4)
+        .map(|i| {
+            let curve = NurbsCurve::new(2, knots.clone(), rails[i].clone(), vec![1.0; 3]).unwrap();
+            let (from, to) = (corners[i], corners[(i + 1) % 4]);
+            let mut edge = Edge::new(from, to, EdgeCurve::NurbsCurve(curve));
+            edge.set_trim(Some((0.0, 1.0)));
+            OrientedEdge::new(topo.add_edge(edge), true)
+        })
+        .collect();
+    let wire = topo.add_wire(Wire::new(sides, true).unwrap());
+    let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Nurbs(surface)));
+    let shell = topo.add_shell(Shell::new(vec![face]).unwrap());
+    let solid = topo.add_solid(Solid::new(shell, vec![]));
+
+    let alone = tessellate_with_tolerance(&topo, face, 1e-5, 1e-6).unwrap();
+    let (body, _) = tessellate_solid_grouped_with_tolerance(&topo, solid, 1e-5, 1e-6).unwrap();
+    for (mesh, what) in [(alone, "alone"), (body, "as a body")] {
+        let count = mesh.indices.len() / 3;
+        // 256 cells each way.
+        assert!((2_000..=131_072).contains(&count), "{what}: {count}");
+        let farthest = mesh
+            .positions
+            .iter()
+            .map(|q| (q.z() - q.x() * q.y() - 0.1 * (q.x().powi(2) + q.y().powi(2))).abs())
+            .fold(0.0, f64::max);
+        assert!(farthest < 1e-12, "{what}: {farthest}");
     }
 }

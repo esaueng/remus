@@ -5453,22 +5453,16 @@ fn tessellate_nonplanar_cdt_in(
                 alone: false,
             };
             let mut refined = Vec::new();
-            let tilt = twist::refine(
-                surface,
-                &mut facets,
-                (deflection, angular_tol),
-                MAX_INTERIOR_GRID_POINTS.saturating_sub(vertices.len()),
-                |(u, v)| {
-                    let place = to_cdt(u, v);
-                    let sample = interior_point_3d(place);
-                    let free = taken.insert(point_merge_key(sample.0, MERGE_GRID));
-                    if free {
-                        refined.push(place);
-                        samples.push(Some((place, sample)));
-                    }
-                    free
-                },
-            );
+            let tilt = twist::refine(surface, &mut facets, (deflection, angular_tol), |(u, v)| {
+                let place = to_cdt(u, v);
+                let sample = interior_point_3d(place);
+                let free = taken.insert(point_merge_key(sample.0, MERGE_GRID));
+                if free {
+                    refined.push(place);
+                    samples.push(Some((place, sample)));
+                }
+                free
+            });
             // It may have gone back to where it started.
             refined.truncate(facets.uvs.len() - vertices.len());
             let triangles: Vec<_> = facets

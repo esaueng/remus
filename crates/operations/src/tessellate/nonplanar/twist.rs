@@ -103,6 +103,13 @@ const FLAT: f64 = 10.0 * super::MERGE_GRID;
 /// parameters run so unevenly that parts get no better.
 const STEPS: usize = 16;
 const LEAST_COUNT: usize = 512;
+/// Never more than this many in all.
+const MOST_STEPS: usize = 8 * MOST_POINTS;
+/// The most points a face is brought to for its twist. Finer limits than that
+/// takes are left unmet.
+const MOST_POINTS: usize = MAX_INTERIOR_GRID_POINTS / 4;
+/// The most samples a shared edge is brought to for it.
+const MOST_SAMPLES: usize = 4096;
 /// A line is halved at the middle of its parameters while neither part is this
 /// many times as long as the other, and else at the middle of its length.
 const EVEN: f64 = 4.0;
@@ -647,15 +654,14 @@ impl Asked {
     }
 }
 
-/// Halve the intervals that enough of the `cells` along them ask for. `middle`
-/// finds that of an interval, on the line where it is longest. Returns whether
-/// there were any.
+/// The lines with those intervals halved that enough of the `cells` along them ask
+/// for. `middle` finds that of an interval, on the line where it is longest.
 fn halve(
-    lines: &mut Vec<f64>,
+    lines: &[f64],
     asked: &[Asked],
     cells: usize,
     mut middle: impl FnMut(f64, (f64, f64)) -> f64,
-) -> bool {
+) -> Vec<f64> {
     let mut halved = Vec::with_capacity(lines.len() * 2);
     for (i, &line) in lines.iter().enumerate() {
         halved.push(line);
@@ -671,9 +677,13 @@ fn halve(
             }
         }
     }
-    let more = halved.len() > lines.len();
-    *lines = halved;
-    more
+    halved
+}
+
+/// Whether a grid of so many intervals each way has no more than `most` points.
+/// The counts come from the tolerances and may be any number.
+const fn is_within(most: usize, (n_u, n_v): (usize, usize)) -> bool {
+    n_u.saturating_add(1).saturating_mul(n_v.saturating_add(1)) <= most
 }
 
 /// What the twist of a face asks of its grid.
@@ -690,8 +700,8 @@ pub(super) enum Twist {
 /// Reads the grid of `n_u` by `n_v` even intervals over the parameter box
 /// `(u0, u1, v0, v1)`, and halves its intervals until few cells pass a limit.
 ///
-/// Halving stops past [`MAX_INTERIOR_GRID_POINTS`], which the caller refuses as it refuses any
-/// other grid of that size.
+/// It is never brought past [`MOST_POINTS`], and one that starts out past that is
+/// not laid out at all: what it leaves is [`Twist::Close`].
 pub(super) fn grid_lines(
     surface: &NurbsSurface,
     (u0, u1, v0, v1): (f64, f64, f64, f64),
@@ -707,6 +717,13 @@ pub(super) fn grid_lines(
     }
     let folds_u = creases(surface.knots_u(), surface.degree_u(), (u0, u1));
     let folds_v = creases(surface.knots_v(), surface.degree_v(), (v0, v1));
+    let most = (
+        n_u.saturating_add(folds_u.len()),
+        n_v.saturating_add(folds_v.len()),
+    );
+    if !is_within(MOST_POINTS, most) {
+        return Twist::Close;
+    }
     let mut us = lines((u0, u1), n_u, &folds_u);
     let mut vs = lines((v0, v1), n_v, &folds_v);
     (us, vs) = (
@@ -716,9 +733,6 @@ pub(super) fn grid_lines(
     let (mut changed, mut close) = (false, false);
     let least = 0.5_f64.powi(MAX_ROUNDS);
     for _ in 0..MAX_ROUNDS {
-        if us.len().saturating_mul(vs.len()) > MAX_INTERIOR_GRID_POINTS {
-            break;
-        }
         let mut split = (
             vec![Asked::default(); us.len() - 1],
             vec![Asked::default(); vs.len() - 1],
@@ -809,15 +823,17 @@ pub(super) fn grid_lines(
         // Cells the lines are not halved for are left to the triangles.
         close |= split.0.iter().chain(&split.1).any(|asked| asked.cells > 0);
         let (columns, rows) = (us.len() - 1, vs.len() - 1);
-        let more_u = halve(&mut us, &split.0, rows, |v, (from, to)| {
+        let more_u = halve(&us, &split.0, rows, |v, (from, to)| {
             reader.middle((from, v), (to, v))
         });
-        let more_v = halve(&mut vs, &split.1, columns, |u, (from, to)| {
+        let more_v = halve(&vs, &split.1, columns, |u, (from, to)| {
             reader.middle((u, from), (u, to))
         });
-        if !more_u && !more_v {
+        let (most_u, most_v) = (more_u.len(), more_v.len());
+        if (most_u, most_v) == (us.len(), vs.len()) || !is_within(MOST_POINTS, (most_u, most_v)) {
             break;
         }
+        (us, vs) = (more_u, more_v);
         changed = true;
     }
     if changed {
@@ -958,7 +974,11 @@ pub(in crate::tessellate) fn refine_twisted_edges(
         if !(bounds.1 > bounds.0 && bounds.3 > bounds.2) {
             continue;
         }
-        let cells = Cells::of(frame.surface(), relative, bounds, (deflection, angular));
+        // A face past the work limit is refused, and its edges stay as they are.
+        let Some(cells) = Cells::of(frame.surface(), relative, bounds, (deflection, angular))
+        else {
+            continue;
+        };
         let mut reader = Reader::new(relative);
         for (edge, mut places) in sides {
             let whole: f64 = edge_points.get(&edge.index()).map_or(0.0, |points| {
@@ -987,6 +1007,9 @@ pub(in crate::tessellate) fn refine_twisted_edges(
                     })
                     .map(|(at, _)| at)
                     .collect();
+                if points.len() + long.len() > MOST_SAMPLES {
+                    break;
+                }
                 let old = points.clone();
                 let count = bisect_chords(topo, edge.index(), &long, edge_points, edge_params)?;
                 if count == 0 {
@@ -1163,27 +1186,34 @@ enum Cells {
 }
 
 impl Cells {
-    /// The cells of the grid the face's interior will take.
+    /// The cells of the grid the face's interior will take, unless that is past
+    /// [`MAX_INTERIOR_GRID_POINTS`].
     #[allow(clippy::cast_precision_loss)]
     fn of(
         surface: &FaceSurface,
         nurbs: &NurbsSurface,
         bounds: (f64, f64, f64, f64),
         (deflection, angular): (f64, f64),
-    ) -> Self {
+    ) -> Option<Self> {
         let (u0, u1, v0, v1) = bounds;
         if let Some(chart) = ShearedChart::detect(nurbs, bounds) {
             let corners = [(u0, v0), (u1, v0), (u0, v1), (u1, v1)];
             let grid = chart.grid(nurbs, &corners, bounds, deflection, angular);
-            return Self::Sheared(chart.cell(&grid));
+            return is_within(MAX_INTERIOR_GRID_POINTS, (grid.n_s, grid.n_v))
+                .then(|| Self::Sheared(chart.cell(&grid)));
         }
         let (n_u, n_v) = interior_grid_resolution(surface, u1 - u0, v1 - v0, deflection, angular);
-        match grid_lines(nurbs, bounds, (n_u, n_v), deflection, angular) {
-            Twist::Lines(lines) => Self::Lines(lines),
-            Twist::Close | Twist::Slight => {
-                Self::Even((u1 - u0) / n_u as f64, (v1 - v0) / n_v as f64)
-            }
+        if !is_within(MAX_INTERIOR_GRID_POINTS, (n_u, n_v)) {
+            return None;
         }
+        Some(
+            match grid_lines(nurbs, bounds, (n_u, n_v), deflection, angular) {
+                Twist::Lines(lines) => Self::Lines(lines),
+                Twist::Close | Twist::Slight => {
+                    Self::Even((u1 - u0) / n_u as f64, (v1 - v0) / n_v as f64)
+                }
+            },
+        )
     }
 
     /// The sides of the cell at a place, as steps in the parameters.
@@ -1336,6 +1366,15 @@ pub(in crate::tessellate) struct Facets {
     pub(super) alone: bool,
 }
 
+impl Facets {
+    /// Back to the triangles there were on the first `count` vertices.
+    fn go_back(&mut self, triangles: Vec<[usize; 3]>, count: usize) {
+        self.triangles = triangles;
+        self.uvs.truncate(count);
+        self.points.truncate(count);
+    }
+}
+
 /// What the surface does along one side of a triangle.
 #[derive(Clone, Copy)]
 struct Side {
@@ -1374,17 +1413,21 @@ struct Read {
 /// is.
 ///
 /// `admit` is asked for each new vertex, and may refuse a place that another
-/// vertex has. No more than `room` are added, in no more than [`STEPS`] for each
-/// triangle there was; past that the triangles stay as they are then. Where one
-/// of them tilts more than any did at first, and faces against the surface or is
-/// farther past the limits, they stay as they were at first. Returns how far the worst one tilts.
+/// vertex has. The face gets no more than [`MOST_POINTS`], in no more than [`STEPS`]
+/// for each triangle there was; past that the triangles stay as they are then, and
+/// one that has as many points already is not looked at. Where one of them tilts more
+/// than any did at first, and faces against the surface or is farther past the
+/// limits, they stay as they were at first. Returns how far the worst one tilts, or
+/// zero where none was looked at.
 pub(super) fn refine(
     surface: &NurbsSurface,
     facets: &mut Facets,
     (deflection, angular): (f64, f64),
-    room: usize,
     mut admit: impl FnMut((f64, f64)) -> bool,
 ) -> f64 {
+    if facets.uvs.len() >= MOST_POINTS {
+        return 0.0;
+    }
     let limits = Limits::new(deflection, angular);
     let mut mesh = Refined {
         reader: Reader::new(surface),
@@ -1394,6 +1437,7 @@ pub(super) fn refine(
         sides: Sides::of(&facets.triangles),
         outline: DetHashSet::default(),
         given_up: DetHashMap::default(),
+        any_side: false,
         facets,
     };
     if !mesh.facets.alone {
@@ -1405,38 +1449,25 @@ pub(super) fn refine(
     }
     let start = mesh.facets.triangles.clone();
     let (known, (tilt, past)) = (mesh.facets.uvs.len(), mesh.worst());
-    let most = known.saturating_add(room);
-    let mut steps = STEPS * start.len().max(LEAST_COUNT);
-    let mut waiting: VecDeque<usize> = (0..start.len()).collect();
-    let mut is_waiting = vec![true; start.len()];
-    while let Some(t) = waiting.pop_front() {
-        is_waiting[t] = false;
-        if steps == 0 || mesh.facets.uvs.len() >= most {
-            break;
-        }
-        steps -= 1;
-        if mesh.read(mesh.facets.triangles[t]).past <= 1.0 {
-            continue;
-        }
-        let old = is_waiting.len();
-        let Some(pair) = mesh.improve(t, &mut admit) else {
-            continue;
-        };
-        is_waiting.resize(mesh.facets.triangles.len(), false);
-        for on in [t, pair[0], pair[1]]
-            .into_iter()
-            .chain(old..is_waiting.len())
-        {
-            if !std::mem::replace(&mut is_waiting[on], true) {
-                waiting.push_back(on);
-            }
+    let mut steps = MOST_STEPS.min(STEPS * start.len().max(LEAST_COUNT));
+    mesh.split_until_within(&mut steps, &mut admit);
+    let (mut now, mut still) = mesh.worst();
+    // What is left may be a triangle whose longest side is too short to split. Its
+    // other sides leave slivers too, and are split only where the worst one is
+    // better for it.
+    if still > 1.0 {
+        let (before, count) = (mesh.facets.triangles.clone(), mesh.facets.uvs.len());
+        mesh.any_side = true;
+        mesh.split_until_within(&mut steps, &mut admit);
+        let (tilt, past) = mesh.worst();
+        if tilt <= now && past < still {
+            (now, still) = (tilt, past);
+        } else {
+            mesh.facets.go_back(before, count);
         }
     }
-    let (now, still) = mesh.worst();
     if now > tilt && (now > FRAC_PI_2 || still > past) {
-        mesh.facets.triangles = start;
-        mesh.facets.uvs.truncate(known);
-        mesh.facets.points.truncate(known);
+        mesh.facets.go_back(start, known);
         return tilt;
     }
     now
@@ -1455,6 +1486,8 @@ struct Refined<'a, 'b> {
     outline: DetHashSet<usize>,
     /// How many times a side was given up for the other diagonal.
     given_up: DetHashMap<(usize, usize), u8>,
+    /// Whether another side past a limit may be split where the longest cannot.
+    any_side: bool,
 }
 
 impl Refined<'_, '_> {
@@ -1467,6 +1500,41 @@ impl Refined<'_, '_> {
             .fold((0.0, 0.0), |(tilt, past), read| {
                 (read.tilt.max(tilt), read.past.max(past))
             })
+    }
+
+    /// Improves the triangles past a limit until there are none, none can be, or
+    /// the `steps` or the points run out.
+    fn split_until_within(
+        &mut self,
+        steps: &mut usize,
+        admit: &mut impl FnMut((f64, f64)) -> bool,
+    ) {
+        let count = self.facets.triangles.len();
+        let mut waiting: VecDeque<usize> = (0..count).collect();
+        let mut is_waiting = vec![true; count];
+        while let Some(t) = waiting.pop_front() {
+            is_waiting[t] = false;
+            if *steps == 0 || self.facets.uvs.len() >= MOST_POINTS {
+                break;
+            }
+            *steps -= 1;
+            if self.read(self.facets.triangles[t]).past <= 1.0 {
+                continue;
+            }
+            let old = is_waiting.len();
+            let Some(pair) = self.improve(t, admit) else {
+                continue;
+            };
+            is_waiting.resize(self.facets.triangles.len(), false);
+            for on in [t, pair[0], pair[1]]
+                .into_iter()
+                .chain(old..is_waiting.len())
+            {
+                if !std::mem::replace(&mut is_waiting[on], true) {
+                    waiting.push_back(on);
+                }
+            }
+        }
     }
 
     /// One step to bring a triangle within the limits, and the two it changes.
@@ -1520,13 +1588,16 @@ impl Refined<'_, '_> {
         // unless it is for the distance alone.
         let leans = self.read(self.facets.triangles[t]).tilt > LEANING;
         let ear = flat && leans && pair.iter().any(|&t| self.is_ear(t));
-        // The longest side near it may be one that cannot be split.
+        // The longest side near it may be one that cannot be split. Then its own
+        // longest is, or else another of its own that is past a limit.
         if ear || !self.may_split(ends, pair) {
-            pair = self.sides.pair(own).unwrap_or([t, t]);
-            if (ear && own == ends) || !self.may_split(own, [t, t]) {
-                return None;
-            }
-            ends = own;
+            let beyond = ear.then_some(ends);
+            ends = self.longest_of(t, |this, side| {
+                Some(side) != beyond
+                    && (side == own || (this.any_side && this.side(side).span > 1.0))
+                    && this.may_split(side, [t, t])
+            })?;
+            pair = self.sides.pair(ends).unwrap_or([t, t]);
         }
         // Where the middle is taken, a corner across from it has it.
         (self.split(ends, pair, admit) || self.give_up(ends, pair, 4)).then_some(pair)
@@ -1642,9 +1713,18 @@ impl Refined<'_, '_> {
 
     /// The longest side of a triangle that is not on the outline.
     fn longest(&mut self, t: usize) -> Option<(usize, usize)> {
+        self.longest_of(t, |_, _| true)
+    }
+
+    /// The same of those sides that `may` be it.
+    fn longest_of(
+        &mut self,
+        t: usize,
+        may: impl Fn(&mut Self, (usize, usize)) -> bool,
+    ) -> Option<(usize, usize)> {
         let mut longest = None;
         for ends in ends_of(self.facets.triangles[t]) {
-            if self.facets.alone || self.sides.pair(ends).is_some() {
+            if (self.facets.alone || self.sides.pair(ends).is_some()) && may(self, ends) {
                 let span = self.side(ends).span;
                 if longest.is_none_or(|(most, _)| span > most) {
                     longest = Some((span, ends));
@@ -1998,7 +2078,8 @@ fn from_side(corners: [usize; 3], ends: (usize, usize)) -> [usize; 3] {
 }
 
 /// The mesh of a surface that twists more than a grid of `n_u` by `n_v` shows,
-/// over all of its domain. `None` where that grid would do.
+/// over all of its domain. `None` where that grid would do, and where it takes
+/// more points than a face may.
 pub(in crate::tessellate) fn whole_twisted_surface(
     surface: &NurbsSurface,
     deflection: f64,
@@ -2009,11 +2090,11 @@ pub(in crate::tessellate) fn whole_twisted_surface(
     let size = interior_grid_resolution(&face, u1 - u0, v1 - v0, deflection, angular);
     let grid = match grid_lines(surface, (u0, u1, v0, v1), size, deflection, angular) {
         Twist::Lines(grid) => grid,
-        Twist::Close => GridLines {
+        Twist::Close if is_within(MOST_POINTS, size) => GridLines {
             us: evenly((u0, u1), size.0, 0.0),
             vs: evenly((v0, v1), size.1, 0.0),
         },
-        Twist::Slight => return None,
+        Twist::Slight | Twist::Close => return None,
     };
     let rows = grid.vs.len();
     let uvs: Vec<(f64, f64)> = grid
@@ -2036,8 +2117,7 @@ pub(in crate::tessellate) fn whole_twisted_surface(
         triangles,
         alone: true,
     };
-    let room = MAX_INTERIOR_GRID_POINTS.saturating_sub(facets.uvs.len());
-    refine(surface, &mut facets, (deflection, angular), room, |_| true);
+    refine(surface, &mut facets, (deflection, angular), |_| true);
     Some(facets)
 }
 

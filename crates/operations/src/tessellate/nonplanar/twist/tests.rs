@@ -8,7 +8,8 @@ use remus_topology::face::FaceSurface;
 
 use super::super::sheared_chart::ShearedChart;
 use super::{
-    Cells, GridLines, Limits, Reader, Twist, chord_twists, folds, grid_lines, twists_on_chart,
+    Cells, GridLines, Limits, MOST_POINTS, Reader, Twist, chord_twists, folds, grid_lines,
+    twists_on_chart,
 };
 
 /// The bilinear patch on four corners, over knots `[0, k]`.
@@ -129,6 +130,42 @@ fn a_grid_depends_on_neither_knots_nor_scale() {
 
 /// Two flat pieces that meet in a fold at a knot turn there and nowhere else:
 /// more lines cannot help, and none are taken.
+/// The tolerances alone set how many intervals a grid is asked to start with. One
+/// past the points a face is brought to is not laid out: of the first of these the
+/// points alone took 96 GiB, and the count of the others is no number.
+#[test]
+fn a_grid_past_the_work_limit_is_not_laid_out() {
+    let twisted = patch(
+        [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.1],
+            [0.0, 1.0, 0.1],
+            [1.0, 1.0, 1.2],
+        ],
+        1.0,
+    );
+    for size in [
+        (65_536, 65_536),
+        (1, MOST_POINTS),
+        (MOST_POINTS, 1),
+        (1, usize::MAX),
+        (usize::MAX, usize::MAX),
+    ] {
+        let grid = grid_lines(&twisted, (0.0, 1.0, 0.0, 1.0), size, 1e-5, 1e-6);
+        assert!(matches!(grid, Twist::Close), "{size:?}");
+    }
+    // And one that starts out within it stays so, however fine the limits.
+    for size in [(1, 1), (400, 400), (4, 40_000)] {
+        match grid_lines(&twisted, (0.0, 1.0, 0.0, 1.0), size, 1e-12, 1e-9) {
+            Twist::Lines(GridLines { us, vs }) => {
+                assert!(us.len() * vs.len() <= MOST_POINTS, "{size:?}");
+            }
+            Twist::Close => {}
+            Twist::Slight => panic!("{size:?}: taken for flat"),
+        }
+    }
+}
+
 #[test]
 fn a_fold_at_a_knot_is_no_twist() {
     let at = |x: f64, y: f64, z: f64| Point3::new(x, y, z);
@@ -310,7 +347,8 @@ fn a_chord_on_a_sheared_chart_reads_the_cells_of_that_chart() {
         &surface,
         bounds,
         (0.02, 0.0),
-    );
+    )
+    .unwrap();
     let chord = ((0.4, 0.0), (1.0, 0.0), 2.4);
     let twists =
         |cells: &Cells| chord_twists(&mut Reader::new(&surface), cells, chord, bounds, limits);
