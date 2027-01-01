@@ -21,7 +21,8 @@ lupabench's `docs/protocol.md`.
 ## Version 2 features
 
 - **Revolve** turns the sketch to the start angle and calls
-  `remus_operations::revolve::revolve` from there.
+  `remus_operations::revolve::revolve_with_options` from there, with
+  `AxisCorners::Shared`: a corner of the profile on the axis stays one vertex.
 - **Edges** are named by geometry (`src/select.rs`), read as the format
   describes the body and not as Remus stores it: adjoining faces on one
   surface count as one face (when the surface of one of them holds them all

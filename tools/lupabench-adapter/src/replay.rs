@@ -30,7 +30,7 @@ use remus_operations::blend_ops::{
 };
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::extrude::extrude;
-use remus_operations::revolve::revolve;
+use remus_operations::revolve::{AxisCorners, RevolveOptions, revolve_with_options};
 use remus_topology::Topology;
 use remus_topology::builder::make_circle_edge_with_ref;
 use remus_topology::edge::{Edge, EdgeCurve};
@@ -363,12 +363,15 @@ fn turning(
     };
     let face = sketch(topo, placed, &frame, 0.0)?;
     let [x, y, z]: P3 = axis.origin;
-    revolve(
+    // The default layout, kept for references saved by callers, gives an edge
+    // on the axis faces of no area, which the validator refuses.
+    revolve_with_options(
         topo,
         face,
         Point3::new(x, y, z),
         vec(axis.direction),
         (to - from).min(std::f64::consts::TAU),
+        RevolveOptions::new().with_axis_corners(AxisCorners::Shared),
     )
     .map_err(|e| Refusal::at("revolve", e))
 }
