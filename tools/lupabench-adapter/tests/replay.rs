@@ -117,7 +117,7 @@ fn assert_no_null(v: &Value, path: &str) {
 
 fn refused(response: Response) -> (String, String) {
     match response {
-        Response::Refused { stage, reason } => (stage, reason),
+        Response::Refused { stage, reason, .. } => (stage, reason),
         other => panic!("expected a refusal, got {other:?}"),
     }
 }

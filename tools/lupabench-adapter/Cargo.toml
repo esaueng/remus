@@ -12,17 +12,30 @@ version = "0.1.0"
 name = "remus-lupabench-adapter"
 path = "src/main.rs"
 
+[features]
+default = ["step"]
+# Read and write STEP files. Without it the browser build is smaller.
+step = ["dep:remus-io"]
+
 [dependencies]
 remus-blend.workspace = true
 remus-check.workspace = true
 remus-geometry.workspace = true
 remus-heal.workspace = true
-remus-io.workspace = true
+remus-io = {workspace = true, optional = true}
 remus-math.workspace = true
 remus-operations.workspace = true
 remus-topology.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[[test]]
+name = "jobs"
+required-features = ["step"]
+
+[[test]]
+name = "replay"
+required-features = ["step"]
 
 [lints]
 workspace = true
