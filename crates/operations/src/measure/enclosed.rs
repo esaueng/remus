@@ -378,7 +378,7 @@ mod tests {
     /// The sides of a cube, each in `parts`² squares, as corners on a grid.
     fn cube(parts: i64) -> (Vec<[i64; 3]>, Vec<[usize; 3]>) {
         let (mut points, mut corners) = (Vec::new(), Vec::new());
-        let mut places = std::collections::HashMap::new();
+        let mut places = std::collections::BTreeMap::new();
         let mut place = |at: [i64; 3]| {
             *places.entry(at).or_insert_with(|| {
                 points.push(at);
