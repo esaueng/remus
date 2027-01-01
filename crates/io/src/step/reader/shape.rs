@@ -113,25 +113,29 @@ pub(in crate::step) fn read_shape(
         Ok(shape) if shape.bodies.is_empty() => Err(ShapeRefusal::NoFaces),
         Ok(shape) => Ok(shape),
         Err(refusal @ ShapeRefusal::Contradictory(_)) => {
-            let Some(damage) = dangling_reference(&entities) else {
+            // What is missing is told from what the file states alone, not
+            // from what was added to it or rewritten since.
+            drop(entities);
+            let stated = parse_step_entities(input, limits).map_err(damaged)?;
+            let Some(damage) = dangling_reference(&stated) else {
                 return Err(refusal);
             };
-            drop(entities);
             *topo = Topology::new();
-            read_the_rest(input, topo, limits).unwrap_or(Err(damage))
+            read_the_rest(input, stated, topo, limits).unwrap_or(Err(damage))
         }
         Err(refusal) => Err(refusal),
     }
 }
 
-/// The bodies of a file less the faces it lacks a part of. `None` where that
-/// is not what keeps it from being read.
+/// The bodies of a file, of which `entities` is all it states, less the faces
+/// it lacks a part of. `None` where that is not what keeps it from being
+/// read.
 fn read_the_rest(
     input: &str,
+    mut entities: Entities<'_>,
     topo: &mut Topology,
     limits: ImportLimits,
 ) -> Option<Result<Shape, ShapeRefusal>> {
-    let mut entities = parse_step_entities(input, limits).ok()?;
     restate::restate_kinds(&mut entities).ok()?;
     let unread = leave_out(&mut entities);
     if unread.faces.is_empty() {
@@ -189,12 +193,14 @@ fn build(
     topo: &mut Topology,
     limits: ImportLimits,
 ) -> Result<Shape, ShapeRefusal> {
-    let unlisted = restate::restate_bodies(entities, limits).map_err(whole)?;
-    let entities = &*entities;
+    restate::restate_kinds(entities).map_err(whole)?;
+    // Before anything is added that the file does not state.
     let places_bodies = places_bodies(entities);
     if let Some(missing) = missing_entity(entities, places_bodies) {
         return Err(not_stated(missing));
     }
+    let unlisted = restate::restate_bodies(entities, limits).map_err(whole)?;
+    let entities = &*entities;
     if let Some(StepImportDiagnostic::BodiesNotRead {
         body_type,
         body_entity,

@@ -21,7 +21,8 @@ use super::structure::representation_items;
 use super::{
     AttrSlot, EntityKind, ImportLimits, IoError, StepEntity, StepImportDiagnostic,
     diagnostic_entity_type, ensure_limit, exact_reference_list, find_exact_composite_component,
-    is_instance_of_any, is_sheet_model, is_solid_brep, real_triple_attribute, split_attr_slots,
+    is_instance_of_any, is_sheet_model, is_solid_brep, parse_refs_outside_strings,
+    real_triple_attribute, split_attr_slots,
 };
 
 type Entities<'a> = HashMap<u64, StepEntity<'a>>;
@@ -29,11 +30,43 @@ type Entities<'a> = HashMap<u64, StepEntity<'a>>;
 /// Faces that state no surface, or stand for another face.
 const UNREAD_FACES: [&str; 3] = ["FACE", "ORIENTED_FACE", "SUBFACE"];
 
-/// Entities added to a file, numbered past its own.
+/// Entities added to a file. None has a number the file states or refers
+/// to: a reference to an entity that is missing must not find one of these.
 struct Added<'e, 'a> {
     entities: &'e mut Entities<'a>,
-    next: u64,
+    /// Found when the first is added.
+    free: Option<FreeNumbers>,
     limit: usize,
+}
+
+/// Numbers past the last one a file states, less those it refers to.
+struct FreeNumbers {
+    next: u64,
+    referred: HashSet<u64>,
+}
+
+impl FreeNumbers {
+    /// Those of a file nothing has been added to.
+    fn of(entities: &Entities<'_>) -> Self {
+        let last = entities.keys().max().copied().unwrap_or(0);
+        Self {
+            next: last.saturating_add(1),
+            referred: entities
+                .values()
+                .flat_map(|entity| parse_refs_outside_strings(entity.attrs_str()))
+                .filter(|&id| id > last)
+                .collect(),
+        }
+    }
+
+    fn take(&mut self) -> Option<u64> {
+        while self.referred.contains(&self.next) {
+            self.next = self.next.checked_add(1)?;
+        }
+        let id = self.next;
+        self.next = id.checked_add(1)?;
+        Some(id)
+    }
 }
 
 impl Added<'_, '_> {
@@ -43,8 +76,10 @@ impl Added<'_, '_> {
             self.entities.len().saturating_add(1),
             self.limit,
         )?;
-        let id = self.next;
-        self.next = id.checked_add(1).ok_or(IoError::LimitExceeded {
+        let free = self
+            .free
+            .get_or_insert_with(|| FreeNumbers::of(self.entities));
+        let id = free.take().ok_or(IoError::LimitExceeded {
             resource: "STEP entities",
             limit: self.limit,
             actual: usize::MAX,
@@ -65,26 +100,20 @@ impl Added<'_, '_> {
 /// Rewrite every form named above that `entities` holds, and report the faces
 /// that no body and no shape representation owns while others do.
 ///
+/// The kinds of entities must have been restated ([`restate_kinds`]).
+///
 /// # Errors
 ///
-/// Returns [`IoError::UnsupportedEntity`] for a face without a surface of its
-/// own, [`IoError::ParseError`] for a malformed one and
+/// Returns [`IoError::ParseError`] for a malformed form and
 /// [`IoError::LimitExceeded`] where the rewritten file passes the entity
 /// limit.
 pub(super) fn restate_bodies(
     entities: &mut Entities<'_>,
     limits: ImportLimits,
 ) -> Result<Option<StepImportDiagnostic>, IoError> {
-    restate_kinds(entities)?;
-    let next = entities
-        .keys()
-        .max()
-        .copied()
-        .unwrap_or(0)
-        .saturating_add(1);
     let mut added = Added {
         entities,
-        next,
+        free: None,
         limit: limits.max_model_entities,
     };
     restate_poly_loops(&mut added)?;
@@ -92,6 +121,12 @@ pub(super) fn restate_bodies(
 }
 
 /// Give entities that are laid out exactly as one the builders read its kind.
+/// None is added.
+///
+/// # Errors
+///
+/// Returns [`IoError::UnsupportedEntity`] for a face without a surface of its
+/// own.
 pub(super) fn restate_kinds(entities: &mut Entities<'_>) -> Result<(), IoError> {
     for (id, entity) in entities.iter_mut() {
         if entity.kind != EntityKind::Unknown {
@@ -466,4 +501,36 @@ fn list_item(representation: &mut StepEntity<'_>, item: u64) {
     let separator = if head.ends_with('(') { "" } else { "," };
     let stated = format!("{head}{separator}#{item}{}", &attrs[close..]);
     representation.attrs = Cow::Owned(stated);
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::super::parse_step_entities;
+    use super::*;
+
+    /// What is added to restate a polygon takes none of the numbers that
+    /// anything refers to, and a reference to nothing stays one.
+    #[test]
+    fn nothing_added_takes_a_number_the_file_refers_to() {
+        let text = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n\
+             #1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+             #2=CARTESIAN_POINT('',(1.,0.,0.));\n\
+             #3=CARTESIAN_POINT('',(0.,1.,0.));\n\
+             #4=POLY_LOOP('',(#1,#2,#3));\n\
+             #5=STYLED_ITEM('#8',(#6,#7),#9);\n\
+             #10=STYLED_ITEM('',(#11,#13),#18446744073709551615);\n\
+             ENDSEC;\nEND-ISO-10303-21;\n";
+        let limits = ImportLimits::default();
+        let mut entities = parse_step_entities(text, limits).unwrap();
+        let stated = entities.len();
+        restate_bodies(&mut entities, limits).unwrap();
+        // Three vertices, three edges with what they rest on, three uses.
+        assert_eq!(entities.len(), stated + 3 + 3 * 4 + 3);
+        for missing in [6, 7, 9, 11, 13, u64::MAX] {
+            assert!(!entities.contains_key(&missing), "#{missing}");
+        }
+        assert!(entities.contains_key(&12) && entities.contains_key(&14));
+    }
 }

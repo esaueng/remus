@@ -28,7 +28,7 @@ use remus_topology::explorer::{solid_edges, solid_faces};
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 use step_shape_support::{
-    BOX, block, block_faces, entities, faceted_ball, loose_faces, loose_polygons, open_solid,
+    BOX, block, block_faces, edit, entities, faceted_ball, loose_faces, loose_polygons, open_solid,
     poly_faces, shift, without, wrapped,
 };
 
@@ -891,6 +891,51 @@ fn an_assembly_that_lacks_a_product_is_damaged() {
         matches!(&refused, StepRepairRefusal::Unreadable(reason) if damaged(reason)),
         "{refused:?}"
     );
+}
+
+/// A number just past the last one a file states is missing like any other.
+/// What the reader adds to restate a polygon once took such numbers, and a
+/// reference to one was read as a reference to that.
+#[test]
+fn a_missing_number_just_past_the_last_is_missing() {
+    let text = mapped_twice();
+    let faces = entities(&text, "FACE_SURFACE");
+    let last = *faces.last().unwrap();
+    assert!(!text.contains(&format!("#{}", last + 1)));
+    for missing in (last + 1..=last + 5).chain([99999, u64::MAX]) {
+        // What is missing, and what refers to it.
+        for (gone, user) in [(19, 5), (10, 11), (1, 4), (faces[0], 10)] {
+            let lacking = without(&text, gone);
+            let lacking = edit(&lacking, user, &format!("#{gone}"), &format!("#{missing}"));
+            let found = check_step_solids(lacking.as_bytes(), &StepCheckOptions::default());
+            let what = format!("#{gone} as #{missing}: {found:?}");
+            let repaired = repair_step_solids(lacking.as_bytes(), &StepRepairOptions::default());
+            if gone == faces[0] {
+                let unread: Vec<_> = found
+                    .unread_faces
+                    .iter()
+                    .map(|face| (face.face, face.referring, face.missing))
+                    .collect();
+                assert_eq!(unread, [(missing, user, missing)], "{what}");
+                assert_eq!((found.solids.len(), found.faces), (0, 6), "{what}");
+                let doubts = repaired.unwrap().report.doubts();
+                assert!(doubts.contains(&UnreadFaces), "{what} {doubts:?}");
+                continue;
+            }
+            let named = |reason: &StepUnreadable| {
+                matches!(reason, StepUnreadable::Damaged { reason }
+                    if reason.contains(&format!("#{user} refers to #{missing},")))
+            };
+            assert!(
+                matches!(&found.outcome, StepSolidOutcome::Unreadable(reason) if named(reason)),
+                "{what}"
+            );
+            assert!(
+                matches!(&repaired.unwrap_err().refusal, StepRepairRefusal::Unreadable(reason) if named(reason)),
+                "{what}"
+            );
+        }
+    }
 }
 
 /// Whatever statement a file lacks, either the same solids are found in the
