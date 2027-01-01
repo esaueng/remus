@@ -96,6 +96,21 @@ pub(in crate::step) struct OffFaces {
     pub(in crate::step) gap: f64,
 }
 
+impl OffFaces {
+    fn of(gaps: &[Gap]) -> Self {
+        Self {
+            edges: gaps.len(),
+            gap: gaps.iter().map(|gap| gap.distance).fold(0.0, f64::max),
+        }
+    }
+
+    /// Both together.
+    pub(in crate::step) fn add(&mut self, other: Self) {
+        self.edges += other.edges;
+        self.gap = self.gap.max(other.gap);
+    }
+}
+
 /// Whether the faces round every edge can be those of a solid, once `found`
 /// has said which of them look into it.
 ///
@@ -148,6 +163,116 @@ pub(super) fn fits_a_solid(
         }
     });
     Ok(is_shared && is_joined)
+}
+
+/// How often a body uses each edge, and how often forward; and what it would
+/// cost to audit ([`MAX_AUDIT_WORK`]).
+type EdgeUses = (HashMap<EdgeId, (usize, usize)>, usize);
+
+fn edge_uses(topo: &Topology, faces: &[FaceId]) -> Result<EdgeUses, IoError> {
+    let mut uses: HashMap<EdgeId, (usize, usize)> = HashMap::new();
+    let mut work = 0usize;
+    for &face_id in faces {
+        let face = topo.face(face_id)?;
+        let per_use = if let FaceSurface::Nurbs(surface) = face.surface() {
+            work = work.saturating_add(surface.control_points().iter().map(Vec::len).sum());
+            evaluating(surface)
+        } else {
+            1
+        };
+        for &loop_id in face.boundary_loops() {
+            for &coedge_id in topo.face_loop(loop_id)?.coedges() {
+                let coedge = topo.coedge(coedge_id)?;
+                let edge = coedge.edge();
+                let (count, forward) = uses.entry(edge).or_default();
+                *count += 1;
+                *forward += usize::from(coedge.is_forward() != face.is_reversed());
+                work = work.saturating_add(per_use);
+                if let EdgeCurve::NurbsCurve(curve) = topo.edge(edge)?.curve() {
+                    // A point costs the square of the degree, which the
+                    // control points of ordinary curves outweigh.
+                    let order = curve.degree().saturating_add(1);
+                    work = work
+                        .saturating_add(curve.control_points().len())
+                        .saturating_add(order.saturating_mul(order) / 16);
+                }
+            }
+        }
+    }
+    Ok((uses, work))
+}
+
+/// The edges of `faces` that leave the surface of one they bound by more than
+/// `allowed` millimetres, each face having its own, and more than files
+/// routinely do. Too large a body is not looked at.
+pub(in crate::step) fn edges_off_faces(
+    topo: &Topology,
+    faces: &[FaceId],
+    allowed: impl Fn(FaceId) -> f64,
+) -> Result<OffFaces, IoError> {
+    if edge_uses(topo, faces)?.1 > MAX_AUDIT_WORK {
+        return Ok(OffFaces::default());
+    }
+    let gaps = gaps(topo, faces, |face, _| allowed(face).max(REPORTED_GAP_MM))?;
+    Ok(OffFaces::of(&gaps))
+}
+
+/// Every edge use whose edge leaves the surface of its face by more than
+/// `limit`.
+fn gaps(
+    topo: &Topology,
+    faces: &[FaceId],
+    limit: impl Fn(FaceId, &Edge) -> f64,
+) -> Result<Vec<Gap>, IoError> {
+    let mut gaps = Vec::new();
+    let mut searches = 0;
+    for &face_id in faces {
+        let face = topo.face(face_id)?;
+        for &loop_id in face.boundary_loops() {
+            for &coedge_id in topo.face_loop(loop_id)?.coedges() {
+                let edge_id = topo.coedge(coedge_id)?.edge();
+                let edge = topo.edge(edge_id)?;
+                let start = topo.vertex(edge.start())?.point();
+                let end = topo.vertex(edge.end())?.point();
+                let (first, last) = stored_range(edge)?;
+                let limit = limit(face_id, edge);
+                let mut worst: Option<(Vec3, Point3)> = None;
+                for fraction in GAP_FRACTIONS {
+                    let point = edge.curve().evaluate_with_endpoints(
+                        (last - first).mul_add(fraction, first),
+                        start,
+                        end,
+                    );
+                    if let Some(offset) = carrier_offset(face.surface(), point)
+                        && apart(offset, point) > limit
+                        && worst.is_none_or(|(most, _)| offset.length() > most.length())
+                    {
+                        worst = Some((offset, point));
+                    }
+                }
+                let Some((mut offset, point)) = worst else {
+                    continue;
+                };
+                if let FaceSurface::Nurbs(surface) = face.surface() {
+                    let cost = evaluating(surface);
+                    if cost > MAX_CONFIRMED_GAPS - searches {
+                        continue;
+                    }
+                    searches += cost;
+                    offset = searched_offset(surface, point, offset);
+                    if apart(offset, point) <= limit {
+                        continue;
+                    }
+                }
+                gaps.push(Gap {
+                    face: face_id,
+                    edge: edge_id,
+                    distance: offset.length(),
+                });
+            }
+        }
+    }
+    Ok(gaps)
 }
 
 /// The widest gap between an edge and a face it bounds.
@@ -298,36 +423,7 @@ impl StepBuilder<'_> {
             off_faces,
         };
         let faces = solid_faces(self.topo, solid_id)?;
-        // How often each edge is used, and how often forward.
-        let mut uses: HashMap<EdgeId, (usize, usize)> = HashMap::new();
-        let mut work = 0usize;
-        for &face_id in &faces {
-            let face = self.topo.face(face_id)?;
-            let per_use = if let FaceSurface::Nurbs(surface) = face.surface() {
-                work = work.saturating_add(surface.control_points().iter().map(Vec::len).sum());
-                evaluating(surface)
-            } else {
-                1
-            };
-            for &loop_id in face.boundary_loops() {
-                for &coedge_id in self.topo.face_loop(loop_id)?.coedges() {
-                    let coedge = self.topo.coedge(coedge_id)?;
-                    let edge = coedge.edge();
-                    let (count, forward) = uses.entry(edge).or_default();
-                    *count += 1;
-                    *forward += usize::from(coedge.is_forward() != face.is_reversed());
-                    work = work.saturating_add(per_use);
-                    if let EdgeCurve::NurbsCurve(curve) = self.topo.edge(edge)?.curve() {
-                        // A point costs the square of the degree, which the
-                        // control points of ordinary curves outweigh.
-                        let order = curve.degree().saturating_add(1);
-                        work = work
-                            .saturating_add(curve.control_points().len())
-                            .saturating_add(order.saturating_mul(order) / 16);
-                    }
-                }
-            }
-        }
+        let (uses, work) = edge_uses(self.topo, &faces)?;
         let hanging = uses.values().any(|&(count, _)| count > 1 && count % 2 == 1);
         if work > MAX_AUDIT_WORK {
             let closure = if hanging {
@@ -339,12 +435,9 @@ impl StepBuilder<'_> {
             };
             return Ok(found(closure, off_faces));
         }
-        let gaps = self.edges_off_faces(&faces)?;
+        let gaps = self.off_faces(&faces)?;
         if let Some(worst) = gaps.iter().max_by(|a, b| a.distance.total_cmp(&b.distance)) {
-            off_faces = OffFaces {
-                edges: gaps.len(),
-                gap: worst.distance,
-            };
+            off_faces = OffFaces::of(&gaps);
             self.diagnostics.push(StepImportDiagnostic::EdgesOffFaces {
                 solid_entity: brep_id,
                 face_entity: self
@@ -379,7 +472,7 @@ impl StepBuilder<'_> {
             }
         }
         let Some(FreeEdges { open, joined }) =
-            match_free_edges(self.topo, &boundaries, self.model_tolerance_cap)?
+            match_free_edges(self.topo, &boundaries, self.audit_tolerance)?
         else {
             let closure = if hanging {
                 Closure::Open
@@ -430,60 +523,19 @@ impl StepBuilder<'_> {
     }
 
     /// Every edge use whose edge leaves its face's surface by more than the
-    /// file declares, or [`StepBuilder::most_gap`] where that is less, and
-    /// [`REPORTED_GAP_MM`].
-    fn edges_off_faces(&self, faces: &[FaceId]) -> Result<Vec<Gap>, IoError> {
-        let most = self.most_gap.max(REPORTED_GAP_MM);
-        let allowed = self.model_tolerance_cap.max(REPORTED_GAP_MM).min(most);
-        let mut gaps = Vec::new();
-        let mut searches = 0;
-        for &face_id in faces {
-            let face = self.topo.face(face_id)?;
-            for &loop_id in face.boundary_loops() {
-                for &coedge_id in self.topo.face_loop(loop_id)?.coedges() {
-                    let edge_id = self.topo.coedge(coedge_id)?.edge();
-                    let edge = self.topo.edge(edge_id)?;
-                    let start = self.topo.vertex(edge.start())?.point();
-                    let end = self.topo.vertex(edge.end())?.point();
-                    let (first, last) = stored_range(edge)?;
-                    let limit = allowed.max(edge.effective_tolerance(0.0).min(most));
-                    let mut worst: Option<(Vec3, Point3)> = None;
-                    for fraction in GAP_FRACTIONS {
-                        let point = edge.curve().evaluate_with_endpoints(
-                            (last - first).mul_add(fraction, first),
-                            start,
-                            end,
-                        );
-                        if let Some(offset) = carrier_offset(face.surface(), point)
-                            && apart(offset, point) > limit
-                            && worst.is_none_or(|(most, _)| offset.length() > most.length())
-                        {
-                            worst = Some((offset, point));
-                        }
-                    }
-                    let Some((mut offset, point)) = worst else {
-                        continue;
-                    };
-                    if let FaceSurface::Nurbs(surface) = face.surface() {
-                        let cost = evaluating(surface);
-                        if cost > MAX_CONFIRMED_GAPS - searches {
-                            continue;
-                        }
-                        searches += cost;
-                        offset = searched_offset(surface, point, offset);
-                        if apart(offset, point) <= limit {
-                            continue;
-                        }
-                    }
-                    gaps.push(Gap {
-                        face: face_id,
-                        edge: edge_id,
-                        distance: offset.length(),
-                    });
-                }
+    /// file declares of the body, and [`REPORTED_GAP_MM`].
+    ///
+    /// A body that is judged is held to no more than [`StepBuilder::most_gap`]
+    /// either, and not to what its edges were given when they were built.
+    fn off_faces(&self, faces: &[FaceId]) -> Result<Vec<Gap>, IoError> {
+        let allowed = self.audit_tolerance.min(self.most_gap).max(REPORTED_GAP_MM);
+        gaps(self.topo, faces, |_, edge| {
+            if self.judges_bodies {
+                allowed
+            } else {
+                allowed.max(edge.effective_tolerance(0.0))
             }
-        }
-        Ok(gaps)
+        })
     }
 
     /// The lowest `EDGE_CURVE` entity among `edges`; `0` when the reader

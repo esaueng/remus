@@ -72,6 +72,9 @@ pub(in crate::step) struct ShapeBody {
     /// Edges that leave the surface of a face they bound, if it is stated as
     /// a solid.
     pub(in crate::step) off_faces: OffFaces,
+    /// What its own representation declares it is known to, in millimetres,
+    /// and no less than the kernel tolerance.
+    pub(in crate::step) uncertainty: f64,
 }
 
 /// A whole file.
@@ -225,6 +228,9 @@ fn build(
             "{body_type} #{body_entity}"
         )));
     }
+    if let Some((entity, kind)) = loose_surfaces::unread_form(entities) {
+        return Err(ShapeRefusal::Unsupported(format!("{kind} #{entity}")));
+    }
     let mut roots: Vec<u64> = entities
         .iter()
         .filter(|(_, entity)| is_solid_brep(entity) || is_sheet_model(entity))
@@ -242,7 +248,7 @@ fn build(
         StepBuilder::new_with_roots(topo, entities, units, limits, BodyRoots::Everything)
             .map_err(whole)?;
     builder.legacy_cone_pcurves = legacy_cone_pcurve_header(input, limits).map_err(whole)?;
-    builder.holds_loops = true;
+    builder.judges_bodies = true;
     builder.most_gap = most_gap;
     let placed = ProductGraph::read_bodies(entities, true).and_then(|graph| {
         let placements = graph.placements(&builder, limits)?;
@@ -375,6 +381,7 @@ fn build_without_roots(
                 open_edges,
                 turned_faces: turned_entities.len(),
                 off_faces: OffFaces::default(),
+                uncertainty: Tolerance::new().linear,
             }],
             diagnostics,
             uncertainty: Tolerance::new().linear,
@@ -481,6 +488,7 @@ fn build_solid(
             open_edges: open_edges(builder.topo, &faces)?.single,
             turned_faces: inward.len(),
             off_faces,
+            uncertainty: builder.stated_uncertainty(root),
         },
         inward,
     ))
@@ -503,6 +511,7 @@ fn build_sheets(builder: &mut StepBuilder<'_>, root: u64) -> Result<Vec<ShapeBod
             open_edges: open_edges(builder.topo, &faces)?.single,
             turned_faces: 0,
             off_faces: OffFaces::default(),
+            uncertainty: builder.stated_uncertainty(root),
         });
     }
     Ok(bodies)

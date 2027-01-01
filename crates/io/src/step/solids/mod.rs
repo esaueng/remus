@@ -293,8 +293,9 @@ pub struct StepSolidCheck {
     /// order only. The faces here are those of that order.
     pub reordered_loops: usize,
     /// Edges of what it states as solids that leave a face they bound by
-    /// more than 0.001 mm and more than the uncertainty the file declares,
-    /// each counted once for every face it leaves.
+    /// more than 0.001 mm and more than the uncertainty that the
+    /// representation of the solid itself declares, each counted once for
+    /// every face it leaves.
     /// Loose faces are not looked at, nor is a body of a great many faces.
     pub edges_off_faces: usize,
     /// How far the farthest of them leaves its face, in millimetres.
@@ -406,8 +407,9 @@ fn reordered_loops(diagnostics: &[StepImportDiagnostic]) -> usize {
 ///
 /// A solid is one the file states as such and whose shells close: every edge
 /// bounds two faces, or lies along edges of other faces within the
-/// uncertainty the file declares. The faces of any other solid are loose, as
-/// those of a surface model are, even one that happens to close.
+/// uncertainty the representation of that solid declares. The faces of any
+/// other solid are loose, as those of a surface model are, even one that
+/// happens to close.
 ///
 /// Assemblies are placed: a part used twice counts twice. A file that lacks
 /// an entity its bodies, their places or its units rest on is damaged, as
@@ -419,7 +421,8 @@ fn reordered_loops(diagnostics: &[StepImportDiagnostic]) -> usize {
 /// [`StepSolidCheck::unread_faces`] names those.
 ///
 /// A loop whose edges do not follow each other bounds nothing. Where the way
-/// its edges run leaves one order in which they do, that order is taken and
+/// its edges run leaves one order in which they do, if need be across gaps
+/// that are small against all of them, that order is taken and
 /// counted ([`StepSolidCheck::reordered_loops`]); every other such loop makes
 /// the file [`StepUnreadable::Contradictory`].
 #[must_use]

@@ -7,7 +7,7 @@
 //! as closed while the face is another region, or none.
 //!
 //! Only [`super::shape`], which says what a file is, asks for it to be held
-//! ([`StepBuilder::holds_loops`]). The other readers read such a loop as they
+//! ([`StepBuilder::judges_bodies`]). The other readers read such a loop as they
 //! always did.
 //!
 //! What the list says twice decides what can be done about it. Each
@@ -18,6 +18,11 @@
 //! reported ([`StepImportDiagnostic::LoopReordered`]). Anything else, an edge
 //! missing, twice, or the wrong way round, or edges that can be walked in
 //! more than one order, bounds no region anybody can name, and is refused.
+//!
+//! Edges may have vertices of their own in one place, a rounding apart. Those
+//! are joined to find the order as well ([`order_within`]), but never so that
+//! the ends of an edge become one: in a loop no larger than what the file is
+//! known to, nobody can tell them from its corners.
 //!
 //! Loops are walked in space. A closed edge, a seam walked up and down and an
 //! edge of no length at a pole or an apex are steps like any other.
@@ -30,6 +35,7 @@ use remus_math::vec::Point3;
 use remus_topology::vertex::VertexId;
 use remus_topology::wire::OrientedEdge;
 
+use super::shared_uncertainty::Groups;
 use super::solid_audit::{REPORTED_GAP_MM, apart};
 use super::{IoError, PendingPcurveUse, StepBuilder, StepImportDiagnostic};
 
@@ -49,7 +55,7 @@ impl StepBuilder<'_> {
         loop_ref: u64,
         uses: &mut Vec<(OrientedEdge, PendingPcurveUse)>,
     ) -> Result<(), IoError> {
-        if !self.holds_loops {
+        if !self.judges_bodies {
             return Ok(());
         }
         let mut places = Places::default();
@@ -67,39 +73,152 @@ impl StepBuilder<'_> {
         if follows(&steps) {
             return Ok(());
         }
-        if let Some(order) = only_circuit(&steps, places.points.len()) {
-            *uses = order.into_iter().map(|index| uses[index]).collect();
-            self.diagnostics.push(StepImportDiagnostic::LoopReordered {
-                edge_loop_entity: loop_ref,
-                edge_count: uses.len(),
-            });
-            return Ok(());
-        }
-        // Vertices of their own where two edges meet, a rounding apart.
         let size = Aabb3::try_from_points(places.points.iter().copied())
             .map_or(0.0, |bounds| (bounds.max - bounds.min).length());
         let allowed = self
-            .model_tolerance_cap
+            .audit_tolerance
             .max(REPORTED_GAP_MM.min(size * GAP_SHARE));
-        for (index, &(_, end)) in steps.iter().enumerate() {
-            let next = (index + 1) % steps.len();
-            let (from, to) = (places.points[end], places.points[steps[next].0]);
-            let gap = apart(to - from, from);
-            if gap > allowed {
+        match order_of(&steps, &places.points, allowed) {
+            Ok(None) => Ok(()),
+            Ok(Some(order)) => {
+                *uses = order.into_iter().map(|index| uses[index]).collect();
+                self.diagnostics.push(StepImportDiagnostic::LoopReordered {
+                    edge_loop_entity: loop_ref,
+                    edge_count: uses.len(),
+                });
+                Ok(())
+            }
+            Err(Apart { step, gap }) => {
                 let name = |at: usize| uses[at].1.edge_curve_ref.unwrap_or(0);
-                return Err(IoError::ParseError {
+                Err(IoError::ParseError {
                     reason: format!(
                         "the edges of EDGE_LOOP #{loop_ref} do not follow one another, nor \
                          is there exactly one order in which they do: EDGE_CURVE #{} ends \
                          {gap:.3e} mm from where EDGE_CURVE #{} begins",
-                        name(index),
-                        name(next),
+                        name(step),
+                        name((step + 1) % uses.len()),
                     ),
-                });
+                })
             }
         }
-        Ok(())
     }
+}
+
+/// A step of a loop that ends apart from where the next one begins.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Apart {
+    step: usize,
+    gap: f64,
+}
+
+/// The order in which `steps` between `points` follow one another, `None`
+/// where it is the one they are in.
+///
+/// Ends may lie up to `allowed` apart and still be one place. Which ends are
+/// is only asked where no order joins them exactly.
+fn order_of(
+    steps: &[(usize, usize)],
+    points: &[Point3],
+    allowed: f64,
+) -> Result<Option<Vec<usize>>, Apart> {
+    if let Some(order) = only_circuit(steps, points.len()) {
+        return Ok(Some(order));
+    }
+    let gap_after = |end: usize, start: usize| apart(points[start] - points[end], points[end]);
+    let gaps = steps
+        .iter()
+        .zip(steps.iter().cycle().skip(1))
+        .map(|(step, next)| gap_after(step.1, next.0));
+    let mut first = None;
+    let mut widest = 0.0_f64;
+    for (step, gap) in gaps.enumerate() {
+        widest = widest.max(gap);
+        if first.is_none() && (gap > allowed || gap.is_nan()) {
+            first = Some(Apart { step, gap });
+        }
+    }
+    let shortest = steps
+        .iter()
+        .filter(|(from, to)| from != to)
+        .map(|&(from, to)| (points[to] - points[from]).length())
+        .fold(f64::INFINITY, f64::min);
+    // Gaps this small against every edge are no step that was left out.
+    if first.is_none() && widest * 10.0 < shortest {
+        return Ok(None);
+    }
+    if let Some(order) = order_within(steps, points, allowed)
+        && order
+            .iter()
+            .zip(order.iter().cycle().skip(1))
+            .all(|(&step, &next)| gap_after(steps[step].1, steps[next].0) <= allowed)
+    {
+        return Ok((!order.is_sorted()).then_some(order));
+    }
+    first.map_or(Ok(None), Err)
+}
+
+/// [`only_circuit`] once ends near each other are one place.
+///
+/// How near is not known beforehand, only that it is no more than `allowed`,
+/// which two corners of a small loop may be as well. So it is worked up to in
+/// steps of ten, and the first order counts: ends are then joined no farther
+/// than it takes to join all of them. As soon as an edge would begin and end
+/// in one place, corners can no longer be told from ends of one, and there is
+/// no order.
+///
+/// Time and memory are in proportion to the steps.
+fn order_within(steps: &[(usize, usize)], points: &[Point3], allowed: f64) -> Option<Vec<usize>> {
+    for power in (0..=12).rev() {
+        let Some((place, count)) = joined(points, allowed * 0.1_f64.powi(power)) else {
+            continue;
+        };
+        if steps.iter().any(|&(a, b)| a != b && place[a] == place[b]) {
+            return None;
+        }
+        let steps: Vec<_> = steps.iter().map(|&(a, b)| (place[a], place[b])).collect();
+        if let Some(order) = only_circuit(&steps, count) {
+            return Some(order);
+        }
+    }
+    None
+}
+
+/// The place of each of `points`, where those within `reach` of each other are
+/// one, and how many places there are. Points up to four times as far apart
+/// may be one too. `None` where so small a reach cannot be told apart.
+fn joined(points: &[Point3], reach: f64) -> Option<(Vec<usize>, usize)> {
+    let bounds = Aabb3::try_from_points(points.iter().copied())?;
+    let across = (bounds.max - bounds.min).length() / reach;
+    if across >= 1e15 || across.is_nan() {
+        return None;
+    }
+    let mut cells: HashMap<[i64; 3], usize> = HashMap::new();
+    let mut at = Vec::with_capacity(points.len());
+    for &point in points {
+        let way = point - bounds.min;
+        #[allow(clippy::cast_possible_truncation)]
+        let cell = way.0.map(|value| (value / reach).floor() as i64);
+        let next = cells.len();
+        at.push(*cells.entry(cell).or_insert(next));
+    }
+    let mut groups = Groups::new(cells.len());
+    for (&[x, y, z], &index) in &cells {
+        for side in 0..27 {
+            let near = [x + side % 3 - 1, y + side / 3 % 3 - 1, z + side / 9 - 1];
+            if let Some(&other) = cells.get(&near) {
+                groups.join(index, other);
+            }
+        }
+    }
+    let mut numbers: HashMap<usize, usize> = HashMap::new();
+    let place = at
+        .into_iter()
+        .map(|cell| {
+            let next = numbers.len();
+            *numbers.entry(groups.of(cell)).or_insert(next)
+        })
+        .collect();
+    Some((place, numbers.len()))
 }
 
 /// The places edges of a loop end at. Vertices at the same coordinates are
@@ -193,6 +312,8 @@ fn only_circuit(steps: &[(usize, usize)], places: usize) -> Option<Vec<usize>> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
     /// Every order of `steps` from the first on that can be walked.
@@ -270,5 +391,119 @@ mod tests {
     fn two_slits_from_one_corner_have_two_orders() {
         let steps = [(0, 1), (2, 0), (1, 0), (0, 2), (0, 0)];
         assert_eq!(only_circuit(&steps, 3), None);
+    }
+
+    /// Steps between `corners`, in the order of `listed`, each with ends of
+    /// its own up to `off` from them.
+    fn loose(
+        corners: &[[f64; 3]],
+        listed: &[usize],
+        off: f64,
+    ) -> (Vec<(usize, usize)>, Vec<Point3>) {
+        let mut points = Vec::new();
+        let mut end = |corner: usize| {
+            let by = [0.0, off, -off][points.len() % 3];
+            let [x, y, z] = corners[corner % corners.len()];
+            points.push(Point3::new(x + by, y, z - by / 2.0));
+            points.len() - 1
+        };
+        let steps = listed.iter().map(|&at| (end(at), end(at + 1))).collect();
+        (steps, points)
+    }
+
+    /// Ends a rounding apart are one place, in any order, however small the
+    /// loop, as long as its corners are farther apart than that.
+    #[test]
+    fn ends_near_each_other_are_one_place() {
+        for (size, off, allowed) in [
+            (10.0, 1e-9, 1e-7),
+            (10.0, 1e-8, 1e-7),
+            (1e6, 1e-9, 1e-3),
+            // All of the loop is within what the file is known to.
+            (1e-6, 1e-12, 1e-3),
+            (1e-3, 1e-7, 0.1),
+        ] {
+            let corners = [
+                [0.0; 3],
+                [size, 0.0, 0.0],
+                [size, size, 0.0],
+                [0.0, size, 0.0],
+            ];
+            let order = |listed: &[usize]| {
+                let (steps, points) = loose(&corners, listed, off);
+                order_of(&steps, &points, allowed)
+            };
+            assert_eq!(order(&[0, 1, 2, 3]), Ok(None), "{size}");
+            for listed in [[0, 2, 1, 3], [0, 3, 2, 1], [0, 1, 3, 2], [0, 2, 3, 1]] {
+                let found = order(&listed).unwrap().unwrap();
+                let walked: Vec<usize> = found.iter().map(|&at| listed[at]).collect();
+                assert_eq!(walked, [0, 1, 2, 3], "{size} {listed:?}");
+            }
+            // One missing, and one the wrong way round.
+            assert!(order(&[0, 2, 3]).is_err() || size < allowed);
+            let (mut steps, points) = loose(&corners, &[0, 2, 1, 3], off);
+            steps[1] = (steps[1].1, steps[1].0);
+            assert_eq!(order_within(&steps, &points, allowed), None);
+        }
+    }
+
+    /// Two corners across a neck, nearer to each other than the file is known
+    /// to, stay two where the ends at each are nearer still; and an edge no
+    /// longer than the noise is not shrunk to a point to find an order.
+    #[test]
+    fn corners_are_not_joined() {
+        let neck = [
+            [0.0, 0.0, 0.0],
+            [5.0, 5.0, 0.0],
+            [-5.0, 5.0, 0.0],
+            [-1e-6, 0.0, 0.0],
+            [-5.0, -5.0, 0.0],
+            [5.0, -5.0, 0.0],
+        ];
+        let listed = [0, 3, 1, 5, 2, 4];
+        let (steps, points) = loose(&neck, &listed, 1e-9);
+        let found = order_of(&steps, &points, 1e-3).unwrap().unwrap();
+        let walked: Vec<usize> = found.iter().map(|&at| listed[at]).collect();
+        assert_eq!(walked, [0, 1, 2, 3, 4, 5]);
+
+        let short = [
+            [0.0; 3],
+            [10.0, 0.0, 0.0],
+            [10.0, 1e-8, 0.0],
+            [0.0, 10.0, 0.0],
+        ];
+        let mut refused = 0;
+        for off in [2e-9, 4e-9, 8e-9, 1e-8, 2e-8, 3e-8] {
+            let listed = [0, 2, 1, 3];
+            let (steps, points) = loose(&short, &listed, off);
+            match order_of(&steps, &points, 1e-7) {
+                Ok(found) => assert_eq!(found, Some(vec![0, 2, 1, 3]), "{off}"),
+                Err(_) => refused += 1,
+            }
+        }
+        assert!(refused > 0);
+        // In order it is let pass, as the gaps are.
+        let (steps, points) = loose(&short, &[0, 1, 2, 3], 1e-8);
+        assert_eq!(order_of(&steps, &points, 1e-7), Ok(None));
+    }
+
+    /// The ends of very many edges are looked at in cells, not in pairs.
+    #[test]
+    fn a_long_loop_is_put_in_order() {
+        let count = 50_000;
+        let corner = |at: usize| {
+            let (sin, cos) = (std::f64::consts::TAU * at as f64 / count as f64).sin_cos();
+            [1e3 * cos, 1e3 * sin, 0.0]
+        };
+        let corners: Vec<[f64; 3]> = (0..count).map(corner).collect();
+        let listed: Vec<usize> = (0..count).map(|at| at * 7 % count).collect();
+        let (steps, points) = loose(&corners, &listed, 1e-9);
+        let found = order_of(&steps, &points, 1e-7).unwrap().unwrap();
+        assert!(
+            found
+                .iter()
+                .enumerate()
+                .all(|(at, &step)| listed[step] == at)
+        );
     }
 }

@@ -4431,9 +4431,11 @@ struct StepBuilder<'a> {
     /// applied to every length- and angle-valued quantity as it is read.
     units: UnitScale,
     legacy_cone_pcurves: bool,
-    /// Whether the edges of every loop must follow one another
-    /// ([`loop_order`]).
-    holds_loops: bool,
+    /// Whether the bodies are built to say what the file is ([`shape`]): the
+    /// edges of every loop must follow one another ([`loop_order`]), and
+    /// edges are held to what the body's own representation declares, and not
+    /// to what an assembly around it does.
+    judges_bodies: bool,
     /// The widest gap between an edge and a face it bounds that
     /// [`solid_audit`] lets pass, in millimetres, whatever the file declares.
     most_gap: f64,
@@ -4459,6 +4461,12 @@ struct StepBuilder<'a> {
     /// Per-solid tolerance caps resolved through the shape representation
     /// that owns each B-Rep item.
     brep_tolerance_caps: HashMap<u64, f64>,
+    /// The uncertainty each body's own representation declares, whatever the
+    /// assemblies that place it do ([`BodyUncertainties::stated`]).
+    stated_uncertainties: HashMap<u64, f64>,
+    /// What the edges of the body being built may be off by, held against
+    /// each other and against their faces.
+    audit_tolerance: f64,
     vertex_cache: HashMap<u64, remus_topology::vertex::VertexId>,
     edge_cache: HashMap<u64, remus_topology::edge::EdgeId>,
     /// Vertices an edge the reader synthesized (a band's seam) ends at: a
@@ -4598,13 +4606,16 @@ impl<'a> StepBuilder<'a> {
         limits: ImportLimits,
         roots: BodyRoots,
     ) -> Result<Self, IoError> {
-        let brep_tolerance_caps = representation_model_tolerances(entities, roots)?;
+        let BodyUncertainties {
+            reached: brep_tolerance_caps,
+            stated: stated_uncertainties,
+        } = representation_model_tolerances(entities, roots)?;
         Ok(Self {
             topo,
             entities,
             units,
             legacy_cone_pcurves: false,
-            holds_loops: false,
+            judges_bodies: false,
             most_gap: f64::INFINITY,
             limits,
             generated_entities: Cell::new(0),
@@ -4615,6 +4626,8 @@ impl<'a> StepBuilder<'a> {
             constructed_geometry_items: Cell::new(0),
             model_tolerance_cap: Tolerance::new().linear,
             brep_tolerance_caps,
+            stated_uncertainties,
+            audit_tolerance: Tolerance::new().linear,
             vertex_cache: HashMap::new(),
             edge_cache: HashMap::new(),
             seam_vertices: HashSet::new(),
@@ -4751,7 +4764,7 @@ impl<'a> StepBuilder<'a> {
                     "solid B-Rep #{brep_id} has no unambiguous shape-representation context"
                 ),
             })?;
-        self.begin_root(cap);
+        self.begin_root(brep_id, cap);
         let solid_id = self.build_solid_placing_vertices(brep_id)?;
         self.audit_solid(brep_id, solid_id)?;
         Ok(solid_id)
@@ -4762,8 +4775,13 @@ impl<'a> StepBuilder<'a> {
     /// A topology item reused by two representations must be rebuilt under
     /// the owning representation's cap, never inherited from whichever body
     /// happened to be visited first.
-    fn begin_root(&mut self, tolerance_cap: f64) {
+    fn begin_root(&mut self, root: u64, tolerance_cap: f64) {
         self.model_tolerance_cap = tolerance_cap;
+        self.audit_tolerance = if self.judges_bodies {
+            self.stated_uncertainty(root)
+        } else {
+            tolerance_cap
+        };
         self.null_steps_reported.clear();
         self.vertex_cache.clear();
         self.edge_cache.clear();
@@ -4771,6 +4789,12 @@ impl<'a> StepBuilder<'a> {
         self.band_rims.clear();
         self.repaired_circles.clear();
         self.bound_budget.begin_root();
+    }
+
+    /// What the representation of body `root` declares itself.
+    fn stated_uncertainty(&self, root: u64) -> f64 {
+        let stated = self.stated_uncertainties.get(&root);
+        stated.copied().unwrap_or(Tolerance::new().linear)
     }
 
     /// Build standalone sheet bodies from `SHELL_BASED_SURFACE_MODEL` roots.
@@ -4805,7 +4829,7 @@ impl<'a> StepBuilder<'a> {
                     "sheet model #{model_id} has no unambiguous shape-representation context"
                 ),
             })?;
-        self.begin_root(cap);
+        self.begin_root(model_id, cap);
 
         let slots = split_attr_slots(&self.get_entity(model_id)?.attrs);
         let shell_refs = match slots.get(1) {
@@ -16755,6 +16779,18 @@ fn occurrence_placement_order(
     }
 }
 
+/// How well a file knows each of its bodies, in millimetres, and never below
+/// the kernel tolerance.
+#[derive(Default)]
+struct BodyUncertainties {
+    /// The most any representation declares that its own is joined to or
+    /// placed in: what a body may be off by and still be read.
+    reached: HashMap<u64, f64>,
+    /// What its own representation declares, the least where several list it:
+    /// what the file says of the body itself.
+    stated: HashMap<u64, f64>,
+}
+
 /// Resolve the uncertainty cap for every imported body root through the
 /// `SHAPE_REPRESENTATION` that names it and its representation context.
 /// An uncertainty context elsewhere in the file is unrelated authority and
@@ -16762,7 +16798,7 @@ fn occurrence_placement_order(
 fn representation_model_tolerances(
     entities: &HashMap<u64, StepEntity<'_>>,
     roots: BodyRoots,
-) -> Result<HashMap<u64, f64>, IoError> {
+) -> Result<BodyUncertainties, IoError> {
     let mut unit_resolver = UnitResolver::new(entities);
     let body_refs: HashSet<u64> = entities
         .iter()
@@ -16772,7 +16808,7 @@ fn representation_model_tolerances(
         .map(|(&id, _)| id)
         .collect();
     if body_refs.is_empty() {
-        return Ok(HashMap::new());
+        return Ok(BodyUncertainties::default());
     }
 
     let mut representation_tolerances = HashMap::new();
@@ -17056,9 +17092,13 @@ fn representation_model_tolerances(
         &occurrence_parent,
     );
     let mut result = HashMap::new();
+    let mut stated: HashMap<u64, f64> = HashMap::new();
     for (&representation_ref, owned_bodies) in &representation_bodies {
         let tolerance = reached[&representation_ref];
+        let own = representation_tolerances[&representation_ref].max(Tolerance::new().linear);
         for body_ref in owned_bodies {
+            let least = stated.entry(*body_ref).or_insert(own);
+            *least = least.min(own);
             match result.get(body_ref).copied() {
                 None => {
                     result.insert(*body_ref, tolerance);
@@ -17084,7 +17124,10 @@ fn representation_model_tolerances(
         for body_ref in missing {
             result.insert(body_ref, Tolerance::new().linear);
         }
-        return Ok(result);
+        return Ok(BodyUncertainties {
+            reached: result,
+            stated,
+        });
     }
     if let Some(body_ref) = missing.first() {
         return Err(IoError::ParseError {
@@ -17093,7 +17136,10 @@ fn representation_model_tolerances(
             ),
         });
     }
-    Ok(result)
+    Ok(BodyUncertainties {
+        reached: result,
+        stated,
+    })
 }
 
 fn context_model_tolerance(

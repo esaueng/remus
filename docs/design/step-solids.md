@@ -34,8 +34,8 @@ is its `outcome`:
 
 A solid is one the file states as a solid and whose shells close. An edge
 used once does not open it where it lies along edges of other faces within
-the declared uncertainty (`solid_audit.rs`, `free_edges.rs`); such edges are
-counted in `open_edges`. However a body is stated, as exact faces, facets or
+the uncertainty declared for the body (see below; `solid_audit.rs`,
+`free_edges.rs`); such edges are counted in `open_edges`. However a body is stated, as exact faces, facets or
 triangles, every edge has to be used twice, once each way. Faces whose
 normals point into the material are found by rays and turned round before
 that is asked; where rays cannot tell, as beside faces stated twice, the
@@ -45,6 +45,17 @@ closed or not, are loose. Faces whose normals point into the material are
 turned round before anything is measured, and counted in `inverted_faces`. A
 shell may hold
 several separate bodies: that is one solid, and its `pieces` tell.
+
+### Which uncertainty counts
+
+A file may declare several, each in the context of a shape representation. A
+body is held to the one of the representation that lists it, the least where
+several do, and never below the kernel tolerance. What another body of the
+file is known to is no excuse for it, nor what an assembly round it is: there
+the coarser one only says how far apart edges and vertices may be and still
+be read (`reader/shared_uncertainty.rs`). Lengths are in the unit of their
+context, and a file whose contexts differ in it is `Contradictory`.
+`uncertainty_mm` is the coarsest of the file, for information.
 
 ### Loops out of order
 
@@ -63,25 +74,42 @@ wrong way round leaves no order, and two slits from one corner leave two.
 What is compared is where edges end in space, not in the parameters of the
 surface. Closed edges, seams walked up and down, and the ends of a wall at a
 tip or a pole follow each other like any edges, and vertices of their own in
-one place are one place. Edges that follow each other but for a gap do so if
-it is within the declared uncertainty, or within 0.001 mm and a thousandth of
-the loop.
+one place are one place.
+
+Vertices of their own may also be a rounding apart. Edges that follow each
+other but for a gap do so if it is within the uncertainty of the body, or
+within 0.001 mm and a thousandth of the loop, and an order is found across
+such gaps as well. Which ends are one place is not known beforehand, and two
+corners of a small loop may be as near to each other as that. So ends are
+joined from a millionth of a millionth of the limit up, in steps of ten, and
+the first distance at which there is one order counts: no more is joined than
+it takes. As soon as the two ends of an edge would be one place, corners can
+no longer be told from ends of one, and the search stops. A list that is out
+of order then makes the file `Contradictory`, as where one end is off by more
+than the shortest edge of the loop is long.
 
 ### Surfaces that are no faces
 
 A representation may list a surface by itself, or in a `GEOMETRIC_SET`: a
 trimmed patch, a spline, a whole plane. Nothing here makes a face of one.
-Each is in `unread_surfaces`, with a diagnostic for each kind
+A representation or a set may be written as an instance of several kinds,
+`(GEOMETRICALLY_BOUNDED_SURFACE_SHAPE_REPRESENTATION() REPRESENTATION('',(#1),#2)
+SHAPE_REPRESENTATION())`; it is restated as one of the plain kind first
+(`restate_complex` in `reader/restate.rs`), so what it lists, lacks and
+declares counts as for any other.
+Each surface is in `unread_surfaces`, with a diagnostic for each kind
 (`reader/loose_surfaces.rs`), whether there is a solid or not. Beside closed
 solids the outcome is `LooseFaces`; alone in a file, `Unsupported`. A surface
 that a face lies on as well is not among them, nor are points and curves.
-Faces and shells in a set are read, as if they were listed by themselves.
+Faces and shells in a set are read, as if they were listed by themselves, and
+a body nothing here builds is `Unsupported` in a set as well. Any number of
+representations may list one set; it is opened once.
 
 ### Edges off their faces
 
 An edge used once each way says that two faces share it, not that it lies on
 them. Where one leaves the surface of a face by more than 0.001 mm and more
-than the declared uncertainty, the solid is closed edge by edge and its
+than the uncertainty of its body, the solid is closed edge by edge and its
 surfaces do not meet: a plane may stand half a millimetre off its own corners,
 and the mesh, which follows the edges, does not show it. Either the edge or
 the surface is wrong, and nobody can tell which, so the outcome is not
@@ -160,7 +188,8 @@ the one most systems write surfaces in, and by the other surface and facet
 representations of the standard.
 
 Refused as `Unsupported`: CSG and swept solids, faces without a surface of
-their own, surfaces with no face in the file, several DATA sections, several
+their own, faces and shells that a representation lists and that are instances
+of several kinds, surfaces with no face in the file, several DATA sections, several
 or placed tessellated bodies, and compressed or UTF-16 files.
 
 ## Repair
@@ -179,10 +208,11 @@ knows nothing of files.
    a closed solid with a volume and with triangles, the diagonal changed by
    at most 2 %, the volume, if there was one, by at most 5 %, and the volume
    of the file that of the solids to `1e-6`. No edge may leave a face by more
-   than the source allowed for, or than the tolerance where faces were joined
-   (`EdgesOffFaces`): the writer declares an uncertainty that covers any gap,
-   so what the file says of itself does not count here. It declares no less
-   than its source did.
+   than the representation that face came from declares, or than the tolerance
+   where faces were joined (`EdgesOffFaces`). That is asked of the solids
+   before they are written: one uncertainty holds for the whole file, no less
+   than any its source declared, and the writer raises it to cover any gap. So
+   what the file says of itself does not count here.
 
 Volumes are exact there, except on wasm32, where they are read from triangles
 unless asked for. That is enough for the 5 %: solids that were closed are not

@@ -63,20 +63,21 @@ pub(super) fn reached_uncertainties(
 }
 
 /// Union-find over dense indices.
-struct Groups {
+pub(super) struct Groups {
     parent: Vec<usize>,
     size: Vec<usize>,
 }
 
 impl Groups {
-    fn new(count: usize) -> Self {
+    pub(super) fn new(count: usize) -> Self {
         Self {
             parent: (0..count).collect(),
             size: vec![1; count],
         }
     }
 
-    fn of(&mut self, mut at: usize) -> usize {
+    /// The index that stands for the group of `at`.
+    pub(super) fn of(&mut self, mut at: usize) -> usize {
         while self.parent[at] != at {
             #[cfg(test)]
             tests::record_step();
@@ -86,7 +87,7 @@ impl Groups {
         at
     }
 
-    fn join(&mut self, first: usize, second: usize) {
+    pub(super) fn join(&mut self, first: usize, second: usize) {
         let (mut larger, mut smaller) = (self.of(first), self.of(second));
         if larger == smaller {
             return;

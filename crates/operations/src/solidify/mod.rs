@@ -65,6 +65,9 @@ impl CloseOptions {
 pub struct ClosedFaces {
     /// The solids, valid and turned outward.
     pub solids: Vec<SolidId>,
+    /// Each face of the solids that was made from one handed in, and that
+    /// one. Those made to cover openings are not here.
+    pub sources: Vec<(FaceId, FaceId)>,
     /// Faces handed in that bound none of them.
     pub loose: Vec<FaceId>,
     /// Edges of the loose faces that bound one of them only, once joined.
@@ -227,6 +230,6 @@ fn close(
                 .count();
         }
     }
-    result.solids = assemble::solids(topo, &soup, &whole, &mut work)?;
+    result.solids = assemble::solids(topo, &soup, &whole, &mut work, &mut result.sources)?;
     Ok(result)
 }

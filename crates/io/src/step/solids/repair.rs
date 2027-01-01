@@ -5,22 +5,25 @@
 //! [`close_faces`]; solids that are closed already stay as they are. What
 //! comes of it counts only once it is written, read back and checked again.
 
+use std::collections::HashMap;
+
 use remus_operations::measure::VolumeTotal;
 use remus_operations::solidify::{CloseOptions, CloseRefusal, ClosedFaces, close_faces};
 use remus_topology::Topology;
 use remus_topology::explorer::solid_faces;
+use remus_topology::face::FaceId;
 use remus_topology::solid::SolidId;
 
 use super::super::reader::StepImportDiagnostic;
 use super::super::reader::shape::{Shape, read_shape};
-use super::super::reader::solid_audit::OffFaces;
+use super::super::reader::solid_audit::{OffFaces, edges_off_faces};
 use super::super::writer::write_step_within;
 use super::measure::{ExactVolume, MeshRequest, SolidVolume, Survey, solid_volume, survey};
 use super::{
     StepCheckOptions, StepSolidCheck, StepSolidOutcome, StepUnreadable, check, reordered_loops,
     step_text,
 };
-use crate::ImportLimits;
+use crate::{ImportLimits, IoError};
 
 /// How far [`repair_step_solids`] may go.
 #[derive(Debug, Clone, Copy)]
@@ -539,8 +542,7 @@ pub fn repair_step_solids(
     // Solids that close are not touched, so neither are their gaps.
     let mut kept = OffFaces::default();
     for body in shape.bodies.iter().filter(|body| body.is_solid) {
-        kept.edges += body.off_faces.edges;
-        kept.gap = kept.gap.max(body.off_faces.gap);
+        kept.add(body.off_faces);
     }
     if kept.edges > 0 {
         return Err(refuse(StepRepairRefusal::EdgesOffFaces {
@@ -551,11 +553,19 @@ pub fn repair_step_solids(
 
     let mut solids = Vec::new();
     let mut loose = Vec::new();
+    // How far the edges of each may leave it.
+    let mut allowed = HashMap::new();
     for body in &shape.bodies {
         if body.is_solid {
             solids.push(body.solid);
         } else {
-            loose.extend(solid_faces(&topo, body.solid).map_err(|error| refuse(unsound(&error)))?);
+            let faces = solid_faces(&topo, body.solid).map_err(|error| refuse(unsound(&error)))?;
+            allowed.extend(
+                faces
+                    .iter()
+                    .map(|&face| (face, body.uncertainty.max(tolerance_mm))),
+            );
+            loose.extend(faces);
         }
     }
     let diagnostics = shape.diagnostics;
@@ -582,6 +592,15 @@ pub fn repair_step_solids(
         }
     }
 
+    let left = joined_off_faces(&topo, &closed, &allowed, tolerance_mm)
+        .map_err(|error| refuse(unsound(&error)))?;
+    if left.edges > 0 {
+        return Err(refuse(StepRepairRefusal::EdgesOffFaces {
+            edges: left.edges,
+            gap_mm: left.gap,
+        }));
+    }
+
     let deflection = before.diagonal_mm / 500.0;
     let mut expected = surveyed.volume();
     for &solid in &closed.solids {
@@ -595,7 +614,8 @@ pub fn repair_step_solids(
     let step = write_step_within(&topo, &solids, shape.uncertainty)
         .map_err(|error| refuse(unsound(&error)))?;
     // The writer declares whatever makes the file true, a plane that misses its
-    // corners by half the part as well.
+    // corners by half the part as well. One uncertainty holds for the whole
+    // file, so this is no more than the widest gap any of it may have.
     let most_gap = if closed.solids.is_empty() {
         shape.uncertainty
     } else {
@@ -643,6 +663,37 @@ pub fn repair_step_solids(
         topology: topo,
         solids,
     })
+}
+
+/// The edges of the solids that were `closed` which leave a face they bound.
+///
+/// Each is held to what is `allowed` of the face it came from: what its own
+/// representation declares, or the tolerance of the joining. What another
+/// body of the file is known to is no excuse. A new face is as good as those
+/// of its solid, whose edges it was made from.
+fn joined_off_faces(
+    topo: &Topology,
+    closed: &ClosedFaces,
+    allowed: &HashMap<FaceId, f64>,
+    tolerance_mm: f64,
+) -> Result<OffFaces, IoError> {
+    let of_source: HashMap<FaceId, f64> = closed
+        .sources
+        .iter()
+        .filter_map(|(face, source)| Some((*face, *allowed.get(source)?)))
+        .collect();
+    let mut found = OffFaces::default();
+    for &solid in &closed.solids {
+        let faces = solid_faces(topo, solid)?;
+        let most = faces
+            .iter()
+            .filter_map(|face| of_source.get(face))
+            .fold(tolerance_mm, |most, &one| most.max(one));
+        found.add(edges_off_faces(topo, &faces, |face| {
+            of_source.get(&face).copied().unwrap_or(most)
+        })?);
+    }
+    Ok(found)
 }
 
 fn unsound(error: &dyn std::error::Error) -> StepRepairRefusal {

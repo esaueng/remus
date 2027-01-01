@@ -210,8 +210,7 @@ pub(super) fn survey(
         survey.faces += meshes.len();
         survey.open_edges += body.open_edges;
         survey.turned_faces += turned_faces;
-        survey.off_faces.edges += body.off_faces.edges;
-        survey.off_faces.gap = survey.off_faces.gap.max(body.off_faces.gap);
+        survey.off_faces.add(body.off_faces);
         for (face_entity, mesh) in meshes {
             if !is_meshed(&mesh) {
                 survey.untriangulated.push(face_entity);

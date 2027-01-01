@@ -16,6 +16,7 @@ use remus_io::step::{
 };
 use remus_math::diagnostic::ToDiagnostic;
 use remus_math::mat::Mat4;
+use remus_math::vec::Vec3;
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::primitives::{make_box, make_cone, make_cylinder, make_sphere};
 use remus_operations::tessellate::TriangleMesh;
@@ -24,7 +25,7 @@ use remus_topology::Topology;
 use remus_topology::solid::SolidId;
 use step_shape_support::{
     BOX, block, block_faces, edit, entities, list, listing, loose_polygons, poly_faces, refs,
-    statement, with_loop, with_more, without, wrapped,
+    shift, statement, with_loop, with_more, without, wrapped,
 };
 
 fn check(text: &str) -> StepSolidCheck {
@@ -318,6 +319,41 @@ fn edges_with_vertices_of_their_own_follow_each_other() {
     }
 }
 
+/// Out of order as well: which ends are one place is found with the order.
+/// An edge no longer than what the file is known to has ends nobody can tell
+/// apart, and then there is none.
+#[test]
+fn edges_with_vertices_of_their_own_are_put_in_order() {
+    let text = block();
+    let id = entities(&text, "EDGE_LOOP")[0];
+    let edges = refs(&text, id);
+    let edge = refs(&text, edges[0])[0];
+    let vertex = refs(&text, edge)[0];
+    let values = numbers(&text, refs(&text, vertex)[0]);
+    for (by, orders_found) in [(1e-9, 5), (5e-8, 5), (0.1, 0)] {
+        let more = format!(
+            "#9000=CARTESIAN_POINT('',({:?},{:?},{:?}));\n#9001=VERTEX_POINT('',#9000);\n",
+            values[0] + by,
+            values[1],
+            values[2]
+        );
+        let text = with_more(&text, &more);
+        let own = edit(&text, edge, &format!("#{vertex}"), "#9001");
+        let mut read = 0;
+        for order in orders(&edges).iter().filter(|order| **order != edges) {
+            let found = check(&with_loop(&own, id, order));
+            if found.outcome == StepSolidOutcome::ClosedSolids {
+                read += 1;
+                assert_eq!(found.reordered_loops, 1);
+                assert!((found.volume_mm3 - 960.0).abs() < 1e-4);
+            } else {
+                assert!(why(&found).contains(&format!("#{id}")));
+            }
+        }
+        assert_eq!(read, orders_found, "{by}");
+    }
+}
+
 const PLANE: &str = "#901=CARTESIAN_POINT('',(40.,0.,0.));\n\
     #902=DIRECTION('',(0.,0.,1.));\n#903=DIRECTION('',(1.,0.,0.));\n\
     #904=AXIS2_PLACEMENT_3D('',#901,#902,#903);\n#905=PLANE('',#904);\n";
@@ -394,6 +430,152 @@ fn surfaces_that_are_no_faces_are_named_beside_a_solid() {
             refusal(&text),
             StepRepairRefusal::SurfacesNotRead { surfaces: 1 }
         );
+    }
+}
+
+/// The context of the representation of a file's solid.
+fn context(text: &str) -> u64 {
+    let shape = entities(text, "ADVANCED_BREP_SHAPE_REPRESENTATION")
+        .first()
+        .copied()
+        .unwrap_or_else(|| entities(text, "SHAPE_REPRESENTATION")[0]);
+    *refs(text, shape).last().unwrap()
+}
+
+/// Representations of one kind written as instances of several.
+fn complex_forms(item: &str, context: u64) -> [String; 3] {
+    let kind = "GEOMETRICALLY_BOUNDED_SURFACE_SHAPE_REPRESENTATION";
+    [
+        format!("({kind}() REPRESENTATION('',({item}),#{context}) SHAPE_REPRESENTATION())"),
+        format!("( REPRESENTATION ( 'a (b' , ( {item} ) , #{context} ) SHAPE_REPRESENTATION ( ) )"),
+        format!("(representation('',({item}),#{context}) shape_representation())"),
+    ]
+}
+
+/// A representation that is an instance of several kinds lists what it lists
+/// like any other, and so does a set.
+#[test]
+fn surfaces_are_named_however_their_representation_is_written() {
+    let text = block();
+    for (item, more) in SURFACES {
+        for form in complex_forms(item, context(&text)) {
+            let text = with_more(&text, &format!("{}#920={form};\n", statements(more)));
+            let found = check(&text);
+            assert_eq!(found.outcome, StepSolidOutcome::LooseFaces, "{form} {more}");
+            assert_eq!(found.unread_surfaces.len(), 1);
+            assert_eq!(
+                refusal(&text),
+                StepRepairRefusal::SurfacesNotRead { surfaces: 1 }
+            );
+            assert_read_alike(&text, &block());
+        }
+    }
+    // Attributes where the standard has none are no list to any reader.
+    let more = statements("#920=(SHAPE_REPRESENTATION('',(#905),#4) REPRESENTATION());\n");
+    let wrong = with_more(&text, &more);
+    assert!(why(&check(&wrong)).contains("#920"));
+    assert!(read_step_bodies(&wrong, &mut Topology::new()).is_err());
+    for set in [
+        "(GEOMETRIC_REPRESENTATION_ITEM() GEOMETRIC_SET((#905)) GEOMETRIC_SURFACE_SET() \
+         REPRESENTATION_ITEM(''))",
+        "(GEOMETRIC_SET() GEOMETRIC_SURFACE_SET('',(#905)))",
+        "(geometric_set((#905)) representation_item(''))",
+    ] {
+        let more = statements(&format!("#910={set};\n"));
+        let found = check(&listing(&text, "#910", &more));
+        assert_eq!(found.outcome, StepSolidOutcome::LooseFaces, "{set}");
+        assert_eq!(found.unread_surfaces[0].entity, 905);
+    }
+}
+
+/// Faces and shells that such a representation lists are faces of the file,
+/// known as well as it says; and what is missing from it is missing.
+#[test]
+fn faces_are_read_however_their_representation_is_written() {
+    let mut corners = block_faces([1.0, 1.0, 1.0]);
+    for face in &mut corners {
+        shift(face, Vec3::new(30.0, 0.0, 0.0));
+    }
+    let (geometry, faces) = poly_faces(&corners[..5], 9500);
+    let text = block();
+    let sets = format!(
+        "#9400=GEOMETRIC_SET('',({}));\n#9401=OPEN_SHELL('',({0}));\n",
+        list(&faces)
+    );
+    for item in ["#9400", "#9401", &list(&faces)] {
+        for form in complex_forms(item, context(&text)) {
+            let text = with_more(&text, &format!("{geometry}{sets}#9402={form};\n"));
+            let found = check(&text);
+            assert_eq!(found.outcome, StepSolidOutcome::LooseFaces, "{form}");
+            assert_eq!([found.faces, found.loose_faces], [11, 5], "{form}");
+            assert_eq!(codes(&found), [""; 0]);
+        }
+    }
+    let form = &complex_forms("#9400,#9999", context(&text))[0];
+    let found = check(&with_more(
+        &text,
+        &format!("{geometry}{sets}#9402={form};\n"),
+    ));
+    assert!(
+        matches!(
+            &found.outcome,
+            StepSolidOutcome::Unreadable(StepUnreadable::Damaged { reason })
+                if reason.contains("#9999")
+        ),
+        "{:?}",
+        found.outcome
+    );
+}
+
+/// A solid in such a representation is known to what that one declares.
+#[test]
+fn the_uncertainty_of_a_representation_of_several_kinds_counts() {
+    for (declared, outcome) in [
+        ("1.E-07", StepSolidOutcome::EdgesOffFaces),
+        ("5.E-03", StepSolidOutcome::ClosedSolids),
+    ] {
+        let text = lifted(0.002);
+        let uncertainty = entities(&text, "UNCERTAINTY_MEASURE_WITH_UNIT")[0];
+        let text = edit(&text, uncertainty, "1.E-07", declared);
+        let shape = entities(&text, "ADVANCED_BREP_SHAPE_REPRESENTATION")
+            .first()
+            .copied()
+            .unwrap_or_else(|| entities(&text, "SHAPE_REPRESENTATION")[0]);
+        let stated = statement(&text, shape).to_string();
+        let (_, attributes) = stated.split_once('(').unwrap();
+        let several = format!(
+            "(ADVANCED_BREP_SHAPE_REPRESENTATION() REPRESENTATION({attributes} \
+             SHAPE_REPRESENTATION())"
+        );
+        let found = check(&edit(&text, shape, &stated, &several));
+        assert_eq!(found.outcome, outcome, "{found:?}");
+    }
+}
+
+/// A body nothing here builds is not passed over because it is in a set, nor
+/// a face because it is an instance of several kinds.
+#[test]
+fn bodies_in_unread_forms_are_not_supported() {
+    for (item, more, named) in [
+        (
+            "#910",
+            "#910=GEOMETRIC_SET('',(#911));\n#911=CSG_SOLID('',#905);\n",
+            "CSG_SOLID #911",
+        ),
+        (
+            "#911",
+            "#911=(ADVANCED_FACE() FACE((#912)) FACE_SURFACE(#905,.T.) \
+             GEOMETRIC_REPRESENTATION_ITEM() REPRESENTATION_ITEM('') \
+             TOPOLOGICAL_REPRESENTATION_ITEM());\n",
+            "ADVANCED_FACE #911",
+        ),
+    ] {
+        let found = check(&listing(&block(), item, &statements(more)));
+        let StepSolidOutcome::Unreadable(StepUnreadable::Unsupported { reason }) = &found.outcome
+        else {
+            panic!("{:?}", found.outcome);
+        };
+        assert!(reason.contains(named), "{reason}");
     }
 }
 
@@ -610,4 +792,134 @@ fn a_vague_body_does_not_excuse_another() {
         refusal(&text),
         StepRepairRefusal::EdgesOffFaces { edges: 4, .. }
     ));
+}
+
+/// The solid of `text` as a surface model, which a repair has to close.
+fn as_surfaces(text: &str) -> String {
+    let solid = entities(text, "MANIFOLD_SOLID_BREP")[0];
+    let shell = refs(text, solid)[0];
+    let model = format!("SHELL_BASED_SURFACE_MODEL('',(#{shell}))");
+    edit(text, solid, statement(text, solid), &model)
+}
+
+/// A cube of 3 mm beside the block as a surface model, in a representation
+/// of its own that is known to 0.1 of `unit`.
+fn vague_cube(unit: u64) -> String {
+    let mut corners = block_faces([3.0, 3.0, 3.0]);
+    for face in &mut corners {
+        shift(face, Vec3::new(40.0, 0.0, 0.0));
+    }
+    let (geometry, faces) = poly_faces(&corners, 9500);
+    format!(
+        "{geometry}#9400=CLOSED_SHELL('',({}));\n#9401=SHELL_BASED_SURFACE_MODEL('',(#9400));\n\
+         {}#9404=MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#9401),#9403);\n",
+        list(&faces),
+        vague_context(unit),
+    )
+}
+
+fn vague_context(unit: u64) -> String {
+    format!(
+        "#9402=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.1),#{unit},'distance_accuracy_value','');\n\
+         #9403=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#9402)) \
+         GLOBAL_UNIT_ASSIGNED_CONTEXT((#{unit},#2,#3)) REPRESENTATION_CONTEXT('',''));\n"
+    )
+}
+
+/// Faces that are joined are held to what their own representation declares,
+/// or to the tolerance of the joining, and never to what another body of the
+/// file is known to.
+#[test]
+fn a_repair_does_not_excuse_a_face_with_another_body() {
+    let sheets = as_surfaces(&lifted(0.08));
+    let refused = |text: &str| {
+        let StepRepairRefusal::EdgesOffFaces { edges, gap_mm } = refusal(text) else {
+            panic!("{:?}", refusal(text));
+        };
+        assert!(
+            edges == 4 && (gap_mm - 0.08).abs() < 1e-9,
+            "{edges} {gap_mm}"
+        );
+    };
+    refused(&sheets);
+    let both = with_more(&sheets, &vague_cube(1));
+    assert!(close(check(&both).uncertainty_mm, 0.1));
+    refused(&both);
+    // The cube is a solid already, and the same.
+    let solid = edit(
+        &both,
+        9401,
+        "SHELL_BASED_SURFACE_MODEL('',(#9400))",
+        "FACETED_BREP('',#9400)",
+    );
+    refused(&solid);
+
+    // The block whose representation says so itself may be off by as much.
+    let shape = entities(&both, "ADVANCED_BREP_SHAPE_REPRESENTATION")
+        .first()
+        .copied()
+        .unwrap_or_else(|| entities(&both, "SHAPE_REPRESENTATION")[0]);
+    let own = format!("#{}", context(&both));
+    let vague = edit(&both, shape, &own, "#9403");
+    let repair = repair_step_solids(vague.as_bytes(), &StepRepairOptions::default()).unwrap();
+    assert_eq!(repair.check.outcome, StepSolidOutcome::ClosedSolids);
+    assert_eq!(repair.check.solids.len(), 2);
+}
+
+/// What an assembly is known to says nothing of a part in it: the part is
+/// read as before, and held to what it declares itself.
+#[test]
+fn a_vague_assembly_does_not_excuse_its_part() {
+    let joined = |text: &str| {
+        let shape = entities(text, "ADVANCED_BREP_SHAPE_REPRESENTATION")
+            .first()
+            .copied()
+            .unwrap_or_else(|| entities(text, "SHAPE_REPRESENTATION")[0]);
+        let more = format!(
+            "{PLANE}{}#9404=SHAPE_REPRESENTATION('',(#9405),#9403);\n\
+             #9405=AXIS2_PLACEMENT_3D('',#901,#902,#903);\n\
+             #9406=ITEM_DEFINED_TRANSFORMATION('','',#904,#9405);\n\
+             #9407=(REPRESENTATION_RELATIONSHIP('','',#{shape},#9404) \
+             REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#9406) \
+             SHAPE_REPRESENTATION_RELATIONSHIP());\n",
+            vague_context(1)
+        );
+        listing(text, "#904", &more)
+    };
+    let found = check(&joined(&lifted(0.08)));
+    assert_eq!(found.outcome, StepSolidOutcome::EdgesOffFaces, "{found:?}");
+    assert_eq!(found.edges_off_faces, 4);
+    assert!(matches!(
+        refusal(&joined(&as_surfaces(&lifted(0.08)))),
+        StepRepairRefusal::EdgesOffFaces { edges: 4, .. }
+    ));
+    assert_eq!(
+        check(&joined(&lifted(0.0))).outcome,
+        StepSolidOutcome::ClosedSolids
+    );
+}
+
+/// Inches beside millimetres are refused, so 0.1 of one is never taken for
+/// 0.1 of the other; a file in inches declares what it declares in them.
+#[test]
+fn uncertainties_are_read_in_the_unit_they_are_stated_in() {
+    let inch = "#9410=(CONVERSION_BASED_UNIT('INCH',#9411) LENGTH_UNIT() NAMED_UNIT(#9412));\n\
+        #9411=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#1);\n\
+        #9412=DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.);\n";
+    let text = with_more(&lifted(0.08), &format!("{}{inch}", vague_cube(9410)));
+    assert!(
+        why(&check(&text)).contains("unit"),
+        "{}",
+        why(&check(&text))
+    );
+
+    // Both bodies in inches: the top is 0.08 inches off, and 0.1 is allowed
+    // where it is the block's own.
+    let context = context(&text);
+    let units = statement(&text, context).to_string();
+    let inches = edit(&text, context, &units, &units.replace("#1,", "#9410,"));
+    let found = check(&inches);
+    assert_eq!(found.outcome, StepSolidOutcome::EdgesOffFaces, "{found:?}");
+    assert!((found.widest_gap_mm - 0.08 * 25.4).abs() < 1e-9);
+    assert!(close(found.uncertainty_mm, 2.54));
 }

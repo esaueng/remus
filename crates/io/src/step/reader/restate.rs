@@ -8,6 +8,9 @@
 //! the file does not state: a straight edge between two of its points is
 //! exactly what a `POLY_LOOP` says.
 //!
+//! Representations, sets and placed items written as instances of several
+//! kinds are restated as one of the plain kind ([`restate_kinds`]).
+//!
 //! Only [`super::shape`] asks for this. The other readers keep reporting
 //! these forms as not read.
 //!
@@ -17,7 +20,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
-use super::loose_surfaces::with_set_members;
+use super::loose_surfaces::{Listed, SETS};
 use super::structure::representation_items;
 use super::{
     AttrSlot, EntityKind, ImportLimits, IoError, StepEntity, StepImportDiagnostic,
@@ -30,6 +33,22 @@ type Entities<'a> = HashMap<u64, StepEntity<'a>>;
 
 /// Faces that state no surface, or stand for another face.
 const UNREAD_FACES: [&str; 3] = ["FACE", "ORIENTED_FACE", "SUBFACE"];
+
+/// The kinds of shape representations, the one all others are of first.
+const SHAPES: [&str; 12] = [
+    "SHAPE_REPRESENTATION",
+    "ADVANCED_BREP_SHAPE_REPRESENTATION",
+    "CSG_SHAPE_REPRESENTATION",
+    "EDGE_BASED_WIREFRAME_SHAPE_REPRESENTATION",
+    "ELEMENTARY_BREP_SHAPE_REPRESENTATION",
+    "FACETED_BREP_SHAPE_REPRESENTATION",
+    "GEOMETRICALLY_BOUNDED_SURFACE_SHAPE_REPRESENTATION",
+    "GEOMETRICALLY_BOUNDED_WIREFRAME_SHAPE_REPRESENTATION",
+    "MANIFOLD_SURFACE_SHAPE_REPRESENTATION",
+    "NON_MANIFOLD_SURFACE_SHAPE_REPRESENTATION",
+    "SHELL_BASED_WIREFRAME_SHAPE_REPRESENTATION",
+    "TESSELLATED_SHAPE_REPRESENTATION",
+];
 
 /// Entities added to a file. None has a number the file states or refers
 /// to: a reference to an entity that is missing must not find one of these.
@@ -121,8 +140,9 @@ pub(super) fn restate_bodies(
     own_loose_faces(&mut added)
 }
 
-/// Give entities that are laid out exactly as one the builders read its kind.
-/// None is added.
+/// Give entities that are laid out exactly as one the builders read its kind,
+/// and those of several kinds the form of one ([`restate_complex`]). None is
+/// added.
 ///
 /// # Errors
 ///
@@ -130,6 +150,10 @@ pub(super) fn restate_bodies(
 /// own.
 pub(super) fn restate_kinds(entities: &mut Entities<'_>) -> Result<(), IoError> {
     for (id, entity) in entities.iter_mut() {
+        if entity.is_complex() {
+            restate_complex(entity);
+            continue;
+        }
         if entity.kind != EntityKind::Unknown {
             continue;
         }
@@ -150,6 +174,58 @@ pub(super) fn restate_kinds(entities: &mut Entities<'_>) -> Result<(), IoError> 
         entity.type_raw = Cow::Borrowed(kind.as_str());
     }
     Ok(())
+}
+
+/// State a shape representation, a geometric set or a mapped item that is an
+/// instance of several kinds as one of the plain kind.
+///
+/// A file may write `(GEOMETRICALLY_BOUNDED_SURFACE_SHAPE_REPRESENTATION()
+/// REPRESENTATION('',(#1),#2) SHAPE_REPRESENTATION())` for a representation
+/// of that one kind. Whatever looks for representations, for what they list
+/// and for what they declare looks for plain instances. A drawing that is a
+/// shape as well stays one.
+fn restate_complex(entity: &mut StepEntity<'_>) {
+    let attrs = entity.attrs_str();
+    // Keywords may be in lower case, and have the same length then.
+    let upper = attrs.to_ascii_uppercase();
+    let component = |name: &str| {
+        let group = find_exact_composite_component(&upper, name)?;
+        let start = (group.as_ptr() as usize).checked_sub(upper.as_ptr() as usize)?;
+        attrs.get(start..start.checked_add(group.len())?)
+    };
+    let (kind, name, group) = if upper.contains("SHAPE_REPRESENTATION")
+        && SHAPES.iter().any(|name| component(name).is_some())
+        && component("DRAUGHTING_MODEL").is_none()
+    {
+        // What a representation lists is an attribute of that kind. Where it
+        // is not stated there the readers say so.
+        let group = component("REPRESENTATION").unwrap_or_default();
+        (
+            EntityKind::ShapeRepresentation,
+            "SHAPE_REPRESENTATION",
+            group,
+        )
+    } else if upper.contains("GEOMETRIC_")
+        && let Some(name) = SETS.into_iter().rfind(|name| component(name).is_some())
+    {
+        let lists = |group: &&str| group.contains('#');
+        let group = SETS.iter().filter_map(|name| component(name)).find(lists);
+        (EntityKind::Unknown, name, group.unwrap_or("()"))
+    } else if let Some(group) = component("MAPPED_ITEM") {
+        (EntityKind::Unknown, "MAPPED_ITEM", group)
+    } else {
+        return;
+    };
+    // The name stands with `REPRESENTATION_ITEM`, unless it does not.
+    let first = split_attr_slots(group).into_iter().next();
+    let stated = if matches!(first, Some(AttrSlot::List(_) | AttrSlot::Ref(_))) {
+        format!("'',{group})")
+    } else {
+        format!("{group})")
+    };
+    entity.kind = kind;
+    entity.type_raw = Cow::Borrowed(name);
+    entity.attrs = Cow::Owned(stated);
 }
 
 /// The references of the list in attribute 1.
@@ -315,14 +391,20 @@ fn own_loose_faces(added: &mut Added<'_, '_>) -> Result<Option<StepImportDiagnos
     };
     let mut owned_faces = faces_of(&owned_shells);
 
-    // Listed directly.
-    let listing: BTreeMap<u64, Vec<u64>> = added
+    // Listed directly. A face or shell goes to the first that lists it, so
+    // each item is looked at once.
+    let representations: BTreeSet<u64> = added
         .entities
         .iter()
-        .filter_map(|(&id, entity)| Some((id, representation_items(entity)?.ok()?)))
-        .map(|(id, items)| (id, with_set_members(added.entities, items)))
+        .filter(|(_, entity)| representation_items(entity).is_some())
+        .map(|(&id, _)| id)
         .collect();
-    for (representation, items) in listing {
+    let mut listed = Listed::default();
+    for representation in representations {
+        let Some(Ok(items)) = representation_items(&added.entities[&representation]) else {
+            continue;
+        };
+        let items = listed.open(added.entities, items);
         let mut own = Vec::new();
         let mut loose = Vec::new();
         for item in items {

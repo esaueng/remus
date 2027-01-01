@@ -92,12 +92,14 @@ struct Skin {
 }
 
 /// One solid for each closed component that no other holds, less those it
-/// holds directly.
+/// holds directly. Their faces go to `sources`, each with the one it was read
+/// from.
 pub(super) fn solids(
     topo: &mut Topology,
     soup: &Soup,
     closed: &[&Vec<usize>],
     work: &mut Work,
+    sources: &mut Vec<(FaceId, FaceId)>,
 ) -> Result<Vec<SolidId>, CloseRefusal> {
     let mut skins = Vec::with_capacity(closed.len());
     for members in closed {
@@ -113,12 +115,13 @@ pub(super) fn solids(
         if volume < 0.0 {
             turn(topo, &faces)?;
         }
-        let covers = members
-            .iter()
-            .zip(&faces)
-            .filter(|&(&patch, _)| soup.patches[patch].source.is_none())
-            .map(|(_, &face)| face)
-            .collect();
+        let mut covers = Vec::new();
+        for (&patch, &face) in members.iter().zip(&faces) {
+            match soup.patches[patch].source {
+                Some(source) => sources.push((face, source)),
+                None => covers.push(face),
+            }
+        }
         skins.push(Skin {
             faces,
             covers,
