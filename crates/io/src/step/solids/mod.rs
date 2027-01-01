@@ -144,6 +144,10 @@ pub enum StepSolidOutcome {
     NoSolid,
     /// One of its solids encloses nothing.
     SolidWithoutVolume,
+    /// Whether one of its solids encloses anything cannot be told: its
+    /// coordinates are too coarse for its size so far from the origin, or its
+    /// round walls lie too near each other.
+    SolidVolumeUndecided,
     /// It holds closed solids, and faces that belong to none of them: loose
     /// ones, or ones that could not be read ([`StepSolidCheck::unread_faces`]).
     LooseFaces,
@@ -160,16 +164,19 @@ pub struct StepSolidSummary {
     /// What it encloses, less its cavities, in cubic millimetres.
     pub volume_mm3: f64,
     /// How far [`Self::volume_mm3`] may be off, in cubic millimetres: what
-    /// fits between its curved faces and their triangles. Next to nothing
-    /// for flat faces; zero where the volume was integrated
-    /// ([`StepCheckOptions::with_exact_volumes`]).
+    /// fits between its curved faces and their triangles, and rounding. Next
+    /// to nothing for flat faces, and where the volume was integrated
+    /// ([`StepCheckOptions::with_exact_volumes`]), unless the solid is small
+    /// for its distance from the origin.
     pub volume_error_mm3: f64,
     /// Its bounding box from corner to corner, in millimetres.
     pub diagonal_mm: f64,
     /// Whether it encloses anything: more than its diagonal cubed times
     /// `1e-12`, and more than `1e-12` cubic millimetres. A thin solid of
     /// curved faces is never called empty because of its triangles alone.
-    pub has_volume: bool,
+    /// `None` where it cannot be told
+    /// ([`StepSolidOutcome::SolidVolumeUndecided`]).
+    pub has_volume: Option<bool>,
     /// Parts its outer shell falls into that share no vertex. More than one
     /// is a file that states several separate bodies as one solid. Where
     /// [`StepSolidCheck::open_edges`] are counted, parts that merely lie on
@@ -289,8 +296,10 @@ impl StepSolidCheck {
             StepSolidOutcome::FacesNotTriangulated
         } else if survey.solids.is_empty() {
             StepSolidOutcome::NoSolid
-        } else if survey.solids.iter().any(|solid| !solid.has_volume) {
+        } else if survey.solids.iter().any(|s| s.has_volume == Some(false)) {
             StepSolidOutcome::SolidWithoutVolume
+        } else if survey.solids.iter().any(|s| s.has_volume.is_none()) {
+            StepSolidOutcome::SolidVolumeUndecided
         } else if survey.loose_faces > 0 || !unread.is_empty() {
             StepSolidOutcome::LooseFaces
         } else {

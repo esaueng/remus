@@ -20,21 +20,34 @@ pub struct EnclosedVolume {
     pub volume: f64,
     /// How far [`Self::volume`] may lie from that of the faces themselves:
     /// what fits between curved faces and triangles within the deflection of
-    /// them, and rounding.
+    /// them, and [`Self::rounding`].
     pub error: f64,
-    /// Whether the faces enclose no more than the limit asked about, or no
-    /// more than coordinates of this size can tell from nothing.
-    ///
-    /// `true` is certain up to the rounding. Triangles that enclose next to
-    /// nothing do not make a solid empty: thin ones of curved faces are read
-    /// between the triangles first. `false` with a volume below
-    /// [`Self::error`] is what the triangles say, no more: two curved faces
-    /// that lie on each other and are meshed differently end there.
-    pub is_empty: bool,
+    /// How far it may be off for rounding alone: that of the arithmetic, and
+    /// of corners that lie a unit in the last place of each coordinate from
+    /// where they are meant to. The second part grows with the distance from
+    /// the origin, as the coordinates get coarser there; the first does not.
+    pub rounding: f64,
+    /// Whether it is anything at all.
+    pub encloses: Encloses,
+}
+
+/// Whether closed faces enclose anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Encloses {
+    /// More than the limit asked about, and more than rounding could feign.
+    Something,
+    /// No more than the limit, as far as the coordinates tell, which is to
+    /// within a thousand times the limit.
+    Nothing,
+    /// It cannot be told. The coordinates are too coarse for a body of this
+    /// size so far from the origin, or its curved faces lie so near each
+    /// other that the triangles do not show what is between them.
+    Unknown,
 }
 
 /// Triangles that enclose more than this many times the limit are no reason
-/// to look closer.
+/// to look closer, and rounding of more than this many leaves no reading of
+/// nothing.
 const CLEAR: f64 = 1e3;
 
 /// Points a triangle is read at per side, coarse and fine, where the
@@ -44,10 +57,44 @@ const PARTS: [u32; 2] = [2, 4];
 /// How many times the readings with both must differ less than they say.
 const SURE: f64 = 4.0;
 
+/// What the product of three edges is off by at most, in units of the
+/// machine epsilon and of the product of their lengths, with what is lost in
+/// summing such products by [`Sum`]. The product alone takes less than 5.3:
+/// three and a half for the eight roundings on the way to it, times the one
+/// and a half by which its six terms can add up to more than the lengths.
+const PRODUCT: f64 = 8.0;
+
+/// A sum that carries what each addition loses (Neumaier), so that its own
+/// error does not grow with the number of terms.
+#[derive(Debug, Clone, Copy, Default)]
+struct Sum {
+    sum: f64,
+    lost: f64,
+}
+
+impl Sum {
+    fn add(&mut self, term: f64) {
+        let sum = self.sum + term;
+        self.lost += if self.sum.abs() >= term.abs() {
+            (self.sum - sum) + term
+        } else {
+            (term - sum) + self.sum
+        };
+        self.sum = sum;
+    }
+
+    fn value(self) -> f64 {
+        self.sum + self.lost
+    }
+}
+
 /// Measure what `faces`, each with its triangles, enclose.
 ///
 /// The faces must close. The triangles must lie within `deflection` of them,
 /// as [`crate::tessellate`] makes them, and be wound the same way out.
+///
+/// The volume is summed from a corner of the triangles, so that it is as
+/// good far from the origin as the coordinates are there.
 ///
 /// # Errors
 ///
@@ -65,49 +112,64 @@ pub fn enclosed_by_triangles<'a>(
         return Ok(EnclosedVolume {
             volume: 0.0,
             error: 0.0,
-            is_empty: true,
+            rounding: 0.0,
+            encloses: Encloses::Nothing,
         });
     };
-    let (mut six, mut area, mut curved_area) = (0.0, 0.0, 0.0);
-    let (mut reach, mut place): (f64, f64) = (0.0, 0.0);
+    let mut six = Sum::default();
+    let (mut products, mut area, mut curved_area) = (0.0, 0.0, 0.0);
+    let mut place = [0.0_f64; 3];
     for (face, mesh) in faces.clone() {
         let mut own = 0.0;
-        for corners in triangles(mesh) {
-            let [a, b, c] = corners.map(|corner| corner - about);
-            six += a.dot(b.cross(c));
-            own += (b - a).cross(c - a).length() / 2.0;
+        for [a, b, c] in triangles(mesh) {
+            let (from, along, across) = (a - about, b - a, c - a);
+            let doubled = along.cross(across);
+            six.add(from.dot(doubled));
+            products += from.length() * along.length() * across.length();
+            own += doubled.length() / 2.0;
         }
         for point in &mesh.positions {
-            reach = reach.max((*point - about).length());
-            place = point.0.iter().fold(place, |most, at| most.max(at.abs()));
+            for (most, at) in place.iter_mut().zip(point.0) {
+                *most = most.max(at.abs());
+            }
         }
         area += own;
         if !topo.face(face)?.surface().is_planar() {
             curved_area += own;
         }
     }
-    // Each corner is off by the rounding of its coordinates, and so is each
-    // product of three offsets.
-    let rounding = 8.0 * f64::EPSILON * area * (place + reach);
+    // Corners that move by no more than some length sweep no more than that
+    // times the area.
+    let [x, y, z] = place;
+    let moved = f64::EPSILON * Vec3::new(x, y, z).length() * area;
+    let rounding = PRODUCT * f64::EPSILON * products / 6.0 + moved;
     // The solid and its triangles differ by points within the deflection of
     // a curved face, on either side of it.
     let between = 2.0 * deflection * curved_area;
-    let limit = limit.max(rounding);
     let mut read = EnclosedVolume {
-        volume: six / 6.0,
+        volume: six.value() / 6.0,
         error: between + rounding,
-        is_empty: false,
+        rounding,
+        encloses: Encloses::Unknown,
     };
-    if read.volume.abs() > CLEAR * limit {
+    if !(read.volume.is_finite() && read.error.is_finite()) {
         return Ok(read);
     }
-    if curved_area <= 0.0 {
-        read.is_empty = read.volume.abs() <= limit;
+    let least = limit.max(rounding);
+    let coarse = rounding > CLEAR * limit;
+    if curved_area <= 0.0 || read.volume.abs() > least.max(CLEAR * limit) {
+        read.encloses = if read.volume.abs() > least {
+            Encloses::Something
+        } else if read.volume.abs() <= limit && !coarse {
+            Encloses::Nothing
+        } else {
+            Encloses::Unknown
+        };
         return Ok(read);
     }
     // A thin solid of curved faces. What lies between each triangle and its
     // face is most of what the triangles miss.
-    let mut missed = [0.0; 2];
+    let mut missed = [Sum::default(); 2];
     for (face, mesh) in faces {
         let surface = topo.face(face)?.surface();
         if surface.is_planar() {
@@ -118,14 +180,20 @@ pub fn enclosed_by_triangles<'a>(
                 let Some(under) = under_face(surface, corners, parts, deflection) else {
                     return Ok(read);
                 };
-                *missed += under;
+                missed.add(under);
             }
         }
     }
-    let [coarse, fine] = missed.map(|missed| read.volume + missed);
-    let unsure = SURE * (fine - coarse).abs();
+    let [rough, fine] = missed.map(|missed| read.volume + missed.value());
+    let unsure = SURE * (fine - rough).abs();
     read.volume = fine;
-    read.is_empty = fine.abs() <= limit && unsure <= limit;
+    read.encloses = if fine.abs() > least.max(unsure) {
+        Encloses::Something
+    } else if fine.abs() <= limit && unsure <= limit && !coarse {
+        Encloses::Nothing
+    } else {
+        Encloses::Unknown
+    };
     Ok(read)
 }
 
@@ -176,7 +244,11 @@ fn under_face(
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(
+        clippy::unwrap_used,
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation
+    )]
 
     use std::f64::consts::PI;
 
@@ -226,7 +298,7 @@ mod tests {
                         (read.volume - volume).abs() <= read.error,
                         "{read:?} {volume}"
                     );
-                    assert!(!read.is_empty);
+                    assert_eq!(read.encloses, Encloses::Something, "{read:?}");
                     let share = if index == 0 { 1e-6 } else { 0.05 };
                     assert!(read.error <= share * volume, "{read:?} {volume}");
                 }
@@ -247,7 +319,7 @@ mod tests {
         let lens = boolean(&mut topo, BooleanOp::Intersect, one, other).unwrap();
         let volume = 2.0 * PI * height * height * (radius - height / 3.0);
         let read = read(&topo, lens, 0.01, 1e-12);
-        assert!(!read.is_empty, "{read:?}");
+        assert_eq!(read.encloses, Encloses::Something, "{read:?}");
         assert!(
             (read.volume - volume).abs() < 0.05 * volume,
             "{read:?} {volume}"
@@ -271,7 +343,7 @@ mod tests {
         }
         let faces = [(wall, &mesh), (wall, &back)].into_iter();
         let read = enclosed_by_triangles(&topo, faces, 0.02, 1e-12).unwrap();
-        assert!(read.is_empty, "{read:?}");
+        assert_eq!(read.encloses, Encloses::Nothing, "{read:?}");
     }
 
     #[test]
@@ -282,6 +354,192 @@ mod tests {
         let film = boolean(&mut topo, BooleanOp::Cut, outer, inner).unwrap();
         let read = read(&topo, film, 0.02, 1e-12);
         let volume = 8.0 * PI * (25.0 - (5.0f64 - 1e-4).powi(2));
-        assert!(!read.is_empty, "{read:?} {volume}");
+        assert_eq!(read.encloses, Encloses::Something, "{read:?} {volume}");
+    }
+
+    /// A closed mesh as one planar face: how its triangles are spread over
+    /// faces does not matter here.
+    fn read_mesh(points: Vec<Point3>, corners: &[[usize; 3]], limit: f64) -> EnclosedVolume {
+        let mut topo = Topology::new();
+        let cube = make_box(&mut topo, 1.0, 1.0, 1.0).unwrap();
+        let face = solid_faces(&topo, cube).unwrap()[0];
+        let mut mesh = TriangleMesh::default();
+        mesh.positions = points;
+        mesh.indices = corners
+            .iter()
+            .flatten()
+            .map(|&at| u32::try_from(at).unwrap())
+            .collect();
+        enclosed_by_triangles(&topo, [(face, &mesh)].into_iter(), 0.0, limit).unwrap()
+    }
+
+    /// The sides of a cube, each in `parts`² squares, as corners on a grid.
+    fn cube(parts: i64) -> (Vec<[i64; 3]>, Vec<[usize; 3]>) {
+        let (mut points, mut corners) = (Vec::new(), Vec::new());
+        let mut places = std::collections::HashMap::new();
+        let mut place = |at: [i64; 3]| {
+            *places.entry(at).or_insert_with(|| {
+                points.push(at);
+                points.len() - 1
+            })
+        };
+        for axis in 0..3 {
+            for side in [0, parts] {
+                for i in 0..parts {
+                    for j in 0..parts {
+                        let mut at = |i: i64, j: i64| {
+                            let mut at = [0; 3];
+                            at[axis] = side;
+                            at[(axis + 1) % 3] = i;
+                            at[(axis + 2) % 3] = j;
+                            place(at)
+                        };
+                        let [a, b, c, d] = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)];
+                        for [a, b, c] in [[a, b, c], [a, c, d]] {
+                            corners.push(if side == 0 { [a, c, b] } else { [a, b, c] });
+                        }
+                    }
+                }
+            }
+        }
+        (points, corners)
+    }
+
+    /// 60,000 triangles, whose rounding adds up if they are simply added.
+    #[test]
+    fn the_error_holds_a_sum_over_many_triangles() {
+        let (points, corners) = cube(100);
+        for away in [0.0, 1.0, 1e3] {
+            let points = points
+                .iter()
+                .map(|at| {
+                    let [x, y, z] = at.map(|at| at as f64 / 100.0 + away);
+                    Point3::new(x, y, z)
+                })
+                .collect();
+            let read = read_mesh(points, &corners, 1e-12);
+            let off = (read.volume - 1.0).abs();
+            assert!(off <= read.error, "{off:e} {read:?}");
+            assert!(read.error < 1e-14 * (1.0 + 10.0 * away), "{read:?}");
+            assert_eq!(read.encloses, Encloses::Something);
+        }
+    }
+
+    /// Meshes with corners on a fine grid, so that integers give their
+    /// volume without any error.
+    #[test]
+    fn the_error_holds_against_exact_volumes_of_random_meshes() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut random = |below: i64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            i64::try_from(state >> 1).unwrap() % below
+        };
+        let mut worst = 0.0_f64;
+        for round in 0..600_i32 {
+            let (mut points, corners) = cube(1 + random(9));
+            // Stretch and shake it, more than enough to fold it over, and
+            // put it anywhere; 2^-20 is one step of the grid.
+            let size = 1 << (4 + random(26));
+            let shake = 1 + random(size);
+            let away = [0, 1 << 30, 1 << 40, 1 << 50][usize::try_from(round % 4).unwrap()];
+            let shift = [0; 3].map(|_: i32| if away == 0 { 0 } else { away + random(away) });
+            for point in &mut points {
+                for (at, shift) in point.iter_mut().zip(shift) {
+                    *at = *at * size + random(shake) + shift;
+                }
+            }
+            let six: i128 = corners
+                .iter()
+                .map(|&at| {
+                    let [a, b, c] = at.map(|at| points[at]);
+                    let from = |p: [i64; 3], q: [i64; 3]| {
+                        [0, 1, 2].map(|axis| i128::from(p[axis] - q[axis]))
+                    };
+                    let (p, u, v) = (from(a, points[0]), from(b, a), from(c, a));
+                    p[0] * (u[1] * v[2] - u[2] * v[1])
+                        + p[1] * (u[2] * v[0] - u[0] * v[2])
+                        + p[2] * (u[0] * v[1] - u[1] * v[0])
+                })
+                .sum();
+            let grid = 2.0_f64.powi(-20);
+            let places = points
+                .iter()
+                .map(|at| {
+                    let [x, y, z] = at.map(|at| at as f64 * grid);
+                    Point3::new(x, y, z)
+                })
+                .collect();
+            let read = read_mesh(places, &corners, 0.0);
+            // In steps of the grid, whose cubes an f64 holds as they are.
+            let steps = read.volume * 6.0 / grid.powi(3);
+            let whole = steps.trunc();
+            assert!(whole.abs() < 1e38, "{steps:e}");
+            let off = ((six - whole as i128) as f64 - (steps - whole)).abs() * grid.powi(3) / 6.0;
+            assert!(off <= read.error, "{round}: {off:e} {read:?}");
+            // The corners are exact here, so the arithmetic alone must hold
+            // it too.
+            let [x, y, z] = [0, 1, 2]
+                .map(|axis| points.iter().map(|at| at[axis].abs()).max().unwrap() as f64 * grid);
+            let area: f64 = corners
+                .iter()
+                .map(|&at| {
+                    let [a, b, c] = at.map(|at| {
+                        let [x, y, z] = points[at].map(|at| at as f64 * grid);
+                        Point3::new(x, y, z)
+                    });
+                    (b - a).cross(c - a).length() / 2.0
+                })
+                .sum();
+            let moved = f64::EPSILON * Vec3::new(x, y, z).length() * area;
+            if away == 0 {
+                let arithmetic = read.rounding - moved;
+                worst = worst.max(off / arithmetic);
+            }
+        }
+        assert!(worst < 1.0, "{worst}");
+    }
+
+    /// A healthy little solid, wherever it is, and a flat one: what the
+    /// coordinates can no longer tell is called unknown, never nothing.
+    #[test]
+    fn place_changes_no_volume_and_coarse_coordinates_are_said_to_be() {
+        let corners = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]];
+        let tetrahedron = |height: f64, away: f64| {
+            let at = |x, y, z| Point3::new(x + away, y + away, z + away);
+            let points = vec![
+                at(0.0, 0.0, 0.0),
+                at(1.0, 0.0, 0.0),
+                at(0.0, 1.0, 0.0),
+                at(0.25, 0.25, height),
+            ];
+            read_mesh(points, &corners, 1e-12)
+        };
+        for away in [0.0, 1e3, 1e6, 1e9, 1e12, 1e15] {
+            let read = tetrahedron(1.0, away);
+            assert!(
+                (read.volume - 1.0 / 6.0).abs() <= read.error,
+                "{away}: {read:?}"
+            );
+            let expected = if away < 1e15 {
+                Encloses::Something
+            } else {
+                Encloses::Unknown
+            };
+            assert_eq!(read.encloses, expected, "{away}: {read:?}");
+            assert!(read.error < 2e-15 * (1.0 + away), "{read:?}");
+        }
+        for (away, expected) in [
+            (0.0, Encloses::Nothing),
+            (1e3, Encloses::Nothing),
+            (1e9, Encloses::Unknown),
+            (1e15, Encloses::Unknown),
+        ] {
+            let read = tetrahedron(0.0, away);
+            assert_eq!(read.encloses, expected, "{away}: {read:?}");
+        }
+        let read = tetrahedron(f64::INFINITY, 0.0);
+        assert_eq!(read.encloses, Encloses::Unknown, "{read:?}");
     }
 }

@@ -42,8 +42,8 @@ fn check(text: &str) -> StepSolidCheck {
                 <= read.volume_error_mm3 + 1e-12 * exact.volume_mm3,
             "{read:?} {exact:?}"
         );
-        assert!(exact.volume_error_mm3 <= 0.0);
-        assert!(!exact.has_volume || read.volume_error_mm3 < exact.volume_mm3);
+        assert!(exact.volume_error_mm3 <= read.volume_error_mm3);
+        assert!(exact.has_volume != Some(true) || read.volume_error_mm3 < exact.volume_mm3);
     }
     exact
 }
@@ -245,7 +245,7 @@ fn a_solid_without_volume_is_named() {
         assert_eq!(found.outcome, StepSolidOutcome::SolidWithoutVolume);
         assert_eq!(found.solids.len(), solids.len());
         let last = found.solids.last().unwrap();
-        assert!(!last.has_volume && last.volume_mm3 < 1e-9);
+        assert!(last.has_volume == Some(false) && last.volume_mm3 < 1e-9);
     }
 }
 
@@ -400,7 +400,7 @@ fn thin_round_solids_have_a_volume() {
         let text = write_step(&topo, &[solid]).unwrap();
         let found = check_step_solids(text.as_bytes(), &StepCheckOptions::default());
         assert_eq!(found.outcome, StepSolidOutcome::ClosedSolids);
-        assert!(found.solids[0].has_volume);
+        assert_eq!(found.solids[0].has_volume, Some(true));
         assert!(found.solids[0].volume_error_mm3 > 0.0);
     }
 }
@@ -653,4 +653,54 @@ fn a_surface_model_that_closes_is_still_no_solid() {
     let found = check(&write_step_bodies(&topo, &[], &[sheet]).unwrap());
     assert_eq!(found.outcome, StepSolidOutcome::NoSolid);
     assert_eq!(counts(&found), [0, 2, 2, 0]);
+}
+
+/// A tetrahedron of a few millimetres, whole or as flat as paper, anywhere:
+/// what the coordinates can no longer tell is said to be so.
+#[test]
+fn small_parts_far_out_keep_their_volume() {
+    let solid = |size: f64, height: f64, away: f64| {
+        let at = |x: f64, y: f64, z: f64| {
+            format!(
+                "({:?},{:?},{:?})",
+                x * size + away,
+                y * size + away,
+                z * size + away
+            )
+        };
+        let geometry = format!(
+            "#10=COORDINATES_LIST('',4,({},{},{},{}));\n\
+             #11=TRIANGULATED_FACE('',#10,0,(),$,(),((1,3,2),(1,2,4),(2,3,4),(1,4,3)));\n\
+             #12=TESSELLATED_SOLID('',(#11),$);\n",
+            at(0.0, 0.0, 0.0),
+            at(3.0, 0.0, 0.0),
+            at(0.0, 4.0, 0.0),
+            at(1.0, 1.0, height)
+        );
+        check(&wrapped(
+            "TESSELLATED_SHAPE_REPRESENTATION",
+            "#12",
+            &geometry,
+        ))
+    };
+    for away in [0.0, 1e6, 1e9] {
+        for size in [1.0, 0.3] {
+            let found = solid(size, 5.0, away);
+            assert_eq!(found.outcome, StepSolidOutcome::ClosedSolids, "{away}");
+            let off = (found.volume_mm3 - 10.0 * size.powi(3)).abs();
+            assert!(off <= found.volume_error_mm3 + 1e-12, "{away}: {off:e}");
+            assert!(found.volume_error_mm3 < 1e-13 + 2e-14 * away, "{found:?}");
+        }
+    }
+    let one = solid(1.0, 5.0, 1e15);
+    assert_ne!(one.outcome, StepSolidOutcome::SolidWithoutVolume);
+    let smaller = solid(0.5, 5.0, 1e15);
+    assert_eq!(smaller.outcome, StepSolidOutcome::SolidVolumeUndecided);
+    assert_eq!(smaller.solids[0].has_volume, None);
+    for (away, expected) in [
+        (0.0, StepSolidOutcome::SolidWithoutVolume),
+        (1e9, StepSolidOutcome::SolidVolumeUndecided),
+    ] {
+        assert_eq!(solid(1.0, 0.0, away).outcome, expected, "{away}");
+    }
 }

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use remus_math::aabb::Aabb3;
 use remus_math::chord::DEFAULT_ANGULAR_TOL;
 use remus_operations::OperationsError;
-use remus_operations::measure::{enclosed_by_triangles, solid_bounding_box};
+use remus_operations::measure::{Encloses, enclosed_by_triangles, solid_bounding_box};
 use remus_operations::tessellate::{
     TriangleMesh, tessellate, tessellate_solid_grouped_with_tolerance,
 };
@@ -22,6 +22,9 @@ use crate::IoError;
 /// Volume below which a solid counts as empty: this share of the cube of its
 /// diagonal, and never less than this many cubic millimetres.
 const EMPTY: f64 = 1e-12;
+
+/// How near an integrated volume comes to the true one, as a share of it.
+const SAME: f64 = 1e-6;
 
 /// The part's diagonal over the default deflection.
 const DEFLECTIONS: f64 = 500.0;
@@ -85,12 +88,13 @@ pub(super) struct SolidVolume {
     pub(super) volume: f64,
     /// How far that may be off.
     pub(super) error: f64,
-    /// Whether it is more than [`least_volume`].
-    is_one: bool,
+    /// Whether it is more than [`least_volume`], if that can be told.
+    is_one: Option<bool>,
 }
 
 /// The volume of a solid from its faces, or from their triangles where that
-/// is not asked for or does not come off.
+/// is not asked for or does not come off. Whether it is one is always read
+/// from the triangles, so that it does not depend on what was asked for.
 fn volume(
     topo: &Topology,
     solid: SolidId,
@@ -99,19 +103,25 @@ fn volume(
     exact: Option<ExactVolume>,
 ) -> Result<SolidVolume, IoError> {
     let least = least_volume(diagonal);
-    if let Some(volume) = exact_volume(topo, solid, deflection, exact) {
-        return Ok(SolidVolume {
-            volume,
-            error: 0.0,
-            is_one: volume > least,
-        });
-    }
     let faces = faces.iter().map(|(face, mesh)| (*face, mesh));
     let read = enclosed_by_triangles(topo, faces, deflection, least)?;
+    let is_one = match read.encloses {
+        Encloses::Something => Some(true),
+        Encloses::Nothing => Some(false),
+        Encloses::Unknown => None,
+    };
+    // The integration is not made for solids that fold onto themselves. What
+    // it says must fit what the triangles say.
+    let near = |exact: &f64| (exact - read.volume.abs()).abs() <= read.error + SAME * exact;
+    let (volume, error) = exact_volume(topo, solid, deflection, exact)
+        .filter(near)
+        .map_or((read.volume.abs(), read.error), |volume| {
+            (volume, read.rounding)
+        });
     Ok(SolidVolume {
-        volume: read.volume.abs(),
-        error: read.error,
-        is_one: !read.is_empty,
+        volume,
+        error,
+        is_one,
     })
 }
 
@@ -134,11 +144,7 @@ pub(super) fn solid_volume(
     deflection: f64,
     exact: Option<ExactVolume>,
 ) -> Result<SolidVolume, IoError> {
-    let faces = if exact_volume(topo, solid, deflection, exact).is_some() {
-        Vec::new()
-    } else {
-        mesh_body(topo, solid, &solid_faces(topo, solid)?, deflection)
-    };
+    let faces = mesh_body(topo, solid, &solid_faces(topo, solid)?, deflection);
     volume(topo, solid, &faces, (deflection, 0.0), exact)
 }
 
@@ -280,6 +286,23 @@ fn append(whole: &mut TriangleMesh, part: TriangleMesh) {
     );
 }
 
+/// Farther than this from the origin, in millimetres, faces are meshed one
+/// by one. The mesh of a whole body joins points through a grid of integers
+/// that ends some ten times farther out, and is one point from there on.
+const FAR: f64 = 1e11;
+
+/// Whether any vertex of `faces` lies past [`FAR`].
+fn is_far(topo: &Topology, faces: &[FaceId]) -> bool {
+    faces.iter().any(|&face| {
+        face_vertices(topo, face).is_ok_and(|vertices| {
+            vertices.iter().any(|&vertex| {
+                topo.vertex(vertex)
+                    .is_ok_and(|vertex| vertex.point().0.iter().any(|at| at.abs() > FAR))
+            })
+        })
+    })
+}
+
 /// Each face's own triangles. All faces are meshed at once, so that
 /// neighbours share their boundary points; one that has none that way is
 /// tried alone.
@@ -290,9 +313,10 @@ fn mesh_body(
     deflection: f64,
 ) -> Vec<(FaceId, TriangleMesh)> {
     let mut meshes = Vec::with_capacity(faces.len());
-    let grouped =
-        tessellate_solid_grouped_with_tolerance(topo, solid, deflection, DEFAULT_ANGULAR_TOL);
-    if let Ok((mesh, offsets)) = grouped {
+    let grouped = (!is_far(topo, faces)).then(|| {
+        tessellate_solid_grouped_with_tolerance(topo, solid, deflection, DEFAULT_ANGULAR_TOL)
+    });
+    if let Some(Ok((mesh, offsets))) = grouped {
         let mut places = vec![u32::MAX; mesh.positions.len()];
         for range in offsets.windows(2) {
             let range = range[0] as usize..range[1] as usize;

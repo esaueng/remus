@@ -319,6 +319,10 @@ pub enum StepRepairRefusal {
     /// A solid encloses nothing.
     #[error("a solid encloses no volume")]
     NoVolume,
+    /// Whether a solid encloses anything cannot be told, see
+    /// [`StepSolidOutcome::SolidVolumeUndecided`].
+    #[error("whether a solid encloses any volume cannot be told")]
+    VolumeUndecided,
     /// There are more openings than may be covered. None was covered.
     #[error("{found} openings, where at most {limit} are covered")]
     TooManyOpenings {
@@ -453,8 +457,12 @@ pub fn repair_step_solids(
         tolerance_mm: Some(tolerance_mm),
     };
 
-    if surveyed.solids.iter().any(|solid| !solid.has_volume) {
-        return Err(refuse(StepRepairRefusal::NoVolume));
+    for solid in &surveyed.solids {
+        match solid.has_volume {
+            Some(true) => {}
+            Some(false) => return Err(refuse(StepRepairRefusal::NoVolume)),
+            None => return Err(refuse(StepRepairRefusal::VolumeUndecided)),
+        }
     }
     if shape.unread.with_nothing_left > 0 {
         return Err(refuse(StepRepairRefusal::FacesNotRead {
@@ -598,6 +606,7 @@ fn read_back(
             });
         }
         StepSolidOutcome::SolidWithoutVolume => return Err(StepRepairRefusal::NoVolume),
+        StepSolidOutcome::SolidVolumeUndecided => return Err(StepRepairRefusal::VolumeUndecided),
         outcome => {
             return Err(StepRepairRefusal::Unsound {
                 reason: format!("written and read back it is {outcome:?}"),
