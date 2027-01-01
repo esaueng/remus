@@ -44,6 +44,7 @@ use super::pcurve_chart::{
 pub(super) mod facets;
 mod generator_record;
 mod implied_knots;
+mod links;
 mod loop_order;
 pub(super) mod loose_surfaces;
 mod null_step;
@@ -60,7 +61,10 @@ pub(super) mod solid_audit;
 pub mod structure;
 mod structure_damage;
 pub(super) mod unread_faces;
+mod without_body;
 mod wording;
+use links::Relationship;
+use without_body::WithoutBody;
 use wording::Wording;
 
 pub mod assembly {
@@ -943,6 +947,15 @@ pub enum StepImportDiagnostic {
         /// How many the file lists.
         body_count: usize,
     },
+    /// Components of the file's assembly hold no body, only points, curves and
+    /// axes, in shape representations no body is read from: sketches, wires.
+    /// They were left out.
+    ComponentsWithoutBody {
+        /// The lowest-numbered such representation.
+        representation_entity: u64,
+        /// How many such representations the assembly places.
+        representation_count: usize,
+    },
     /// The file states faces that no body and no shape representation lists,
     /// beside bodies that are listed, so they were left out.
     FacesNotListed {
@@ -1041,6 +1054,7 @@ impl StepImportDiagnostic {
             Self::TessellatedBodiesOnly { .. }
             | Self::OccurrencesNotPlaced { .. }
             | Self::BodiesNotRead { .. }
+            | Self::ComponentsWithoutBody { .. }
             | Self::FacesNotListed { .. }
             | Self::LoopReordered { .. }
             | Self::SurfacesNotRead { .. }
@@ -1379,6 +1393,23 @@ impl remus_math::diagnostic::ToDiagnostic for StepImportDiagnostic {
                 usize::try_from(*body_entity).unwrap_or(usize::MAX),
             )
             .with_detail("bodyCount", *body_count),
+            Self::ComponentsWithoutBody {
+                representation_entity,
+                representation_count,
+            } => Diagnostic::new(
+                FailureCategory::Unsupported,
+                "step_components_without_body",
+                format!(
+                    "the file's assembly places {representation_count} shape representations (the \
+                     first #{representation_entity}) that hold only points, curves or axes and no \
+                     body; this import left them out"
+                ),
+            )
+            .with_detail(
+                "representationEntity",
+                usize::try_from(*representation_entity).unwrap_or(usize::MAX),
+            )
+            .with_detail("representationCount", *representation_count),
             Self::FacesNotListed {
                 face_entity,
                 face_count,
@@ -1681,7 +1712,11 @@ fn read_step_impl_with_path(
             StepReadResult {
                 solids: Vec::new(),
                 sheets: Vec::new(),
-                diagnostics: tessellated_only.into_iter().chain(unread).collect(),
+                diagnostics: tessellated_only
+                    .into_iter()
+                    .chain(unread)
+                    .chain(WithoutBody::of(&entities, &HashSet::new()).report())
+                    .collect(),
                 validation: Vec::new(),
             },
             AppendPath::AppendOnly,
@@ -2136,6 +2171,10 @@ struct StepEntity<'a> {
     type_raw: std::borrow::Cow<'a, str>,
     attrs: std::borrow::Cow<'a, str>,
     pos: usize,
+    /// Everything the file refers to in it, where it states more than is here:
+    /// [`shape`] has put it in a plainer form, or taken out of it what cannot
+    /// be read, and with that something is gone. `None` where all is here.
+    dropped: Option<Box<[u64]>>,
 }
 
 impl StepEntity<'_> {
@@ -2153,6 +2192,27 @@ impl StepEntity<'_> {
     /// Raw type token as a plain string slice.
     fn type_str(&self) -> &str {
         self.type_raw.as_ref()
+    }
+
+    /// Whether the file states more of it than is here.
+    const fn is_partial(&self) -> bool {
+        self.dropped.is_some()
+    }
+
+    /// Put `attrs`, which are not all the file states, in the place of its
+    /// attributes.
+    fn shorten(&mut self, attrs: String) {
+        if self.dropped.is_none() {
+            self.dropped = Some(parse_refs_outside_strings(self.attrs_str()).into());
+        }
+        self.attrs = std::borrow::Cow::Owned(attrs);
+    }
+
+    /// Everything the file refers to in it, here or not.
+    fn stated_refs(&self) -> Vec<u64> {
+        let mut refs = parse_refs_outside_strings(self.attrs_str());
+        refs.extend(self.dropped.iter().flatten());
+        refs
     }
 }
 
@@ -2280,6 +2340,7 @@ fn index_entities(
                                     type_raw: std::borrow::Cow::Borrowed(type_slice),
                                     attrs: std::borrow::Cow::Borrowed(attrs_slice),
                                     pos: stmt_pos,
+                                    dropped: None,
                                 },
                             );
                             if previous.is_some() {
@@ -2332,6 +2393,7 @@ fn index_entities(
                                     type_raw: std::borrow::Cow::Owned(type_slice.to_string()),
                                     attrs: std::borrow::Cow::Owned(attrs_slice.to_string()),
                                     pos: stmt_pos,
+                                    dropped: None,
                                 },
                             );
                             if previous.is_some() {
@@ -4656,6 +4718,7 @@ impl<'a> StepBuilder<'a> {
         let BodyUncertainties {
             reached: brep_tolerance_caps,
             stated: stated_uncertainties,
+            without_body,
         } = representation_model_tolerances(entities, roots)?;
         Ok(Self {
             topo,
@@ -4684,7 +4747,7 @@ impl<'a> StepBuilder<'a> {
             null_steps: None,
             null_steps_reported: std::collections::BTreeSet::new(),
             boundary_referrers: None,
-            diagnostics: Vec::new(),
+            diagnostics: without_body.into_iter().collect(),
             face_origins: None,
             face_origin_log: Vec::new(),
             built_faces: Vec::new(),
@@ -16848,6 +16911,30 @@ struct BodyUncertainties {
     /// What its own representation declares, the least where several list it:
     /// what the file says of the body itself.
     stated: HashMap<u64, f64>,
+    /// What the import leaves out because it is no body, if anything.
+    without_body: Option<StepImportDiagnostic>,
+}
+
+/// The attributes `entity` states as a shape representation, if it is one of
+/// those bodies are read from. `bodies` are all that are read.
+fn bodies_representation<'e>(entity: &'e StepEntity<'_>, bodies: &HashSet<u64>) -> Option<&'e str> {
+    if matches!(
+        entity.kind.as_str(),
+        "SHAPE_REPRESENTATION" | "ADVANCED_BREP_SHAPE_REPRESENTATION"
+    ) {
+        return Some(entity.attrs_str());
+    }
+    let states = |kind| find_exact_composite_component(&entity.attrs, kind).is_some();
+    if entity.is_complex()
+        && (states("SHAPE_REPRESENTATION")
+            || states("ADVANCED_BREP_SHAPE_REPRESENTATION")
+            || states("MANIFOLD_SURFACE_SHAPE_REPRESENTATION"))
+    {
+        return find_exact_composite_component(&entity.attrs, "REPRESENTATION");
+    }
+    // Surface models are written in a MANIFOLD_SURFACE_SHAPE_REPRESENTATION,
+    // for one.
+    structure::lists_as_surfaces(entity, bodies).then(|| entity.attrs_str())
 }
 
 /// Resolve the uncertainty cap for every imported body root through the
@@ -16866,8 +16953,12 @@ fn representation_model_tolerances(
         })
         .map(|(&id, _)| id)
         .collect();
+    let without_body = WithoutBody::of(entities, &body_refs);
     if body_refs.is_empty() {
-        return Ok(BodyUncertainties::default());
+        return Ok(BodyUncertainties {
+            without_body: without_body.report(),
+            ..BodyUncertainties::default()
+        });
     }
 
     let mut representation_tolerances = HashMap::new();
@@ -16875,32 +16966,12 @@ fn representation_model_tolerances(
     let mut representation_bodies: HashMap<u64, Vec<u64>> = HashMap::new();
     let mut representation_items: HashMap<u64, HashSet<u64>> = HashMap::new();
     for (&representation_ref, entity) in entities {
-        let attrs = if matches!(
-            entity.kind.as_str(),
-            "SHAPE_REPRESENTATION" | "ADVANCED_BREP_SHAPE_REPRESENTATION"
-        ) {
-            Some(entity.attrs_str())
-        } else if entity.is_complex()
-            && (find_exact_composite_component(&entity.attrs, "SHAPE_REPRESENTATION").is_some()
-                || find_exact_composite_component(
-                    &entity.attrs,
-                    "ADVANCED_BREP_SHAPE_REPRESENTATION",
-                )
-                .is_some()
-                || find_exact_composite_component(
-                    &entity.attrs,
-                    "MANIFOLD_SURFACE_SHAPE_REPRESENTATION",
-                )
-                .is_some())
-        {
-            find_exact_composite_component(&entity.attrs, "REPRESENTATION")
-        } else if structure::lists_as_surfaces(entity, &body_refs) {
-            // Surface models are written in a
-            // MANIFOLD_SURFACE_SHAPE_REPRESENTATION, for one.
-            Some(entity.attrs_str())
-        } else {
-            None
-        };
+        let attrs = bodies_representation(entity, &body_refs).or_else(|| {
+            without_body
+                .representations
+                .contains(&representation_ref)
+                .then(|| entity.attrs_str())
+        });
         let Some(attrs) = attrs else {
             continue;
         };
@@ -16958,36 +17029,14 @@ fn representation_model_tolerances(
     // reuse that context while participating in an unrelated occurrence.
     let mut related_representations: Vec<(u64, u64)> = Vec::new();
     for entity in entities.values() {
-        let relationship_attrs = if entity.kind.as_str() == "SHAPE_REPRESENTATION_RELATIONSHIP" {
-            Some(entity.attrs_str())
-        } else if entity.is_complex()
-            && find_exact_composite_component(
-                &entity.attrs,
-                "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION",
-            )
-            .is_none()
-            && find_exact_composite_component(&entity.attrs, "SHAPE_REPRESENTATION_RELATIONSHIP")
-                .is_some()
-        {
-            find_exact_composite_component(&entity.attrs, "REPRESENTATION_RELATIONSHIP")
-        } else {
-            None
-        };
-        let Some(relationship_attrs) = relationship_attrs else {
-            continue;
-        };
-        let slots = split_attr_slots(relationship_attrs);
-        let Some(first) = slots
-            .get(2)
-            .and_then(AttrSlot::as_ref_id)
-            .filter(|reference| representation_tolerances.contains_key(reference))
+        let Some(relationship) =
+            Relationship::of(entity).filter(|_| !links::is_transformed(entity))
         else {
             continue;
         };
-        let Some(second) = slots
-            .get(3)
-            .and_then(AttrSlot::as_ref_id)
-            .filter(|reference| representation_tolerances.contains_key(reference))
+        let [Some(first), Some(second)] = relationship
+            .ends()
+            .map(|end| end.filter(|reference| representation_tolerances.contains_key(reference)))
         else {
             continue;
         };
@@ -17186,6 +17235,7 @@ fn representation_model_tolerances(
         return Ok(BodyUncertainties {
             reached: result,
             stated,
+            without_body: without_body.report(),
         });
     }
     if let Some(body_ref) = missing.first() {
@@ -17198,6 +17248,7 @@ fn representation_model_tolerances(
     Ok(BodyUncertainties {
         reached: result,
         stated,
+        without_body: without_body.report(),
     })
 }
 
@@ -20755,6 +20806,7 @@ mod tests {
                         definition + 10_000
                     )),
                     pos: 0,
+                    dropped: None,
                 },
             );
         }
@@ -20765,6 +20817,7 @@ mod tests {
                 type_raw: std::borrow::Cow::Borrowed("SHAPE_DEFINITION_REPRESENTATION"),
                 attrs: std::borrow::Cow::Borrowed("#1,#50000"),
                 pos: 0,
+                dropped: None,
             },
         );
 
@@ -29589,6 +29642,7 @@ REPRESENTATION_CONTEXT('','') );\n\
                         type_raw: std::borrow::Cow::Borrowed(type_raw),
                         attrs: std::borrow::Cow::Borrowed(attrs),
                         pos: 0,
+                        dropped: None,
                     },
                 );
             }

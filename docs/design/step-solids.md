@@ -321,6 +321,11 @@ without holes, closed one piece into one solid.
 
 ### What it does not do
 
+- Keep what has no body. A component of the assembly that holds only points,
+  curves and axes is no part of any solid; the result is without it, and the
+  diagnostics say so (`ComponentsWithoutBody`). That holds only where all the
+  file links to the component is known and has no body, surface or face, by
+  whatever entity it is linked; any doubt refuses the file.
 - Drop faces. A second copy of a face of a solid is a loose face and refuses.
   So do surfaces that are no faces (`SurfacesNotRead`).
 - Cover an open body beside a closed one: which of the two was meant to close

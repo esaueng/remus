@@ -10,7 +10,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::generator_record::record_geometry_links;
-use super::structure::{is_transformed, representation_items};
+use super::links::is_transformed;
+use super::structure::representation_items;
 use super::wording::{is_any_of, stated_as};
 use super::{
     AttrSlot, StepEntity, is_sheet_model, is_solid_brep, parse_refs_outside_strings,
