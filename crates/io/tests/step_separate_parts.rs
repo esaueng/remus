@@ -346,6 +346,42 @@ fn many_parts_of_one_shell_are_turned_together_or_not_at_all() {
     }
 }
 
+/// Rings nearer to each other than the triangles of so wide a part may be off,
+/// each in the boxes of others, beside a cube so far away that the triangles of
+/// the file are coarse.
+#[test]
+fn slender_rings_near_each_other_are_told() {
+    const RINGS: u32 = 12;
+    let ring = Ring(10.0, 0.05);
+
+    let mut topo = Topology::new();
+    let mut solids = vec![Cube(20.0).make(&mut topo)];
+    transform_solid(&mut topo, solids[0], &Mat4::translation(2e3, 0.0, 0.0)).unwrap();
+    for place in 0..RINGS {
+        let solid = ring.make(&mut topo);
+        let up = Mat4::translation(0.0, 0.0, 0.2 * f64::from(place));
+        let leaning = Mat4::rotation_y(0.6) * Mat4::rotation_x(0.6) * up;
+        transform_solid(&mut topo, solid, &leaning).unwrap();
+        solids.push(solid);
+    }
+    let mut outer = Vec::new();
+    for &solid in &solids {
+        outer.extend(solid_faces(&topo, solid).unwrap());
+    }
+    let count = outer.len();
+    let outer = topo.add_shell(Shell::new(outer).unwrap());
+    let one = topo.add_solid(Solid::new(outer, Vec::new()));
+    let text = write_step(&topo, &[one]).unwrap();
+    let volume = 8e3 + f64::from(RINGS) * ring.volume();
+    assert_closed(&text, volume, (0, 0), "as they are");
+    let all = entities(&text, "ADVANCED_FACE");
+    for way in WAYS {
+        let what = format!("{way:?}");
+        assert_closed(&turned(&text, &all, way), volume, (1, count), &what);
+        assert_undecided(&turned(&text, &all[6..7], way), &what);
+    }
+}
+
 /// What is not decided is given as the file states it: the cube wound into
 /// its material, the ring out of it.
 #[test]

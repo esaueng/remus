@@ -77,7 +77,7 @@ stretch of boundary look the same way if their triangles run along it in
 opposite directions. Where the triangles of faces related so close, the sign
 of the volume they enclose says whether the faces look out of it. Whether that
 is material or a void depends on how many other such groups they lie in, which
-a ray from any of their corners tells that leaves out their own triangles.
+a ray from any of their corners tells, sent at those others alone.
 Neither asks for triangles finer than a part is thick, so a ring a million
 times thinner than it is wide is told as any other. The sign is trusted where
 the volume is more than fits between the faces and their triangles, or where
@@ -93,16 +93,23 @@ and nothing of one tells which way another points (`step/solids/sides.rs`).
 One part whose faces point inward beside one that is not told is
 `FaceSidesUndecided`. To be told, a part is meshed by its own size where the
 triangles of the whole file are coarser: they say how near another part may
-come before a corner could lie on either side of it.
+come before a corner could lie on either side of it. That is measured on the
+triangles as they are, as those of a slender rod may be allowed more than it is
+thick and keep far nearer. Where parts come nearer than that, as rings a fifth
+of a millimetre apart, the faces themselves are asked whether they hold the
+corner, with no finer triangles.
 
-The work grows with the file. A part whose corners lie in the box of no other
-lies in none, and takes no ray; a tree of triangles is built only over parts
-that may hold another, and triangles are held against each other only where
-faces come into each other's boxes. Of 1,600 rings and blocks in one shell
-the check takes about twice as long as without all this, and some ten times as
-long where half of them are rings ten thousand times thinner than wide, whose
-triangles are each held against their neighbours. Rays and pairs of triangles
-are bounded; what is not read by then is not told, and the solid undecided.
+The work grows with the file and with how many parts come into each other's
+boxes. A part whose corners lie in the box of no other lies in none, and takes
+no ray; any other is held against those alone whose boxes it lies in, one by
+one. Faces whose triangles are not related bound something only together, and
+count as one. Triangles are held against each other only where faces come into
+each other's boxes. Of 1,600 rings and blocks in one shell the check takes
+about two and a half times as long as without all this, and some fifteen times
+as long where half of them are rings ten thousand times thinner than wide,
+whose triangles are each held against their neighbours. Rays, pairs of
+triangles and faces read are bounded; what is not read by then is not told, and
+the solid undecided.
 
 One fault leaves every normal pointing out. A loop on a ball or a ring bounds
 two regions, and the normal says which is meant, so a wrong one does not turn
@@ -229,7 +236,7 @@ of how far that is off.
 Exact volumes come with `StepCheckOptions::with_exact_volumes`. It holds the
 integration as a function pointer, and nothing else names it: a program that
 never calls it is linked without. On wasm32 (release, before `wasm-opt`) the
-check adds 431 KB to a program that already reads and meshes STEP files, where
+check adds 460 KB to a program that already reads and meshes STEP files, where
 it added 1,554 KB with exact volumes always there.
 
 ### Faces the file does not state in full

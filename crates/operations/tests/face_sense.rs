@@ -234,6 +234,11 @@ fn faces_joined_by_edges_of_their_own_are_related() {
     assert_eq!(found, InwardFaces::default());
 }
 
+/// What the triangles tell with nobody else to ask.
+fn tell(faces: &[FaceTriangles<'_>]) -> TriangleSides {
+    sides_by_triangles(faces, &mut |_, points| vec![None; points.len()])
+}
+
 /// The triangles of each face of a solid, meshed together.
 fn face_meshes(topo: &Topology, solid: SolidId, deflection: f64) -> Vec<TriangleMesh> {
     let (mesh, offsets) =
@@ -291,7 +296,7 @@ fn triangles_tell_which_way_faces_look() {
                 for outward in [true, false] {
                     let meshes = face_meshes(&topo, solid, deflection);
                     let told = |known: &dyn Fn(usize) -> Option<bool>| {
-                        sides_by_triangles(&asked(&topo, solid, &meshes, deflection, known))
+                        tell(&asked(&topo, solid, &meshes, deflection, known))
                     };
                     let all = TriangleSides {
                         outward: vec![Some(outward); count],
@@ -335,8 +340,7 @@ fn a_thin_ring_is_told_by_coarse_triangles() {
             for outward in [true, false] {
                 for deflection in [0.5, 0.02] {
                     let meshes = face_meshes(&topo, solid, deflection);
-                    let told =
-                        sides_by_triangles(&asked(&topo, solid, &meshes, deflection, |_| None));
+                    let told = tell(&asked(&topo, solid, &meshes, deflection, |_| None));
                     assert_eq!(
                         told,
                         TriangleSides {
@@ -395,6 +399,51 @@ fn prism_tube((outer, radius): (u32, f64), (inner, bore): (u32, f64)) -> Triangl
     mesh
 }
 
+/// A void in a block whose faces do not start from equal points, so that no
+/// one of them is known to go with another: only together they hold it.
+#[test]
+fn a_void_in_faces_that_are_not_related_is_told() {
+    let mut topo = Topology::new();
+    let block = make_box(&mut topo, 20.0, 20.0, 20.0).unwrap();
+    let void = make_box(&mut topo, 4.0, 5.0, 6.0).unwrap();
+    transform_solid(&mut topo, void, &Mat4::translation(7.0, 6.0, 5.0)).unwrap();
+    let mut meshes = face_meshes(&topo, block, 0.1);
+    let of_block = meshes.len();
+    meshes.extend(face_meshes(&topo, void, 0.1));
+    let mut moved = 0.0;
+    for (face, mesh) in meshes.iter_mut().enumerate() {
+        // Only points of its own, those of the block moved by a hair.
+        if face < of_block {
+            moved += 1e-13;
+        }
+        let by = if face < of_block { moved } else { 0.0 };
+        mesh.positions = mesh
+            .indices
+            .iter()
+            .map(|&at| mesh.positions[at as usize])
+            .map(|at| Point3::new(at.x(), at.y(), at.z() + by))
+            .collect();
+        mesh.indices = (0..).take(mesh.indices.len()).collect();
+    }
+    for void_outward in [false, true] {
+        let one = |mesh| FaceTriangles {
+            mesh,
+            off: 0.0,
+            outward: None,
+        };
+        let told = tell(&meshes.iter().map(one).collect::<Vec<_>>());
+        let wanted: Vec<_> = (0..meshes.len())
+            .map(|face| Some(face < of_block || void_outward))
+            .collect();
+        assert_eq!(told.outward, wanted);
+        for mesh in &mut meshes[of_block..] {
+            for corners in mesh.indices.chunks_exact_mut(3) {
+                corners.swap(1, 2);
+            }
+        }
+    }
+}
+
 /// The rims of a tube in unlike numbers of pieces: the walls inside come out
 /// through those outside, and the volume may have the wrong sign.
 #[test]
@@ -415,7 +464,7 @@ fn triangles_that_run_through_each_other_do_not_tell() {
             };
             let expected = tells.then_some(outward);
             assert_eq!(look_out_of_their_own(&[face]), expected, "{outer} {inner}");
-            assert_eq!(sides_by_triangles(&[face]).outward, [expected]);
+            assert_eq!(tell(&[face]).outward, [expected]);
         }
     }
 }
@@ -460,7 +509,7 @@ fn one_face_turned_contradicts_its_neighbours_triangles() {
     for face in solid_faces(&topo, solid).unwrap() {
         topo.face_mut(face).unwrap().compose_orientation(true);
         let meshes = face_meshes(&topo, solid, 0.05);
-        let told = sides_by_triangles(&asked(&topo, solid, &meshes, 0.05, |_| None));
+        let told = tell(&asked(&topo, solid, &meshes, 0.05, |_| None));
         assert!(!told.contradicted);
         let inward = told.outward.iter().filter(|&&side| side == Some(false));
         assert_eq!(inward.count(), 1, "{face:?}");

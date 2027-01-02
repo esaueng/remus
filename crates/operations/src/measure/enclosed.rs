@@ -132,7 +132,7 @@ impl VolumeTotal {
 /// The volume that triangles enclose, summed from a point near them, and what
 /// rounding leaves in doubt of it.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct TriangleVolume {
+pub struct TriangleVolume {
     about: Point3,
     six: Sum,
     products: f64,
@@ -141,7 +141,7 @@ pub(crate) struct TriangleVolume {
 }
 
 impl TriangleVolume {
-    pub(crate) fn about(about: Point3) -> Self {
+    pub fn about(about: Point3) -> Self {
         Self {
             about,
             six: Sum::default(),
@@ -153,7 +153,7 @@ impl TriangleVolume {
 
     /// Add the triangles of `mesh`, turned round unless `as_wound`. Their
     /// area.
-    pub(crate) fn add(&mut self, mesh: &TriangleMesh, as_wound: bool) -> f64 {
+    pub fn add(&mut self, mesh: &TriangleMesh, as_wound: bool) -> f64 {
         let mut own = 0.0;
         for [a, b, c] in triangles(mesh) {
             let (from, along, across) = (a - self.about, b - a, c - a);
@@ -173,18 +173,18 @@ impl TriangleVolume {
     }
 
     /// Positive where the triangles look outward.
-    pub(crate) fn volume(&self) -> f64 {
+    pub fn volume(&self) -> f64 {
         self.six.value() / 6.0
     }
 
     /// How far a corner may lie from where it is meant to, for rounding.
-    pub(crate) fn step(&self) -> f64 {
+    pub fn step(&self) -> f64 {
         let [x, y, z] = self.place;
         f64::EPSILON * Vec3::new(x, y, z).length()
     }
 
     /// How far [`Self::volume`] may be off for rounding.
-    pub(crate) fn rounding(&self) -> f64 {
+    pub fn rounding(&self) -> f64 {
         // Corners that move by no more than some length sweep no more than
         // that times the area.
         PRODUCT * f64::EPSILON * self.products / 6.0 + self.step() * self.area

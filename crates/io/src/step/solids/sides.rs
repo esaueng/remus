@@ -3,12 +3,14 @@
 use std::borrow::Cow;
 
 use remus_math::aabb::Aabb3;
+use remus_math::vec::{Point3, Vec3};
+use remus_operations::classify::{PointClassification, classify_points};
 use remus_operations::face_sense::{
     FaceTriangles, chooses_region, inward_by_few_faces, run_through_others, sides_by_triangles,
 };
 use remus_operations::tessellate::TriangleMesh;
 use remus_topology::Topology;
-use remus_topology::face::FaceId;
+use remus_topology::face::{FaceId, FaceSurface};
 
 use super::super::reader::shape::ShapeBody;
 use super::measure::{aside, mesh_body};
@@ -33,6 +35,10 @@ pub(super) enum Facing {
 /// A part's diagonal over the deflection it is meshed with at most, to be
 /// told which side it looks to.
 const DEFLECTIONS: f64 = 100.0;
+
+/// Faces of the parts of one solid that may be read themselves to see whether
+/// they hold a point, counted each time.
+const MAX_FACES_READ: usize = 1 << 18;
 
 /// The triangles of a solid's faces, those of each part no coarser than its
 /// own size asks for.
@@ -83,6 +89,19 @@ impl<'a> Meshes<'a> {
         Ok(Self { of, parts })
     }
 
+    /// How far the triangles of each face lie from it, as they are: those of a
+    /// slender part may be allowed more than it is thick, and keep far nearer.
+    fn measured(
+        &self,
+        topo: &Topology,
+        faces: &[(FaceId, TriangleMesh)],
+    ) -> Result<Vec<f64>, IoError> {
+        let one = |((mesh, off), (face, _)): (&(Cow<'_, TriangleMesh>, f64), &(FaceId, _))| {
+            Ok(stand_off(topo.face(*face)?.surface(), mesh).map_or(*off, |own| own.min(*off)))
+        };
+        self.of.iter().zip(faces).map(one).collect()
+    }
+
     fn asked(&self, outward: &[Option<bool>]) -> Vec<FaceTriangles<'_>> {
         self.of
             .iter()
@@ -94,6 +113,89 @@ impl<'a> Meshes<'a> {
             })
             .collect()
     }
+}
+
+/// How far triangles lie at most from the surface their corners lie on. `None`
+/// for a surface that does not tell.
+///
+/// How far a point lies inside a cylinder, a cone or a ball is a concave
+/// function of it: in the middle of a triangle it is no less than a third of
+/// what it is anywhere in it. Across a ring and along it a triangle bends to
+/// either side, so there the middles of its sides are asked too. In the mesh of
+/// a ring some run the one way and some the other; for any triangle that would
+/// be no proof.
+fn stand_off(surface: &FaceSurface, mesh: &TriangleMesh) -> Option<f64> {
+    // How far a point is out from an axis and up along it.
+    let about = |origin: Point3, axis: Vec3, point: Point3| {
+        let from = point - origin;
+        (from.cross(axis).length(), from.dot(axis))
+    };
+    match surface {
+        FaceSurface::Plane { .. } | FaceSurface::Nurbs(_) => None,
+        FaceSurface::Cylinder(wall) => farthest(mesh, false, |point| {
+            about(wall.origin(), wall.axis(), point).0 - wall.radius()
+        }),
+        FaceSurface::Cone(wall) => {
+            let (sin, cos) = wall.half_angle().sin_cos();
+            farthest(mesh, false, |point| {
+                let (out, up) = about(wall.apex(), wall.axis(), point);
+                out.mul_add(sin, -(up.abs() * cos))
+            })
+        }
+        FaceSurface::Sphere(ball) => farthest(mesh, false, |point| {
+            (point - ball.center()).length() - ball.radius()
+        }),
+        FaceSurface::Torus(ring) => farthest(mesh, true, |point| {
+            let (out, up) = about(ring.center(), ring.z_axis(), point);
+            (out - ring.major_radius()).hypot(up) - ring.minor_radius()
+        }),
+    }
+}
+
+/// No less than how far any triangle of `mesh` lies from where `off` is
+/// nothing; see [`stand_off`].
+fn farthest(
+    mesh: &TriangleMesh,
+    bends_both_ways: bool,
+    off: impl Fn(Point3) -> f64,
+) -> Option<f64> {
+    let at_corners = mesh
+        .positions
+        .iter()
+        .fold(0.0_f64, |most, &corner| most.max(off(corner).abs()));
+    let mut between = 0.0_f64;
+    for corners in mesh.indices.chunks_exact(3) {
+        let at = |at: usize| mesh.positions.get(corners[at] as usize).copied();
+        let (a, b, c) = (at(0)?, at(1)?, at(2)?);
+        between = between.max(off(a + ((b - a) + (c - a)) * (1.0 / 3.0)).abs());
+        if bends_both_ways {
+            for (from, to) in [(a, b), (b, c), (c, a)] {
+                between = between.max(off(from + (to - from) * 0.5).abs());
+            }
+        }
+    }
+    let off = 3.0 * (between + at_corners);
+    off.is_finite().then_some(off)
+}
+
+/// Whether `faces`, which close, hold each of `points`: read from the faces
+/// themselves, however near they come to it. `None` for one that lies on them.
+fn hold(topo: &mut Topology, faces: &[FaceId], points: &[Point3]) -> Vec<Option<bool>> {
+    /// Nearer than this to a face a point lies on it, as every vertex may.
+    const ON: f64 = 1e-7;
+
+    let places = aside(topo, faces, |topo, solid| {
+        classify_points(topo, solid, points, ON, ON)
+    });
+    let Ok(Ok(places)) = places else {
+        return vec![None; points.len()];
+    };
+    let one = |place| match place {
+        PointClassification::Inside => Some(true),
+        PointClassification::Outside => Some(false),
+        PointClassification::OnBoundary => None,
+    };
+    places.into_iter().map(one).collect()
 }
 
 /// Where the faces of a closed solid point: what is known from the faces
@@ -112,15 +214,29 @@ pub(super) fn facing(
     if sides.folds_back {
         return Ok(Facing::Both);
     }
+    let meshes = Meshes::of(topo, faces, &sides.parts, deflection)?;
+    // A face that is a part by itself, a whole ring, is bounded by nothing but
+    // its seams: there is no other region it could be.
     let mut choosing = Vec::new();
-    for (place, (face, _)) in faces.iter().enumerate() {
-        if chooses_region(topo.face(*face)?.surface()) {
+    for &place in meshes.parts.iter().filter(|part| part.len() > 1).flatten() {
+        if chooses_region(topo.face(faces[place].0)?.surface()) {
             choosing.push(place);
         }
     }
-    let meshes = Meshes::of(topo, faces, &sides.parts, deflection)?;
     let asked = meshes.asked(&sides.outward);
-    let told = sides_by_triangles(&asked);
+    let mut near = asked.clone();
+    for (face, off) in near.iter_mut().zip(meshes.measured(topo, faces)?) {
+        face.off = off;
+    }
+    let mut left = MAX_FACES_READ;
+    let told = sides_by_triangles(&near, &mut |places, points| {
+        let Some(rest) = left.checked_sub(places.len() * points.len()) else {
+            return vec![None; points.len()];
+        };
+        left = rest;
+        let own: Vec<FaceId> = places.iter().map(|&place| faces[place].0).collect();
+        hold(topo, &own, points)
+    });
     if told.contradicted || run_through_others(&asked, &choosing) {
         return Ok(Facing::Both);
     }
