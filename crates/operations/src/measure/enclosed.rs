@@ -155,7 +155,8 @@ impl TriangleVolume {
     /// area.
     pub fn add(&mut self, mesh: &TriangleMesh, as_wound: bool) -> f64 {
         let mut own = 0.0;
-        for [a, b, c] in triangles(mesh) {
+        for corners in triangles(mesh) {
+            let [a, b, c] = from_widest_corner(corners);
             let (from, along, across) = (a - self.about, b - a, c - a);
             let doubled = along.cross(across);
             let six = from.dot(doubled);
@@ -288,6 +289,22 @@ fn triangles(mesh: &TriangleMesh) -> impl Iterator<Item = [Point3; 3]> + '_ {
         .map(|corners| [0, 1, 2].map(|at| mesh.positions[corners[at] as usize]))
 }
 
+/// The corners of a triangle in their order, from the one its two shorter
+/// sides meet in.
+///
+/// Rounding of their product grows with their lengths. Two long sides of a
+/// sliver leave more of it than the sliver has area.
+fn from_widest_corner([a, b, c]: [Point3; 3]) -> [Point3; 3] {
+    let [ab, bc, ca] = [b - a, c - b, a - c].map(Vec3::length_squared);
+    if ab > bc && ab >= ca {
+        [c, a, b]
+    } else if ca > bc {
+        [b, c, a]
+    } else {
+        [a, b, c]
+    }
+}
+
 /// The volume between a triangle and its face, positive where the face lies
 /// on the side the triangle looks to, from the middles of `parts²` equal
 /// parts of it. `None` where the face is not where the triangle says.
@@ -387,6 +404,36 @@ mod tests {
                     let share = if index == 0 { 1e-6 } else { 0.05 };
                     assert!(read.error <= share * volume, "{read:?} {volume}");
                 }
+            }
+        }
+    }
+
+    /// A needle with a base of three millionths and a length of a thousand,
+    /// whichever corner its triangles are stated from.
+    #[test]
+    fn rounding_of_a_needle_stays_below_its_volume() {
+        const WIDE: f64 = 3e-6;
+        let corners = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(WIDE, 0.0, 0.0),
+            Point3::new(0.0, WIDE, 0.0),
+            Point3::new(0.0, 0.0, 1e3),
+        ];
+        let volume = WIDE * WIDE * 1e3 / 6.0;
+        for turn in 0..3 {
+            let mesh = TriangleMesh {
+                positions: corners.to_vec(),
+                indices: [[0_u32, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]]
+                    .iter()
+                    .flat_map(|of| [0, 1, 2].map(|at| of[(at + turn) % 3]))
+                    .collect(),
+                ..TriangleMesh::default()
+            };
+            for about in corners {
+                let mut read = TriangleVolume::about(about);
+                read.add(&mesh, true);
+                assert!((read.volume() - volume).abs() <= read.rounding());
+                assert!(read.rounding() < 1e-3 * volume, "{read:?}");
             }
         }
     }

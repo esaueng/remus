@@ -325,6 +325,17 @@ fn a_hair_thin_part_far_from_a_cube_is_told_by_itself() {
     }
 }
 
+/// Rings so thin that two long sides of their triangles leave more rounding in
+/// the area than there is of it: of a wire of a ten-thousandth of a millimetre
+/// around two metres, and of one ten times thinner.
+#[test]
+fn a_part_thinner_than_its_long_triangles_round_to_is_told() {
+    for tube in [5e-5, 5e-6] {
+        let file = Parts::of(&[Ring(1000.0, tube), Cube(1.0)], 199.5, true);
+        file.assert_each_subset(&format!("a ring of {tube} and a cube"));
+    }
+}
+
 /// A hundred parts in one shell, in a row.
 #[test]
 fn many_parts_of_one_shell_are_turned_together_or_not_at_all() {

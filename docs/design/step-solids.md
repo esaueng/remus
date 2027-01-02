@@ -79,14 +79,17 @@ of the volume they enclose says whether the faces look out of it. Whether that
 is material or a void depends on how many other such groups they lie in, which
 a ray from any of their corners tells, sent at those others alone.
 Neither asks for triangles finer than a part is thick, so a ring a million
-times thinner than it is wide is told as any other. The sign is trusted where
-the volume is more than fits between the faces and their triangles, or where
-no two of the triangles run through each other, as those of a thin wall may
-whose rims are cut in unlike numbers of pieces; it has to be clear of rounding
-as well. Where the triangles do not close, a ray from one crosses the others
-an even number of times on the outside. Triangles that contradict each other,
-or what the rays said, make the solid `FaceSidesUndecided`, as does a volume
-that comes out negative all the same.
+times thinner than it is wide is told as any other. It ends where the points of
+triangles are merged, at a millionth of a millimetre: the triangles of a ring
+not much thicker do not close, and a solid with one among its parts is
+undecided. By itself such a ring is `SolidWithoutVolume`. The sign is trusted
+where the volume is more than fits between the faces and their triangles, or
+where no two of the triangles run through each other, as those of a thin wall
+may whose rims are cut in unlike numbers of pieces; it has to be clear of
+rounding as well. Where the triangles do not close, a ray from one crosses the
+others an even number of times on the outside. Triangles that contradict each
+other, or what the rays said, make the solid `FaceSidesUndecided`, as does a
+volume that comes out negative all the same.
 
 Faces that share no vertex and no stretch of an edge belong to separate parts,
 and nothing of one tells which way another points (`step/solids/sides.rs`).
