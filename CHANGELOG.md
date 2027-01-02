@@ -8,6 +8,23 @@ repository. The
 
 ## Unreleased
 
+* **STEP solids with faces inside out.** `check_step_solids` and
+  `repair_step_solids` turned only the faces they found to point into the
+  material. Where others did too and were not found, the result was closed and
+  its volume wrong. A solid is now turned as a whole, where some of its faces
+  point inward and none outward, and that is counted (`turned_solids`),
+  reported and a doubt of the repair. Any other solid with faces that point
+  inward, or of which that cannot be told, is the new outcome
+  `FaceSidesUndecided`, and the repair refuses it. This includes solids with a
+  few faces inside out, which were turned before. Spheres and tori whose
+  normal makes them the rest of their surface are found where they do not fit
+  the body. Each separate part of a solid is told by itself, down to some
+  millionths of a millimetre thick, and one that is not told keeps the others
+  from being turned.
+  Exact volumes of solids of several separate parts are the sum of theirs;
+  they came from triangles before, off by up to some thousandths with a
+  stated error of next to nothing.
+
 * **Whether a STEP file holds closed solids.** `check_step_solids` (native
   Rust) reads a file's bytes and says whether it holds closed solids, loose
   faces, no solid, or nothing this reader can judge, with counts, volumes and

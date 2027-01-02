@@ -23,28 +23,116 @@ is its `outcome`:
    `Unsupported` and `LimitExceeded`, which say nothing against the file.
 2. `FacesNotTriangulated`
 3. `NoSolid`
-4. `SolidWithoutVolume`: at most `max(diagonal³ · 1e-12, 1e-12)` mm³, by the
+4. `FaceSidesUndecided`: every edge is used once each way, and it cannot be
+   told which side of the faces of a solid its material lies on.
+5. `SolidWithoutVolume`: at most `max(diagonal³ · 1e-12, 1e-12)` mm³, by the
    solid's own diagonal.
-5. `SolidVolumeUndecided`: whether a solid has a volume cannot be told.
-6. `EdgesOffFaces`: every edge is used once each way, but some leave the
+6. `SolidVolumeUndecided`: whether a solid has a volume cannot be told.
+7. `EdgesOffFaces`: every edge is used once each way, but some leave the
    surface of a face they bound.
-7. `LooseFaces`: faces beside the solids, read or not, or surfaces that are no
+8. `LooseFaces`: faces beside the solids, read or not, or surfaces that are no
    faces.
-8. `ClosedSolids`
+9. `ClosedSolids`
 
 A solid is one the file states as a solid and whose shells close. An edge
 used once does not open it where it lies along edges of other faces within
 the uncertainty declared for the body (see below; `solid_audit.rs`,
 `free_edges.rs`); such edges are counted in `open_edges`. However a body is stated, as exact faces, facets or
 triangles, every edge has to be used twice, once each way. Faces whose
-normals point into the material are found by rays and turned round before
+normals point into the material are found by rays and taken as turned when
 that is asked; where rays cannot tell, as beside faces stated twice, the
 edges decide (`solid_audit.rs`, `fits_a_solid`), and where they cannot either
 the body counts as open. Faces of an open solid, and of every surface model,
-closed or not, are loose. Faces whose normals point into the material are
-turned round before anything is measured, and counted in `inverted_faces`. A
-shell may hold
-several separate bodies: that is one solid, and its `pieces` tell.
+closed or not, are loose. A shell may hold several separate bodies: that is
+one solid, and its `pieces` tell.
+
+### Faces that point into the material
+
+A normal that points into the material makes its face count against the
+volume, and the edges do not show it. A solid is turned round as a whole or
+not at all:
+
+| Normals found, over all separate parts | What is done |
+|---------------|--------------|
+| all out of the material | nothing |
+| some into it, none out of it | every face is turned; `turned_solids`, `inverted_faces`, `step_solid_turned_round` |
+| some into it and some out of it | nothing; `FaceSidesUndecided` |
+| some not to be told | nothing; `FaceSidesUndecided`, or `SolidWithoutVolume` or `SolidVolumeUndecided` where that holds |
+
+Everything that is said of a solid, its outcome, counts, triangles and volume,
+comes from that one decision: nothing is turned before it is made, so an
+undecided solid has the triangles the file states.
+
+Turning only the faces found to point inward looked like the better repair and
+was not: where one of the others had merely not been found, the result was
+closed, and its volume wrong with nothing to show for it. So a block with one
+normal wrong is `FaceSidesUndecided` too, though its volume could be guessed.
+Nor is the volume of such a solid given: it is 0, with the box of the solid as
+its error.
+
+Where normals point is read in two steps. Rays from points beside the faces
+settle most of them (`face_sense.rs`, `inward_faces`). For the rest the
+triangles are asked (`face_sense/triangles.rs`): two faces that share a
+stretch of boundary look the same way if their triangles run along it in
+opposite directions. Where the triangles of faces related so close, the sign
+of the volume they enclose says whether the faces look out of it. Whether that
+is material or a void depends on how many other such groups they lie in, which
+a ray from any of their corners tells, sent at those others alone.
+Neither asks for triangles finer than a part is thick, so a ring a million
+times thinner than it is wide is told as any other. It ends where the points of
+triangles are merged, at a millionth of a millimetre: the triangles of a ring
+not much thicker do not close, and a solid with one among its parts is
+undecided. By itself one that is millimetres wide is `SolidWithoutVolume`, and
+a smaller one undecided too. The sign is trusted where the volume is more than
+fits between the faces and their triangles, or where no two of the triangles
+run through each other, as those of a thin wall may whose rims are cut in
+unlike numbers of pieces; it has to be clear of rounding as well. Where the
+triangles do not close, a ray from one crosses the others an even number of
+times on the outside. Triangles that contradict each other, or what the rays
+said, make the solid `FaceSidesUndecided`, as does a volume that comes out
+negative all the same.
+
+Faces that share no vertex and no stretch of an edge belong to separate parts,
+and nothing of one tells which way another points (`step/solids/sides.rs`).
+One part whose faces point inward beside one that is not told is
+`FaceSidesUndecided`. To be told, a part is meshed by its own size where the
+triangles of the whole file are coarser: they say how near another part may
+come before a corner could lie on either side of it. That is measured on the
+triangles as they are, as those of a slender rod may be allowed more than it is
+thick and keep far nearer. Where parts come nearer than that, as rings a fifth
+of a millimetre apart, the faces themselves are asked whether they hold the
+corner, with no finer triangles.
+
+The work grows with the file and with how many parts come into each other's
+boxes. A part whose corners lie in the box of no other lies in none, and takes
+no ray; any other is held against those alone whose boxes it lies in, one by
+one. Faces whose triangles are not related bound something only together, and
+count as one. Triangles are held against each other only where faces come into
+each other's boxes. Of 1,600 rings and blocks in one shell the check takes
+about two and a half times as long as without all this, and some fifteen times
+as long where half of them are rings ten thousand times thinner than wide,
+whose triangles are each held against their neighbours. Rays, pairs of
+triangles and faces read are bounded; what is not read by then is not told, and
+the solid undecided.
+
+One fault leaves every normal pointing out. A loop on a ball or a ring bounds
+two regions, and the normal says which is meant, so a wrong one does not turn
+the face but makes it the rest of the ball (`face_sense/regions.rs`). That is
+told by how the face meets the others, and is `FaceSidesUndecided`, where
+
+- it turns back along the face beside it, with no angle between them, as at
+  every rounded corner, and goes on round the ball (the sides of a thin lens
+  meet at next to no angle as well, and end soon);
+- it runs through other faces;
+- it makes all the others point into the material. Then the file is as right
+  with that one normal turned as with all the others, and the two are different
+  solids: a cap of a ball written inside out is the rest of the ball with one
+  normal wrong. So some solids that are written inside out as a whole are not
+  turned either.
+
+Where it does none of these the file is a sound one of another part, and is
+taken at its word: half a ball on a block with that normal turned is the block
+with half a ball out of it. Nothing in the file tells that the other was meant.
 
 ### Which uncertainty counts
 
@@ -144,10 +232,15 @@ faces are exact, and curved ones are read between their triangles, so a lens
 thinner than the deflection is not called empty. What is not certain to be
 empty counts as a volume.
 
+A solid of several parts is integrated part by part, each counted as material
+or as a void by its own triangles: taken together such solids mostly do not
+meet what the exact rules ask for, and were read from triangles with no word
+of how far that is off.
+
 Exact volumes come with `StepCheckOptions::with_exact_volumes`. It holds the
 integration as a function pointer, and nothing else names it: a program that
 never calls it is linked without. On wasm32 (release, before `wasm-opt`) the
-check adds 343 KB to a program that already reads and meshes STEP files, where
+check adds 460 KB to a program that already reads and meshes STEP files, where
 it added 1,554 KB with exact volumes always there.
 
 ### Faces the file does not state in full
@@ -221,8 +314,10 @@ file and a report) or a `StepRepairError` with a typed `StepRepairRefusal`.
 The work on the faces is `remus_operations::solidify::close_faces`, which
 knows nothing of files.
 
-1. Solids that close are kept as they are. All other faces are joined within
-   the tolerance, by default `min(0.05, max(1e-7, diagonal · 1e-3))` mm.
+1. Solids that close are kept as they are, or turned round as the check turns
+   them. One whose faces point both ways refuses (`FaceSidesUndecided`). All
+   other faces are joined within the tolerance, by default
+   `min(0.05, max(1e-7, diagonal · 1e-3))` mm.
 2. Only if the file then holds no solid at all, the openings that are left
    are covered: at most `max_openings` (16), and none if there are more.
 3. The result is written, read back by the check and compared: every face in
@@ -313,6 +408,11 @@ Time and memory are in proportion to the faces and edges, but for these:
 - `UnplacedBodies`: the file places bodies, and does not say where some
   belong.
 - `ReorderedLoops`: the edges of a loop were put in order.
+- `TurnedSolids`: a solid was written inside out and turned as a whole.
+- `TurnedFaces`: faces of what the file states as a solid, and which did not
+  close, lay the other way round than their neighbours and were turned when
+  they were joined. In a surface model the way a face lies says nothing, so
+  that is no reason there.
 - `EdgesOffFaces`: edges left a face they bound, and joining moved them onto
   it. Which of the two was right is not in the file.
 

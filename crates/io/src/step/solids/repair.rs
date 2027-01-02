@@ -222,6 +222,14 @@ pub struct StepRepairReport {
     /// Edges of the file as it came that left a face they bound, see
     /// [`StepSolidCheck::edges_off_faces`]. None of the result does.
     pub edges_off_faces: usize,
+    /// Solids of the file as it came that were turned round, see
+    /// [`StepSolidCheck::turned_solids`]. They are written the right way
+    /// round.
+    pub turned_solids: usize,
+    /// Faces of other bodies the file states as solids that were turned round
+    /// when they were joined, as their neighbours lie the other way. In a
+    /// surface model the way a face lies says nothing, and is not counted.
+    pub turned_faces: usize,
     /// The file as it came.
     pub before: StepShapeCounts,
     /// The file that was written, read back.
@@ -259,6 +267,12 @@ pub enum StepRepairDoubt {
     /// Edges of the file left the surface of a face they bound. They no
     /// longer do, and which of the two was right is not known.
     EdgesOffFaces,
+    /// The file states solids inside out. They were turned round as a whole,
+    /// which is most likely what was meant.
+    TurnedSolids,
+    /// Faces of what the file states as solids lay the other way round than
+    /// their neighbours, and were turned round when they were joined.
+    TurnedFaces,
 }
 
 impl StepRepairReport {
@@ -267,8 +281,8 @@ impl StepRepairReport {
     /// There is none where edges were only joined, or where one flat face
     /// closed one piece into one solid: every other cover would have to
     /// leave the plane its whole edge lies in. Either way the file has to
-    /// state all its faces, their loops in order and their edges on them, and
-    /// where its bodies belong.
+    /// state all its faces, the right way out, their loops in order and their
+    /// edges on them, and where its bodies belong.
     #[must_use]
     pub fn doubts(&self) -> Vec<StepRepairDoubt> {
         [
@@ -286,6 +300,8 @@ impl StepRepairReport {
             ),
             (self.reordered_loops > 0, StepRepairDoubt::ReorderedLoops),
             (self.edges_off_faces > 0, StepRepairDoubt::EdgesOffFaces),
+            (self.turned_solids > 0, StepRepairDoubt::TurnedSolids),
+            (self.turned_faces > 0, StepRepairDoubt::TurnedFaces),
         ]
         .into_iter()
         .filter_map(|(holds, doubt)| holds.then_some(doubt))
@@ -368,6 +384,14 @@ pub enum StepRepairRefusal {
         edges: usize,
         /// How far the farthest leaves its face, in millimetres.
         gap_mm: f64,
+    },
+    /// Of solids that close it cannot be told which side of their faces the
+    /// material lies on ([`StepSolidOutcome::FaceSidesUndecided`]). Nothing is
+    /// turned on a guess.
+    #[error("which side of the faces of {solids} solids the material lies on cannot be told")]
+    FaceSidesUndecided {
+        /// How many.
+        solids: usize,
     },
     /// A solid encloses nothing.
     #[error("a solid encloses no volume")]
@@ -506,7 +530,7 @@ pub fn repair_step_solids(
         keep: false,
         exact_volume: options.exact_volume,
     };
-    let surveyed = survey(&topo, &shape.bodies, request).map_err(|error| {
+    let surveyed = survey(&mut topo, &shape.bodies, request).map_err(|error| {
         StepRepairRefusal::Unreadable(StepUnreadable::Contradictory {
             reason: error.to_string(),
         })
@@ -521,6 +545,12 @@ pub fn repair_step_solids(
         tolerance_mm: Some(tolerance_mm),
     };
 
+    let unsure = surveyed.solids.iter().filter(|s| !s.sides_known).count();
+    if unsure > 0 {
+        return Err(refuse(StepRepairRefusal::FaceSidesUndecided {
+            solids: unsure,
+        }));
+    }
     for solid in &surveyed.solids {
         match solid.has_volume {
             Some(true) => {}
@@ -555,6 +585,8 @@ pub fn repair_step_solids(
     let mut loose = Vec::new();
     // How far the edges of each may leave it.
     let mut allowed = HashMap::new();
+    // Those of bodies stated as solids, and whether their normals are turned.
+    let mut stated = HashMap::new();
     for body in &shape.bodies {
         if body.is_solid {
             solids.push(body.solid);
@@ -565,10 +597,16 @@ pub fn repair_step_solids(
                     .iter()
                     .map(|&face| (face, body.uncertainty.max(tolerance_mm))),
             );
+            if body.is_stated_solid {
+                for &face in &faces {
+                    let face_of = topo.face(face).map_err(|error| refuse(unsound(&error)))?;
+                    stated.insert(face, face_of.is_reversed());
+                }
+            }
             loose.extend(faces);
         }
     }
-    let diagnostics = shape.diagnostics;
+    let diagnostics = [shape.diagnostics, surveyed.sides.clone()].concat();
     let mut closed = ClosedFaces::default();
     if !loose.is_empty() {
         let openings = if solids.is_empty() {
@@ -601,11 +639,20 @@ pub fn repair_step_solids(
         }));
     }
 
+    let mut turned_faces = 0;
+    for (face, source) in &closed.sources {
+        let now = topo.face(*face).map_err(|error| refuse(unsound(&error)))?;
+        let turned = stated
+            .get(source)
+            .is_some_and(|&before| before != now.is_reversed());
+        turned_faces += usize::from(turned);
+    }
+
     let deflection = before.diagonal_mm / 500.0;
     let mut expected = surveyed.volume();
     for &solid in &closed.solids {
         let SolidVolume { volume, error, .. } =
-            solid_volume(&topo, solid, deflection, options.exact_volume)
+            solid_volume(&mut topo, solid, deflection, options.exact_volume)
                 .map_err(|error| refuse(unsound(&error)))?;
         expected.add(volume, error);
     }
@@ -653,6 +700,8 @@ pub fn repair_step_solids(
             open_pieces: closed.open_pieces,
             reordered_loops: reordered_loops(&diagnostics),
             edges_off_faces: surveyed.off_faces.edges,
+            turned_solids: surveyed.turned_solids,
+            turned_faces,
             before,
             after,
             volume_change,
@@ -758,6 +807,11 @@ fn read_back(
             return Err(StepRepairRefusal::EdgesOffFaces {
                 edges: check.edges_off_faces,
                 gap_mm: check.widest_gap_mm,
+            });
+        }
+        StepSolidOutcome::FaceSidesUndecided => {
+            return Err(StepRepairRefusal::FaceSidesUndecided {
+                solids: check.solids.iter().filter(|s| !s.sides_known).count(),
             });
         }
         StepSolidOutcome::SolidWithoutVolume => return Err(StepRepairRefusal::NoVolume),

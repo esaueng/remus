@@ -295,3 +295,51 @@ pub fn listing(text: &str, items: &str, more: &str) -> String {
         .unwrap_or_else(|| entities(text, "SHAPE_REPRESENTATION")[0]);
     with_more(&edit(text, shape, "(#", &format!("({items},#")), more)
 }
+
+/// What is turned of a face.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Way {
+    /// Its normal alone, so that its loops contradict it.
+    Normal,
+    /// Its normal and its loops.
+    Both,
+}
+
+/// Both.
+pub const WAYS: [Way; 2] = [Way::Normal, Way::Both];
+
+/// `text` with `faces` turned.
+pub fn turned(text: &str, faces: &[u64], way: Way) -> String {
+    let mut ids: Vec<u64> = faces.to_vec();
+    if way == Way::Both {
+        for &face in faces {
+            // The last one is the surface.
+            let (_, bounds) = refs(text, face)
+                .split_last()
+                .map(|(a, b)| (*a, b.to_vec()))
+                .unwrap();
+            ids.extend(bounds);
+        }
+    }
+    let ids: std::collections::HashSet<u64> = ids.into_iter().collect();
+    let flip = |part: &str| {
+        let id = part.trim().strip_prefix('#')?.split_once('=')?.0.trim();
+        ids.contains(&id.parse().ok()?).then(|| {
+            let at = part.rfind(".T.").max(part.rfind(".F.")).unwrap();
+            let to = if part[at..].starts_with(".T.") {
+                ".F."
+            } else {
+                ".T."
+            };
+            format!("{}{to}{}", &part[..at], &part[at + 3..])
+        })
+    };
+    text.split(';')
+        .map(|part| flip(part).unwrap_or_else(|| part.to_string()))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+pub fn faces(text: &str) -> Vec<u64> {
+    entities(text, "ADVANCED_FACE")
+}

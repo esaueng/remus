@@ -1,22 +1,29 @@
 //! Triangles, volumes and sizes of the bodies of a file.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 use remus_math::aabb::Aabb3;
 use remus_math::chord::DEFAULT_ANGULAR_TOL;
 use remus_operations::OperationsError;
-use remus_operations::measure::{Encloses, VolumeTotal, enclosed_by_triangles, solid_bounding_box};
+use remus_operations::face_sense::{FaceTriangles, look_out_of_their_own, separate_parts};
+use remus_operations::measure::{
+    EnclosedVolume, Encloses, VolumeTotal, enclosed_by_triangles, solid_bounding_box,
+};
 use remus_operations::tessellate::{
     TriangleMesh, tessellate, tessellate_solid_grouped_with_tolerance,
 };
 use remus_topology::Topology;
 use remus_topology::explorer::{face_vertices, solid_faces};
 use remus_topology::face::FaceId;
-use remus_topology::solid::SolidId;
+use remus_topology::shell::Shell;
+use remus_topology::solid::{Solid, SolidId};
+use remus_topology::transaction::RollbackSnapshot;
 use remus_topology::vertex::VertexId;
 
-use super::super::reader::shape::ShapeBody;
+use super::super::reader::StepImportDiagnostic;
+use super::super::reader::shape::{ShapeBody, turn_round};
 use super::super::reader::solid_audit::OffFaces;
+use super::sides::{Facing, facing};
 use super::{StepFaceTriangles, StepSolidSummary};
 use crate::IoError;
 
@@ -51,6 +58,11 @@ pub(super) struct Survey {
     pub(super) loose_faces: usize,
     pub(super) open_edges: usize,
     pub(super) turned_faces: usize,
+    /// Solids written inside out, which were turned round.
+    pub(super) turned_solids: usize,
+    /// What there is to say of where their faces point, once for every solid
+    /// the file states.
+    pub(super) sides: Vec<StepImportDiagnostic>,
     pub(super) off_faces: OffFaces,
     pub(super) untriangulated: Vec<u64>,
     pub(super) triangles: Vec<StepFaceTriangles>,
@@ -89,71 +101,150 @@ pub(super) struct SolidVolume {
     pub(super) error: f64,
     /// Whether it is more than [`least_volume`], if that can be told.
     is_one: Option<bool>,
-    /// Whether the triangles look into it, all in all.
-    is_inside_out: bool,
 }
 
-/// The volume of a solid from its faces, or from their triangles where that
-/// is not asked for or does not come off. Whether it is one is always read
-/// from the triangles, so that it does not depend on what was asked for.
-fn volume(
-    topo: &Topology,
-    solid: SolidId,
-    faces: &[(FaceId, TriangleMesh)],
-    (deflection, diagonal): (f64, f64),
-    exact: Option<ExactVolume>,
-) -> Result<SolidVolume, IoError> {
-    let least = least_volume(diagonal);
-    let faces = faces.iter().map(|(face, mesh)| (*face, mesh));
-    let read = enclosed_by_triangles(topo, faces, deflection, least)?;
-    let is_one = match read.encloses {
-        Encloses::Something => Some(true),
-        Encloses::Nothing => Some(false),
-        Encloses::Unknown => None,
-    };
-    // The integration is not made for solids that fold onto themselves. What
-    // it says must fit what the triangles say.
-    let near = |exact: &f64| (exact - read.volume.abs()).abs() <= read.error + SAME * exact;
-    let (volume, error) = exact_volume(topo, solid, deflection, exact)
-        .filter(near)
-        .map_or_else(
+impl SolidVolume {
+    /// The volume of a solid whose triangles enclose what was `read`, from its
+    /// faces themselves if that is asked for and comes off. Whether it is one
+    /// is always read from the triangles, so that it does not depend on what
+    /// was asked for.
+    fn of(
+        topo: &mut Topology,
+        solid: SolidId,
+        parts: &[usize],
+        (faces, read): (&[(FaceId, TriangleMesh)], &EnclosedVolume),
+        deflection: f64,
+        exact: Option<ExactVolume>,
+    ) -> Result<Self, IoError> {
+        let exact = match exact {
+            Some(exact) => exact_volume(topo, solid, parts, faces, deflection, exact)?,
+            None => None,
+        };
+        let (volume, error) = exact.filter(|&exact| fits(exact, read)).map_or_else(
             || (read.volume.abs(), read.error),
             |volume| (volume, read.rounding),
         );
-    Ok(SolidVolume {
-        volume,
-        error,
-        is_one,
-        is_inside_out: is_one == Some(true) && read.volume < 0.0,
-    })
+        Ok(Self {
+            volume,
+            error,
+            is_one: match read.encloses {
+                Encloses::Something => Some(true),
+                Encloses::Nothing => Some(false),
+                Encloses::Unknown => None,
+            },
+        })
+    }
 }
 
-fn exact_volume(
+fn enclosed(
     topo: &Topology,
+    faces: &[(FaceId, TriangleMesh)],
+    (deflection, diagonal): (f64, f64),
+) -> Result<EnclosedVolume, IoError> {
+    let faces = faces.iter().map(|(face, mesh)| (*face, mesh));
+    let least = least_volume(diagonal);
+    Ok(enclosed_by_triangles(topo, faces, deflection, least)?)
+}
+
+/// Whether an integrated volume fits what the triangles say. The integration
+/// is not made for solids that fold onto themselves.
+fn fits(exact: f64, read: &EnclosedVolume) -> bool {
+    (exact - read.volume.abs()).abs() <= read.error + SAME * exact
+}
+
+/// The volume of a solid from its faces themselves.
+///
+/// A solid of several parts is the sum of them: of most such solids the
+/// integration reads triangles instead, which are off by more than is said.
+fn exact_volume(
+    topo: &mut Topology,
     solid: SolidId,
+    parts: &[usize],
+    faces: &[(FaceId, TriangleMesh)],
     deflection: f64,
-    exact: Option<ExactVolume>,
-) -> Option<f64> {
-    exact?(topo, solid, deflection)
-        .ok()
-        .map(f64::abs)
-        .filter(|volume| volume.is_finite())
+    exact: ExactVolume,
+) -> Result<Option<f64>, IoError> {
+    let read = |topo: &Topology, solid| {
+        exact(topo, solid, deflection)
+            .ok()
+            .map(f64::abs)
+            .filter(|volume| volume.is_finite())
+    };
+    let count = parts.iter().max().map_or(0, |most| most + 1);
+    if count < 2 {
+        return Ok(read(topo, solid));
+    }
+    let mut of_part = vec![Vec::new(); count];
+    for ((face, mesh), &part) in faces.iter().zip(parts) {
+        of_part[part].push((*face, mesh));
+    }
+    let (mut added, mut taken) = (0.0, 0.0);
+    for meshes in of_part {
+        let own: Vec<FaceId> = meshes.iter().map(|&(face, _)| face).collect();
+        let Some(volume) = aside(topo, &own, read)? else {
+            return Ok(None);
+        };
+        let enclosed = enclosed_by_triangles(topo, meshes.iter().copied(), deflection, EMPTY)?;
+        if !fits(volume, &enclosed) {
+            return Ok(None);
+        }
+        let mut asked = Vec::with_capacity(meshes.len());
+        for &(face, mesh) in &meshes {
+            let is_planar = topo.face(face)?.surface().is_planar();
+            asked.push(FaceTriangles {
+                mesh,
+                off: if is_planar { 0.0 } else { deflection },
+                outward: None,
+            });
+        }
+        let Some(is_material) = look_out_of_their_own(&asked) else {
+            return Ok(None);
+        };
+        // A part that bounds a void counts against what is around it.
+        if is_material {
+            added += volume;
+        } else {
+            taken += volume;
+        }
+    }
+    Ok(Some((added - taken).abs()))
+}
+
+/// Ask for something of `faces` as a solid of their own, and leave nothing of
+/// that solid behind.
+pub(super) fn aside<T>(
+    topo: &mut Topology,
+    faces: &[FaceId],
+    ask: impl FnOnce(&Topology, SolidId) -> T,
+) -> Result<T, IoError> {
+    let shell = Shell::new(faces.to_vec())?;
+    let before = RollbackSnapshot::capture(topo);
+    let shell = topo.add_shell(shell);
+    let solid = topo.add_solid(Solid::new(shell, Vec::new()));
+    let told = ask(topo, solid);
+    before.restore(topo);
+    Ok(told)
 }
 
 /// The volume of a solid that has no triangles yet.
 pub(super) fn solid_volume(
-    topo: &Topology,
+    topo: &mut Topology,
     solid: SolidId,
     deflection: f64,
     exact: Option<ExactVolume>,
 ) -> Result<SolidVolume, IoError> {
-    let faces = mesh_body(topo, solid, &solid_faces(topo, solid)?, deflection);
-    volume(topo, solid, &faces, (deflection, 0.0), exact)
+    let faces = solid_faces(topo, solid)?;
+    let parts = separate_parts(topo, &faces, &[])?;
+    let faces = mesh_body(topo, solid, &faces, deflection);
+    let read = enclosed(topo, &faces, (deflection, 0.0))?;
+    SolidVolume::of(topo, solid, &parts, (&faces, &read), deflection, exact)
 }
 
 /// Mesh and measure `bodies`.
+///
+/// Solids that turn out to be written inside out only now are turned round.
 pub(super) fn survey(
-    topo: &Topology,
+    topo: &mut Topology,
     bodies: &[ShapeBody],
     request: MeshRequest,
 ) -> Result<Survey, IoError> {
@@ -174,32 +265,55 @@ pub(super) fn survey(
             reason: "every face lies in one point".to_string(),
         });
     }
+    let mut said = BTreeSet::new();
     for (index, (body, (faces, bounds))) in bodies.iter().zip(boxes).enumerate() {
         let mut built = mesh_body(topo, body.solid, &faces, deflection);
-        let mut turned_faces = body.turned_faces;
+        let mut is_turned = false;
+        let mut contradicts = None;
         if body.is_solid {
             let diagonal_mm = diagonal(bounds);
-            let read = volume(
-                topo,
-                body.solid,
-                &built,
-                (deflection, diagonal_mm),
-                request.exact_volume,
-            )?;
-            if read.is_inside_out {
-                // The reader turns what it can tell to be inside out face by
-                // face. This is what it could not place.
-                turned_faces = body.face_entities.iter().collect::<HashSet<_>>().len();
+            let enclosed = enclosed(topo, &built, (deflection, diagonal_mm))?;
+            let is_one = enclosed.encloses == Encloses::Something;
+            // First what is the matter, and only then is anything done.
+            let facing = facing(topo, body, &built, deflection)?;
+            contradicts = match facing {
+                Facing::Both => Some(true),
+                Facing::PartlyIn => Some(false),
+                // Of a solid that encloses nothing that is the thing to say.
+                Facing::Unknown => is_one.then_some(false),
+                // All in all the triangles have to look the same way, if they
+                // are fine enough to tell.
+                Facing::Out => (is_one && enclosed.volume < -enclosed.error).then_some(true),
+                Facing::In => (is_one && enclosed.volume > enclosed.error).then_some(true),
+            };
+            if facing == Facing::In && contradicts.is_none() {
+                is_turned = true;
+                turn_round(topo, body.solid)?;
                 for (_, mesh) in &mut built {
                     turn(mesh);
                 }
             }
+            let read = if contradicts.is_some() {
+                // No more is known than that it lies in its box.
+                let size = bounds.max - bounds.min;
+                SolidVolume {
+                    volume: 0.0,
+                    error: size.x() * size.y() * size.z(),
+                    is_one: None,
+                }
+            } else {
+                let parts = &body.sides.parts;
+                let read = (built.as_slice(), &enclosed);
+                let exact = request.exact_volume;
+                SolidVolume::of(topo, body.solid, parts, read, deflection, exact)?
+            };
             survey.solids.push(StepSolidSummary {
                 entity: body.entity,
                 volume_mm3: read.volume,
                 volume_error_mm3: read.error,
                 diagonal_mm,
                 has_volume: read.is_one,
+                sides_known: contradicts.is_none(),
                 pieces: pieces(topo, body.solid)?,
             });
         }
@@ -209,7 +323,25 @@ pub(super) fn survey(
         }
         survey.faces += meshes.len();
         survey.open_edges += body.open_edges;
-        survey.turned_faces += turned_faces;
+        if let Some(contradict) = contradicts {
+            if said.insert(body.entity) {
+                survey
+                    .sides
+                    .push(StepImportDiagnostic::SolidSidesUndecided {
+                        solid_entity: body.entity,
+                        contradict,
+                    });
+            }
+        } else if is_turned {
+            survey.turned_solids += 1;
+            survey.turned_faces += meshes.len();
+            if said.insert(body.entity) {
+                survey.sides.push(StepImportDiagnostic::SolidTurnedRound {
+                    solid_entity: body.entity,
+                    face_count: meshes.len(),
+                });
+            }
+        }
         survey.off_faces.add(body.off_faces);
         for (face_entity, mesh) in meshes {
             if !is_meshed(&mesh) {
@@ -328,7 +460,7 @@ fn is_far(topo: &Topology, faces: &[FaceId]) -> bool {
 /// Each face's own triangles. All faces are meshed at once, so that
 /// neighbours share their boundary points; one that has none that way is
 /// tried alone.
-fn mesh_body(
+pub(super) fn mesh_body(
     topo: &Topology,
     solid: SolidId,
     faces: &[FaceId],

@@ -998,6 +998,27 @@ pub enum StepImportDiagnostic {
         /// STEP solid entity number.
         solid_entity: u64,
     },
+    /// Faces of a solid had their normal pointing into its material and none
+    /// pointed out of it, so the solid was taken to be written inside out and
+    /// every face of it turned round. Reported by the check and the repair of
+    /// solids only; the imports turn nothing.
+    SolidTurnedRound {
+        /// STEP solid entity number.
+        solid_entity: u64,
+        /// Faces the file states of it.
+        face_count: usize,
+    },
+    /// Which side of its faces the material of a closed solid lies on cannot
+    /// be told: the normals of some point into it and those of others out of
+    /// it, or nothing tells where some point. What it encloses is not known,
+    /// and nothing was turned. Reported by the check and the repair of solids
+    /// only.
+    SolidSidesUndecided {
+        /// STEP solid entity number.
+        solid_entity: u64,
+        /// Whether its faces are known to contradict each other.
+        contradict: bool,
+    },
     /// The file carries no exact body root the import reads
     /// (`MANIFOLD_SOLID_BREP`, `BREP_WITH_VOIDS`, or for a body-aware import
     /// `SHELL_BASED_SURFACE_MODEL`), only tessellated bodies
@@ -1060,6 +1081,8 @@ impl StepImportDiagnostic {
             | Self::SurfacesNotRead { .. }
             | Self::ProductStructureNotRead { .. }
             | Self::SolidClosureUndecided { .. }
+            | Self::SolidTurnedRound { .. }
+            | Self::SolidSidesUndecided { .. }
             | Self::ElementaryNormalized { .. }
             | Self::ElementaryNormalizationRefused { .. } => 0,
             Self::UntrimmedNurbsDomainRecovered {
@@ -1471,6 +1494,42 @@ impl remus_math::diagnostic::ToDiagnostic for StepImportDiagnostic {
                 format!(
                     "whether solid #{solid_entity} is closed cannot be told: edges of it are \
                      not used once in each direction, or too many bound one face each"
+                ),
+            )
+            .with_detail(
+                "solidEntity",
+                usize::try_from(*solid_entity).unwrap_or(usize::MAX),
+            ),
+            Self::SolidTurnedRound {
+                solid_entity,
+                face_count,
+            } => Diagnostic::new(
+                FailureCategory::InvalidTopology,
+                "step_solid_turned_round",
+                format!(
+                    "solid #{solid_entity} is written inside out; all its {face_count} faces \
+                     were turned round"
+                ),
+            )
+            .with_detail(
+                "solidEntity",
+                usize::try_from(*solid_entity).unwrap_or(usize::MAX),
+            )
+            .with_detail("faceCount", *face_count),
+            Self::SolidSidesUndecided {
+                solid_entity,
+                contradict,
+            } => Diagnostic::new(
+                FailureCategory::InvalidTopology,
+                "step_solid_sides_undecided",
+                format!(
+                    "which side of the faces of solid #{solid_entity} its material lies on \
+                     cannot be told: {}",
+                    if *contradict {
+                        "some point into it and some out of it"
+                    } else {
+                        "nothing tells where some of them point"
+                    }
                 ),
             )
             .with_detail(
